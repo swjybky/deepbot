@@ -23,6 +23,8 @@ export function ChoiceCard(props: {
   options: readonly string[];
   /** The answer once given: one of the options or the typed text. */
   answer?: string | undefined;
+  /** Optional source attribution shown beneath the answered choice (e.g. Bot-submitted confirmation). */
+  answerNote?: string | undefined;
   /** A reply is on its way: rows stop taking presses. */
   pending?: boolean;
   allowOther?: boolean | undefined;
@@ -62,7 +64,10 @@ export function ChoiceCard(props: {
         <Pressable onPress={() => expanded.set(!expanded())} accessibilityLabel={`${expanded() ? "收起" : "展开"}${props.label}`} testID={id("toggle")} class="gap-1.5 rounded-row px-2 py-2 hover:bg-secondary active:bg-chip">{header()}</Pressable>
       </If>
       {answered()
-        ? <View accessibilityState={{ selected: true }} testID={id("answer")} class="group flex-row items-center gap-3 rounded-row px-2 py-[7px]"><Badge index={answerIndex()} selected accent={props.accent} /><Text class="min-w-0 flex-1 text-body text-foreground">{props.answer}</Text></View>
+        ? <>
+            <View accessibilityState={{ selected: true }} testID={id("answer")} class="group flex-row items-center gap-3 rounded-row px-2 py-[7px]"><Badge index={answerIndex()} selected accent={props.accent} /><Text class="min-w-0 flex-1 text-body text-foreground">{props.answer}</Text></View>
+            <If when={!!props.answerNote}><Text testID={id("source")} class="px-2 pb-1 text-caption text-muted-foreground">{props.answerNote}</Text></If>
+          </>
         : <View role={props.multiple ? "group" : "radiogroup"} accessibilityLabel={props.question} class="gap-0.5">
           <Each of={props.options} key={(option: string) => option}>
             {(option, index) => <Pressable role={props.multiple ? "checkbox" : "radio"} selected={selected(option())} disabled={props.pending} onPress={() => choose(option())} accessibilityLabel={option()} testID={id(`option-${option()}`)} class="group flex-row items-center gap-3 rounded-row px-2 py-[7px] hover:bg-chip active:bg-muted selected:bg-chip"><Badge index={index()} selected={selected(option())} accent={props.accent} /><Text class="min-w-0 flex-1 text-body text-foreground">{option()}</Text></Pressable>}

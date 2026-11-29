@@ -1,35 +1,84 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { open, stat, type FileHandle } from "node:fs/promises";
-import { allowedPath, PolicyError, type WorkingContext } from "../policy/gate.ts";
+import { access, lstat, open, realpath, stat, type FileHandle } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { allowedPath, normalizeToolPathInput, PolicyError, type WorkingContext } from "../policy/gate.ts";
 import type { FilePreview } from "../protocol.ts";
 
 export type ArtifactFileContext = Pick<WorkingContext, "cwd" | "roots" | "settings">;
+export type SystemFileAction = "open" | "show-item" | "open-directory";
 const TEXT_LIMIT = 256 * 1024;
 const IMAGE_LIMIT = 8 * 1024 * 1024;
 
-async function withFile<T>(context: ArtifactFileContext, input: string, read: (file: FileHandle, path: string) => Promise<T>): Promise<T> {
-  // A saved work directory still resolves relative paths after a folder has been disconnected.
-  const path = await allowedPath(context, input, context.roots);
+export async function resolveLocalReadablePath(input: string): Promise<string> {
+  const normalized = normalizeToolPathInput(input);
+  if (!normalized || normalized.includes("\0") || !isAbsolute(normalized)) throw new PolicyError("文件路径无效");
+  const candidate = resolve(normalized);
+  try {
+    return await realpath(candidate);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      const info = await lstat(candidate).catch(() => undefined);
+      if (info?.isSymbolicLink()) throw new PolicyError("不允许操作悬空符号链接");
+      throw new Error("找不到文件");
+    }
+    if (code === "EACCES" || code === "EPERM") throw new Error("没有权限读取文件");
+    throw error;
+  }
+}
+
+async function openVerifiedHandle(
+  resolvePath: () => Promise<string>,
+  allowDirectory: boolean,
+  changedMessage: string,
+) {
+  const path = await resolvePath();
   let file: FileHandle;
   try {
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("找不到文件");
-    if ((error as NodeJS.ErrnoException).code === "EACCES") throw new Error("没有权限读取文件");
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") throw new Error("找不到文件");
+    if (code === "EACCES" || code === "EPERM") throw new Error("没有权限读取文件");
     throw error;
   }
   try {
     const info = await file.stat();
-    if (!info.isFile()) throw new Error("只能读取普通文件");
-    const current = await allowedPath(context, path, context.roots);
+    if (!info.isFile() && !(allowDirectory && info.isDirectory()))
+      throw new Error(allowDirectory ? "只能显示普通文件或目录" : "只能读取普通文件");
+    const current = await resolvePath();
     const named = await stat(current);
-    if (current !== path || named.dev !== info.dev || named.ino !== info.ino) throw new PolicyError("产物文件路径已变化");
-    return await read(file, path);
-  } finally {
-    await file.close();
+    if (current !== path || named.dev !== info.dev || named.ino !== info.ino) throw new PolicyError(changedMessage);
+    return { file, path, info };
+  } catch (e) { await file.close(); throw e; }
+}
+
+export async function openCheckedFile(context: ArtifactFileContext, input: string, allowDirectory = false) {
+  // A saved work directory still resolves relative paths after a folder has been disconnected.
+  return openVerifiedHandle(() => allowedPath(context, input, context.roots), allowDirectory, "产物文件路径已变化");
+}
+
+export async function openLocalReadableFile(input: string) {
+  return openVerifiedHandle(() => resolveLocalReadablePath(input), false, "文件路径已变化");
+}
+
+export async function checkLocalReadablePath(input: string, expectedPath: string): Promise<void> {
+  try {
+    if (await resolveLocalReadablePath(input) !== expectedPath) throw new Error("文件或读取授权已变化，请重新打开");
+    await access(expectedPath, constants.R_OK);
+  } catch {
+    throw new Error("文件或读取授权已变化，请重新打开");
   }
+}
+
+async function withFile<T>(
+  context: ArtifactFileContext, input: string, read: (file: FileHandle, path: string, directory: boolean) => Promise<T>, allowDirectory = false,
+): Promise<T> {
+  const { file, path, info } = await openCheckedFile(context, input, allowDirectory);
+  try { return await read(file, path, info.isDirectory()); } finally { await file.close(); }
 }
 
 export async function checkArtifactFile(context: ArtifactFileContext, input: string): Promise<string> {
@@ -55,7 +104,7 @@ export async function hashArtifactFile(context: ArtifactFileContext, input: stri
   });
 }
 
-async function readPrefix(file: FileHandle, size: number): Promise<Buffer> {
+export async function readPrefix(file: FileHandle, size: number): Promise<Buffer> {
   const buffer = Buffer.allocUnsafe(size);
   let offset = 0;
   while (offset < size) {
@@ -66,7 +115,7 @@ async function readPrefix(file: FileHandle, size: number): Promise<Buffer> {
   return buffer.subarray(0, offset);
 }
 
-function imageMime(bytes: Buffer): string | undefined {
+export function imageMime(bytes: Buffer): string | undefined {
   if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
   const header = bytes.toString("latin1", 0, 6);
@@ -95,15 +144,117 @@ export async function previewArtifactFile(context: ArtifactFileContext, input: s
   });
 }
 
-function requestDesktopOpen(program: string, args: string[]): Promise<number | null> {
+const LINUX_VIDEO_PATH = /\.(?:mp4|m4v|mov|webm|mkv|avi|ogv|mpeg|mpg|m2ts|3gp|3g2|flv|wmv|asf)$/i;
+const TOTEM_DESKTOP = "org.gnome.Totem.desktop";
+const LINUX_VIDEO_PLAYER_DESKTOPS = new Set([
+  "vlc.desktop",
+  "org.videolan.VLC.desktop",
+  "mpv.desktop",
+  "io.mpv.Mpv.desktop",
+  "io.github.celluloid_player.Celluloid.desktop",
+  "org.kde.haruna.desktop",
+  "smplayer.desktop",
+  "org.gnome.Showtime.desktop",
+  "org.kde.dragonplayer.desktop",
+  "org.kde.kaffeine.desktop",
+  "parole.desktop",
+]);
+
+function isWaylandSession(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.WAYLAND_DISPLAY) || env.XDG_SESSION_TYPE === "wayland";
+}
+
+function requestDesktopOpen(program: string, args: string[], env?: NodeJS.ProcessEnv): Promise<number | null> {
   return new Promise((resolve, reject) => {
-    const child = spawn(program, args, { stdio: "ignore", signal: AbortSignal.timeout(8000) });
+    const child = spawn(program, args, { stdio: "ignore", env, signal: AbortSignal.timeout(8000) });
     child.once("error", reject);
     child.once("exit", resolve);
   });
 }
 
+function readCommandStdout(
+  program: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+  timeoutMs = 3000,
+): Promise<{ status: number | null; stdout: string } | null> {
+  return new Promise((resolve) => {
+    const child = spawn(program, args, { stdio: ["ignore", "pipe", "ignore"], env, signal: AbortSignal.timeout(timeoutMs) });
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const done = (result: { status: number | null; stdout: string } | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (total >= 64 * 1024) return;
+      const slice = chunk.subarray(0, 64 * 1024 - total);
+      chunks.push(slice);
+      total += slice.length;
+    });
+    child.once("error", () => done(null));
+    child.once("close", (status) => done({ status, stdout: Buffer.concat(chunks).toString("utf8") }));
+  });
+}
+
+function launchDetached(program: string, args: string[], env?: NodeJS.ProcessEnv): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(program, args, { detached: true, stdio: "ignore", env });
+    child.once("error", reject);
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+function parseGioMimeHandlers(output: string): { defaultApp?: string; registered: string[] } {
+  const defaultApp = output.match(/^Default application for .*?:\s*(\S+)/m)?.[1];
+  const registered: string[] = [];
+  const seen = new Set<string>();
+  for (const line of output.split(/\r?\n/)) {
+    const desktopId = line.match(/^\s+(\S+\.desktop)\s*$/)?.[1];
+    if (!desktopId || seen.has(desktopId)) continue;
+    seen.add(desktopId);
+    registered.push(desktopId);
+  }
+  return { ...(defaultApp ? { defaultApp } : {}), registered };
+}
+
+async function openWaylandTotemVideo(path: string): Promise<boolean> {
+  if (!isWaylandSession() || !LINUX_VIDEO_PATH.test(path)) return false;
+  // Probe MIME handlers in C locale while keeping the user's locale for launched players.
+  const probeEnv: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C" };
+  const info = await readCommandStdout("gio", ["info", "-a", "standard::content-type", path], probeEnv);
+  const mime = info?.status === 0 ? info.stdout.match(/standard::content-type:\s*(\S+)/i)?.[1] : undefined;
+  if (!mime?.startsWith("video/")) return false;
+  const mimeResult = await readCommandStdout("gio", ["mime", mime], probeEnv);
+  if (!mimeResult || mimeResult.status !== 0) return false;
+  const { defaultApp, registered } = parseGioMimeHandlers(mimeResult.stdout);
+  if (defaultApp !== TOTEM_DESKTOP) return false;
+
+  // Totem (org.gnome.Totem.desktop) is DBusActivatable, so `gio open` ignores caller env and
+  // hits Wayland gtkglsink OpenGL init errors on some drivers; prefer another native video player.
+  const alternative = registered.find((id) => id !== TOTEM_DESKTOP && LINUX_VIDEO_PLAYER_DESKTOPS.has(id));
+  if (alternative) {
+    try {
+      if ((await requestDesktopOpen("gtk-launch", [alternative, path])) === 0) return true;
+    } catch {
+      // Fall through to Totem with software rendering when gtk-launch is missing or fails.
+    }
+  }
+  try {
+    await launchDetached("totem", [path], { ...process.env, TOTEM_USE_GST_GTKSINK: "1" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function openOnLinux(path: string): Promise<void> {
+  if (await openWaylandTotemVideo(path)) return;
   try {
     // GIO reports when it hands the file off. Some xdg-open backends wait
     // for the application to quit, so use it only when GIO is unavailable.
@@ -120,7 +271,32 @@ async function openOnLinux(path: string): Promise<void> {
   throw new Error("系统打开文件失败，请检查默认应用");
 }
 
-async function openInSystem(path: string): Promise<void> {
+async function showInFileManager(path: string, directory: boolean): Promise<void> {
+  try {
+    let status;
+    if (process.platform === "linux") {
+      if (directory) return await openOnLinux(path);
+      status = await requestDesktopOpen("gdbus", [
+        "call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path", "/org/freedesktop/FileManager1",
+        "--method", "org.freedesktop.FileManager1.ShowItems", JSON.stringify([pathToFileURL(path).href]), "",
+      ]);
+    } else if (process.platform === "darwin") {
+      status = await requestDesktopOpen("/usr/bin/open", directory ? ["-a", "Finder", path] : ["-R", path]);
+    } else {
+      throw new Error("当前系统不支持在文件管理器中显示");
+    }
+    if (status === 0) return;
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ABORT_ERR") throw new Error("文件管理器未及时响应");
+    if (code === "ENOENT") throw new Error("找不到系统文件管理器打开工具");
+    throw error;
+  }
+  throw new Error("系统文件管理器未能显示该位置");
+}
+
+async function openInSystem(path: string, action: SystemFileAction): Promise<void> {
+  if (action !== "open") return showInFileManager(path, action === "open-directory");
   if (process.platform === "linux") return openOnLinux(path);
   const program = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer.exe" : "xdg-open";
   await new Promise<void>((resolve, reject) => {
@@ -130,6 +306,9 @@ async function openInSystem(path: string): Promise<void> {
   });
 }
 
-export async function openArtifactFile(context: ArtifactFileContext, input: string, launch = openInSystem): Promise<void> {
-  await withFile(context, input, async (_file, path) => launch(path));
+export async function openArtifactFile(context: ArtifactFileContext, input: string, launch = openInSystem, action: "open" | "reveal" = "open"): Promise<void> {
+  await withFile(context, input, async (_file, path, directory) => {
+    const target = directory ? "open-directory" : action === "reveal" ? "show-item" : "open";
+    await launch(path, target);
+  }, action === "reveal");
 }

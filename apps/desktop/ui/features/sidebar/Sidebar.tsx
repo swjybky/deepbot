@@ -1,13 +1,15 @@
 import { Clipboard, Scroll, signal, Text, token, View, type Point, type ViewRef, type GestureResponderEvent, type Accessor, type JSX } from "nsh";
 import { DragPreview, DragSource } from "../../components/DragSource";
-import { AlertDialog } from "nsh/base";
+import { AlertDialog, Tooltip } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { avatarHover, BotAvatar, Icon, IconButton, Pressable, UserAvatar } from "../../components";
-import { currentBotId, deleteBot, hiddenBots, lastLine, otherBots, pinnedBots, setBotHidden, setBotPinned } from "../../state/bots";
+import { currentBotId, deleteBot, hiddenBots, lastLine, otherBots, pinnedBots, setBotHidden, setBotPinned, setBotSupervisor, supervisorOfBot } from "../../state/bots";
 import { notify } from "../../state/feedback";
 import { isUnread, markRead, markUnread } from "../../state/unread";
-import { openBot, openModal, renamingBotId } from "../../state/ui";
+import { runtime } from "../../state/runtime";
+import { openBot, openBotConfigurationPanel, openModal, openSupervisorMembers, renamingBotId } from "../../state/ui";
 import type { Bot } from "../../state/types";
+import { WorkOverview } from "./WorkOverview";
 
 /** Left column: actions, pinned bots, the bot list, hidden bots and the account. Right-click a bot for its menu. */
 export function Sidebar() {
@@ -15,6 +17,7 @@ export function Sidebar() {
   let root: ViewRef | undefined;
   let pins: ViewRef | undefined;
   let list: ViewRef | undefined;
+  let actions: ViewRef | undefined;
   type Box = { pagePosition: Point; bounds: { size: { width: number; height: number } } };
   let boxes: (Box | null | undefined)[] = [];
   let preparation: Promise<void> = Promise.resolve();
@@ -22,11 +25,18 @@ export function Sidebar() {
   const target = signal<"pin" | "list" | null>(null);
   const contains = (box: Box | null | undefined, x: number, y: number) => !!box && x >= box.pagePosition.x && x <= box.pagePosition.x + box.bounds.size.width && y >= box.pagePosition.y && y <= box.pagePosition.y + box.bounds.size.height;
   const destination = (event: GestureResponderEvent) => {
-    const zone = contains(boxes[1], event.pageX, event.pageY) ? "pin" : contains(boxes[2], event.pageX, event.pageY) ? "list" : null;
-    return zone && (zone === "pin") !== !!drag()?.bot.pinned ? zone : null;
+    const active = drag();
+    if (!active) return null;
+    const [sidebar, pinnedZone, listZone, toolbarActions] = boxes;
+    const { pageX: x, pageY: y } = event;
+    // The pin grid stays above the scroller. An upward drag can overshoot it into the empty title bar.
+    const overTop = pinnedZone && toolbarActions && contains(sidebar, x, y) &&
+      y < pinnedZone.pagePosition.y && !contains(toolbarActions, x, y);
+    if (contains(pinnedZone, x, y) || overTop) return active.bot.pinned ? null : "pin";
+    return active.bot.pinned && contains(listZone, x, y) ? "list" : null;
   };
   const cancel = () => { drag.set(null); target.set(null); };
-  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure()]).then((value) => { boxes = value; });
+  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure(), actions?.measure()]).then((value) => { boxes = value; });
   const source = (bot: Accessor<Bot>, child: JSX.Element) => <DragSource testID={`drag-${bot().id}`}
     onPrepare={() => { preparation = measure(); }}
     onMove={(event) => {
@@ -38,9 +48,11 @@ export function Sidebar() {
     onCancel={cancel}>{child}</DragSource>;
   return (
     <View ref={(node) => { root = node; }} class="min-w-0 flex-1 bg-sidebar">
-      <View desktop={{ windowDrag: true }} class="flex-row justify-end gap-2 px-4 pb-2 pt-4">
-
-        <IconButton icon="plus" label="创建新 Bot" onPress={() => openModal("createBot")} testID="sidebar-create" />
+      <View desktop={{ windowDrag: true }} class="flex-row justify-end px-4 pb-2 pt-4">
+        <View ref={(node) => { actions = node; }} class="flex-row gap-2">
+          <WorkOverview />
+          <IconButton icon="plus" label="创建新 Bot" onPress={() => openModal("createBot")} testID="sidebar-create" />
+        </View>
       </View>
 
       <View ref={(node) => { pins = node; }} testID="sidebar-pinned-zone" class={`overflow-hidden rounded-card ${target() === "pin" && !drag()?.bot.pinned ? "bg-sidebar-accent" : drag() ? "bg-sidebar" : ""}`}>
@@ -97,19 +109,27 @@ export function Sidebar() {
   );
 }
 
-/** The native context menu of a sidebar bot: 置顶, 未读, 重命名, 复制对话 ID, 隐藏, 删除. */
+/** The native context menu shared by pinned, regular and hidden Bots. */
 function showBotMenu(bot: Bot, at: Point) {
-  void Menu.popup([
+  const state = runtime();
+  const list = state.bots;
+  const rtBot = list.find((b) => b.id === bot.id);
+  const supervisor = rtBot?.supervisor === true;
+  const items: Parameters<typeof Menu.popup>[0] = [
     { label: bot.pinned ? "取消置顶" : "置顶", onSelect: () => setBotPinned(bot.id, !bot.pinned) },
     isUnread(bot) ? { label: "标为已读", onSelect: () => markRead(bot.id) } : { label: "标为未读", onSelect: () => markUnread(bot.id) },
     { type: "separator" },
     { label: "重命名 Bot", onSelect: () => { renamingBotId.set(bot.id); openModal("renameBot"); } },
+    supervisor ? { label: "管理成员", onSelect: () => openSupervisorMembers(bot.id) }
+      : supervisorOfBot(list, bot.id) ? { label: "设为主管", disabled: true }
+      : { label: "设为主管", onSelect: () => { setBotSupervisor(bot.id, true); openBotConfigurationPanel(bot.id); } },
     { type: "separator" },
     { label: "复制对话 ID", onSelect: () => void copyThreadId(bot) },
     { type: "separator" },
     { label: bot.hidden ? "在侧边栏显示" : "从侧边栏隐藏", onSelect: () => setBotHidden(bot.id, !bot.hidden) },
     { label: "删除", onSelect: () => void confirmDelete(bot) },
-  ], at);
+  ];
+  void Menu.popup(items, at);
 }
 
 async function copyThreadId(bot: Bot) {
@@ -124,6 +144,32 @@ async function confirmDelete(bot: Bot) {
     actions: [{ id: "cancel", label: "取消", role: "cancel" }, { id: "delete", label: "删除", role: "destructive" }],
   });
   if (result.action === "delete") deleteBot(bot.id);
+}
+
+function BotName(props: { bot: Bot }) {
+  const hostLabel = () => props.bot.hostLabel || "远端电脑";
+  return (
+    <View testID={`bot-name-${props.bot.id}`} class={`min-w-0 flex-row items-center ${props.bot.pinned ? "max-w-full justify-center gap-1 px-1" : "gap-1.5"}`}>
+      <Text class={`line-clamp-1 shrink text-sidebar-foreground ${props.bot.pinned ? "text-label font-medium" : "text-body font-semibold"}`}>{props.bot.name}</Text>
+      <If when={props.bot.isRemote}>
+        <View
+          testID={`bot-host-${props.bot.id}`}
+          class="shrink-0"
+          accessible role="image" accessibilityLabel={`所属电脑：${hostLabel()}`}
+          tooltip={
+            <Tooltip class="rounded-control border border-edge bg-card px-2 py-1 shadow-popover">
+              <Text class="text-caption text-foreground">{hostLabel()}</Text>
+            </Tooltip>
+          }
+        >
+          <Icon name="monitor" size={16} color={token("muted-foreground")} />
+        </View>
+      </If>
+      <If when={!!props.bot.supervisor}>
+        <Text testID={`bot-supervisor-badge-${props.bot.id}`} class="shrink-0 text-caption text-muted-foreground">主管</Text>
+      </If>
+    </View>
+  );
 }
 
 function PinnedBot(props: { bot: Bot; dragging?: boolean }) {
@@ -146,7 +192,7 @@ function PinnedBot(props: { bot: Bot; dragging?: boolean }) {
             <View accessibilityLabel="未读" testID={`unread-${props.bot.id}`} class="absolute -right-0.5 top-0 size-3.5 rounded-full border-2 border-card bg-primary" />
           </If>
         </View>
-        <Text class="line-clamp-1 text-label font-medium text-sidebar-foreground">{props.bot.name}</Text>
+        <BotName bot={props.bot} />
       </Pressable>
     </View>
   );
@@ -154,17 +200,22 @@ function PinnedBot(props: { bot: Bot; dragging?: boolean }) {
 
 function BotRow(props: { bot: Bot; dragging?: boolean }) {
   const hover = avatarHover();
+  const dimmed = () =>
+    props.bot.ownershipStatus === "remote_offline" ||
+    props.bot.ownershipStatus === "offline_unverified" ||
+    props.bot.ownershipStatus === "frozen_migrating" ||
+    props.bot.ownershipStatus === "fenced_out";
   return (
     <View onContextMenu={(e) => showBotMenu(props.bot, e.pagePosition)} {...hover.handlers}>
       <Pressable
         onPress={() => openBot(props.bot.id)}
         selected={currentBotId() === props.bot.id}
         testID={`bot-${props.bot.id}`}
-        class={`flex-row items-center gap-3 rounded-row px-2.5 py-[9px] ${props.dragging ? "" : "hover:bg-sidebar-accent/60 selected:bg-sidebar-accent"}`}
+        class={`flex-row items-center gap-3 rounded-row px-2.5 py-[9px] ${dimmed() ? "opacity-60 " : ""}${props.dragging ? "" : "hover:bg-sidebar-accent/60 selected:bg-sidebar-accent"}`}
       >
         <BotAvatar shape={props.bot.shape} color={props.bot.color} size={42} hover={hover} />
-        <View class="flex-1 gap-0.5">
-          <Text class="text-body font-semibold text-sidebar-foreground">{props.bot.name}</Text>
+        <View class="min-w-0 flex-1 gap-0.5">
+          <BotName bot={props.bot} />
           <Text class="line-clamp-1 text-meta text-muted-foreground">
             {lastLine(props.bot)}
           </Text>

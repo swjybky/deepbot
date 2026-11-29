@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { CHAT_IMAGE_BYTES, CHAT_IMAGE_LIMIT, CHAT_IMAGE_PIXELS, CHAT_IMAGE_TOTAL_BYTES, type ChatImage, type ChatImageUpload } from "../protocol.ts";
 
-function imageHeader(bytes: Buffer) {
+export function imageHeader(bytes: Buffer) {
   if (bytes.length >= 24 && bytes.toString("hex", 0, 8) === "89504e470d0a1a0a" && bytes.toString("ascii", 12, 16) === "IHDR") {
     return { mimeType: "image/png", width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
   }
@@ -76,8 +77,51 @@ export async function saveChatImages(dataDir: string, uploads: ChatImageUpload[]
   return images;
 }
 
+function hasSupportedImageMagic(bytes: Buffer): boolean {
+  if (bytes.length >= 24 && bytes.toString("hex", 0, 8) === "89504e470d0a1a0a" && bytes.toString("ascii", 12, 16) === "IHDR") {
+    return true;
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return true;
+  }
+  if (bytes.length >= 16 && bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP") {
+    return true;
+  }
+  return false;
+}
+
+export function storedChatImageId(id: string): string | undefined {
+  return /^[a-f0-9]{64}$/.test(id) ? id : undefined;
+}
+
+export function chatImagePath(dataDir: string, imageId: string): string {
+  const valid = storedChatImageId(imageId);
+  if (!valid) throw new Error("图片编号无效");
+  return join(dataDir, "chat-images", valid);
+}
+
 export async function readChatImage(dataDir: string, image: ChatImage): Promise<ImageContent> {
   if (!/^[a-f0-9]{64}$/.test(image.id)) throw new Error("图片编号无效");
   const data = await readFile(join(dataDir, "chat-images", image.id), "base64");
   return { type: "image", mimeType: image.mimeType, data };
+}
+
+export async function resolveChatImageFile(dataDir: string, image: ChatImage): Promise<string> {
+  if (!/^[a-f0-9]{64}$/.test(image.id)) throw new Error("图片编号无效");
+  const filePath = join(dataDir, "chat-images", image.id);
+  const info = await stat(filePath);
+  if (!info.isFile() || info.size <= 0 || info.size > CHAT_IMAGE_BYTES) {
+    throw new Error("无法读取消息图片");
+  }
+  const fh = await open(filePath, "r");
+  try {
+    const header = Buffer.alloc(32);
+    const { bytesRead } = await fh.read(header, 0, header.length, 0);
+    if (!hasSupportedImageMagic(header.subarray(0, bytesRead))) {
+      throw new Error("无法读取消息图片");
+    }
+  } finally {
+    await fh.close().catch(() => {});
+  }
+  return pathToFileURL(filePath).href;
 }

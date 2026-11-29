@@ -3,6 +3,12 @@
 > 何时读：修改 Bot 列表、置顶/隐藏、账户入口，或拖动和悬浮效果。
 > 代码：[`Sidebar.tsx`](../apps/desktop/ui/features/sidebar/Sidebar.tsx)、[`DragSource.tsx`](../apps/desktop/ui/components/DragSource.tsx)（含 DragPreview）。
 
+## 顶部操作与运行概览
+
+运行概览和「＋」共用 36pt 圆形描边按钮，间距 8pt。概览从脉搏图标下方展开，复用 `Popover` 的窗口留边、外部点击和关闭交互。弹层淡入淡出，减少动态效果时直接切换。点击外部控件时保留它自己的点击行为。
+
+弹层用中性 `bg-popover`、浅描边和 `shadow-popover`。标题同行显示人数，列表每行放 30pt Bot 头像、单行省略的名称和右对齐的件数。数字使用 `text-heading`，单位用弱色正文。行高固定，执行件数变动时保留行的顺序、键和滚动容器。显示最多五行高度，其余可滚动。空态和状态不可用各用一句短文案。
+
 ## Bot 行与分组
 
 `features/sidebar/Sidebar.tsx` 的 `BotRow`：`rounded-row px-2.5 py-[9px] gap-3`，头像 42，名字 14 semibold + 最后一条消息 12.5 单行省略；
@@ -11,12 +17,16 @@ hover `bg-sidebar-accent/60`，选中 `bg-sidebar-accent`。Bot 列表在 `Scrol
 侧栏分三段，顺序由 `state/bots.ts` 的 `pinnedBots / otherBots / hiddenBots` 决定，界面不自己排序：
 
 - **置顶**：列表上方的头像格（`w-24` 卡片，`flex-row flex-wrap justify-center`），按置顶时间先后（`pinnedAt`）。
-- **普通**：按最近活动倒序（最后一条消息时间，没有消息用 `createdAt`）。
+- **普通**：按 Bot 最近一次回复与创建时间中较新的那个，从新到旧排列，同一时间沿用目录顺序。Bot 真正发出新回复时移到普通区首位，不改变当前选中会话和输入框。点击、历史加载、用户自己发消息和后台刷新都保留行位置。展开的隐藏列表遵循相同顺序。
 - **已隐藏的 Bot**：列表底部的折叠标题（`sidebar-hidden-toggle`，默认收起），展开后用同样的 `BotRow`。置顶和隐藏互斥。
+
+三个区域的远端 Bot 名称后紧跟 16pt 弱色电脑图标，长名称可省略，图标保留宽度。本机 Bot 的名称行省去来源标记。图标悬停提示和无障碍标签使用所属电脑的显示名，点击和右键交给所在行。
 
 未读：Bot 一侧有晚于已读时间的新消息，或用户手动标为未读。普通行在名字右侧显示 8pt `bg-primary` 圆点，置顶格在头像右上角显示 14pt 圆点（`border-2 border-card`）。打开 Bot 即为已读，正在看的 Bot 收到新消息不算未读。已读状态只存在本机（`state/unread.ts`，NSH Storage），不进后端协议。
 
-每个 Bot 右键弹出原生菜单（`Menu.popup`，`nsh/desktop`）：置顶 / 取消置顶、标为未读 / 标为已读、重命名 Bot（`RenameBotDialog`，表单弹窗）、复制对话 ID、从侧边栏隐藏 / 在侧边栏显示、删除（`AlertDialog` 二次确认）。
+每个 Bot 右键弹出原生菜单（`Menu.popup`，`nsh/desktop`）：置顶 / 取消置顶、标为未读 / 标为已读、重命名 Bot（`RenameBotDialog`，表单弹窗）、设为主管 / 管理成员、复制对话 ID、从侧边栏隐藏 / 在侧边栏显示、删除（`AlertDialog` 二次确认）。
+
+主管的名字旁显示弱色 `text-caption`「主管」，普通行与置顶卡片均保留标记宽度，长名字单行省略。右键菜单以点击的 Bot 为目标，选中「设为主管」或「管理成员」才切到其配置页。
 `nsh/base` 的 `Button` 不接受 `onContextMenu`，由外层 `View` 监听。状态写回后端：`bot.upsert` 带 `pinned` / `hidden` / `name`，删除用 `bot.delete`；时间戳只由后端写。
 
 ## 账户行与头像入口
@@ -40,6 +50,8 @@ hover `bg-sidebar-accent/60`，选中 `bg-sidebar-accent`。Bot 列表在 `Scrol
 置顶为空且未拖动时收起整个置顶内容，普通列表直接上移；开始拖动后展开置顶接收空间，普通 Bot 进入该区后才显示高亮背景。松开或取消后，若仍无置顶则收起；普通区为空时仍保留接收空间。拖动中用头像预览和目标高亮表达操作，不在左下方或空置顶区显示解释操作的小字，遵循 [提示取舍](components/feedback.md#何时不显示提示)。区域边界在按下时测量，并在拖动展开置顶区后的下一帧重新测量；松开前使用展开后的边界确定落点，再清理拖动状态，拖到区外或 responder 终止不改变数据。只在跨组松开时保存，组内拖动沿用既有排序；隐藏 Bot 保留右键操作。
 
 ## 状态验收
+
+普通列表滚动时，置顶格固定在顶栏下方。向上拖过置顶格进入侧栏顶栏空白时，置顶格继续高亮，松手即可置顶。运行概览和创建按钮所在的操作区保留取消落点。
 
 | 状态 / 操作 | 可观察结果 |
 | --- | --- |

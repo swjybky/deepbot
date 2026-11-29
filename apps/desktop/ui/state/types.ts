@@ -1,5 +1,5 @@
 import type { AvatarShapeId } from "../theme/avatar";
-import type { ChatImage } from "../../../../packages/agent/src/protocol";
+import type { BotOwnershipStatus, ChatImage } from "../../../../packages/agent/src/protocol";
 
 export interface Bot {
   id: string;
@@ -11,7 +11,16 @@ export interface Bot {
   pinnedAt?: number;
   hidden?: boolean;
   createdAt?: number;
+  /** Set by the owning host when the Bot posts; drives the unpinned sidebar order. */
+  lastReplyAt?: number;
+  supervisor?: boolean;
+  memberBotIds?: readonly string[];
   threadId?: string;
+  hostLabel?: string;
+  isRemote?: boolean;
+  ownershipStatus?: BotOwnershipStatus;
+  migratable?: boolean;
+  readOnlyReason?: string;
   tasks: BotTask[];
   library: LibraryItem[];
   messages: ChatMessage[];
@@ -30,5 +39,5 @@ export interface LibraryItem {
 }
 
 export type ChatMessage =
-  | { id: string; role: "user" | "assistant"; kind: "text"; text: string; workId?: string; workTitle?: string; attentionId?: string; replyTo?: string; reactions?: readonly string[]; images?: readonly ChatImage[] }
+  | { id: string; role: "user" | "assistant"; kind: "text"; text: string; requestId?: string; createdAt?: number; workId?: string; workTitle?: string; attentionId?: string; replyTo?: string; replyText?: string; reactions?: readonly string[]; images?: readonly ChatImage[]; pendingStatus?: "sending" | "failed"; pendingError?: string }
   | { id: string; role: "user" | "assistant"; kind: "link"; host: string; url: string };

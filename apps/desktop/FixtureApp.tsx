@@ -5,11 +5,13 @@ import { AppShell } from "./ui/AppShell";
 import { infoTab, openModal, openWorkDetail, setInfoPanel, settingsSection } from "./ui/state/ui";
 import { notify, type Feedback } from "./ui/state/feedback";
 import { setAgentTransport } from "./ui/services/agent";
+import { setImageSizeReader } from "./ui/state/chat-images";
 import { setT3DesktopOpener } from "./ui/state/t3-thread";
 import type { EventPayload, HostMessage, ModelConfig, Snapshot } from "../../packages/agent/src/protocol";
 import { defaultSettings, emptySnapshot } from "../../packages/agent/src/defaults";
 import { decodeHostMessage } from "../../packages/agent/src/wire";
 import { isRecord } from "../../packages/agent/src/wire-values";
+import { applyBotSupervisor, removeBotFromSupervisorLists } from "../../packages/agent/src/bot/supervisor";
 
 function availableConnector(connector: Snapshot["connectors"][number], details: Pick<Snapshot["connectors"][number], "t3" | "tools">) {
  const { reason: _reason, ...status } = connector;
@@ -20,7 +22,7 @@ const bot = { id: "xiaocai", threadId: "dm:xiaocai", name: "小菜", shape: "flo
 const settings = { ...defaultSettings(), connectedFolders: ["/tmp/deepbot-ui"] };
 const { permissions } = settings;
 const initial: Snapshot = {
- ...emptySnapshot(),
+ ...emptySnapshot(), localHost: { hostId: "host-local", label: "本机", platform: "linux" },
  modelConfigs: [{ id: "default", name: "默认模型", provider: "openai", model: "fixture", api: "openai-responses", baseUrl: "", apiKeyEnv: "", useCodexAuth: false, hasApiKey: false }, { id: "second", name: "备用模型", provider: "openai", model: "second", api: "openai-responses", baseUrl: "", apiKeyEnv: "", useCodexAuth: false, hasApiKey: false }], defaultModelConfigId: "default",
  bots: [bot, { ...bot, id: "other", threadId: "dm:other", name: "另一个 Bot", pinned: false }], threads: [],
  messages: [{ id: "m1", threadId: bot.threadId, author: { kind: "person", id: "me" }, kind: "text", text: "整理资料", createdAt: 1, requestId: "seed", workId: "w1" }],
@@ -57,6 +59,16 @@ if (host.params.t3Cards) {
      ] } },
    ] };
 }
+if (host.params.botAnsweredCard) {
+  snapshot = { ...snapshot, typing: {}, attentions: [
+    { id: "t3-bot-answered", botId: bot.id, threadId: bot.threadId, workId: "w1", assignmentId: "a1", kind: "decision",
+      question: "我的复述对吗？可以开始吗？", options: [], state: "resolved", value: "对，按这个做",
+      answeredVia: { kind: "bot", messageIds: ["m1"] }, createdAt: 3,
+      remoteRequest: { kind: "question", questions: [
+        { id: "confirm", question: "我的复述对吗？可以开始吗？", options: [{ label: "对，按这个做", value: "ok" }, { label: "直接改主工作区", value: "direct" }] },
+      ] } },
+  ] };
+}
 if (host.params.t3ThreadLink === true || typeof host.params.t3ThreadLink === "string") {
  const url = typeof host.params.t3ThreadLink === "string" ? host.params.t3ThreadLink : "https://app.t3.codes/threads/test-environment/mcp%3Atest-thread";
  const assignee = host.params.t3RemoteLink ? "t3-remote-test" : "t3code";
@@ -72,9 +84,67 @@ if (host.params.t3ThreadLink === true || typeof host.params.t3ThreadLink === "st
    state: "open", options: [], createdAt: 3, externalUrl: "https://example.com/article",
  }] };
 }
+if (host.params.t3RemoteConnector) {
+ snapshot = {
+  ...snapshot,
+  connectors: [
+   ...snapshot.connectors,
+   {
+    id: "t3-remote-test",
+    name: "测试办公机",
+    transport: "mcp",
+    builtin: false,
+    description: "远端 T3 Code",
+    available: true,
+    dispatch: { steer: true, cancel: true, reattach: true, permissionRelay: false, stream: false },
+    t3: { runtimeMode: "full-access", approvalAvailable: false, desktopLocal: false },
+    remoteT3: { url: "https://remote.t3.example/mcp", enabled: true, hasApprovalCredential: false },
+   },
+  ],
+ };
+}
+if (host.params.t3WorkSession === true || typeof host.params.t3WorkSession === "string") {
+ const url = typeof host.params.t3WorkSession === "string" ? host.params.t3WorkSession : "https://app.t3.codes/threads/test-environment/mcp%3Atest-thread";
+ const assignee = typeof host.params.t3Assignee === "string" ? host.params.t3Assignee : host.params.t3RemoteLink ? "t3-remote-test" : "t3code";
+ const sessionAssignee = typeof host.params.t3SessionAssignee === "string" ? host.params.t3SessionAssignee : assignee;
+ const phase = host.params.t3WorkPhase === "queued" || host.params.t3WorkPhase === "done" ? host.params.t3WorkPhase : "running";
+ const workState = phase === "done" ? "ended" : "open";
+ const assignmentState = phase === "queued" ? "pending" : phase === "done" ? "ended" : "running";
+ const sessionRef = {
+  id: "a1",
+  assignee: sessionAssignee,
+  url,
+  conversationId: typeof host.params.t3ThreadId === "string" ? host.params.t3ThreadId : "mcp:test-thread",
+ };
+ const t3Details = host.params.t3MissingDesktopLocal
+  ? { runtimeMode: "full-access" as const, approvalAvailable: false }
+  : { runtimeMode: "full-access" as const, approvalAvailable: false, desktopLocal: !host.params.t3NonlocalEndpoint };
+ snapshot = {
+  ...snapshot,
+  typing: {},
+  attentions: [],
+  connectors: snapshot.connectors.map(connector => connector.id === "t3code"
+   ? availableConnector(connector, { t3: t3Details })
+   : connector),
+  works: snapshot.works.map(w => w.id === "w1" ? { ...w, phase, state: workState, ...(phase === "done" ? { outcome: "done" as const } : {}) } : w),
+  assignments: snapshot.assignments.map(assignment => ({
+   ...assignment,
+   assignee,
+   state: assignmentState,
+   ...(!host.params.t3UnmappedLink ? { sessionRef } : {}),
+  })),
+ };
+}
 if (host.params.t3Connections) snapshot = { ...snapshot, typing: {}, connectors: snapshot.connectors.map(connector => connector.id === "t3code"
  ? availableConnector(connector, { t3: { runtimeMode: "full-access", grantedMode: "full-access", approvalAvailable: true } }) : connector) };
 if (host.params.floatingHeader) snapshot = { ...snapshot, attentions: [], typing: {}, messages: Array.from({ length: 14 }, (_, index) => ({ id: `floating-${index}`, threadId: bot.threadId, author: { kind: "bot" as const, id: bot.id }, kind: "text" as const, text: `第 ${index + 1} 条对话\n这是用于核对悬浮效果的对话文本。滚动时，消息从 Bot 胶囊下方经过，图标和名称保持在顶部。\n\n页面优化完成后，检查胶囊周围仍能看到消息内容。`, createdAt: index + 1, requestId: `floating-${index}` })) };
+if (host.params.quotedReplies) snapshot = { ...snapshot, attentions: [], typing: {}, messages: [
+ ...snapshot.messages,
+ { id: "quote-long", threadId: bot.threadId, author: { kind: "bot" as const, id: bot.id }, kind: "text" as const, text: "下面这段可以直接用来申诉：\nI am very upset about the recent billing error and would like a full review.", createdAt: 2, requestId: "fixture-quote-long" },
+ { id: "quote-short", threadId: bot.threadId, author: { kind: "bot" as const, id: bot.id }, kind: "text" as const, text: "好的", createdAt: 3, requestId: "fixture-quote-short" },
+ { id: "quote-image", threadId: bot.threadId, author: { kind: "bot" as const, id: bot.id }, kind: "text" as const, text: "", createdAt: 4, requestId: "fixture-quote-image", images: [{ id: "img-1", name: "shot.png", mimeType: "image/png" }] },
+ { id: "orphan-reply", threadId: bot.threadId, author: { kind: "person" as const, id: "me" }, kind: "text" as const, text: "孤立引用", createdAt: 5, requestId: "fixture-orphan-reply", replyTo: "missing-message" },
+] };
 if (host.params.botConfiguration) snapshot = { ...snapshot, modelConfigs: snapshot.modelConfigs.map(c => c.id === "default" ? { ...c, name: "deepseek/deepseek-flash · 专用模型配置" } : c) };
 if (host.params.panelActions) snapshot = { ...snapshot,
  artifacts: [{ id: "file-artifact", workId: "w1", name: "资料汇总.md", path: "/tmp/deepbot-project/资料汇总.md", createdAt: 1 }, { id: "link-artifact", workId: "w1", name: "参考链接", url: "https://nsh.dev", createdAt: 2 }],
@@ -85,8 +155,65 @@ if (typeof host.params.previewImage === "string") snapshot = { ...snapshot, arti
  ...snapshot.artifacts,
  { id: "image-artifact", workId: "w1", name: "封面.png", path: "/tmp/deepbot-project/封面.png", createdAt: 3 },
 ] };
+if (typeof host.params.previewVideo === "string") snapshot = { ...snapshot, artifacts: [
+ ...snapshot.artifacts,
+ { id: "video-artifact", workId: "w1", name: "演示.mp4", path: "/tmp/deepbot-project/演示.mp4", createdAt: 4 },
+] };
 if (host.params.singleModel) snapshot = { ...snapshot, modelConfigs: snapshot.modelConfigs.slice(0, 1) };
-if (host.params.modelInUse) snapshot = { ...snapshot, assignments: snapshot.assignments.map(a => ({ ...a, brief: { ...a.brief, modelConfigId: "second" } })) };
+if (typeof host.params.modelInUse === "boolean" && host.params.modelInUse) snapshot = { ...snapshot, assignments: snapshot.assignments.map(a => ({ ...a, brief: { ...a.brief, modelConfigId: "second" } })) };
+const fixturePngDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC";
+setImageSizeReader(async (src) => {
+ const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(src);
+ if (!match) throw new Error("invalid image data url");
+ if (match[1] === "image/png") {
+  const raw = atob(match[2]!);
+  if (raw.length < 24) throw new Error("invalid png");
+  const sig = [137, 80, 78, 71, 13, 10, 26, 10];
+  for (let i = 0; i < sig.length; i++) if (raw.charCodeAt(i) !== sig[i]) throw new Error("invalid png signature");
+  const u32 = (off: number) => ((raw.charCodeAt(off) << 24) | (raw.charCodeAt(off + 1) << 16) | (raw.charCodeAt(off + 2) << 8) | raw.charCodeAt(off + 3)) >>> 0;
+  const width = u32(16), height = u32(20);
+  if (!width || !height) throw new Error("empty png");
+  return { width, height };
+ }
+ return { width: 1, height: 1 };
+});
+const archivedByThread = new Map<string, Snapshot["messages"][number][]>();
+if (host.params.longHistory) {
+  const makeMsg = (tid: string, bid: string, i: number, extra: Partial<Snapshot["messages"][number]> = {}): Snapshot["messages"][number] => ({
+    id: `long-${bid}-${String(i).padStart(3, "0")}`,
+    threadId: tid,
+    author: { kind: i % 2 === 0 ? "person" : "bot", id: i % 2 === 0 ? "me" : bid },
+    kind: "text",
+    text: `${bid} 第 ${i + 1} 条消息`,
+    createdAt: 1000 + i * 10,
+    requestId: `req-${bid}-${i}`,
+    ...extra,
+  });
+  const xiaocaiAll = Array.from({ length: 120 }, (_, i) => {
+    if (i === 5) return makeMsg("dm:xiaocai", "xiaocai", i, { text: "第 6 条历史原话\n带换行摘要" });
+    if (i === 60) return makeMsg("dm:xiaocai", "xiaocai", i, { text: "旧图", images: [{ id: "img-old", name: "old.png", mimeType: "image/png" }] });
+    if (i === 115) return makeMsg("dm:xiaocai", "xiaocai", i, { text: "近期图片", images: [{ id: "img-recent", name: "recent.png", mimeType: "image/png" }] });
+    if (i === 118) return makeMsg("dm:xiaocai", "xiaocai", i, { author: { kind: "person", id: "me" }, text: "跨页引用测试", replyTo: "long-xiaocai-005", replyText: "第 6 条历史原话 带换行摘要" });
+    return makeMsg("dm:xiaocai", "xiaocai", i);
+  });
+  const otherAll = Array.from({ length: 90 }, (_, i) => {
+    if (i === 85) return makeMsg("dm:other", "other", i, { text: "另一个图", images: [{ id: "img-other", name: "other.png", mimeType: "image/png" }] });
+    return makeMsg("dm:other", "other", i);
+  });
+  archivedByThread.set("dm:xiaocai", xiaocaiAll.slice(0, 80));
+  archivedByThread.set("dm:other", otherAll.slice(0, 50));
+  const live = [...xiaocaiAll.slice(80), ...otherAll.slice(50)];
+  snapshot = {
+    ...snapshot,
+    attentions: [],
+    typing: {},
+    messages: live,
+    threadHistory: {
+      "dm:xiaocai": { hasMore: true, archivedCount: 80, oldestMessageId: xiaocaiAll[80]!.id },
+      "dm:other": { hasMore: true, archivedCount: 50, oldestMessageId: otherAll[50]!.id },
+    },
+  };
+}
 let seq = 0;
 const queue: (string | null)[] = [];
 let receive: ((line: string | null) => void) | undefined;
@@ -99,12 +226,35 @@ function push(event: EventPayload | null) {
 const commands: HostMessage[] = [];
 let failNext = false;
 let failModel = false;
+let failHistory = false;
+let failImage = false;
+let delayImageSendsMs = 0;
+let failImageSendCount = 0;
+const failedInlineOnce = new Set<string>();
 host.on("info-panel", (open) => setInfoPanel(Boolean(open)));
 host.on("fail-model", () => { failModel = true; });
+host.on("fail-history-next", () => { failHistory = true; });
+host.on("fail-image-next", () => { failImage = true; });
+host.on("delay-image-sends", (ms) => { delayImageSendsMs = Number(ms) || 0; });
+host.on("fail-image-send", (count) => { failImageSendCount = Number(count ?? 1); });
 host.on("feedback", (value) => { const entry = value as Feedback; notify(entry.level, entry.message); });
 host.on("fail-next", () => { failNext = true; });
 host.on("agent", (event) => { if (isRecord(event)) pushLine(JSON.stringify({ ...event, seq: ++seq })); });
 host.on("refresh-snapshot", () => push({ type: "snapshot", snapshot }));
+host.on("attach-t3-session", (value) => {
+ const details = isRecord(value) ? value : {};
+ const assignee = typeof details.assignee === "string" ? details.assignee : "t3code";
+ const url = typeof details.url === "string" ? details.url : "https://app.t3.codes/threads/test-environment/mcp%3Atest-thread";
+ const conversationId = typeof details.conversationId === "string" ? details.conversationId : "mcp:test-thread";
+ snapshot = {
+  ...snapshot,
+  works: snapshot.works.map(w => w.id === "w1" ? { ...w, phase: "running", revision: w.revision + 1 } : w),
+  assignments: snapshot.assignments.map(a => a.id === snapshot.works[0]?.assignmentId
+   ? { ...a, state: "running", sessionRef: { id: a.id, assignee, url, conversationId } }
+   : a),
+ };
+ push({ type: "snapshot", snapshot });
+});
 host.on("disconnect", () => push(null));
 host.on("fatal", () => push({ type: "fatal", message: "后台进程已退出，请重新连接" }));
 setAgentTransport({
@@ -112,8 +262,109 @@ setAgentTransport({
  next() { return queue.length ? Promise.resolve(queue.shift()!) : new Promise((resolve) => { receive = resolve; }); },
  send(line) {
   const command = decodeHostMessage(JSON.parse(line)); commands.push(command); void Storage.setItem("commands", JSON.stringify(commands));
-  if (command.type === "message.open-file") {
+  if (command.type === "sync" && host.params.manualSync) return;
+  if (command.type === "message.open-file" || command.type === "message.reveal-file" || command.type === "message.history.close") {
    push({ type: "ack", requestId: command.requestId });
+   return;
+  }
+  if (command.type === "panel.query") {
+   if (command.query.close) {
+    push({ type: "panel.result", requestId: command.requestId, panel: { version: "" } });
+    return;
+   }
+   if (command.query.after && !command.query.next) return;
+   const populated = command.botId === "remote-b";
+   if (command.query.topic === "activity") {
+    push({
+     type: "panel.result",
+     requestId: command.requestId,
+     panel: {
+      version: `v-${command.botId}`,
+      reset: true,
+      rows: populated ? [
+       { id: "rw1", kind: "work", title: "整理跨电脑项目资料", state: "进行中", revision: 1 },
+       { id: "rw2", kind: "work", title: "等待确认发布方案", state: "等待", revision: 1 },
+      ] : [],
+      more: false,
+      sections: [
+       { title: "即将进行", rows: populated ? ["每日早报", "每周巡检 · 已暂停"] : [] },
+       { title: "电脑", rows: ["便携电脑 B"] },
+      ],
+      moreRoutines: false,
+     },
+    });
+    return;
+   }
+   push({ type: "panel.result", requestId: command.requestId, panel: { version: "item", reset: true, rows: [], sections: [] } });
+   return;
+  }
+  if (command.type === "message.history") {
+   if (failHistory) {
+    failHistory = false;
+    push({ type: "error", requestId: command.requestId, message: "历史分页加载失败" });
+    return;
+   }
+   const limit = Math.min(100, Math.max(1, Math.trunc(command.limit ?? 40)));
+   const archived = archivedByThread.get(command.threadId) ?? [];
+   const live = snapshot.messages.filter((m) => m.threadId === command.threadId);
+   const combined = [...archived, ...live];
+   const cursorIdx = command.beforeMessageId ? combined.findIndex((m) => m.id === command.beforeMessageId) : combined.length;
+   const end = cursorIdx >= 0 ? cursorIdx : 0;
+   const start = Math.max(0, end - limit);
+   const slice = combined.slice(start, end);
+   push({
+    type: "message.history.loaded",
+    requestId: command.requestId,
+    threadId: command.threadId,
+    messages: slice,
+    hasMore: start > 0,
+    ...(slice[0] ? { nextCursor: slice[0].id } : {}),
+   });
+   return;
+  }
+  if (command.type === "message.image") {
+   if (failImage) {
+    failImage = false;
+    push({ type: "error", requestId: command.requestId, message: "读取图片失败" });
+    return;
+   }
+   if (host.params.longHistory || host.params.imageFixture || command.imageId.startsWith("img-uploaded-")) {
+    push({ type: "message.image.loaded", requestId: command.requestId, file: { kind: "image", image: fixturePngDataUrl } });
+    return;
+   }
+   push({ type: "error", requestId: command.requestId, message: "找不到图片" });
+   return;
+  }
+  if (command.type === "preview.release") { push({ type: "ack", requestId: command.requestId }); return; }
+  if (command.type === "preview.resolve") {
+   const source = command.ref.source;
+   const image = source.kind === "chatImage" || source.kind === "messageImage" || source.kind === "markdownImage" || (source.kind === "artifact" && source.artifactId === "image-artifact");
+   const video = source.kind === "artifact" && source.artifactId === "video-artifact";
+   const inlineImages = isRecord(host.params.inlineImages) ? host.params.inlineImages : undefined;
+   if (source.kind === "messageImage" || source.kind === "markdownImage") {
+    const override = inlineImages?.[source.imageKey];
+    if (isRecord(override) && override.failOnce && !failedInlineOnce.has(source.imageKey)) {
+     failedInlineOnce.add(source.imageKey);
+     push({ type: "error", requestId: command.requestId, message: typeof override.error === "string" ? override.error : "读取图片失败" });
+     return;
+    }
+    if (override === null || (isRecord(override) && !override.failOnce && typeof override.error === "string")) {
+     push({ type: "error", requestId: command.requestId, message: isRecord(override) && typeof override.error === "string" ? override.error : "找不到图片" });
+     return;
+    }
+    const content = typeof override === "string" ? override : typeof host.params.previewImage === "string" ? host.params.previewImage : fixturePngDataUrl;
+    const name = isRecord(override) && typeof override.name === "string" ? override.name : "inline.png";
+    push({ type: "preview.ready", requestId: command.requestId, file: { content, meta: { kind: "image", mime: "image/png", name, originalBytes: content.length, bytes: content.length, truncated: false, version: "fixture" } } });
+    return;
+   }
+   const artifact = source.kind === "artifact" ? snapshot.artifacts.find(a => a.id === source.artifactId) : undefined;
+   const value = image ? host.params.previewImage : video ? host.params.previewVideo : artifact && !artifact.path ? artifact.text : host.params.previewText;
+   if (typeof value !== "string") push({ type: "error", requestId: command.requestId, message: "找不到文件" });
+   else push({ type: "preview.ready", requestId: command.requestId, file: { content: value, meta: {
+    kind: image ? "image" : video ? "video" : "text",
+    mime: image ? "image/png" : video ? "video/mp4" : "text/markdown",
+    name: image ? "封面.png" : video ? "演示.mp4" : "资料汇总.md",
+    originalBytes: value.length, bytes: value.length, truncated: false, version: "fixture" } } });
    return;
   }
   if (command.type === "artifact.preview") {
@@ -132,26 +383,101 @@ setAgentTransport({
    push({ type: "model.result", requestId: command.requestId, ok: true, message: command.type === "model.list" ? "已拉取 2 个模型" : "连接成功，模型已返回响应", ...(command.type === "model.list" ? { models: ["remote-first", "remote-second"] } : {}) });
    push({ type: "ack", requestId: command.requestId }); return;
   }
+  if (command.type === "message.send-images") {
+   const finish = () => {
+    if (failImageSendCount > 0) {
+     failImageSendCount -= 1;
+     push({
+      type: "error",
+      requestId: command.requestId,
+      message: "当前 Bot 的模型不支持图片输入，请切换支持图片的模型后重试",
+     });
+     return;
+    }
+    const newMsg = {
+     id: `img-msg-${command.requestId}`,
+     threadId: command.threadId,
+     author: { kind: "person" as const, id: "me" },
+     kind: "text" as const,
+     text: command.text,
+     createdAt: Date.now(),
+     requestId: command.requestId,
+     images: command.images.map((item, idx) => ({ id: `img-uploaded-${idx}`, name: item.name, mimeType: "image/png" })),
+     ...(command.replyTo === undefined ? {} : { replyTo: command.replyTo }),
+     ...(command.workId === undefined ? {} : { workId: command.workId }),
+    };
+    snapshot = { ...snapshot, messages: [...snapshot.messages, newMsg] };
+    push({ type: "thread.delta", threadId: command.threadId, messages: [newMsg], typing: true, chatActivity: "processing" });
+    push({ type: "ack", requestId: command.requestId });
+   };
+   if (delayImageSendsMs > 0) setTimeout(finish, delayImageSendsMs);
+   else finish();
+   return;
+  }
   if (command.type === "message.send" && failNext) { failNext = false; throw new Error("test transport disconnected"); }
-  if (command.type === "message.send") snapshot = { ...snapshot, messages: [...snapshot.messages, {
-   id: command.requestId, threadId: command.threadId, author: { kind: "person", id: "me" },
-   kind: "text", text: command.text, createdAt: Date.now(), requestId: command.requestId,
-   ...(command.replyTo === undefined ? {} : { replyTo: command.replyTo }),
-   ...(command.workId === undefined ? {} : { workId: command.workId }),
-  }] };
-  if (command.type === "bot.upsert") snapshot = { ...snapshot, bots: [...snapshot.bots.filter((b) => b.id !== command.bot.id), { ...bot, pinned: false, createdAt: Date.now(), ...snapshot.bots.find((b) => b.id === command.bot.id), ...command.bot, threadId: `dm:${command.bot.id}` }] };
-  if (command.type === "bot.delete") snapshot = { ...snapshot, bots: snapshot.bots.filter((b) => b.id !== command.botId), messages: snapshot.messages.filter((m) => m.threadId !== `dm:${command.botId}`) };
+  if (command.type === "message.send") {
+   const newMsg = {
+    id: command.requestId, threadId: command.threadId, author: { kind: "person" as const, id: "me" },
+    kind: "text" as const, text: command.text, createdAt: Date.now(), requestId: command.requestId,
+    ...(command.replyTo === undefined ? {} : { replyTo: command.replyTo }),
+    ...(command.workId === undefined ? {} : { workId: command.workId }),
+   };
+   const nextMessages = [...snapshot.messages, newMsg];
+   if (host.params.longHistory) {
+    const threadMsgs = nextMessages.filter((m) => m.threadId === command.threadId);
+    if (threadMsgs.length > 40) {
+     const rolled = threadMsgs[0]!;
+     const prevArch = archivedByThread.get(command.threadId) ?? [];
+     archivedByThread.set(command.threadId, [...prevArch, rolled]);
+     const kept = nextMessages.filter((m) => m.id !== rolled.id);
+     const nextOldest = kept.find((m) => m.threadId === command.threadId);
+     snapshot = {
+      ...snapshot,
+      messages: kept,
+      threadHistory: {
+       ...snapshot.threadHistory,
+       [command.threadId]: {
+        hasMore: true,
+        archivedCount: prevArch.length + 1,
+        ...(nextOldest ? { oldestMessageId: nextOldest.id } : {}),
+       },
+      },
+     };
+    } else {
+     snapshot = { ...snapshot, messages: nextMessages };
+    }
+   } else {
+    snapshot = { ...snapshot, messages: nextMessages };
+   }
+  }
+  if (command.type === "bot.upsert") {
+   const old = snapshot.bots.find((b) => b.id === command.bot.id);
+   const next = { ...bot, pinned: false, createdAt: Date.now(), ...old, ...command.bot, threadId: `dm:${command.bot.id}` };
+   try {
+    applyBotSupervisor(next, command.bot, snapshot.bots);
+   } catch (error) {
+    push({ type: "error", requestId: command.requestId, message: error instanceof Error ? error.message : String(error) });
+    return;
+   }
+   snapshot = { ...snapshot, bots: [...snapshot.bots.filter((b) => b.id !== command.bot.id), next] };
+  }
+  if (command.type === "bot.delete") {
+   const bots = snapshot.bots.filter((b) => b.id !== command.botId).map((b) => ({ ...b }));
+   removeBotFromSupervisorLists(bots, command.botId);
+   snapshot = { ...snapshot, bots, messages: snapshot.messages.filter((m) => m.threadId !== `dm:${command.botId}`) };
+  }
   if (command.type === "model.default") snapshot = { ...snapshot, defaultModelConfigId: command.modelConfigId };
   if (command.type === "model.upsert") snapshot = { ...snapshot, modelConfigs: [...snapshot.modelConfigs.filter(c => c.id !== command.config.id), { ...snapshot.modelConfigs.find(c => c.id === command.config.id), ...command.config, hasApiKey: !!command.apiKey || !!snapshot.modelConfigs.find(c => c.id === command.config.id)?.hasApiKey } as ModelConfig] };
   if (command.type === "model.add-many") snapshot = { ...snapshot, modelConfigs: [...snapshot.modelConfigs, ...command.models.map((model, i) => ({ ...command.config, id: `${command.config.id}-${i + 1}`, name: model, model, hasApiKey: !!command.apiKey }))] };
   if (command.type === "model.delete") snapshot = { ...snapshot, modelConfigs: snapshot.modelConfigs.filter(c => c.id !== command.modelConfigId) };
   if (command.type === "connector.t3.configure") {
-   if (command.token !== "http://localhost:13773/pair#token=ABCD2345WXYZ") {
+   const localPort = command.localPort;
+   if (localPort !== "3773" || command.token !== "http://localhost:3773/pair#token=ABCD2345WXYZ") {
     const message = command.token === "old-sidecar" ? "未知的协议命令" : "T3 Code MCP HTTP 401，密钥无效或缺失";
     push({ type: "error", requestId: command.requestId, message });
     return;
    }
-   snapshot = { ...snapshot, connectors: snapshot.connectors.map(c => c.id === "t3code" ? availableConnector(c, { tools: 3 }) : c) };
+   snapshot = { ...snapshot, connectors: snapshot.connectors.map(c => c.id === "t3code" ? availableConnector(c, { tools: 3, t3: { runtimeMode: "full-access", approvalAvailable: false, localPort } }) : c) };
   }
   if (command.type === "attention.reply") {
    snapshot = { ...snapshot, attentions: snapshot.attentions.map((a) => a.id === command.attentionId ? a.remoteRequest ? { ...a, replyPending: true } : { ...a, state: "resolved", value: command.value } : a) };
@@ -164,9 +490,148 @@ setAgentTransport({
   if (command.type === "settings.update") snapshot = { ...snapshot, settings: { ...snapshot.settings, ...command.settings } };
   if (command.type === "rule.upsert") snapshot = { ...snapshot, rules: [...snapshot.rules.filter(r => r.id !== command.rule.id), command.rule] };
   if (command.type === "routine.upsert") snapshot = { ...snapshot, routines: [...snapshot.routines.filter(r => r.id !== command.routine.id), command.routine] };
+  if (command.type === "routine.delete") snapshot = { ...snapshot, routines: snapshot.routines.filter(r => r.id !== command.routineId || r.botId !== command.botId) };
   if (command.type === "memory.upsert") snapshot = { ...snapshot, memories: [...snapshot.memories.filter((m) => m.id !== command.memory.id), command.memory] };
   if (command.type === "memory.delete") snapshot = { ...snapshot, memories: snapshot.memories.filter((m) => m.id !== command.memoryId) };
+  if (command.type === "connector.t3.projects") {
+   push({ type: "connector.t3.project-list", requestId: command.requestId, projects: [{ id: "p-remote", workspaceRoot: "/remote/project", title: "远端项目" }] });
+   push({ type: "ack", requestId: command.requestId });
+   return;
+  }
+  if (command.type === "work.reassign") {
+   const work = snapshot.works.find(w => w.id === command.workId);
+   const previous = snapshot.assignments.find(a => a.id === work?.assignmentId);
+   if (work && previous) {
+    const nextId = `a-${commands.length}`;
+    const nextAssignment: Snapshot["assignments"][number] = {
+     id: nextId,
+     workId: previous.workId,
+     assignee: command.assignee,
+     brief: previous.brief,
+     state: "pending",
+     attempt: previous.attempt + 1,
+     inputIds: [],
+     createdAt: Date.now(),
+    };
+    snapshot = {
+     ...snapshot,
+     assignments: [...snapshot.assignments.map(a => a.id === previous.id ? { ...a, state: "ended" as const, outcome: "cancelled" as const } : a), nextAssignment],
+     works: snapshot.works.map(w => w.id === work.id ? { ...w, assignmentId: nextId, phase: "queued", revision: w.revision + 1 } : w),
+    };
+   }
+  }
   if (command.type === "work.cancel") snapshot = { ...snapshot, works: snapshot.works.map((w) => w.id === command.workId ? { ...w, state: "ended", phase: "cancelled", outcome: "cancelled" } : w) };
+  if (command.type === "account.login") {
+   const selfId = snapshot.localHost?.hostId ?? "host-local";
+   const label = command.deviceLabel?.trim() || snapshot.localHost?.label || "办公电脑 A";
+   snapshot = {
+    ...snapshot,
+    localHost: { hostId: selfId, label, platform: "linux" },
+    account: { loggedIn: true, coordinatorUrl: command.coordinatorUrl, email: command.email, accountId: "acc-fixture", connected: true },
+    hosts: [
+     { hostId: selfId, label, platform: "linux", online: true, transport: "local", lastSeenAt: Date.now(), self: true, botCount: snapshot.bots.filter((b) => (b.homeHostId ?? selfId) === selfId).length },
+     { hostId: "host-b", label: "便携电脑 B", platform: "linux", online: true, transport: "relay", lastSeenAt: Date.now(), self: false, botCount: 1 },
+    ],
+    bots: snapshot.bots.map((b) => (b.homeHostId ?? selfId) === selfId ? { ...b, homeHostId: selfId, ownerEpoch: b.ownerEpoch ?? 0, placement: "active", ownershipStatus: "active" } : b),
+   };
+  }
+  if (command.type === "account.logout") {
+   const selfId = snapshot.localHost?.hostId ?? "host-local";
+   snapshot = {
+    ...snapshot,
+    account: { loggedIn: false, connected: false },
+    hosts: [],
+    bots: snapshot.bots
+     .filter((b) => (b.homeHostId ?? selfId) === selfId)
+     .map((b) => ({ ...b, ownershipStatus: b.migratable ? "offline_unverified" : "active" })),
+   };
+  }
+  if (command.type === "host.rename") {
+   const targetId = command.hostId?.trim() || snapshot.localHost?.hostId || "host-local";
+   const nextLocalHost = snapshot.localHost?.hostId === targetId ? { ...snapshot.localHost, label: command.label } : snapshot.localHost;
+   const { localHost: _oldLocalHost, ...restSnapshot } = snapshot;
+   snapshot = {
+    ...restSnapshot,
+    ...(nextLocalHost ? { localHost: nextLocalHost } : {}),
+    hosts: (snapshot.hosts ?? []).map((h) => h.hostId === targetId ? { ...h, label: command.label } : h),
+   };
+  }
+  if (command.type === "host.revoke") {
+   snapshot = {
+    ...snapshot,
+    hosts: (snapshot.hosts ?? []).filter((h) => h.hostId !== command.hostId),
+    bots: snapshot.bots.filter((b) => b.homeHostId !== command.hostId),
+   };
+  }
+  if (command.type === "bot.promote") {
+   const old = snapshot.bots.find((b) => b.id === command.botId);
+   if (old) {
+    const newId = `migrated-${old.id}`;
+    const newThreadId = `dm:${newId}`;
+    const promoted: Snapshot["bots"][number] = {
+     ...old,
+     id: newId,
+     threadId: newThreadId,
+     migratable: true,
+     homeHostId: snapshot.localHost?.hostId ?? "host-local",
+     ownerEpoch: 1,
+     placement: "active",
+     ownershipStatus: "active",
+    };
+    snapshot = {
+     ...snapshot,
+     bots: [...snapshot.bots.filter((b) => b.id !== old.id), promoted],
+     messages: snapshot.messages.map((m) => m.threadId === old.threadId ? { ...m, threadId: newThreadId } : m),
+    };
+   }
+  }
+  if (command.type === "bot.migrate") {
+   const old = snapshot.bots.find((b) => b.id === command.botId);
+   const target = (snapshot.hosts ?? []).find((h) => h.hostId === command.targetHostId);
+   if (old && target) {
+    const migrationId = `mig-${commands.length}`;
+    const nextEpoch = (old.ownerEpoch ?? 1) + 1;
+    const fromHostId = old.homeHostId ?? snapshot.localHost?.hostId ?? "host-local";
+    const migrated: Snapshot["bots"][number] = {
+     ...old,
+     homeHostId: command.targetHostId,
+     ownerEpoch: nextEpoch,
+     ownershipStatus: target.online ? "remote_online" : "remote_offline",
+     detachedFolders: [...(old.detachedFolders ?? []), ...old.folders],
+     folders: [],
+    };
+    snapshot = {
+     ...snapshot,
+     bots: snapshot.bots.map((b) => b.id === old.id ? migrated : b),
+     hosts: (snapshot.hosts ?? []).map((h) =>
+      h.hostId === fromHostId ? { ...h, botCount: Math.max(0, h.botCount - 1) } :
+      h.hostId === command.targetHostId ? { ...h, botCount: h.botCount + 1 } : h,
+     ),
+     migrations: [
+      ...(snapshot.migrations ?? []),
+      { migrationId, botId: old.id, botName: old.name, fromHostId, toHostId: command.targetHostId, state: "COMPLETED", updatedAt: Date.now() },
+     ],
+    };
+   }
+  }
+  if (command.type === "bot.migrate.cancel") {
+   const job = (snapshot.migrations ?? []).find((j) => j.migrationId === command.migrationId);
+   snapshot = {
+    ...snapshot,
+    migrations: (snapshot.migrations ?? []).map((j) => j.migrationId === command.migrationId ? { ...j, state: "ABORTED_SAFE", error: "已中止并安全恢复" } : j),
+    bots: job ? snapshot.bots.map((b) => b.id === job.botId ? { ...b, ownershipStatus: "active", placement: "active" } : b) : snapshot.bots,
+   };
+  }
+  if (command.type === "bot.reverify") {
+   snapshot = {
+    ...snapshot,
+    bots: snapshot.bots.map((b) =>
+     (!command.botId || b.id === command.botId) && b.ownershipStatus === "offline_unverified"
+      ? { ...b, ownershipStatus: "active" }
+      : b,
+    ),
+   };
+  }
   push({ type: "snapshot", snapshot }); push({ type: "ack", requestId: command.requestId });
  }
 });
@@ -185,7 +650,121 @@ if (host.params.botConfiguration) { infoTab.set("configuration"); setInfoPanel(t
 if (host.params.routinePanel || host.params.panelActions) setInfoPanel(true);
 if (host.params.infoTab === "library" || host.params.infoTab === "configuration") infoTab.set(host.params.infoTab);
 if (host.params.workDetail) { openWorkDetail("w1"); setInfoPanel(true); }
-setT3DesktopOpener(async url => (await openUrl(url)).opened);
+if (host.params.multiMachine) {
+ snapshot = {
+  ...snapshot,
+  localHost: { hostId: "host-local", label: "办公电脑 A", platform: "linux" },
+  account: { loggedIn: true, coordinatorUrl: "https://sync.example.com", email: "owner@example.com", accountId: "acc-fixture", connected: true },
+  hosts: [
+   { hostId: "host-local", label: "办公电脑 A", platform: "linux", online: true, transport: "local", lastSeenAt: 1, self: true, botCount: 2 },
+   { hostId: "host-b", label: "便携电脑 B", platform: "linux", online: true, transport: "relay", lastSeenAt: 1, self: false, botCount: 1 },
+   { hostId: "host-b2", label: "客厅工作站 B2", platform: "linux", online: true, transport: "relay", lastSeenAt: 1, self: false, botCount: 0 },
+   { hostId: "host-c", label: "家里台式机 C", platform: "darwin", online: false, transport: "relay", lastSeenAt: 1, self: false, botCount: 1 },
+  ],
+  bots: [
+   ...snapshot.bots.map((b) =>
+    b.id === "xiaocai"
+     ? {
+        ...b,
+        migratable: host.params.unverifiedBot ? true : false,
+        homeHostId: "host-local",
+        ownerEpoch: host.params.unverifiedBot ? 1 : 0,
+        placement: "active" as const,
+        ownershipStatus: host.params.unverifiedBot ? ("offline_unverified" as const) : ("active" as const),
+        ...(host.params.detachedFolders ? { detachedFolders: ["/Users/alice/old-work"] } : {}),
+       }
+     : {
+        ...b,
+        migratable: true,
+        homeHostId: "host-local",
+        ownerEpoch: 1,
+        placement: "active" as const,
+        ownershipStatus: "active" as const,
+       },
+   ),
+   {
+    ...bot,
+    id: "remote-b",
+    threadId: "dm:remote-b",
+    name: "远端助手 B",
+    pinned: false,
+    migratable: true,
+    homeHostId: "host-b",
+    ownerEpoch: 2,
+    placement: "active" as const,
+    ownershipStatus: "remote_online" as const,
+   },
+   {
+    ...bot,
+    id: "remote-offline",
+    threadId: "dm:remote-offline",
+    name: "离线助手 C",
+    pinned: false,
+    migratable: true,
+    homeHostId: "host-c",
+    ownerEpoch: 1,
+    placement: "active" as const,
+    ownershipStatus: "remote_offline" as const,
+   },
+  ],
+  threadHistory: { ...snapshot.threadHistory, "dm:remote-b": { hasMore: true, archivedCount: 2, oldestMessageId: "rb-m1" } },
+  messages: [
+   ...snapshot.messages,
+   { id: "rb-m1", threadId: "dm:remote-b", author: { kind: "bot" as const, id: "remote-b" }, kind: "text" as const, text: "来自便携电脑 B 的回复", createdAt: 10, requestId: "rb-1" },
+   { id: "ro-m1", threadId: "dm:remote-offline", author: { kind: "bot" as const, id: "remote-offline" }, kind: "text" as const, text: "离线电脑上的历史记录", createdAt: 11, requestId: "ro-1" },
+  ],
+ };
+}
+if (host.params.peerActivityCompare) {
+ snapshot = {
+  ...snapshot,
+  localHost: { hostId: "host-local", label: "办公电脑 A", platform: "linux" },
+  account: { loggedIn: true, coordinatorUrl: "https://sync.example.com", email: "owner@example.com", accountId: "acc-fixture", connected: true },
+  hosts: [
+   { hostId: "host-local", label: "办公电脑 A", platform: "linux", online: true, transport: "local", lastSeenAt: 1, self: true, botCount: 2 },
+   { hostId: "host-b", label: "便携电脑 B", platform: "linux", online: true, transport: "relay", lastSeenAt: 1, self: false, botCount: 2 },
+  ],
+  bots: [
+   { ...bot, pinned: false, migratable: true, homeHostId: "host-local", ownerEpoch: 1, placement: "active" as const, ownershipStatus: "active" as const, lastReplyAt: 40 },
+   { ...bot, id: "other", threadId: "dm:other", name: "另一个 Bot", pinned: false, migratable: true, homeHostId: "host-local", ownerEpoch: 1, placement: "active" as const, ownershipStatus: "active" as const, lastReplyAt: 30 },
+   { ...bot, id: "remote-b", threadId: "dm:remote-b", name: "远端助手 B", pinned: false, migratable: true, homeHostId: "host-b", ownerEpoch: 2, placement: "active" as const, ownershipStatus: "remote_online" as const, lastReplyAt: 20 },
+   { ...bot, id: "remote-empty", threadId: "dm:remote-empty", name: "远端助手 D", pinned: false, migratable: true, homeHostId: "host-b", ownerEpoch: 2, placement: "active" as const, ownershipStatus: "remote_online" as const, lastReplyAt: 10 },
+  ],
+  works: [
+   {
+    id: "w1", ownerBotId: "xiaocai", threadId: "dm:xiaocai", title: "整理跨电脑项目资料",
+    goal: "整理项目资料", criteria: ["完成整理"], scope: "当前目录", state: "open" as const, phase: "running" as const,
+    revision: 1, artifactIds: [], progress: "正在整理", createdAt: 10, updatedAt: 10, reviewAttempts: 0,
+    sourceMessageIds: ["m1"], assignmentId: "a1", cwd: "/tmp/deepbot-project",
+   },
+   {
+    id: "w2", ownerBotId: "xiaocai", threadId: "dm:xiaocai", title: "等待确认发布方案",
+    goal: "确认发布方案", criteria: ["已确认"], scope: "当前目录", state: "open" as const, phase: "waiting" as const,
+    revision: 1, artifactIds: [], progress: "等你确认", createdAt: 9, updatedAt: 9, reviewAttempts: 0,
+    sourceMessageIds: ["m1"], cwd: "/tmp/deepbot-project",
+   },
+  ],
+  routines: [
+   { id: "r1", botId: "xiaocai", name: "每日早报", prompt: "汇总日报", enabled: true, nextRunAt: new Date(2026, 10, 29, 9, 0, 0).getTime() },
+   { id: "r2", botId: "xiaocai", name: "每周巡检", prompt: "巡检状态", enabled: false, nextRunAt: new Date(2026, 10, 30, 10, 0, 0).getTime() },
+  ],
+  attentions: [],
+  typing: {},
+  messages: [
+   { id: "m1", threadId: "dm:xiaocai", author: { kind: "person" as const, id: "me" }, kind: "text" as const, text: "请整理跨电脑项目资料", createdAt: 1, requestId: "seed" },
+   { id: "m2", threadId: "dm:other", author: { kind: "bot" as const, id: "other" }, kind: "text" as const, text: "目前没有进行中的事项和例行", createdAt: 1, requestId: "seed-other" },
+   { id: "rb-m1", threadId: "dm:remote-b", author: { kind: "bot" as const, id: "remote-b" }, kind: "text" as const, text: "正在便携电脑 B 上处理项目资料", createdAt: 1, requestId: "rb-1" },
+   { id: "re-m1", threadId: "dm:remote-empty", author: { kind: "bot" as const, id: "remote-empty" }, kind: "text" as const, text: "目前没有进行中的事项和例行", createdAt: 1, requestId: "re-1" },
+  ],
+ };
+ setInfoPanel(true);
+}
+if (host.params.computerPage) { settingsSection.set("computer"); openModal("settings"); }
+setT3DesktopOpener(async url => {
+ if (host.params.t3DesktopOpenFail === "throw") throw new Error("launcher failed");
+ if (host.params.t3DesktopOpenFail === "false") return false;
+ return (await openUrl(url)).opened;
+});
 mount(AppShell);
 
 // Timed toggles keep the test driver from fast-forwarding between animation frames.

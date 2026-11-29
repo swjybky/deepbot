@@ -8,30 +8,183 @@ import {
   section,
   ToolTask,
   type ToolExecutionApi,
+  type Tx,
 } from "@earendil-works/pi-durable";
-import { obj, str, arr, bool, num, opt } from "@earendil-works/pi-schema";
+import { obj, str, arr, bool, num, opt, map, union } from "@earendil-works/pi-schema";
 import { allowedPath } from "../policy/gate.ts";
 import type { DeepBotApp } from "../runtime/app.ts";
 import { textOf } from "../runtime/conversation-values.ts";
-import { addMessage, changed, copy, touchWork } from "../work/ledger.ts";
-import type { RouteRule, Routine } from "../protocol.ts";
+import { addMessage, copy, isCurrentAssignment, touchWork, type Ledger } from "../work/ledger.ts";
+import type { RouteRule, Routine, Work } from "../protocol.ts";
+import { finishTurnReceipt, receiptOutput } from "./turn-receipt.ts";
 import { toolOutput as out } from "./tool-output.ts";
 import { errorMessage } from "../wire-values.ts";
 import { mcpAllowed } from "../connectors/managed-mcp.ts";
-const bot = (app: DeepBotApp, api: ToolExecutionApi) =>
+const bot = (app: DeepBotApp, api: { conversationId: string | number }) =>
   app.botForConversation(String(api.conversationId));
-async function ownWork(app: DeepBotApp, api: ToolExecutionApi, id: string) {
+async function ownWork(app: DeepBotApp, api: { conversationId: string | number }, id: string) {
   const b = await bot(app, api);
-  const l = await app.ledger();
+  const l = await app.ledgerSnapshot();
   const w = l.data.works.find((w) => w.id === id && w.ownerBotId === b.id);
   if (!w) throw new Error("事项不属于当前 Bot");
   return w;
 }
+async function runTrigger(app: DeepBotApp, api: { conversationId: string | number }) {
+  const input = (await app.sessionLive(String(api.conversationId)))?.run?.inputs.at(-1);
+  const requestId = input === undefined ? undefined : (await app.sessionSubmissionStatus(String(input)))?.requestId;
+  return {
+    userMessageBatch: Boolean(requestId?.startsWith("batch:")),
+    reportId: requestId?.startsWith("report:") ? requestId.slice("report:".length) : undefined,
+    userTriggered: Boolean(requestId && (requestId.startsWith("batch:") || requestId.startsWith("attention:"))),
+  };
+}
+async function requireCurrentReport(app: DeepBotApp, tx: Tx, l: Ledger, work: Work, reportId: string | undefined) {
+  if (reportId === undefined) return;
+  const assignmentId = await app.reportOwner(tx, l, reportId);
+  const assignment = l.data.assignments.find(a => a.id === assignmentId);
+  if (assignment?.workId === work.id && (assignment.outcome === "cancelled" || work.assignmentId !== assignment.id))
+    throw new Error("旧派工的汇报不能变更此事项");
+}
+export type WorkReceiptKind = "reopen" | "append" | "reassign" | "cancel";
+const PREMATURE_EXECUTOR_CLAIM =
+  /(?<!未|尚未|等待|待|确认)(?:已送达|已确认送达)|(?:T3(?:\s*Code)?|执行器|后台(?:分身)?|派活对象|对方)\s*(?:已|已经)(?:收到|接收|接单|开始处理|开始执行|确认)/i;
+const PREMATURE_STOP_CLAIM = /(?<!未|尚未|等待|待|正在)(?:已停止|已完全停止|已彻底停止|已终止)/;
+
+/** Normalize an optional tool reply so user receipts never overstate unconfirmed executor delivery or stop state. */
+export function formatWorkReceipt(kind: WorkReceiptKind, reply: string | undefined, status: string): string {
+  const custom = reply?.trim() ?? "";
+  if (!custom) return status;
+  if (kind === "cancel") {
+    if (status === "已取消") return custom;
+    if (PREMATURE_STOP_CLAIM.test(custom)) return status;
+    return /正在停止|等待.*确认|已放弃/.test(custom) ? custom : `${custom}\n（${status}）`;
+  }
+  if (PREMATURE_EXECUTOR_CLAIM.test(custom)) return status;
+  const hasState =
+    kind === "append"
+      ? /排队|入队|队列/.test(custom)
+      : kind === "reopen"
+        ? /重开|重新打开/.test(custom)
+        : /改派|转派|切换|交给/.test(custom);
+  return hasState ? custom : `${custom}\n（${status}）`;
+}
+
+function recordWorkReceipt(l: Ledger, work: Work, requestId: string, text: string) {
+  if (l.requests[requestId] || l.data.messages.some((m) => m.requestId === requestId)) return;
+  addMessage(l, {
+    threadId: work.threadId,
+    author: { kind: "bot", id: work.ownerBotId },
+    kind: "text",
+    text,
+    workId: work.id,
+    workTitle: work.title,
+    requestId,
+  });
+  l.requests[requestId] = "done";
+}
+
+/** Execute `work_send` (reopen ended work or queue supplement on active work) idempotently with atomic user receipts. */
+async function workSendResult(
+  app: DeepBotApp,
+  args: { workId: string; text: string; reply?: string },
+  api: { conversationId: string | number; taskId: string | number },
+) {
+  await ownWork(app, api, args.workId);
+  const { reportId, userTriggered } = await runTrigger(app, api);
+  const ackRequestId = `work-send-ack:${api.taskId}`;
+  const acked = userTriggered || Boolean(args.reply?.trim());
+  return app.mutateState(async (l, tx) => {
+    const w = l.data.works.find((w) => w.id === args.workId)!;
+    await requireCurrentReport(app, tx, l, w, reportId);
+    const reopenAssignmentId = `assignment:reopen:${api.taskId}`;
+    const existingReopen = l.data.assignments.find((a) => a.id === reopenAssignmentId);
+    if (existingReopen || w.state === "ended") {
+      const previous = l.data.assignments.find((a) => a.id === w.assignmentId);
+      const assignee = existingReopen?.assignee ?? previous?.assignee ?? "self";
+      const assigneeName = app.assigneeName(l, assignee);
+      if (!existingReopen) {
+        w.goal += `\n后续要求：${args.text}`;
+        w.sourceMessageIds.push(
+          ...(l.activeSources?.[w.threadId] ?? []).filter((id) => !w.sourceMessageIds.includes(id)),
+        );
+        await app.assign(l, tx, w, assignee, `reopen:${api.taskId}`);
+        w.progress = `已带新要求重新打开，等待 ${assigneeName} 接收`;
+        touchWork(l, w.id);
+      }
+      if (acked) {
+        const status = `已带着新要求重新打开，排队交给 ${assigneeName} 继续处理，完成后告诉你`;
+        recordWorkReceipt(l, w, ackRequestId, formatWorkReceipt("reopen", args.reply, status));
+      }
+      return receiptOutput(
+        acked ? "事项已带新要求重新打开；已向用户发出带事项标题的回执，如无其他需要说明请调用 pass，不要重复发送"
+        : "事项已带新要求重新打开（未向用户发送聊天消息；后台自主处理可直接 pass，如需告知用户请调用 say 并传 workId）",
+        acked || w.progress,
+      );
+    }
+    if (!w.assignmentId) throw new Error("没有活动派工");
+    const blocking = l.data.attentions.find(
+      (a) => a.workId === w.id && a.state === "open" && a.remoteRequest,
+    );
+    if (blocking) {
+      if (blocking.remoteRequest!.kind === "question") {
+        throw new Error(`该事项正在等结构化提问 ${blocking.id}，请用 question_answer 提交，或在原聊天请用户在卡片上选择`);
+      }
+      if (blocking.remoteRequest!.kind === "approval") {
+        throw new Error(`该事项正在等权限审批 ${blocking.id}，权限审批必须由用户本人在卡片上操作，不能通过 work_send 代答`);
+      }
+      throw new Error(`该事项正在等外部请求 ${blocking.id}，请用户在电脑上的 T3 Code 处理，不能通过 work_send 解除`);
+    }
+    const assignment = l.data.assignments.find((a) => a.id === w.assignmentId);
+    const assignee = assignment?.assignee ?? "self";
+    const assigneeName = app.assigneeName(l, assignee);
+    const t3 = l.data.connectors.some((c) => c.id === assignee && c.t3);
+    const queued = t3 ? `补充在 DeepBot 排队，等待 ${assigneeName} 接收` : `补充已排队，等待 ${assigneeName} 接收`;
+    const receiptStatus = t3
+      ? `补充已在 DeepBot 排队，等待 ${assigneeName} 接收，送达状态会在事项进度中更新`
+      : `补充已排队，等待 ${assigneeName} 接收`;
+    const effectId = `tool-send:${api.taskId}`;
+    const alreadySent = assignment?.inputIds.includes(effectId) ?? false;
+    const alreadyQueued = l.effects.some((e) => e.id === effectId);
+    if (!alreadySent && !alreadyQueued)
+      l.effects.push({
+        id: effectId,
+        kind: "send",
+        assignmentId: w.assignmentId,
+        text: args.text,
+      });
+    if (
+      !alreadySent &&
+      !l.data.attentions.some(
+        (a) => a.workId === w.id && a.state === "open",
+      )
+    ) {
+      w.phase = "running";
+      w.progress = queued;
+      touchWork(l, w.id);
+    }
+    if (acked) {
+      recordWorkReceipt(l, w, ackRequestId, formatWorkReceipt("append", args.reply, receiptStatus));
+    }
+    return receiptOutput(
+      acked ? `${queued}；已向用户发出带事项标题的排队回执，如无其他需要说明请调用 pass，不要重复发送`
+      : `${queued}（未向用户发送聊天消息；后台自主处理可直接 pass，如需告知用户请调用 say 并传 workId）`,
+      acked || queued,
+    );
+  });
+}
+export async function executeWorkSend(...args: Parameters<typeof workSendResult>): Promise<string> {
+  return textOf((await workSendResult(...args)).output);
+}
+
 export function createFrontExtension(app: DeepBotApp) {
   return defineExtension({
     name: "deepbot.front",
     hooks: [
       hook(GenerationTask, {
+        afterRun: async (run, api, context) => {
+          await finishTurnReceipt(app, run, api, context);
+          return undefined;
+        },
         beforeRequest: async (_request, api) => {
           await app.applyForegroundTurnLimit(api.conversationId, api.taskId);
           return undefined;
@@ -83,8 +236,9 @@ export function createFrontExtension(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           const b = await bot(app, api);
+          if (!args.text.trim()) throw new Error("回复内容不能为空");
           const work = args.workId ? await ownWork(app, api, args.workId) : undefined;
-          await app.mutate((l) =>
+          await app.mutateState((l) =>
             addMessage(l, {
               threadId: b.threadId,
               author: { kind: "bot", id: b.id },
@@ -94,17 +248,18 @@ export function createFrontExtension(app: DeepBotApp) {
               ...(work ? { workId: work.id, workTitle: work.title } : {}),
             }),
           );
-          return out("消息已送达");
+          return receiptOutput("消息已送达", true);
         },
       }),
       defineTool({
         name: "pass",
         description:
-          "本轮无需回复，安静结束；say 或交付工具已经发过消息时也可以使用",
-        parameters: obj({}),
+          "结束本轮。已有聊天回执或普通后台事件可直接结束。只有用户明确要求本次静默时，传 quietRequest 并照抄用户要求不回复的原话。",
+        parameters: obj({ quietRequest: opt(str()) }),
         replay: "safe",
-        execute: async () => ({
-          ...out("本轮不回复"),
+        execute: async ({ quietRequest }) => ({
+          ...out("结束本轮"),
+          details: { quietRequest: quietRequest?.trim() ?? "" },
           control: { terminate: true },
         }),
       }),
@@ -115,15 +270,12 @@ export function createFrontExtension(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           const b = await bot(app, api);
-          await app.mutate((l) => {
-            const m = l.data.messages.find(
-              (m) => m.id === args.messageId && m.threadId === b.threadId,
-            );
-            if (!m) throw new Error("消息不存在");
-            m.reactions = [...new Set([...(m.reactions ?? []), args.emoji])];
-            changed(l);
-          });
-          return { ...out("已回执"), control: { terminate: true } };
+          if (!args.emoji.trim()) throw new Error("表情不能为空");
+          const target = await app.findMessage(args.messageId, b.threadId);
+          if (target?.author.kind !== "person" || target.kind !== "text")
+            throw new Error("表情只能回复当前单聊中的用户消息");
+          await app.reactToMessage(b.threadId, args.messageId, args.emoji);
+          return { ...receiptOutput("已回执", true), control: { terminate: true } };
         },
       }),
       defineTool({
@@ -145,6 +297,26 @@ export function createFrontExtension(app: DeepBotApp) {
           scope: opt(str()),
           assignee: opt(str()),
           t3ProjectId: opt(str({ description: "从所选 T3 Code 实例查询到的项目 ID。另行使用 assignee 指定该实例" })),
+          t3ModelSelection: opt(
+            obj(
+              {
+                instanceId: str({ description: "T3 Code 提供方实例 ID，例如 claudeAgent 或 codex" }),
+                model: str({ description: "T3 Code 模型 ID，例如 claude-opus-5-5" }),
+                options: opt(
+                  arr(
+                    obj({
+                      id: str({ description: "选项 ID，例如 effort 或 reasoningEffort" }),
+                      value: union([str(), bool()]),
+                    }),
+                  ),
+                ),
+              },
+              {
+                description:
+                  "仅在用户明确要求本次 T3 派活覆盖模型时填写；省略时采用目标 T3 项目保存的默认模型，不要填 Bot 自己的模型",
+              },
+            ),
+          ),
           t3RequireApproval: opt(bool({ description: "仅在用户明确要求此事项的 T3 操作都由本人审批时设为 true" })),
           folder: opt(str()),
           parentWorkId: opt(str()),
@@ -158,12 +330,13 @@ export function createFrontExtension(app: DeepBotApp) {
         }),
         replay: "safe",
         execute: async (args, api) =>
-          out(
+          receiptOutput(
             await app.createWork(
               (await bot(app, api)).id,
               args,
               `tool:${api.taskId}`,
             ),
+            true,
           ),
       }),
       defineTool({
@@ -173,20 +346,12 @@ export function createFrontExtension(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           const w = await ownWork(app, api, args.workId);
-          const l = await app.ledger();
+          const l = await app.ledgerSnapshot();
           return out({
             work: w,
             executionLog: await app.executionLog(w.id),
             assignments: l.data.assignments.filter((a) => a.workId === w.id),
-            reports: l.reports
-              .filter(
-                (r) =>
-                  r.kind !== "progress" &&
-                  l.data.assignments.some(
-                    (a) => a.id === r.assignmentId && a.workId === w.id,
-                  ),
-              )
-              .slice(-25),
+            reports: await app.detailReports(l.data.assignments.filter(a => a.workId === w.id).map(a => a.id)),
             artifacts: l.data.artifacts.filter((a) => a.workId === w.id),
             attentions: l.data.attentions.filter((a) => a.workId === w.id),
           });
@@ -206,71 +371,114 @@ export function createFrontExtension(app: DeepBotApp) {
       defineTool({
         name: "work_send",
         description:
-          "向当前派活对象转达补充、回答问题或要求返工；T3 Code 的投递结果在事项进度中更新。事项已结束时带着新要求重新打开并派给原来的对象。不能代替用户批准权限",
-        parameters: obj({ workId: str(), text: str() }),
+          "向当前派活对象转达补充或要求返工；T3 Code 的投递结果在事项进度中更新。事项已结束时带着新要求重新打开并派给原来的对象。若事项正在等待结构化提问，须用 question_answer 提交。响应用户消息时系统会自动发出带事项标题的回执，无需在工具返回后再重复发送；后台汇报自主答复时不要填 reply。不能代替用户批准权限",
+        parameters: obj({
+          workId: str(),
+          text: str(),
+          reply: opt(
+            str({
+              description:
+                "可选：响应用户消息时用自己的话写给用户的简短回执（系统会自动附带事项标题，未填时用户触发的操作也会自动发一条状态回执；后台汇报自主答复时不要填）。追加到进行中事项时此时仅入队，请写已排队/待接收，不要宣称执行器已送达；重开已结束事项时说明已重开",
+            }),
+          ),
+        }),
         replay: "safe",
-        execute: async (args, api) => {
-          await ownWork(app, api, args.workId);
-          const receipt = await app.mutate(async (l, tx) => {
-            const w = l.data.works.find((w) => w.id === args.workId)!;
-            if (w.state === "ended") {
-              if (l.data.assignments.some((a) => a.id === `assignment:reopen:${api.taskId}`)) return "事项已带新要求重新打开";
-              const previous = l.data.assignments.find((a) => a.id === w.assignmentId);
-              w.goal += `\n后续要求：${args.text}`;
-              w.sourceMessageIds.push(
-                ...(l.activeSources?.[w.threadId] ?? []).filter((id) => !w.sourceMessageIds.includes(id)),
-              );
-              await app.assign(l, tx, w, previous?.assignee ?? "self", `reopen:${api.taskId}`);
-              return "事项已带新要求重新打开";
-            }
-            if (!w.assignmentId) throw new Error("没有活动派工");
-            const assignee = l.data.assignments.find(a => a.id === w.assignmentId)?.assignee;
-            const t3 = l.data.connectors.some(c => c.id === assignee && c.t3);
-            const queued = t3 ? "补充在 DeepBot 排队，等待 T3 Code 接收" : "补充已持久入队";
-            if (!l.effects.some((e) => e.id === `tool-send:${api.taskId}`))
-              l.effects.push({
-                id: `tool-send:${api.taskId}`,
-                kind: "send",
-                assignmentId: w.assignmentId,
-                text: args.text,
-              });
-            if (
-              !l.data.attentions.some(
-                (a) => a.workId === w.id && a.state === "open",
-              )
-            ) {
-              w.phase = "running";
-              if (t3) w.progress = queued;
-              touchWork(l, w.id);
-            }
-            return queued;
-          });
-          return out(receipt);
-        },
+        execute: (args, api) => workSendResult(app, args, api),
       }),
       defineTool({
         name: "work_cancel",
-        description: "定向取消一件事，其余后台工作继续；用户确认要停止后才调用",
-        parameters: obj({ workId: str() }),
+        description:
+          "定向取消一件事，其余后台工作继续；必须先让用户确认要停止后才调用。取消进行中事项时系统会自动向用户发出带事项标题的状态回执，无需再重复发送",
+        parameters: obj({
+          workId: str(),
+          reply: opt(
+            str({
+              description:
+                "可选：用自己的话写给用户的简短取消回执（系统会自动附带事项标题，未填时对进行中事项也会自动发一条真实停止状态回执）。若需要等待停止确认（如 self 正在停止或远端 T3 Code 确认停止），不要宣称已停止",
+            }),
+          ),
+        }),
         replay: "safe",
         execute: async (args, api) => {
           await ownWork(app, api, args.workId);
-          await app.mutate((l) => app.cancelWork(l, args.workId));
-          return out("已取消");
+          const { reportId, userTriggered } = await runTrigger(app, api);
+          const ackRequestId = `work-cancel-ack:${api.taskId}`;
+          const result = await app.mutateState(async (l, tx) => {
+            const current = l.data.works.find((w) => w.id === args.workId)!;
+            await requireCurrentReport(app, tx, l, current, reportId);
+            const wasOpen = current.state === "open";
+            const alreadyAcked = Boolean(
+              l.requests[ackRequestId] || l.data.messages.some((m) => m.requestId === ackRequestId),
+            );
+            await app.cancelWork(l, tx, args.workId);
+            const acked = userTriggered || Boolean(args.reply?.trim());
+            if (acked) {
+              recordWorkReceipt(
+                l,
+                current,
+                ackRequestId,
+                wasOpen || alreadyAcked ? formatWorkReceipt("cancel", args.reply, current.progress)
+                  : `事项此前已结束，当前状态：${current.progress}`,
+              );
+            }
+            return { progress: current.progress, wasOpen, alreadyAcked, acked };
+          });
+          if (!result.wasOpen && !result.alreadyAcked) {
+            return receiptOutput(
+              result.acked
+                ? `${result.progress}；事项此前已结束，已向用户发出说明，如无其他补充请调用 pass`
+                : `${result.progress}；事项此前已结束（未向用户发送聊天消息；如在回复用户，请直接回复当前状态）`,
+              result.acked || `事项此前已结束，当前状态：${result.progress}`,
+            );
+          }
+          return receiptOutput(
+            result.acked
+              ? `${result.progress}；已向用户发出带事项标题的回执，如无其他需要说明请调用 pass，不要重复发送`
+              : `${result.progress}（未向用户发送聊天消息；后台自主处理可直接 pass，如需告知用户请调用 say 并传 workId）`,
+            result.acked || result.progress,
+          );
         },
       }),
       defineTool({
         name: "work_reassign",
         description:
-          "中途改派给 self 或另一个派活连接器，保留事项编号、产物、交接记录",
-        parameters: obj({ workId: str(), assignee: str(), t3ProjectId: opt(str()) }),
+          "中途改派给 self 或另一个派活连接器，保留事项编号、产物、交接记录。响应用户消息时系统会自动发出带事项标题的回执，无需在工具返回后再重复发送；后台自主处理时不要填 reply",
+        parameters: obj({
+          workId: str(),
+          assignee: str(),
+          t3ProjectId: opt(str()),
+          reply: opt(
+            str({
+              description:
+                "可选：响应用户消息时用自己的话写给用户的简短回执（系统会自动附带事项标题，未填时用户触发的操作也会自动发一条状态回执；后台汇报自主答复时不要填）。此时新派工尚未被执行器接单，不要宣称执行器已收到",
+            }),
+          ),
+        }),
         replay: "safe",
         execute: async (args, api) => {
           const w = await ownWork(app, api, args.workId);
-          await app.mutate((l, tx) =>
-            app.reassign(l, tx, w.id, args.assignee, `reassign:${api.taskId}`, args.t3ProjectId),
+          const { reportId, userTriggered } = await runTrigger(app, api);
+          const acked = userTriggered || Boolean(args.reply?.trim());
+          const progress = await app.mutateState(async (l, tx) => {
+            const current = l.data.works.find((item) => item.id === w.id)!;
+            await requireCurrentReport(app, tx, l, current, reportId);
+            await app.reassign(l, tx, w.id, args.assignee, `reassign:${api.taskId}`, args.t3ProjectId);
+            if (acked) {
+              recordWorkReceipt(
+                l,
+                current,
+                `work-reassign-ack:${api.taskId}`,
+                formatWorkReceipt("reassign", args.reply, current.progress),
+              );
+            }
+            return current.progress;
+          });
+          return receiptOutput(
+            acked
+              ? `${progress}；已向用户发出带事项标题的回执，如无其他需要说明请调用 pass，不要重复发送`
+              : `${progress}（未向用户发送聊天消息；后台自主处理可直接 pass，如需告知用户请调用 say 并传 workId）`,
+            acked || progress,
           );
-          return out("已改派，事项会在侧栏继续更新");
         },
       }),
       defineTool({
@@ -287,17 +495,18 @@ export function createFrontExtension(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           await ownWork(app, api, args.workId);
-          await app.reviewWork(
+          const delivered = await app.reviewWork(
             args.workId,
             args.accepted,
             args.checks,
             (args.accepted ? args.reply : args.feedback) ?? "",
             `review:${api.taskId}`,
           );
-          return out(
+          return receiptOutput(
             args.accepted
               ? "已验收并向用户交付，不要重复发送"
               : "已退回或标记失败",
+            delivered || "事项已退回返工。",
           );
         },
       }),
@@ -313,8 +522,9 @@ export function createFrontExtension(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           const b = await bot(app, api);
+          if (!args.question.trim()) throw new Error("提问内容不能为空");
           if (args.workId) await ownWork(app, api, args.workId);
-          await app.mutate((l) => {
+          await app.mutateState((l) => {
             const w = l.data.works.find((w) => w.id === args.workId);
             app.openAttention(l, {
               id: `ask-tool:${api.taskId}`,
@@ -332,9 +542,31 @@ export function createFrontExtension(app: DeepBotApp) {
             });
           });
           return {
-            ...out("提问已送达，等待用户"),
+            ...receiptOutput("提问已送达，等待用户", true),
             control: { terminate: true },
           };
+        },
+      }),
+      defineTool({
+        name: "question_answer",
+        description:
+          "当用户在当前单聊明确表达了对某道普通提问卡（非权限审批、非外部处理、非规矩确认）的选择时，将用户答复绑定到具体未决提问卡并提交。只可用于普通决策提问或 T3 结构化提问；权限审批、外部处理、规矩确认或有多道未决提问且未指明哪一道时，不要调用本工具，应请用户在原聊天卡片上点选或引用卡片回复。",
+        parameters: obj({
+          attentionId: str({ description: "要答复的待答提问卡片 ID" }),
+          answers: union([map(arr(str())), str()], {
+            description: "T3 结构化提问传 { [questionId]: [optionValue, ...] }；内部普通决策提问可传答复文字或单值映射",
+          }),
+          sourceMessageIds: arr(str(), { description: "同一会话中证明用户已明确表态的用户消息 ID 列表" }),
+          reply: opt(str({ description: "可选：确认提交后发给用户的简短回执说明（仅在 T3 确认接受后才发送）" })),
+        }),
+        replay: "safe",
+        execute: async (args, api) => {
+          const b = await bot(app, api);
+          const result = await app.answerAttentionAsBot(b.id, args, String(api.taskId));
+          if (result.status === "submitted_pending_confirmation" || result.status === "resolved_local") {
+            return receiptOutput(result, true);
+          }
+          return receiptOutput(result, result.message);
         },
       }),
       defineTool({
@@ -352,7 +584,7 @@ export function createFrontExtension(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           const b = await bot(app, api);
-          await app.mutate((l) => {
+          await app.mutateState((l) => {
             const sourceMessageId = args.sourceMessageId ?? l.data.messages
               .findLast((m) => m.threadId === b.threadId && m.author.kind === "person")?.id;
             const r: RouteRule = {
@@ -382,7 +614,7 @@ export function createFrontExtension(app: DeepBotApp) {
             });
           });
           return {
-            ...out("已提出规矩，等用户确认"),
+            ...receiptOutput("已提出规矩，等用户确认", true),
             control: { terminate: true },
           };
         },
@@ -395,7 +627,8 @@ export function createFrontExtension(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           const b = await bot(app, api);
-          return out(`已记住文件夹：${await app.setFolder(b.id, args.path, true)}`);
+          const status = `已关联文件夹：${await app.setFolder(b.id, args.path, true)}`;
+          return receiptOutput(status, status);
         },
       }),
       defineTool({
@@ -405,7 +638,8 @@ export function createFrontExtension(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           const b = await bot(app, api);
-          return out(`已不再关联：${await app.setFolder(b.id, args.path, false)}`);
+          const status = `已解除文件夹关联：${await app.setFolder(b.id, args.path, false)}`;
+          return receiptOutput(status, status);
         },
       }),
       defineTool({
@@ -420,20 +654,16 @@ export function createFrontExtension(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           const b = await bot(app, api);
-          await app.mutate((l) => {
-            if (
-              !args.sourceMessageIds.length ||
-              args.sourceMessageIds.some(
-                (id) =>
-                  !l.data.messages.some(
-                    (m) =>
-                      m.id === id &&
-                      m.threadId === b.threadId &&
-                      m.author.kind === "person",
-                  ),
-              )
-            )
-              throw new Error("记忆必须引用当前会话的真实用户消息");
+          if (!args.sourceMessageIds.length) {
+            throw new Error("记忆必须引用当前会话的真实用户消息");
+          }
+          const resolvedSources = await Promise.all(
+            args.sourceMessageIds.map((id) => app.findMessage(id, b.threadId)),
+          );
+          if (resolvedSources.some((m) => !m || m.threadId !== b.threadId || m.author.kind !== "person")) {
+            throw new Error("记忆必须引用当前会话的真实用户消息");
+          }
+          await app.mutateState((l) => {
             app.saveMemory(l, {
               id: args.id ?? `memory:${api.taskId}`,
               botId: b.id,
@@ -441,7 +671,7 @@ export function createFrontExtension(app: DeepBotApp) {
               sourceMessageIds: args.sourceMessageIds,
             });
           });
-          return out("记忆已保存");
+          return receiptOutput("记忆已保存", `已记住：${args.text.trim()}`);
         },
       }),
       defineTool({
@@ -451,8 +681,55 @@ export function createFrontExtension(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           const b = await bot(app, api);
-          await app.mutate(l => app.forgetMemory(l, args.id, b.id));
-          return out("记忆已删除");
+          await app.mutateState(l => app.forgetMemory(l, args.id, b.id));
+          return receiptOutput("记忆已删除", "已删除这条记忆。");
+        },
+      }),
+      defineTool({
+        name: "routine_list",
+        description: "列出当前 Bot 自己的例行（含 ID、名称、任务和调度状态），据此按条定位；同名且无法确定时先问用户",
+        parameters: obj({}),
+        execute: async (_args, api) => {
+          const b = await bot(app, api);
+          const l = await app.ledgerSnapshot();
+          return out(l.data.routines.filter(r => r.botId === b.id));
+        },
+      }),
+      defineTool({
+        name: "routine_delete",
+        description: "响应用户要求，为当前 Bot 的单条例行发永久删除确认卡。传准确的例行 ID，用户本人选择删除后才执行",
+        parameters: obj({ routineId: str() }),
+        replay: "safe",
+        execute: async (args, api) => {
+          if (!(await runTrigger(app, api)).userMessageBatch) throw new Error("只能响应用户消息请求删除例行");
+          const b = await bot(app, api);
+          await app.mutateState(l => {
+            const idempotencyKey = `routine-delete:${api.taskId}`;
+            if (l.data.attentions.some(a => a.id === idempotencyKey)) return;
+            const owner = l.data.bots.find(candidate => candidate.id === b.id);
+            if (!owner) throw new Error("Bot 不存在");
+            app.assertBotExecutable(owner);
+            const routine = l.data.routines.find(r => r.id === args.routineId && r.botId === b.id);
+            if (!routine) throw new Error("例行不存在或不属于当前 Bot");
+            const { id, name, prompt } = routine;
+            if (l.data.attentions.some(a => a.state === "open" && a.botId === b.id &&
+              a.routineDeletion?.id === id && a.routineDeletion.name === name && a.routineDeletion.prompt === prompt)) {
+              return;
+            }
+            app.openAttention(l, {
+              id: idempotencyKey,
+              botId: b.id,
+              threadId: b.threadId,
+              kind: "approval",
+              question: `永久删除例行「${name}」？`,
+              options: ["删除", "取消"],
+              routineDeletion: { id, name, prompt },
+            });
+          });
+          return {
+            ...receiptOutput("等待用户在卡片上确认，尚未删除", true),
+            control: { terminate: true },
+          };
         },
       }),
       defineTool({
@@ -481,8 +758,8 @@ export function createFrontExtension(app: DeepBotApp) {
             enabled: args.enabled,
             ...(args.intervalMs ? { intervalMs: args.intervalMs } : {}),
           };
-          await app.mutate(l => app.saveRoutine(l, r));
-          return out(r);
+          await app.mutateState(l => app.saveRoutine(l, r));
+          return receiptOutput(r, `已保存例行「${r.name}」${r.enabled ? "，当前已启用" : "，当前已停用"}。`);
         },
       }),
       defineTool({
@@ -510,7 +787,7 @@ export function createFrontExtension(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           const b = await bot(app, api);
-          const l = await app.ledger();
+          const l = await app.ledgerSnapshot();
           const scope =
             args.scope === "messages" || args.scope === "works"
               ? args.scope
@@ -526,10 +803,7 @@ export function createFrontExtension(app: DeepBotApp) {
           const messages =
             scope === "works"
               ? undefined
-              : l.data.messages
-                  .filter((m) => m.threadId === b.threadId && match(m.text))
-                  .slice(-limit)
-                  .reverse()
+              : (await app.searchThreadMessages(b.threadId, terms, limit))
                   .map((m) => ({
                     id: m.id,
                     author: m.author.kind,
@@ -600,12 +874,12 @@ export function createFrontExtension(app: DeepBotApp) {
   });
 }
 export function createWorkerExtension(app: DeepBotApp) {
-  async function assignment(api: ToolExecutionApi) {
-    const l = await app.ledger();
+  async function assignment(api: Pick<ToolExecutionApi, "conversationId">) {
+    const l = await app.ledgerSnapshot();
     const a = l.data.assignments.find(
       (a) =>
-        a.sessionRef?.conversationId === String(api.conversationId) &&
-        a.state !== "ended",
+        a.assignee === "self" && a.sessionRef?.conversationId === String(api.conversationId) &&
+        isCurrentAssignment(l, a),
     );
     if (!a) throw new Error("派工已结束");
     return a;
@@ -615,9 +889,10 @@ export function createWorkerExtension(app: DeepBotApp) {
     hooks: [
       hook(ToolTask, {
         beforeTool: async (call, api) => {
-          if (call.name !== "write" && call.name !== "edit") return undefined;
-          const rawPath = typeof call.arguments?.path === "string" ? call.arguments.path : "";
           try {
+            await assignment(api);
+            if (call.name !== "write" && call.name !== "edit") return undefined;
+            const rawPath = typeof call.arguments?.path === "string" ? call.arguments.path : "";
             const wctx = await app.workingContext(String(api.conversationId));
             const safePath = await allowedPath(
               { ...wctx, roots: [...wctx.roots, app.tmpFolder()] },
@@ -692,7 +967,7 @@ export function createWorkerExtension(app: DeepBotApp) {
         replay: "safe",
         execute: async (_args, api) => {
           const a = await assignment(api);
-          const l = await app.ledger();
+          const l = await app.ledgerSnapshot();
           const work = l.data.works.find((w) => w.id === a.workId);
           if (
             work?.phase !== "waiting" &&
@@ -752,7 +1027,7 @@ export function createWorkerExtension(app: DeepBotApp) {
               throw new Error(`探索目录不是文件夹：${args.cwd}`);
             }
           }
-          const l = await app.ledger();
+          const l = await app.ledgerSnapshot();
           const executor = l.data.settings.executor;
           const childId = await api.commit(async (tx) => {
             const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0];

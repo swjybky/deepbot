@@ -1,0 +1,221 @@
+--- a/apps/desktop/ui/state/bots.ts
++++ b/apps/desktop/ui/state/bots.ts
+@@ -221,16 +221,11 @@
+ export function accountLogout() { return command({ type: "account.logout" }); }
+ export function hostRename(hostId: string, label: string) { return command({ type: "host.rename", hostId, label }); }
+ export function reverifyBot(botId?: string) { return command({ type: "bot.reverify", ...(botId ? { botId } : {}) }); }
+-/** Sidebar order: pinned (oldest pin first), then the rest by latest activity, hidden Bots folded at the bottom. */
+-const lastActivity = computed(() => {
+-  const times: Record<string, number> = {};
+-  for (const m of runtime().messages) times[m.threadId] = Math.max(times[m.threadId] ?? 0, m.createdAt);
+-  return times;
+-});
+-const byActivity = (a: Bot, b: Bot) => Math.max(b.createdAt ?? 0, lastActivity()[b.threadId ?? ""] ?? 0) - Math.max(a.createdAt ?? 0, lastActivity()[a.threadId ?? ""] ?? 0);
++// A remote message window follows the open chat. Only Bot metadata determines sidebar order.
++const byCreation = (a: Bot, b: Bot) => (b.createdAt ?? 0) - (a.createdAt ?? 0);
+ export const pinnedBots = computed(() => bots().filter((b) => b.pinned).sort((a, b) => (a.pinnedAt ?? 0) - (b.pinnedAt ?? 0)));
+-export const otherBots = computed(() => bots().filter((b) => !b.pinned && !b.hidden).sort(byActivity));
+-export const hiddenBots = computed(() => bots().filter((b) => !b.pinned && b.hidden).sort(byActivity));
++export const otherBots = computed(() => bots().filter((b) => !b.pinned && !b.hidden).sort(byCreation));
++export const hiddenBots = computed(() => bots().filter((b) => !b.pinned && b.hidden).sort(byCreation));
+ export const currentBotId = signal("xiaocai");
+ export const currentBot = computed<Bot>(() => bots().find((b) => b.id === currentBotId()) ?? [...pinnedBots(), ...otherBots(), ...hiddenBots()][0] ?? placeholder);
+ export const currentRuntimeBot = computed(() => runtime().bots.find((b) => b.id === currentBot().id));
+--- a/apps/desktop/tests/shell.test.tsx
++++ b/apps/desktop/tests/shell.test.tsx
+@@ -324,17 +324,16 @@
+  expect(JSON.parse(app.storage().readState ?? "{}").marked).toEqual({ xiaocai: true });
+ });
+ 
+-test("sidebar orders unpinned bots by latest activity", async () => {
++test("sidebar keeps newer Bots first when an older Bot opens and receives a message", async () => {
+  const app = await open("../FixtureApp.tsx", desktop);
+  await app.waitFor("id:bot-other");
+  await app.press("id:sidebar-create"); await app.type("id:create-bot-name", "较新的 Bot"); await app.press("id:create-bot-submit");
+  await app.waitFor("text:给 较新的 Bot 发消息");
+  expect(app.texts().indexOf("较新的 Bot")).toBeLessThan(app.texts().indexOf("另一个 Bot"));
+- await app.wait(5);
+  await app.press("id:bot-other"); await app.type("id:composer-input", "最新一条"); await app.submit("id:composer-input");
+  await app.waitFor("text:最新一条");
+  const texts = app.texts();
+- expect(texts.indexOf("另一个 Bot")).toBeLessThan(texts.indexOf("较新的 Bot"));
++ expect(texts.indexOf("较新的 Bot")).toBeLessThan(texts.indexOf("另一个 Bot"));
+ });
+ 
+ test("persists permission and folder commands and shows shared connectors", async () => {
+--- /dev/null
++++ b/apps/desktop/tests/sidebar-order.test.tsx
+@@ -0,0 +1,38 @@
++import { expect, open, test } from "nsh/test";
++import { emptySnapshot } from "../../../packages/agent/src/defaults";
++import type { Bot, Message } from "../../../packages/agent/src/protocol";
++
++test("sidebar preserves pin order and directory ties for older Bots across message windows", async () => {
++  const app = await open("../FixtureApp.tsx", { platform: "linux", width: 1280, height: 800, host: { params: { manualSync: true } } });
++  await app.waitFor("id:bot-xiaocai");
++  const bot = (id: string, fields: Partial<Bot> = {}): Bot => ({
++    id, name: id, threadId: "dm:" + id, color: "#9EC5A7", shape: "flower",
++    instructions: "", modelConfigId: "default", workspace: "", folders: [], ...fields,
++  });
++  const directory = [bot("later-pin", { pinned: true, pinnedAt: 20 }), bot("first-pin", { pinned: true, pinnedAt: 10 }),
++    bot("z", { createdAt: 5 }), bot("a", { createdAt: 5 }), bot("legacy-z"), bot("legacy-a"),
++    bot("hidden-z", { hidden: true }), bot("hidden-a", { hidden: true })];
++  const refresh = (messages: Message[]) => app.host.send("agent", {
++    type: "snapshot", snapshot: { ...emptySnapshot(), bots: directory, messages },
++  });
++  const history = (id: string): Message => ({
++    id: "latest-" + id, threadId: "dm:" + id, author: { kind: "bot", id }, kind: "text",
++    text: "从历史读取 " + id, createdAt: 100, requestId: "read-" + id,
++  });
++  const checkOrder = () => {
++    const labels = app.texts();
++    const names = directory.map(b => b.name);
++    expect([...new Set(labels.filter(label => names.includes(label)))]).toEqual([
++      "first-pin", "later-pin", "z", "a", "legacy-z", "legacy-a", "hidden-z", "hidden-a",
++    ]);
++  };
++  await refresh([]);
++  await app.press("id:sidebar-hidden-toggle");
++  checkOrder();
++  await refresh([history("legacy-a"), history("hidden-a")]);
++  await app.waitFor("id:bot-legacy-a >> text:从历史读取 legacy-a");
++  checkOrder();
++  await refresh([history("a")]);
++  await app.waitFor("id:bot-a >> text:从历史读取 a");
++  checkOrder();
++});
+--- a/packages/agent/src/multihost/peer-directory.ts
++++ b/packages/agent/src/multihost/peer-directory.ts
+@@ -16,6 +16,8 @@
+     id: b.id, threadId: b.threadId, name: b.name, color: b.color, shape: b.shape,
+     instructions: "", folders: [], workspace: "", modelConfigId: "",
+     ...(b.createdAt !== undefined ? { createdAt: b.createdAt } : {}),
++    ...(b.pinned !== undefined ? { pinned: b.pinned } : {}),
++    ...(b.pinnedAt !== undefined ? { pinnedAt: b.pinnedAt } : {}),
+     ...(b.supervisor !== undefined ? { supervisor: b.supervisor } : {}),
+     ...(b.homeHostId !== undefined ? { homeHostId: b.homeHostId } : {}),
+     ...(b.ownerEpoch !== undefined ? { ownerEpoch: b.ownerEpoch } : {}),
+--- a/packages/agent/src/multihost/manager.ts
++++ b/packages/agent/src/multihost/manager.ts
+@@ -2688,7 +2688,7 @@
+                 b.ownerEpoch ?? 0,
+                 b.ownershipStatus ?? "",
+                 b.migratable ?? false,
+-                b.shape, b.color, b.supervisor,
++                b.shape, b.color, b.supervisor, b.pinned, b.pinnedAt,
+               ]),
+               running: [...runningCounts(s.works)],
+             })
+--- a/tools/control/directory-peer.mjs
++++ b/tools/control/directory-peer.mjs
+@@ -21,7 +21,23 @@
+     peer = await DeepBotApp.open({ dataDir: data, models: createDeterministicTestModels('旅行电脑').models,
+       provider: 'test', modelId: 'test-model', hostGuardEnv: env, multihost: { env }, emit() {} });
+     await peer.command({ type: 'bot.upsert', requestId: 'fixture-name', bot: { id: 'xiaocai', name: '旅行电脑的小菜' } });
++    const ordinary = [
++      { id: 'route', name: '行程助手', color: '#D77385' },
++      { id: 'bag', name: '行李助手', color: '#557AC5' },
++      { id: 'map', name: '地图助手', color: '#4A9B7B' },
++    ];
++    for (const bot of ordinary) {
++      await peer.command({ type: 'bot.upsert', requestId: 'fixture-' + bot.id, bot });
++    }
+     await peer.mutate(l => {
++      // These histories postdate all three Bots but predate discovery on the viewing host.
++      const yesterday = Date.now() - 86_400_000;
++      for (const [index, bot] of ordinary.entries()) {
++        const record = l.data.bots.find(b => b.id === bot.id);
++        record.createdAt = yesterday + index;
++        l.data.messages.push({ id: 'last-' + bot.id, threadId: record.threadId, author: { kind: 'bot', id: bot.id },
++          kind: 'text', text: bot.name + '的历史', createdAt: yesterday + 1000 + index, requestId: 'last-' + bot.id });
++      }
+       for (let n = 1; n <= 24; n++) l.data.messages.push({ id: `sample-${n}`, threadId: 'dm:xiaocai',
+         author: { kind: 'person', id: 'me' }, kind: 'text', text: `旅行记录 ${n}`, createdAt: n, requestId: `sample-${n}` });
+     });
+--- a/tools/control/scenarios/peer-directory.json
++++ b/tools/control/scenarios/peer-directory.json
+@@ -1,5 +1,5 @@
+ {
+-  "description": "两份独立账本与环回协调服务，绑定后查看同编号旧 Bot、按设备显示及远端历史分页",
++  "description": "两份独立账本与环回协调服务，核对远端 Bot 的行序、草稿、置顶、设备开关和历史分页",
+   "design": ["design/components/switch.md", "design/sidebar.md", "design/layout.md"],
+   "steps": [
+     {"press":"id:sidebar-account"}, {"press":"id:settings-computer"},
+@@ -10,16 +10,36 @@
+     {"wait":"id:host-show-host-directory-fixture"}, {"screenshot":"device-on"},
+     {"press":"label:关闭设置"}, {"wait":"id:bot-peer/host-directory-fixture/xiaocai"}, {"wait":"id:bot-xiaocai"},
+     {"wait":"id:bot-host-peer/host-directory-fixture/xiaocai"}, {"gone":"id:bot-host-xiaocai"},
++    {"wait":"id:sidebar-list-zone >> role:button >> nth=0 >> text:地图助手"},
++    {"wait":"id:sidebar-list-zone >> role:button >> nth=1 >> text:行李助手"},
++    {"wait":"id:sidebar-list-zone >> role:button >> nth=2 >> text:行程助手"}, {"screenshot":"directory-order"},
++    {"press":"id:bot-peer/host-directory-fixture/route"}, {"wait":"id:message-peer/host-directory-fixture/last-route"},
++    {"wait":"id:bot-pill >> text:行程助手"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=2 >> text:行程助手"},
++    {"type":["id:composer-input","行程草稿"]}, {"screenshot":"route-history"},
++    {"press":"id:bot-peer/host-directory-fixture/bag"}, {"wait":"id:message-peer/host-directory-fixture/last-bag"},
++    {"wait":"id:bot-pill >> text:行李助手"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=1 >> text:行李助手"},
++    {"value":["id:composer-input",""]}, {"type":["id:composer-input","行李草稿"]}, {"screenshot":"bag-history"},
++    {"press":"id:bot-xiaocai"}, {"wait":"id:bot-pill >> text:小菜"}, {"value":["id:composer-input",""]},
++    {"press":"id:bot-peer/host-directory-fixture/route"}, {"wait":"id:message-peer/host-directory-fixture/last-route"},
++    {"value":["id:composer-input","行程草稿"]}, {"screenshot":"route-return"},
++    {"press":"id:bot-peer/host-directory-fixture/bag"}, {"wait":"id:message-peer/host-directory-fixture/last-bag"},
++    {"value":["id:composer-input","行李草稿"]},
++    {"rightClick":"id:bot-peer/host-directory-fixture/bag"}, {"chooseMenuItem":"置顶"},
++    {"wait":"id:sidebar-pinned-zone >> id:bot-peer/host-directory-fixture/bag"},
+     {"press":"id:bot-peer/host-directory-fixture/xiaocai"}, {"wait":"text:旅行记录 24"},
+     {"gone":"id:message-peer/host-directory-fixture/sample-14"}, {"screenshot":"recent"},
+     {"press":"id:chat-load-more"}, {"wait":"id:message-peer/host-directory-fixture/sample-5"},
+     {"gone":"id:message-peer/host-directory-fixture/sample-4"}, {"screenshot":"older"},
+     {"press":"id:chat-load-more"}, {"wait":"id:message-peer/host-directory-fixture/sample-1"}, {"gone":"id:chat-load-more"},
++    {"wait":"id:sidebar-pinned-zone >> id:bot-peer/host-directory-fixture/bag"},
++    {"rightClick":"id:bot-peer/host-directory-fixture/bag"}, {"chooseMenuItem":"取消置顶"},
++    {"wait":"id:sidebar-list-zone >> role:button >> nth=1 >> text:行李助手"},
+     {"type":["id:composer-input","双机验收结束"]}, {"press":"id:composer-send"}, {"wait":"text:双机验收结束"},
+     {"press":"id:sidebar-account"}, {"press":"id:settings-computer"}, {"press":"id:host-show-host-directory-fixture"}, {"screenshot":"device-off"},
+     {"press":"label:关闭设置"}, {"gone":"id:bot-peer/host-directory-fixture/xiaocai"}, {"wait":"id:bot-xiaocai"},
+     {"press":"id:sidebar-account"}, {"press":"id:settings-computer"}, {"press":"id:host-show-host-directory-fixture"},
+-    {"press":"label:关闭设置"}, {"wait":"id:bot-peer/host-directory-fixture/xiaocai"},
++    {"press":"label:关闭设置"}, {"wait":"id:sidebar-pinned-zone >> id:bot-peer/host-directory-fixture/xiaocai"},
++    {"wait":"id:sidebar-list-zone >> role:button >> nth=1 >> text:行李助手"},
+     {"press":"id:bot-peer/host-directory-fixture/xiaocai"}, {"wait":"text:双机验收结束"}
+   ]
+ }
+--- a/references/features/sidebar.md
++++ b/references/features/sidebar.md
+@@ -5,7 +5,7 @@
+ 左侧栏列出所有 Bot，分为三个区域：
+ 
+ - 置顶区：大头像网格；
+-- 普通列表：按最近活动排序；
++- 普通列表：新建的 Bot 在前；
+ - 「已隐藏的 Bot」：可展开。
+ 
+ 点一个 Bot 就切到它的对话。对 Bot 点右键，弹出系统菜单，可以：
+@@ -61,6 +61,7 @@
+ # 界面：创建「验证助手」 → 切回小菜
+ pnpm --silent verify ui run sidebar-switch --run "$R"
+ pnpm --silent verify ui run sidebar-switch --target native --run "$R"
++pnpm --silent verify ui run peer-directory --target native --run "$R"
+ 
+ # 右键菜单由原生宿主提供
+ pnpm --silent verify ui run sidebar-context --target native --run "$R"
+@@ -93,7 +94,8 @@
+ - **重命名草稿在打开弹窗或切换目标 Bot 时回填。** 后台消息、事项和快照会重新计算 Bot 列表。回填时只跟踪弹窗是否打开和目标 ID，避免刷新列表时用原名覆盖草稿。`input-drafts` 在另一个 Bot 派发事项时核对草稿，随后检查保存、重开和取消。
+ - **拖拽和删除确认框**由 [sidebar-drag.test.tsx](../../apps/desktop/tests/sidebar-drag.test.tsx) 和 [shell.test.tsx](../../apps/desktop/tests/shell.test.tsx) 覆盖。删除后端效果可用上面的 `api call` 验证。
+ - **`bot.upsert` 必须带 `name`**，否则返回「Bot 名称和编号不能为空」。不能同时置顶和隐藏。隐藏时要同时带上 `pinned: false`，前端 `setBotHidden()` 就是这样做的。
+-- **置顶顺序按置顶时间，最早置顶的在前。** 普通列表按创建时间和最后一条消息时间中较新的那个排序。时间戳由后端设置，前端传入的会被忽略。
++- **置顶按置顶时间从早到晚，普通和隐藏列表按创建时间从新到旧。** 时间相同的 Bot 沿用目录顺序，缺少创建时间的旧 Bot 排在有时间的 Bot 后。打开对话、读回历史、收发消息和后台刷新都保留行位置。双机查看只缓存当前远端会话的最近消息，不能用这个窗口里的消息时间排列侧栏。
++- **远端置顶由所属电脑保存。** 两端更新后，查看端从目录读取已有的 `pinned` 和 `pinnedAt`。旧版目录缺少这两个字段时沿用普通分组；重连收到新目录后恢复所属电脑的置顶顺序，无需迁移账本。
+ - **未读状态只存在本机 NSH Storage 里**，不在快照中，`api snapshot` 读不到。原生场景每次都是全新的 Storage。
+ - **删除有三道限制**：
+   - 不加 `--apply` 只预演；
+--- a/design/sidebar.md
++++ b/design/sidebar.md
+@@ -17,7 +17,7 @@
+ 侧栏分三段，顺序由 `state/bots.ts` 的 `pinnedBots / otherBots / hiddenBots` 决定，界面不自己排序：
+ 
+ - **置顶**：列表上方的头像格（`w-24` 卡片，`flex-row flex-wrap justify-center`），按置顶时间先后（`pinnedAt`）。
+-- **普通**：按最近活动倒序（最后一条消息时间，没有消息用 `createdAt`）。
++- **普通**：按创建时间从新到旧，同一时间沿用目录顺序。点击只切换会话和选中态，历史加载、收发消息和后台刷新时保留行位置。展开的隐藏列表遵循相同顺序。
+ - **已隐藏的 Bot**：列表底部的折叠标题（`sidebar-hidden-toggle`，默认收起），展开后用同样的 `BotRow`。置顶和隐藏互斥。
+ 
+ 三个区域的远端 Bot 名称后紧跟 16pt 弱色电脑图标，长名称可省略，图标保留宽度。本机 Bot 的名称行省去来源标记。图标悬停提示和无障碍标签使用所属电脑的显示名，点击和右键交给所在行。

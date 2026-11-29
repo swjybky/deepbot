@@ -17,6 +17,8 @@ export const icons = {
   more: "M5 12h1 M11.5 12h1 M18 12h1",
   mic: "M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z M5 11a7 7 0 0 0 14 0 M12 18v3",
   waveform: "M4 10v4 M8 7v10 M12 4v16 M16 7v10 M20 10v4",
+  keyboard: "M5 6h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z M7 10h.01 M10.5 10h.01 M14 10h.01 M17 10h.01 M8 14h8",
+  activity: "M3 12h4l3-6 4 12 3-6h4",
   globe: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z M3 12h18 M12 3a14 14 0 0 1 0 18 M12 3a14 14 0 0 0 0 18",
   clock: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z M12 7v5l3 2",
   plug: "M9 2v6 M15 2v6 M6 8h12v4a6 6 0 0 1-12 0z M12 18v4",
@@ -25,6 +27,7 @@ export const icons = {
   chevronUp: "M6 15l6-6 6 6",
   image: "M4 5h16v14H4z M4 16l5-5 4 4 3-3 4 4",
   monitor: "M3 4h18v12H3z M8 20h8 M12 16v4",
+  smartphone: "M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M11 18h2",
   lock: "M5 11h14v10H5z M8 11V7a4 4 0 0 1 8 0v4",
   star: "M12 2.5l2.9 6.2 6.6.7-4.9 4.5 1.4 6.6L12 17.2l-6 3.3 1.4-6.6-4.9-4.5 6.6-.7z",
   settings:
@@ -36,6 +39,11 @@ export const icons = {
   file: "M14 3H6v18h12V7z M14 3v4h4",
   external: "M14 4h6v6 M20 4l-9 9 M18 14v5H5V6h5",
   download: "M8 17l4 4 4-4 M12 12v9 M20.9 18.4A5 5 0 0 0 18 9h-1.3A8 8 0 1 0 4 16.3",
+  zoomOut: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14z M20 20l-4-4 M8 11h6",
+  zoomIn: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14z M20 20l-4-4 M11 8v6 M8 11h6",
+  rotateCcw: "M3 12a9 9 0 1 0 3-6.7L3 8 M3 3v5h5",
+  play: "M7 5l12 7-12 7z",
+  pause: "M9 5v14 M15 5v14",
 } as const;
 
 export type IconName = keyof typeof icons;

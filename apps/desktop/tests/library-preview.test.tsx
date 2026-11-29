@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { previewImageKey, type PreviewRef } from "../../../packages/agent/src/protocol";
 
 test("library renders authorized file content, images and links from the whole row", async () => {
  const app = await open("../FixtureApp.tsx", { width: 1280, height: 800, platform: "linux", host: { params: {
@@ -6,6 +7,7 @@ test("library renders authorized file content, images and links from the whole r
   infoTab: "library",
   previewText: "已核对三份交付材料，文件清单与归档记录一致。",
   previewImage: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+A8AAwUBAO+ip1sAAAAASUVORK5CYII=",
+  previewVideo: "file:///tmp/deepbot-project/%E6%BC%94%E7%A4%BA.mp4",
  } } });
  await app.waitFor("id:artifact-file-artifact");
  expect(app.shows("id:open-artifact-file-artifact")).toBe(false);
@@ -25,10 +27,52 @@ test("library renders authorized file content, images and links from the whole r
  await app.press("id:artifact-image-artifact");
  await app.waitFor("id:library-preview-image");
  await app.wait(350);
+ expect(app.shows("id:preview-image-stage")).toBe(true);
  expect(app.shows("id:library-preview-image")).toBe(true);
+ expect(app.shows("id:preview-image-controls")).toBe(true);
+ expect(app.shows("id:preview-zoom-out")).toBe(true);
+ expect(app.shows("id:preview-zoom-in")).toBe(true);
+ expect(app.shows("id:preview-zoom-reset")).toBe(true);
+ expect(app.shows("id:library-preview >> label:缩小")).toBe(true);
+ expect(app.shows("id:library-preview >> label:放大")).toBe(true);
+ expect(app.shows("id:library-preview >> label:复位")).toBe(true);
+ expect(app.shows("id:library-preview >> text:缩小")).toBe(false);
+ expect(app.shows("id:library-preview >> text:放大")).toBe(false);
+ expect(app.shows("id:library-preview >> text:复位")).toBe(false);
+ expect(app.shows("id:preview-image-controls >> text:100%")).toBe(true);
+ expect(app.enabled("id:preview-zoom-out")).toBe(false);
+ expect(app.enabled("id:preview-zoom-reset")).toBe(false);
+ expect(app.enabled("id:preview-zoom-in")).toBe(true);
+ await app.press("id:preview-zoom-in");
+ expect(app.shows("id:preview-image-controls >> text:150%")).toBe(true);
+ expect(app.enabled("id:preview-zoom-out")).toBe(true);
+ expect(app.enabled("id:preview-zoom-reset")).toBe(true);
+ await app.press("id:preview-zoom-out");
+ expect(app.shows("id:preview-image-controls >> text:100%")).toBe(true);
+ expect(app.enabled("id:preview-zoom-out")).toBe(false);
+ expect(app.enabled("id:preview-zoom-reset")).toBe(false);
+ await app.press("id:preview-zoom-in");
+ await app.press("id:preview-zoom-in");
+ expect(app.shows("id:preview-image-controls >> text:225%")).toBe(true);
+ await app.press("id:preview-zoom-reset");
+ expect(app.shows("id:preview-image-controls >> text:100%")).toBe(true);
+ expect(app.enabled("id:preview-zoom-out")).toBe(false);
+ expect(app.enabled("id:preview-zoom-reset")).toBe(false);
  try { await app.screenshot("output/library-image-preview.png"); } catch (error) {
   if (!String(error).includes("a screenshot needs a real platform")) throw error;
  }
+ await app.press("id:library-preview >> label:关闭");
+ await app.waitFor("id:library-preview", { state: "gone" });
+ await app.waitFor("id:artifact-video-artifact");
+ await app.press("id:artifact-video-artifact");
+ await app.waitFor("id:library-preview-video");
+ expect(app.shows("id:preview-video-stage")).toBe(true);
+ expect(app.shows("id:preview-video-controls")).toBe(true);
+ expect(app.shows("id:preview-play")).toBe(true);
+ expect(app.shows("id:library-preview >> label:播放")).toBe(true);
+ expect(app.shows("id:library-preview >> text:播放")).toBe(false);
+ expect(app.shows("id:preview-seek")).toBe(true);
+ expect(app.shows("id:preview-time")).toBe(true);
  await app.press("id:library-preview >> label:关闭");
  await app.waitFor("id:library-preview", { state: "gone" });
  await app.press("id:artifact-link-artifact");
@@ -53,4 +97,94 @@ test("library preview shows a missing-file state and can be closed", async () =>
  await app.press("id:library-preview >> label:关闭");
  await app.waitFor("id:library-preview", { state: "gone" });
  expect(app.shows("id:artifact-file-artifact")).toBe(true);
+});
+
+test("Markdown preview renders relative, absolute and web images with per-image fallback and releases leases on close", async () => {
+ const relA = "screenshots/two-platform-before-after.png";
+ const relB = "screenshots/android-before-after.png";
+ const relC = "screenshots/macos-before-after.png";
+ const absOk = "/tmp/deepbot-project/abs-preview.png";
+ const broken = "screenshots/missing.png";
+ const [keyA, keyB, keyC, keyAbs, keyBroken] = await Promise.all([
+  previewImageKey(relA), previewImageKey(relB), previewImageKey(relC), previewImageKey(absOk), previewImageKey(broken),
+ ]);
+ const reportMd = [
+  "# 系统图标验证记录",
+  "",
+  `![两端对照](${relA})`,
+  "",
+  `![Android 各蒙版模拟](${relB})`,
+  `![macOS 模拟](${relC})`,
+  "",
+  `![合法绝对路径](${absOk})`,
+  "",
+  `![损坏图片](${broken})`,
+  "",
+  "![网页图片](https://example.com/icon-compare.png)",
+  "",
+  "其余总结文字依然完整可读。",
+ ].join("\n");
+
+ const app = await open("../FixtureApp.tsx", {
+  width: 1280,
+  height: 800,
+  platform: "linux",
+  host: {
+   params: {
+    panelActions: true,
+    infoTab: "library",
+    previewText: reportMd,
+    inlineImages: {
+     [keyA]: { name: "two-platform-before-after.png" },
+     [keyB]: { name: "android-before-after.png" },
+     [keyC]: { name: "macos-before-after.png" },
+     [keyAbs]: { name: "abs-preview.png" },
+     [keyBroken]: { error: "找不到文件" },
+    },
+   },
+  },
+ });
+
+ await app.waitFor("id:artifact-file-artifact");
+ await app.press("id:artifact-file-artifact");
+ await app.waitFor("id:library-preview-text");
+ await app.waitFor("id:preview-markdown >> label:两端对照");
+ await app.waitFor("id:preview-markdown >> label:Android 各蒙版模拟");
+ await app.waitFor("id:preview-markdown >> label:macOS 模拟");
+ await app.waitFor("id:preview-markdown >> label:合法绝对路径");
+ await app.waitFor("id:preview-markdown >> label:网页图片");
+ await app.waitFor("id:preview-markdown >> text:损坏图片：找不到文件");
+ expect(app.shows("id:preview-markdown >> text:其余总结文字依然完整可读。")).toBe(true);
+
+ const initialCommands = JSON.parse(app.storage().commands ?? "[]") as { type: string; ref?: PreviewRef }[];
+ const initialResolves = initialCommands.filter((c) => c.type === "preview.resolve" && c.ref?.source.kind === "markdownImage");
+ expect(initialResolves.length).toBe(5);
+ expect(initialResolves.every((c) => c.ref?.source.kind === "markdownImage" && c.ref.source.parent.kind === "artifact")).toBe(true);
+
+ // Raw view toggle releases active inline leases and re-mounts cleanly when switching back.
+ await app.press("id:preview-toggle-raw");
+ await app.waitFor("id:preview-raw");
+ await app.press("id:preview-toggle-raw");
+ await app.waitFor("id:preview-markdown");
+ await app.waitFor("id:preview-markdown >> label:两端对照");
+
+ const afterToggleCommands = JSON.parse(app.storage().commands ?? "[]") as { type: string; ref?: PreviewRef }[];
+ expect(afterToggleCommands.filter((c) => c.type === "preview.resolve" && c.ref?.source.kind === "markdownImage").length).toBe(10);
+
+ await app.press("id:library-preview >> label:关闭");
+ await app.waitFor("id:library-preview", { state: "gone" });
+ const afterCloseCommands = JSON.parse(app.storage().commands ?? "[]") as { type: string }[];
+ expect(afterCloseCommands.some((c) => c.type === "preview.release")).toBe(true);
+});
+
+test("MarkdownImage omits dead retry button when source is missing and keeps retry working when source is provided", async () => {
+ const app = await open("../MarkdownImageFixture.tsx", { width: 800, height: 600, platform: "linux" });
+ await app.waitFor("id:md-no-source >> text:架构图：无法加载内嵌图片");
+ expect(app.shows("id:md-no-source >> id:markdown-image-retry")).toBe(false);
+
+ await app.waitFor("id:md-with-source >> text:重试图片：找不到文件");
+ expect(app.shows("id:md-with-source >> id:markdown-image-retry")).toBe(true);
+ await app.press("id:md-with-source >> id:markdown-image-retry");
+ await app.waitFor("id:md-with-source >> label:重试图片");
+ expect(app.shows("id:md-with-source >> id:markdown-image-error")).toBe(false);
 });

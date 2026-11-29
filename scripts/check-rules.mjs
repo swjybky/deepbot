@@ -9,7 +9,7 @@ import { createSyntaxScanner } from './source-syntax.mjs';
 const root = process.argv[2] ?? join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = path => readFileSync(join(root, path), 'utf8');
 const skipDirs = new Set(['node_modules', '.nsh', 'target', 'dist', '.git', 'scenarios']);
-const testRoots = ['apps/desktop/tests', 'packages/agent/tests', 'packages/agent/test', 'tools/control', 'scripts'];
+const testRoots = ['apps/desktop/tests', 'apps/mobile/tests', 'packages/agent/tests', 'packages/agent/test', 'tools/control', 'scripts'];
 
 function walk(path, ext, out = []) {
   const full = join(root, path);

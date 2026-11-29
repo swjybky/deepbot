@@ -1,21 +1,20 @@
-import { effect, Image, Scroll, signal, Text, View, windowSize } from "nsh";
+import { Scroll, signal, Text, View, windowSize } from "nsh";
 import { Button, Modal, ModalFooter, ModalHeader, TextField } from "../../components";
-import { errorMessage } from "../../../../../packages/agent/src/wire-values";
-import { command, openArtifact, openExternal, readArtifactPreview, type Artifact, type Memory } from "../../state/runtime";
+import { FileViewer } from "../../components/FileViewer";
+import { fileRef, markdownImageSourceForParent } from "../../state/file-preview";
+import { command, openExternal, viewFile, type Artifact, type Memory } from "../../state/runtime";
 import { closeModal, libraryPreview, modal } from "../../state/ui";
-
-type FilePreview = Awaited<ReturnType<typeof readArtifactPreview>>;
-type FileState = { kind: "loading" } | { kind: "ready"; file: FilePreview } | { kind: "error"; message: string };
 
 export function LibraryPreviewDialog() {
   const title = () => {
     const entry = libraryPreview();
-    return entry?.kind === "artifact" ? entry.item.name : "长期记忆";
+    return entry?.kind === "file" ? entry.name : entry?.kind === "artifact" ? entry.item.name : "长期记忆";
   };
   const artifact = () => {
     const entry = libraryPreview();
     return entry?.kind === "artifact" ? entry.item : null;
   };
+  const direct = () => { const entry = libraryPreview(); return entry?.kind === "file" ? entry : null; };
   const memory = () => {
     const entry = libraryPreview();
     return entry?.kind === "memory" ? entry.item : null;
@@ -29,61 +28,38 @@ export function LibraryPreviewDialog() {
   >
     <ModalHeader title={title()} onClose={closeModal} />
     <If when={artifact()}>{(item) => <ArtifactPreview artifact={item()} />}</If>
+    <If when={direct()}>{item => <View class="min-h-0 flex-1 px-6 py-5" testID="library-preview-content">
+      <FileViewer fill identity={JSON.stringify(item().ref)} start={update => viewFile(item().ref, update)} markdownImageSource={markdownImageSourceForParent(item().ref)} /></View>}</If>
     <If when={memory()}>{(item) => <MemoryPreview memory={item()} />}</If>
   </Modal>;
 }
 
 export function ArtifactPreview(props: { artifact: Artifact }) {
-  const fileState = signal<FileState>({ kind: "loading" });
-  effect(() => {
-    const artifact = props.artifact;
-    if (!artifact.path) return;
-    let active = true;
-    fileState.set({ kind: "loading" });
-    void readArtifactPreview(artifact.id).then(
-      (file) => { if (active) fileState.set({ kind: "ready", file }); },
-      (error: unknown) => {
-        if (active) fileState.set({ kind: "error", message: errorMessage(error) });
-      },
-    );
-    return () => { active = false; };
-  });
-  const file = () => {
-    const state = fileState();
-    return state.kind === "ready" ? state.file : undefined;
-  };
-  const fileError = () => {
-    const state = fileState();
-    return state.kind === "error" ? state.message : undefined;
-  };
-  const image = () => { const current = file(); return current?.kind === "image" ? current.image : undefined; };
-  const text = () => { const current = file(); return current?.kind === "text" ? current.text : undefined; };
-  const truncated = () => { const current = file(); return current?.kind === "text" && current.truncated; };
-  const needsExternalFile = () => !!props.artifact.path && (!!fileError() || truncated());
+  const artifactRef = () => fileRef({ kind: "artifact", artifactId: props.artifact.id });
+  const hasSummary = () => Boolean(props.artifact.text && (props.artifact.path || props.artifact.url));
+  const hasViewer = () => Boolean(props.artifact.path || (props.artifact.text !== undefined && !props.artifact.url));
+  const standaloneViewer = () => hasViewer() && !hasSummary() && !props.artifact.url;
+  const metaFooter = () => (props.artifact.path || props.artifact.hash ? <View class="shrink-0 gap-1">
+    {props.artifact.path ? <Text class="text-caption text-muted-foreground">{props.artifact.path}</Text> : null}
+    {props.artifact.hash ? <Text class="text-caption text-muted-foreground">SHA-256 {props.artifact.hash}</Text> : null}
+  </View> : null);
   return <>
-    <Scroll class="min-h-0 flex-1" contentClass="gap-4 px-6 py-5" testID="library-preview-content">
-      {props.artifact.text ? <PreviewText text={props.artifact.text} testID="library-preview-summary" /> : null}
-      {props.artifact.path ? <View class="gap-3 rounded-card border border-border bg-background p-4">
-        {fileState().kind === "loading" ? <Text class="text-body text-muted-foreground">正在读取文件</Text> : null}
-        {fileError() ? <Text class="text-body text-muted-foreground">{fileError()}</Text> : null}
-        {image() ? <Image
-          src={image()}
-          class="h-[360px] w-full object-contain"
-          accessibilityLabel={props.artifact.name}
-          testID="library-preview-image"
-          onError={() => fileState.set({ kind: "error", message: "无法显示此图片" })}
-        /> : null}
-        {text() != null ? <PreviewText text={text() || "文件为空"} testID="library-preview-text" /> : null}
-        {truncated() ? <Text class="text-label text-muted-foreground">已显示文件开头</Text> : null}
-      </View> : null}
+    <If when={standaloneViewer()} else={<Scroll class="min-h-0 flex-1" contentClass="gap-4 px-6 py-5" testID="library-preview-content">
+      {hasSummary() ? <PreviewText text={props.artifact.text!} testID="library-preview-summary" /> : null}
+      {hasViewer() ? <FileViewer identity={props.artifact.id}
+        start={update => viewFile(artifactRef(), update)} markdownImageSource={markdownImageSourceForParent(artifactRef())} /> : null}
       {props.artifact.url ? <PreviewText text={props.artifact.url} testID="library-preview-url" /> : null}
-      {props.artifact.path ? <Text class="text-caption text-muted-foreground">{props.artifact.path}</Text> : null}
-      {props.artifact.hash ? <Text class="text-caption text-muted-foreground">SHA-256 {props.artifact.hash}</Text> : null}
-      {!props.artifact.path && !props.artifact.text && !props.artifact.url ? <Text class="text-body text-muted-foreground">暂无内容</Text> : null}
-    </Scroll>
-    {needsExternalFile() || props.artifact.url ? <ModalFooter>
-      {needsExternalFile() ? <Button label="使用系统应用打开" onPress={() => { void openArtifact(props.artifact.id); }} /> : null}
-      {props.artifact.url ? <Button label="打开链接" onPress={() => { void openExternal(props.artifact.url!); }} /> : null}
+      {metaFooter()}
+      {!props.artifact.path && props.artifact.text === undefined && !props.artifact.url ? <Text class="text-body text-muted-foreground">暂无内容</Text> : null}
+    </Scroll>}>
+      <View class="min-h-0 flex-1 gap-3 px-6 py-5" testID="library-preview-content">
+        <FileViewer fill identity={props.artifact.id}
+          start={update => viewFile(artifactRef(), update)} markdownImageSource={markdownImageSourceForParent(artifactRef())} />
+        {metaFooter()}
+      </View>
+    </If>
+    {props.artifact.url ? <ModalFooter>
+      <Button label="打开链接" onPress={() => { void openExternal(props.artifact.url!); }} />
     </ModalFooter> : null}
   </>;
 }

@@ -44,10 +44,6 @@ if command -v desktop-file-validate >/dev/null; then
   desktop-file-validate "$desktop_tmp"
 fi
 desktop="$applications/com.example.deepbot.desktop"
-if [[ -e "$desktop" ]] && ! cmp -s -- "$desktop_tmp" "$desktop"; then
-  backup=$(mktemp "$base/launcher.XXXXXXXX.desktop")
-  cp -a -- "$desktop" "$backup"
-fi
 chmod 644 "$desktop_tmp"
 mv -fT -- "$desktop_tmp" "$desktop"
 printf 'Installed DeepBot %s at %s\n' "$version" "$app"

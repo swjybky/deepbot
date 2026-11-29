@@ -7,7 +7,7 @@ import type { DispatchPort } from "../connectors/port.ts";
 import type { Brief, DispatchCapabilities, Report, SessionRef } from "../protocol.ts";
 import type { DeepBotApp } from "../runtime/app.ts";
 import { ctx, textOf } from "../runtime/conversation-values.ts";
-import { changed, touchWork } from "../work/ledger.ts";
+import { changed, isCurrentAssignment } from "../work/ledger.ts";
 
 type BriefContext = {
   messages?: { id: string; author?: string; text: string }[];
@@ -119,7 +119,10 @@ export class SelfWorker implements DispatchPort {
     assignmentId: string;
     brief: Brief;
   }): Promise<SessionRef> {
-    const ledger = await this.app.ledger();
+    const ledger = await this.app.ledgerSnapshot();
+    const bot = ledger.data.bots.find((b) => b.id === input.brief.botId);
+    if (!bot) throw new Error("Bot 不存在");
+    this.app.assertBotExecutable(bot);
     const current = ledger.data.assignments.find((x) => x.id === input.assignmentId);
     const prev = current
       ? ledger.data.assignments
@@ -127,17 +130,13 @@ export class SelfWorker implements DispatchPort {
           .at(-1)
       : undefined;
     let reuseConversationId: string | undefined;
-    if (prev?.assignee === "self" && prev.sessionRef?.conversationId) {
-      const existing = await this.app.sessionConversation(prev.sessionRef.conversationId);
-      if (existing) {
-        const live = await this.app.sessionLive(prev.sessionRef.conversationId);
-        if (live?.run) await existing.abort(ctx);
-        reuseConversationId = prev.sessionRef.conversationId;
-      }
-    }
+    if (prev?.assignee === "self" && prev.sessionRef?.conversationId &&
+        await this.app.sessionConversation(prev.sessionRef.conversationId))
+      reuseConversationId = prev.sessionRef.conversationId;
     const agent = await this.app.workerAgent(input.brief, ledger.data.settings.executor);
-    const { ref, reused } = await this.app.mutate(async (l, tx) => {
-      const a = l.data.assignments.find((a) => a.id === input.assignmentId)!;
+    const { ref, reused } = await this.app.mutateState(async (l, tx) => {
+      const a = l.data.assignments.find((a) => a.id === input.assignmentId);
+      if (!a || !isCurrentAssignment(l, a)) throw new Error("派工已停止");
       if (a.sessionRef) return { ref: a.sessionRef, reused: false };
       if (!a.taskId) throw new Error("后台执行必须由持久后台任务持有");
       if (reuseConversationId) {
@@ -176,12 +175,19 @@ export class SelfWorker implements DispatchPort {
     const c = await this.app.sessionConversation(ref.conversationId);
     if (!c) throw new Error("后台执行会话不存在");
     // A reopened or restarted work runs with the current executor settings and model alias.
-    const l = await this.app.ledger();
-    const brief = l.data.assignments.find((a) => a.id === ref.id)?.brief;
-    if (brief) await c.configure(await this.app.workerAgent(brief, l.data.settings.executor), ctx);
-    await this.app.mutate(async (l, tx) => {
-      const a = l.data.assignments.find((a) => a.id === ref.id)!;
+    const l = await this.app.ledgerSnapshot();
+    const current = l.data.assignments.find((a) => a.id === ref.id);
+    if (!current || !isCurrentAssignment(l, current)) throw new Error("派工已停止");
+    const bot = l.data.bots.find((b) => b.id === current.brief.botId);
+    if (!bot) throw new Error("Bot 不存在");
+    this.app.assertBotExecutable(bot);
+    const agent = await this.app.workerAgent(current.brief, l.data.settings.executor);
+    await this.app.mutateState(async (l, tx) => {
+      const a = l.data.assignments.find((a) => a.id === ref.id);
+      if (!a || !isCurrentAssignment(l, a) || a.sessionRef?.conversationId !== String(c.id))
+        throw new Error("派工已停止");
       if (a.inputIds.includes(input.inputId)) return;
+      await configure(tx, c.id, agent);
       const sid = await c.submit(tx, {
         type: "input",
         content: input.text,
@@ -194,8 +200,20 @@ export class SelfWorker implements DispatchPort {
     });
   }
   async cancel(ref: SessionRef, _reason: string): Promise<void> {
+    if (!ref.conversationId) throw new Error("缺少后台执行会话标识");
+    // A reopened work can reuse this conversation after the previous stop is confirmed.
+    const { data } = await this.app.ledgerSnapshot();
+    const owner = data.assignments.findLast(a => a.sessionRef?.conversationId === ref.conversationId && a.assignee === this.id);
+    if (owner?.id !== ref.id) throw new Error("后台会话已归属其他派工");
     const c = await this.app.sessionConversation(ref.conversationId);
-    await c?.abort(ctx);
+    if (!c) throw new Error("后台执行会话不存在");
+    const signal = AbortSignal.timeout(5000);
+    try {
+      await c.abort({ ...ctx, abortSignal: signal }, { background: true });
+    } catch (error) {
+      if (signal.aborted) throw new Error("5 秒内未确认后台会话停止", { cause: error });
+      throw error;
+    }
   }
   async reattach(ref: SessionRef): Promise<"alive" | "lost"> {
     return await this.app.sessionConversation(ref.conversationId) ? "alive" : "lost";
@@ -203,56 +221,23 @@ export class SelfWorker implements DispatchPort {
   private async syncLiveProgress(assignmentId: string, live: LiveState) {
     const status = summarizeLiveState(live);
     if (!status) return;
-    const l = await this.app.ledger();
-    const a = l.data.assignments.find((x) => x.id === assignmentId);
-    const w = l.data.works.find((x) => x.id === a?.workId);
-    if (
-      !a ||
-      a.state !== "running" ||
-      !w ||
-      w.state !== "open" ||
-      w.phase !== "running" ||
-      w.assignmentId !== a.id
-    )
-      return;
-    const manual = l.reports
-      .filter((r) => r.assignmentId === a.id && r.kind === "progress")
-      .at(-1)?.text;
-    const next = manual ? `${manual}\n${status}` : status;
-    if (w.progress === next) return;
-    await this.app.mutate((draft) => {
-      const curA = draft.data.assignments.find((x) => x.id === assignmentId);
-      const curW = draft.data.works.find((x) => x.id === curA?.workId);
-      if (
-        !curA ||
-        curA.state !== "running" ||
-        !curW ||
-        curW.state !== "open" ||
-        curW.phase !== "running" ||
-        curW.assignmentId !== curA.id
-      )
-        return;
-      if (curW.progress === next) return;
-      curW.progress = next;
-      touchWork(draft, curW.id);
-      changed(draft);
-    });
+    await this.app.syncWorkerProgress(assignmentId, status);
   }
   async *events(ref: SessionRef, _cursor?: string): AsyncIterable<Report> {
-    const l = await this.app.ledger();
-    const a = l.data.assignments.find((a) => a.id === ref.id);
-    if (!a) return;
     const live = await this.app.sessionLive(ref.conversationId);
     if (live?.run) {
-      await this.syncLiveProgress(a.id, live);
+      await this.syncLiveProgress(ref.id, live);
       return;
     }
+    const l = await this.app.ledgerSnapshot();
+    const a = l.data.assignments.find((a) => a.id === ref.id);
+    if (!a) return;
     for (const sid of (l.selfSubmissions[a.id] ?? []).slice(-1)) {
       const record = await this.app.sessionSubmissionStatus(sid);
       if (!record) continue;
       if (record.status !== "done" && record.status !== "unanswered") continue;
       const id = `self:${a.id}:${sid}`;
-      if (l.reports.some((r) => r.id === id) || l.selfSeen.includes(id))
+      if (l.selfSeen.includes(id) || await this.app.hasReport(id, a.id))
         continue;
       if (record.status === "unanswered") {
         yield {
@@ -284,7 +269,7 @@ export class SelfWorker implements DispatchPort {
             inputId: `length-continue:${a.id}:${sid}`,
             text: "上一条回复因达到单次输出长度上限被截断，请紧接截断处继续完成派工目标并核验结果，不要重复已完成的操作。",
           });
-          await this.app.mutate((draft) => {
+          await this.app.updateLedger((draft) => {
             if (!draft.selfSeen.includes(id)) draft.selfSeen.push(id);
           });
         } else {
@@ -318,7 +303,7 @@ export class SelfWorker implements DispatchPort {
             createdAt: Date.now(),
           };
         else
-          await this.app.mutate((draft) => {
+          await this.app.updateLedger((draft) => {
             if (!draft.selfSeen.includes(id)) draft.selfSeen.push(id);
           });
         continue;

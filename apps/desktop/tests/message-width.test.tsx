@@ -31,11 +31,15 @@ test("long message wrapping stops changing at the width cap for both roles", asy
  const heights = () => ({
   reply: Number(app.storage()["reply-height"] ?? 0),
   question: Number(app.storage()["question-height"] ?? 0),
+  quoteLong: Number(app.storage()["quote-long-height"] ?? 0),
+  quoteShort: Number(app.storage()["quote-short-height"] ?? 0),
  });
- await app.waitUntil(() => heights().reply > 0 && heights().question > 0);
+ await app.waitUntil(() => heights().reply > 0 && heights().question > 0 && heights().quoteLong > 0 && heights().quoteShort > 0);
  const initial = heights();
+ expect(initial.quoteLong).toBe(initial.quoteShort);
  await app.setViewport(1100, 800);
  const wide = heights();
+ expect(wide.quoteLong).toBe(wide.quoteShort);
  await app.setViewport(1500, 800);
  expect(heights()).toEqual(wide);
  expect(wide.reply).toBeLessThan(initial.reply);
@@ -43,6 +47,7 @@ test("long message wrapping stops changing at the width cap for both roles", asy
  await app.setViewport(360, 800);
  expect(heights().reply).toBeGreaterThan(initial.reply);
  expect(heights().question).toBeGreaterThan(initial.question);
+ expect(heights().quoteLong).toBe(heights().quoteShort);
  await app.setViewport(660, 800);
  expect(heights()).toEqual(initial);
 });

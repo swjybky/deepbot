@@ -5,13 +5,14 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 
 struct Sidecar {
     child: Child,
-    stdin: ChildStdin,
+    stdin_tx: Option<mpsc::Sender<String>>,
+    writer: thread::JoinHandle<()>,
     reader: thread::JoinHandle<()>,
 }
 
@@ -49,8 +50,10 @@ pub fn start() -> Result<(), String> {
     {
         return Ok(());
     }
-    if let Some(previous) = guard.take() {
-        // Finish the old EOF notification before a new connection can publish ready.
+    if let Some(mut previous) = guard.take() {
+        // Drop stdin sender so the writer thread exits, then drain the previous reader before publishing ready.
+        drop(previous.stdin_tx.take());
+        let _ = previous.writer.join();
         let _ = previous.reader.join();
         while lines().1.try_recv().is_ok() {}
     }
@@ -81,8 +84,29 @@ pub fn start() -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("could not start `{} {}`: {e}", node.display(), script.display()))?;
 
-    let stdin = child.stdin.take().ok_or("sidecar has no stdin")?;
+    let mut stdin = child.stdin.take().ok_or("sidecar has no stdin")?;
     let stdout = child.stdout.take().ok_or("sidecar has no stdout")?;
+    let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
+    let writer = thread::Builder::new()
+        .name("deepbot-agent-stdin".into())
+        .spawn(move || {
+            while let Ok(line) = stdin_rx.recv() {
+                if writeln!(stdin, "{line}").is_err() {
+                    break;
+                }
+                let mut failed = false;
+                while let Ok(more) = stdin_rx.try_recv() {
+                    if writeln!(stdin, "{more}").is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                if failed || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
     let sender = lines().0.clone();
     let reader = thread::Builder::new()
         .name("deepbot-agent-stdout".into())
@@ -101,16 +125,15 @@ pub fn start() -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?;
 
-    *guard = Some(Sidecar { child, stdin, reader });
+    *guard = Some(Sidecar { child, stdin_tx: Some(stdin_tx), writer, reader });
     Ok(())
 }
 
 pub fn send(line: &str) -> Result<(), String> {
-    let mut guard = SIDECAR.lock().map_err(|e| e.to_string())?;
-    let sidecar = guard.as_mut().ok_or("agent not started")?;
-    writeln!(sidecar.stdin, "{line}")
-        .and_then(|()| sidecar.stdin.flush())
-        .map_err(|e| format!("agent stdin: {e}"))
+    let guard = SIDECAR.lock().map_err(|e| e.to_string())?;
+    let sidecar = guard.as_ref().ok_or("agent not started")?;
+    let tx = sidecar.stdin_tx.as_ref().ok_or("agent stdin closed")?;
+    tx.send(line.to_owned()).map_err(|e| format!("agent stdin: {e}"))
 }
 
 pub async fn next() -> Option<String> {

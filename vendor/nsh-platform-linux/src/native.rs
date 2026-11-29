@@ -45,10 +45,9 @@ use nsh_core::{
     Bounds, Command, EventKind, EventPayload, JsonValue, NativeProps, NodeId, PayloadValue, Points,
     ResizeMode, Size, VideoProps, ViewKind, geometry::Point,
 };
-use nsh_engine::EngineControl;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{image::AssetBase, surface::Surface, view::NshView};
+use crate::{image::AssetBase, surface::{EventSender, Surface}, view::NshView};
 
 #[cfg(feature = "webview")]
 mod web;
@@ -108,7 +107,7 @@ pub trait NativeComponent {
 #[derive(Clone)]
 pub struct ComponentContext {
     id: NodeId,
-    control: EngineControl,
+    control: EventSender,
 }
 
 impl std::fmt::Debug for ComponentContext {
@@ -122,7 +121,7 @@ impl std::fmt::Debug for ComponentContext {
 impl ComponentContext {
     /// Emits event `name` with `data`: the handler `on<Name>` gets it.
     pub fn emit(&self, name: &str, data: JsonValue) {
-        self.control.dispatch_event(
+        let _ = self.control.send(
             self.id,
             EventKind::NativeEvent,
             EventPayload::Native {
@@ -349,9 +348,7 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
 pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) {
     let factory = surface.native.components.borrow().factory(name);
     let Some(factory) = factory else { return };
-    let mut control = None;
-    surface.control(|c| control = Some(c.clone()));
-    let Some(control) = control else { return };
+    let Some(control) = surface.event_sender() else { return };
     let made = factory(ComponentContext {
         id: view.id(),
         control,

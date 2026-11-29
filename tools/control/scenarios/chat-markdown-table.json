@@ -1,0 +1,22 @@
+{
+  "description": "在默认 Bot 小菜的对话里验证两列长中文表格（常规与信息栏展开）及紧凑/对齐/超宽多列表格的渲染",
+  "design": ["DESIGN.md", "design/layout.md", "design/components/feedback.md"],
+  "steps": [
+    {"wait": "label:查看 小菜 的信息"},
+    {"wait": "id:composer-input"},
+    {"type": ["id:composer-input", "DEEPBOT_VERIFY_MARKDOWN_TABLE"]},
+    {"press": "id:composer-send"},
+    {"wait": "id:markdown-table"},
+    {"wait": "text:NSH 渲染引擎"},
+    {"screenshot": "01-two-col-1280"},
+    {"press": "id:bot-pill"},
+    {"wait": "id:column-divider-1"},
+    {"screenshot": "02-two-col-panel-open"},
+    {"press": "label:关闭 Bot 信息"},
+    {"gone": "id:column-divider-1"},
+    {"type": ["id:composer-input", "DEEPBOT_VERIFY_WIDE_TABLE"]},
+    {"press": "id:composer-send"},
+    {"wait": "text:服务模块名称与分类"},
+    {"screenshot": "03-wide-and-variants-1280"}
+  ]
+}

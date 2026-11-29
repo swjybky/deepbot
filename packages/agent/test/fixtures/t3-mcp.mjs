@@ -2,34 +2,105 @@
 import { createServer } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 
-export async function startT3Fixture({ token = 'secret', root, pairingCodes = {}, initialAccess = 'full-access', host = '127.0.0.1', port = 0 }) {
-  const state = { environmentId: randomUUID(), initializes: 0, launches: 0, sends: 0, interrupts: [], threads: [], projects: [{ id: 'p1', workspaceRoot: root }], requests: new Map(), approvals: [], replies: [] };
+export async function startT3Fixture({
+  token = 'secret',
+  root,
+  projects,
+  defaultModelSelection = null,
+  serverDefaultModelSelection = null,
+  fallbackModelSelection = null,
+  exhaustedProviders = [],
+  callerModelSelection = null,
+  pairingCodes = {},
+  initialAccess = 'full-access',
+  omitTools = [],
+  host = '127.0.0.1',
+  port = 0,
+}) {
+  const initialProjects = projects
+    ? projects.map((project) => ({ ...project }))
+    : [{ id: 'p1', workspaceRoot: root, ...(defaultModelSelection !== null ? { defaultModelSelection } : {}) }];
+  const state = {
+    environmentId: randomUUID(),
+    initializes: 0,
+    launches: 0,
+    sends: 0,
+    waits: 0,
+    launchRequests: [],
+    sendRequests: [],
+    waitRequests: [],
+    exhaustedProviders: new Set(exhaustedProviders),
+    interrupts: [],
+    threads: [],
+    projects: initialProjects,
+    requests: new Map(),
+    approvals: [],
+    replies: [],
+  };
   const pairing = new Map(Object.entries(pairingCodes));
   const authorizationCodes = new Map();
   const clientTokens = new Map([[token, initialAccess]]);
   const modes = ['read-only', 'approval-required', 'auto-accept-edits', 'auto', 'full-access'];
-  const tools = ['t3_project_list', 't3_project_create', 't3_thread_launch', 't3_thread_send', 't3_thread_interrupt', 't3_thread_read', 't3_pending_request', 'orchestrator_capabilities']
+  const omitted = new Set(omitTools);
+  const tools = ['t3_project_list', 't3_project_create', 't3_thread_launch', 't3_thread_send', 't3_thread_interrupt', 't3_thread_read', 't3_thread_wait', 't3_pending_request', 'orchestrator_capabilities']
+    .filter((name) => !omitted.has(name))
     .map((name) => ({ name, description: `fixture ${name}`, inputSchema: { type: 'object' } }));
   const thread = (id) => state.threads.find((t) => t.thread.threadId === id);
   const once = (key, make) => { if (!state.requests.has(key)) state.requests.set(key, make()); return state.requests.get(key); };
+  const resolveQuestion = (t, requestId, answers) => {
+    const questions = t.questions.get(requestId);
+    if (!questions) throw new Error('request no longer pending');
+    t.questions.delete(requestId);
+    const reqItemId = `turn-item:runtime-request:${encodeURIComponent(requestId)}`;
+    const reqItem = t.items.find((item) => item.itemId === reqItemId);
+    if (reqItem) reqItem.status = 'completed';
+    t.items.push({
+      type: 'dynamic_tool',
+      itemId: `turn-item:dynamic:${requestId}`,
+      runId: t.thread.activeRunId ?? t.thread.latestRunId,
+      status: 'completed',
+      text: JSON.stringify({ toolName: 'AskUserQuestion', input: { questions }, output: { questions, answers } }),
+    });
+    t.thread.itemCount = t.items.length;
+    t.thread.pendingRequestCount = t.questions.size;
+    if (t.questions.size === 0) {
+      Object.assign(t.thread, { activeRunId: null, status: 'completed' });
+      if (t.runs.length) t.runs.at(-1).status = 'completed';
+    }
+  };
   const call = (name, args, access) => {
     if (name === 'orchestrator_capabilities') return { runtimeMode: access };
     if (name === 't3_project_list') return { projects: state.projects, nextCursor: null };
     if (name === 't3_project_create') { const project = { id: `p${state.projects.length + 1}`, workspaceRoot: args.workspaceRoot }; state.projects.push(project); return project; }
     if (name === 't3_thread_launch') return once(args.clientRequestId, () => {
-      if (!state.projects.some(project => project.id === args.projectId)) throw new Error('unknown project');
+      const project = state.projects.find(candidate => candidate.id === args.projectId);
+      if (!project) throw new Error('unknown project');
       if (!args.runtimeMode || modes.indexOf(args.runtimeMode) > modes.indexOf(access)) throw new Error(`requested runtime mode ${args.runtimeMode} exceeds ${access}`);
       state.launches++;
+      state.launchRequests.push(structuredClone(args));
+      let modelSelection = args.modelSelection ?? callerModelSelection ?? null;
+      if (!modelSelection) {
+        const configured = project.defaultModelSelection ?? serverDefaultModelSelection;
+        if (configured && state.exhaustedProviders.has(configured.instanceId) && fallbackModelSelection) {
+          modelSelection = structuredClone(fallbackModelSelection);
+        } else if (configured) {
+          modelSelection = structuredClone(configured);
+        }
+      }
       const id = `thread-${state.launches}`, run = `run-${state.launches}`, question = args.message.includes('WAIT_QUESTION');
-      const waiting = question || args.message.includes('WAIT_HUMAN');
-      const status = waiting ? 'waiting' : args.message.includes('LONG_RUNNING') ? 'running' : 'completed';
+      const human = args.message.includes('WAIT_HUMAN');
+      const waiting = question || human;
+      const status = question ? 'running' : human ? 'waiting' : args.message.includes('LONG_RUNNING') ? 'running' : 'completed';
+      const defaultQuestions = [{ id: 'branch', question: '使用哪个分支？', options: [{ label: '开发分支', value: 'dev', description: '用于验收' }], allowCustomAnswer: false }];
       const items = [{ type: 'user_message', runId: run, text: args.message }, { type: 'assistant_message', runId: run, text: 'T3 Code fixture 中文结果' }];
+      if (question) items.push({ type: 'user_input_request', itemId: `turn-item:runtime-request:${encodeURIComponent(`q-${id}`)}`, runId: run, status: 'waiting', text: JSON.stringify(defaultQuestions) });
       const runs = [{ runId: run, status }];
-      const t = { thread: { threadId: id, title: args.title, runtimeMode: args.runtimeMode, status, latestRunId: run, activeRunId: status === 'completed' ? null : run, pendingRequestCount: waiting ? 1 : 0, itemCount: 2, link: `https://t3.example/thread/${id}` },
-        questions: new Map(question ? [[`q-${id}`, [{ id: 'branch', question: '使用哪个分支？', options: [{ label: '开发分支', value: 'dev', description: '用于验收' }], allowCustomAnswer: false }]]] : []),
+      const t = { thread: { threadId: id, title: args.title, runtimeMode: args.runtimeMode, ...(modelSelection ? { modelSelection } : {}), status, latestRunId: run, activeRunId: status === 'completed' ? null : run, pendingRequestCount: waiting ? 1 : 0, blockedOnThreadWait: false, pendingBackgroundTasks: [], itemCount: items.length, link: `https://t3.example/thread/${id}` },
+        questions: new Map(question ? [[`q-${id}`, defaultQuestions]] : []),
+        delegated: new Map(),
         items, runs };
       state.threads.push(t);
-      return { threadId: id, runId: run, link: t.thread.link };
+      return { threadId: id, runId: run, link: t.thread.link, ...(modelSelection ? { modelSelection } : {}) };
     });
     if (name === 't3_pending_request') {
       const t = thread(args.threadId);
@@ -38,13 +109,12 @@ export async function startT3Fixture({ token = 'secret', root, pairingCodes = {}
       if (!questions) throw new Error('request no longer pending');
       if (args.action === 'read') return { requestId: args.requestId, questions };
       state.replies.push(args);
-      t.questions.delete(args.requestId);
-      Object.assign(t.thread, { pendingRequestCount: 0, activeRunId: null, status: 'completed' });
-      t.runs.at(-1).status = 'completed';
+      resolveQuestion(t, args.requestId, args.answers ?? {});
       return { sequence: state.replies.length };
     }
     if (name === 't3_thread_send') return once(args.clientRequestId, () => {
       const t = thread(args.threadId); state.sends++;
+      state.sendRequests.push(structuredClone(args));
       const run = `sent-${state.sends}`, long = args.message.includes('LONG_RUNNING');
       const messageId = `message-${state.sends}`;
       const active = t.thread.activeRunId;
@@ -73,6 +143,44 @@ export async function startT3Fixture({ token = 'secret', root, pairingCodes = {}
       const t = thread(args.threadId);
       if (!t) throw new Error('thread not found');
       return { thread: t.thread, items: t.items, recentRuns: t.runs.toReversed(), hasMore: false };
+    }
+    if (name === 't3_thread_wait') {
+      state.waits++;
+      state.waitRequests.push(structuredClone(args));
+      const t = thread(args.threadId);
+      if (!t) throw new Error('thread not found');
+      const targetRunId = args.runId ?? t.thread.latestRunId;
+      const run = t.runs.find((r) => r.runId === targetRunId);
+      if (!run) throw new Error(`run not found: ${targetRunId}`);
+      if (args.untilDelegatedWorkSettled) {
+        let cursor = targetRunId;
+        const visited = new Set();
+        while (cursor && !visited.has(cursor)) {
+          visited.add(cursor);
+          const info = t.delegated.get(cursor);
+          if (!info) break;
+          if (info.pending) {
+            return { threadId: args.threadId, runId: targetRunId, status: run.status, timedOut: true };
+          }
+          if (info.nextRunId) {
+            cursor = info.nextRunId;
+            continue;
+          }
+          break;
+        }
+        const finalRun = t.runs.find((r) => r.runId === cursor) ?? run;
+        const effectiveStatus = (t.thread.activeRunId === null && t.thread.latestRunId === finalRun.runId && t.thread.status !== 'waiting' && finalRun.status === 'running')
+          ? t.thread.status
+          : finalRun.status;
+        if (['starting', 'running', 'queued', 'waiting'].includes(effectiveStatus) || t.thread.activeRunId === finalRun.runId || ((t.thread.pendingRequestCount ?? 0) > 0 && effectiveStatus !== 'completed')) {
+          return { threadId: args.threadId, runId: targetRunId, status: run.status, timedOut: true };
+        }
+        return { threadId: args.threadId, runId: targetRunId, status: run.status, timedOut: false, resultRun: { runId: finalRun.runId, status: effectiveStatus } };
+      }
+      if (['starting', 'running', 'queued', 'waiting'].includes(run.status) || t.thread.activeRunId === run.runId) {
+        return { threadId: args.threadId, runId: targetRunId, status: run.status, timedOut: true };
+      }
+      return { threadId: args.threadId, runId: targetRunId, status: run.status, timedOut: false, resultRun: { runId: run.runId, status: run.status } };
     }
     throw new Error(`unknown tool ${name}`);
   };
@@ -145,5 +253,86 @@ export async function startT3Fixture({ token = 'secret', root, pairingCodes = {}
   await new Promise((resolve, reject) => server.once('error', reject).listen(port, host, resolve));
   const hostname = host.includes(':') ? `[${host}]` : host;
   const url = `http://${hostname}:${server.address().port}/mcp`;
-  return { url, state, expireSessions: () => sessions.clear(), close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }) };
+  const startDelegatedWait = (threadId, runId, options = {}) => {
+    const t = thread(threadId);
+    if (!t) throw new Error('thread not found');
+    const run = t.runs.find((r) => r.runId === runId);
+    if (!run) throw new Error('run not found');
+    run.status = 'completed';
+    if (options.assistantText !== undefined) {
+      if (options.assistantText === null) {
+        t.items = t.items.filter((item) => !(item.runId === runId && item.type === 'assistant_message'));
+      } else {
+        t.items.push({ type: 'assistant_message', runId, text: options.assistantText });
+      }
+    }
+    const taskId = options.taskId ?? `subtask-${t.delegated.size + 1}`;
+    const childThreadId = options.childThreadId ?? `thread:delegated-task:${taskId}`;
+    t.delegated.set(runId, { pending: true, taskId, childThreadId });
+    t.thread.status = options.threadStatus ?? 'waiting';
+    t.thread.activeRunId = null;
+    t.thread.blockedOnThreadWait = Boolean(options.blockedOnThreadWait);
+    t.thread.pendingBackgroundTasks = options.pendingBackgroundTasks ?? [{ taskId, kind: 'subagent', description: 'Fixture child', childThreadId }];
+    t.thread.itemCount = t.items.length;
+  };
+  const clearBackgroundTasksBeforeWakeup = (threadId) => {
+    const t = thread(threadId);
+    if (!t) throw new Error('thread not found');
+    t.thread.status = 'completed';
+    t.thread.blockedOnThreadWait = false;
+    t.thread.pendingBackgroundTasks = [];
+  };
+  const wakeDelegatedRun = (threadId, fromRunId, nextRunId, options = {}) => {
+    const t = thread(threadId);
+    if (!t) throw new Error('thread not found');
+    const info = t.delegated.get(fromRunId) ?? {};
+    t.delegated.set(fromRunId, { ...info, pending: false, nextRunId });
+    const status = options.status ?? 'running';
+    t.runs.push({ runId: nextRunId, status });
+    Object.assign(t.thread, {
+      latestRunId: nextRunId,
+      activeRunId: status === 'running' ? nextRunId : null,
+      status,
+      blockedOnThreadWait: false,
+      pendingBackgroundTasks: [],
+    });
+    if (options.assistantText) {
+      t.items.push({ type: 'assistant_message', runId: nextRunId, text: options.assistantText });
+    }
+    if (options.questionId) {
+      const qs = options.questions ?? [{ id: 'branch', question: '子智能体后续确认？', options: [{ label: '继续', value: 'go' }], allowCustomAnswer: false }];
+      t.questions.set(options.questionId, qs);
+      t.items.push({ type: 'user_input_request', itemId: `turn-item:runtime-request:${encodeURIComponent(options.questionId)}`, runId: nextRunId, status: 'waiting', text: JSON.stringify(qs) });
+      t.thread.pendingRequestCount = t.questions.size;
+    }
+    t.thread.itemCount = t.items.length;
+  };
+  const finishDelegatedRun = (threadId, runId, options = {}) => {
+    const t = thread(threadId);
+    if (!t) throw new Error('thread not found');
+    const run = t.runs.find((r) => r.runId === runId);
+    if (!run) throw new Error('run not found');
+    const status = options.status ?? 'completed';
+    run.status = status;
+    if (options.assistantText) {
+      t.items.push({ type: 'assistant_message', runId, text: options.assistantText });
+    }
+    Object.assign(t.thread, {
+      status,
+      activeRunId: null,
+      latestRunId: runId,
+      blockedOnThreadWait: false,
+      pendingBackgroundTasks: [],
+      itemCount: t.items.length,
+    });
+  };
+  const addManualRun = (threadId, runId, userText, assistantText) => {
+    const t = thread(threadId);
+    if (!t) throw new Error('thread not found');
+    t.runs.push({ runId, status: 'completed' });
+    t.items.push({ type: 'user_message', runId, messageId: `manual-${runId}`, text: userText });
+    t.items.push({ type: 'assistant_message', runId, text: assistantText });
+    Object.assign(t.thread, { status: 'completed', activeRunId: null, latestRunId: runId, itemCount: t.items.length });
+  };
+  return { url, state, expireSessions: () => sessions.clear(), answerQuestionInUi: (threadId, requestId, answers) => { const t = thread(threadId); if (!t) throw new Error('thread not found'); resolveQuestion(t, requestId, answers); }, startDelegatedWait, clearBackgroundTasksBeforeWakeup, wakeDelegatedRun, finishDelegatedRun, addManualRun, close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }) };
 }

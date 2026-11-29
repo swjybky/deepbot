@@ -912,8 +912,6 @@ dependencies = [
 [[package]]
 name = "nsh-base"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5298bbdc8874c2b5a1e6b99588cb120253d905d82628aed42ba799fecc5859bc"
 dependencies = [
  "chrono",
  "html5ever",
@@ -2244,4 +2242,12 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[patch.unused]]
 name = "nsh-platform-linux"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "nsh-platform-macos"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "nsh-platform-windows"
 version = "0.4.0"

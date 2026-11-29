@@ -1,0 +1,202 @@
+{
+  "schemaVersion": 1,
+  "packageName": "app.deepbot.mobile",
+  "highestShippedVersionCode": 9,
+  "highestShippedVersionName": "1.3.0",
+  "requiredConfigChangesFlags": [
+    "keyboard",
+    "keyboardHidden",
+    "navigation",
+    "orientation",
+    "screenSize",
+    "smallestScreenSize",
+    "screenLayout",
+    "density",
+    "fontScale",
+    "uiMode"
+  ],
+  "requiredManifestAttributes": {
+    "minSdkVersion": 28,
+    "minTargetSdkVersion": 35,
+    "allowBackup": false,
+    "extractNativeLibs": false,
+    "requireNetworkSecurityConfig": true,
+    "requiredPermissions": [
+      "android.permission.INTERNET"
+    ],
+    "mainActivity": ".MainActivity",
+    "mainActivityExported": true,
+    "requireAdjustResize": true
+  },
+  "requiredResources": [
+    "res/drawable-anydpi-v26/deepbot.xml",
+    "res/drawable/deepbot.png",
+    "res/drawable/deepbot_background.xml",
+    "res/drawable/deepbot_foreground.xml",
+    "res/drawable/deepbot_monochrome.xml",
+    "res/xml/network_security.xml"
+  ],
+  "rejectedResourceHashes": {
+    "res/drawable/deepbot.png": [
+      "3bc4569d308123c4a830ed3fc5523e38a2a9ea9229a6c526460fa5f664638c10",
+      "10574b62fdf973a76fdbfb72b238ac35365f1da62c0c11bcd3efe5567b0e7642"
+    ],
+    "res/drawable/deepbot_foreground.xml": [
+      "d81a429893428913728eba204bea365a65bfed379af23098d66d78e295c6be97"
+    ],
+    "res/drawable/deepbot_monochrome.xml": [
+      "49bf29cf81dff5154fd63fe1c7a5cbfa17b507744a3247f050a6ba46eef89963"
+    ]
+  },
+  "requiredCapabilities": {
+    "clipboard": true,
+    "picker": true,
+    "host": [
+      "vault.read",
+      "vault.write",
+      "image.fit",
+      "composer.pasteText",
+      "preview.begin",
+      "preview.append",
+      "preview.finish",
+      "preview.release"
+    ]
+  },
+  "requiredTestIds": [
+    "mobile-account",
+    "mobile-activity-",
+    "mobile-activity-all",
+    "mobile-activity-list",
+    "mobile-activity-routines",
+    "mobile-activity-works",
+    "mobile-attention-",
+    "mobile-chat-activity",
+    "mobile-chat-config",
+    "mobile-chat-header",
+    "mobile-chat-send",
+    "mobile-copy-toast",
+    "mobile-create-bot",
+    "mobile-detail-header",
+    "mobile-draft-images",
+    "mobile-draft-reply",
+    "mobile-draft-reply-clear",
+    "mobile-file-view",
+    "mobile-home-header",
+    "mobile-message-",
+    "mobile-message-action-copy",
+    "mobile-message-action-quote",
+    "mobile-message-menu",
+    "mobile-message-reply-",
+    "mobile-message-row-",
+    "mobile-messages",
+    "mobile-notice",
+    "mobile-pinned-bot-",
+    "mobile-pinned-bots",
+    "mobile-reply-progress",
+    "mobile-routine-",
+    "mobile-routines-all",
+    "mobile-sending-dot",
+    "mobile-tab-",
+    "mobile-thinking-dot"
+  ],
+  "requiredFeatures": [
+    {
+      "token": "linear-gradient",
+      "scope": "bundle",
+      "description": "聊天页顶部渐隐遮罩"
+    },
+    {
+      "token": "shadow-float",
+      "scope": "bundle",
+      "description": "聊天悬浮顶栏阴影"
+    },
+    {
+      "token": "mobile-chat-config",
+      "scope": "bundle",
+      "description": "顶部中间 Bot 胶囊进入配置入口"
+    },
+    {
+      "token": "mobile-chat-activity",
+      "scope": "bundle",
+      "description": "聊天右上角「⋯」入口"
+    },
+    {
+      "token": "mobile-activity-list",
+      "scope": "bundle",
+      "description": "聊天页原地事项与例行列表"
+    },
+    {
+      "token": "mobile-reply-progress",
+      "scope": "bundle",
+      "description": "回复过程状态与工具进度"
+    },
+    {
+      "token": "mobile-thinking-dot",
+      "scope": "bundle",
+      "description": "聊天回复中三点呼吸动效"
+    },
+    {
+      "token": "mobile-sending-dot",
+      "scope": "bundle",
+      "description": "发送中三点呼吸动效"
+    },
+    {
+      "token": "mobile-message-menu",
+      "scope": "bundle",
+      "description": "消息长按引用复制菜单"
+    },
+    {
+      "token": "mobile-file-view",
+      "scope": "bundle",
+      "description": "内置只读文件预览"
+    },
+    {
+      "token": "mobile-attention-",
+      "scope": "bundle",
+      "description": "移动端原生提问与审批卡"
+    },
+    {
+      "token": "applyEdgeToEdge",
+      "scope": "dex",
+      "description": "Android Edge-to-Edge 全屏适配"
+    },
+    {
+      "token": "RejectedExecutionException",
+      "scope": "dex",
+      "description": "MainActivity.background() 销毁态线程池防护"
+    }
+  ],
+  "forbiddenBundleStrings": [
+    "电脑正在回复",
+    "正在回答",
+    "发送中"
+  ],
+  "acceptedRenames": {
+    "mobile-pinned": {
+      "replacement": "mobile-pinned-bots",
+      "rationale": "置顶区容器在 1.3.0 合回中重命名为 mobile-pinned-bots 并保留放大无框去横线样式",
+      "evidence": "test/mobile/2026-11-28/185500-android-style3-merge-fix/report.md"
+    }
+  },
+  "trustedBaselines": [
+    {
+      "label": "1.2.1-style.3",
+      "versionCode": 8,
+      "versionName": "1.2.1-style.3",
+      "sha256": "137f66d3c5e5161eea852cfe8dd32db75e4568c30964bcaed1eb44fd9c5f8bc3",
+      "status": "accepted",
+      "evidence": "test/mobile/2026-11-28/185500-android-style3-merge-fix/report.md"
+    }
+  ],
+  "revokedReleases": [
+    {
+      "label": "RELEASE-1.3.0",
+      "versionCode": 9,
+      "versionName": "1.3.0",
+      "sha256": "bc4431f61e648bccbf11b526d7109bdad2922f7fc1170a011db4b1e84f406f81",
+      "status": "rejected",
+      "reason": "17:34 正式包丢失 1.2.1-progress.2 与 1.2.1-style.1~3、丢失 6 项 configChanges 且回退电脑正在回复文案",
+      "evidence": "test/mobile/2026-11-29/011600-android-migration-and-gate-audit/report.md"
+    }
+  ]
+}

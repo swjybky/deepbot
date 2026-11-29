@@ -33,7 +33,7 @@ function readConfigFile(path: string): Record<string, unknown> {
 }
 
 /** Replace the changed T3 settings in one write, preserving other connectors. */
-export function writeT3Settings(dataDir: string, values: { savedToken?: string; approvalToken?: string; runtimeMode?: T3RuntimeMode }) {
+export function writeT3Settings(dataDir: string, values: { savedUrl?: string; savedToken?: string; approvalToken?: string; runtimeMode?: T3RuntimeMode }) {
   const path = join(dataDir, "connectors.json");
   const raw = readConfigFile(path);
   const updated = { ...raw, t3: { ...(isRecord(raw.t3) ? raw.t3 : {}), ...values } };
@@ -47,7 +47,7 @@ export function writeT3Settings(dataDir: string, values: { savedToken?: string; 
 const strings = arrayOf(string);
 const vars = recordOf(string);
 const t3Fields = shape({}, {
-  url: string, savedToken: string, token: string, approvalToken: string, provider: string, model: string,
+  url: string, savedUrl: string, savedToken: string, token: string, approvalToken: string, provider: string, model: string,
   runtimeMode: oneOf("approval-required", "auto-accept-edits", "auto", "full-access"),
 });
 const connectorFields = shape({ id: string }, { name: string, description: string });
@@ -127,8 +127,9 @@ function configuredEntries(raw: unknown, kind: string): unknown[] {
  */
 export function readConnectorsConfig(dataDir: string, env: NodeJS.ProcessEnv = process.env): ConnectorsConfig {
   const raw = readConfigFile(join(dataDir, "connectors.json"));
-  const { savedToken, ...t3 } = requireShape(raw.t3 ?? {}, t3Fields, "connectors.json 的 T3 设置无效");
-  if (env.DEEPBOT_T3_ENDPOINT) t3.url = env.DEEPBOT_T3_ENDPOINT;
+  const { savedUrl, savedToken, ...t3 } = requireShape(raw.t3 ?? {}, t3Fields, "connectors.json 的 T3 设置无效");
+  if (savedUrl) t3.url = savedUrl;
+  else if (env.DEEPBOT_T3_ENDPOINT) t3.url = env.DEEPBOT_T3_ENDPOINT;
   if (typeof savedToken === "string" && savedToken) t3.token = savedToken;
   else if (env.DEEPBOT_T3_TOKEN) t3.token = env.DEEPBOT_T3_TOKEN;
   if (env.DEEPBOT_T3_PROVIDER) t3.provider = env.DEEPBOT_T3_PROVIDER;

@@ -2,19 +2,20 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   constants, existsSync, fstatSync, openSync, closeSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
-  readFileSync, readSync, renameSync, rmSync, writeFileSync,
+  readFileSync, readSync, renameSync, rmSync, statfsSync, writeFileSync,
 } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { request } from 'node:http';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { prepareWorkspace, runCheck } from './checks.mjs';
+import { buildCacheLimit, buildCacheLog, prepareWorkspace, runCheck } from './checks.mjs';
 import { validateScenario } from './scenario.mjs';
+import { dataDirectory } from '../../packages/agent/src/runtime/data-directory.ts';
 import { apiPolicy } from './api-policy.mjs';
 import {
-  buildCache, ControlError, createRun, doctor, launch, processTimeout, project, resolveRun, sourceFingerprint, stage, withRunLock,
+  buildCache, buildLockWait, cargoJobs, ControlError, createRun, doctor, launch, processTimeout, project, resolveRun, sourceFingerprint, stage, withRunLock,
 } from './isolation.mjs';
 
 const noOptions = {};
@@ -22,7 +23,7 @@ const flag = type => ({ type });
 const dry = { 'dry-run': flag('boolean'), apply: flag('boolean') };
 const fields = flags => Object.fromEntries(Object.entries(flags).map(([name, value]) => [name, flag(typeof value === 'boolean' ? 'boolean' : 'string')]));
 const commands = {
-  'env doctor': ['检查 Linux、Bubblewrap 和界面工具。', '', noOptions, {}, '报告本机依赖，无数据写入'],
+  'env doctor': ['检查 Linux、Bubblewrap、界面工具和共享构建缓存。', '', noOptions, {}, '报告本机依赖、共享 Cargo 缓存占用、沙箱内的 Cargo 并行数，以及可用空间、dist/ 残留和数据目录下的升级备份，无数据写入'],
   'env start': ['启动真实 Node 后端和本地模型替身。', '', fields({ scenario: '', run: '' }), { scenario: 'model-settings' },
     '默认创建实例。指定 --run 时沿用该轮数据和证据，源码变化时重启'],
   'env status': ['查看测试实例状态、后端代次和源码指纹。', '', noOptions, {}, '返回 ready、backendGeneration、sourceVersion、fresh（实例代码是否等于当前工作区）和日志目录'],
@@ -30,14 +31,14 @@ const commands = {
   'env stop': ['结束 CLI 自己创建的测试实例进程。', '', noOptions, {}, '保留数据库、日志和截图'],
   'api call': ['向测试后端发送 JSON-lines 协议命令。', '<type>', { ...fields({ input: '' }), ...dry }, { input: '-' }, '从 stdin 读取 JSON，返回协议响应。删数据、取消事项或打开系统应用需明确应用'],
   'api snapshot': ['发送 sync，查询当前测试数据。', '', noOptions, {}, '返回快照和序号'],
-  'ui run': ['按场景操作真实 UI，断言、截图并检查日志。', '<scenario>', { ...fields({ target: '' }), ...dry }, { target: 'browser' }, 'browser 使用无头 Chromium 和同一后端。native 在私有显示中使用正式入口和独立数据库'],
+  'ui run': ['按场景操作真实 UI，断言、截图并检查日志。', '<scenario>', { ...fields({ target: '' }), ...dry }, { target: 'browser' }, 'browser 使用无头 Chromium 和同一后端。native 使用私有显示和独立数据库，等待共享构建锁的进度写到 stderr'],
   'ui serve': ['在宿主 127.0.0.1 端口提供连接本轮测试后端的网页，供浏览器工具打开。', '', { ...fields({ port: '' }), apply: flag('boolean') }, { port: '自动' },
     '返回 url。网页与 CLI 共用本轮后端和合成数据，代码改动不会热更新。删除类操作需 --apply。用完运行 ui close'],
   'ui close': ['关闭 ui serve 提供的网页和端口。', '', noOptions, {}, '返回 serving: false'],
   'logs read': ['读取本轮日志尾部。', '', fields({ source: '', tail: '', 'request-id': '' }), { source: 'agent', tail: '60' }, '返回日志路径和行，可按 requestId 过滤'],
   check: ['全量执行规则、类型检查和离线测试。', '', fields({ run: '', staged: false }), {},
-    '默认隔离检查工作区，可通过 --staged 检查暂存区，或用 --run 关联界面验收证据'],
-  'check run': ['运行相关类型检查和测试，并执行 .lint 规则。', '', fields({ scope: '' }), { scope: 'all' }, '返回各项退出码和日志'],
+    '默认新建隔离实例检查工作区，可通过 --staged 检查暂存区，或用 --run 关联界面验收证据。构建锁等待进度写到 stderr'],
+  'check run': ['运行相关类型检查和测试，并执行 .lint 规则。', '', fields({ scope: '' }), { scope: 'all' }, '返回各项退出码和日志。含桌面检查时，构建锁等待进度写到 stderr'],
   'data reset': ['预演或重置测试数据，然后启动一份干净的实例。', '', dry, { 'dry-run': true }, '默认预演，应用前必须停止实例，截图和日志保留'],
   'data delete': ['预演或删除测试数据。', '', dry, { 'dry-run': true }, '默认预演，应用前必须停止实例，截图和日志保留'],
   'evidence review-input': ['生成本轮所有场景的视觉复核输入。', '', fields({ 'reference-run': '' }), {}, '返回当前源码版本的全部原生截图和 SHA-256、场景状态及设计条目，可指定另一隔离轮次作参照'],
@@ -70,7 +71,7 @@ function help(key) {
         description: {
           scenario: 'tools/control/scenarios 下的场景名', scope: '选择作用于哪个部分',
           target: '无头浏览器或私有显示中的原生窗口', input: '使用 - 从 stdin 读测试 JSON',
-          source: 'agent、ui、browser、native、serve、forward、protocol、worker、native-display 或各检查日志名',
+          source: 'agent、ui、browser、native、serve、forward、protocol、worker、native-display、build-cache 或各检查日志名',
           port: '宿主端网页端口，1024 到 65535，默认自动选择',
           run: key === 'env start' ? '可选，继续使用此测试实例' : '可选，关联现有隔离测试实例的证据',
           staged: '从 Git 暂存区导出待提交源码，与 --run 互斥',
@@ -254,7 +255,12 @@ async function stop(run) {
   const result = await rpc(run, { type: 'stop' });
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
-    if ((await status(run)).stopped) return result;
+    try {
+      if ((await status(run)).stopped) return result;
+    } catch (error) {
+      // After the stop acknowledgement, a final status probe may reach the closing socket.
+      if (error.code !== 'ECONNRESET') throw error;
+    }
     await delay(60);
   }
   fail('RUN_STOP_TIMEOUT', '等待实例退出超时', '查看 env status 和 worker 日志，实例退出前不要重置数据库');
@@ -273,8 +279,10 @@ const aliases = {
   agent: 'agent.log', worker: 'worker.log', browser: 'ui-browser.log', ui: 'ui-browser.log',
   native: 'ui-native.log', serve: 'ui-serve.log', forward: 'forward.log', protocol: 'protocol.jsonl', 'native-display': 'native-display.log',
   'agent-test': 'agent-test.log', 'agent-types': 'agent-types.log', 'ui-test': 'ui-test.log', 'ui-types': 'ui-types.log',
-  'map-check': 'map-check.log', 'control-test': 'control-test.log',
-  'source-rules': 'source-rules.log', 'rules-test': 'rules-test.log', 'ui-clippy': 'ui-clippy.log',
+  'mobile-types': 'mobile-types.log', 'mobile-tests': 'mobile-tests.log', 'mobile-nsh-tests': 'mobile-nsh-tests.log',
+  'android-release-precheck': 'android-release-precheck.log', 'source-patches': 'source-patches.log', 'source-copies-host': 'source-copies-host.log',
+  'map-check': 'map-check.log', 'control-test': 'control-test.log', 'build-cache': buildCacheLog,
+  'source-rules': 'source-rules.log', 'source-copies': 'source-copies.log', 'rules-test': 'rules-test.log', 'ui-clippy': 'ui-clippy.log',
 };
 
 function readLog(run, flags) {
@@ -288,6 +296,29 @@ function readLog(run, flags) {
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   const lines = (contents ?? '').trimEnd().split('\n').filter(line => line && (!flags['request-id'] || line.includes(flags['request-id'])));
   return { source, path: join(dir, file), exists: contents !== undefined, lines: lines.slice(-count) };
+}
+
+async function withBuildProgress(run, action) {
+  const dir = join(run.dir, 'logs');
+  const read = () => {
+    try { return readOwned(dir, buildCacheLog); }
+    catch { return undefined; } // Progress is optional; the command still returns its result.
+  };
+  let offset = read()?.length ?? 0;
+  const flush = () => {
+    const buffer = read();
+    if (!buffer) return;
+    if (buffer.length < offset) offset = 0;
+    const end = buffer.lastIndexOf(10) + 1;
+    if (end <= offset) return;
+    for (const line of buffer.toString('utf8', offset, end - 1).split('\n')) {
+      process.stderr.write(`[verify ${run.id}] ${line}\n`);
+    }
+    offset = end;
+  };
+  const timer = setInterval(flush, 250).unref();
+  try { return await action(); }
+  finally { clearInterval(timer); flush(); }
 }
 
 function screenshots(run, results) {
@@ -326,13 +357,20 @@ function sandboxChecks(run) {
     worker.stdout.on('data', chunk => { output += chunk; });
     worker.once('error', reject);
     worker.once('close', (status, signal) => {
+      let reply;
       try {
         if (status !== 0) throw new Error(worker.launchError ?? `隔离检查退出 ${status ?? signal}`);
-        resolve(JSON.parse(output));
+        reply = JSON.parse(output);
+        if (!(reply?.ok ? Array.isArray(reply.result?.checks) : typeof reply?.error?.code === 'string')) {
+          throw new Error('隔离检查没有返回有效结果');
+        }
       } catch (error) {
         reject(new ControlError('CHECK_SANDBOX_FAILED', error.message, '检查 worker.log 并核对测试依赖与待测源码',
           { logPath: join(run.dir, 'logs', 'worker.log') }));
+        return;
       }
+      if (reply.ok) resolve(reply.result);
+      else reject(new ControlError(reply.error.code, reply.error.message, reply.error.nextAction, reply.error.details));
     });
   });
 }
@@ -348,9 +386,22 @@ async function checkProject(run, scope, standalone, staged) {
       writeState(run, 'manifest.json', run.manifest);
     }
     if (scope !== 'control') {
-      const result = standalone ? await sandboxChecks(run) :
-        await rpc(run, { type: 'check', scope }, processTimeout * 8 + 60000);
+      const check = () => standalone ? sandboxChecks(run) :
+        rpc(run, { type: 'check', scope }, processTimeout * 8 + buildLockWait + 60000);
+      const result = scope === 'agent' ? await check() : await withBuildProgress(run, check);
       steps.push(...result.checks);
+      if (!staged) {
+        steps.push(await runCheck({
+          id: 'source-copies-host', scope: 'shared', kind: 'lint', command: process.execPath,
+          args: ['scripts/check-source-copies.mjs'], cwd: project, log: 'source-copies-host.log',
+          nextAction: '清理仓库中的附加 worktree 或副本后重跑检查',
+        }, logDir));
+        steps.push(await runCheck({
+          id: 'source-patches', scope: 'shared', kind: 'lint', command: process.execPath,
+          args: ['scripts/check-source-copies.mjs', '--patches'], cwd: project, log: 'source-patches.log',
+          nextAction: '查看日志并合入或核销 test/ 与 externalPatches 中的历史补丁',
+        }, logDir));
+      }
     }
     if (parts.includes('control')) {
       // The control tests create their own sandboxes. The driver uses the same source snapshot on the host.
@@ -363,7 +414,6 @@ async function checkProject(run, scope, standalone, staged) {
           nextAction: '查看控制 CLI 回归的失败用例和断言' }, logDir));
       } finally {
         rmSync(cwd, { recursive: true, force: true });
-        rmSync(buildCache(cwd), { recursive: true, force: true });
       }
     }
   } finally {
@@ -391,12 +441,41 @@ async function checkProject(run, scope, standalone, staged) {
   return result;
 }
 
+function duBytes(path) {
+  if (!existsSync(path)) return 0;
+  const usage = spawnSync('du', ['-sxB1', path], { encoding: 'utf8' });
+  return usage.status === 0 ? Number(usage.stdout.split('\t', 1)[0]) : 0;
+}
+
+// Packaging leftovers and ad hoc upgrade backups filled the disk several times. Report them
+// with the free space so an agent can clean up before it builds again.
+const lowDiskBytes = 20 * 1024 ** 3;
+function diskReport(root = project) {
+  const { bavail, bsize } = statfsSync(root);
+  const dist = join(root, 'dist');
+  const backups = join(dataDirectory(), 'backups');
+  const entries = path => existsSync(path) ? readdirSync(path).sort() : [];
+  const report = {
+    freeBytes: bavail * bsize,
+    dist: { path: dist, sizeBytes: duBytes(dist), entries: entries(dist) },
+    backups: { path: backups, sizeBytes: duBytes(backups), entries: entries(backups) },
+  };
+  const actions = [];
+  if (report.dist.entries.length) actions.push('dist/ 有残留：确认交付物已归档到 dist/ 以外后删除');
+  if (report.backups.entries.length) actions.push(`${backups} 有升级备份：确认新版运行正常且用户不需要回退后删除`);
+  if (report.freeBytes < lowDiskBytes) actions.push('可用空间不足 20 GiB：先清理再打包或跑原生场景');
+  return actions.length ? { ...report, nextAction: actions.join('；') } : report;
+}
+
 async function execute(key, flags, positional, run) {
   if (flags['dry-run'] && flags.apply) fail('USAGE', '--dry-run 与 --apply 只能选一个', '先用 --dry-run 预演，再按需要单独使用 --apply');
   if (key === 'env doctor') {
     const { base, ...tools } = doctor();
+    const cache = buildCache();
     // Report a missing tool as null rather than dropping its key.
-    return Object.fromEntries(Object.entries(tools).map(([name, value]) => [name, value ?? null]));
+    return { ...Object.fromEntries(Object.entries(tools).map(([name, value]) => [name, value ?? null])),
+      buildCache: { path: cache, sizeBytes: duBytes(cache), limitBytes: buildCacheLimit },
+      cargoJobs: cargoJobs(), disk: diskReport() };
   }
   if (key === 'env start') {
     const scenario = flags.scenario ?? run.manifest.scenario ?? 'model-settings';
@@ -470,8 +549,9 @@ async function execute(key, flags, positional, run) {
     const shotPrefix = `${target}-${name}-${Date.now()}-${randomBytes(4).toString('hex')}`;
     let result;
     try {
-      result = await rpc(run, { type: 'ui', target, scenario: name, steps: scenario.steps,
-        expect: scenario.expect, apply: flags.apply === true, shotPrefix }, processTimeout + 60000);
+      const runScenario = () => rpc(run, { type: 'ui', target, scenario: name, steps: scenario.steps,
+        expect: scenario.expect, apply: flags.apply === true, shotPrefix }, processTimeout + buildLockWait + 60000);
+      result = target === 'native' ? await withBuildProgress(run, runScenario) : await runScenario();
     } catch (error) {
       recordUi(run, { target, scenario: name, shotPrefix, log: error.details?.log,
         agentLog: error.details?.agentLog, status: 'failed', error: error.code }, scenario);

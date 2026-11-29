@@ -1,13 +1,38 @@
 import type {
-  Action, AgentMessage, Artifact, Assignment, Attention, Bot, Brief, Command, ConnectorStatus,
-  EventPayload, ExecutorSettings, FilePreview, HostMessage, Memory, Message, ModelConfig, Permissions,
-  RemoteQuestion, RemoteRequest, RouteRule, Routine, Settings, Snapshot, Thread, Work,
+  AccountState, Action, AgentMessage, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, Brief, Command, ConnectorStatus,
+  EventPayload, ExecutorSettings, FilePreview, HostInfo, HostMessage, Memory, Message, MigrationJobView, ModelConfig,
+  Permissions, RemoteQuestion, RemoteRequest, RouteRule, Routine, Settings, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
-import { CHAT_ACTIVITIES, MODEL_INPUT_MODES } from "./protocol.ts";
+import {
+  PANEL_TOPICS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES,
+} from "./protocol.ts";
 import { arrayOf, boolean, hasKey, isRecord, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
 
 const strings = arrayOf(string);
+export const panelQuery = shape({ watch: string, topic: oneOf(...PANEL_TOPICS) },
+  { item: string, after: string, next: boolean, close: boolean });
+export const panelResult = shape({ version: string }, { reset: boolean, more: boolean, moreRoutines: boolean, image: string,
+  rows: arrayOf(shape({ id: string, kind: oneOf("work", "memory", "artifact", "routine"), title: string }, { state: string, revision: number })),
+  files: arrayOf(shape({ artifactId: string, name: string, hasFile: boolean })), remove: strings, order: strings, sections: arrayOf(shape({ title: string, rows: strings })) });
+const artRef = shape({ kind: oneOf("artifact"), artifactId: string });
+const imgRef = shape({ kind: oneOf("chatImage"), messageId: string, imageId: string });
+const linkRef = shape({ kind: oneOf("messageLink"), messageId: string, linkKey: string });
+const parentRef: Guard<import("./protocol.ts").PreviewParentSource> = (v): v is import("./protocol.ts").PreviewParentSource => artRef(v) || linkRef(v);
+const msgImgRef = shape({ kind: oneOf("messageImage"), messageId: string, imageKey: string });
+const mdImgRef = shape({ kind: oneOf("markdownImage"), parent: parentRef, imageKey: string });
+export const previewRef = shape({ ownerHostId: string, botId: string, ownerEpoch: number,
+  source: (v): v is import("./protocol.ts").PreviewSource => parentRef(v) || imgRef(v) || msgImgRef(v) || mdImgRef(v) });
+const viewedFile = shape({ content: string, meta: shape({ kind: oneOf("image", "video", "text"), name: string, mime: string,
+  originalBytes: number, bytes: number, version: string, truncated: boolean }, { scaled: boolean }) });
 const mode = oneOf("approval-required", "auto-accept-edits", "auto", "full-access");
+const t3ModelOption: Guard<T3ModelOption> = shape({
+  id: string,
+  value: (value): value is string | boolean => string(value) || boolean(value),
+});
+const t3ModelSelection: Guard<T3ModelSelection> = shape(
+  { instanceId: string, model: string },
+  { options: arrayOf(t3ModelOption) },
+);
 const permissions: Guard<Permissions> = shape({ files: boolean, browser: boolean, confirmPublish: boolean, deleteFiles: boolean });
 const executor: Guard<ExecutorSettings> = shape({
   thinkingLevel: oneOf("off", "minimal", "low", "medium", "high", "xhigh", "max"),
@@ -21,8 +46,47 @@ const modelFields = { name: string, provider: string, model: string, api: string
 const modelExtras = { inputMode: oneOf(...MODEL_INPUT_MODES) };
 const modelConfig: Guard<ModelConfig> = shape({ id: string, ...modelFields, hasApiKey: boolean }, modelExtras);
 const botFields = { threadId: string, shape: string, color: string, instructions: string, modelConfigId: string, folders: strings, workspace: string };
-const botExtras = { pinned: boolean, pinnedAt: number, hidden: boolean, createdAt: number, maxConcurrent: number };
+const botExtras = {
+  pinned: boolean,
+  pinnedAt: number,
+  hidden: boolean,
+  createdAt: number,
+  lastReplyAt: number,
+  maxConcurrent: number,
+  supervisor: boolean,
+  memberBotIds: strings,
+  homeHostId: string,
+  ownerEpoch: number,
+  placement: oneOf(...BOT_PLACEMENTS),
+  migratable: boolean, runningWorkCount: number,
+  ownershipStatus: oneOf(...BOT_OWNERSHIP_STATUSES),
+  detachedFolders: strings,
+};
 const bot: Guard<Bot> = shape({ id: string, name: string, ...botFields }, botExtras);
+const localHost = shape({ hostId: string, label: string, platform: string });
+const accountState: Guard<AccountState> = shape(
+  { loggedIn: boolean, connected: boolean },
+  { coordinatorUrl: string, email: string, accountId: string, reconnecting: boolean, lastError: string },
+);
+const hostInfo: Guard<HostInfo> = shape({
+  hostId: string,
+  label: string,
+  platform: string,
+  online: boolean,
+  transport: oneOf("local", "relay"),
+  lastSeenAt: number,
+  self: boolean,
+  botCount: number,
+}, { snapshotPending: boolean, legacyPeer: boolean });
+const migrationJob: Guard<MigrationJobView> = shape({
+  migrationId: string,
+  botId: string,
+  botName: string,
+  fromHostId: string,
+  toHostId: string,
+  state: oneOf(...MIGRATION_JOB_STATES),
+  updatedAt: number,
+}, { progressBytes: number, totalBytes: number, error: string });
 const thread: Guard<Thread> = shape({
   id: string, kind: oneOf("dm"), members: arrayOf(shape({ kind: oneOf("person", "bot"), id: string })), conversationId: string,
 });
@@ -30,18 +94,18 @@ const chatImage = shape({ id: string, name: string, mimeType: oneOf("image/png",
 const message: Guard<Message> = shape({
   id: string, threadId: string, author: shape({ kind: oneOf("person", "bot", "system"), id: string }),
   kind: oneOf("text", "ask", "result", "notice", "work"), text: string, createdAt: number, requestId: string,
-}, { replyTo: string, workId: string, workTitle: string, attentionId: string, reactions: strings, images: arrayOf(chatImage) });
+}, { replyTo: string, replyText: string, workId: string, workTitle: string, attentionId: string, reactions: strings, images: arrayOf(chatImage) });
 const work: Guard<Work> = shape({
   id: string, ownerBotId: string, threadId: string, title: string, goal: string, criteria: strings, scope: string,
   state: oneOf("open", "ended"), phase: oneOf("queued", "running", "waiting", "review", "done", "failed", "cancelled"),
   revision: number, artifactIds: strings, progress: string, createdAt: number, updatedAt: number, reviewAttempts: number,
   sourceMessageIds: strings, cwd: string,
 }, { outcome: oneOf("done", "failed", "cancelled"), parentWorkId: string, assignmentId: string, botApprovals: strings, t3RequireApproval: boolean,
-  t3Project: shape({ assignee: string, id: string }), context: string });
+  t3Project: shape({ assignee: string, id: string }), t3Model: shape({ assignee: string, selection: t3ModelSelection }), context: string });
 const brief: Guard<Brief> = shape({
   workId: string, botId: string, botName: string, threadId: string, goal: string, criteria: strings, scope: string,
   cwd: string, instructions: string, model: string, provider: string, permissions, connectedFolders: strings, context: string,
-}, { modelConfigId: string, t3RequireApproval: boolean, t3ProjectId: string });
+}, { modelConfigId: string, t3RequireApproval: boolean, t3ProjectId: string, t3ModelSelection });
 const assignment: Guard<Assignment> = shape({
   id: string, workId: string, assignee: string, brief, state: oneOf("pending", "running", "ended"),
   attempt: number, inputIds: strings, createdAt: number,
@@ -66,10 +130,13 @@ const rule: Guard<RouteRule> = shape({
   id: string, botId: string, name: string, match: shape({}, { keywords: strings, directory: string, category: string }),
   assignee: string, askFirst: boolean, enabled: boolean, confirmed: boolean,
 }, { sourceMessageId: string });
+const answeredVia: Guard<AttentionAnswerSource> = (value): value is AttentionAnswerSource =>
+  shape({ kind: oneOf("bot"), messageIds: strings })(value) ||
+  shape({ kind: oneOf("card", "chat", "t3") })(value);
 const attention: Guard<Attention> = shape({
   id: string, botId: string, threadId: string, kind: oneOf("decision", "approval", "external", "rule"),
   question: string, options: strings, state: oneOf("open", "resolved"), createdAt: number,
-}, { workId: string, assignmentId: string, value: string, action, rule, externalUrl: string, remoteRequest, replyPending: boolean });
+}, { workId: string, assignmentId: string, value: string, action, rule, routineDeletion: shape({ id: string, name: string, prompt: string }), externalUrl: string, remoteRequest, replyPending: boolean, answeredVia });
 const routine: Guard<Routine> = shape({ id: string, botId: string, name: string, prompt: string, enabled: boolean, nextRunAt: number },
   { intervalMs: number, lastRunAt: number });
 const memory: Guard<Memory> = shape({ id: string, botId: string, text: string, sourceMessageIds: strings, revision: number });
@@ -79,17 +146,27 @@ const connector: Guard<ConnectorStatus> = shape({
 }, {
   reason: string, tools: number,
   dispatch: shape({ steer: boolean, cancel: boolean, reattach: boolean, permissionRelay: boolean, stream: boolean }),
-  t3: shape({ runtimeMode: mode, approvalAvailable: boolean }, { grantedMode: mode, approvalReason: string, desktopLocal: boolean }),
+  t3: shape({ runtimeMode: mode, approvalAvailable: boolean }, { localPort: string, grantedMode: mode, approvalReason: string, desktopLocal: boolean }),
   remoteT3: shape({ url: string, enabled: boolean, hasApprovalCredential: boolean }),
   mcp: shape({ ...mcpAccessFields, kind: oneOf("http", "stdio"), enabled: boolean, hasCredential: boolean }),
 });
 const chatActivity = oneOf(...CHAT_ACTIVITIES);
+const chatTools = shape({ steps: arrayOf(shape({ name: string, state: oneOf(...CHAT_TOOL_STATES) })) }, { earlier: number });
+const threadHistorySummary = shape({ hasMore: boolean, archivedCount: number }, { oldestMessageId: string });
 const snapshot: Guard<Snapshot> = shape({
   modelConfigs: arrayOf(modelConfig), defaultModelConfigId: string, bots: arrayOf(bot), threads: arrayOf(thread),
   messages: arrayOf(message), works: arrayOf(work), assignments: arrayOf(assignment), attentions: arrayOf(attention),
   artifacts: arrayOf(artifact), rules: arrayOf(rule), routines: arrayOf(routine), memories: arrayOf(memory),
   settings, connectors: arrayOf(connector), sharedFolder: string, typing: recordOf(boolean), errors: recordOf(string),
-}, { chatActivity: recordOf(chatActivity) });
+}, {
+  chatActivity: recordOf(chatActivity),
+  chatTools: recordOf(chatTools),
+  threadHistory: recordOf(threadHistorySummary),
+  localHost,
+  account: accountState,
+  hosts: arrayOf(hostInfo),
+  migrations: arrayOf(migrationJob),
+});
 const textPreview = shape({ kind: oneOf("text"), text: string, truncated: boolean });
 const imagePreview = shape({ kind: oneOf("image"), image: string });
 const file: Guard<FilePreview> = (value): value is FilePreview => textPreview(value) || imagePreview(value);
@@ -108,11 +185,17 @@ const sendExtras = { replyTo: string, workId: string };
 const commandFields = {
   "message.send": shape(sendFields, sendExtras),
   "message.send-images": shape({ ...sendFields, images: arrayOf(shape({ name: string, data: string })) }, sendExtras),
-  "message.image": shape({ messageId: string, imageId: string }),
+  "message.image": shape({ messageId: string, imageId: string }, { delivery: oneOf("data", "file") }),
+  "panel.query": shape({ botId: string, query: panelQuery }),
+  "message.history.close": shape({ threadId: string }),
+  "message.history": shape({ threadId: string }, { beforeMessageId: string, limit: number }),
   "message.open-file": shape({ messageId: string, path: string }),
+  "message.reveal-file": shape({ messageId: string, path: string }),
   "attention.reply": shape({ attentionId: string, value: string }, { answers: recordOf(strings) }),
   "work.cancel": shape({ workId: string }),
   "work.reassign": shape({ workId: string, assignee: string }, { t3ProjectId: string }),
+  "preview.resolve": shape({ ref: previewRef }, { delivery: oneOf("file", "data") }),
+  "preview.release": shape({ readId: string }),
   "artifact.preview": shape({ artifactId: string }),
   "artifact.open": shape({ artifactId: string }),
   "bot.upsert": shape({ bot: shape({ id: string, name: string }, { ...botFields, ...botExtras }) }),
@@ -125,7 +208,7 @@ const commandFields = {
   "model.test": modelQuery,
   "model.default": shape({ modelConfigId: string }),
   "model.delete": shape({ modelConfigId: string }),
-  "connector.t3.configure": shape({}, { token: string, approvalCredential: string, runtimeMode: mode }),
+  "connector.t3.configure": shape({}, { localPort: string, token: string, approvalCredential: string, runtimeMode: mode }),
   "connector.t3.save": shape({ name: string, runtimeMode: mode }, { connectorId: string, url: string, token: string, approvalCredential: string }),
   "connector.t3.connect": shape({ connectorId: string, enabled: boolean }),
   "connector.t3.projects": shape({ connectorId: string }),
@@ -133,20 +216,38 @@ const commandFields = {
   "connector.mcp.connect": shape({ connectorId: string, enabled: boolean }),
   "settings.update": shape({ settings: shape({}, settingFields) }),
   "rule.upsert": shape({ rule }),
-  "routine.upsert": shape({ routine }),
+  "routine.upsert": shape({ routine }, { updateOnly: boolean }),
+  "routine.delete": shape({ botId: string, routineId: string }),
   "memory.upsert": shape({ memory }),
   "memory.delete": shape({ memoryId: string }),
+  "account.login": shape({ coordinatorUrl: string, email: string, password: string }, { inviteCode: string, deviceLabel: string }),
+  "account.logout": shape({}),
+  "host.rename": shape({ label: string }, { hostId: string }),
+  "host.revoke": shape({ hostId: string }),
+  "bot.promote": shape({ botId: string }),
+  "bot.migrate": shape({ botId: string, targetHostId: string }),
+  "bot.migrate.cancel": shape({ migrationId: string }),
+  "bot.reverify": shape({}, { botId: string }),
   sync: shape({}, { threadId: string, afterSeq: number }),
 } satisfies TaggedFields<Command>;
 
 const eventFields = {
   "model.result": shape({ requestId: string, ok: boolean, message: string }, { models: strings }),
-  "connector.t3.project-list": shape({ requestId: string, projects: arrayOf(shape({ id: string, workspaceRoot: string }, { title: string })) }),
+  "connector.t3.project-list": shape({ requestId: string, projects: arrayOf(shape({ id: string, workspaceRoot: string }, { title: string, defaultModelSelection: t3ModelSelection })) }),
+  "preview.ready": shape({ requestId: string, file: viewedFile }),
+  "preview.progress": shape({ requestId: string, received: number, total: number }),
+  "preview.invalidated": shape({ requestId: string, message: string }),
   "artifact.previewed": shape({ requestId: string, file }),
   "message.image.loaded": shape({ requestId: string, file: imagePreview }),
+  "panel.result": shape({ requestId: string, panel: panelResult }),
+  "message.history.loaded": shape({ requestId: string, threadId: string, messages: arrayOf(message), hasMore: boolean },
+    { nextCursor: string, attentions: arrayOf(attention), typing: boolean, chatActivity, chatTools }),
   ready: shape({ version: (value: unknown): value is 2 => value === 2, storage: string }),
   snapshot: shape({ snapshot }),
-  "thread.delta": shape({ threadId: string, messages: arrayOf(message), typing: boolean }, { error: string, chatActivity }),
+  "thread.delta": shape(
+    { threadId: string, messages: arrayOf(message), typing: boolean },
+    { error: string, chatActivity, chatTools, threadHistory: threadHistorySummary, attentions: arrayOf(attention), lastReplyAt: number },
+  ),
   "work.updated": shape({ work }),
   "attention.opened": shape({ attention }),
   "attention.resolved": shape({ attentionId: string }),

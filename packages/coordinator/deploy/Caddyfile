@@ -1,0 +1,11 @@
+# Example Caddy reverse proxy for DeepBot Coordinator (HTTPS + dual-lane WSS)
+# Replace coordinator.example.com with your domain pointed at your host.
+
+coordinator.example.com {
+  encode zstd gzip
+
+  # Control & bulk WebSockets + HTTP coordination API
+  reverse_proxy 127.0.0.1:8787 {
+    flush_interval -1
+  }
+}

@@ -1,10 +1,10 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  closeSync, constants, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync,
+  accessSync, closeSync, constants, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync,
   readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { availableParallelism, homedir, totalmem } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { staleProcessLock } from '../../packages/agent/src/runtime/process-id.ts';
 
@@ -52,6 +52,8 @@ export function createRun(id) {
 
 // Upper bound for one child process in the sandbox (a cold native Cargo build included).
 export const processTimeout = 15 * 60 * 1000;
+// How long a native build waits for another checkout's build to release the shared Cargo cache.
+export const buildLockWait = 5 * 60 * 1000;
 
 // A lock left by a CLI that was killed (Ctrl-C, SIGKILL) names a pid that no longer runs.
 function staleLock(path) {
@@ -88,7 +90,7 @@ export async function withRunLock(run, action) {
 }
 
 const sources = ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', 'rust-toolchain.toml', 'start.sh', '.cargo',
-  'apps/desktop', 'packages/agent', 'vendor/nsh-platform-linux', 'tools/control', '.lint',
+  'apps/desktop', 'apps/mobile', 'packages/agent', 'packages/coordinator/src', 'packages/coordinator/package.json', 'vendor/link_pointer.rs', 'vendor/paste_image.rs', 'vendor/nsh-base', 'vendor/nsh-platform-linux', 'vendor/nsh-platform-macos', 'vendor/nsh-platform-windows', 'tools/control', '.lint',
   'references/features', 'scripts', 'rules/README.md', 'skills/verify/SKILL.md'];
 
 function includeName(name) {
@@ -164,7 +166,7 @@ export function stage(run, uiOnly = false, staged = false) {
   }
   rmSync(temp, { recursive: true, force: true });
   if (!uiOnly) {
-    for (const name of ['node_modules', 'packages/agent/node_modules']) {
+    for (const name of ['node_modules', 'packages/agent/node_modules', 'packages/coordinator/node_modules']) {
       mkdirSync(join(run.dir, 'project', name), { recursive: true });
     }
   }
@@ -187,18 +189,66 @@ export function doctor() {
   const probe = spawnSync(bwrap, [...base, '/usr/bin/true'], { encoding: 'utf8', timeout: 5000 });
   if (probe.status !== 0) throw new ControlError('ISOLATION_UNAVAILABLE', '无法创建独立用户和网络命名空间', '检查本机 Bubblewrap 和用户命名空间策略', { diagnostic: probe.stderr?.trim() });
   const xvfb = process.env.DEEPBOT_VERIFY_XVFB || which('Xvfb');
-  if (xvfb && (!existsSync(xvfb) || !lstatSync(realpathSync(xvfb)).isFile())) {
-    throw new ControlError('DISPLAY_TOOL_INVALID', 'Xvfb 路径不是普通文件', '将 DEEPBOT_VERIFY_XVFB 指向测试机上的 Xvfb 可执行文件');
+  if (xvfb) {
+    try {
+      if (!lstatSync(realpathSync(xvfb)).isFile()) throw new Error();
+      accessSync(xvfb, constants.X_OK);
+    } catch {
+      throw new ControlError('DISPLAY_TOOL_INVALID', 'Xvfb 路径不是可执行文件',
+        '将 DEEPBOT_VERIFY_XVFB 指向测试机上的 Xvfb 可执行文件，再运行 env doctor', { path: xvfb });
+    }
   }
   return { isolation: 'bubblewrap', bwrap, base, nsh: which('nsh'), browser: which('google-chrome') ?? which('chromium'), xvfb };
 }
 
-export function buildCache(directory = project) {
-  return join(store, 'check-target-' + createHash('sha256').update(directory).digest('hex').slice(0, 16));
+// One Cargo cache per user, shared by every checkout and worktree. Inside the sandbox the
+// source always sits at /work/source, so dependencies compiled for one copy are reused by the
+// next. The cache lock then serializes native builds for this user instead of per checkout.
+export function buildCache(root = store) {
+  return join(root, 'cargo-target');
+}
+
+// Leave room for the desktop session and the agents when several rustc jobs peak together.
+export function cargoJobs(memory = totalmem(), cores = availableParallelism()) {
+  return Math.max(1, Math.min(cores, Math.floor(memory / 4 / 1024 ** 3)));
+}
+
+// Cache names bound into any running sandbox. mountinfo shows the path inside its own
+// filesystem, so match on the directory name.
+export function mountedCaches() {
+  const names = new Set();
+  for (const pid of readdirSync('/proc').filter(name => /^\d+$/.test(name))) {
+    let text;
+    try { text = readFileSync(join('/proc', pid, 'mountinfo'), 'utf8'); } catch { continue; }
+    for (const line of text.split('\n')) {
+      const name = line.split(' ', 5)[3]?.match(/\/(check-target-[a-f0-9]{16})$/)?.[1];
+      if (name) names.add(name);
+    }
+  }
+  return names;
+}
+
+// Older CLI versions kept one check-target-* cache per checkout path, so every copy of the
+// repository started a cold build and left its cache behind. Remove the ones no running
+// sandbox still mounts or locks.
+export function pruneLegacyCaches(root = store) {
+  if (!existsSync(root)) return [];
+  const legacy = readdirSync(root).filter(name => /^check-target-[a-f0-9]{16}$/.test(name));
+  if (!legacy.length) return [];
+  const mounted = mountedCaches();
+  const removed = [];
+  for (const name of legacy) {
+    const dir = join(root, name);
+    if (mounted.has(name) || lstatSync(dir).isSymbolicLink()) continue;
+    const result = spawnSync('flock', ['-n', '-E', '75', join(dir, '.deepbot-verify.lock'), 'rm', '-rf', '--', dir]);
+    if (result.status === 0) removed.push(dir);
+  }
+  return removed;
 }
 
 export function launch(run, tools, checkOnly = false) {
   const home = homedir();
+  pruneLegacyCaches();
   const cache = buildCache();
   mkdirSync(cache, { recursive: true, mode: 0o700 });
   const info = lstatSync(cache);
@@ -222,7 +272,7 @@ export function launch(run, tools, checkOnly = false) {
     const path = which(name);
     if (path?.startsWith('/usr/')) args.push('--symlink', path, `/etc/alternatives/${name}`);
   }
-  for (const name of ['node_modules', 'packages/agent/node_modules']) {
+  for (const name of ['node_modules', 'packages/agent/node_modules', 'packages/coordinator/node_modules']) {
     const deps = join(project, name);
     if (!existsSync(deps)) throw new ControlError('DEPENDENCIES_MISSING', '缺少项目的 Node 依赖', '在项目根目录运行 pnpm install，再启动测试');
     bind(deps, join('/project', name));
@@ -247,8 +297,9 @@ export function launch(run, tools, checkOnly = false) {
     XDG_RUNTIME_DIR: '/run/verify', XDG_CACHE_HOME: '/home/verify/.cache', GSETTINGS_BACKEND: 'memory',
     PATH: '/toolbin:/home/verify/.nsh/bin:/rust/bin:/usr/bin:/usr/sbin', CARGO_HOME: '/cargo', CARGO_NET_OFFLINE: 'true',
     CARGO_TARGET_DIR: '/work/target', TMPDIR: '/tmp',
+    // Bounded parallelism and line tables keep rustc memory and the shared cache small.
+    CARGO_BUILD_JOBS: String(cargoJobs()), CARGO_PROFILE_DEV_DEBUG: 'line-tables-only',
     DEEPBOT_DATA_DIR: '/data/agent', DEEPBOT_USE_CODEX_AUTH: '0',
-    DEEPBOT_T3_ENDPOINT: 'http://127.0.0.1:1',
     VERIFY_BROWSER: tools.browser === '/opt/google/chrome/google-chrome' ? tools.browser : '/toolbin/browser',
   };
   for (const [key, value] of Object.entries(env)) args.push('--setenv', key, value);

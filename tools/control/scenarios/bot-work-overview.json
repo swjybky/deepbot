@@ -1,0 +1,32 @@
+{
+  "description": "通过真实侧栏入口检查加号和聊天、排除待验收事项，以及开工后概览原地刷新",
+  "design": ["design/sidebar.md", "design/layout.md", "design/components/button.md"],
+  "steps": [
+    {"wait": "id:bot-xiaocai"},
+    {"press": "id:sidebar-work-overview"},
+    {"wait": "id:work-overview >> text:暂无正在执行的事项"},
+    {"press": "id:sidebar-create"},
+    {"wait": "id:create-bot-name"},
+    {"press": "id:create-bot >> label:关闭"},
+    {"gone": "id:work-overview"},
+    {"type": ["id:composer-input", "DEEPBOT_VERIFY_WORK"]},
+    {"press": "id:composer-send"},
+    {"press": "id:sidebar-work-overview"},
+    {"wait": "text:已发起验证事项"},
+    {"wait": "id:work-overview >> text:暂无正在执行的事项"},
+    {"screenshot": "01-review"},
+    {"press": "id:bot-pill"},
+    {"gone": "id:work-overview"},
+    {"wait": "label:查看事项 验证事项，验收中"},
+    {"press": "id:bot-pill"},
+    {"type": ["id:composer-input", "DEEPBOT_VERIFY_CHAT_ACTIVITY"]},
+    {"press": "id:composer-send"},
+    {"wait": "text:正在思考"},
+    {"press": "id:sidebar-work-overview"},
+    {"wait": "id:work-overview >> text:暂无正在执行的事项"},
+    {"screenshot": "02-chat-only"},
+    {"wait": "id:work-overview-bot-xiaocai >> text:1"},
+    {"wait": "id:work-overview >> text:1 个 Bot"},
+    {"screenshot": "03-running"}
+  ]
+}

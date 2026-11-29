@@ -1,0 +1,26 @@
+{
+  "name": "@deepbot/coordinator",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DeepBot multi-machine coordinator: single-primary SQLite account/device/lease registry and dual-lane E2EE relay",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "src/cli.ts",
+  "scripts": {
+    "start": "node src/cli.ts serve",
+    "provision": "node src/cli.ts provision",
+    "create-invite": "node src/cli.ts create-invite",
+    "package": "node ../../scripts/coordinator/package.mjs",
+    "package:docker": "node ../../scripts/coordinator/package-docker.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "bench:relay": "node tests/perf-benchmark.ts"
+  },
+  "dependencies": {
+    "ws": "8.22.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

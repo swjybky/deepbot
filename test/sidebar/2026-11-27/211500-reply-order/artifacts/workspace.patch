@@ -1,0 +1,715 @@
+diff --git a/apps/desktop/tests/shell.test.tsx b/apps/desktop/tests/shell.test.tsx
+index ea3b402..b8a7740 100644
+--- a/apps/desktop/tests/shell.test.tsx
++++ b/apps/desktop/tests/shell.test.tsx
+@@ -324,17 +324,16 @@ test("sidebar marks bots unread from new bot messages and the menu, and opening
+  expect(JSON.parse(app.storage().readState ?? "{}").marked).toEqual({ xiaocai: true });
+ });
+ 
+-test("sidebar orders unpinned bots by latest activity", async () => {
++test("sidebar keeps newer Bots first when an older Bot opens and the user sends", async () => {
+  const app = await open("../FixtureApp.tsx", desktop);
+  await app.waitFor("id:bot-other");
+  await app.press("id:sidebar-create"); await app.type("id:create-bot-name", "较新的 Bot"); await app.press("id:create-bot-submit");
+  await app.waitFor("text:给 较新的 Bot 发消息");
+  expect(app.texts().indexOf("较新的 Bot")).toBeLessThan(app.texts().indexOf("另一个 Bot"));
+- await app.wait(5);
+  await app.press("id:bot-other"); await app.type("id:composer-input", "最新一条"); await app.submit("id:composer-input");
+  await app.waitFor("text:最新一条");
+  const texts = app.texts();
+- expect(texts.indexOf("另一个 Bot")).toBeLessThan(texts.indexOf("较新的 Bot"));
++ expect(texts.indexOf("较新的 Bot")).toBeLessThan(texts.indexOf("另一个 Bot"));
+ });
+ 
+ test("persists permission and folder commands and shows shared connectors", async () => {
+diff --git a/apps/desktop/tests/sidebar-order.test.tsx b/apps/desktop/tests/sidebar-order.test.tsx
+new file mode 100644
+index 0000000..e261d6d
+--- /dev/null
++++ b/apps/desktop/tests/sidebar-order.test.tsx
+@@ -0,0 +1,95 @@
++import { expect, open, test } from "nsh/test";
++import { emptySnapshot } from "../../../packages/agent/src/defaults";
++import type { Bot, Message } from "../../../packages/agent/src/protocol";
++
++test("sidebar preserves pin order and directory ties for older Bots across message windows", async () => {
++  const app = await open("../FixtureApp.tsx", { platform: "linux", width: 1280, height: 800, host: { params: { manualSync: true } } });
++  await app.waitFor("id:bot-xiaocai");
++  const bot = (id: string, fields: Partial<Bot> = {}): Bot => ({
++    id, name: id, threadId: "dm:" + id, color: "#9EC5A7", shape: "flower",
++    instructions: "", modelConfigId: "default", workspace: "", folders: [], ...fields,
++  });
++  const directory = [bot("later-pin", { pinned: true, pinnedAt: 20 }), bot("first-pin", { pinned: true, pinnedAt: 10 }),
++    bot("z", { createdAt: 5 }), bot("a", { createdAt: 5 }), bot("legacy-z"), bot("legacy-a"),
++    bot("hidden-z", { hidden: true }), bot("hidden-a", { hidden: true })];
++  const refresh = (messages: Message[]) => app.host.send("agent", {
++    type: "snapshot", snapshot: { ...emptySnapshot(), bots: directory, messages },
++  });
++  const history = (id: string): Message => ({
++    id: "latest-" + id, threadId: "dm:" + id, author: { kind: "bot", id }, kind: "text",
++    text: "从历史读取 " + id, createdAt: 100, requestId: "read-" + id,
++  });
++  const checkOrder = () => {
++    const labels = app.texts();
++    const names = directory.map(b => b.name);
++    expect([...new Set(labels.filter(label => names.includes(label)))]).toEqual([
++      "first-pin", "later-pin", "z", "a", "legacy-z", "legacy-a", "hidden-z", "hidden-a",
++    ]);
++  };
++  await refresh([]);
++  await app.press("id:sidebar-hidden-toggle");
++  checkOrder();
++  await refresh([history("legacy-a"), history("hidden-a")]);
++  await app.waitFor("id:bot-legacy-a >> text:从历史读取 legacy-a");
++  checkOrder();
++  await refresh([history("a")]);
++  await app.waitFor("id:bot-a >> text:从历史读取 a");
++  checkOrder();
++});
++
++test("only the owner's reply time moves an unpinned Bot first, keeping pins, the open chat and its draft", async () => {
++  const app = await open("../FixtureApp.tsx", { platform: "linux", width: 1280, height: 800, host: { params: { manualSync: true } } });
++  await app.waitFor("id:bot-xiaocai");
++  const bot = (id: string, fields: Partial<Bot> = {}): Bot => ({
++    id, name: id, threadId: "dm:" + id, color: "#9EC5A7", shape: "flower",
++    instructions: "", modelConfigId: "default", workspace: "", folders: [], ...fields,
++  });
++  const directory = [bot("pin-late", { pinned: true, pinnedAt: 20 }), bot("pin-early", { pinned: true, pinnedAt: 10 }),
++    bot("newest", { createdAt: 30 }), bot("middle", { createdAt: 20 }), bot("quiet", { createdAt: 10, lastReplyAt: 15 }),
++    bot("legacy")];
++  const names = directory.map(b => b.name);
++  const order = () => [...new Set(app.texts().filter(label => names.includes(label)))];
++  const reply = (id: string, createdAt: number, lastReplyAt?: number) => app.host.send("agent", {
++    type: "thread.delta", threadId: "dm:" + id, typing: false,
++    messages: [{ id: `reply-${id}-${createdAt}`, threadId: "dm:" + id, author: { kind: "bot", id }, kind: "text",
++      text: `回复 ${id} ${createdAt}`, createdAt, requestId: `assistant:${id}:${createdAt}` }],
++    ...(lastReplyAt === undefined ? {} : { lastReplyAt }),
++  });
++  await app.host.send("agent", { type: "snapshot", snapshot: { ...emptySnapshot(), bots: directory, messages: [] } });
++  await app.waitFor("id:bot-newest");
++  expect(order()).toEqual(["pin-early", "pin-late", "newest", "middle", "quiet", "legacy"]);
++  await app.press("id:bot-middle");
++  await app.waitFor("text:给 middle 发消息");
++  await app.type("id:composer-input", "middle 的草稿");
++
++  // An older owner sends no reply time, and a replayed reply carries the time already known.
++  await reply("legacy", 100);
++  await app.waitFor("id:bot-legacy >> text:回复 legacy 100");
++  await reply("quiet", 15, 15);
++  await app.waitFor("id:bot-quiet >> text:回复 quiet 15");
++  expect(order()).toEqual(["pin-early", "pin-late", "newest", "middle", "quiet", "legacy"]);
++
++  await reply("quiet", 40, 40);
++  await app.waitFor("id:bot-quiet >> text:回复 quiet 40");
++  expect(order()).toEqual(["pin-early", "pin-late", "quiet", "newest", "middle", "legacy"]);
++  await app.keyboard.press("x");
++  expect(app.shows("id:bot-pill >> text:middle")).toBe(true);
++  expect(app.value("id:composer-input")).toBe("middle 的草稿x");
++
++  // A reply to a pinned Bot keeps the manual pin order.
++  await reply("pin-late", 50, 50);
++  await reply("newest", 1);
++  await app.waitFor("id:bot-newest >> text:回复 newest 1");
++  expect(order()).toEqual(["pin-early", "pin-late", "quiet", "newest", "middle", "legacy"]);
++
++  // A directory refresh with history messages only restates the owner's times.
++  const refreshed = directory.map(b => b.id === "quiet" ? { ...b, lastReplyAt: 40 } : b.id === "pin-late" ? { ...b, lastReplyAt: 50 } : b);
++  await app.host.send("agent", { type: "snapshot", snapshot: { ...emptySnapshot(), bots: refreshed, messages: [
++    { id: "old-newest", threadId: "dm:newest", author: { kind: "bot", id: "newest" }, kind: "text", text: "旧历史", createdAt: 200, requestId: "old" },
++    { id: "old-middle", threadId: "dm:middle", author: { kind: "bot", id: "middle" }, kind: "text", text: "旧历史", createdAt: 300, requestId: "old-m" },
++  ] } });
++  await app.waitFor("id:bot-newest >> text:旧历史");
++  expect(order()).toEqual(["pin-early", "pin-late", "quiet", "newest", "middle", "legacy"]);
++  await app.keyboard.press("y");
++  expect(app.value("id:composer-input")).toBe("middle 的草稿xy");
++});
+diff --git a/apps/desktop/ui/state/bots.ts b/apps/desktop/ui/state/bots.ts
+index 18199aa..8973d61 100644
+--- a/apps/desktop/ui/state/bots.ts
++++ b/apps/desktop/ui/state/bots.ts
+@@ -221,13 +221,10 @@ export function accountLogin(input: { coordinatorUrl: string; email: string; pas
+ export function accountLogout() { return command({ type: "account.logout" }); }
+ export function hostRename(hostId: string, label: string) { return command({ type: "host.rename", hostId, label }); }
+ export function reverifyBot(botId?: string) { return command({ type: "bot.reverify", ...(botId ? { botId } : {}) }); }
+-/** Sidebar order: pinned (oldest pin first), then the rest by latest activity, hidden Bots folded at the bottom. */
+-const lastActivity = computed(() => {
+-  const times: Record<string, number> = {};
+-  for (const m of runtime().messages) times[m.threadId] = Math.max(times[m.threadId] ?? 0, m.createdAt);
+-  return times;
+-});
+-const byActivity = (a: Bot, b: Bot) => Math.max(b.createdAt ?? 0, lastActivity()[b.threadId ?? ""] ?? 0) - Math.max(a.createdAt ?? 0, lastActivity()[a.threadId ?? ""] ?? 0);
++/** Sidebar order: pinned (oldest pin first), then the rest by the owner's latest Bot reply, hidden Bots folded at the bottom. */
++// A remote message window follows the open chat, so message times loaded for viewing never order the sidebar.
++const activityAt = (bot: Bot) => Math.max(bot.createdAt ?? 0, bot.lastReplyAt ?? 0);
++const byActivity = (a: Bot, b: Bot) => activityAt(b) - activityAt(a);
+ export const pinnedBots = computed(() => bots().filter((b) => b.pinned).sort((a, b) => (a.pinnedAt ?? 0) - (b.pinnedAt ?? 0)));
+ export const otherBots = computed(() => bots().filter((b) => !b.pinned && !b.hidden).sort(byActivity));
+ export const hiddenBots = computed(() => bots().filter((b) => !b.pinned && b.hidden).sort(byActivity));
+diff --git a/apps/desktop/ui/state/runtime.ts b/apps/desktop/ui/state/runtime.ts
+index 15c4868..e639c57 100644
+--- a/apps/desktop/ui/state/runtime.ts
++++ b/apps/desktop/ui/state/runtime.ts
+@@ -111,8 +111,12 @@ function receiveAgentEvent(event: AgentMessage) {
+     const trimmedMessages = threadMsgs.length > window
+       ? [...others, ...threadMsgs.slice(-window)]
+       : mergedMessages;
++    // Only the owner's reply time moves a Bot up. Replayed or older deltas never lower it.
++    const repliedAt = event.lastReplyAt;
++    const replied = repliedAt !== undefined && current.bots.some(b => b.threadId === threadId && (b.lastReplyAt ?? 0) < repliedAt);
+     const nextSnapshot: SnapshotView = {
+       ...current,
++      ...(replied ? { bots: current.bots.map(b => b.threadId === threadId ? { ...b, lastReplyAt: repliedAt } : b) } : {}),
+       messages: trimmedMessages,
+       ...(event.attentions?.length
+         ? { attentions: event.attentions.reduce((all, item) => replace(all, item), [...current.attentions]) }
+diff --git a/apps/desktop/ui/state/types.ts b/apps/desktop/ui/state/types.ts
+index 54b6dc2..f7b09fb 100644
+--- a/apps/desktop/ui/state/types.ts
++++ b/apps/desktop/ui/state/types.ts
+@@ -11,6 +11,8 @@ export interface Bot {
+   pinnedAt?: number;
+   hidden?: boolean;
+   createdAt?: number;
++  /** Set by the owning host when the Bot posts; drives the unpinned sidebar order. */
++  lastReplyAt?: number;
+   supervisor?: boolean;
+   memberBotIds?: readonly string[];
+   threadId?: string;
+diff --git a/design/sidebar.md b/design/sidebar.md
+index b6eafae..f2d6e1d 100644
+--- a/design/sidebar.md
++++ b/design/sidebar.md
+@@ -17,7 +17,7 @@ hover `bg-sidebar-accent/60`，选中 `bg-sidebar-accent`。Bot 列表在 `Scrol
+ 侧栏分三段，顺序由 `state/bots.ts` 的 `pinnedBots / otherBots / hiddenBots` 决定，界面不自己排序：
+ 
+ - **置顶**：列表上方的头像格（`w-24` 卡片，`flex-row flex-wrap justify-center`），按置顶时间先后（`pinnedAt`）。
+-- **普通**：按最近活动倒序（最后一条消息时间，没有消息用 `createdAt`）。
++- **普通**：按 Bot 最近一次回复与创建时间中较新的那个，从新到旧排列，同一时间沿用目录顺序。Bot 真正发出新回复时移到普通区首位，不改变当前选中会话和输入框。点击、历史加载、用户自己发消息和后台刷新都保留行位置。展开的隐藏列表遵循相同顺序。
+ - **已隐藏的 Bot**：列表底部的折叠标题（`sidebar-hidden-toggle`，默认收起），展开后用同样的 `BotRow`。置顶和隐藏互斥。
+ 
+ 三个区域的远端 Bot 名称后紧跟 16pt 弱色电脑图标，长名称可省略，图标保留宽度。本机 Bot 的名称行省去来源标记。图标悬停提示和无障碍标签使用所属电脑的显示名，点击和右键交给所在行。
+diff --git a/packages/agent/src/multihost/manager.ts b/packages/agent/src/multihost/manager.ts
+index e2c4c20..fdac348 100644
+--- a/packages/agent/src/multihost/manager.ts
++++ b/packages/agent/src/multihost/manager.ts
+@@ -2679,8 +2679,11 @@ export class MultiHostManager {
+     if (msg.type !== "snapshot" && msg.type !== "ready") {
+       if (msg.type === "thread.delta" && this.prevLocalSnapshot) {
+         const nextPrev: Snapshot = { ...this.prevLocalSnapshot };
++        const replied = applyReplyTime(nextPrev, msg.threadId, msg.lastReplyAt);
+         applyThreadDeltaToTarget(nextPrev, msg);
+         this.prevLocalSnapshot = nextPrev;
++        // Peers watching another thread learn about the reply from the directory.
++        if (replied) void this.pushPeerViewToOnlinePeers();
+       }
+       if (msg.type === "work.updated" && this.prevLocalSnapshot) {
+         const previous = this.prevLocalSnapshot.works.find(w => w.id === msg.work.id);
+@@ -2709,7 +2712,7 @@ export class MultiHostManager {
+                 b.ownerEpoch ?? 0,
+                 b.ownershipStatus ?? "",
+                 b.migratable ?? false,
+-                b.shape, b.color, b.supervisor, b.hidden, b.pinned, b.pinnedAt,
++                b.shape, b.color, b.supervisor, b.hidden, b.pinned, b.pinnedAt, b.lastReplyAt,
+               ]),
+               running: [...runningCounts(s.works)],
+             })
+@@ -2828,6 +2831,7 @@ export class MultiHostManager {
+       while (pending.messages.size > REMOTE_HISTORY_PAGE_SIZE) pending.messages.delete(pending.messages.keys().next().value!);
+     }
+     const hadMore = view.threadHistory?.[bot.threadId]?.hasMore;
++    applyReplyTime(view, bot.threadId, event.lastReplyAt);
+     applyThreadDeltaToTarget(view, delta);
+     const hasMore = Boolean(hadMore || event.threadHistory?.hasMore || view.messages.length > REMOTE_HISTORY_PAGE_SIZE);
+     view.messages = view.messages.slice(-REMOTE_HISTORY_PAGE_SIZE);
+@@ -3073,6 +3077,15 @@ type ThreadDeltaTarget = {
+   threadHistory?: Record<string, ThreadHistorySummary>;
+ };
+ 
++/** Raises a Bot's reply time from an owner delta. Older or replayed deltas leave it unchanged. */
++function applyReplyTime(target: { bots: Bot[] }, threadId: string, at: number | undefined): boolean {
++  if (at === undefined) return false;
++  const index = target.bots.findIndex((b) => b.threadId === threadId);
++  if (index < 0 || (target.bots[index]!.lastReplyAt ?? 0) >= at) return false;
++  target.bots = target.bots.map((b, i) => (i === index ? { ...b, lastReplyAt: at } : b));
++  return true;
++}
++
+ function mergePeerAttentions(current: readonly Attention[], next: readonly Attention[]): Attention[] {
+   const byId = new Map<string, Attention>();
+   for (const a of current) byId.set(a.id, a);
+@@ -3147,6 +3160,7 @@ function computeSnapshotDeltas(prev: Snapshot | undefined, next: Snapshot, subsc
+     const attChanged =
+       nextAtts.length !== prevAtts.length ||
+       nextAtts.some((a) => prevAttMap.get(a.id) !== JSON.stringify(a));
++    const bot = next.bots.find((b) => b.threadId === thread.id);
+     if (msgChanged || attChanged || prevTyping !== nextTyping || prevAct !== nextAct || prevErr !== nextErr) {
+       const recentMessages = nextMsgs.slice(-10);
+       const recentAttIds = new Set(recentMessages.map((m) => m.attentionId).filter((id): id is string => Boolean(id)));
+@@ -3161,6 +3175,7 @@ function computeSnapshotDeltas(prev: Snapshot | undefined, next: Snapshot, subsc
+         ...(nextAct ? { chatActivity: nextAct } : {}),
+         ...(nextErr ? { error: nextErr } : {}),
+         ...(deltaAttentions.length ? { attentions: deltaAttentions } : {}),
++        ...(bot?.lastReplyAt === undefined ? {} : { lastReplyAt: bot.lastReplyAt }),
+       });
+     }
+   }
+diff --git a/packages/agent/src/multihost/peer-directory.ts b/packages/agent/src/multihost/peer-directory.ts
+index b94e8bf..55b9fdd 100644
+--- a/packages/agent/src/multihost/peer-directory.ts
++++ b/packages/agent/src/multihost/peer-directory.ts
+@@ -19,6 +19,7 @@ export function directoryBot(b: Bot): Bot {
+     ...(b.hidden ? { hidden: true } : {}),
+     ...(b.pinned !== undefined ? { pinned: b.pinned } : {}),
+     ...(b.pinnedAt !== undefined ? { pinnedAt: b.pinnedAt } : {}),
++    ...(b.lastReplyAt !== undefined ? { lastReplyAt: b.lastReplyAt } : {}),
+     ...(b.supervisor !== undefined ? { supervisor: b.supervisor } : {}),
+     ...(b.homeHostId !== undefined ? { homeHostId: b.homeHostId } : {}),
+     ...(b.ownerEpoch !== undefined ? { ownerEpoch: b.ownerEpoch } : {}),
+@@ -39,10 +40,11 @@ export function compactDirectory(view: PeerBotView, requestId: string, messages?
+   const previews = new Map<string, Message>();
+   for (const m of messages ?? []) previews.set(m.threadId, m);
+   return { kind: "directory.page", requestId, canCreate: true, seq: view.seq, label: view.hostLabel,
+-    bots: view.bots.map(({ id, threadId, name, color, shape, createdAt, pinned, pinnedAt, supervisor, ownerEpoch, migratable, runningWorkCount, hidden }) => ({
++    bots: view.bots.map(({ id, threadId, name, color, shape, createdAt, pinned, pinnedAt, lastReplyAt, supervisor, ownerEpoch, migratable, runningWorkCount, hidden }) => ({
+       id, threadId, name, color, shape, ...(hidden ? { hidden } : {}),
+       ...previewEntry(previews.get(threadId)), ...(createdAt !== undefined ? { createdAt } : {}),
+-      ...(pinned !== undefined ? { pinned } : {}), ...(pinnedAt !== undefined ? { pinnedAt } : {}), ...(supervisor ? { supervisor } : {}),
++      ...(pinned !== undefined ? { pinned } : {}), ...(pinnedAt !== undefined ? { pinnedAt } : {}),
++      ...(lastReplyAt !== undefined ? { lastReplyAt } : {}), ...(supervisor ? { supervisor } : {}),
+       ...(ownerEpoch !== undefined ? { ownerEpoch } : {}), ...(migratable ? { migratable } : {}), ...(runningWorkCount ? { runningWorkCount } : {}),
+     })) };
+ }
+diff --git a/packages/agent/src/multihost/types.ts b/packages/agent/src/multihost/types.ts
+index 299f577..883500d 100644
+--- a/packages/agent/src/multihost/types.ts
++++ b/packages/agent/src/multihost/types.ts
+@@ -247,7 +247,7 @@ export type EncryptedEnvelope = {
+   sig: string;
+ };
+ 
+-export type DirectoryEntry = Pick<Bot, "id" | "threadId" | "name" | "color" | "shape" | "createdAt" | "pinned" | "pinnedAt" | "supervisor" | "ownerEpoch" | "migratable" | "runningWorkCount" | "hidden"> & { preview?: { text: string; time: number } };
++export type DirectoryEntry = Pick<Bot, "id" | "threadId" | "name" | "color" | "shape" | "createdAt" | "pinned" | "pinnedAt" | "lastReplyAt" | "supervisor" | "ownerEpoch" | "migratable" | "runningWorkCount" | "hidden"> & { preview?: { text: string; time: number } };
+ export type ControlPacket =
+   | { kind: "directory.page"; requestId: string; seq: number; label: string; bots: DirectoryEntry[]; canCreate?: true }
+   | { kind: "panel.req"; requestId: string; botId: string; epoch: number; query: PanelQuery }
+diff --git a/packages/agent/src/protocol.ts b/packages/agent/src/protocol.ts
+index 0553e64..6b0eaa4 100644
+--- a/packages/agent/src/protocol.ts
++++ b/packages/agent/src/protocol.ts
+@@ -27,6 +27,8 @@ export type Bot = {
+   pinnedAt?: number;
+   hidden?: boolean;
+   createdAt?: number;
++  /** When this Bot last posted in its own thread. Only the owning host sets it; history reads and directory refreshes never change it. */
++  lastReplyAt?: number;
+   supervisor?: boolean;
+   memberBotIds?: string[];
+   instructions: string;
+@@ -501,6 +503,8 @@ export type EventPayload =
+       error?: string;
+       threadHistory?: ThreadHistorySummary;
+       attentions?: Attention[];
++      /** The owner's `Bot.lastReplyAt` for this thread after the commit. Older owners omit it. */
++      lastReplyAt?: number;
+     }
+   | { type: "work.updated"; work: Work }
+   | { type: "attention.opened"; attention: Attention }
+diff --git a/packages/agent/src/runtime/app.ts b/packages/agent/src/runtime/app.ts
+index 631f758..0401add 100644
+--- a/packages/agent/src/runtime/app.ts
++++ b/packages/agent/src/runtime/app.ts
+@@ -1737,6 +1737,7 @@ export class DeepBotApp {
+           typing,
+           ...(chatActivity ? { chatActivity } : {}),
+           ...(threadHistory ? { threadHistory } : {}),
++          ...(bot.lastReplyAt === undefined ? {} : { lastReplyAt: bot.lastReplyAt }),
+         };
+         const coveredByDelta = this.recordDeltaCommit(seqBefore, draft.seq);
+         if (coveredByDelta) deltaCandidateSeq = draft.seq;
+@@ -1974,6 +1975,8 @@ export class DeepBotApp {
+           const createdAt = old ? old.createdAt : Date.now();
+           if (createdAt === undefined) delete b.createdAt;
+           else b.createdAt = createdAt;
++          if (old?.lastReplyAt === undefined) delete b.lastReplyAt;
++          else b.lastReplyAt = old.lastReplyAt;
+           b.name = b.name.trim();
+           applyBotSupervisor(b, cmd.bot, l.data.bots, new Set(l.knownRemoteBotIds ?? []));
+           if (!Array.isArray(b.folders) || b.folders.some((p) => typeof p !== "string" || !p.trim()))
+@@ -4109,6 +4112,7 @@ export class DeepBotApp {
+             ...(nextActivity ? { chatActivity: nextActivity } : {}),
+             ...(nextError ? { error: nextError } : {}),
+             ...(threadHistory ? { threadHistory } : {}),
++            ...(bot.lastReplyAt === undefined ? {} : { lastReplyAt: bot.lastReplyAt }),
+           };
+           const coveredByDelta = this.recordDeltaCommit(seqBefore, l.seq);
+           if (coveredByDelta) projDeltaCandidateSeq = l.seq;
+@@ -5186,6 +5190,14 @@ function migrateLedger(l: Ledger, workspaceOf: (botId: string) => string) {
+     delete legacy.cwd;
+     delete legacy.enabledExecutors;
+   }
++  // Ledgers from before lastReplyAt: the newest live Bot message is the best local record.
++  for (const bot of data.bots) {
++    if (bot.lastReplyAt !== undefined) continue;
++    let latest: number | undefined;
++    for (const m of data.messages)
++      if (m.threadId === bot.threadId && m.author.kind === "bot") latest = Math.max(latest ?? 0, m.createdAt);
++    if (latest !== undefined) bot.lastReplyAt = latest;
++  }
+   migrateBotSupervisors(data.bots, new Set(l.knownRemoteBotIds ?? []));
+   for (const a of data.assignments) {
+     rename(a);
+diff --git a/packages/agent/src/work/ledger.ts b/packages/agent/src/work/ledger.ts
+index 76e1d3d..b5c8868 100644
+--- a/packages/agent/src/work/ledger.ts
++++ b/packages/agent/src/work/ledger.ts
+@@ -145,6 +145,10 @@ export function addMessage(
+     createdAt: Date.now(),
+   };
+   ledger.data.messages.push(message);
++  if (message.author.kind === "bot") {
++    const bot = ledger.data.bots.find((b) => b.threadId === message.threadId);
++    if (bot) bot.lastReplyAt = Math.max(bot.lastReplyAt ?? 0, message.createdAt);
++  }
+   changed(ledger);
+   return message;
+ }
+diff --git a/packages/agent/test/peer-panel.test.ts b/packages/agent/test/peer-panel.test.ts
+index 5a53ce8..b73f6a3 100644
+--- a/packages/agent/test/peer-panel.test.ts
++++ b/packages/agent/test/peer-panel.test.ts
+@@ -63,3 +63,19 @@ test("negotiated peer directories retain pin state and time when pinning and unp
+     assert.equal(remote.pinnedAt, pin.pinnedAt);
+   }
+ });
++
++test("peer directories carry the owner's reply time and older directories omit it", () => {
++  const bot: Bot = { id: "qa", threadId: "dm:qa", name: "QA", shape: "cloud", color: "#aaa",
++    instructions: "", modelConfigId: "", folders: [], workspace: "", createdAt: 10 };
++  for (const reply of [{ lastReplyAt: 90 }, {}]) {
++    const view = emptyDirectory("owner", "PC", 7, [{ ...bot, ...reply }]);
++    const packet = compactDirectory(view, "qa");
++    assert.ok(packet.kind === "directory.page");
++    const compact = receiveDirectory("owner", expandDirectory("owner", "PC", packet.seq, packet.bots)).bots[0]!;
++    const full = receiveDirectory("owner", view).bots[0]!;
++    for (const remote of [compact, full]) {
++      assert.equal(remote.lastReplyAt, reply.lastReplyAt);
++      assert.equal(remote.createdAt, 10);
++    }
++  }
++});
+diff --git a/packages/agent/tests/multihost.test.ts b/packages/agent/tests/multihost.test.ts
+index 56e6a31..7893ff3 100644
+--- a/packages/agent/tests/multihost.test.ts
++++ b/packages/agent/tests/multihost.test.ts
+@@ -21,6 +21,9 @@ import {
+ } from "../src/multihost/crypto.ts";
+ import { HostIdentityStore, resolveBootDecision, validateCoordinatorUrl } from "../src/multihost/identity.ts";
+ import { MultiHostManager, type AppMultihostBridge } from "../src/multihost/manager.ts";
++import { emptyDirectory } from "../src/multihost/peer-directory.ts";
++import { RelayClient } from "../src/multihost/relay-client.ts";
++import type { ControlPacket } from "../src/multihost/types.ts";
+ import { archiveUnreferencedImages, computeImageChecksums, remappedProjectedEntries } from "../src/multihost/bundle.ts";
+ import { hostGuardFilePath } from "../src/runtime/data-directory.ts";
+ import { DeepBotApp } from "../src/runtime/app.ts";
+@@ -620,3 +623,89 @@ test("peer work deltas use the same owner visibility as a peer snapshot", async
+   }
+   assert.deepEqual(events.flatMap(event => event.type === "work.updated" ? [event.work.id] : []), [], "legacy work bodies stay out of the light directory");
+ });
++
++test("an owner reply pushes the light directory once, and peers never lower a known reply time", async (t) => {
++  const root = mkdtempSync(join(tmpdir(), "deepbot-reply-order-"));
++  const hostGuardEnv = { DEEPBOT_HOST_GUARD_DIR: join(root, "guard") };
++  const { models } = createTestModels();
++  const app = await DeepBotApp.open({
++    dataDir: join(root, "data"), models, provider: "test", modelId: "test-model",
++    hostGuardEnv, multihost: { env: hostGuardEnv }, emit() {},
++  });
++  t.after(async () => {
++    await app.close();
++    rmSync(root, { recursive: true, force: true });
++  });
++  const manager = app.multihost;
++  const sent: { host: string; packet: ControlPacket }[] = [];
++  const identity = new HostIdentityStore(join(root, "data"), hostGuardEnv).ensureIdentity();
++  class FakeRelay extends RelayClient {
++    override get controlConnected() { return true; }
++    override sendControlPacket(host: string, packet: ControlPacket) { sent.push({ host, packet }); }
++  }
++  const relay = new FakeRelay({
++    identity,
++    callbacks: {},
++    credentials: {
++      version: 1, coordinatorUrl: "http://127.0.0.1", accountId: "a", email: "test@example.test",
++      hostId: identity.hostId, deviceId: identity.deviceId, deviceToken: "test-only", loggedInAt: 0,
++    },
++  });
++  t.after(() => relay.close());
++  manager["relay"] = relay;
++  manager["directoryDevices"] = [{ hostId: "viewer", accountId: "a", deviceId: "d", label: "查看端", platform: "linux",
++    signPubKey: "", boxPubKey: "", pubKeyFingerprint: "", online: true, lastSeenAt: 1, createdAt: 1 }];
++  manager["panelPeers"].add("viewer");
++  await app.mutate(l => { l.data.bots.find(b => b.id === "xiaocai")!.lastReplyAt = 500; });
++  const baseSnap = (await app.ledgerSnapshot()).data;
++  manager["prevLocalSnapshot"] = {
++    ...baseSnap,
++    bots: baseSnap.bots.map(b => b.id === "xiaocai" ? { ...b, lastReplyAt: 400 } : b),
++  };
++  const delta = (lastReplyAt?: number) => manager.onLocalAgentEvent({ type: "thread.delta", threadId: "dm:xiaocai", messages: [], typing: false,
++    ...(lastReplyAt === undefined ? {} : { lastReplyAt }), seq: 1 });
++  const pushes = async () => {
++    await new Promise(resolve => setTimeout(resolve, 50));
++    return sent.filter((s): s is { host: string; packet: Extract<ControlPacket, { kind: "directory.page" }> } => s.packet.kind === "directory.page");
++  };
++  delta(500);
++  const first = await pushes();
++  assert.equal(first.length, 1);
++  assert.equal(first[0]!.packet.bots.find(b => b.id === "xiaocai")!.lastReplyAt, 500);
++  for (const replay of [500, 400, undefined]) delta(replay);
++  assert.equal((await pushes()).length, 1, "replayed, older or legacy deltas leave the directory alone");
++
++  manager["peerSubscriptions"].set("viewer", "dm:xiaocai");
++  const snapMsg: Message = {
++    id: "snap-reply-600", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" },
++    kind: "text", text: "快照回复", createdAt: 600, requestId: "snap-reply-600",
++  };
++  manager.onLocalAgentEvent({
++    type: "snapshot",
++    snapshot: {
++      ...baseSnap,
++      bots: baseSnap.bots.map(b => b.id === "xiaocai" ? { ...b, lastReplyAt: 600 } : b),
++      messages: [...baseSnap.messages, snapMsg],
++    },
++    seq: 2,
++  });
++  const snapDeltaPush = sent.find(
++    (s): s is { host: string; packet: Extract<ControlPacket, { kind: "event.push" }> } =>
++      s.packet.kind === "event.push" && s.packet.event.type === "thread.delta" && s.packet.event.messages.some(m => m.id === "snap-reply-600"),
++  );
++  assert.ok(snapDeltaPush);
++  assert.equal(snapDeltaPush.packet.event.type === "thread.delta" ? snapDeltaPush.packet.event.lastReplyAt : undefined, 600);
++  manager["peerSubscriptions"].delete("viewer");
++
++  const peerBot: Bot = {
++    id: "peer-bot", name: "远端助手", threadId: "dm:peer-bot", shape: "flower", color: "#9EC5A7",
++    instructions: "", modelConfigId: "", folders: [], workspace: "", lastReplyAt: 900,
++  };
++  manager["peerViews"].set("owner", emptyDirectory("owner", "所属电脑", 1, [peerBot]));
++  manager["activePeerThreads"].set("owner", "dm:peer-bot");
++  for (const [seq, lastReplyAt] of [[2, 950], [3, 920]] as const) {
++    manager["applyRemoteDeltaEvent"]("owner", { kind: "event.push", fromHostId: "owner", seq,
++      event: { type: "thread.delta", threadId: "dm:peer-bot", messages: [], typing: false, lastReplyAt } });
++  }
++  assert.equal(manager["peerViews"].get("owner")!.bots[0]!.lastReplyAt, 950);
++});
+diff --git a/packages/agent/tests/runtime.test.ts b/packages/agent/tests/runtime.test.ts
+index 18da7c9..0e87d89 100644
+--- a/packages/agent/tests/runtime.test.ts
++++ b/packages/agent/tests/runtime.test.ts
+@@ -3180,3 +3180,30 @@ test("unmarked tool results from an older sidecar still acknowledge saves and pr
+   assert.deepEqual(data.messages.filter(m => m.author.kind === "bot").map(m => m.text), ["记忆已保存", "原有回复"]);
+   assert.equal(data.memories[0]?.text, "旧格式偏好");
+ });
++
++test("the owner records a Bot's latest reply, carries it on deltas, ignores client values and backfills old ledgers",async()=>{
++ const f=await fixture({persistent:true});let app=f.app;try{
++  const bot=async()=>(await app.ledger()).data.bots.find(b=>b.id==="xiaocai")!;
++  const latestReply=async()=>Math.max(...(await app.ledger()).data.messages.filter(m=>m.threadId==="dm:xiaocai"&&m.author.kind==="bot").map(m=>m.createdAt));
++  await send(app,"reply-1","第一句");
++  await eventually(async()=>(await app.ledger()).data.messages.some(m=>m.author.kind==="bot"&&m.text.includes("第一句")),"first reply");
++  const first=await latestReply();
++  assert.equal((await bot()).lastReplyAt,first);
++  assert.ok(f.events.some(e=>e.type==="thread.delta"&&e.lastReplyAt===first&&e.messages.some(m=>m.author.kind==="bot"&&m.text.includes("第一句"))),"the reply delta carries the owner's time");
++  const mark=f.events.length;
++  await send(app,"reply-2","第二句");
++  const userDelta=f.events.slice(mark).find(e=>e.type==="thread.delta"&&e.messages.some(m=>m.author.kind==="person"&&m.text==="第二句"));
++  assert.ok(userDelta&&userDelta.type==="thread.delta");
++  assert.equal(userDelta.lastReplyAt,first,"a user message alone does not count as a reply");
++  await eventually(async()=>(await app.ledger()).data.messages.some(m=>m.author.kind==="bot"&&m.text.includes("第二句")),"second reply");
++  const second=await latestReply();assert.ok(second>=first);
++  await app.command({type:"bot.upsert",requestId:"forge-reply",bot:{id:"xiaocai",name:(await bot()).name,lastReplyAt:1}});
++  assert.equal((await bot()).lastReplyAt,second,"clients cannot set the reply time");
++  await app.command({type:"bot.upsert",requestId:"quiet-new",bot:{id:"quiet",name:"安静"}});
++  assert.equal("lastReplyAt" in (await app.ledger()).data.bots.find(b=>b.id==="quiet")!,false);
++  await app.mutate(l=>{for(const b of l.data.bots)delete b.lastReplyAt;});
++  await app.close();app=await f.open();
++  assert.equal((await bot()).lastReplyAt,second,"older ledgers derive it from stored Bot messages");
++  assert.equal("lastReplyAt" in (await app.ledger()).data.bots.find(b=>b.id==="quiet")!,false);
++ }finally{await app.close();await rm(f.dataDir,{recursive:true,force:true});}
++});
+diff --git a/references/features/multi-machine.md b/references/features/multi-machine.md
+index 6374b96..33b2f0d 100644
+--- a/references/features/multi-machine.md
++++ b/references/features/multi-machine.md
+@@ -76,7 +76,7 @@ pnpm --silent verify ui run account-form-refresh --target native --run "$R"
+ pnpm --silent verify env stop --run "$R"
+ ```
+ 
+-[`peer-directory`](../../tools/control/scenarios/peer-directory.json) 使用独立账本、合成账号及环回协调服务验证设备开关、同编号旧 Bot 与聊天分页。[`multi-machine`](../../tools/control/scenarios/multi-machine.json) 覆盖登录失败反馈。[`account-form-refresh`](../../tools/control/scenarios/account-form-refresh.json) 在后台事项更新后继续向当前焦点键入，同时核对本机名称和协调服务地址。
++[`peer-directory`](../../tools/control/scenarios/peer-directory.json) 使用独立账本、合成账号及环回协调服务验证设备开关、同编号旧 Bot、聊天分页，以及两端 Bot 真实回复后在侧栏上移。[`multi-machine`](../../tools/control/scenarios/multi-machine.json) 覆盖登录失败反馈。[`account-form-refresh`](../../tools/control/scenarios/account-form-refresh.json) 在后台事项更新后继续向当前焦点键入，同时核对本机名称和协调服务地址。
+ 
+ `ComputerSettings` 用登录布尔值控制账号表单与设备列表的挂载。收到同一登录状态的新快照时应原地更新显示。排查焦点回跳时，先用 `nsh test --target linux --trace` 核对输入节点是否被重建，再比对当前焦点和滚动位置。
+ 
+diff --git a/references/features/sidebar.md b/references/features/sidebar.md
+index 1f30238..e201efe 100644
+--- a/references/features/sidebar.md
++++ b/references/features/sidebar.md
+@@ -5,7 +5,7 @@
+ 左侧栏列出所有 Bot，分为三个区域：
+ 
+ - 置顶区：大头像网格；
+-- 普通列表：按最近活动排序；
++- 普通列表：按 Bot 最近一次回复排序；
+ - 「已隐藏的 Bot」：可展开。
+ 
+ 点一个 Bot 就切到它的对话。对 Bot 点右键，弹出系统菜单，可以：
+@@ -51,7 +51,7 @@
+ | 重命名弹窗 | [RenameBotDialog.tsx](../../apps/desktop/ui/features/sidebar/RenameBotDialog.tsx)：`rename-bot`、`rename-bot-name`、`rename-bot-submit` |
+ | 前端状态 | [state/bots.ts](../../apps/desktop/ui/state/bots.ts)：`pinnedBots`、`otherBots`、`hiddenBots` 三个列表及其排序；`setBotPinned`、`setBotHidden`、`renameBot`、`deleteBot` 四个操作。[state/unread.ts](../../apps/desktop/ui/state/unread.ts)：未读状态，存在本机 NSH Storage，不经过后端。[state/ui.ts](../../apps/desktop/ui/state/ui.ts)：`openBot()` |
+ | 后端接口 | 置顶、隐藏、改名都通过 `bot.upsert` 整体更新，带上 `pinned`、`hidden` 或 `name`。删除用 `bot.delete`。两者都在 [runtime/app.ts](../../packages/agent/src/runtime/app.ts) 中处理 |
+-| 数据 | `deepbot.ledger` 文档的 `data.bots[]`，相关字段为 `pinned`、`pinnedAt`、`hidden`、`createdAt`。删除会连带清掉该 Bot 的 `threads`、`messages`、`works`、`assignments`、`artifacts`、`attentions`、`rules`、`routines`、`memories` |
++| 数据 | `deepbot.ledger` 文档的 `data.bots[]`，相关字段为 `pinned`、`pinnedAt`、`hidden`、`createdAt`、`lastReplyAt`。删除会连带清掉该 Bot 的 `threads`、`messages`、`works`、`assignments`、`artifacts`、`attentions`、`rules`、`routines`、`memories` |
+ 
+ ## 4. 用 verify CLI 怎么驱动
+ 
+@@ -93,7 +93,12 @@ pnpm --silent verify env stop --run "$R"   # 用完停止实例。不再需要
+ - **重命名草稿在打开弹窗或切换目标 Bot 时回填。** 后台消息、事项和快照会重新计算 Bot 列表。回填时只跟踪弹窗是否打开和目标 ID，避免刷新列表时用原名覆盖草稿。`input-drafts` 在另一个 Bot 派发事项时核对草稿，随后检查保存、重开和取消。
+ - **拖拽和删除确认框**由 [sidebar-drag.test.tsx](../../apps/desktop/tests/sidebar-drag.test.tsx) 和 [shell.test.tsx](../../apps/desktop/tests/shell.test.tsx) 覆盖。删除后端效果可用上面的 `api call` 验证。
+ - **`bot.upsert` 必须带 `name`**，否则返回「Bot 名称和编号不能为空」。不能同时置顶和隐藏。隐藏时要同时带上 `pinned: false`，前端 `setBotHidden()` 就是这样做的。
+-- **置顶顺序按置顶时间，最早置顶的在前。** 普通列表按创建时间和最后一条消息时间中较新的那个排序。时间戳由后端设置，前端传入的会被忽略。
++- **置顶按置顶时间从早到晚，普通和隐藏列表按 `max(createdAt, lastReplyAt)` 从新到旧。** 时间相同的 Bot 沿用目录顺序，两个时间都缺的旧 Bot 排在后面。
++  - `lastReplyAt` 只由 Bot 所属电脑在 `addMessage` 写入 Bot 发出的消息时更新。客户端在 `bot.upsert` 里带的值会被忽略。
++  - 所属电脑在 `thread.delta.lastReplyAt` 里带上这个值，并经轻量目录发给对端。桌面和对端只接受更大的值，重放或较旧的增量不会让行下移。
++  - 双机查看只缓存当前远端会话的最近消息，侧栏不能用这个窗口里的消息时间排序。打开对话、读回历史、用户发送、草稿和目录刷新都不会改动排序时间。
++  - 旧账本启动时，从账本内保存的 Bot 消息补算一次 `lastReplyAt`。旧版对端不发送这个字段，其 Bot 退回按创建时间排序。
++  - `peer-directory` 原生场景末尾会核对两种情况：本机正在查看本机会话时，远端 Bot 回复后上移；本机正在查看远端历史时，本机 Bot 回复后上移。验证模型收到 `DEEPBOT_VERIFY_LATE_REPLY` 会延迟 4 秒回复，留出切换会话的时间。
+ - **未读状态只存在本机 NSH Storage 里**，不在快照中，`api snapshot` 读不到。原生场景每次都是全新的 Storage。
+ - **删除有三道限制**：
+   - 不加 `--apply` 只预演；
+diff --git a/tools/control/directory-peer.mjs b/tools/control/directory-peer.mjs
+index 4457704..a7b1540 100644
+--- a/tools/control/directory-peer.mjs
++++ b/tools/control/directory-peer.mjs
+@@ -21,7 +21,23 @@ export async function startDirectoryPeer(root) {
+     peer = await DeepBotApp.open({ dataDir: data, models: createDeterministicTestModels('旅行电脑').models,
+       provider: 'test', modelId: 'test-model', hostGuardEnv: env, multihost: { env }, emit() {} });
+     await peer.command({ type: 'bot.upsert', requestId: 'fixture-name', bot: { id: 'xiaocai', name: '旅行电脑的小菜' } });
++    const ordinary = [
++      { id: 'route', name: '行程助手', color: '#D77385' },
++      { id: 'bag', name: '行李助手', color: '#557AC5' },
++      { id: 'map', name: '地图助手', color: '#4A9B7B' },
++    ];
++    for (const bot of ordinary) {
++      await peer.command({ type: 'bot.upsert', requestId: 'fixture-' + bot.id, bot });
++    }
+     await peer.mutate(l => {
++      // These histories postdate all three Bots but predate discovery on the viewing host.
++      const yesterday = Date.now() - 86_400_000;
++      for (const [index, bot] of ordinary.entries()) {
++        const record = l.data.bots.find(b => b.id === bot.id);
++        record.createdAt = yesterday + index;
++        l.data.messages.push({ id: 'last-' + bot.id, threadId: record.threadId, author: { kind: 'bot', id: bot.id },
++          kind: 'text', text: bot.name + '的历史', createdAt: yesterday + 1000 + index, requestId: 'last-' + bot.id });
++      }
+       for (let n = 1; n <= 24; n++) l.data.messages.push({ id: `sample-${n}`, threadId: 'dm:xiaocai',
+         author: { kind: 'person', id: 'me' }, kind: 'text', text: `旅行记录 ${n}`, createdAt: n, requestId: `sample-${n}` });
+     });
+diff --git a/tools/control/scenarios/peer-directory.json b/tools/control/scenarios/peer-directory.json
+index c972c50..4c0be7f 100644
+--- a/tools/control/scenarios/peer-directory.json
++++ b/tools/control/scenarios/peer-directory.json
+@@ -1,5 +1,5 @@
+ {
+-  "description": "两份独立账本与环回协调服务，绑定后查看同编号旧 Bot、按设备显示及远端历史分页",
++  "description": "两份独立账本与环回协调服务，核对远端 Bot 的行序、草稿、置顶、设备开关、历史分页，以及两端 Bot 真实回复后上移",
+   "design": ["design/components/switch.md", "design/sidebar.md", "design/layout.md"],
+   "steps": [
+     {"press":"id:sidebar-account"}, {"press":"id:settings-computer"},
+@@ -10,16 +10,53 @@
+     {"wait":"id:host-show-host-directory-fixture"}, {"screenshot":"device-on"},
+     {"press":"label:关闭设置"}, {"wait":"id:bot-peer/host-directory-fixture/xiaocai"}, {"wait":"id:bot-xiaocai"},
+     {"wait":"id:bot-host-peer/host-directory-fixture/xiaocai"}, {"gone":"id:bot-host-xiaocai"},
++    {"wait":"id:sidebar-list-zone >> role:button >> nth=0 >> text:地图助手"},
++    {"wait":"id:sidebar-list-zone >> role:button >> nth=1 >> text:行李助手"},
++    {"wait":"id:sidebar-list-zone >> role:button >> nth=2 >> text:行程助手"}, {"screenshot":"directory-order"},
++    {"press":"id:bot-peer/host-directory-fixture/route"}, {"wait":"id:message-peer/host-directory-fixture/last-route"},
++    {"wait":"id:bot-pill >> text:行程助手"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=2 >> text:行程助手"},
++    {"type":["id:composer-input","行程草稿"]}, {"screenshot":"route-history"},
++    {"press":"id:bot-peer/host-directory-fixture/bag"}, {"wait":"id:message-peer/host-directory-fixture/last-bag"},
++    {"wait":"id:bot-pill >> text:行李助手"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=1 >> text:行李助手"},
++    {"value":["id:composer-input",""]}, {"type":["id:composer-input","行李草稿"]}, {"screenshot":"bag-history"},
++    {"press":"id:bot-xiaocai"}, {"wait":"id:bot-pill >> text:小菜"}, {"value":["id:composer-input",""]},
++    {"press":"id:bot-peer/host-directory-fixture/route"}, {"wait":"id:message-peer/host-directory-fixture/last-route"},
++    {"value":["id:composer-input","行程草稿"]}, {"screenshot":"route-return"},
++    {"press":"id:bot-peer/host-directory-fixture/bag"}, {"wait":"id:message-peer/host-directory-fixture/last-bag"},
++    {"value":["id:composer-input","行李草稿"]},
++    {"rightClick":"id:bot-peer/host-directory-fixture/bag"}, {"chooseMenuItem":"置顶"},
++    {"wait":"id:sidebar-pinned-zone >> id:bot-peer/host-directory-fixture/bag"},
+     {"press":"id:bot-peer/host-directory-fixture/xiaocai"}, {"wait":"text:旅行记录 24"},
+     {"gone":"id:message-peer/host-directory-fixture/sample-14"}, {"screenshot":"recent"},
+     {"press":"id:chat-load-more"}, {"wait":"id:message-peer/host-directory-fixture/sample-5"},
+     {"gone":"id:message-peer/host-directory-fixture/sample-4"}, {"screenshot":"older"},
+     {"press":"id:chat-load-more"}, {"wait":"id:message-peer/host-directory-fixture/sample-1"}, {"gone":"id:chat-load-more"},
++    {"wait":"id:sidebar-pinned-zone >> id:bot-peer/host-directory-fixture/bag"},
++    {"rightClick":"id:bot-peer/host-directory-fixture/bag"}, {"chooseMenuItem":"取消置顶"},
++    {"wait":"id:sidebar-list-zone >> role:button >> nth=1 >> text:行李助手"},
+     {"type":["id:composer-input","双机验收结束"]}, {"press":"id:composer-send"}, {"wait":"text:双机验收结束"},
+     {"press":"id:sidebar-account"}, {"press":"id:settings-computer"}, {"press":"id:host-show-host-directory-fixture"}, {"screenshot":"device-off"},
+     {"press":"label:关闭设置"}, {"gone":"id:bot-peer/host-directory-fixture/xiaocai"}, {"wait":"id:bot-xiaocai"},
+     {"press":"id:sidebar-account"}, {"press":"id:settings-computer"}, {"press":"id:host-show-host-directory-fixture"},
+-    {"press":"label:关闭设置"}, {"wait":"id:bot-peer/host-directory-fixture/xiaocai"},
+-    {"press":"id:bot-peer/host-directory-fixture/xiaocai"}, {"wait":"text:双机验收结束"}
++    {"press":"label:关闭设置"}, {"wait":"id:sidebar-pinned-zone >> id:bot-peer/host-directory-fixture/xiaocai"},
++    {"wait":"id:sidebar-list-zone >> role:button >> nth=1 >> text:行李助手"},
++    {"press":"id:bot-peer/host-directory-fixture/xiaocai"}, {"wait":"text:双机验收结束"},
++    {"press":"id:bot-peer/host-directory-fixture/route"}, {"wait":"id:message-peer/host-directory-fixture/last-route"}, {"wait":"id:bot-pill >> text:行程助手"},
++    {"clear":"id:composer-input"}, {"type":["id:composer-input","DEEPBOT_VERIFY_LATE_REPLY 行程"]}, {"press":"id:composer-send"},
++    {"wait":"text:DEEPBOT_VERIFY_LATE_REPLY 行程"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=2 >> text:行程助手"},
++    {"press":"id:bot-xiaocai"}, {"wait":"id:bot-pill >> text:小菜"}, {"type":["id:composer-input","本机草稿"]},
++    {"wait":"id:sidebar-list-zone >> role:button >> nth=0 >> text:地图助手"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=2 >> text:行程助手"}, {"screenshot":"remote-reply-pending"},
++    {"wait":"id:sidebar-list-zone >> role:button >> nth=0 >> text:行程助手"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=1 >> text:地图助手"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=2 >> text:行李助手"},
++    {"wait":"id:bot-pill >> text:小菜"}, {"key":"x"}, {"value":["id:composer-input","本机草稿x"]}, {"screenshot":"remote-reply"},
++    {"rightClick":"id:bot-xiaocai"}, {"chooseMenuItem":"取消置顶"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=1 >> text:小菜"},
++    {"clear":"id:composer-input"}, {"type":["id:composer-input","DEEPBOT_VERIFY_LATE_REPLY 本机"]}, {"press":"id:composer-send"},
++    {"wait":"text:DEEPBOT_VERIFY_LATE_REPLY 本机"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=1 >> text:小菜"},
++    {"press":"id:bot-peer/host-directory-fixture/map"}, {"wait":"id:message-peer/host-directory-fixture/last-map"}, {"wait":"id:bot-pill >> text:地图助手"},
++    {"type":["id:composer-input","地图草稿"]}, {"wait":"id:sidebar-list-zone >> role:button >> nth=2 >> text:地图助手"}, {"screenshot":"local-reply-pending"},
++    {"wait":"id:sidebar-list-zone >> role:button >> nth=0 >> text:小菜"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=1 >> text:行程助手"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=2 >> text:地图助手"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=3 >> text:行李助手"},
++    {"wait":"id:bot-pill >> text:地图助手"}, {"key":"y"}, {"value":["id:composer-input","地图草稿y"]}, {"screenshot":"local-reply"},
++    {"rightClick":"id:bot-xiaocai"}, {"chooseMenuItem":"置顶"}, {"wait":"id:sidebar-pinned-zone >> id:bot-xiaocai"}, {"wait":"id:sidebar-list-zone >> role:button >> nth=0 >> text:行程助手"},
++    {"press":"id:bot-peer/host-directory-fixture/xiaocai"}, {"type":["id:composer-input","回复排序验收结束"]}, {"press":"id:composer-send"},
++    {"wait":"text:回复排序验收结束"}, {"screenshot":"reply-order-done"}
+   ]
+ }
+diff --git a/tools/control/worker.mjs b/tools/control/worker.mjs
+index 9fb0a50..adab219 100644
+--- a/tools/control/worker.mjs
++++ b/tools/control/worker.mjs
+@@ -250,7 +250,7 @@ function directoryWindow(desktop, args, env, source, log) {
+   const file = 'directory-window.test.tsx';
+   writeFileSync(join(desktop, file), 'import { open, test } from "nsh/test";\n' +
+     'test("peer directory", async () => { const app = await open("./App.tsx");\n' +
+-    source.replaceAll('timeout: 12000', 'timeout: 90000') + '\n}, 150000);\n');
++    source.replaceAll('timeout: 12000', 'timeout: 90000') + '\n}, 240000);\n');
+   return runProcess('nsh', [...args, file], { cwd: desktop, env, log });
+ }
+ 
+@@ -296,6 +296,8 @@ async function runUi({ target, scenario, steps, expect, apply, shotPrefix }) {
+         { press: 'id:' + peerFixture.remoteBotId }, { type: ['id:composer-input', '来自旅行电脑的问候'] },
+         { press: 'id:composer-send' }, { wait: 'text:来自旅行电脑的问候' }, { screenshot: 'reverse-route' },
+         { press: 'id:bot-xiaocai' }, { wait: 'text:双机验收结束' },
++        // Stay online so the viewer can watch this host's Bots reply.
++        { wait: 'text:回复排序验收结束' },
+       ];
+       const peerScript = stepsSource(peerSteps, shotPrefix);
+       const peerDesktop = join(prepareWorkspace('/work/directory-peer'), 'apps/desktop');
+@@ -472,6 +474,10 @@ function fixtureReply(input) {
+       return { delta: { content: '运行阶段验证结束' }, finish: 'stop', before: 1350, after: 1700 };
+     }
+   }
++  // Leaves time to open another chat before the Bot's reply lands.
++  if (last?.role === 'user' && prompt.includes('DEEPBOT_VERIFY_LATE_REPLY')) {
++    return { delta: { content: 'DEEPBOT_VERIFY_LATE_OK' }, finish: 'stop', before: 4000 };
++  }
+   const delivery = hasTool('work_review') ? deliveryFixture(prompt, last, input.messages) : undefined;
+   const tool = delivery ?? fixtureTools.find(({ keyword, name }) =>
+     last?.role === 'user' && prompt.includes(keyword) && hasTool(name));

@@ -5,7 +5,7 @@ description: 接到 DeepBot 仓库任务时使用，用户说「用 ccs-mode 处
 
 # ccs-mode
 
-1. 默认直接执行。用户明确要求先复述时，用大白话说明目标、影响范围和验收标准。用户要求先确认时，得到同意后再执行。
+1. 默认直接执行。用户明确要求先复述时，用大白话说明目标、影响范围和验收标准。用户要求先确认时，得到同意后再执行。派工书写明范围已由用户确认的，不再向用户确认，有疑问时在汇报里列出假设。
 2. 从[功能地图](../../../references/features/README.md)找受影响的功能，读对应页的入口、协议、可用场景和注意事项。涉及界面时，改动前按 [DESIGN.md](../../../DESIGN.md) 的「按需加载约束」读相关主题。
 3. 按主要目标选一种任务类型，只读取对应剧本。任务中遇到其它类型的问题时，复用对应剧本的步骤。下面标出的路径都以 DeepBot 仓库根目录为起点。
 
@@ -15,10 +15,15 @@ description: 接到 DeepBot 仓库任务时使用，用户说「用 ccs-mode 处
 | 新增功能或改变现有行为 | [.agents/skills/playbooks/feature.md](../playbooks/feature.md) |
 | 查原因、梳理现状或判断优先查什么 | [.agents/skills/playbooks/investigate.md](../playbooks/investigate.md) |
 | 对比几种界面或交互做法 | [.agents/skills/playbooks/prototype.md](../playbooks/prototype.md) |
+| 打包或发布，包括其它任务中的打包环节 | [.agents/skills/playbooks/package.md](../playbooks/package.md) |
 | 用户明确说用指挥模式或领导模式：本对话领导，Codex 执行 | [.agents/skills/playbooks/command.md](../playbooks/command.md) |
 
+   **小改动**不读剧本：只改文案、图标、间距颜色，或删一处入口，不涉及协议、持久化、共享组件和 `tools/control/`。直接改，跑 `pnpm --silent verify check run`，界面改动附一张截图。派工书或用户说明是小任务时也走这条。
+
+   源码只在主工作树修改，不开 worktree，不复制仓库或冻结源码副本。「隔离」只指 verify CLI 的测试实例。并行事项要改同一文件时按顺序做，后做的先读最新文件。`verify check` 的 `source-copies` 会拦截副本。派工书与功能地图写的现有行为冲突时，以功能地图为准，并在汇报里指出冲突。
+
 4. 按[验证技能](../../../skills/verify/SKILL.md)验收，命令用法以 `pnpm --silent verify --help` 为准。一次做一件事，改动保持小而独立。验证行为时要用 verify CLI 在隔离实例里实际跑起来并观察结果，测试结果之外还要提供实际运行证据。界面改动按验证技能实际操作、截图，并对照设计条目看图核对。
-5. **任何改动完成前，必须在最后一次修改后运行 `pnpm --silent verify check`，并全部通过。** 最后给出检查结果和相关证据链接，例如截图、接口 JSON、日志或场景报告。证据缺失时说明缺哪一项和原因。
+5. **除小改动外，任何改动完成前，必须在最后一次修改后运行 `pnpm --silent verify check`，并全部通过。** 最后给出检查结果和相关证据链接，例如截图、接口 JSON、日志或场景报告。证据缺失时说明缺哪一项和原因。
 
 ## 改进剧本
 
@@ -32,6 +37,7 @@ description: 接到 DeepBot 仓库任务时使用，用户说「用 ccs-mode 处
 | 做功能 | 用户要求时复述需求。查功能地图确定影响范围，涉及界面时读 DESIGN.md 相关主题。实现后用 verify CLI 实际操作并截图，回归受影响功能，更新功能地图，再跑 `verify check`。 |
 | 调查 | 先查证再给出建议。记录已知事实和实际查过的数据，例如日志、接口、数据库或 Git 历史。列出几个假设及各自依据，指出优先验证哪一个。 |
 | 原型 | 读 DESIGN.md 相关主题。在同一轮准备两三个方案，用 verify CLI 分别操作、截图和测量。对比优缺点，交用户选择。选定后清理本轮未选中的方案。 |
+| 打包 | 归档并核验交付物。每轮结束前删除本轮在 `dist/` 中的残留，给出清理结果。 |
 | 指挥 | 仅在用户明确点名时使用。领导先查功能地图和设计主题再写任务书。界面任务先给用户看设计稿。任务书写明验收命令和证据格式。领导亲自看截图验收。最后 `verify check` 通过。 |
 
 ## 检验剧本

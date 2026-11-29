@@ -10,14 +10,17 @@
 - 事项并发上限
 - 关联文件夹
 
-配置页还有两个弹窗：
+主管 Bot 在「名字」上方提供成员分组。成员名单和工作要求摘要随快照更新。
 
+- **「管理成员」弹窗**：选择当前主管的成员，一次保存整份名单。
 - **「规矩」弹窗**：按关键词、目录或动作类别，决定事项派给谁（Bot 自己或某个连接器），以及派工前要不要先问你。
 - **「例行」弹窗**：到点让 Bot 自动做一件事，可以只做一次，也可以按间隔重复。
 
 ## 2. 用户路径
 
 1. 点中间头部的 Bot 胶囊（`id:bot-pill`），打开右侧信息栏，再点「配置」标签（`text:配置`，`infoTab = "configuration"`）。
+   - 仅主管显示「主管」分组（`id:supervisor-group`）。点「暂无成员」或「管理成员」（`id:manage-members`）可编辑名单。右键主管的「管理成员」也打开同一弹窗。
+   - 弹窗会回填已保存的名单。勾选后页脚实时显示已选数量，点「保存」生效。取消、关闭、Esc 或点遮罩丢弃草稿并留在当前主管的配置页。
 2. **名字和人设**：直接改输入框（`id:bot-config-name`、`id:bot-config-instructions`）。按回车或让输入框失去焦点时才保存，没有保存按钮。
 3. **模型**：在「模型配置」下拉框（`id:bot-config-model`）里选，选中就立即生效。
 4. **事项并发上限**：在 `id:bot-config-max-concurrent` 输入正整数，按回车或移开焦点保存。新建和未设置的 Bot 默认 10。
@@ -28,24 +31,36 @@
 7. **例行**：在「动态」页点「暂无例行」（`id:routines-empty`）或「管理例行」（`id:routines-manage`），弹出「<名字> · 例行」窗口（`section = "routines"`）。
    - 依次选「重复」、填「等待时间（分钟）」（`id:routine-minutes`）、名称（`id:routine-name`）和任务（`id:routine-prompt`），点「+」（`id:routine-add`）。
    - 已有例行可以暂停或启用，也可以改名称、任务和下次运行时间。时间填写本机时区的 `YYYY-MM-DD HH:mm:ss`，按回车或失焦提交。
+   - 在「即将进行」或「管理例行」中右击单条例行，选「删除」，在系统确认框上点「删除」才会永久删除。`upcoming-routine-<id>` 和 `manage-routine-<id>` 是两个条目的 testID。
+   - 也可在对话中让 Bot 删除它自己的指定例行。Bot 发出审批卡后，用户本人点卡片上的「删除」才生效，仅发送聊天文字「确认」不会删除。
 
 ## 3. 前后端对应
 
-- **覆盖** 界面 `tab:configuration`、`modal:botConfiguration`、`config:rules`、`config:routines`；接口 `rule.upsert`、`routine.upsert`
+- **覆盖** 界面 `tab:configuration`、`modal:botConfiguration`、`modal:supervisorMembers`、`config:rules`、`config:routines`；接口 `rule.upsert`、`routine.upsert`、`routine.delete`
 
 | 层 | 位置 |
 | --- | --- |
 | 配置页 | [BotConfiguration.tsx](../../apps/desktop/ui/features/bot-info/BotConfiguration.tsx)：`BotConfiguration()` 是配置页，`BotConfigurationDialog()` 是规矩和例行的弹窗，testID 为 `bot-configuration-dialog`、`bot-config-rules-editor`、`bot-config-routines-editor`。字段用 [AutoField](../../apps/desktop/ui/components/AutoField.tsx)，在回车或失焦时提交 |
+| 管理成员 | [SupervisorMembersDialog.tsx](../../apps/desktop/ui/features/bot-info/SupervisorMembersDialog.tsx) 使用 `member-dialog`、`member-<botId>`、`member-count` 和 `save-members` |
 | 规矩 | [RuleConfiguration.tsx](../../apps/desktop/ui/features/bot-info/RuleConfiguration.tsx)。派活对象的选项来自 [state/runtime.ts](../../apps/desktop/ui/state/runtime.ts) 的 `assigneeOptions`：Bot 自己，加上所有能派活的连接器 |
 | 例行 | [RoutineConfiguration.tsx](../../apps/desktop/ui/features/bot-info/RoutineConfiguration.tsx)。动态页的入口见 [BotInfoPanel.tsx](../../apps/desktop/ui/features/bot-info/BotInfoPanel.tsx) |
-| 后端接口 | 配置项用 `bot.upsert` 更新，规矩用 `rule.upsert`，例行用 `routine.upsert`。处理逻辑在 [runtime/app.ts](../../packages/agent/src/runtime/app.ts) |
-| 数据 | 都存在 `deepbot.ledger` 文档里，Bot 设置包含 `data.bots[].maxConcurrent`，例行触发后会写入 `lastRunAt` |
+| 后端接口 | 配置项用 `bot.upsert` 更新，规矩用 `rule.upsert`，例行用 `routine.upsert` 和 `routine.delete`（`botId`、`routineId`）。Bot 用 `routine_list` 定位、`routine_delete` 提请确认，用户用 `attention.reply` 处理。处理逻辑在 [runtime/app.ts](../../packages/agent/src/runtime/app.ts) |
+| 数据 | 都存在 `deepbot.ledger` 文档里，Bot 设置包含 `maxConcurrent`、`supervisor` 和 `memberBotIds`，例行触发后会写入 `lastRunAt` |
 | 快照字段 | `snapshot.bots`、`snapshot.rules`、`snapshot.routines`、`snapshot.sharedFolder` |
 
 ## 4. 用 verify CLI 怎么驱动
 
 ```bash
 R=$(pnpm --silent verify env start | node -pe 'JSON.parse(require("fs").readFileSync(0)).runId')
+
+# 原生界面：设置主管、选择和保存成员、跨 Bot 管理、清空名单
+pnpm --silent verify ui run bot-supervisor --target native --run "$R"
+
+# 确认主管关系保存并在重启后读回
+printf '%s' '{"bot":{"id":"verify-member","name":"验证成员"}}' | pnpm --silent verify api call bot.upsert --apply --run "$R"
+printf '%s' '{"bot":{"id":"xiaocai","name":"小菜","supervisor":true,"memberBotIds":["verify-member"]}}' | pnpm --silent verify api call bot.upsert --apply --run "$R"
+pnpm --silent verify env restart --scope all --run "$R"
+pnpm --silent verify api snapshot --run "$R"
 
 # 原生界面：验证两个 Bot 的默认值、输入校验和独立保存
 pnpm --silent verify ui run bot-concurrency --target native --run "$R"
@@ -57,6 +72,9 @@ pnpm --silent verify ui run bot-rules --target native --run "$R"
 # 界面：添加每 60 分钟执行的例行 → 验证焦点 → 校验并修改下次运行时间
 pnpm --silent verify ui run bot-routines --run "$R"
 pnpm --silent verify ui run bot-routines --target native --run "$R"
+
+# 原生界面：两处例行的右键菜单与取消确认
+pnpm --silent verify ui run bot-routine-delete --target native --apply --run "$R"
 
 # 只走后端：改人设（必须带 name），加一条规矩，加一条 5 秒后触发的一次性例行
 printf '%s' '{"bot":{"id":"xiaocai","name":"小菜","instructions":"回答尽量简短"}}' | pnpm --silent verify api call bot.upsert --run "$R"
@@ -79,6 +97,8 @@ pnpm --silent verify env stop --run "$R"   # 用完停止实例。不再需要�
 
 - **名字和人设在回车或失焦时保存。** `bot-rules` 用 `submit` 步骤验证回车保存。
 - **`bot.upsert`** 每次须带 `id` 和 `name`，已有 Bot 的其他字段可按需提交。
+- **主管关系仅一层**。每位成员最多归属一位主管，候选名单排除所有主管及已归属其他主管的普通 Bot。删除成员会同步更新主管名单，删除主管会释放其成员。成员清空后保留主管身份。省略主管字段的更新保留已有关系，旧数据在加载时清理无效关系，重连从快照回填已保存名单。
+- **后台刷新**会更新可选成员和已保存名单。弹窗草稿仅在打开或切换主管时回填，保存失败时可继续编辑。
 - **事项并发按归属 Bot 统计**。同一 Bot 的所有执行器共用其额度。降限后让已启动事项继续，待占用低于新上限再自动补位。升限后待派事项随调度重试放行。容量之外的准入条件见[动态与事项](work.md)。
 - **关联文件夹必须在后端所在的机器上真实存在**。CLI 实例的后端跑在沙箱里，宿主机上的路径（比如 `/home/swj`）在那里不存在，会返回「文件夹不存在：…」。沙箱里能用的路径有 `/data/agent/shared` 和 `/data/agent/bots/<id>/workspace`。
 - **规矩的限制**：
@@ -90,6 +110,7 @@ pnpm --silent verify env stop --run "$R"   # 用完停止实例。不再需要�
   - 名称、任务和时间都要有效，重复间隔至少 1 秒。
   - 一次性例行触发后会自动停用。
   - 例行到点后会让 Bot 开事项。上述一次性例行没有合成触发词，模型替身会回复 `DEEPBOT_VERIFY_OK`。
+- **永久删除**只移除指定例行的调度记录；已经触发的事项和历史不受影响。两个列表随快照更新；编辑旧条目不会重新创建被删除的例行。重连读回删除后的快照，旧数据无需迁移。
 - **`bot-routines` 只能在没有例行的实例上跑。** 场景点的是「暂无例行」（`id:routines-empty`），有了例行之后，入口会变成「管理例行」（`id:routines-manage`），实测第二次运行会失败。要重跑，先 `env stop`，再 `data reset --apply`。`bot-rules` 可以重跑，但每跑一次就多一条同名规矩。
 - **例行的「重复」用 `select` 选择。** `bot-routines` 选择「按此间隔」，再核对行内的「每 60 分钟」。
 - **`text:配置` 用来点信息栏的标签。** 场景里先打开信息栏（`id:bot-info` 出现）再点它，避免和别处含「配置」的文字混淆。

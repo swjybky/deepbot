@@ -39,13 +39,13 @@
 
 ## 左侧栏
 
-自上而下：操作行（搜索、创建新 Bot，`IconButton` outline，右对齐，`px-4 pt-4 pb-2 gap-2`）→ 置顶 Bot 磁贴（96×92，头像 64 + 星标）→
+自上而下：操作行（[运行概览](sidebar.md#顶部操作与运行概览)、创建新 Bot，`IconButton` outline，右对齐，`px-4 pt-4 pb-2 gap-2`）→ 置顶 Bot 磁贴（96×92，头像 64 + 星标）→
 Bot 列表（`Scroll`，行见 [list.md](components/list.md#侧栏-bot-行)）→ 账户行（无顶部分隔线，左边头像 + 名字打开设置，右边"应用与插件"）。
 
 ## 对话区
 
 - 顶部使用 `components/FloatingHeader`：64pt 透明绝对定位浮层，居中 **Bot 胶囊**（h-10，头像 30 + 名字，`shadow-float`，点击开关信息面板）；不占消息区高度、不铺整条背景，滚动消息从胶囊下方经过。浮层空白使用 `pointerEvents: "box-none"`，保留内容交互；子控件保留点击，胶囊可拖动窗口。消息 Scroll 从对话区顶边铺开，内容顶内边距 76pt，仅在起始位置为首条消息让位。
-- 消息列：`w-full min-w-0 max-w-[960px] self-center`，与输入条共用聊天区中线。宽窗多出的空间均分在消息列两侧，窄窗保留外层 `px-6`。用户消息贴列右边，Bot 回复和提问卡片贴列左边。列内使用 `gap-2.5`，消息区 `selectable`（可以跨气泡选择复制）。
+- 消息列：`w-full min-w-0 max-w-[960px] self-center`，与输入条共用聊天区中线。宽窗多出的空间均分在消息列两侧，窄窗保留外层 `px-6`。用户消息贴列右边，Bot 回复和提问卡片贴列左边。列内使用 `gap-2.5`，消息区 `selectable`（可以跨气泡选择复制）。有更早归档历史时，在消息列表上方（`selectable` 容器外）居中放紧凑的 `ghost` 小号「加载更多」按钮（`id:chat-load-more`）；加载中禁用并显示「正在加载更多…」，失败时下方显示弱化/错误提示并提供「重试加载」。前插旧消息后通过外层高度差保持视口和已有选区稳定。
 - 底部输入条：`max-w-[760px]` 居中，见 [input.md](components/input.md#消息输入条)。
 
 ### 回复等待动画
@@ -66,7 +66,11 @@ Bot 列表（`Scroll`，行见 [list.md](components/list.md#侧栏-bot-行)）�
 
 Bot 的文字回复用 `components/MarkdownText`（NSH `TextView`）渲染 Markdown：加粗、列表、标题、引用、代码、表格、链接。纯文字回复须与普通气泡一致：正文 `text-message font-medium text-foreground`，加粗 `**…**` 为 `font-semibold`，单个换行保留为换行（围栏代码除外），不套用文档排版的大标题；标题最大 `text-title`，代码块 `rounded-control border-edge bg-card`。正文里的链接点击后用 `openExternal` 打开。用户消息仍按原样显示纯文本，不解析 Markdown。
 
+Markdown 表格通过 `components/MarkdownTable` 渲染为气泡内的 `rounded-control border-edge bg-card` 卡片：表头行用 `bg-secondary` 与 `border-edge` 底线区分于灰底气泡，正文与表头单元格分别采用 `text-body font-medium` 与 `text-label font-semibold`，保留左/中/右对齐与行内样式及跨段落拖选。列宽规划根据各列自然宽与最短不可断单元在气泡可用宽度内按比例分配（紧凑短列设保守上限，长内容列通过 `minmax(..., fr)` 自适应并随窗口与面板缩放自然换行），避免普通 2–3 列表格右侧裁切或强行横滚；当真正过宽的多列表格或极窄栏位使总最小宽度超出容器时，由外层气泡约束上限并在内层 `<Scroll horizontal>` 启用底部 `pb-2.5` 通道常显的 `bg-ring/70` 横向滚动条。
+
 事项交付和关联到事项的汇报在 Bot 气泡正文上方增加「事项 · 标题」一行。用 `text-caption font-semibold text-muted-foreground`，宽度最多 320px，窄栏随气泡缩小，超出用单行省略。标签来自事项标题，正文仍是复制和引用的内容。
+
+带引用的消息（`replyTo`）在气泡正文上方另起一行显示独立引用摘要条，随消息同侧对齐（用户消息靠右、Bot 消息靠左），与正文保持 `gap-1` 紧凑间距。摘要使用 `rounded-card border-edge bg-secondary px-3 py-1.5` 与 `text-label text-muted-foreground line-clamp-1`，按内容收缩并受 `max-w-[320px]` 与同侧操作按钮预留宽度（`w-8` / `w-[72px]` + `gap-2`）约束，窄栏内自动截断。空白与换行压成单空格，纯图片原消息显示「图片」，找不到原消息时不渲染。摘要仅作展示、不设点击态，并以 `computed` 布尔值加 `<If>` 挂载，后台刷新时保持稳定。
 
 链接不进气泡，显示为链接卡片：330 宽，`rounded-2xl border-edge bg-card`，地球图标 20 + 域名（semibold）+ URL（`text-meta`，单行省略）。
 附在消息上的图片放在同一气泡中，文字跟在图片下方。图片预览宽度随气泡收缩，保持原图比例。加载失败在原位置提供重试。新消息类型的组件放在 `features/chat/` 下。

@@ -181,3 +181,20 @@ test("T3 native screen reference and connection status", async () => {
  await settings.wait(350);
  await shot(settings, "/tmp/deepbot-t3-connection-modes.png");
 });
+
+test("bot-answered card shows source attribution while user-answered card omits it", async () => {
+ const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: { botAnsweredCard: true } } });
+ await app.waitFor("id:attention-t3-bot-answered");
+ await app.waitFor("id:attention-t3-bot-answered-answer");
+ expect(app.shows("id:attention-t3-bot-answered-answer >> text:/对，按这个做/")).toBe(true);
+ expect(app.shows("id:attention-t3-bot-answered >> text:/由 Bot 按你的消息代选/")).toBe(true);
+ expect(app.shows("id:attention-t3-bot-answered-source")).toBe(true);
+ await app.wait(150);
+ await shot(app, "/tmp/deepbot-bot-answered-card.png");
+
+ const plain = await open("../FixtureApp.tsx", desktop);
+ await plain.waitFor("id:attention-q1");
+ await plain.press("id:attention-q1-option-批准");
+ await plain.waitFor("id:attention-q1-answer");
+ expect(plain.shows("id:attention-q1-source")).toBe(false);
+});

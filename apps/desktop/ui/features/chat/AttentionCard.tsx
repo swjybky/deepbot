@@ -8,7 +8,9 @@ export function AttentionCard(props: { attention: Attention }) {
   const lastRequest = signal("");
   const pending = () => !!props.attention.replyPending || requestPending(lastRequest());
   const send = (text: string, answers?: RemoteAnswers) => { if (text.trim() && !pending()) lastRequest.set(respond(props.attention.id, text, answers) ?? ""); };
-  const detail = () => props.attention.action ? [props.attention.remoteRequest?.kind === "approval" ? null : props.attention.action.description, props.attention.action.destination, props.attention.action.path, props.attention.action.content].filter(Boolean).join("\n") : "";
+  const detail = () => props.attention.routineDeletion
+    ? `删除后不再触发，已生成的事项和历史会保留\n任务：${props.attention.routineDeletion.prompt}`
+    : props.attention.action ? [props.attention.remoteRequest?.kind === "approval" ? null : props.attention.action.description, props.attention.action.destination, props.attention.action.path, props.attention.action.content].filter(Boolean).join("\n") : "";
   const label = () => props.attention.kind === "approval" ? "需要你批准" : props.attention.kind === "external" ? "对方在等你" : props.attention.kind === "rule" ? "确认规矩" : "需要你决定";
   const questions = () => props.attention.remoteRequest?.kind === "question" ? props.attention.remoteRequest.questions : undefined;
   const showRemoteQuestions = computed(() => props.attention.state === "open" && !!questions());
@@ -18,10 +20,11 @@ export function AttentionCard(props: { attention: Attention }) {
     <Button label="打开对方页面" size="sm" onPress={() => { void openExternal(props.attention.externalUrl!); }} />
   }><T3ThreadButtons attention={props.attention} /></If> : null;
   const testID = () => `attention-${props.attention.id}`;
+  const answerNote = () => props.attention.state === "resolved" && props.attention.answeredVia?.kind === "bot" ? "由 Bot 按你的消息代选" : undefined;
   return <If when={showRemoteQuestions()} else={
     <ChoiceCard question={props.attention.question} detail={detail()} options={props.attention.options}
-      allowOther={!props.attention.remoteRequest} answer={props.attention.state === "resolved" ? props.attention.value ?? "已处理" : undefined}
-      pending={pending()} onChoose={send} accent={accentColor()} label={label()} testID={testID()}>{link()}</ChoiceCard>
+      allowOther={!props.attention.remoteRequest && !props.attention.routineDeletion} answer={props.attention.state === "resolved" ? props.attention.value ?? "已处理" : undefined}
+      answerNote={answerNote()} pending={pending()} onChoose={send} accent={accentColor()} label={label()} testID={testID()}>{link()}</ChoiceCard>
   }>
     <RemoteQuestionForm questions={questions() ?? []} pending={pending()} onSubmit={answers => send("答复", answers)} testID={testID()} />
   </If>;

@@ -4,6 +4,7 @@ import { View } from "nsh";
 import { connectAgent } from "./state/runtime";
 import { BotInfoPanel } from "./features/bot-info/BotInfoPanel";
 import { BotConfigurationDialog } from "./features/bot-info/BotConfiguration";
+import { SupervisorMembersDialog } from "./features/bot-info/SupervisorMembersDialog";
 import { LibraryPreviewDialog } from "./features/bot-info/LibraryPreviewDialog";
 import { WorkDetailDialog } from "./features/bot-info/WorkDetail";
 import { ChatPane } from "./features/chat/ChatPane";
@@ -29,6 +30,7 @@ export function AppShell() {
       <LibraryPreviewDialog />
       <WorkDetailDialog />
       <BotConfigurationDialog />
+      <SupervisorMembersDialog />
       {modal() === null ? <FeedbackHost /> : null}
     </View>
   );

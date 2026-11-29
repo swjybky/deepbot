@@ -2,7 +2,7 @@ import { signal } from "nsh";
 import { command, runtime } from "./runtime";
 import { readLocalJson, writeLocalJson } from "./local-json";
 import type { ExecutorSettings, Permissions } from "../../../../packages/agent/src/protocol";
-import { boolean, hasKey, oneOf, shape, string } from "../../../../packages/agent/src/wire-values";
+import { arrayOf, boolean, hasKey, oneOf, shape, string } from "../../../../packages/agent/src/wire-values";
 
 /** Local display preferences persist in NSH Storage; execution permissions come from the sidecar. */
 export interface Preferences {
@@ -14,6 +14,7 @@ export interface Preferences {
   hardwareAcceleration: boolean;
   /** 打开对话时展开 Bot 信息 */
   autoOpenInfo: boolean;
+  hiddenPeerDevices: string[];
   autoUpdate: boolean;
   voice: { voice: string; speed: string; language: string };
 }
@@ -35,6 +36,7 @@ const defaults: Preferences = {
   spellCheck: true,
   hardwareAcceleration: false,
   autoOpenInfo: false,
+  hiddenPeerDevices: [],
   autoUpdate: true,
   voice: { voice: "helix", speed: "1x", language: "auto" },
 };
@@ -46,6 +48,7 @@ const savedPreferences = shape({}, {
   spellCheck: boolean,
   hardwareAcceleration: boolean,
   autoOpenInfo: boolean,
+  hiddenPeerDevices: arrayOf(string),
   autoUpdate: boolean,
   voice: shape({ voice: string, speed: string, language: string }),
 });
@@ -62,6 +65,19 @@ void readLocalJson("preferences", savedPreferences).then(saved => {
 export function setPreference<K extends keyof Preferences>(key: K, value: Preferences[K]) {
   preferences.set({ ...preferences(), [key]: value });
   writeLocalJson("preferences", preferences());
+}
+
+function deviceKey(hostId: string) {
+  const account = runtime().account;
+  return JSON.stringify([account?.coordinatorUrl, account?.accountId, hostId]);
+}
+export function showsDeviceBots(hostId: string) {
+  return !preferences().hiddenPeerDevices.includes(deviceKey(hostId));
+}
+export function showDeviceBots(hostId: string, visible: boolean) {
+  const key = deviceKey(hostId);
+  const hidden = preferences().hiddenPeerDevices.filter(id => id !== key);
+  setPreference("hiddenPeerDevices", visible ? hidden : [...hidden, key]);
 }
 
 export function setPermission(id: PermissionId, on: boolean) {

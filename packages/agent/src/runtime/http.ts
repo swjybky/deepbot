@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 
 export function isLoopbackHost(hostname: string): boolean {
-  return ["localhost", "127.0.0.1", "[::1]"].includes(hostname);
+  return hostname === "localhost" || hostname === "[::1]" || (isIP(hostname) === 4 && hostname.startsWith("127."));
 }
 
 export function isPrivateIpHost(hostname: string): boolean {

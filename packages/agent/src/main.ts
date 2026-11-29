@@ -13,7 +13,7 @@ import { createInterface } from "node:readline";
 import { DeepBotApp } from "./runtime/app.ts";
 import { createConfiguredModelRuntime } from "./runtime/model-config.ts";
 import { dataDirectory, prepareDataDirectory } from "./runtime/data-directory.ts";
-import { T3CodeConnector } from "./connectors/t3code.ts";
+import { resolveExplicitT3ConnectorModel, T3CodeConnector } from "./connectors/t3code.ts";
 import { ACPConnector } from "./connectors/acp.ts";
 import { readConnectorsConfig } from "./connectors/config.ts";
 import { CHAT_IMAGE_TOTAL_BYTES, type AgentMessage } from "./protocol.ts";
@@ -54,16 +54,16 @@ async function main() {
   try {
     const runtime = await createConfiguredModelRuntime();
     const config = readConnectorsConfig(dataDir);
-    // Codex model mode defaults T3 to its own codex provider with the same model.
-    const t3Model = config.t3.provider
-      ? { provider: config.t3.provider, model: config.t3.model }
-      : runtime.provider === "openai-codex"
-        ? { provider: "codex", model: runtime.modelId }
-        : {};
+    // Only explicit T3 connector config overrides the target T3 project's default model.
+    const t3Model = resolveExplicitT3ConnectorModel(config.t3);
     app = await DeepBotApp.open({
       dataDir,
       ...runtime,
       emit,
+      pumpMode: process.env.DEEPBOT_PUMP_MODE === "durable" ? "durable" : "memory",
+      storageFailed: (message, seq) => {
+        process.stdout.write(JSON.stringify({ type: "fatal", seq, message }) + "\n", () => process.exit(1));
+      },
       mcp: config.mcp,
       connectors: [
         new T3CodeConnector({
@@ -83,6 +83,47 @@ async function main() {
     };
     process.once("SIGTERM", stop);
     process.once("SIGINT", stop);
+    const readLaneTypes = new Set([
+      "preview.resolve", "panel.query",
+      "message.image",
+      "message.history",
+      "artifact.preview",
+      "artifact.open",
+      "message.open-file",
+      "message.reveal-file",
+    ]);
+    const maxConcurrentReads = 6;
+    const pendingReads: (() => void)[] = [];
+    let activeReads = 0;
+    const acquireRead = () => new Promise<void>((resolve) => {
+      if (activeReads < maxConcurrentReads) {
+        activeReads++;
+        resolve();
+      } else {
+        pendingReads.push(resolve);
+      }
+    });
+    const releaseRead = () => {
+      const next = pendingReads.shift();
+      if (next) next();
+      else activeReads = Math.max(0, activeReads - 1);
+    };
+    let mutationQueue = Promise.resolve();
+    const inFlight = new Set<Promise<void>>();
+    const runCommand = async (raw: unknown) => {
+      try {
+        await app!.command(raw);
+      } catch (error) {
+        emit({
+          type: "error",
+          seq: await app!.sequence(),
+          ...(isRecord(raw) && typeof raw.requestId === "string"
+            ? { requestId: raw.requestId }
+            : {}),
+          message: errorMessage(error),
+        });
+      }
+    };
     for await (const line of lines) {
       if (!line.trim()) continue;
       let raw: unknown;
@@ -93,7 +134,6 @@ async function main() {
         raw = JSON.parse(line);
         if (line.length > commandLimit && (!isRecord(raw) || raw.type !== "message.send-images"))
           throw new Error("命令超过 1 MB");
-        await app.command(raw);
       } catch (error) {
         emit({
           type: "error",
@@ -103,8 +143,22 @@ async function main() {
             : {}),
           message: errorMessage(error),
         });
+        continue;
       }
+      const isRelease = isRecord(raw) && raw.type === "preview.release";
+      const isRead = isRecord(raw) && typeof raw.type === "string" && readLaneTypes.has(raw.type);
+      const task = isRelease
+        ? runCommand(raw)
+        : isRead
+          ? (async () => {
+              await acquireRead();
+              try { await runCommand(raw); } finally { releaseRead(); }
+            })()
+          : (mutationQueue = mutationQueue.then(() => runCommand(raw)));
+      inFlight.add(task);
+      void task.finally(() => inFlight.delete(task));
     }
+    await Promise.allSettled(inFlight);
   } finally {
     await app?.close();
     unlock();

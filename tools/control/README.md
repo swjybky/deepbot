@@ -27,7 +27,7 @@ printf '%s\n' '{"bot":{"id":"verify-bot","name":"验证 Bot"}}' |
 - 浏览器操作还需 NSH、预装 Web runtime 和 Chromium 或 Chrome。原生验证还需 Xvfb、项目指定的 Rust 工具链、Cargo 依赖缓存、GTK、WebKitGTK 和本地字体。`DEEPBOT_VERIFY_XVFB` 可指定隔离测试机上的 Xvfb 可执行文件。
 - CLI 在 `/var/tmp/deepbot-control-<uid>/<runId>/` 建立实例，用独立的网络、PID 和挂载命名空间，只挂载待测源码、工具链、依赖和本轮数据。测试后台使用合成模型，真实模型、T3 和 ACP 验收独立记录。
 - 同一任务继续验收时用 `pnpm --silent verify env start --run <runId>` 复用实例。实例已经就绪且源码一致时沿用进程，源码变化时保留测试数据并重启。
-- 原生场景和独立、关联的桌面检查共用当前工作区的 `check-target-*` Cargo 缓存，构建和运行期间互斥。缓存超过 24 GiB 时在锁内回收。临时源码工作区和原生数据库随场景结束回收。
+- 原生场景和独立、关联的桌面检查共用本机用户的 `cargo-target` Cargo 缓存，该用户的所有工作区、worktree 和仓库副本都用这一份。构建和运行期间互斥，等待进度写入 stderr 和 `build-cache.log`，最多等待 5 分钟，超时返回 `BUILD_CACHE_BUSY`。沙箱内 `CARGO_BUILD_JOBS` 按每 4 GiB 内存一个任务计算，不超过 CPU 数，`CARGO_PROFILE_DEV_DEBUG` 为 `line-tables-only`。缓存超过 24 GiB 时在锁内回收。启动沙箱时删除旧版遗留、且没有沙箱挂载或持锁的 `check-target-*`。临时源码工作区和原生数据库随场景结束回收。
 - 正式桌面仍由 `./start.sh` 启动。CLI 浏览器场景使用 NSH Web 测试驱动和本轮真实 sidecar。原生场景用 `nsh test --target linux` 启动正式 `App.tsx`，在独立 X11 显示和独立数据库中重放。
 - `evidence report` 生成报告时会重新计算工作区指纹。实例启动后代码又有改动时，`status` 为 `stale`。界面场景失败、检查失败或复核不匹配时，报告不会显示通过。
 - 报告按宿主保留当前源码版本的全部场景运行，含同场景的重跑记录。视觉复核按运行顺序汇总全部原生截图。用 `--reference-run` 比较时，两轮复核的宿主和场景顺序须一致。

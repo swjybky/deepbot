@@ -72,6 +72,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{surface::Surface, view::NshView};
 
+#[path = "../../link_pointer.rs"]
+mod link_pointer;
+
 type Press = input::Press<NshView>;
 
 /// A pinch / rotation in progress.
@@ -125,6 +128,8 @@ pub(crate) struct Input {
     mouse_tracked: RefCell<FxHashSet<NodeId>>,
     /// Views that are hovered now.
     hovered: RefCell<Vec<NshView>>,
+    hovered_span: RefCell<Option<link_pointer::Hit>>,
+    span_position: Cell<Option<(f32, f32)>>,
     /// Native gesture values by view.
     gestures: RefCell<FxHashMap<NodeId, (glib::WeakRef<NshView>, GestureValues)>>,
     /// The JS responder blocks native scrolling and pans.
@@ -230,10 +235,39 @@ pub(crate) fn install(surface: &Rc<Surface>) {
         if let Some(surface) = weak.upgrade() {
             // Where the mouse was last: GTK's leave carries no position.
             let (x, y) = surface.input.last.get().unwrap_or_default();
+            surface.input.span_position.set(None);
+            link_pointer::hover(&surface, None, x, y, Default::default(), None);
             set_hovered(&surface, Vec::new(), x, y);
         }
     });
     root.add_controller(motion);
+    // Glyphs can move under a stationary pointer when chat scrolls or reflows.
+    // Re-pick after allocation, on frames GTK already paints.
+    let weak = Rc::downgrade(surface);
+    root.connect_realize(move |root| {
+        if let Some(clock) = root.frame_clock() {
+            let weak = weak.clone();
+            clock.connect_after_paint(move |_| {
+                let Some(surface) = weak.upgrade() else {
+                    return;
+                };
+                let input = &surface.input;
+                let Some((x, y)) = input.span_position.get() else {
+                    return;
+                };
+                let state = input.last_state.get().unwrap_or(gdk::ModifierType::empty());
+                let hit = pick(&surface.root, x, y);
+                link_pointer::hover(
+                    &surface,
+                    hit.as_ref().map(|h| &h.view),
+                    x,
+                    y,
+                    modifiers(state),
+                    pressed_button(&surface, state),
+                );
+            });
+        }
+    });
 }
 
 /// The app stopped: forgets its pointers, hovered views and gestures.
@@ -249,6 +283,8 @@ pub(crate) fn reset(surface: &Surface) {
     input.hover_tracked.borrow_mut().clear();
     input.mouse_tracked.borrow_mut().clear();
     input.hovered.borrow_mut().clear();
+    input.hovered_span.take();
+    input.span_position.set(None);
     input.last_state.set(None);
     input.button.set(None);
     input.gestures.borrow_mut().clear();
@@ -635,12 +671,14 @@ fn context_menu(surface: &Surface, x: f32, y: f32, state: gdk::ModifierType) -> 
     let Some(hit) = pick(&surface.root, x, y) else {
         return false;
     };
+    let span = link_pointer::at(surface, &hit.view, x, y)
+        .filter(|link| link.events.contains(EventKind::ContextMenu));
     for v in chain(&hit.view) {
         let (id, listens, input) = {
             let s = v.state();
             (
-                s.id,
-                s.events.contains(EventKind::ContextMenu),
+                span.map_or(s.id, |link| link.node),
+                span.is_some() || s.events.contains(EventKind::ContextMenu),
                 s.kind == ViewKind::Input,
             )
         };
@@ -1462,12 +1500,24 @@ fn press_in(surface: &Rc<Surface>, press: &mut Press, at: (f32, f32)) {
 /// and it was no long press.
 fn press_out(surface: &Rc<Surface>, press: &mut Press, fire: bool, at: (f32, f32)) {
     for kind in press.press_out(fire) {
-        press_event(surface, press, kind, at);
+        if kind == EventKind::Press {
+            crate::text_input::flush_focused(surface);
+            if let Some(seq) = press_event(surface, press, kind, at) {
+                crate::text_input::mark_focused_boundary(surface, seq);
+            }
+        } else {
+            let _ = press_event(surface, press, kind, at);
+        }
     }
 }
 
 /// Sends `kind` of `press` with the pointer at `(x, y)` (root coordinates).
-fn press_event(surface: &Surface, press: &Press, kind: EventKind, (x, y): (f32, f32)) {
+fn press_event(
+    surface: &Surface,
+    press: &Press,
+    kind: EventKind,
+    (x, y): (f32, f32),
+) -> Option<u64> {
     log::debug!(target: "nsh::input", "{} on {}", kind.prop_name(), press.node);
     let (location_x, location_y) = local(surface, &press.view, x, y);
     let event = nsh_core::PressEvent {
@@ -1476,7 +1526,7 @@ fn press_event(surface: &Surface, press: &Press, kind: EventKind, (x, y): (f32, 
         modifiers: press.modifiers,
         clicks: press.clicks,
     };
-    surface.event(press.node, kind, EventPayload::Press(event));
+    surface.event_seq(press.node, kind, EventPayload::Press(event))
 }
 
 fn cancel_press(surface: &Rc<Surface>, p: &mut Pointer) {
@@ -1824,9 +1874,21 @@ fn wheel_zoom(surface: &Rc<Surface>, x: f32, y: f32, dy: f32) -> bool {
 /// `onMouseEnter` / `onMouseLeave` along the views under it.
 fn hover(surface: &Rc<Surface>, x: f32, y: f32) {
     let input = &surface.input;
-    let views = pick(&surface.root, x, y)
-        .map(|hit| chain(&hit.view))
-        .unwrap_or_default();
+    let hit = pick(&surface.root, x, y);
+    let views = hit.as_ref().map(|hit| chain(&hit.view)).unwrap_or_default();
+    // A scroll can bring a link under a pointer resting between text rows.
+    let may_move_over_link = hit.as_ref().is_some_and(|h| h.view.state().text.is_some())
+        || views.iter().any(|v| v.kind() == ViewKind::Scroll);
+    input.span_position.set(may_move_over_link.then_some((x, y)));
+    let state = input.last_state.get().unwrap_or(gdk::ModifierType::empty());
+    link_pointer::hover(
+        surface,
+        hit.as_ref().map(|h| &h.view),
+        x,
+        y,
+        modifiers(state),
+        pressed_button(surface, state),
+    );
     // Reveal only the scroll thumb under the pointer, including in nested scroll views.
     for v in views.iter().filter(|v| v.kind() == ViewKind::Scroll) {
         let (lx, ly) = local(surface, v, x, y);

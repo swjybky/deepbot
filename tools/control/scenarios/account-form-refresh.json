@@ -1,0 +1,20 @@
+{
+  "description": "用合成后台事项刷新真实 sidecar，验证电脑登录表单的连续键入仍留在本机名称字段",
+  "design": ["design/layout.md", "design/components/dialog.md", "design/components/input.md"],
+  "steps": [
+    {"wait": "id:sidebar-account"},
+    {"type": ["id:composer-input", "DEEPBOT_VERIFY_CHAT_ACTIVITY"]},
+    {"press": "id:composer-send"},
+    {"wait": "text:正在使用工具"},
+    {"press": "id:sidebar-account"},
+    {"press": "id:settings-computer"},
+    {"type": ["id:coord-url-input", "http://127.0.0.1:1"]},
+    {"type": ["id:device-label-input", "fixture-device"]},
+    {"wait": "text:已发起运行阶段验证事项"},
+    {"key": "x"},
+    {"key": "y"},
+    {"screenshot": "01-continued-typing"},
+    {"value": ["id:device-label-input", "fixture-devicexy"]},
+    {"value": ["id:coord-url-input", "http://127.0.0.1:1"]}
+  ]
+}

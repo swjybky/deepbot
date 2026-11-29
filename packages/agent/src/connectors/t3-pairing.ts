@@ -30,18 +30,21 @@ function matchesEnvironment(link: URL, endpoint: URL) {
   if (link.origin === endpoint.origin) return true;
   if (link.protocol !== endpoint.protocol || link.port !== endpoint.port || !isLoopbackHost(endpoint.hostname)) return false;
   const address = link.hostname.replace(/^\[|\]$/g, "");
-  return isLoopbackHost(link.hostname) ||
-    Object.values(networkInterfaces()).some(entries => entries?.some(entry => entry.address === address));
+  if (isLoopbackHost(link.hostname)) {
+    const aliases = ["localhost", "127.0.0.1", "[::1]"];
+    return aliases.includes(link.hostname) && aliases.includes(endpoint.hostname);
+  }
+  return Object.values(networkInterfaces()).some(entries => entries?.some(entry => entry.address === address));
 }
 
-function parseCredential(value: unknown, endpoint: URL, defaultMode: T3RuntimeMode) {
+export function parseT3Credential(value: unknown, endpoint: URL, defaultMode: T3RuntimeMode) {
   const input = typeof value === "string" ? value.trim() : "";
   let pairing = pairingCode(input, defaultMode);
   if (input.includes("://")) {
     const link = URL.parse(input);
     if (!link || !["http:", "https:"].includes(link.protocol) || link.username || link.password || link.pathname.replace(/\/$/, "") !== "/pair")
       throw new Error("请粘贴 T3 Code 的配对链接或配对码");
-    if (!matchesEnvironment(link, endpoint)) throw new Error("配对链接与当前 T3 Code 地址不匹配，请复制此电脑的配对链接");
+    if (!matchesEnvironment(link, endpoint)) throw new Error("配对链接与当前 T3 Code 地址不匹配，请核对主机和端口，或重新复制目标实例的配对链接");
     pairing = pairingCode(new URLSearchParams(link.hash.slice(1)).get("token") ?? "", defaultMode);
     if (!pairing) throw new Error("配对链接缺少有效配对码，请从 T3 Code 重新复制");
   }
@@ -72,7 +75,7 @@ async function post(endpoint: URL, signal: AbortSignal, path: string, body: obje
 /** Redeem T3's short-lived pairing credential for a durable MCP client bearer. */
 export async function resolveT3Credential(value: unknown, endpointUrl: string, signal: AbortSignal, mode: T3RuntimeMode = "full-access"): Promise<string> {
   const endpoint = new URL(endpointUrl);
-  const { input, pairing } = parseCredential(value, endpoint, mode);
+  const { input, pairing } = parseT3Credential(value, endpoint, mode);
   if (!pairing) return input;
 
   const registered = await post(endpoint, signal, "/oauth/mcp/register", { client_name: "DeepBot", redirect_uris: [CALLBACK.href] },
@@ -114,7 +117,7 @@ export async function resolveT3Credential(value: unknown, endpointUrl: string, s
 /** A separately authorized T3 device session for replying to runtime requests. */
 export async function resolveT3ApprovalCredential(value: unknown, endpointUrl: string, signal: AbortSignal): Promise<string> {
   const endpoint = t3ApprovalEndpoint(endpointUrl);
-  const { input, pairing } = parseCredential(value, endpoint, "full-access");
+  const { input, pairing } = parseT3Credential(value, endpoint, "full-access");
   if (!pairing) return input;
   if (!CODE.test(pairing.code)) throw new Error("审批连接需要 T3 Code 的设备配对链接或配对码");
   const token = await post(endpoint, signal, "/oauth/token", new URLSearchParams({

@@ -1,3 +1,6 @@
-# NSH generates the host workspace, so patch its Linux backend here too.
+# Apply the desktop backend patches to NSH-generated host workspaces.
 [patch.crates-io]
+nsh-platform-windows = { path = "vendor/nsh-platform-windows" }
+nsh-base = { path = "vendor/nsh-base" }
+nsh-platform-macos = { path = "vendor/nsh-platform-macos" }
 nsh-platform-linux = { path = "vendor/nsh-platform-linux" }

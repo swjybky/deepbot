@@ -1,13 +1,13 @@
 ---
 name: verify
-description: 用 DeepBot 验证 CLI 证明改动正确。完成任何改动前运行全量 verify check 并全部通过。代码改动另在隔离环境按影响范围操作界面、调后端协议、读日志、取原生截图并生成报告。CLI 不支持的操作先用浏览器工具完成，再提议加进 CLI。
+description: 用 DeepBot 验证 CLI 证明改动正确。除 ccs-mode 定义的小改动外，完成任何改动前运行全量 verify check 并全部通过。代码改动另在隔离环境按影响范围操作界面、调后端协议、读日志、取原生截图并生成报告。CLI 不支持的操作先用浏览器工具完成，再提议加进 CLI。
 ---
 
 # 验证 DeepBot
 
 ## 规则
 
-1. **任何改动完成前，必须在最后一次修改后运行 `pnpm --silent verify check` 并全部通过。** 以退出码 0、`ok: true` 和每项 `status: passed` 为准。失败时按 JSON 的 `nextAction` 和 `logPath` 处理，修完重跑全量检查。
+1. **任何改动完成前，必须在最后一次修改后运行 `pnpm --silent verify check` 并全部通过。** 以退出码 0、`ok: true` 和每项 `status: passed` 为准。失败时按 JSON 的 `nextAction` 和 `logPath` 处理，修完重跑全量检查。[ccs-mode](../../.agents/skills/ccs-mode/SKILL.md) 定义的小改动改跑 `pnpm --silent verify check run`。
 2. 代码改动按影响范围用隔离实例走验收场景，交付时附证据。
    - 界面改动附原生截图，在回复里直接嵌入。
    - 后端或协议改动附接口返回，例如 `api call` 和 `api snapshot` 的 JSON。
@@ -18,19 +18,30 @@ description: 用 DeepBot 验证 CLI 证明改动正确。完成任何改动前�
 ## CLI 是什么
 
 - 入口是 `tools/control/cli.mjs`。在仓库根目录用 `pnpm --silent verify <组> <命令> [参数]` 调用分组命令。全量检查直接用 `pnpm --silent verify check`。`--silent` 让 stdout 保持为单个 JSON 对象。
-- stdout 只输出一个 JSON 对象。成功时为 `{"ok":true,"runId":…,"result":…}`。失败时为 `{"ok":false,"error":{"code","message","nextAction"}}`，按 `nextAction` 处理。
+- stdout 只输出一个 JSON 对象。成功时为 `{"ok":true,"runId":…,"result":…}`。失败时为 `{"ok":false,"error":{"code","message","nextAction"}}`，按 `nextAction` 处理。共享构建锁的等待、每 10 秒的进度和接手消息写到 stderr，也可用 `logs read --source build-cache` 查看；解析 JSON 时不要把 stderr 合并进 stdout。
 - 退出码：0 成功，1 检查或运行失败，2 参数错误，3 环境未就绪或实例被占用。
 - 参数以帮助为准：`pnpm --silent verify --help` 列出全部命令，`pnpm --silent verify <组> <命令> --help` 列出参数、默认值和示例。
 - 同一任务首次用 `env start` 获取 `runId`，后续操作沿用这个 ID。再次执行 `env start --run "$R"` 会加载最新代码并保留测试数据，正在运行且源码相同时直接复用。`verify check --run "$R"` 把检查结果关联到场景报告。
 - 实例目录为 `/var/tmp/deepbot-control-<uid>/<runId>/`，其中 `logs/` 放日志，`screenshots/` 放截图。实例在 Bubblewrap 沙箱里运行，有独立的网络和数据库。后端是真实的 Node sidecar，模型是本地替身，回复固定为 `DEEPBOT_VERIFY_OK`。
-- 同一工作区的原生场景和桌面检查共用一份 Rust 缓存，构建和运行期间持锁。占用超过 24 GiB 时在锁内回收缓存。场景结束后回收临时源码工作区和原生测试数据库，截图和日志用于验收归档。
+- 同一台机器、同一系统用户下，所有工作区、worktree 和仓库副本的原生场景和桌面检查共用一份 Rust 缓存（`cargo-target`），构建和运行期间持同一把锁，同一时间只跑一个构建。沙箱内限制 Cargo 并行数并只保留行号调试信息，`env doctor` 报告缓存占用和并行数。占用超过 24 GiB 时在锁内回收。旧版按路径分开的 `check-target-*` 缓存在没有沙箱使用时自动删除。场景结束后回收临时源码工作区和原生测试数据库，截图和日志用于验收归档。`env doctor` 的 `disk` 报告可用空间、`dist/` 残留和数据目录下的升级备份，带 `nextAction` 时先清理再构建。
 - 测试实例里没有真实模型、T3、ACP 和外网，涉及这些的验收须另行记录。
 
 ## 开始前
 
 1. 在仓库根目录执行 `pnpm install`（只需一次）。
 2. 执行 `pnpm --silent verify env doctor`，确认 `bwrap`、`nsh`、`browser` 和 `xvfb` 都是路径而不是 `null`。
-   - `xvfb` 为空时，原生截图会报 `NATIVE_DISPLAY_MISSING`。解决办法是执行 `sudo apt install xvfb`，或者用 `export DEEPBOT_VERIFY_XVFB=<Xvfb 可执行文件>` 指定，然后重新 `env start` 或执行 `env restart --scope all`。
+   - `ok: true` 不代表所有工具已装齐。`xvfb: null` 不阻止无头浏览器，但原生场景会报 `NATIVE_DISPLAY_MISSING`。可执行 `sudo apt install xvfb`，或设置 `DEEPBOT_VERIFY_XVFB` 指向已有的 Xvfb 可执行文件。
+   - Debian/Ubuntu 没有安装权限、且系统已有运行依赖时，可把本机软件源的包解到临时目录，不必装到系统：
+
+```bash
+D=$(mktemp -d /var/tmp/deepbot-xvfb.XXXXXX)
+(cd "$D" && apt download xvfb && dpkg-deb -x ./xvfb_*.deb ./unpacked)
+export DEEPBOT_VERIFY_XVFB="$D/unpacked/usr/bin/Xvfb"
+ldd "$DEEPBOT_VERIFY_XVFB"   # 如果有 not found，请补齐系统依赖；CLI 只把 Xvfb 二进制挂进沙箱
+pnpm --silent verify env doctor
+```
+
+   确认 `result.xvfb` 是预期路径后启动新实例；已启动的实例需执行 `env restart --scope all` 才会重新挂载。
 3. 查[功能地图](../../references/features/README.md)，找到受影响的功能页，读它的用户路径、CLI 命令和注意事项，见下文[功能地图](#功能地图)。改界面先按 [DESIGN.md](../../DESIGN.md) 的「按需加载约束」读相关主题，看图复核时对照这些条目。
 4. 写下这次要证明的现象，例如「保存后列表显示新名称，后端读回同名」。
 
@@ -105,6 +116,12 @@ pnpm --silent verify env stop --run "$R"
    - `incomplete`：看 `missing` 字段，可能是缺 `checks:ui`、`checks:agent`、`ui:native` 或 `visual-review`。与本次改动无关的缺项（如纯后端改动没有原生图）在交付中写为未验证。
    - `stale`：测试后代码又改过，需要重启实例并重跑。
 8. **收尾**：执行 `env stop`，归档所需截图和日志。确认本轮测试数据用完后，用 `data delete --run "$R"` 预演，核对目标后加 `--apply`。此命令也可按轮清理旧版本遗留的 `work/`，截图和日志会保留。
+
+## 并发回归：原生场景和全量检查
+
+1. 原生线程先按「开始前」检查环境并运行 `env start`，再提交 `pnpm --silent verify ui run model-settings --target native --run "$R"`。检查线程同时提交 `pnpm --silent verify check`，**不传 `--run`**。同一个 `runId` 的命令会先过实例锁，不能用来证明共享构建锁排队。
+2. 两条命令都分开保存 stdout、stderr、退出码和起止时间。出现争用时，等待方应先在 stderr 显示排队、再显示取得锁并继续；没有出现排队消息，只证明两条命令都跑过，不证明发生了争用。不要复制仓库或清缓存来制造并发。
+3. 按各自 `runId` 分开留证。独立全量检查通过也不会填入原生实例的 `evidence report`；`incomplete` 缺 `checks:agent`、`checks:ui` 是预期的。日常需要同轮完整报告时，仍按标准流程串行执行 `check --run`。
 
 ## 常见用法
 
@@ -214,4 +231,4 @@ pnpm --silent verify data reset --apply --run "$R"
 | `FEATURE_MAP_STALE` | 代码里的入口或命令与功能地图不一致。按日志列出的缺项更新 `references/features/`，见[功能地图](#功能地图) |
 | `RUN_ACTIVE` | `data reset` 和 `data delete` 加 `--apply` 前先执行 `env stop` |
 | 报告为 `stale` | 测试后改了代码，重启实例后重跑 |
-| `BUILD_CACHE_BUSY` | 等待同工作区的原生场景或桌面检查结束，然后继续使用当前 runId |
+| `BUILD_CACHE_BUSY` | 等待共享构建锁超过 5 分钟。等占用缓存的命令结束后按原命令重试（原命令有 `--run` 就沿用它）；不要复制仓库另起构建 |

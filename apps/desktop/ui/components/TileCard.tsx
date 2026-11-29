@@ -44,8 +44,8 @@ export function TileGrid(props: {
     <View class="gap-2.5" testID={props.testID}>
       <Each of={tileRows(props.items)} key={row => row[0].id}>{(row, index) =>
         <View class="flex-row gap-2.5" testID={props.testID ? `${props.testID}-row-${index()}` : undefined}>
-          <Each of={row()} key={item => item.id}>{item =>
-            <View class={cell}>{props.renderItem(item().id)}</View>
+          <Each of={row().map(item => item.id)} key={id => id}>{id =>
+            <View class={cell}>{props.renderItem(id())}</View>
           }</Each>
           {row().length === 1 && !row()[0].wide
             ? <View class={cell} testID={props.testID ? `${props.testID}-placeholder` : undefined} />

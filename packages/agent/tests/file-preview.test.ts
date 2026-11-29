@@ -1,0 +1,403 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, mkdir, writeFile, symlink, rm, readFile, readdir, open, chmod } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
+import { DeepBotApp } from "../src/runtime/app.ts";
+import { createDeterministicTestModels } from "../test/multihost-models.ts";
+import { seedPreview } from "../test/preview-fixture.ts";
+import { PreviewReceiver } from "../src/multihost/preview-receiver.ts";
+import { PreviewCache } from "../src/runtime/preview-cache.ts";
+import { checkPreviewMp4 } from "../src/runtime/preview-mp4.ts";
+import { messageLinkPath, markdownImagePath, openPreviewSource } from "../src/runtime/preview-source.ts";
+import { PREVIEW_LIMIT, parseMarkdownImageTarget, previewImageKey, type PreviewMeta, type PreviewRef } from "../src/preview.ts";
+import { CHAT_RECENT_WINDOW, previewLinkKey } from "../src/protocol.ts";
+
+test("only actual Markdown links authorize a message preview, including table cells", async()=>{
+  const path="/工作/报告 copy.md", ref=await previewLinkKey(path);
+  assert.equal(messageLinkPath("| 文件 | 正文 |\n|---|---|\n| [文件](</工作/报告 copy.md:12:3>) | 说明 |",ref),path);
+  assert.equal(messageLinkPath("[副本](/工作/报告%20copy.md)",ref),path);
+  for (const text of [path, "`[不是链接](<"+path+">)`", "```md\n[x](<"+path+">)\n```","    [x](<"+path+">)", "![图](<"+path+">)", "<!-- [x](<"+path+">) -->"]) {
+    assert.throws(()=>messageLinkPath(text,ref),/找不到/);
+  }
+});
+test("checked owner descriptor: UTF-8 boundaries, private image membership, roots, file type & version",async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"preview-local-")),env={DEEPBOT_HOST_GUARD_DIR:join(dir,"guard")};
+  const app=await DeepBotApp.open({dataDir:dir,provider:"test",modelId:"test-model",models:createDeterministicTestModels("local").models,
+    hostGuardEnv:env,multihost:{env}});
+  t.after(async()=>{await app.close(); await rm(dir,{recursive:true,force:true});});
+  const f=await seedPreview(app), ref:PreviewRef={ownerHostId:app.multihost.hostId,botId:f.bot.id,ownerEpoch:f.bot.ownerEpoch??0,source:{kind:"artifact",artifactId:"preview-file-3"}};
+  const images=await createNodePhotonImages(), source=async(ref_:PreviewRef=ref)=>openPreviewSource({ref:ref_,hostId:app.multihost.hostId,dataDir:dir,images,active:()=>true,
+    ledger:()=>app.ledgerSnapshot(),message:(id,thread)=>app.findMessage(id,thread),roots:(b,l)=>app.rootsOf(b,l),assertOwner:b=>app.multihost.assertBotExecutable(b)});
+  await app.mutate(l=>{delete l.data.artifacts.find(a=>a.id==="preview-file-3")!.hash;});
+  const textPath=join(f.cwd,f.artifacts[3]!.name);
+  await writeFile(textPath,Buffer.concat([Buffer.alloc(PREVIEW_LIMIT.text-1,97),Buffer.from("中")]));
+  let file=await source(); assert.ok(file.meta.truncated); assert.equal(file.meta.bytes,PREVIEW_LIMIT.text-1); await file.close();
+  await writeFile(textPath,"\uFEFF"); file=await source(); assert.equal(file.meta.bytes,0); await file.close();
+  await writeFile(textPath,"");file=await source(); assert.equal(file.meta.bytes,0); await file.close();
+  await writeFile(textPath,Buffer.from([0xc0,0xff]));await assert.rejects(source(),/UTF-8/);
+  const external=join(dir,"outside");await mkdir(external);await writeFile(join(external,"note"),"private");
+  const link=join(f.cwd,"linked");await symlink(join(external,"note"),link);
+  await app.mutate(l=>{l.data.artifacts.find(a=>a.id==="preview-file-3")!.path=link;});
+  await assert.rejects(source(),/路径不在/);
+  await app.mutate(l=>{l.data.settings.connectedFolders=[external];});
+  file=await source();
+  await app.mutate(l=>{l.data.settings.connectedFolders=[];});
+  await assert.rejects(file.check(),/路径不在/);await file.close();
+  await assert.rejects(source({...ref,botId:"wrong"}),/授权/);
+  const mp4=join(f.cwd,f.artifacts[1]!.name), videoRef={...ref,source:{kind:"artifact" as const,artifactId:"preview-file-1"}};
+  const fd=await open(mp4,"r+"); await fd.truncate(PREVIEW_LIMIT.video+1); await fd.close();
+  await assert.rejects(source(videoRef),/64 MiB/);
+  await app.mutate(l=>{const a=l.data.artifacts.find(a=>a.id==="preview-file-3")!; a.path=textPath;});
+  const hostile=Buffer.from(f.docs[2]!); hostile.writeUInt32BE(36_000_001,16); await writeFile(textPath,hostile); await assert.rejects(source(),/尺寸/);
+  // An immutable, previously sent chat image is not a workspace file read.
+  const id=createHash("sha256").update(f.docs[2]!).digest("hex");await mkdir(join(dir,"chat-images"),{recursive:true});await writeFile(join(dir,"chat-images",id),f.docs[2]!);
+  await app.mutate(l=>{l.data.settings.permissions.files=false;l.data.messages.find(m=>m.id==="preview-msg")!.images=[{id,mimeType:"image/png",name:"已发送图片"}];});
+  const img=await source({...ref,source:{kind:"chatImage",messageId:"preview-msg",imageId:id}});assert.equal(img.meta.kind,"image");
+  await app.mutate(l=>{delete l.data.messages.find(m=>m.id==="preview-msg")!.images;});
+  await assert.rejects(img.check(),/变化/); await img.close();
+  await assert.rejects(source({...ref,source:{kind:"chatImage",messageId:"absent",imageId:id}}),/消息/);
+  // A real history page, not just the current window or the client's snapshot.
+  await app.mutate(l=>{l.data.settings.permissions.files=true;
+    const m=l.data.messages.find(m=>m.id==="preview-msg")!;
+    for(let n=0;n<=CHAT_RECENT_WINDOW;n++)l.data.messages.push({...m,id:"new-"+n,text:"新消息",createdAt:m.createdAt+n+1});
+  });
+  assert.ok(!(await app.ledgerSnapshot()).data.messages.some(m=>m.id==="preview-msg"));
+  const archived=await source({...ref,source:{kind:"messageLink",messageId:"preview-msg",linkKey:await previewLinkKey(f.href(0))}});
+  assert.equal(archived.meta.mime,"text/markdown");await archived.check();await archived.close();
+});
+test("portable MP4 boundary: trailer index, H.264, AAC-LC, local data references", async t=>{
+  const root=await mkdtemp(join(tmpdir(),"preview-codecs-")); t.after(()=>rm(root,{recursive:true,force:true}));
+  const valid=await readFile(new URL("./fixtures/preview-clock.mp4",import.meta.url));
+  assert.ok(valid.indexOf("mdat")<valid.indexOf("moov"));
+  for(const variant of ["valid","video codec","audio codec","external data reference","missing index","short box"]) {
+    let b=Buffer.from(valid);
+    if(variant==="video codec")b.write("hvc1",b.lastIndexOf("avc1"));
+    if(variant==="audio codec")b.write("ac-3",b.lastIndexOf("mp4a"));
+    if(variant==="external data reference")b.writeUInt32BE(0,b.indexOf("url ")+4);
+    if(variant==="missing index")b=b.subarray(0,b.indexOf("moov")-4);
+    if(variant==="short box")b=b.subarray(0,4);
+    const p=join(root,variant);await writeFile(p,b);const f=await open(p);
+    try {if(variant==="valid")await checkPreviewMp4(f,b.length);else await assert.rejects(checkPreviewMp4(f,b.length));}
+    finally{await f.close();}
+  }
+});
+test("receiver rejects missing meta, invalid receipts, duplicate/unsolicited blocks; no partial cache is delivered",async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"preview-wire-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const ref:PreviewRef={ownerHostId:"owner",botId:"bot",ownerEpoch:1,source:{kind:"artifact",artifactId:"a"}};
+  const meta:PreviewMeta={name:"../remote-path",kind:"text",mime:"text/plain",version:"v",bytes:3,originalBytes:3,truncated:false};
+  const bytes=Buffer.from("abc"),sha256=createHash("sha256").update(bytes).digest("hex"),cache=new PreviewCache(dir);
+  for(const mode of ["late-meta","missing-chunk","duplicate","wrong-sha","success"]) {
+    const id=randomUUID();
+    let credit=-1;
+    const r=new PreviewReceiver("owner",id,{sink:m=>cache.begin(m),progress(){},invalidated(){},
+      send(_,p){if(p.kind==="preview.credit")credit=p.next;}});
+    const task=r.start(ref), rejection=mode==="success"?null:assert.rejects(task);
+    r.chunk("other",id,0,1,bytes);r.chunk("owner","old",0,1,bytes);
+    if(mode==="late-meta") r.chunk("owner",id,0,1,bytes);
+    await r.control("owner",{kind:"preview.meta",requestId:id,meta});
+    if(mode==="missing-chunk") await r.control("owner",{kind:"preview.done",requestId:id,sha256});
+    else if(!r.closed) {
+      assert.equal(credit,0);r.chunk("owner",id,0,1,bytes);
+      if(mode==="duplicate")r.chunk("owner",id,0,1,bytes);
+      if(!r.closed) {
+        for(let n=0;n<50&&Number(credit)!==1;n++)await new Promise(resolve=>setTimeout(resolve,2));
+        await r.control("owner",{kind:"preview.done",requestId:id,sha256:mode==="success"?sha256:"0".repeat(64)});
+      }
+    }
+    if(rejection)await rejection;else assert.equal((await task).content,"abc");r.close();
+  }
+  const cachePath=join(dir,"cache","file-previews");
+  for(let n=0;n<50&&(await readdir(cachePath)).length;n++)await new Promise(resolve=>setTimeout(resolve,2));
+  assert.deepEqual(await readdir(cachePath),[]);
+});
+
+test("parseMarkdownImageTarget and markdownImagePath handle relative, absolute, web, and unsafe schemes", async () => {
+  assert.deepEqual(parseMarkdownImageTarget("screenshots/two-platform.png"), { kind: "file", path: "screenshots/two-platform.png" });
+  assert.deepEqual(parseMarkdownImageTarget("<./dir/中文 截图.png>"), { kind: "file", path: "./dir/中文 截图.png" });
+  assert.deepEqual(parseMarkdownImageTarget("dir/shot%20copy.png"), { kind: "file", path: "dir/shot copy.png" });
+  assert.deepEqual(parseMarkdownImageTarget("/abs/path/img.png"), { kind: "file", path: "/abs/path/img.png" });
+  assert.deepEqual(parseMarkdownImageTarget("C:\\Users\\alice\\img.png"), { kind: "file", path: "C:\\Users\\alice\\img.png" });
+  assert.deepEqual(parseMarkdownImageTarget("file:///tmp/my%20pic.png"), { kind: "file", path: "/tmp/my pic.png" });
+  assert.deepEqual(parseMarkdownImageTarget("file://localhost/tmp/pic.png"), { kind: "file", path: "/tmp/pic.png" });
+  assert.deepEqual(parseMarkdownImageTarget("file:///C:/imgs/pic.png"), { kind: "file", path: "C:/imgs/pic.png" });
+  assert.deepEqual(parseMarkdownImageTarget("https://example.com/a.png?v=1"), { kind: "web", url: "https://example.com/a.png?v=1" });
+  assert.deepEqual(parseMarkdownImageTarget("http://127.0.0.1:8080/a.png"), { kind: "web", url: "http://127.0.0.1:8080/a.png" });
+
+  for (const bad of ["", "  ", "<>", "https://user:pass@example.com/a.png", "file://other-host/share/a.png", "//cdn.example.com/a.png", "javascript:alert(1)", "data:image/png;base64,AAAA", "ftp://example.com/a.png", "a\0b.png"]) {
+    assert.equal(parseMarkdownImageTarget(bad).kind, "invalid", bad);
+  }
+  assert.equal(await previewImageKey("https://example.com/a.png"), "");
+
+  const md = [
+    "![首图](<./dir/中文 截图.png>)",
+    "[![链接图](nested%20shot.png)](https://example.com)",
+    "![引用图][img-ref]",
+    "| 表格 |",
+    "| --- |",
+    "| ![表内图](/abs/table.png) |",
+    "`![行内代码](code.png)`",
+    "```md\n![代码块](fenced.png)\n```",
+    "<!-- ![注释图](comment.png) -->",
+    "",
+    "[img-ref]: ../other/ref.webp",
+  ].join("\n\n");
+
+  for (const expected of ["./dir/中文 截图.png", "nested shot.png", "../other/ref.webp", "/abs/table.png"]) {
+    assert.equal(markdownImagePath(md, await previewImageKey(expected)), expected);
+  }
+  for (const ignored of ["code.png", "fenced.png", "comment.png"]) {
+    const key = await previewImageKey(ignored);
+    assert.throws(() => markdownImagePath(md, key), /找不到/);
+  }
+  const absKey = await previewLinkKey("/abs/table.png");
+  assert.throws(() => messageLinkPath("![alt](/abs/table.png)", absKey), /找不到/);
+});
+
+test("openPreviewSource authorizes messageImage and markdownImage while preserving root and permission boundaries", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "preview-md-images-"));
+  const env = { DEEPBOT_HOST_GUARD_DIR: join(dir, "guard") };
+  const app = await DeepBotApp.open({
+    dataDir: dir, provider: "test", modelId: "test-model", models: createDeterministicTestModels("local").models,
+    hostGuardEnv: env, multihost: { env },
+  });
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const f = await seedPreview(app);
+  const shotsDir = join(f.cwd, "screenshots");
+  await mkdir(shotsDir, { recursive: true });
+  const pngBytes = f.docs[2]!;
+  const relShot = join(shotsDir, "two-platform.png");
+  await writeFile(relShot, pngBytes);
+  const absShot = join(f.cwd, "abs-shot.png");
+  await writeFile(absShot, pngBytes);
+  const nonImage = join(shotsDir, "not-an-image.txt");
+  await writeFile(nonImage, "plain text");
+
+  const outsideDir = join(dir, "outside");
+  await mkdir(outsideDir, { recursive: true });
+  const outsidePng = join(outsideDir, "secret.png");
+  await writeFile(outsidePng, pngBytes);
+  const symlinkShot = join(shotsDir, "escaped.png");
+  await symlink(outsidePng, symlinkShot);
+
+  const reportMdPath = join(f.cwd, "report.md");
+  const reportContent = [
+    "# 报告",
+    "![相对路径](screenshots/two-platform.png)",
+    `![绝对路径](<${absShot}>)`,
+    "![越界](../../../../outside/secret.png)",
+    "![符号链接](screenshots/escaped.png)",
+    "![非图片](screenshots/not-an-image.txt)",
+    "![缺失](screenshots/missing.png)",
+    "![网页](https://example.com/chart.png)",
+  ].join("\n\n");
+  await writeFile(reportMdPath, reportContent);
+
+  const reportLink = encodeURI(reportMdPath);
+  const deliveryMsgId = "delivery-img-msg";
+  const inlineArtifactId = "inline-md-artifact";
+  const diskArtifactId = "disk-md-artifact";
+  await app.mutate((l) => {
+    l.data.artifacts.push(
+      { id: diskArtifactId, workId: "preview-work", name: "report.md", path: reportMdPath, hash: createHash("sha256").update(reportContent).digest("hex"), createdAt: 10 },
+      { id: inlineArtifactId, workId: "preview-work", name: "inline.md", text: "![内联相对](screenshots/two-platform.png)", createdAt: 11 },
+    );
+    l.data.messages.push({
+      id: deliveryMsgId,
+      threadId: f.bot.threadId,
+      author: { kind: "bot", id: f.bot.id },
+      kind: "text",
+      workId: "preview-work",
+      text: `交付完成 [报告](${reportLink})\n\n![对比图](${encodeURI(absShot)})`,
+      createdAt: Date.now(),
+      requestId: "delivery-seed",
+    });
+  });
+
+  const images = await createNodePhotonImages();
+  const base = { ownerHostId: app.multihost.hostId, botId: f.bot.id, ownerEpoch: f.bot.ownerEpoch ?? 0 };
+  const openSource = (source: PreviewRef["source"]) => openPreviewSource({
+    ref: { ...base, source }, hostId: app.multihost.hostId, dataDir: dir, images, active: () => true,
+    ledger: () => app.ledgerSnapshot(), message: (id, thread) => app.findMessage(id, thread),
+    roots: (b, l) => app.rootsOf(b, l), assertOwner: (b) => app.multihost.assertBotExecutable(b),
+  });
+
+  const msgImg = await openSource({ kind: "messageImage", messageId: deliveryMsgId, imageKey: await previewImageKey(absShot) });
+  assert.equal(msgImg.meta.kind, "image");
+  assert.equal(msgImg.oneShot, true);
+  await msgImg.close();
+
+  const linkParent = { kind: "messageLink" as const, messageId: deliveryMsgId, linkKey: await previewLinkKey(reportLink) };
+  const relFromLink = await openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("screenshots/two-platform.png") });
+  assert.equal(relFromLink.meta.kind, "image");
+  assert.equal(relFromLink.oneShot, true);
+  await relFromLink.close();
+
+  const absFromDiskArtifact = await openSource({
+    kind: "markdownImage", parent: { kind: "artifact", artifactId: diskArtifactId }, imageKey: await previewImageKey(absShot),
+  });
+  assert.equal(absFromDiskArtifact.meta.kind, "image");
+  await absFromDiskArtifact.close();
+
+  const relFromInlineArtifact = await openSource({
+    kind: "markdownImage", parent: { kind: "artifact", artifactId: inlineArtifactId }, imageKey: await previewImageKey("screenshots/two-platform.png"),
+  });
+  assert.equal(relFromInlineArtifact.meta.kind, "image");
+  await relFromInlineArtifact.close();
+
+  await assert.rejects(openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("../../../../outside/secret.png") }), /路径不在/);
+  await assert.rejects(openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("screenshots/escaped.png") }), /路径不在/);
+  await assert.rejects(openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("screenshots/not-an-image.txt") }), /支持的图片格式/);
+  await assert.rejects(openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("screenshots/missing.png") }), /找不到文件/);
+  await assert.rejects(openSource({ kind: "markdownImage", parent: linkParent, imageKey: "0".repeat(64) }), /找不到该文档中的图片引用/);
+
+  await app.mutate((l) => { l.data.settings.permissions.files = false; });
+  await assert.rejects(openSource({ kind: "messageImage", messageId: deliveryMsgId, imageKey: await previewImageKey(absShot) }), /权限/);
+  await assert.rejects(openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("screenshots/two-platform.png") }), /权限/);
+
+  // PreviewCache immediately releases temp files for text and data-delivery images on finish().
+  await app.mutate((l) => { l.data.settings.permissions.files = true; });
+  const cache = new PreviewCache(dir);
+  const sink = await cache.begin({ name: "inline.png", kind: "image", mime: "image/png", version: "1", bytes: pngBytes.length, originalBytes: pngBytes.length, truncated: false }, "data");
+  await sink.append(pngBytes);
+  const dataUri = await sink.finish(createHash("sha256").update(pngBytes).digest("hex"));
+  assert.ok(dataUri.startsWith("data:image/png;base64,"));
+  assert.deepEqual(await readdir(join(dir, "cache", "file-previews")), []);
+});
+
+test("local manual messageLink opens any OS-readable supported file outside roots while preserving all other boundaries", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "preview-local-manual-"));
+  const env = { DEEPBOT_HOST_GUARD_DIR: join(dir, "guard") };
+  const events: import("../src/protocol.ts").AgentMessage[] = [];
+  const app = await DeepBotApp.open({
+    dataDir: dir, provider: "test", modelId: "test-model", models: createDeterministicTestModels("local").models,
+    hostGuardEnv: env, multihost: { env }, emit: (e) => { events.push(e); },
+  });
+  const lockedPaths: string[] = [];
+  t.after(async () => {
+    for (const p of lockedPaths) await chmod(p, 0o600).catch(() => {});
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const f = await seedPreview(app);
+  const outsideDir = join(dir, "outside-manual");
+  await mkdir(outsideDir, { recursive: true });
+  const outsideTxt = join(outsideDir, "outside note.txt");
+  const outsideMd = join(outsideDir, "outside-doc.md");
+  const outsidePng = join(outsideDir, "outside.png");
+  const outsideMp4 = join(outsideDir, "outside.mp4");
+  const outsidePdf = join(outsideDir, "outside.pdf");
+  const outsideDenied = join(outsideDir, "denied.txt");
+  const outsideMissing = join(outsideDir, "missing.txt");
+  const outsideLink = join(outsideDir, "symlink.txt");
+  const outsideDangling = join(outsideDir, "dangling.txt");
+  const outsideSubdir = join(outsideDir, "subdir");
+  await mkdir(outsideSubdir, { recursive: true });
+
+  await writeFile(outsideTxt, "工作区外普通文本");
+  await writeFile(outsideMd, "# 外部文档\n\n![内嵌图](outside.png)\n");
+  await writeFile(outsidePng, f.docs[2]!);
+  await writeFile(outsideMp4, f.docs[1]!);
+  await writeFile(outsidePdf, "%PDF-1.7\n");
+  await writeFile(outsideDenied, "不可读内容");
+  await chmod(outsideDenied, 0o000);
+  lockedPaths.push(outsideDenied);
+  await symlink(outsideTxt, outsideLink);
+  await symlink(join(outsideDir, "no-such-target.txt"), outsideDangling);
+
+  const linkTargets = [outsideTxt, outsideMd, outsidePng, outsideMp4, outsidePdf, outsideDenied, outsideMissing, outsideLink, outsideDangling, outsideSubdir];
+  const msgId = "manual-outside-links";
+  const outsideArtifactId = "outside-artifact";
+  await app.mutate((l) => {
+    l.data.artifacts.push({ id: outsideArtifactId, workId: "preview-work", name: "outside.txt", path: outsideTxt, createdAt: 99 });
+    l.data.messages.push({
+      id: msgId,
+      threadId: f.bot.threadId,
+      author: { kind: "bot", id: f.bot.id },
+      kind: "text",
+      text: [
+        ...linkTargets.map((target, idx) => `[文件${idx}](<${target}>)`),
+        `![自动内嵌外图](<${outsidePng}>)`,
+        `普通文字 ${outsideMissing}`,
+        `\`[代码块链接](<${outsideTxt}>)\``,
+      ].join("\n\n"),
+      createdAt: Date.now(),
+      requestId: "manual-outside-seed",
+    });
+  });
+
+  const images = await createNodePhotonImages();
+  const base = { ownerHostId: app.multihost.hostId, botId: f.bot.id, ownerEpoch: f.bot.ownerEpoch ?? 0 };
+  const openSource = (source: PreviewRef["source"], local: boolean) => openPreviewSource({
+    ref: { ...base, source }, local, hostId: app.multihost.hostId, dataDir: dir, images, active: () => true,
+    ledger: () => app.ledgerSnapshot(), message: (id, thread) => app.findMessage(id, thread),
+    roots: (b, l) => app.rootsOf(b, l), assertOwner: (b) => app.multihost.assertBotExecutable(b),
+  });
+  const linkSource = async (target: string): Promise<Extract<PreviewRef["source"], { kind: "messageLink" }>> => ({
+    kind: "messageLink", messageId: msgId, linkKey: await previewLinkKey(target),
+  });
+
+  // 1. Local manual messageLink opens outside-root supported files (txt, md, png, mp4, valid symlink).
+  for (const [target, expectedKind] of [[outsideTxt, "text"], [outsideMd, "text"], [outsidePng, "image"], [outsideMp4, "video"], [outsideLink, "text"]] as const) {
+    const reader = await openSource(await linkSource(target), true);
+    assert.equal(reader.meta.kind, expectedKind);
+    await reader.check();
+    await reader.close();
+  }
+
+  // 2. End-to-end local DeepBotApp command preview.resolve opens outside file even with permissions.files = false & connectedFolders = [].
+  await app.mutate((l) => {
+    l.data.settings.permissions.files = false;
+    l.data.settings.connectedFolders = [];
+  });
+  const cmdReqId = randomUUID();
+  await app.command({ type: "preview.resolve", requestId: cmdReqId, ref: { ...base, source: await linkSource(outsideTxt) } });
+  const cmdReady = events.find((e) => e.type === "preview.ready" && e.requestId === cmdReqId);
+  assert.ok(cmdReady?.type === "preview.ready");
+  assert.equal(cmdReady.file.content, "工作区外普通文本");
+  await app.command({ type: "preview.release", requestId: randomUUID(), readId: cmdReqId });
+
+  // 3. Live lease re-check catches OS permission revocation and target changes.
+  if (process.getuid?.() !== 0) {
+    await assert.rejects(openSource(await linkSource(outsideDenied), true), /没有权限读取文件/);
+    const revocable = join(outsideDir, "revocable.txt");
+    await writeFile(revocable, "临时可读");
+    lockedPaths.push(revocable);
+    await app.mutate((l) => {
+      l.data.messages.push({
+        id: "revocable-msg", threadId: f.bot.threadId, author: { kind: "bot", id: f.bot.id }, kind: "text",
+        text: `[可撤权限](<${revocable}>)`, createdAt: Date.now(), requestId: "revocable-seed",
+      });
+    });
+    const reader = await openSource({ kind: "messageLink", messageId: "revocable-msg", linkKey: await previewLinkKey(revocable) }, true);
+    await chmod(revocable, 0o000);
+    await assert.rejects(reader.check(), /授权已变化/);
+    await reader.close();
+  }
+
+  // 4. Local manual open still validates file type, missing target, dangling symlink, format limits, and link membership.
+  await assert.rejects(openSource(await linkSource(outsideSubdir), true), /只能读取普通文件/);
+  await assert.rejects(openSource(await linkSource(outsideMissing), true), /找不到文件/);
+  await assert.rejects(openSource(await linkSource(outsideDangling), true), /悬空/);
+  await assert.rejects(openSource(await linkSource(outsidePdf), true), /不支持此文件格式/);
+  await assert.rejects(openSource({ kind: "messageLink", messageId: msgId, linkKey: "0".repeat(64) }, true), /找不到该回复中的文件链接/);
+
+  // 5. All other boundaries remain enforced!
+  // 5a. Remote/non-local messageLink still enforces permissions.files and roots.
+  await assert.rejects(openSource(await linkSource(outsideTxt), false), /权限/);
+  await app.mutate((l) => { l.data.settings.permissions.files = true; });
+  await assert.rejects(openSource(await linkSource(outsideTxt), false), /路径不在/);
+  // 5b. Local artifact outside roots still rejects.
+  await assert.rejects(openSource({ kind: "artifact", artifactId: outsideArtifactId }, true), /路径不在/);
+  // 5c. Local auto-embedded messageImage outside roots still rejects.
+  await assert.rejects(openSource({ kind: "messageImage", messageId: msgId, imageKey: await previewImageKey(outsidePng) }, true), /路径不在/);
+  // 5d. Local markdownImage inside an outside markdown file still rejects (parent check enforces roots).
+  await assert.rejects(openSource({
+    kind: "markdownImage", parent: await linkSource(outsideMd), imageKey: await previewImageKey("outside.png"),
+  }, true), /路径不在/);
+});

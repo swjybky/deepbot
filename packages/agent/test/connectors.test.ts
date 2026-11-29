@@ -5,7 +5,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ACPConnector, type ACPOptions } from "../src/connectors/acp.ts";
-import { T3CodeConnector, T3_DISPATCH_TOOLS, type T3Options } from "../src/connectors/t3code.ts";
+import {
+  normalizeT3ModelSelection,
+  resolveExplicitT3ConnectorModel,
+  resolveT3LaunchModelSelection,
+  T3CodeConnector,
+  T3_DISPATCH_TOOLS,
+  type T3Options,
+} from "../src/connectors/t3code.ts";
 import { T3ApprovalClient, canAutoApprove, liveApprovals } from "../src/connectors/t3-approvals.ts";
 import { McpClient } from "../src/connectors/mcp.ts";
 import { remoteT3Endpoint } from "../src/connectors/t3-pairing.ts";
@@ -280,6 +287,71 @@ test("T3 retries dedupe within a thread and allow the same local input ID in ano
  }
 });
 
+test("local T3 waits for a confirmed port, preserves legacy credentials and routes each role after restart", async t => {
+  const { directory, brief } = setup();
+  const readCode = "READ-ABCD6789WXYZ";
+  const fixture = await startT3Fixture({ root: directory, pairingCodes: { [readCode]: "read-only" } });
+  t.after(() => fixture.close());
+  const endpoint = new URL(fixture.url);
+  const file = join(directory, "connectors.json");
+  const legacy = { t3: { savedToken: "secret", approvalToken: "device-fixture", runtimeMode: "approval-required" }, mcp: [] };
+  writeFileSync(file, JSON.stringify(legacy));
+  const connector = new T3CodeConnector({ dataDir: directory, ...readConnectorsConfig(directory, {}).t3 });
+  t.after(() => connector.close());
+  const signal = AbortSignal.timeout(5000);
+  const fetch = globalThis.fetch;
+  const requests = t.mock.method(globalThis, "fetch", (input: string | URL, init?: RequestInit) => {
+    const target = new URL(input);
+    assert.equal(target.origin, endpoint.origin);
+    if (target.pathname === "/api/auth/session") {
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer device-fixture");
+      return Promise.resolve(Response.json({ authenticated: true, scopes: ["orchestration:read", "orchestration:operate"] }));
+    }
+    return fetch(target, init);
+  });
+  assert.match((await connector.status()).reason!, /填写本机端口/);
+  const link = endpoint.origin + "/pair#token=" + readCode;
+  await assert.rejects(connector.configure({ token: link }, signal), /填写本机端口/);
+  for (const localPort of ["", "0", "65536", "-1", "1.5", "http://localhost:3773"]) {
+    await assert.rejects(connector.configure({ localPort }, signal), /1–65535/);
+  }
+  await assert.rejects(connector.configure({ localPort: endpoint.port, token: link,
+    approvalCredential: "http://localhost:1/pair#token=ABCD2345WXYZ" }, signal), /地址不匹配/);
+  assert.equal(requests.mock.callCount(), 0);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), legacy);
+  await connector.configure({ localPort: endpoint.port }, signal);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { ...legacy, t3: { ...legacy.t3, savedUrl: fixture.url } });
+  const restored = new T3CodeConnector({ dataDir: directory, ...readConnectorsConfig(directory, { DEEPBOT_T3_ENDPOINT: "http://127.0.0.1:13773/mcp" }).t3 });
+  t.after(() => restored.close());
+  const status = await restored.status();
+  assert.equal(status.t3?.localPort, endpoint.port);
+  assert.ok(status.t3?.approvalAvailable && status.dispatch);
+  assert.deepEqual(await restored.callTool("t3_project_list", {}), { projects: fixture.state.projects, nextCursor: null });
+  await restored.start({ assignmentId: "port-dispatch", brief });
+  assert.equal(fixture.state.launches, 1);
+  await assert.rejects(restored.configure({ localPort: "1" }, signal), /新端口的派活连接凭据/);
+  await restored.configure({ token: link }, signal);
+  assert.equal((await restored.status()).dispatch, undefined);
+  assert.equal((await restored.projects())[0]?.workspaceRoot, directory);
+  await assert.rejects(restored.start({ assignmentId: "read-only", brief }), /缺少派工权限/);
+  assert.equal(fixture.state.launches, 1);
+});
+
+test("editing the port preserves an explicit loopback host, scheme and MCP path", async t => {
+  const { directory } = setup();
+  const fixture = await startT3Fixture({ root: directory, host: "127.0.0.2" });
+  t.after(() => fixture.close());
+  const port = new URL(fixture.url).port;
+  const connector = new T3CodeConnector({ dataDir: directory, url: "http://127.0.0.2:13773/custom/mcp" });
+  t.after(() => connector.close());
+  await connector.configure({ localPort: port, token: "secret" }, AbortSignal.timeout(5000));
+  assert.equal(readConnectorsConfig(directory, {}).t3.url, `http://127.0.0.2:${port}/custom/mcp`);
+  assert.deepEqual(await connector.projects(), fixture.state.projects);
+  const nonlocal = new T3CodeConnector({ dataDir: directory, url: "https://remote.example/mcp" });
+  await assert.rejects(nonlocal.configure({ localPort: "3773" }, AbortSignal.timeout(500)), /远端地址/);
+  await nonlocal.close();
+});
+
 test("T3 without a credential reports the authentication failure",async(t)=>{
  const {directory,fixture}=await t3(t);const a=new T3CodeConnector({dataDir:directory,url:fixture.url});t.after(()=>a.close());
  const status=await a.status();assert.equal(status.available,false);assert.match(status.reason!,/HTTP 401，密钥无效或缺失/);assert.ok(status.dispatch);
@@ -318,7 +390,7 @@ test("T3 reports the old connection's ceiling and requires a grant for full-acce
  const {directory,brief}=setup();
  const fixture=await startT3Fixture({root:directory,initialAccess:"approval-required"});t.after(()=>fixture.close());
  const connector=new T3CodeConnector({dataDir:directory,url:fixture.url,token:"secret"});t.after(()=>connector.close());
- assert.deepEqual((await connector.status()).t3,{runtimeMode:"full-access",grantedMode:"approval-required",approvalAvailable:false,desktopLocal:true});
+ assert.deepEqual((await connector.status()).t3,{runtimeMode:"full-access",grantedMode:"approval-required",approvalAvailable:false,desktopLocal:true,localPort:new URL(fixture.url).port});
  await assert.rejects(connector.start({assignmentId:"full",brief}),/无法使用完全访问模式/);
  await connector.start({assignmentId:"supervised",brief:{...brief,t3RequireApproval:true}});
  assert.equal(fixture.state.threads[0]?.thread.runtimeMode,"approval-required");
@@ -328,7 +400,7 @@ test("T3 code mode tools leave out the dispatch tools, which only the dispatch p
  const {make}=await t3(t);const a=make();
  const names=(await a.tools()).map(x=>x.name);
  assert.ok(names.includes('t3_project_list'));assert.ok(names.includes('t3_thread_read'));
- for(const name of [...T3_DISPATCH_TOOLS,"t3_pending_request"]){assert.ok(!names.includes(name),name);await assert.rejects(a.callTool(name,{}),/事项派活/);}
+ for(const name of [...T3_DISPATCH_TOOLS,"t3_pending_request","t3_thread_wait"]){assert.ok(!names.includes(name),name);await assert.rejects(a.callTool(name,{}),/事项派活/);}
  assert.equal((await a.status()).tools,names.length);
 });
 
@@ -358,11 +430,37 @@ test("T3 answers a specific question after restart and replaces a request even w
  assert.ok(next);assert.ok(opened.some(report=>report.resolvedRequests?.some(entry=>entry.reportId===first.id)));
  await a.close();const reopened=make();assert.equal(await reopened.reattach(ref),"alive");
  const input={inputId:"answer",value:"开发分支",answers:{branch:["dev"]}};
- assert.deepEqual(await reopened.respondRequest(ref,first.id,input),{value:"T3 Code 已处理"});
- assert.deepEqual(await reopened.respondRequest(ref,next.id,input),{value:"开发分支"});
+ assert.deepEqual(await reopened.respondRequest(ref,first.id,input),{value:"请查看当前 T3 Code 请求",resolvedBy:"t3"});
+ assert.deepEqual(await reopened.respondRequest(ref,next.id,input),{value:"开发分支",resolvedBy:"self"});
  await reopened.respondRequest(ref,next.id,input);
  assert.deepEqual(fixture.state.replies,[{action:"respond",threadId:ref.conversationId,requestId:"replacement",answers:{branch:["dev"]}}]);
  await waitReport(reopened,ref,"ready");
+});
+
+test("T3 pending question marks steered supplement blocked until UI resolves with actual answer",async(t)=>{
+ const {brief,fixture,make}=await t3(t,"WAIT_QUESTION 需要选分支");const a=make();
+ const ref=await a.start({assignmentId:"a",brief});
+ const q=await waitReport(a,ref,"question");
+ await a.send(ref,{inputId:"sup-1",text:"补充说明"});
+ assert.ok((await reports(a,ref)).some(r=>r.kind==="progress"&&r.text.includes("补充已交给 T3 Code；它正在等你回答提问，提问解除前不会读取")));
+ fixture.answerQuestionInUi(ref.conversationId!,"q-thread-1",{branch:["dev"]});
+ await waitReport(a,ref,"ready");
+ const all=await reports(a,ref);
+ assert.ok(all.some(r=>r.resolvedRequests?.some(item=>item.reportId===q.id&&item.value==="在 T3 Code 选择：开发分支")));
+ assert.equal(await a.isSettled(ref),true);
+});
+
+test("T3 respondRequest detects external T3 UI resolution before poll without calling respond",async(t)=>{
+ const {brief,fixture,make}=await t3(t,"WAIT_QUESTION 需要选分支");const a=make();
+ const ref=await a.start({assignmentId:"a",brief});
+ const q=await waitReport(a,ref,"question");
+ fixture.answerQuestionInUi(ref.conversationId!,"q-thread-1",{branch:["dev"]});
+ assert.deepEqual(
+  await a.respondRequest(ref,q.id,{inputId:"bot-1",value:"其他",answers:{branch:["other"]}}),
+  {value:"在 T3 Code 选择：开发分支",resolvedBy:"t3"},
+ );
+ assert.deepEqual(fixture.state.replies,[]);
+ assert.ok((await reports(a,ref)).some(r=>r.resolvedRequests?.some(item=>item.reportId===q.id&&item.value==="在 T3 Code 选择：开发分支")));
 });
 
 test("T3 automatically approves only a verified tool call from its own active run", async (t) => {
@@ -415,7 +513,7 @@ test("T3 attaches approval to the exact pending request and waits for a human wh
  assert.equal(card.remoteRequest?.kind,"approval");assert.equal(respond.mock.callCount(),0);
  const input={inputId:"user-click",value:"拒绝"};
  await assert.rejects(connector.respondRequest({...ref,conversationId:"wrong-thread"},card.id,input),/派工记录不存在/);
- assert.deepEqual(await connector.respondRequest(ref,card.id,input),{value:"拒绝"});
+ assert.deepEqual(await connector.respondRequest(ref,card.id,input),{value:"拒绝",resolvedBy:"self"});
  await connector.respondRequest(ref,card.id,input);
  assert.deepEqual(respond.mock.calls.map(call=>call.arguments),[[ref.conversationId,request.id,"deepbot:reply:user-click","decline"]]);
 });
@@ -460,4 +558,290 @@ test("connectors.json gives user MCP and ACP connectors; T3 settings come from t
  assert.deepEqual(readConnectorsConfig(directory,{DEEPBOT_ACP_COMMAND:'hermes'}).acp.map(x=>x.id),['acp:hermes'],"the old single-ACP variables still work");
  const installed=join(directory,'tools','codex-acp','node_modules','.bin');mkdirSync(installed,{recursive:true});writeFileSync(join(installed,'codex-acp'),'');
  assert.deepEqual(readConnectorsConfig(directory,{}).acp.map(x=>x.id),['acp:codex']);
+});
+
+test("T3 dispatch sends target project's full defaultModelSelection over exhausted fallback, ignores Bot model, and leaves existing threads untouched", async t => {
+ const projectDefault = {
+  instanceId: "claudeAgent",
+  model: "claude-opus-5-5",
+  options: [{ id: "effort", value: "high" }],
+ };
+ const fallback = { instanceId: "codex", model: "gpt-6.1-sol" };
+ const macRoot = "/Users/wenjia/project/deepwrite";
+ const fixture = await startT3Fixture({
+  root: macRoot,
+  projects: [{
+   id: "b3348443-07d1-427a-ac74-c3b586ec2402",
+   title: "Mac写作项目-基础版本",
+   workspaceRoot: macRoot,
+   defaultModelSelection: projectDefault,
+  }],
+  fallbackModelSelection: fallback,
+  exhaustedProviders: ["claudeAgent"],
+ });
+ t.after(() => fixture.close());
+ const directory = mkdtempSync(join(tmpdir(), "deepbot-t3-default-model-"));
+ const botBrief: Brief = {
+  workId: "w-mac", botId: "bot1", botName: "小器", threadId: "dm:bot1",
+  goal: "LONG_RUNNING 验证项目默认模型", criteria: ["使用项目默认模型"],
+  scope: macRoot, cwd: macRoot, instructions: "",
+  provider: "openai-codex", model: "gpt-6.1-sol",
+  t3ProjectId: "b3348443-07d1-427a-ac74-c3b586ec2402",
+  permissions: { files: true, browser: true, confirmPublish: true, deleteFiles: false },
+  connectedFolders: [], context: "",
+ };
+ const connectorModel = resolveExplicitT3ConnectorModel(readConnectorsConfig(directory, {}).t3);
+ assert.deepEqual(connectorModel, {});
+ const local = new T3CodeConnector({ dataDir: directory, url: fixture.url, token: "secret", pollMs: 0, ...connectorModel });
+ t.after(() => local.close());
+ const listed = await local.projects();
+ assert.deepEqual(listed[0]?.defaultModelSelection, projectDefault);
+ const localRef = await local.start({ assignmentId: "local-default", brief: botBrief });
+ assert.deepEqual(fixture.state.launchRequests[0]?.modelSelection, projectDefault);
+ assert.deepEqual(fixture.state.threads[0]?.thread.modelSelection, projectDefault);
+
+ const config = await remoteT3Candidate({
+  type: "connector.t3.save", requestId: "remote-mac", name: "Mac T3",
+  url: fixture.url, token: "secret", runtimeMode: "full-access",
+ }, "remote-mac", [], [], AbortSignal.timeout(5000));
+ const remote = remoteT3Connector(directory, config);
+ t.after(() => remote.close());
+ const remoteRef = await remote.start({ assignmentId: "remote-default", brief: { ...botBrief, workId: "w-mac-2" } });
+ assert.deepEqual(fixture.state.launchRequests[1]?.modelSelection, projectDefault);
+ assert.deepEqual(fixture.state.threads[1]?.thread.modelSelection, projectDefault);
+
+ // Idempotent replay, reattach, and send on existing threads must never mutate modelSelection.
+ assert.deepEqual(await local.start({ assignmentId: "local-default", brief: botBrief }), localRef);
+ assert.equal(await remote.reattach(remoteRef), "alive");
+ await remote.send(remoteRef, { inputId: "sup-1", text: "补充要求" });
+ assert.equal(fixture.state.launches, 2);
+ assert.equal(fixture.state.sendRequests.length, 1);
+ assert.equal("modelSelection" in fixture.state.sendRequests[0]!, false);
+ assert.deepEqual(fixture.state.threads[1]?.thread.modelSelection, projectDefault);
+});
+
+test("T3 model selection precedence: explicit brief > explicit connector > project default (legacy/modern) > omit", async t => {
+ assert.deepEqual(resolveExplicitT3ConnectorModel({}), {});
+ assert.deepEqual(resolveExplicitT3ConnectorModel({ provider: "  ", model: "" }), {});
+ assert.deepEqual(resolveExplicitT3ConnectorModel({ model: "gpt-6.1-sol" }), { model: "gpt-6.1-sol" });
+ assert.deepEqual(resolveExplicitT3ConnectorModel({ provider: "codex", model: "gpt-6.1-sol" }), { provider: "codex", model: "gpt-6.1-sol" });
+ assert.throws(() => new T3CodeConnector({ dataDir: setup().directory, ...resolveExplicitT3ConnectorModel({ model: "gpt-6.1-sol" }) }), /必须同时设置/);
+
+ assert.deepEqual(
+  normalizeT3ModelSelection({ provider: "claudeAgent", model: "claude-opus-5-5", options: { effort: "high", fastMode: false } }),
+  { instanceId: "claudeAgent", model: "claude-opus-5-5", options: [{ id: "effort", value: "high" }, { id: "fastMode", value: false }] },
+ );
+ assert.deepEqual(
+  resolveT3LaunchModelSelection({
+   explicit: { instanceId: "codex", model: "gpt-6.2-sol", options: [{ id: "reasoningEffort", value: "medium" }] },
+   connector: { provider: "codex", model: "gpt-6.1-sol" },
+   projectDefault: { instanceId: "claudeAgent", model: "claude-opus-5-5", options: [{ id: "effort", value: "high" }] },
+  }),
+  { instanceId: "codex", model: "gpt-6.2-sol", options: [{ id: "reasoningEffort", value: "medium" }] },
+ );
+
+ const macDefault = { instanceId: "claudeAgent", model: "claude-opus-5-5", options: [{ id: "effort", value: "high" }] };
+ const otherDefault = {
+  instanceId: "codex",
+  model: "gpt-6.1-sol",
+  options: [{ id: "reasoningEffort", value: "high" }, { id: "serviceTier", value: "priority" }],
+ };
+ const serverDefault = { instanceId: "antigravity", model: "gemini-pro-orchestrator-neon" };
+ const fixture = await startT3Fixture({
+  root: "/proj/mac",
+  projects: [
+   { id: "p-mac", workspaceRoot: "/proj/mac", defaultModelSelection: macDefault },
+   { id: "p-other", workspaceRoot: "/proj/other", defaultModelSelection: otherDefault },
+   { id: "p-inherit", workspaceRoot: "/proj/inherit", defaultModelSelection: null },
+  ],
+  serverDefaultModelSelection: serverDefault,
+ });
+ t.after(() => fixture.close());
+ const { directory, brief } = setup();
+
+ const plain = new T3CodeConnector({ dataDir: directory, url: fixture.url, token: "secret", pollMs: 0 });
+ t.after(() => plain.close());
+ await plain.start({
+  assignmentId: "explicit-override",
+  brief: {
+   ...brief,
+   cwd: "/proj/mac",
+   t3ProjectId: "p-mac",
+   t3ModelSelection: { instanceId: "codex", model: "gpt-6.2-sol", options: [{ id: "reasoningEffort", value: "low" }] },
+  },
+ });
+ await plain.start({ assignmentId: "other-project", brief: { ...brief, cwd: "/proj/other", t3ProjectId: "p-other" } });
+ await plain.start({ assignmentId: "no-default", brief: { ...brief, cwd: "/proj/inherit", t3ProjectId: "p-inherit" } });
+
+ assert.deepEqual(fixture.state.launchRequests[0]?.modelSelection, {
+  instanceId: "codex",
+  model: "gpt-6.2-sol",
+  options: [{ id: "reasoningEffort", value: "low" }],
+ });
+ assert.deepEqual(fixture.state.launchRequests[1]?.modelSelection, otherDefault);
+ assert.equal("modelSelection" in fixture.state.launchRequests[2]!, false);
+ assert.deepEqual(fixture.state.threads[2]?.thread.modelSelection, serverDefault);
+
+ const overridden = new T3CodeConnector({
+  dataDir: directory, url: fixture.url, token: "secret", pollMs: 0,
+  ...resolveExplicitT3ConnectorModel({ provider: "codex", model: "gpt-6.1-sol" }),
+ });
+ t.after(() => overridden.close());
+ await overridden.start({ assignmentId: "conn-wins-project", brief: { ...brief, cwd: "/proj/mac", t3ProjectId: "p-mac" } });
+ await overridden.start({
+  assignmentId: "brief-wins-conn",
+  brief: { ...brief, cwd: "/proj/mac", t3ProjectId: "p-mac", t3ModelSelection: macDefault },
+ });
+ assert.deepEqual(fixture.state.launchRequests[3]?.modelSelection, { instanceId: "codex", model: "gpt-6.1-sol" });
+ assert.deepEqual(fixture.state.launchRequests[4]?.modelSelection, macDefault);
+});
+
+test("T3 delegated subagents stay non-settled across parent wait, wakeup gap, multi-wave runs, and restart", async t => {
+  const { directory, brief } = setup("LONG_RUNNING delegated task");
+  const fixture = await startT3Fixture({ root: directory });
+  t.after(() => fixture.close());
+  const make = () => {
+    const c = new T3CodeConnector({ dataDir: directory, url: fixture.url, token: "secret", pollMs: 0 });
+    t.after(() => c.close());
+    return c;
+  };
+  const a = make();
+
+  // Case A: ordinal:1 finishes WITH assistant_message while child runs, then clears bg tasks before ordinal:2, then multi-wave ordinal:2 -> ordinal:3.
+  const ref = await a.start({ assignmentId: "subagent-a", brief });
+  const threadId = ref.conversationId!;
+  const run1 = fixture.state.threads[0]!.runs[0]!.runId;
+  fixture.startDelegatedWait(threadId, run1, { assistantText: "已派发子智能体，等待结果" });
+
+  let batch = await reports(a, ref);
+  assert.equal(batch.some(r => r.kind === "ready"), false, "must not emit premature ready while subagent runs");
+  assert.equal(await a.isSettled(ref), false, "isSettled must be false while subagent runs");
+
+  // Simulate brief SNAP 8 gap: child just completed, pendingBackgroundTasks=[], thread.status=completed, ordinal:2 not yet started.
+  fixture.clearBackgroundTasksBeforeWakeup(threadId);
+  batch = await reports(a, ref, batch.at(-1)?.id);
+  assert.equal(batch.some(r => r.kind === "ready"), false, "must not emit ready during wakeup gap before ordinal:2");
+  assert.equal(await a.isSettled(ref), false);
+
+  // Simulate legacy record missing adoptedRuns across restart while ordinal:2 wakes up and spawns second wave ordinal:3.
+  await a.close();
+  const b = make();
+  assert.equal(await b.reattach(ref), "alive");
+  fixture.wakeDelegatedRun(threadId, run1, "run-wave-2", { status: "running" });
+  let afterRestart = await reports(b, ref);
+  assert.equal(afterRestart.some(r => r.kind === "ready"), false);
+  assert.equal(await b.isSettled(ref), false);
+
+  fixture.startDelegatedWait(threadId, "run-wave-2", { assistantText: null });
+  afterRestart = await reports(b, ref, afterRestart.at(-1)?.id);
+  assert.equal(afterRestart.some(r => r.kind === "ready"), false);
+  assert.ok(afterRestart.some(r => r.kind === "progress" && r.text.includes("子智能体执行中")));
+
+  fixture.wakeDelegatedRun(threadId, "run-wave-2", "run-wave-3", { status: "completed", assistantText: "最终波次汇总结果" });
+  const ready = await waitReport(b, ref, "ready");
+  assert.equal(ready.text, "最终波次汇总结果");
+  assert.equal(await b.isSettled(ref), true);
+
+  // Unrelated manual UI run after settlement must NOT be adopted.
+  const settledCursor = (await reports(b, ref)).at(-1)!.id;
+  fixture.addManualRun(threadId, "manual-after-settle", "用户手动追问", "手动回复不应覆盖验收");
+  const afterManual = await reports(b, ref, settledCursor);
+  assert.equal(afterManual.some(r => r.kind === "ready" && r.text.includes("手动回复")), false);
+
+  // Case B: ordinal:1 ends with NO assistant_message -> progress must show running subagent text, never "T3 Code：waiting".
+  const refB = await b.start({ assignmentId: "subagent-b", brief: { ...brief, workId: "work-b" } });
+  const threadB = refB.conversationId!;
+  const runB1 = fixture.state.threads[1]!.runs[0]!.runId;
+  fixture.startDelegatedWait(threadB, runB1, { assistantText: null });
+  const repsB = await reports(b, refB);
+  assert.equal(repsB.some(r => r.kind === "ready"), false);
+  assert.ok(repsB.some(r => r.kind === "progress" && r.text.includes("子智能体执行中")));
+  assert.equal(repsB.some(r => /T3 Code：(waiting|completed)/.test(r.text)), false);
+  fixture.wakeDelegatedRun(threadB, runB1, "run-b-2", { status: "completed", assistantText: "B 最终结果" });
+  assert.equal((await waitReport(b, refB, "ready")).text, "B 最终结果");
+});
+
+test("T3 relays real questions and approvals raised inside delegated continuation runs", async t => {
+  const { directory, brief } = setup("LONG_RUNNING");
+  const fixture = await startT3Fixture({ root: directory });
+  t.after(() => fixture.close());
+  const connector = new T3CodeConnector({
+    dataDir: directory, url: fixture.url, token: "secret", approvalToken: "approval-fixture",
+    pollMs: 0, activePermissions: async () => brief.permissions,
+  });
+  t.after(() => connector.close());
+
+  // 1. Question raised in ordinal:2 after subagent wakeup.
+  const refQ = await connector.start({ assignmentId: "subagent-q", brief });
+  const threadQ = refQ.conversationId!;
+  const runQ1 = fixture.state.threads[0]!.runs[0]!.runId;
+  fixture.startDelegatedWait(threadQ, runQ1, { assistantText: "等待子智能体" });
+  await reports(connector, refQ);
+  fixture.wakeDelegatedRun(threadQ, runQ1, "run-q-2", {
+    status: "running",
+    questionId: "q-wave-2",
+    questions: [{ id: "choice", question: "第二波确认方案？", options: [{ label: "方案A", value: "a" }], allowCustomAnswer: false }],
+  });
+  const qReport = await waitReport(connector, refQ, "question");
+  assert.equal(qReport.remoteRequest?.kind, "question");
+  assert.equal(await connector.isSettled(refQ), false);
+  assert.deepEqual(
+    await connector.respondRequest(refQ, qReport.id, { inputId: "ans-1", value: "方案A", answers: { choice: ["a"] } }),
+    { value: "方案A", resolvedBy: "self" },
+  );
+  fixture.finishDelegatedRun(threadQ, "run-q-2", { status: "completed", assistantText: "已按方案A完成" });
+  assert.equal((await waitReport(connector, refQ, "ready")).text, "已按方案A完成");
+  assert.equal(await connector.isSettled(refQ), true);
+
+  // 2. Approval raised in ordinal:2 after subagent wakeup (requires manual approval).
+  const refA = await connector.start({ assignmentId: "subagent-a", brief: { ...brief, workId: "work-approval", t3RequireApproval: true } });
+  const threadA = refA.conversationId!;
+  const runA1 = fixture.state.threads[1]!.runs[0]!.runId;
+  fixture.startDelegatedWait(threadA, runA1, { assistantText: null });
+  await reports(connector, refA);
+  fixture.wakeDelegatedRun(threadA, runA1, "run-a-2", { status: "running" });
+  fixture.state.threads[1]!.thread.pendingRequestCount = 1;
+  const req = { id: "approve-wave-2", kind: "command", status: "pending", responseCapability: { type: "live" } };
+  const nativeItemRef = { driver: "codex", nativeId: "cmd-2" };
+  t.mock.method(T3ApprovalClient.prototype, "projection", async () => ({
+    thread: { id: threadA },
+    runtimeRequests: [req],
+    turnItems: [
+      { id: "ap-2", type: "approval_request" as const, runId: "run-a-2", requestId: req.id, requestKind: "command", nativeItemRef },
+      { type: "command_execution" as const, runId: "run-a-2", nativeItemRef, input: "git status" },
+    ],
+  }));
+  const respondMock = t.mock.method(T3ApprovalClient.prototype, "respond", async () => {
+    req.status = "resolved";
+    fixture.state.threads[1]!.thread.pendingRequestCount = 0;
+  });
+  const permReport = await waitReport(connector, refA, "permission");
+  assert.equal(permReport.remoteRequest?.kind, "approval");
+  assert.deepEqual(await connector.respondRequest(refA, permReport.id, { inputId: "ap-reply", value: "批准" }), { value: "批准", resolvedBy: "self" });
+  assert.equal(respondMock.mock.callCount(), 1);
+  fixture.finishDelegatedRun(threadA, "run-a-2", { status: "completed", assistantText: "审批通过并完成" });
+  assert.equal((await waitReport(connector, refA, "ready")).text, "审批通过并完成");
+});
+
+test("T3 connector falls back gracefully when t3_thread_wait is unavailable on older servers", async t => {
+  const { directory, brief } = setup("LONG_RUNNING");
+  const fixture = await startT3Fixture({ root: directory, omitTools: ["t3_thread_wait"] });
+  t.after(() => fixture.close());
+  const connector = new T3CodeConnector({ dataDir: directory, url: fixture.url, token: "secret", pollMs: 0 });
+  t.after(() => connector.close());
+
+  const ref = await connector.start({ assignmentId: "legacy-server", brief });
+  const threadId = ref.conversationId!;
+  const run1 = fixture.state.threads[0]!.runs[0]!.runId;
+  fixture.startDelegatedWait(threadId, run1, { assistantText: null, blockedOnThreadWait: true });
+
+  const reps = await reports(connector, ref);
+  assert.equal(reps.some(r => r.kind === "ready"), false);
+  assert.ok(reps.some(r => r.kind === "progress" && r.text.includes("子智能体执行中")));
+  assert.equal(await connector.isSettled(ref), false);
+  assert.equal(fixture.state.waits, 0);
+
+  fixture.finishDelegatedRun(threadId, run1, { status: "completed", assistantText: "旧服务单轮完成" });
+  assert.equal((await waitReport(connector, ref, "ready")).text, "旧服务单轮完成");
+  assert.equal(await connector.isSettled(ref), true);
 });

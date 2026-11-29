@@ -38,6 +38,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     rc::{Rc, Weak},
 };
 
@@ -190,6 +191,114 @@ impl Editor {
     }
 }
 
+/// Character index ranges in the current editor buffer that belong to a
+/// previously committed/submitted snapshot. User insertions and deletions shift
+/// or split these ranges so an asynchronous JS clear strips only the committed
+/// text while preserving everything typed after the commit boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct CommittedRanges(Vec<(usize, usize)>);
+
+impl CommittedRanges {
+    fn whole(char_len: usize) -> Self {
+        if char_len == 0 {
+            Self(Vec::new())
+        } else {
+            Self(vec![(0, char_len)])
+        }
+    }
+
+    fn on_insert(&mut self, pos: usize, len: usize) {
+        if len == 0 || self.0.is_empty() {
+            return;
+        }
+        let mut next = Vec::with_capacity(self.0.len() + 1);
+        for &(s, e) in &self.0 {
+            if pos <= s {
+                next.push((s + len, e + len));
+            } else if pos >= e {
+                next.push((s, e));
+            } else {
+                next.push((s, pos));
+                next.push((pos + len, e + len));
+            }
+        }
+        self.0 = next;
+    }
+
+    fn on_delete(&mut self, del_s: usize, del_e: usize) {
+        if del_s >= del_e || self.0.is_empty() {
+            return;
+        }
+        let del_len = del_e - del_s;
+        let mut next: Vec<(usize, usize)> = Vec::with_capacity(self.0.len());
+        for &(s, e) in &self.0 {
+            let (ns, ne) = if e <= del_s {
+                (s, e)
+            } else if s >= del_e {
+                (s - del_len, e - del_len)
+            } else {
+                let ns = s.min(del_s);
+                let ne = if e > del_e { e - del_len } else { del_s };
+                if ns >= ne {
+                    continue;
+                }
+                (ns, ne)
+            };
+            if let Some(prev) = next.last_mut()
+                && prev.1 >= ns
+            {
+                prev.1 = prev.1.max(ne);
+            } else {
+                next.push((ns, ne));
+            }
+        }
+        self.0 = next;
+    }
+
+    fn strip_from(&self, text: &str, sel_start: usize, sel_end: usize) -> (String, usize, usize) {
+        if self.0.is_empty() {
+            return (text.to_owned(), sel_start, sel_end);
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut removed_before_start = 0usize;
+        let mut removed_before_end = 0usize;
+        let mut r_idx = 0usize;
+        for (i, ch) in text.chars().enumerate() {
+            while r_idx < self.0.len() && self.0[r_idx].1 <= i {
+                r_idx += 1;
+            }
+            let in_committed = self
+                .0
+                .get(r_idx)
+                .is_some_and(|&(s, e)| i >= s && i < e);
+            if in_committed {
+                if i < sel_start {
+                    removed_before_start += 1;
+                }
+                if i < sel_end {
+                    removed_before_end += 1;
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        (
+            out,
+            sel_start.saturating_sub(removed_before_start),
+            sel_end.saturating_sub(removed_before_end),
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CommitBoundary {
+    count: u32,
+    ranges: CommittedRanges,
+    barrier_event: u64,
+}
+
+const MAX_BOUNDARIES: usize = 8;
+
 /// The native side of an input view ([`crate::view::ViewState::input`]).
 pub(crate) struct InputState {
     editor: RefCell<Editor>,
@@ -220,6 +329,9 @@ pub(crate) struct InputState {
     /// A user edit's `onChangeText` (and the selection after it) waits for
     /// the main loop to be idle.
     pending: Cell<bool>,
+    /// Explicit submit / pointer-press commit boundaries for reconciling an
+    /// asynchronous JS clear against text typed right after submission.
+    boundaries: RefCell<VecDeque<CommitBoundary>>,
     /// A paste was asked for: its insertion (and the deletion of the
     /// selection it replaces) types no key.
     pasting: Cell<bool>,
@@ -338,9 +450,21 @@ impl Ctx {
         }
     }
 
-    /// Reports the user's edits not reported yet, and the selection after
-    /// them.
+    /// Reports the user's edits not reported yet, unless waiting for an
+    /// active submit/press turn barrier to finish.
     fn flush_change(&self) {
+        let Some((surface, _, input)) = self.get() else {
+            return;
+        };
+        if input.has_active_barrier(&surface) {
+            return;
+        }
+        self.flush_change_now();
+    }
+
+    /// Reports pending user edits immediately without waiting on a barrier
+    /// (before submit, press, or focus change).
+    fn flush_change_now(&self) {
         let Some((surface, view, input)) = self.get() else {
             return;
         };
@@ -365,24 +489,65 @@ impl Ctx {
     /// `widget`: reports what the clipboard holds (`onPaste`) if the app
     /// listens, read now, on the user's paste (GTK reads it asynchronously:
     /// the report may come after the text it inserts); whether the editor
-    /// pastes its text (`pasteBehavior`).
+    /// pastes its text (`pasteBehavior`). When the clipboard offers images or
+    /// file URIs, synchronous text insertion is deferred until the clipboard
+    /// read finishes so filename/path metadata for resolved images can be
+    /// suppressed while keeping genuine text captions intact.
     fn pasting(&self, widget: &gtk::Widget) -> bool {
         let Some((surface, view, input)) = self.get() else {
             return true;
         };
-        let image_only = if view.state().events.contains(EventKind::Paste) {
+        let defer_text = if view.state().events.contains(EventKind::Paste) {
             let id = view.id();
-            let surface = Rc::downgrade(&surface);
-            crate::system::read_pasted(widget.clipboard(), move |paste| {
-                if let Some(surface) = surface.upgrade() {
-                    surface.event(id, EventKind::Paste, EventPayload::Paste(Box::new(paste)));
+            let weak_surface = Rc::downgrade(&surface);
+            let weak_input = Rc::downgrade(&input);
+            crate::system::read_pasted(widget.clipboard(), move |paste, insert_text| {
+                let Some(surface) = weak_surface.upgrade() else {
+                    return;
+                };
+                surface.event(id, EventKind::Paste, EventPayload::Paste(Box::new(paste)));
+                let Some(text) = insert_text else {
+                    return;
+                };
+                let Some(input) = weak_input.upgrade() else {
+                    return;
+                };
+                let (should_insert, editable) = {
+                    let config = input.config.borrow();
+                    (
+                        config.paste_behavior == nsh_core::PasteBehavior::Insert,
+                        config.editable,
+                    )
+                };
+                if !should_insert || !editable {
+                    return;
                 }
+                input.pasting.set(true);
+                let editor = input.editor.borrow().clone();
+                match &editor {
+                    Editor::Line(t) => {
+                        let flattened = text.replace("\r\n", " ").replace(['\n', '\r'], " ");
+                        t.delete_selection();
+                        let mut pos = t.position();
+                        t.insert_text(&flattened, &mut pos);
+                        t.set_position(pos);
+                    }
+                    Editor::Area { view, .. } => {
+                        let buffer = view.buffer();
+                        buffer.begin_user_action();
+                        buffer.delete_selection(true, true);
+                        buffer.insert_at_cursor(&text);
+                        buffer.end_user_action();
+                    }
+                }
+                input.pasting.set(false);
             })
         } else {
             false
         };
-        // Some X11 clipboard owners answer a text request with raw image bytes.
-        let inserts = !image_only
+        // Some X11 clipboard owners answer a text request with raw image bytes,
+        // and file managers may put path strings alongside file URIs.
+        let inserts = !defer_text
             && input.config.borrow().paste_behavior == nsh_core::PasteBehavior::Insert;
         // Its insertion (and the deletion of the selection it replaces)
         // types no key.
@@ -506,9 +671,14 @@ impl Ctx {
                 // Another composition started: this one's value waits for it.
                 return;
             }
-            c.flush_change();
-            c.send_composition(false, "");
             let held = input.held.borrow_mut().take();
+            let defer_flush = held
+                .as_ref()
+                .is_some_and(|(text, count)| text.is_empty() && input.has_boundary(*count));
+            if !defer_flush {
+                c.flush_change();
+            }
+            c.send_composition(false, "");
             if let Some((text, count)) = held {
                 value(&view, &text, count);
             }
@@ -539,7 +709,7 @@ impl Ctx {
         if input.focused.replace(focused) == focused {
             return;
         }
-        self.flush_change();
+        self.flush_change_now();
         if !focused {
             // GTK resets the input method when the focus leaves.
             self.composition_ended();
@@ -556,17 +726,30 @@ impl Ctx {
     /// Return submitted the input (`submitBehavior` `submit` or
     /// `blurAndSubmit`).
     fn submitted(&self) {
-        let Some(input) = self.input.upgrade() else {
+        let Some((surface, view, input)) = self.get() else {
             return;
         };
         self.key_press("Enter");
-        self.flush_change();
+        self.flush_change_now();
         let text = input.editor.borrow().text();
         let count = input.count.get();
-        self.send(EventKind::SubmitEditing, || EventPayload::Text {
-            text,
-            count,
-        });
+        let (id, listens) = {
+            let s = view.state();
+            (s.id, s.events.contains(EventKind::SubmitEditing))
+        };
+        if listens
+            && let Some(seq) = surface.event_seq(
+                id,
+                EventKind::SubmitEditing,
+                EventPayload::Text {
+                    text: text.clone(),
+                    count,
+                },
+            )
+        {
+            input.push_boundary(count, text.chars().count(), seq);
+            surface.track_boundary_input(&view);
+        }
         if input.config.borrow().submit() == SubmitBehavior::BlurAndSubmit {
             unfocus(&input.editor.borrow().widget());
         }
@@ -597,6 +780,60 @@ impl Drop for InputState {
 }
 
 impl InputState {
+    fn on_user_insert(&self, pos: usize, len: usize) {
+        for boundary in self.boundaries.borrow_mut().iter_mut() {
+            boundary.ranges.on_insert(pos, len);
+        }
+    }
+
+    fn on_user_delete(&self, start: usize, end: usize) {
+        for boundary in self.boundaries.borrow_mut().iter_mut() {
+            boundary.ranges.on_delete(start, end);
+        }
+    }
+
+    fn push_boundary(&self, count: u32, char_len: usize, barrier_event: u64) {
+        let mut boundaries = self.boundaries.borrow_mut();
+        while boundaries.len() >= MAX_BOUNDARIES {
+            boundaries.pop_front();
+        }
+        boundaries.push_back(CommitBoundary {
+            count,
+            ranges: CommittedRanges::whole(char_len),
+            barrier_event,
+        });
+    }
+
+    fn has_boundary(&self, count: u32) -> bool {
+        self.boundaries.borrow().iter().any(|b| b.count == count)
+    }
+
+    fn take_boundary(&self, count: u32) -> Option<CommitBoundary> {
+        let mut boundaries = self.boundaries.borrow_mut();
+        let idx = boundaries.iter().rposition(|b| b.count == count)?;
+        let matched = boundaries[idx].clone();
+        boundaries.drain(..=idx);
+        Some(matched)
+    }
+
+    fn has_active_barrier(&self, surface: &Surface) -> bool {
+        let handled = surface.handled_events();
+        self.boundaries
+            .borrow()
+            .iter()
+            .any(|b| b.barrier_event > handled)
+    }
+
+    fn clear_settled_boundaries(&self, handled: u64) {
+        let held = self.held.borrow();
+        self.boundaries.borrow_mut().retain(|b| {
+            b.barrier_event > handled
+                || held
+                    .as_ref()
+                    .is_some_and(|(text, count)| text.is_empty() && *count == b.count)
+        });
+    }
+
     /// The placeholder shows while there is no text, nor an input
     /// method's composition (GTK draws its preedit text outside the text).
     fn update_placeholder(&self) {
@@ -673,6 +910,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         key: Cell::new(None),
         pasting: Cell::new(false),
         pending: Cell::new(false),
+        boundaries: RefCell::new(VecDeque::new()),
         focused: Cell::new(false),
         selection: Cell::new((0, 0)),
         caret: Cell::new(Bounds::default()),
@@ -724,6 +962,12 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
                 let Some(input) = c.user_edit() else { return };
                 let fit = c.allowed(|| t.text().into(), text);
                 if !fit.is_empty() {
+                    let pos_chars = if *pos < 0 {
+                        t.text().chars().count()
+                    } else {
+                        *pos as usize
+                    };
+                    input.on_user_insert(pos_chars, fit.chars().count());
                     c.inserted(&input, fit);
                 }
                 if fit.len() < text.len() {
@@ -736,11 +980,21 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
                 }
             });
             let c = cx.clone();
-            t.connect_delete_text(move |_, start, end| {
+            t.connect_delete_text(move |t, start, end| {
                 if start != end
                     && let Some(input) = c.user_edit()
                 {
-                    c.deleted(&input);
+                    let len = t.text().chars().count();
+                    let s = (start.max(0) as usize).min(len);
+                    let e = if end < 0 {
+                        len
+                    } else {
+                        (end as usize).min(len)
+                    };
+                    if s < e {
+                        input.on_user_delete(s, e);
+                        c.deleted(&input);
+                    }
                 }
             });
             let c = cx.clone();
@@ -775,6 +1029,7 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
                     text,
                 );
                 if !fit.is_empty() {
+                    input.on_user_insert(iter.offset().max(0) as usize, fit.chars().count());
                     c.inserted(&input, fit);
                 }
                 if fit.len() < text.len() {
@@ -792,7 +1047,12 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
                 if start != end
                     && let Some(input) = c.user_edit()
                 {
-                    c.deleted(&input);
+                    let s = start.offset().max(0) as usize;
+                    let e = end.offset().max(0) as usize;
+                    if s < e {
+                        input.on_user_delete(s, e);
+                        c.deleted(&input);
+                    }
                 }
             });
             let c = cx.clone();
@@ -1334,16 +1594,138 @@ pub(crate) fn pastes_text(view: &NshView) -> bool {
     })
 }
 
+fn focused_input_view(surface: &Surface) -> Option<NshView> {
+    let root = surface.root.upcast_ref::<gtk::Widget>();
+    let focus = root.root()?.focus()?;
+    if !focus.is_ancestor(root) {
+        return None;
+    }
+    let mut current = Some(focus);
+    while let Some(widget) = current {
+        if let Some(view) = widget.downcast_ref::<NshView>()
+            && view.state().input.is_some()
+        {
+            return Some(view.clone());
+        }
+        if &widget == root {
+            break;
+        }
+        current = widget.parent();
+    }
+    None
+}
+
+/// Flushes pending edits on whichever input in `surface` currently has focus
+/// before a pointer press is dispatched (e.g. clicking a Send button).
+pub(crate) fn flush_focused(surface: &Rc<Surface>) {
+    let Some(view) = focused_input_view(surface) else {
+        return;
+    };
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    if let Some(cx) = input.cx.get() {
+        cx.flush_change_now();
+    }
+}
+
+/// Records an explicit commit boundary tied to `barrier_event` on the
+/// currently focused input when a pointer press is dispatched to JS.
+pub(crate) fn mark_focused_boundary(surface: &Rc<Surface>, barrier_event: u64) {
+    let Some(view) = focused_input_view(surface) else {
+        return;
+    };
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    let count = input.count.get();
+    let char_len = input.editor.borrow().text().chars().count();
+    input.push_boundary(count, char_len, barrier_event);
+    surface.track_boundary_input(&view);
+}
+
+/// Clears settled commit barriers after an engine turn and flushes any held
+/// `onChangeText` edits that waited behind those barriers.
+pub(crate) fn events_handled(surface: &Rc<Surface>, handled: u64) {
+    let mut tracked = surface.take_boundary_inputs();
+    tracked.retain(|weak| {
+        let Some(view) = weak.upgrade() else {
+            return false;
+        };
+        let Some(input) = view.state().input.clone() else {
+            return false;
+        };
+        input.clear_settled_boundaries(handled);
+        if input.pending.get()
+            && !input.has_active_barrier(surface)
+            && let Some(cx) = input.cx.get()
+        {
+            cx.flush_change();
+        }
+        !input.boundaries.borrow().is_empty()
+    });
+    surface.restore_boundary_inputs(tracked);
+}
+
+fn reconcile_boundary_clear(view: &NshView, input: &InputState, boundary: &CommitBoundary) {
+    let editor = input.editor.borrow().clone();
+    let current = editor.text();
+    let (sel_s, sel_e) = editor.selection();
+    let (remainder, new_s, new_e) = boundary.ranges.strip_from(
+        &current,
+        sel_s.max(0) as usize,
+        sel_e.max(0) as usize,
+    );
+    input.applying.set(true);
+    editor.set_text(&remainder);
+    editor.select(new_s as i32, new_e as i32);
+    input.applying.set(false);
+    input.update_placeholder();
+    input.pending.set(false);
+    let next_count = input.count.get() + 1;
+    input.count.set(next_count);
+    if let Some(cx) = input.cx.get() {
+        if let Some(surface) = cx.surface.upgrade() {
+            surface.event(
+                view.id(),
+                EventKind::ChangeText,
+                EventPayload::Text {
+                    text: remainder,
+                    count: next_count,
+                },
+            );
+        }
+        cx.selection_changed();
+    }
+}
+
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`.
+/// When JS clears at an explicit submit/press boundary while newer keystrokes
+/// are already in the buffer, strip only the committed text and sync the rest.
 pub(crate) fn value(view: &NshView, text: &str, count: u32) {
     let Some(input) = view.state().input.clone() else {
         return;
     };
-    if count < input.count.get() || input.editor.borrow().text() == text {
+    let current_count = input.count.get();
+    if count < current_count {
+        if !text.is_empty() || !input.has_boundary(count) {
+            return;
+        }
+        if input.composition.borrow().is_some() {
+            *input.held.borrow_mut() = Some((text.to_owned(), count));
+            return;
+        }
+        if let Some(boundary) = input.take_boundary(count) {
+            reconcile_boundary_clear(view, &input, &boundary);
+        }
         return;
     }
     if input.composition.borrow().is_some() {
         *input.held.borrow_mut() = Some((text.to_owned(), count));
+        return;
+    }
+    input.boundaries.borrow_mut().clear();
+    if input.editor.borrow().text() == text {
         return;
     }
     input.replace_text(text);
@@ -1838,5 +2220,97 @@ mod tests {
         assert_eq!(xalign(TextAlign::Auto, false), 0.0);
         assert_eq!(xalign(TextAlign::Auto, true), 1.0);
         assert_eq!(xalign(TextAlign::Center, true), 0.5);
+    }
+
+    #[test]
+    fn committed_ranges_track_insert_delete_and_cjk_unicode() {
+        // Append after submit keeps suffix and shifts caret relative to remainder.
+        let mut r = CommittedRanges::whole(5);
+        r.on_insert(5, 4);
+        assert_eq!(r.strip_from("helloNEXT", 9, 9), ("NEXT".into(), 4, 4));
+
+        // Middle insertion splits committed range cleanly.
+        let mut r = CommittedRanges::whole(5);
+        r.on_insert(2, 1);
+        assert_eq!(r.strip_from("heXllo", 3, 3), ("X".into(), 1, 1));
+
+        // Backspace into committed prefix shrinks it; typing thereafter stays.
+        let mut r = CommittedRanges::whole(5);
+        r.on_delete(3, 5); // "hel"
+        r.on_insert(3, 1); // "hel!"
+        assert_eq!(r.strip_from("hel!", 4, 4), ("!".into(), 1, 1));
+
+        // Selecting all committed text and replacing clears boundary completely.
+        let mut r = CommittedRanges::whole(5);
+        r.on_delete(0, 5);
+        r.on_insert(0, 3);
+        assert_eq!(r.strip_from("new", 3, 3), ("new".into(), 3, 3));
+
+        // CJK + emoji char indexing strips exact submitted prefix and adjusts caret.
+        let mut r = CommittedRanges::whole("你好😀".chars().count());
+        r.on_insert(3, 2);
+        assert_eq!(r.strip_from("你好😀世界", 5, 5), ("世界".into(), 2, 2));
+    }
+
+    #[test]
+    fn boundary_clear_reconciles_gtk_input_and_preserves_stale_guard() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(10, nsh_core::ViewKind::Input);
+            create(&surface, &view);
+            let cfg = InputConfig {
+                multiline: true,
+                ..Default::default()
+            };
+            config(&surface, &view, &cfg);
+            let input = view.state().input.clone().unwrap();
+            let editor = input.editor.borrow().clone();
+
+            // Simulate typing "old draft" at count=3.
+            let Editor::Area { view: tv, .. } = &editor else {
+                unreachable!();
+            };
+            let buf = tv.buffer();
+            buf.set_text("old draft");
+            input.count.set(3);
+            input.pending.set(false);
+            let char_len = buf.char_count() as usize;
+            input.push_boundary(3, char_len, 1);
+
+            // User immediately types "NEW" before async clear arrives -> count bumps to 6.
+            let mut end = buf.end_iter();
+            buf.insert(&mut end, "NEW");
+            input.count.set(6);
+            assert_eq!(editor.text(), "old draftNEW");
+
+            // 1. Stale non-empty value at old count is STILL blocked by count guard!
+            value(&view, "old stale", 3);
+            assert_eq!(editor.text(), "old draftNEW");
+
+            // 2. Stale empty clear NOT matching any boundary count is STILL blocked!
+            value(&view, "", 2);
+            assert_eq!(editor.text(), "old draftNEW");
+
+            // 3. Clear matching boundary count=3 strips "old draft" and keeps "NEW".
+            value(&view, "", 3);
+            assert_eq!(editor.text(), "NEW");
+            assert!(input.count.get() > 6);
+            assert_eq!(editor.caret(), 3);
+
+            // 4. IME composition holds boundary clear until composition commits CJK chars.
+            input.count.set(10);
+            input.push_boundary(10, 3, 2);
+            *input.composition.borrow_mut() = Some("ni".into());
+            value(&view, "", 10);
+            assert!(input.held.borrow().is_some());
+            assert_eq!(editor.text(), "NEW");
+            *input.composition.borrow_mut() = None;
+            let mut end = buf.end_iter();
+            buf.insert(&mut end, "你");
+            input.count.set(11);
+            let held = input.held.borrow_mut().take().unwrap();
+            value(&view, &held.0, held.1);
+            assert_eq!(editor.text(), "你");
+        });
     }
 }

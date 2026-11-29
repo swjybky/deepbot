@@ -64,7 +64,13 @@ export function ModalBody(props: { children?: JSX.Element }) {
 }
 
 /** Actions at the end: secondary (取消) first, the primary action last. */
-export function ModalFooter(props: { children?: JSX.Element }) {
+export function ModalFooter(props: { children?: JSX.Element; leading?: JSX.Element }) {
+  if (props.leading) return (
+    <View class="flex-row items-center justify-between gap-2 border-t border-divider px-4 py-3.5">
+      {props.leading}
+      <View class="flex-row items-center gap-2">{props.children}</View>
+    </View>
+  );
   return <View class="flex-row justify-end gap-2 border-t border-divider px-4 py-3.5">{props.children}</View>;
 }
 

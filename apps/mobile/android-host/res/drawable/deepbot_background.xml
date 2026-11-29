@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive icon background: flat pure white (#FFFFFF), matching the eyes and the macOS tile (apps/desktop/assets/deepbot-macos.svg). -->
+<color xmlns:android="http://schemas.android.com/apk/res/android" android:color="#FFFFFF"/>

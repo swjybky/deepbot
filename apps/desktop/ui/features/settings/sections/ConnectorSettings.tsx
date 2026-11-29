@@ -1,4 +1,4 @@
-import { effect, signal, untracked, View } from "nsh";
+import { computed, effect, signal, untracked, View } from "nsh";
 import { AddTileCard, Button, FormField, SectionLabel, SelectField, TextField, TileCard, TileGrid } from "../../../components";
 import { dismissFeedback, notify } from "../../../state/feedback";
 import { canSend, command, requestPending, requestStatus, runtime, type ConnectorStatus, type T3RuntimeMode } from "../../../state/runtime";
@@ -32,16 +32,20 @@ function ExecutorTiles(props: { selfExpanded: boolean; onToggleSelf: () => void;
   const acp = () => connectors().filter(connector => connector.transport === "acp");
   const remotes = () => connectors().filter(connector => connector.remoteT3);
   const editing = signal(false);
+  const port = signal("");
   const credential = signal("");
   const approvalCredential = signal("");
   const mode = signal<T3RuntimeMode>("full-access");
   const request = signal("");
   const settings = () => t3()?.t3;
   const savedMode = () => settings()?.runtimeMode ?? "full-access";
+  const savedPort = () => settings()?.localPort ?? "";
+  const local = computed(() => settings()?.localPort !== undefined || settings()?.desktopLocal !== false);
   const pending = () => requestPending(request());
-  const canSave = () => canSend() && !pending() && (!!credential().trim() || !!approvalCredential().trim() || mode() !== savedMode());
+  const canSave = () => canSend() && !pending() && (!!credential().trim() || !!approvalCredential().trim() || mode() !== savedMode() || (local() && !!(port() || savedPort())));
   const closeEditor = () => {
     editing.set(false);
+    port.set("");
     credential.set("");
     approvalCredential.set("");
     if (!pending()) {
@@ -52,7 +56,9 @@ function ExecutorTiles(props: { selfExpanded: boolean; onToggleSelf: () => void;
   const save = () => {
     if (!canSave()) return;
     if (requestStatus(request())?.status === "failed") dismissFeedback(request());
+    const retest = mode() === savedMode() && !credential().trim() && !approvalCredential().trim();
     request.set(command({ type: "connector.t3.configure", runtimeMode: mode(),
+      ...(local() && (port() !== savedPort() || retest) ? { localPort: port().trim() } : {}),
       ...(credential().trim() ? { token: credential().trim() } : {}),
       ...(approvalCredential().trim() ? { approvalCredential: approvalCredential().trim() } : {}),
     }));
@@ -87,7 +93,7 @@ function ExecutorTiles(props: { selfExpanded: boolean; onToggleSelf: () => void;
   const renderT3 = () => (
     <TileCard
       icon="terminal" title={t3()?.name ?? "T3 Code"} subtitle="代码执行器" testID="connector-t3code"
-      status={{ online: !!t3()?.available, label: t3()?.available ? "可用" : "未连接" }}
+      status={{ online: !!t3()?.available, label: t3()?.available ? (t3()?.dispatch ? "可用" : "只读查询") : "未连接" }}
       description={t3()?.available ? undefined : t3()?.reason}
       info={editing() ? undefined : info()}
       actions={editing() ? <>
@@ -95,16 +101,20 @@ function ExecutorTiles(props: { selfExpanded: boolean; onToggleSelf: () => void;
         <Button size="sm" variant="primary" label={pending() ? "连接中" : "保存并连接"}
           disabled={!canSave()} onPress={save} testID="t3-token-save" />
       </> : <Button size="sm" label={pending() ? "连接中" : "配置连接"}
-        disabled={pending()} onPress={() => { mode.set(savedMode()); editing.set(true); }} testID="t3-configure" />}
+        disabled={pending()} onPress={() => { mode.set(savedMode()); port.set(savedPort()); editing.set(true); }} testID="t3-configure" />}
     >
       {editing() ? <View class="w-full min-w-0 gap-3" testID="t3-token-editor">
+        <If when={local()}><FormField label="本机端口">
+          <TextField value={port()} onChange={value => port.set(value)} onSubmit={save} accessibilityLabel="本机端口"
+            placeholder="填写 T3 Code 监听的端口（1–65535）" readonly={pending()} autoFocus={!savedPort()} testID="t3-local-port" />
+        </FormField></If>
         <FormField label="新派工权限">
           <SelectField form accessibilityLabel="新派工权限" options={t3Modes} value={mode()} onChange={value => mode.set(value as T3RuntimeMode)} disabled={pending()} testID="t3-runtime-mode" />
         </FormField>
         <FormField label="派活连接">
           <TextField value={credential()} onChange={value => credential.set(value)} onSubmit={save}
             accessibilityLabel="T3 Code 配对链接、配对码或 MCP 密钥" placeholder="粘贴配对链接、配对码或 MCP 密钥"
-            masked readonly={pending()} autoFocus testID="t3-token" />
+            masked readonly={pending()} autoFocus={!local() || !!savedPort()} testID="t3-token" />
         </FormField>
         <FormField label="审批连接">
           <TextField value={approvalCredential()} onChange={value => approvalCredential.set(value)} onSubmit={save}

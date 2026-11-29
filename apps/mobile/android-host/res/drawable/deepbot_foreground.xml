@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive icon foreground: flat 2D Bot peeking from bottom-left with full bottom-left corner coverage and slightly upper-right tilted eyes (#6A2CF0 body + #FFFFFF eyes) on 108dp canvas; [0..100] maps to [18..90] safe viewport. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+  <group android:translateX="18" android:translateY="18" android:scaleX="0.72" android:scaleY="0.72">
+    <path android:fillColor="#6A2CF0" android:pathData="M-28.0 132.0 L-28.0 88.0 C-28.0 70.0 -7.5 59.0 0.0 48.0 C7.5 37.0 18.0 30.2 32.5 29.5 C38.5 18.2 49.5 10.6 62.0 9.5 C65.6 9.2 66.4 11.3 65.3 13.0 C62.5 18.1 63.2 24.8 67.5 31.0 C85.0 34.5 94.5 55.0 91.0 86.0 C89.5 100.0 86.0 116.0 82.0 132.0 Z"/>
+    <path android:fillColor="#FFFFFF" android:pathData="M29.54 53.56A6.90 6.90 0 0 1 43.04 56.43L41.05 65.82A6.90 6.90 0 0 1 27.55 62.95ZM55.95 59.18A6.90 6.90 0 0 1 69.45 62.05L67.46 71.44A6.90 6.90 0 0 1 53.96 68.57Z"/>
+  </group>
+</vector>

@@ -1,17 +1,36 @@
 /** Protocol v2. JSON-only domain contracts shared by Node and the NSH projection. */
 export type ReadonlyDeep<T> = T extends object ? { readonly [K in keyof T]: ReadonlyDeep<T[K]> } : T;
 
+export const BOT_PLACEMENTS = ["active", "migrating_out", "archived_out", "migrating_in"] as const;
+export type BotPlacement = typeof BOT_PLACEMENTS[number];
+
+export const BOT_OWNERSHIP_STATUSES = [
+  "active",
+  "frozen_migrating",
+  "offline_unverified",
+  "fenced_out",
+  "promoted_superseded",
+  "remote_online",
+  "remote_offline",
+] as const;
+export type BotOwnershipStatus = typeof BOT_OWNERSHIP_STATUSES[number];
+
 export type Bot = {
   id: string;
   threadId: string;
   name: string;
   shape: string;
   color: string;
+  runningWorkCount?: number;
   /** Sidebar state: pinned Bots sit on top (oldest pin first); hidden ones fold into their own section. */
   pinned?: boolean;
   pinnedAt?: number;
   hidden?: boolean;
   createdAt?: number;
+  /** When this Bot last posted in its own thread. Only the owning host sets it; history reads and directory refreshes never change it. */
+  lastReplyAt?: number;
+  supervisor?: boolean;
+  memberBotIds?: string[];
   instructions: string;
   modelConfigId: string;
   /** Simultaneous assignments owned by this Bot. Older snapshots may omit it. */
@@ -20,6 +39,68 @@ export type Bot = {
   folders: string[];
   /** The Bot's own folder under the data root, set by the sidecar; work unrelated to a project runs here. */
   workspace: string;
+  /** Authoritative host ID currently owning this Bot. */
+  homeHostId?: string;
+  /** Monotonic ownership epoch incremented on every successful migration cutover. */
+  ownerEpoch?: number;
+  /** Local placement state on the reporting host. */
+  placement?: BotPlacement;
+  /** Whether this Bot belongs to an immutable migratable multi-host lineage. */
+  migratable?: boolean;
+  /** Effective execution/read-only status projected for UI & guards. */
+  ownershipStatus?: BotOwnershipStatus;
+  /** Source-host folders detached during migration for user review. */
+  detachedFolders?: string[];
+};
+export type HostInfo = {
+  hostId: string;
+  label: string;
+  platform: string;
+  online: boolean;
+  transport: "local" | "relay";
+  lastSeenAt: number;
+  self: boolean;
+  botCount: number;
+  /** The remote Bot view has yet to synchronize on this connection. */
+  snapshotPending?: boolean;
+  legacyPeer?: boolean;
+};
+export type AccountState = {
+  loggedIn: boolean;
+  coordinatorUrl?: string;
+  email?: string;
+  accountId?: string;
+  connected: boolean;
+  reconnecting?: boolean;
+  lastError?: string;
+};
+export const MIGRATION_JOB_STATES = [
+  "PRECHECK",
+  "QUIESCING",
+  "FROZEN_EXPORTING",
+  "TRANSFERRING",
+  "STAGING_VERIFYING",
+  "CUTOVER_PENDING",
+  "CUTOVER_UNKNOWN",
+  "ABORT_CONFIRMING",
+  "TARGET_ACTIVATED",
+  "SOURCE_ARCHIVING_AND_EVICTING",
+  "COMPLETED",
+  "ABORTED_SAFE",
+  "FAILED",
+] as const;
+export type MigrationJobState = typeof MIGRATION_JOB_STATES[number];
+export type MigrationJobView = {
+  migrationId: string;
+  botId: string;
+  botName: string;
+  fromHostId: string;
+  toHostId: string;
+  state: MigrationJobState;
+  progressBytes?: number;
+  totalBytes?: number;
+  error?: string;
+  updatedAt: number;
 };
 export type Thread = {
   id: string;
@@ -49,6 +130,10 @@ export const CHAT_IMAGE_LIMIT = 3;
 export const CHAT_IMAGE_BYTES = 6 * 1024 * 1024;
 export const CHAT_IMAGE_TOTAL_BYTES = 12 * 1024 * 1024;
 export const CHAT_IMAGE_PIXELS = 36_000_000;
+export const CHAT_RECENT_WINDOW = 40;
+export const REMOTE_HISTORY_PAGE_SIZE = 10;
+export const CHAT_HISTORY_PAGE_SIZE = 40;
+export const CHAT_HISTORY_MAX_PAGE_SIZE = 100;
 export type ChatImageUpload = { name: string; data: string };
 export type ChatImage = { id: string; name: string; mimeType: string };
 export type Message = {
@@ -60,12 +145,19 @@ export type Message = {
   createdAt: number;
   requestId: string;
   replyTo?: string;
+  /** Single-line summary of `replyTo` captured server-side so older quoted messages need not be loaded. */
+  replyText?: string;
   workId?: string;
   /** Title captured when the Bot sends a work delivery or a work-linked report. */
   workTitle?: string;
   attentionId?: string;
   reactions?: string[];
   images?: ChatImage[];
+};
+export type ThreadHistorySummary = {
+  hasMore: boolean;
+  archivedCount: number;
+  oldestMessageId?: string;
 };
 export type WorkPhase =
   | "queued"
@@ -94,6 +186,7 @@ export type Work = {
   botApprovals?: string[];
   t3RequireApproval?: boolean;
   t3Project?: { assignee: string; id: string };
+  t3Model?: { assignee: string; selection: T3ModelSelection };
   createdAt: number;
   updatedAt: number;
   reviewAttempts: number;
@@ -119,6 +212,7 @@ export type Brief = {
   permissions: Permissions;
   t3RequireApproval?: boolean;
   t3ProjectId?: string;
+  t3ModelSelection?: T3ModelSelection;
   connectedFolders: string[];
   context: string;
 };
@@ -154,6 +248,81 @@ export type Artifact = {
   text?: string;
   createdAt: number;
 };
+export type PreviewParentSource =
+  | { kind: "artifact"; artifactId: string }
+  | { kind: "messageLink"; messageId: string; linkKey: string };
+export type PreviewSource =
+  | PreviewParentSource
+  | { kind: "chatImage"; messageId: string; imageId: string }
+  | { kind: "messageImage"; messageId: string; imageKey: string }
+  | { kind: "markdownImage"; parent: PreviewParentSource; imageKey: string };
+export type PreviewRef = { ownerHostId: string; botId: string; ownerEpoch: number; source: PreviewSource };
+export type PreviewMeta = { kind: "video" | "image" | "text"; name: string; mime: string; bytes: number; originalBytes: number; truncated: boolean; scaled?: boolean; version: string };
+/** Only a verified receiver constructs these sources (local file URL, data URI or opaque Android handle). */
+export type ViewedFile = { meta: PreviewMeta; content: string };
+export type PreviewState = { status: "loading"; received?: number; total?: number } | { status: "ready"; file: ViewedFile } | { status: "error"; message: string };
+export type PreviewUpdate = (state: PreviewState) => void;
+export const isFileHref = (href: string) => /^(?:\/(?!\/)|[a-z]:[/\\])/i.test(href);
+export function linkPath(href: string) {
+  if (!isFileHref(href)) return "";
+  const raw = href.replace(/(?::[0-9]+){1,2}$/, "");
+  try { return decodeURIComponent(raw); } catch { return raw; }
+}
+export async function previewLinkKey(href: string) {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(linkPath(href)));
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+}
+export type MarkdownImageTarget =
+  | { kind: "file"; path: string }
+  | { kind: "web"; url: string }
+  | { kind: "invalid"; reason: string };
+export function parseMarkdownImageTarget(raw: string): MarkdownImageTarget {
+  let value = raw.trim();
+  if (value.startsWith("<") && value.endsWith(">") && value.length >= 2) value = value.slice(1, -1).trim();
+  if (!value) return { kind: "invalid", reason: "图片地址为空" };
+  if (/^https?:\/\//i.test(value)) {
+    let url: URL;
+    try { url = new URL(value); } catch { return { kind: "invalid", reason: "图片网页地址无效" }; }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return { kind: "invalid", reason: "不支持此图片地址协议" };
+    if (url.username || url.password) return { kind: "invalid", reason: "不允许带登录信息的图片地址" };
+    return { kind: "web", url: url.href };
+  }
+  if (/^file:\/\//i.test(value)) {
+    let url: URL;
+    try { url = new URL(value); } catch { return { kind: "invalid", reason: "本地图片地址无效" }; }
+    if (url.protocol !== "file:" || (url.hostname && url.hostname.toLowerCase() !== "localhost")) {
+      return { kind: "invalid", reason: "不支持远程 file 地址" };
+    }
+    let path: string;
+    try { path = decodeURIComponent(url.pathname); } catch { return { kind: "invalid", reason: "本地图片地址编码无效" }; }
+    if (/^\/[a-z]:[/\\]/i.test(path)) path = path.slice(1);
+    if (!path || path.includes("\0")) return { kind: "invalid", reason: "本地图片路径无效" };
+    return { kind: "file", path };
+  }
+  if (/^\/\//.test(value) || (/^[a-z][a-z0-9+.-]*:/i.test(value) && !/^[a-z]:[/\\]/i.test(value))) {
+    return { kind: "invalid", reason: "不支持此图片地址协议" };
+  }
+  let path: string;
+  try { path = decodeURIComponent(value); } catch { path = value; }
+  if (!path.trim() || path.includes("\0")) return { kind: "invalid", reason: "图片路径无效" };
+  return { kind: "file", path };
+}
+export async function previewImageKey(raw: string) {
+  const target = parseMarkdownImageTarget(raw);
+  if (target.kind !== "file") return "";
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(target.path));
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+}
+
+export const PANEL_TOPICS = ["activity", "ended", "routines", "library", "configuration", "work", "memory", "artifact"] as const;
+export type PanelTopic = typeof PANEL_TOPICS[number];
+export type PanelTab = "activity" | "library" | "configuration";
+export type PanelQuery = { watch: string; topic: PanelTopic; item?: string; after?: string; next?: boolean; close?: boolean };
+export type PanelRow = { id: string; kind: "work" | "memory" | "artifact" | "routine"; title: string; state?: string; revision?: number };
+export type PanelSection = { title: string; rows: string[] };
+export type PanelFile = { artifactId: string; name: string; hasFile: boolean };
+export type PanelResult = { version: string; reset?: boolean; rows?: PanelRow[]; remove?: string[]; order?: string[];
+  more?: boolean; sections?: PanelSection[]; files?: PanelFile[]; image?: string; moreRoutines?: boolean };
 export type FilePreview =
   | { kind: "text"; text: string; truncated: boolean }
   | { kind: "image"; image: string };
@@ -199,6 +368,11 @@ export type RemoteRequest =
   | { kind: "question"; questions: RemoteQuestion[] }
   | { kind: "approval"; options: ("批准" | "拒绝")[] }
   | { kind: "external" };
+export type AttentionAnswerSource =
+  | { kind: "bot"; messageIds: string[] }
+  | { kind: "card" }
+  | { kind: "chat" }
+  | { kind: "t3" };
 export type Attention = {
   id: string;
   botId: string;
@@ -212,9 +386,11 @@ export type Attention = {
   value?: string;
   action?: Action;
   rule?: RouteRule;
+  routineDeletion?: Pick<Routine, "id" | "name" | "prompt">;
   externalUrl?: string;
   remoteRequest?: RemoteRequest;
   replyPending?: boolean;
+  answeredVia?: AttentionAnswerSource;
   createdAt: number;
 };
 export type RouteRule = {
@@ -279,7 +455,9 @@ export type DispatchCapabilities = {
   stream: boolean;
 };
 export type T3RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
-export type T3Project = { id: string; workspaceRoot: string; title?: string };
+export type T3ModelOption = { id: string; value: string | boolean };
+export type T3ModelSelection = { instanceId: string; model: string; options?: T3ModelOption[] };
+export type T3Project = { id: string; workspaceRoot: string; title?: string; defaultModelSelection?: T3ModelSelection };
 export type McpAccess = { botIds: string[]; allowNewBots: boolean };
 /** Executors are shared. Ordinary MCP tools require a per-Bot grant. */
 export type ConnectorStatus = {
@@ -294,12 +472,28 @@ export type ConnectorStatus = {
   tools?: number;
   /** Present when work can be dispatched to it. */
   dispatch?: DispatchCapabilities;
-  t3?: { runtimeMode: T3RuntimeMode; grantedMode?: T3RuntimeMode; approvalAvailable: boolean; approvalReason?: string; desktopLocal?: boolean };
+  t3?: { localPort?: string; runtimeMode: T3RuntimeMode; grantedMode?: T3RuntimeMode; approvalAvailable: boolean; approvalReason?: string; desktopLocal?: boolean };
   remoteT3?: { url: string; enabled: boolean; hasApprovalCredential: boolean };
   mcp?: McpAccess & { kind: "http" | "stdio"; enabled: boolean; hasCredential: boolean };
 };
 export const CHAT_ACTIVITIES = ["processing", "thinking", "tool", "dispatch", "reply"] as const;
 export type ChatActivity = typeof CHAT_ACTIVITIES[number];
+/** What every chat view shows next to the waiting dots, desktop and phone alike. */
+export const CHAT_ACTIVITY_LABELS: Record<ChatActivity, string> = {
+  processing: "正在处理",
+  thinking: "正在思考",
+  tool: "正在使用工具",
+  dispatch: "正在安排事项",
+  reply: "正在组织回复",
+};
+export const CHAT_TOOL_STATES = ["running", "done", "failed"] as const;
+/** One tool call of the current foreground run, in call order. Only the tool name and how it ended, never its arguments or output. */
+export type ChatToolStep = { name: string; state: typeof CHAT_TOOL_STATES[number] };
+/** Most recent tool calls a run publishes; earlier ones are counted in `ChatToolProgress.earlier`. */
+export const CHAT_TOOL_STEP_LIMIT = 30;
+export type ChatToolProgress = { steps: ChatToolStep[]; earlier?: number };
+/** What a chat viewer shows below the messages while the owner's foreground run replies. */
+export type ThreadRunState = { typing: boolean; chatActivity?: ChatActivity; chatTools?: ChatToolProgress };
 
 export type Snapshot = {
   modelConfigs: ModelConfig[];
@@ -321,7 +515,19 @@ export type Snapshot = {
   typing: Record<string, boolean>;
   /** Present on new sidecars. A missing thread entry means the chat is idle. */
   chatActivity?: Record<string, ChatActivity>;
+  /** Present on sidecars that publish tool progress. A missing thread entry means no tool ran in the current run. */
+  chatTools?: Record<string, ChatToolProgress>;
+  /** Present on paginated sidecars. Describes older archived messages per thread. */
+  threadHistory?: Record<string, ThreadHistorySummary>;
   errors: Record<string, string>;
+  /** Local host identity metadata for multi-machine display. */
+  localHost?: { hostId: string; label: string; platform: string };
+  /** Account and coordinator link summary (never carries tokens). */
+  account?: AccountState;
+  /** Discovered devices under the logged-in account. */
+  hosts?: HostInfo[];
+  /** Active or recent Bot migration jobs. */
+  migrations?: MigrationJobView[];
 };
 export type Command =
   | ({
@@ -331,11 +537,17 @@ export type Command =
       replyTo?: string;
       workId?: string;
     } & ({ type: "message.send" } | { type: "message.send-images"; images: ChatImageUpload[] }))
-  | { type: "message.image"; messageId: string; imageId: string }
+  | { type: "message.image"; messageId: string; imageId: string; delivery?: "data" | "file" }
+  | { type: "panel.query"; botId: string; query: PanelQuery }
+  | { type: "message.history.close"; threadId: string }
+  | { type: "message.history"; threadId: string; beforeMessageId?: string; limit?: number }
   | { type: "message.open-file"; messageId: string; path: string }
+  | { type: "message.reveal-file"; messageId: string; path: string }
   | { type: "attention.reply"; attentionId: string; value: string; answers?: RemoteAnswers }
   | { type: "work.cancel"; workId: string }
   | { type: "work.reassign"; workId: string; assignee: string; t3ProjectId?: string }
+  | { type: "preview.resolve"; ref: PreviewRef; delivery?: "file" | "data" }
+  | { type: "preview.release"; readId: string }
   | { type: "artifact.preview"; artifactId: string }
   | { type: "artifact.open"; artifactId: string }
   | { type: "bot.upsert"; bot: Partial<Bot> & { id: string; name: string } }
@@ -345,7 +557,7 @@ export type Command =
   | { type: "model.list" | "model.test"; config: ModelDraft; apiKey?: string }
   | { type: "model.default"; modelConfigId: string }
   | { type: "model.delete"; modelConfigId: string }
-  | { type: "connector.t3.configure"; token?: string; approvalCredential?: string; runtimeMode?: T3RuntimeMode }
+  | { type: "connector.t3.configure"; localPort?: string; token?: string; approvalCredential?: string; runtimeMode?: T3RuntimeMode }
   | { type: "connector.t3.save"; connectorId?: string; name: string; url?: string; token?: string; approvalCredential?: string; runtimeMode: T3RuntimeMode }
   | { type: "connector.t3.connect"; connectorId: string; enabled: boolean }
   | { type: "connector.t3.projects"; connectorId: string }
@@ -353,16 +565,42 @@ export type Command =
   | { type: "connector.mcp.connect"; connectorId: string; enabled: boolean }
   | { type: "settings.update"; settings: Partial<Settings> }
   | { type: "rule.upsert"; rule: RouteRule }
-  | { type: "routine.upsert"; routine: Routine }
+  | { type: "routine.upsert"; routine: Routine; updateOnly?: boolean }
+  | { type: "routine.delete"; botId: string; routineId: string }
   | { type: "memory.upsert"; memory: Memory }
   | { type: "memory.delete"; memoryId: string }
+  | { type: "account.login"; coordinatorUrl: string; email: string; password: string; inviteCode?: string; deviceLabel?: string }
+  | { type: "account.logout" }
+  | { type: "host.rename"; hostId?: string; label: string }
+  | { type: "host.revoke"; hostId: string }
+  | { type: "bot.promote"; botId: string }
+  | { type: "bot.migrate"; botId: string; targetHostId: string }
+  | { type: "bot.migrate.cancel"; migrationId: string }
+  | { type: "bot.reverify"; botId?: string }
   | { type: "sync"; threadId?: string; afterSeq?: number };
 export type HostMessage = Command & { requestId: string };
 export type EventPayload =
   | ({ type: "model.result"; requestId: string } & ModelResult)
   | { type: "connector.t3.project-list"; requestId: string; projects: T3Project[] }
+  | { type: "preview.progress"; requestId: string; received: number; total: number }
+  | { type: "preview.ready"; requestId: string; file: ViewedFile }
+  | { type: "preview.invalidated"; requestId: string; message: string }
   | { type: "artifact.previewed"; requestId: string; file: FilePreview }
   | { type: "message.image.loaded"; requestId: string; file: Extract<FilePreview, { kind: "image" }> }
+  | { type: "panel.result"; requestId: string; panel: PanelResult }
+  | {
+      type: "message.history.loaded";
+      requestId: string;
+      threadId: string;
+      messages: Message[];
+      hasMore: boolean;
+      nextCursor?: string;
+      attentions?: Attention[];
+      /** Latest page only, on owners that publish reply progress: the thread's run state at the page's `seq`. */
+      typing?: boolean;
+      chatActivity?: ChatActivity;
+      chatTools?: ChatToolProgress;
+    }
   | { type: "ready"; version: 2; storage: string }
   | { type: "snapshot"; snapshot: Snapshot }
   | {
@@ -371,7 +609,13 @@ export type EventPayload =
       messages: Message[];
       typing: boolean;
       chatActivity?: ChatActivity;
+      /** Present on owners that publish tool progress while the run has called a tool. */
+      chatTools?: ChatToolProgress;
       error?: string;
+      threadHistory?: ThreadHistorySummary;
+      attentions?: Attention[];
+      /** The owner's `Bot.lastReplyAt` for this thread after the commit. Older owners omit it. */
+      lastReplyAt?: number;
     }
   | { type: "work.updated"; work: Work }
   | { type: "attention.opened"; attention: Attention }

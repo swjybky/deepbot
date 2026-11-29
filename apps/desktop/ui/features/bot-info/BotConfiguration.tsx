@@ -1,10 +1,10 @@
-import { Scroll, signal, View, windowSize } from "nsh";
+import { computed, Scroll, signal, Text, View, windowSize } from "nsh";
 import { DEFAULT_BOT_MAX_CONCURRENT } from "../../../../../packages/agent/src/defaults";
-import { ActionRow, AutoField, FormField, IconButton, Group, ListRow, Modal, ModalHeader, SectionLabel, SelectField, TextField } from "../../components";
-import { currentRuntimeBot } from "../../state/bots";
+import { ActionRow, AutoField, BotAvatar, FormField, IconButton, Group, ListRow, Modal, ModalHeader, Pressable, SectionLabel, SelectField, TextField } from "../../components";
+import { botDutySummary, currentRuntimeBot, shapeOf } from "../../state/bots";
 import { notify } from "../../state/feedback";
 import { command, runtime, type RuntimeBot } from "../../state/runtime";
-import { botConfiguration, closeModal, modal, openBotConfiguration } from "../../state/ui";
+import { botConfiguration, closeModal, modal, openBotConfiguration, openSupervisorMembers } from "../../state/ui";
 import { RuleConfiguration } from "./RuleConfiguration";
 import { RoutineConfiguration } from "./RoutineConfiguration";
 
@@ -20,9 +20,36 @@ export function BotConfiguration() {
   };
   const folder = signal("");
   const folders = () => currentRuntimeBot()?.folders ?? [];
+  const members = computed(() => {
+    const list = runtime().bots;
+    return (currentRuntimeBot()?.memberBotIds ?? []).flatMap((id) => {
+      const member = list.find((b) => b.id === id);
+      return member ? [member] : [];
+    });
+  });
   const addFolder = () => { const path = folder().trim(); if (!path) return; update({ folders: [...new Set([...folders(), path])] }); folder.set(""); };
   return <View class="w-full min-w-0 self-stretch gap-2.5" testID="bot-configuration">
     <If when={currentRuntimeBot()}>{(bot) => <>
+      <If when={!!bot().supervisor}>
+        <View class="w-full min-w-0 self-stretch gap-1.5" testID="supervisor-group">
+          <SectionLabel title="主管" first />
+          <Group density="compact">
+            <Each of={members()} key={(member) => member.id}>{(member) =>
+              <ListRow testID={`supervisor-member-${member().id}`}
+                leading={<BotAvatar shape={shapeOf(member().shape)} color={member().color} size={30} />}
+                title={member().name} description={botDutySummary(member())} singleLineDescription />
+            }</Each>
+            <Pressable onPress={() => openSupervisorMembers(bot().id)} testID="manage-members"
+              accessibilityLabel={members().length > 0 ? `管理成员，共 ${members().length} 个 Bot` : "暂无成员，管理成员"}
+              tooltip="管理成员" class="mx-1 flex-row items-center justify-between gap-2 rounded-field px-2.5 py-2.5 hover:bg-secondary active:bg-chip">
+              <Text class="min-w-0 flex-1 line-clamp-1 text-body text-foreground">{members().length > 0 ? "管理成员" : "暂无成员"}</Text>
+              <If when={members().length > 0}>
+                <Text testID="supervisor-member-count" class="shrink-0 text-caption text-muted-foreground">{`${members().length} 个 Bot`}</Text>
+              </If>
+            </Pressable>
+          </Group>
+        </View>
+      </If>
       <AutoField identity={bot().id} label="名字" value={bot().name} onCommit={(name) => update({ name })} testID="bot-config-name" />
       <AutoField identity={bot().id} label="人设与工作要求" value={bot().instructions} allowEmpty onCommit={(instructions) => update({ instructions })} testID="bot-config-instructions" />
       <FormField label="模型配置"><SelectField form accessibilityLabel="Bot 模型配置" value={bot().modelConfigId} options={runtime().modelConfigs.map(c => ({ value: c.id, title: c.name }))} onChange={(modelConfigId) => update({ modelConfigId })} testID="bot-config-model" /></FormField>
@@ -32,6 +59,7 @@ export function BotConfiguration() {
       <Group density="compact">
         <ListRow title="工作区" description={bot().workspace} />
         <ListRow title="公共文件夹" description={runtime().sharedFolder} />
+        {bot().detachedFolders?.length ? <ListRow title="已分离原主机目录（仅参考）" description={bot().detachedFolders!.join("，")} testID="bot-detached-folders" /> : null}
         <Each of={bot().folders} key={(path: string) => path}>{(path) => <ListRow title={path().split("/").filter(Boolean).at(-1) ?? path()} description={path()} trailing={<IconButton icon="trash" variant="ghost" label={`移除 ${path()}`} onPress={() => update({ folders: folders().filter((p) => p !== path()) })} testID={`bot-folder-remove-${path()}`} />} />}</Each>
         {bot().folders.length === 0 ? <ListRow title="暂无关联文件夹" description="让 Bot 记住你的工作文件夹，或在下面添加" /> : null}
       </Group>

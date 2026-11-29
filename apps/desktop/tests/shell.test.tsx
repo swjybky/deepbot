@@ -75,6 +75,7 @@ test("shows a title for work deliveries without labeling ordinary chat", async (
   { ...base, id: "delivery-new", requestId: "delivery:new", kind: "result", workId: "work-image", workTitle: "修复图片粘贴与发送" },
   { ...base, id: "delivery-legacy", requestId: "delivery:legacy", kind: "result", workId: "w1" },
   { ...base, id: "report-legacy", requestId: "say:legacy", kind: "text", workId: "w1" },
+  { ...base, id: "work-send-receipt", requestId: "work-send-ack:1", kind: "text", text: "补充已在 DeepBot 排队，等待 T3 Code 接收", workId: "work-image", workTitle: "修复图片粘贴与发送" },
   { ...base, id: "delivery-missing", requestId: "delivery:missing", kind: "result", workId: "work-missing" },
   { ...base, id: "ordinary", requestId: "ordinary", kind: "text" },
   { ...base, id: "work-ack", requestId: "work-ack:w1", kind: "text", workId: "w1" },
@@ -83,6 +84,7 @@ test("shows a title for work deliveries without labeling ordinary chat", async (
  expect(app.shows("id:message-content-delivery-new >> text:事项 · 修复图片粘贴与发送")).toBe(true);
  expect(app.shows("id:message-content-delivery-legacy >> text:事项 · 整理资料")).toBe(true);
  expect(app.shows("id:message-work-title-report-legacy")).toBe(true);
+ expect(app.shows("id:message-content-work-send-receipt >> text:事项 · 修复图片粘贴与发送")).toBe(true);
  for (const id of ["m1", "delivery-missing", "ordinary", "work-ack"]) {
   expect(app.shows(`id:message-work-title-${id}`)).toBe(false);
  }
@@ -143,6 +145,64 @@ test("message reply icons appear on hover and stay clickable until leaving the m
  }
 });
 
+test("shows a single-line quote summary above sent quoted replies and keeps ordinary messages and quote actions working", async () => {
+ const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: { quotedReplies: true } } });
+ await app.waitFor("id:message-orphan-reply");
+ const longQuoteSingle = "下面这段可以直接用来申诉： I am very upset about the recent billing error and would like a full review.";
+ expect(app.shows("id:message-reply-m1")).toBe(false);
+ expect(app.shows("id:message-reply-orphan-reply")).toBe(false);
+
+ // Quote creation and cancellation keep single-line preview and restore normal composer state.
+ await app.hover("id:message-content-quote-long");
+ await app.press("id:reply-quote-long");
+ expect(app.shows(`text:回复：${longQuoteSingle}`)).toBe(true);
+ await app.press("text:取消引用");
+ await app.waitFor("text:取消引用", { state: "gone" });
+
+ // Send quoted reply to multi-line long Bot message.
+ await app.hover("id:message-content-quote-long");
+ await app.press("id:reply-quote-long");
+ await app.type("id:composer-input", "谢谢");
+ await app.submit("id:composer-input");
+ const longCmd = commands(app).filter((c) => c.type === "message.send").at(-1);
+ expect(longCmd).toMatchObject({ replyTo: "quote-long", text: "谢谢" });
+ const longReplyId = String(longCmd?.requestId ?? "");
+ await app.waitFor(`id:message-reply-${longReplyId}`);
+ expect(app.shows(`id:message-reply-${longReplyId} >> text:${longQuoteSingle}`)).toBe(true);
+ expect(app.shows(`id:message-content-${longReplyId} >> text:谢谢`)).toBe(true);
+ expect(app.spanStyle(`id:message-reply-${longReplyId} >> text:${longQuoteSingle}`).fontSize).toBe(13);
+
+ // Send quoted reply to short message and image-only message, plus an ordinary reply.
+ await app.hover("id:message-content-quote-short");
+ await app.press("id:reply-quote-short");
+ await app.type("id:composer-input", "收到");
+ await app.submit("id:composer-input");
+ const shortReplyId = String(commands(app).filter((c) => c.type === "message.send").at(-1)?.requestId ?? "");
+ await app.waitFor(`id:message-reply-${shortReplyId} >> text:好的`);
+
+ await app.hover("id:message-content-quote-image");
+ await app.press("id:reply-quote-image");
+ await app.type("id:composer-input", "看到了");
+ await app.submit("id:composer-input");
+ const imageReplyId = String(commands(app).filter((c) => c.type === "message.send").at(-1)?.requestId ?? "");
+ await app.waitFor(`id:message-reply-${imageReplyId} >> text:图片`);
+
+ await app.type("id:composer-input", "普通回复");
+ await app.submit("id:composer-input");
+ const ordinaryId = String(commands(app).filter((c) => c.type === "message.send").at(-1)?.requestId ?? "");
+ await app.waitFor(`id:message-${ordinaryId}`);
+ expect(app.shows(`id:message-reply-${ordinaryId}`)).toBe(false);
+
+ // Background snapshot refresh preserves quote summary, hover action and composer draft.
+ await app.type("id:composer-input", "草稿保持");
+ await app.hover(`id:message-content-${longReplyId}`);
+ await app.waitFor(`id:reply-${longReplyId}`);
+ await app.host.send("refresh-snapshot");
+ expect(app.shows(`id:reply-${longReplyId}`)).toBe(true);
+ expect(app.shows(`id:message-reply-${longReplyId}`)).toBe(true);
+ expect(app.value("id:composer-input")).toBe("草稿保持");
+});
+
 test("copies only the selected Bot reply's unrendered body from its More menu", async () => {
  const app = await open("../FixtureApp.tsx", desktop);
  await app.waitFor("id:message-m1");
@@ -189,7 +249,7 @@ test("sidebar right-click menu pins, renames, hides and deletes bots", async () 
  const app = await open("../FixtureApp.tsx", desktop);
  await app.waitFor("id:bot-other");
  await app.rightClick("id:bot-other");
- expect(app.menu()?.map((m) => m.label)).toEqual(["置顶", "标为未读", "重命名 Bot", "复制对话 ID", "从侧边栏隐藏", "删除"]);
+ expect(app.menu()?.map((m) => m.label)).toEqual(["置顶", "标为未读", "重命名 Bot", "设为主管", "复制对话 ID", "从侧边栏隐藏", "删除"]);
  await app.chooseMenuItem("置顶");
  await app.waitUntil(() => commands(app).some((c) => c.type === "bot.upsert"));
  expect(commands(app).at(-1)).toMatchObject({ type: "bot.upsert", bot: { id: "other", name: "另一个 Bot", pinned: true, hidden: false } });
@@ -264,17 +324,16 @@ test("sidebar marks bots unread from new bot messages and the menu, and opening 
  expect(JSON.parse(app.storage().readState ?? "{}").marked).toEqual({ xiaocai: true });
 });
 
-test("sidebar orders unpinned bots by latest activity", async () => {
+test("sidebar keeps newer Bots first when an older Bot opens and the user sends", async () => {
  const app = await open("../FixtureApp.tsx", desktop);
  await app.waitFor("id:bot-other");
  await app.press("id:sidebar-create"); await app.type("id:create-bot-name", "较新的 Bot"); await app.press("id:create-bot-submit");
  await app.waitFor("text:给 较新的 Bot 发消息");
  expect(app.texts().indexOf("较新的 Bot")).toBeLessThan(app.texts().indexOf("另一个 Bot"));
- await app.wait(5);
  await app.press("id:bot-other"); await app.type("id:composer-input", "最新一条"); await app.submit("id:composer-input");
  await app.waitFor("text:最新一条");
  const texts = app.texts();
- expect(texts.indexOf("另一个 Bot")).toBeLessThan(texts.indexOf("较新的 Bot"));
+ expect(texts.indexOf("较新的 Bot")).toBeLessThan(texts.indexOf("另一个 Bot"));
 });
 
 test("persists permission and folder commands and shows shared connectors", async () => {
@@ -306,12 +365,16 @@ test("configures a T3 Code pairing link and keeps the draft on a backend error",
  expect(commands(app).filter(c => c.type === "connector.t3.configure")).toHaveLength(0);
  await app.press("id:t3-configure");
  expect(app.enabled("id:t3-token-save")).toBe(false);
+ await app.type("id:t3-local-port", "377");
+ await app.host.send("refresh-snapshot");
+ await app.keyboard.press("3");
+ expect(app.value("id:t3-local-port")).toBe("3773");
  await app.type("id:t3-token", "old-sidecar");
  await app.press("id:t3-token-save");
  await app.waitFor("text:错误：DeepBot 后台尚未加载此操作，请重启应用后重试");
  expect(app.enabled("id:t3-token-save")).toBe(true);
  await app.clear("id:t3-token");
- const link = "http://localhost:13773/pair#token=ABCD2345WXYZ";
+ const link = "http://localhost:3773/pair#token=ABCD2345WXYZ";
  await app.type("id:t3-token", link);
  await app.submit("id:t3-token");
  await app.waitFor("id:connector-t3code >> text:可用");
@@ -319,7 +382,7 @@ test("configures a T3 Code pairing link and keeps the draft on a backend error",
  expect(commands(app).filter(c => c.type === "connector.t3.configure").map(c => c.token)).toEqual(["old-sidecar", link]);
  await app.waitFor("id:feedback-success");
  await app.press("id:t3-configure");
- expect(app.enabled("id:t3-token-save")).toBe(false);
+ expect(app.value("id:t3-local-port")).toBe("3773");
  expect(app.shows("id:connector-github >> text:已连接")).toBe(true);
 });
 
@@ -768,4 +831,234 @@ test("executor settings show self's defaults and commit each change", async () =
  await app.press("label:读取项目说明");
  expect(commands(app).filter((c) => c.type === "settings.update").slice(-1)[0]).toMatchObject({ settings: { executor: { images: false, projectInstructions: false } } });
  expect(app.shows("text:1M")).toBe(true);
+});
+
+test("paginates history per Bot, supports load-more retry, preserves cross-page quote summaries, and caches loaded images", async () => {
+ const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: { longHistory: true } } });
+ await app.waitFor("id:message-long-xiaocai-119");
+ // Initial viewport loads only the recent 40 messages for xiaocai and exposes top load-more button.
+ expect(app.shows("id:message-long-xiaocai-080")).toBe(true);
+ expect(app.shows("id:message-long-xiaocai-079")).toBe(false);
+ expect(app.shows("id:chat-load-more")).toBe(true);
+
+ // Recent message quoting an unloaded archived message preserves its quote summary before loading history.
+ await app.waitFor("id:message-reply-long-xiaocai-118");
+ expect(app.shows("id:message-reply-long-xiaocai-118 >> text:第 6 条历史原话 带换行摘要")).toBe(true);
+
+ // Image in current thread loads once and is cached across Bot switches.
+ await app.waitFor("id:chat-image-long-xiaocai-115");
+ const initialImgCmds = commands(app).filter((c) => c.type === "message.image" && c.imageId === "img-recent").length;
+ expect(initialImgCmds).toBe(1);
+
+ // Switching to another Bot loads only its recent 40 messages and keeps pagination isolated.
+ await app.press("id:bot-other");
+ await app.waitFor("id:message-long-other-089");
+ expect(app.shows("id:message-long-other-050")).toBe(true);
+ expect(app.shows("id:message-long-other-049")).toBe(false);
+ expect(app.shows("id:chat-load-more")).toBe(true);
+ await app.waitFor("id:chat-image-long-other-085");
+
+ // Failed history page shows retry error and recovers on retry without cross-Bot bleed.
+ await app.host.send("fail-history-next");
+ await app.press("id:chat-load-more");
+ await app.waitFor("id:chat-history-error");
+ expect(app.shows("text:历史分页加载失败")).toBe(true);
+ await app.press("id:chat-load-more");
+ await app.waitFor("id:message-long-other-010");
+ expect(app.shows("id:message-long-other-009")).toBe(false);
+ expect(app.shows("id:chat-load-more")).toBe(true);
+ await app.press("id:chat-load-more");
+ await app.waitFor("id:message-long-other-000");
+ await app.waitFor("id:chat-load-more", { state: "gone" });
+
+ // Returning to xiaocai hits image cache (zero repeated message.image request) and shows xiaocai unpaged.
+ await app.press("id:bot-xiaocai");
+ await app.waitFor("id:chat-image-long-xiaocai-115");
+ expect(commands(app).filter((c) => c.type === "message.image" && c.imageId === "img-recent").length).toBe(1);
+ expect(app.shows("id:message-long-xiaocai-079")).toBe(false);
+ expect(app.shows("id:message-long-other-089")).toBe(false);
+
+ // Sending a new message rolls long-xiaocai-080 out of live window; subsequent load-more keeps 080 with no gap or duplicate.
+ await app.type("id:composer-input", "触发窗口前滚");
+ await app.submit("id:composer-input");
+ await app.waitFor("text:触发窗口前滚");
+ expect(app.shows("id:message-long-xiaocai-080")).toBe(false);
+
+ await app.host.send("fail-image-next");
+ await app.press("id:chat-load-more");
+ await app.waitFor("id:message-long-xiaocai-041");
+ expect(app.shows("id:message-long-xiaocai-040")).toBe(false);
+ expect(app.count("id:message-long-xiaocai-080")).toBe(1);
+ expect(app.shows("id:message-reply-long-xiaocai-118 >> text:第 6 条历史原话 带换行摘要")).toBe(true);
+
+ // Failed archived image shows inline retry button and recovers when retried.
+ await app.waitFor("id:message-long-xiaocai-060 >> text:重试加载");
+ await app.press("id:message-long-xiaocai-060 >> text:重试加载");
+ await app.waitFor("id:chat-image-long-xiaocai-060");
+
+ // Refresh preserves cross-page quote summary, loaded pages, and active draft without re-fetching history.
+ await app.type("id:composer-input", "分页草稿");
+ const historyCountBeforeRefresh = commands(app).filter((c) => c.type === "message.history").length;
+ await app.host.send("refresh-snapshot");
+ expect(commands(app).filter((c) => c.type === "message.history").length).toBe(historyCountBeforeRefresh);
+ expect(app.shows("id:message-reply-long-xiaocai-118 >> text:第 6 条历史原话 带换行摘要")).toBe(true);
+ expect(app.value("id:composer-input")).toBe("分页草稿");
+});
+
+test("staged image send unlocks composer immediately, allows next message mid-upload, handles failure/retry preserving new draft, and preserves state across bot switch", async () => {
+ const pngBytes = Uint8Array.from(
+  atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC"),
+  (ch) => ch.charCodeAt(0),
+ );
+ const app = await open("../FixtureApp.tsx", desktop);
+ await app.waitFor("id:message-m1");
+ await app.host.send("delay-image-sends", 180);
+ await app.host.send("fail-image-send", 1);
+
+ // Attach image and type caption.
+ app.onPick(() => [{ name: "shot.png", type: "image/png", data: pngBytes }]);
+ await app.press("id:composer-add-attachment");
+ await app.waitFor("id:composer-images");
+ await app.type("id:composer-input", "附图说明");
+ await app.press("id:composer-send");
+
+ // Immediately after send: composer thumbnails & text clear and input remains unlocked; staged bubble appears.
+ expect(app.shows("id:composer-images")).toBe(false);
+ expect(app.value("id:composer-input")).toBe("");
+ expect(app.enabled("id:composer-input")).toBe(true);
+ const firstImgCmd = commands(app).find((c) => c.type === "message.send-images");
+ if (!firstImgCmd || typeof firstImgCmd.requestId !== "string") throw new Error("Missing image command");
+ const firstReqId = firstImgCmd.requestId;
+ await app.waitFor(`id:pending-sending-${firstReqId}`);
+
+ // Type and send the next text message while image upload is still in flight.
+ await app.type("id:composer-input", "图后连打下一条");
+ await app.press("id:composer-send");
+ expect(commands(app).filter((c) => c.type === "message.send")).toHaveLength(1);
+ await app.waitFor("text:图后连打下一条");
+
+ // First image fails -> staged bubble enters failed state with Retry/Remove without clobbering new composer draft.
+ await app.waitFor(`id:pending-failed-${firstReqId}`);
+ await app.type("id:composer-input", "保留的新草稿");
+
+ // Switch to other bot and back -> both failed staged bubble and new composer draft remain intact.
+ await app.press("id:bot-other");
+ await app.waitFor("text:给 另一个 Bot 发消息");
+ await app.press("id:bot-xiaocai");
+ await app.waitFor(`id:pending-failed-${firstReqId}`);
+ expect(app.value("id:composer-input")).toBe("保留的新草稿");
+
+ // Retry succeeds: transitions to persisted bubble with zero duplicate and leaves new composer draft untouched.
+ await app.press(`id:pending-retry-${firstReqId}`);
+ const retriedCmd = commands(app).filter((c) => c.type === "message.send-images").at(-1);
+ if (!retriedCmd || typeof retriedCmd.requestId !== "string") throw new Error("Missing retried image command");
+ const retriedReqId = retriedCmd.requestId;
+ expect(retriedReqId).not.toBe(firstReqId);
+ await app.waitFor(`id:chat-image-img-msg-${retriedReqId}`);
+ expect(app.shows(`id:pending-failed-${firstReqId}`)).toBe(false);
+ expect(app.count("text:附图说明")).toBe(1);
+ expect(app.value("id:composer-input")).toBe("保留的新草稿");
+
+ // Failure + Discard removes the failed bubble cleanly.
+ await app.host.send("fail-image-send", 1);
+ app.onPick(() => [{ name: "bad.png", type: "image/png", data: pngBytes }]);
+ await app.press("id:composer-add-attachment");
+ await app.waitFor("id:composer-images");
+ await app.press("id:composer-send");
+ const secondImgCmd = commands(app).filter((c) => c.type === "message.send-images").at(-1);
+ if (!secondImgCmd || typeof secondImgCmd.requestId !== "string") throw new Error("Missing second image command");
+ await app.waitFor(`id:pending-failed-${secondImgCmd.requestId}`);
+ await app.press(`id:pending-discard-${secondImgCmd.requestId}`);
+ await app.waitFor(`id:pending-failed-${secondImgCmd.requestId}`, { state: "gone" });
+});
+
+test("thread.delta overflow rolls messages into scrolled-up history cleanly with no duplicates", async () => {
+ const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: { longHistory: true } } });
+ await app.waitFor("id:message-long-xiaocai-119");
+ await app.press("id:chat-load-more");
+ await app.waitFor("id:message-long-xiaocai-041");
+
+ // Push two new messages via thread.delta so live window (40) rolls 080 and 081 into olderMessages.
+ await app.host.send("agent", {
+  type: "thread.delta",
+  threadId: "dm:xiaocai",
+  typing: true,
+  chatActivity: "processing",
+  threadHistory: { hasMore: true, archivedCount: 82, oldestMessageId: "long-xiaocai-082" },
+  messages: [
+   { id: "td-roll-1", threadId: "dm:xiaocai", author: { kind: "person", id: "me" }, kind: "text", text: "增量前滚-1", createdAt: 9001, requestId: "td-roll-1" },
+   { id: "td-roll-2", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" }, kind: "text", text: "增量前滚-2", createdAt: 9002, requestId: "td-roll-2" },
+  ],
+ });
+ await app.waitFor("id:message-td-roll-2");
+ expect(app.shows("id:bot-typing")).toBe(true);
+ expect(app.count("id:message-long-xiaocai-080")).toBe(1);
+ expect(app.count("id:message-long-xiaocai-081")).toBe(1);
+ expect(app.count("id:message-td-roll-1")).toBe(1);
+});
+
+test("pastes PNG, JPEG, WebP, and extensionless PNG images into composer draft until sent", async () => {
+ const app = await open("../FixtureApp.tsx", desktop);
+ const input = "id:composer-input";
+ await app.waitFor("id:message-m1");
+ await app.type(input, "草稿前文");
+
+ await app.paste(input, {
+  files: [
+   "apps/desktop/tests/fixtures/paste-sample.png",
+   "apps/desktop/tests/fixtures/paste-sample.jpg",
+   "apps/desktop/tests/fixtures/paste-sample.webp",
+  ],
+ });
+ await app.waitFor("id:composer-images");
+ expect(app.count("id:composer-remove-image")).toBe(3);
+ expect(app.value(input)).toBe("草稿前文");
+ expect(commands(app).filter((c) => c.type === "message.send" || c.type === "message.send-images")).toHaveLength(0);
+
+ await app.press("id:composer-remove-image >> nth=0");
+ expect(app.count("id:composer-remove-image")).toBe(2);
+ await app.press("id:composer-remove-image >> nth=0");
+ await app.press("id:composer-remove-image >> nth=0");
+ await app.waitFor("id:composer-images", { state: "gone" });
+ expect(commands(app).filter((c) => c.type === "message.send" || c.type === "message.send-images")).toHaveLength(0);
+
+ await app.paste(input, { files: ["apps/desktop/tests/fixtures/paste-no-mime.bin"] });
+ await app.waitFor("id:composer-images");
+ expect(app.count("id:composer-remove-image")).toBe(1);
+ expect(app.shows("label:移除 paste-no-mime.bin")).toBe(true);
+ expect(commands(app).filter((c) => c.type === "message.send" || c.type === "message.send-images")).toHaveLength(0);
+
+ await app.press("id:composer-send");
+ await app.waitFor("id:composer-images", { state: "gone" });
+ const sent = commands(app).filter((c) => c.type === "message.send-images");
+ expect(sent).toHaveLength(1);
+ expect(sent[0]).toMatchObject({ botId: "xiaocai", threadId: "dm:xiaocai", text: "草稿前文" });
+ const imgList = sent[0]?.images;
+ if (!Array.isArray(imgList) || imgList.length !== 1) throw new Error("Expected 1 sent image");
+ expect(imgList[0]).toMatchObject({ name: "paste-no-mime.bin" });
+ expect(JSON.stringify(imgList[0])).toContain('"data":"iVBORw0KGgo');
+});
+
+test("extracts data URI image from pasted HTML into composer draft and removes cleanly", async () => {
+ const app = await open("../FixtureApp.tsx", desktop);
+ await app.waitFor("id:message-m1");
+ await app.paste("id:composer-input", {
+  html: '<img alt="shot" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+A8AAwUBAO+ip1sAAAAASUVORK5CYII=">',
+ });
+ await app.waitFor("id:composer-images");
+ expect(app.count("id:composer-remove-image")).toBe(1);
+ expect(commands(app).filter((c) => c.type === "message.send" || c.type === "message.send-images")).toHaveLength(0);
+ await app.press("id:composer-remove-image");
+ await app.waitFor("id:composer-images", { state: "gone" });
+});
+
+test("guides to attachment picker when pasting non-image file URIs without losing draft", async () => {
+ const app = await open("../FixtureApp.tsx", desktop);
+ const input = "id:composer-input";
+ await app.waitFor("id:message-m1");
+ await app.type(input, "保留文字草稿");
+ await app.paste(input, { uris: ["file:///tmp/report.pdf"] });
+ await app.waitFor("text:/请用「添加附件」选择 PNG、JPEG 或 WebP 图片，或粘贴截图/");
+ expect(app.shows("id:composer-images")).toBe(false);
+ expect(app.value(input)).toBe("保留文字草稿");
 });

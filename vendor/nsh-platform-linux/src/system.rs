@@ -51,8 +51,12 @@
 
 use std::{
     cell::{Cell, RefCell},
+    path::PathBuf,
     rc::{Rc, Weak},
 };
+
+#[path = "../../paste_image.rs"]
+mod paste_image;
 
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use nsh_core::{
@@ -1189,23 +1193,106 @@ fn read_clipboard_image(surface: &Rc<Surface>, id: u32, has_only: bool) {
     });
 }
 
+const DIRECT_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp"];
+const CONVERT_IMAGE_MIMES: &[&str] = &[
+    "image/gif",
+    "image/bmp",
+    "image/x-bmp",
+    "image/tiff",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+];
+
+fn to_png_linux(bytes: &[u8]) -> Option<Vec<u8>> {
+    if let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes.to_vec())) {
+        let png = texture.save_to_png_bytes().to_vec();
+        if !png.is_empty() {
+            return Some(png);
+        }
+    }
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    decoded.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    let png = out.into_inner();
+    (!png.is_empty()).then_some(png)
+}
+
+async fn read_mime_bytes(board: &gdk::Clipboard, mimes: &[&str]) -> Option<Vec<u8>> {
+    let formats = board.formats();
+    for &mime in mimes {
+        if !formats.contain_mime_type(mime) {
+            continue;
+        }
+        let Ok((stream, _)) = board.read_future(&[mime], glib::Priority::DEFAULT).await else {
+            continue;
+        };
+        let out = gio::MemoryOutputStream::new_resizable();
+        if out
+            .splice_future(
+                &stream,
+                gio::OutputStreamSpliceFlags::CLOSE_SOURCE
+                    | gio::OutputStreamSpliceFlags::CLOSE_TARGET,
+                glib::Priority::DEFAULT,
+            )
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let bytes = out.steal_as_bytes();
+        if !bytes.is_empty() && bytes.len() <= paste_image::MAX_IMAGE_BYTES {
+            return Some(bytes.to_vec());
+        }
+    }
+    None
+}
+
+async fn read_gnome_copied_files(board: &gdk::Clipboard) -> Vec<String> {
+    let Some(bytes) = read_mime_bytes(board, &["x-special/gnome-copied-files"]).await else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        })
+        .filter(|uri| paste_image::file_uri_to_path(uri).is_some())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 /// What `board` holds, read as the user pastes into an input (`onPaste`):
-/// its text, its image (as PNG) and its local files' `file:` URIs. GTK
-/// reads a clipboard asynchronously: `done` gets it once read. Returns
-/// whether the clipboard offers an image without a text representation.
+/// its text, HTML, images (direct PNG/JPEG/WebP, converted bitmaps, local
+/// image file URIs, and HTML `<img>` payloads) and local files' `file:` URIs.
+/// GTK reads a clipboard asynchronously: `done` receives the `PasteEvent` and
+/// optional deferred text to insert (suppressed when the clipboard text is
+/// only filename/path metadata for pasted image files). Returns whether
+/// GTK's synchronous default text insertion should be deferred.
 pub(crate) fn read_pasted(
     board: gdk::Clipboard,
-    done: impl FnOnce(nsh_core::PasteEvent) + 'static,
+    done: impl FnOnce(nsh_core::PasteEvent, Option<String>) + 'static,
 ) -> bool {
-    let types = board.formats().union_deserialize_types();
-    let has_html = board.formats().contain_mime_type("text/html");
-    let (has_image, has_files) = (
-        types.contains_type(gdk::Texture::static_type()),
-        types.contains_type(gdk::FileList::static_type()),
-    );
-    let image_only = has_image && !types.contains_type(glib::Type::STRING);
+    let formats = board.formats();
+    let types = formats.clone().union_deserialize_types();
+    let has_text = types.contains_type(glib::Type::STRING);
+    let has_html = formats.contain_mime_type("text/html");
+    let has_file_list = types.contains_type(gdk::FileList::static_type());
+    let has_gnome_files = formats.contain_mime_type("x-special/gnome-copied-files");
+    let has_files = has_file_list || has_gnome_files;
+    let has_direct_mime = DIRECT_IMAGE_MIMES
+        .iter()
+        .any(|mime| formats.contain_mime_type(mime));
+    let has_convert_mime = CONVERT_IMAGE_MIMES
+        .iter()
+        .any(|mime| formats.contain_mime_type(mime));
+    let has_texture = types.contains_type(gdk::Texture::static_type());
+    let has_image = has_texture || has_direct_mime || has_convert_mime;
+    let defer_text_insert = has_image || has_files;
+
     glib::spawn_future_local(async move {
-        let text = if image_only {
+        let text = if has_image && !has_text {
             None
         } else {
             board.read_text_future().await.ok().flatten()
@@ -1214,7 +1301,7 @@ pub(crate) fn read_pasted(
         if has_html {
             paste.html = read_html(&board).await.unwrap_or_default();
         }
-        if has_files
+        if has_file_list
             && let Ok(value) = board
                 .read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT)
                 .await
@@ -1227,18 +1314,91 @@ pub(crate) fn read_pasted(
                 .map(|file| file.uri().to_string())
                 .collect();
         }
-        // A file list's icon is no image of the user's.
-        if has_image
-            && paste.uris.is_empty()
-            && let Ok(Some(texture)) = board.read_texture_future().await
-        {
-            paste.files.push(nsh_core::PastedFile::image(
-                texture.save_to_png_bytes().to_vec(),
-            ));
+        if paste.uris.is_empty() && has_gnome_files {
+            paste.uris = read_gnome_copied_files(&board).await;
         }
-        done(paste);
+
+        let mut resolved_paths = Vec::<PathBuf>::new();
+        let mut resolved_uris = Vec::<String>::new();
+        let mut has_confirmed_non_image_file = false;
+        for uri in paste.uris.iter().take(paste_image::MAX_URI_SCAN) {
+            if paste.files.len() >= paste_image::MAX_FILE_IMAGES {
+                break;
+            }
+            let Some(path) = paste_image::file_uri_to_path(uri) else {
+                continue;
+            };
+            match paste_image::read_local_image(&path, to_png_linux) {
+                paste_image::LocalImageProbe::Loaded(file) => {
+                    paste.files.push(file);
+                    resolved_paths.push(path);
+                    resolved_uris.push(uri.clone());
+                }
+                paste_image::LocalImageProbe::NotImage => {
+                    has_confirmed_non_image_file = true;
+                }
+                paste_image::LocalImageProbe::Unreadable => {}
+            }
+        }
+
+        if paste.files.is_empty() && has_image {
+            if has_direct_mime
+                && let Some(bytes) = read_mime_bytes(&board, DIRECT_IMAGE_MIMES).await
+                && let Some(file) = paste_image::normalize_image_bytes(bytes, None, to_png_linux)
+            {
+                paste.files.push(file);
+            } else if !has_confirmed_non_image_file {
+                if has_texture && let Ok(Some(texture)) = board.read_texture_future().await {
+                    let bytes = texture.save_to_png_bytes().to_vec();
+                    if !bytes.is_empty() && bytes.len() <= paste_image::MAX_IMAGE_BYTES {
+                        paste.files.push(nsh_core::PastedFile::image(bytes));
+                    }
+                }
+                if paste.files.is_empty()
+                    && has_convert_mime
+                    && let Some(bytes) = read_mime_bytes(&board, CONVERT_IMAGE_MIMES).await
+                    && let Some(file) =
+                        paste_image::normalize_image_bytes(bytes, None, to_png_linux)
+                {
+                    paste.files.push(file);
+                }
+            }
+        }
+
+        if paste.files.is_empty() && !paste.html.is_empty() {
+            for source in paste_image::extract_html_image_sources(&paste.html) {
+                if paste.files.len() >= paste_image::MAX_FILE_IMAGES {
+                    break;
+                }
+                match source {
+                    paste_image::HtmlImageSource::DataUri(bytes) => {
+                        if let Some(file) =
+                            paste_image::normalize_image_bytes(bytes, None, to_png_linux)
+                        {
+                            paste.files.push(file);
+                        }
+                    }
+                    paste_image::HtmlImageSource::FileUri(uri) => {
+                        if let Some(path) = paste_image::file_uri_to_path(&uri)
+                            && let paste_image::LocalImageProbe::Loaded(file) =
+                                paste_image::read_local_image(&path, to_png_linux)
+                        {
+                            paste.files.push(file);
+                            resolved_paths.push(path);
+                            resolved_uris.push(uri);
+                        }
+                    }
+                }
+            }
+        }
+
+        let suppress_text = !paste.files.is_empty()
+            && paste_image::is_file_metadata_text(&paste.text, &resolved_paths, &resolved_uris);
+        let insert_text =
+            (defer_text_insert && !paste.text.is_empty() && !suppress_text).then(|| paste.text.clone());
+        done(paste, insert_text);
     });
-    image_only
+    defer_text_insert
 }
 
 /// The clipboard's `text/html`: UTF-8, or UTF-16 with a byte order mark as
@@ -1279,9 +1439,7 @@ fn utf16(bytes: &[u8], word: fn([u8; 2]) -> u16) -> String {
 /// read as they are, on a thread of their own (no scaling or conversion
 /// here: `nsh_core::picker::read_files`).
 fn pick_images(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::PickRequest) {
-    let mut control = None;
-    surface.control(|c| control = Some(c.clone()));
-    let Some(control) = control else { return };
+    let Some(sender) = surface.event_sender() else { return };
     let filter = gtk::FileFilter::new();
     for extension in nsh_core::picker::dialog_extensions(&request) {
         filter.add_suffix(extension);
@@ -1295,7 +1453,7 @@ fn pick_images(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::PickRe
     let read = move |paths: Vec<std::path::PathBuf>| {
         std::thread::spawn(move || {
             let files = nsh_core::picker::read_files(&paths, &request);
-            control.dispatch_event(ROOT_ID, EventKind::Pick, EventPayload::Picked { id, files });
+            let _ = sender.send(ROOT_ID, EventKind::Pick, EventPayload::Picked { id, files });
         });
     };
     if request.multiple() {
@@ -1462,5 +1620,130 @@ mod tests {
         assert_eq!(font_scale(-1), 1.0);
         assert_eq!(font_scale(96 * 1024), 1.0);
         assert_eq!(font_scale(120 * 1024), 1.25);
+    }
+
+    #[test]
+    fn read_pasted_handles_uris_combos_webp_html_and_plain_text() {
+        const PNG_1X1: &[u8] = &[
+            0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0,
+            1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 10, b'I', b'D', b'A',
+            b'T', 0x78, 0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a, 0x2d, 0xb4, 0, 0, 0, 0,
+            b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+        crate::gtk_test::run(|| {
+            let dir = std::env::temp_dir().join(format!("nsh-linux-paste-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let png_path = dir.join("shot.png");
+            std::fs::write(&png_path, PNG_1X1).unwrap();
+            let pic_path = dir.join("wechat.pic");
+            let mut jpeg_buf = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(2, 2)
+                .write_to(&mut jpeg_buf, image::ImageFormat::Jpeg)
+                .unwrap();
+            std::fs::write(&pic_path, jpeg_buf.into_inner()).unwrap();
+
+            let gif_path = dir.join("anim.gif");
+            let mut gif_buf = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(2, 2)
+                .write_to(&mut gif_buf, image::ImageFormat::Gif)
+                .unwrap();
+            std::fs::write(&gif_path, gif_buf.into_inner()).unwrap();
+
+            let webp_path = dir.join("pic.webp");
+            let mut webp_buf = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(2, 2)
+                .write_to(&mut webp_buf, image::ImageFormat::WebP)
+                .unwrap();
+            let webp_bytes = webp_buf.into_inner();
+            std::fs::write(&webp_path, &webp_bytes).unwrap();
+
+            let txt_path = dir.join("notes.txt");
+            std::fs::write(&txt_path, b"hello").unwrap();
+
+            let display = gdk::Display::default().unwrap();
+            let board = display.clipboard();
+
+            let run_case = |provider: gdk::ContentProvider| -> (bool, nsh_core::PasteEvent, Option<String>) {
+                board.set_content(Some(&provider)).unwrap();
+                let result = Rc::new(RefCell::new(None));
+                let out = result.clone();
+                let deferred = read_pasted(board.clone(), move |paste, insert_text| {
+                    *out.borrow_mut() = Some((paste, insert_text));
+                });
+                assert!(crate::gtk_test::wait_until(|| result.borrow().is_some()));
+                let (paste, insert_text) = result.borrow_mut().take().unwrap();
+                (deferred, paste, insert_text)
+            };
+
+            // 1. text/uri-list pointing to .pic (JPEG) + text/plain matching path -> image loaded, text suppressed.
+            let uri_pic = format!("{}\r\n", clipboard::file_url(&pic_path.to_string_lossy()));
+            let p_uri = gdk::ContentProvider::for_bytes("text/uri-list", &glib::Bytes::from_owned(uri_pic.into_bytes()));
+            let p_txt = gdk::ContentProvider::for_value(&pic_path.to_string_lossy().to_string().to_value());
+            let (deferred, paste, insert) = run_case(gdk::ContentProvider::new_union(&[p_uri, p_txt]));
+            assert!(deferred);
+            assert_eq!(paste.files.len(), 1);
+            assert_eq!(paste.files[0].mime, "image/jpeg");
+            assert_eq!(paste.files[0].name, "wechat.jpg");
+            assert_eq!(insert, None);
+
+            // 2. text/uri-list pointing to GIF -> converted to PNG.
+            let uri_gif = format!("{}\r\n", clipboard::file_url(&gif_path.to_string_lossy()));
+            let (_, paste, _) = run_case(gdk::ContentProvider::for_bytes(
+                "text/uri-list",
+                &glib::Bytes::from_owned(uri_gif.into_bytes()),
+            ));
+            assert_eq!(paste.files.len(), 1);
+            assert_eq!(paste.files[0].mime, "image/png");
+            assert_eq!(paste.files[0].name, "anim.png");
+
+            // 3. Both text/uri-list and image/png -> still produces image.
+            let uri_png = format!("{}\r\n", clipboard::file_url(&png_path.to_string_lossy()));
+            let p_uri = gdk::ContentProvider::for_bytes("text/uri-list", &glib::Bytes::from_owned(uri_png.into_bytes()));
+            let p_img = gdk::ContentProvider::for_bytes("image/png", &glib::Bytes::from_owned(PNG_1X1.to_vec()));
+            let (_, paste, _) = run_case(gdk::ContentProvider::new_union(&[p_uri, p_img]));
+            assert_eq!(paste.files.len(), 1);
+            assert_eq!(paste.files[0].mime, "image/png");
+
+            // 4. Direct image/webp MIME -> preserved as WebP.
+            let (_, paste, _) = run_case(gdk::ContentProvider::for_bytes(
+                "image/webp",
+                &glib::Bytes::from_owned(webp_bytes),
+            ));
+            assert_eq!(paste.files.len(), 1);
+            assert_eq!(paste.files[0].mime, "image/webp");
+
+            // 5. Non-image file URI -> files stays empty, uris populated.
+            let uri_txt = format!("{}\r\n", clipboard::file_url(&txt_path.to_string_lossy()));
+            let (_, paste, _) = run_case(gdk::ContentProvider::for_bytes(
+                "text/uri-list",
+                &glib::Bytes::from_owned(uri_txt.into_bytes()),
+            ));
+            assert!(paste.files.is_empty());
+            assert_eq!(paste.uris.len(), 1);
+
+            // 6. HTML with data URI and file URI -> images extracted.
+            let data_uri = clipboard::data_uri("image/png", PNG_1X1);
+            let html = format!(
+                "<img src=\"{data_uri}\"><img src=\"{}\">",
+                clipboard::file_url(&pic_path.to_string_lossy())
+            );
+            let (_, paste, _) = run_case(gdk::ContentProvider::for_bytes(
+                "text/html",
+                &glib::Bytes::from_owned(html.into_bytes()),
+            ));
+            assert_eq!(paste.files.len(), 2);
+            assert_eq!(paste.files[0].mime, "image/png");
+            assert_eq!(paste.files[1].mime, "image/jpeg");
+
+            // 7. Plain text -> not deferred, text preserved.
+            let (deferred, paste, insert) = run_case(gdk::ContentProvider::for_value(&"hello world".to_value()));
+            assert!(!deferred);
+            assert_eq!(paste.text, "hello world");
+            assert_eq!(insert, None);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

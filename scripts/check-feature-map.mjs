@@ -32,6 +32,13 @@ export function codeEntries() {
   for (const [, types] of commands[1].matchAll(/type:\s*((?:"[^"]+"\s*\|?\s*)+)/g)) {
     for (const [, name] of types.matchAll(/"([^"]+)"/g)) add(name, 'packages/agent/src/protocol.ts Command');
   }
+  const mobileConfigPath = join(root, 'apps/mobile/nsh.json');
+  if (existsSync(mobileConfigPath)) {
+    const mobileConfig = JSON.parse(readFileSync(mobileConfigPath, 'utf8'));
+    for (const name of mobileConfig.capabilities?.host ?? []) {
+      add(`mobile-host:${name}`, 'apps/mobile/nsh.json capabilities.host');
+    }
+  }
   return entries;
 }
 

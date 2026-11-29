@@ -1,0 +1,32 @@
+{
+  "description": "从本机执行器配置非默认端口，检查配对来源、保存和重新编辑",
+  "design": ["design/components/input.md", "design/components/feedback.md", "design/layout.md"],
+  "steps": [
+    {"press": "id:sidebar-account"},
+    {"press": "id:settings-connections"},
+    {"press": "id:t3-configure"},
+    {"wait": "id:t3-token-editor"},
+    {"wait": "id:t3-local-port"},
+    {"value": ["id:t3-local-port", ""]},
+    {"type": ["id:t3-local-port", "13773"]},
+    {"type": ["id:t3-token", "http://127.0.0.1:3773/pair#token=ABCD2345WXYZ"]},
+    {"press": "id:t3-token-save"},
+    {"wait": "id:feedback-error >> text:/地址不匹配/"},
+    {"value": ["id:t3-local-port", "13773"]},
+    {"screenshot": "01-port-mismatch"},
+    {"press": "id:feedback-error >> label:关闭提示"},
+    {"clear": "id:t3-local-port"},
+    {"type": ["id:t3-local-port", "3773"]},
+    {"press": "id:t3-token-save"},
+    {"gone": "id:t3-token-editor"},
+    {"wait": "id:connector-t3code >> text:可用"},
+    {"press": "id:t3-configure"},
+    {"value": ["id:t3-local-port", "3773"]},
+    {"value": ["id:t3-token", ""]},
+    {"screenshot": "02-saved-endpoint"},
+    {"clear": "id:t3-local-port"},
+    {"press": "id:t3-token-cancel"},
+    {"press": "id:t3-configure"},
+    {"value": ["id:t3-local-port", "3773"]}
+  ]
+}

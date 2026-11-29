@@ -12,7 +12,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ControlError, processTimeout } from './isolation.mjs';
 import { logRules, logViolations, prepareWorkspace, runChecks, runProcess, withBuildCache } from './checks.mjs';
-import { apiPolicy } from './api-policy.mjs';
+import { apiPolicy, matchesApiReply } from './api-policy.mjs';
 
 const socket = '/control/service.sock';
 const fixturePort = 23112;
@@ -110,10 +110,7 @@ async function call(command, apply) {
   const start = eventNumber;
   send(command, apply);
   const found = await waitFor(() => turns.find(({ cursor, event }) =>
-    cursor > start && (command.type === 'sync' ? event.type === 'snapshot' :
-      event.requestId === command.requestId && (event.type === 'error' ||
-        event.type === (command.type === 'artifact.preview' ? 'artifact.previewed' :
-          command.type === 'model.test' || command.type === 'model.list' ? 'model.result' : 'ack')))));
+    cursor > start && matchesApiReply(command, event)));
   if (!found) throw new ControlError('API_TIMEOUT', '协议没有在 15 秒内返回结果', '用 logs read --source protocol 核对 requestId，再用 api snapshot 核对状态', { requestId: command.requestId });
   if (found.event.type === 'error' || found.event.type === 'model.result' && !found.event.ok) {
     throw new ControlError('API_REJECTED', found.event.message, '查看 api snapshot 和协议命令的参数，再发起修正后的请求', { event: found.event });
@@ -244,6 +241,16 @@ function stepsSource(steps, shotPrefix) {
   }).join('\n');
 }
 
+// The two native builds can finish at different times on a cold cache.
+// Allow the first real window to remain open while the second host starts.
+function directoryWindow(desktop, args, env, source, log) {
+  const file = 'directory-window.test.tsx';
+  writeFileSync(join(desktop, file), 'import { open, test } from "nsh/test";\n' +
+    'test("peer directory", async () => { const app = await open("./App.tsx");\n' +
+    source.replaceAll('timeout: 12000', 'timeout: 90000') + '\n}, 240000);\n');
+  return runProcess('nsh', [...args, file], { cwd: desktop, env, log });
+}
+
 async function runUi({ target, scenario, steps, expect, apply, shotPrefix }) {
   if (!existsSync('/home/verify/.nsh/bin/nsh')) {
     throw new ControlError('NSH_MISSING', '缺少 NSH CLI', '安装与仓库版本匹配的 nsh，重启测试实例再重跑');
@@ -252,7 +259,7 @@ async function runUi({ target, scenario, steps, expect, apply, shotPrefix }) {
   const desktop = join(path, 'apps/desktop');
   const log = `${shotPrefix}.log`;
   const env = { ...process.env, ...modelEnv };
-  let screen, agentLog, modelSnapshot, nativeData;
+  let screen, agentLog, modelSnapshot, nativeData, peerFixture, peerWindow;
   try {
     const entry = 'App.tsx';
     const args = ['test', '--target', target === 'browser' ? 'web' : 'linux'];
@@ -277,6 +284,22 @@ async function runUi({ target, scenario, steps, expect, apply, shotPrefix }) {
       const observer = modelSnapshot ? `/project/tools/control/native-peer.mjs "${modelSnapshot}" ` : '';
       writeFileSync(env.DEEPBOT_NODE, `#!/bin/sh\nexec /toolbin/node ${observer}"$@" 2>>"/logs/${agentLog}"\n`, { mode: 0o700 });
     }
+    if (scenario === 'peer-directory') {
+      if (!nativeData) throw new Error('双机验收需要原生目标');
+      const { startDirectoryPeer } = await import('./directory-peer.mjs');
+      peerFixture = await startDirectoryPeer(nativeData);
+      const peerSteps = [
+        { wait: 'id:bot-xiaocai' }, { wait: 'id:' + peerFixture.remoteBotId },
+        { press: 'id:' + peerFixture.remoteBotId }, { type: ['id:composer-input', '来自旅行电脑的问候'] },
+        { press: 'id:composer-send' }, { wait: 'text:来自旅行电脑的问候' }, { screenshot: 'reverse-route' },
+        { press: 'id:bot-xiaocai' }, { wait: 'text:双机验收结束' },
+        // Stay online so the viewer can watch this host's Bots reply.
+        { wait: 'text:回复排序验收结束' },
+      ];
+      const peerScript = stepsSource(peerSteps, shotPrefix);
+      const peerDesktop = join(prepareWorkspace('/work/directory-peer'), 'apps/desktop');
+      peerWindow = directoryWindow(peerDesktop, args, { ...env, ...peerFixture.env, DEEPBOT_DATA_DIR: peerFixture.data }, peerScript, shotPrefix + '-peer.log');
+    }
     if (scenario === 'library-artifact') {
       const workspace = join(env.DEEPBOT_DATA_DIR, 'bots', 'xiaocai', 'workspace');
       mkdirSync(workspace, { recursive: true, mode: 0o700 });
@@ -290,11 +313,13 @@ async function runUi({ target, scenario, steps, expect, apply, shotPrefix }) {
   await app.screenshot(${JSON.stringify(`/screenshots/${shotPrefix}-failed.png`)}).catch(() => {});
   throw error;
 }`;
-    const result = await runProcess('nsh', [...args, entry], { cwd: desktop, env, input: source, log });
+    const result = peerWindow ? await directoryWindow(desktop, args, env, source, log) :
+      await runProcess('nsh', [...args, entry], { cwd: desktop, env, input: source, log });
     cpSync(`/logs/${log}`, `/logs/ui-${target}.log`);
     enforceLogRules(log);
     if (result.timedOut) throw new ControlError('UI_TIMEOUT', `界面场景超过 ${processTimeout / 60000} 分钟未结束`, `用 logs read --source ${target} 查看卡住的步骤`, { ...result, log, shotPrefix });
     if (result.status !== 0) throw new ControlError('UI_FAILED', '界面场景未通过', `用 logs read --source ${target} 检查最后一步，打开失败截图并核对控件定位`, { ...result, log, agentLog, shotPrefix });
+    if (peerWindow && (await peerWindow).status !== 0) throw new ControlError('UI_FAILED', '对端原生窗口验证失败', '查看原生 peer 日志', { log: shotPrefix + '-peer.log' });
     if (expect?.modelConfig) {
       const actual = target === 'browser' ? snapshot?.modelConfigs :
         modelSnapshot && existsSync(modelSnapshot) ? JSON.parse(readFileSync(modelSnapshot, 'utf8')) : undefined;
@@ -305,6 +330,8 @@ async function runUi({ target, scenario, steps, expect, apply, shotPrefix }) {
     return { target, scenario, log, agentLog, shotPrefix, browserBackend: target === 'browser' ? agent.pid : undefined };
   } finally {
     uiScope = false;
+    await peerWindow;
+    await peerFixture?.close();
     screen?.child.kill();
     if (nativeData) rmSync(nativeData, { recursive: true, force: true });
   }
@@ -380,11 +407,43 @@ function deliveryFixture(prompt, last, messages) {
   return { name: 'work_detail', args: { workId } };
 }
 
+const markdownTableFixtureReply = [
+  '下面按项目整理这半小时的进展：',
+  '',
+  '| 项目 | 这半小时做到哪了 |',
+  '| --- | --- |',
+  '| DeepBot | 已完成 **聊天分页加载** 与 `message.history` 回归验证，修复了 3 处边界问题：前插旧消息后视口不跳动、跨页引用摘要正常展示，以及断线重连后不会重复拉取历史。 |',
+  '| 多机协同与迁移 | 排查了 `remote-t3` 连接在局域网切换时的超时重试逻辑，目前 **2/3 用例通过**，剩下一个长回复流式更新期间的焦点保持问题正在补充原生 X11 复现脚本。 |',
+  '| NSH 渲染引擎 | 对照 GTK 4.22.4 下 14pt/15pt CJK 字体 hint 差异，确认 `Noto Sans CJK SC` 无裁切；正在核对消息气泡里 Markdown 表格在常规窗口和窄窗口下的列宽分配与自动换行表现。 |',
+].join('\n');
+
+const markdownWideTableFixtureReply = [
+  '| 指标 | 数值 |',
+  '| --- | --- |',
+  '| CPU | 12% |',
+  '| 延迟 | 38ms |',
+  '',
+  '| 模块 | 状态 | 进度统计 |',
+  '| :--- | :---: | ---: |',
+  '| 解析器 | 已完成 | `100%` |',
+  '| 对齐列支持 | 测试中 | `2,480 pts` |',
+  '',
+  '| 服务模块名称与分类 | 主分支提交哈希标识 | 运行环境与内核版本 | P95 与吞吐指标 | 负责工程师 | 详细验证结论与回归备注 |',
+  '| --- | --- | --- | --- | --- | --- |',
+  '| `gateway-core-service` | `commit-abcdef0123456789abcdef0123456789` | Linux GTK4 X11/Cairo | 42ms / 1.8k req/s | 小菜（主责） | 通过全部 12 项契约校验并准备合入主分支 |',
+  '| `agent-runtime-worker` | `https://example.com/builds/artifacts/20261126/runtime-verification-report-final` | Node 26.13 / SQLite WAL | 118ms / 640 req/s | 阿明（协办） | 确认底部保留滚动条通道且尾列完整可读 |',
+].join('\n');
+
 function fixtureReply(input) {
   const last = input.messages?.at(-1);
   const user = input.messages?.findLast(message => message.role === 'user');
   const prompt = (typeof user?.content === 'string' ? user.content :
     user?.content?.filter(part => part.type === 'text').map(part => part.text).join(' ')) ?? '';
+  const twoColAt = prompt.lastIndexOf('DEEPBOT_VERIFY_MARKDOWN_TABLE');
+  const wideAt = prompt.lastIndexOf('DEEPBOT_VERIFY_WIDE_TABLE');
+  if (last?.role === 'user' && (twoColAt >= 0 || wideAt >= 0)) {
+    return { delta: { content: wideAt > twoColAt ? markdownWideTableFixtureReply : markdownTableFixtureReply }, finish: 'stop' };
+  }
   const hasTool = name => input.tools?.some(entry => entry.function?.name === name);
   const previous = last?.role === 'tool' ? input.messages.at(-2)?.tool_calls?.[0]?.function : undefined;
   if (/"text":"DEEPBOT_VERIFY_FOREGROUND_TURNS [12]"/.test(prompt) && hasTool('say')) {
@@ -411,6 +470,10 @@ function fixtureReply(input) {
     if (previous?.name === 'work_start') {
       return { delta: { content: '运行阶段验证结束' }, finish: 'stop', before: 1350, after: 1700 };
     }
+  }
+  // Leaves time to open another chat before the Bot's reply lands.
+  if (last?.role === 'user' && prompt.includes('DEEPBOT_VERIFY_LATE_REPLY')) {
+    return { delta: { content: 'DEEPBOT_VERIFY_LATE_OK' }, finish: 'stop', before: 4000 };
   }
   const delivery = hasTool('work_review') ? deliveryFixture(prompt, last, input.messages) : undefined;
   const tool = delivery ?? fixtureTools.find(({ keyword, name }) =>

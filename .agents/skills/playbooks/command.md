@@ -4,7 +4,7 @@
 
 1. 按任务的主要目标套用对应剧本（[做功能](feature.md)、[修 bug](fix-bug.md) 等）的检查项：查[功能地图](../../../references/features/README.md)、相关 [DESIGN](../../../DESIGN.md) 主题和现有代码。完成标准：写下范围、假设、要改的文件、要保留的 testID 和协议边界，以及可观察的验收条件。
 2. 涉及界面时先出 HTML 设计稿：按实际内容宽度、用 token 实值，画出默认状态和关键状态（编辑中、空状态等），`html_preview` 自查后 `html_render` 给用户看。完成标准：用户在对话中看到设计稿，稿件路径写进任务书。
-3. 调一次 `orchestrator_capabilities` 确认模型可用（不可用就告诉用户，不擅自换），再用 `delegate_task` 派出。工作树有未提交改动时用 `isolation: "shared"`，worktree 拿不到这些改动。任务书依次写：
+3. 调一次 `orchestrator_capabilities` 确认模型可用（不可用就告诉用户，不擅自换），再用 `delegate_task` 派出。一律用 `isolation: "shared"` 在主工作树开发，不用 worktree。任务书依次写：
    - 先读：AGENTS.md、ccs-mode 与对应剧本、功能地图页、DESIGN 主题、[verify 技能](../../../skills/verify/SKILL.md)、设计稿
    - 现状：入口文件与当前结构
    - 目标：组件、布局、各状态文案、token class、testID

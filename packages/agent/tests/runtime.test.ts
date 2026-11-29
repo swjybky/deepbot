@@ -8,12 +8,14 @@ import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-s
 import type { AssistantMessage, Message as ModelMessage, Model, Api, TranscriptContext, StreamOptions, ToolCall } from "@earendil-works/pi-ai";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { DeepBotApp } from "../src/runtime/app.ts";
+import { isAgentMessage } from "../src/wire.ts";
+import { executeWorkSend, formatWorkReceipt } from "../src/bot/tools.ts";
 import { ctx } from "../src/runtime/conversation-values.ts";
-import { LedgerDoc } from "../src/work/ledger.ts";
+import { LedgerDoc, MessageArchivePageDoc, messageArchiveKey } from "../src/work/ledger.ts";
 import { readConnectorsConfig } from "../src/connectors/config.ts";
 import { T3CodeConnector } from "../src/connectors/t3code.ts";
 import type { Connector, DispatchPort } from "../src/connectors/port.ts";
-import type { AgentMessage, Brief, ConnectorStatus, DispatchCapabilities, Report, SessionRef } from "../src/protocol.ts";
+import { CHAT_RECENT_WINDOW, type AgentMessage, type Brief, type ConnectorStatus, type DispatchCapabilities, type Message, type Report, type SessionRef } from "../src/protocol.ts";
 import { startManagedMcpFixture } from "../test/fixtures/managed-mcp.ts";
 import { startT3Fixture } from "../test/fixtures/t3-mcp.mjs";
 
@@ -79,9 +81,9 @@ class FixtureConnector implements Connector, DispatchPort {
  async reattach(ref:SessionRef):Promise<"alive"|"lost">{return this.records.has(ref.id)?"alive":"lost";}
  async *events(ref:SessionRef,cursor?:string){const reports=this.records.get(ref.id)?.reports??[];const i=cursor?reports.findIndex(r=>r.id===cursor):-1;yield*reports.slice(i+1);}
 }
-async function fixture(options:{script?:Script;connectors?:Connector[];persistent?:boolean;debounceMs?:number;vision?:boolean;openArtifact?:(path:string)=>Promise<void>}={}) {
+async function fixture(options:{partitioned?:boolean;script?:Script;connectors?:Connector[];persistent?:boolean;debounceMs?:number;vision?:boolean;openArtifact?:Parameters<typeof DeepBotApp.open>[0]["openArtifact"]}={}) {
  const dataDir=await mkdtemp(join(tmpdir(),"deepbot-runtime-test-"));const mock=mockModels(options.script, options.vision);const events:AgentMessage[]=[];
- const open=()=>DeepBotApp.open({dataDir,...mock,provider:"test",modelId:"test-model",tickMs:20,debounceMs:options.debounceMs??10,...(options.persistent?{}:{storage:new MemoryStorage()}),...(options.connectors?{connectors:options.connectors}:{}),...(options.openArtifact?{openArtifact:options.openArtifact}:{}),emit:e=>events.push(e)});
+ const open=()=>DeepBotApp.open({dataDir,...(options.partitioned === false ? {partitioned:false} : {}),...mock,provider:"test",modelId:"test-model",tickMs:20,debounceMs:options.debounceMs??10,...(options.persistent?{}:{storage:new MemoryStorage()}),...(options.connectors?{connectors:options.connectors}:{}),...(options.openArtifact?{openArtifact:options.openArtifact}:{}),emit:e=>events.push(e)});
  const app=await open();await app.command({type:"settings.update",requestId:"folders",settings:{connectedFolders:[dataDir]}});
  return {app,dataDir,mock,events,open,cleanup:async()=>{await app.close();await rm(dataDir,{recursive:true,force:true});}};
 }
@@ -89,7 +91,7 @@ const send=(app:DeepBotApp,id:string,value:string,botId="xiaocai")=>app.command(
 const openWork=(app:DeepBotApp,key:string,assignee="fixture")=>app.createWork("xiaocai",{title:key,goal:key,criteria:["提供实际结果"],assignee},key);
 
 test("foreground tool limit upgrades legacy 8 once, preserves custom values and survives restart", async () => {
- const f = await fixture({ persistent: true });
+ const f = await fixture({ persistent: true, partitioned: false });
  let app = f.app;
  const restart = async () => {
   await app.close();
@@ -217,6 +219,307 @@ test("remote T3 question stays open until its structured reply succeeds", async 
  } finally {receipt.resolve({value:"开发"});await f.cleanup();}
 });
 
+test("REPRO-1 fixed: prompt exposes 待答复提问 + replyTo.attentionId, work_send rejects, question_answer confirms receipt only after T3 accepts", async()=>{
+ let resolveReceipt!: (value:{value:string;resolvedBy?:"self"|"t3"}|{error:string})=>void;
+ const receipt=new Promise<{value:string;resolvedBy?:"self"|"t3"}|{error:string}>(resolve=>{resolveReceipt=resolve;});
+ const received:{reportId:string;input:unknown}[]=[];
+ const connector=new (class extends FixtureConnector{
+  respondRequest(_ref:SessionRef, reportId:string, input:unknown){received.push({reportId,input});return receipt;}
+ })();
+ const seenPrompts:string[]=[];const toolErrors:string[]=[];let toolConfirm="";let triedWorkSend=false;
+ const f=await fixture({connectors:[connector],script:messages=>{
+  const last=messages.filter(m=>m.role!=="system").at(-1);
+  const prompt=content(messages.filter(m=>m.role==="user").at(-1));
+  if(prompt.includes("派活结构化汇报"))return call("pass");
+  if(last?.role==="toolResult"){
+   const textOut=content(last);
+   if(last.isError){toolErrors.push(textOut);return call("question_answer",{
+    attentionId:"report-attention:q-repro",
+    answers:{branch:["dev"]},
+    sourceMessageIds:[seenMessages[0]!],
+   });}
+   if(textOut.includes("submitted_pending_confirmation")){toolConfirm=textOut;return call("pass");}
+   return call("pass");
+  }
+  if(prompt.includes("是的，选开发")){
+   seenPrompts.push(prompt);
+   const wid=/"workId":"([^"]+)"/.exec(prompt)?.[1]??"";
+   if(!triedWorkSend){triedWorkSend=true;return call("work_send",{workId:wid,text:"是的，选开发"});}
+   return call("pass");
+  }
+  return call("pass");
+ }});
+ const seenMessages:string[]=[];
+ try{
+  const work=await openWork(f.app,"T3 提问测试");const assignmentId=work.assignmentId!;
+  await eventually(async()=> (await f.app.ledger()).data.assignments.find(a=>a.id===assignmentId)?.state==="running","assignment running");
+  await f.app.acceptReport({id:"q-repro",assignmentId,kind:"question",text:"选哪个分支？",createdAt:Date.now(),remoteRequest:{kind:"question",questions:[
+   {id:"branch",question:"选哪个分支？",options:[{label:"开发",value:"dev",description:"日常分支"},{label:"发布",value:"rel"}],allowCustomAnswer:false},
+  ]}});
+  const attentionId="report-attention:q-repro";
+  const askMsg=(await f.app.ledger()).data.messages.find(m=>m.requestId===`ask:${attentionId}`)!;
+  assert.equal(askMsg.attentionId,attentionId);
+  await f.app.command({type:"message.send",requestId:"user-confirm-repro",botId:"xiaocai",threadId:"dm:xiaocai",text:"是的，选开发",replyTo:askMsg.id});
+  const replyMsg=(await f.app.ledger()).data.messages.find(m=>m.requestId==="user-confirm-repro")!;
+  seenMessages.push(replyMsg.id);
+
+  await eventually(()=>received.length===1,"question_answer dispatches respondRequest once");
+  assert.equal(received.length,1);
+  assert.deepEqual(received[0],{reportId:"q-repro",input:{inputId:`bot-answer:${attentionId}`,value:"开发",answers:{branch:["dev"]}}});
+  assert.ok(seenPrompts[0]?.includes("待答复提问："));
+  assert.ok(seenPrompts[0]?.includes("\"canBotAnswer\":true"));
+  assert.match(seenPrompts[0]??"",/"replyTo":\{[^}]*"attentionId":"report-attention:q-repro"/);
+  assert.ok(seenPrompts[0]?.includes(`"attentionId":"${attentionId}"`));
+  assert.match(toolErrors[0]??"",/请用 question_answer 提交/);
+  assert.match(toolConfirm,/submitted_pending_confirmation/);
+
+  // Before T3 confirms, card remains open (replyPending), work waits, and NO receipt message exists.
+  const mid=await f.app.ledger();
+  const midAtt=mid.data.attentions.find(a=>a.id===attentionId)!;
+  assert.equal(midAtt.state,"open");
+  assert.equal(midAtt.replyPending,true);
+  assert.deepEqual(midAtt.answeredVia,{kind:"bot",messageIds:[replyMsg.id]});
+  assert.equal(mid.data.works.find(w=>w.id===work.id)?.phase,"waiting");
+  assert.equal(mid.data.messages.some(m=>m.requestId===`bot-answer-receipt:${attentionId}`),false);
+
+  // Confirm from T3 -> attention resolves, work resumes, receipt emitted once with work metadata.
+  resolveReceipt({value:"开发",resolvedBy:"self"});
+  await eventually(async()=> (await f.app.ledger()).data.attentions.find(a=>a.id===attentionId)?.state==="resolved","attention resolved");
+  const done=await f.app.ledger();
+  const doneAtt=done.data.attentions.find(a=>a.id===attentionId)!;
+  assert.equal(doneAtt.replyPending,undefined);
+  assert.equal(doneAtt.value,"开发");
+  assert.deepEqual(doneAtt.answeredVia,{kind:"bot",messageIds:[replyMsg.id]});
+  assert.equal(done.data.works.find(w=>w.id===work.id)?.phase,"running");
+  const receipts=done.data.messages.filter(m=>m.requestId===`bot-answer-receipt:${attentionId}`);
+  assert.equal(receipts.length,1);
+  assert.match(receipts[0]!.text,/已按你 \d{2}:\d{2} 的确认在提问卡选择「开发」/);
+  assert.equal(receipts[0]!.workId,work.id);
+  assert.equal(receipts[0]!.workTitle,work.title);
+ }finally{resolveReceipt({value:"开发"});await f.cleanup();}
+});
+
+test("question_answer rejects T3 approval, local approval, external, and rule attentions", async()=>{
+ let respondCalls=0;
+ const connector=new (class extends FixtureConnector{
+  respondRequest(){respondCalls++;return Promise.resolve({value:"批准",resolvedBy:"self" as const});}
+ })();
+ const f=await fixture({connectors:[connector],script:()=>call("pass")});
+ try{
+  const work=await openWork(f.app,"边界保护");const assignmentId=work.assignmentId!;
+  await eventually(async()=> (await f.app.ledger()).data.assignments.find(a=>a.id===assignmentId)?.state==="running","running");
+  await f.app.acceptReport({id:"t3-apr",assignmentId,kind:"permission",text:"允许运行测试？",createdAt:Date.now(),remoteRequest:{kind:"approval",options:["批准","拒绝"]}});
+  await f.app.acceptReport({id:"t3-ext",assignmentId,kind:"permission",text:"请去 T3 Code 处理",createdAt:Date.now(),remoteRequest:{kind:"external"}});
+  await f.app.mutateState(l=>{
+   f.app.openAttention(l,{id:"local-apr",botId:"xiaocai",threadId:"dm:xiaocai",kind:"approval",question:"本地审批？",options:["批准","拒绝"]});
+   f.app.openAttention(l,{id:"rule-apr",botId:"xiaocai",threadId:"dm:xiaocai",kind:"rule",question:"确认规矩？",options:["确认","不用"]});
+  });
+  await send(f.app,"u-apr","批准并确认");
+  const userMsg=(await f.app.ledger()).data.messages.find(m=>m.requestId==="u-apr")!;
+  await assert.rejects(f.app.answerAttentionAsBot("xiaocai",{attentionId:"report-attention:t3-apr",answers:"批准",sourceMessageIds:[userMsg.id]},"t-1"),/权限审批必须由你本人/);
+  await assert.rejects(f.app.answerAttentionAsBot("xiaocai",{attentionId:"local-apr",answers:"批准",sourceMessageIds:[userMsg.id]},"t-2"),/权限审批必须由你本人/);
+  await assert.rejects(f.app.answerAttentionAsBot("xiaocai",{attentionId:"report-attention:t3-ext",answers:"批准",sourceMessageIds:[userMsg.id]},"t-3"),/T3 Code 处理/);
+  await assert.rejects(f.app.answerAttentionAsBot("xiaocai",{attentionId:"rule-apr",answers:"确认",sourceMessageIds:[userMsg.id]},"t-4"),/派活规矩确认必须由用户本人/);
+  assert.equal(respondCalls,0);
+  const openIds=(await f.app.ledger()).data.attentions.filter(a=>a.state==="open").map(a=>a.id);
+  assert.equal(openIds.length,4);
+ }finally{await f.cleanup();}
+});
+
+test("question_answer enforces multi-question disambiguation, duplicate binding, pre-card & cross-thread guards", async()=>{
+ const connector=new (class extends FixtureConnector{
+  respondRequest(){return Promise.resolve({value:"开发",resolvedBy:"self" as const});}
+ })();
+ const f=await fixture({connectors:[connector],script:()=>call("pass")});
+ try{
+  await f.app.command({type:"bot.upsert",requestId:"bot-2",bot:{id:"otherbot",name:"其他"}});
+  await send(f.app,"other-msg","其他会话的消息","otherbot");
+  await send(f.app,"pre-card-msg","卡片创建前的确认");
+  const work=await openWork(f.app,"多题与绑定保护");const assignmentId=work.assignmentId!;
+  await eventually(async()=> (await f.app.ledger()).data.assignments.find(a=>a.id===assignmentId)?.state==="running","running");
+  await f.app.acceptReport({id:"q-multi-1",assignmentId,kind:"question",text:"T3 第一题？",createdAt:Date.now(),remoteRequest:{kind:"question",questions:[
+   {id:"branch",question:"T3 第一题？",options:[{label:"开发",value:"dev"}],allowCustomAnswer:false},
+  ]}});
+  await f.app.mutateState(l=>{
+   f.app.openAttention(l,{id:"local-dec-2",botId:"xiaocai",threadId:"dm:xiaocai",kind:"decision",question:"本地第二题？",options:["确认","不用"]});
+  });
+
+  // 1. Pre-card message is rejected.
+  const preMsg=(await f.app.ledger()).data.messages.find(m=>m.requestId==="pre-card-msg")!;
+  await assert.rejects(
+   f.app.answerAttentionAsBot("xiaocai",{attentionId:"local-dec-2",answers:"确认",sourceMessageIds:[preMsg.id]},"t-pre"),
+   /早于提问创建时间/,
+  );
+
+  // 2. Cross-thread message & wrong bot attentionId are rejected.
+  const otherMsg=(await f.app.ledger()).data.messages.find(m=>m.requestId==="other-msg")!;
+  await assert.rejects(
+   f.app.answerAttentionAsBot("xiaocai",{attentionId:"local-dec-2",answers:"确认",sourceMessageIds:[otherMsg.id]},"t-other-msg"),
+   /当前会话中的用户消息/,
+  );
+  await assert.rejects(
+   f.app.answerAttentionAsBot("otherbot",{attentionId:"local-dec-2",answers:"确认",sourceMessageIds:[otherMsg.id]},"t-wrong-bot"),
+   /不属于当前会话/,
+  );
+
+  // 3. With a T3 question + a local decision both open, unquoted "确认" must NOT auto-consume local-dec-2, and bot binding fails for ambiguity.
+  await send(f.app,"unquoted-confirm","确认");
+  const unquotedMsg=(await f.app.ledger()).data.messages.find(m=>m.requestId==="unquoted-confirm")!;
+  assert.equal((await f.app.ledger()).data.attentions.find(a=>a.id==="local-dec-2")?.state,"open");
+  await assert.rejects(
+   f.app.answerAttentionAsBot("xiaocai",{attentionId:"report-attention:q-multi-1",answers:{branch:["dev"]},sourceMessageIds:[unquotedMsg.id]},"t-ambig"),
+   /多个待答提问/,
+  );
+
+  // 4. Quoting card 1 rejects card 2, succeeds for card 1, and blocks reusing the same message for card 2.
+  const ask1=(await f.app.ledger()).data.messages.find(m=>m.requestId==="ask:report-attention:q-multi-1")!;
+  await f.app.command({type:"message.send",requestId:"quoted-card-1",botId:"xiaocai",threadId:"dm:xiaocai",text:"选开发",replyTo:ask1.id});
+  const quotedMsg=(await f.app.ledger()).data.messages.find(m=>m.requestId==="quoted-card-1")!;
+  await assert.rejects(
+   f.app.answerAttentionAsBot("xiaocai",{attentionId:"local-dec-2",answers:"确认",sourceMessageIds:[quotedMsg.id]},"t-wrong-card"),
+   /引用了另一张提问卡/,
+  );
+  const ok=await f.app.answerAttentionAsBot("xiaocai",{attentionId:"report-attention:q-multi-1",answers:{branch:["dev"]},sourceMessageIds:[quotedMsg.id]},"t-right-card");
+  assert.equal(ok.status,"submitted_pending_confirmation");
+  await assert.rejects(
+   f.app.answerAttentionAsBot("xiaocai",{attentionId:"local-dec-2",answers:"确认",sourceMessageIds:[quotedMsg.id]},"t-dup-pending"),
+   /已用于答复另一张提问卡/,
+  );
+  await eventually(async()=> (await f.app.ledger()).data.attentions.find(a=>a.id==="report-attention:q-multi-1")?.state==="resolved","card 1 resolved");
+  await assert.rejects(
+   f.app.answerAttentionAsBot("xiaocai",{attentionId:"local-dec-2",answers:"确认",sourceMessageIds:[quotedMsg.id]},"t-dup-resolved"),
+   /已用于答复另一张提问卡/,
+  );
+ }finally{await f.cleanup();}
+});
+
+test("question_answer handles concurrent reply_pending, external T3 resolution, in-flight resolvedBy t3, and error rollback", async()=>{
+ let pendingResolve!: (value:{value:string;resolvedBy?:"self"|"t3"}|{error:string})=>void;
+ let nextResponse: ()=>Promise<{value:string;resolvedBy?:"self"|"t3"}|{error:string}> = ()=>new Promise(resolve=>{pendingResolve=resolve;});
+ let calls=0;
+ const connector=new (class extends FixtureConnector{
+  respondRequest(){calls++;return nextResponse();}
+ })();
+ let followWorkId="";let followSendResult="";
+ const f=await fixture({connectors:[connector],script:messages=>{
+  const last=messages.filter(m=>m.role!=="system").at(-1);
+  const prompt=content(messages.filter(m=>m.role==="user").at(-1));
+  if(prompt.includes("派活结构化汇报"))return call("pass");
+  if(last?.role==="toolResult"){followSendResult=content(last);return call("pass");}
+  if(prompt.includes("改用另一个方案")&&followWorkId){return call("work_send",{workId:followWorkId,text:"改用另一个方案"});}
+  return call("pass");
+ }});
+ try{
+  const work=await openWork(f.app,"并发与回滚");const assignmentId=work.assignmentId!;
+  followWorkId=work.id;
+  await eventually(async()=> (await f.app.ledger()).data.assignments.find(a=>a.id===assignmentId)?.state==="running","running");
+
+  // Case A: Concurrent reply_pending + external T3 wins mid-flight.
+  await f.app.acceptReport({id:"q-race",assignmentId,kind:"question",text:"选哪项？",createdAt:Date.now(),remoteRequest:{kind:"question",questions:[
+   {id:"branch",question:"选哪项？",options:[{label:"开发",value:"dev"},{label:"发布",value:"rel"}],allowCustomAnswer:false},
+  ]}});
+  await send(f.app,"u-race","选开发");
+  const mRace=(await f.app.ledger()).data.messages.find(m=>m.requestId==="u-race")!;
+  const attRace="report-attention:q-race";
+  const first=await f.app.answerAttentionAsBot("xiaocai",{attentionId:attRace,answers:{branch:["dev"]},sourceMessageIds:[mRace.id]},"t-race-1");
+  assert.equal(first.status,"submitted_pending_confirmation");
+  const second=await f.app.answerAttentionAsBot("xiaocai",{attentionId:attRace,answers:{branch:["rel"]},sourceMessageIds:[mRace.id]},"t-race-2");
+  assert.equal(second.status,"reply_pending");
+  await eventually(()=>calls===1,"single respondRequest in flight");
+  pendingResolve({value:"在 T3 Code 选择：发布",resolvedBy:"t3"});
+  await eventually(async()=> (await f.app.ledger()).data.attentions.find(a=>a.id===attRace)?.state==="resolved","race resolved");
+  const afterRace=await f.app.ledger();
+  assert.equal(calls,1);
+  assert.deepEqual(afterRace.data.attentions.find(a=>a.id===attRace)?.answeredVia,{kind:"t3"});
+  const raceReceipt=afterRace.data.messages.find(m=>m.requestId===`bot-answer-receipt:${attRace}`)!;
+  assert.match(raceReceipt.text,/已先在 T3 Code 处理（在 T3 Code 选择：发布），未重复提交/);
+
+  // Case B: Already resolved externally in T3 before Bot calls -> already_resolved + unlocks corrective work_send.
+  await f.app.acceptReport({id:"q-ext-done",assignmentId,kind:"question",text:"第二步？",createdAt:Date.now(),remoteRequest:{kind:"question",questions:[
+   {id:"step",question:"第二步？",options:[{label:"继续",value:"go"}],allowCustomAnswer:false},
+  ]}});
+  await f.app.acceptReport({id:"resolved-ext",assignmentId,kind:"progress",text:"T3 Code 已更新待回复请求",createdAt:Date.now(),resolvedRequests:[{reportId:"q-ext-done",value:"在 T3 Code 选择：继续"}]});
+  await send(f.app,"u-late","请继续");
+  const mLate=(await f.app.ledger()).data.messages.find(m=>m.requestId==="u-late")!;
+  const lateRes=await f.app.answerAttentionAsBot("xiaocai",{attentionId:"report-attention:q-ext-done",answers:{step:["go"]},sourceMessageIds:[mLate.id]},"t-late");
+  assert.equal(lateRes.status,"already_resolved");
+  assert.equal(lateRes.answeredVia,"t3");
+  assert.equal(lateRes.value,"在 T3 Code 选择：继续");
+  assert.equal(calls,1);
+  await send(f.app,"u-follow","改用另一个方案");
+  await eventually(()=>Boolean(connector.records.get(assignmentId)?.inputs.some(i=>i.text.includes("改用另一个方案"))),"corrective work_send unlocked and delivered");
+  assert.doesNotMatch(followSendResult,/请用 question_answer 提交/);
+
+  // Case C: respondRequest returns { error } -> rollback replyPending & answeredVia, emit error message.
+  nextResponse=async()=>({error:"T3 超时"});
+  await f.app.acceptReport({id:"q-err",assignmentId,kind:"question",text:"出错测试？",createdAt:Date.now(),remoteRequest:{kind:"question",questions:[
+   {id:"mode",question:"出错测试？",options:[{label:"方案一",value:"m1"}],allowCustomAnswer:false},
+  ]}});
+  await send(f.app,"u-err","选方案一");
+  const mErr=(await f.app.ledger()).data.messages.find(m=>m.requestId==="u-err")!;
+  const attErr="report-attention:q-err";
+  await f.app.answerAttentionAsBot("xiaocai",{attentionId:attErr,answers:{mode:["m1"]},sourceMessageIds:[mErr.id]},"t-err");
+  await eventually(async()=> (await f.app.ledger()).data.messages.some(m=>m.text.includes("未能代为提交提问答复：T3 超时")),"error notice posted");
+  const errState=await f.app.ledger();
+  const rolled=errState.data.attentions.find(a=>a.id===attErr)!;
+  assert.equal(rolled.state,"open");
+  assert.equal(rolled.replyPending,undefined);
+  assert.equal(rolled.answeredVia,undefined);
+  assert.equal(errState.data.messages.some(m=>m.requestId===`bot-answer-receipt:${attErr}`),false);
+ }finally{pendingResolve?.({value:"发布"});await f.cleanup();}
+});
+
+test("bot question_answer remote-reply effect survives restart and delivers real answer to T3CodeConnector", async t=>{
+ const dataDir=await mkdtemp(join(tmpdir(),"deepbot-t3-bot-answer-restart-"));
+ t.after(()=>rm(dataDir,{recursive:true,force:true}));
+ const server=await startT3Fixture({root:tmpdir()});
+ t.after(()=>server.close());
+ const mock=mockModels(()=>call("pass"));
+ const events:AgentMessage[]=[];
+ const openApp=(connector:Connector)=>DeepBotApp.open({dataDir,models:mock.models,provider:"test",modelId:"test-model",tickMs:20,debounceMs:10,connectors:[connector],emit:e=>events.push(e)});
+ const c1=new T3CodeConnector({dataDir,url:server.url,token:"secret",pollMs:0});
+ let crashOnce=true;
+ const origRespond=c1.respondRequest.bind(c1);
+ c1.respondRequest=async(...args)=>{
+  if(crashOnce){crashOnce=false;throw new Error("模拟重启中断");}
+  return origRespond(...args);
+ };
+ const app1=await openApp(c1);
+ let workId="";let attId="";let userMsgId="";
+ try{
+  await app1.command({type:"settings.update",requestId:"dirs",settings:{connectedFolders:[tmpdir()]}});
+  const work=await openWork(app1,"WAIT_QUESTION 重启持久提交","t3code");
+  workId=work.id;
+  await eventually(async()=> (await app1.ledger()).data.attentions.some(a=>a.workId===workId&&a.state==="open"),"T3 question opened");
+  attId=(await app1.ledger()).data.attentions.find(a=>a.workId===workId&&a.state==="open")!.id;
+  await send(app1,"u-restart-ans","选开发分支");
+  userMsgId=(await app1.ledger()).data.messages.find(m=>m.requestId==="u-restart-ans")!.id;
+  const submitted=await app1.answerAttentionAsBot("xiaocai",{attentionId:attId,answers:{branch:["dev"]},sourceMessageIds:[userMsgId],reply:"重连确认"},"t-restart-qa");
+  assert.equal(submitted.status,"submitted_pending_confirmation");
+  await eventually(async()=> (await app1.ledger()).effects.some(e=>e.id===`bot-answer:${attId}`&&Boolean(e.lastError)),"effect failed once before restart");
+ }finally{
+  await app1.close();
+ }
+
+ const c2=new T3CodeConnector({dataDir,url:server.url,token:"secret",pollMs:0});
+ const app2=await openApp(c2);
+ try{
+  await eventually(async()=> (await app2.ledger()).data.attentions.find(a=>a.id===attId)?.state==="resolved","restarted effect confirms with T3");
+  const done=await app2.ledger();
+  const att=done.data.attentions.find(a=>a.id===attId)!;
+  assert.equal(att.value,"开发分支");
+  assert.deepEqual(att.answeredVia,{kind:"bot",messageIds:[userMsgId]});
+  assert.equal(done.data.works.find(w=>w.id===workId)?.phase,"running");
+  const receipt=done.data.messages.find(m=>m.requestId===`bot-answer-receipt:${attId}`)!;
+  assert.ok(receipt);
+  assert.equal(receipt.text,"重连确认（已选择「开发分支」）");
+  assert.equal(server.state.replies.length,1);
+  assert.deepEqual(server.state.replies[0]?.answers,{branch:["dev"]});
+ }finally{
+  await app2.close();
+ }
+});
+
 test("protocol admission is idempotent, rejects conflicts and validates bot/thread ownership", async()=>{
  const f=await fixture({debounceMs:1000});try{
   await send(f.app,"same","first");await send(f.app,"same","first");
@@ -307,7 +610,7 @@ test("the T3 Code credential command validates, refreshes tools and persists acr
   assert.deepEqual(connected.map(c => [c.id, c.available]), [["t3code", true], ["acp:peer", true]]);
   assert.equal(connected[0]?.tools, 4);
   const saved = await readFile(configFile, "utf8");
-  assert.deepEqual(JSON.parse(saved), { ...initial, t3: { ...initial.t3, savedToken: token, runtimeMode: "full-access" } });
+  assert.deepEqual(JSON.parse(saved), { ...initial, t3: { ...initial.t3, savedUrl: server.url, savedToken: token, runtimeMode: "full-access" } });
   assert.equal((await stat(configFile)).mode & 0o777, 0o600);
 
   await configure("bad-rotation", wrongToken);
@@ -402,6 +705,37 @@ test("aborting the foreground run clears the activity in the next sync snapshot"
   const snapshot = f.events.findLast(event => event.type === "snapshot")?.snapshot;
   assert.deepEqual(snapshot?.chatActivity, {});
   assert.equal(snapshot?.errors["dm:xiaocai"], undefined);
+ } finally { held.resolve(); await f.cleanup(); }
+});
+
+test("a foreground run publishes its tool names and states in call order and clears them with the answer", async () => {
+ const held = Promise.withResolvers<void>();
+ const f = await fixture({ script: async (messages, signal) => {
+  if (messages.filter(m => m.role !== "system").at(-1)?.role !== "toolResult") return [...call("current_time"), ...call("say", { secret: "不出现在进度里" })];
+  await until(held.promise, signal);
+  return text("工具都跑完了");
+ } });
+ const thread = "dm:xiaocai";
+ const expected = [{ name: "current_time", state: "done" }, { name: "say", state: "failed" }];
+ try {
+  await send(f.app, "tool-progress", "看看工具");
+  await eventually(async () => JSON.stringify((await f.app.ledger()).data.chatTools?.[thread]?.steps) === JSON.stringify(expected), "tool states");
+  const deltas = f.events.filter((e): e is Extract<AgentMessage, { type: "thread.delta" }> => e.type === "thread.delta" && e.threadId === thread);
+  const published = deltas.filter(d => d.chatTools).map(d => d.chatTools!.steps.map(s => `${s.name}:${s.state}`).join(","));
+  assert.equal(published.at(-1), "current_time:done,say:failed");
+  assert.ok(published.every(p => /^current_time:(running|done)(,say:(running|failed))?$/.test(p)), published.join(" | "));
+  assert.ok(!JSON.stringify(deltas).includes("不出现在进度里"), "tool arguments stay on the owner");
+  const page = await f.app.readThreadHistory(thread);
+  assert.equal(page.run?.typing, true);
+  assert.equal(page.run?.chatActivity, "thinking");
+  assert.deepEqual(page.run?.chatTools, { steps: expected });
+  assert.equal((await f.app.readThreadHistory(thread, page.messages[0]!.id)).run, undefined);
+  held.resolve();
+  await eventually(async () => (await f.app.ledger()).data.messages.some(m => m.author.kind === "bot" && m.text === "工具都跑完了"), "answer");
+  await eventually(async () => (await f.app.ledger()).data.chatTools?.[thread] === undefined, "tools cleared");
+  const last = f.events.findLast((e): e is Extract<AgentMessage, { type: "thread.delta" }> => e.type === "thread.delta" && e.threadId === thread)!;
+  assert.equal(last.chatTools, undefined);
+  assert.equal((await f.app.readThreadHistory(thread)).run?.chatTools, undefined);
  } finally { held.resolve(); await f.cleanup(); }
 });
 
@@ -696,9 +1030,9 @@ test("artifact registration, review and desktop requests use the current allowed
  }
 });
 
-test("opening a chat link uses its Bot's current file authorization and the shared opener", async () => {
- const opened: string[] = [];
- const f = await fixture({ openArtifact: async path => { opened.push(path); } });
+test("opening and revealing chat links use the same current Bot authorization and dispatch once per request", async () => {
+ const opened: [string, string][] = [];
+ const f = await fixture({ openArtifact: async (path, action) => { opened.push([path, action]); } });
  const outside = await mkdtemp(join(tmpdir(), "deepbot-link-other-"));
  try {
   const inside = join(f.dataDir, "交付 报告.md");
@@ -716,19 +1050,31 @@ test("opening a chat link uses its Bot's current file authorization and the shar
   await f.app.command(open);
   await f.app.command(open);
   assert.ok(f.events.some(e => e.type === "ack" && e.requestId === open.requestId));
+  const reveal = { ...open, type: "message.reveal-file", requestId: "reveal-link" };
+  await assert.rejects(f.app.command({ ...reveal, requestId: open.requestId }), /requestId 已被其他内容使用/);
+  await f.app.command(reveal);
+  await f.app.command(reveal);
+  await f.app.command({ ...reveal, path: f.dataDir, requestId: "reveal-dir" });
+  await assert.rejects(f.app.command({ ...open, path: f.dataDir, requestId: "open-dir" }), /只能读取普通文件/);
   await assert.rejects(f.app.command({ ...open, path: missing }), /requestId 已被其他内容使用/);
   await assert.rejects(f.app.command({ ...open, path: missing, requestId: "missing-link" }), /找不到文件/);
   await assert.rejects(f.app.command({ ...open, path: "relative.md", requestId: "relative-link" }), /绝对路径/);
   await assert.rejects(f.app.command({ ...open, messageId: "unknown", requestId: "unknown-link" }), /找不到消息所属/);
-  for (const path of [outsideFile, symlinkPath]) {
-   await assert.rejects(f.app.command({ ...open, path, requestId: "outside-link" }), /路径不在/);
+  for (const command of [open, reveal]) {
+   for (const path of [outsideFile, outside, symlinkPath]) {
+    await assert.rejects(f.app.command({ ...command, path, requestId: "outside-link" }), /路径不在/);
+   }
   }
+  await assert.rejects(f.app.command({ ...reveal, path: missing, requestId: "missing-reveal" }), /找不到文件/);
   const { permissions } = (await f.app.ledger()).data.settings;
   await f.app.command({ type: "settings.update", requestId: "lock-files", settings: { permissions: { ...permissions, files: false } } });
   await assert.rejects(f.app.command({ ...open, requestId: "locked-link" }), /权限已关闭/);
+  await assert.rejects(f.app.command({ ...reveal, path: f.dataDir, requestId: "locked-reveal" }), /权限已关闭/);
   await f.app.command({ type: "settings.update", requestId: "unlink-folder", settings: { permissions, connectedFolders: [] } });
   await assert.rejects(f.app.command({ ...open, requestId: "unlinked-link" }), /路径不在/);
-  assert.deepEqual(opened, [await realpath(inside)]);
+  await assert.rejects(f.app.command({ ...reveal, requestId: "unlinked-reveal" }), /路径不在/);
+  const file = await realpath(inside);
+  assert.deepEqual(opened, [[file, "open"], [file, "show-item"], [await realpath(f.dataDir), "open-directory"]]);
  } finally {
   await f.cleanup();
   await rm(outside, { recursive: true, force: true });
@@ -843,6 +1189,107 @@ test("the desktop and Bot update the same routine and preserve Bot ownership", a
    type: "routine.upsert", requestId: "routine-wrong-owner", routine: { ...routine, botId: "other-routine" },
   }), /例行不属于当前 Bot/);
   assert.deepEqual((await f.app.ledger()).data.routines, [{ ...routine, name: "工具更新", prompt: "整理周报" }]);
+ } finally { await f.cleanup(); }
+});
+
+test("routine deletion persists without new triggers and preserves generated work and history", async () => {
+ const f = await fixture({ persistent: true, script: messages => {
+  const prompt = content(messages.findLast(m => m.role === "user"));
+  if (messages.at(-1)?.role === "toolResult" || prompt.includes("派活结构化汇报")) return call("pass");
+  if (prompt.includes("例行到点：先前已触发")) return call("work_start", { reply: "已发起历史事项", title: "历史例行事项", goal: "保留这条历史", criteria: ["保留"] });
+  return text("保留的例行仍能触发");
+ }});
+ let app = f.app;
+ const save = (routine: { id: string; name: string; nextRunAt: number }) => app.command({
+  type: "routine.upsert", requestId: `save:${routine.id}:${routine.nextRunAt}`,
+  routine: { ...routine, botId: "xiaocai", prompt: "例行验证", enabled: true, intervalMs: 60000 },
+ });
+ try {
+  await save({ id: "remove", name: "先前已触发", nextRunAt: Date.now() });
+  await eventually(async () => (await app.ledger()).data.works.some(w => w.title === "历史例行事项"), "first occurrence");
+  const before = (await app.ledger()).data;
+  const oldRoutine = before.routines.find(r => r.id === "remove")!;
+  const deadline = Date.now() + 2500;
+  await save({ id: "remove", name: oldRoutine.name, nextRunAt: deadline });
+  await save({ id: "keep", name: "继续触发", nextRunAt: deadline });
+  await assert.rejects(app.command({ type: "routine.delete", botId: "another", routineId: "remove", requestId: "wrong-owner" }), /不属于/);
+  const deletion = { type: "routine.delete" as const, botId: "xiaocai", routineId: "remove", requestId: "delete-scheduled" };
+  await app.command(deletion);
+  await app.command(deletion);
+  await assert.rejects(app.command({ type: "routine.upsert", routine: oldRoutine, updateOnly: true, requestId: "stale-edit" }), /已不存在/);
+  await app.close();
+  app = await f.open();
+  await eventually(async () => (await app.ledger()).data.routines.find(r => r.id === "keep")?.lastRunAt === deadline, "remaining routine triggers after restart");
+  await eventually(async () => (await app.ledger()).data.messages.some(m => m.text === "保留的例行仍能触发"), "remaining routine recorded");
+  const actual = await app.ledger();
+  assert.deepEqual(actual.data.routines.map(r => r.id), ["keep"]);
+  assert.equal(actual.data.works.filter(w => w.title === "历史例行事项").length, 1);
+  assert.ok(before.messages.every(m => actual.data.messages.some(x => x.id === m.id && x.text === m.text)));
+  const triggers = f.mock.calls.filter(({ messages }) => content(messages.findLast(m => m.role === "user")).includes("例行到点：先前已触发"));
+  assert.equal(triggers.filter(({ messages }) => messages.at(-1)?.role === "user").length, 1);
+ } finally {
+  await app.close();
+  await rm(f.dataDir, { recursive: true, force: true });
+ }
+});
+
+test("Bot routine deletion is single-target and requires the user's exact card action", async () => {
+ const f = await fixture({ script: messages => {
+  const last = messages.at(-1);
+  const prompt = content(messages.findLast(m => m.role === "user"));
+  if (last?.role === "toolResult" && last.toolName === "routine_list") {
+   const listed = content(last);
+   assert.match(listed, /own-remove/);
+   assert.doesNotMatch(listed, /foreign-routine/);
+   return call("routine_delete", { routineId: "own-remove" });
+  }
+  if (last?.role === "toolResult") return call("pass");
+  if (prompt.includes("尝试删除别人的例行")) return call("routine_delete", { routineId: "foreign-routine" });
+  if (prompt.includes("请求删除自己的例行")) return call("routine_list");
+  return text("请在卡片上选择");
+ }});
+ try {
+  const { app } = f;
+  const ledger = () => app.ledger();
+  const request = async (id: string) => {
+   await send(app, id, "请求删除自己的例行");
+   await eventually(async () => (await ledger()).data.attentions.some(a => a.state === "open"), "user confirmation card");
+   return (await ledger()).data.attentions.find(a => a.state === "open")!;
+  };
+  const answer = (attentionId: string, value: string) => app.command({ type: "attention.reply", attentionId, value, requestId: `answer:${attentionId}:${value}` });
+  await app.command({ type: "bot.upsert", bot: { id: "another", name: "另一个 Bot" }, requestId: "other-owner" });
+  const own = { id: "own-remove", botId: "xiaocai", name: "同名例行", prompt: "只删除这一条", enabled: false, nextRunAt: Date.now() + 60000 };
+  for (const routine of [own, { ...own, id: "own-keep", prompt: "保留同名例行" }, { ...own, id: "foreign-routine", botId: "another" }]) {
+   await app.command({ type: "routine.upsert", routine, requestId: `seed:${routine.id}` });
+  }
+  await send(app, "foreign-request", "尝试删除别人的例行");
+  await eventually(async () => (await ledger()).data.messages.some(m => m.text.includes("例行不存在或不属于当前 Bot")), "foreign target refused");
+  assert.equal((await ledger()).data.attentions.length, 0);
+  const cancelCard = await request("first-request");
+  assert.equal(cancelCard.routineDeletion?.id, own.id);
+  await answer(cancelCard.id, "取消");
+  assert.equal((await ledger()).data.routines.length, 3);
+
+  const staleCard = await request("second-request");
+  const modified = { ...own, prompt: "确认前已修改" };
+  await app.command({ type: "routine.upsert", routine: modified, updateOnly: true, requestId: "change-before-confirm" });
+  await answer(staleCard.id, "删除");
+  assert.equal((await ledger()).data.routines.find(r => r.id === own.id)?.prompt, modified.prompt);
+  assert.ok((await ledger()).data.messages.some(m => m.text === "例行已变更或不存在，未执行删除"));
+
+  const card = await request("third-request");
+  await assert.rejects(answer(card.id, "确认"), /在例行删除卡片/);
+  await send(app, "typed-confirm", "确认");
+  const untilConfirmed = await ledger();
+  assert.equal(untilConfirmed.data.attentions.find(a => a.id === card.id)?.state, "open");
+  assert.equal(untilConfirmed.data.routines.length, 3);
+  const source = untilConfirmed.data.messages.find(m => m.requestId === "typed-confirm")!;
+  await assert.rejects(app.answerAttentionAsBot("xiaocai", {
+   attentionId: card.id, answers: "删除", sourceMessageIds: [source.id],
+  }, "bot-cannot-approve"), /必须由你本人/);
+  await answer(card.id, "删除");
+  assert.deepEqual((await ledger()).data.routines.map(r => r.id), ["own-keep", "foreign-routine"]);
+  assert.ok((await ledger()).data.messages.some(m => m.text === "已删除例行「同名例行」"));
  } finally { await f.cleanup(); }
 });
 
@@ -999,6 +1446,212 @@ test("cancellation while executor availability is pending prevents a late launch
   await f.app.command({type:"work.cancel",workId:w.id,requestId:"cancel-before-launch"});release();await sleep(100);
   assert.equal(executor.starts,0);assert.equal((await f.app.ledger()).data.works.find(x=>x.id===w.id)!.phase,"cancelled");
  }finally{release();await f.cleanup();}
+});
+
+test("self cancellation stops the live conversation after the tracker ends, including its bash descendants", async () => {
+ let targetCalls = 0;
+ const f = await fixture({ script: messages => {
+  const prompt = content(messages.filter(m => m.role === "user").at(-1));
+  const last = messages.at(-1);
+  if (!prompt.startsWith("执行派工")) return call("pass");
+  if (prompt.includes("cancel-live-self")) {
+   targetCalls++;
+   if (last?.role === "toolResult") return call("bash", { command: "echo late > cancelled-followup" });
+   return call("bash", { command: "(sleep 1.5; echo late > cancelled-child) & echo $! > child-started; wait" });
+  }
+  if (last?.role === "toolResult") return text("peer finished");
+  return call("bash", { command: "sleep 1.6; echo ok > peer-finished" });
+ } });
+ try {
+  const target = await openWork(f.app, "cancel-live-self", "self");
+  const peer = await openWork(f.app, "keep-live-self", "self");
+  const workspace = f.app.workspaceOf("xiaocai");
+  await eventually(() => stat(join(workspace, "child-started")), "actual bash child starts");
+  const assignment = (await f.app.ledger()).data.assignments.find(a => a.id === target.assignmentId)!;
+  const tracker = Number(assignment.taskId) as Parameters<typeof f.app["harness"]["waitForTask"]>[0];
+  // Force the ordering from the incident: the poller sees the ended ledger first.
+  const processEffect = f.app.processEffect.bind(f.app);
+  f.app.processEffect = async id => {
+   if (id === `cancel:${assignment.id}`)
+    await f.app["harness"].waitForTask(tracker, { ...ctx, abortSignal: AbortSignal.timeout(3000) });
+   return processEffect(id);
+  };
+  const command = { type: "work.cancel", requestId: "stop-live-self", workId: target.id };
+  await f.app.command(command);
+  await f.app["harness"].waitForTask(tracker, { ...ctx, abortSignal: AbortSignal.timeout(3000) });
+  await f.app.command(command);
+  await f.app.command({ ...command, requestId: "retry-stop-live-self" });
+  await eventually(() => stat(join(workspace, "peer-finished")), "parallel self work keeps executing");
+  assert.equal(await readFile(join(workspace, "peer-finished"), "utf8"), "ok\n");
+  await assert.rejects(stat(join(workspace, "cancelled-child")), { code: "ENOENT" });
+  await assert.rejects(stat(join(workspace, "cancelled-followup")), { code: "ENOENT" });
+  assert.equal(targetCalls, 1);
+  assert.equal((await f.app.sessionLive(assignment.sessionRef!.conversationId))?.run, undefined);
+  await f.app.acceptReport({
+   id: "late-ready-after-stop", assignmentId: assignment.id, kind: "ready", text: "late",
+   evidence: [{ text: "stale artifact" }], createdAt: Date.now(),
+  });
+  const ledger = await f.app.ledger();
+  assert.equal(ledger.data.works.find(w => w.id === target.id)?.phase, "cancelled");
+  assert.equal(ledger.data.works.find(w => w.id === target.id)?.artifactIds.length, 0);
+  assert.equal(ledger.data.works.find(w => w.id === peer.id)?.state, "open");
+ } finally { await f.cleanup(); }
+});
+
+test("self cancellation during agent setup prevents the first conversation and model request", async () => {
+ let release!: () => void;
+ const held = new Promise<void>(resolve => { release = resolve; });
+ let configuring = false;
+ const f = await fixture();
+ try {
+  const agent = f.app.workerAgent.bind(f.app);
+  f.app.workerAgent = async (brief, executor) => {
+   if (brief.goal === "cancel-before-self-ref") {
+    configuring = true;
+    await held;
+   }
+   return agent(brief, executor);
+  };
+  const work = await openWork(f.app, "cancel-before-self-ref", "self");
+  await eventually(() => configuring, "self setup in flight");
+  await f.app.command({ type: "work.cancel", workId: work.id, requestId: "stop-before-self-ref" });
+  release();
+  const assignment = (await f.app.ledger()).data.assignments.find(a => a.id === work.assignmentId)!;
+  const tracker = Number(assignment.taskId) as Parameters<typeof f.app["harness"]["waitForTask"]>[0];
+  await f.app["harness"].waitForTask(tracker, { ...ctx, abortSignal: AbortSignal.timeout(3000) });
+  await eventually(async () => !(await f.app.ledger()).effects.some(e => e.assignmentId === assignment.id), "cancel effect acknowledged");
+  const ledger = await f.app.ledger();
+  assert.equal(ledger.data.assignments.find(a => a.id === assignment.id)?.sessionRef, undefined);
+  assert.ok(!f.mock.calls.some(c => c.model.provider === "self:test"));
+ } finally { release(); await f.cleanup(); }
+});
+
+test("self cancellation retains an unconfirmed stop and retries until the in-flight model is aborted", async () => {
+ let started = false;
+ let modelAborted = false;
+ const f = await fixture({ script: async (messages, signal) => {
+  if (!content(messages.filter(m => m.role === "user").at(-1)).startsWith("执行派工")) return call("pass");
+  started = true;
+  try { await until(new Promise<void>(() => {}), signal); }
+  catch (error) { modelAborted = true; throw error; }
+  return text("unexpected answer");
+ } });
+ try {
+  const work = await openWork(f.app, "cancel-model", "self");
+  await eventually(() => started, "provider request started");
+  const self = f.app.dispatchers.get("self")!;
+  const cancel = self.cancel.bind(self);
+  let attempts = 0;
+  self.cancel = async (ref, reason) => {
+   if (++attempts === 1) throw new Error("模拟停止超时");
+   await cancel(ref, reason);
+  };
+  const progress = async () => (await f.app.ledger()).data.works.find(w => w.id === work.id)?.progress;
+  await f.app.command({ type: "work.cancel", workId: work.id, requestId: "model-stop" });
+  await eventually(async () => (await progress())?.includes("尚未确认"), "pending failure is visible");
+  assert.equal(modelAborted, false);
+  assert.equal((await f.app.ledger()).effects.filter(e => e.assignmentId === work.assignmentId).length, 1);
+  await eventually(async () => await progress() === "后台执行已停止", "confirmed after retry");
+  assert.equal(modelAborted, true);
+  assert.equal(attempts, 2);
+ } finally { await f.cleanup(); }
+});
+
+test("self cancellation on startup drains legacy cancelled runs and queued inputs before model recovery", async () => {
+ let restarted = false;
+ const requests: string[] = [];
+ const f = await fixture({ persistent: true, script: async (messages, signal) => {
+  const prompt = content(messages.filter(m => m.role === "user").at(-1));
+  if (!prompt.startsWith("执行派工") && prompt !== "legacy queued input") return call("pass");
+  const target = prompt.includes("legacy-cancelled-self") || prompt === "legacy queued input";
+  requests.push(`${restarted ? "after" : "before"}:${target ? "cancelled" : "peer"}`);
+  if (!restarted) await until(new Promise<void>(() => {}), signal);
+  return text("peer recovered");
+ } });
+ let app = f.app;
+ try {
+  const work = await openWork(app, "legacy-cancelled-self", "self");
+  await openWork(app, "legacy-unaffected-self", "self");
+  await eventually(() => requests.includes("before:cancelled") && requests.includes("before:peer"), "parallel model requests started");
+  const assignment = (await app.ledger()).data.assignments.find(a => a.id === work.assignmentId)!;
+  const c = (await app.sessionConversation(assignment.sessionRef!.conversationId))!;
+  const queued = await c.submit({ type: "input", content: "legacy queued input", whenBusy: "followUp" }, ctx);
+  await app.mutate(l => {
+   const w = l.data.works.find(w => w.id === work.id)!;
+   Object.assign(w, { state: "ended", phase: "cancelled", outcome: "cancelled", progress: "已取消" });
+   const a = l.data.assignments.find(a => a.id === assignment.id)!;
+   Object.assign(a, { state: "ended", outcome: "cancelled" });
+   a.inputIds.push(`cancel:${a.id}`);
+  });
+  await app.close();
+  restarted = true;
+  app = await f.open();
+  await eventually(async () => (await app.ledger()).data.works.find(w => w.id === work.id)?.progress === "后台执行已停止", "legacy stop reconciled");
+  await eventually(() => reported(app, "peer recovered"), "unrelated run resumed and reported");
+  assert.ok(!requests.includes("after:cancelled"));
+  assert.equal((await app.sessionSubmissionStatus(String(queued.id)))?.status, "unanswered");
+  assert.equal((await app.sessionLive(assignment.sessionRef!.conversationId))?.run, undefined);
+ } finally { await app.close(); await rm(f.dataDir, { recursive: true, force: true }); }
+});
+
+test("self cancellation of a queued replacement waits for the original execution to stop", async () => {
+ let started = false;
+ const f = await fixture({ script: async (messages, signal) => {
+  if (!content(messages.filter(m => m.role === "user").at(-1)).startsWith("执行派工")) return call("pass");
+  started = true;
+  await until(new Promise<void>(() => {}), signal);
+  return text("unexpected answer");
+ } });
+ try {
+  const work = await openWork(f.app, "cancel-self-replacement", "self");
+  await eventually(() => started, "original model request started");
+  const self = f.app.dispatchers.get("self")!;
+  const cancel = self.cancel.bind(self);
+  let allowStop = false;
+  self.cancel = async (ref, reason) => {
+   if (!allowStop) throw new Error("原执行仍未停止");
+   await cancel(ref, reason);
+  };
+  await f.app.command({ type: "work.reassign", workId: work.id, assignee: "self", requestId: "replace-self" });
+  const progress = async () => (await f.app.ledger()).data.works.find(w => w.id === work.id)?.progress;
+  await eventually(async () => (await progress())?.includes("尚未确认"), "original stop was not confirmed");
+  await f.app.command({ type: "work.cancel", workId: work.id, requestId: "cancel-replacement" });
+  const replacement = (await f.app.ledger()).data.assignments.findLast(a => a.workId === work.id)!;
+  await eventually(async () => !(await f.app.ledger()).effects.some(e => e.assignmentId === replacement.id), "replacement stop finished");
+  assert.notEqual(await progress(), "后台执行已停止");
+  assert.equal(replacement.sessionRef, undefined);
+  await eventually(async () => (await progress())?.includes("尚未确认"), "original failure remains visible");
+  allowStop = true;
+  await eventually(async () => await progress() === "后台执行已停止", "both assignments now stopped");
+  assert.equal(f.mock.calls.filter(c => c.model.provider === "self:test").length, 1);
+ } finally { await f.cleanup(); }
+});
+
+test("a report already in the owner's model cannot reopen a cancelled assignment", async () => {
+ let release!: () => void;
+ const held = new Promise<void>(resolve => { release = resolve; });
+ let readingReport = false;
+ const f = await fixture({ script: async messages => {
+  const prompt = content(messages.filter(m => m.role === "user").at(-1));
+  if (messages.at(-1)?.role === "toolResult") return call("pass");
+  if (prompt.startsWith("执行派工")) return call("report_question", { question: "继续吗？" });
+  const workId = /"workId":"([^"]+)"/.exec(prompt)?.[1];
+  if (!prompt.includes("派活结构化汇报") || !workId) return call("pass");
+  readingReport = true;
+  await held;
+  return call("work_send", { workId, text: "继续" });
+ } });
+ try {
+  const work = await openWork(f.app, "stale-owner-report", "self");
+  await eventually(() => readingReport, "report reaches the owner model");
+  await f.app.command({ type: "work.cancel", workId: work.id, requestId: "stop-stale-report" });
+  release();
+  await eventually(() => f.mock.requests.some(m => m.some(item => item.role === "toolResult" &&
+   item.toolName === "work_send" && content(item).includes("旧派工的汇报不能变更此事项"))), "stale followup rejected");
+  const l = await f.app.ledger();
+  assert.equal(l.data.works.find(w => w.id === work.id)?.phase, "cancelled");
+  assert.equal(l.data.assignments.filter(a => a.workId === work.id).length, 1);
+ } finally { release(); await f.cleanup(); }
 });
 
 test("ACP restored permission invalidates its old card and answers the exact new report",async()=>{
@@ -2002,4 +2655,1170 @@ test("history_search finds early messages and ended works within the bot's own t
  } finally {
   await f.cleanup();
  }
+});
+
+test("message.image supports validated file:// delivery on native desktop and rejects corrupt files", async () => {
+ const f = await fixture({ vision: true });
+ try {
+  await f.app.command(imageCommand);
+  const message = (await f.app.ledger()).data.messages.find(m => m.requestId === imageCommand.requestId)!;
+  const image = message.images?.[0]!;
+  await f.app.command({ type: "message.image", requestId: "img-file", messageId: message.id, imageId: image.id, delivery: "file" });
+  const fileEvent = f.events.find(e => e.type === "message.image.loaded" && e.requestId === "img-file");
+  assert.ok(fileEvent && fileEvent.type === "message.image.loaded");
+  assert.match(fileEvent.file.image, new RegExp(`^file://.*/chat-images/${image.id}$`));
+
+  // Corrupt or missing backing file must fail validation cleanly rather than passing broken URIs to UI.
+  await writeFile(join(f.dataDir, "chat-images", image.id), "not-an-image");
+  await assert.rejects(
+   f.app.command({ type: "message.image", requestId: "img-corrupt", messageId: message.id, imageId: image.id, delivery: "file" }),
+   /无法读取消息图片/,
+  );
+  await rm(join(f.dataDir, "chat-images", image.id), { force: true });
+  await assert.rejects(
+   f.app.command({ type: "message.image", requestId: "img-missing", messageId: message.id, imageId: image.id, delivery: "file" }),
+   /无法读取消息图片/,
+  );
+ } finally {
+  await f.cleanup();
+ }
+});
+
+test("migrates and paginates per-thread message history, backfills cross-page replyText, preserves search/react, and cleans up on bot delete", async () => {
+ const f = await fixture({ persistent: true, debounceMs: 5000, partitioned: false });
+ let app = f.app;
+ try {
+  await app.command({ type: "bot.upsert", requestId: "make-other", bot: { id: "other", name: "另一个" } });
+  const totalXiaocai = 105;
+  const totalOther = 52;
+  const buildMsg = (botId: string, i: number, extra: Partial<Message> = {}): Message => ({
+   id: `legacy-${botId}-${String(i).padStart(3, "0")}`,
+   threadId: `dm:${botId}`,
+   author: { kind: i % 2 === 0 ? "person" : "bot", id: i % 2 === 0 ? "me" : botId },
+   kind: "text",
+   text: i === 5 ? "第 6 条旧消息 秘钥8421\n换行内容" : `${botId} legacy ${i}`,
+   createdAt: 1000 + i,
+   requestId: `legacy-${botId}-${i}`,
+   ...extra,
+  });
+  // Seed legacy monolithic ledger bypassing archive helper to simulate pre-upgrade DB.
+  const root = app["root"];
+  await root.commit(async tx => {
+   const l = await tx.doc(LedgerDoc, root.id);
+   for (let i = 0; i < totalXiaocai; i++) {
+    l.requests[`old-req-${i}`] = `hash-${i}`;
+    if (i === 50) l.data.messages.push(buildMsg("xiaocai", i, { replyTo: "legacy-xiaocai-005" }));
+    else if (i === 100) l.data.messages.push(buildMsg("xiaocai", i, { replyTo: "legacy-xiaocai-005" }));
+    else l.data.messages.push(buildMsg("xiaocai", i));
+   }
+   for (let i = 0; i < 650; i++) l.requests[`seed-extra-req-${i}`] = `extra-${i}`;
+   l.requests["review:keep-me"] = "done";
+   for (let i = 0; i < totalOther; i++) l.data.messages.push(buildMsg("other", i));
+  }, ctx);
+  await app.close();
+  f.events.length = 0;
+  app = await f.open();
+
+  const initialSnap = f.events.find(e => e.type === "snapshot");
+  assert.ok(initialSnap && initialSnap.type === "snapshot");
+  const migratedLedger = await app.ledger();
+  assert.equal(migratedLedger.requests["review:keep-me"], "done");
+  assert.ok(Object.keys(migratedLedger.requests).length <= 512 + CHAT_RECENT_WINDOW + 10);
+  assert.equal(initialSnap.snapshot.messages.filter(m => m.threadId === "dm:xiaocai").length, CHAT_RECENT_WINDOW);
+  assert.equal(initialSnap.snapshot.messages.filter(m => m.threadId === "dm:other").length, CHAT_RECENT_WINDOW);
+  assert.deepEqual(initialSnap.snapshot.threadHistory?.["dm:xiaocai"], {
+   hasMore: true,
+   archivedCount: totalXiaocai - CHAT_RECENT_WINDOW,
+   oldestMessageId: "legacy-xiaocai-065",
+  });
+  // Cross-page replyText was backfilled BEFORE chunking so msg #100 keeps its quote summary without loading archive chunks.
+  const liveQuote = initialSnap.snapshot.messages.find(m => m.id === "legacy-xiaocai-100");
+  assert.equal(liveQuote?.replyText, "第 6 条旧消息 秘钥8421 换行内容");
+
+  // sync with matching afterSeq acks without re-sending the entire snapshot.
+  const beforeSync = f.events.length;
+  await app.command({ type: "sync", requestId: "sync-same", afterSeq: initialSnap.seq });
+  const syncEvents = f.events.slice(beforeSync);
+  assert.ok(syncEvents.some(e => e.type === "ack" && e.requestId === "sync-same"));
+  assert.equal(syncEvents.some(e => e.type === "snapshot"), false);
+
+  // Sending a new reply referencing archived msg #5 works and populates replyText directly.
+  await app.command({
+   type: "message.send", requestId: "reply-archived", botId: "xiaocai", threadId: "dm:xiaocai",
+   text: "回复归档消息", replyTo: "legacy-xiaocai-005",
+  });
+  const afterSendLedger = await app.ledger();
+  const newReply = afterSendLedger.data.messages.find(m => m.requestId === "reply-archived");
+  assert.equal(newReply?.replyText, "第 6 条旧消息 秘钥8421 换行内容");
+  assert.equal(afterSendLedger.data.messages.filter(m => m.threadId === "dm:xiaocai").length, CHAT_RECENT_WINDOW);
+  // legacy-xiaocai-065 just rolled off into archive.
+  assert.equal(afterSendLedger.data.messages.some(m => m.id === "legacy-xiaocai-065"), false);
+
+  // Paginate backwards from legacy-xiaocai-066 (current oldest live) -> receives 026..065 (40 msgs).
+  await app.command({
+   type: "message.history", requestId: "page-1", threadId: "dm:xiaocai",
+   beforeMessageId: afterSendLedger.data.threadHistory?.["dm:xiaocai"]?.oldestMessageId, limit: 40,
+  });
+  const p1 = f.events.find(e => e.type === "message.history.loaded" && e.requestId === "page-1");
+  assert.ok(p1 && p1.type === "message.history.loaded");
+  assert.equal(p1.messages.length, 40);
+  assert.equal(p1.messages[0]?.id, "legacy-xiaocai-026");
+  assert.equal(p1.messages.at(-1)?.id, "legacy-xiaocai-065");
+  assert.equal(p1.messages.find(m => m.id === "legacy-xiaocai-050")?.replyText, "第 6 条旧消息 秘钥8421 换行内容");
+  assert.equal(p1.hasMore, true);
+  assert.equal(p1.nextCursor, "legacy-xiaocai-026");
+
+  // Page 2 receives remaining 000..025 (26 msgs) and sets hasMore: false.
+  await app.command({
+   type: "message.history", requestId: "page-2", threadId: "dm:xiaocai",
+   beforeMessageId: p1.nextCursor, limit: 40,
+  });
+  const p2 = f.events.find(e => e.type === "message.history.loaded" && e.requestId === "page-2");
+  assert.ok(p2 && p2.type === "message.history.loaded");
+  assert.equal(p2.messages.length, 26);
+  assert.equal(p2.messages[0]?.id, "legacy-xiaocai-000");
+  assert.equal(p2.messages.at(-1)?.id, "legacy-xiaocai-025");
+  assert.equal(p2.hasMore, false);
+
+  // Bot tools search & react still work against archived messages.
+  const searchHits = await app.searchThreadMessages("dm:xiaocai", ["秘钥8421"], 5);
+  assert.equal(searchHits.some(m => m.id === "legacy-xiaocai-005"), true);
+  await app.reactToMessage("dm:xiaocai", "legacy-xiaocai-005", "👍");
+  const reacted = await app.findMessage("legacy-xiaocai-005", "dm:xiaocai");
+  assert.deepEqual(reacted?.reactions, ["👍"]);
+
+  // Deleting a Bot retires its archived message chunks cleanly.
+  await app.command({ type: "bot.delete", requestId: "del-other", botId: "other" });
+  const afterDelRoot = app["root"];
+  const remainingChunk = await app["harness"].snapshot(MessageArchivePageDoc, afterDelRoot.id, messageArchiveKey("dm:other", 0), ctx);
+  assert.equal(remainingChunk, undefined);
+ } finally {
+  await app.close();
+  await rm(f.dataDir, { recursive: true, force: true });
+ }
+});
+
+test("formatWorkReceipt preserves valid replies, supplements missing status, and blocks premature executor or stop claims", () => {
+ assert.equal(formatWorkReceipt("reopen", undefined, "重开兜底"), "重开兜底");
+ assert.equal(formatWorkReceipt("append", "   ", "排队兜底"), "排队兜底");
+ assert.equal(
+  formatWorkReceipt("append", "已收到，已排队等待 T3 Code 接收", "补充已在 DeepBot 排队"),
+  "已收到，已排队等待 T3 Code 接收",
+ );
+ assert.equal(
+  formatWorkReceipt("append", "已记录你的修改要求", "补充已在 DeepBot 排队，等待 T3 Code 接收"),
+  "已记录你的修改要求\n（补充已在 DeepBot 排队，等待 T3 Code 接收）",
+ );
+ assert.equal(
+  formatWorkReceipt("append", "补充已送达 T3 Code，正在修改", "补充已在 DeepBot 排队，等待 T3 Code 接收"),
+  "补充已在 DeepBot 排队，等待 T3 Code 接收",
+ );
+ assert.equal(
+  formatWorkReceipt("append", "T3 Code 已收到补充并开始处理", "补充已在 DeepBot 排队，等待 T3 Code 接收"),
+  "补充已在 DeepBot 排队，等待 T3 Code 接收",
+ );
+ assert.equal(
+  formatWorkReceipt("reopen", "后台分身已经接单执行", "已带着新要求重新打开，排队交给 Bot 自己 继续处理，完成后告诉你"),
+  "已带着新要求重新打开，排队交给 Bot 自己 继续处理，完成后告诉你",
+ );
+ assert.equal(
+  formatWorkReceipt("reopen", "已重新打开该事项，准备继续修改", "重开兜底"),
+  "已重新打开该事项，准备继续修改",
+ );
+ assert.equal(
+  formatWorkReceipt("reassign", "已改派给新执行器处理", "改派兜底"),
+  "已改派给新执行器处理",
+ );
+ assert.equal(
+  formatWorkReceipt("reassign", "已转达，等待后续处理", "已改派给 T3 Code，保留交接记录和产物"),
+  "已转达，等待后续处理\n（已改派给 T3 Code，保留交接记录和产物）",
+ );
+ assert.equal(
+  formatWorkReceipt("cancel", "已完全停止", "正在停止后台执行…"),
+  "正在停止后台执行…",
+ );
+ assert.equal(
+  formatWorkReceipt("cancel", "好的，处理中", "正在停止后台执行…"),
+  "好的，处理中\n（正在停止后台执行…）",
+ );
+ assert.equal(
+  formatWorkReceipt("cancel", "已提交取消，正在停止后台执行", "正在停止后台执行…"),
+  "已提交取消，正在停止后台执行",
+ );
+ assert.equal(
+  formatWorkReceipt("cancel", "已停止该事项", "已取消"),
+  "已停止该事项",
+ );
+});
+
+test("user-triggered work_send reopen and append emit exactly one titled receipt even when commentary shares the tool turn before pass or empty final text", async (t) => {
+ const server = await startT3Fixture({ root: tmpdir() });
+ t.after(() => server.close());
+ const directory = await mkdtemp(join(tmpdir(), "deepbot-t3-receipt-"));
+ t.after(() => rm(directory, { recursive: true, force: true }));
+ const connector = new T3CodeConnector({ dataDir: directory, url: server.url, token: "secret", pollMs: 0 });
+ let workId = "";
+ const f = await fixture({
+  connectors: [connector],
+  script: (messages) => {
+   const last = messages.at(-1);
+   const prompt = content(messages.filter((m) => m.role === "user").at(-1));
+   const batch = prompt.split("\n\n当前事项看板")[0] ?? prompt;
+   if (last?.role === "toolResult") {
+    if (batch.includes("空结束测试")) return text("");
+    return call("pass");
+   }
+   if (batch.includes("派活结构化汇报")) {
+    const wid = /"workId":"([^"]+)"/.exec(batch)?.[1];
+    if (wid && batch.includes('"kind":"ready"') && batch.includes("T3 Code fixture 中文结果")) {
+     return call("work_review", { workId: wid, accepted: true, checks: ["已核对结果"], reply: "重构已完成交付" });
+    }
+    return call("pass");
+   }
+   if (batch.includes("改名慧养蟹")) {
+    return [
+     ...text("我会把标题改成慧养蟹并去掉多余头像。"),
+     ...call("work_send", { workId, text: "LONG_RUNNING 标题改成慧养蟹" }),
+    ];
+   }
+   if (batch.includes("新对话按钮不要背景")) {
+    return [
+     ...text("「新对话」按钮也一起改成透明底。"),
+     ...call("work_send", { workId, text: "新对话按钮不要背景" }),
+    ];
+   }
+   if (batch.includes("合法reply且空结束测试")) {
+    return call("work_send", { workId, text: "合法补充", reply: "收到，已排队追加修改按钮背景" });
+   }
+   if (batch.includes("缺状态reply测试")) {
+    return call("work_send", { workId, text: "缺状态补充", reply: "已记录你对按钮的修改要求" });
+   }
+   if (batch.includes("夸大已送达且空结束测试")) {
+    return call("work_send", { workId, text: "夸大补充", reply: "补充已送达 T3 Code，正在修改" });
+   }
+   return call("pass");
+  },
+ });
+ try {
+  const initial = await openWork(f.app, "按 Web 重构 App AI 对话体验", "t3code");
+  workId = initial.id;
+  await eventually(
+   async () => (await f.app.ledger()).data.works.find((w) => w.id === workId)?.phase === "done",
+   "initial T3 work delivered",
+  );
+
+  const countBotMsgs = async () =>
+   (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length;
+
+  // 1. Reopen ended work with mixed commentary + toolCall + pass (no reply arg).
+  const beforeReopen = await countBotMsgs();
+  await send(f.app, "u-reopen", "这个就不要了，标题改名慧养蟹");
+  await eventually(
+   async () =>
+    server.state.launches === 2 &&
+    (await f.app.ledger()).data.works.find((w) => w.id === workId)?.phase === "running" &&
+    !(await f.app.ledger()).data.typing["dm:xiaocai"],
+   "T3 work reopened and settled",
+  );
+  const afterReopen = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot");
+  assert.equal(afterReopen.length - beforeReopen, 1);
+  const reopenReceipt = afterReopen.at(-1)!;
+  assert.equal(reopenReceipt.workId, workId);
+  assert.equal(reopenReceipt.workTitle, "按 Web 重构 App AI 对话体验");
+  assert.ok(reopenReceipt.requestId.startsWith("work-send-ack:"));
+  assert.match(reopenReceipt.text, /重新打开/);
+  assert.doesNotMatch(reopenReceipt.text, /我会把标题/);
+  assert.doesNotMatch(reopenReceipt.text, /已送达|T3 Code 已收到/);
+
+  // 2. Append to running T3 work with mixed commentary + toolCall + pass (no reply arg).
+  const beforeAppend = afterReopen.length;
+  await send(f.app, "u-append", "新对话按钮不要背景，一同修改");
+  await eventually(
+   async () =>
+    server.state.sends === 1 &&
+    (await f.app.ledger()).data.works.find((w) => w.id === workId)?.progress.includes("补充已送达 T3 Code 当前运行") &&
+    !(await f.app.ledger()).data.typing["dm:xiaocai"],
+   "T3 work steered and settled",
+  );
+  const afterAppend = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot");
+  assert.equal(afterAppend.length - beforeAppend, 1);
+  const appendReceipt = afterAppend.at(-1)!;
+  assert.equal(appendReceipt.workId, workId);
+  assert.equal(appendReceipt.workTitle, "按 Web 重构 App AI 对话体验");
+  assert.ok(appendReceipt.requestId.startsWith("work-send-ack:"));
+  assert.match(appendReceipt.text, /排队/);
+  assert.doesNotMatch(appendReceipt.text, /「新对话」按钮也一起/);
+  assert.doesNotMatch(appendReceipt.text, /已送达|T3 Code 已收到/);
+
+  // 3a. Valid queued reply + empty final text produces exactly one matching receipt.
+  const beforeValid = afterAppend.length;
+  await send(f.app, "u-valid-reply", "合法reply且空结束测试");
+  await eventually(async () => server.state.sends === 2 && !(await f.app.ledger()).data.typing["dm:xiaocai"], "valid reply append settled");
+  const afterValid = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot");
+  assert.equal(afterValid.length - beforeValid, 1);
+  assert.equal(afterValid.at(-1)!.text, "收到，已排队追加修改按钮背景");
+
+  // 3b. Reply missing queue state keyword appends calibrated status suffix.
+  const beforeMissing = afterValid.length;
+  await send(f.app, "u-missing-state", "缺状态reply测试");
+  await eventually(async () => server.state.sends === 3 && !(await f.app.ledger()).data.typing["dm:xiaocai"], "missing state append settled");
+  const afterMissing = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot");
+  assert.equal(afterMissing.length - beforeMissing, 1);
+  assert.match(afterMissing.at(-1)!.text, /^已记录你对按钮的修改要求\n（补充已在 DeepBot 排队/);
+
+  // 3c. Premature delivery claim + empty final text falls back to queued status.
+  const beforePremature = afterMissing.length;
+  await send(f.app, "u-premature", "夸大已送达且空结束测试");
+  await eventually(async () => server.state.sends === 4 && !(await f.app.ledger()).data.typing["dm:xiaocai"], "premature claim append settled");
+  const afterPremature = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot");
+  assert.equal(afterPremature.length - beforePremature, 1);
+  assert.match(afterPremature.at(-1)!.text, /排队/);
+  assert.doesNotMatch(afterPremature.at(-1)!.text, /已送达 T3 Code/);
+ } finally {
+  await f.cleanup();
+ }
+});
+
+test("work_send async retries, T3 queued-to-steered transitions, self delivery, and tool replays never duplicate receipts or effects", async (t) => {
+ const server = await startT3Fixture({ root: tmpdir() });
+ t.after(() => server.close());
+ const directory = await mkdtemp(join(tmpdir(), "deepbot-t3-retry-"));
+ t.after(() => rm(directory, { recursive: true, force: true }));
+ const connector = new T3CodeConnector({ dataDir: directory, url: server.url, token: "secret", pollMs: 0 });
+ let failSendOnce = true;
+ const originalSend = connector.send.bind(connector);
+ connector.send = async (session, input) => {
+  if (failSendOnce) {
+   failSendOnce = false;
+   throw new Error("T3 临时网络抖动");
+  }
+  return originalSend(session, input);
+ };
+ const releaseSelfSecond = Promise.withResolvers<void>();
+ const f = await fixture({
+  connectors: [connector],
+  script: async (messages) => {
+   const last = messages.at(-1);
+   const prompt = content(messages.filter((m) => m.role === "user").at(-1));
+   const batch = prompt.split("\n\n当前事项看板")[0] ?? prompt;
+   if (messages.some((m) => m.role === "user" && content(m).startsWith("执行派工"))) {
+    if (messages.some((m) => m.role === "user" && content(m).includes("给self追加"))) {
+     await releaseSelfSecond.promise;
+     return text("self 补充完成");
+    }
+    return [...call("report_question", { question: "需要确认细节？" })];
+   }
+   if (last?.role === "toolResult") return call("pass");
+   if (batch.includes("派活结构化汇报")) return call("pass");
+   const wid = /"workId":"([^"]+)"/.exec(batch)?.[1];
+   if (wid && batch.includes("补充排队重试验证")) {
+    return [...text("同轮文本不发"), ...call("work_send", { workId: wid, text: "补充排队重试验证" })];
+   }
+   if (wid && batch.includes("给self追加")) {
+    return call("work_send", { workId: wid, text: "给self追加" });
+   }
+   return call("pass");
+  },
+ });
+ try {
+  // Part A: T3 transient send failure -> retry -> T3 queued -> T3 steered; single chat receipt throughout.
+  const t3Work = await openWork(f.app, "LONG_RUNNING 异步重试事项", "t3code");
+  await eventually(async () => (await f.app.ledger()).data.assignments[0]?.sessionRef, "T3 dispatch attached");
+  await eventually(
+   async () => (await f.app.ledger()).reports.filter((r) => r.assignmentId === t3Work.assignmentId).length >= 2,
+   "initial T3 poll persisted",
+  );
+  const remote = server.state.threads[0]!;
+  remote.thread.status = "waiting";
+  await eventually(
+   async () => (await f.app.ledger()).reports.filter((r) => r.assignmentId === t3Work.assignmentId).length >= 3,
+   "T3 waiting-like status polled before send",
+  );
+  await f.app.command({
+   type: "message.send",
+   requestId: "append-retry",
+   botId: "xiaocai",
+   threadId: "dm:xiaocai",
+   workId: t3Work.id,
+   text: "补充排队重试验证",
+  });
+  await eventually(
+   async () => (await f.app.ledger()).data.works.find((w) => w.id === t3Work.id)?.progress.includes("派活操作等待重试：T3 临时网络抖动"),
+   "transient send error surfaced in work.progress",
+  );
+  await eventually(() => server.state.sends === 1, "retried send reaches T3 MCP");
+  await eventually(
+   async () => (await f.app.ledger()).data.works.find((w) => w.id === t3Work.id)?.progress.includes("补充在 T3 Code 排队，等待送达"),
+   "T3 queued status surfaced in work.progress",
+  );
+  const queuedRun = remote.runs.find((r) => r.status === "queued")!;
+  queuedRun.status = "cancelled";
+  assert.ok(remote.thread.activeRunId);
+  remote.thread.status = "running";
+  remote.items.push({
+   type: "user_message",
+   runId: remote.thread.activeRunId,
+   messageId: `message-${server.state.sends}`,
+   text: "补充排队重试验证",
+  });
+  await eventually(
+   async () => (await f.app.ledger()).data.works.find((w) => w.id === t3Work.id)?.progress.includes("补充已送达 T3 Code 当前运行"),
+   "T3 queued supplement promoted to steered in work.progress",
+  );
+  const t3Receipts = (await f.app.ledger()).data.messages.filter(
+   (m) => m.workId === t3Work.id && m.requestId.startsWith("work-send-ack:"),
+  );
+  assert.equal(t3Receipts.length, 1);
+
+  // Part B: self work async delivery updates progress to 补充已送达后台分身 and writes one receipt.
+  const selfWork = await openWork(f.app, "self 异步送达事项", "self");
+  await eventually(
+   async () => (await f.app.ledger()).data.works.find((w) => w.id === selfWork.id)?.phase === "waiting",
+   "self waiting on question",
+  );
+  await f.app.command({
+   type: "message.send",
+   requestId: "append-self",
+   botId: "xiaocai",
+   threadId: "dm:xiaocai",
+   workId: selfWork.id,
+   text: "给self追加",
+  });
+  await eventually(
+   async () => {
+    const l = await f.app.ledger();
+    const w = l.data.works.find((item) => item.id === selfWork.id);
+    return w?.progress === "补充已送达后台分身" && !l.data.typing["dm:xiaocai"];
+   },
+   "self supplement confirmed delivered and foreground settled",
+  );
+  const selfReceipts = (await f.app.ledger()).data.messages.filter(
+   (m) => m.workId === selfWork.id && m.requestId.startsWith("work-send-ack:"),
+  );
+  assert.equal(selfReceipts.length, 1);
+  assert.equal(selfReceipts[0]!.workTitle, "self 异步送达事项");
+  assert.match(selfReceipts[0]!.text, /补充已排队，等待 Bot 自己 接收/);
+  releaseSelfSecond.resolve();
+
+  // Part C: tool replay idempotency for reopen (after w.state became open) and append (before & after effect delivery).
+  const endedWork = await openWork(f.app, "重放幂等测试", "t3code");
+  await eventually(
+   async () => (await f.app.ledger()).data.works.find((w) => w.id === endedWork.id)?.phase === "review",
+   "endedWork ready for review",
+  );
+  await f.app.reviewWork(endedWork.id, true, ["已完成"], "初次交付", "replay-init-review");
+  const frontCid = (await f.app.ledger()).data.threads[0]!.conversationId;
+
+  const reopenGoalBefore = (await f.app.ledger()).data.works.find((w) => w.id === endedWork.id)!.goal;
+  await executeWorkSend(
+   f.app,
+   { workId: endedWork.id, text: "LONG_RUNNING 重放重开", reply: "已重开并排队处理" },
+   { conversationId: frontCid, taskId: "replay-reopen-1" },
+  );
+  await executeWorkSend(
+   f.app,
+   { workId: endedWork.id, text: "LONG_RUNNING 重放重开", reply: "已重开并排队处理" },
+   { conversationId: frontCid, taskId: "replay-reopen-1" },
+  );
+  const afterReopenReplay = await f.app.ledger();
+  const reopenedAssignments = afterReopenReplay.data.assignments.filter((a) => a.workId === endedWork.id);
+  assert.equal(reopenedAssignments.length, 2, "replaying reopen after w.state became open must not create a third assignment or fall into append");
+  assert.equal(
+   afterReopenReplay.data.works.find((w) => w.id === endedWork.id)!.goal,
+   `${reopenGoalBefore}\n后续要求：LONG_RUNNING 重放重开`,
+  );
+  assert.equal(afterReopenReplay.effects.filter((e) => e.id === "tool-send:replay-reopen-1").length, 0);
+  assert.equal(
+   afterReopenReplay.data.messages.filter((m) => m.requestId === "work-send-ack:replay-reopen-1").length,
+   1,
+  );
+
+  // Replay append both before effect delivery and after effect moved into inputIds.
+  await eventually(
+   async () => (await f.app.ledger()).data.assignments.find((a) => a.id === "assignment:reopen:replay-reopen-1")?.sessionRef,
+   "reopened assignment attached",
+  );
+  await executeWorkSend(
+   f.app,
+   { workId: endedWork.id, text: "重放追加", reply: "已排队追加" },
+   { conversationId: frontCid, taskId: "replay-append-1" },
+  );
+  await executeWorkSend(
+   f.app,
+   { workId: endedWork.id, text: "重放追加", reply: "已排队追加" },
+   { conversationId: frontCid, taskId: "replay-append-1" },
+  );
+  await eventually(
+   async () => {
+    const l = await f.app.ledger();
+    const a = l.data.assignments.find((x) => x.id === "assignment:reopen:replay-reopen-1");
+    const w = l.data.works.find((x) => x.id === endedWork.id);
+    return Boolean(a?.inputIds.includes("tool-send:replay-append-1") && w?.progress.includes("已送达 T3 Code"));
+   },
+   "append effect delivered and confirmed in work.progress",
+  );
+  await executeWorkSend(
+   f.app,
+   { workId: endedWork.id, text: "重放追加", reply: "已排队追加" },
+   { conversationId: frontCid, taskId: "replay-append-1" },
+  );
+  const afterAppendReplay = await f.app.ledger();
+  assert.equal(
+   afterAppendReplay.effects.filter((e) => e.id === "tool-send:replay-append-1").length,
+   0,
+   "replaying after inputIds recorded must not re-enqueue effect",
+  );
+  assert.equal(
+   afterAppendReplay.data.messages.filter((m) => m.requestId === "work-send-ack:replay-append-1").length,
+   1,
+  );
+  assert.match(
+   afterAppendReplay.data.works.find((w) => w.id === endedWork.id)!.progress,
+   /已送达 T3 Code/,
+   "replaying append must not overwrite confirmed delivery progress",
+  );
+ } finally {
+  releaseSelfSecond.resolve();
+  await f.cleanup();
+ }
+});
+
+test("background report work_send/work_reassign stay silent, work_start/work_review do not duplicate, and user work_reassign/work_cancel emit single calibrated receipts", async () => {
+ const first = new FixtureConnector("first", "第一执行器");
+ const second = new FixtureConnector("second", "第二执行器");
+ let selfHeld = Promise.withResolvers<void>();
+ let scenarioWorkId = "";
+ const f = await fixture({
+  connectors: [first, second],
+  script: async (messages) => {
+   const last = messages.at(-1);
+   const prompt = content(messages.filter((m) => m.role === "user").at(-1));
+   const batch = prompt.split("\n\n当前事项看板")[0] ?? prompt;
+   if (messages.some((m) => m.role === "user" && content(m).startsWith("执行派工"))) {
+    if (messages.some((m) => m.role === "user" && content(m).includes("待取消self事项"))) {
+     await selfHeld.promise;
+     return text("done");
+    }
+    return text("worker finished");
+   }
+   if (last?.role === "toolResult") return call("pass");
+   if (batch.includes("派活结构化汇报")) {
+    const wid = /"workId":"([^"]+)"/.exec(batch)?.[1];
+    if (wid && batch.includes('"kind":"question"')) return call("work_send", { workId: wid, text: "后台静默答复" });
+    if (wid && batch.includes('"kind":"blocked"')) return call("work_reassign", { workId: wid, assignee: second.id });
+    if (wid && batch.includes('"kind":"ready"')) {
+     return [...text("同轮验收文字不外发"), ...call("work_review", { workId: wid, accepted: true, checks: ["已核对"], reply: "正常交付正文" })];
+    }
+    return call("pass");
+   }
+   if (batch.includes("帮我正常新开事项")) {
+    return [
+     ...text("同轮新开思考不外发"),
+     ...call("work_start", { title: "正常新开事项", goal: "正常新开并交付", criteria: ["完成"], assignee: first.id, reply: "已新开正常事项" }),
+    ];
+   }
+   if (batch.includes("用户无reply改派")) {
+    return [...text("同轮改派文字"), ...call("work_reassign", { workId: scenarioWorkId, assignee: second.id })];
+   }
+   if (batch.includes("用户带reply改派")) {
+    return call("work_reassign", { workId: scenarioWorkId, assignee: first.id, reply: "已为你改派给第一执行器继续跟进" });
+   }
+   if (batch.includes("确认停止self事项")) {
+    return call("work_cancel", { workId: scenarioWorkId, reply: "已完全停止" });
+   }
+   if (batch.includes("确认停止普通事项")) {
+    return [...text("同轮取消文字"), ...call("work_cancel", { workId: scenarioWorkId })];
+   }
+   if (batch.includes("取消已结束事项")) {
+    return call("work_cancel", { workId: scenarioWorkId });
+   }
+   return call("pass");
+  },
+ });
+ try {
+  // 1. Background report:question -> work_send(no reply) + pass stays silent.
+  const qWork = await openWork(f.app, "后台提问静默事项", first.id);
+  await eventually(() => first.records.has(qWork.assignmentId!), "qWork started");
+  const botCountBeforeReport = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length;
+  await f.app.acceptReport({ id: "bg-q-1", assignmentId: qWork.assignmentId!, kind: "question", text: "选哪个？", createdAt: Date.now() });
+  await eventually(() => first.records.get(qWork.assignmentId!)?.inputs.some((i) => i.text === "后台静默答复"), "background work_send delivered");
+  await eventually(async () => !(await f.app.ledger()).data.typing["dm:xiaocai"], "background question turn settled");
+  assert.equal((await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length, botCountBeforeReport);
+
+  // 2. Background report:blocked -> work_reassign(no reply) + pass stays silent.
+  const bWork = await openWork(f.app, "后台受阻改派静默", first.id);
+  await eventually(() => first.records.has(bWork.assignmentId!), "bWork started");
+  const botCountBeforeReassignReport = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length;
+  await f.app.acceptReport({ id: "bg-b-1", assignmentId: bWork.assignmentId!, kind: "blocked", text: "受阻", createdAt: Date.now() });
+  await eventually(async () => second.starts === 1 && !(await f.app.ledger()).data.typing["dm:xiaocai"], "background work_reassign settled");
+  assert.equal((await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length, botCountBeforeReassignReport);
+
+  // 3. Normal work_start + work_review produce 1 work-ack (no workTitle) and 1 delivery (with workTitle).
+  const beforeStart = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length;
+  await send(f.app, "u-normal-start", "帮我正常新开事项");
+  await eventually(async () => (await f.app.ledger()).data.works.some((w) => w.title === "正常新开事项") && !(await f.app.ledger()).data.typing["dm:xiaocai"], "work_start settled");
+  const startMsgs = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").slice(beforeStart);
+  assert.equal(startMsgs.length, 1);
+  assert.equal(startMsgs[0]!.text, "已新开正常事项");
+  assert.equal(startMsgs[0]!.workTitle, undefined);
+  const startedWork = (await f.app.ledger()).data.works.find((w) => w.title === "正常新开事项")!;
+  await f.app.acceptReport({ id: "normal-ready", assignmentId: startedWork.assignmentId!, kind: "ready", text: "已做完", createdAt: Date.now() });
+  await eventually(async () => (await f.app.ledger()).data.works.find((w) => w.id === startedWork.id)?.phase === "done" && !(await f.app.ledger()).data.typing["dm:xiaocai"], "work_review settled");
+  const deliveryMsgs = (await f.app.ledger()).data.messages.filter((m) => m.workId === startedWork.id && m.requestId.startsWith("delivery:"));
+  assert.equal(deliveryMsgs.length, 1);
+  assert.equal(deliveryMsgs[0]!.text, "正常交付正文");
+  assert.equal(deliveryMsgs[0]!.workTitle, "正常新开事项");
+
+  // 4. User-triggered work_reassign (without reply and with reply).
+  const reassignWork = await openWork(f.app, "用户改派测试", first.id);
+  scenarioWorkId = reassignWork.id;
+  await eventually(() => first.records.has(reassignWork.assignmentId!), "reassignWork started");
+  const beforeUserReassign = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length;
+  await send(f.app, "u-reassign-1", "用户无reply改派");
+  await eventually(async () => second.starts === 2 && !(await f.app.ledger()).data.typing["dm:xiaocai"], "user reassign without reply settled");
+  const reassignMsgs1 = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").slice(beforeUserReassign);
+  assert.equal(reassignMsgs1.length, 1);
+  assert.equal(reassignMsgs1[0]!.workId, reassignWork.id);
+  assert.equal(reassignMsgs1[0]!.workTitle, "用户改派测试");
+  assert.match(reassignMsgs1[0]!.text, /已改派给 第二执行器/);
+
+  const beforeUserReassign2 = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length;
+  await send(f.app, "u-reassign-2", "用户带reply改派");
+  await eventually(async () => (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length > beforeUserReassign2 && !(await f.app.ledger()).data.typing["dm:xiaocai"], "user reassign with reply settled");
+  const reassignMsgs2 = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").slice(beforeUserReassign2);
+  assert.equal(reassignMsgs2.length, 1);
+  assert.equal(reassignMsgs2[0]!.text, "已为你改派给第一执行器继续跟进");
+
+  // 5. User-triggered work_cancel: premature stop on self is calibrated; immediate cancel emits 1 receipt; ended work without reply emits 0.
+  const selfCancelWork = await openWork(f.app, "待取消self事项", "self");
+  scenarioWorkId = selfCancelWork.id;
+  await eventually(async () => (await f.app.ledger()).data.assignments.find((a) => a.workId === selfCancelWork.id)?.sessionRef, "selfCancelWork started");
+  const beforeSelfCancel = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length;
+  await send(f.app, "u-cancel-self", "确认停止self事项");
+  await eventually(async () => (await f.app.ledger()).data.works.find((w) => w.id === selfCancelWork.id)?.outcome === "cancelled" && !(await f.app.ledger()).data.typing["dm:xiaocai"], "self cancel settled");
+  const selfCancelMsgs = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").slice(beforeSelfCancel);
+  assert.equal(selfCancelMsgs.length, 1);
+  assert.equal(selfCancelMsgs[0]!.workId, selfCancelWork.id);
+  assert.equal(selfCancelMsgs[0]!.workTitle, "待取消self事项");
+  assert.equal(selfCancelMsgs[0]!.text, "正在停止后台执行…");
+
+  const immediateCancelWork = await openWork(f.app, "待取消普通事项", first.id);
+  scenarioWorkId = immediateCancelWork.id;
+  await eventually(() => first.records.has(immediateCancelWork.assignmentId!), "immediateCancelWork started");
+  const beforeImmediateCancel = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length;
+  await send(f.app, "u-cancel-imm", "确认停止普通事项");
+  await eventually(async () => (await f.app.ledger()).data.works.find((w) => w.id === immediateCancelWork.id)?.outcome === "cancelled" && !(await f.app.ledger()).data.typing["dm:xiaocai"], "immediate cancel settled");
+  const immCancelMsgs = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").slice(beforeImmediateCancel);
+  assert.equal(immCancelMsgs.length, 1);
+  assert.equal(immCancelMsgs[0]!.text, "已取消");
+  assert.equal(immCancelMsgs[0]!.workTitle, "待取消普通事项");
+
+  const beforeEndedCancel = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length;
+  await send(f.app, "u-cancel-ended", "取消已结束事项");
+  await eventually(async () => f.mock.requests.some((r) => content(r.filter((m) => m.role === "user").at(-1)).includes("取消已结束事项")) && !(await f.app.ledger()).data.typing["dm:xiaocai"], "ended cancel turn settled");
+  const endedReceipts = (await f.app.ledger()).data.messages.filter(m => m.author.kind === "bot").slice(beforeEndedCancel);
+  assert.deepEqual(endedReceipts.map(m => [m.workId, m.workTitle, m.text]), [
+    [scenarioWorkId, "待取消普通事项", "事项此前已结束，当前状态：已取消"],
+  ]);
+ } finally {
+  selfHeld.resolve();
+  await f.cleanup();
+ }
+});
+
+test("message.send emits same-batch thread.delta with processing activity, suppresses redundant projectForeground commit, preserves active state, and replays delta checkpoints across restart", async () => {
+ const held = Promise.withResolvers<void>();
+ let releaseHeldOnCommand = false;
+ const f = await fixture({
+  persistent: true,
+  debounceMs: 5000,
+  script: async (messages, signal) => {
+   const prompt = content(messages.filter((m) => m.role === "user").at(-1));
+   if (releaseHeldOnCommand) {
+    await until(held.promise, signal);
+    return text("active reply");
+   }
+   return text(`reply:${prompt.slice(0, 20)}`);
+  },
+ });
+ try {
+  // Wait for initial snapshot to publish cleanly.
+  await eventually(() => f.events.some((e) => e.type === "snapshot"), "initial snapshot");
+
+  // 1. Ordinary chat send emits thread.delta with user message + typing:true + chatActivity:"processing" and zero full snapshot.
+  const beforeSendIdx = f.events.length;
+  const seqBefore = (await f.app.ledgerSnapshot()).seq;
+  await send(f.app, "same-batch-1", "普通聊天首帧同批");
+  const sendEvents = f.events.slice(beforeSendIdx);
+  assert.equal(sendEvents.some((e) => e.type === "snapshot"), false, "local send avoids full snapshot");
+  const deltas = sendEvents.filter((e) => e.type === "thread.delta");
+  assert.equal(deltas.length, 1);
+  const delta = deltas[0]!;
+  assert.equal(delta.typing, true);
+  assert.equal(delta.chatActivity, "processing");
+  assert.equal(delta.messages.some((m) => m.requestId === "same-batch-1" && m.text === "普通聊天首帧同批"), true);
+
+  // 2. Foreground projection during debounce does NOT trigger a second commit or event.
+  const beforeProjIdx = f.events.length;
+  await f.app.projectForeground();
+  assert.equal((await f.app.ledgerSnapshot()).seq, seqBefore + 1);
+  assert.equal(f.events.length, beforeProjIdx);
+
+  // 3. Attention decision reply (not queued) does NOT show "processing" in a secondary batch.
+  await f.app.mutate((l) => {
+   l.data.typing["dm:xiaocai"] = false;
+   delete l.data.chatActivity?.["dm:xiaocai"];
+   l.inbox = [];
+   l.data.attentions.push({
+    id: "att-decision-1",
+    botId: "xiaocai",
+    threadId: "dm:xiaocai",
+    kind: "decision",
+    question: "选哪个方案",
+    options: ["方案 A", "方案 B"],
+    state: "open",
+    createdAt: Date.now(),
+   });
+  });
+  await eventually(async () => (await f.app.ledgerSnapshot()).data.attentions.length === 1, "decision seeded");
+  await send(f.app, "answer-decision", "选择方案 A");
+  const afterAnswer = await f.app.ledgerSnapshot();
+  assert.equal(Boolean(afterAnswer.data.typing["dm:xiaocai"]), false);
+  assert.equal(afterAnswer.data.chatActivity?.["dm:xiaocai"], undefined);
+
+  // 4. Send while Bot is already "thinking" preserves "thinking" instead of downgrading to "processing".
+  releaseHeldOnCommand = true;
+  await f.app.mutate((l) => {
+   l.data.settings.debounceMs = 0;
+  });
+  await send(f.app, "start-thinking", "进入思考状态");
+  await eventually(
+   async () => (await f.app.ledgerSnapshot()).data.chatActivity?.["dm:xiaocai"] === "thinking",
+   "bot entered thinking state",
+  );
+  const whileThinkingIdx = f.events.length;
+  await send(f.app, "steer-while-thinking", "思考时追加");
+  const thinkingDelta = f.events.slice(whileThinkingIdx).find((e) => e.type === "thread.delta");
+  assert.ok(thinkingDelta && thinkingDelta.type === "thread.delta");
+  assert.equal(thinkingDelta.chatActivity, "thinking");
+  held.resolve();
+  await eventually(
+   async () => !(await f.app.ledgerSnapshot()).data.typing["dm:xiaocai"],
+   "held turn finished",
+  );
+
+  // 5. Commit > 32 incremental delta messages (testing both delta rows < 32 and base compaction >= 32 + overflow archiving), then reopen SQLite cleanly.
+  await f.app.mutate((l) => {
+   l.data.settings.debounceMs = 60000;
+  });
+  let overflowHistoryDeltas = 0;
+  let lastBulkDelta: Extract<AgentMessage, { type: "thread.delta" }> | undefined;
+  for (let i = 0; i < 45; i++) {
+   const idxBefore = f.events.length;
+   await send(f.app, `bulk-${i}`, `批量消息-${i}`);
+   const bulkDelta = f.events.slice(idxBefore).find((e) => e.type === "thread.delta");
+   assert.ok(bulkDelta && bulkDelta.type === "thread.delta");
+   if (bulkDelta.threadHistory) overflowHistoryDeltas++;
+   lastBulkDelta = bulkDelta;
+  }
+  assert.ok(overflowHistoryDeltas > 0, "overflow deltas report threadHistory updates");
+  assert.ok(lastBulkDelta?.threadHistory);
+  assert.equal(lastBulkDelta.threadHistory.hasMore, true);
+  assert.ok(lastBulkDelta.threadHistory.archivedCount > 0);
+  const beforeClose = await f.app.ledger();
+  assert.equal(beforeClose.data.messages.filter((m) => m.threadId === "dm:xiaocai").length, CHAT_RECENT_WINDOW);
+  assert.ok((beforeClose.data.threadHistory?.["dm:xiaocai"]?.archivedCount ?? 0) > 0);
+  await f.app.close();
+
+  const reopened = await f.open();
+  try {
+   const afterOpen = await reopened.ledger();
+   assert.equal(afterOpen.data.messages.filter((m) => m.threadId === "dm:xiaocai").length, CHAT_RECENT_WINDOW);
+   assert.equal(
+    afterOpen.data.messages.filter((m) => m.threadId === "dm:xiaocai").at(-1)?.text,
+    "批量消息-44",
+   );
+   assert.deepEqual(afterOpen.data.threadHistory?.["dm:xiaocai"], beforeClose.data.threadHistory?.["dm:xiaocai"]);
+  } finally {
+   await reopened.close();
+   await rm(f.dataDir, { recursive: true, force: true });
+  }
+ } finally {
+  held.resolve();
+  await f.app.close().catch(() => {});
+  await rm(f.dataDir, { recursive: true, force: true }).catch(() => {});
+ }
+});
+
+test("a direct chat gets the committed tool outcome in its own DM when the model ends without a reply", async t => {
+  type Step = (source: string) => AssistantMessage["content"];
+  let steps: Step[] = [];
+  const f = await fixture({ script: messages => {
+    const input = content(messages.findLast(m => m.role === "user"));
+    const source = /"messageId":"([^"]+)"/.exec(input)?.[1] ?? "";
+    const next = steps.shift();
+    assert.ok(next, "unexpected model request");
+    return next(source);
+  } });
+  t.after(f.cleanup);
+  const botId = "receipt-bot";
+  const threadId = `dm:${botId}`;
+  await f.app.command({ type: "bot.upsert", requestId: "new-recipient", bot: { id: botId, name: "回执测试" } });
+  const conv = await f.app.frontConversation(botId);
+  const pass = () => call("pass");
+  const empty = () => text("");
+  const save: Step = id => call("memory_set", { id: "receipt-pref", text: "需求先复述，等我确认再开始", sourceMessageIds: [id] });
+  const badRule = () => call("route_propose", { name: "复述后确认", keywords: [], askFirst: true, assignee: "self" });
+  const askRule = () => call("route_propose", { name: "代码先问我", keywords: ["代码"], askFirst: true, assignee: "self" });
+  const scenarios: { title: string; question: string; turns: Step[]; replies: (string | RegExp)[] }[] = [
+    { title: "commentary, failed rule, saved memory and pass", question: "下次记得，需求先用自己的话向我复述、等我确认再开始",
+      turns: [() => [...text("我来记录这条偏好"), ...badRule()], save, pass],
+      replies: [/^已记住：需求先复述，等我确认再开始\n提出派活规矩失败：规矩需要名称、匹配条件和派活对象$/] },
+    { title: "memory updated before an empty final", question: "再保存一次", turns: [save, empty], replies: ["已记住：需求先复述，等我确认再开始"] },
+    { title: "folder association", question: "关联测试目录", turns: [() => call("folder_remember", { path: f.dataDir }), pass], replies: [`已关联文件夹：${f.dataDir}`] },
+    { title: "folder removal", question: "解除目录关联", turns: [() => call("folder_forget", { path: f.dataDir }), empty], replies: [`已解除文件夹关联：${f.dataDir}`] },
+    { title: "invalid folder", question: "关联不存在的目录", turns: [() => call("folder_remember", { path: join(f.dataDir, "missing") }), pass], replies: [/关联文件夹失败：文件夹不存在/] },
+    { title: "routine saved", question: "先停用月底汇总", turns: [() => call("routine_set", { id: "summary", name: "月底汇总", prompt: "汇总", nextRunAt: "2099-01-01T00:00:00Z", enabled: false }), pass], replies: ["已保存例行「月底汇总」，当前已停用。"] },
+    { title: "invalid routine", question: "修改例行", turns: [() => call("routine_set", { id: "summary", name: "月底汇总", prompt: "汇总", nextRunAt: "invalid", enabled: true }), empty], replies: [/保存例行失败：例行需要有效/] },
+    { title: "error is visible when say itself fails", question: "保存后发消息", turns: [save, () => call("say", { text: "已经通知你", workId: "other-work" }), pass], replies: [/^已记住：.*\n发送聊天回复失败：事项不属于当前 Bot$/] },
+    { title: "a blank say is not delivery", question: "回执不能为空", turns: [() => call("say", { text: "  " }), pass], replies: ["发送聊天回复失败：回复内容不能为空"] },
+    { title: "explicit say is sufficient", question: "记下来并确认", turns: [save, () => call("say", { text: "记下了，以后先和你确认。" }), pass], replies: ["记下了，以后先和你确认。"] },
+    { title: "explicit say in the same tool round is sufficient", question: "记住并答复我", turns: [id => [...call("say", { text: "我记下了。" }), ...save(id)], pass], replies: ["我记下了。"] },
+    { title: "earlier spoken progress does not cover a later action", question: "现在保存", turns: [() => call("say", { text: "我来处理。" }), save, pass], replies: ["我来处理。", "已记住：需求先复述，等我确认再开始"] },
+    { title: "explicit final is sufficient", question: "记下来再告诉我", turns: [save, () => text("下次会先向你复述。")], replies: ["下次会先向你复述。"] },
+    { title: "reaction is sufficient", question: "用表情确认", turns: [save, id => call("react", { messageId: id, emoji: "👍" })], replies: [] },
+    { title: "wrong-thread or missing reaction target fails", question: "检查表情发送失败", turns: [() => call("react", { messageId: "missing", emoji: "👍" }), pass], replies: [/添加表情失败：表情只能回复当前单聊中的用户消息/] },
+    { title: "explicit quiet request", question: "请默默保存好这个偏好", turns: [save, () => call("pass", { quietRequest: "默默保存好" })], replies: [] },
+    { title: "plain pass honors a request for silence", question: "保存偏好，不用回复", turns: [save, pass], replies: [] },
+    { title: "a quiet request cannot be borrowed from another message", question: "这次给我回执", turns: [save, () => call("pass", { quietRequest: "默默保存好" })], replies: ["已记住：需求先复述，等我确认再开始"] },
+    { title: "an ordinary verb is not a request for silence", question: "记住这一条", turns: [save, () => call("pass", { quietRequest: "记住" })], replies: ["已记住：需求先复述，等我确认再开始"] },
+    { title: "a request not to be silent is acknowledged", question: "请不要静默处理", turns: [save, () => call("pass", { quietRequest: "静默处理" })], replies: ["已记住：需求先复述，等我确认再开始"] },
+    { title: "rule proposal is a confirmation card", question: "以后代码先问我", turns: [askRule], replies: [/^确认新规矩：代码先问我/] },
+    { title: "failed rule is not a confirmation card", question: "再提规矩", turns: [badRule, pass], replies: ["提出派活规矩失败：规矩需要名称、匹配条件和派活对象"] },
+    { title: "memory removal", question: "忘掉那个偏好", turns: [() => call("memory_forget", { id: "receipt-pref" }), pass], replies: ["已删除这条记忆。"] },
+    { title: "failed deletion never claims success", question: "再试一次删除", turns: [() => call("memory_forget", { id: "receipt-pref" }), pass], replies: ["删除记忆失败：记忆不存在或不属于当前 Bot"] },
+    { title: "read tool with no final", question: "查询旧消息", turns: [() => call("history_search", { query: "回执" }), pass], replies: ["检索历史没有生成可向你确认的结果。"] },
+    { title: "plain pass on an unanswered request", question: "这次处理了吗", turns: [pass], replies: ["这次请求没有生成可向你确认的结果。"] },
+  ];
+  for (const scenario of scenarios) {
+    await t.test(scenario.title, async () => {
+      steps = [...scenario.turns];
+      await send(f.app, scenario.title, scenario.question, botId);
+      await eventually(async () => steps.length === 0 && !(await f.app.sessionLive(String(conv.id)))?.run &&
+        !(await f.app.ledger()).data.typing[threadId], scenario.title);
+      const l = await f.app.ledger();
+      const index = l.data.messages.findIndex(m => m.requestId === scenario.title);
+      assert.ok(index >= 0);
+      const replies = l.data.messages.slice(index + 1).filter(m => m.author.kind === "bot");
+      assert.equal(replies.length, scenario.replies.length, JSON.stringify(replies));
+      for (const [i, expected] of scenario.replies.entries()) {
+        const reply = replies[i]!;
+        assert.equal(reply.threadId, threadId);
+        assert.equal(reply.author.id, botId);
+        if (typeof expected === "string") assert.equal(reply.text, expected);
+        else assert.match(reply.text, expected);
+      }
+      if (scenario.turns.includes(save)) assert.equal(l.data.memories.find(m => m.id === "receipt-pref")?.sourceMessageIds[0], l.data.messages[index]!.id);
+      if (scenario.title === "reaction is sufficient") assert.deepEqual(l.data.messages[index]!.reactions, ["👍"]);
+      if (scenario.title === "rule proposal is a confirmation card") {
+        assert.equal(l.data.attentions.filter(a => a.kind === "rule" && a.threadId === threadId).length, 1);
+        assert.equal(l.data.rules.length, 0);
+      }
+    });
+  }
+  const l = await f.app.ledger();
+  assert.deepEqual(l.data.bots.find(b => b.id === botId)?.folders, []);
+  assert.equal(l.data.memories.length, 0);
+  assert.equal(l.data.routines.find(r => r.id === "summary")?.enabled, false);
+  assert.equal(l.data.messages.some(m => m.threadId === "dm:xiaocai" && m.author.kind === "bot"), false);
+});
+
+test("routine tool results stay silent after a direct message and its receipt survives restart and replay", async () => {
+  const f = await fixture({ persistent: true, script: messages => {
+    const last = messages.findLast(m => m.role !== "system");
+    if (last?.role === "toolResult") return call("pass");
+    const prompt = content(messages.findLast(m => m.role === "user"));
+    if (prompt.includes("例行到点")) return call("folder_forget", { path: "/missing" });
+    const source = /"messageId":"([^"]+)"/.exec(prompt)?.[1];
+    assert.ok(source);
+    return call("memory_set", { text: "复述后确认", sourceMessageIds: [source] });
+  } });
+  let app = f.app;
+  try {
+    await send(app, "persistent-receipt", "记住偏好");
+    await eventually(async () => (await app.ledger()).data.messages.some(m => m.text === "已记住：复述后确认"), "receipt recorded");
+    await app.command({ type: "routine.upsert", requestId: "due-routine", routine: {
+      id: "due", botId: "xiaocai", name: "后台事件", prompt: "检查文件夹", nextRunAt: Date.now(), enabled: true,
+    } });
+    await eventually(() => f.mock.requests.some(messages => messages.some(m => m.role === "toolResult" && content(m).includes("Bot 没有关联这个文件夹"))), "background tool failed");
+    const conv = await app.frontConversation("xiaocai");
+    await eventually(async () => !(await app.sessionLive(String(conv.id)))?.run, "background pass settled");
+    await app.close();
+    app = await f.open();
+    await send(app, "persistent-receipt", "记住偏好");
+    const l = await app.ledger();
+    assert.deepEqual(l.data.messages.map(m => m.text), ["记住偏好", "已记住：复述后确认"]);
+    assert.equal(l.data.memories.length, 1);
+    assert.equal(l.data.routines[0]?.enabled, false);
+  } finally {
+    await app.close();
+    await rm(f.dataDir, { recursive: true, force: true });
+  }
+});
+
+
+test("answering a foreground question can trigger a tool receipt in the same chat", async () => {
+  const f = await fixture({ script: messages => {
+    if (messages.findLast(m => m.role !== "system")?.role === "toolResult") return call("pass");
+    const prompt = content(messages.findLast(m => m.role === "user"));
+    if (prompt.includes("用户回答提问")) return call("folder_remember", { path: f.dataDir });
+    return call("ask", { question: "要关联隔离目录吗？", options: ["关联"] });
+  } });
+  try {
+    await send(f.app, "ask-folder", "先问我是否关联目录");
+    await eventually(async () => (await f.app.ledger()).data.attentions.length === 1, "question card");
+    const card = (await f.app.ledger()).data.attentions[0]!;
+    await f.app.command({ type: "attention.reply", requestId: "answer-folder", attentionId: card.id, value: "关联" });
+    await eventually(async () => (await f.app.ledger()).data.messages.some(m => m.text === `已关联文件夹：${f.dataDir}`), "answer action receipt");
+    const { data } = await f.app.ledger();
+    assert.deepEqual(data.messages.filter(m => m.author.kind === "bot").map(m => [m.threadId, m.kind, m.text]), [
+      ["dm:xiaocai", "ask", "要关联隔离目录吗？"], ["dm:xiaocai", "text", `已关联文件夹：${f.dataDir}`],
+    ]);
+  } finally { await f.cleanup(); }
+});
+
+test("unmarked tool results from an older sidecar still acknowledge saves and preserve existing chat replies", async t => {
+  const f = await fixture({ script: messages => {
+    const prompt = content(messages.findLast(m => m.role === "user"));
+    if (messages.findLast(m => m.role !== "system")?.role === "toolResult") return call("pass");
+    if (prompt.includes("旧格式显式回复")) return call("say", { text: "原有回复" });
+    const source = /"messageId":"([^"]+)"/.exec(prompt)?.[1];
+    assert.ok(source);
+    return call("memory_set", { text: "旧格式偏好", sourceMessageIds: [source] });
+  } });
+  t.after(f.cleanup);
+  for (const name of ["memory_set", "say"]) {
+    const tool = f.app.front.tools?.find(tool => tool.name === name);
+    assert.ok(tool);
+    const execute = tool.execute;
+    t.mock.method(tool, "execute", async (...args: Parameters<typeof execute>) => {
+      const { details: _oldFormatHadNoReceipt, ...result } = await execute(...args);
+      return result;
+    });
+  }
+  for (const request of ["旧格式写入", "旧格式显式回复"]) {
+    await send(f.app, request, request);
+    await eventually(async () => !(await f.app.ledger()).data.typing["dm:xiaocai"], request);
+  }
+  const { data } = await f.app.ledger();
+  assert.deepEqual(data.messages.filter(m => m.author.kind === "bot").map(m => m.text), ["记忆已保存", "原有回复"]);
+  assert.equal(data.memories[0]?.text, "旧格式偏好");
+});
+
+test("work_start honors T3 project defaultModelSelection even when Bot uses openai-codex, supports explicit t3ModelSelection, and isolates reassignments", async t => {
+  const macDefault = {
+    instanceId: "claudeAgent",
+    model: "claude-opus-5-5",
+    options: [{ id: "effort", value: "high" }],
+  };
+  const explicitOverride = {
+    instanceId: "codex",
+    model: "gpt-6.2-sol",
+    options: [{ id: "reasoningEffort", value: "medium" }],
+  };
+  const linuxProjectDefault = {
+    instanceId: "codex",
+    model: "gpt-6.1-sol",
+    options: [{ id: "reasoningEffort", value: "high" }],
+  };
+  const macFixture = await startT3Fixture({
+    root: "/Users/wenjia/project/deepwrite",
+    projects: [{
+      id: "b3348443-07d1-427a-ac74-c3b586ec2402",
+      title: "Mac写作项目-基础版本",
+      workspaceRoot: "/Users/wenjia/project/deepwrite",
+      defaultModelSelection: macDefault,
+    }],
+    fallbackModelSelection: { instanceId: "codex", model: "gpt-6.1-sol" },
+    exhaustedProviders: ["claudeAgent"],
+  });
+  const linuxFixture = await startT3Fixture({
+    root: "/home/swj/project/deepbot",
+    projects: [{
+      id: "linux-proj",
+      title: "Linux-DeepBot",
+      workspaceRoot: "/home/swj/project/deepbot",
+      defaultModelSelection: linuxProjectDefault,
+    }],
+  });
+  t.after(async () => { await macFixture.close(); await linuxFixture.close(); });
+
+  const dataDir = await mkdtemp(join(tmpdir(), "deepbot-t3-workstart-"));
+  const codexStream = mockModels(messages => {
+    const last = messages.findLast(m => m.role !== "system");
+    if (last?.role === "toolResult") return call("pass");
+    const prompt = content(messages.findLast(m => m.role === "user"));
+    const remoteId = /"id":"(t3-remote-[^"]+)"/.exec(activeStateSection(messages))?.[1];
+    assert.ok(remoteId);
+    const workId = /"workId":"([^"]+)"/.exec(prompt)?.[1];
+    if (workId && prompt.includes("补充检查")) {
+      return call("work_send", { workId, text: "补充检查" });
+    }
+    if (prompt.includes("显式覆盖模型")) {
+      return call("work_start", {
+        title: "显式模型测试",
+        goal: "LONG_RUNNING 验证显式覆盖",
+        criteria: ["按显式模型创建线程"],
+        assignee: remoteId,
+        t3ProjectId: "b3348443-07d1-427a-ac74-c3b586ec2402",
+        t3ModelSelection: explicitOverride,
+        reply: "已按显式模型发起",
+      });
+    }
+    return call("work_start", {
+      title: "默认模型测试",
+      goal: "LONG_RUNNING 验证项目默认模型",
+      criteria: ["按目标项目默认创建线程"],
+      assignee: remoteId,
+      t3ProjectId: "b3348443-07d1-427a-ac74-c3b586ec2402",
+      reply: "已按项目默认发起",
+    });
+  });
+  const baseProvider = codexStream.models.getProvider("test")!;
+  const codexModel: Model<Api> = { ...baseProvider.getModels()[0]!, id: "gpt-6.1-sol", name: "gpt-6.1-sol", provider: "openai-codex" };
+  codexStream.models.setProvider({
+    ...baseProvider,
+    id: "openai-codex",
+    getModels: () => [codexModel],
+    getAllModels: () => [codexModel],
+  });
+
+  const events: AgentMessage[] = [];
+  const localConnector = new T3CodeConnector({ dataDir, url: linuxFixture.url, token: "secret", pollMs: 0 });
+  const app = await DeepBotApp.open({
+    dataDir,
+    models: codexStream.models,
+    provider: "openai-codex",
+    modelId: "gpt-6.1-sol",
+    tickMs: 20,
+    debounceMs: 10,
+    storage: new MemoryStorage(),
+    connectors: [localConnector],
+    emit: event => events.push(event),
+  });
+  const submit = async (cmd: Record<string, unknown> & { requestId: string }) => {
+    const from = events.length;
+    await app.command(cmd);
+    const hit = () => events.slice(from).find(e => (e.type === "ack" || e.type === "error") && e.requestId === cmd.requestId);
+    await eventually(hit, cmd.requestId);
+    return hit()!;
+  };
+
+  try {
+    assert.equal((await submit({
+      type: "connector.t3.save",
+      requestId: "save-mac",
+      name: "Mac T3",
+      url: macFixture.url,
+      token: "secret",
+      runtimeMode: "full-access",
+    })).type, "ack");
+    const remoteId = (await app.ledger()).data.connectors.find(c => c.remoteT3)?.id!;
+    assert.ok(remoteId);
+
+    // 1. work_start without t3ModelSelection sends project's full defaultModelSelection, ignoring Bot's openai-codex/gpt-6.1-sol.
+    await send(app, "default-work", "派活到 Mac 默认模型");
+    await eventually(() => macFixture.state.launches === 1, "first T3 thread launched");
+    const firstWork = (await app.ledger()).data.works.find(w => w.title === "默认模型测试")!;
+    const firstAssignment = (await app.ledger()).data.assignments.find(a => a.workId === firstWork.id)!;
+    assert.equal(firstAssignment.brief.provider, "openai-codex");
+    assert.equal(firstAssignment.brief.model, "gpt-6.1-sol");
+    assert.deepEqual(macFixture.state.launchRequests[0]?.modelSelection, macDefault);
+    assert.deepEqual(macFixture.state.threads[0]?.thread.modelSelection, macDefault);
+
+    // 2. work_send on an existing thread never sends modelSelection or alters the existing thread model.
+    await app.command({ type: "message.send", requestId: "send-existing", botId: "xiaocai", threadId: "dm:xiaocai", workId: firstWork.id, text: "补充检查" });
+    await eventually(() => macFixture.state.sends === 1, "work_send delivered to existing thread");
+    assert.equal("modelSelection" in macFixture.state.sendRequests[0]!, false);
+    assert.deepEqual(macFixture.state.threads[0]?.thread.modelSelection, macDefault);
+
+    // 3. Explicit t3ModelSelection on work_start overrides project default and preserves options.
+    await send(app, "explicit-work", "显式覆盖模型派活");
+    await eventually(() => macFixture.state.launches === 2, "explicit override T3 thread launched");
+    assert.deepEqual(macFixture.state.launchRequests[1]?.modelSelection, explicitOverride);
+    assert.deepEqual(macFixture.state.threads[1]?.thread.modelSelection, explicitOverride);
+
+    // 4. Reassigning to another T3 executor does not leak prior executor's t3Model override.
+    const secondWork = (await app.ledger()).data.works.find(w => w.title === "显式模型测试")!;
+    assert.equal((await submit({ type: "work.reassign", requestId: "reassign-linux", workId: secondWork.id, assignee: "t3code", t3ProjectId: "linux-proj" })).type, "ack");
+    await eventually(() => linuxFixture.state.launches === 1, "reassigned work launched on linux T3");
+    assert.deepEqual(linuxFixture.state.launchRequests[0]?.modelSelection, linuxProjectDefault);
+
+    // 5. Invalid t3ModelSelection inputs fail cleanly.
+    await assert.rejects(
+      app.createWork("xiaocai", { title: "bad-self", goal: "g", criteria: ["c"], assignee: "self", t3ModelSelection: macDefault }, "bad-self"),
+      /只有 T3 Code 执行器/,
+    );
+    await assert.rejects(
+      app.createWork("xiaocai", { title: "bad-empty", goal: "g", criteria: ["c"], assignee: "t3code", t3ModelSelection: { instanceId: "codex", model: "   " } }, "bad-empty"),
+      /instanceId 和 model/,
+    );
+    await assert.rejects(
+      app.createWork("xiaocai", {
+        title: "bad-dup", goal: "g", criteria: ["c"], assignee: "t3code",
+        t3ModelSelection: { instanceId: "codex", model: "gpt-6.1-sol", options: [{ id: "effort", value: "low" }, { id: "effort", value: "high" }] },
+      }, "bad-dup"),
+      /重复的选项/,
+    );
+  } finally {
+    await app.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("the owner records a Bot's latest reply, carries it on deltas, validates wire payloads, ignores client values and backfills old ledgers", async () => {
+  const f = await fixture({ persistent: true });
+  let app = f.app;
+  try {
+    const bot = async () => (await app.ledger()).data.bots.find(b => b.id === "xiaocai")!;
+    const latestReply = async () => Math.max(...(await app.ledger()).data.messages.filter(m => m.threadId === "dm:xiaocai" && m.author.kind === "bot").map(m => m.createdAt));
+    await send(app, "reply-1", "第一句");
+    await eventually(async () => (await app.ledger()).data.messages.some(m => m.author.kind === "bot" && m.text.includes("第一句")), "first reply");
+    const first = await latestReply();
+    assert.equal((await bot()).lastReplyAt, first);
+    const replyDelta = f.events.find(e => e.type === "thread.delta" && e.lastReplyAt === first && e.messages.some(m => m.author.kind === "bot" && m.text.includes("第一句")));
+    assert.ok(replyDelta && replyDelta.type === "thread.delta", "the reply delta carries the owner's time");
+    assert.equal(isAgentMessage(replyDelta), true);
+    assert.equal(isAgentMessage({ ...replyDelta, lastReplyAt: "invalid" }), false);
+    const currentSnap = f.events.findLast(e => e.type === "snapshot");
+    assert.ok(currentSnap && currentSnap.type === "snapshot");
+    assert.equal(isAgentMessage({
+      ...currentSnap,
+      snapshot: { ...currentSnap.snapshot, bots: currentSnap.snapshot.bots.map(b => b.id === "xiaocai" ? { ...b, lastReplyAt: first } : b) },
+    }), true);
+    assert.equal(isAgentMessage({
+      ...currentSnap,
+      snapshot: { ...currentSnap.snapshot, bots: currentSnap.snapshot.bots.map(b => b.id === "xiaocai" ? { ...b, lastReplyAt: "invalid" } : b) },
+    }), false);
+    const mark = f.events.length;
+    await send(app, "reply-2", "第二句");
+    const userDelta = f.events.slice(mark).find(e => e.type === "thread.delta" && e.messages.some(m => m.author.kind === "person" && m.text === "第二句"));
+    assert.ok(userDelta && userDelta.type === "thread.delta");
+    assert.equal(userDelta.lastReplyAt, first, "a user message alone does not count as a reply");
+    await eventually(async () => (await app.ledger()).data.messages.some(m => m.author.kind === "bot" && m.text.includes("第二句")), "second reply");
+    const second = await latestReply();
+    assert.ok(second >= first);
+    await app.command({ type: "bot.upsert", requestId: "forge-reply", bot: { id: "xiaocai", name: (await bot()).name, lastReplyAt: 1 } });
+    assert.equal((await bot()).lastReplyAt, second, "clients cannot set the reply time");
+    await app.command({ type: "bot.upsert", requestId: "quiet-new", bot: { id: "quiet", name: "安静" } });
+    assert.equal("lastReplyAt" in (await app.ledger()).data.bots.find(b => b.id === "quiet")!, false);
+    await app.mutate(l => { for (const b of l.data.bots) delete b.lastReplyAt; });
+    await app.close();
+    app = await f.open();
+    assert.equal((await bot()).lastReplyAt, second, "older ledgers derive it from stored Bot messages");
+    assert.equal("lastReplyAt" in (await app.ledger()).data.bots.find(b => b.id === "quiet")!, false);
+  } finally {
+    await app.close();
+    await rm(f.dataDir, { recursive: true, force: true });
+  }
 });

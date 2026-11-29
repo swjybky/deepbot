@@ -4,9 +4,9 @@ import { preferences } from "./preferences";
 import { markRead } from "./unread";
 import type { Artifact, Memory } from "./runtime";
 
-export type ModalName = "settings" | "createBot" | "renameBot" | "libraryPreview" | "workDetail" | "botConfiguration";
+export type ModalName = "settings" | "createBot" | "renameBot" | "libraryPreview" | "workDetail" | "botConfiguration" | "supervisorMembers";
 export type BotConfigurationSection = "rules" | "routines";
-type LibraryEntry = { kind: "artifact"; item: Artifact } | { kind: "memory"; item: Memory };
+type LibraryEntry = { kind: "file"; ref: import("../../../../packages/agent/src/protocol").PreviewRef; name: string } | { kind: "artifact"; item: Artifact } | { kind: "memory"; item: Memory };
 export type SettingsSection = "general" | "models" | "computer" | "permissions" | "connections";
 export type InfoTab = "activity" | "library" | "configuration";
 
@@ -18,6 +18,7 @@ export const modal = signal<ModalName | null>(null);
 export const libraryPreview = signal<LibraryEntry | null>(null);
 export const workDetailId = signal<string | null>(null);
 export const botConfiguration = signal<{ botId: string; section: BotConfigurationSection } | null>(null);
+export const supervisorMembersBotId = signal<string | null>(null);
 export const settingsSection = signal<SettingsSection>("general");
 /** The Bot the 重命名 dialog edits. */
 export const renamingBotId = signal("");
@@ -28,7 +29,7 @@ export function setInfoPanel(open: boolean) {
 }
 
 export function openBot(id: string) {
-  if (modal() === "workDetail" || modal() === "botConfiguration" || modal() === "libraryPreview") closeModal();
+  if (modal() === "workDetail" || modal() === "botConfiguration" || modal() === "libraryPreview" || modal() === "supervisorMembers") closeModal();
   currentBotId.set(id);
   markRead(id);
   infoTab.set("activity");
@@ -56,9 +57,25 @@ export function openBotConfiguration(section: BotConfigurationSection) {
   openModal("botConfiguration");
 }
 
+export function openBotConfigurationPanel(id: string) {
+  closeModal();
+  currentBotId.set(id);
+  markRead(id);
+  infoTab.set("configuration");
+  setInfoPanel(true);
+}
+
+export function openSupervisorMembers(botId: string) {
+  if (!botId) return;
+  openBotConfigurationPanel(botId);
+  supervisorMembersBotId.set(botId);
+  openModal("supervisorMembers");
+}
+
 export function closeModal() {
   modal.set(null);
   libraryPreview.set(null);
   workDetailId.set(null);
   botConfiguration.set(null);
+  supervisorMembersBotId.set(null);
 }

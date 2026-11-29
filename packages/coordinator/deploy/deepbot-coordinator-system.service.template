@@ -1,0 +1,23 @@
+[Unit]
+Description=DeepBot Coordinator Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{RUN_USER}}
+Group={{RUN_GROUP}}
+WorkingDirectory={{DEPLOY_ROOT}}
+EnvironmentFile={{DEPLOY_ROOT}}/config/coordinator.env
+ExecStart={{DEPLOY_ROOT}}/bin/coordctl exec-serve
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths={{DEPLOY_ROOT}}/data {{DEPLOY_ROOT}}/logs {{DEPLOY_ROOT}}/run {{DEPLOY_ROOT}}/backups
+
+[Install]
+WantedBy=multi-user.target

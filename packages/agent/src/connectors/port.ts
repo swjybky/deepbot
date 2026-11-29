@@ -17,7 +17,7 @@ export interface DispatchPort {
   /** Current remote state, never inferred from historical completion reports. */
   isSettled?(session: SessionRef): Promise<boolean>;
   respondPermission?(session: SessionRef, reportId: string, approved: boolean): Promise<void>;
-  respondRequest?(session: SessionRef, reportId: string, input: { inputId: string; value: string; answers?: RemoteAnswers }): Promise<{ value: string } | { error: string }>;
+  respondRequest?(session: SessionRef, reportId: string, input: { inputId: string; value: string; answers?: RemoteAnswers }): Promise<{ value: string; resolvedBy?: "self" | "t3" } | { error: string }>;
 }
 
 /** A tool a connector offers to code mode scripts. */

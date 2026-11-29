@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, symlinkSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { processStatus } from "./process-id.ts";
 
 const directoryName = ".deepbot";
@@ -12,6 +13,28 @@ export function dataDirectory(env: NodeJS.ProcessEnv = process.env, home = homed
 
 export function projectSkillDirectory(projectDir: string): string {
   return join(projectDir, directoryName, "skills");
+}
+
+/**
+ * Persistent monotonic ownership guard kept OUTSIDE `dataDir` whenever possible so
+ * rolling back `<dataDir>` to a pre-login, pre-promotion, or pre-freeze backup cannot
+ * trick the host into running a migrated or multi-machine Bot as offline local-only.
+ */
+export function hostGuardFilePath(
+  dataDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  home = homedir(),
+): string {
+  const resolvedDataDir = resolve(dataDir);
+  const digest = createHash("sha256").update(resolvedDataDir).digest("hex").slice(0, 16);
+  if (env.DEEPBOT_HOST_GUARD_DIR?.trim()) {
+    return join(resolve(env.DEEPBOT_HOST_GUARD_DIR.trim()), `${digest}.json`);
+  }
+  if (resolvedDataDir === resolve(home, directoryName)) {
+    const stateBase = env.XDG_STATE_HOME?.trim() ? resolve(env.XDG_STATE_HOME.trim()) : join(home, ".local", "state");
+    return join(stateBase, "deepbot", "host-guard.json");
+  }
+  return join(dirname(resolvedDataDir), ".deepbot-host-guard", `${digest}.json`);
 }
 
 /** Move old data without copying an incomplete SQLite database or overwriting a new one. */

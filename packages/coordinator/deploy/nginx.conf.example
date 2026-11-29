@@ -1,0 +1,74 @@
+# DeepBot Coordinator Nginx HTTPS 反向代理示例
+#
+# 重要约定：
+# 1. DeepBot 客户端按根路径请求 /health、/api/v1/*、/ws/v1/control、/ws/v1/bulk，
+#    请绑定独立域名或子域名根路径，不要挂载在子路径前缀下。
+# 2. 同机反代（推荐）：Coordinator 保持 DEEPBOT_COORDINATOR_HOST=127.0.0.1，proxy_pass 指向 127.0.0.1:8787。
+# 3. 异机网关映射：Coordinator 改为明确内网 IP（例如 10.0.0.10，禁止直接对公网裸露 0.0.0.0:8787），
+#    并在宿主防火墙仅放行反代网关来源 IP 访问 8787 端口。
+
+map $http_upgrade $connection_upgrade {
+  default upgrade;
+  ''      close;
+}
+
+server {
+  listen 443 ssl http2;
+  server_name coordinator.example.com;
+
+  # 请替换为你的真实证书路径（或由反代平台自动托管 TLS）
+  ssl_certificate     /etc/ssl/certs/coordinator.example.com.pem;
+  ssl_certificate_key /etc/ssl/private/coordinator.example.com.key;
+
+  # 1. 健康检查
+  location = /health {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  }
+
+  # 2. HTTP 协调 API（登录挑战、设备目录、WS 票据、租约/迁移原子切主）
+  #    须完整透传 Authorization 请求头，且禁用缓冲
+  location /api/v1/ {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    client_max_body_size 1m;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  }
+
+  # 3. 控制 WebSocket 通道（低延迟消息、心跳与目录同步）
+  location = /ws/v1/control {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+  }
+
+  # 4. 大包二进制 WebSocket 通道（图片流与加密迁移包，8 MiB 单帧上限）
+  location = /ws/v1/bulk {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    client_max_body_size 16m;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+  }
+}

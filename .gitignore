@@ -11,3 +11,16 @@ target/
 
 # 跨对话交接笔记
 notes/handoff/
+
+# 本地图标草图与验收二进制、日志及临时脚本（报告、索引与已登记补丁随仓跟踪）
+output/
+test/**
+!test/**/
+!test/README.md
+!test/patches-resolution.json
+!test/_template/**
+!test/**/report.md
+!test/**/artifacts/*.patch
+reports/**
+!reports/**/
+!reports/*/*.md

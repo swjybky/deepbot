@@ -1,8 +1,46 @@
 import { expect, open, test } from "nsh/test";
-import { keepLineBreaks } from "../ui/components/MarkdownText";
+import { previewImageKey, previewLinkKey, type PreviewRef } from "../../../packages/agent/src/protocol";
+import { TextView, type TextViewInline, type TextViewTable } from "nsh/base";
+import { fitMarkdownImageBox, normalizeImageBlocks } from "../ui/components/markdown-image";
+import { keepLineBreaks, planTableColumns, prepareMarkdown } from "../ui/components/markdown-table";
 
 const desktop = { width: 1280, height: 800, platform: "linux" } as const;
 const reply = "执行者其实是三个：\n\n- **我自己（self）**——直接动手\n- **t3code**——代码活重\n\n一句话：小活我上，\n重活派出去。\n\n看 [文档](https://nsh.dev) 和 `read_file`";
+
+const TWO_COL_LONG_TABLE = [
+  "| 项目 | 这半小时做到哪了 |",
+  "| --- | --- |",
+  "| **DeepBot Desktop** | 已完成 `message.history` 分页与跨页引用摘要回填，正在验证 **GTK** *长对话* 拖选与剪贴板稳定性；查看 [变更清单](https://nsh.dev/changelog) 和 [本地报告](/tmp/deepbot-project/report%20copy.md:12)。 |",
+  "| **多机协同与迁移** | 修复 Coordinator 租约重连后的状态收敛，耗时 `38ms`，新增 4 条回归用例。 |",
+].join("\n");
+
+const THREE_COL_ALIGNED_TABLE = [
+  "| 模块 | 状态 | 进度统计 |",
+  "| :--- | :---: | ---: |",
+  "| 解析器 | 已完成 | `100%` |",
+  "| 表格 | 测试中 | `85%` |",
+].join("\n");
+
+const WIDE_SIX_COL_TABLE = [
+  "| 服务模块名称与分类 | 主分支提交哈希标识 | 运行环境与内核版本 | P95 与吞吐指标 | 负责工程师 | 详细验证结论与回归备注 |",
+  "| --- | --- | --- | --- | --- | --- |",
+  "| `gateway-core-service` | `commit-abcdef0123456789abcdef0123456789` | Linux GTK4 X11/Cairo | 42ms / 1.8k req/s | 小菜（主责） | 通过全部 12 项契约校验并准备合入主分支 |",
+  "| `agent-runtime-worker` | `https://example.com/builds/artifacts/20261126/runtime-verification-report-final` | Node 26.13 / SQLite WAL | 118ms / 640 req/s | 阿明（协办） | 右侧最后一列验证文本，确认横向滚动画布完整可达 |",
+].join("\n");
+
+const COMPACT_TWO_COL_TABLE = "| 指标 | 数值 |\n| --- | --- |\n| CPU | 12% |\n| 延迟 | 38ms |";
+
+function cell(text: string): { content: TextViewInline[] } {
+  return { content: [{ type: "text", text }] };
+}
+
+function makeTable(head: string[], rows: string[][]): TextViewTable {
+  return {
+    align: head.map(() => "none"),
+    head: head.map(cell),
+    rows: rows.map((row) => row.map(cell)),
+  };
+}
 
 test("renders Markdown in bot replies and keeps plain replies and user messages as written", async () => {
   const app = await open("../FixtureApp.tsx", desktop);
@@ -25,12 +63,224 @@ test("renders Markdown in bot replies and keeps plain replies and user messages 
   expect(app.openedUrls()).toEqual(["https://nsh.dev"]);
 });
 
-test("keeps single line breaks outside fenced code", () => {
+test("keeps single line breaks outside fenced code and Markdown tables", () => {
   expect(keepLineBreaks("一\n二\n\n三")).toBe("一  \n二\n\n三");
   expect(keepLineBreaks("代码：\n```\na\nb\n```\n完")).toBe("代码：  \n```\na\nb\n```\n完");
+  expect(keepLineBreaks("进展：\n\n| 项目 | 进展 |\n| --- | --- |\n| A | B |\n总结")).toBe(
+    "进展：\n\n| 项目 | 进展 |\n| --- | --- |\n| A | B |\n总结",
+  );
+  expect(keepLineBreaks("进展如下：\n| 项目 | 进展 |\n| --- | --- |\n| A | B |")).toBe(
+    "进展如下：\n| 项目 | 进展 |\n| --- | --- |\n| A | B |",
+  );
+  expect(keepLineBreaks("项目 | 进展\n--- | ---\nA | B")).toBe("项目 | 进展\n--- | ---\nA | B");
+  expect(keepLineBreaks("> | 项目 | 进展 |\n> | --- | --- |\n> | A | B |")).toBe(
+    "> | 项目 | 进展 |\n> | --- | --- |\n> | A | B |",
+  );
+  expect(keepLineBreaks("```\n| 项目 | 进展 |\n| --- | --- |\n| a | b |\n```")).toBe(
+    "```\n| 项目 | 进展 |\n| --- | --- |\n| a | b |\n```",
+  );
 });
 
-test("sends historical Markdown file links as paths scoped to the clicked message", async () => {
+test("copies the code block payload including indentation, trailing blanks and internal newlines", async () => {
+  const app = await open("../FixtureApp.tsx", desktop);
+  await app.waitFor("id:message-m1");
+  const code = "  first  \n\n```inside\n\t末行  ";
+  const quoted = ["~~~~text", ...code.split("\n"), "~~~~"].map(line => `> ${line}`).join("\n");
+  await app.host.send("agent", { type: "thread.delta", threadId: "dm:xiaocai", typing: false, messages: [
+    { id: "code-copy", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" }, kind: "text", text: quoted, createdAt: 2, requestId: "fixture-code" },
+  ] });
+  const button = "id:message-markdown-code-copy >> label:复制代码块";
+  await app.waitFor(button);
+  await app.press(button);
+  expect(app.clipboard()).toBe(code);
+});
+
+test("prepareMarkdown converts tables across containers while fast-pathing plain prose", () => {
+  const plain = prepareMarkdown("普通文本，没有表格\n第二行");
+  expect(plain.document).toBeNull();
+  expect(plain.markdown).toBe("普通文本，没有表格  \n第二行");
+
+  const parsedDoc = TextView.parse(keepLineBreaks(`提示：\n\n${TWO_COL_LONG_TABLE}`));
+  expect(parsedDoc.blocks.some((b) => b.type === "table")).toBe(true);
+
+  const nested = prepareMarkdown([
+    `> | 列1 | 列2 |\n> | --- | --- |\n> | 引用行 | 说明 |`,
+    "",
+    `- 列表项\n\n  | 项 | 值 |\n  | --- | --- |\n  | foo | bar |`,
+  ].join("\n"));
+  expect(nested.markdown).toBeNull();
+  expect(nested.document).not.toBeNull();
+  const blocks = nested.document!.blocks;
+  expect(blocks[0]?.type).toBe("blockquote");
+  if (blocks[0]?.type === "blockquote") {
+    expect(blocks[0].children[0]).toMatchObject({ type: "custom", name: "deepbot-table" });
+  }
+  expect(blocks[1]?.type).toBe("list");
+  if (blocks[1]?.type === "list") {
+    expect(blocks[1].items[0]?.children.some((c) => c.type === "custom" && c.name === "deepbot-table")).toBe(true);
+  }
+});
+
+test("planTableColumns allocates proportional responsive tracks without NSH clipping floors", () => {
+  const twoColShortLong = planTableColumns(
+    makeTable(
+      ["项目", "这半小时做到哪了"],
+      [
+        ["DeepBot", "完成了消息列表多轮长文本和表格混排的排版验证，等待截图复核。"],
+        ["多机协同", "继续排查弱网重连时的租约同步延迟与恢复节奏问题，补充测试用例。"],
+      ],
+    ),
+  );
+  expect(twoColShortLong.totalMinWidth).toBeLessThanOrEqual(220);
+  expect(twoColShortLong.hasFlexColumn).toBe(true);
+  expect(twoColShortLong.gridTemplateColumns).toMatch(/^minmax\(\d+px, (?:[1-9]\d?|1[0-3]\d|14[0-4])px\) minmax\(\d+px, [\d.]+fr\)$/);
+
+  const twoColMediumCol0 = planTableColumns(
+    makeTable(
+      ["模块名称", "进度详情"],
+      [["多机协同与迁移", "这一列是比较长的中文描述，确保在大半宽度分配给正文时第二列可以自然换行显示全部文字。"]],
+    ),
+  );
+  expect(twoColMediumCol0.totalMinWidth).toBeLessThanOrEqual(240);
+
+  const twoColBothLong = planTableColumns(
+    makeTable(
+      ["修改前问题说明", "修改后预期表现"],
+      [["两列都很长的时候，两条轨道都应进入弹性 fr 分配以按自然内容权重分配空间。", "并且总最小宽度仍保留在窄气泡可容纳范围内，不会在右侧对齐线裁断字符。"]],
+    ),
+  );
+  expect(twoColBothLong.gridTemplateColumns).toMatch(/^minmax\(\d+px, [\d.]+fr\) minmax\(\d+px, [\d.]+fr\)$/);
+
+  const compact = planTableColumns(
+    makeTable(["指标", "数值"], [["CPU", "12%"], ["内存", "256MB"]]),
+  );
+  expect(compact.hasFlexColumn).toBe(false);
+  expect(compact.maxTableWidth).toBeLessThan(260);
+
+  const threeColMixed = planTableColumns(
+    makeTable(
+      ["模块", "状态", "说明"],
+      [["解析器", "已完成", "这一列包含较长的中文说明和 English 词组，应在三栏宽下自然折行展示完整内容。"]],
+    ),
+  );
+  expect(threeColMixed.totalMinWidth).toBeLessThanOrEqual(300);
+
+  const twoColLongUrl = planTableColumns(
+    makeTable(["项", "链接"], [["日志", "https://example.com/very/long/unbreakable/verification/artifact/path/report.json"]]),
+  );
+  expect(twoColLongUrl.totalMinWidth).toBeLessThanOrEqual(220);
+
+  const wideSixCol = planTableColumns(
+    makeTable(
+      ["服务", "提交", "环境", "延迟", "负责人", "备注"],
+      [["gateway", "commit-abcdef0123456789abcdef0123456789", "Linux", "42ms", "小菜", "超过 120px 的不可断标识将在四列以上获得保守最小宽并在溢出时显式横滚"]],
+    ),
+  );
+  expect(wideSixCol.totalMinWidth).toBeGreaterThan(420);
+});
+
+test("table bubbles stay within chat bubble bounds and wrap smoothly across viewport widths", async () => {
+  interface LayoutSnapshot {
+    columnWidth: number;
+    bubbles: Record<string, { width: number; height: number }>;
+    realBubbleHeight: number;
+  }
+  const app = await open("../MarkdownTableFixture.tsx", { width: 1000, height: 800, platform: "linux" });
+  const readLayout = (): LayoutSnapshot => JSON.parse(app.storage()["markdown-table-layout"] ?? "{}");
+  await app.waitUntil(() => {
+    const snap = readLayout();
+    return !!snap.columnWidth && Object.keys(snap.bubbles ?? {}).length === 5 && (snap.realBubbleHeight ?? 0) > 0;
+  });
+
+  const assertBounded = (snap: LayoutSnapshot) => {
+    const maxAllowed = Math.min(640, snap.columnWidth * 0.85 - 80) + 1;
+    for (const [id, box] of Object.entries(snap.bubbles)) {
+      expect(box.width).toBeGreaterThan(0);
+      expect(box.width).toBeLessThanOrEqual(maxAllowed);
+      if (!id) throw new Error("unexpected empty id");
+    }
+  };
+
+  const wide = readLayout();
+  assertBounded(wide);
+  expect(wide.bubbles["table-only-long"]!.width).toBeGreaterThanOrEqual(500);
+  expect(wide.bubbles["table-only-compact"]!.width).toBeLessThan(280);
+  expect(wide.bubbles["wide-six-col"]!.width).toBeLessThanOrEqual(641);
+
+  await app.setViewport(680, 800);
+  await app.waitUntil(() => readLayout().columnWidth <= 650);
+  const medium = readLayout();
+  assertBounded(medium);
+  expect(medium.bubbles["prose-two-col"]!.width).toBeLessThan(wide.bubbles["prose-two-col"]!.width);
+  expect(medium.bubbles["prose-two-col"]!.height).toBeGreaterThan(wide.bubbles["prose-two-col"]!.height);
+  expect(medium.bubbles["table-only-long"]!.width).toBeLessThan(wide.bubbles["table-only-long"]!.width);
+  expect(medium.bubbles["table-only-long"]!.height).toBeGreaterThan(wide.bubbles["table-only-long"]!.height);
+  expect(medium.realBubbleHeight).toBeGreaterThan(wide.realBubbleHeight);
+
+  await app.setViewport(400, 800);
+  await app.waitUntil(() => readLayout().columnWidth <= 360);
+  const narrow = readLayout();
+  assertBounded(narrow);
+  expect(narrow.bubbles["table-only-long"]!.height).toBeGreaterThan(medium.bubbles["table-only-long"]!.height);
+  expect(narrow.bubbles["table-only-compact"]!.width).toBeLessThanOrEqual(Math.min(640, narrow.columnWidth * 0.85 - 80) + 1);
+});
+
+test("renders responsive Markdown tables in bot messages with styles, links, horizontal scroll, and refresh stability", async () => {
+  const app = await open("../FixtureApp.tsx", desktop);
+  await app.waitFor("id:message-m1");
+  const baseMessages = [
+    { id: "tbl-two", threadId: "dm:xiaocai", author: { kind: "bot" as const, id: "xiaocai" }, kind: "text" as const, text: `进度汇总：\n\n${TWO_COL_LONG_TABLE}`, createdAt: 2, requestId: "req-tbl-two" },
+    { id: "tbl-aligned", threadId: "dm:xiaocai", author: { kind: "bot" as const, id: "xiaocai" }, kind: "text" as const, text: THREE_COL_ALIGNED_TABLE, createdAt: 3, requestId: "req-tbl-aligned" },
+    { id: "tbl-wide", threadId: "dm:xiaocai", author: { kind: "bot" as const, id: "xiaocai" }, kind: "text" as const, text: WIDE_SIX_COL_TABLE, createdAt: 4, requestId: "req-tbl-wide" },
+    { id: "tbl-compact", threadId: "dm:xiaocai", author: { kind: "bot" as const, id: "xiaocai" }, kind: "text" as const, text: COMPACT_TWO_COL_TABLE, createdAt: 5, requestId: "req-tbl-compact" },
+  ];
+  await app.host.send("agent", { type: "thread.delta", threadId: "dm:xiaocai", typing: false, messages: baseMessages });
+  await app.waitFor("id:message-markdown-tbl-compact >> id:markdown-table");
+
+  expect(app.shows("id:message-markdown-tbl-two >> id:markdown-table")).toBe(true);
+  expect(app.spanStyle("id:message-markdown-tbl-two >> text:这半小时做到哪了").fontWeight).toBeGreaterThanOrEqual(600);
+  expect(app.spanStyle("id:message-markdown-tbl-two >> text:DeepBot Desktop").fontWeight).toBeGreaterThanOrEqual(600);
+  expect(app.spanStyle("id:message-markdown-tbl-two >> text:长对话").italic).toBe(true);
+  expect(app.spanStyle("id:message-markdown-tbl-two >> text:变更清单").underline).toBe(true);
+  expect(app.spanStyle("id:message-markdown-tbl-two >> text:/已完成/").fontWeight).toBe(500);
+
+  await app.press("id:message-markdown-tbl-two >> text:变更清单");
+  expect(app.openedUrls()).toEqual(["https://nsh.dev/changelog"]);
+  await app.press("id:message-markdown-tbl-two >> text:本地报告");
+  await app.waitFor("id:file-viewer");
+  const commands = JSON.parse(app.storage().commands ?? "[]") as { type: string; ref?: PreviewRef }[];
+  expect(commands.filter(c => c.type === "preview.resolve").map(c => c.ref?.source)).toEqual([
+    { kind: "messageLink", messageId: "tbl-two", linkKey: await previewLinkKey("/tmp/deepbot-project/report copy.md") },
+  ]);
+  await app.press("id:library-preview >> label:关闭");
+
+  await expect(app.scroll("id:message-markdown-tbl-two >> id:markdown-table-scroll", 40)).rejects.toThrow("at 0 of 0");
+  await expect(app.scroll("id:message-markdown-tbl-aligned >> id:markdown-table-scroll", 40)).rejects.toThrow("at 0 of 0");
+  await app.scroll("id:message-markdown-tbl-wide >> id:markdown-table-scroll", 150);
+  expect(app.shows("id:message-markdown-tbl-wide >> text:/右侧最后一列验证文本/")).toBe(true);
+
+  await app.host.send("info-panel", true);
+  await app.waitFor("id:column-divider-1");
+  await expect(app.scroll("id:message-markdown-tbl-two >> id:markdown-table-scroll", 40)).rejects.toThrow("at 0 of 0");
+  await app.host.send("info-panel", false);
+  await app.waitFor("id:column-divider-1", { state: "gone" });
+  await app.setViewport(900, 800);
+  await expect(app.scroll("id:message-markdown-tbl-two >> id:markdown-table-scroll", 40)).rejects.toThrow("at 0 of 0");
+  expect(app.shows("id:message-markdown-tbl-two >> id:markdown-table")).toBe(true);
+  expect(app.shows("id:message-markdown-tbl-aligned >> id:markdown-table")).toBe(true);
+
+  // Snapshot refresh with newly cloned message objects must keep mounted tables intact.
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:xiaocai",
+    typing: false,
+    messages: baseMessages.map((msg) => ({ ...msg })),
+  });
+  expect(app.shows("id:message-markdown-tbl-two >> text:DeepBot Desktop")).toBe(true);
+  expect(app.shows("id:message-markdown-tbl-compact >> text:38ms")).toBe(true);
+});
+
+test("resolves historical Markdown links by the clicked message and target fingerprint, never by an open command", async () => {
   const app = await open("../FixtureApp.tsx", desktop);
   await app.waitFor("id:message-m1");
   const screenshot = "/tmp/deepbot-project/screenshot.png";
@@ -46,12 +296,127 @@ test("sends historical Markdown file links as paths scoped to the clicked messag
     const link = `id:message-markdown-file-links >> text:${label}`;
     await app.waitFor(link);
     await app.press(link);
+    await app.waitFor("id:file-viewer");
+    await app.press("id:library-preview >> label:关闭");
+    await app.waitFor("id:library-preview", { state: "gone" });
   }
-  const commands = JSON.parse(app.storage().commands ?? "[]") as { type: string; messageId?: string; path?: string }[];
-  expect(commands.filter(c => c.type === "message.open-file").map(c => [c.messageId, c.path])).toEqual([
-    ["file-links", screenshot],
-    ["file-links", "/tmp/deepbot-project/交付 报告.md"],
-    ["file-links", "/tmp/deepbot-project/report copy.md"],
-  ]);
+  const commands = JSON.parse(app.storage().commands ?? "[]") as { type: string; ref?: PreviewRef }[];
+  const keys = await Promise.all([screenshot, "/tmp/deepbot-project/交付 报告.md", "/tmp/deepbot-project/report copy.md"].map(previewLinkKey));
+  expect(commands.filter(c => c.type === "preview.resolve").map(c => c.ref?.source)).toEqual(keys.map(linkKey => ({
+    kind: "messageLink", messageId: "file-links", linkKey,
+  })));
+  expect(commands.some(c => c.type === "message.open-file")).toBe(false);
   expect(app.openedUrls()).toEqual([]);
+});
+
+for (const [platform, label] of [["linux", "在文件管理器中显示"], ["macos", "在访达中显示"]] as const) {
+  test(`shows the ${platform} file manager action for local links only`, async () => {
+    const app = await open("../FixtureApp.tsx", { ...desktop, platform });
+    await app.waitFor("id:message-m1");
+    const text = [
+      "| 交付物 | 位置 | 参考资料 |", "| --- | --- | --- |",
+      "| 查看[报告](/tmp/交付%20报告.md:12:2) | 查看[目录](</tmp/交付 文件夹>) | 查看[网页](https://example.invalid/report:12#p) |",
+    ].join("\n");
+    await app.host.send("agent", { type: "thread.delta", threadId: "dm:xiaocai", typing: false, messages: [
+      { id: "link-menu", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" }, kind: "text", text, createdAt: 2, requestId: "menu" },
+    ] });
+    const link = (name: string) => `id:message-markdown-link-menu >> text:${name}`;
+    for (const name of ["报告", "目录"]) {
+      await app.rightClick(link(name));
+      expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址", label]);
+      await app.chooseMenuItem(label);
+    }
+    const commands = JSON.parse(app.storage().commands ?? "[]") as { type: string; messageId?: string; path?: string }[];
+    expect(commands.filter(c => c.type === "message.reveal-file").map(c => [c.messageId, c.path])).toEqual([
+      ["link-menu", "/tmp/交付 报告.md"], ["link-menu", "/tmp/交付 文件夹"],
+    ]);
+    await app.rightClick(link("网页"));
+    expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址"]);
+    await app.chooseMenuItem("打开链接");
+    expect(app.openedUrls()).toEqual(["https://example.invalid/report:12#p"]);
+  });
+}
+
+test("fitMarkdownImageBox and normalizeImageBlocks keep aspect ratio and stack consecutive image lines", () => {
+  expect(fitMarkdownImageBox({ width: 1360, height: 860 }, {}, 560, 360)).toEqual({ width: 560, height: 354 });
+  expect(fitMarkdownImageBox({ width: 400, height: 800 }, {}, 560, 360)).toEqual({ width: 180, height: 360 });
+  expect(fitMarkdownImageBox({ width: 120, height: 80 }, {}, 560, 360)).toEqual({ width: 120, height: 80 });
+  expect(fitMarkdownImageBox(null, {}, 300, 360)).toEqual({ width: 300, height: 200 });
+
+  const doc = prepareMarkdown("![图一](screenshots/a.png)\n![图二](screenshots/b.png)");
+  expect(doc.markdown).toBeNull();
+  expect(doc.document?.blocks[0]).toMatchObject({
+    type: "paragraph",
+    content: [
+      { type: "image", src: "screenshots/a.png", alt: "图一" },
+      { type: "image", src: "screenshots/b.png", alt: "图二" },
+    ],
+  });
+  const unchanged = normalizeImageBlocks([{ type: "paragraph", content: [{ type: "text", text: "说明" }, { type: "image", src: "a.png" }] }]);
+  expect(unchanged.changed).toBe(false);
+});
+
+test("renders chat inline Markdown images via preview.resolve, keeps them stable across snapshots, and isolates failures with retry", async () => {
+  const okPath = "/tmp/deepbot-project/screenshots/two-platform-before-after.png";
+  const retryPath = "/tmp/deepbot-project/screenshots/retry-once.png";
+  const [okKey, retryKey] = await Promise.all([previewImageKey(okPath), previewImageKey(retryPath)]);
+
+  const app = await open("../FixtureApp.tsx", {
+    ...desktop,
+    host: {
+      params: {
+        inlineImages: {
+          [okKey]: { name: "two-platform-before-after.png" },
+          [retryKey]: { failOnce: true, error: "图片暂时不可用" },
+        },
+      },
+    },
+  });
+  await app.waitFor("id:message-m1");
+
+  const body = [
+    "交付完成，下面直接看对比图：",
+    `![Android 与 macOS 图标前后对照](${okPath})`,
+    `![待重试图片](${retryPath})`,
+    "![网页配图](https://example.com/chart.png)",
+    "![危险地址](javascript:alert(1))",
+  ].join("\n\n");
+
+  const msg = {
+    id: "inline-chat-1",
+    threadId: "dm:xiaocai",
+    author: { kind: "bot" as const, id: "xiaocai" },
+    kind: "text" as const,
+    text: body,
+    createdAt: 20,
+    requestId: "req-inline-chat-1",
+  };
+  await app.host.send("agent", { type: "thread.delta", threadId: "dm:xiaocai", typing: false, messages: [msg] });
+
+  await app.waitFor("id:message-markdown-inline-chat-1 >> label:Android 与 macOS 图标前后对照");
+  await app.waitFor("id:message-markdown-inline-chat-1 >> text:待重试图片：图片暂时不可用");
+  await app.waitFor("id:message-markdown-inline-chat-1 >> text:危险地址：不支持此图片地址协议");
+  await app.waitFor("id:message-markdown-inline-chat-1 >> label:网页配图");
+  expect(app.shows("id:message-markdown-inline-chat-1 >> text:交付完成，下面直接看对比图：")).toBe(true);
+
+  const countResolves = () => (JSON.parse(app.storage().commands ?? "[]") as { type: string; ref?: PreviewRef }[])
+    .filter((c) => c.type === "preview.resolve" && c.ref?.source.kind === "messageImage").length;
+  const beforeRefresh = countResolves();
+  expect(beforeRefresh).toBe(2);
+
+  // Cloned snapshot refresh must not re-fetch already-mounted inline images.
+  await app.host.send("agent", { type: "thread.delta", threadId: "dm:xiaocai", typing: false, messages: [{ ...msg }] });
+  await app.wait(100);
+  expect(countResolves()).toBe(beforeRefresh);
+
+  // Clicking retry on the failed image reloads it without opening the modal, while clicking the loaded image opens FileViewer.
+  await app.press("id:message-markdown-inline-chat-1 >> id:markdown-image-retry");
+  await app.waitFor("id:message-markdown-inline-chat-1 >> label:待重试图片");
+  expect(app.shows("id:library-preview")).toBe(false);
+
+  await app.press("id:message-markdown-inline-chat-1 >> label:Android 与 macOS 图标前后对照");
+  await app.waitFor("id:library-preview");
+  await app.waitFor("id:library-preview-image");
+  await app.press("id:library-preview >> label:关闭");
+  await app.waitFor("id:library-preview", { state: "gone" });
 });

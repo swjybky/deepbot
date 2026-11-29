@@ -11,7 +11,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -24,12 +24,40 @@ use rustc_hash::FxHashMap;
 
 use crate::{animation::UiAnimation, mount::Mounter, text::PangoTextEngine, view::NshView};
 
+/// Serializes [`EngineControl::dispatch_event`] across threads alongside a
+/// 1-based sequence number matching [`MountSink::handled`] in the engine.
+#[derive(Clone)]
+pub(crate) struct EventSender {
+    inner: Arc<Mutex<(EngineControl, u64)>>,
+}
+
+impl EventSender {
+    fn new(control: EngineControl) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new((control, 0))),
+        }
+    }
+
+    pub(crate) fn send(&self, id: NodeId, kind: EventKind, payload: EventPayload) -> u64 {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.dispatch_event(id, kind, payload);
+        guard.1 += 1;
+        guard.1
+    }
+
+    pub(crate) fn set_component_size(&self, id: NodeId, size: Size<Points>) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.set_component_size(id, size);
+    }
+}
+
 /// What the engine thread sends the main thread.
 enum Message {
     Batch(MountBatch),
     Error(String),
     Frame,
     HotUpdateFailed,
+    Handled(u64),
 }
 
 thread_local! {
@@ -79,6 +107,10 @@ impl MountSink for Sink {
     fn hot_update_failed(&self) {
         self.send(Message::HotUpdateFailed);
     }
+
+    fn handled(&self, events: u64) {
+        self.send(Message::Handled(events));
+    }
 }
 
 /// Called when the app reports a fatal error (development hosts show it).
@@ -100,8 +132,11 @@ pub(crate) struct Surface {
     pub(crate) file_drop: crate::file_drop::State,
     engine: RefCell<Option<Engine>>,
     control: RefCell<Option<EngineControl>>,
+    sender: RefCell<Option<EventSender>>,
     rx: RefCell<Option<Receiver<Message>>>,
     pending: RefCell<Arc<AtomicBool>>,
+    events_handled: Cell<u64>,
+    boundary_inputs: RefCell<Vec<glib::WeakRef<NshView>>>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
@@ -180,8 +215,11 @@ impl Surface {
             file_drop: Default::default(),
             engine: RefCell::new(None),
             control: RefCell::new(None),
+            sender: RefCell::new(None),
             rx: RefCell::new(None),
             pending: RefCell::new(Arc::new(AtomicBool::new(false))),
+            events_handled: Cell::new(0),
+            boundary_inputs: RefCell::new(Vec::new()),
             environment: Cell::new(environment),
             appearance: Cell::default(),
             host_environment: Cell::default(),
@@ -310,6 +348,7 @@ impl Surface {
                 if let Some(fps) = &*self.fps.borrow() {
                     engine.control().set_perf_monitor(Some(fps.monitor.clone()));
                 }
+                *self.sender.borrow_mut() = Some(EventSender::new(engine.control()));
                 *self.control.borrow_mut() = Some(engine.control());
                 *self.engine.borrow_mut() = Some(engine);
             }
@@ -320,9 +359,12 @@ impl Surface {
     /// Stops the app and removes its views.
     pub(crate) fn stop(&self) {
         // Dropping the engine joins its thread.
+        self.sender.borrow_mut().take();
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
         self.rx.borrow_mut().take();
+        self.events_handled.set(0);
+        self.boundary_inputs.borrow_mut().clear();
         self.mounter.borrow_mut().clear();
         self.native.clear();
         crate::system::clear(self);
@@ -341,9 +383,48 @@ impl Surface {
         }
     }
 
+    /// Synchronized event sender paired with [`MountSink::handled`] counts.
+    pub(crate) fn event_sender(&self) -> Option<EventSender> {
+        self.sender.borrow().clone()
+    }
+
+    /// Sends an event to JS and returns its 1-based dispatch sequence number
+    /// when a live engine is attached.
+    pub(crate) fn event_seq(&self, id: NodeId, kind: EventKind, payload: EventPayload) -> Option<u64> {
+        let sender = self.sender.borrow().clone()?;
+        Some(sender.send(id, kind, payload))
+    }
+
     /// Sends an event to JS.
     pub(crate) fn event(&self, id: NodeId, kind: EventKind, payload: EventPayload) {
-        self.control(|c| c.dispatch_event(id, kind, payload));
+        let _ = self.event_seq(id, kind, payload);
+    }
+
+    pub(crate) fn handled_events(&self) -> u64 {
+        self.events_handled.get()
+    }
+
+    pub(crate) fn track_boundary_input(&self, view: &NshView) {
+        let mut tracked = self.boundary_inputs.borrow_mut();
+        tracked.retain(|weak| weak.upgrade().is_some());
+        if !tracked.iter().any(|weak| weak.upgrade().as_ref() == Some(view)) {
+            tracked.push(view.downgrade());
+        }
+    }
+
+    pub(crate) fn take_boundary_inputs(&self) -> Vec<glib::WeakRef<NshView>> {
+        std::mem::take(&mut *self.boundary_inputs.borrow_mut())
+    }
+
+    pub(crate) fn restore_boundary_inputs(&self, mut list: Vec<glib::WeakRef<NshView>>) {
+        let mut tracked = self.boundary_inputs.borrow_mut();
+        for weak in list.drain(..) {
+            if let Some(view) = weak.upgrade()
+                && !tracked.iter().any(|w| w.upgrade().as_ref() == Some(&view))
+            {
+                tracked.push(weak);
+            }
+        }
     }
 
     /// Shows fatal app errors with `f` (development hosts).
@@ -429,6 +510,10 @@ impl Surface {
                     if let Some(f) = &*self.on_hot_update_failed.borrow() {
                         f();
                     }
+                }
+                Message::Handled(events) => {
+                    self.events_handled.set(self.events_handled.get().max(events));
+                    crate::text_input::events_handled(self, events);
                 }
             }
         }

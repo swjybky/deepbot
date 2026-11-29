@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createRun, resolveRun, sourceFingerprint, stage } from './isolation.mjs';
+import { apiPolicy, matchesApiReply } from './api-policy.mjs';
+import { withBuildLock } from './checks.mjs';
+import { buildCache, cargoJobs, createRun, pruneLegacyCaches, resolveRun, sourceFingerprint, stage } from './isolation.mjs';
 import { validateScenario } from './scenario.mjs';
 
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
@@ -22,6 +24,127 @@ function run(args, input, environment = process.env) {
   return output;
 }
 
+test('dual-machine native scenario binds a loopback coordinator and checks both legacy rows', () => {
+  const scenario = JSON.parse(readFileSync(join(repo, 'tools/control/scenarios/peer-directory.json')));
+  validateScenario(scenario);
+  assert.ok(scenario.steps.some(step => step.type?.[1] === 'http://127.0.0.1:24878'));
+  assert.ok(scenario.steps.some(step => step.wait === 'id:bot-xiaocai'));
+  assert.ok(scenario.steps.some(step => step.gone === 'id:bot-peer/host-directory-fixture/xiaocai'));
+});
+
+test('preview bridge waits for this read’s verified result and for the release command’s own ack', () => {
+  const read = { type: 'preview.resolve', requestId: 'read-1' };
+  const release = { type: 'preview.release', requestId: 'release-1', readId: read.requestId };
+  for (const command of [read, release]) assert.ok(apiPolicy(command.type));
+  assert.equal(apiPolicy('preview.open'), undefined);
+  assert.equal(apiPolicy('artifact.open').requiresApply, true);
+  for (const type of ['ack', 'preview.progress', 'preview.invalidated']) {
+    assert.equal(matchesApiReply(read, { type, requestId: read.requestId }), false);
+  }
+  for (const type of ['preview.ready', 'error']) {
+    assert.equal(matchesApiReply(read, { type, requestId: 'other-read' }), false);
+    assert.equal(matchesApiReply(read, { type, requestId: read.requestId }), true);
+  }
+  assert.equal(matchesApiReply(release, { type: 'ack', requestId: read.requestId }), false);
+  assert.equal(matchesApiReply(release, { type: 'ack', requestId: release.requestId }), true);
+});
+
+test('every checkout shares one Cargo cache with bounded build jobs', () => {
+  assert.equal(buildCache('/store'), '/store/cargo-target');
+  assert.equal(cargoJobs(62 * 1024 ** 3, 28), 15);
+  assert.equal(cargoJobs(256 * 1024 ** 3, 8), 8);
+  assert.equal(cargoJobs(2 * 1024 ** 3, 8), 1);
+});
+
+test('shared build lock reports contention, timeout, and resumption without running builds together', { timeout: 5000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'deepbot-cache-lock-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const lock = join(root, '.deepbot-verify.lock');
+  const firstReports = [];
+  const active = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const first = withBuildLock(lock, async () => {
+    active.resolve();
+    await release.promise;
+  }, message => firstReports.push(message));
+  t.after(async () => { release.resolve(); await first; });
+  await Promise.race([active.promise, first]);
+
+  const timedOut = [];
+  await assert.rejects(withBuildLock(lock, () => assert.fail('ran while locked'),
+    message => timedOut.push(message), 100), { code: 'BUILD_CACHE_BUSY' });
+  assert.equal(timedOut.length, 2);
+  assert.match(timedOut[0], /正在等待/);
+  assert.match(timedOut[1], /超时.*已等待/);
+
+  const waiting = Promise.withResolvers();
+  const resumed = [];
+  const second = withBuildLock(lock, () => { resumed.push('ran'); }, message => {
+    resumed.push(message);
+    waiting.resolve();
+  }, 2000);
+  await Promise.race([waiting.promise, second]);
+  assert.equal(resumed.length, 1);
+  assert.match(resumed[0], /正在等待/);
+  release.resolve();
+  await Promise.all([first, second]);
+  assert.deepEqual(firstReports, []);
+  assert.match(resumed[1], /已取得.*等待/);
+  assert.equal(resumed[2], 'ran');
+});
+
+test('env doctor refuses an Xvfb override without execute permission', t => {
+  const probe = run(['env', 'doctor']);
+  if (!probe.ok) return t.skip(probe.error.message);
+  const root = mkdtempSync(join(tmpdir(), 'deepbot-display-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const xvfb = join(root, 'Xvfb');
+  writeFileSync(xvfb, 'not executable', { mode: 0o600 });
+  const result = run(['env', 'doctor'], undefined, { ...process.env, DEEPBOT_VERIFY_XVFB: xvfb });
+  assert.equal(result.error.code, 'DISPLAY_TOOL_INVALID');
+  assert.equal(result.error.details.path, xvfb);
+});
+
+test('env doctor reports upgrade backups and asks for cleanup', t => {
+  const probe = run(['env', 'doctor']);
+  if (!probe.ok) return t.skip(probe.error.message);
+  assert.equal(typeof probe.result.disk.freeBytes, 'number');
+  assert.equal(probe.result.disk.dist.path, join(repo, 'dist'));
+  const data = mkdtempSync(join(tmpdir(), 'deepbot-data-'));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const environment = { ...process.env, DEEPBOT_DATA_DIR: data };
+  const clean = run(['env', 'doctor'], undefined, environment);
+  assert.equal(clean.result.disk.backups.path, join(data, 'backups'));
+  assert.deepEqual(clean.result.disk.backups.entries, []);
+  assert.doesNotMatch(clean.result.disk.nextAction ?? '', /升级备份/);
+  mkdirSync(join(data, 'backups/release-1'), { recursive: true });
+  writeFileSync(join(data, 'backups/release-1/session.sqlite'), 'x'.repeat(4096));
+  const dirty = run(['env', 'doctor'], undefined, environment);
+  assert.deepEqual(dirty.result.disk.backups.entries, ['release-1']);
+  assert.ok(dirty.result.disk.backups.sizeBytes >= 4096);
+  assert.match(dirty.result.disk.nextAction, /backups 有升级备份/);
+});
+
+test('legacy per-checkout caches are removed unless another build holds them', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'deepbot-cache-prune-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const idle = join(root, 'check-target-0000000000000001');
+  const busy = join(root, 'check-target-0000000000000002');
+  for (const dir of [idle, busy, buildCache(root)]) mkdirSync(join(dir, 'debug'), { recursive: true });
+  const holder = spawn('flock', ['-x', join(busy, '.deepbot-verify.lock'), '/bin/sh', '-c', 'printf ready; cat >/dev/null'],
+    { stdio: ['pipe', 'pipe', 'ignore'] });
+  await new Promise(resolve => holder.stdout.once('data', resolve));
+  try {
+    assert.deepEqual(pruneLegacyCaches(root), [idle]);
+    assert.deepEqual(readdirSync(root).sort(), ['cargo-target', 'check-target-0000000000000002']);
+  } finally {
+    holder.stdin.end();
+    await new Promise(resolve => holder.once('close', resolve));
+  }
+  assert.deepEqual(pruneLegacyCaches(root), [busy]);
+  assert.deepEqual(readdirSync(root), ['cargo-target']);
+});
+
 test('help is JSON and an arbitrary data path cannot become a run', () => {
   assert.equal(run(['--help']).ok, true);
   assert.equal(run(['data', 'reset', '--help']).result.options['dry-run'].type, 'boolean');
@@ -33,7 +156,8 @@ test('help is JSON and an arbitrary data path cannot become a run', () => {
 test('isolated sidecar survives UI reload and persists state across a full restart', t => {
   const probe = run(['env', 'doctor']);
   if (!probe.ok) return t.skip(probe.error.message);
-  assert.deepEqual(Object.keys(probe.result).sort(), ['browser', 'bwrap', 'isolation', 'nsh', 'xvfb']);
+  assert.deepEqual(Object.keys(probe.result).sort(), ['browser', 'buildCache', 'bwrap', 'cargoJobs', 'disk', 'isolation', 'nsh', 'xvfb']);
+  assert.equal(probe.result.buildCache.path, buildCache());
 
   const developerState = mkdtempSync(join(tmpdir(), 'deepbot-control-trap-'));
   t.after(() => rmSync(developerState, { recursive: true, force: true }));
@@ -63,6 +187,7 @@ test('isolated sidecar survives UI reload and persists state across a full resta
       ['bot.delete', { botId: 'verify-test' }],
       ['model.delete', { modelConfigId: 'default' }],
       ['memory.delete', { memoryId: 'missing' }],
+      ['routine.delete', { botId: 'xiaocai', routineId: 'missing' }],
       ['work.cancel', { workId: 'missing' }],
       ['artifact.open', { artifactId: 'missing' }],
     ]) {
@@ -176,6 +301,9 @@ test('staged fingerprint equals the working tree fingerprint', t => {
   const run = createRun(randomBytes(8).toString('hex'));
   t.after(() => rmSync(run.dir, { recursive: true, force: true }));
   assert.equal(stage(run), sourceFingerprint());
+  assert.equal(existsSync(join(run.dir, 'project/apps/mobile/App.tsx')), true);
+  assert.equal(existsSync(join(run.dir, 'project/apps/mobile/release-baseline.json')), true);
+  assert.equal(existsSync(join(run.dir, 'project/apps/mobile/android-host/AndroidManifest.xml')), true);
 });
 
 test('report passes only with fresh source, passed UI, matching review and both check parts', t => {
@@ -294,6 +422,18 @@ test('ui serve gives a browser tool the instance backend on loopback only', asyn
     assert.equal((await fetch(served.result.url)).status, 200);
     const send = command => fetch(`${served.result.api}/command`, { method: 'POST', body: JSON.stringify(command) });
     assert.equal((await send({ type: 'sync', requestId: 'serve-sync' })).status, 200);
+    // Admitting a reference to the sandbox sidecar must not authorize a missing artifact.
+    const state = invoke(['api', 'snapshot']).result.event.snapshot;
+    const bot = state.bots.find(b => b.id === 'xiaocai');
+    const ref = { ownerHostId: state.localHost.hostId, botId: bot.id, ownerEpoch: bot.ownerEpoch ?? 0,
+      source: { kind: 'artifact', artifactId: 'not-registered' } };
+    const read = { type: 'preview.resolve', requestId: 'serve-preview', ref };
+    assert.equal((await send(read)).status, 200);
+    const release = { type: 'preview.release', requestId: 'serve-release', readId: read.requestId };
+    const denied = run(['api', 'call', read.type, '--run', start.runId], { ref });
+    assert.equal(denied.error.code, 'API_REJECTED');
+    assert.match(denied.error.message, /此 Bot 没有该文件产物/);
+    assert.equal((await send(release)).status, 200);
     const refused = await send({ type: 'bot.delete', botId: 'xiaocai', requestId: 'serve-delete' });
     assert.equal(refused.status, 400);
     assert.match(await refused.text(), /明确应用/);
@@ -312,19 +452,24 @@ test('feature map check fails on an unmapped entry, a stale entry and an unused 
   assert.equal(spawnSync(process.execPath, [mapCheck], { encoding: 'utf8' }).status, 0);
   const root = mkdtempSync(join(tmpdir(), 'deepbot-map-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  for (const path of ['apps/desktop/ui/state/ui.ts', 'packages/agent/src/protocol.ts', 'tools/control/scenarios', 'references/features']) {
+  for (const path of ['apps/desktop/ui/state/ui.ts', 'apps/mobile/nsh.json', 'packages/agent/src/protocol.ts', 'tools/control/scenarios', 'references/features']) {
     cpSync(join(repo, path), join(root, path), { recursive: true });
   }
   const check = () => spawnSync(process.execPath, [mapCheck, root], { encoding: 'utf8' });
   assert.equal(check().status, 0);
   const ui = join(root, 'apps/desktop/ui/state/ui.ts');
   writeFileSync(ui, readFileSync(ui, 'utf8').replace('"settings" | "createBot"', '"settings" | "exportChat" | "createBot"'));
+  const mobileCfg = join(root, 'apps/mobile/nsh.json');
+  const parsedCfg = JSON.parse(readFileSync(mobileCfg, 'utf8'));
+  parsedCfg.capabilities.host.push('extra.bridge');
+  writeFileSync(mobileCfg, JSON.stringify(parsedCfg));
   const protocol = join(root, 'packages/agent/src/protocol.ts');
   writeFileSync(protocol, readFileSync(protocol, 'utf8').replace('  | { type: "memory.delete"; memoryId: string }\n', ''));
   writeFileSync(join(root, 'tools/control/scenarios/orphan.json'), '{"steps":[]}');
   const result = check();
   assert.equal(result.status, 1);
   assert.match(result.stderr, /`modal:exportChat`.*没有任何功能页覆盖/);
+  assert.match(result.stderr, /`mobile-host:extra\.bridge`.*没有任何功能页覆盖/);
   assert.match(result.stderr, /library\.md 写了 `memory\.delete`，代码里已没有/);
   assert.match(result.stderr, /场景 orphan\.json 没有被任何功能页引用/);
 });

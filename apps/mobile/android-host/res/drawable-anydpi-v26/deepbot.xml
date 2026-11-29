@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Launcher icon (android:icon="@drawable/deepbot"): adaptive, so the launcher masks it instead of shrinking it onto a plate. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+  <background android:drawable="@drawable/deepbot_background"/>
+  <foreground android:drawable="@drawable/deepbot_foreground"/>
+  <monochrome android:drawable="@drawable/deepbot_monochrome"/>
+</adaptive-icon>

@@ -30,6 +30,8 @@ gh workflow run release.yml --ref v1.0.1 -f version=1.0.1 -f publish=false
 
 三个包均含 NSH 原生应用、Node 和 Agent 的生产依赖。Agent 默认继续使用 `~/.deepbot`。每个平台从生成的安装包安装或解包，核对版本及包内组件，运行包内 Agent 检查 `ready` 和 `sync`，再从安装位置启动原生应用并观察隔离目录中的 SQLite 与 Agent 进程。该检查覆盖安装和启动，模型、外部连接及交互场景由各自的验收流程覆盖。
 
+本机 Linux 升级先确认当前启动器指向的版本，等运行中的任务结束并正常退出窗口，再执行新包的 `install.sh`。安装器按版本安装程序并原子替换启动器。启动后核对新版本和原 `~/.deepbot` 数据目录。需要回退程序时，从上一已安装版本的路径启动，或将启动器指回该版本。
+
 平台与工具版本参考 [NSH 0.4.0](https://github.com/longbridge/nsh/releases/tag/v0.4.0)、[Node 支持的平台](https://github.com/nodejs/node/blob/v26.13.1/BUILDING.md) 和 [GitHub runner 列表](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)。
 
 签名和分发要求见 [Apple 公证文档](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) 与 [Microsoft SmartScreen 文档](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)。
@@ -48,4 +50,4 @@ pnpm --filter @deepbot/agent deploy --prod --legacy --config.node-linker=hoisted
 GDK_BACKEND=x11 xvfb-run -a dbus-run-session -- node scripts/release/package.mjs 1.0.99
 ```
 
-查阅 `dist/release/` 下的安装包和 `build.json`。命令同时打印临时安装位置和启动日志路径。反复打包时，可传入新的输出目录，例如 `node scripts/release/package.mjs 1.0.99 dist/release-agent dist/release-retry`。
+查阅 `dist/release/` 下的安装包和 `build.json`。命令同时打印临时安装位置和启动日志路径。临时目录在 Linux 上位于 `/var/tmp`，打包成功后自动删除，失败时保留以便查看日志。反复打包时，可传入新的输出目录，例如 `node scripts/release/package.mjs 1.0.99 dist/release-agent dist/release-retry`。

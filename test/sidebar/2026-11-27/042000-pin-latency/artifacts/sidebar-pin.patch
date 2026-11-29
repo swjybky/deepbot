@@ -1,0 +1,86 @@
+--- a/apps/desktop/ui/features/sidebar/Sidebar.tsx
++++ b/apps/desktop/ui/features/sidebar/Sidebar.tsx
+@@ -17,6 +17,7 @@
+   let root: ViewRef | undefined;
+   let pins: ViewRef | undefined;
+   let list: ViewRef | undefined;
++  let actions: ViewRef | undefined;
+   type Box = { pagePosition: Point; bounds: { size: { width: number; height: number } } };
+   let boxes: (Box | null | undefined)[] = [];
+   let preparation: Promise<void> = Promise.resolve();
+@@ -24,11 +25,18 @@
+   const target = signal<"pin" | "list" | null>(null);
+   const contains = (box: Box | null | undefined, x: number, y: number) => !!box && x >= box.pagePosition.x && x <= box.pagePosition.x + box.bounds.size.width && y >= box.pagePosition.y && y <= box.pagePosition.y + box.bounds.size.height;
+   const destination = (event: GestureResponderEvent) => {
+-    const zone = contains(boxes[1], event.pageX, event.pageY) ? "pin" : contains(boxes[2], event.pageX, event.pageY) ? "list" : null;
+-    return zone && (zone === "pin") !== !!drag()?.bot.pinned ? zone : null;
++    const active = drag();
++    if (!active) return null;
++    const [sidebar, pinnedZone, listZone, toolbarActions] = boxes;
++    const { pageX: x, pageY: y } = event;
++    // The pin grid stays above the scroller. An upward drag can overshoot it into the empty title bar.
++    const overTop = pinnedZone && toolbarActions && contains(sidebar, x, y) &&
++      y < pinnedZone.pagePosition.y && !contains(toolbarActions, x, y);
++    if (contains(pinnedZone, x, y) || overTop) return active.bot.pinned ? null : "pin";
++    return active.bot.pinned && contains(listZone, x, y) ? "list" : null;
+   };
+   const cancel = () => { drag.set(null); target.set(null); };
+-  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure()]).then((value) => { boxes = value; });
++  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure(), actions?.measure()]).then((value) => { boxes = value; });
+   const source = (bot: Accessor<Bot>, child: JSX.Element) => <DragSource testID={`drag-${bot().id}`}
+     onPrepare={() => { preparation = measure(); }}
+     onMove={(event) => {
+@@ -40,9 +48,11 @@
+     onCancel={cancel}>{child}</DragSource>;
+   return (
+     <View ref={(node) => { root = node; }} class="min-w-0 flex-1 bg-sidebar">
+-      <View desktop={{ windowDrag: true }} class="flex-row justify-end gap-2 px-4 pb-2 pt-4">
+-        <WorkOverview />
+-        <IconButton icon="plus" label="创建新 Bot" onPress={() => openModal("createBot")} testID="sidebar-create" />
++      <View desktop={{ windowDrag: true }} class="flex-row justify-end px-4 pb-2 pt-4">
++        <View ref={(node) => { actions = node; }} class="flex-row gap-2">
++          <WorkOverview />
++          <IconButton icon="plus" label="创建新 Bot" onPress={() => openModal("createBot")} testID="sidebar-create" />
++        </View>
+       </View>
+ 
+       <View ref={(node) => { pins = node; }} testID="sidebar-pinned-zone" class={`overflow-hidden rounded-card ${target() === "pin" && !drag()?.bot.pinned ? "bg-sidebar-accent" : drag() ? "bg-sidebar" : ""}`}>
+--- a/apps/desktop/tests/sidebar-drag.test.tsx
++++ b/apps/desktop/tests/sidebar-drag.test.tsx
+@@ -42,6 +42,18 @@
+   await app.waitFor("id:sidebar-pinned-zone >> id:bot-other");
+ });
+ 
++test("dropping above the pin grid accepts the empty title bar and excludes toolbar buttons", async () => {
++  const app = await open("../FixtureApp.tsx", options);
++  await app.waitFor("id:bot-other");
++  // At this viewport the first ordinary row is centered at (140, 200).
++  await app.drag("id:bot-other", { x: 105, y: -166 });
++  expect(app.shows("id:sidebar-list-zone >> id:bot-other")).toBe(true);
++  expect(app.shows("id:create-bot")).toBe(false);
++  await app.drag("id:bot-other", { x: -60, y: -190 });
++  await app.waitFor("id:sidebar-pinned-zone >> id:bot-other");
++  expect(app.shows("id:bot-pill >> text:小菜")).toBe(true);
++});
++
+ test("empty pinned zone opens only during dragging and collapses after an outside drop", async () => {
+   const app = await open("../FixtureApp.tsx", options);
+   await app.drag("id:bot-xiaocai", { x: 0, y: 210 });
+--- a/references/features/sidebar.md
++++ b/references/features/sidebar.md
+@@ -105,3 +105,4 @@
+ - **「复制对话 ID」复制的是 `threadId`**（`dm:<botId>`），不是 Bot id。
+ - **视觉上**：置顶区是 `w-24` 的头像卡片，居中换行排列。列表行包含 42 号头像、名字，以及最后一条消息（单行省略）。未读时，普通行在名字右侧显示 8pt 圆点，置顶卡片在头像右上角显示 14pt 圆点。详见[侧栏规范](../../design/sidebar.md)。
+ - 拖动的手势阈值、预览和区域高亮写在[侧栏规范](../../design/sidebar.md)的「跨区拖动」一节。
++- 普通列表独立滚动。拖起普通 Bot 后，可以直接松手在置顶格或侧栏顶栏空白处。指针经过两个顶部按钮时，高亮熄灭，松手取消。定位延迟时分别记录进入接收区域到高亮、松手到卡片出现的时间，后端 `ack` 可能晚于卡片出现。
+--- a/design/sidebar.md
++++ b/design/sidebar.md
+@@ -51,6 +51,8 @@
+ 
+ ## 状态验收
+ 
++普通列表滚动时，置顶格固定在顶栏下方。向上拖过置顶格进入侧栏顶栏空白时，置顶格继续高亮，松手即可置顶。运行概览和创建按钮所在的操作区保留取消落点。
++
+ | 状态 / 操作 | 可观察结果 |
+ | --- | --- |
+ | 拖走最后一个置顶，或右键取消置顶 | 置顶区连同 padding/min-height 收起，普通列表上移，无空白块 |

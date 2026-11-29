@@ -37,7 +37,8 @@ export function Group(props: { density?: Density; children?: JSX.Element }) {
 export interface ListRowProps {
   title: string;
   /** 12pt muted line under the title: a status, an explanation of the setting. */
-  description?: string;
+  description?: string | undefined;
+  singleLineDescription?: boolean;
   /** An icon on the left. */
   icon?: IconName;
   /** Any element on the left: an icon tile, an avatar. */
@@ -56,9 +57,11 @@ export function ListRow(props: ListRowProps) {
     <View testID={props.testID} class={`flex-row items-center gap-3 ${props.flush ? "py-2.5" : rowPadding[density]}`}>
       {props.icon ? <Icon name={props.icon} size={density === "compact" ? 16 : 20} color={token("muted-foreground")} /> : null}
       {props.leading}
-      <View class="flex-1 gap-0.5">
+      <View class="min-w-0 flex-1 gap-0.5">
         <Text class="line-clamp-1 text-body text-foreground">{props.title}</Text>
-        {props.description ? <Text class="text-caption text-muted-foreground">{props.description}</Text> : null}
+        <If when={!!props.description}>
+          <Text class={`text-caption text-muted-foreground ${props.singleLineDescription ? "line-clamp-1" : ""}`}>{props.description}</Text>
+        </If>
       </View>
       {props.trailing}
     </View>

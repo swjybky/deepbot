@@ -531,7 +531,7 @@ pub(crate) fn install_keyboard(surface: &Rc<Surface>) {
 /// focused field.
 fn reveal(surface: &Rc<Surface>, focus: &gtk::Widget) {
     let root = surface.root.upcast_ref::<gtk::Widget>();
-    if focus == root || !focus.is_ancestor(root) {
+    if focus == root || !focus.is_ancestor(root) || !reveals_on_focus(focus) {
         return;
     }
     let Some(target) = nearest_view(focus) else {
@@ -610,6 +610,17 @@ fn native_owner(widget: &gtk::Widget) -> bool {
     !widget.is::<NshView>() && widget.ancestor(NshView::static_type()).is_some()
 }
 
+/// Whether `focus` getting the focus scrolls it into view. A selectable
+/// view (`View selectable`) takes the focus only to hear the keys of the
+/// selection the pointer just made in it (DeepBot patch): revealing it
+/// would scroll a long area, such as a whole conversation, to its start
+/// in the middle of the drag.
+fn reveals_on_focus(focus: &gtk::Widget) -> bool {
+    focus
+        .downcast_ref::<NshView>()
+        .is_none_or(|view| !view.state().props.selectable_view)
+}
+
 /// `widget` if it is a view, or the view it is hosted in.
 fn nearest_view(widget: &gtk::Widget) -> Option<NshView> {
     widget
@@ -674,5 +685,113 @@ mod tests {
         assert_eq!(key_move(Key::End, M::empty()), Some((false, KeyMove::End)));
         assert_eq!(key_move(Key::Left, M::ALT_MASK), None);
         assert_eq!(key_move(Key::a, M::empty()), None);
+    }
+
+    /// DeepBot patch: a selectable view takes the focus when the pointer
+    /// selects in it, for the selection's keys. Revealing that view, the
+    /// whole conversation, scrolled a long chat to its start in the middle
+    /// of the drag. A plain focusable view is still revealed.
+    #[test]
+    fn a_selection_area_taking_the_focus_keeps_its_scroll_view_still() {
+        use nsh_core::{MountItem, ROOT_ID, ViewProps, geometry::size};
+
+        use crate::gtk_test::{self, apply, frame};
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::ScrollConfig {
+                        id: 2,
+                        horizontal: false,
+                        scrollbar_visible: false,
+                        replaced: false,
+                        scroll_value: None,
+                        pull_value: None,
+                        keyboard_dismiss: Default::default(),
+                        mirrored: false,
+                    },
+                    MountItem::ScrollContent {
+                        id: 2,
+                        size: size(Points(200.0), Points(2000.0)),
+                    },
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: 2,
+                        child: 3,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 3,
+                        frame: frame(0.0, 0.0, 200.0, 2000.0),
+                    },
+                    MountItem::ViewProps {
+                        id: 3,
+                        props: Box::new(ViewProps {
+                            selectable_view: true,
+                            ..Default::default()
+                        }),
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: 3,
+                        child: 4,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: frame(0.0, 0.0, 200.0, 40.0),
+                    },
+                ],
+            );
+            surface.mounter.borrow_mut().end_batch(&surface);
+            let window = gtk_test::show(&surface);
+            assert!(gtk_test::wait_until(|| window.is_mapped()));
+            let scroll = gtk_test::view(&surface, 2);
+            scroll_by(&surface, &scroll, 0.0, 1800.0);
+            let offset = || scroll.state().scroll.as_ref().map(|s| s.y.0);
+            assert_eq!(offset(), Some(1800.0));
+
+            // What `selectable_view::apply` does once a drag selects.
+            let area = gtk_test::view(&surface, 3);
+            area.set_focusable(true);
+            assert!(area.grab_focus());
+            let settled = std::time::Instant::now() + std::time::Duration::from_millis(600);
+            gtk_test::wait_until(|| std::time::Instant::now() >= settled);
+            assert_eq!(
+                offset(),
+                Some(1800.0),
+                "the selection area's focus moved its scroll view"
+            );
+
+            let field = gtk_test::view(&surface, 4);
+            field.set_focusable(true);
+            assert!(field.grab_focus());
+            assert!(
+                gtk_test::wait_until(|| offset().is_some_and(|y| y < 1800.0)),
+                "a focused view above the viewport is still revealed"
+            );
+            window.destroy();
+        });
     }
 }

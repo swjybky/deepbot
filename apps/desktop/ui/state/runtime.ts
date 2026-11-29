@@ -1,10 +1,12 @@
 import { computed, signal, openUrl } from "nsh";
 import { dismissFeedback, notify } from "./feedback";
-import type { AgentMessage, ChatActivity, Command, Snapshot, WorkPhase, ModelResult, RemoteAnswers, ReadonlyDeep, RemoteQuestion as ProtocolQuestion, T3Project } from "../../../../packages/agent/src/protocol";
+import { CHAT_RECENT_WINDOW, REMOTE_HISTORY_PAGE_SIZE, type AgentMessage, type ChatActivity, type Command, type Snapshot, type WorkPhase, type ModelResult, type RemoteAnswers, type ReadonlyDeep, type RemoteQuestion as ProtocolQuestion, type T3Project } from "../../../../packages/agent/src/protocol";
 import { emptySnapshot } from "../../../../packages/agent/src/defaults";
 import { errorMessage } from "../../../../packages/agent/src/wire-values";
 import { sendCommand, startAgent, subscribeAgent, openArtifactFile, openMessageFile, requestId } from "../services/agent";
-export { readArtifactPreview, readMessageImage, requestId } from "../services/agent";
+import { reconcileHistorySnapshot } from "./history";
+import { failPendingSend, failSendingOnDisconnect, reconcilePendingSends } from "./pending-sends";
+export { viewFile, readPeerPanel, readArtifactPreview, readMessageHistory, readMessageImage, requestId } from "../services/agent";
 export type { RemoteAnswers, T3RuntimeMode } from "../../../../packages/agent/src/protocol";
 
 type SnapshotView = ReadonlyDeep<Snapshot>;
@@ -12,6 +14,7 @@ export type RuntimeBot = SnapshotView["bots"][number];
 export type ModelConfig = SnapshotView["modelConfigs"][number];
 export type Message = SnapshotView["messages"][number];
 export type Work = SnapshotView["works"][number];
+export type Assignment = SnapshotView["assignments"][number];
 export type Attention = SnapshotView["attentions"][number];
 export type RouteRule = SnapshotView["rules"][number];
 export type Routine = SnapshotView["routines"][number];
@@ -20,10 +23,13 @@ export type Artifact = SnapshotView["artifacts"][number];
 export type ConnectorStatus = SnapshotView["connectors"][number];
 export type RemoteQuestion = ReadonlyDeep<ProtocolQuestion>;
 
-const snapshot = signal<Snapshot>(emptySnapshot());
+const snapshot = signal<SnapshotView>(emptySnapshot());
 const connectionReady = signal(false);
 const connectionMessage = signal("");
 const snapshotReceived = signal(false);
+const currentSessionSnapshot = signal(false);
+// `ready` precedes the first snapshot when the sidecar reconnects.
+export const hasCurrentSnapshot = () => connected() && currentSessionSnapshot();
 export const runtime = (): SnapshotView => snapshot();
 export function conversationActivity(threadId: string): ChatActivity | undefined {
   if (!connected()) return undefined;
@@ -55,7 +61,8 @@ function finishRequest(id: string, value: RequestStatus) {
 }
 export const replyTarget = signal<{ messageId?: string; workId?: string; text: string; threadId: string } | null>(null);
 export const phaseLabels: Record<WorkPhase, string> = { queued: "排队", running: "执行中", waiting: "等你", review: "验收中", done: "已交付", failed: "失败", cancelled: "已取消" };
-function replace<T extends { id: string }>(items: T[], item: T): T[] { return items.some((v) => v.id === item.id) ? items.map((v) => v.id === item.id ? item : v) : [...items, item]; }
+function replace<T extends { id: string }>(items: readonly T[], item: T): T[] { return items.some((v) => v.id === item.id) ? items.map((v) => v.id === item.id ? item : v) : [...items, item]; }
+let reconnectedOnNextSnapshot = false;
 function receiveAgentEvent(event: AgentMessage) {
   if (event.type === "ack" && requestPending(event.requestId)) finishRequest(event.requestId, { status: "succeeded" });
   if (event.type === "connector.t3.project-list")
@@ -67,37 +74,73 @@ function receiveAgentEvent(event: AgentMessage) {
       : { status: "failed", message: event.message });
   }
   if (event.type === "error") notify("error", event.message, event.requestId);
-  if (event.type === "error" && event.requestId) finishRequest(event.requestId, { status: "failed", message: event.message });
+  if (event.type === "error" && event.requestId) {
+    finishRequest(event.requestId, { status: "failed", message: event.message });
+    failPendingSend(event.requestId, event.message);
+  }
   if (event.type === "snapshot") {
+    const previous = snapshot();
     for (const [threadId, error] of Object.entries(event.snapshot.errors)) {
-      if (error && error !== snapshot().errors[threadId]) notify("error", error, `thread-error:${threadId}`);
+      if (error && error !== previous.errors[threadId]) notify("error", error, `thread-error:${threadId}`);
     }
     snapshot.set(event.snapshot);
+    reconcileHistorySnapshot(previous, event.snapshot, reconnectedOnNextSnapshot);
+    reconcilePendingSends(event.snapshot.messages);
+    reconnectedOnNextSnapshot = false;
     snapshotReceived.set(true);
+    currentSessionSnapshot.set(true);
   }
   if (event.type === "thread.delta" && event.error && event.error !== snapshot().errors[event.threadId]) notify("error", event.error, `thread-error:${event.threadId}`);
   if (event.type === "thread.delta") {
-    const { threadId, typing, messages, error } = event;
+    const { threadId, typing, messages, error, threadHistory } = event;
     const current = snapshot();
     const chatActivity = { ...(current.chatActivity ?? Object.fromEntries(
       Object.keys(current.typing).filter(id => current.typing[id]).map(id => [id, "processing" as const]),
     )) };
     if (typing) chatActivity[threadId] = event.chatActivity ?? "processing";
     else delete chatActivity[threadId];
-    snapshot.set({
+    const mergedMessages = messages.reduce((all, item) => replace(all, item), [...current.messages]);
+    const others: Message[] = [];
+    const threadMsgs: Message[] = [];
+    for (const item of mergedMessages) {
+      if (item.threadId === threadId) threadMsgs.push(item);
+      else others.push(item);
+    }
+    const remote = current.bots.some(b => b.threadId === threadId && b.homeHostId && b.homeHostId !== current.localHost?.hostId);
+    const window = remote ? REMOTE_HISTORY_PAGE_SIZE : CHAT_RECENT_WINDOW;
+    const trimmedMessages = threadMsgs.length > window
+      ? [...others, ...threadMsgs.slice(-window)]
+      : mergedMessages;
+    // Only the owner's reply time moves a Bot up. Replayed or older deltas never lower it.
+    const repliedAt = event.lastReplyAt;
+    const replied = repliedAt !== undefined && current.bots.some(b => b.threadId === threadId && (b.lastReplyAt ?? 0) < repliedAt);
+    const nextSnapshot: SnapshotView = {
       ...current,
-      messages: messages.reduce((all, item) => replace(all, item), current.messages),
+      ...(replied ? { bots: current.bots.map(b => b.threadId === threadId ? { ...b, lastReplyAt: repliedAt } : b) } : {}),
+      messages: trimmedMessages,
+      ...(event.attentions?.length
+        ? { attentions: event.attentions.reduce((all, item) => replace(all, item), [...current.attentions]) }
+        : {}),
       typing: { ...current.typing, [threadId]: typing },
       chatActivity,
+      ...(threadHistory ? { threadHistory: { ...(current.threadHistory ?? {}), [threadId]: threadHistory } } : {}),
       errors: { ...current.errors, [threadId]: error ?? "" },
-    });
+    };
+    snapshot.set(nextSnapshot);
+    reconcileHistorySnapshot(current, nextSnapshot, false);
+    reconcilePendingSends(nextSnapshot.messages);
   }
   if (event.type === "work.updated") snapshot.set({ ...snapshot(), works: replace(snapshot().works, event.work) });
   if (event.type === "attention.opened") snapshot.set({ ...snapshot(), attentions: replace(snapshot().attentions, event.attention) });
   if (event.type === "attention.resolved") snapshot.set({ ...snapshot(), attentions: snapshot().attentions.map((a) => a.id === event.attentionId ? { ...a, state: "resolved" } : a) });
 }
 subscribeAgent(receiveAgentEvent, (ready, error) => {
+  if (!ready && hydrated()) reconnectedOnNextSnapshot = true;
   if (!ready && connected()) snapshot.set({ ...snapshot(), typing: {}, chatActivity: {} });
+  if (!ready) {
+    currentSessionSnapshot.set(false);
+    failSendingOnDisconnect();
+  }
   connectionReady.set(ready);
   if (ready) dismissFeedback("connection-error");
   else if (error && error !== "正在连接" && error !== connectionError()) notify("error", error, "connection-error");
@@ -128,13 +171,15 @@ export async function openArtifact(artifactId: string) {
   catch (error) { notify("error", `无法打开文件：${errorMessage(error)}`); }
 }
 
-export async function openMessageLink(messageId: string, url: string) {
-  if (!/^(?:\/(?!\/)|[a-z]:[/\\]|\\\\)/i.test(url)) return openExternal(url);
-  // Delivery links can end in :line or :line:column. The system opener takes a filename.
-  let path = url.replace(/(?::[0-9]+){1,2}$/, "");
-  try { path = decodeURIComponent(path); } catch { /* A literal percent can be part of a filename. */ }
-  try { await openMessageFile(messageId, path); }
-  catch (error) { notify("error", `无法打开文件：${errorMessage(error)}`); }
+export type MessageLinkAction = "open" | "reveal";
+
+export function isMessageFileLink(url: string): boolean {
+  return /^(?:\/(?!\/)|[a-z]:[/\\]|\\\\)/i.test(url);
+}
+
+export async function revealMessageFile(messageId: string, path: string) {
+  try { await openMessageFile(messageId, path, "message.reveal-file"); }
+  catch (error) { notify("error", `无法显示文件：${errorMessage(error)}`); }
 }
 
 export async function openExternal(url: string) {

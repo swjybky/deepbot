@@ -17,6 +17,8 @@ export { TextField } from "./TextField";
 export { UserAvatar } from "./UserAvatar";
 export { MessageInput } from "./MessageInput";
 export { MarkdownText } from "./MarkdownText";
+export { MarkdownTable } from "./MarkdownTable";
+export { MarkdownImage, type MarkdownImageSource } from "./MarkdownImage";
 export { ActivityCard } from "./ActivityCard";
 export { AutoField } from "./AutoField";
 

@@ -1,0 +1,29 @@
+{
+  "description": "在即将进行与管理例行里逐条打开删除菜单，取消系统确认后两条例行保持不变",
+  "design": ["design/components/list.md", "design/components/dialog.md", "design/sidebar.md"],
+  "destructive": true,
+  "steps": [
+    {"wait": "id:bot-xiaocai"},
+    {"press": "id:bot-pill"},
+    {"press": "id:routines-empty"},
+    {"type": ["id:routine-name", "测试例行 · 待删除"]},
+    {"type": ["id:routine-prompt", "验证删除流程"]},
+    {"press": "id:routine-add"},
+    {"wait": "label:测试例行 · 待删除"},
+    {"type": ["id:routine-name", "测试例行 · 保留"]},
+    {"type": ["id:routine-prompt", "验证其余数据保留"]},
+    {"press": "id:routine-add"},
+    {"wait": "label:测试例行 · 保留"},
+    {"rightClick": "id:bot-config-routines-editor >> text:测试例行 · 待删除 >> nth=0"},
+    {"screenshot": "01-manage-menu"},
+    {"chooseMenuItem": "删除"},
+    {"wait": "label:测试例行 · 待删除"},
+    {"press": "id:bot-configuration-dialog >> label:关闭"},
+    {"wait": "id:routines-manage"},
+    {"rightClick": "id:bot-info >> text:测试例行 · 待删除"},
+    {"screenshot": "02-upcoming-menu"},
+    {"chooseMenuItem": "删除"},
+    {"wait": "label:测试例行 · 待删除"},
+    {"wait": "label:测试例行 · 保留"}
+  ]
+}

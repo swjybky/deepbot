@@ -4,6 +4,7 @@ import { command, requestId, runtime, type Routine } from "../../state/runtime";
 import { dismissFeedback, notify } from "../../state/feedback";
 import { formatRoutineTime, parseRoutineTime } from "../../state/routine-time";
 import { focusAfterAdd } from "./focus-after-add";
+import { RoutineContextMenu } from "./RoutineContextMenu";
 
 const timeErrorId = (routine: Routine) => `routine-time:${routine.id}`;
 
@@ -13,13 +14,13 @@ export function RoutineConfiguration(props: { botId: string }) {
   const routines = () => runtime().routines.filter((routine) => routine.botId === props.botId);
   const { inputRef, afterAdd } = focusAfterAdd(routines);
   const valid = () => !!name().trim() && !!prompt().trim() && Number(minutes()) > 0 && Number.isFinite(Number(minutes()));
-  const update = (routine: Routine) => command({ type: "routine.upsert", routine });
+  const update = (routine: Routine) => command({ type: "routine.upsert", routine, updateOnly: true });
   const add = () => {
     if (!valid()) return;
     const id = `routine-${requestId()}`;
     const intervalMs = Number(minutes()) * 60000;
     afterAdd(id);
-    update({ id, botId: props.botId, name: name().trim(), prompt: prompt().trim(), enabled: true, nextRunAt: Date.now() + intervalMs, ...(repeat() === "repeat" ? { intervalMs } : {}) });
+    command({ type: "routine.upsert", routine: { id, botId: props.botId, name: name().trim(), prompt: prompt().trim(), enabled: true, nextRunAt: Date.now() + intervalMs, ...(repeat() === "repeat" ? { intervalMs } : {}) } });
     name.set(""); prompt.set("");
   };
   const reschedule = (routine: Routine, value: string) => {
@@ -34,7 +35,9 @@ export function RoutineConfiguration(props: { botId: string }) {
   };
   return <>
     <Each of={routines()} key={(r) => r.id}>{(routine) => <Group density="compact">
-      <ListRow title={routine().name} description={`${routine().enabled ? formatRoutineTime(routine().nextRunAt) : "已暂停"}${routine().intervalMs ? ` · 每 ${routine().intervalMs! / 60000} 分钟` : " · 一次"}`} trailing={<Switch label={routine().name} checked={routine().enabled} onChange={(enabled) => update({ ...routine(), enabled, nextRunAt: enabled && routine().nextRunAt < Date.now() ? Date.now() + (routine().intervalMs ?? 60000) : routine().nextRunAt })} />} />
+      <RoutineContextMenu botId={props.botId} routineId={routine().id} name={routine().name} testID={`manage-routine-${routine().id}`}>
+        <ListRow title={routine().name} description={`${routine().enabled ? formatRoutineTime(routine().nextRunAt) : "已暂停"}${routine().intervalMs ? ` · 每 ${routine().intervalMs! / 60000} 分钟` : " · 一次"}`} trailing={<Switch label={routine().name} checked={routine().enabled} onChange={(enabled) => update({ ...routine(), enabled, nextRunAt: enabled && routine().nextRunAt < Date.now() ? Date.now() + (routine().intervalMs ?? 60000) : routine().nextRunAt })} />} />
+      </RoutineContextMenu>
       <View class="gap-2 px-3.5 pb-2">
         <AutoField identity={routine().id} label="名称" value={routine().name} onCommit={(name) => update({ ...routine(), name })} />
         <AutoField identity={routine().id} label="任务" value={routine().prompt} onCommit={(prompt) => update({ ...routine(), prompt })} />

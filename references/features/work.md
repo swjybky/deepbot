@@ -21,10 +21,10 @@
 4. 「已结束」（`id:works-ended-toggle`）：点击展开或收起（`id:works-ended`）。
 5. 点事项卡片，弹出「事项详情」（`id:work-detail-dialog`，`modal = "workDetail"`），内容包括：
    - 目标和验收标准；
-   - 派活对象：未结束的事项可以在这里改派；
+   - 派活对象：未结束的事项可以在这里改派；当实际派工使用 T3 Code 时，下拉框右侧会显示仅用于桌面端的「打开 T3 会话」按钮（`id:work-open-t3-session`），未同步到会话时禁用，非 T3 派工不显示；
    - T3 Code 中需要手动处理的请求：点「打开 T3 Code」定位原派工线程。桌面不可用时会提示原因，有网页链接时可另点「在浏览器打开」；
    - 目录、进度、Bot 已代批的操作；
-   - 产物：点开可预览，点「返回事项」回到详情。
+   - 产物：点开可只读预览，点「返回事项」回到详情。远端详情按 artifactId 列出产物，不按名称查找；查看文件独立于交付说明。
 6. 未结束的事项，标题栏右侧有「停止事项」按钮（`id:cancel-work-<workId>`）。
 
 ## 3. 前后端对应
@@ -34,7 +34,7 @@
 | 层 | 位置 |
 | --- | --- |
 | 动态页 | [BotInfoPanel.tsx](../../apps/desktop/ui/features/bot-info/BotInfoPanel.tsx) 中的 `Activity()` 和 `WorkListCard()` |
-| 事项详情 | [WorkDetail.tsx](../../apps/desktop/ui/features/bot-info/WorkDetail.tsx)：`work-detail-dialog`、`work-detail-<id>`、`work-progress-<id>`、`work-approvals-<id>`、`cancel-work-<id>`、`work-preview-back` |
+| 事项详情 | [WorkDetail.tsx](../../apps/desktop/ui/features/bot-info/WorkDetail.tsx)：`work-detail-dialog`、`work-detail-<id>`、`work-assignee`、`work-open-t3-session`、`work-progress-<id>`、`work-approvals-<id>`、`cancel-work-<id>`、`work-preview-back` |
 | 前端状态 | [state/bots.ts](../../apps/desktop/ui/state/bots.ts) 的 `currentWorks`；[state/runtime.ts](../../apps/desktop/ui/state/runtime.ts) 的 `cancelWork()`、`reassignWork()`、`assigneeOptions`、`phaseLabels` |
 | 后端接口 | `work.cancel` 和 `work.reassign`，由 [runtime/app.ts](../../packages/agent/src/runtime/app.ts) 的 `cancelWork()` 和 `reassign()` 处理。事项状态通过 `work.updated` 事件和快照推送 |
 | 执行 | Bot 自己的后台分身见 [bot/self.ts](../../packages/agent/src/bot/self.ts)，外部执行者见 [connectors/](../../packages/agent/src/connectors/)。派活规则在 [work/ledger.ts](../../packages/agent/src/work/ledger.ts) 和 [policy/gate.ts](../../packages/agent/src/policy/gate.ts) |
@@ -70,12 +70,16 @@ pnpm --silent verify env stop --run "$R"   # 用完停止实例。不再需要�
 ## 5. 注意事项
 
 - **远端 T3 Code**：使用所选执行器 ID 调用 `work_projects`，将项目 ID 和同一执行器 ID 传给 `work_start` 或 `work_reassign`。项目 ID 可跨电脑路径差异，派工时在该实例的项目列表查验。事项详情改派到远端 T3 Code 时，从所选实例读取项目，选中项目后提交改派。配置修改、断线、重启后的进度、补发、停止和审批都按原派工的实例 ID 路由。
-- **打开原 T3 线程**：事项详情和聊天共享 [T3 跳转按钮](../../apps/desktop/ui/components/T3ThreadButtons.tsx)。[路由逻辑](../../apps/desktop/ui/state/t3-thread.ts) 按请求的派工 ID 查 `sessionRef`，核对 T3 回执里的线程 ID，再把原环境和线程 ID 交给已注册的 T3 Code 协议。Linux [原生启动器](../../apps/desktop/src/t3_link.rs) 用 GIO 调用协议处理器，避免 GTK 的通用链接打开接口弹出应用选择器。连接快照的 `t3.desktopLocal` 只标记内置回环连接。旧派工继续读原有回执，旧后台快照缺少该字段时按无法确认桌面连接处理。远端执行器缺少本机桌面连接的确认时提供原网页入口。标准 `work-flow` 场景检查事项详情，共用跳转回归见 [T3 跳转测试](../../apps/desktop/tests/t3-thread-link.test.tsx)，系统协议和窗口定位须用隔离 T3 桌面补验。
+- **T3 派活模型覆盖**：`work_start` 的可选 `t3ModelSelection` 仅在用户明确要求覆盖本次 T3 线程模型时使用；省略时沿用目标 T3 项目的完整默认模型（包括 `options`），不会传入 Bot 自身模型。该覆盖绑定在所选 T3 执行器上，跨执行器改派时不会带到新执行器。
+- **打开原 T3 线程与「打开 T3 会话」**：事项详情和聊天共享 [T3 跳转按钮](../../apps/desktop/ui/components/T3ThreadButtons.tsx)，同时事项详情「执行 → 派活对象」行内对 T3 Code 派工提供桌面专用入口「打开 T3 会话」（`id:work-open-t3-session`）。两者共用 [路由逻辑](../../apps/desktop/ui/state/t3-thread.ts) 按实际派工读取执行器、`sessionRef` 与线程 ID，生成 `t3code://threads/<environmentId>/<threadId>` 并通过 Linux [原生启动器](../../apps/desktop/src/t3_link.rs)（GIO）交接给已注册协议处理器，避免弹出应用选择器。区别在于：「打开 T3 会话」始终只定位当前实际派工绑定的环境与线程（忽略下拉框尚未提交的改派草稿），运行中和已拿到会话的已结束事项均可用，排队尚未拿到会话时禁用；仅走桌面协议启动，缺失本机桌面确认（包括未确认本机连接的远端 T3 绑定）、链接与线程不匹配或桌面启动失败时仅用顶部错误浮层提示，不自动拉起浏览器也不显示浏览器回退按钮。连接快照的 `t3.desktopLocal` 只标记内置回环连接。共用跳转回归见 [T3 跳转测试](../../apps/desktop/tests/t3-thread-link.test.tsx)，系统协议和窗口定位须用隔离 T3 桌面补验。
 
 - **派工额度**按事项所属 Bot 的 `maxConcurrent` 执行，未设置时为 10。持久任务在等待时约每 300 毫秒重试本地准入，待处理的聊天批次及同一事项旧派工的取消仍可暂缓启动。等待回复或验收的事项只要派工记录仍为 `running` 就继续占用额度。执行器接单后的执行与排队由执行器处理。
 - **验证关键词 `DEEPBOT_VERIFY_WORK`** 让本地模型调用 `work_start`，真实 sidecar 记录合成事项和后台分配。场景覆盖动态列表和详情，外部执行和产物使用对应的回归用例核对。
-- **补发给 T3 Code**：`work_send` 先把补充存进待投递队列，工具回执说明仍在 DeepBot 排队。后台调用 `t3_thread_send(mode: "auto")`，用线程 ID 和本地补发 ID 生成稳定的请求 ID。事项进度根据 T3 回执更新。T3 若排队，后续按消息 ID 确认补充进入哪一轮。排队用的 run 被取消时，仍按事项关联的实际执行判断完成或失败。排查时对照连接器记录里的 `inputs`、T3 的 `activeRunId` 和 `recentRuns`。回归入口见 [runtime.test.ts](../../packages/agent/tests/runtime.test.ts) 和 [connectors.test.ts](../../packages/agent/test/connectors.test.ts)。
-- **`work.cancel` 默认只预演**，要加 `--apply`。已结束的事项再取消不会报错，直接忽略。
+- **补发给 T3 Code**：`work_send` 先把补充存进待投递队列，工具回执和聊天回执都说明仍在 DeepBot 排队（不宣称已送达）。后台调用 `t3_thread_send(mode: "auto")`，用线程 ID 和本地补发 ID 生成稳定的请求 ID。事项进度根据 T3 回执更新；`self` 补发成功后 `processEffect` 会将事项进度更新为「补充已送达后台分身」。T3 若排队，后续按消息 ID 确认补充进入哪一轮。排队用的 run 被取消时，仍按事项关联的实际执行判断完成或失败。排查时对照连接器记录里的 `inputs`、T3 的 `activeRunId` 和 `recentRuns`。回归入口见 [runtime.test.ts](../../packages/agent/tests/runtime.test.ts) 和 [connectors.test.ts](../../packages/agent/test/connectors.test.ts)。
+- **T3 子智能体运行态与唤醒轮接管**：`T3CodeConnector` 轮询与 `isSettled` 综合检查 `thread.blockedOnThreadWait`、`pendingBackgroundTasks`、无待答复请求时的 `status: "waiting"`，以及 `t3_thread_wait(timeoutMs: 1, untilDelegatedWorkSettled: true)`（旧服务端无此工具时自动退化）；子智能体执行与唤醒间隙不提前回报 `ready`，保持事项 `phase: "running"`，并通过记录中的 `adoptedRuns` / `settledRuns` 接管 T3 自动唤醒的续跑轮（不误收无关人工消息，续跑轮内的真实提问与审批仍正常转入 `waiting`）。`BoardStore.progress` 与 `acceptReport` 在收到 `progress` 且无关联未决提问/审批时会将瞬态 `waiting` 恢复为 `running`。回归入口见 [connectors.test.ts](../../packages/agent/test/connectors.test.ts) 与 [t3-subagent-runtime.test.ts](../../packages/agent/test/t3-subagent-runtime.test.ts)。
+- **事项操作聊天回执**：用户消息或提问答复触发 `work_send`（重开已结束事项或向运行中事项追加）、`work_reassign` 或用户确认后的 `work_cancel` 时，工具会在同一账本事务内幂等写入一条带 `workId` 与 `workTitle` 的聊天回执（渲染「事项 · 标题」），即使模型同轮输出文本并随后调用 `pass` 或返回空文本也能稳定送达且最多一条。若用户要求停止的事项此前已结束，回执显示它已有的状态。可选 `reply` 经 `formatWorkReceipt` 校准，禁止在执行器/停止确认前宣称「已送达」「已收到」或「已停止」。后台 `report:` 触发不填 `reply` 保持静默；`work_start`（`work-ack:`）仍为普通气泡，`work_review`（`delivery:`）保持原有交付标题行为。排查重放或重复气泡时核对 `assignment:reopen:<taskId>`、`tool-send:<taskId>` 及 `l.requests` 里的 `work-send-ack:<taskId>` / `work-reassign-ack:<taskId>` / `work-cancel-ack:<taskId>`。
+- **`work.cancel` 默认只预演**，要加 `--apply`。停止 self 后，事项进度先显示「正在停止后台执行…」，实际会话退出后显示「后台执行已停止」。超时或错误会在进度中显示，停止请求保留并重试。重复取消复用原请求。排查时分别核对 `assignment.taskId`（跟踪任务）、`sessionRef.conversationId`（实际执行）、该会话的 `pi.live`、取消 effect 与其确认回执。跟踪任务终止并不能证明执行已停止。
+- **self 停止与恢复**：已取消派工不能创建会话或补发输入。重启时，旧账本里已取消但仍有任务或提交的 self 会话会先撤回 queued 输入并标记实际任务，再恢复调度。正在执行的 bash 随实际工具任务收到中止信号，由 Pi 的 Node 执行环境清理该命令的进程组。进程组之外独立运行的服务不由该回执确认。
 - **改派**：只有 `state === "open"` 的事项会显示改派下拉框。新执行者会接手原事项的身份和产物；旧执行者如果不支持取消，要等它结束才会启动新的。
 - **派活对象不可用时，下拉框里的选项是禁用的**，比如测试实例里的 T3 Code。
 - **「已结束」默认收起**，每次切换 Bot 或重新打开信息栏都会收起。

@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   accessSync, chmodSync, closeSync, constants, copyFileSync, cpSync, existsSync,
-  mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync,
+  mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -17,6 +17,8 @@ const output = resolve(process.argv[4] || "dist/release");
 const commit = capture("git", ["rev-parse", "HEAD"]);
 assert(!process.env.BUILD_COMMIT || commit === process.env.BUILD_COMMIT, "Unexpected source commit");
 assert.equal(capture("git", ["status", "--porcelain"]), "", "Build requires a clean Git checkout");
+run(process.execPath, ["scripts/check-source-copies.mjs"]);
+run(process.execPath, ["scripts/check-source-copies.mjs", "--patches", "--strict-release"]);
 assert(nativeTarget, `Unsupported build host ${process.platform}/${process.arch}`);
 assert(!existsSync(output), `Output already exists: ${output}`);
 assert.equal(json(join(deploy, "package.json")).name, "@deepbot/agent");
@@ -24,7 +26,13 @@ const nsh = capture("nsh", ["--version"]);
 assert(nsh.startsWith(`nsh ${nshVersion} (`), `Unexpected NSH version: ${nsh}`);
 
 const target = nativeTarget.split("-")[0];
-const work = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), "deepbot package "));
+// /tmp is often RAM-backed on Linux, and one package run stages about 1.5 GB.
+const work = mkdtempSync(join(process.env.RUNNER_TEMP || (process.platform === "linux" ? "/var/tmp" : tmpdir()), "deepbot package "));
+// Keep the staging folder only when packaging fails, so its logs can be read.
+process.on("exit", (code) => {
+  if (code === 0) rmSync(work, { recursive: true, force: true });
+  else console.error(`Packaging failed. Build and smoke logs kept in ${work}`);
+});
 const native = join(work, "native");
 const name = artifactName(version, nativeTarget);
 const artifact = join(work, name);
@@ -34,7 +42,9 @@ const mac = target === "macos";
 const nodeName = windows ? "node.exe" : "node";
 const exeName = windows ? "DeepBot.exe" : "DeepBot";
 console.log(`Building ${name} from ${commit}. Build and smoke logs: ${work}`);
-run("nsh", ["package", "apps/desktop", "--target", target, "--app-version", version, "-o", native]);
+// macOS gets its own icon on the rounded-square grid; other targets use nsh.json's `icon`.
+const icon = mac ? ["--icon", "apps/desktop/assets/deepbot-macos.png"] : [];
+run("nsh", ["package", "apps/desktop", "--target", target, "--app-version", version, ...icon, "-o", native]);
 
 const app = join(native, mac ? "DeepBot.app" : "DeepBot");
 const build = { version, commit, target: nativeTarget, nsh, node: nodeVersion };
@@ -138,6 +148,8 @@ assert.deepEqual(agent.dependencies, dependencies);
 for (const [dependency, expected] of Object.entries(dependencies)) {
   assert.equal(json(join(actual.agent, "node_modules", dependency, "package.json")).version, expected);
 }
+assert(existsSync(join(actual.agent, "src", "runtime", "chat-tools.ts")), "Missing chat-tools.ts in bundled Agent");
+assert(existsSync(join(actual.agent, "src", "multihost", "relay-client.ts")), "Missing relay-client.ts in bundled Agent");
 const stdout = capture(actual.node, [join(actual.agent, "src", "main.ts")], {
   cwd: actual.agent, env: { ...env, DEEPBOT_DATA_DIR: join(work, "protocol-data") }, timeout: 30_000,
   input: '{"type":"sync","requestId":"package-smoke"}\n', stdio: ["pipe", "pipe", "inherit"],

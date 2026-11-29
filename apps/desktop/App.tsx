@@ -3,7 +3,7 @@ import { mount, openUrl, platform } from "nsh";
 import { isAvailable, Window } from "nsh/desktop";
 import { AppShell } from "./ui/AppShell";
 import { Agent, DesktopLinks } from "deepbot/native";
-import { setAgentTransport } from "./ui/services/agent";
+import { setAgentTransport, setPreferFileImages } from "./ui/services/agent";
 import { setT3DesktopOpener } from "./ui/state/t3-thread";
 
 export const TITLE_BAR_HEIGHT = 64;
@@ -16,6 +16,7 @@ if (isAvailable) {
   Window.setFrame({ size: { width: 1280, height: 800 } });
 }
 
+setPreferFileImages(platform.os !== "web");
 setAgentTransport(Agent);
 setT3DesktopOpener(platform.os === "linux" ? DesktopLinks.openT3Thread : async url => (await openUrl(url)).opened);
 mount(AppShell);

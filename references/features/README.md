@@ -10,7 +10,7 @@
 
 驱动命令的用法见[验证技能](../../skills/verify/SKILL.md)。
 
-应用没有登录，也没有页面路由。界面固定三栏：
+桌面本地使用可直接进入应用。跨设备同步需登录协调服务。桌面界面固定三栏：
 
 - 左侧是 Bot 侧栏；
 - 中间是对话；
@@ -21,14 +21,17 @@
 | 功能 | 一句话 | CLI 场景 | 详情 |
 | --- | --- | --- | --- |
 | 创建 Bot | 侧栏「+」，填名字，选形状、颜色、模型 | `create-bot` | [create-bot.md](create-bot.md) |
-| 侧栏管理 | 切换、置顶、未读、重命名、复制对话 ID、隐藏、删除、拖拽 | `sidebar-switch`、`sidebar-context`（原生） | [sidebar.md](sidebar.md) |
+| 侧栏管理 | 切换、置顶、未读、重命名、设为主管、管理成员、复制对话 ID、隐藏、删除、拖拽 | `sidebar-switch`、`sidebar-context`、`bot-supervisor`（原生） | [sidebar.md](sidebar.md) |
+| Bot 运行概览 | 「＋」左侧打开，查看正在执行的 Bot 和各自件数 | `bot-work-overview`（原生） | [bot-work-overview.md](bot-work-overview.md) |
 | 聊天发消息 | 在当前 Bot 的对话里发送，查看回复和运行状态 | `chat-send`、`chat-composer`、`chat-activity`（原生） | [chat.md](chat.md) |
 | 提问与审批 | 对话里的决定、批准、规矩确认、T3 提问卡片 | `attention-flow` | [attention.md](attention.md) |
 | 动态与事项 | 信息栏「动态」页的事项和事项详情，可停止、改派 | `work-flow` | [work.md](work.md) |
 | 资料库 | 长期记忆的增、改、删，产物预览 | `library-memory` | [library.md](library.md) |
-| Bot 配置、规矩与例行 | 名字、人设、模型、事项并发上限、文件夹，派活规矩，定时例行 | `bot-concurrency`、`bot-rules`、`bot-routines` | [bot-configuration.md](bot-configuration.md) |
+| Bot 配置、规矩与例行 | 主管成员、名字、人设、模型、事项并发上限、文件夹，派活规矩，定时例行 | `bot-supervisor`（原生）、`bot-concurrency`、`bot-rules`、`bot-routines` | [bot-configuration.md](bot-configuration.md) |
 | 模型设置 | 新增、编辑、测试、设默认、删除模型配置 | `model-settings` | [model-settings.md](model-settings.md) |
-| 设置 | 通用（含前台工具轮次上限）、电脑（连接文件夹）、权限 | `settings-permissions`、`foreground-turns`（原生） | [settings.md](settings.md) |
+| 设置 | 通用（含前台工具轮次上限）、电脑（多机登录/设备与连接文件夹）、权限 | `settings-permissions`、`foreground-turns`、`multi-machine`（原生） | [settings.md](settings.md) |
+| Android 手机端 | 账号登录、自动发现电脑、在归属 PC 创建 Bot 和收发消息 | Android 模拟器与 ADB | [android.md](android.md) |
+| 同账号设备 | 默认发现对端 Bot、设备显示开关、远端历史与只读边界 | `peer-directory`、`multi-machine`、`account-form-refresh`（原生） | [multi-machine.md](multi-machine.md) |
 | 连接 | 执行器设置、MCP 连接与 Bot 授权 | `connectors`、`mcp-management`、`remote-t3`、`remote-t3-lan`（原生） | [connectors.md](connectors.md) |
 | 启动、数据与重连 | 正式入口、ready 和快照、数据目录、重连 | 无界面场景，用 `env` 和 `api` 命令 | [runtime.md](runtime.md) |
 

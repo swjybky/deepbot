@@ -1,0 +1,17 @@
+[Unit]
+Description=DeepBot Coordinator (User Service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{DEPLOY_ROOT}}
+EnvironmentFile={{DEPLOY_ROOT}}/config/coordinator.env
+ExecStart={{DEPLOY_ROOT}}/bin/coordctl exec-serve
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target

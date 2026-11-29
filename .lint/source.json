@@ -2,7 +2,7 @@
   "rules": [
     {
       "id": "nsh-base-button",
-      "include": ["apps/desktop/ui", "apps/desktop/App.tsx"],
+      "include": ["apps/desktop/ui", "apps/desktop/App.tsx", "apps/mobile/ui", "apps/mobile/App.tsx"],
       "ext": [".tsx", ".ts"],
       "check": "nsh-base-button",
       "owners": ["apps/desktop/ui/components/Pressable.tsx"],
@@ -11,7 +11,7 @@
     },
     {
       "id": "data-dir-default",
-      "include": ["packages/agent/src", "apps/desktop/src", "apps/desktop/ui", "tools", "scripts", "start.sh"],
+      "include": ["packages/agent/src", "apps/desktop/src", "apps/desktop/ui", "tools", "scripts", "start.sh", "apps/mobile/android-host/build.sh"],
       "ext": [".ts", ".tsx", ".mjs", ".js", ".rs", ".sh"],
       "pattern": "[\"'`/]\\.deepbot[\"'`/]|\\$HOME/\\.deepbot",
       "owners": ["packages/agent/src/runtime/data-directory.ts", "scripts/install-codex-acp.sh"],
@@ -20,7 +20,7 @@
     },
     {
       "id": "ts-explicit-any",
-      "include": ["apps/desktop", "packages/agent/src", "packages/agent/test", "packages/agent/tests", "tools/control", "scripts"],
+      "include": ["apps/desktop", "apps/mobile", "packages/agent/src", "packages/agent/test", "packages/agent/tests", "tools/control", "scripts"],
       "ext": [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".cts"],
       "check": "ts-explicit-any",
       "message": "显式 any 绕开了类型检查",
@@ -28,7 +28,7 @@
     },
     {
       "id": "ts-never-cast",
-      "include": ["apps/desktop", "packages/agent/src", "packages/agent/test", "packages/agent/tests", "tools/control", "scripts"],
+      "include": ["apps/desktop", "apps/mobile", "packages/agent/src", "packages/agent/test", "packages/agent/tests", "tools/control", "scripts"],
       "ext": [".ts", ".tsx", ".mts", ".cts"],
       "check": "ts-never-cast",
       "message": "类型断言跳过了实际数据结构检查",
@@ -36,7 +36,7 @@
     },
     {
       "id": "lint-suppression",
-      "include": ["apps/desktop", "packages/agent/src", "packages/agent/test", "packages/agent/tests", "tools/control", "scripts"],
+      "include": ["apps/desktop", "apps/mobile", "packages/agent/src", "packages/agent/test", "packages/agent/tests", "tools/control", "scripts"],
       "ext": [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".cts"],
       "check": "lint-suppression",
       "message": "源码注释屏蔽了检查",
@@ -60,7 +60,7 @@
     },
     {
       "id": "protocol-cast",
-      "include": ["apps/desktop", "packages/agent/src", "tools/control"],
+      "include": ["apps/desktop", "apps/mobile", "packages/agent/src", "tools/control"],
       "ext": [".tsx", ".ts", ".mjs", ".mts"],
       "check": "protocol-cast",
       "message": "未经解码就把数据断言成协议消息",
@@ -109,7 +109,7 @@
     },
     {
       "id": "nsh-component-props",
-      "include": ["apps/desktop/App.tsx", "apps/desktop/ui"],
+      "include": ["apps/desktop/App.tsx", "apps/desktop/ui", "apps/mobile/App.tsx", "apps/mobile/ui"],
       "ext": [".tsx", ".jsx"],
       "check": "nsh-component-props",
       "message": "解构会在组件初始化时读定 props，后续属性更新无法传到该值",

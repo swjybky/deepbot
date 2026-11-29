@@ -3,6 +3,7 @@ import { ActivityCard, Button, ChoiceCard, EmptyState, FormField, Group, IconBut
 import { T3ThreadButtons } from "../../components/T3ThreadButtons";
 import { currentWorks } from "../../state/bots";
 import { assigneeOptions, cancelWork, phaseLabels, queryT3Projects, reassignWork, requestPending, requestStatus, runtime, type Artifact, type Work } from "../../state/runtime";
+import { isT3Assignee, openWorkT3Session, workAssignment, workT3SessionOpening } from "../../state/t3-thread";
 import { closeModal, modal, workDetailId } from "../../state/ui";
 import { ArtifactCard } from "./ArtifactCard";
 import { ArtifactPreview } from "./LibraryPreviewDialog";
@@ -23,7 +24,7 @@ export function WorkDetailDialog() {
 
 /** One work opened from the activity list: what it is for, who runs it, what it produced. */
 function WorkDetail(props: { work: Work }) {
-  const assignment = () => runtime().assignments.find((a) => a.id === props.work.assignmentId);
+  const assignment = () => workAssignment(props.work);
   const assigneeName = () => assigneeOptions().find((o) => o.value === assignment()?.assignee)?.title ?? assignment()?.assignee ?? "等待派工";
   const target = signal("");
   const query = signal("");
@@ -43,13 +44,19 @@ function WorkDetail(props: { work: Work }) {
     return result?.status === "succeeded" ? result.projects : undefined;
   };
   effect(() => {
-    if (requestStatus(reassignment())?.status === "succeeded") untracked(() => target.set(""));
+    if (requestStatus(reassignment())?.status === "succeeded" || (target() && target() === assignment()?.assignee))
+      untracked(() => target.set(""));
   });
   const artifacts = () => runtime().artifacts.filter((a) => a.workId === props.work.id);
   const externalRequests = () => runtime().attentions.filter(request => request.workId === props.work.id &&
     request.assignmentId === props.work.assignmentId && request.state === "open" && request.remoteRequest?.kind === "external");
   const preview = signal<Artifact | null>(null);
   const canReassign = computed(() => props.work.state === "open");
+  const isT3Work = computed(() => isT3Assignee(assignment()?.assignee));
+  const hasT3Session = computed(() => Boolean(assignment()?.sessionRef));
+  const showOpenT3 = computed(() => isT3Work() && (canReassign() || hasT3Session()));
+  const showAssigneeActions = computed(() => canReassign() || showOpenT3());
+  const openT3Disabled = () => workT3SessionOpening(props.work.id) || !hasT3Session();
   const showStop = computed(() => !preview() && props.work.state !== "ended");
   const summary = () => [props.work.goal, "", "验收标准", ...props.work.criteria.map((c) => `· ${c}`)].join("\n");
   return <>
@@ -68,9 +75,37 @@ function WorkDetail(props: { work: Work }) {
     <ActivityCard title={props.work.title} status={phaseLabels[props.work.phase]} detail={summary()} testID={`work-detail-${props.work.id}`} />
     <SectionLabel title="执行" />
     <Group density="compact">
-      <ListRow title="派活对象" description={assigneeName()} trailing={canReassign()
-        ? <SelectField size="sm" accessibilityLabel={`改派 ${props.work.title}`} value={target() || assignment()?.assignee || "self"} options={assigneeOptions()}
-            disabled={requestPending(reassignment())} onChange={updateAssignee} testID="work-assignee" /> : null} />
+      <ListRow
+        title="派活对象"
+        description={assigneeName()}
+        singleLineDescription
+        trailing={
+          <If when={showAssigneeActions()}>
+            <View class="min-w-0 max-w-[68%] shrink flex-row flex-wrap items-center justify-end gap-2">
+              <If when={canReassign()}>
+                <SelectField
+                  size="sm"
+                  accessibilityLabel={`改派 ${props.work.title}`}
+                  value={target() || assignment()?.assignee || "self"}
+                  options={assigneeOptions()}
+                  disabled={requestPending(reassignment())}
+                  onChange={updateAssignee}
+                  testID="work-assignee"
+                />
+              </If>
+              <If when={showOpenT3()}>
+                <Button
+                  size="sm"
+                  label="打开 T3 会话"
+                  disabled={openT3Disabled()}
+                  onPress={() => { void openWorkT3Session(props.work.id); }}
+                  testID="work-open-t3-session"
+                />
+              </If>
+            </View>
+          </If>
+        }
+      />
       {target() && canReassign() ? <View class="gap-2 px-[18px] py-2.5">
         {projects()?.length ? <FormField label="远端项目">
           <SelectField form accessibilityLabel="选择项目并改派" value="" options={[{ value: "", title: "选择项目并改派", disabled: true },
