@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDoc, defineDocFamily, type ConversationId, type DocumentReader, type JsonObject, type Tx } from "@earendil-works/pi-durable";
-import type { Assignment, Report, SessionRef, Work } from "../protocol.ts";
+import type { Assignment, Attention, Bot, Message, Report, SessionRef, Thread, Work } from "../protocol.ts";
 import { copy, CoreDoc, reportInputText, type Ledger } from "./ledger.ts";
 
 const semantics = { version: 1, scope: "conversation", history: "latest", fork: "initial" } as const;
@@ -384,6 +384,25 @@ export class BoardStore {
     }
     for (const id of old.keys()) await tx.retireDoc(WorkflowItem, this.root, `${name}/${digest(id)}`);
     await this.saveIds(tx, name, rows.map(v => v.id), previous.map(v => v.id));
+  }
+  async chatHeader(tx: Tx, threadId: string) {
+    const core = await tx.doc(CoreDoc, this.root);
+    const seq = (await tx.doc(VisibleDoc, this.root)).seq;
+    const bots = "bots" in core.data ? await this.workflow(tx, "bots") as Bot[] : [];
+    return { core, seq, bot: bots.find(b => b.threadId === threadId) };
+  }
+  async chatData(tx: Tx, threadId: string, core: Ledger) {
+    // Use the same rows/order as view(), without loading work, requests or unrelated collections.
+    const [threads, messages, attentions] = await Promise.all((["threads", "messages", "attentions"] as const)
+      .map(name => name in core.data ? this.workflow(tx, name) : []));
+    return {
+      threads: (threads as Thread[]).filter(t => t.id === threadId),
+      messages: (messages as Message[]).filter(m => m.threadId === threadId),
+      attentions: (attentions as Attention[]).filter(a => a.threadId === threadId),
+      typing: core.data.typing, errors: core.data.errors,
+      ...(core.data.chatActivity ? { chatActivity: core.data.chatActivity } : {}),
+      ...(core.data.chatTools ? { chatTools: core.data.chatTools } : {}),
+    };
   }
   async view(tx: Tx, history: boolean): Promise<Ledger> {
     const core = await tx.doc(CoreDoc, this.root);

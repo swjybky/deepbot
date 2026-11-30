@@ -33,6 +33,12 @@ export const VOICE_MAX_MS = 60_000;
 /** Shorter than this is a tap, not speech: neither service is called. */
 export const VOICE_MIN_MS = 600;
 export const VOICE_TIMEOUT_MS = 30_000;
+/** Sliding up by at least this many points while holding enters the cancel zone. */
+export const VOICE_CANCEL_SLIDE_PT = 64;
+
+export function isVoiceCancelSlide(startY: number, currentY: number): boolean {
+  return Number.isFinite(startY) && Number.isFinite(currentY) && startY - currentY >= VOICE_CANCEL_SLIDE_PT;
+}
 
 const defaults = (id: VoiceProvider): ProviderSettings => ({ apiKey: "", model: providerInfo(id).models[0]!, endpoint: providerInfo(id).endpoints[0]!.url });
 export const defaultVoiceConfig = (): VoiceConfig => ({

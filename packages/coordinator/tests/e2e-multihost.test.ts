@@ -9,6 +9,8 @@ import { deflateSync } from "node:zlib";
 import { CoordinatorServer } from "../src/server.ts";
 import { DeepBotApp } from "../../agent/src/runtime/app.ts";
 import type { AgentMessage } from "../../agent/src/protocol.ts";
+import type { ControlPacket } from "../../agent/src/multihost/types.ts";
+import { changed } from "../../agent/src/work/ledger.ts";
 import { createDeterministicTestModels } from "../../agent/test/multihost-models.ts";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -69,6 +71,79 @@ function makeSolidPng(width: number, height: number, rgb: [number, number, numbe
     pngChunk("IEND", Buffer.alloc(0)),
   ]);
 }
+
+test("desktop Alpha/Beta caching and real relay reconnect never emit an empty Alpha snapshot", async t => {
+  const root = mkdtempSync(join(tmpdir(), "deepbot-e2e-sync-"));
+  const coord = new CoordinatorServer({ dbPath: ":memory:", host: "127.0.0.1", port: 0 });
+  const apps: DeepBotApp[] = [], snapshots: Extract<AgentMessage, { type: "snapshot" }>[] = [];
+  t.after(async () => {
+    for (const app of apps) await app.close();
+    await coord.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const { baseUrl: coordinatorUrl } = await coord.start();
+  const email = "sync@example.test", password = "synthetic-only";
+  coord.auth.provisionAccount(email, password);
+  const open = async (name: string) => {
+    const env = { DEEPBOT_HOST_GUARD_DIR: join(root, "guard-" + name) };
+    const app = await DeepBotApp.open({ dataDir: join(root, name), models: createDeterministicTestModels(name).models,
+      provider: "test", modelId: "test-model", hostGuardEnv: env, multihost: { env },
+      emit: e => { if (name === "viewer" && e.type === "snapshot") snapshots.push(e); } });
+    apps.push(app);
+    return app;
+  };
+  const owner = await open("owner");
+  for (const id of ["alpha", "beta"]) await owner.command({ type: "bot.upsert", requestId: "seed-" + id, bot: { id, name: id } });
+  await owner.mutate(l => {
+    for (const [id, count] of [["alpha", 61], ["beta", 24]] as const) for (let i = 1; i <= count; ++i) {
+      l.data.messages.push({ id: `${id}-${i}`, threadId: `dm:${id}`, kind: "text", author: { kind: "bot", id }, text: `Msg-${i}`, createdAt: i, requestId: `fixture:${id}-${i}` });
+    }
+    changed(l);
+  });
+  const viewer = await open("viewer");
+  for (const [app, requestId] of [[owner, "owner"], [viewer, "viewer"]] as const)
+    await app.command({ type: "account.login", requestId, coordinatorUrl, email, password, deviceLabel: requestId });
+  const host = owner.multihost.hostId;
+  await eventually(() => viewer.multihost["peerDirectoryProofs"].has(host), "viewer negotiates v1 directory");
+  const packets: { direction: "rx" | "tx"; kind: string; jsonBytes: number; mode?: string; msgCount?: number }[] = [];
+  const viewerRelay = viewer.multihost["relay"]!, ownerRelay = owner.multihost["relay"]!;
+  const count = (direction: "rx" | "tx", p: ControlPacket) => {
+    const history = p.kind === "command.res" && p.event?.type === "message.history.loaded" ? p.event : undefined;
+    packets.push({ direction, kind: p.kind, jsonBytes: Buffer.byteLength(JSON.stringify(p)),
+      ...(history?.mode ? { mode: history.mode, msgCount: history.mode === "unchanged" ? 0 : history.messages.length } : {}) });
+  };
+  for (const [relay, direction] of [[ownerRelay, "tx"], [viewerRelay, "rx"]] as const) {
+    const send = relay.sendControlPacket.bind(relay);
+    t.mock.method(relay, "sendControlPacket", (to: string, packet: ControlPacket, id?: string) => { count(direction, packet); return send(to, packet, id); });
+  }
+  const projected = (id: string) => snapshots.at(-1)?.snapshot.bots.find(b => b.homeHostId === host && b.name === id)?.threadId;
+  const alpha = projected("alpha"), beta = projected("beta");
+  assert.ok(alpha && beta);
+  const tailCount = (thread: string) => snapshots.at(-1)?.snapshot.messages.filter(m => m.threadId === thread).length;
+  await viewer.command({ type: "message.history", threadId: alpha, requestId: "alpha-open" });
+  await eventually(() => tailCount(alpha) === 10, "Alpha visible");
+  await viewer.command({ type: "message.history.close", threadId: alpha, requestId: "alpha-close" });
+  await viewer.command({ type: "message.history", threadId: beta, requestId: "beta-open" });
+  await eventually(() => tailCount(beta) === 10, "Beta visible");
+  assert.equal(tailCount(alpha), 10);
+  await viewer.command({ type: "message.history.close", threadId: beta, requestId: "beta-close" });
+  const switched = packets.length, snapshotsBefore = snapshots.length;
+  await viewer.command({ type: "message.history", threadId: alpha, requestId: "alpha-reopen" });
+  assert.ok(packets.slice(switched).some(p => p.mode === "unchanged" && p.msgCount === 0));
+  assert.equal(snapshots.length, snapshotsBefore, "unchanged re-entry does not re-project messages");
+
+  const reconnect = packets.length;
+  viewerRelay["controlWs"]!.close(1000, "isolated reconnect fixture");
+  await eventually(() => packets.slice(reconnect).some(p => p.kind === "directory.unchanged") &&
+    packets.slice(reconnect).some(p => p.mode === "unchanged"), "directory and followed window resume via unchanged");
+  await eventually(() => snapshots.at(-1)?.snapshot.account?.connected, "reconnect projected online");
+  const reconnectSnapshots = snapshots.slice(snapshotsBefore).map(e => ({
+    seq: e.seq, msgCount: e.snapshot.messages.filter(m => m.threadId === alpha).length,
+  }));
+  assert.ok(reconnectSnapshots.length > 0);
+  assert.ok(reconnectSnapshots.every(s => s.msgCount === 10), JSON.stringify(reconnectSnapshots));
+  t.diagnostic(JSON.stringify({ switched: packets.slice(switched, reconnect), reconnect: packets.slice(reconnect), reconnectSnapshots }));
+});
 
 test("E2E multi-machine closed loop: login, remote browse/pagination/image, single-host dispatch, right-click migration & reboot continuity", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "deepbot-e2e-full-"));

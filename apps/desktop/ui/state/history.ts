@@ -78,15 +78,33 @@ export function reconcileHistorySnapshot(
     }
     const prevLive = prevByThread.get(threadId) ?? [];
     const nextLive = nextByThread.get(threadId) ?? [];
+    const before = prev.bots.find(b => b.threadId === threadId), after = next.bots.find(b => b.threadId === threadId);
+    const remote = !!after?.homeHostId && after.homeHostId !== next.localHost?.hostId;
     const firstNextId = nextLive[0]?.id;
-    const overlapIdx = firstNextId !== undefined ? prevLive.findIndex((m) => m.id === firstNextId) : -1;
-    if (reconnected && page && page.olderMessages.length > 0 && overlapIdx < 0 && prevLive.length > 0) {
-      // Offline messages shifted the entire live window forward; reset paged older slice so no gap hides.
+    const overlapIdx = firstNextId !== undefined ? prevLive.findIndex(m => m.id === firstNextId) : -1;
+    const intersects = overlapIdx >= 0 || nextLive.some(m => prevLive.some(old => old.id === m.id));
+    if (page && ((remote && before && (before.homeHostId !== after.homeHostId || before.ownerEpoch !== after.ownerEpoch)) ||
+        ((reconnected || remote) && page.olderMessages.length > 0 && !intersects && prevLive.length > 0))) {
+      // A different owner or a disjoint recent window cannot prove the older slice is contiguous.
       delete updated[threadId];
+      scrolledUpThreads.delete(threadId);
       changed = true;
       continue;
     }
-    if (!reconnected && overlapIdx > 0 && (page?.olderMessages.length || scrolledUpThreads.has(threadId))) {
+    if (remote && page?.olderMessages.length && intersects && overlapIdx < 0 && firstNextId) {
+      // A rollback can move the recent window into formerly paged rows. It now owns the
+      // intersecting rows and anything after them, so do not retain a rolled-back suffix.
+      const boundary = page.olderMessages.findIndex(m => m.id === firstNextId);
+      const liveStart = nextLive[0]!;
+      const retained = boundary >= 0 ? page.olderMessages.slice(0, boundary)
+        : page.olderMessages.filter(m => m.createdAt < liveStart.createdAt);
+      if (retained.length !== page.olderMessages.length) {
+        updated[threadId] = retained.length ? { ...page, olderMessages: retained }
+          : { ...page, olderMessages: [], hasMore: Boolean(next.threadHistory?.[threadId]?.hasMore), nextCursor: firstNextId };
+        changed = true;
+      }
+    }
+    if ((!reconnected || remote) && overlapIdx > 0 && (page?.olderMessages.length || scrolledUpThreads.has(threadId))) {
       const rolledOff = prevLive.slice(0, overlapIdx);
       if (page) {
         const knownIds = new Set(page.olderMessages.map((m) => m.id));
@@ -141,7 +159,8 @@ let generationCounter = 0;
 
 export async function loadRecentRemoteHistory(threadId: string) {
   const generation = ++generationCounter;
-  threadPages.set({ ...threadPages(), [threadId]: { olderMessages: [], hasMore: false, loading: true, error: undefined, generation, initialized: false } });
+  const cached = threadPages()[threadId] ?? { olderMessages: [], hasMore: false, initialized: false };
+  threadPages.set({ ...threadPages(), [threadId]: { ...cached, loading: true, error: undefined, generation } });
   try {
     await readMessageHistory(threadId, undefined, REMOTE_HISTORY_PAGE_SIZE);
     const page = threadPages()[threadId];

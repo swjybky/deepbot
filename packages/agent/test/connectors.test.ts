@@ -19,7 +19,8 @@ import { remoteT3Endpoint } from "../src/connectors/t3-pairing.ts";
 import { remoteT3Candidate, remoteT3Connector } from "../src/connectors/t3-remote.ts";
 import { McpToolConnector } from "../src/connectors/mcp-tools.ts";
 import { readConnectorsConfig } from "../src/connectors/config.ts";
-import type { DispatchPort } from "../src/connectors/port.ts";
+import { briefText, type DispatchPort } from "../src/connectors/port.ts";
+import { formatBriefPrompt } from "../src/bot/self.ts";
 import { DurableRecords } from "../src/connectors/support.ts";
 import type { Brief, Report, SessionRef } from "../src/protocol.ts";
 import { startT3Fixture } from "./fixtures/t3-mcp.mjs";
@@ -844,4 +845,111 @@ test("T3 connector falls back gracefully when t3_thread_wait is unavailable on o
   fixture.finishDelegatedRun(threadId, run1, { status: "completed", assistantText: "旧服务单轮完成" });
   assert.equal((await waitReport(connector, ref, "ready")).text, "旧服务单轮完成");
   assert.equal(await connector.isSettled(ref), true);
+});
+
+test("briefText and T3 remote dispatch send concise new/reopen/legacy bodies without user text, instructions, or metadata", async t => {
+  const { directory, brief } = setup("整理接口返回");
+  const legacyBrief: Brief = {
+    ...brief,
+    botName: "小器",
+    scope: directory,
+    instructions: "负责人聊天人设：必须先复述",
+    context: JSON.stringify({
+      messages: [{ id: "m1", author: "person", text: "用户原话不应该出现在派单正文里" }],
+      background: "已确认只保留公开字段",
+      memory: [{ id: "mem1", text: "长期记忆不应该出现在派单正文里" }],
+      handoff: {
+        progress: "T3 Code 运行 run-1 的完成汇报；尚需 Bot 验收",
+        reports: [{ id: "r1", kind: "ready", text: "历史汇报不应该出现" }],
+        artifacts: [
+          { id: "a0", workId: "work1", name: "占位", text: "T3 Code 运行 run-1 的完成汇报；尚需 Bot 验收" },
+          { id: "a1", workId: "work1", name: "result.txt", path: "/tmp/result.txt" },
+        ],
+        instruction: "交接附加话术不应该出现",
+      },
+    }),
+  };
+  const legacyFormatted = briefText("assignment:legacy:1", legacyBrief);
+  assert.equal(
+    legacyFormatted,
+    "Bot：小器\n\n目标：整理接口返回\n\n验收标准：\n- 有实际结果\n\n背景：已确认只保留公开字段\n\n上一次产物：\n- /tmp/result.txt",
+  );
+  assert.equal(formatBriefPrompt(legacyBrief, true), legacyFormatted);
+
+  const remoteRoot = "/isolated/remote-proj";
+  const fixture = await startT3Fixture({
+    root: remoteRoot,
+    projects: [{ id: "p-remote", workspaceRoot: remoteRoot }],
+  });
+  t.after(() => fixture.close());
+  const config = await remoteT3Candidate({
+    type: "connector.t3.save", requestId: "remote-body", name: "远端 T3",
+    url: fixture.url, token: "secret", runtimeMode: "full-access",
+  }, "remote-body", [], [], AbortSignal.timeout(5000));
+  const remote = remoteT3Connector(directory, config);
+  t.after(() => remote.close());
+
+  await remote.start({
+    assignmentId: "remote-new",
+    brief: {
+      ...brief,
+      botName: "小器",
+      cwd: "/local/should-not-leak",
+      scope: "",
+      instructions: "聊天人设禁止透传",
+      t3ProjectId: "p-remote",
+      context: "",
+      dispatch: { kind: "new" },
+    },
+  });
+  assert.equal(
+    fixture.state.launchRequests[0]?.message,
+    "Bot：小器\n\n目标：整理接口返回\n\n验收标准：\n- 有实际结果",
+  );
+
+  await remote.start({
+    assignmentId: "remote-reopen",
+    brief: {
+      ...brief,
+      botName: "小器",
+      goal: "只做最终标题调整",
+      criteria: ["旧验收标准不应发"],
+      scope: "旧范围不应发",
+      instructions: "聊天人设禁止透传",
+      t3ProjectId: "p-remote",
+      context: "旧上下文不应发",
+      dispatch: {
+        kind: "reopen",
+        goal: "只做最终标题调整",
+        artifacts: [
+          { name: "v1.md", path: "/isolated/remote-proj/v1.md" },
+          { name: "v2.md", path: "/isolated/remote-proj/v2.md" },
+        ],
+      },
+    },
+  });
+  assert.equal(fixture.state.launchRequests[1]?.title, "[小器] 只做最终标题调整");
+  assert.equal(
+    fixture.state.launchRequests[1]?.message,
+    "Bot：小器\n\n目标：只做最终标题调整\n\n上一次产物：\n- /isolated/remote-proj/v2.md",
+  );
+  assert.equal(fixture.state.launchRequests[1]?.message.includes("v1.md"), false);
+
+  const reopenNoArt: Brief = {
+    ...brief,
+    botName: "小器",
+    dispatch: { kind: "reopen", goal: "无产物重开" },
+  };
+  assert.equal(briefText("assignment:reopen:none", reopenNoArt), "Bot：小器\n\n目标：无产物重开");
+  assert.equal(formatBriefPrompt(reopenNoArt, true), "Bot：小器\n\n目标：无产物重开");
+  const reopenPlaceholderOnly: Brief = {
+    ...brief,
+    botName: "小器",
+    dispatch: {
+      kind: "reopen",
+      goal: "占位过滤重开",
+      artifacts: [{ name: "占位", text: "T3 Code 运行 run-9 的完成汇报；尚需 Bot 验收" }],
+    },
+  };
+  assert.equal(briefText("assignment:reopen:placeholder", reopenPlaceholderOnly), "Bot：小器\n\n目标：占位过滤重开");
 });

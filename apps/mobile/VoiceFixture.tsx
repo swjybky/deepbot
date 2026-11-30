@@ -1,5 +1,5 @@
-// Headless fixture for the chat's voice input (voice.test.tsx): two Bots' drafts, the real recognizer controller,
-// and buttons that play the user. The Android host's recorder and the cloud service are the test's stubs.
+// Headless fixture for the chat's hold-to-talk voice input (voice.test.tsx): two Bots' drafts, the real
+// recognizer controller, and a responder mic pad that tests press, hold, slide-to-cancel, release and terminate.
 import { mount, signal, Text, View } from "nsh";
 import { Pressable } from "../desktop/ui/components/Pressable";
 import { ChatDraft } from "./ui/drafts.ts";
@@ -31,11 +31,30 @@ function Composer() {
     error: message => notices.set([...notices(), "error:" + message]),
     info: message => notices.set([...notices(), "info:" + message]),
   });
+  const busy = () => v.phase() !== "idle";
   return <View class="gap-1">
     <Text testID="phase" class="text-body text-foreground">{"phase:" + v.phase()}</Text>
+    <Text testID="holding" class="text-body text-foreground">{"holding:" + String(v.holding())}</Text>
+    <Text testID="cancelling" class="text-body text-foreground">{"cancelling:" + String(v.cancelling())}</Text>
     <Text testID="levels" class="text-body text-foreground">{"levels:" + v.levels().slice(-2).join(",")}</Text>
-    <Pressable testID="start" accessibilityLabel="start" onPress={() => { void v.start(); }}><Text class="text-body text-foreground">start</Text></Pressable>
-    <Pressable testID="finish" accessibilityLabel="finish" onPress={() => { void v.finish(); }}><Text class="text-body text-foreground">finish</Text></Pressable>
+    <View
+      testID="mic-pad"
+      accessibilityLabel="按住说话"
+      class="h-16 w-40 items-center justify-center rounded-full border border-input bg-card"
+      onStartShouldSetResponder={() => !busy()}
+      onResponderTerminationRequest={() => false}
+      onResponderGrant={e => { void v.holdStart(e.pageY); return true; }}
+      onResponderMove={e => v.holdMove(e.pageY)}
+      onResponderRelease={() => v.holdRelease()}
+      onResponderTerminate={() => v.holdTerminate()}
+    >
+      <Text class="text-body text-foreground">mic-pad</Text>
+    </View>
+    <Pressable testID="release" accessibilityLabel="release" onPress={() => v.holdRelease()}><Text class="text-body text-foreground">release</Text></Pressable>
+    <Pressable testID="terminate" accessibilityLabel="terminate" onPress={() => v.holdTerminate()}><Text class="text-body text-foreground">terminate</Text></Pressable>
+    <Pressable testID="tap-while-starting" accessibilityLabel="tap-while-starting" onPress={() => { void v.holdStart(200); v.holdRelease(); }}><Text class="text-body text-foreground">tap-while-starting</Text></Pressable>
+    <Pressable testID="slide-while-starting" accessibilityLabel="slide-while-starting" onPress={() => { void v.holdStart(200); v.holdMove(100); v.holdRelease(); }}><Text class="text-body text-foreground">slide-while-starting</Text></Pressable>
+    <Pressable testID="terminate-while-starting" accessibilityLabel="terminate-while-starting" onPress={() => { void v.holdStart(200); v.holdTerminate(); }}><Text class="text-body text-foreground">terminate-while-starting</Text></Pressable>
     <Pressable testID="cancel" accessibilityLabel="cancel" onPress={() => v.cancel("已取消")}><Text class="text-body text-foreground">cancel</Text></Pressable>
   </View>;
 }
@@ -43,6 +62,7 @@ function Composer() {
 function Harness() {
   const button = (id: string, press: () => void) => <Pressable testID={id} accessibilityLabel={id} onPress={press}><Text class="text-body text-foreground">{id}</Text></Pressable>;
   return <View class="flex-1 gap-1 p-4">
+    <View class="h-24" />
     <If when={mounted()}><Composer/></If>
     {button("direct-xiaomi", () => configure("xiaomi", "direct"))}
     {button("confirm-aliyun", () => configure("aliyun", "confirm"))}

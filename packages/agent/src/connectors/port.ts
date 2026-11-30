@@ -1,4 +1,5 @@
-import type { Brief, ConnectorStatus, DispatchCapabilities, RemoteAnswers, Report, SessionRef } from "../protocol.ts";
+import type { Brief, BriefArtifact, ConnectorStatus, DispatchCapabilities, RemoteAnswers, Report, SessionRef } from "../protocol.ts";
+import { isArray, isRecord } from "../wire-values.ts";
 
 /**
  * Who can take dispatched work: the Bot's own background worker ("self"), or a dispatch connector
@@ -39,16 +40,107 @@ export class UnsupportedCancellationError extends Error {
   constructor(message: string) { super(message); this.name = "UnsupportedCancellationError"; }
 }
 
-export function briefText(assignmentId: string, brief: Brief): string {
-  return [
-    `[DeepBot assignment:${assignmentId}] 由 Bot「${brief.botName}」派出`,
-    `目标：${brief.goal}`,
-    `验收标准：\n${brief.criteria.map((value) => `- ${value}`).join("\n")}`,
-    `范围与禁区：${brief.scope}`,
-    `工作目录：${brief.cwd}`,
-    `负责人指令：${brief.instructions}`,
-    `上下文与交接：${brief.context}`,
-    `权限约束：${JSON.stringify(brief.permissions)}；连接的目录：${JSON.stringify(brief.connectedFolders)}`,
-    "不要扩大任务范围。发布、发送、删除和超出连接目录的操作必须遵守上述权限。汇报完成时提供实际证据、改动路径、测试结果或产物；自称完成不等于已验收。",
-  ].join("\n\n");
+const T3_READY_PLACEHOLDER = /^T3 Code 运行 .+ 的完成汇报；尚需 Bot 验收$/;
+
+/** Whether text is the synthetic placeholder attached to T3 completion reports rather than a real artifact. */
+export function isT3ReadyPlaceholderText(text: string): boolean {
+  return T3_READY_PLACEHOLDER.test(text.trim());
+}
+
+function formatArtifactLine(artifact: { path?: unknown; url?: unknown; text?: unknown }): string | undefined {
+  const path = typeof artifact.path === "string" ? artifact.path.trim() : "";
+  if (path) return `- ${path}`;
+  const url = typeof artifact.url === "string" ? artifact.url.trim() : "";
+  if (url) return `- ${url}`;
+  const text = typeof artifact.text === "string" ? artifact.text.trim() : "";
+  if (text && !isT3ReadyPlaceholderText(text)) return `- ${text}`;
+  return undefined;
+}
+
+function legacyContextParts(rawContext: string): { background?: string; artifacts: BriefArtifact[] } {
+  const trimmed = rawContext.trim();
+  if (!trimmed) return { artifacts: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { background: trimmed, artifacts: [] };
+  }
+  if (!isRecord(parsed)) return { background: trimmed, artifacts: [] };
+  const background = typeof parsed.background === "string" && parsed.background.trim()
+    ? parsed.background.trim()
+    : undefined;
+  const artifacts: BriefArtifact[] = [];
+  if (isRecord(parsed.handoff) && isArray(parsed.handoff.artifacts)) {
+    for (const item of parsed.handoff.artifacts) {
+      if (!isRecord(item) || item.fromReport === true) continue;
+      const name = typeof item.name === "string" ? item.name : "";
+      const path = typeof item.path === "string" ? item.path : undefined;
+      const url = typeof item.url === "string" ? item.url : undefined;
+      const text = typeof item.text === "string" ? item.text : undefined;
+      if (!path && text && isT3ReadyPlaceholderText(text)) continue;
+      if (path || url || text?.trim()) {
+        artifacts.push({
+          name,
+          ...(path ? { path } : {}),
+          ...(url ? { url } : {}),
+          ...(text ? { text } : {}),
+        });
+      }
+    }
+  }
+  return { ...(background ? { background } : {}), artifacts };
+}
+
+/** Format the concise dispatch body shared by all executors (new, reopen, and handoff). */
+export function formatDispatchBrief(brief: Brief): string {
+  const sections: string[] = [];
+  const botName = brief.botName.trim();
+  if (botName) sections.push(`Bot：${botName}`);
+
+  if (brief.dispatch?.kind === "reopen") {
+    const goal = brief.dispatch.goal.trim() || brief.goal.trim();
+    if (goal) sections.push(`目标：${goal}`);
+    const latestArtifact = (brief.dispatch.artifacts ?? [])
+      .map(formatArtifactLine)
+      .filter((line): line is string => Boolean(line))
+      .at(-1);
+    if (latestArtifact) {
+      sections.push(`上一次产物：\n${latestArtifact}`);
+    }
+    return sections.join("\n\n");
+  }
+
+  const goal = brief.goal.trim();
+  if (goal) sections.push(`目标：${goal}`);
+
+  const criteria = brief.criteria.map((value) => value.trim()).filter(Boolean);
+  if (criteria.length) {
+    sections.push(`验收标准：\n${criteria.map((value) => `- ${value}`).join("\n")}`);
+  }
+
+  const rawScope = brief.dispatch
+    ? (brief.dispatch.scope?.trim() ?? "")
+    : (brief.scope.trim() && brief.scope.trim() !== brief.cwd.trim() ? brief.scope.trim() : "");
+  if (rawScope) sections.push(`范围：${rawScope}`);
+
+  const legacy = brief.dispatch ? undefined : legacyContextParts(brief.context);
+  const context = brief.dispatch ? (brief.dispatch.context?.trim() ?? "") : (legacy?.background ?? "");
+  if (context) sections.push(`背景：${context}`);
+
+  const rawArtifacts = brief.dispatch?.kind === "handoff"
+    ? (brief.dispatch.artifacts ?? [])
+    : (legacy?.artifacts ?? []);
+  const artifactLines = rawArtifacts
+    .map(formatArtifactLine)
+    .filter((line): line is string => Boolean(line));
+  if (artifactLines.length) {
+    sections.push(`上一次产物：\n${artifactLines.join("\n")}`);
+  }
+
+  return sections.join("\n\n");
+}
+
+export function briefText(_assignmentId: string, brief: Brief): string {
+  return formatDispatchBrief(brief);
 }

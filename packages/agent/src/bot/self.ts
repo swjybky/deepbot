@@ -3,57 +3,15 @@ import {
   type LiveState,
   type EntryId,
 } from "@earendil-works/pi-durable";
-import type { DispatchPort } from "../connectors/port.ts";
+import { formatDispatchBrief, type DispatchPort } from "../connectors/port.ts";
 import type { Brief, DispatchCapabilities, Report, SessionRef } from "../protocol.ts";
 import type { DeepBotApp } from "../runtime/app.ts";
 import { ctx, textOf } from "../runtime/conversation-values.ts";
 import { changed, isCurrentAssignment } from "../work/ledger.ts";
 
-type BriefContext = {
-  messages?: { id: string; author?: string; text: string }[];
-  background?: string;
-  memory?: { id: string; text: string }[];
-  handoff?: unknown;
-};
-
-/** Format a structured, un-escaped assignment prompt without duplicating system instructions. */
-export function formatBriefPrompt(brief: Brief, reused = false): string {
-  const header = reused
-    ? "执行派工，在当前会话上继续完成后续要求并验证（先核对相关文件最新状态，完成后登记新增或变更产物）："
-    : "执行派工，直到目标全部完成并验证，若缺信息按工具提问：";
-  const lines = [
-    header,
-    `目标：${brief.goal}`,
-    `验收标准：\n${brief.criteria.map((c, i) => `${i + 1}. ${c}`).join("\n")}`,
-    `工作目录：${brief.cwd}`,
-    `范围：${brief.scope}`,
-    `权限：files=${brief.permissions.files}，browser=${brief.permissions.browser}，confirmPublish=${brief.permissions.confirmPublish}，deleteFiles=${brief.permissions.deleteFiles}`,
-  ];
-  if (brief.connectedFolders.length) {
-    lines.push(`已连接文件夹：${brief.connectedFolders.join("、")}`);
-  }
-  let parsed: BriefContext | undefined;
-  try {
-    const raw = JSON.parse(brief.context) as unknown;
-    if (raw && typeof raw === "object") parsed = raw as BriefContext;
-  } catch {
-    if (brief.context.trim()) lines.push(`附加上下文：\n${brief.context}`);
-  }
-  if (parsed?.background?.trim()) {
-    lines.push(`前序讨论背景：\n${parsed.background.trim()}`);
-  }
-  if (parsed?.messages?.length) {
-    lines.push(
-      `关联对话消息：\n${parsed.messages.map((m) => `- ${m.author === "bot" ? "[Bot] " : m.author === "person" ? "[用户] " : ""}${m.text}`).join("\n")}`,
-    );
-  }
-  if (parsed?.memory?.length) {
-    lines.push(`长期记忆：\n${parsed.memory.map((m) => `- ${m.text}`).join("\n")}`);
-  }
-  if (parsed?.handoff) {
-    lines.push(`前序交接记录：\n${JSON.stringify(parsed.handoff, null, 2)}`);
-  }
-  return lines.join("\n\n");
+/** Format a concise, un-escaped assignment prompt matching the shared dispatch body contract. */
+export function formatBriefPrompt(brief: Brief, _reused = false): string {
+  return formatDispatchBrief(brief);
 }
 
 /** Summarize Pi Durable's live run state into a compact progress line for the activity panel. */

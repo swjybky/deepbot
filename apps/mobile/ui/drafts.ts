@@ -14,9 +14,16 @@ export class ChatDraft {
   readonly ready = signal(false);
   readonly importing = signal(false);
   private edits = Promise.resolve();
-  constructor(readonly key: string, private report: (error: unknown) => void) {}
+  private opening?: Promise<void>;
+  readonly key: string;
+  private readonly report: (error: unknown) => void;
+  constructor(key: string, report: (error: unknown) => void) { this.key = key; this.report = report; }
 
-  async open(pending?: DraftContent) {
+  open(pending?: DraftContent) {
+    if (this.ready()) return Promise.resolve();
+    return this.opening ??= this.load(pending).finally(() => { this.opening = undefined; });
+  }
+  private async load(pending?: DraftContent) {
     try {
       const value = pending ?? await readDraft(this.key);
       batch(() => {

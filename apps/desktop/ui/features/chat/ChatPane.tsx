@@ -25,13 +25,26 @@ export function ChatPane() {
     const host = runtime().bots.find(b => b.id === bot.id)?.homeHostId;
     return hydrated() && connected() && bot.ownershipStatus === "remote_online" && !runtime().hosts?.find(h => h.hostId === host)?.snapshotPending ? bot.threadId ?? "" : "";
   });
-  let openedThread = "";
+  const chosenRemote = computed(() => {
+    const bot = currentBot();
+    const entry = bot.isRemote ? runtime().bots.find(b => b.id === bot.id) : undefined;
+    return entry ? JSON.stringify([entry.homeHostId, entry.threadId, entry.ownerEpoch]) : "";
+  });
+  let openedThread = "", openedKey = "", requested = false;
   effect(() => {
-    const thread = remoteThread();
-    if (thread === openedThread) return;
-    if (openedThread && connected()) command({ type: "message.history.close", threadId: openedThread });
-    openedThread = thread;
-    if (thread) untracked(() => { void loadRecentRemoteHistory(thread); });
+    const key = chosenRemote(), localReady = connected(), thread = remoteThread();
+    if (key !== openedKey) {
+      if (openedThread && localReady) command({ type: "message.history.close", threadId: openedThread });
+      openedKey = key;
+      openedThread = key ? currentBot().threadId ?? "" : "";
+      requested = false;
+    }
+    // Relay availability is not navigation; the sidecar resumes the selected watch on directory sync.
+    if (!localReady) requested = false;
+    if (thread && !requested) {
+      requested = true;
+      untracked(() => { void loadRecentRemoteHistory(thread); });
+    }
   });
   const showLoadMore = computed(() => hydrated() && (!currentBot().isRemote || !!remoteThread()) && (history().hasMore || !!history().error));
   const historyLoading = computed(() => history().loading);

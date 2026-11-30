@@ -3,6 +3,8 @@ package app.deepbot.mobile;
 import android.app.Activity;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.Editable;
@@ -24,6 +26,11 @@ public final class MainActivity extends Activity {
     private NshView view;
     private PreviewFiles previews;
     private VoiceRecorder voice;
+    private ConnectivityManager connectivity;
+    private final ConnectivityManager.NetworkCallback networkChanges = new ConnectivityManager.NetworkCallback() {
+        @Override public void onAvailable(Network network) { networkChanged(); }
+        @Override public void onLost(Network network) { networkChanged(); }
+    };
     private final ExecutorService storage = Executors.newSingleThreadExecutor();
 
     @Override public void onCreate(Bundle saved) {
@@ -70,6 +77,14 @@ public final class MainActivity extends Activity {
             reply.resolve(true);
         });
         view.loadAssetBundle("nsh");
+        connectivity = getSystemService(ConnectivityManager.class);
+        if (connectivity != null) connectivity.registerDefaultNetworkCallback(networkChanges);
+    }
+
+    private void networkChanged() {
+        runOnUiThread(() -> {
+            if (!isDestroyed() && connectivity != null && view != null) view.send("network.changed", null);
+        });
     }
 
     @Override public void onConfigurationChanged(Configuration newConfig) {
@@ -126,6 +141,10 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() { super.onResume(); if (previews != null) previews.foreground(true); }
     @Override public void onBackPressed() { if (view != null && view.handleBack()) return; super.onBackPressed(); }
     @Override protected void onDestroy() {
+        if (connectivity != null) {
+            connectivity.unregisterNetworkCallback(networkChanges);
+            connectivity = null;
+        }
         if (voice != null) voice.onDestroy();
         if (previews != null) previews.foreground(false);
         if (view != null) view.destroy();

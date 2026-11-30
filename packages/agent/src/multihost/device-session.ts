@@ -1,13 +1,16 @@
 import type { AccountCredentials, HostIdentity } from "./types.ts";
 
+export function isLoopbackHost(hostname: string) {
+  return hostname === "localhost" || hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(hostname);
+}
+
 export function validateCoordinatorUrl(raw: string): string {
   if (!raw.trim()) throw new Error("请输入协调服务地址");
   let url: URL;
   try { url = new URL(raw.trim()); } catch { throw new Error("协调服务地址无效"); }
   if (url.username || url.password) throw new Error("协调服务地址不能包含内嵌凭据");
   // URL canonicalizes IPv4 before hostname is read.
-  const loopback = url.hostname === "localhost" || url.hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(url.hostname);
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) throw new Error("协调服务仅允许 HTTPS（本机回环地址可使用 HTTP）");
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopbackHost(url.hostname))) throw new Error("协调服务仅允许 HTTPS（本机回环地址可使用 HTTP）");
   return url.origin + url.pathname.replace(/\/+$/, "");
 }
 

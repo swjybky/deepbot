@@ -1,10 +1,11 @@
 import { CONTROL_FRAME_BYTES, ControlChunks, ReplayGuard, controlFrame, splitControl } from "../../../packages/agent/src/multihost/control-wire.ts";
-import { relayEndpoint, type CoordinatorPost } from "../../../packages/agent/src/multihost/device-session.ts";
+import { isLoopbackHost, relayEndpoint, type CoordinatorPost } from "../../../packages/agent/src/multihost/device-session.ts";
 import type { BotLeaseInfo, ControlPacket, DeviceDirectoryEntry } from "../../../packages/agent/src/multihost/types.ts";
 import type { PreviewRef, PreviewUpdate } from "../../../packages/agent/src/preview.ts";
 import { PreviewReceiver, type PreviewSinkFactory } from "../../../packages/agent/src/multihost/preview-receiver.ts";
 import { ImageRelay } from "./image-relay.ts";
 import { open, seal, type Session } from "./crypto.ts";
+import { LOOPBACK_PROBE_MS, RECONNECT_BASE_MS, RECONNECT_CAP_MS, REMOTE_PROBE_MS } from "./sync-config.ts";
 
 class CoordinatorError extends Error {
   code: string;
@@ -49,7 +50,9 @@ export class DeviceRelay {
   private generation = 0;
   private retry?: ReturnType<typeof setTimeout>;
   private heartbeat?: ReturnType<typeof setInterval>;
-  private delay = 350;
+  private delay = RECONNECT_BASE_MS;
+  private probeSerial = 0;
+  private pendingProbe?: { ts: number; result: Promise<boolean>; finish: (alive: boolean) => void };
   private active = false;
   private outbound: Promise<void> = Promise.resolve();
 
@@ -77,10 +80,41 @@ export class DeviceRelay {
     this.active = true;
     void this.connect(++this.generation);
   }
+  resetBackoff() {
+    this.delay = RECONNECT_BASE_MS;
+    if (this.active && this.retry !== undefined) {
+      clearTimeout(this.retry);
+      this.retry = undefined;
+      void this.connect(this.generation);
+    }
+  }
+  probe(): Promise<boolean> {
+    if (this.pendingProbe) return this.pendingProbe.result;
+    const ws = this.socket;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.resolve(false);
+    // Negative timestamps don't collide with periodic heartbeats. The relay echoes the value.
+    const ts = --this.probeSerial;
+    const wait = isLoopbackHost(new URL(this.session.credentials.coordinatorUrl).hostname) ? LOOPBACK_PROBE_MS : REMOTE_PROBE_MS;
+    let resolve!: (alive: boolean) => void;
+    const result = new Promise<boolean>(done => { resolve = done; });
+    const timeout = setTimeout(() => {
+      this.pendingProbe?.finish(false);
+      if (ws === this.socket) ws.close();
+    }, wait);
+    this.pendingProbe = { ts, result, finish: alive => {
+      clearTimeout(timeout);
+      this.pendingProbe = undefined;
+      resolve(alive);
+    } };
+    try { ws.send(JSON.stringify({ type: "ping", ts })); }
+    catch { this.pendingProbe.finish(false); if (ws === this.socket) ws.close(); }
+    return result;
+  }
   stop() {
     this.active = false;
     ++this.generation;
     clearTimeout(this.retry);
+    this.retry = undefined;
     const ws = this.socket;
     this.socket = undefined;
     ws?.close();
@@ -88,6 +122,7 @@ export class DeviceRelay {
   }
   private reset(message: string) {
     clearInterval(this.heartbeat);
+    this.pendingProbe?.finish(false);
     this.peers.clear();
     this.mainPreview = undefined;
     this.images.close();
@@ -103,8 +138,8 @@ export class DeviceRelay {
       const next = ++this.generation;
       this.socket = undefined;
       this.reset(message);
-      this.retry = setTimeout(() => { void this.connect(next); }, this.delay);
-      this.delay = Math.min(8000, this.delay * 2);
+      this.retry = setTimeout(() => { this.retry = undefined; void this.connect(next); }, this.delay);
+      this.delay = Math.min(RECONNECT_CAP_MS, this.delay * 2);
     };
     const revoke = () => { if (current()) { this.stop(); this.handlers.revoked(); } };
     try {
@@ -116,9 +151,9 @@ export class DeviceRelay {
       ws.onopen = () => {
         clearTimeout(deadline);
         if (!current()) return;
-        this.delay = 350;
+        this.delay = RECONNECT_BASE_MS;
         this.heartbeat = setInterval(() => {
-          if (Date.now() - lastSeen > 45_000) ws.close();
+          if (!this.pendingProbe && Date.now() - lastSeen > 45_000) ws.close();
           else if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
         }, 15000);
       };
@@ -143,6 +178,10 @@ export class DeviceRelay {
 
   private async receive(raw: string, current: () => boolean) {
     const frame = JSON.parse(raw);
+    if (frame.type === "pong") {
+      if (this.pendingProbe?.ts === frame.ts) this.pendingProbe?.finish(true);
+      return;
+    }
     const c = this.session.credentials;
     if (frame.type === "directory.state" && Array.isArray(frame.devices) && Array.isArray(frame.leases)) {
       this.peers.clear();
@@ -194,7 +233,7 @@ export class DeviceRelay {
     }
     if (packet.kind === "image.meta" || packet.kind === "image.err") { this.images.control(peer.hostId, packet); return; }
     this.handlers.packet(peer.hostId, packet);
-    if (packet.kind !== "directory.page" && packet.kind !== "snapshot.sync.res" && packet.kind !== "command.res" && packet.kind !== "panel.res") return;
+    if (packet.kind !== "directory.page" && packet.kind !== "directory.unchanged" && packet.kind !== "snapshot.sync.res" && packet.kind !== "command.res" && packet.kind !== "panel.res") return;
     const waiter = this.waiters.get(packet.requestId);
     if (waiter?.peer === peer.hostId) {
       clearTimeout(waiter.timer);

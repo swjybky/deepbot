@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import {
-  CHAT_RECENT_WINDOW, REMOTE_HISTORY_PAGE_SIZE,
+  CHAT_RECENT_WINDOW, PEER_SYNC_VERSION, REMOTE_HISTORY_PAGE_SIZE, REMOTE_THREAD_CACHE_LIMIT, REMOTE_THREAD_CACHE_TTL_MS, isSyncDigest,
   type AgentMessage,
   type Attention,
   type Bot,
@@ -31,6 +31,7 @@ import { FilePreviews } from "./file-previews.ts";
 import { PanelHub } from "./panel.ts";
 import { panelResult } from "../wire.ts";
 import { RelayClient } from "./relay-client.ts";
+import { historyWindowDigest } from "./window-digest.ts";
 import type {
   AbortReceipt,
   AccountCredentials,
@@ -50,6 +51,10 @@ const DEFAULT_BOOT_VERIFY_TIMEOUT_MS = 4_500;
 const REMOTE_RPC_TIMEOUT_MS = 18_000;
 const STAGED_MAX_CHUNKS_PER_STREAM = 8_192;
 
+type ThreadDelta = Extract<EventPayload, { type: "thread.delta" }>;
+type ThreadHistoryRead = {
+  messages: Message[]; hasMore: boolean; nextCursor?: string; attentions?: Attention[]; seq: number; run?: ThreadRunState; runError?: string;
+};
 export type AppMultihostBridge = {
   readonly dataDir: string;
   readonly hostGuardEnv: NodeJS.ProcessEnv;
@@ -84,7 +89,9 @@ export type AppMultihostBridge = {
     threadId: string,
     beforeMessageId?: string,
     limit?: number,
-  ) => Promise<{ messages: Message[]; hasMore: boolean; nextCursor?: string; attentions?: Attention[]; seq: number; run?: ThreadRunState }>;
+  ) => Promise<ThreadHistoryRead>;
+  readLocalPeerHistory?: (threadId: string, beforeMessageId: string | undefined, limit: number,
+    authorize: (bot: Bot | undefined, seq: number) => void) => Promise<ThreadHistoryRead>;
   openPreview: (ref: PreviewRef, active: () => boolean, options?: { local?: boolean }) => Promise<PreviewReader>;
   readLocalArtifactPreview: (artifactId: string) => Promise<{ file: FilePreview; seq: number }>;
   readLocalMessageImage: (
@@ -220,16 +227,18 @@ export class MultiHostManager {
   private readonly peerSubscriptions = new Map<string, string>();
   private readonly outboundStreams = new Map<string, { requestId: string; ordinal: number }>();
   private readonly inboundOrdinals = new Map<string, number>();
-  private readonly pendingHistory = new Map<string, {
-    requestId: string;
-    messages: Map<string, { seq: number; message: Message }>;
-    attentions: Map<string, { seq: number; attention: Attention }>;
-  }>();
+  private readonly pendingHistory = new Map<string, { requestId: string; deltas: { seq: number; event: ThreadDelta }[] }>();
   private readonly recentRequests = new Map<string, string>();
   private readonly lastPeerDelta = new Map<string, number>();
   private readonly activePeerThreads = new Map<string, string>();
   private readonly directorySignatures = new Map<string, string>();
+  // Incoming viewers and outgoing owners negotiate independently.
+  private readonly syncViewers = new Set<string>();
+  private readonly peerDirectoryProofs = new Map<string, string>();
+  private readonly peerWindows = new Map<string, Map<string, PeerThreadWindow>>();
+  private readonly peerWindowSeq = new Map<string, number>();
   private prevLocalSnapshot: Snapshot | undefined;
+  private prevLocalSnapshotSeq = -1;
   private virtualSeqOffset = 0;
   private lastLocalSeq = 0;
   private closing = false;
@@ -392,6 +401,7 @@ export class MultiHostManager {
     this.syncedPeers.clear();
     this.panelPeers.clear();
     this.previewPeers.clear();
+    this.syncViewers.clear();
     this.filePreviews.clear();
     this.panels.forget();
     const session = this.credentials;
@@ -410,6 +420,7 @@ export class MultiHostManager {
           this.syncedPeers.clear();
           this.panelPeers.clear();
           this.previewPeers.clear();
+          this.syncViewers.clear();
           this.filePreviews.clear();
           this.panels.forget();
           this.peerSubscriptions.clear();
@@ -421,6 +432,8 @@ export class MultiHostManager {
         onRevoked: () => {
           this.updateDirectoryDevices([]);
           this.peerViews.clear();
+          this.peerDirectoryProofs.clear();
+          this.peerWindows.clear();
           this.lastAccountError = "当前设备凭证已被撤销，请重新登录";
           this.failPendingRpcForDisconnected(this.lastAccountError);
           this.emitMergedSnapshotNow();
@@ -482,6 +495,13 @@ export class MultiHostManager {
     for (const host of this.peerSubscriptions.keys()) if (!this.directoryDevices.some(d => d.hostId === host && d.online && !d.revokedAt)) this.peerSubscriptions.delete(host);
     const online = new Set(devices.filter(d => d.online && d.revokedAt === undefined).map(d => d.hostId));
     for (const hostId of this.previewPeers.keys()) if (!online.has(hostId)) this.previewPeers.delete(hostId);
+    for (const hostId of this.syncViewers) if (!online.has(hostId)) this.syncViewers.delete(hostId);
+    const authorized = new Set(this.directoryDevices.filter(d => d.revokedAt === undefined).map(d => d.hostId));
+    for (const hostId of this.peerDirectoryProofs.keys()) if (!authorized.has(hostId)) this.peerDirectoryProofs.delete(hostId);
+    for (const hostId of this.peerWindows.keys()) if (!authorized.has(hostId)) {
+      this.peerWindows.delete(hostId);
+      this.activePeerThreads.delete(hostId);
+    }
     for (const hostId of this.syncedPeers) if (!online.has(hostId)) {
       this.syncedPeers.delete(hostId);
       this.panelPeers.delete(hostId);
@@ -1047,20 +1067,19 @@ export class MultiHostManager {
   }
 
   private findBotIdForMessage(messageId: string): string | undefined {
-    for (const view of this.peerViews.values()) {
-      const msg = view.messages.find((m) => m.id === messageId);
-      if (msg) {
-        const bot = view.bots.find((b) => b.threadId === msg.threadId);
-        if (bot) return bot.id;
+    for (const [host, view] of this.peerViews) {
+      for (const window of this.prunePeerWindows(host, view)?.values() ?? []) {
+        if (window.messages.some(m => m.id === messageId)) return window.botId;
       }
     }
     return undefined;
   }
 
   private findBotIdForAttention(attentionId: string): string | undefined {
-    for (const view of this.peerViews.values()) {
-      const att = view.attentions.find((a) => a.id === attentionId);
-      if (att) return att.botId;
+    for (const [host, view] of this.peerViews) {
+      for (const window of this.prunePeerWindows(host, view)?.values() ?? []) {
+        if (window.attentions.some(a => a.id === attentionId)) return window.botId;
+      }
     }
     return undefined;
   }
@@ -1139,8 +1158,9 @@ export class MultiHostManager {
     if (cmd.type === "message.history.close") {
       for (const [host, thread] of this.activePeerThreads) {
         if (thread !== cmd.threadId) continue;
-        this.activePeerThreads.delete(host);
+        this.markPeerThreadIdle(host);
         this.recentRequests.delete(host);
+        this.pendingHistory.delete(host);
         if (this.isConnected && this.relay?.getDevice(host)?.online) this.relay.sendControlPacket(host, { kind: "thread.unwatch", threadId: ownerId(host, thread) });
       }
       this.bridge.emitRaw({ type: "ack", requestId: cmd.requestId, seq: this.currentSeq(this.lastLocalSeq) });
@@ -1183,6 +1203,9 @@ export class MultiHostManager {
         this.peerViews.clear();
         this.legacyWindows.clear();
         this.directorySignatures.clear();
+        this.peerDirectoryProofs.clear();
+        this.peerWindows.clear();
+        this.peerWindowSeq.clear();
         this.activePeerThreads.clear();
         this.peerSubscriptions.clear();
         this.lastAccountError = undefined;
@@ -1238,6 +1261,9 @@ export class MultiHostManager {
           this.relay = undefined;
         } else {
           this.peerViews.delete(cmd.hostId);
+          this.peerWindows.delete(cmd.hostId);
+          this.activePeerThreads.delete(cmd.hostId);
+          this.peerDirectoryProofs.delete(cmd.hostId);
           this.syncedPeers.delete(cmd.hostId);
           this.relay?.requestDirectorySync();
         }
@@ -1349,23 +1375,32 @@ export class MultiHostManager {
     }
 
     const botId = this.targetBotIdForCommand(cmd);
-    const bot = this.peerViews.get(targetHostId)?.bots.find(b => b.id === botId && this.isVisiblePeerBot(b, targetHostId));
-    if (!bot) throw new Error("远端 Bot 归属已变化，请重新连接");
+    const peerView = this.peerViews.get(targetHostId);
+    const bot = peerView?.bots.find(b => b.id === botId && this.isVisiblePeerBot(b, targetHostId));
+    if (!peerView || !bot) throw new Error("远端 Bot 归属已变化，请重新连接");
     let remoteCommand: HostMessage = cmd;
     const rawBotId = ownerId(targetHostId, bot.id);
     const rawThreadId = ownerId(targetHostId, bot.threadId);
+    let knownDigest: string | undefined;
     if (cmd.type === "message.history") {
-      remoteCommand = { ...cmd, threadId: rawThreadId, limit: Math.min(cmd.limit ?? REMOTE_HISTORY_PAGE_SIZE, REMOTE_HISTORY_PAGE_SIZE),
-        ...(cmd.beforeMessageId ? { beforeMessageId: ownerId(targetHostId, cmd.beforeMessageId) } : {}) };
+      if (!this.isPeerWindowCurrent(targetHostId, bot)) throw new Error("远端 Bot 归属已变化，请重新连接");
+      const limit = Math.min(cmd.limit ?? REMOTE_HISTORY_PAGE_SIZE, REMOTE_HISTORY_PAGE_SIZE);
+      const { known: _known, ...history } = cmd; // Only use a digest issued for our own cached window.
       if (!cmd.beforeMessageId) {
-        const view = this.peerViews.get(targetHostId)!;
-        if (this.activePeerThreads.get(targetHostId) !== bot.threadId) { view.messages = []; view.threadHistory = {}; }
+        if (this.activePeerThreads.get(targetHostId) !== bot.threadId) this.markPeerThreadIdle(targetHostId);
+        this.prunePeerWindows(targetHostId, peerView); // Check idle expiry before protecting the active thread.
         this.activePeerThreads.set(targetHostId, bot.threadId);
+        const proof = this.touchPeerWindow(targetHostId, bot).proof;
+        if (this.peerDirectoryProofs.has(targetHostId) && proof?.limit === limit) knownDigest = proof.digest;
         this.recentRequests.set(targetHostId, cmd.requestId);
         this.lastPeerDelta.delete(targetHostId);
+        this.peerWindowSeq.delete(targetHostId);
         this.inboundOrdinals.set(targetHostId, 0);
-        this.pendingHistory.set(targetHostId, { requestId: cmd.requestId, messages: new Map(), attentions: new Map() });
+        this.pendingHistory.set(targetHostId, { requestId: cmd.requestId, deltas: [] });
       }
+      remoteCommand = { ...history, threadId: rawThreadId, limit,
+        ...(cmd.beforeMessageId ? { beforeMessageId: ownerId(targetHostId, cmd.beforeMessageId) } : {}),
+        ...(knownDigest ? { known: { digest: knownDigest } } : {}) };
     } else if (cmd.type === "message.send" || cmd.type === "message.send-images") {
       if (cmd.threadId !== bot.threadId) throw new Error("消息与 Bot 会话不匹配");
       remoteCommand = { ...cmd, botId: rawBotId, threadId: rawThreadId, ...(cmd.replyTo ? { replyTo: ownerId(targetHostId, cmd.replyTo) } : {}) };
@@ -1383,59 +1418,142 @@ export class MultiHostManager {
       command: remoteCommand,
     };
     const legacy = this.legacyWindows.get(targetHostId);
-    const res = legacy ? this.readLegacyWindow(legacy, remoteCommand, reqId) : await this.sendRpc(targetHostId, reqId, packet, REMOTE_RPC_TIMEOUT_MS);
-    if (res.kind !== "command.res") {
-      throw new Error("远端返回了无效的控制响应");
-    }
-    if (!res.ok) {
-      throw new Error(res.error ?? "远端执行失败");
-    }
+    const res = await (async () => {
+      try {
+        const reply = legacy ? this.readLegacyWindow(legacy, remoteCommand, reqId) : await this.sendRpc(targetHostId, reqId, packet, REMOTE_RPC_TIMEOUT_MS);
+        if (reply.kind !== "command.res" || !reply.ok) throw new Error(reply.kind === "command.res" ? reply.error ?? "远端执行失败" : "远端返回了无效的控制响应");
+        return reply;
+      } catch (e) {
+        if (this.pendingHistory.get(targetHostId)?.requestId === cmd.requestId) {
+          this.pendingHistory.delete(targetHostId);
+          this.recentRequests.delete(targetHostId);
+        }
+        throw e;
+      }
+    })();
     const localSeq = this.bridge.readLocalSeq
       ? await this.bridge.readLocalSeq()
       : (await this.bridge.readLocalState()).seq;
     const emitSeq = this.nextEmitSeq(localSeq);
-    if (res.event?.type === "message.history.loaded" && cmd.type === "message.history") {
-      if (res.event.threadId !== rawThreadId || res.event.messages.some(m => m.threadId !== rawThreadId)) throw new Error("远端历史会话不匹配");
-      const messages = res.event.messages.slice(-REMOTE_HISTORY_PAGE_SIZE).map(m => peerMessage(targetHostId, bot, m));
-      const attentions = (res.event.attentions ?? []).map(a => peerAttention(targetHostId, bot, a));
-      const hasMore = res.event.hasMore || res.event.messages.length > messages.length;
-      const first = messages[0]?.id;
-      const page = { type: "message.history.loaded" as const, seq: emitSeq, requestId: cmd.requestId, threadId: bot.threadId,
-        messages, hasMore, ...(first ? { nextCursor: first } : {}), ...(attentions.length ? { attentions } : {}) };
-      if (!cmd.beforeMessageId && this.recentRequests.get(targetHostId) === cmd.requestId) {
+    if (cmd.type === "message.history") {
+      const event = res.event;
+      const latest = !cmd.beforeMessageId;
+      try {
+        if (event?.type !== "message.history.loaded" || event.threadId !== rawThreadId || event.requestId !== cmd.requestId ||
+          (event.mode !== "unchanged" && event.messages.some(m => m.threadId !== rawThreadId))) throw new Error("远端历史会话不匹配");
         const view = this.peerViews.get(targetHostId);
-        if (view?.bots.some(b => b.id === bot.id)) {
+        const current = view?.bots.find(b => b.id === bot.id && b.threadId === bot.threadId && b.ownerEpoch === bot.ownerEpoch && this.isPeerWindowCurrent(targetHostId, b));
+        if (!view || !current || (latest && this.recentRequests.get(targetHostId) !== cmd.requestId)) throw new Error("会话订阅已变更");
+        const cached = this.prunePeerWindows(targetHostId, view)?.get(bot.threadId);
+        const unchanged = event.mode === "unchanged";
+        if (unchanged && (!cached || !knownDigest || !latest || cached.proof?.digest !== knownDigest || knownDigest !== event.windowDigest)) {
+          throw new Error("远端没有返回可复用的会话");
+        }
+        const messages = unchanged ? [] : event.messages.slice(-REMOTE_HISTORY_PAGE_SIZE).map(m => peerMessage(targetHostId, bot, m));
+        const attentions = unchanged ? [] : (event.attentions ?? []).map(a => peerAttention(targetHostId, bot, a));
+        const hasMore = unchanged ? Boolean(cached?.threadHistory?.[bot.threadId]?.hasMore) : event.hasMore || event.messages.length > messages.length;
+        const first = messages[0]?.id;
+        if (latest) {
           const pending = this.pendingHistory.get(targetHostId);
-          const newer = pending?.requestId === cmd.requestId ? [...pending.messages.values()].filter(m => m.seq > res.seq).map(m => m.message) : [];
-          const newerAttentions = pending?.requestId === cmd.requestId ? [...pending.attentions.values()].filter(a => a.seq > res.seq).map(a => a.attention) : [];
           this.pendingHistory.delete(targetHostId);
-          const byId = new Map(messages.map(m => [m.id, m]));
-          for (const message of newer) byId.set(message.id, message);
-          view.messages = [...byId.values()].sort((a, b) => a.createdAt - b.createdAt).slice(-REMOTE_HISTORY_PAGE_SIZE);
-          const mergedAttentions = mergePeerAttentions(attentions, newerAttentions);
-          if (mergedAttentions.length) {
-            view.attentions = mergePeerAttentions(view.attentions, mergedAttentions);
-            page.attentions = mergedAttentions;
+          this.peerWindowSeq.set(targetHostId, res.seq);
+          const newer = pending?.requestId === cmd.requestId ? pending.deltas.filter(d => d.seq > res.seq) : [];
+          const window = this.touchPeerWindow(targetHostId, bot);
+          if (!unchanged) {
+            const olderIds = new Set(attentions.map(a => a.id));
+            const retained = messages.some(m => window.messages.some(old => old.id === m.id))
+              ? window.attentions.filter(a => !olderIds.has(a.id) && a.state !== "open" && a.createdAt < (messages[0]?.createdAt ?? 0)) : [];
+            window.messages = messages;
+            window.attentions = mergePeerAttentions(retained, attentions);
+            window.threadHistory = { [bot.threadId]: { hasMore, archivedCount: Number(hasMore), ...(first ? { oldestMessageId: first } : {}) } };
+            if (event.mode === "window" && isSyncDigest(event.windowDigest) && remoteCommand.type === "message.history") {
+              window.proof = { limit: remoteCommand.limit!, digest: event.windowDigest };
+            } else delete window.proof;
           }
-          view.threadHistory = { [bot.threadId]: { hasMore: hasMore || newer.length > 0, archivedCount: Number(hasMore), ...(first ? { oldestMessageId: first } : {}) } };
-          page.messages = [...view.messages];
+          const runChanged = this.updatePeerRun(window, bot.threadId, event);
+          for (const d of newer) this.applyPeerDelta(targetHostId, view, window, d.event, d.seq, false);
+          this.lastPeerDelta.set(targetHostId, Math.max(res.seq, this.lastPeerDelta.get(targetHostId) ?? -1));
+          if (!unchanged || runChanged || newer.length) this.emitMergedSnapshotNow();
+        } else if (attentions.length) {
+          const window = this.touchPeerWindow(targetHostId, bot);
+          window.attentions = mergePeerAttentions(window.attentions, attentions);
           this.emitMergedSnapshotNow();
         }
-      } else if (!cmd.beforeMessageId) {
-        this.bridge.emitRaw({ type: "ack", requestId: cmd.requestId, seq: emitSeq });
-        return;
-      } else if (attentions.length) {
-        const view = this.peerViews.get(targetHostId);
-        if (view?.bots.some(b => b.id === bot.id)) {
-          view.attentions = mergePeerAttentions(view.attentions, attentions);
-          this.emitMergedSnapshotNow();
+        // The UI consumes an empty completion for an unchanged recent read; no messages are projected or retransmitted.
+        this.bridge.emitRaw({ type: "message.history.loaded", seq: emitSeq, requestId: cmd.requestId, threadId: bot.threadId,
+          messages, hasMore, ...(first ? { nextCursor: first } : {}), ...(attentions.length ? { attentions } : {}) });
+      } catch (error) {
+        if (this.pendingHistory.get(targetHostId)?.requestId === cmd.requestId) {
+          this.pendingHistory.delete(targetHostId);
+          this.recentRequests.delete(targetHostId);
         }
+        throw error;
       }
-      this.bridge.emitRaw(page);
     } else if (res.event?.type === "artifact.previewed") {
       this.bridge.emitRaw({ ...res.event, requestId: cmd.requestId, seq: emitSeq });
     }
     this.bridge.emitRaw({ type: "ack", requestId: cmd.requestId, seq: emitSeq });
+  }
+
+  private markPeerThreadIdle(hostId: string) {
+    const threadId = this.activePeerThreads.get(hostId);
+    if (threadId) {
+      const old = this.peerWindows.get(hostId)?.get(threadId);
+      if (old) old.lastUsed = Date.now();
+      this.activePeerThreads.delete(hostId);
+    }
+  }
+
+  private isPeerWindowCurrent(host: string, bot: Bot) {
+    const lease = bot.migratable && this.directoryLeases.get(ownerId(host, bot.id));
+    return this.isVisiblePeerBot(bot, host) &&
+      (!lease || (lease.placement === "active" && lease.ownerEpoch === (bot.ownerEpoch ?? 0)));
+  }
+
+  private prunePeerWindows(host: string, view: PeerBotView) {
+    const windows = this.peerWindows.get(host), active = this.activePeerThreads.get(host);
+    if (!windows) return;
+    const now = Date.now();
+    for (const [threadId, window] of windows) {
+      const bot = view.bots.find(b => b.id === window.botId && b.threadId === threadId && (b.ownerEpoch ?? 0) === window.epoch);
+      if (!bot || !this.isPeerWindowCurrent(host, bot)) {
+        windows.delete(threadId);
+        if (active === threadId) {
+          this.activePeerThreads.delete(host);
+          this.recentRequests.delete(host);
+          this.pendingHistory.delete(host);
+        }
+      } else if (active !== threadId && now - window.lastUsed >= REMOTE_THREAD_CACHE_TTL_MS) windows.delete(threadId);
+    }
+    return windows;
+  }
+
+  private touchPeerWindow(host: string, bot: Bot) {
+    let windows = this.peerWindows.get(host);
+    if (!windows) this.peerWindows.set(host, windows = new Map());
+    const saved = windows.get(bot.threadId), epoch = bot.ownerEpoch ?? 0;
+    const window: PeerThreadWindow = saved?.botId === bot.id && saved.epoch === epoch ? saved
+      : { botId: bot.id, epoch, messages: [], attentions: [], typing: {}, errors: {}, lastUsed: 0 };
+    window.lastUsed = Date.now();
+    windows.delete(bot.threadId);
+    windows.set(bot.threadId, window);
+    if (windows.size > REMOTE_THREAD_CACHE_LIMIT) {
+      const active = this.activePeerThreads.get(host);
+      for (const threadId of windows.keys()) {
+        if (threadId === active) continue;
+        windows.delete(threadId);
+        break;
+      }
+    }
+    return window;
+  }
+
+  private resumePeerThread(hostId: string, view: PeerBotView) {
+    const threadId = this.activePeerThreads.get(hostId);
+    const bot = view.bots.find(b => b.threadId === threadId && this.isPeerWindowCurrent(hostId, b));
+    if (bot && this.isConnected && !this.recentRequests.has(hostId)) {
+      void this.forwardRemoteCommand({ type: "message.history", threadId: bot.threadId, requestId: `resync:${randomUUID()}` }, hostId, bot.ownerEpoch ?? 0).catch(() => {});
+    }
   }
 
   private readLegacyWindow(view: Pick<PeerBotView, "messages" | "threadHistory">, cmd: HostMessage, requestId: string): Extract<ControlPacket, { kind: "command.res" }> {
@@ -1536,6 +1654,22 @@ export class MultiHostManager {
       if (fromHostId !== this.hostId) this.filePreviews.receive(fromHostId, packet as PreviewPacket);
       return;
     }
+    if (packet.kind === "directory.unchanged") {
+      const view = this.peerViews.get(fromHostId), pending = this.pendingRpc.get(packet.requestId);
+      if (!view || view.accountScope !== this.accountScope() || pending?.targetHostId !== fromHostId ||
+        packet.syncVersion !== PEER_SYNC_VERSION || this.peerDirectoryProofs.get(fromHostId) !== packet.signature ||
+        !this.authorizedSyncPeer(fromHostId, this.credentials)) return;
+      this.syncedPeers.add(fromHostId);
+      this.panelPeers.add(fromHostId);
+      this.filePreviews.capable.add(fromHostId);
+      this.resumePeerThread(fromHostId, view);
+      this.emitMergedSnapshotNow();
+      clearTimeout(pending.timer);
+      this.pendingRpc.delete(packet.requestId);
+      pending.resolve(packet);
+      return;
+    }
+    const proof = packet.kind === "directory.page" && packet.syncVersion === PEER_SYNC_VERSION && isSyncDigest(packet.signature) ? packet.signature : undefined;
     if (packet.kind === "directory.page") {
       packet = { kind: "snapshot.sync.res", requestId: packet.requestId, directoryVersion: 2, panelVersion: 1,
         ...(packet.previewVersion === 1 ? { previewVersion: 1 } : {}), snapshot: expandDirectory(fromHostId, packet.label, packet.seq, packet.bots) };
@@ -1548,6 +1682,8 @@ export class MultiHostManager {
       packet.kind === "migrate.commit.res"
     ) {
       if (packet.kind === "snapshot.sync.res") {
+        if (!proof && this.peerDirectoryProofs.has(fromHostId) && this.directoryRequests.has(fromHostId) &&
+          this.pendingRpc.get(packet.requestId)?.targetHostId !== fromHostId) return;
         const session = this.credentials;
         if (!session || packet.snapshot.hostId !== fromHostId) return;
         if (this.isConnected && this.directoryDevices.some(d => d.hostId === fromHostId && d.online && d.revokedAt === undefined)) {
@@ -1555,6 +1691,11 @@ export class MultiHostManager {
         }
         const local = this.prevLocalSnapshot ?? (await this.bridge.readLocalState()).snapshot;
         if (session !== this.credentials || !this.directoryDevices.some(d => d.hostId === fromHostId && d.revokedAt === undefined)) return;
+        if (proof) this.peerDirectoryProofs.set(fromHostId, proof);
+        else {
+          this.peerDirectoryProofs.delete(fromHostId);
+          for (const window of this.peerWindows.get(fromHostId)?.values() ?? []) delete window.proof;
+        }
         const localLegacy = new Set(local.bots.filter(b => !b.migratable).flatMap(b => [b.id, b.threadId]));
         if (packet.directoryVersion === 2) this.legacyWindows.delete(fromHostId);
         else this.legacyWindows.set(fromHostId, { messages: packet.snapshot.messages, threadHistory: packet.snapshot.threadHistory ?? {} });
@@ -1578,18 +1719,10 @@ export class MultiHostManager {
           this.store.saveRemotePeerCache(view);
           this.directorySignatures.set(fromHostId, signature);
         }
-        const thread = this.activePeerThreads.get(fromHostId);
-        if (thread && previous && view.bots.some(b => b.threadId === thread && previous.bots.some(old => old.id === b.id && old.ownerEpoch === b.ownerEpoch))) {
-          view.messages = previous.messages;
-          view.attentions = previous.attentions;
-          view.threadHistory = previous.threadHistory ?? {};
-          view.typing = previous.typing;
-          view.chatActivity = previous.chatActivity ?? {};
-        }
+        if (previous && previous.accountScope !== view.accountScope) this.peerWindows.delete(fromHostId);
+        this.prunePeerWindows(fromHostId, view);
         this.peerViews.set(fromHostId, view);
-        if (thread && !this.recentRequests.has(fromHostId) && this.isConnected && view.bots.some(bot => bot.threadId === thread && this.isVisiblePeerBot(bot, fromHostId))) {
-          void this.forwardRemoteCommand({ type: "message.history", threadId: thread, requestId: `resync:${randomUUID()}` }, fromHostId).catch(() => {});
-        }
+        this.resumePeerThread(fromHostId, view);
         this.emitMergedSnapshotNow();
       }
       const pending = this.pendingRpc.get(packet.requestId);
@@ -1649,9 +1782,14 @@ export class MultiHostManager {
       if (packet.previewVersion === 1) this.filePreviews.capable.add(fromHostId);
       if (packet.previews) this.previewPeers.set(fromHostId, "");
       else this.previewPeers.delete(fromHostId);
+      const sync = packet.kind === "directory.sync.req" && packet.syncVersion === PEER_SYNC_VERSION;
+      const relay = this.relay, session = this.credentials;
+      if (sync && !this.authorizedSyncPeer(fromHostId, session)) return;
       const peerView = await this.buildLocalPeerView();
-      if (packet.panelVersion === 1) this.panelPeers.add(fromHostId);
-      this.sendPeerDirectory(fromHostId, peerView, packet.requestId, packet.panelVersion === 1, true);
+      if (sync && (relay !== this.relay || !this.authorizedSyncPeer(fromHostId, session))) return;
+      if (sync) this.syncViewers.add(fromHostId); else this.syncViewers.delete(fromHostId);
+      if (packet.panelVersion === 1 || sync) this.panelPeers.add(fromHostId);
+      this.sendPeerDirectory(fromHostId, peerView, packet.requestId, packet.panelVersion === 1 || sync, true, sync ? packet.known?.signature : undefined);
       return;
     }
 
@@ -1750,40 +1888,26 @@ export class MultiHostManager {
       );
       return;
     }
-    let targetBotId: string | undefined;
+    if (cmd.type === "message.history") {
+      await this.handlePeerHistory(fromHostId, packet, cmd);
+      return;
+    }
     let bot: Bot | undefined;
     let localSeq: number;
     if ((cmd.type === "message.send" || cmd.type === "message.send-images") && this.bridge.findLocalBot) {
-      targetBotId = cmd.botId;
       const found = await this.bridge.findLocalBot(cmd.botId);
       bot = found.bot;
       localSeq = found.seq;
     } else {
       const localSnapshot = await this.bridge.readLocalState();
       localSeq = localSnapshot.seq;
-      targetBotId = this.targetBotIdForLocalCommand(cmd, localSnapshot.snapshot);
+      const targetBotId = this.targetBotIdForLocalCommand(cmd, localSnapshot.snapshot);
       bot = targetBotId ? localSnapshot.snapshot.bots.find((b) => b.id === targetBotId) : undefined;
     }
     {
-      if (!targetBotId || !bot || (bot.homeHostId && bot.homeHostId !== this.hostId) || (bot.placement && bot.placement !== "active") ||
-        ((cmd.type === "message.send" || cmd.type === "message.send-images") && cmd.threadId !== bot.threadId)) {
-        this.relay?.sendControlPacket(
-          fromHostId,
-          { kind: "command.res", requestId: packet.requestId, ok: false, seq: localSeq, error: "Bot 不再归属当前主机" },
-          packet.requestId,
-        );
-        return;
-      }
-      if (packet.expectedEpoch !== undefined && (bot.ownerEpoch ?? 0) !== packet.expectedEpoch) {
-        this.relay?.sendControlPacket(
-          fromHostId,
-          { kind: "command.res", requestId: packet.requestId, ok: false, seq: localSeq, error: "EPOCH_STALE" },
-          packet.requestId,
-        );
-        return;
-      }
       try {
-        this.assertBotExecutable(bot);
+        this.assertLocalTarget(bot, packet.expectedEpoch,
+          cmd.type === "message.send" || cmd.type === "message.send-images" ? cmd.threadId : undefined);
       } catch (error) {
         this.relay?.sendControlPacket(
           fromHostId,
@@ -1801,34 +1925,6 @@ export class MultiHostManager {
     }
 
     try {
-      if (cmd.type === "message.history") {
-        if (!cmd.beforeMessageId) {
-          this.peerSubscriptions.set(fromHostId, cmd.threadId);
-          this.outboundStreams.set(fromHostId, { requestId: cmd.requestId, ordinal: 0 });
-        }
-        const res = await this.bridge.readLocalThreadHistory(cmd.threadId, cmd.beforeMessageId, Math.min(cmd.limit ?? REMOTE_HISTORY_PAGE_SIZE, REMOTE_HISTORY_PAGE_SIZE));
-        this.relay?.sendControlPacket(
-          fromHostId,
-          {
-            kind: "command.res",
-            requestId: packet.requestId,
-            ok: true,
-            seq: res.seq,
-            event: {
-              type: "message.history.loaded",
-              requestId: cmd.requestId,
-              threadId: cmd.threadId,
-              messages: res.messages,
-              hasMore: res.hasMore,
-              ...(res.nextCursor ? { nextCursor: res.nextCursor } : {}),
-              ...(res.attentions?.length ? { attentions: res.attentions } : {}),
-              ...(cmd.beforeMessageId ? {} : res.run),
-            },
-          },
-          packet.requestId,
-        );
-        return;
-      }
       if (cmd.type === "artifact.preview") {
         const res = await this.bridge.readLocalArtifactPreview(cmd.artifactId);
         this.relay?.sendControlPacket(
@@ -1871,6 +1967,77 @@ export class MultiHostManager {
         },
         packet.requestId,
       );
+    }
+  }
+
+  private assertLocalTarget(bot: Bot | undefined, expectedEpoch: number | undefined, threadId?: string) {
+    if (!bot || (bot.homeHostId && bot.homeHostId !== this.hostId) || (bot.placement && bot.placement !== "active") ||
+      (threadId !== undefined && threadId !== bot.threadId)) throw new Error("Bot 不再归属当前主机");
+    if (expectedEpoch !== undefined && (bot.ownerEpoch ?? 0) !== expectedEpoch) throw new Error("EPOCH_STALE");
+    this.assertBotExecutable(bot);
+  }
+
+  private authorizedSyncPeer(host: string, session: AccountCredentials | undefined) {
+    return Boolean(session && session === this.credentials && this.directoryDevices.some(d =>
+      d.hostId === host && d.accountId === session.accountId && d.online && d.revokedAt === undefined));
+  }
+
+  private async handlePeerHistory(fromHostId: string, packet: Extract<ControlPacket, { kind: "command.fwd" }>,
+    cmd: Extract<HostMessage, { type: "message.history" }>) {
+    const relay = this.relay, session = this.credentials;
+    const sync = !cmd.beforeMessageId && this.syncViewers.has(fromHostId);
+    if (sync && !this.authorizedSyncPeer(fromHostId, session)) return;
+    const limit = Math.min(cmd.limit ?? REMOTE_HISTORY_PAGE_SIZE, REMOTE_HISTORY_PAGE_SIZE);
+    let seq = this.lastLocalSeq, subscribed = false, owner: Bot | undefined;
+    const current = () => relay === this.relay && (!sync || this.authorizedSyncPeer(fromHostId, session));
+    const authorize = (bot: Bot | undefined, readSeq: number) => {
+      if (!current()) throw new Error("连接已变更");
+      seq = readSeq;
+      this.assertLocalTarget(bot, packet.expectedEpoch, cmd.threadId);
+      owner = bot;
+      if (!cmd.beforeMessageId && !subscribed) {
+        this.peerSubscriptions.set(fromHostId, cmd.threadId);
+        this.outboundStreams.set(fromHostId, { requestId: cmd.requestId, ordinal: 0 });
+        subscribed = true;
+      }
+    };
+    try {
+      let res: ThreadHistoryRead;
+      if (this.bridge.readLocalPeerHistory) {
+        res = await this.bridge.readLocalPeerHistory(cmd.threadId, cmd.beforeMessageId, limit, authorize);
+      } else {
+        const local = await this.bridge.readLocalState();
+        authorize(local.snapshot.bots.find(b => b.threadId === cmd.threadId), local.seq);
+        res = await this.bridge.readLocalThreadHistory(cmd.threadId, cmd.beforeMessageId, limit);
+      }
+      if (!current()) throw new Error("连接已变更");
+      // Re-check the in-memory lease gate after the async read before serving its result.
+      this.assertLocalTarget(owner, packet.expectedEpoch, cmd.threadId);
+      const windowDigest = sync ? historyWindowDigest({ hostId: this.hostId, botId: owner!.id, threadId: cmd.threadId,
+        ownerEpoch: owner!.ownerEpoch ?? 0, messages: res.messages, hasMore: res.hasMore,
+        ...(res.nextCursor ? { nextCursor: res.nextCursor } : {}), ...(res.attentions ? { attentions: res.attentions } : {}),
+      }) : undefined;
+      const base = { type: "message.history.loaded" as const, requestId: cmd.requestId, threadId: cmd.threadId };
+      const run = { ...res.run, ...(res.runError ? { error: res.runError } : {}) };
+      relay?.sendControlPacket(fromHostId, {
+        kind: "command.res", requestId: packet.requestId, ok: true, seq: res.seq,
+        event: windowDigest && cmd.known?.digest === windowDigest ? {
+          ...base, mode: "unchanged", windowDigest, ...run,
+        } : {
+          ...base, messages: res.messages, hasMore: res.hasMore,
+          ...(res.nextCursor ? { nextCursor: res.nextCursor } : {}),
+          ...(res.attentions?.length ? { attentions: res.attentions } : {}),
+          ...(windowDigest ? { mode: "window" as const, windowDigest, ...run } : cmd.beforeMessageId ? {} : res.run),
+        },
+      }, packet.requestId);
+    } catch (e) {
+      if (subscribed && this.outboundStreams.get(fromHostId)?.requestId === cmd.requestId) {
+        this.peerSubscriptions.delete(fromHostId);
+        this.outboundStreams.delete(fromHostId);
+      }
+      if (current()) relay?.sendControlPacket(fromHostId, {
+        kind: "command.res", requestId: packet.requestId, ok: false, seq, error: e instanceof Error ? e.message : String(e),
+      }, packet.requestId);
     }
   }
 
@@ -2700,7 +2867,9 @@ export class MultiHostManager {
     if (existing) return existing;
     const relay = this.relay;
     const reqId = `sync:${randomUUID()}`;
-    const request = this.sendRpc(hostId, reqId, { kind: "directory.sync.req", requestId: reqId, directoryVersion: 2, panelVersion: 1, previewVersion: 1 }, 8_000)
+    const signature = this.peerDirectoryProofs.get(hostId);
+    const request = this.sendRpc(hostId, reqId, { kind: "directory.sync.req", requestId: reqId, directoryVersion: 2, panelVersion: 1, previewVersion: 1,
+      syncVersion: PEER_SYNC_VERSION, ...(signature ? { known: { signature } } : {}) }, 8_000)
       .then(() => this.peerViews.get(hostId)).catch(error => {
         if (this.legacyWindows.has(hostId)) return this.peerViews.get(hostId);
         if (relay === this.relay && relay.controlConnected && relay.getDevice(hostId)?.online) relay.requestDirectorySync();
@@ -2713,7 +2882,12 @@ export class MultiHostManager {
   }
 
   async buildLocalPeerView(): Promise<PeerBotView> {
+    if (this.prevLocalSnapshot) return this.projectLocalPeerView(this.prevLocalSnapshot, this.prevLocalSnapshotSeq);
     const { snapshot, seq } = await this.bridge.readLocalState();
+    return this.projectLocalPeerView(snapshot, seq);
+  }
+
+  private projectLocalPeerView(snapshot: Snapshot, seq: number): PeerBotView {
     const placements = this.store.readPlacementState().bots;
     const counts = runningCounts(snapshot.works);
     const bots = snapshot.bots.filter(b => {
@@ -2739,13 +2913,16 @@ export class MultiHostManager {
     this.lastLocalSeq = Math.max(this.lastLocalSeq, msg.seq);
     if (msg.type !== "snapshot" && msg.type !== "ready") {
       let replied = false;
-      if (msg.type === "thread.delta" && this.prevLocalSnapshot) {
+      const projectionCurrent = this.prevLocalSnapshot && msg.seq >= this.prevLocalSnapshotSeq;
+      if (projectionCurrent && msg.type === "thread.delta" && this.prevLocalSnapshot) {
         const nextPrev: Snapshot = { ...this.prevLocalSnapshot };
         replied = applyReplyTime(nextPrev, msg.threadId, msg.lastReplyAt);
         applyThreadDeltaToTarget(nextPrev, msg);
         this.prevLocalSnapshot = nextPrev;
+        this.prevLocalSnapshotSeq = msg.seq;
       }
-      if (msg.type === "work.updated" && this.prevLocalSnapshot) {
+      if (projectionCurrent && msg.type === "work.updated" && this.prevLocalSnapshot) {
+        this.prevLocalSnapshotSeq = msg.seq;
         const previous = this.prevLocalSnapshot.works.find(w => w.id === msg.work.id);
         this.prevLocalSnapshot = { ...this.prevLocalSnapshot, works: previous
           ? this.prevLocalSnapshot.works.map(w => w.id === msg.work.id ? msg.work : w)
@@ -2783,6 +2960,7 @@ export class MultiHostManager {
       const nextBotSig = botSignature(msg.snapshot);
       const deltas = computeSnapshotDeltas(this.prevLocalSnapshot, msg.snapshot, new Set(this.peerSubscriptions.values()));
       this.prevLocalSnapshot = msg.snapshot;
+      this.prevLocalSnapshotSeq = msg.seq;
       for (const delta of deltas) {
         this.broadcastDeltaToPeers(msg.seq, delta);
       }
@@ -2800,31 +2978,31 @@ export class MultiHostManager {
     this.bridge.emitRaw({ ...msg, seq: this.nextEmitSeq(msg.seq) });
   }
 
-  private sendPeerDirectory(host: string, view: PeerBotView, requestId: string, compact: boolean, requested = false) {
+  private sendPeerDirectory(host: string, view: PeerBotView, requestId: string, compact: boolean, requested = false, known?: string) {
     if (!compact) {
       this.relay?.sendControlPacket(host, { kind: "snapshot.sync.res", requestId, snapshot: view, directoryVersion: 2, panelVersion: 1, previewVersion: 1 }, requestId);
       return;
     }
     const previews = this.previewPeers.has(host);
     const packet = compactDirectory(view, requestId, previews ? this.prevLocalSnapshot?.messages : undefined);
-    const signature = previews ? JSON.stringify([packet.label, packet.bots]) : undefined;
-    if (!requested && signature !== undefined && this.previewPeers.get(host) === signature) return;
-    this.relay?.sendControlPacket(host, packet, requestId);
-    if (signature !== undefined) this.previewPeers.set(host, signature);
+    const sync = this.syncViewers.has(host);
+    const signature = previews || sync ? createHash("sha256").update(JSON.stringify([packet.label, packet.bots])).digest("hex") : undefined;
+    if (!requested && previews && this.previewPeers.get(host) === signature) return;
+    if (sync && signature) {
+      this.relay?.sendControlPacket(host, known === signature ? {
+        kind: "directory.unchanged", requestId, seq: packet.seq, syncVersion: PEER_SYNC_VERSION, signature,
+      } : { ...packet, syncVersion: PEER_SYNC_VERSION, signature }, requestId);
+    } else this.relay?.sendControlPacket(host, packet, requestId);
+    if (previews && signature !== undefined) this.previewPeers.set(host, signature);
   }
 
-  private async pushPeerViewToOnlinePeers(previewsOnly = false): Promise<void> {
-    if (!this.relay || !this.relay.controlConnected || this.closing) return;
+  private pushPeerViewToOnlinePeers(previewsOnly = false): void {
+    if (!this.relay?.controlConnected || this.closing || !this.prevLocalSnapshot) return;
     const onlinePeers = this.directoryDevices.filter(
       (dev) => dev.hostId !== this.identity.hostId && dev.online && dev.revokedAt === undefined && (!previewsOnly || this.previewPeers.has(dev.hostId)),
     );
     if (onlinePeers.length === 0) return;
-    let peerView: PeerBotView;
-    try {
-      peerView = await this.buildLocalPeerView();
-    } catch {
-      return;
-    }
+    const peerView = this.projectLocalPeerView(this.prevLocalSnapshot, this.prevLocalSnapshotSeq);
     for (const dev of onlinePeers) {
       try {
         const requestId = `push:${randomUUID()}`;
@@ -2869,41 +3047,62 @@ export class MultiHostManager {
     const { event, stream, seq } = packet;
     const view = this.peerViews.get(fromHostId);
     if (!view || event.type !== "thread.delta") return;
-    const bot = view.bots.find(b => ownerId(fromHostId, b.threadId) === event.threadId && this.isVisiblePeerBot(b, fromHostId));
+    const bot = view.bots.find(b => ownerId(fromHostId, b.threadId) === event.threadId && this.isPeerWindowCurrent(fromHostId, b));
     if (!bot || this.activePeerThreads.get(fromHostId) !== bot.threadId) return;
+    const windowSeq = this.peerWindowSeq.get(fromHostId) ?? -1;
     if (stream) {
       if (this.recentRequests.get(fromHostId) !== stream.requestId) return;
       const last = this.inboundOrdinals.get(fromHostId) ?? 0;
       if (stream.ordinal <= last) return;
       const lease = bot.migratable ? this.directoryLeases.get(ownerId(fromHostId, bot.id)) : undefined;
-      if (stream.ordinal !== last + 1 || seq < (this.lastPeerDelta.get(fromHostId) ?? -1) || stream.ownerEpoch !== bot.ownerEpoch || (lease && lease.ownerEpoch !== stream.ownerEpoch)) {
-        // Replace the subscribed window under the latest directory lease. An older stream can never overwrite it.
+      if (stream.ordinal !== last + 1 || (seq > windowSeq && seq < (this.lastPeerDelta.get(fromHostId) ?? -1)) ||
+        (stream.ownerEpoch ?? 0) !== (bot.ownerEpoch ?? 0) || (lease && lease.ownerEpoch !== (stream.ownerEpoch ?? 0))) {
         this.recentRequests.delete(fromHostId);
-        void this.syncPeerSnapshot(fromHostId).catch(() => {});
+        this.resumePeerThread(fromHostId, view);
         return;
       }
       this.inboundOrdinals.set(fromHostId, stream.ordinal);
     } else if (seq < (this.lastPeerDelta.get(fromHostId) ?? -1)) return;
-    this.lastPeerDelta.set(fromHostId, seq);
+    if (seq <= windowSeq) return;
     const attentions = event.attentions?.map(a => peerAttention(fromHostId, bot, a));
     const delta = { ...event, threadId: bot.threadId, messages: event.messages.filter(m => m.threadId === event.threadId).map(m => peerMessage(fromHostId, bot, m)), ...(attentions?.length ? { attentions } : {}) };
     const pending = this.pendingHistory.get(fromHostId);
-    if (pending?.requestId === this.recentRequests.get(fromHostId) && pending) {
-      for (const message of delta.messages) pending.messages.set(message.id, { seq, message });
-      while (pending.messages.size > REMOTE_HISTORY_PAGE_SIZE) pending.messages.delete(pending.messages.keys().next().value!);
-      if (delta.attentions) {
-        for (const attention of delta.attentions) pending.attentions.set(attention.id, { seq, attention });
-        while (pending.attentions.size > REMOTE_HISTORY_PAGE_SIZE) pending.attentions.delete(pending.attentions.keys().next().value!);
-      }
+    if (pending && pending.requestId === this.recentRequests.get(fromHostId)) {
+      pending.deltas.push({ seq, event: delta });
+      this.lastPeerDelta.set(fromHostId, seq);
+      return;
     }
-    const hadMore = view.threadHistory?.[bot.threadId]?.hasMore;
-    applyReplyTime(view, bot.threadId, event.lastReplyAt);
-    applyThreadDeltaToTarget(view, delta);
-    const hasMore = Boolean(hadMore || event.threadHistory?.hasMore || view.messages.length > REMOTE_HISTORY_PAGE_SIZE);
-    view.messages = view.messages.slice(-REMOTE_HISTORY_PAGE_SIZE);
-    view.threadHistory = { [bot.threadId]: { hasMore, archivedCount: Number(hasMore), ...(view.messages[0] ? { oldestMessageId: view.messages[0].id } : {}) } };
+    this.applyPeerDelta(fromHostId, view, this.touchPeerWindow(fromHostId, bot), delta, seq, true);
+  }
+
+  private updatePeerRun(view: ThreadDeltaTarget, threadId: string, run: Partial<ThreadRunState> & { error?: string }) {
+    const typing = run.typing ?? false;
+    if (Boolean(view.typing[threadId]) === typing && view.chatActivity?.[threadId] === run.chatActivity &&
+      JSON.stringify(view.chatTools?.[threadId]) === JSON.stringify(run.chatTools) && view.errors[threadId] === run.error) return false;
+    view.typing[threadId] = typing;
+    if (run.chatActivity) (view.chatActivity ??= {})[threadId] = run.chatActivity;
+    else if (view.chatActivity) delete view.chatActivity[threadId];
+    if (run.chatTools) (view.chatTools ??= {})[threadId] = run.chatTools;
+    else if (view.chatTools) delete view.chatTools[threadId];
+    if (run.error) view.errors[threadId] = run.error; else delete view.errors[threadId];
+    return true;
+  }
+
+  private applyPeerDelta(fromHostId: string, view: PeerBotView, window: PeerThreadWindow, delta: ThreadDelta, seq: number, emit: boolean) {
+    const { threadId } = delta;
+    this.lastPeerDelta.set(fromHostId, seq);
+    delete window.proof;
+    const hadMore = window.threadHistory?.[threadId]?.hasMore;
+    applyReplyTime(view, threadId, delta.lastReplyAt);
+    applyThreadDeltaToTarget(window, delta);
+    const hasMore = Boolean(hadMore || delta.threadHistory?.hasMore || window.messages.length > REMOTE_HISTORY_PAGE_SIZE);
+    window.messages = window.messages.slice(-REMOTE_HISTORY_PAGE_SIZE);
+    const first = window.messages[0]?.id;
+    const summary = { hasMore, archivedCount: Number(hasMore), ...(first ? { oldestMessageId: first } : {}) };
+    window.threadHistory = { [threadId]: summary };
+    if (!emit) return;
     this.virtualSeqOffset++;
-    this.bridge.emitRaw({ ...delta, threadHistory: view.threadHistory[bot.threadId]!, seq: this.nextEmitSeq(this.lastLocalSeq) });
+    this.bridge.emitRaw({ ...delta, threadHistory: summary, seq: this.nextEmitSeq(this.lastLocalSeq) });
   }
 
   emitMergedSnapshotNow(bumpOffset = true): void {
@@ -2957,6 +3156,7 @@ export class MultiHostManager {
     const remoteMemories = [...localSnapshot.memories];
     const typing = { ...localSnapshot.typing };
     const chatActivity = { ...localSnapshot.chatActivity };
+    const chatTools = { ...localSnapshot.chatTools };
     const threadHistory = { ...localSnapshot.threadHistory };
     const errors = { ...localSnapshot.errors };
 
@@ -2965,6 +3165,7 @@ export class MultiHostManager {
       const view = this.peerViews.get(dev.hostId);
       if (!view || view.accountScope !== this.accountScope()) continue;
       const peerOnline = dev.online && this.isConnected;
+      const windows = this.prunePeerWindows(dev.hostId, view);
       for (const b of view.bots) {
         if (localBotIds.has(b.id) || !this.isVisiblePeerBot(b, dev.hostId)) continue;
         remoteBots.push({
@@ -2976,15 +3177,19 @@ export class MultiHostManager {
         if (!localThreadIds.has(b.threadId)) {
           localThreadIds.add(b.threadId);
           for (const t of view.threads) if (t.id === b.threadId) remoteThreads.push(t);
-          for (const m of view.messages) if (m.threadId === b.threadId) remoteMessages.push(m);
-          if (b.threadId in view.typing) typing[b.threadId] = view.typing[b.threadId]!;
-          if (view.chatActivity && b.threadId in view.chatActivity) chatActivity[b.threadId] = view.chatActivity[b.threadId]!;
-          if (view.threadHistory && b.threadId in view.threadHistory) threadHistory[b.threadId] = view.threadHistory[b.threadId]!;
-          if (b.threadId in view.errors) errors[b.threadId] = view.errors[b.threadId]!;
+          const window = windows?.get(b.threadId);
+          if (window) {
+            for (const m of window.messages) remoteMessages.push(m);
+            for (const a of window.attentions) remoteAttentions.push(a);
+            if (b.threadId in window.typing) typing[b.threadId] = window.typing[b.threadId]!;
+            if (window.chatActivity && b.threadId in window.chatActivity) chatActivity[b.threadId] = window.chatActivity[b.threadId]!;
+            if (window.chatTools && b.threadId in window.chatTools) chatTools[b.threadId] = window.chatTools[b.threadId]!;
+            if (window.threadHistory && b.threadId in window.threadHistory) threadHistory[b.threadId] = window.threadHistory[b.threadId]!;
+            if (b.threadId in window.errors) errors[b.threadId] = window.errors[b.threadId]!;
+          }
         }
         for (const w of view.works) if (w.ownerBotId === b.id) remoteWorks.push(w);
         for (const a of view.assignments) if (a.brief.botId === b.id) remoteAssignments.push(a);
-        for (const a of view.attentions) if (a.botId === b.id) remoteAttentions.push(a);
         const peerWorkIds = new Set(view.works.filter((w) => w.ownerBotId === b.id).map((w) => w.id));
         for (const art of view.artifacts) if (peerWorkIds.has(art.workId)) remoteArtifacts.push(art);
         for (const r of view.rules) if (r.botId === b.id) remoteRules.push(r);
@@ -3050,6 +3255,7 @@ export class MultiHostManager {
       memories: remoteMemories,
       typing,
       chatActivity,
+      chatTools,
       threadHistory,
       errors,
       localHost: {
@@ -3144,6 +3350,14 @@ type ThreadDeltaTarget = {
   chatTools?: Snapshot["chatTools"];
   errors: Record<string, string>;
   threadHistory?: Record<string, ThreadHistorySummary>;
+};
+
+type PeerThreadWindow = ThreadDeltaTarget & {
+  botId: string;
+  epoch: number;
+  lastUsed: number;
+  attentions: Attention[];
+  proof?: { limit: number; digest: string };
 };
 
 function mergePeerAttentions(current: readonly Attention[], next: readonly Attention[]): Attention[] {

@@ -196,6 +196,16 @@ export type Work = {
   /** Where the work runs: a project folder of the Bot, or its workspace. */
   cwd: string;
 };
+export type BriefArtifact = {
+  name: string;
+  path?: string;
+  url?: string;
+  text?: string;
+};
+export type BriefDispatch =
+  | { kind: "new"; scope?: string; context?: string }
+  | { kind: "reopen"; goal: string; artifacts?: BriefArtifact[] }
+  | { kind: "handoff"; scope?: string; context?: string; artifacts?: BriefArtifact[] };
 export type Brief = {
   modelConfigId?: string;
   workId: string;
@@ -215,6 +225,7 @@ export type Brief = {
   t3ModelSelection?: T3ModelSelection;
   connectedFolders: string[];
   context: string;
+  dispatch?: BriefDispatch;
 };
 export type SessionRef = {
   assignee: string;
@@ -241,6 +252,8 @@ export type Assignment = {
 export type Artifact = {
   id: string;
   workId: string;
+  assignmentId?: string;
+  fromReport?: boolean;
   name: string;
   path?: string;
   url?: string;
@@ -494,6 +507,15 @@ export const CHAT_TOOL_STEP_LIMIT = 30;
 export type ChatToolProgress = { steps: ChatToolStep[]; earlier?: number };
 /** What a chat viewer shows below the messages while the owner's foreground run replies. */
 export type ThreadRunState = { typing: boolean; chatActivity?: ChatActivity; chatTools?: ChatToolProgress };
+export const PEER_SYNC_VERSION = 1;
+export const REMOTE_THREAD_CACHE_LIMIT = 8;
+export const REMOTE_THREAD_CACHE_TTL_MS = 5 * 60_000;
+export function isSyncDigest(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+/** Relay-only response. Local sidecar history retains the historical page event shape. */
+export type HistoryUnchanged = { type: "message.history.loaded"; mode: "unchanged"; requestId: string; threadId: string; windowDigest: string;
+  error?: string } & Partial<ThreadRunState>;
 
 export type Snapshot = {
   modelConfigs: ModelConfig[];
@@ -540,7 +562,7 @@ export type Command =
   | { type: "message.image"; messageId: string; imageId: string; delivery?: "data" | "file" }
   | { type: "panel.query"; botId: string; query: PanelQuery }
   | { type: "message.history.close"; threadId: string }
-  | { type: "message.history"; threadId: string; beforeMessageId?: string; limit?: number }
+  | { type: "message.history"; threadId: string; beforeMessageId?: string; limit?: number; known?: { digest: string } }
   | { type: "message.open-file"; messageId: string; path: string }
   | { type: "message.reveal-file"; messageId: string; path: string }
   | { type: "attention.reply"; attentionId: string; value: string; answers?: RemoteAnswers }

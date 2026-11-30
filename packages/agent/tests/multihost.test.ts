@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createPrivateKey, createPublicKey, randomUUID, verify } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -23,6 +23,7 @@ import { HostIdentityStore, resolveBootDecision, validateCoordinatorUrl } from "
 import { MultiHostManager, type AppMultihostBridge } from "../src/multihost/manager.ts";
 import { emptyDirectory } from "../src/multihost/peer-directory.ts";
 import { RelayClient } from "../src/multihost/relay-client.ts";
+import { canonicalHistoryWindow, historyWindowDigest } from "../src/multihost/window-digest.ts";
 import type { ControlPacket } from "../src/multihost/types.ts";
 import { archiveUnreferencedImages, computeImageChecksums, remappedProjectedEntries } from "../src/multihost/bundle.ts";
 import { hostGuardFilePath } from "../src/runtime/data-directory.ts";
@@ -30,6 +31,7 @@ import { DeepBotApp } from "../src/runtime/app.ts";
 import { type AgentMessage, type Bot, type Message, type Work } from "../src/protocol.ts";
 import { emptySnapshot } from "../src/defaults.ts";
 import { writePrivateJson } from "../src/runtime/private-json.ts";
+import { changed } from "../src/work/ledger.ts";
 
 function createTestModels(replyPrefix = "TEST_REPLY") {
   const model: Model<Api> = {
@@ -625,6 +627,180 @@ test("peer work deltas use the same owner visibility as a peer snapshot", async 
   assert.deepEqual(events.flatMap(event => event.type === "work.updated" ? [event.work.id] : []), [], "legacy work bodies stay out of the light directory");
 });
 
+test("directed owner history matches the ledger at the same seq without rebuilding it", async t => {
+  const root = mkdtempSync(join(tmpdir(), "deepbot-peer-window-"));
+  const env = { DEEPBOT_HOST_GUARD_DIR: join(root, "guard") };
+  const { models } = createTestModels();
+  const app = await DeepBotApp.open({ dataDir: join(root, "data"), models, provider: "test", modelId: "test-model",
+    hostGuardEnv: env, multihost: { env }, emit() {} });
+  t.after(async () => { await app.close(); rmSync(root, { recursive: true, force: true }); });
+  const threadId = "dm:xiaocai", peer = "viewer";
+  await app.mutate(l => {
+    l.data.messages = Array.from({ length: 61 }, (_, i) => ({ id: `m${i}`, threadId, author: { kind: "bot", id: "xiaocai" },
+      kind: "text", text: `msg ${i}`, createdAt: i, requestId: `req${i}`, ...(i === 55 ? { attentionId: "open" } : {}) }));
+    l.data.attentions.push({ id: "open", threadId, botId: "xiaocai", question: "选择？", kind: "decision", options: ["是"], state: "open", createdAt: 55 });
+    changed(l);
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  app["stopPump"]();
+  const window = await app.readThreadHistory(threadId, undefined, 10);
+  const archived = await app.readThreadHistory(threadId, "m22", 10);
+  assert.equal(window.nextCursor, "m51");
+  assert.equal(archived.nextCursor, "m12");
+  assert.equal(archived.seq, window.seq);
+  assert.equal(window.hasMore, true);
+  assert.equal(window.attentions.length, 1);
+  assert.deepEqual(await app.readPeerThreadHistory(threadId, undefined, 10, () => {}), window);
+  assert.deepEqual(await app.readPeerThreadHistory(threadId, "m22", 10, () => {}), archived);
+
+  const manager = app.multihost;
+  const packets: ControlPacket[] = [];
+  manager["relay"] = { sendControlPacket: (_host: string, p: ControlPacket) => packets.push(p), close() {} } as unknown as RelayClient;
+  const bridge = manager["bridge"];
+  const fullState = t.mock.method(bridge, "readLocalState");
+  const fullHistory = t.mock.method(bridge, "readLocalThreadHistory");
+  const fullLedger = t.mock.method(app, "ledgerSnapshot");
+  const read = (id: string, beforeMessageId?: string) => manager["handleForwardedCommand"](peer, {
+    kind: "command.fwd", requestId: id, expectedEpoch: 0,
+    command: { type: "message.history", requestId: id, threadId, limit: 10, ...(beforeMessageId ? { beforeMessageId } : {}) },
+  });
+  const board = app["board"]!;
+  const chatData = board.chatData.bind(board);
+  const narrow = t.mock.method(board, "chatData", (...args: Parameters<typeof chatData>) => {
+    assert.equal(manager["peerSubscriptions"].get(peer), threadId, "watch must precede the window read");
+    return chatData(...args);
+  });
+  await read("open"); await read("earlier", "m22"); await read("reopen");
+  assert.equal(narrow.mock.callCount(), 3);
+  assert.equal(fullState.mock.callCount(), 0);
+  assert.equal(fullHistory.mock.callCount(), 0);
+  assert.equal(fullLedger.mock.callCount(), 0);
+  assert.deepEqual(packets.at(-1), { kind: "command.res", requestId: "reopen", ok: true, seq: window.seq,
+    event: { type: "message.history.loaded", requestId: "reopen", threadId, messages: window.messages,
+      hasMore: true, nextCursor: window.nextCursor, attentions: window.attentions, ...window.run } });
+
+  narrow.mock.mockImplementationOnce(async () => { throw new Error("narrow projection unavailable"); });
+  await read("fallback");
+  assert.equal(fullLedger.mock.callCount(), 1);
+  assert.equal((packets.at(-1) as { ok: boolean }).ok, true);
+});
+
+test("v1 canonical history window orders object keys but preserves complete messages and array order", () => {
+  const message: Message = { threadId: "t", id: "m", kind: "text", text: "你好", author: { kind: "bot", id: "b" }, createdAt: 17, requestId: "r", reactions: ["x", "y"] };
+  const window = { hostId: "h", botId: "b", threadId: "t", ownerEpoch: 7, messages: [message], hasMore: false };
+  assert.equal(canonicalHistoryWindow(window), '{"attentions":[],"botId":"b","hasMore":false,"hostId":"h","messages":[{"author":{"id":"b","kind":"bot"},"createdAt":17,"id":"m","kind":"text","reactions":["x","y"],"requestId":"r","text":"你好","threadId":"t"}],"nextCursor":null,"ownerEpoch":7,"threadId":"t"}');
+  assert.equal(historyWindowDigest({ ...window, messages: [{ ...message, author: { id: "b", kind: "bot" } }] }), historyWindowDigest(window));
+  assert.notEqual(historyWindowDigest({ ...window, messages: [{ ...message, reactions: ["y", "x"] }] }), historyWindowDigest(window));
+});
+
+test("negotiated history compares contents across restart and same-seq rollback, while legacy and authorization stay intact", async t => {
+  const root = mkdtempSync(join(tmpdir(), "deepbot-sync-digest-"));
+  const dataDir = join(root, "data"), db = join(dataDir, "session.sqlite");
+  const env = { DEEPBOT_HOST_GUARD_DIR: join(root, "guard") };
+  const { models } = createTestModels();
+  const open = () => DeepBotApp.open({ dataDir, models, provider: "test", modelId: "test-model", hostGuardEnv: env, multihost: { env }, emit() {} });
+  let app = await open();
+  t.after(async () => { await app.close(); rmSync(root, { recursive: true, force: true }); });
+  const threadId = "dm:xiaocai", peer = "viewer";
+  await app.mutate(l => {
+    l.data.messages = Array.from({ length: 3 }, (_, i) => ({ id: `m${i}`, threadId, author: { kind: "bot", id: "xiaocai" }, kind: "text", text: `msg ${i}`, createdAt: i, requestId: `r${i}` }));
+    changed(l);
+  });
+  await app.close();
+  copyFileSync(db, join(root, "old.sqlite"));
+  app = await open();
+  type Response = Extract<ControlPacket, { kind: "command.res" }>;
+  function interfaceForOwner() {
+    const manager = app.multihost, packets: ControlPacket[] = [];
+    const identity = new HostIdentityStore(dataDir, env).ensureIdentity();
+    manager["credentials"] = { version: 1, coordinatorUrl: "http://127.0.0.1", accountId: "a", email: "test@example.test",
+      hostId: identity.hostId, deviceId: identity.deviceId, deviceToken: "fixture", loggedInAt: 0 };
+    manager["directoryDevices"] = [{ hostId: peer, accountId: "a", deviceId: "phone", label: "手机", platform: "android",
+      signPubKey: "", boxPubKey: "", pubKeyFingerprint: "", online: true, lastSeenAt: 1, createdAt: 1 }];
+    manager["relay"] = { sendControlPacket: (_host: string, p: ControlPacket) => packets.push(p), close() {} } as unknown as RelayClient;
+    const directory = async (signature?: string, host = peer) => {
+      const count = packets.length;
+      await manager["handleIncomingControlPacket"](host, { kind: "directory.sync.req", requestId: "d", syncVersion: 1, panelVersion: 1,
+        directoryVersion: 2, ...(signature ? { known: { signature } } : {}) }, 0);
+      return packets[count];
+    };
+    const history = async (digest?: string, expectedEpoch = 0, host = peer) => {
+      const count = packets.length;
+      await manager["handleForwardedCommand"](host, { kind: "command.fwd", requestId: "outer", expectedEpoch, command: {
+        type: "message.history", threadId, requestId: "inner", limit: 10, ...(digest ? { known: { digest } } : {}),
+      } });
+      return packets[count] as Response | undefined;
+    };
+    const unwatch = () => manager["handleIncomingControlPacket"](peer, { kind: "thread.unwatch", threadId }, 0);
+    return { directory, history, unwatch, manager };
+  }
+  const window = (res: Response | undefined) => {
+    assert.ok(res?.ok && res.event?.type === "message.history.loaded" && res.event.mode === "window" && res.event.windowDigest);
+    return res.event.windowDigest;
+  };
+  let owner = interfaceForOwner();
+  const reference = await app.readThreadHistory(threadId, undefined, 10);
+  const old = await owner.history(); // No capability or known digest: legacy bytes and field order.
+  assert.equal(JSON.stringify(old), JSON.stringify({ kind: "command.res", requestId: "outer", ok: true, seq: reference.seq, event: {
+    type: "message.history.loaded", requestId: "inner", threadId, messages: reference.messages, hasMore: false, nextCursor: "m0", typing: false,
+  } }));
+  const directory = await owner.directory();
+  assert.ok(directory?.kind === "directory.page" && directory.signature && directory.syncVersion === 1);
+  assert.equal((await owner.directory(directory.signature))?.kind, "directory.unchanged");
+  assert.equal(await owner.directory(directory.signature, "unknown"), undefined);
+  const digest = window(await owner.history());
+  const unchanged = (await owner.history(digest))?.event;
+  assert.ok(unchanged?.type === "message.history.loaded" && unchanged.mode === "unchanged" && !("messages" in unchanged));
+  assert.equal((await owner.history(digest, 1))?.error, "EPOCH_STALE");
+
+  await owner.unwatch();
+  await app.mutate(l => { l.data.messages[1]!.reactions = ["👍"]; changed(l); });
+  const reaction = window(await owner.history(digest));
+  assert.notEqual(reaction, digest);
+  await owner.unwatch();
+  assert.equal(owner.manager["peerSubscriptions"].has(peer), false);
+  await app.mutate(l => {
+    l.data.attentions.push({ id: "outside", threadId, botId: "xiaocai", question: "未订阅时的问题？", kind: "decision", options: ["是"], state: "open", createdAt: 44 });
+    changed(l);
+  });
+  const attention = window(await owner.history(reaction));
+  assert.notEqual(attention, reaction);
+  await app.mutate(l => { l.data.errors[threadId] = "current error"; changed(l); });
+  const running = await owner.history(attention);
+  assert.ok(running?.event?.type === "message.history.loaded" && running.event.mode === "unchanged");
+  assert.equal(running.event.error, "current error");
+  const highWater = running.seq;
+
+  await app.close();
+  app = await open();
+  owner = interfaceForOwner();
+  assert.equal((await owner.directory(directory.signature))?.kind, "directory.unchanged");
+  const restarted = (await owner.history(attention))?.event;
+  assert.ok(restarted?.type === "message.history.loaded" && restarted.mode === "unchanged");
+  assert.equal(window(await owner.history(digest)), attention);
+  // Simulate revocation between authorization of the window and its completion.
+  const read = owner.manager["bridge"].readLocalPeerHistory!;
+  owner.manager["bridge"].readLocalPeerHistory = async (...args) => {
+    const result = await read(...args);
+    owner.manager["directoryDevices"][0]!.revokedAt = 1;
+    return result;
+  };
+  assert.equal(await owner.history(attention), undefined);
+  assert.equal(await owner.directory(directory.signature), undefined);
+
+  await app.close();
+  rmSync(db + "-wal", { force: true });
+  rmSync(db + "-shm", { force: true });
+  copyFileSync(join(root, "old.sqlite"), db);
+  app = await open();
+  await app.mutate(l => { while (l.seq < highWater) changed(l); });
+  owner = interfaceForOwner();
+  await owner.directory();
+  const rolledBack = await owner.history(attention);
+  assert.equal(rolledBack?.seq, highWater, "old content can reuse exactly the same ledger seq");
+  assert.equal(window(rolledBack), digest);
+});
+
 test("an owner reply pushes the light directory once, and peers never lower a known reply time", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "deepbot-reply-order-"));
   const hostGuardEnv = { DEEPBOT_HOST_GUARD_DIR: join(root, "guard") };
@@ -666,11 +842,13 @@ test("an owner reply pushes the light directory once, and peers never lower a kn
     ...baseSnap,
     bots: baseSnap.bots.map(b => b.id === "xiaocai" ? { ...b, lastReplyAt: 400 } : b),
   };
+  const projectedSeq = manager["prevLocalSnapshotSeq"] + 1;
+  t.mock.method(manager["bridge"], "readLocalState", async () => { throw new Error("unexpected full state read"); });
   const delta = (lastReplyAt?: number) => manager.onLocalAgentEvent({
     type: "thread.delta", threadId: "dm:xiaocai",
     messages: [{ id: `msg-${lastReplyAt ?? "none"}`, threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" }, kind: "text", text: "hi", createdAt: 500, requestId: `req-${lastReplyAt ?? "none"}` }],
     typing: false,
-    ...(lastReplyAt === undefined ? {} : { lastReplyAt }), seq: 1,
+    ...(lastReplyAt === undefined ? {} : { lastReplyAt }), seq: projectedSeq,
   });
   const pushes = async () => {
     await new Promise(resolve => setTimeout(resolve, 50));
@@ -683,7 +861,7 @@ test("an owner reply pushes the light directory once, and peers never lower a kn
   for (const replay of [500, 400, undefined]) {
     manager.onLocalAgentEvent({
       type: "thread.delta", threadId: "dm:xiaocai", messages: [], typing: false,
-      ...(replay === undefined ? {} : { lastReplyAt: replay }), seq: 1,
+      ...(replay === undefined ? {} : { lastReplyAt: replay }), seq: projectedSeq,
     });
   }
   assert.equal((await pushes()).length, 1, "replayed, older or legacy deltas leave the directory alone");
@@ -700,7 +878,7 @@ test("an owner reply pushes the light directory once, and peers never lower a kn
       bots: baseSnap.bots.map(b => b.id === "xiaocai" ? { ...b, lastReplyAt: 600 } : b),
       messages: [...baseSnap.messages, snapMsg],
     },
-    seq: 2,
+    seq: projectedSeq + 1,
   });
   const snapDeltaPush = sent.find(
     (s): s is { host: string; packet: Extract<ControlPacket, { kind: "event.push" }> } =>

@@ -72,6 +72,7 @@ pnpm --silent verify env stop --run "$R"   # 用完停止实例。不再需要�
 - **`env restart --scope ui` 不会重启后端**，`backendGeneration` 保持不变；`--scope all` 才会重启后端。改了 `packages/agent` 必须用 `all`。
 - **`requestId` 去重。** 同一个 `requestId` 配不同内容会返回「requestId 已被其他内容使用」。配相同内容则直接确认，不会重复执行。CLI 每次都会生成新的 id。`Ledger.requests` 保留近期 512 条、`review:` 前缀及存活消息引用到的 `requestId`，避免数千条长会话下 `deepbot.ledger` 文档无上限膨胀。
 - **升级协议与历史迁移**：由共享类型和[解码器](../../packages/agent/src/wire.ts)检查消息结构。旧库若在 `deepbot.ledger` 存有超过 40 条消息/会话，启动迁移先按同会话 `replyTo` 补齐 `replyText`，再按每页 40 条拆分存入 `deepbot.messages` 文档族；`sync` 带相同 `afterSeq` 时仅回 `ack`，不重发全量快照；断线重连后若离线新消息已完全顶出旧窗口，前端自动丢弃陈旧历史缓存避免缺页断层。
+- **远端会话读取与重连**：归属端先校验 Bot 和 epoch、登记订阅，再取 BoardStore 的聊天投影与同一提交的 seq；该路径不重建全账本和事项集合，更早分页在同一次定向读取中访问归档。定向投影不可用时回退到账本读取。主动目录摘要从已发布快照或增量投影生成。支持 v1 的查看端重连按内容摘要确认窗口，不用全局 seq 判断存量是否相同。旧版不协商时继续整窗读取，既有 SQLite、归档与草稿不迁移；详见[同账号设备与远端 Bot](multi-machine.md)。
 - **图片与会话库一起备份**：消息的图片元数据存于 `session.sqlite`，图片文件存于同一数据根的 `chat-images/`。旧消息没有图片字段，直接读取。图片发送先于事务提交完成校验、缩放与写盘，避免阻塞其他后台刷新；图片读取在 `main.ts` 走并发读通道，原生桌面经后端鉴权和文件头校验后可用 `file://` 读取并带 `data:` 回退。
 - **后台空闲轮询抑制**：`pumpTask` 每次轮询先通过只读快照检查 `LiveDoc`、未处理队列与新条目，对话空闲且无状态变化时不触发整账本提交与快照广播；消息发送与前台状态投影优先发 `thread.delta`（可携带更新后的 `threadHistory`），避免因非对话账本记录规模大而回传整份快照。
 - **GTK 输入清空边界**：Linux 原生端由 `vendor/nsh-platform-linux` 维护显式 `CommitBoundary` 与 `MountSink::handled` 屏障序号，在不削弱 `count` 过期保护的前提下协调异步 `InputValue("")` 清空与提交后连打；详见 [DEEPBOT-PATCH.md](../../vendor/nsh-platform-linux/DEEPBOT-PATCH.md)。

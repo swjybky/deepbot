@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdir, mkdtemp, readdir, readFile, writeFile, rm, realpath, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import type { AssistantMessage, Message as ModelMessage, Model, Api, TranscriptContext, StreamOptions, ToolCall } from "@earendil-works/pi-ai";
@@ -13,8 +13,11 @@ import { executeWorkSend, formatWorkReceipt } from "../src/bot/tools.ts";
 import { ctx } from "../src/runtime/conversation-values.ts";
 import { LedgerDoc, MessageArchivePageDoc, messageArchiveKey } from "../src/work/ledger.ts";
 import { readConnectorsConfig } from "../src/connectors/config.ts";
+import { ACPConnector } from "../src/connectors/acp.ts";
+import { DurableRecords } from "../src/connectors/support.ts";
 import { T3CodeConnector } from "../src/connectors/t3code.ts";
-import type { Connector, DispatchPort } from "../src/connectors/port.ts";
+import { briefText, type Connector, type DispatchPort } from "../src/connectors/port.ts";
+import { formatBriefPrompt } from "../src/bot/self.ts";
 import { CHAT_RECENT_WINDOW, type AgentMessage, type Brief, type ConnectorStatus, type DispatchCapabilities, type Message, type Report, type SessionRef } from "../src/protocol.ts";
 import { startManagedMcpFixture } from "../test/fixtures/managed-mcp.ts";
 import { startT3Fixture } from "../test/fixtures/t3-mcp.mjs";
@@ -35,6 +38,8 @@ const activeStateSection = (messages: ModelMessage[]) => {
  }
  return value;
 };
+const isWorkerRequest = (messages: ModelMessage[]) =>
+  messages.some((m) => (m.role as string) === "system" && JSON.stringify(m).includes("你是 DeepBot 的后台分身 self"));
 const text = (value: string): AssistantMessage["content"] => [{type:"text",text:value}];
 const call = (name: string, args: ToolCall["arguments"] = {}): AssistantMessage["content"] => [{type:"toolCall",id:`call-${Math.random().toString(36).slice(2)}`,name,arguments:args}];
 type ScriptResult = AssistantMessage["content"] | { content: AssistantMessage["content"]; stopReason?: "stop" | "length" | "toolUse" };
@@ -43,7 +48,7 @@ function mockModels(script: Script = messages => {
  const last = messages.filter(m=>m.role!=="system").at(-1), prompt = content(messages.filter(m=>m.role==="user").at(-1));
  if(last?.role==="toolResult") return call("pass");
  if(prompt.includes("派活结构化汇报")) return call("pass");
- if(prompt.includes("执行派工")) return text("执行已完成，待负责人验收");
+ if(isWorkerRequest(messages)) return text("执行已完成，待负责人验收");
  return text(`收到：${prompt.split("\n\n当前事项看板")[0]}`);
 }, vision = false) {
  const requests: ModelMessage[][] = [];
@@ -131,7 +136,7 @@ test("a foreground run keeps its tool limit while the next run takes the saved l
  const counts = { first: 0, next: 0, background: 0 };
  const f = await fixture({ script: async messages => {
   const prompt = content(messages.findLast(m => m.role === "user"));
-  if (prompt.includes("执行派工")) {
+  if (isWorkerRequest(messages)) {
    return ++counts.background <= 10 ? call("report_progress", { text: "后台验证进行中" }) : text("后台超过八轮");
   }
   if (prompt.includes("派活结构化汇报")) return call("pass");
@@ -943,7 +948,8 @@ test("remote T3 persists the chosen environment through restart, reply, steering
   await eventually(question, "remote question arrives");
   assert.equal(two.state.launches, 1);
   assert.equal(one.state.launches, 0);
-  assert.match(two.state.threads[0]!.items[0]!.text, /工作目录：\/remote\/two/);
+  assert.equal(two.state.launchRequests[0]!.projectId, "two-project");
+  assert.equal(two.state.threads[0]!.items[0]!.text, "Bot：小菜\n\n目标：WAIT_QUESTION\n\n验收标准：\n- 回答后继续");
   const availability = (enabled: boolean) => submit({ type: "connector.t3.connect", requestId: enabled ? "reconnect" : "disconnect", connectorId: second.id, enabled });
   assert.equal((await availability(false)).type, "ack");
   await app.close();
@@ -1297,7 +1303,7 @@ test("internal worker uses the host coding tools, records a real artifact and th
  const outside=await mkdtemp(join(tmpdir(),"deepbot-outside-"));const outsideFile=join(outside,"outside.txt");
  const f=await fixture({script:messages=>{
   const user=content(messages.filter(m=>m.role==="user").at(-1));const last=messages.at(-1);const toolName=last?.role==="toolResult"?last.toolName:undefined;
-  const worker=messages.some(m=>m.role==="user"&&content(m).startsWith("执行派工"));
+  const worker=isWorkerRequest(messages);
   if(worker){
    if(toolName==="bash")return call("read",{path:"self-output.txt"});
    if(toolName==="read")return call("record_artifact",{path:"self-output.txt"});
@@ -1330,7 +1336,11 @@ test("reassignment preserves identity and artifacts, cancels old executor before
   const w=await openWork(f.app,"reassign","first");await eventually(()=>first.records.has(w.assignmentId!),"first starts");
   await f.app.addArtifact(w.assignmentId!,{text:"completed first step"},"handoff");const artifactIds=(await f.app.ledger()).data.works.find(x=>x.id===w.id)!.artifactIds;
   await f.app.command({type:"work.reassign",requestId:"switch",workId:w.id,assignee:"second"});await eventually(()=>second.starts===1,"replacement starts");
-  const l=await f.app.ledger(),now=l.data.works.find(x=>x.id===w.id)!;assert.equal(now.ownerBotId,w.ownerBotId);assert.deepEqual(now.artifactIds,artifactIds);assert.notEqual(now.assignmentId,w.assignmentId);assert.ok(first.records.get(w.assignmentId!)!.cancelled);assert.match(second.records.get(now.assignmentId!)!.brief.context,/completed first step/);
+  const l=await f.app.ledger(),now=l.data.works.find(x=>x.id===w.id)!;assert.equal(now.ownerBotId,w.ownerBotId);assert.deepEqual(now.artifactIds,artifactIds);assert.notEqual(now.assignmentId,w.assignmentId);assert.ok(first.records.get(w.assignmentId!)!.cancelled);  const handedBrief = second.records.get(now.assignmentId!)!.brief;
+  const handedBody = briefText(now.assignmentId!, handedBrief);
+  assert.match(handedBody, /上一次产物：\n- completed first step/);
+  assert.equal(handedBrief.instructions, "");
+  assert.equal(handedBrief.context, "");
   await f.app.acceptReport({id:"late",assignmentId:w.assignmentId!,kind:"ready",text:"stale result",createdAt:Date.now()});assert.equal((await f.app.ledger()).data.works.find(x=>x.id===w.id)!.phase,"running");
  }finally{await f.cleanup();}
 });
@@ -1375,7 +1385,7 @@ test("the latest confirmed rule wins when a chat follow-up matches conflicting d
  const mock = mockModels(messages => {
   const last = messages.filter(m => m.role !== "system").at(-1);
   const prompt = content(last);
-  if (prompt.startsWith("执行派工")) return text("已回复测试事项");
+  if (isWorkerRequest(messages)) return text("已回复测试事项");
   if (last?.role !== "user") return call("pass");
   if (prompt.includes('"text":"这个项目以后交给 T3"')) {
    return call("route_propose", {
@@ -1453,7 +1463,7 @@ test("self cancellation stops the live conversation after the tracker ends, incl
  const f = await fixture({ script: messages => {
   const prompt = content(messages.filter(m => m.role === "user").at(-1));
   const last = messages.at(-1);
-  if (!prompt.startsWith("执行派工")) return call("pass");
+  if (!isWorkerRequest(messages)) return call("pass");
   if (prompt.includes("cancel-live-self")) {
    targetCalls++;
    if (last?.role === "toolResult") return call("bash", { command: "echo late > cancelled-followup" });
@@ -1530,7 +1540,7 @@ test("self cancellation retains an unconfirmed stop and retries until the in-fli
  let started = false;
  let modelAborted = false;
  const f = await fixture({ script: async (messages, signal) => {
-  if (!content(messages.filter(m => m.role === "user").at(-1)).startsWith("执行派工")) return call("pass");
+  if (!isWorkerRequest(messages)) return call("pass");
   started = true;
   try { await until(new Promise<void>(() => {}), signal); }
   catch (error) { modelAborted = true; throw error; }
@@ -1562,7 +1572,7 @@ test("self cancellation on startup drains legacy cancelled runs and queued input
  const requests: string[] = [];
  const f = await fixture({ persistent: true, script: async (messages, signal) => {
   const prompt = content(messages.filter(m => m.role === "user").at(-1));
-  if (!prompt.startsWith("执行派工") && prompt !== "legacy queued input") return call("pass");
+  if (!isWorkerRequest(messages) && prompt !== "legacy queued input") return call("pass");
   const target = prompt.includes("legacy-cancelled-self") || prompt === "legacy queued input";
   requests.push(`${restarted ? "after" : "before"}:${target ? "cancelled" : "peer"}`);
   if (!restarted) await until(new Promise<void>(() => {}), signal);
@@ -1597,7 +1607,7 @@ test("self cancellation on startup drains legacy cancelled runs and queued input
 test("self cancellation of a queued replacement waits for the original execution to stop", async () => {
  let started = false;
  const f = await fixture({ script: async (messages, signal) => {
-  if (!content(messages.filter(m => m.role === "user").at(-1)).startsWith("执行派工")) return call("pass");
+  if (!isWorkerRequest(messages)) return call("pass");
   started = true;
   await until(new Promise<void>(() => {}), signal);
   return text("unexpected answer");
@@ -1634,7 +1644,7 @@ test("a report already in the owner's model cannot reopen a cancelled assignment
  const f = await fixture({ script: async messages => {
   const prompt = content(messages.filter(m => m.role === "user").at(-1));
   if (messages.at(-1)?.role === "toolResult") return call("pass");
-  if (prompt.startsWith("执行派工")) return call("report_question", { question: "继续吗？" });
+  if (isWorkerRequest(messages)) return call("report_question", { question: "继续吗？" });
   const workId = /"workId":"([^"]+)"/.exec(prompt)?.[1];
   if (!prompt.includes("派活结构化汇报") || !workId) return call("pass");
   readingReport = true;
@@ -1712,7 +1722,7 @@ test("essential memory keeps its source across restart and stays private to its 
 });
 
 test("foreground tool budget hands unfinished work to one background assignment",async()=>{
- const f=await fixture({script:messages=>{const prompt=content(messages.filter(m=>m.role==="user").at(-1));if(prompt.startsWith("执行派工"))return text("后台收到未完成请求");if(prompt.includes("派活结构化汇报"))return call("pass");return call("current_time");}});try{
+ const f=await fixture({script:messages=>{const prompt=content(messages.filter(m=>m.role==="user").at(-1));if(isWorkerRequest(messages))return text("后台收到未完成请求");if(prompt.includes("派活结构化汇报"))return call("pass");return call("current_time");}});try{
   await f.app.command({type:"settings.update",requestId:"budget",settings:{foregroundMaxTurns:2}});await send(f.app,"budget-input","需要持续处理的工作");
   await eventually(async()=>(await f.app.ledger()).data.works.length===1,"budget transfer");await eventually(async()=>(await f.app.ledger()).data.assignments.some(a=>a.state==="running"),"background continues");
   const l=await f.app.ledger();assert.equal(l.data.works.length,1);assert.equal(l.data.assignments[0]!.assignee,"self");assert.match(l.data.works[0]!.goal,/需要持续处理/);
@@ -1999,7 +2009,7 @@ const PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+
 const reported = async (app: DeepBotApp, value: string) => (await app.ledger()).reports.some(r => r.text === value);
 test("self runs with the executor settings: thinking, its own context window, images, AGENTS.md and no turn cap",async()=>{
  const f=await fixture({script:messages=>{
-  const worker=messages.some(m=>m.role==="user"&&content(m).startsWith("执行派工"));
+  const worker=isWorkerRequest(messages);
   if(worker){
    const rounds=messages.filter(m=>m.role==="toolResult").length;
    if(rounds===0)return call("read",{path:"pixel.png"});
@@ -2031,7 +2041,7 @@ test("self runs with the executor settings: thinking, its own context window, im
 });
 
 test("executor settings off: no reasoning, text only, no project instructions",async()=>{
- const f=await fixture({script:messages=>messages.some(m=>m.role==="user"&&content(m).startsWith("执行派工"))?text("关闭后完成"):messages.at(-1)?.role==="toolResult"?call("pass"):text("ok")});try{
+ const f=await fixture({script:messages=>isWorkerRequest(messages)?text("关闭后完成"):messages.at(-1)?.role==="toolResult"?call("pass"):text("ok")});try{
   await writeFile(join(f.dataDir,"bots","xiaocai","workspace","AGENTS.md"),"不应读取的说明");
   await f.app.command({type:"settings.update",requestId:"executor-off",settings:{executor:{thinkingLevel:"off",contextWindow:0,images:false,projectInstructions:false}}});
   await openWork(f.app,"关闭配置","self");await eventually(()=>reported(f.app,"关闭后完成"),"self answers");
@@ -2043,7 +2053,7 @@ test("executor settings off: no reasoning, text only, no project instructions",a
 
 test("a self run interrupted by a restart resumes on its model alias with a fresh model registry",async()=>{
  const dataDir=await mkdtemp(join(tmpdir(),"deepbot-executor-restart-"));
- const isWorker=(messages:ModelMessage[])=>messages.some(m=>m.role==="user"&&content(m).startsWith("执行派工"));
+ const isWorker=(messages:ModelMessage[])=>isWorkerRequest(messages);
  const front=(messages:ModelMessage[])=>messages.at(-1)?.role==="toolResult"?call("pass"):text("ok");
  const first=mockModels((messages,signal)=>isWorker(messages)?new Promise((_,reject)=>signal?.addEventListener("abort",()=>reject(new Error("aborted")))):front(messages));
  const second=mockModels(messages=>isWorker(messages)?text("重启后完成"):front(messages));
@@ -2065,7 +2075,7 @@ test("self runs coding tools in parallel, isolates bash temp/spill files in data
  let spillDiag = "";
  const f = await fixture({
   script: (messages) => {
-   const isWorker = messages.some((m) => m.role === "user" && content(m).startsWith("执行派工"));
+   const isWorker = isWorkerRequest(messages);
    if (!isWorker) return messages.at(-1)?.role === "toolResult" ? call("pass") : text("ok");
    const results = messages.filter((m) => m.role === "toolResult");
    if (step === 0 && results.length === 0) {
@@ -2112,7 +2122,7 @@ test("reopening an ended self work reuses the original conversation, formats a c
   script: (messages) => {
    const user = content(messages.filter((m) => m.role === "user").at(-1));
    const last = messages.at(-1);
-   if (messages.some((m) => m.role === "user" && content(m).startsWith("执行派工"))) {
+   if (isWorkerRequest(messages)) {
     if (last?.role === "toolResult") return text("已写入并返回");
     if (selfRound === 0) {
      selfRound++;
@@ -2147,10 +2157,10 @@ test("reopening an ended self work reuses the original conversation, formats a c
   const w = await openWork(f.app, "可复用事项", "self");
   await eventually(async () => (await f.app.ledger()).data.works.find((x) => x.id === w.id)?.phase === "done", "first stage done", 10000);
   const firstAssign = (await f.app.ledger()).data.assignments.find((a) => a.workId === w.id)!;
-  const firstPrompt = content(f.mock.calls.find((c) => c.model.provider === "self:test")!.messages.find((m) => m.role === "user"));
-  assert.ok(firstPrompt.startsWith("执行派工"));
-  assert.ok(!firstPrompt.includes("唯一自定义分身指令ABC"), "bot instructions stay in system prompt only");
-  assert.ok(!firstPrompt.includes('\\"messages\\"'), "context is not double-JSON-escaped");
+  const firstSelfCall = f.mock.calls.find((c) => c.model.provider === "self:test")!;
+  const firstPrompt = content(firstSelfCall.messages.find((m) => m.role === "user"));
+  assert.equal(firstPrompt, "Bot：小菜\n\n目标：可复用事项\n\n验收标准：\n- 提供实际结果");
+  assert.ok(!JSON.stringify(firstSelfCall.messages).includes("唯一自定义分身指令ABC"), "bot instructions stay out of worker system and user prompts");
 
   await f.app.command({
    type: "message.send",
@@ -2171,6 +2181,7 @@ test("reopening an ended self work reuses the original conversation, formats a c
   assert.equal(assignments[1]!.sessionRef?.conversationId, firstAssign.sessionRef?.conversationId, "same conversation reused");
   const reopenedReq = f.mock.calls.filter((c) => c.model.provider === "self:test").at(-1)!;
   const reopenedUsers = reopenedReq.messages.filter((m) => m.role === "user").map(content);
+  assert.equal(reopenedUsers.at(-1), "Bot：小菜\n\n目标：追加一节说明", "reopened work sends only bot name and latest confirmed goal when no artifacts exist");
   assert.ok(reopenedUsers.some((t) => t.includes("目标：可复用事项")) && reopenedUsers.some((t) => t.includes("追加一节说明")), "previous history preserved alongside follow-up");
   const log = await f.app.executionLog(w.id);
   assert.equal(new Set(log.items.map((x) => x.entryId)).size, log.items.length, "executionLog deduplicates reused conversation");
@@ -2189,7 +2200,7 @@ test("self auto-continues truncated length responses and stays waiting when repo
   script: (messages) => {
    const user = content(messages.filter((m) => m.role === "user").at(-1));
    const last = messages.at(-1);
-   if (messages.some((m) => m.role === "user" && content(m).startsWith("执行派工"))) {
+   if (isWorkerRequest(messages)) {
     const allUsers = messages.filter((m) => m.role === "user").map(content).join("\n");
     if (allUsers.includes("超长任务")) {
      if (lengthCount === 0) {
@@ -2245,7 +2256,7 @@ test("self loads global AGENTS.md and progressive SKILL.md index with inner over
  const project = await mkdtemp(join(tmpdir(), "deepbot-skills-proj-"));
  const f = await fixture({
   script: (messages) =>
-   messages.some((m) => m.role === "user" && content(m).startsWith("执行派工"))
+   isWorkerRequest(messages)
     ? text("技能说明已加载")
     : messages.at(-1)?.role === "toolResult"
       ? call("pass")
@@ -2307,7 +2318,7 @@ test("beforeTool blocks out-of-bounds write/edit and disabled files permission w
  let step = 0;
  const f = await fixture({
   script: (messages) => {
-   const isWorker = messages.some((m) => m.role === "user" && content(m).startsWith("执行派工"));
+   const isWorker = isWorkerRequest(messages);
    if (!isWorker) return messages.at(-1)?.role === "toolResult" ? call("pass") : text("ok");
    const user = content(messages.filter((m) => m.role === "user").at(-1));
    const last = messages.at(-1);
@@ -2379,7 +2390,7 @@ test("self explore runs read-only child subagent and handoff resets context clea
     postHandoffMessages = messages;
     return text("交接后完成");
    }
-   if (messages.some((m) => m.role === "user" && content(m).startsWith("执行派工"))) {
+   if (isWorkerRequest(messages)) {
     const last = messages.at(-1);
     if (last?.role === "toolResult" && last.toolName === "explore") {
      return call("handoff", { summary: `探索结论：${content(last)}` });
@@ -2405,7 +2416,7 @@ test("self explore runs read-only child subagent and handoff resets context clea
 test("self live tool execution and output tail project onto work.progress while running", async () => {
  const f = await fixture({
   script: (messages) => {
-   if (!messages.some((m) => m.role === "user" && content(m).startsWith("执行派工"))) {
+   if (!isWorkerRequest(messages)) {
     return messages.at(-1)?.role === "toolResult" ? call("pass") : text("ok");
    }
    const last = messages.at(-1);
@@ -2437,7 +2448,7 @@ test("memory_forget, memory.delete and external connector memory privacy", async
  const f = await fixture({
   connectors: [connector],
   script: (messages) => {
-   if (messages.some((m) => m.role === "user" && content(m).startsWith("执行派工"))) {
+   if (isWorkerRequest(messages)) {
     return text("self 收到记忆");
    }
    const last = messages.filter((m) => m.role !== "system").at(-1);
@@ -2474,12 +2485,13 @@ test("memory_forget, memory.delete and external connector memory privacy", async
   await openWork(f.app, "内部隐私测试", "self");
   await eventually(() => f.mock.calls.some((c) => c.model.provider === "self:test"), "self receives memory");
   const selfPrompt = content(f.mock.calls.find((c) => c.model.provider === "self:test")!.messages.find((m) => m.role === "user"));
-  assert.match(selfPrompt, /偏好使用严格 TypeScript/);
+  assert.doesNotMatch(selfPrompt, /偏好使用严格 TypeScript/, "self dispatch body does not auto-attach bot memory");
 
   const extWork = await openWork(f.app, "外部隐私测试", "ext");
   await eventually(() => connector.records.has(extWork.assignmentId!), "external connector dispatched");
-  const extContext = JSON.parse(connector.records.get(extWork.assignmentId!)!.brief.context) as { memory: unknown[] };
-  assert.deepEqual(extContext.memory, [], "external connector does not receive personal bot memories");
+  const extBrief = connector.records.get(extWork.assignmentId!)!.brief;
+  assert.equal(extBrief.context, "");
+  assert.doesNotMatch(briefText(extWork.assignmentId!, extBrief), /偏好使用严格 TypeScript/);
 
   await f.app.command({ type: "bot.upsert", requestId: "other-bot", bot: { id: "other", name: "其他" } });
   await f.app.command({
@@ -2523,7 +2535,7 @@ test("cross-turn handoff carries plain replyTo, timestamps, recent ended works a
  const f = await fixture({
   connectors: [t3],
   script: (messages) => {
-   if (messages.some((m) => m.role === "user" && content(m).startsWith("执行派工"))) {
+   if (isWorkerRequest(messages)) {
     return text("已完成两步拆分");
    }
    const last = messages.filter((m) => m.role !== "system").at(-1);
@@ -2573,10 +2585,8 @@ test("cross-turn handoff carries plain replyTo, timestamps, recent ended works a
 
   await eventually(() => f.mock.calls.some((c) => c.model.provider === "self:test"), "self starts work");
   const selfUser = content(f.mock.calls.find((c) => c.model.provider === "self:test")!.messages.find((m) => m.role === "user"));
-  assert.match(selfUser, /前序讨论背景：\n采用两步拆分方案/);
-  assert.match(selfUser, /- \[用户\] 我想重构配置模块/);
-  assert.match(selfUser, /- \[Bot\] 建议拆分为 schema 与 loader 两步/);
-  assert.match(selfUser, /- \[用户\] 不要用 T3，按这个方案做/);
+  assert.equal(selfUser, "Bot：小菜\n\n目标：拆分 schema 与 loader\n\n验收标准：\n- 拆分完成并自测\n\n背景：采用两步拆分方案");
+  assert.doesNotMatch(selfUser, /我想重构配置模块|建议拆分为 schema 与 loader 两步|不要用 T3，按这个方案做/);
 
   await assert.rejects(
    f.app.createWork("xiaocai", { title: "禁止给 T3", goal: "测试路由", criteria: ["完成"], assignee: "t3code", sourceMessageIds: [msgAId, msgBId] }, "refuse-t3"),
@@ -3001,7 +3011,7 @@ test("work_send async retries, T3 queued-to-steered transitions, self delivery, 
    const last = messages.at(-1);
    const prompt = content(messages.filter((m) => m.role === "user").at(-1));
    const batch = prompt.split("\n\n当前事项看板")[0] ?? prompt;
-   if (messages.some((m) => m.role === "user" && content(m).startsWith("执行派工"))) {
+   if (isWorkerRequest(messages)) {
     if (messages.some((m) => m.role === "user" && content(m).includes("给self追加"))) {
      await releaseSelfSecond.promise;
      return text("self 补充完成");
@@ -3194,7 +3204,7 @@ test("background report work_send/work_reassign stay silent, work_start/work_rev
    const last = messages.at(-1);
    const prompt = content(messages.filter((m) => m.role === "user").at(-1));
    const batch = prompt.split("\n\n当前事项看板")[0] ?? prompt;
-   if (messages.some((m) => m.role === "user" && content(m).startsWith("执行派工"))) {
+   if (isWorkerRequest(messages)) {
     if (messages.some((m) => m.role === "user" && content(m).includes("待取消self事项"))) {
      await selfHeld.promise;
      return text("done");
@@ -3820,5 +3830,310 @@ test("the owner records a Bot's latest reply, carries it on deltas, validates wi
   } finally {
     await app.close();
     await rm(f.dataDir, { recursive: true, force: true });
+  }
+});
+
+test("new and reopened dispatch bodies send only allowed fields across T3, ACP, and self while keeping routing and boundaries", async t => {
+  const projDir = await realpath(await mkdtemp(join(tmpdir(), "deepbot-dispatch-proj-")));
+  const connDir = await realpath(await mkdtemp(join(tmpdir(), "deepbot-dispatch-conn-")));
+  t.after(async () => {
+    await rm(projDir, { recursive: true, force: true });
+    await rm(connDir, { recursive: true, force: true });
+  });
+  const t3Server = await startT3Fixture({ root: projDir });
+  t.after(() => t3Server.close());
+  const t3Connector = new T3CodeConnector({ dataDir: connDir, url: t3Server.url, token: "secret", pollMs: 0 });
+  const acpFixture = resolve(import.meta.dirname, "../test/fixtures/acp-peer.mjs");
+  const acpConnector = new ACPConnector({ dataDir: connDir, id: "acp:test", name: "ACP 测试", command: process.execPath, args: [acpFixture, join(connDir, "acp-peer.json")] });
+
+  let u1Id = "";
+  let w1Id = "";
+  let wExplicitId = "";
+  let holdExplicitReview = false;
+  let holdAcpReview = false;
+  let wSelfId = "";
+  let wAcpId = "";
+  const f = await fixture({
+    connectors: [t3Connector, acpConnector],
+    script: (messages) => {
+      const last = messages.filter((m) => m.role !== "system").at(-1);
+      const user = content(messages.filter((m) => m.role === "user").at(-1));
+      const batch = user.split("\n\n当前事项看板")[0] ?? user;
+      if (isWorkerRequest(messages)) {
+        if (last?.role === "toolResult" && last.toolName === "write") return call("record_artifact", { path: "self-out.txt" });
+        if (last?.role === "toolResult" && last.toolName === "record_artifact") return text("self产物已写入");
+        if (user.includes("self重开最新目标")) return text("self重开完成");
+        return call("write", { path: "self-out.txt", content: "self-content" });
+      }
+      if (last?.role === "toolResult") return call("pass");
+      if (batch.includes("派活结构化汇报")) {
+        const wid = /"workId":"([^"]+)"/.exec(batch)?.[1];
+        if (wid && batch.includes('"kind":"ready"')) {
+          if ((wid === wExplicitId && holdExplicitReview) || (wid === wAcpId && holdAcpReview)) {
+            return call("pass");
+          }
+          return call("work_review", { workId: wid, accepted: true, checks: ["已核验"], reply: "交付完成" });
+        }
+        return call("pass");
+      }
+      if (batch.includes("用户原话-记忆保存")) {
+        const mid = /"messageId":"([^"]+)"/.exec(batch)![1]!;
+        return call("memory_set", { text: "长期记忆：偏好简洁风格", sourceMessageIds: [mid] });
+      }
+      if (batch.includes("用户原话-新开无额外背景")) {
+        return call("work_start", {
+          reply: "已发起T3新事项",
+          title: "修复派单正文",
+          goal: "修复派单正文",
+          criteria: ["核验派单正文"],
+          assignee: "t3code",
+          folder: projDir,
+          sourceMessageIds: [u1Id],
+        });
+      }
+      if (batch.includes("用户原话-重开无产物")) {
+        return call("work_send", { workId: w1Id, text: "将标题改短为新名称" });
+      }
+      if (batch.includes("用户原话-新开带范围与背景")) {
+        return call("work_start", {
+          reply: "已发起带背景事项",
+          title: "带背景新任务",
+          goal: "实现新功能",
+          criteria: ["测试通过"],
+          scope: "仅限派单模块",
+          context: "跨轮确认结论：采用精简格式",
+          assignee: "t3code",
+          folder: projDir,
+          sourceMessageIds: [u1Id],
+        });
+      }
+      if (batch.includes("用户原话-T3第二轮")) {
+        return call("work_send", { workId: wExplicitId, text: "第二轮最新目标" });
+      }
+      if (batch.includes("用户原话-T3第三轮")) {
+        return call("work_send", { workId: wExplicitId, text: "第三轮最新目标" });
+      }
+      if (batch.includes("用户原话-self重开")) {
+        return call("work_send", { workId: wSelfId, text: "self重开最新目标" });
+      }
+      if (batch.includes("用户原话-ACP第一次重开")) {
+        return call("work_send", { workId: wAcpId, text: "ACP无真实产物重开" });
+      }
+      if (batch.includes("用户原话-ACP第二次重开")) {
+        return call("work_send", { workId: wAcpId, text: "ACP带真实产物重开" });
+      }
+      return call("pass");
+    },
+  });
+  try {
+    await f.app.command({ type: "settings.update", requestId: "conn-folders", settings: { connectedFolders: [f.dataDir, projDir] } });
+    await f.app.command({
+      type: "bot.upsert",
+      requestId: "xiaoqi-upsert",
+      bot: { id: "xiaoqi", name: "小器", instructions: "聊天人设：必须先复述需求再确认" },
+    });
+    await f.app.setFolder("xiaoqi", projDir, true);
+    await send(f.app, "mem-1", "用户原话-记忆保存", "xiaoqi");
+    await eventually(async () => (await f.app.ledger()).data.memories.some((m) => m.botId === "xiaoqi"), "memory saved");
+
+    // 1. New T3 work without explicit scope/context.
+    await send(f.app, "u1-new", "用户原话-新开无额外背景：帮我修复派单正文", "xiaoqi");
+    await eventually(() => t3Server.state.launches === 1, "T3 new work launched");
+    w1Id = (await f.app.ledger()).data.works.find((w) => w.title === "修复派单正文")!.id;
+    u1Id = (await f.app.ledger()).data.messages.find((m) => m.requestId === "u1-new")!.id;
+    const launch1 = t3Server.state.launchRequests[0]!;
+    assert.equal(launch1.projectId, "p1");
+    assert.equal(launch1.runtimeMode, "full-access");
+    assert.equal(launch1.message, "Bot：小器\n\n目标：修复派单正文\n\n验收标准：\n- 核验派单正文");
+    await eventually(async () => (await f.app.ledger()).data.works.find((w) => w.id === w1Id)?.phase === "done", "T3 new work done");
+    const work1AfterDone = (await f.app.ledger()).data.works.find((w) => w.id === w1Id)!;
+    assert.ok(work1AfterDone.sourceMessageIds.includes(u1Id), "sourceMessageIds still retained on work");
+
+    // 2. Reopen ended T3 work that only has T3 ready placeholder evidence -> no artifacts section.
+    await f.app.command({ type: "message.send", requestId: "u-reopen-1", botId: "xiaoqi", threadId: "dm:xiaoqi", workId: w1Id, text: "用户原话-重开无产物" });
+    await eventually(() => t3Server.state.launches === 2, "T3 reopened without artifacts");
+    const launch2 = t3Server.state.launchRequests[1]!;
+    assert.equal(launch2.title, "[小器] 将标题改短为新名称");
+    assert.equal(launch2.message, "Bot：小器\n\n目标：将标题改短为新名称");
+    await eventually(async () => {
+      const l = await f.app.ledger();
+      return l.data.assignments.filter((a) => a.workId === w1Id).length === 2 &&
+        l.data.works.find((w) => w.id === w1Id)?.phase === "done";
+    }, "T3 reopened work done");
+
+    // 3. New T3 work with explicit scope & context + real artifacts across multiple reopens.
+    await send(f.app, "u-explicit", "用户原话-新开带范围与背景", "xiaoqi");
+    await eventually(() => t3Server.state.launches === 3, "T3 explicit new work launched");
+    wExplicitId = (await f.app.ledger()).data.works.find((w) => w.title === "带背景新任务")!.id;
+    const launch3 = t3Server.state.launchRequests[2]!;
+    assert.equal(
+      launch3.message,
+      "Bot：小器\n\n目标：实现新功能\n\n验收标准：\n- 测试通过\n\n范围：仅限派单模块\n\n背景：跨轮确认结论：采用精简格式",
+    );
+    const v1Path = join(projDir, "v1.txt");
+    const v2Path = join(projDir, "v2.txt");
+    await writeFile(v1Path, "v1-data");
+    await f.app.addArtifact((await f.app.ledger()).data.works.find((w) => w.id === wExplicitId)!.assignmentId!, { path: v1Path }, "art-v1");
+    await eventually(async () => (await f.app.ledger()).data.works.find((w) => w.id === wExplicitId)?.phase === "done", "explicit work round 1 done");
+
+    holdExplicitReview = true;
+    await f.app.command({ type: "message.send", requestId: "u-exp-2", botId: "xiaoqi", threadId: "dm:xiaoqi", workId: wExplicitId, text: "用户原话-T3第二轮" });
+    await eventually(() => t3Server.state.launches === 4, "explicit work reopened round 2");
+    const launch4 = t3Server.state.launchRequests[3]!;
+    assert.equal(launch4.message, `Bot：小器\n\n目标：第二轮最新目标\n\n上一次产物：\n- ${v1Path}`);
+    await eventually(async () => (await f.app.ledger()).data.works.find((w) => w.id === wExplicitId)?.phase === "review", "explicit work round 2 in review");
+    const round2AssignmentId = (await f.app.ledger()).data.works.find((w) => w.id === wExplicitId)!.assignmentId!;
+    await writeFile(v1Path, "v1-data-updated");
+    await writeFile(v2Path, "v2-data");
+    await f.app.addArtifact(round2AssignmentId, { path: v1Path }, "art-v1-r2");
+    await f.app.addArtifact(round2AssignmentId, { path: v2Path }, "art-v2-r2");
+    await f.app.reviewWork(wExplicitId, true, ["第二轮产物核验"], "第二轮完成", "rev-exp-2");
+
+    await f.app.command({ type: "message.send", requestId: "u-exp-3", botId: "xiaoqi", threadId: "dm:xiaoqi", workId: wExplicitId, text: "用户原话-T3第三轮" });
+    await eventually(() => t3Server.state.launches === 5, "explicit work reopened round 3");
+    const launch5 = t3Server.state.launchRequests[4]!;
+    assert.equal(launch5.message, `Bot：小器\n\n目标：第三轮最新目标\n\n上一次产物：\n- ${v2Path}`);
+    assert.equal(launch5.message.includes(v1Path), false);
+    const expRound3Assign = (await f.app.ledger()).data.assignments.filter((a) => a.workId === wExplicitId)[2]!;
+    assert.deepEqual(expRound3Assign.brief.dispatch, {
+      kind: "reopen",
+      goal: "第三轮最新目标",
+      artifacts: [{ name: "v2.txt", path: v2Path }],
+    });
+
+    // 4. Self new + reopen with real record_artifact.
+    const selfWork = await f.app.createWork("xiaoqi", {
+      title: "self创建产物",
+      goal: "self创建产物",
+      criteria: ["生成self-out.txt"],
+      folder: projDir,
+      assignee: "self",
+      sourceMessageIds: [u1Id],
+    }, "self-dispatch-test");
+    wSelfId = selfWork.id;
+    await eventually(async () => (await f.app.ledger()).data.works.find((w) => w.id === wSelfId)?.phase === "done", "self work round 1 done");
+    const selfCallsRound1 = f.mock.calls.filter((c) => c.model.provider === "self:test");
+    assert.ok(selfCallsRound1.length > 0);
+    assert.ok(!JSON.stringify(selfCallsRound1[0]!.messages).includes("聊天人设：必须先复述需求再确认"));
+    assert.equal(
+      content(selfCallsRound1[0]!.messages.find((m) => m.role === "user")),
+      "Bot：小器\n\n目标：self创建产物\n\n验收标准：\n- 生成self-out.txt",
+    );
+
+    const callsBeforeSelfReopen = f.mock.calls.filter((c) => c.model.provider === "self:test").length;
+    await f.app.command({ type: "message.send", requestId: "u-self-2", botId: "xiaoqi", threadId: "dm:xiaoqi", workId: wSelfId, text: "用户原话-self重开" });
+    await eventually(async () => {
+      const l = await f.app.ledger();
+      return l.data.assignments.filter((a) => a.workId === wSelfId).length === 2 &&
+        l.data.works.find((w) => w.id === wSelfId)?.phase === "done";
+    }, "self work round 2 done");
+    const selfReopenCall = f.mock.calls.filter((c) => c.model.provider === "self:test").slice(callsBeforeSelfReopen)[0]!;
+    const selfReopenUsers = selfReopenCall.messages.filter((m) => m.role === "user").map(content);
+    assert.equal(
+      selfReopenUsers.at(-1),
+      `Bot：小器\n\n目标：self重开最新目标\n\n上一次产物：\n- ${join(projDir, "self-out.txt")}`,
+    );
+
+    // 5. ACP new + reopen (prose ready filtered, real diff artifact kept).
+    const acpWork = await f.app.createWork("xiaoqi", {
+      title: "ACP新任务",
+      goal: "ACP新任务",
+      criteria: ["完成ACP检查"],
+      folder: projDir,
+      assignee: "acp:test",
+      sourceMessageIds: [u1Id],
+    }, "acp-dispatch-test");
+    wAcpId = acpWork.id;
+    await eventually(async () => (await f.app.ledger()).data.works.find((w) => w.id === wAcpId)?.phase === "done", "ACP work round 1 done");
+    const acpRecords = new DurableRecords<{ assignmentId: string; reports: Report[]; inputs: { inputId: string; text: string }[] }>(connDir, "acp:test");
+    assert.equal(
+      acpRecords.get(acpWork.assignmentId!)!.inputs[0]!.text,
+      "Bot：小器\n\n目标：ACP新任务\n\n验收标准：\n- 完成ACP检查",
+    );
+
+    await f.app.command({ type: "message.send", requestId: "u-acp-2", botId: "xiaoqi", threadId: "dm:xiaoqi", workId: wAcpId, text: "用户原话-ACP第一次重开" });
+    await eventually(async () => {
+      const l = await f.app.ledger();
+      return l.data.assignments.filter((a) => a.workId === wAcpId).length === 2 &&
+        l.data.works.find((w) => w.id === wAcpId)?.phase === "done";
+    }, "ACP work round 2 done");
+    const acpAssignment2 = (await f.app.ledger()).data.assignments.filter((a) => a.workId === wAcpId)[1]!;
+    assert.equal(acpRecords.get(acpAssignment2.id)!.inputs[0]!.text, "Bot：小器\n\n目标：ACP无真实产物重开");
+
+    const acpDiffPath = join(projDir, "acp-diff.txt");
+    await writeFile(acpDiffPath, "acp diff content");
+    const acpWithArt = await f.app.createWork("xiaoqi", {
+      title: "ACP有产物任务",
+      goal: "ACP有产物任务",
+      criteria: ["生成acp-diff.txt"],
+      folder: projDir,
+      assignee: "acp:test",
+    }, "acp-dispatch-art");
+    wAcpId = acpWithArt.id;
+    await eventually(async () => (await f.app.ledger()).data.works.find((w) => w.id === wAcpId)?.phase === "done", "ACP art work round 1 done");
+    holdAcpReview = true;
+    await f.app.command({ type: "message.send", requestId: "u-acp-3", botId: "xiaoqi", threadId: "dm:xiaoqi", workId: wAcpId, text: "用户原话-ACP第二次重开" });
+    await eventually(async () => (await f.app.ledger()).data.works.find((w) => w.id === wAcpId)?.phase === "review", "ACP art work round 2 in review");
+    const acpArtAssign2 = (await f.app.ledger()).data.works.find((w) => w.id === wAcpId)!.assignmentId!;
+    await f.app.acceptReport({
+      id: "acp-diff-report",
+      assignmentId: acpArtAssign2,
+      kind: "artifact",
+      text: "文件改动",
+      evidence: [{ path: acpDiffPath }],
+      createdAt: Date.now(),
+    });
+    holdAcpReview = false;
+    await f.app.reviewWork(wAcpId, true, ["ACP产物核验"], "ACP第二轮完成", "rev-acp-2");
+    await f.app.command({ type: "message.send", requestId: "u-acp-4", botId: "xiaoqi", threadId: "dm:xiaoqi", workId: wAcpId, text: "用户原话-ACP第一次重开" });
+    await eventually(async () => (await f.app.ledger()).data.assignments.filter((a) => a.workId === wAcpId).length === 3 && (await f.app.ledger()).data.works.find((w) => w.id === wAcpId)?.phase === "done", "ACP art work round 3 done");
+    const acpArtAssign3 = (await f.app.ledger()).data.assignments.filter((a) => a.workId === wAcpId)[2]!;
+    assert.equal(
+      acpRecords.get(acpArtAssign3.id)!.inputs[0]!.text,
+      `Bot：小器\n\n目标：ACP无真实产物重开\n\n上一次产物：\n- ${acpDiffPath}`,
+    );
+
+    // 6. Wire validation & forbidden-content scan across all recorded prompts.
+    const allDispatched = [
+      ...t3Server.state.launchRequests.map((r) => String(r.message)),
+      ...f.mock.calls.filter((c) => c.model.provider === "self:test").flatMap((c) => c.messages.filter((m) => m.role === "user").map(content)),
+      ...[acpWork.assignmentId!, acpAssignment2.id, acpArtAssign3.id].map((id) => acpRecords.get(id)!.inputs[0]!.text),
+    ];
+    for (const body of allDispatched) {
+      for (const forbidden of ["用户原话-", "聊天人设：", "长期记忆：", "[DeepBot assignment:", "工作目录：", "负责人指令：", "上下文与交接：", "权限约束：", "连接的目录：", "不要扩大任务范围"]) {
+        assert.equal(body.includes(forbidden), false, `dispatch body must not include ${forbidden}: ${body}`);
+      }
+    }
+    const snapEvent = f.events.findLast((e) => e.type === "snapshot");
+    assert.ok(snapEvent && snapEvent.type === "snapshot");
+    assert.equal(isAgentMessage(snapEvent), true);
+    assert.equal(isAgentMessage({
+      ...snapEvent,
+      snapshot: {
+        ...snapEvent.snapshot,
+        assignments: snapEvent.snapshot.assignments.map((a, i) =>
+          i === 0 ? { ...a, brief: { ...a.brief, dispatch: { kind: "reopen" } } } : a,
+        ),
+      },
+    }), false);
+    const { dispatch: _omittedDispatch, ...baseBrief } = snapEvent.snapshot.assignments[0]!.brief;
+    const legacyRendered = formatBriefPrompt({
+      ...baseBrief,
+      instructions: "负责人聊天人设",
+      scope: projDir,
+      cwd: projDir,
+      context: JSON.stringify({
+        messages: [{ id: "m-old", author: "person", text: "旧用户原话" }],
+        background: "人工背景",
+        memory: [{ id: "mem-old", text: "旧记忆" }],
+        handoff: { progress: "旧进度", reports: [{ id: "r1", text: "旧汇报" }], artifacts: [] },
+      }),
+    });
+    assert.equal(
+      legacyRendered,
+      "Bot：小器\n\n目标：修复派单正文\n\n验收标准：\n- 核验派单正文\n\n背景：人工背景",
+    );
+  } finally {
+    await f.cleanup();
   }
 });

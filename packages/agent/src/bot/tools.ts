@@ -90,6 +90,8 @@ async function workSendResult(
   api: { conversationId: string | number; taskId: string | number },
 ) {
   await ownWork(app, api, args.workId);
+  const text = args.text.trim();
+  if (!text) throw new Error("补充或重开目标不能为空");
   const { reportId, userTriggered } = await runTrigger(app, api);
   const ackRequestId = `work-send-ack:${api.taskId}`;
   const acked = userTriggered || Boolean(args.reply?.trim());
@@ -103,11 +105,11 @@ async function workSendResult(
       const assignee = existingReopen?.assignee ?? previous?.assignee ?? "self";
       const assigneeName = app.assigneeName(l, assignee);
       if (!existingReopen) {
-        w.goal += `\n后续要求：${args.text}`;
+        w.goal += `\n后续要求：${text}`;
         w.sourceMessageIds.push(
           ...(l.activeSources?.[w.threadId] ?? []).filter((id) => !w.sourceMessageIds.includes(id)),
         );
-        await app.assign(l, tx, w, assignee, `reopen:${api.taskId}`);
+        await app.assign(l, tx, w, assignee, `reopen:${api.taskId}`, { kind: "reopen", goal: text });
         w.progress = `已带新要求重新打开，等待 ${assigneeName} 接收`;
         touchWork(l, w.id);
       }
@@ -150,7 +152,7 @@ async function workSendResult(
         id: effectId,
         kind: "send",
         assignmentId: w.assignmentId,
-        text: args.text,
+        text,
       });
     if (
       !alreadySent &&
@@ -288,7 +290,7 @@ export function createFrontExtension(app: DeepBotApp) {
       defineTool({
         name: "work_start",
         description:
-          "开事项交给后台；前台立即返回，长任务、代码与文件工作使用这个工具。负责人保持不变。reply 是发给用户的回执，用自己的话说明发起了什么事、完成后会告知。assignee：self（你的后台分身）或派活连接器的 id，见系统提示里的派活对象。folder：事情和某个关联文件夹有关时填它的路径；和项目无关不填，在你的 workspace 里做。跨轮讨论后的事项，可用 context 或 sourceMessageIds（支持附带当前单聊里你之前的方案回复和用户原话）将前序背景带给后台",
+          "开事项交给后台；前台立即返回，长任务、代码与文件工作使用这个工具。负责人保持不变。reply 是发给用户的回执，用自己的话说明发起了什么事、完成后会告知。assignee：self（你的后台分身）或派活连接器的 id，见系统提示里的派活对象。folder：事情和某个关联文件夹有关时填它的路径；和项目无关不填，在你的 workspace 里做。新开派单正文只发你的名字和安排的任务信息，不会自动附带用户原话；跨轮讨论后的事项，请把已确认结论整理写入 context，sourceMessageIds 仅用于路由与来源登记",
         parameters: obj({
           reply: str(),
           title: str(),
@@ -324,7 +326,7 @@ export function createFrontExtension(app: DeepBotApp) {
           context: opt(
             str({
               description:
-                "前序对话中已确认的背景、方案细节或约束（如昨天讨论的结论），直接传给后台执行者",
+                "前序对话中已确认的背景、方案细节或约束（如昨天讨论的结论），会随任务信息发给执行者",
             }),
           ),
         }),
@@ -371,7 +373,7 @@ export function createFrontExtension(app: DeepBotApp) {
       defineTool({
         name: "work_send",
         description:
-          "向当前派活对象转达补充或要求返工；T3 Code 的投递结果在事项进度中更新。事项已结束时带着新要求重新打开并派给原来的对象。若事项正在等待结构化提问，须用 question_answer 提交。响应用户消息时系统会自动发出带事项标题的回执，无需在工具返回后再重复发送；后台汇报自主答复时不要填 reply。不能代替用户批准权限",
+          "向当前派活对象转达补充或要求返工；T3 Code 的投递结果在事项进度中更新。事项已结束时以 text 作为最新确认的目标重新打开并派给原来的对象（重开派单正文只发你的名字、该最新目标，以及有才附上的最多一个最近真实相关产物，不附旧目标和用户原话）。若事项正在等待结构化提问，须用 question_answer 提交。响应用户消息时系统会自动发出带事项标题的回执，无需在工具返回后再重复发送；后台汇报自主答复时不要填 reply。不能代替用户批准权限",
         parameters: obj({
           workId: str(),
           text: str(),

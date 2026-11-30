@@ -1,5 +1,5 @@
 import type {
-  AccountState, Action, AgentMessage, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, Brief, Command, ConnectorStatus,
+  AccountState, Action, AgentMessage, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus,
   EventPayload, ExecutorSettings, FilePreview, HostInfo, HostMessage, Memory, Message, MigrationJobView, ModelConfig,
   Permissions, RemoteQuestion, RemoteRequest, RouteRule, Routine, Settings, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
@@ -102,10 +102,18 @@ const work: Guard<Work> = shape({
   sourceMessageIds: strings, cwd: string,
 }, { outcome: oneOf("done", "failed", "cancelled"), parentWorkId: string, assignmentId: string, botApprovals: strings, t3RequireApproval: boolean,
   t3Project: shape({ assignee: string, id: string }), t3Model: shape({ assignee: string, selection: t3ModelSelection }), context: string });
+const briefArtifact: Guard<BriefArtifact> = shape(
+  { name: string },
+  { path: string, url: string, text: string },
+);
+const briefDispatch: Guard<BriefDispatch> = (value): value is BriefDispatch =>
+  shape({ kind: oneOf("new") }, { scope: string, context: string })(value) ||
+  shape({ kind: oneOf("reopen"), goal: string }, { artifacts: arrayOf(briefArtifact) })(value) ||
+  shape({ kind: oneOf("handoff") }, { scope: string, context: string, artifacts: arrayOf(briefArtifact) })(value);
 const brief: Guard<Brief> = shape({
   workId: string, botId: string, botName: string, threadId: string, goal: string, criteria: strings, scope: string,
   cwd: string, instructions: string, model: string, provider: string, permissions, connectedFolders: strings, context: string,
-}, { modelConfigId: string, t3RequireApproval: boolean, t3ProjectId: string, t3ModelSelection });
+}, { modelConfigId: string, t3RequireApproval: boolean, t3ProjectId: string, t3ModelSelection, dispatch: briefDispatch });
 const assignment: Guard<Assignment> = shape({
   id: string, workId: string, assignee: string, brief, state: oneOf("pending", "running", "ended"),
   attempt: number, inputIds: strings, createdAt: number,
@@ -115,7 +123,7 @@ const assignment: Guard<Assignment> = shape({
   taskId: string, cursor: string,
 });
 const artifact: Guard<Artifact> = shape({ id: string, workId: string, name: string, createdAt: number },
-  { path: string, url: string, hash: string, text: string });
+  { assignmentId: string, fromReport: boolean, path: string, url: string, hash: string, text: string });
 const action: Guard<Action> = shape({ kind: oneOf("files", "browser", "publish", "delete", "command"), description: string },
   { path: string, content: string, destination: string });
 const question: Guard<RemoteQuestion> = shape({
@@ -188,7 +196,7 @@ const commandFields = {
   "message.image": shape({ messageId: string, imageId: string }, { delivery: oneOf("data", "file") }),
   "panel.query": shape({ botId: string, query: panelQuery }),
   "message.history.close": shape({ threadId: string }),
-  "message.history": shape({ threadId: string }, { beforeMessageId: string, limit: number }),
+  "message.history": shape({ threadId: string }, { beforeMessageId: string, limit: number, known: shape({ digest: string }) }),
   "message.open-file": shape({ messageId: string, path: string }),
   "message.reveal-file": shape({ messageId: string, path: string }),
   "attention.reply": shape({ attentionId: string, value: string }, { answers: recordOf(strings) }),

@@ -138,6 +138,20 @@ test("bound device toggles only its remote rows and survives a background refres
   await app.waitFor("id:bot-remote-b");
 });
 
+test("returning to a remote chat retains older history for an overlapping recent window", async () => {
+  const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: { multiMachine: true, remoteHistory: true } } });
+  await app.waitFor("id:bot-remote-b");
+  await app.press("id:bot-remote-b");
+  await app.waitFor("id:message-rb-m1");
+  await app.press("id:chat-load-more");
+  await app.waitFor("id:message-rb-old");
+  await app.press("id:bot-xiaocai");
+  await app.press("id:bot-remote-b");
+  await app.waitFor("id:message-rb-old");
+  expect(app.shows("id:message-rb-m1")).toBe(true);
+  expect(commands(app).filter(c => c.type === "message.history" && c.threadId === "dm:remote-b" && !c.beforeMessageId)).toHaveLength(2);
+});
+
 test("retrying a failed recent read reopens the subscription even with a cached pagination cursor", async () => {
   const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: { multiMachine: true } } });
   await app.waitFor("id:bot-remote-b");

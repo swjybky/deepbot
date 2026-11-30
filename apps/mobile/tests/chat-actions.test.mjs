@@ -1,16 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { CoordinatorServer } from "../../../packages/coordinator/src/server.ts";
 import { DeepBotApp } from "../../../packages/agent/src/runtime/app.ts";
 import { createDeterministicTestModels } from "../../../packages/agent/test/multihost-models.ts";
 import { loginDevice } from "../../../packages/agent/src/multihost/device-session.ts";
 import { deviceIdentity, signChallenge } from "../ui/crypto.ts";
 import { coordinatorPost, DeviceRelay } from "../ui/relay.ts";
-import { copyableText, createReplyDraft, quotePreview, resolveReplySummary } from "../ui/messages.ts";
+import {
+  computeMessageMenuLayout,
+  copyableText,
+  createReplyDraft,
+  formatMessagePreviewText,
+  quotePreview,
+  resolveReplySummary,
+} from "../ui/messages.ts";
 
 async function until(fn, label = "condition") {
   const end = Date.now() + 10000;
@@ -229,5 +237,109 @@ test("Android DeviceRelay forwards quotes for both Bot and user messages and syn
     await pc?.close();
     await server.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("floating long-press preview layout keeps normal bubbles anchored, clamps edges, and truncates super-long messages with ellipsis", () => {
+  // 1. Normal middle-screen message stays near anchor.top and is not truncated.
+  const normal = computeMessageMenuLayout({
+    anchor: { top: 280, height: 84 },
+    viewportHeight: 860,
+    topInset: 48,
+    bottomInset: 24,
+    hasWorkTitle: false,
+    imageCount: 0,
+    text: "一条普通的短回复",
+    markdown: true,
+  });
+  assert.equal(normal.top, 280);
+  assert.equal(normal.truncated, false);
+  assert.ok(normal.top + 84 + normal.menuGap + 108 <= 860 - 24 - 16);
+
+  // 2. Bottom-edge message shifts upward so both Quote and Copy stay inside usable bounds.
+  const bottomEdge = computeMessageMenuLayout({
+    anchor: { top: 710, height: 96 },
+    viewportHeight: 860,
+    topInset: 48,
+    bottomInset: 24,
+    hasWorkTitle: false,
+    imageCount: 0,
+    text: "贴近屏幕底部的用户消息",
+    markdown: false,
+    measuredPreviewHeight: 96,
+    measuredMenuHeight: 108,
+  });
+  assert.ok(bottomEdge.top < 710);
+  assert.ok(bottomEdge.top + 96 + bottomEdge.menuGap + 108 <= 860 - 24 - 16);
+
+  // 3. Top-edge / scrolled-above-header message clamps to topInset + margin.
+  const topEdge = computeMessageMenuLayout({
+    anchor: { top: 12, height: 70 },
+    viewportHeight: 860,
+    topInset: 48,
+    bottomInset: 24,
+    hasWorkTitle: false,
+    imageCount: 0,
+    text: "贴近顶部的消息",
+    markdown: true,
+  });
+  assert.equal(topEdge.top, 48 + 16);
+
+  // 4. Keyboard-open / short viewport shrinks maxBubbleHeight and keeps menu above bottomInset.
+  const keyboardOpen = computeMessageMenuLayout({
+    anchor: { top: 260, height: 260 },
+    viewportHeight: 860,
+    topInset: 48,
+    bottomInset: 340,
+    hasWorkTitle: false,
+    imageCount: 0,
+    text: "第一段内容\n\n第二段内容\n\n第三段内容\n\n第四段内容\n\n第五段内容\n\n第六段内容",
+    markdown: true,
+  });
+  assert.equal(keyboardOpen.truncated, true);
+  assert.ok(keyboardOpen.maxBubbleHeight <= Math.round((860 - 340 - 16 - (48 + 16)) * 0.38) + 1);
+  assert.ok(keyboardOpen.top + keyboardOpen.maxBubbleHeight + keyboardOpen.menuGap + 108 <= 860 - 340 - 16);
+
+  // 5. Super-long multi-paragraph markdown message truncates with ellipsis while preserving original quote & copy content.
+  const paragraphs = Array.from({ length: 14 }, (_, i) => `### 第 ${i + 1} 节\n- **要点 ${i + 1}**：详细说明 [链接](https://example.com/${i + 1})`).join("\n\n");
+  const fullText = `${paragraphs}\n\n【尾段校验码-LONG-END-999】`;
+  const superLong = computeMessageMenuLayout({
+    anchor: { top: 120, height: 1200 },
+    viewportHeight: 860,
+    topInset: 48,
+    bottomInset: 24,
+    hasWorkTitle: true,
+    imageCount: 0,
+    text: fullText,
+    markdown: true,
+  });
+  assert.equal(superLong.truncated, true);
+  assert.ok(superLong.maxBubbleHeight <= 280);
+  assert.ok(superLong.previewText.endsWith("…"));
+  assert.ok(!superLong.previewText.includes("【尾段校验码-LONG-END-999】"));
+  assert.ok(!superLong.previewText.includes("**"));
+  assert.ok(superLong.top + superLong.maxBubbleHeight + superLong.menuGap + 108 <= 860 - 24 - 16);
+
+  const longLine = { id: "m-super", mine: false, kind: "text", text: fullText, time: 999, workId: "w-1" };
+  assert.equal(copyableText(longLine), fullText);
+  assert.ok(createReplyDraft(longLine).text.includes("第 1 节"));
+
+  const cleanShort = formatMessagePreviewText("**加粗** [标题](https://a.test)\n第二行", true, 5);
+  assert.equal(cleanShort.sliced, false);
+  assert.equal(cleanShort.text, "加粗 标题\n第二行");
+});
+
+test("mobile App.tsx wires floating message preview, backdrop, and two-item menu actions", () => {
+  const mobileDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const appSource = readFileSync(join(mobileDir, "App.tsx"), "utf8");
+  for (const id of [
+    "mobile-message-menu-backdrop",
+    "mobile-message-menu-preview",
+    "mobile-message-menu-preview-text",
+    "mobile-message-menu",
+    "mobile-message-action-quote",
+    "mobile-message-action-copy",
+  ]) {
+    assert.ok(appSource.includes(id), `App.tsx missing ${id}`);
   }
 });

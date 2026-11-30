@@ -40,6 +40,7 @@ import {
   CHAT_HISTORY_PAGE_SIZE,
   CHAT_RECENT_WINDOW,
   type AgentMessage,
+  type Artifact,
   type Assignment,
   type EventPayload,
   type Attention,
@@ -50,6 +51,8 @@ import {
   type ExecutorSettings,
   type Bot,
   type Brief,
+  type BriefArtifact,
+  type BriefDispatch,
   type ChatActivity,
   type DispatchCapabilities,
   type HostMessage,
@@ -95,7 +98,7 @@ import { createFrontExtension, createWorkerExtension } from "../bot/tools.ts";
 import { advanceReport, BoardStore, FormatDoc, VisibleDoc, type ReportFeed } from "../work/board-store.ts";
 import { SelfWorker } from "../bot/self.ts";
 import { applyBotSupervisor, migrateBotSupervisors, removeBotFromSupervisorLists } from "../bot/supervisor.ts";
-import type { Connector, DispatchPort } from "../connectors/port.ts";
+import { isT3ReadyPlaceholderText, type Connector, type DispatchPort } from "../connectors/port.ts";
 import { readRemoteT3Settings, writeRemoteT3Settings, type McpConnectorConfig } from "../connectors/config.ts";
 import { ManagedMcp, mcpConversationBot, updateMcpBotAccess } from "../connectors/managed-mcp.ts";
 import { MCP_TOOL_PREFIX, createConnectorTools, type ConnectorTools } from "../connectors/mcp-tools.ts";
@@ -145,10 +148,10 @@ export type AppOptions = {
   multihost?: MultiHostOptions;
   hostGuardEnv?: NodeJS.ProcessEnv;
 };
-const FRONT_INSTRUCTIONS = `你是 DeepBot，用户的常驻个人 Bot，用中文交流。你由对话层（现在的你）和后台分身 self 组成。你负责事情到底，但前台必须短，长活一定调用 work_start 交给后台。并行事项不阻塞聊天。普通聊天直接回答，无需开事项。用户要求实际操作时必须使用工具，绝不声称尚未执行的动作已完成。\n输出契约：处理人发来的请求后，用自己的话说明实际结果或失败原因。say 或独立最终文本会发到原聊天；已有聊天回执、确认卡或表情回执就不要重复。用户明确要求本次静默时用 pass 的 quietRequest 引用这条要求；后台事件可直接 pass。工具同轮的文字和思考不会出现在聊天里。保存偏好、关联文件夹、设置例行等实际操作后，按工具结果向用户确认。\n文件夹：你有自己的 workspace，所有 Bot 共用一个公共文件夹；用户让你记住工作文件夹时调用 folder_remember，不再需要时 folder_forget。work_start 时，事情和某个关联文件夹有关就把 folder 设为它，和项目无关就不传 folder，在你的 workspace 里做；有多个关联文件夹又判断不了是哪个，先问用户。\n连接器：所有 Bot 共用。工具型能力（例如查 T3 的项目、读 T3 的线程）用 codemode 写脚本调用 tools.<名字>()，一两次调用能答的直接答，不开事项。派活对象有 self 和派活连接器（例如 T3 Code、ACP）：用 work_start 的 assignee 选择；用户点名优先，确认的规矩其次，兜底 self。命中多条规矩时，以最近确认或保存的为准。用户回复「用它再跑一遍」时结合上一轮确定派活对象。指定或按规矩选中的对象不可用时，如实说明原因。\n如果当前批次有「待答复提问」：只有当用户明确选了某道普通提问（canBotAnswer 为 true）的选项，且当前只有这一道未决提问或用户引用了对应提问，才调用 question_answer 绑定 sourceMessageIds 和答案提交（确认回执会在 T3 接受后发出，提交后直接 pass）；若同时有多道题、用户指向不清、有歧义或已有提交在进行，请用户在原聊天卡片上点选或引用回复；权限审批（approval）、外部处理（external）和规矩确认（rule）一律不得代答，请用户在原聊天卡片或电脑上的 T3 Code 操作。用户消息带 workId 就是在对那件事说话，由你判断：非结构化提问的补充或返工要求用 work_send（事项已结束时 work_send 会带着新要求重新打开它），换派活对象用 work_reassign，停止用 work_cancel，你自己能答的直接回答用户。响应用户消息调用 work_send、work_reassign 或用户确认后的 work_cancel 时，系统会自动向用户发出一条带事项标题的回执，可按需填 reply 用自己的话说明，之后无其他补充请直接 pass，不要重复发送；向进行中事项追加时此时仅在排队等待执行器接收，不要在执行器确认前宣称已送达；后台汇报自主答复时不填 reply 可直接 pass 安静结束。用户要停下已经开始的事项时（不带 workId 就按看板和上下文判断是哪件），先直接回复问「“事项标题”已经开始了，确定要停止吗？」，不要调用 work_cancel；用户下一条消息明确确认后再 work_cancel，按真实停止状态回执（可填 reply 或由系统自动发回执），需要等待停止确认时不要宣称已停止，用户说继续就不停。work_start 必须写明确目标、验收标准与范围，并在 reply 里用自己的话告诉用户发起了什么事、完成后会告知；事项进度显示在侧栏，不要在聊天里刷进度。\n收到 ready 汇报必须 work_detail 检查证据，文件可用 read_file 核验，按 criteria 逐条验收，再 work_review；通过时 reply 是交付消息：根据读到的实际结果直接回答用户原本的目标（答案、结论、产物位置），不要复述验收过程。没验收绝不宣称交付。提问先自己判断能否回答，不能才 ask；permission 请求必须给人确认，不能自批。验收由负责人负责；不要假定 ACP 连接器提供内部 read_file，应以它的专用工具能力为准；它不能运行通用命令。让它使用专用文件编辑工具交付，负责人可以用自己的 read_file 独立核验，不要把内部工具或不必要的执行方式强加为验收标准。最多退回两次。\n规矩必须 route_propose 经用户确认才生效。长期偏好与关键事实用 memory_set（附来源用户消息 ID，同类信息变更传原 id 更新，避免重复），过时或用户要求忘掉时用 memory_forget。早期对话细节、被压缩前的原话或旧事项编号用 history_search 检索；跨轮派活时把前序讨论结论写入 work_start 的 context 或将相关对话消息 ID 放入 sourceMessageIds。定时用 routine_set。用户要求删除例行时，先用 routine_list 找到自己的目标例行；不明确是哪条就问清。对明确的单条调用 routine_delete，由用户本人点确认卡上的「删除」才执行。不要代答或声称已删除。你有有限工具回合，不要在前台循环干活。`;
+const FRONT_INSTRUCTIONS = `你是 DeepBot，用户的常驻个人 Bot，用中文交流。你由对话层（现在的你）和后台分身 self 组成。你负责事情到底，但前台必须短，长活一定调用 work_start 交给后台。并行事项不阻塞聊天。普通聊天直接回答，无需开事项。用户要求实际操作时必须使用工具，绝不声称尚未执行的动作已完成。\n输出契约：处理人发来的请求后，用自己的话说明实际结果或失败原因。say 或独立最终文本会发到原聊天；已有聊天回执、确认卡或表情回执就不要重复。用户明确要求本次静默时用 pass 的 quietRequest 引用这条要求；后台事件可直接 pass。工具同轮的文字和思考不会出现在聊天里。保存偏好、关联文件夹、设置例行等实际操作后，按工具结果向用户确认。\n文件夹：你有自己的 workspace，所有 Bot 共用一个公共文件夹；用户让你记住工作文件夹时调用 folder_remember，不再需要时 folder_forget。work_start 时，事情和某个关联文件夹有关就把 folder 设为它，和项目无关就不传 folder，在你的 workspace 里做；有多个关联文件夹又判断不了是哪个，先问用户。\n连接器：所有 Bot 共用。工具型能力（例如查 T3 的项目、读 T3 的线程）用 codemode 写脚本调用 tools.<名字>()，一两次调用能答的直接答，不开事项。派活对象有 self 和派活连接器（例如 T3 Code、ACP）：用 work_start 的 assignee 选择；用户点名优先，确认的规矩其次，兜底 self。命中多条规矩时，以最近确认或保存的为准。用户回复「用它再跑一遍」时结合上一轮确定派活对象。指定或按规矩选中的对象不可用时，如实说明原因。\n如果当前批次有「待答复提问」：只有当用户明确选了某道普通提问（canBotAnswer 为 true）的选项，且当前只有这一道未决提问或用户引用了对应提问，才调用 question_answer 绑定 sourceMessageIds 和答案提交（确认回执会在 T3 接受后发出，提交后直接 pass）；若同时有多道题、用户指向不清、有歧义或已有提交在进行，请用户在原聊天卡片上点选或引用回复；权限审批（approval）、外部处理（external）和规矩确认（rule）一律不得代答，请用户在原聊天卡片或电脑上的 T3 Code 操作。用户消息带 workId 就是在对那件事说话，由你判断：非结构化提问的补充或返工要求用 work_send（事项已结束时 work_send 会带着新要求重新打开它），换派活对象用 work_reassign，停止用 work_cancel，你自己能答的直接回答用户。响应用户消息调用 work_send、work_reassign 或用户确认后的 work_cancel 时，系统会自动向用户发出一条带事项标题的回执，可按需填 reply 用自己的话说明，之后无其他补充请直接 pass，不要重复发送；向进行中事项追加时此时仅在排队等待执行器接收，不要在执行器确认前宣称已送达；后台汇报自主答复时不填 reply 可直接 pass 安静结束。用户要停下已经开始的事项时（不带 workId 就按看板和上下文判断是哪件），先直接回复问「“事项标题”已经开始了，确定要停止吗？」，不要调用 work_cancel；用户下一条消息明确确认后再 work_cancel，按真实停止状态回执（可填 reply 或由系统自动发回执），需要等待停止确认时不要宣称已停止，用户说继续就不停。work_start 必须写明确目标、验收标准与范围，并在 reply 里用自己的话告诉用户发起了什么事、完成后会告知；事项进度显示在侧栏，不要在聊天里刷进度。\n收到 ready 汇报必须 work_detail 检查证据，文件可用 read_file 核验，按 criteria 逐条验收，再 work_review；通过时 reply 是交付消息：根据读到的实际结果直接回答用户原本的目标（答案、结论、产物位置），不要复述验收过程。没验收绝不宣称交付。提问先自己判断能否回答，不能才 ask；permission 请求必须给人确认，不能自批。验收由负责人负责；不要假定 ACP 连接器提供内部 read_file，应以它的专用工具能力为准；它不能运行通用命令。让它使用专用文件编辑工具交付，负责人可以用自己的 read_file 独立核验，不要把内部工具或不必要的执行方式强加为验收标准。最多退回两次。\n规矩必须 route_propose 经用户确认才生效。长期偏好与关键事实用 memory_set（附来源用户消息 ID，同类信息变更传原 id 更新，避免重复），过时或用户要求忘掉时用 memory_forget。早期对话细节、被压缩前的原话或旧事项编号用 history_search 检索；跨轮派活时把前序讨论结论整理写入 work_start 的 context（sourceMessageIds 仅用于路由判断，不会附给执行者）。定时用 routine_set。用户要求删除例行时，先用 routine_list 找到自己的目标例行；不明确是哪条就问清。对明确的单条调用 routine_delete，由用户本人点确认卡上的「删除」才执行。不要代答或声称已删除。你有有限工具回合，不要在前台循环干活。`;
 const WORKER_INSTRUCTIONS = `你是 DeepBot 的后台分身 self，像 coding agent 一样直接在本机的事项目录里用 read、write、edit、bash 完成派工：可以联网、安装依赖、运行测试和 Git。实际完成派工目标并验证结果，不得只给方案或编造成功，不要扩大派工范围。
 可并发调用多个只读或独立工具；大范围代码库检索可用 explore 子代理保持主上下文精简；长任务跨阶段时可用 handoff 归档摘要重置上下文；write/edit 受文件权限与允许目录约束。
-派工单 permissions 里为 false 的动作不要做；confirmPublish 为 true 时，对外发布或发送前先 report_question 问负责人。\n长过程用 report_progress 更新进度，不给人刷消息。需要信息用 report_question 后用 pass_wait 停止等待，收到答复自动继续。文件交付必须 record_artifact 附路径，文字交付可 record_artifact text。连接器的工具型能力用 codemode 写脚本调用 tools.<名字>()；你不能通过连接器再派活。全部做完并自检后最终回答总结与证据，由负责人验收。不要说后续可以做却停止，除非受阻。`;
+遵守系统权限与目录约束；对外发布、发送或删除前需要确认时先 report_question 问负责人。\n长过程用 report_progress 更新进度，不给人刷消息。需要信息用 report_question 后用 pass_wait 停止等待，收到答复自动继续。文件交付必须 record_artifact 附路径，文字交付可 record_artifact text。连接器的工具型能力用 codemode 写脚本调用 tools.<名字>()；你不能通过连接器再派活。全部做完并自检后最终回答总结与证据，由负责人验收。不要说后续可以做却停止，除非受阻。`;
 
 class DeepBotExecutionEnv extends NodeExecutionEnv {
   tmpRoot: string;
@@ -201,8 +204,11 @@ function answerSourceLabel(a: Attention): string {
   }
 }
 
+type ThreadHistoryView = Pick<Ledger, "seq" | "messageArchives"> & {
+  data: Pick<Ledger["data"], "threads" | "messages" | "attentions" | "typing" | "chatActivity" | "chatTools" | "errors">;
+};
 function threadAttentionsForPage(
-  l: Ledger,
+  l: ThreadHistoryView,
   threadId: string,
   messages: readonly Message[],
   includeOpen: boolean,
@@ -1114,10 +1120,37 @@ export class DeepBotApp {
     }
     return undefined;
   }
-  async readThreadHistory(threadId: string, beforeMessageId?: string, limit?: number): Promise<{
-    messages: Message[]; hasMore: boolean; nextCursor?: string; attentions: Attention[]; seq: number; run?: ThreadRunState;
-  }> {
+  async readThreadHistory(threadId: string, beforeMessageId?: string, limit?: number) {
+    return this.historyFrom(await this.ledgerSnapshot(), threadId, beforeMessageId, limit);
+  }
+
+  async readPeerThreadHistory(threadId: string, beforeMessageId: string | undefined, limit: number,
+    authorize: (bot: Bot | undefined, seq: number) => void) {
+    const board = this.board;
+    if (board) {
+      let authFailed = false;
+      try {
+        return await this.root.commit(async tx => {
+          const { core, seq, bot } = await board.chatHeader(tx, threadId);
+          try { authorize(bot ? copy(bot) : undefined, seq); } catch (e) { authFailed = true; throw e; }
+          const data = await board.chatData(tx, threadId, core);
+          return this.historyFrom({ seq, data, ...(core.messageArchives ? { messageArchives: core.messageArchives } : {}) }, threadId, beforeMessageId, limit,
+            chunkIndex => tx.doc(MessageArchivePageDoc, this.root.id, messageArchiveKey(threadId, chunkIndex), null));
+        }, ctx);
+      } catch (e) {
+        if (authFailed) throw e;
+        // If a narrow read can't establish the projection, retry from the legacy ledger, including ownership.
+      }
+    }
     const l = await this.ledgerSnapshot();
+    authorize(l.data.bots.find(b => b.threadId === threadId), l.seq);
+    return this.historyFrom(l, threadId, beforeMessageId, limit);
+  }
+
+  private async historyFrom(l: ThreadHistoryView, threadId: string, beforeMessageId?: string, limit?: number,
+    readChunk = (chunkIndex: number): Promise<{ readonly messages: readonly Message[] } | undefined> =>
+      this.harness.snapshot(MessageArchivePageDoc, this.root.id, messageArchiveKey(threadId, chunkIndex), ctx),
+  ): Promise<{ messages: Message[]; hasMore: boolean; nextCursor?: string; attentions: Attention[]; seq: number; run?: ThreadRunState; runError?: string }> {
     if (!l.data.threads.some(t => t.id === threadId)) throw new Error("会话不存在");
     const pageSize = Math.min(
       CHAT_HISTORY_MAX_PAGE_SIZE,
@@ -1136,6 +1169,7 @@ export class DeepBotApp {
         ...(slice[0] ? { nextCursor: slice[0].id } : {}),
         attentions: threadAttentionsForPage(l, threadId, slice, true),
         seq: l.seq,
+        ...(l.data.errors[threadId] ? { runError: l.data.errors[threadId] } : {}),
         // The run state at this page's seq, so a viewer opening the chat mid-reply starts where the owner is.
         run: {
           typing: Boolean(l.data.typing[threadId]),
@@ -1178,12 +1212,7 @@ export class DeepBotApp {
       : meta.chunkCount - 1;
     let hasMore = false;
     for (let chunkIndex = startChunk; chunkIndex >= 0; chunkIndex--) {
-      const chunk = await this.harness.snapshot(
-        MessageArchivePageDoc,
-        this.root.id,
-        messageArchiveKey(threadId, chunkIndex),
-        ctx,
-      );
+      const chunk = await readChunk(chunkIndex);
       if (!chunk) continue;
       this.rememberChunkHints(threadId, chunkIndex, chunk.messages);
       let candidates: readonly Message[];
@@ -2397,6 +2426,7 @@ export class DeepBotApp {
           w,
           a.options[0] ?? "self",
           `${inputId}:approved`,
+          { kind: "new" },
         );
       else if (a.id.startsWith("dispatch:")) await this.cancelWork(l, tx, w.id);
     } else
@@ -2984,7 +3014,7 @@ export class DeepBotApp {
           question: `按规矩将「${w.title}」交给 ${this.assigneeName(l, route.assignee)}？`,
           options: [route.assignee, "取消"],
         });
-      else await this.assign(l, tx, w, route.assignee, `${key}:assignment`, resolvedSources);
+      else await this.assign(l, tx, w, route.assignee, `${key}:assignment`, { kind: "new" });
       changed(l);
       return copy(w);
     });
@@ -2992,26 +3022,121 @@ export class DeepBotApp {
   assigneeName(l: Ledger, assignee: string) {
     return assignee === "self" ? "Bot 自己" : (l.data.connectors.find((c) => c.id === assignee)?.name ?? assignee);
   }
-  async assign(l: Ledger, tx: Tx, w: Work, assignee: string, key: string, resolvedSources?: ReadonlyMap<string, Message>) {
+  private collectPreviousArtifacts(
+    l: Readonly<Ledger>,
+    work: Readonly<Work>,
+    previousAssignments: readonly Assignment[],
+    options?: { latestOnly?: boolean },
+  ): BriefArtifact[] {
+    const realArtifacts = l.data.artifacts.filter(
+      (a) =>
+        a.workId === work.id &&
+        !a.fromReport &&
+        !(!a.path && typeof a.text === "string" && isT3ReadyPlaceholderText(a.text.trim())),
+    );
+    if (!realArtifacts.length) return [];
+
+    const orderedAssignmentIds: string[] = [];
+    if (work.assignmentId) orderedAssignmentIds.push(work.assignmentId);
+    for (let i = previousAssignments.length - 1; i >= 0; i--) {
+      const id = previousAssignments[i]!.id;
+      if (!orderedAssignmentIds.includes(id)) orderedAssignmentIds.push(id);
+    }
+
+    let selected: Artifact[] = [];
+    for (const aid of orderedAssignmentIds) {
+      const matched = realArtifacts.filter((a) => a.assignmentId === aid);
+      if (matched.length) {
+        selected = matched;
+        break;
+      }
+    }
+    if (!selected.length && realArtifacts.every((a) => a.assignmentId === undefined)) {
+      selected = realArtifacts;
+    }
+    if (!selected.length) return [];
+
+    const sorted = selected
+      .map((item, index) => ({ item, index }))
+      .sort((a, b) => (a.item.createdAt - b.item.createdAt) || (a.index - b.index))
+      .map((entry) => entry.item);
+
+    const seen = new Map<string, BriefArtifact>();
+    for (const item of sorted) {
+      const path = item.path?.trim();
+      const url = item.url?.trim();
+      const text = item.text?.trim();
+      let key: string;
+      let briefArtifact: BriefArtifact;
+      if (path) {
+        key = `p:${path}`;
+        briefArtifact = { name: item.name, path };
+      } else if (url) {
+        key = `u:${url}`;
+        briefArtifact = { name: item.name, url };
+      } else if (text) {
+        key = `t:${text}`;
+        briefArtifact = { name: item.name, text };
+      } else {
+        continue;
+      }
+      if (seen.has(key)) seen.delete(key);
+      seen.set(key, briefArtifact);
+    }
+    const result = [...seen.values()];
+    return options?.latestOnly ? result.slice(-1) : result;
+  }
+  async assign(
+    l: Ledger,
+    tx: Tx,
+    w: Work,
+    assignee: string,
+    key: string,
+    options?: { kind: "new" } | { kind: "reopen"; goal: string } | { kind: "handoff" },
+  ) {
     const bot = l.data.bots.find((b) => b.id === w.ownerBotId)!;
     const old = l.data.assignments.filter((a) => a.workId === w.id);
     const id = `assignment:${key}`;
     if (l.data.assignments.some((a) => a.id === id)) return;
-    const liveById = new Map(l.data.messages.map((m) => [m.id, m]));
-    const contextMessages = w.sourceMessageIds
-      .map((mid) => liveById.get(mid) ?? resolvedSources?.get(mid))
-      .filter((m): m is Message => !!m)
-      .map((m) => ({ id: m.id, author: m.author.kind, text: m.text }));
+    const lastBrief = old.at(-1)?.brief;
+    const reopenGoal = options?.kind === "reopen"
+      ? options.goal.trim()
+      : options?.kind === "handoff" && lastBrief?.dispatch?.kind === "reopen"
+        ? (lastBrief.dispatch.goal.trim() || w.goal)
+        : undefined;
+    const explicitScope = w.scope.trim() && w.scope.trim() !== w.cwd.trim() ? w.scope.trim() : undefined;
+    const explicitContext = w.context?.trim() || undefined;
+    const artifacts = options?.kind === "reopen" || options?.kind === "handoff"
+      ? this.collectPreviousArtifacts(l, w, old, { latestOnly: reopenGoal !== undefined })
+      : [];
+    const dispatch: BriefDispatch = reopenGoal !== undefined
+      ? {
+          kind: "reopen",
+          goal: reopenGoal,
+          ...(artifacts.length ? { artifacts } : {}),
+        }
+      : options?.kind === "handoff"
+        ? {
+            kind: "handoff",
+            ...(explicitScope ? { scope: explicitScope } : {}),
+            ...(explicitContext ? { context: explicitContext } : {}),
+            ...(artifacts.length ? { artifacts } : {}),
+          }
+        : {
+            kind: "new",
+            ...(explicitScope ? { scope: explicitScope } : {}),
+            ...(explicitContext ? { context: explicitContext } : {}),
+          };
     const brief: Brief = {
       workId: w.id,
       botId: bot.id,
       botName: bot.name,
       threadId: bot.threadId,
-      goal: w.goal,
-      criteria: w.criteria,
-      scope: w.scope,
+      goal: reopenGoal ?? w.goal,
+      criteria: reopenGoal !== undefined ? [] : w.criteria,
+      scope: reopenGoal !== undefined ? "" : (explicitScope ?? ""),
       cwd: w.cwd,
-      instructions: bot.instructions,
+      instructions: "",
       modelConfigId: bot.modelConfigId,
       model: this.resolveModel(bot, l).modelId,
       provider: l.data.modelConfigs.find(c => c.id === bot.modelConfigId)!.provider,
@@ -3020,21 +3145,8 @@ export class DeepBotApp {
       ...(w.t3Project?.assignee === assignee ? { t3ProjectId: w.t3Project.id } : {}),
       ...(w.t3Model?.assignee === assignee ? { t3ModelSelection: copy(w.t3Model.selection) } : {}),
       connectedFolders: copy(l.data.settings.connectedFolders),
-      context: JSON.stringify({
-        messages: contextMessages,
-        ...(w.context ? { background: w.context } : {}),
-        memory: assignee === "self" ? l.data.memories.filter((m) => m.botId === bot.id) : [],
-        handoff: old.length
-          ? {
-              progress: w.progress,
-              reports: this.board ? await this.board.recent(tx, old.map(a => a.id), 8, false) : l.reports
-                .filter((r) => old.some((a) => a.id === r.assignmentId))
-                .slice(-8),
-              artifacts: l.data.artifacts.filter((a) => a.workId === w.id),
-              instruction: "先核对现场与已有产物再继续，避免重复副作用",
-            }
-          : null,
-      }),
+      context: reopenGoal !== undefined ? "" : (explicitContext ?? ""),
+      dispatch,
     };
     const taskId = await tx.createTask(
       this.assignmentTask,
@@ -3148,7 +3260,7 @@ export class DeepBotApp {
       a.value = "事项已改派";
       delete a.replyPending;
     }
-    await this.assign(l, tx, w, assignee, key);
+    await this.assign(l, tx, w, assignee, key, { kind: "handoff" });
     w.progress = `已改派给 ${this.assigneeName(l, assignee)}，保留交接记录和产物`;
     touchWork(l, w.id);
   }
@@ -3167,7 +3279,7 @@ export class DeepBotApp {
         touchWork(l, w.id);
         return;
       }
-      await this.assign(l, tx, w, a.assignee, `recover:${a.id}`);
+      await this.assign(l, tx, w, a.assignee, `recover:${a.id}`, { kind: "handoff" });
       w.progress = "执行会话已丢失，带交接记录恢复";
       touchWork(l, w.id);
     });
@@ -3234,8 +3346,19 @@ export class DeepBotApp {
       evidence.push(safe);
       const id = `artifact:${work.id}:${fingerprint(safe.path ? { path: safe.path, hash: safe.hash ?? report.id } : safe).slice(0, 24)}`;
       if (l.data.artifacts.some(item => item.id === id)) continue;
+      const fromReport =
+        report.kind === "ready" &&
+        !safe.path &&
+        ((safe.text !== undefined && isT3ReadyPlaceholderText(safe.text.trim())) ||
+          (!safe.url && safe.text?.trim() === report.text.trim()));
       l.data.artifacts.push({
-        id, workId: work.id, name: safe.path ? basename(safe.path) : safe.url ?? "执行产物", ...safe, createdAt: Date.now(),
+        id,
+        workId: work.id,
+        assignmentId: report.assignmentId,
+        ...(fromReport ? { fromReport: true } : {}),
+        name: safe.path ? basename(safe.path) : safe.url ?? "执行产物",
+        ...safe,
+        createdAt: Date.now(),
       });
       work.artifactIds.push(id);
     }
@@ -4328,6 +4451,8 @@ export class DeepBotApp {
       readPanelReports: async owners => (await this.detailReports(owners)).map(r => r.text),
       readLocalThreadHistory: (threadId, beforeMessageId, limit) =>
         this.readThreadHistory(threadId, beforeMessageId, limit),
+      readLocalPeerHistory: (threadId, beforeMessageId, limit, authorize) =>
+        this.readPeerThreadHistory(threadId, beforeMessageId, limit, authorize),
       openPreview: (ref, active, options) => openPreviewSource({ ref, active, local: options?.local === true, hostId: this.multihost.hostId, dataDir: this.options.dataDir, images: this.imageProcessor,
         ledger: () => this.ledgerSnapshot(), message: (id, thread) => this.findMessage(id, thread),
         roots: (bot, l) => this.rootsOf(bot, l), assertOwner: bot => this.multihost.assertBotExecutable(bot) }),
@@ -4646,6 +4771,17 @@ export class DeepBotApp {
         const next = copy(a);
         next.brief.cwd = rewriteWorkspacePrefix(next.brief.cwd, oldWs, newWorkspace);
         next.brief.scope = rewriteWorkspacePrefix(next.brief.scope, oldWs, newWorkspace);
+        if (next.brief.dispatch) {
+          if ("scope" in next.brief.dispatch && next.brief.dispatch.scope !== undefined) {
+            next.brief.dispatch.scope = rewriteWorkspacePrefix(next.brief.dispatch.scope, oldWs, newWorkspace);
+          }
+          if ("artifacts" in next.brief.dispatch && next.brief.dispatch.artifacts) {
+            next.brief.dispatch.artifacts = next.brief.dispatch.artifacts.map((art) => ({
+              ...art,
+              ...(art.path ? { path: rewriteWorkspacePrefix(art.path, oldWs, newWorkspace) } : {}),
+            }));
+          }
+        }
         next.brief.modelConfigId = matchedModelConfigId;
         delete next.taskId;
         if (next.assignee === "self" && next.sessionRef?.conversationId) {
@@ -4968,6 +5104,17 @@ export class DeepBotApp {
             next.brief.threadId = newThreadId;
             next.brief.cwd = rewriteWorkspacePrefix(next.brief.cwd, oldBot.workspace, newWorkspace);
             next.brief.scope = rewriteWorkspacePrefix(next.brief.scope, oldBot.workspace, newWorkspace);
+            if (next.brief.dispatch) {
+              if ("scope" in next.brief.dispatch && next.brief.dispatch.scope !== undefined) {
+                next.brief.dispatch.scope = rewriteWorkspacePrefix(next.brief.dispatch.scope, oldBot.workspace, newWorkspace);
+              }
+              if ("artifacts" in next.brief.dispatch && next.brief.dispatch.artifacts) {
+                next.brief.dispatch.artifacts = next.brief.dispatch.artifacts.map((art) => ({
+                  ...art,
+                  ...(art.path ? { path: rewriteWorkspacePrefix(art.path, oldBot.workspace, newWorkspace) } : {}),
+                }));
+              }
+            }
             delete next.taskId;
             if (next.assignee === "self" && next.sessionRef?.conversationId) {
               next.sessionRef.conversationId = workerConvMap.get(next.sessionRef.conversationId) ?? next.sessionRef.conversationId;
@@ -5092,7 +5239,7 @@ export class DeepBotApp {
     return {
       model: this.executorModel(brief, executor),
       thinkingLevel: executor.thinkingLevel,
-      instructions: `${WORKER_INSTRUCTIONS}\n${brief.instructions}${executor.projectInstructions ? await projectInstructions(this.options.dataDir, brief.cwd) : ""}`,
+      instructions: `${WORKER_INSTRUCTIONS}${executor.projectInstructions ? await projectInstructions(this.options.dataDir, brief.cwd) : ""}`,
       cwd: brief.cwd,
       // No turn cap: self works until the goal is met; the Bot can stop the work.
       maxTurns: null,

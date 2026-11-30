@@ -100,6 +100,7 @@ test("Android and a desktop share account discovery, forwarded writes, thread pu
     link.start();
     await until(() => connected);
     assert.equal(online.length, 0);
+    assert.equal(await link.probe(), true, "the coordinator echoes a probe on the existing socket");
     const env = { DEEPBOT_HOST_GUARD_DIR: join(dir, "guard") };
     pc = await DeepBotApp.open({ dataDir: join(dir, "pc"), provider: "test", modelId: "test-model", hostGuardEnv: env, multihost: { env },
       models: createDeterministicTestModels("PC").models, emit() {} });

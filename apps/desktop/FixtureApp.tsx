@@ -715,6 +715,12 @@ if (host.params.multiMachine) {
   ],
  };
 }
+if (host.params.remoteHistory) {
+ archivedByThread.set("dm:remote-b", [{
+  id: "rb-old", threadId: "dm:remote-b", author: { kind: "bot", id: "remote-b" },
+  kind: "text", text: "远端已翻页旧消息", createdAt: 1, requestId: "rb-old",
+ }]);
+}
 if (host.params.peerActivityCompare) {
  snapshot = {
   ...snapshot,

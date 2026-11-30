@@ -4,8 +4,9 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  asrErrorMessage, buildAsrRequest, defaultVoiceConfig, joinTranscript, normalizeVoiceConfig, parseAsrResponse, recorderErrorMessage,
-  validateEndpoint, voiceDelivery, voiceReady, wavDurationMs,
+  asrErrorMessage, buildAsrRequest, defaultVoiceConfig, isVoiceCancelSlide, joinTranscript, normalizeVoiceConfig,
+  parseAsrResponse, recorderErrorMessage, validateEndpoint, VOICE_CANCEL_SLIDE_PT, voiceDelivery, voiceReady,
+  wavDurationMs,
 } from "../ui/voice-config.ts";
 
 const mobileDir = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -83,6 +84,11 @@ test("transcripts, failures and delivery read in the user's words without echoin
   assert.match(recorderErrorMessage("blocked"), /系统设置/);
   assert.match(recorderErrorMessage("not-allowed"), /麦克风权限/);
   assert.match(recorderErrorMessage("anything"), /录音失败/);
+  assert.equal(isVoiceCancelSlide(600, 600), false);
+  assert.equal(isVoiceCancelSlide(600, 600 - (VOICE_CANCEL_SLIDE_PT - 1)), false);
+  assert.equal(isVoiceCancelSlide(600, 600 - VOICE_CANCEL_SLIDE_PT), true);
+  assert.equal(isVoiceCancelSlide(600, 640), false);
+  assert.equal(isVoiceCancelSlide(Number.NaN, 500), false);
 });
 
 test("WAV durations read from the header the Android recorder writes", () => {
@@ -98,8 +104,11 @@ test("voice input is wired end to end and keys stay out of logs", () => {
   const activity = readFileSync(join(mobileDir, "android-host/java/app/deepbot/mobile/MainActivity.java"), "utf8");
   const manifest = readFileSync(join(mobileDir, "android-host/AndroidManifest.xml"), "utf8");
   const nsh = JSON.parse(readFileSync(join(mobileDir, "nsh.json"), "utf8"));
-  for (const id of ["mobile-voice-toggle", "mobile-voice-talk", "mobile-voice-bar", "mobile-voice-cancel", "mobile-voice-done", "mobile-voice-settings", "mobile-voice-send-mode", "mobile-voice-save", "mobile-voice-test"])
+  for (const id of ["mobile-voice-hold", "mobile-voice-bar", "mobile-voice-hint", "mobile-voice-cancel", "mobile-voice-settings", "mobile-voice-send-mode", "mobile-voice-save", "mobile-voice-test"])
     assert.match(app, new RegExp(`testID="${id}"`), id);
+  for (const prop of ["onStartShouldSetResponder", "onResponderGrant", "onResponderMove", "onResponderRelease", "onResponderTerminate"])
+    assert.match(app, new RegExp(`\\b${prop}=`), prop);
+  assert.doesNotMatch(app, /点击说话|mobile-voice-talk|mobile-voice-done/);
   assert.match(app, /<TopBar title="我的设置"\/>/);
   assert.match(app, /accessibilityLabel="我的设置"/);
   for (const name of ["voice.start", "voice.stop", "voice.cancel", "voice.settings"]) {

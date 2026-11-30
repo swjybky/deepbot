@@ -75,6 +75,7 @@ export function createDeterministicTestModels(
     const last = msgs.filter((m) => m.role !== "system").at(-1);
     const sys = msgs.filter((m) => m.role === "system").map(textContent).join("\n");
     const userPrompt = textContent(msgs.filter((m) => m.role === "user").at(-1));
+    const isWorker = sys.includes("你是 DeepBot 的后台分身 self");
 
     const finish = (content: AssistantMessage["content"]) => {
       result.content = content;
@@ -84,7 +85,7 @@ export function createDeterministicTestModels(
       events.push({ type: "done", reason, message: result });
     };
 
-    if (options?.hangForeground && !userPrompt.includes("执行派工") && !userPrompt.includes("汇报")) {
+    if (options?.hangForeground && !isWorker && !userPrompt.includes("汇报")) {
       const timer = setInterval(() => {
         if (opts?.signal?.aborted) {
           clearInterval(timer);
@@ -105,7 +106,7 @@ export function createDeterministicTestModels(
         finish([{ type: "text", text: `[${hostTag}] 完成工具步骤 (${userPrompt.slice(0, 40)})` }]);
         return;
       }
-      if (userPrompt.includes("执行派工")) {
+      if (isWorker) {
         finish([{ type: "text", text: `[${hostTag}] worker-finished:secret-check` }]);
         return;
       }
