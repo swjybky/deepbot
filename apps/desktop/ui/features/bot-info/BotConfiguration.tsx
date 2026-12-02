@@ -1,12 +1,12 @@
 import { computed, Scroll, signal, Text, View, windowSize } from "nsh";
 import { DEFAULT_BOT_MAX_CONCURRENT } from "../../../../../packages/agent/src/defaults";
 import type { BotAgentConfig, ExecutorSettings } from "../../../../../packages/agent/src/protocol";
-import { ActionRow, AutoField, BotAvatar, BotModelSelector, IconButton, Group, ListRow, Modal, ModalHeader, Pressable, SectionLabel, TextField } from "../../components";
+import { ActionRow, AutoField, BotAvatar, BotModelSelector, Button, IconButton, Group, ListRow, Modal, ModalHeader, Pressable, SectionLabel, Switch, TextField } from "../../components";
 import { botDutySummary, currentRuntimeBot, shapeOf } from "../../state/bots";
 import { notify } from "../../state/feedback";
 import { ensureLocalAgentModelsLoaded } from "../../state/local-agents";
 import { command, runtime, type RuntimeBot } from "../../state/runtime";
-import { botConfiguration, closeModal, modal, openBotConfiguration, openSupervisorMembers } from "../../state/ui";
+import { botConfiguration, closeModal, modal, openBotConfiguration, openModal, openSupervisorMembers, settingsSection } from "../../state/ui";
 import { RuleConfiguration } from "./RuleConfiguration";
 import { RoutineConfiguration } from "./RoutineConfiguration";
 
@@ -74,6 +74,95 @@ export function BotConfiguration() {
       />
       <AutoField identity={bot().id} label="事项并发上限" value={String(bot().maxConcurrent ?? DEFAULT_BOT_MAX_CONCURRENT)} allowEmpty validate={validateConcurrency} onCommit={(value) => update({ maxConcurrent: Number(value) })} testID="bot-config-max-concurrent" />
       <ActionRow title="规矩" onPress={() => openBotConfiguration("rules")} testID="bot-config-rules" />
+      <View class="flex-row items-center justify-between gap-2 pt-2">
+        <SectionLabel title="技能" first />
+        <Button
+          size="sm"
+          variant="ghost"
+          label="管理技能库"
+          onPress={() => {
+            settingsSection.set("skills");
+            openModal("settings");
+          }}
+          testID="bot-config-skills-manage"
+        />
+      </View>
+      <Group density="compact" testID="bot-config-skills">
+        <Each of={runtime().skills ?? []} key={(skill) => skill.id}>{(skill) => {
+          const enabled = () => Boolean(bot().skillIds?.includes(skill().id));
+          return (
+            <If
+              when={skill().health === "ready"}
+              else={
+                <ListRow
+                  title={skill().name}
+                  description={skill().reason ?? "技能目录异常"}
+                  singleLineDescription
+                  trailing={
+                    <If
+                      when={enabled()}
+                      else={
+                        <Switch
+                          label={`启用技能 ${skill().name}`}
+                          checked={false}
+                          disabled
+                          onChange={() => {}}
+                          testID={`bot-skill-switch-${skill().id}`}
+                        />
+                      }
+                    >
+                      <IconButton
+                        icon="trash"
+                        variant="ghost"
+                        label={`移除异常技能 ${skill().name}`}
+                        onPress={() => command({ type: "bot.skill.set", botId: bot().id, skillId: skill().id, enabled: false })}
+                        testID={`bot-skill-remove-stale-${skill().id}`}
+                      />
+                    </If>
+                  }
+                />
+              }
+            >
+              <ListRow
+                title={skill().name}
+                description={skill().description}
+                singleLineDescription
+                trailing={
+                  <Switch
+                    label={`启用技能 ${skill().name}`}
+                    checked={enabled()}
+                    onChange={(next) => command({ type: "bot.skill.set", botId: bot().id, skillId: skill().id, enabled: next })}
+                    testID={`bot-skill-switch-${skill().id}`}
+                  />
+                }
+              />
+            </If>
+          );
+        }}</Each>
+        <Each of={(bot().skillIds ?? []).filter((id) => !(runtime().skills ?? []).some((s) => s.id === id))} key={(id: string) => id}>{(id) =>
+          <ListRow
+            testID={`bot-skill-stale-${id()}`}
+            title={`已移除的技能：${id()}`}
+            description="共享目录中已找不到该技能，不会加载到对话"
+            trailing={
+              <IconButton
+                icon="trash"
+                variant="ghost"
+                label={`移除失效技能 ${id()}`}
+                onPress={() => command({ type: "bot.skill.set", botId: bot().id, skillId: id(), enabled: false })}
+                testID={`bot-skill-remove-stale-${id()}`}
+              />
+            }
+          />
+        }</Each>
+        <If when={(runtime().skills ?? []).length === 0 && (bot().skillIds ?? []).length === 0}>
+          <ListRow
+            title="暂无共享技能"
+            description="在「设置 → 技能」中导入后，可在此为当前 Bot 单独启停"
+            testID="bot-skills-empty"
+          />
+        </If>
+      </Group>
       <SectionLabel title="文件夹" />
       <Group density="compact">
         <ListRow title="工作区" description={bot().workspace} />

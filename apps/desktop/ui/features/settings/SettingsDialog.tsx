@@ -9,6 +9,7 @@ import { ModelSettings } from "./sections/ModelSettings";
 import { AgentSettings } from "./sections/AgentSettings";
 import { ExecutorPage } from "./sections/ExecutorPage";
 import { ToolSettings } from "./sections/ToolSettings";
+import { SkillSettings } from "./sections/SkillSettings";
 import { createConnectorDeleteAction, type ConnectorDeleteAction } from "./sections/connector-delete";
 
 const sections = [
@@ -17,6 +18,7 @@ const sections = [
   { id: "agents", label: "智能体", icon: "terminal", render: () => <AgentSettings /> },
   { id: "executors", label: "执行器", icon: "play", render: (deleteAction: ConnectorDeleteAction) => <ExecutorPage deleteAction={deleteAction} /> },
   { id: "tools", label: "工具", icon: "plug", render: (deleteAction: ConnectorDeleteAction) => <ToolSettings deleteAction={deleteAction} /> },
+  { id: "skills", label: "技能", icon: "skill", render: () => <SkillSettings /> },
   { id: "computer", label: "电脑", icon: "monitor", render: () => <ComputerSettings /> },
   { id: "permissions", label: "权限", icon: "shield", render: () => <PermissionSettings /> },
 ] as const satisfies readonly { id: SettingsSection; label: string; icon: IconName; render: (deleteAction: ConnectorDeleteAction) => JSX.Element }[];

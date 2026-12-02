@@ -8,6 +8,7 @@
 
 mod sidecar;
 mod chat_file_picker;
+mod folder_picker;
 mod t3_link;
 
 use nsh_core::prelude::*;
@@ -18,6 +19,19 @@ fn native(registry: &mut Registry) {
     registry.module::<Agent>();
     registry.module::<DesktopLinks>();
     registry.module::<ChatFiles>();
+    registry.module::<FolderPicker>();
+}
+
+/// Native folder selection for importing skills or choosing local directories.
+#[module]
+pub struct FolderPicker;
+
+#[module]
+impl FolderPicker {
+    /// Select a local folder and return its UTF-8 path, or `None` when cancelled.
+    pub async fn pick(title: Option<String>) -> Result<Option<String>, String> {
+        folder_picker::pick(title).await
+    }
 }
 
 /// Native file selection and paste for ordinary chat attachments.

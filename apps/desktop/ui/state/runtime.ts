@@ -25,6 +25,7 @@ export type Memory = SnapshotView["memories"][number];
 export type Artifact = SnapshotView["artifacts"][number];
 export type ConnectorStatus = SnapshotView["connectors"][number];
 export type LocalAgentStatus = NonNullable<SnapshotView["localAgents"]>[number];
+export type SkillEntry = NonNullable<SnapshotView["skills"]>[number];
 export type RemoteQuestion = ReadonlyDeep<ProtocolQuestion>;
 
 const snapshot = signal<SnapshotView>(emptySnapshot());
@@ -46,7 +47,7 @@ export const hydrated = () => snapshotReceived();
 type RequestStatus =
   | { status: "pending" }
   | { status: "succeeded"; result?: ModelResult; projects?: T3Project[] }
-  | { status: "failed"; message: string };
+  | { status: "failed"; message: string; code?: string };
 const requests = signal<Record<string, RequestStatus>>({});
 export const requestStatus = (id: string): ReadonlyDeep<RequestStatus> | undefined => requests()[id];
 export const requestPending = (id: string) => requestStatus(id)?.status === "pending";
@@ -98,7 +99,11 @@ function receiveAgentEvent(event: AgentMessage) {
   }
   if (event.type === "error") notify("error", event.message, event.requestId);
   if (event.type === "error" && event.requestId) {
-    finishRequest(event.requestId, { status: "failed", message: event.message });
+    finishRequest(event.requestId, {
+      status: "failed",
+      message: event.message,
+      ...(event.code ? { code: event.code } : {}),
+    });
     failPendingSend(event.requestId, event.message);
   }
   if (event.type === "share.revoked") {

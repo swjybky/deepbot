@@ -6,9 +6,10 @@ import { infoTab, openModal, openWorkDetail, setInfoPanel, settingsSection } fro
 import { notify, type Feedback } from "./ui/state/feedback";
 import { setAgentTransport } from "./ui/services/agent";
 import { setChatFileSource } from "./ui/services/chat-file-picker";
+import { setFolderPickerSource } from "./ui/services/folder-picker";
 import { setImageSizeReader } from "./ui/state/chat-images";
 import { setT3DesktopOpener } from "./ui/state/t3-thread";
-import type { EventPayload, HostMessage, ModelConfig, Snapshot } from "../../packages/agent/src/protocol";
+import type { EventPayload, HostMessage, ModelConfig, SkillEntry, Snapshot } from "../../packages/agent/src/protocol";
 import { defaultSettings, emptySnapshot } from "../../packages/agent/src/defaults";
 import { decodeHostMessage } from "../../packages/agent/src/wire";
 import { isRecord } from "../../packages/agent/src/wire-values";
@@ -42,7 +43,9 @@ const initial: Snapshot = {
   { id: "claude", name: "Claude Code", command: "claude", description: "本机 Claude Code CLI 订阅智能体", supported: false, installed: true, commandPath: "/usr/local/bin/claude", models: [], reason: "已检测到本机安装，即将支持直接驱动" },
   { id: "codex", name: "Codex", command: "codex", description: "本机 Codex CLI 订阅智能体", supported: false, installed: false, models: [], reason: "未在本机检测到 codex" },
  ],
- sharedFolder: "/tmp/deepbot-data/shared"
+ sharedFolder: "/tmp/deepbot-data/shared",
+ skills: [],
+ skillsFolder: "/tmp/deepbot-data/skills",
 };
 let snapshot = initial;
 if (host.params.longCards) snapshot = { ...snapshot,
@@ -212,6 +215,47 @@ if (typeof host.params.previewVideo === "string") snapshot = { ...snapshot, arti
 ] };
 if (host.params.singleModel) snapshot = { ...snapshot, modelConfigs: snapshot.modelConfigs.slice(0, 1) };
 if (typeof host.params.modelInUse === "boolean" && host.params.modelInUse) snapshot = { ...snapshot, assignments: snapshot.assignments.map(a => ({ ...a, brief: { ...a.brief, modelConfigId: "second" } })) };
+if (Array.isArray(host.params.skills)) snapshot = { ...snapshot, skills: host.params.skills as SkillEntry[] };
+if (typeof host.params.skillsFolder === "string") snapshot = { ...snapshot, skillsFolder: host.params.skillsFolder };
+if (isRecord(host.params.botSkillIds)) {
+ const map = host.params.botSkillIds;
+ snapshot = {
+  ...snapshot,
+  bots: snapshot.bots.map(b => Array.isArray(map[b.id]) ? { ...b, skillIds: map[b.id] as string[] } : b),
+ };
+}
+if (Array.isArray(host.params.defaultSkillIds)) {
+ snapshot = {
+  ...snapshot,
+  settings: { ...snapshot.settings, defaultSkillIds: host.params.defaultSkillIds as string[] },
+ };
+}
+if (host.params.guestBot) {
+ snapshot = {
+  ...snapshot,
+  bots: [
+   ...snapshot.bots,
+   {
+    ...bot,
+    id: "guest-bot",
+    threadId: "dm:guest-bot",
+    name: "分享来的 Bot",
+    pinned: false,
+    share: { role: "guest" as const, grantId: "g-1", ownerAccountId: "acct:owner", ownerName: "好友", hostLabel: "好友电脑" },
+   },
+  ],
+ };
+}
+let pickedFolderResult: unknown = host.params.pickedFolder;
+host.on("set-picked-folder", (value) => { pickedFolderResult = value; });
+setFolderPickerSource({
+ pick: async () => {
+  if (isRecord(pickedFolderResult) && typeof pickedFolderResult.error === "string") {
+   throw new Error(pickedFolderResult.error);
+  }
+  return typeof pickedFolderResult === "string" ? pickedFolderResult : null;
+ },
+});
 const fixturePngDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC";
 const pastedChatFiles = host.params.pastedChatFiles;
 if (isRecord(pastedChatFiles)) setChatFileSource({
@@ -577,6 +621,106 @@ setAgentTransport({
    removeBotFromSupervisorLists(bots, command.botId);
    snapshot = { ...snapshot, bots, messages: snapshot.messages.filter((m) => m.threadId !== `dm:${command.botId}`) };
   }
+  if (command.type === "skill.refresh") {
+   push({ type: "snapshot", snapshot });
+   push({ type: "ack", requestId: command.requestId });
+   return;
+  }
+  if (command.type === "skill.import") {
+   const trimmed = command.sourcePath.trim().replace(/[/\\]+$/, "");
+   const base = trimmed.split(/[/\\]/).filter(Boolean).at(-1) ?? "";
+   if (!base || base.includes("invalid")) {
+    push({ type: "error", requestId: command.requestId, message: "所选目录缺少 SKILL.md" });
+    return;
+   }
+   const existing = snapshot.skills ?? [];
+   const conflict = existing.some((s) => s.id === base);
+   if (conflict && (!command.conflict || command.conflict === "reject")) {
+    push({ type: "error", requestId: command.requestId, code: "SKILL_CONFLICT", message: `技能「${base}」已存在，请选择覆盖或重命名保留` });
+    return;
+   }
+   let finalId = base;
+   if (conflict && command.conflict === "rename") {
+    let suffix = 2;
+    while (existing.some((s) => s.id === `${base}-${suffix}`)) suffix++;
+    finalId = `${base}-${suffix}`;
+   }
+   const entry: SkillEntry = {
+    id: finalId,
+    name: finalId,
+    description: `从 ${trimmed} 导入的技能`,
+    health: "ready",
+    fileCount: 2,
+    totalBytes: 1536,
+    updatedAt: Date.now(),
+   };
+   const nextSkills = [...existing.filter((s) => s.id !== finalId), entry];
+   const grantBots = new Set(command.botIds ?? []);
+   const nextBots = snapshot.bots.map((b) => {
+    if (b.share?.role === "guest" || !grantBots.has(b.id)) return b;
+    return { ...b, skillIds: [...new Set([...(b.skillIds ?? []), finalId])] };
+   });
+   const nextDefaultSkillIds = command.allowNewBots
+    ? [...new Set([...(snapshot.settings.defaultSkillIds ?? []), finalId])]
+    : snapshot.settings.defaultSkillIds;
+   snapshot = {
+    ...snapshot,
+    skills: nextSkills,
+    bots: nextBots,
+    settings: { ...snapshot.settings, ...(nextDefaultSkillIds ? { defaultSkillIds: nextDefaultSkillIds } : {}) },
+   };
+  }
+  if (command.type === "skill.delete") {
+   const nextDefaultSkillIds = (snapshot.settings.defaultSkillIds ?? []).filter((id) => id !== command.skillId);
+   snapshot = {
+    ...snapshot,
+    skills: (snapshot.skills ?? []).filter((s) => s.id !== command.skillId),
+    bots: snapshot.bots.map((b) => {
+     const next = (b.skillIds ?? []).filter((id) => id !== command.skillId);
+     const { skillIds: _prev, ...rest } = b;
+     return next.length ? { ...rest, skillIds: next } : rest;
+    }),
+    settings: (() => {
+     const { defaultSkillIds: _prev, ...rest } = snapshot.settings;
+     return nextDefaultSkillIds.length ? { ...rest, defaultSkillIds: nextDefaultSkillIds } : rest;
+    })(),
+   };
+  }
+  if (command.type === "skill.access.update") {
+   const allowed = new Set(command.botIds);
+   const prevDefaults = snapshot.settings.defaultSkillIds ?? [];
+   const nextDefaults = command.allowNewBots
+    ? [...new Set([...prevDefaults, command.skillId])]
+    : prevDefaults.filter((id) => id !== command.skillId);
+   snapshot = {
+    ...snapshot,
+    bots: snapshot.bots.map((b) => {
+     if (b.share?.role === "guest") return b;
+     const next = allowed.has(b.id)
+      ? [...new Set([...(b.skillIds ?? []), command.skillId])]
+      : (b.skillIds ?? []).filter((id) => id !== command.skillId);
+     const { skillIds: _prev, ...rest } = b;
+     return next.length ? { ...rest, skillIds: next } : rest;
+    }),
+    settings: (() => {
+     const { defaultSkillIds: _prev, ...rest } = snapshot.settings;
+     return nextDefaults.length ? { ...rest, defaultSkillIds: nextDefaults } : rest;
+    })(),
+   };
+  }
+  if (command.type === "bot.skill.set") {
+   snapshot = {
+    ...snapshot,
+    bots: snapshot.bots.map((b) => {
+     if (b.id !== command.botId) return b;
+     const next = command.enabled
+      ? [...new Set([...(b.skillIds ?? []), command.skillId])]
+      : (b.skillIds ?? []).filter((id) => id !== command.skillId);
+     const { skillIds: _prev, ...rest } = b;
+     return next.length ? { ...rest, skillIds: next } : rest;
+    }),
+   };
+  }
   if (command.type === "model.default") snapshot = { ...snapshot, defaultModelConfigId: command.modelConfigId };
   if (command.type === "model.upsert") snapshot = { ...snapshot, modelConfigs: [...snapshot.modelConfigs.filter(c => c.id !== command.config.id), { ...snapshot.modelConfigs.find(c => c.id === command.config.id), ...command.config, hasApiKey: !!command.apiKey || !!snapshot.modelConfigs.find(c => c.id === command.config.id)?.hasApiKey } as ModelConfig] };
   if (command.type === "model.add-many") snapshot = { ...snapshot, modelConfigs: [...snapshot.modelConfigs, ...command.models.map((model, i) => ({ ...command.config, id: `${command.config.id}-${i + 1}`, name: model, model, hasApiKey: !!command.apiKey }))] };
@@ -755,6 +899,7 @@ if (isAvailable) {
 }
 if (host.params.permissionPage) { settingsSection.set("permissions"); openModal("settings"); }
 if (host.params.modelPage) { settingsSection.set("models"); openModal("settings"); }
+if (host.params.skillsPage) { settingsSection.set("skills"); openModal("settings"); }
 if (host.params.emptyMcp) snapshot = { ...snapshot, connectors: snapshot.connectors.filter(connector => !connector.mcp) };
 if (host.params.executorPage) {
  snapshot = { ...snapshot, connectors: [

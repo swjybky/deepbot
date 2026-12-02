@@ -2,10 +2,11 @@
 import { mount, openUrl, platform } from "nsh";
 import { isAvailable, Window } from "nsh/desktop";
 import { AppShell } from "./ui/AppShell";
-import { Agent, ChatFiles, DesktopLinks } from "deepbot/native";
+import { Agent, ChatFiles, DesktopLinks, FolderPicker } from "deepbot/native";
 import { setAgentTransport, setPreferFileImages } from "./ui/services/agent";
 import { setT3DesktopOpener } from "./ui/state/t3-thread";
 import { setChatFileSource } from "./ui/services/chat-file-picker";
+import { setFolderPickerSource } from "./ui/services/folder-picker";
 
 export const TITLE_BAR_HEIGHT = 64;
 
@@ -20,5 +21,6 @@ if (isAvailable) {
 setPreferFileImages(platform.os !== "web");
 setAgentTransport(Agent);
 setChatFileSource(ChatFiles);
+setFolderPickerSource({ pick: (title) => FolderPicker.pick(title ?? null) });
 setT3DesktopOpener(platform.os === "linux" ? DesktopLinks.openT3Thread : async url => (await openUrl(url)).opened);
 mount(AppShell);

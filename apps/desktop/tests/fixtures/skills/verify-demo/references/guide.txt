@@ -1,0 +1,2 @@
+verify-demo 参考指南
+特征标记：VERIFY_SKILL_REF_TOKEN

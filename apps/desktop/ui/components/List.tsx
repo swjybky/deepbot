@@ -24,10 +24,10 @@ export function SectionLabel(props: { title: string; first?: boolean }) {
  * A bordered group of rows (settings, panel sections). compact: 14pt row insets, for the 320pt
  * bot info panel; regular: 18pt, for settings. Constraints: design/components/list.md
  */
-export function Group(props: { density?: Density; children?: JSX.Element }) {
+export function Group(props: { density?: Density; testID?: string; children?: JSX.Element }) {
   return (
     <DensityContext.Provider value={props.density ?? "regular"}>
-      <View class={`rounded-card border border-border ${props.density === "compact" ? "py-1" : "py-1.5"}`}>
+      <View testID={props.testID} class={`rounded-card border border-border ${props.density === "compact" ? "py-1" : "py-1.5"}`}>
         {props.children}
       </View>
     </DensityContext.Provider>
