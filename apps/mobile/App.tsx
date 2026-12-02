@@ -20,7 +20,7 @@ import { ReplyProgress } from "./ui/ReplyProgress";
 import { WorkOverview } from "./ui/WorkOverview";
 import { watchWorkResults } from "./ui/work-results";
 import { hasBlockMarkdown, plainSummary } from "./ui/text";
-import { activeWorkRows, applyActivityPanelResult, emptyActivityMenuState, type ActivityMenuState } from "./ui/activity-menu";
+import { activeWorkRows, activityCountBadge, applyActivityPanelResult, emptyActivityMenuState, type ActivityMenuState } from "./ui/activity-menu";
 import * as voice from "./ui/voice";
 import { languageLabels, providerInfo, providerLabel, validateEndpoint, voiceProviders, voiceReady, VOICE_MAX_MS,
   type ProviderSettings, type VoiceConfig, type VoiceProvider } from "./ui/voice-config";
@@ -1031,16 +1031,28 @@ function Chat() {
     </View></If>
   </View>;
 }
-/** The three dots: current Bot's works and routines, read when opened and kept live while open. */
+/** Top-right running-work count trigger: opens current Bot's works and routines, read when opened and kept live while open. */
 function ActivityMenu(p: { bot: m.BotItem; open: boolean; setOpen: (value: boolean) => void }) {
   const scope = () => JSON.stringify([p.bot.hostId, p.bot.id, p.bot.epoch]);
   let last = scope();
   effect(() => { const next = scope(); if (next !== last) { last = next; untracked(() => p.setOpen(false)); } });
   effect(() => { if (m.page() !== "chat") untracked(() => p.setOpen(false)); });
+  const badge = computed(() => activityCountBadge(p.bot, m.connected() && m.canUseBot(p.bot)));
   return <Popover open={p.open} onOpenChange={e => p.setOpen(e.open)} placement="bottom" align="end" offset={6} margin={12}
     popupClass="w-[300px] gap-1 rounded-sheet border border-edge bg-popover p-2 shadow-popover"
-    trigger={<View class={`${round} shadow-float`} accessibilityLabel="事项与例行" role="button" testID="mobile-chat-activity">
-      <Icon name="more" size={22}/></View>}>
+    trigger={<View
+      class={`h-11 w-11 shrink-0 items-center justify-center rounded-full border shadow-float ${badge().active ? "border-transparent" : "border-edge"}`}
+      style={{ backgroundColor: badge().active ? botFill(p.bot.color) : token("card") }}
+      accessibilityLabel={badge().accessibilityLabel}
+      role="button"
+      testID="mobile-chat-activity">
+      <Text
+        style={{ fontVariant: "tabular-nums" }}
+        class={`leading-none ${badge().text.length > 2 ? "text-meta" : "text-title"} ${badge().active ? "font-semibold text-primary-foreground" : "font-medium text-faint-foreground"}`}
+        testID="mobile-chat-activity-count">
+        {badge().text}
+      </Text>
+    </View>}>
     <ActivityList bot={p.bot} done={() => p.setOpen(false)}/>
   </Popover>;
 }

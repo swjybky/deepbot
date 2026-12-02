@@ -45,3 +45,29 @@ export function applyActivityPanelResult(prev: ActivityMenuState, result: PanelR
 export function activeWorkRows(state: ActivityMenuState): PanelRow[] {
   return state.rows.filter((row) => row.kind === "work");
 }
+
+export type ActivityCountBadge = {
+  count: number | null;
+  text: string;
+  active: boolean;
+  accessibilityLabel: string;
+};
+
+/** Derives the chat top-right trigger's running-work count display from the live Bot summary. */
+export function activityCountBadge(
+  bot: { runningWorkCount?: number; share?: unknown },
+  available: boolean,
+): ActivityCountBadge {
+  if (!available || (bot.share && bot.runningWorkCount === undefined)) {
+    return { count: null, text: "–", active: false, accessibilityLabel: "事项与例行" };
+  }
+  const count = typeof bot.runningWorkCount === "number" && Number.isSafeInteger(bot.runningWorkCount) && bot.runningWorkCount > 0
+    ? bot.runningWorkCount
+    : 0;
+  return {
+    count,
+    text: count > 99 ? "99+" : String(count),
+    active: count > 0,
+    accessibilityLabel: `事项与例行，进行中 ${count} 件`,
+  };
+}

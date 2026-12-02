@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { activeWorkRows, applyActivityPanelResult, emptyActivityMenuState } from "../ui/activity-menu.ts";
+import { activeWorkRows, activityCountBadge, applyActivityPanelResult, emptyActivityMenuState } from "../ui/activity-menu.ts";
 
 const mobileDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -58,6 +58,51 @@ test("activity menu state tracks active works and routines across snapshots and 
   assert.equal(emptied.moreRoutines, false);
 });
 
+test("activity count badge formats running work counts for zero, active, overflow, and unavailable states", () => {
+  assert.deepEqual(activityCountBadge({}, true), {
+    count: 0,
+    text: "0",
+    active: false,
+    accessibilityLabel: "事项与例行，进行中 0 件",
+  });
+  assert.deepEqual(activityCountBadge({ runningWorkCount: 0 }, true), {
+    count: 0,
+    text: "0",
+    active: false,
+    accessibilityLabel: "事项与例行，进行中 0 件",
+  });
+  assert.deepEqual(activityCountBadge({ runningWorkCount: 3 }, true), {
+    count: 3,
+    text: "3",
+    active: true,
+    accessibilityLabel: "事项与例行，进行中 3 件",
+  });
+  assert.deepEqual(activityCountBadge({ runningWorkCount: 120 }, true), {
+    count: 120,
+    text: "99+",
+    active: true,
+    accessibilityLabel: "事项与例行，进行中 120 件",
+  });
+  assert.deepEqual(activityCountBadge({ runningWorkCount: 2 }, false), {
+    count: null,
+    text: "–",
+    active: false,
+    accessibilityLabel: "事项与例行",
+  });
+  assert.deepEqual(activityCountBadge({ share: { grantId: "g1" } }, true), {
+    count: null,
+    text: "–",
+    active: false,
+    accessibilityLabel: "事项与例行",
+  });
+  assert.deepEqual(activityCountBadge({ share: { grantId: "g1" }, runningWorkCount: 1 }, true), {
+    count: 1,
+    text: "1",
+    active: true,
+    accessibilityLabel: "事项与例行，进行中 1 件",
+  });
+});
+
 test("mobile UI contract keeps floating fade chat, borderless enlarged pinned bots, dual header actions, and 1.3.0 features", () => {
   const appSource = readFileSync(join(mobileDir, "App.tsx"), "utf8");
   const clientSource = readFileSync(join(mobileDir, "ui/client.ts"), "utf8");
@@ -88,12 +133,15 @@ test("mobile UI contract keeps floating fade chat, borderless enlarged pinned bo
   assert.match(appSource, /<Pressable class=\{round\} testID="mobile-account"/);
   assert.match(clientSource, /export function accountInitial\(\) \{ return "D"; \}/);
 
-  // Floating fade chat header + center Bot pill opens configuration + top-right '...' opens works & routines.
+  // Floating fade chat header + center Bot pill opens configuration + top-right running-work count opens works & routines.
   assert.match(appSource, /<Scroll class="absolute inset-0"[\s\S]*?testID="mobile-messages"/);
   assert.match(appSource, /backgroundImage: fade\(\)/);
   assert.match(appSource, /pointerEvents: "box-none"[\s\S]*?testID="mobile-chat-header"/);
   assert.match(appSource, /testID="mobile-chat-config"[\s\S]*?m\.showDetails\("configuration"\)/);
   assert.match(appSource, /testID="mobile-chat-activity"/);
+  assert.match(appSource, /testID="mobile-chat-activity-count"/);
+  const activityTrigger = /function ActivityMenu[\s\S]*?<ActivityList/.exec(appSource)?.[0] ?? "";
+  assert.doesNotMatch(activityTrigger, /<Icon name="more"/);
   assert.match(appSource, /testID="mobile-activity-works"/);
   assert.match(appSource, /testID="mobile-activity-routines"/);
 
