@@ -163,6 +163,8 @@ test('changed files select suites and the native scenarios of their feature', as
   assert.deepEqual(multihost.scenarios, ['chat-send']);
   assert.deepEqual(selectWork(['tools/verify/scenarios/work-start.json'], scenarios).scenarios, ['work-start']);
   assert.deepEqual(selectWork(['scripts/check.mjs'], scenarios).unmapped, ['scripts/check.mjs']);
+  const skill = selectWork(['.agents/skills/ccs-mode/SKILL.md', '.claude/skills'], scenarios);
+  assert.deepEqual([skill.suites, skill.scenarios, skill.ignored], [['verify'], [], []], 'skill changes run the skill layout check');
 });
 
 test('scenario bins balance past durations and keep suite order inside each bin', async () => {

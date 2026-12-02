@@ -3,7 +3,7 @@
 **你对技能的语气负责。**
 
 1. 用 `skill-creator` 技能来编写 SKILL.md。
-2. 校验技能：frontmatter 有 `name` 和 `description`，引用的文件都存在，指向其他技能的链接都能解析。Claude Code 只从 `.claude/skills/` 或 `~/.claude/skills/` 加载技能，确认技能放在了能被加载的位置。
+2. 校验技能：frontmatter 有 `name` 和 `description`，引用的文件都存在，指向其他技能的链接都能解析。项目技能放在 `.agents/skills/<名字>/`，四个工具都能加载（Claude Code 经 `.claude/skills` 符号链接）。跑 `pnpm --silent verify test verify` 确认 `skills.test.mjs` 通过。
 3. 结构性的改动要有测试用例。主观性的改动跳过。
 4. 在主分支提交。
 

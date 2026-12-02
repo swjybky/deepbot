@@ -6,7 +6,7 @@ DeepBot 是个人 bot 应用。桌面端 `apps/desktop` 是 NSH 原生 TSX，跑
 
 - 接到任务先读 [ccs-mode](.agents/skills/ccs-mode/SKILL.md)，按任务类型选 playbook。
 - 要证明改动生效，用 [verify-deepbot](.agents/skills/verify-deepbot/SKILL.md)。功能清单和驱动方法在它的 [features/README.md](.agents/skills/verify-deepbot/features/README.md)。
-- 本仓库的技能都在 `.agents/skills/`。
+- 本仓库的技能只在 `.agents/skills/` 维护一份。Codex、Pi、Antigravity 直接读这个目录，Claude Code 通过符号链接 `.claude/skills → ../.agents/skills` 读到。新技能直接建 `.agents/skills/<名字>/SKILL.md`，不用再建链接。不要在 `.agent/`、`.pi/`、`.codex/` 下复制技能。`tools/verify/skills.test.mjs`（`verify` 套件）会检查链接、frontmatter 和相对链接，改了技能 `quick` 会自动跑它。
 
 ## 开发方式
 

@@ -176,6 +176,8 @@ export function selectWork(changed, scenarios) {
   let desktopSource = false;
   const desktopTests = new Set();
   for (const file of changed) {
+    // Shared skills: the verify suite checks every tool can still discover them (skills.test.mjs).
+    if (/^\.agents\/skills\/|^\.claude\/skills(\/|$)/.test(file)) { note('verify', file); continue; }
     if (IGNORED.test(file)) { ignored.push(file); continue; }
     if (EVERYTHING.includes(file)) { for (const s of SUITES) note(s, file); all = true; continue; }
     if (PROTOCOL.includes(file)) for (const s of ['agent-types', 'agent', 'desktop', 'mobile']) note(s, file);

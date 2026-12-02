@@ -18,10 +18,10 @@ description: "把用户的工作习惯整理成个人 -mode 技能（如 ccs-mod
 | Claude Code | `.claude/skills/` | `~/.claude/skills/` | `~/.claude/projects/<编码后的项目路径>/*.jsonl` | `AskUserQuestion` | `skill-creator` 技能 |
 | Codex | `.agents/skills/` | `~/.codex/skills/` | `~/.codex/sessions/` 下按日期分的 `*.jsonl`，按记录里的 cwd 过滤 | 没有结构化提问工具，在对话里列编号选项 | 内置 `skill-creator`（有的话） |
 | Cursor | `.cursor/skills/` | `~/.cursor/skills/` | 系统提示里给出的本工作区 `agent-transcripts/` | `AskQuestion` | 内置 `create-skill` |
-| Antigravity | `.agent/skills/` | `~/.gemini/antigravity/skills/` | `~/.gemini/antigravity/conversations/` 和 `brain/`（可能是二进制格式，读不了就改看 `brain/` 下的 Markdown 产物），按工作区过滤 | 在对话里列编号选项 | 无，按本文第 4 步手写 |
-| Pi | `.pi/skills/` | `~/.pi/agent/skills/` | `~/.pi/agent/sessions/<编码后的项目路径>/` | 在对话里列编号选项 | 无，按本文第 4 步手写 |
+| Antigravity | `.agents/skills/`（也认 `.agent/`、`_agents/`） | `~/.gemini/config/skills/` | `~/.gemini/antigravity/conversations/` 和 `brain/`（可能是二进制格式，读不了就改看 `brain/` 下的 Markdown 产物），按工作区过滤 | 在对话里列编号选项 | 无，按本文第 4 步手写 |
+| Pi | `.agents/skills/`、`.pi/skills/` | `~/.pi/agent/skills/` | `~/.pi/agent/sessions/<编码后的项目路径>/` | 在对话里列编号选项 | 无，按本文第 4 步手写 |
 
-**唯一真源是 `.agents/skills/`。** mode 技能只在这里写一份。其他工具的项目技能目录里放指向它的符号链接，只给仓库里已经存在的那些工具目录建链接，不为没用到的工具新建目录。
+**唯一真源是 `.agents/skills/`。** mode 技能只在这里写一份。Codex、Antigravity、Pi 直接读它。其他工具的项目技能目录里放指向它的符号链接，只给仓库里已经存在的那些工具目录建链接，不为没用到的工具新建目录。工具目录本身已经是指向 `.agents/skills` 的链接时（比如 `.claude/skills -> ../.agents/skills`），什么都不用建。
 
 ## 流程
 
@@ -82,11 +82,11 @@ description: "把用户的工作习惯整理成个人 -mode 技能（如 ccs-mod
 
 工具有编写技能的辅助（见上表）就用它，没有就按下面的规则手写。
 
-- 路径：更新时保留原位置。新建时写到 `.agents/skills/<handle>-mode/SKILL.md`，再给仓库里已有的工具技能目录建符号链接，比如 `ln -s ../../.agents/skills/<handle>-mode .claude/skills/<handle>-mode`。用户要个人技能时，写到当前工具的个人技能目录。
+- 路径：更新时保留原位置。新建时写到 `.agents/skills/<handle>-mode/SKILL.md`，再按上一节给需要的工具建符号链接，比如 `ln -s ../../.agents/skills/<handle>-mode .claude/skills/<handle>-mode`；`.claude/skills` 已经整体链到 `.agents/skills` 时跳过。用户要个人技能时，写到当前工具的个人技能目录。
 - handle：用户的名字或自选标识。
 - frontmatter 只用五个工具都认的字段：`name` 和 `description`。`name` 和目录名一致，只用小写字母、数字和连字符。`description` 写成一个 YAML 标量，含冒号等标点或要换行时加引号，或者用 `description: >-` 加缩进续行。
 - `description` 的触发词写用户名字、`/<handle>-mode` 和「按 TA 的风格工作」，不要写「写代码」「评审 PR」这类通用词。
-- 不要自动触发：在 `description` 里写明「只在用户点名 /<handle>-mode 或要求按其风格工作时使用」。Claude Code 和 Cursor 还可以加 `disable-model-invocation: true`，其他工具不认就忽略。用户明确要每轮都生效时才去掉。
+- 不要自动触发：在 `description` 里写明「只在用户点名 /<handle>-mode 或要求按其风格工作时使用」。Claude Code、Cursor 和 Antigravity 还可以加 `disable-model-invocation: true`，其他工具不认就忽略。用户明确要每轮都生效时才去掉。
 - 技能里的规则写成跨工具的。提到具体工具名、模型名或路径时，放进对照表，不要散在正文里。
 
 ### 5. 打磨文字
