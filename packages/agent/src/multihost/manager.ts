@@ -1770,7 +1770,16 @@ export class MultiHostManager {
     else if (cmd.type === "bot.upsert") remoteCommand = { ...cmd, bot: { ...cmd.bot, id: rawBotId } };
     else if (cmd.type === "bot.delete" || cmd.type === "bot.skill.set") remoteCommand = { ...cmd, botId: rawBotId };
     else if (cmd.type === "rule.upsert") remoteCommand = { ...cmd, rule: { ...cmd.rule, botId: rawBotId } };
-    else if (cmd.type === "routine.upsert") remoteCommand = { ...cmd, routine: { ...cmd.routine, botId: rawBotId } };
+    else if (cmd.type === "routine.upsert") remoteCommand = {
+      ...cmd,
+      routine: {
+        ...cmd.routine,
+        botId: rawBotId,
+        ...(cmd.routine.trigger.kind === "work_done"
+          ? { trigger: { kind: "work_done" as const, workId: ownerId(targetHostId, cmd.routine.trigger.workId) } }
+          : {}),
+      },
+    };
     else if (cmd.type === "memory.upsert") remoteCommand = { ...cmd, memory: { ...cmd.memory, botId: rawBotId } };
     const reqId = `rpc:${cmd.requestId}:${randomUUID().slice(0, 8)}`;
     const packet: ControlPacket = {

@@ -23,6 +23,7 @@ import { errorMessage } from "../wire-values.ts";
 import { mcpAllowed } from "../connectors/managed-mcp.ts";
 import { ownerOnly } from "../multihost/share-access.ts";
 import { listBotCollaborators, teamsOfBot } from "./team.ts";
+import { isWorkDoneTrigger } from "../work/routine.ts";
 const bot = (app: DeepBotApp, api: { conversationId: string | number }) =>
   app.botForConversation(String(api.conversationId));
 async function ownerManagementBot(app: DeepBotApp, api: { conversationId: string | number }) {
@@ -730,12 +731,32 @@ export function buildFrontToolSet(app: DeepBotApp) {
       }),
       defineTool({
         name: "routine_list",
-        description: "列出当前 Bot 自己的例行（含 ID、名称、任务和调度状态），据此按条定位；同名且无法确定时先问用户",
+        description: "列出当前 Bot 自己的例行（含 ID、名称、任务、触发方式、关联上游事项实时状态与结算状态），据此按条定位；同名且无法确定时先问用户",
         parameters: obj({}),
         execute: async (_args, api) => {
           const b = await ownerManagementBot(app, api);
           const l = await app.ledgerSnapshot();
-          return out(l.data.routines.filter(r => r.botId === b.id));
+          const worksById = new Map(l.data.works.filter(w => w.ownerBotId === b.id).map(w => [w.id, w]));
+          return out(
+            l.data.routines
+              .filter(r => r.botId === b.id)
+              .map(r => {
+                if (!isWorkDoneTrigger(r.trigger)) return r;
+                const work = worksById.get(r.trigger.workId);
+                return {
+                  ...r,
+                  upstreamWork: work
+                    ? {
+                        id: work.id,
+                        title: work.title,
+                        state: work.state,
+                        phase: work.phase,
+                        ...(work.outcome ? { outcome: work.outcome } : {}),
+                      }
+                    : { id: r.trigger.workId, missing: true },
+                };
+              }),
+          );
         },
       }),
       defineTool({
@@ -779,34 +800,67 @@ export function buildFrontToolSet(app: DeepBotApp) {
       defineTool({
         name: "routine_set",
         description:
-          "创建/更新例行，nextRunAt 用 ISO 日期（含时区）或毫秒时间戳字符串；每次触发开事项，桌面关掉后重启补跑一次",
+          '创建/更新例行。支持两种触发方式：triggerType="schedule"（定时，传 nextRunAt 与可选 intervalMs；桌面关掉后重启补跑一次）或 triggerType="work_done"（等待指定未结束事项验收完成后一次性唤醒接力，传 workId，不支持 nextRunAt/intervalMs）',
         parameters: obj({
-          id: opt(str()),
+          id: opt(str({ description: "更新已有例行时传入原 ID；新建省略" })),
           name: str(),
-          prompt: str(),
-          nextRunAt: str(),
-          intervalMs: opt(num()),
+          prompt: str({ description: "触发后要执行或判断的任务说明" }),
           enabled: bool(),
+          triggerType: opt(str({ description: '触发方式："schedule"（定时，默认）或 "work_done"（等待指定事项验收完成后一次性触发）' })),
+          nextRunAt: opt(str({ description: "仅 schedule 必填：ISO 日期（含时区）或毫秒时间戳字符串" })),
+          intervalMs: opt(num({ description: "仅 schedule 可选：重复间隔（毫秒，至少 1000）；省略为一次性定时" })),
+          workId: opt(str({ description: "仅 work_done 必填：要等待的上游事项 ID（须属于当前 Bot 且尚未结束）" })),
         }),
         replay: "safe",
         execute: async (args, api) => {
           const b = await ownerManagementBot(app, api);
-          const nextRunAt = /^\d+$/.test(args.nextRunAt)
-            ? Number(args.nextRunAt)
-            : Date.parse(args.nextRunAt);
+          const inferredType = args.triggerType ?? (args.workId !== undefined ? "work_done" : "schedule");
+          if (inferredType !== "schedule" && inferredType !== "work_done") {
+            throw new Error('triggerType 仅支持 "schedule" 或 "work_done"');
+          }
+          let trigger: Routine["trigger"];
+          if (inferredType === "work_done") {
+            if (args.nextRunAt !== undefined || args.intervalMs !== undefined) {
+              throw new Error("事件触发型例行不支持定时时间或重复间隔，且固定为一次性触发");
+            }
+            const workId = args.workId?.trim() ?? "";
+            if (!workId) throw new Error("事件触发型例行需要指定上游事项 workId");
+            trigger = { kind: "work_done", workId };
+          } else {
+            if (args.workId !== undefined) {
+              throw new Error("定时例行不能同时指定上游事项 workId");
+            }
+            const rawNext = args.nextRunAt?.trim() ?? "";
+            if (!rawNext) throw new Error("例行需要有效的名称、提示和时间，重复间隔至少一秒");
+            const nextRunAt = /^\d+$/.test(rawNext) ? Number(rawNext) : Date.parse(rawNext);
+            trigger = {
+              kind: "schedule",
+              nextRunAt,
+              ...(args.intervalMs !== undefined ? { intervalMs: args.intervalMs } : {}),
+            };
+          }
           const r: Routine = {
             id: args.id ?? `routine:${api.taskId}`,
             botId: b.id,
             name: args.name,
             prompt: args.prompt,
             enabled: args.enabled,
-            trigger: {
-              kind: "schedule",
-              nextRunAt,
-              ...(args.intervalMs ? { intervalMs: args.intervalMs } : {}),
-            },
+            trigger,
           };
-          await app.mutateState(l => app.saveRoutine(l, r));
+          let upstreamTitle: string | undefined;
+          await app.mutateState(l => {
+            app.saveRoutine(l, r);
+            if (isWorkDoneTrigger(r.trigger)) {
+              const targetWorkId = r.trigger.workId;
+              upstreamTitle = l.data.works.find(w => w.id === targetWorkId && w.ownerBotId === b.id)?.title;
+            }
+          });
+          if (isWorkDoneTrigger(r.trigger)) {
+            const summary = r.enabled && upstreamTitle
+              ? `已保存接力例行「${r.name}」，等待事项「${upstreamTitle}」验收完成后一次性触发。`
+              : `已保存接力例行「${r.name}」${r.enabled ? "，当前已启用" : "，当前已停用"}。`;
+            return receiptOutput(r, summary);
+          }
           return receiptOutput(r, `已保存例行「${r.name}」${r.enabled ? "，当前已启用" : "，当前已停用"}。`);
         },
       }),

@@ -101,6 +101,7 @@ class StubDispatchConnector implements Connector, DispatchPort {
   readonly id: string;
   readonly name: string;
   readonly transport = "acp" as const;
+  readonly dispatch: DispatchPort = this;
   private readonly caps: DispatchCapabilities = {
     steer: false,
     cancel: true,
@@ -317,6 +318,606 @@ test("routine-triggered work_start skips fallbackSources so unrelated recent cha
     assert.deepEqual(work.sourceMessageIds, [], "routine work should not attach unrelated casual chat via fallbackSources");
     assert.equal(assignment.assignee, "self", "routine work routing must not be hijacked to T3 Code by unrelated chat");
     assert.equal(stubT3.dispatched.length, 0);
+  } finally {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("work_done routine completes two-stage relay with bounded wake context and routine_list upstreamWork", async () => {
+  const root = mkdtempSync(join(tmpdir(), "deepbot-stage3-relay-"));
+  const dataDir = join(root, "data");
+  const guardDir = join(root, "guard");
+  const env = { DEEPBOT_HOST_GUARD_DIR: guardDir };
+
+  let stage1WorkId = "";
+  let listedRoutinesJson = "";
+  let wakePromptCaptured = "";
+  let reviewedStage1 = false;
+  let stage2Started = false;
+
+  const { models } = createMockModels((messages) => {
+    const isWorker = messages.some((m) => m.role === "system" && JSON.stringify(m).includes("你是 DeepBot 的后台分身 self"));
+    const last = messages.at(-1);
+    const prompt = content(messages.findLast((m) => m.role === "user"));
+
+    if (isWorker) {
+      if (last?.role === "toolResult") return text("阶段执行完成，已提交真实产物。");
+      if (prompt.includes("产出阶段一报告")) {
+        return call("record_artifact", {
+          text: "阶段一核心结论：已完成数据核对，建议直接进入阶段二发布。",
+        });
+      }
+      return text("阶段二发布已完成");
+    }
+
+    if (last?.role === "toolResult" && last.toolName === "work_start") {
+      const parsed = JSON.parse(content(last)) as { id: string; title: string };
+      if (parsed.title === "阶段一：数据核对") {
+        stage1WorkId = parsed.id;
+        return call("routine_set", {
+          id: "relay-stage2",
+          name: "阶段二自动接力",
+          prompt: "根据阶段一分析报告直接发起阶段二发布事项",
+          enabled: true,
+          triggerType: "work_done",
+          workId: stage1WorkId,
+        });
+      }
+      return call("pass");
+    }
+
+    if (last?.role === "toolResult" && last.toolName === "routine_set") {
+      return call("routine_list", {});
+    }
+
+    if (last?.role === "toolResult" && last.toolName === "routine_list") {
+      listedRoutinesJson = content(last);
+      return call("pass");
+    }
+
+    if (last?.role === "toolResult" && last.toolName === "work_detail") {
+      reviewedStage1 = true;
+      return call("work_review", {
+        workId: stage1WorkId,
+        accepted: true,
+        checks: ["阶段一分析报告产物完整"],
+        reply: "阶段一数据核对已验收完成，关键结论已确认可以进入阶段二。",
+      });
+    }
+
+    if (last?.role === "toolResult") return call("pass");
+
+    if (prompt.includes("派活结构化汇报") && prompt.includes('"kind":"ready"') && prompt.includes(stage1WorkId) && !reviewedStage1) {
+      return call("work_detail", { workId: stage1WorkId });
+    }
+
+    if (prompt.includes("事件例行触发") && !stage2Started) {
+      wakePromptCaptured = prompt;
+      stage2Started = true;
+      return call("work_start", {
+        reply: "阶段一已验收，现已自动接力发起阶段二发布。",
+        title: "阶段二：正式发布",
+        goal: "依据阶段一结论执行发布",
+        criteria: ["发布完成"],
+        context: "上游阶段一已完成数据核对并产出阶段一分析报告.md",
+      });
+    }
+
+    if (prompt.includes("先做阶段一，完成后自动接力阶段二")) {
+      return call("work_start", {
+        reply: "已发起阶段一：数据核对，完成后会自动接力。",
+        title: "阶段一：数据核对",
+        goal: "产出阶段一报告",
+        criteria: ["产出分析报告"],
+      });
+    }
+
+    return call("pass");
+  });
+
+  const app = await DeepBotApp.open({
+    storage: new MemoryStorage(),
+    dataDir,
+    models,
+    provider: "test",
+    modelId: "test-model",
+    debounceMs: 10,
+    tickMs: 30,
+    hostGuardEnv: env,
+    multihost: { env },
+    emit() {},
+  });
+
+  try {
+    await app.command({
+      type: "message.send",
+      requestId: "req-two-stage",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "先做阶段一，完成后自动接力阶段二",
+    });
+
+    await eventually(
+      async () => (await app.ledger()).data.works.some((w) => w.title === "阶段二：正式发布"),
+      "stage 2 work started by relay wakeup",
+      10_000,
+    );
+
+    const l = await app.ledger();
+    const relay = l.data.routines.find((r) => r.id === "relay-stage2")!;
+    assert.equal(relay.enabled, false);
+    assert.equal(relay.settlement?.reason, "triggered");
+    assert.equal(typeof relay.settlement?.at, "number");
+    assert.equal(typeof relay.lastRunAt, "number");
+
+    const listed = JSON.parse(listedRoutinesJson) as Array<{ id: string; upstreamWork?: { id: string; title: string; state: string } }>;
+    assert.equal(listed[0]?.id, "relay-stage2");
+    assert.equal(listed[0]?.upstreamWork?.id, stage1WorkId);
+    assert.equal(listed[0]?.upstreamWork?.title, "阶段一：数据核对");
+
+    assert.match(wakePromptCaptured, /阶段一数据核对已验收完成/);
+    assert.match(wakePromptCaptured, /已完成数据核对，建议直接进入阶段二发布/);
+    assert.ok(Buffer.byteLength(wakePromptCaptured, "utf8") <= 6144 + 1024, "wake prompt stays bounded");
+
+    // Stage 2 work initiated from routine wakeup must not attach user's earlier message via fallbackSources.
+    const stage2 = l.data.works.find((w) => w.title === "阶段二：正式发布")!;
+    assert.deepEqual(stage2.sourceMessageIds, []);
+  } finally {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+const waitAssigned = async (app: DeepBotApp, workId: string) => {
+  await eventually(
+    async () => (await app.ledger()).data.works.find((w) => w.id === workId)?.phase === "running",
+    `work ${workId} running`,
+  );
+};
+
+test("work_done routines auto-disable with merged notice across all failure, cancellation, cascade, and missing paths", async () => {
+  const root = mkdtempSync(join(tmpdir(), "deepbot-stage3-aborts-"));
+  const dataDir = join(root, "data");
+  const guardDir = join(root, "guard");
+  const env = { DEEPBOT_HOST_GUARD_DIR: guardDir };
+  const stubExt = new StubDispatchConnector("ext-acp", "Ext ACP");
+
+  const { models } = createMockModels(() => text("ok"));
+  const app = await DeepBotApp.open({
+    storage: new MemoryStorage(),
+    dataDir,
+    models,
+    provider: "test",
+    modelId: "test-model",
+    connectors: [stubExt],
+    debounceMs: 10,
+    tickMs: 40,
+    hostGuardEnv: env,
+    multihost: { env },
+    emit() {},
+  });
+
+  try {
+    // 1) Parent + child cancelWork cascade + 1-to-many merged notice on parent.
+    const parent = await app.createWork("xiaocai", {
+      title: "父事项",
+      goal: "父目标",
+      criteria: ["完成"],
+      assignee: "ext-acp",
+    }, "parent-cancel");
+    const child = await app.createWork("xiaocai", {
+      title: "子事项",
+      goal: "子目标",
+      criteria: ["完成"],
+      parentWorkId: parent.id,
+      assignee: "ext-acp",
+    }, "child-cancel");
+    await app.command({
+      type: "routine.upsert",
+      requestId: "r-p1",
+      routine: { id: "r-p1", botId: "xiaocai", name: "父接力一", prompt: "继续一", enabled: true, trigger: { kind: "work_done", workId: parent.id } },
+    });
+    await app.command({
+      type: "routine.upsert",
+      requestId: "r-p2",
+      routine: { id: "r-p2", botId: "xiaocai", name: "父接力二", prompt: "继续二", enabled: true, trigger: { kind: "work_done", workId: parent.id } },
+    });
+    await app.command({
+      type: "routine.upsert",
+      requestId: "r-c1",
+      routine: { id: "r-c1", botId: "xiaocai", name: "子接力", prompt: "继续子", enabled: true, trigger: { kind: "work_done", workId: child.id } },
+    });
+
+    await app.command({ type: "work.cancel", requestId: "do-cancel-parent", workId: parent.id });
+    let l = await app.ledger();
+    assert.equal(l.data.routines.find((r) => r.id === "r-p1")?.settlement?.reason, "work_cancelled");
+    assert.equal(l.data.routines.find((r) => r.id === "r-p2")?.settlement?.reason, "work_cancelled");
+    assert.equal(l.data.routines.find((r) => r.id === "r-c1")?.settlement?.reason, "work_cancelled");
+    const parentNotices = l.data.messages.filter((m) => m.kind === "notice" && m.workId === parent.id);
+    assert.equal(parentNotices.length, 1, "multiple routines on one aborted work must merge into one notice");
+    assert.match(parentNotices[0]!.text, /2 条例行/);
+    assert.match(parentNotices[0]!.text, /父接力一/);
+    assert.match(parentNotices[0]!.text, /父接力二/);
+    const childNotices = l.data.messages.filter((m) => m.kind === "notice" && m.workId === child.id);
+    assert.equal(childNotices.length, 1);
+    assert.match(childNotices[0]!.text, /子接力/);
+
+    // 2) acceptReport(failed)
+    const failReportWork = await app.createWork("xiaocai", {
+      title: "汇报失败事项",
+      goal: "测试失败",
+      criteria: ["完成"],
+      assignee: "ext-acp",
+    }, "fail-report");
+    await app.command({
+      type: "routine.upsert",
+      requestId: "r-fail-report",
+      routine: { id: "r-fail-report", botId: "xiaocai", name: "失败接力", prompt: "继续", enabled: true, trigger: { kind: "work_done", workId: failReportWork.id } },
+    });
+    await app.acceptReport({
+      id: "rep-fail-1",
+      assignmentId: failReportWork.assignmentId!,
+      kind: "failed",
+      text: "执行器报错",
+      createdAt: Date.now(),
+    });
+    l = await app.ledger();
+    assert.equal(l.data.routines.find((r) => r.id === "r-fail-report")?.enabled, false);
+    assert.equal(l.data.routines.find((r) => r.id === "r-fail-report")?.settlement?.reason, "work_failed");
+    assert.ok(l.data.messages.some((m) => m.kind === "notice" && m.workId === failReportWork.id && m.text.includes("已失败")));
+
+    // 3) reviewWork fails after 2 rework attempts
+    const reviewFailWork = await app.createWork("xiaocai", {
+      title: "验收失败事项",
+      goal: "测试三次验收失败",
+      criteria: ["完成"],
+      assignee: "ext-acp",
+    }, "review-fail");
+    await app.command({
+      type: "routine.upsert",
+      requestId: "r-review-fail",
+      routine: { id: "r-review-fail", botId: "xiaocai", name: "验收失败接力", prompt: "继续", enabled: true, trigger: { kind: "work_done", workId: reviewFailWork.id } },
+    });
+    await waitAssigned(app, reviewFailWork.id);
+    await app.acceptReport({
+      id: "rep-review-fail-ready",
+      assignmentId: reviewFailWork.assignmentId!,
+      kind: "ready",
+      text: "第三次提交结果",
+      createdAt: Date.now(),
+    });
+    await app.mutateState((ledger) => {
+      const w = ledger.data.works.find((x) => x.id === reviewFailWork.id)!;
+      w.reviewAttempts = 2;
+      changed(ledger);
+    });
+    await app.reviewWork(reviewFailWork.id, false, ["不达标"], "第三次仍未通过", "rev-fail-3");
+    l = await app.ledger();
+    assert.equal(l.data.routines.find((r) => r.id === "r-review-fail")?.settlement?.reason, "work_failed");
+    assert.ok(l.data.messages.some((m) => m.kind === "notice" && m.workId === reviewFailWork.id && m.text.includes("验收失败接力")));
+
+    // 4) recoverAssignment >= 3 attempts gives up -> failed
+    const lostWork = await app.createWork("xiaocai", {
+      title: "失联事项",
+      goal: "测试失联",
+      criteria: ["完成"],
+      assignee: "ext-acp",
+    }, "lost-work");
+    await app.command({
+      type: "routine.upsert",
+      requestId: "r-lost",
+      routine: { id: "r-lost", botId: "xiaocai", name: "失联接力", prompt: "继续", enabled: true, trigger: { kind: "work_done", workId: lostWork.id } },
+    });
+    await app.mutateState((ledger) => {
+      const a = ledger.data.assignments.find((x) => x.id === lostWork.assignmentId)!;
+      a.attempt = 3;
+      changed(ledger);
+    });
+    await app.recoverAssignment(lostWork.assignmentId!);
+    l = await app.ledger();
+    assert.equal(l.data.routines.find((r) => r.id === "r-lost")?.settlement?.reason, "work_failed");
+    assert.ok(l.data.messages.some((m) => m.kind === "notice" && m.workId === lostWork.id && m.text.includes("失联接力")));
+
+    // 5) removeExecutorBindings -> cancelled
+    const removedExecWork = await app.createWork("xiaocai", {
+      title: "删连接器事项",
+      goal: "测试删除连接器",
+      criteria: ["完成"],
+      assignee: "ext-acp",
+    }, "rm-exec-work");
+    await app.command({
+      type: "routine.upsert",
+      requestId: "r-rm-exec",
+      routine: { id: "r-rm-exec", botId: "xiaocai", name: "删连接器接力", prompt: "继续", enabled: true, trigger: { kind: "work_done", workId: removedExecWork.id } },
+    });
+    await app.mutateState(async (ledger, tx) => {
+      await (app as unknown as { removeExecutorBindings: (l: typeof ledger, tx: unknown, id: string, reason: string) => Promise<void> })
+        .removeExecutorBindings(ledger, tx, "ext-acp", "已移除连接器");
+    });
+    l = await app.ledger();
+    assert.equal(l.data.routines.find((r) => r.id === "r-rm-exec")?.settlement?.reason, "work_cancelled");
+    assert.ok(l.data.messages.some((m) => m.kind === "notice" && m.workId === removedExecWork.id && m.text.includes("删连接器接力")));
+
+    // 6) runTick missing work reconciliation -> work_missing
+    await app.mutateState((ledger) => {
+      ledger.data.routines.push({
+        id: "r-missing",
+        botId: "xiaocai",
+        name: "丢失事项接力",
+        prompt: "继续",
+        enabled: true,
+        trigger: { kind: "work_done", workId: "work:does-not-exist" },
+      });
+      changed(ledger);
+    });
+    await app.tick();
+    l = await app.ledger();
+    assert.equal(l.data.routines.find((r) => r.id === "r-missing")?.enabled, false);
+    assert.equal(l.data.routines.find((r) => r.id === "r-missing")?.settlement?.reason, "work_missing");
+    assert.ok(l.data.messages.some((m) => m.kind === "notice" && m.text.includes("丢失事项接力")));
+  } finally {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("work_done validation (Option A), pause/delete silence, 1-to-many sequential wakeups, reopen & restart recovery", async () => {
+  const root = mkdtempSync(join(tmpdir(), "deepbot-stage3-edges-"));
+  const dataDir = join(root, "data");
+  const guardDir = join(root, "guard");
+  const env = { DEEPBOT_HOST_GUARD_DIR: guardDir };
+  const stubExt = new StubDispatchConnector("ext-acp", "Ext ACP");
+  const wakeOrder: string[] = [];
+
+  const createApp = () => {
+    const { models } = createMockModels((messages) => {
+      const last = messages.at(-1);
+      const prompt = content(messages.findLast((m) => m.role === "user"));
+      if (last?.role === "toolResult") return call("pass");
+      if (prompt.includes("事件例行触发")) {
+        if (prompt.includes("接力甲")) wakeOrder.push("甲");
+        if (prompt.includes("接力乙")) wakeOrder.push("乙");
+        if (prompt.includes("重开后接力")) wakeOrder.push("重开");
+        return text(`已处理唤醒:${wakeOrder.at(-1) ?? "other"}`);
+      }
+      if (prompt.includes("互斥测试")) {
+        return call("routine_set", {
+          name: "非法混合",
+          prompt: "混用",
+          enabled: true,
+          triggerType: "work_done",
+          workId: "w-any",
+          nextRunAt: String(Date.now() + 60_000),
+        });
+      }
+      return call("pass");
+    });
+    return DeepBotApp.open({
+      dataDir,
+      models,
+      provider: "test",
+      modelId: "test-model",
+      connectors: [stubExt],
+      debounceMs: 10,
+      tickMs: 30,
+      hostGuardEnv: env,
+      multihost: { env },
+      emit() {},
+    });
+  };
+
+  let app = await createApp();
+  try {
+    await app.command({ type: "bot.upsert", requestId: "add-b2", bot: { id: "bot2", name: "二号" } });
+    const doneWork = await app.createWork("xiaocai", { title: "已完成事项", goal: "目标", criteria: ["完成"], assignee: "ext-acp" }, "done-w");
+    await waitAssigned(app, doneWork.id);
+    await app.acceptReport({
+      id: "rep-done-w",
+      assignmentId: doneWork.assignmentId!,
+      kind: "ready",
+      text: "已完成结果",
+      createdAt: Date.now(),
+    });
+    await app.reviewWork(doneWork.id, true, ["通过"], "已完成交付", "rev-done-1");
+
+    // Option A: creating/enabling work_done on an already-done work rejects with work_detail guidance.
+    await assert.rejects(
+      app.command({
+        type: "routine.upsert",
+        requestId: "reject-done",
+        routine: { id: "r-done", botId: "xiaocai", name: "迟到接力", prompt: "继续", enabled: true, trigger: { kind: "work_done", workId: doneWork.id } },
+      }),
+      /已验收完成.*work_detail/,
+    );
+    // Cross-bot work binding rejected.
+    await assert.rejects(
+      app.command({
+        type: "routine.upsert",
+        requestId: "reject-cross-bot",
+        routine: { id: "r-cross", botId: "bot2", name: "跨Bot", prompt: "继续", enabled: true, trigger: { kind: "work_done", workId: doneWork.id } },
+      }),
+      /不属于当前 Bot/,
+    );
+    // Mutual exclusion via routine_set tool rejected.
+    await app.command({
+      type: "message.send",
+      requestId: "test-mutex",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "互斥测试",
+    });
+    await eventually(
+      async () => (await app.ledger()).data.messages.some((m) => m.text.includes("不支持定时时间或重复间隔")),
+      "mutex error surfaced",
+    );
+
+    // 1-to-many + paused + deleted + restart before trigger.
+    const relayWork = await app.createWork("xiaocai", { title: "多路接力事项", goal: "目标", criteria: ["完成"], assignee: "ext-acp" }, "multi-w");
+    await app.command({
+      type: "routine.upsert",
+      requestId: "r-m1",
+      routine: { id: "r-m1", botId: "xiaocai", name: "接力甲", prompt: "步骤甲", enabled: true, trigger: { kind: "work_done", workId: relayWork.id } },
+    });
+    await app.command({
+      type: "routine.upsert",
+      requestId: "r-m2",
+      routine: { id: "r-m2", botId: "xiaocai", name: "接力乙", prompt: "步骤乙", enabled: true, trigger: { kind: "work_done", workId: relayWork.id } },
+    });
+    await app.command({
+      type: "routine.upsert",
+      requestId: "r-paused",
+      routine: { id: "r-paused", botId: "xiaocai", name: "已暂停接力", prompt: "不该触发", enabled: false, trigger: { kind: "work_done", workId: relayWork.id } },
+    });
+    await app.command({
+      type: "routine.upsert",
+      requestId: "r-del",
+      routine: { id: "r-del", botId: "xiaocai", name: "已删除接力", prompt: "不该触发", enabled: true, trigger: { kind: "work_done", workId: relayWork.id } },
+    });
+    await app.command({ type: "routine.delete", requestId: "del-r-del", botId: "xiaocai", routineId: "r-del" });
+
+    // Restart BEFORE trigger to verify persistence.
+    await app.close();
+    app = await createApp();
+
+    await waitAssigned(app, relayWork.id);
+    await app.acceptReport({
+      id: "rep-multi-1",
+      assignmentId: relayWork.assignmentId!,
+      kind: "ready",
+      text: "多路执行结果",
+      createdAt: Date.now(),
+    });
+    await app.reviewWork(relayWork.id, true, ["OK"], "多路交付完成", "rev-multi-1");
+
+    await eventually(() => wakeOrder.includes("甲") && wakeOrder.includes("乙"), "both 1-to-many routines woke sequentially");
+    assert.deepEqual(wakeOrder, ["甲", "乙"]);
+    const afterMulti = await app.ledger();
+    const paused = afterMulti.data.routines.find((r) => r.id === "r-paused")!;
+    assert.equal(paused.enabled, false);
+    assert.equal(paused.settlement, undefined, "manually paused routine stays untouched without settlement");
+
+    // Reopen work via assign(reopen): old settled routines must NOT auto-revive; explicit re-enable clears settlement and triggers again on new revision.
+    let reopenAssignmentId = "";
+    await app.mutateState(async (l, tx) => {
+      const w = l.data.works.find((x) => x.id === relayWork.id)!;
+      w.state = "open";
+      delete w.outcome;
+      await app.assign(l, tx, w, "ext-acp", "reopen-1", { kind: "reopen", goal: "补充一轮" });
+      reopenAssignmentId = w.assignmentId!;
+      changed(l);
+    });
+    await waitAssigned(app, relayWork.id);
+    await app.acceptReport({
+      id: "rep-multi-2",
+      assignmentId: reopenAssignmentId,
+      kind: "ready",
+      text: "重开补充结果",
+      createdAt: Date.now(),
+    });
+    assert.equal((await app.ledger()).data.routines.find((r) => r.id === "r-m1")?.enabled, false);
+    await app.command({
+      type: "routine.upsert",
+      requestId: "reenable-m1",
+      updateOnly: true,
+      routine: { id: "r-m1", botId: "xiaocai", name: "重开后接力", prompt: "再接力一次", enabled: true, trigger: { kind: "work_done", workId: relayWork.id } },
+    });
+    assert.equal((await app.ledger()).data.routines.find((r) => r.id === "r-m1")?.settlement, undefined);
+
+    // Review done -> close BEFORE tick consumes wakeup -> reopen and verify single consumption without duplicates.
+    await app.reviewWork(relayWork.id, true, ["二次通过"], "二次交付", "rev-multi-2");
+    await eventually(() => wakeOrder.includes("重开"), "re-enabled routine fired on new revision");
+    await app.tick();
+    await app.tick();
+    assert.equal(wakeOrder.filter((x) => x === "重开").length, 1, "must never fire twice for the same revision");
+  } finally {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Stage 3 perf benchmark: settling 20 work_done routines with 20 large artifacts stays <= 6KB per payload and < 20ms overhead", async () => {
+  const root = mkdtempSync(join(tmpdir(), "deepbot-stage3-perf-"));
+  const dataDir = join(root, "data");
+  const guardDir = join(root, "guard");
+  const env = { DEEPBOT_HOST_GUARD_DIR: guardDir };
+  const stubExt = new StubDispatchConnector("ext-acp", "Ext ACP");
+  const { models } = createMockModels(() => call("pass"));
+  const app = await DeepBotApp.open({
+    storage: new MemoryStorage(),
+    dataDir,
+    models,
+    provider: "test",
+    modelId: "test-model",
+    connectors: [stubExt],
+    debounceMs: 60_000,
+    tickMs: 60_000,
+    hostGuardEnv: env,
+    multihost: { env },
+    emit() {},
+  });
+  try {
+    const seedArtifacts = async (workId: string, assignmentId: string) => {
+      await waitAssigned(app, workId);
+      await app.acceptReport({
+        id: `rep-perf-${workId}`,
+        assignmentId,
+        kind: "ready",
+        text: "压测结果提交",
+        createdAt: Date.now(),
+      });
+      await app.mutateState((l) => {
+        const w = l.data.works.find((x) => x.id === workId)!;
+        for (let i = 0; i < 20; i++) {
+          const aid = `art:${workId}:${i}`;
+          l.data.artifacts.push({
+            id: aid,
+            workId,
+            name: `产物_${i}.txt`,
+            text: `产物内容_${i}_`.repeat(400),
+            createdAt: Date.now() + i,
+          });
+          w.artifactIds.push(aid);
+        }
+        changed(l);
+      });
+    };
+
+    // Baseline: reviewWork with 0 routines
+    const baseWork = await app.createWork("xiaocai", { title: "性能基线事项", goal: "g", criteria: ["c"], assignee: "ext-acp" }, "perf-base");
+    await seedArtifacts(baseWork.id, baseWork.assignmentId!);
+    const t0 = performance.now();
+    await app.reviewWork(baseWork.id, true, ["ok"], "基线交付".repeat(300), "perf-rev-base");
+    const baseMs = performance.now() - t0;
+
+    // Target: reviewWork with 20 work_done routines + 20 large artifacts
+    const heavyWork = await app.createWork("xiaocai", { title: "性能压测事项", goal: "g", criteria: ["c"], assignee: "ext-acp" }, "perf-heavy");
+    await seedArtifacts(heavyWork.id, heavyWork.assignmentId!);
+    await app.mutateState((l) => {
+      for (let i = 0; i < 20; i++) {
+        l.data.routines.push({
+          id: `perf-r-${i}`,
+          botId: "xiaocai",
+          name: `批量接力_${i}`,
+          prompt: `请核对所有产物并执行第 ${i} 路后续任务。`.repeat(10),
+          enabled: true,
+          trigger: { kind: "work_done", workId: heavyWork.id },
+        });
+      }
+      changed(l);
+    });
+    const t1 = performance.now();
+    await app.reviewWork(heavyWork.id, true, ["ok"], "压测交付摘要".repeat(300), "perf-rev-heavy");
+    const heavyMs = performance.now() - t1;
+    const overheadMs = heavyMs - baseMs;
+
+    const l = await app.ledger();
+    const wakeItems = l.inbox.filter((item) => item.id.startsWith("routine:perf-r-"));
+    assert.equal(wakeItems.length, 20);
+    const maxBytes = Math.max(...wakeItems.map((item) => Buffer.byteLength(item.text, "utf8")));
+    console.log(`[perf] Stage 3 settlement: baseMs=${baseMs.toFixed(2)}ms heavyMs=${heavyMs.toFixed(2)}ms overheadMs=${overheadMs.toFixed(2)}ms maxPayloadBytes=${maxBytes}`);
+    assert.ok(maxBytes <= 6144, `expected payload <= 6144 bytes, got ${maxBytes}`);
+    assert.ok(overheadMs < 20, `expected settlement overhead < 20ms, got ${overheadMs.toFixed(2)}ms`);
   } finally {
     await app.close();
     await rm(root, { recursive: true, force: true });

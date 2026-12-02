@@ -55,6 +55,7 @@ export function typedText(prompt) {
     try { value = brace < 0 ? undefined : JSON.parse(brace === 0 ? line : balancedObject(line, brace) ?? ''); } catch {}
     if (typeof value?.text === 'string' && value.text) found.typed.push(value.text);
     else if (typeof value?.report?.text === 'string' && value.report.text) found.report.push(value.report.text);
+    else if (typeof value?.routine?.prompt === 'string' && value.routine.prompt) found.report.push(value.routine.prompt);
     else if (line.trim()) found.plain.push(line.trim());
   }
   return found.typed.at(-1) ?? found.report.at(-1) ?? found.plain.at(-1) ?? prompt;
