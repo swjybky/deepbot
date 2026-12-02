@@ -95,6 +95,7 @@ async function main() {
       "artifact.open",
       "message.open-file",
       "message.reveal-file",
+      "work.open-herdr",
     ]);
     const maxConcurrentReads = 6;
     const pendingReads: (() => void)[] = [];

@@ -1365,6 +1365,7 @@ export class MultiHostManager {
         return this.findBotIdForAttention(cmd.attentionId);
       case "work.cancel":
       case "work.reassign":
+      case "work.open-herdr":
         return this.findBotIdForWork(cmd.workId);
       case "artifact.preview":
       case "artifact.open":
@@ -1716,6 +1717,9 @@ export class MultiHostManager {
     }
     if (cmd.type === "artifact.open" || cmd.type === "message.open-file" || cmd.type === "message.reveal-file") {
       throw new Error("远端主机上的文件不能在本机直接打开，请使用预览或在所属主机打开");
+    }
+    if (cmd.type === "work.open-herdr") {
+      throw new Error("远端主机上的 Herdr 终端不能在本机直接打开，请在所属主机操作");
     }
 
     if (cmd.type === "message.image") {
@@ -2412,6 +2416,14 @@ export class MultiHostManager {
       this.relay?.sendControlPacket(
         fromHostId,
         { kind: "command.res", requestId: packet.requestId, ok: false, seq: 0, error: "远端主机不支持直接打开本机文件" },
+        packet.requestId,
+      );
+      return;
+    }
+    if (cmd.type === "work.open-herdr") {
+      this.relay?.sendControlPacket(
+        fromHostId,
+        { kind: "command.res", requestId: packet.requestId, ok: false, seq: 0, error: "远端主机不支持直接打开本机 Herdr 终端" },
         packet.requestId,
       );
       return;

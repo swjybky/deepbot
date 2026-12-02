@@ -370,3 +370,191 @@ test("the default Codex profile skips Codex's startup update prompt", () => {
   // Enter on that prompt picks "Update now", which quits Codex before the task arrives.
   assert.deepEqual(DEFAULT_HERDR_AGENTS.find(agent => agent.id === "codex")!.args, ["--no-daemon", "-c", "check_for_update_on_startup=false"]);
 });
+
+test("herdr status reports desktopAvailable based on herdr-app executable", async () => {
+  const withDesktop = await new HerdrConnector({ dataDir: "/nonexistent", config }).status();
+  assert.equal(withDesktop.available, true);
+  assert.equal(withDesktop.herdr?.desktopAvailable, true);
+
+  const withoutDesktop = await new HerdrConnector({ dataDir: "/nonexistent", config: { ...config, app: "/nonexistent/herdr-app" } }).status();
+  assert.equal(withoutDesktop.available, true);
+  assert.equal(withoutDesktop.herdr?.desktopAvailable, false);
+});
+
+test("herdr openTerminal focuses pane and raises window when Herdr is already running", async () => {
+  const calls: { bin: string; args: string[] }[] = [];
+  let launched = 0;
+  const run: HerdrRun = async (command, args) => {
+    calls.push({ bin: command, args });
+    if (args[0] === "get") return { code: 0, stdout: JSON.stringify({ address: "t9", state: "live" }), stderr: "" };
+    if (args[0] === "status") return { code: 0, stdout: "{}", stderr: "" };
+    if (args[0] === "do" && args[1] === "pane.focus") return { code: 0, stdout: JSON.stringify({ focused: true }), stderr: "" };
+    if (args.length === 0) return { code: 0, stdout: "", stderr: "" };
+    return { code: 1, stdout: "", stderr: "unexpected" };
+  };
+  const connector = new HerdrConnector({
+    dataDir: "/nonexistent",
+    config,
+    run,
+    launchApp: async () => { launched++; return { ok: true }; },
+  });
+  await connector.openTerminal("t9");
+  assert.equal(launched, 0);
+  assert.deepEqual(calls.map(c => c.args), [
+    ["get", "--json", "--", "t9"],
+    ["status"],
+    ["do", "pane.focus", JSON.stringify({ terminal: "t9" })],
+    [],
+  ]);
+});
+
+test("herdr openTerminal launches desktop app, polls until ready, and focuses without extra raise", async () => {
+  const calls: string[][] = [];
+  let statusChecks = 0;
+  let launchCount = 0;
+  const run: HerdrRun = async (_bin, args) => {
+    calls.push(args);
+    if (args[0] === "get") return { code: 0, stdout: JSON.stringify({ address: "t9", state: "live" }), stderr: "" };
+    if (args[0] === "status") {
+      statusChecks++;
+      return statusChecks >= 3 ? { code: 0, stdout: "{}", stderr: "" } : { code: 1, stdout: "", stderr: "no window" };
+    }
+    if (args[0] === "do" && args[1] === "pane.focus") return { code: 0, stdout: "{}", stderr: "" };
+    return { code: 1, stdout: "", stderr: "unexpected" };
+  };
+  const connector = new HerdrConnector({
+    dataDir: "/nonexistent",
+    config,
+    run,
+    openTimeoutMs: 2_000,
+    launchApp: async (appBin) => {
+      assert.equal(appBin, bin);
+      launchCount++;
+      return { ok: true };
+    },
+  });
+  await connector.openTerminal("t9");
+  assert.equal(launchCount, 1);
+  assert.equal(statusChecks, 3);
+  assert.equal(calls.some(args => args.length === 0), false);
+  assert.deepEqual(calls.at(-1), ["do", "pane.focus", JSON.stringify({ terminal: "t9" })]);
+});
+
+test("herdr openTerminal falls back from pane.focus to terminal.keep and then terminal.peek", async () => {
+  // Tier 2: pane.focus fails, terminal.keep succeeds
+  const callsKeep: string[][] = [];
+  const keepConnector = new HerdrConnector({
+    dataDir: "/nonexistent",
+    config,
+    run: async (_bin, args) => {
+      callsKeep.push(args);
+      if (args[0] === "get") return { code: 0, stdout: JSON.stringify({ address: "t9", state: "live" }), stderr: "" };
+      if (args[0] === "status" || args.length === 0) return { code: 0, stdout: "{}", stderr: "" };
+      if (args[0] === "do" && args[1] === "pane.focus") return { code: 0, stdout: JSON.stringify({ error: "no pane for terminal" }), stderr: "" };
+      if (args[0] === "do" && args[1] === "terminal.keep") return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    },
+  });
+  await keepConnector.openTerminal("t9");
+  assert.deepEqual(callsKeep.filter(args => args[0] === "do"), [
+    ["do", "pane.focus", JSON.stringify({ terminal: "t9" })],
+    ["do", "terminal.keep", JSON.stringify({ terminal: "t9", place: "tab" })],
+  ]);
+
+  // Tier 3: pane.focus and terminal.keep both fail, terminal.peek succeeds
+  const callsPeek: string[][] = [];
+  const peekConnector = new HerdrConnector({
+    dataDir: "/nonexistent",
+    config,
+    run: async (_bin, args) => {
+      callsPeek.push(args);
+      if (args[0] === "get") return { code: 0, stdout: JSON.stringify({ address: "t9", state: "live" }), stderr: "" };
+      if (args[0] === "status" || args.length === 0) return { code: 0, stdout: "{}", stderr: "" };
+      if (args[0] === "do" && args[1] === "pane.focus") return { code: 1, stdout: "", stderr: "no pane" };
+      if (args[0] === "do" && args[1] === "terminal.keep") return { code: 0, stdout: JSON.stringify({ error: "no active space" }), stderr: "" };
+      if (args[0] === "do" && args[1] === "terminal.peek") return { code: 0, stdout: "{}", stderr: "" };
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    },
+  });
+  await peekConnector.openTerminal("t9");
+  assert.deepEqual(callsPeek.filter(args => args[0] === "do"), [
+    ["do", "pane.focus", JSON.stringify({ terminal: "t9" })],
+    ["do", "terminal.keep", JSON.stringify({ terminal: "t9", place: "tab" })],
+    ["do", "terminal.peek", JSON.stringify({ terminal: "t9" })],
+  ]);
+});
+
+test("herdr openTerminal rejects missing or finished terminals without launching Herdr", async () => {
+  let launched = 0;
+  const appCalls: string[][] = [];
+  const missingConnector = new HerdrConnector({
+    dataDir: "/nonexistent",
+    config,
+    launchApp: async () => { launched++; return { ok: true }; },
+    run: async (_bin, args) => {
+      if (args[0] === "get") return { code: 3, stdout: "", stderr: JSON.stringify({ error: { kind: "not_found", message: "no terminal t404" } }) };
+      appCalls.push(args);
+      return { code: 0, stdout: "{}", stderr: "" };
+    },
+  });
+  await assert.rejects(missingConnector.openTerminal("t404"), /终端 t404 已不存在或已关闭/);
+  assert.equal(launched, 0);
+  assert.equal(appCalls.length, 0);
+
+  const finishedConnector = new HerdrConnector({
+    dataDir: "/nonexistent",
+    config,
+    launchApp: async () => { launched++; return { ok: true }; },
+    run: async (_bin, args) => {
+      if (args[0] === "get") return { code: 0, stdout: JSON.stringify({ address: "t9", state: "finished" }), stderr: "" };
+      appCalls.push(args);
+      return { code: 0, stdout: "{}", stderr: "" };
+    },
+  });
+  await assert.rejects(finishedConnector.openTerminal("t9"), /终端 t9 已结束/);
+  assert.equal(launched, 0);
+  assert.equal(appCalls.length, 0);
+});
+
+test("herdr openTerminal reports clear errors for bad address, missing binary, launch failure, timeout, and locate failure", async () => {
+  const baseConnector = new HerdrConnector({ dataDir: "/nonexistent", config, run: async () => ({ code: 0, stdout: "{}", stderr: "" }) });
+  await assert.rejects(baseConnector.openTerminal("--bad"), /Herdr 终端地址无效/);
+
+  const missingApp = new HerdrConnector({ dataDir: "/nonexistent", config: { ...config, app: "/nonexistent/herdr-app" } });
+  await assert.rejects(missingApp.openTerminal("t9"), /未找到 Herdr 桌面端/);
+
+  const liveGet: HerdrRun = async (_bin, args) => {
+    if (args[0] === "get") return { code: 0, stdout: JSON.stringify({ address: "t9", state: "live" }), stderr: "" };
+    if (args[0] === "status") return { code: 1, stdout: "", stderr: "no window" };
+    return { code: 1, stdout: "", stderr: "failed" };
+  };
+
+  const launchFail = new HerdrConnector({
+    dataDir: "/nonexistent",
+    config,
+    run: liveGet,
+    launchApp: async () => ({ ok: false, error: "permission denied" }),
+  });
+  await assert.rejects(launchFail.openTerminal("t9"), /无法唤起 Herdr 桌面端：permission denied/);
+
+  const timeoutConnector = new HerdrConnector({
+    dataDir: "/nonexistent",
+    config,
+    run: liveGet,
+    launchApp: async () => ({ ok: true }),
+    openTimeoutMs: 60,
+  });
+  await assert.rejects(timeoutConnector.openTerminal("t9"), /唤起 Herdr 桌面端超时/);
+
+  const locateFail = new HerdrConnector({
+    dataDir: "/nonexistent",
+    config,
+    run: async (_bin, args) => {
+      if (args[0] === "get") return { code: 0, stdout: JSON.stringify({ address: "t9", state: "live" }), stderr: "" };
+      if (args[0] === "status") return { code: 0, stdout: "{}", stderr: "" };
+      if (args[0] === "do") return { code: 0, stdout: JSON.stringify({ error: "window busy" }), stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await assert.rejects(locateFail.openTerminal("t9"), /已打开 Herdr，但无法定位终端 t9：window busy/);
+});

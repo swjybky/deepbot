@@ -194,7 +194,8 @@ const connector: Guard<ConnectorStatus> = shape({
   remoteT3: shape({ url: string, enabled: boolean, hasApprovalCredential: boolean }),
   mcp: shape({ ...mcpAccessFields, kind: oneOf("http", "stdio"), enabled: boolean, hasCredential: boolean }),
   herdr: shape({ controlExisting: boolean,
-    agents: arrayOf(shape({ id: string, name: string, models: strings, installed: boolean }, { defaultModel: string })) }),
+    agents: arrayOf(shape({ id: string, name: string, models: strings, installed: boolean }, { defaultModel: string })) },
+  { desktopAvailable: boolean }),
 });
 const chatActivity = oneOf(...CHAT_ACTIVITIES);
 const chatTools = shape({ steps: arrayOf(shape({ name: string, state: oneOf(...CHAT_TOOL_STATES) })) }, { earlier: number });
@@ -244,6 +245,7 @@ const commandFields = {
   "attention.reply": shape({ attentionId: string, value: string }, { answers: recordOf(strings) }),
   "work.cancel": shape({ workId: string }),
   "work.reassign": shape({ workId: string, assignee: string }, { t3ProjectId: string }),
+  "work.open-herdr": shape({ workId: string }),
   "preview.resolve": shape({ ref: previewRef }, { delivery: oneOf("file", "data") }),
   "preview.release": shape({ readId: string }),
   "artifact.preview": shape({ artifactId: string }),

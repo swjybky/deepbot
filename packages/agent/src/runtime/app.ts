@@ -115,6 +115,7 @@ import { ManagedMcp, mcpConversationBot, updateMcpBotAccess } from "../connector
 import { MCP_TOOL_PREFIX, createConnectorTools, type ConnectorTools } from "../connectors/mcp-tools.ts";
 import { T3BoardRecords } from "../connectors/t3-records.ts";
 import { T3CodeConnector } from "../connectors/t3code.ts";
+import { HerdrConnector } from "../connectors/herdr.ts";
 import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
 import { herdrAgentStatuses, resolveHerdrSelection } from "../connectors/herdr-agents.ts";
 import { remoteT3Candidate, remoteT3Connector, type RemoteT3Command } from "../connectors/t3-remote.ts";
@@ -2094,6 +2095,31 @@ export class DeepBotApp {
       await this.artifactCommand(cmd, emit);
       const seq = (await this.ledgerSnapshot()).seq;
       return { seq, events: captured };
+    }
+    if (cmd.type === "work.open-herdr") {
+      if (guest) throw ownerOnly();
+      const l = await this.ledgerSnapshot();
+      const work = l.data.works.find(item => item.id === cmd.workId);
+      if (!work) throw new Error("找不到该事项");
+      const bot = l.data.bots.find(item => item.id === work.ownerBotId);
+      if (!bot || bot.hidden || (bot.homeHostId && bot.homeHostId !== this.multihost.hostId) ||
+          (bot.placement && bot.placement !== "active") || bot.share?.role === "guest") {
+        throw new Error("该事项所属会话不在本机，无法打开 Herdr");
+      }
+      const assignment = work.assignmentId
+        ? l.data.assignments.find(item => item.id === work.assignmentId && item.workId === work.id)
+        : undefined;
+      if (assignment?.assignee !== "herdr") throw new Error("当前派工未使用 Herdr 执行器");
+      const terminal = assignment.sessionRef?.conversationId;
+      if (!terminal) {
+        throw new Error(assignment.state === "pending" ? "派工仍在排队，尚未绑定 Herdr 终端" : "尚未绑定 Herdr 终端");
+      }
+      if (assignment.sessionRef?.assignee !== assignment.assignee) throw new Error("Herdr 终端信息与当前派工不一致");
+      const herdr = this.connectors.find((c): c is HerdrConnector => c instanceof HerdrConnector);
+      if (!herdr) throw new Error("当前未启用 Herdr 连接器");
+      await this.openFile(cmd.requestId, fingerprint([cmd.type, work.id, assignment.id, terminal]), () => herdr.openTerminal(terminal));
+      emit({ type: "ack", requestId: cmd.requestId, seq: l.seq });
+      return { seq: l.seq, events: captured };
     }
     if (cmd.type === "connector.t3.projects") {
       void this.t3Projects(cmd.connectorId).then(

@@ -580,7 +580,7 @@ export type ConnectorStatus = {
   remoteT3?: { url: string; enabled: boolean; hasApprovalCredential: boolean };
   mcp?: McpAccess & { kind: "http" | "stdio"; enabled: boolean; hasCredential: boolean };
   /** The built-in Herdr connector: the agents Bots may start, and whether each is installed. */
-  herdr?: { controlExisting: boolean; agents: { id: string; name: string; models: string[]; defaultModel?: string; installed: boolean }[] };
+  herdr?: { controlExisting: boolean; desktopAvailable?: boolean; agents: { id: string; name: string; models: string[]; defaultModel?: string; installed: boolean }[] };
 };
 /** One agent a Bot may start in Herdr: `command args… [modelFlag model]`, as configured in connectors.json. */
 export type HerdrAgentProfile = { id: string; name?: string; command: string; args?: string[]; modelFlag?: string; models?: string[]; defaultModel?: string };
@@ -670,6 +670,7 @@ export type Command =
   | { type: "attention.reply"; attentionId: string; value: string; answers?: RemoteAnswers }
   | { type: "work.cancel"; workId: string }
   | { type: "work.reassign"; workId: string; assignee: string; t3ProjectId?: string }
+  | { type: "work.open-herdr"; workId: string }
   | { type: "preview.resolve"; ref: PreviewRef; delivery?: "file" | "data" }
   | { type: "preview.release"; readId: string }
   | { type: "artifact.preview"; artifactId: string }

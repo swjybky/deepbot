@@ -16,7 +16,7 @@ const processVariables = [
   "SystemRoot", "ComSpec", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
 ];
 
-function baseEnvironment() {
+export function baseEnvironment() {
   const env: Record<string, string> = {};
   for (const key of processVariables) {
     const value = process.env[key];

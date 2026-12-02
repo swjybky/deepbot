@@ -4482,3 +4482,98 @@ test("Herdr work_start sees a newly announced agent and relays a real launch ref
   else process.env.HERDR_APP_HOME = appHome;
  }
 });
+
+test("work.open-herdr focuses the bound Herdr terminal and rejects non-Herdr, unbound, guest, and remote works", async () => {
+ const herdrCore = fakeHerdr();
+ const herdrDir = await mkdtemp(join(tmpdir(), "deepbot-herdr-open-"));
+ const agents = [{ id: "claude", name: "Claude Code", command: process.execPath, modelFlag: "--model", models: ["opus"] }];
+ const herdr = new HerdrConnector({
+  dataDir: herdrDir,
+  config: { agents, controlExisting: false, hc: process.execPath, app: process.execPath },
+  run: herdrCore.run,
+  observeMs: 0,
+ });
+ const f = await fixture({ connectors: [herdr], partitioned: false });
+ try {
+  await assert.rejects(
+   f.app.command({ type: "work.open-herdr", workId: "missing-work", requestId: "open-missing" }),
+   /找不到该事项/,
+  );
+
+  // Non-Herdr work
+  const selfWork = await f.app.createWork("xiaocai", { title: "本地任务", goal: "本地执行", criteria: ["完成"], assignee: "self" }, "self-work");
+  await assert.rejects(
+   f.app.command({ type: "work.open-herdr", workId: selfWork.id, requestId: "open-self" }),
+   /当前派工未使用 Herdr 执行器/,
+  );
+
+  // Bound Herdr work
+  const herdrWork = await f.app.createWork("xiaocai", { title: "Herdr 任务", goal: "修好测试", criteria: ["通过"], assignee: "herdr", herdrAgent: "claude" }, "herdr-open-work");
+  await eventually(async () => (await f.app.ledger()).data.assignments.find(a => a.workId === herdrWork.id)?.sessionRef?.conversationId, "Herdr terminal bound");
+  const ack = await connectorCommand(f.app, f.events, { type: "work.open-herdr", workId: herdrWork.id, requestId: "open-ok" });
+  assert.equal(ack.type, "ack");
+  assert.ok(herdrCore.calls.some(args => args[0] === "do" && args[1] === "pane.focus" && args[2] === JSON.stringify({ terminal: "t9" })));
+  assert.ok(herdrCore.calls.some(args => args.length === 0));
+
+  // Guest principal rejected
+  await assert.rejects(
+   f.app.executeLocalCommand({ type: "work.open-herdr", workId: herdrWork.id, requestId: "open-guest" }, true, {
+    kind: "guest",
+    grantId: "grant-1",
+    botId: "xiaocai",
+    guestAccountId: "acct:guest",
+    guestName: "访客",
+    ownerName: "主人",
+    active: () => true,
+   }),
+   /此操作仅限所有者/,
+  );
+
+  // Unbound pending and ended Herdr assignments, mismatched assignee, and remote bot rejected
+  const root = f.app["root"];
+  await root.commit(async tx => {
+   const l = await tx.doc(LedgerDoc, root.id);
+   const a = l.data.assignments.find(item => item.id === herdrWork.assignmentId)!;
+   delete a.sessionRef;
+   a.state = "pending";
+  }, ctx);
+  await assert.rejects(
+   f.app.command({ type: "work.open-herdr", workId: herdrWork.id, requestId: "open-pending" }),
+   /派工仍在排队，尚未绑定 Herdr 终端/,
+  );
+
+  await root.commit(async tx => {
+   const l = await tx.doc(LedgerDoc, root.id);
+   const a = l.data.assignments.find(item => item.id === herdrWork.assignmentId)!;
+   a.state = "ended";
+  }, ctx);
+  await assert.rejects(
+   f.app.command({ type: "work.open-herdr", workId: herdrWork.id, requestId: "open-ended-unbound" }),
+   /尚未绑定 Herdr 终端/,
+  );
+
+  await root.commit(async tx => {
+   const l = await tx.doc(LedgerDoc, root.id);
+   const a = l.data.assignments.find(item => item.id === herdrWork.assignmentId)!;
+   a.state = "running";
+   a.sessionRef = { id: a.id, assignee: "t3code", conversationId: "t9" };
+  }, ctx);
+  await assert.rejects(
+   f.app.command({ type: "work.open-herdr", workId: herdrWork.id, requestId: "open-mismatch" }),
+   /Herdr 终端信息与当前派工不一致/,
+  );
+
+  await root.commit(async tx => {
+   const l = await tx.doc(LedgerDoc, root.id);
+   const bot = l.data.bots.find(item => item.id === "xiaocai")!;
+   bot.homeHostId = "remote-host-id";
+  }, ctx);
+  await assert.rejects(
+   f.app.command({ type: "work.open-herdr", workId: herdrWork.id, requestId: "open-remote" }),
+   /该事项所属会话不在本机，无法打开 Herdr/,
+  );
+ } finally {
+  await f.cleanup();
+  await rm(herdrDir, { recursive: true, force: true });
+ }
+});

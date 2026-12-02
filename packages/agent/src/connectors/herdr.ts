@@ -1,8 +1,9 @@
+import { spawn } from "node:child_process";
 import type { ConnectorStatus } from "../protocol.ts";
 import type { Connector, ConnectorTool } from "./port.ts";
 import { HerdrDispatch } from "./herdr-dispatch.ts";
 import { herdrAgentStatuses, readHerdrConfig, resolveLaunch, type HerdrConfig } from "./herdr-agents.ts";
-import { executable, KeyedSerial, startConnectorProcess } from "./support.ts";
+import { baseEnvironment, executable, KeyedSerial, startConnectorProcess } from "./support.ts";
 import { errorMessage, isRecord } from "../wire-values.ts";
 
 type HerdrOutput = { code: number; stdout: string; stderr: string };
@@ -31,6 +32,32 @@ const runProcess: HerdrRun = (bin, args, timeoutMs) => new Promise(resolve => {
   child.on("close", code => finish(code ?? 1));
 });
 
+const launchAppProcess = (bin: string): Promise<{ ok: boolean; error?: string }> => new Promise(resolve => {
+  const env: Record<string, string> = baseEnvironment();
+  for (const key of HERDR_VARIABLES) if (process.env[key] !== undefined) env[key] = process.env[key]!;
+  let settled = false;
+  const finish = (result: { ok: boolean; error?: string }) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    resolve(result);
+  };
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(bin, [], { env, detached: true, stdio: "ignore", windowsHide: true });
+  } catch (error) {
+    finish({ ok: false, error: errorMessage(error) });
+    return;
+  }
+  child.once("error", error => finish({ ok: false, error: error.message }));
+  child.once("exit", (code, signal) => {
+    if (code === 0) finish({ ok: true });
+    else finish({ ok: false, error: signal ? `进程被信号 ${signal} 终止` : `退出码 ${code ?? 1}` });
+  });
+  child.unref();
+  const timer = setTimeout(() => finish({ ok: true }), 50);
+});
+
 /** Terminal addresses (`t7`, `vps/t3`) and names; never something hc could read as an option. */
 export const ADDRESS = /^[A-Za-z0-9][A-Za-z0-9_./-]{0,96}$/;
 /** Herdr space, tab and pane IDs. */
@@ -43,7 +70,15 @@ const object = (properties: Record<string, object>, required: string[] = []) => 
 const text = (description: string) => ({ type: "string", description });
 
 /** `observeMs`: how often a dispatched agent's terminal is checked; `bootMs`: how long a new agent may take to start (tests shorten both). */
-export type HerdrOptions = { dataDir: string; config?: HerdrConfig; run?: HerdrRun; observeMs?: number; bootMs?: number };
+export type HerdrOptions = {
+  dataDir: string;
+  config?: HerdrConfig;
+  run?: HerdrRun;
+  observeMs?: number;
+  bootMs?: number;
+  launchApp?: (bin: string) => Promise<{ ok: boolean; error?: string }>;
+  openTimeoutMs?: number;
+};
 
 /**
  * Built-in Herdr tools: list and open spaces in the person's Herdr window, start configured agents there with a chosen
@@ -55,6 +90,7 @@ export class HerdrConnector implements Connector {
   readonly dispatch: HerdrDispatch;
   private readonly options: HerdrOptions;
   private readonly closing = new KeyedSerial();
+  private readonly opening = new KeyedSerial();
   readonly run: HerdrRun;
   constructor(options: HerdrOptions) {
     this.options = options;
@@ -69,14 +105,81 @@ export class HerdrConnector implements Connector {
     let config: HerdrConfig;
     try { config = this.config(); }
     catch (error) { return { ...base, available: false, reason: errorMessage(error) }; }
+    const desktopAvailable = executable(config.app);
     const herdr = {
       controlExisting: config.controlExisting,
+      desktopAvailable,
       agents: herdrAgentStatuses(config),
     };
     const dispatch = this.dispatch.capabilities();
     if (!executable(config.hc)) return { ...base, available: false, reason: `未找到 ${config.hc}，请先安装 Herdr`, dispatch, herdr };
-    if (!executable(config.app)) return { ...base, available: true, tools: TOOLS.length, reason: `未找到 ${config.app}，只能在后台运行智能体`, dispatch, herdr };
+    if (!desktopAvailable) return { ...base, available: true, tools: TOOLS.length, reason: `未找到 ${config.app}，只能在后台运行智能体`, dispatch, herdr };
     return { ...base, available: true, tools: TOOLS.length, dispatch, herdr };
+  }
+
+  /** Launch or raise the Herdr desktop app and focus the given live terminal. */
+  async openTerminal(terminal: string): Promise<void> {
+    if (!ADDRESS.test(terminal)) throw new Error("Herdr 终端地址无效");
+    await this.opening.run(terminal, () => this.openTerminalNow(terminal));
+  }
+
+  private async openTerminalNow(terminal: string): Promise<void> {
+    const config = this.config();
+    if (!executable(config.app)) throw new Error(`未找到 Herdr 桌面端（${config.app}），请先安装 Herdr`);
+    if (!executable(config.hc)) throw new Error(`未找到 ${config.hc}，请先安装 Herdr`);
+    const lookup = await this.run(config.hc, ["get", "--json", "--", terminal], 10_000);
+    if (lookup.code === 3 || hcFailure(lookup)?.kind === "not_found") {
+      throw new Error(`Herdr 里的终端 ${terminal} 已不存在或已关闭`);
+    }
+    if (lookup.code !== 0) {
+      throw new Error(`无法连接 Herdr 后台服务：${hcError(lookup)}`);
+    }
+    const info = parseJson(lookup.stdout);
+    if (isRecord(info) && info.state !== "live") {
+      throw new Error(`Herdr 里的终端 ${terminal} 已结束，无法跳转到对应标签页`);
+    }
+
+    const status = await this.run(config.app, ["status"], 5_000);
+    const alreadyOpen = status.code === 0;
+    if (!alreadyOpen) {
+      const launchApp = this.options.launchApp ?? launchAppProcess;
+      const launched = await launchApp(config.app);
+      if (!launched.ok) throw new Error(`无法唤起 Herdr 桌面端：${launched.error || "启动失败"}`);
+      const timeoutMs = this.options.openTimeoutMs ?? 8_000;
+      const deadline = Date.now() + timeoutMs;
+      let ready = false;
+      for (;;) {
+        const probe = await this.run(config.app, ["status"], 3_000);
+        if (probe.code === 0) { ready = true; break; }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await new Promise<void>(resolve => setTimeout(resolve, Math.min(150, remaining)));
+      }
+      if (!ready) throw new Error("唤起 Herdr 桌面端超时，请检查桌面环境或手动打开 Herdr");
+    }
+
+    let focused = await this.tryApp(config, "pane.focus", { terminal });
+    if (!focused.ok) focused = await this.tryApp(config, "terminal.keep", { terminal, place: "tab" });
+    if (!focused.ok) focused = await this.tryApp(config, "terminal.peek", { terminal });
+    if (!focused.ok) throw new Error(`已打开 Herdr，但无法定位终端 ${terminal}：${focused.error}`);
+
+    if (alreadyOpen) {
+      const raised = await this.run(config.app, [], 5_000);
+      if (raised.code !== 0) {
+        const detail = (raised.stderr || raised.stdout).trim().slice(0, 400) || `退出码 ${raised.code}`;
+        throw new Error(`已切换到终端 ${terminal}，但唤起 Herdr 窗口失败：${detail}`);
+      }
+    }
+  }
+
+  private async tryApp(config: HerdrConfig, command: string, args: Record<string, unknown>): Promise<{ ok: true } | { ok: false; error: string }> {
+    const result = await this.run(config.app, ["do", command, JSON.stringify(args)], 10_000);
+    const value = parseJson(result.stdout);
+    if (isRecord(value) && typeof value.error === "string") return { ok: false, error: value.error };
+    if (result.code !== 0) {
+      return { ok: false, error: (result.stderr || result.stdout).trim().slice(0, 400) || `退出码 ${result.code}` };
+    }
+    return { ok: true };
   }
 
   async tools(): Promise<ConnectorTool[]> { return TOOLS; }
