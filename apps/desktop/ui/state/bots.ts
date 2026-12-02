@@ -183,7 +183,12 @@ const routinesByBot = computed(() => {
       list = [];
       map.set(r.botId, list);
     }
-    list.push({ id: r.id, name: r.name, enabled: r.enabled, schedule: formatRoutineTime(r.nextRunAt) });
+    list.push({
+      id: r.id,
+      name: r.name,
+      enabled: r.enabled,
+      schedule: r.trigger.kind === "schedule" ? formatRoutineTime(r.trigger.nextRunAt) : "",
+    });
   }
   prevRoutinesByBot = map;
   return map;

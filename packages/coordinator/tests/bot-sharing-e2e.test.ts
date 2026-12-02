@@ -135,7 +135,7 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
       { id: "private-memory", botId: "private", text: "OTHER_BOT_PRIVATE_PAYLOAD", sourceMessageIds: [], revision: 1 });
     l.data.rules.push({ id: "owner-rule", botId: bot, name: "归档规矩", match: { directory: "/private/rule-directory" },
       assignee: "self", askFirst: true, enabled: true, confirmed: true });
-    l.data.routines.push({ id: "owner-routine", botId: bot, name: "每周核对", enabled: false, nextRunAt: Date.now() + 100000,
+    l.data.routines.push({ id: "owner-routine", botId: bot, name: "每周核对", enabled: false, trigger: { kind: "schedule", nextRunAt: Date.now() + 100000 },
       prompt: "ROUTINE_PRIVATE_PROMPT" });
     addMessage(l, { threadId: thread, author: { kind: "bot", id: bot }, kind: "text",
       text: `[共享参考](${note})\n\n[目录外文件](${outsideNote})\n\n![目录外图片](${outsideImage})`, requestId: "old-file-link" });

@@ -784,16 +784,20 @@ export function buildFrontToolSet(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           const b = await ownerManagementBot(app, api);
+          const nextRunAt = /^\d+$/.test(args.nextRunAt)
+            ? Number(args.nextRunAt)
+            : Date.parse(args.nextRunAt);
           const r: Routine = {
             id: args.id ?? `routine:${api.taskId}`,
             botId: b.id,
             name: args.name,
             prompt: args.prompt,
-            nextRunAt: /^\d+$/.test(args.nextRunAt)
-              ? Number(args.nextRunAt)
-              : Date.parse(args.nextRunAt),
             enabled: args.enabled,
-            ...(args.intervalMs ? { intervalMs: args.intervalMs } : {}),
+            trigger: {
+              kind: "schedule",
+              nextRunAt,
+              ...(args.intervalMs ? { intervalMs: args.intervalMs } : {}),
+            },
           };
           await app.mutateState(l => app.saveRoutine(l, r));
           return receiptOutput(r, `已保存例行「${r.name}」${r.enabled ? "，当前已启用" : "，当前已停用"}。`);

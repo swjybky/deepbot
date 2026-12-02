@@ -203,7 +203,7 @@ if (host.params.quotedReplies) snapshot = { ...snapshot, attentions: [], typing:
 if (host.params.botConfiguration) snapshot = { ...snapshot, modelConfigs: snapshot.modelConfigs.map(c => c.id === "default" ? { ...c, name: "deepseek/deepseek-flash · 专用模型配置" } : c) };
 if (host.params.panelActions) snapshot = { ...snapshot,
  artifacts: [{ id: "file-artifact", workId: "w1", name: "资料汇总.md", path: "/tmp/deepbot-project/资料汇总.md", createdAt: 1 }, { id: "link-artifact", workId: "w1", name: "参考链接", url: "https://nsh.dev", createdAt: 2 }],
- routines: [{ id: "r1", botId: bot.id, name: "每日整理", prompt: "整理资料", enabled: true, nextRunAt: 0 }],
+ routines: [{ id: "r1", botId: bot.id, name: "每日整理", prompt: "整理资料", enabled: true, trigger: { kind: "schedule", nextRunAt: 0 } }],
  memories: [{ id: "mem1", botId: bot.id, text: "用中文回复", sourceMessageIds: [], revision: 1 }, { id: "mem-other", botId: "other", text: "另一个 Bot 的记忆", sourceMessageIds: [], revision: 1 }]
 };
 if (typeof host.params.previewImage === "string") snapshot = { ...snapshot, artifacts: [
@@ -1038,8 +1038,8 @@ if (host.params.peerActivityCompare) {
    },
   ],
   routines: [
-   { id: "r1", botId: "xiaocai", name: "每日早报", prompt: "汇总日报", enabled: true, nextRunAt: new Date(2026, 10, 29, 9, 0, 0).getTime() },
-   { id: "r2", botId: "xiaocai", name: "每周巡检", prompt: "巡检状态", enabled: false, nextRunAt: new Date(2026, 10, 30, 10, 0, 0).getTime() },
+   { id: "r1", botId: "xiaocai", name: "每日早报", prompt: "汇总日报", enabled: true, trigger: { kind: "schedule", nextRunAt: new Date(2026, 10, 29, 9, 0, 0).getTime() } },
+   { id: "r2", botId: "xiaocai", name: "每周巡检", prompt: "巡检状态", enabled: false, trigger: { kind: "schedule", nextRunAt: new Date(2026, 10, 30, 10, 0, 0).getTime() } },
   ],
   attentions: [],
   typing: {},

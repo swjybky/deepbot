@@ -231,6 +231,7 @@ export class MultiHostManager {
   // Values cache the last compact projection for peers that requested conversation previews.
   private readonly previewPeers = new Map<string, string>();
   private readonly panelPeers = new Set<string>();
+  private readonly routineV2Peers = new Set<string>();
   private syncedPeers = new Set<string>();
   private readonly directoryRequests = new Map<string, Promise<PeerBotView | undefined>>();
   private jobs = new Map<string, MigrationJobDisk>();
@@ -424,6 +425,7 @@ export class MultiHostManager {
     this.relay?.close();
     this.syncedPeers.clear();
     this.panelPeers.clear();
+    this.routineV2Peers.clear();
     this.previewPeers.clear();
     this.syncViewers.clear();
     this.filePreviews.clear();
@@ -445,6 +447,7 @@ export class MultiHostManager {
           this.freshShareDirectory = false;
           this.syncedPeers.clear();
           this.panelPeers.clear();
+          this.routineV2Peers.clear();
           this.previewPeers.clear();
           this.syncViewers.clear();
           this.filePreviews.clear();
@@ -545,6 +548,7 @@ export class MultiHostManager {
     for (const hostId of this.syncedPeers) if (!hostId.startsWith("share:") && !online.has(hostId)) {
       this.syncedPeers.delete(hostId);
       this.panelPeers.delete(hostId);
+      this.routineV2Peers.delete(hostId);
       this.panels.forget(hostId);
       this.recentRequests.delete(hostId);
       this.outboundStreams.delete(hostId);
@@ -2112,6 +2116,7 @@ export class MultiHostManager {
         !this.authorizedSyncPeer(fromHostId, this.credentials)) return;
       this.syncedPeers.add(fromHostId);
       this.panelPeers.add(fromHostId);
+      if (packet.routineVersion === 2) this.routineV2Peers.add(fromHostId);
       this.filePreviews.capable.add(fromHostId);
       this.resumePeerThread(fromHostId, view);
       this.emitMergedSnapshotNow();
@@ -2123,7 +2128,9 @@ export class MultiHostManager {
     const proof = packet.kind === "directory.page" && packet.syncVersion === PEER_SYNC_VERSION && isSyncDigest(packet.signature) ? packet.signature : undefined;
     if (packet.kind === "directory.page") {
       packet = { kind: "snapshot.sync.res", requestId: packet.requestId, directoryVersion: 2, panelVersion: 1,
-        ...(packet.previewVersion === 1 ? { previewVersion: 1 } : {}), snapshot: expandDirectory(fromHostId, packet.label, packet.seq, packet.bots) };
+        ...(packet.previewVersion === 1 ? { previewVersion: 1 } : {}),
+        ...(packet.routineVersion === 2 ? { routineVersion: 2 } : {}),
+        snapshot: expandDirectory(fromHostId, packet.label, packet.seq, packet.bots) };
     }
     if (
       packet.kind === "snapshot.sync.res" ||
@@ -2151,8 +2158,10 @@ export class MultiHostManager {
         if (packet.directoryVersion === 2) this.legacyWindows.delete(fromHostId);
         else this.legacyWindows.set(fromHostId, { messages: packet.snapshot.messages, threadHistory: packet.snapshot.threadHistory ?? {} });
         if (packet.previewVersion === 1) this.filePreviews.capable.add(fromHostId); else this.filePreviews.capable.delete(fromHostId);
-        if (packet.panelVersion === 1) this.panelPeers.add(fromHostId);
+        if (packet.panelVersion === 1 || packet.panelVersion === 2) this.panelPeers.add(fromHostId);
         else this.panelPeers.delete(fromHostId);
+        if (packet.routineVersion === 2) this.routineV2Peers.add(fromHostId);
+        else this.routineV2Peers.delete(fromHostId);
         const view = receiveDirectory(fromHostId, packet.snapshot, localLegacy);
         view.accountScope = this.accountScope();
         const previous = this.peerViews.get(fromHostId);
@@ -2224,6 +2233,7 @@ export class MultiHostManager {
         this.emitMergedSnapshotNow();
       }
       if (packet.previewVersion === 1) this.filePreviews.capable.add(fromHostId);
+      if (packet.routineVersion === 2) this.routineV2Peers.add(fromHostId);
       if (packet.previews) this.previewPeers.set(fromHostId, "");
       else this.previewPeers.delete(fromHostId);
       const sync = packet.kind === "directory.sync.req" && packet.syncVersion === PEER_SYNC_VERSION;
@@ -3020,6 +3030,9 @@ export class MultiHostManager {
       throw new Error("NOT_MIGRATABLE:该 Bot 当前为仅本机模式，请先右键选择「升级为可迁移 Bot」后再迁移");
     }
     this.assertBotExecutable(bot);
+    if (local.snapshot.routines.some((r) => r.botId === bot.id) && !this.routineV2Peers.has(params.targetHostId)) {
+      throw new Error("目标电脑的 DeepBot 版本过旧，不支持新版例行格式；请先升级目标电脑上的 DeepBot 再迁移");
+    }
     const inFlight = await this.bridge.countBotInFlight(bot.id);
     if (inFlight > 0) {
       throw new Error("Bot 有正在进行中的对话或事项，请先停止后再迁移");
@@ -3415,7 +3428,7 @@ export class MultiHostManager {
     const relay = this.relay;
     const reqId = `sync:${randomUUID()}`;
     const signature = this.peerDirectoryProofs.get(hostId);
-    const request = this.sendRpc(hostId, reqId, { kind: "directory.sync.req", requestId: reqId, directoryVersion: 2, panelVersion: 1, previewVersion: 1,
+    const request = this.sendRpc(hostId, reqId, { kind: "directory.sync.req", requestId: reqId, directoryVersion: 2, panelVersion: 1, previewVersion: 1, routineVersion: 2,
       syncVersion: PEER_SYNC_VERSION, ...(signature ? { known: { signature } } : {}) }, 8_000)
       .then(() => this.peerViews.get(hostId)).catch(error => {
         if (this.legacyWindows.has(hostId)) return this.peerViews.get(hostId);
@@ -3541,7 +3554,7 @@ export class MultiHostManager {
 
   private sendPeerDirectory(host: string, view: PeerBotView, requestId: string, compact: boolean, requested = false, known?: string) {
     if (!compact) {
-      this.relay?.sendControlPacket(host, { kind: "snapshot.sync.res", requestId, snapshot: view, directoryVersion: 2, panelVersion: 1, previewVersion: 1 }, requestId);
+      this.relay?.sendControlPacket(host, { kind: "snapshot.sync.res", requestId, snapshot: view, directoryVersion: 2, panelVersion: 1, previewVersion: 1, routineVersion: 2 }, requestId);
       return;
     }
     const previews = this.previewPeers.has(host);
@@ -3551,7 +3564,7 @@ export class MultiHostManager {
     if (!requested && previews && this.previewPeers.get(host) === signature) return;
     if (sync && signature) {
       this.relay?.sendControlPacket(host, known === signature ? {
-        kind: "directory.unchanged", requestId, seq: packet.seq, syncVersion: PEER_SYNC_VERSION, signature,
+        kind: "directory.unchanged", requestId, seq: packet.seq, syncVersion: PEER_SYNC_VERSION, signature, routineVersion: 2,
       } : { ...packet, syncVersion: PEER_SYNC_VERSION, signature }, requestId);
     } else this.relay?.sendControlPacket(host, packet, requestId);
     if (previews && signature !== undefined) this.previewPeers.set(host, signature);
@@ -3843,6 +3856,7 @@ export class MultiHostManager {
         self: true,
         botCount: localBots.length,
         shareVersion: 1,
+        routineVersion: 2,
       },
       ...this.directoryDevices
         .filter((d) => d.hostId !== this.identity.hostId && d.revokedAt === undefined)
@@ -3856,6 +3870,7 @@ export class MultiHostManager {
           self: false,
           botCount: this.peerViews.get(d.hostId)?.bots.length ?? 0,
           ...(d.shareVersion ? { shareVersion: d.shareVersion } : {}),
+          ...(this.routineV2Peers.has(d.hostId) ? { routineVersion: 2 as const } : {}),
           ...(this.syncedPeers.has(d.hostId) ? {} : { snapshotPending: true }),
           ...(this.legacyWindows.has(d.hostId) ? { legacyPeer: true } : {}),
         })),

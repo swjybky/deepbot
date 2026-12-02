@@ -145,6 +145,7 @@ export type HostInfo = {
   snapshotPending?: boolean;
   legacyPeer?: boolean;
   shareVersion?: 1;
+  routineVersion?: 2;
 };
 export type AccountState = {
   loggedIn: boolean;
@@ -544,15 +545,27 @@ export type RouteRule = {
   confirmed: boolean;
   sourceMessageId?: string;
 };
+export type RoutineTrigger =
+  | { kind: "schedule"; nextRunAt: number; intervalMs?: number }
+  | { kind: "work_done"; workId: string };
+export type RoutineSettlementReason =
+  | "triggered"
+  | "work_failed"
+  | "work_cancelled"
+  | "work_missing";
+export type RoutineSettlement = {
+  reason: RoutineSettlementReason;
+  at: number;
+};
 export type Routine = {
   id: string;
   botId: string;
   name: string;
   prompt: string;
   enabled: boolean;
-  nextRunAt: number;
-  intervalMs?: number;
+  trigger: RoutineTrigger;
   lastRunAt?: number;
+  settlement?: RoutineSettlement;
 };
 export type Memory = {
   id: string;

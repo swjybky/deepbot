@@ -108,6 +108,7 @@ import {
 } from "../bot/tools.ts";
 import { TURN_ACTIONS, TURN_LOOKUPS, requestsSilence } from "../bot/turn-receipt.ts";
 import { advanceReport, BoardStore, FormatDoc, VisibleDoc, type ReportFeed } from "../work/board-store.ts";
+import { isScheduleTrigger, isWorkDoneTrigger, normalizeRoutine, normalizeRoutines } from "../work/routine.ts";
 import { SelfWorker } from "../bot/self.ts";
 import { applyBotSupervisor, migrateBotSupervisors, removeBotFromSupervisorLists } from "../bot/supervisor.ts";
 import {
@@ -2937,16 +2938,46 @@ export class DeepBotApp {
       !r.name?.trim() ||
       !r.prompt?.trim() ||
       !l.data.bots.some((b) => b.id === r.botId) ||
-      !Number.isFinite(r.nextRunAt) ||
-      (r.intervalMs !== undefined &&
-        (!Number.isFinite(r.intervalMs) || r.intervalMs < 1000))
-    )
-      throw new Error("例行需要有效的名称、提示和时间，重复间隔至少一秒");
+      !r.trigger
+    ) {
+      throw new Error("例行需要有效的名称、提示和触发条件");
+    }
+    if (isScheduleTrigger(r.trigger)) {
+      if (
+        !Number.isFinite(r.trigger.nextRunAt) ||
+        (r.trigger.intervalMs !== undefined &&
+          (!Number.isFinite(r.trigger.intervalMs) || r.trigger.intervalMs < 1000))
+      ) {
+        throw new Error("例行需要有效的名称、提示和时间，重复间隔至少一秒");
+      }
+    } else if (isWorkDoneTrigger(r.trigger)) {
+      if (!r.trigger.workId?.trim()) {
+        throw new Error("事件例行需要指定有效的上游事项");
+      }
+    } else {
+      throw new Error("例行触发方式无效");
+    }
     const index = l.data.routines.findIndex(existing => existing.id === r.id && existing.botId === r.botId);
     if (index < 0 && l.data.routines.some(existing => existing.id === r.id)) throw new Error("例行不属于当前 Bot");
     if (index < 0 && updateOnly) throw new Error("例行已不存在");
-    if (index < 0) l.data.routines.push(copy(r));
-    else l.data.routines[index] = copy(r);
+    const existing = index >= 0 ? l.data.routines[index] : undefined;
+    const saved = copy(r);
+    if (saved.enabled) {
+      delete saved.settlement;
+    } else if (
+      existing &&
+      !existing.enabled &&
+      existing.settlement &&
+      isWorkDoneTrigger(existing.trigger) &&
+      isWorkDoneTrigger(saved.trigger) &&
+      existing.trigger.workId === saved.trigger.workId
+    ) {
+      saved.settlement = copy(existing.settlement);
+    } else {
+      delete saved.settlement;
+    }
+    if (index < 0) l.data.routines.push(saved);
+    else l.data.routines[index] = saved;
     changed(l);
   }
   private deleteRoutine(l: Ledger, botId: string, routineId: string) {
@@ -4893,15 +4924,17 @@ export class DeepBotApp {
     const hasActivePiRun = await this.projectForeground();
     l = await this.ledgerSnapshot();
     for (const routine of l.data.routines.filter(
-      (r) => r.enabled && r.nextRunAt <= Date.now(),
+      (r) => r.enabled && isScheduleTrigger(r.trigger) && r.trigger.nextRunAt <= Date.now(),
     )) {
+      if (!isScheduleTrigger(routine.trigger)) continue;
+      const scheduledAt = routine.trigger.nextRunAt;
       const botOwner = l.data.bots.find((b) => b.id === routine.botId);
       if (!botOwner || !this.isBotExecutableQuiet(botOwner)) continue;
-      const occurrence = `routine:${routine.id}:${routine.nextRunAt}`;
+      const occurrence = `routine:${routine.id}:${scheduledAt}`;
       // Persist the trigger and next deadline together; replay creates no duplicate occurrence.
       await this.mutateState((l) => {
         const r = l.data.routines.find((r) => r.id === routine.id);
-        if (!r?.enabled || r.nextRunAt !== routine.nextRunAt) return;
+        if (!r?.enabled || !isScheduleTrigger(r.trigger) || r.trigger.nextRunAt !== scheduledAt) return;
         const bot = l.data.bots.find((b) => b.id === r.botId)!;
         if (!this.isBotExecutableQuiet(bot)) return;
         queueInput(l, {
@@ -4911,8 +4944,8 @@ export class DeepBotApp {
           messageIds: [],
           due: Date.now(),
         });
-        r.lastRunAt = r.nextRunAt;
-        if (r.intervalMs) r.nextRunAt = Date.now() + r.intervalMs;
+        r.lastRunAt = scheduledAt;
+        if (r.trigger.intervalMs) r.trigger.nextRunAt = Date.now() + r.trigger.intervalMs;
         else r.enabled = false;
         changed(l);
       });
@@ -4924,7 +4957,9 @@ export class DeepBotApp {
     }
     for (const routine of next.data.routines) {
       const bot = next.data.bots.find(b => b.id === routine.botId);
-      if (routine.enabled && bot && this.isBotExecutableQuiet(bot)) this.wakePump(routine.nextRunAt);
+      if (routine.enabled && isScheduleTrigger(routine.trigger) && bot && this.isBotExecutableQuiet(bot)) {
+        this.wakePump(routine.trigger.nextRunAt);
+      }
     }
     if (hasActivePiRun || Object.values(next.data.typing).some(Boolean)) this.wakePump(Date.now() + (this.options.tickMs ?? 350));
   }
@@ -5852,7 +5887,7 @@ export class DeepBotApp {
       l.data.artifacts = l.data.artifacts.filter((a) => !existingArtifactIds.has(a.id)).concat(importedArtifacts);
       l.data.attentions = l.data.attentions.filter((a) => a.botId !== importedBot.id).concat(copy(params.bundle.attentions));
       l.data.rules = l.data.rules.filter((r) => r.botId !== importedBot.id).concat(copy(params.bundle.rules));
-      l.data.routines = l.data.routines.filter((r) => r.botId !== importedBot.id).concat(copy(params.bundle.routines));
+      l.data.routines = l.data.routines.filter((r) => r.botId !== importedBot.id).concat(normalizeRoutines(params.bundle.routines));
       l.data.memories = l.data.memories.filter((m) => m.botId !== importedBot.id).concat(copy(params.bundle.memories));
       l.reports.push(...copy(params.bundle.reports.filter((r) => !l.reports.some((er) => er.id === r.id))));
       l.approvals.push(...copy(params.bundle.approvals.filter((a) => !l.approvals.some((ea) => ea.id === a.id))));
@@ -6165,7 +6200,7 @@ export class DeepBotApp {
         .concat(exported.bundle.rules.map((r) => ({ ...copy(r), botId: params.newBotId })));
       l.data.routines = l.data.routines
         .filter((r) => r.botId !== oldBot.id)
-        .concat(exported.bundle.routines.map((r) => ({ ...copy(r), botId: params.newBotId })));
+        .concat(exported.bundle.routines.map((r) => ({ ...normalizeRoutine(r), botId: params.newBotId })));
       l.data.memories = l.data.memories
         .filter((m) => m.botId !== oldBot.id)
         .concat(exported.bundle.memories.map((m) => ({ ...copy(m), botId: params.newBotId })));
@@ -6898,6 +6933,7 @@ function migrateLedger(l: Ledger, workspaceOf: (botId: string) => string) {
   }
   for (const r of data.rules) rename(r);
   for (const q of data.attentions) if (q.rule) rename(q.rule);
+  data.routines = normalizeRoutines(data.routines);
   for (const w of data.works)
     w.cwd ??= data.assignments.find((a) => a.id === w.assignmentId)?.brief.cwd ?? workspaceOf(w.ownerBotId);
 }

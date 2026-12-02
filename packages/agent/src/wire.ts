@@ -1,7 +1,7 @@
 import type {
   AccountPersonId, AccountState, Action, AgentMessage, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotCollaborationMeta, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
   EventPayload, ExecutorSettings, FilePreview, HostInfo, HostMessage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
-  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, Settings, ShareGrant, SkillEntry, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
+  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
 import {
   PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS,
@@ -10,6 +10,7 @@ import { arrayOf, boolean, hasKey, isRecord, number, oneOf, recordOf, shape, str
 
 const strings = arrayOf(string);
 const shareVersion = (v: unknown): v is 1 => v === 1;
+const routineVersion = (v: unknown): v is 2 => v === 2;
 const literalTrue = (v: unknown): v is true => v === true;
 const accountPerson = (v: unknown): v is AccountPersonId => string(v) && v.startsWith("acct:") && v.length > 5;
 const person = (v: unknown): v is PersonId => v === "me" || accountPerson(v);
@@ -132,7 +133,7 @@ const hostInfo: Guard<HostInfo> = shape({
   lastSeenAt: number,
   self: boolean,
   botCount: number,
-}, { snapshotPending: boolean, legacyPeer: boolean, shareVersion });
+}, { snapshotPending: boolean, legacyPeer: boolean, shareVersion, routineVersion });
 const migrationJob: Guard<MigrationJobView> = shape({
   migrationId: string,
   botId: string,
@@ -207,8 +208,18 @@ const attention: Guard<Attention> = shape({
   question: string, options: strings, state: attentionState, createdAt: number,
 }, { workId: string, assignmentId: string, value: string, action, rule, routineDeletion: shape({ id: string, name: string, prompt: string }),
   externalUrl: string, remoteRequest, replyPending: boolean, answeredVia, requestedBy: person, requestedByName: string, viewerMayAnswer: literalTrue });
-const routine: Guard<Routine> = shape({ id: string, botId: string, name: string, prompt: string, enabled: boolean, nextRunAt: number },
-  { intervalMs: number, lastRunAt: number });
+const scheduleTrigger = shape({ kind: oneOf("schedule"), nextRunAt: number }, { intervalMs: number });
+const workDoneTrigger = shape({ kind: oneOf("work_done"), workId: string });
+const routineTrigger: Guard<RoutineTrigger> = (v): v is RoutineTrigger =>
+  scheduleTrigger(v) || workDoneTrigger(v);
+const routineSettlement: Guard<RoutineSettlement> = shape({
+  reason: oneOf("triggered", "work_failed", "work_cancelled", "work_missing"),
+  at: number,
+});
+const routine: Guard<Routine> = shape(
+  { id: string, botId: string, name: string, prompt: string, enabled: boolean, trigger: routineTrigger },
+  { lastRunAt: number, settlement: routineSettlement },
+);
 const memory: Guard<Memory> = shape({ id: string, botId: string, text: string, sourceMessageIds: strings, revision: number });
 const mcpAccessFields = { botIds: strings, allowNewBots: boolean };
 const connector: Guard<ConnectorStatus> = shape({

@@ -660,7 +660,7 @@ test("sidebar pin, hide, rename and delete persist and delete refuses busy or la
   await assert.rejects(f.app.command({type:"bot.upsert",requestId:"side-both",bot:{id:"side",name:"改名",hidden:true}}),/隐藏/);
   await f.app.command({type:"bot.upsert",requestId:"side-hide",bot:{id:"side",name:"改名",pinned:false,hidden:true}});
   assert.equal((await bot("side"))!.hidden,true);assert.equal("pinnedAt" in (await bot("side"))!,false);
-  await f.app.command({type:"routine.upsert",requestId:"side-routine",routine:{id:"side-r",botId:"side",name:"例行",prompt:"做事",enabled:false,nextRunAt:Date.now()+60000}});
+  await f.app.command({type:"routine.upsert",requestId:"side-routine",routine:{id:"side-r",botId:"side",name:"例行",prompt:"做事",enabled:false,trigger:{kind:"schedule",nextRunAt:Date.now()+60000}}});
   const work=await openWork(f.app,"busy");
   await assert.rejects(f.app.command({type:"bot.delete",requestId:"busy-delete",botId:"xiaocai"}),/先停止/);
   await f.app.command({type:"work.cancel",requestId:"busy-cancel",workId:work.id});
@@ -1257,7 +1257,7 @@ test("routine triggers a persistent occurrence once and message admission surviv
   if(messages.at(-1)?.role==="toolResult"||prompt.includes("派活结构化汇报"))return call("pass");
   return text("恢复后的回答");
  }});let reopened:DeepBotApp|undefined;try{
-  await send(f.app,"restart-message","survive restart");await f.app.command({type:"routine.upsert",requestId:"routine",routine:{id:"r1",botId:"xiaocai",name:"提醒",prompt:"routine",enabled:true,nextRunAt:Date.now()+100}});await f.app.close();
+  await send(f.app,"restart-message","survive restart");await f.app.command({type:"routine.upsert",requestId:"routine",routine:{id:"r1",botId:"xiaocai",name:"提醒",prompt:"routine",enabled:true,trigger:{kind:"schedule",nextRunAt:Date.now()+100}}});await f.app.close();
   reopened=await f.open();await eventually(async()=> (await reopened!.ledger()).data.messages.some(m=>m.author.kind==="bot"&&m.text==="恢复后的回答"),"message resumed");await eventually(async()=> (await reopened!.ledger()).data.works.some(w=>w.title==="例行任务"),"routine work");
   await reopened.tick();await reopened.tick();const l=await reopened.ledger();assert.equal(l.data.messages.filter(m=>m.requestId==="restart-message").length,1);assert.equal(l.data.works.filter(w=>w.title==="例行任务").length,1);assert.equal(l.data.routines[0]!.enabled,false);
  }finally{if(reopened)await reopened.close();else await f.app.close();await rm(f.dataDir,{recursive:true,force:true});}
@@ -1272,7 +1272,7 @@ test("the desktop and Bot update the same routine and preserve Bot ownership", a
   });
  }});
  try {
-  const routine = { id: "shared-routine", botId: "xiaocai", name: "桌面创建", prompt: "整理资料", nextRunAt, enabled: false };
+  const routine = { id: "shared-routine", botId: "xiaocai", name: "桌面创建", prompt: "整理资料", enabled: false, trigger: { kind: "schedule" as const, nextRunAt } };
   await f.app.command({ type: "routine.upsert", requestId: "routine-from-desktop", routine });
   await send(f.app, "routine-from-bot", "更新例行");
   await eventually(async () => (await f.app.ledger()).data.routines[0]?.name === "工具更新", "Bot update");
@@ -1294,7 +1294,7 @@ test("routine deletion persists without new triggers and preserves generated wor
  let app = f.app;
  const save = (routine: { id: string; name: string; nextRunAt: number }) => app.command({
   type: "routine.upsert", requestId: `save:${routine.id}:${routine.nextRunAt}`,
-  routine: { ...routine, botId: "xiaocai", prompt: "例行验证", enabled: true, intervalMs: 60000 },
+  routine: { id: routine.id, name: routine.name, botId: "xiaocai", prompt: "例行验证", enabled: true, trigger: { kind: "schedule", nextRunAt: routine.nextRunAt, intervalMs: 60000 } },
  });
  try {
   await save({ id: "remove", name: "先前已触发", nextRunAt: Date.now() });
@@ -1350,7 +1350,7 @@ test("Bot routine deletion is single-target and requires the user's exact card a
   };
   const answer = (attentionId: string, value: string) => app.command({ type: "attention.reply", attentionId, value, requestId: `answer:${attentionId}:${value}` });
   await app.command({ type: "bot.upsert", bot: { id: "another", name: "另一个 Bot" }, requestId: "other-owner" });
-  const own = { id: "own-remove", botId: "xiaocai", name: "同名例行", prompt: "只删除这一条", enabled: false, nextRunAt: Date.now() + 60000 };
+  const own = { id: "own-remove", botId: "xiaocai", name: "同名例行", prompt: "只删除这一条", enabled: false, trigger: { kind: "schedule" as const, nextRunAt: Date.now() + 60000 } };
   for (const routine of [own, { ...own, id: "own-keep", prompt: "保留同名例行" }, { ...own, id: "foreign-routine", botId: "another" }]) {
    await app.command({ type: "routine.upsert", routine, requestId: `seed:${routine.id}` });
   }
@@ -3712,7 +3712,7 @@ test("routine tool results stay silent after a direct message and its receipt su
     await send(app, "persistent-receipt", "记住偏好");
     await eventually(async () => (await app.ledger()).data.messages.some(m => m.text === "已记住：复述后确认"), "receipt recorded");
     await app.command({ type: "routine.upsert", requestId: "due-routine", routine: {
-      id: "due", botId: "xiaocai", name: "后台事件", prompt: "检查文件夹", nextRunAt: Date.now(), enabled: true,
+      id: "due", botId: "xiaocai", name: "后台事件", prompt: "检查文件夹", enabled: true, trigger: { kind: "schedule", nextRunAt: Date.now() },
     } });
     await eventually(() => f.mock.requests.some(messages => messages.some(m => m.role === "toolResult" && content(m).includes("Bot 没有关联这个文件夹"))), "background tool failed");
     const conv = await app.frontConversation("xiaocai");
