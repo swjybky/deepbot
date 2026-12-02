@@ -1,0 +1,57 @@
+{
+  "feature": "bot-configuration",
+  "description": "从「动态」的例行入口新增一条例行，「即将进行」出现它",
+  "steps": [
+    {
+      "wait": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-info-tab-activity"
+    },
+    {
+      "raw": "await app.press(app.shows(\"id:routines-empty\") ? \"id:routines-empty\" : \"id:routines-manage\");"
+    },
+    {
+      "wait": "id:bot-config-routines-editor"
+    },
+    {
+      "type": [
+        "id:routine-name",
+        "例行{{token}}"
+      ]
+    },
+    {
+      "type": [
+        "id:routine-prompt",
+        "汇报进度"
+      ]
+    },
+    {
+      "screenshot": "routine-draft"
+    },
+    {
+      "press": "id:routine-add"
+    },
+    {
+      "waitText": "例行{{token}}"
+    },
+    {
+      "screenshot": "routine-added"
+    },
+    {
+      "press": "label:关闭"
+    },
+    {
+      "gone": "id:bot-config-routines-editor"
+    },
+    {
+      "wait": "id:routines-manage"
+    },
+    {
+      "screenshot": "upcoming"
+    }
+  ]
+}

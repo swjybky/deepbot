@@ -1,0 +1,114 @@
+{
+  "feature": "chat",
+  "order": 11,
+  "description": "粘贴文件附件发送成功；粘贴图片在模型不支持图片时发送失败，显示重试/移除并移除；悬停气泡「回复」引用后再发。须在 chat-image 之前运行（chat-image 会打开图片输入）",
+  "steps": [
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "附件 {{token}}"
+      ]
+    },
+    {
+      "paste": [
+        "id:composer-input",
+        {
+          "uris": [
+            "file://{{repo}}/apps/desktop/tests/fixtures/paste-no-mime.bin"
+          ]
+        }
+      ]
+    },
+    {
+      "wait": "id:composer-files"
+    },
+    {
+      "screenshot": "draft-file"
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "gone": "id:composer-files"
+    },
+    {
+      "wait": "text:附件 {{token}}"
+    },
+    {
+      "waitText": "VERIFY_REPLY 附件 {{token}}"
+    },
+    {
+      "screenshot": "file-sent"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "图片 {{token}}"
+      ]
+    },
+    {
+      "paste": [
+        "id:composer-input",
+        {
+          "files": [
+            "{{repo}}/apps/desktop/tests/fixtures/paste-sample.png"
+          ]
+        }
+      ]
+    },
+    {
+      "wait": "id:composer-images"
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "waitText": "无法识别当前 Bot 模型的图片能力"
+    },
+    {
+      "wait": "text:移除"
+    },
+    {
+      "screenshot": "image-failed"
+    },
+    {
+      "press": "text:移除"
+    },
+    {
+      "gone": "text:图片 {{token}}"
+    },
+    {
+      "gone": "text:移除"
+    },
+    {
+      "hover": "text:附件 {{token}}"
+    },
+    {
+      "press": "label:回复"
+    },
+    {
+      "waitText": "回复：附件 {{token}}"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "引用 {{token}}"
+      ]
+    },
+    {
+      "screenshot": "quoting"
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "waitText": "VERIFY_REPLY 引用 {{token}}"
+    },
+    {
+      "screenshot": "quoted-sent"
+    }
+  ]
+}

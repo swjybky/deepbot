@@ -28,6 +28,29 @@ export type ShareGrant = {
 };
 export type ShareInvitePreview = { ownerAccountId: string; card: ShareCard; expiresAt: number; remainingSeconds: number; online: boolean };
 
+export const LOCAL_AGENT_IDS = ["antigravity", "claude", "codex"] as const;
+export type LocalAgentId = typeof LOCAL_AGENT_IDS[number];
+export type BotAgentConfig = {
+  agentId: LocalAgentId;
+  /** Concrete model ID for this local CLI agent (e.g. "default" or "gemini-4-neon-high"). */
+  model?: string;
+};
+export type LocalAgentStatus = {
+  id: LocalAgentId;
+  name: string;
+  command: string;
+  description: string;
+  /** Whether DeepBot can currently drive foreground & self using this local CLI agent. */
+  supported: boolean;
+  /** Whether the CLI binary was automatically detected on this machine. */
+  installed: boolean;
+  commandPath?: string;
+  /** Cached available models fetched from the local CLI (e.g. via `agy models`). */
+  models: string[];
+  /** Human-readable status hint when not installed or awaiting support. */
+  reason?: string;
+};
+
 export type Bot = {
   id: string;
   threadId: string;
@@ -49,6 +72,10 @@ export type Bot = {
   memberBotIds?: string[];
   instructions: string;
   modelConfigId: string;
+  /** When present, this Bot runs on a detected local CLI agent instead of a custom API model. */
+  agentConfig?: BotAgentConfig;
+  /** Optional per-Bot thinking level override for custom API models (applies to foreground and self). */
+  thinkingLevel?: ExecutorSettings["thinkingLevel"];
   /** Simultaneous assignments owned by this Bot. Older snapshots may omit it. */
   maxConcurrent?: number;
   /** Project folders the Bot remembers; work about one of them runs there. */
@@ -128,7 +155,7 @@ export type Thread = {
   conversationId: string;
 };
 /** Public model settings. API keys never enter snapshots or the ledger. */
-export const MODEL_API_IDS = ["openai-responses", "openai-completions", "anthropic-messages", "openai-codex-responses", "antigravity-cli"] as const;
+export const MODEL_API_IDS = ["openai-responses", "openai-completions", "anthropic-messages", "openai-codex-responses"] as const;
 export const MODEL_INPUT_MODES = ["auto", "text", "image"] as const;
 export type ModelInputMode = typeof MODEL_INPUT_MODES[number];
 export type ModelConfig = {
@@ -249,6 +276,8 @@ export type BriefDispatch =
   | { kind: "handoff"; scope?: string; context?: string; artifacts?: BriefArtifact[] };
 export type Brief = {
   modelConfigId?: string;
+  agentConfig?: BotAgentConfig;
+  thinkingLevel?: ExecutorSettings["thinkingLevel"];
   workId: string;
   botId: string;
   botName: string;
@@ -599,6 +628,8 @@ export type Snapshot = {
   memories: Memory[];
   settings: Settings;
   connectors: ConnectorStatus[];
+  /** Auto-detected local CLI agents installed on this host (separate from API models). */
+  localAgents?: LocalAgentStatus[];
   /** Folder every Bot shares, under the data root. */
   sharedFolder: string;
   typing: Record<string, boolean>;
@@ -643,8 +674,18 @@ export type Command =
   | { type: "preview.release"; readId: string }
   | { type: "artifact.preview"; artifactId: string }
   | { type: "artifact.open"; artifactId: string }
-  | { type: "bot.upsert"; bot: Partial<Bot> & { id: string; name: string } }
+  | {
+      type: "bot.upsert";
+      bot: Omit<Partial<Bot>, "agentConfig" | "thinkingLevel"> & {
+        id: string;
+        name: string;
+        agentConfig?: BotAgentConfig | null;
+        thinkingLevel?: ExecutorSettings["thinkingLevel"] | null;
+      };
+    }
   | { type: "bot.delete"; botId: string }
+  | { type: "agent.refresh"; agentId?: LocalAgentId }
+  | { type: "agent.test"; agentId: LocalAgentId; model?: string }
   | { type: "model.upsert"; config: ModelDraft; apiKey?: string }
   | { type: "model.add-many"; config: Omit<ModelConfig, "hasApiKey" | "name" | "model">; models: string[]; apiKey?: string }
   | { type: "model.list" | "model.test"; config: ModelDraft; apiKey?: string }
@@ -680,6 +721,7 @@ export type Command =
 export type HostMessage = Command & { requestId: string };
 export type EventPayload =
   | ({ type: "model.result"; requestId: string } & ModelResult)
+  | { type: "local-agent.result"; requestId: string; agentId: LocalAgentId; ok: boolean; message: string; models?: string[] }
   | { type: "connector.t3.project-list"; requestId: string; projects: T3Project[] }
   | { type: "preview.progress"; requestId: string; received: number; total: number }
   | { type: "preview.ready"; requestId: string; file: ViewedFile }

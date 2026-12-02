@@ -1,10 +1,10 @@
 import type {
-  AccountPersonId, AccountState, Action, AgentMessage, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
-  EventPayload, ExecutorSettings, FilePreview, HostInfo, HostMessage, Memory, Message, MigrationJobView, ModelConfig,
+  AccountPersonId, AccountState, Action, AgentMessage, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
+  EventPayload, ExecutorSettings, FilePreview, HostInfo, HostMessage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
   Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, Settings, ShareGrant, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
 import {
-  PANEL_TOPICS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT,
+  PANEL_TOPICS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT,
 } from "./protocol.ts";
 import { arrayOf, boolean, hasKey, isRecord, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
 
@@ -47,8 +47,15 @@ const t3ModelSelection: Guard<T3ModelSelection> = shape(
   { options: arrayOf(t3ModelOption) },
 );
 const permissions: Guard<Permissions> = shape({ files: boolean, browser: boolean, confirmPublish: boolean, deleteFiles: boolean });
+const thinkingLevel = oneOf("off", "minimal", "low", "medium", "high", "xhigh", "max");
+const localAgentId = oneOf(...LOCAL_AGENT_IDS);
+const botAgentConfig: Guard<BotAgentConfig> = shape({ agentId: localAgentId }, { model: string });
+const localAgentStatus: Guard<LocalAgentStatus> = shape(
+  { id: localAgentId, name: string, command: string, description: string, supported: boolean, installed: boolean, models: strings },
+  { commandPath: string, reason: string },
+);
 const executor: Guard<ExecutorSettings> = shape({
-  thinkingLevel: oneOf("off", "minimal", "low", "medium", "high", "xhigh", "max"),
+  thinkingLevel,
   contextWindow: number, images: boolean, projectInstructions: boolean,
 });
 const settingFields = {
@@ -64,6 +71,8 @@ const doneWorkRefs = arrayOf(shape({ id: string, at: number }));
 export const recentDoneWorkIds: Guard<DoneWorkRef[]> = (v): v is DoneWorkRef[] =>
   Array.isArray(v) && v.length <= RECENT_DONE_WORK_LIMIT && doneWorkRefs(v);
 const botExtras = {
+  agentConfig: botAgentConfig,
+  thinkingLevel,
   pinned: boolean,
   pinnedAt: number,
   hidden: boolean,
@@ -138,7 +147,7 @@ const briefDispatch: Guard<BriefDispatch> = (value): value is BriefDispatch =>
 const brief: Guard<Brief> = shape({
   workId: string, botId: string, botName: string, threadId: string, goal: string, criteria: strings, scope: string,
   cwd: string, instructions: string, model: string, provider: string, permissions, connectedFolders: strings, context: string,
-}, { modelConfigId: string, t3RequireApproval: boolean, t3ProjectId: string, t3ModelSelection, herdrAgent: string, herdrModel: string, filePaths: strings, dispatch: briefDispatch });
+}, { modelConfigId: string, agentConfig: botAgentConfig, thinkingLevel, t3RequireApproval: boolean, t3ProjectId: string, t3ModelSelection, herdrAgent: string, herdrModel: string, filePaths: strings, dispatch: briefDispatch });
 const assignment: Guard<Assignment> = shape({
   id: string, workId: string, assignee: string, brief, state: oneOf("pending", "running", "ended"),
   attempt: number, inputIds: strings, createdAt: number,
@@ -196,6 +205,7 @@ const snapshot: Guard<Snapshot> = shape({
   artifacts: arrayOf(artifact), rules: arrayOf(rule), routines: arrayOf(routine), memories: arrayOf(memory),
   settings, connectors: arrayOf(connector), sharedFolder: string, typing: recordOf(boolean), errors: recordOf(string),
 }, {
+  localAgents: arrayOf(localAgentStatus),
   chatActivity: recordOf(chatActivity),
   chatTools: recordOf(chatTools),
   threadHistory: recordOf(threadHistorySummary),
@@ -238,8 +248,20 @@ const commandFields = {
   "preview.release": shape({ readId: string }),
   "artifact.preview": shape({ artifactId: string }),
   "artifact.open": shape({ artifactId: string }),
-  "bot.upsert": shape({ bot: shape({ id: string, name: string }, { ...botFields, ...botExtras }) }),
+  "bot.upsert": shape({
+    bot: shape(
+      { id: string, name: string },
+      {
+        ...botFields,
+        ...botExtras,
+        agentConfig: (v: unknown): v is BotAgentConfig | null => v === null || botAgentConfig(v),
+        thinkingLevel: (v: unknown): v is ExecutorSettings["thinkingLevel"] | null => v === null || thinkingLevel(v),
+      },
+    ),
+  }),
   "bot.delete": shape({ botId: string }),
+  "agent.refresh": shape({}, { agentId: localAgentId }),
+  "agent.test": shape({ agentId: localAgentId }, { model: string }),
   "model.upsert": modelQuery,
   "model.add-many": shape({
     config: shape({ id: string, provider: string, api: string, baseUrl: string, apiKeyEnv: string, useCodexAuth: boolean }, modelExtras), models: strings,
@@ -280,6 +302,7 @@ export const HOST_COMMAND_TYPES = Object.keys(commandFields) as Command["type"][
 
 const eventFields = {
   "model.result": shape({ requestId: string, ok: boolean, message: string }, { models: strings }),
+  "local-agent.result": shape({ requestId: string, agentId: localAgentId, ok: boolean, message: string }, { models: strings }),
   "connector.t3.project-list": shape({ requestId: string, projects: arrayOf(shape({ id: string, workspaceRoot: string }, { title: string, defaultModelSelection: t3ModelSelection })) }),
   "preview.ready": shape({ requestId: string, file: viewedFile }),
   "preview.progress": shape({ requestId: string, received: number, total: number }),

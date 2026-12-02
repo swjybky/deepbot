@@ -344,12 +344,14 @@ test("persists permission and folder commands and shows shared connectors", asyn
  expect(commands(app).find((c) => c.type === "settings.update")).toMatchObject({ settings: { permissions: { deleteFiles: true } } });
  await app.press("id:settings-computer"); await app.type("id:connected-folder-input", "/tmp/second"); await app.press("id:connected-folder-add");
  expect(commands(app).filter((c) => c.type === "settings.update").slice(-1)[0]).toMatchObject({ settings: { connectedFolders: ["/tmp/deepbot-ui", "/tmp/second"] } });
- await app.press("id:settings-connections");
- expect(app.shows("text:连接器")).toBe(true);
+ await app.press("id:settings-tools");
+ expect(app.shows("id:settings-tools >> text:工具")).toBe(true);
  for (const text of ["HTTP MCP", "已连接", "工具", "42 个", "可用 Bot", "1 个"]) {
   expect(app.shows(`id:connector-github >> text:${text}`)).toBe(true);
  }
  expect(app.shows("id:connector-github >> label:管理 GitHub")).toBe(true);
+ expect(app.shows("id:connector-t3code")).toBe(false);
+ await app.press("id:settings-executors");
  expect(app.shows("text:T3 Code MCP HTTP 401，密钥无效或缺失")).toBe(true);
 });
 
@@ -357,7 +359,7 @@ test("configures a T3 Code pairing link and keeps the draft on a backend error",
  const app = await open("../FixtureApp.tsx", desktop);
  await app.waitFor("id:message-m1");
  await app.press("id:sidebar-account");
- await app.press("id:settings-connections");
+ await app.press("id:settings-executors");
  expect(app.count("id:t3-configure")).toBe(1);
  await app.press("id:t3-configure");
  expect(app.enabled("id:t3-token-save")).toBe(false);
@@ -384,6 +386,7 @@ test("configures a T3 Code pairing link and keeps the draft on a backend error",
  await app.waitFor("id:feedback-success");
  await app.press("id:t3-configure");
  expect(app.value("id:t3-local-port")).toBe("3773");
+ await app.press("id:settings-tools");
  expect(app.shows("id:connector-github >> text:已连接")).toBe(true);
 });
 
@@ -590,32 +593,56 @@ test("new bots use the configured default and allow a different model", async ()
  expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({ bot: { name: "指定 Bot", modelConfigId: "second" } });
 });
 
-test("antigravity local subscription preset hides API url/key and saves antigravity-cli profile", async () => {
+test("local agents live in dedicated 智能体 settings and Bot selector separates custom models, local agents, and thinking levels", async () => {
  const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: { modelPage: true } } });
  await app.waitFor("id:model-settings");
+
+ // 1. Model settings only manages custom API models (no local CLI agents mixed in)
  await app.press("id:model-add");
  await app.waitFor("id:model-editor");
  await app.press("id:model-provider");
- await app.press("text:反重力 · 本机登录");
- expect(app.shows("id:model-url")).toBe(false);
- expect(app.shows("id:model-key")).toBe(false);
- expect(app.shows("text:使用本机反重力登录，无需填写服务地址或 API Key")).toBe(true);
- expect(app.value("id:model-id")).toBe("default");
- await app.press("id:model-save");
- await app.waitFor("id:model-editor", { state: "gone" });
- expect(commands(app).find(c => c.type === "model.upsert")).toMatchObject({
-  config: {
-   name: "反重力默认",
-   provider: "antigravity",
-   model: "default",
-   api: "antigravity-cli",
-   baseUrl: "",
-   apiKeyEnv: "",
-   useCodexAuth: false,
-  },
+ expect(app.shows("text:反重力 · 本机登录")).toBe(false);
+ await app.press("text:Anthropic");
+ await app.press("id:model-editor-cancel");
+
+ // 2. Dedicated 智能体 section auto-detects local CLI agents without config forms or image toggles
+ await app.press("id:settings-agents");
+ await app.waitFor("id:agent-settings");
+ expect(app.shows("id:local-agent-antigravity")).toBe(true);
+ expect(app.shows("id:local-agent-claude")).toBe(true);
+ expect(app.shows("id:local-agent-codex")).toBe(true);
+ expect(app.shows("text:已加载 6 个模型")).toBe(true);
+ expect(app.shows("text:原生支持文件、图片与工具")).toBe(true);
+ await app.press("id:local-agent-test-antigravity");
+ expect(commands(app).some(c => c.type === "agent.test" && c.agentId === "antigravity")).toBe(true);
+ await app.press("label:关闭设置");
+
+ // 3. Bot configuration: custom model thinking level + peer local agent selection with auto-loaded models & thinking level
+ await app.press("id:bot-pill");
+ await app.waitFor("id:bot-info");
+ await app.press("text:配置");
+ await app.waitFor("id:bot-config-engine");
+ await app.press("id:bot-config-thinking");
+ await app.press("text:高");
+ expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({
+  bot: { id: "xiaocai", thinkingLevel: "high" },
  });
- expect(app.shows("id:model-group-antigravity")).toBe(true);
- expect(app.shows("text:本机反重力登录")).toBe(true);
+
+ await app.press("id:bot-config-engine");
+ await app.press("text:反重力");
+ expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({
+  bot: { id: "xiaocai", agentConfig: { agentId: "antigravity", model: "gemini-4-neon-high" } },
+ });
+ await app.press("id:bot-config-model");
+ await app.press("text:Claude Opus 5.5");
+ expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({
+  bot: { id: "xiaocai", agentConfig: { agentId: "antigravity", model: "claude-opus-5-5-high" } },
+ });
+ await app.press("id:bot-config-thinking");
+ await app.press("text:中");
+ expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({
+  bot: { id: "xiaocai", agentConfig: { agentId: "antigravity", model: "claude-opus-5-5-medium" } },
+ });
 });
 
 test("model deletion explains default and Bot protections with switching instructions", async () => {
@@ -847,7 +874,7 @@ test("feedback renders over the native settings surface", async () => {
 
 test("executor settings show self's defaults and commit each change", async () => {
  const app = await open("../FixtureApp.tsx", desktop);
- await app.waitFor("id:message-m1"); await app.press("id:sidebar-account"); await app.press("id:settings-connections");
+ await app.waitFor("id:message-m1"); await app.press("id:sidebar-account"); await app.press("id:settings-executors");
  expect(app.shows("text:Bot 自己")).toBe(true);
  await app.press("id:self-configure");
  expect(app.shows("text:中")).toBe(true); expect(app.shows("text:跟随模型")).toBe(true);
@@ -1083,13 +1110,36 @@ test("extracts data URI image from pasted HTML into composer draft and removes c
  await app.waitFor("id:composer-images", { state: "gone" });
 });
 
-test("reports a non-image file paste without losing the text draft", async () => {
- const app = await open("../FixtureApp.tsx", desktop);
+test("pastes file URLs alongside images and sends only the attachments kept in the draft", async () => {
+ const zipUri = "file:///tmp/report%20archive.zip";
+ const htmlUri = "file:///tmp/report.html";
+ const zip = { name: "report archive.zip", data: "UEs=", size: 2 };
+ const html = { name: "report.html", data: "PHA+", size: 3 };
+ const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: {
+  pastedChatFiles: { [zipUri]: zip, [htmlUri]: html },
+ } } });
  const input = "id:composer-input";
  await app.waitFor("id:message-m1");
  await app.type(input, "保留文字草稿");
- await app.paste(input, { uris: ["file:///tmp/report.pdf"] });
- await app.waitFor("text:/剪贴板中的文件无法作为图片添加/");
- expect(app.shows("id:composer-images")).toBe(false);
+ await app.paste(input, {
+  uris: [zipUri, htmlUri],
+  files: ["apps/desktop/tests/fixtures/paste-sample.png"],
+ });
+ await app.waitFor("label:移除 report archive.zip");
+ await app.waitFor("label:移除 report.html");
+ await app.waitFor("id:composer-images");
+ await app.host.send("refresh-snapshot");
+ expect(app.count("id:composer-remove-file")).toBe(2);
  expect(app.value(input)).toBe("保留文字草稿");
+ const sends = () => commands(app).filter(c => typeof c.type === "string" && c.type.startsWith("message.send"));
+ expect(sends()).toHaveLength(0);
+
+ await app.press("label:移除 report.html");
+ await app.press("id:composer-send");
+ await app.waitFor("id:composer-files", { state: "gone" });
+ expect(sends()).toHaveLength(1);
+ expect(sends()[0]).toMatchObject({
+  type: "message.send-files", botId: "xiaocai", threadId: "dm:xiaocai", text: "保留文字草稿",
+  files: [{ name: zip.name, data: zip.data }], images: [{ name: "paste-sample.png" }],
+ });
 });

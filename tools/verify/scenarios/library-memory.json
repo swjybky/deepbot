@@ -1,0 +1,54 @@
+{
+  "feature": "library",
+  "description": "在「资料库」新增一条记忆，预览后删除",
+  "steps": [
+    {
+      "wait": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-info-tab-library"
+    },
+    {
+      "wait": "id:memory-input"
+    },
+    {
+      "type": [
+        "id:memory-input",
+        "记住{{token}}"
+      ]
+    },
+    {
+      "press": "id:memory-add"
+    },
+    {
+      "wait": "text:记住{{token}}"
+    },
+    {
+      "screenshot": "memory-added"
+    },
+    {
+      "press": "label:预览记忆 记住{{token}}"
+    },
+    {
+      "wait": "id:library-preview"
+    },
+    {
+      "screenshot": "memory-preview"
+    },
+    {
+      "press": "text:删除"
+    },
+    {
+      "gone": "id:library-preview"
+    },
+    {
+      "gone": "text:记住{{token}}"
+    },
+    {
+      "screenshot": "memory-deleted"
+    }
+  ]
+}

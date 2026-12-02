@@ -3,7 +3,6 @@ import { MODEL_API_IDS, MODEL_INPUT_MODES, type ModelInputMode } from "../../../
 export const providerPresets = [
   { value: "openai", title: "OpenAI", api: "openai-responses", baseUrl: "https://api.openai.com/v1", apiKeyEnv: "OPENAI_API_KEY" },
   { value: "anthropic", title: "Anthropic", api: "anthropic-messages", baseUrl: "https://api.anthropic.com", apiKeyEnv: "ANTHROPIC_API_KEY" },
-  { value: "antigravity", title: "反重力 · 本机登录", api: "antigravity-cli", baseUrl: "", apiKeyEnv: "" },
   { value: "openai-codex", title: "Codex · 本机登录", api: "openai-codex-responses", baseUrl: "", apiKeyEnv: "" },
   { value: "deepseek", title: "DeepSeek", api: "openai-completions", baseUrl: "https://api.deepseek.com/v1", apiKeyEnv: "" },
   { value: "dashscope", title: "阿里千问 · 百炼", api: "openai-completions", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", apiKeyEnv: "" },
@@ -15,7 +14,6 @@ const apiTitles: Record<typeof MODEL_API_IDS[number], string> = {
   "openai-completions": "OpenAI Chat Completions",
   "anthropic-messages": "Anthropic Messages",
   "openai-codex-responses": "Codex Responses",
-  "antigravity-cli": "反重力 CLI",
 };
 export const apiOptions = MODEL_API_IDS.map(value => ({ value, title: apiTitles[value] }));
 const inputTitles: Record<ModelInputMode, string> = {

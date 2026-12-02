@@ -152,7 +152,7 @@ export class ManagedMcp {
     if (previous) throw new Error("requestId 已被其他内容使用");
 
     const current = this.entries.get(id);
-    if (cmd.connectorId !== undefined && (!current || !policy)) throw new Error("MCP 连接器不存在");
+    if (cmd.connectorId !== undefined && (!current || !policy)) throw new Error("MCP 工具不存在");
     let next = current;
     let staged: string | undefined;
     const enabled = cmd.type === "connector.mcp.connect" ? cmd.enabled : policy?.enabled ?? true;
@@ -167,7 +167,7 @@ export class ManagedMcp {
       } else if (current) {
         next = enabled ? await this.probe(current.config, policy?.revision) : { config: current.config };
       }
-      if (!next) throw new Error("MCP 连接器不存在");
+      if (!next) throw new Error("MCP 工具不存在");
       const entry = next;
       await this.app.mutate(l => {
         if (l.requests[cmd.requestId]) throw new Error("requestId 已被其他内容使用");
@@ -247,7 +247,7 @@ export class ManagedMcp {
 
   private editedConfig(id: string, current: McpConnectorConfig | undefined, cmd: Extract<McpCommand, { type: "connector.mcp.save" }>): McpConnectorConfig | undefined {
     const name = cmd.name.trim();
-    if (!name || name.length > 80) throw new Error("连接器名称须为 1 到 80 个字符");
+    if (!name || name.length > 80) throw new Error("工具名称须为 1 到 80 个字符");
     if (current?.name === name && cmd.url === undefined && cmd.token === undefined) return undefined;
     if (current && "command" in current) {
       if (cmd.url !== undefined || cmd.token !== undefined) throw new Error("stdio 连接参数从本地配置读取");

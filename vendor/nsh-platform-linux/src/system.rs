@@ -1333,10 +1333,10 @@ async fn read_paste_uris(
 }
 
 /// What `board` holds, read as the user pastes into an input (`onPaste`):
-/// its text, HTML, decoded images and local files' `file:` URIs.
+/// its text, HTML, decoded images and `file:` URIs for attachments without an image representation.
 /// GTK reads a clipboard asynchronously: `done` receives the `PasteEvent` and
 /// optional deferred text to insert (suppressed when the clipboard text is
-/// only filename/path metadata for pasted image files). Returns whether
+/// only filename/path metadata for pasted files). Returns whether
 /// GTK's synchronous default text insertion should be deferred.
 pub(crate) fn read_pasted(
     board: gdk::Clipboard,
@@ -1384,31 +1384,39 @@ pub(crate) fn read_pasted(
             None
         };
         let mut paste = nsh_core::PasteEvent::new(text.map(|t| t.to_string()).unwrap_or_default());
-        if has_files {
-            paste.uris = read_paste_uris(&board, &formats, has_file_list).await;
-        }
+        let clipboard_uris = if has_files {
+            read_paste_uris(&board, &formats, has_file_list).await
+        } else {
+            Vec::new()
+        };
 
         let mut local_paths = Vec::<PathBuf>::new();
-        for path in paste
-            .uris
-            .iter()
-            .filter_map(|uri| paste_image::file_uri_to_path(uri))
-        {
-            if !local_paths.contains(&path) {
-                local_paths.push(path);
+        let mut offered_files = Vec::new();
+        for uri in &clipboard_uris {
+            if let Some(path) = paste_image::file_uri_to_path(uri)
+                && !local_paths.contains(&path)
+            {
+                local_paths.push(path.clone());
+                offered_files.push((uri.clone(), path));
             }
         }
-        if !local_paths.is_empty() {
-            let paths = local_paths.clone();
-            paste.files = gio::spawn_blocking(move || {
-                paths
-                    .iter()
-                    .filter_map(|path| read_local_paste_image(path))
-                    .take(paste_image::MAX_FILE_IMAGES)
-                    .collect()
+        if !offered_files.is_empty() {
+            (paste.files, paste.uris) = gio::spawn_blocking(move || {
+                let mut images = Vec::new();
+                let mut uris = Vec::new();
+                for (uri, path) in offered_files {
+                    match read_local_paste_image(&path) {
+                        Some(image) if images.len() < paste_image::MAX_FILE_IMAGES => {
+                            images.push(image);
+                        }
+                        Some(_) => {}
+                        None => uris.push(uri),
+                    }
+                }
+                (images, uris)
             })
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|_| (Vec::new(), clipboard_uris.clone()));
         }
 
         // Multiple bitmap MIME offers usually represent the same image. Keep
@@ -1469,8 +1477,8 @@ pub(crate) fn read_pasted(
             local_paths.extend(paths);
         }
 
-        let suppress_text = !paste.files.is_empty()
-            && paste_image::is_file_metadata_text(&paste.text, &local_paths, &paste.uris);
+        let suppress_text = (!paste.files.is_empty() || !paste.uris.is_empty())
+            && paste_image::is_file_metadata_text(&paste.text, &local_paths, &clipboard_uris);
         let insert_text = (defer_text_insert && !paste.text.is_empty() && !suppress_text)
             .then(|| paste.text.clone());
         done(paste, insert_text);
@@ -1763,13 +1771,14 @@ mod tests {
             ));
             assert_eq!(paste.files.len(), 1);
             assert_eq!(paste.files[0].mime, "image/png");
+            assert!(paste.uris.is_empty());
             assert_eq!(paste.files[0].name, "anim.png");
 
             // 3. Both text/uri-list and image/png -> still produces image.
             let uri_png = format!("{}\r\n", clipboard::file_url(&png_path.to_string_lossy()));
             let p_uri = gdk::ContentProvider::for_bytes(
                 "text/uri-list",
-                &glib::Bytes::from_owned(uri_png.into_bytes()),
+                &glib::Bytes::from_owned(uri_png.clone().into_bytes()),
             );
             let p_img = gdk::ContentProvider::for_bytes(
                 "image/png",
@@ -1778,6 +1787,7 @@ mod tests {
             let (_, paste, _) = run_case(gdk::ContentProvider::new_union(&[p_uri, p_img]));
             assert_eq!(paste.files.len(), 1);
             assert_eq!(paste.files[0].mime, "image/png");
+            assert!(paste.uris.is_empty());
 
             // 4. Direct image/webp MIME -> preserved as WebP.
             let (_, paste, _) = run_case(gdk::ContentProvider::for_bytes(
@@ -1789,12 +1799,30 @@ mod tests {
 
             // 5. Non-image file URI -> files stays empty, uris populated.
             let uri_txt = format!("{}\r\n", clipboard::file_url(&txt_path.to_string_lossy()));
-            let (_, paste, _) = run_case(gdk::ContentProvider::for_bytes(
-                "text/uri-list",
-                &glib::Bytes::from_owned(uri_txt.into_bytes()),
-            ));
+            let providers = [
+                gdk::ContentProvider::for_bytes(
+                    "x-special/gnome-copied-files",
+                    &glib::Bytes::from_owned(format!("copy\n{uri_txt}").into_bytes()),
+                ),
+                gdk::ContentProvider::for_value(&txt_path.to_string_lossy().to_string().to_value()),
+            ];
+            let (deferred, paste, insert) = run_case(gdk::ContentProvider::new_union(&providers));
+            assert!(deferred);
             assert!(paste.files.is_empty());
-            assert_eq!(paste.uris.len(), 1);
+            assert_eq!(paste.uris, [uri_txt.trim()]);
+            assert_eq!(insert, None);
+
+            let providers = [
+                gdk::ContentProvider::for_bytes(
+                    "text/uri-list",
+                    &glib::Bytes::from_owned(format!("{uri_png}\r\n{uri_txt}").into_bytes()),
+                ),
+                gdk::ContentProvider::for_value(&"保留粘贴说明".to_value()),
+            ];
+            let (_, paste, insert) = run_case(gdk::ContentProvider::new_union(&providers));
+            assert_eq!(paste.files.len(), 1);
+            assert_eq!(paste.uris, [uri_txt.trim()]);
+            assert_eq!(insert.as_deref(), Some("保留粘贴说明"));
 
             // 6. HTML with data URI and file URI -> images extracted.
             let data_uri = clipboard::data_uri("image/png", PNG_1X1);

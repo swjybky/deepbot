@@ -1,0 +1,83 @@
+{
+  "feature": "chat",
+  "order": 12,
+  "description": "把默认模型的输入能力改成「文本和图片」，再粘贴图片发送成功。会修改默认模型；须在任何事项开始前运行（有事项占用模型时无法修改）",
+  "steps": [
+    {
+      "wait": "id:sidebar-account"
+    },
+    {
+      "press": "id:sidebar-account"
+    },
+    {
+      "wait": "id:settings"
+    },
+    {
+      "press": "id:settings-models"
+    },
+    {
+      "press": "id:model-group-openai"
+    },
+    {
+      "press": "id:model-edit-default"
+    },
+    {
+      "wait": "id:model-editor"
+    },
+    {
+      "select": [
+        "id:model-input-mode",
+        "text:文本和图片"
+      ]
+    },
+    {
+      "screenshot": "input-mode"
+    },
+    {
+      "press": "id:model-save"
+    },
+    {
+      "gone": "id:model-editor"
+    },
+    {
+      "press": "label:关闭设置"
+    },
+    {
+      "gone": "id:settings"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "图片 {{token}}"
+      ]
+    },
+    {
+      "paste": [
+        "id:composer-input",
+        {
+          "files": [
+            "{{repo}}/apps/desktop/tests/fixtures/paste-sample.png"
+          ]
+        }
+      ]
+    },
+    {
+      "wait": "id:composer-images"
+    },
+    {
+      "screenshot": "draft-image"
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "gone": "id:composer-images"
+    },
+    {
+      "waitText": "VERIFY_REPLY 图片 {{token}}"
+    },
+    {
+      "screenshot": "image-sent"
+    }
+  ]
+}

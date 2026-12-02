@@ -40,6 +40,7 @@ import {
   CHAT_HISTORY_MAX_PAGE_SIZE,
   CHAT_HISTORY_PAGE_SIZE,
   CHAT_RECENT_WINDOW,
+  LOCAL_AGENT_IDS,
   isChatSend,
   type AgentMessage,
   type Artifact,
@@ -121,6 +122,7 @@ import { validateT3Answers } from "../connectors/t3-questions.ts";
 import { buildWorkingToolSet, createWorkingTools, type WorkingContext } from "./working-tools.ts";
 import { AgyRuntime, type AgyRuntimeHost } from "./agy-runtime.ts";
 import { BotAgentsFileSync } from "./bot-agents-file.ts";
+import { LocalAgentRegistry } from "./local-agents.ts";
 import {
   BridgeMcpServer,
   type BridgeCallRecord,
@@ -265,6 +267,7 @@ export class DeepBotApp {
   private workingBridge: BridgeToolFactory[] = [];
   readonly bridgeMcp = new BridgeMcpServer();
   readonly agentsFiles = new BotAgentsFileSync();
+  readonly localAgents: LocalAgentRegistry;
   readonly agyRuntime: AgyRuntime;
   codemode!: Extension;
   codingTools!: Extension;
@@ -311,6 +314,7 @@ export class DeepBotApp {
   constructor(options: AppOptions) {
     this.options = options;
     this.mcp = new ManagedMcp(options.dataDir, this, this.connectorShutdown.signal, () => this.installConnectorTools());
+    this.localAgents = new LocalAgentRegistry(() => this.options.modelSettings?.runtimeEnv() ?? process.env);
     this.agyRuntime = new AgyRuntime(this.createAgyHost());
     this.pumpTask = defineTask<{}, { phase: "tick" }, null>({
       name: "deepbot.pump",
@@ -724,6 +728,11 @@ export class DeepBotApp {
       Object.assign(l.data, this.options.modelSettings?.view() ?? { modelConfigs: l.data.modelConfigs?.length ? l.data.modelConfigs : [fallback], defaultModelConfigId: l.data.defaultModelConfigId || "default" });
       for (const bot of l.data.bots) {
         const legacy = bot as Bot & { provider?: string; model?: string };
+        const migratedAgyModel = this.options.modelSettings?.migratedAntigravityConfigs.get(bot.modelConfigId);
+        if (migratedAgyModel !== undefined) {
+          bot.agentConfig ??= { agentId: "antigravity", model: migratedAgyModel };
+          bot.modelConfigId = l.data.defaultModelConfigId;
+        }
         if (!bot.modelConfigId) {
           bot.modelConfigId = legacy.provider && legacy.model && this.options.modelSettings
             ? await this.options.modelSettings.migrateLegacy(legacy.provider, legacy.model)
@@ -805,7 +814,15 @@ export class DeepBotApp {
       storage: sessionDatabasePath(this.options.dataDir),
       seq: watch.value.seq,
     });
+    this.localAgents.detect();
     this.publish(this.board ? await this.ledgerSnapshot() : watch.value as Ledger);
+    if (this.options.modelSettings && this.localAgents.statuses().some(a => a.supported && a.installed)) {
+      void this.localAgents.refresh(undefined, this.connectorShutdown.signal)
+        .then(async () => {
+          if (!this.closing) this.publish(await this.ledgerSnapshot());
+        })
+        .catch(() => {});
+    }
     watch.start(async (call) => {
       if (call.kind !== "value") return;
       for (const s of this.deltaSeqs) {
@@ -855,7 +872,7 @@ export class DeepBotApp {
     this.lastPublishedSeq = l.seq;
     this.emitAgentEvent({
       type: "snapshot",
-      snapshot: copy(l.data),
+      snapshot: { ...copy(l.data), localAgents: this.localAgents.statuses() },
       seq: l.seq,
     });
   }
@@ -1480,8 +1497,31 @@ export class DeepBotApp {
     return { provider, modelId: config.model };
   }
   frontAgent(bot: Bot, l: Ledger) {
+    const baseModel = this.resolveModel(bot, l);
+    let model = baseModel;
+    if (bot.thinkingLevel !== undefined) {
+      const baseProvider = this.options.models.getProvider(baseModel.provider);
+      if (baseProvider) {
+        const alias = `front:${bot.id}:${baseModel.provider}`;
+        const wantReasoning = bot.thinkingLevel !== "off";
+        const adjust = (m: Model<Api>): Model<Api> => {
+          const window = m.contextWindow || 128000;
+          this.compactionOverrides.set(`${alias}/${m.id}`, compactionForWindow(window));
+          const maxTokens =
+            m.api === "anthropic-messages" && wantReasoning && m.maxTokens <= 16384
+              ? Math.max(m.maxTokens, Math.min(64000, Math.floor(window / 2)))
+              : m.maxTokens;
+          return { ...m, provider: alias, maxTokens, reasoning: m.reasoning || wantReasoning };
+        };
+        for (const m of baseProvider.getModels()) adjust(m);
+        const models = () => baseProvider.getModels().map(adjust);
+        this.options.models.setProvider({ ...baseProvider, id: alias, getModels: models, getAllModels: models });
+        model = { provider: alias, modelId: baseModel.modelId };
+      }
+    }
     return {
-      model: this.resolveModel(bot, l),
+      model,
+      ...(bot.thinkingLevel !== undefined ? { thinkingLevel: bot.thinkingLevel } : {}),
       instructions: `${FRONT_INSTRUCTIONS}\n${CHAT_FILE_INSTRUCTIONS}\n你的名字是${bot.name}。你的 workspace：${bot.workspace}；公共文件夹：${this.sharedFolder()}。面向用户用事项标题，不要展示 workId、assignmentId、requestId 或内部工具编号。${bot.instructions}`,
       cwd: bot.workspace,
       extensions: [this.front, this.working, this.connectorTools, this.codemode],
@@ -1825,11 +1865,13 @@ export class DeepBotApp {
     const images = cmd.type === "message.send-images" ? cmd.images : cmd.type === "message.send-files" ? cmd.images : undefined;
     let savedImages: ChatImage[] | undefined;
     if (images) {
-      const model = this.resolveModel(preBot, pre);
-      if (this.options.modelSettings?.inputCapability(preBot.modelConfigId) === "unknown")
-        throw new Error("无法识别当前 Bot 模型的图片能力。如模型支持，请在「设置 → 模型」将输入能力设为「文本和图片」后重试");
-      if (!this.options.models.getModel(model.provider, model.modelId)?.input.includes("image"))
-        throw new Error("当前 Bot 的模型不支持图片输入，请切换支持图片的模型后重试");
+      if (!this.isLocalAgentBot(preBot)) {
+        const model = this.resolveModel(preBot, pre);
+        if (this.options.modelSettings?.inputCapability(preBot.modelConfigId) === "unknown")
+          throw new Error("无法识别当前 Bot 模型的图片能力。如模型支持，请在「设置 → 模型」将输入能力设为「文本和图片」后重试");
+        if (!this.options.models.getModel(model.provider, model.modelId)?.input.includes("image"))
+          throw new Error("当前 Bot 的模型不支持图片输入，请切换支持图片的模型后重试");
+      }
       savedImages = await saveChatImages(this.options.dataDir, images, this.imageProcessor);
     }
     let deltaCandidateSeq: number | undefined;
@@ -1862,7 +1904,7 @@ export class DeepBotApp {
         if (workId && !draft.data.works.some((w) => w.id === workId && w.threadId === cmd.threadId)) {
           throw new Error("事项不属于当前会话");
         }
-        if (images) {
+        if (images && !this.isLocalAgentBot(bot)) {
           const model = this.resolveModel(bot, draft);
           if (this.options.modelSettings?.inputCapability(bot.modelConfigId) === "unknown")
             throw new Error("无法识别当前 Bot 模型的图片能力。如模型支持，请在「设置 → 模型」将输入能力设为「文本和图片」后重试");
@@ -2131,6 +2173,59 @@ export class DeepBotApp {
       }).catch(() => { /* The ledger may already be closed during shutdown. */ });
       return { seq: (await this.ledgerSnapshot()).seq, events: captured };
     }
+    if (cmd.type === "agent.refresh" || cmd.type === "agent.test") {
+      const digest = fingerprint(cmd);
+      const previous = (await this.ledgerSnapshot()).requests[cmd.requestId];
+      if (previous && previous !== digest) throw new Error("requestId 已被其他内容使用");
+      let query = this.modelQueries.get(cmd.requestId);
+      if (query && query.digest !== digest) throw new Error("requestId 已被其他内容使用");
+      if (!query) {
+        const controller = new AbortController();
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(cmd.type === "agent.refresh" ? 20000 : 45000)]);
+        const result: Promise<EventPayload> = (async () => {
+          try {
+            if (cmd.type === "agent.refresh") {
+              const res = await this.localAgents.refresh(cmd.agentId, signal);
+              return {
+                type: "local-agent.result",
+                requestId: cmd.requestId,
+                agentId: cmd.agentId ?? "antigravity",
+                ok: res.ok,
+                message: res.message,
+                ...(res.models ? { models: res.models } : {}),
+              };
+            }
+            const res = await this.localAgents.test(cmd.agentId, cmd.model, signal);
+            return {
+              type: "local-agent.result",
+              requestId: cmd.requestId,
+              agentId: cmd.agentId,
+              ok: res.ok,
+              message: res.message,
+              ...(res.models ? { models: res.models } : {}),
+            };
+          } catch (error) {
+            return {
+              type: "local-agent.result",
+              requestId: cmd.requestId,
+              agentId: cmd.agentId ?? "antigravity",
+              ok: false,
+              message: errorMessage(error, "本机智能体操作失败"),
+            };
+          }
+        })();
+        query = { digest, result, controller };
+        this.modelQueries.set(cmd.requestId, query);
+      }
+      void query.result.then(async (event) => {
+        if (this.closing) return;
+        const latest = await this.ledgerSnapshot();
+        this.publish(latest);
+        this.emitAgentEvent({ ...event, seq: latest.seq });
+        this.emitAgentEvent({ type: "ack", requestId: cmd.requestId, seq: latest.seq });
+      }).catch(() => { /* The ledger may already be closed during shutdown. */ });
+      return { seq: (await this.ledgerSnapshot()).seq, events: captured };
+    }
     const digest = fingerprint(cmd);
     if (this.modelQueries.has(cmd.requestId)) throw new Error("requestId 已被其他内容使用");
     if (isChatSend(cmd)) {
@@ -2216,13 +2311,40 @@ export class DeepBotApp {
                   migratable: false,
                   ownershipStatus: "active" as const,
                 };
-          const { share: _shareProjection, ...editable } = cmd.bot;
+          const { share: _shareProjection, agentConfig: rawAgentConfig, thinkingLevel: rawThinkingLevel, ...editable } = cmd.bot;
           const b = this.defaultBot({ ...old, ...editable, ...ownershipFields }, l);
+          if (rawAgentConfig === null) {
+            delete b.agentConfig;
+          } else if (rawAgentConfig !== undefined) {
+            if (!LOCAL_AGENT_IDS.includes(rawAgentConfig.agentId)) throw new Error("本机智能体无效");
+            if (rawAgentConfig.agentId !== "antigravity") throw new Error("该本机智能体即将支持，暂不可选");
+            b.agentConfig = {
+              agentId: rawAgentConfig.agentId,
+              model: rawAgentConfig.model?.trim() || "default",
+            };
+          } else if (old?.agentConfig) {
+            b.agentConfig = copy(old.agentConfig);
+          } else {
+            delete b.agentConfig;
+          }
+          if (rawThinkingLevel === null) {
+            delete b.thinkingLevel;
+          } else if (rawThinkingLevel !== undefined) {
+            if (!THINKING_LEVELS.includes(rawThinkingLevel)) throw new Error("思考等级无效");
+            b.thinkingLevel = rawThinkingLevel;
+          } else if (old?.thinkingLevel !== undefined) {
+            b.thinkingLevel = old.thinkingLevel;
+          } else {
+            delete b.thinkingLevel;
+          }
           // Reject the retired per-Bot provider/model fields at the shared command boundary.
           if ("provider" in cmd.bot || "model" in cmd.bot) throw new Error("请从模型配置中选择 Bot 的模型");
           if ("cwd" in cmd.bot || "enabledExecutors" in cmd.bot) throw new Error("Bot 不再有单一工作目录，请改用关联文件夹");
           if (b.maxConcurrent !== undefined && (!Number.isSafeInteger(b.maxConcurrent) || b.maxConcurrent < 1))
             throw new Error("事项并发上限必须是正整数");
+          if (b.agentConfig && !l.data.modelConfigs.some(c => c.id === b.modelConfigId)) {
+            b.modelConfigId = l.data.defaultModelConfigId;
+          }
           this.resolveModel(b, l);
           if ([b.pinned, b.hidden].some((v) => v !== undefined && typeof v !== "boolean")) throw new Error("Bot 的置顶或隐藏状态无效");
           if (b.pinned && b.hidden) throw new Error("隐藏的 Bot 不能置顶");
@@ -2245,8 +2367,8 @@ export class DeepBotApp {
             return path;
           })))];
           mkdirSync(b.workspace, { recursive: true });
-          const wasAntigravity = old ? this.isAntigravityBot(old, l) : false;
-          const nowAntigravity = this.isAntigravityBot(b, l);
+          const wasAntigravity = old ? this.isAntigravityBot(old) : false;
+          const nowAntigravity = this.isAntigravityBot(b);
           if (nowAntigravity) {
             if (!wasAntigravity && cmd.bot.instructions === undefined) {
               b.instructions = this.agentsFiles.reconcile(b.workspace, b.instructions, true);
@@ -2254,7 +2376,10 @@ export class DeepBotApp {
               this.agentsFiles.writeFromBot(b.workspace, b.instructions, true);
             }
           }
-          if (old && old.modelConfigId !== b.modelConfigId) {
+          if (
+            old &&
+            (wasAntigravity !== nowAntigravity || old.agentConfig?.model !== b.agentConfig?.model)
+          ) {
             this.agyRuntime.dropBot(b.threadId);
           }
           await this.putBot(tx, l, b);
@@ -2472,9 +2597,6 @@ export class DeepBotApp {
     if (cmd.type === "bot.upsert" || cmd.type === "settings.update" || cmd.type.startsWith("model.")) {
       const l = await this.ledgerSnapshot();
       for (const b of l.data.bots) {
-        if (cmd.type.startsWith("model.") && this.isAntigravityBot(b, l) && this.isBotExecutableQuiet(b)) {
-          await this.reconcileBotAgentsBeforeTurn(b.id);
-        }
         await (
           await this.frontConversation(b.id)
         ).configure(this.frontAgent(b, l), ctx);
@@ -3481,6 +3603,8 @@ export class DeepBotApp {
       cwd: w.cwd,
       instructions: "",
       modelConfigId: bot.modelConfigId,
+      ...(bot.agentConfig ? { agentConfig: copy(bot.agentConfig) } : {}),
+      ...(bot.thinkingLevel !== undefined ? { thinkingLevel: bot.thinkingLevel } : {}),
       model: this.resolveModel(bot, l).modelId,
       provider: l.data.modelConfigs.find(c => c.id === bot.modelConfigId)!.provider,
       permissions: copy(l.data.settings.permissions),
@@ -4154,7 +4278,7 @@ export class DeepBotApp {
           (message?.images ?? []).map(image => readChatImage(this.options.dataDir, image).catch(() => null)),
         ),
       );
-      const isAgyBot = this.isAntigravityBot(bot, l);
+      const isAgyBot = this.isAntigravityBot(bot);
       const interrupted =
         input.id.startsWith("batch:") &&
         (isAgyBot
@@ -4246,8 +4370,8 @@ export class DeepBotApp {
           const text = `${interrupted ? "（你上一轮的回答被这批新消息打断，没有发给用户。把此前未答复的用户消息和本批放在一起理解：后一句可能取消、修正或补充前一句，也可能是另一件事，各自处理。）\n" : ""}当前时间：${new Date().toISOString()}\n本批事件：\n${currentInput.text}\n\n当前事项看板：${JSON.stringify(board)}${openAttentions.length ? `\n待答复提问：${JSON.stringify(openAttentions)}` : ""}${recentEnded.length ? `\n近期已结束事项：${JSON.stringify(recentEnded)}` : ""}`;
           const messageIds = [...currentInput.messageIds];
           const currentBot = l.data.bots.find((x) => x.id === bot.id) ?? bot;
-          const agyModelConfig = l.data.modelConfigs.find((c) => c.id === currentBot.modelConfigId && c.api === "antigravity-cli");
-          if (agyModelConfig) {
+          const agyModelId = this.antigravityModelForBot(currentBot);
+          if (agyModelId !== undefined) {
             agyDispatch = {
               botId: currentBot.id,
               threadId: thread.id,
@@ -4260,7 +4384,7 @@ export class DeepBotApp {
                   ...l.data.settings.connectedFolders,
                 ]),
               ],
-              modelId: agyModelConfig.model || "default",
+              modelId: agyModelId,
               requestId: input.id,
               userMessageIds: messageIds,
               dynamicState: renderFrontDynamicState(this, l, currentBot),
@@ -4637,7 +4761,7 @@ export class DeepBotApp {
     const l = await this.ledgerSnapshot();
     for (const t of l.data.threads) {
       const botForThread = l.data.bots.find((b) => b.threadId === t.id);
-      if (botForThread && this.isAntigravityBot(botForThread, l)) continue;
+      if (botForThread && this.isAntigravityBot(botForThread)) continue;
       const cid = Number(t.conversationId) as ConversationId;
       const conv = await this.harness.conversation(cid, ctx);
       if (!conv) continue;
@@ -5702,10 +5826,13 @@ export class DeepBotApp {
     return { provider: alias, modelId: brief.model };
   }
   async workerAgent(brief: Brief, executor: ExecutorSettings) {
+    const effective: ExecutorSettings = brief.thinkingLevel !== undefined
+      ? { ...executor, thinkingLevel: brief.thinkingLevel }
+      : executor;
     return {
-      model: this.executorModel(brief, executor),
-      thinkingLevel: executor.thinkingLevel,
-      instructions: `${WORKER_INSTRUCTIONS}${executor.projectInstructions ? await projectInstructions(this.options.dataDir, brief.cwd) : ""}`,
+      model: this.executorModel(brief, effective),
+      thinkingLevel: effective.thinkingLevel,
+      instructions: `${WORKER_INSTRUCTIONS}${effective.projectInstructions ? await projectInstructions(this.options.dataDir, brief.cwd) : ""}`,
       cwd: brief.cwd,
       // No turn cap: self works until the goal is met; the Bot can stop the work.
       maxTurns: null,
@@ -5716,19 +5843,23 @@ export class DeepBotApp {
   activeCliRequestId(conversationId: string): string | undefined {
     return this.agyRuntime.activeRequestId(conversationId);
   }
-  isAntigravityBot(bot: Pick<Bot, "modelConfigId">, l: Readonly<Ledger>): boolean {
-    return l.data.modelConfigs.some(c => c.id === bot.modelConfigId && c.api === "antigravity-cli");
+  isLocalAgentBot(bot: Pick<Bot, "agentConfig">): boolean {
+    return Boolean(bot.agentConfig);
   }
-  antigravityModelForBrief(brief: Readonly<Brief>, l: Readonly<Ledger>): string | undefined {
-    const cfg = brief.modelConfigId ? l.data.modelConfigs.find(c => c.id === brief.modelConfigId) : undefined;
-    if (cfg) return cfg.api === "antigravity-cli" ? (cfg.model || "default") : undefined;
-    return brief.provider === "antigravity" ? (brief.model || "default") : undefined;
+  isAntigravityBot(bot: Pick<Bot, "agentConfig">): boolean {
+    return bot.agentConfig?.agentId === "antigravity";
+  }
+  antigravityModelForBot(bot: Pick<Bot, "agentConfig">): string | undefined {
+    return bot.agentConfig?.agentId === "antigravity" ? (bot.agentConfig.model?.trim() || "default") : undefined;
+  }
+  antigravityModelForBrief(brief: Readonly<Brief>): string | undefined {
+    return brief.agentConfig?.agentId === "antigravity" ? (brief.agentConfig.model?.trim() || "default") : undefined;
   }
   private async reconcileAllBotsAgentsOnBoot(): Promise<void> {
     await this.mutateState((l) => {
       let dirty = false;
       for (const b of l.data.bots) {
-        if (!this.isBotExecutableQuiet(b) || !this.isAntigravityBot(b, l)) continue;
+        if (!this.isBotExecutableQuiet(b) || !this.isAntigravityBot(b)) continue;
         const nextInstructions = this.agentsFiles.reconcile(
           b.workspace,
           b.instructions,
@@ -5745,7 +5876,7 @@ export class DeepBotApp {
   private async reconcileBotAgentsBeforeTurn(botId: string): Promise<void> {
     await this.mutateState((l) => {
       const b = l.data.bots.find(item => item.id === botId);
-      if (!b || !this.isBotExecutableQuiet(b) || !this.isAntigravityBot(b, l)) return;
+      if (!b || !this.isBotExecutableQuiet(b) || !this.isAntigravityBot(b)) return;
       const nextInstructions = this.agentsFiles.reconcile(
         b.workspace,
         b.instructions,
@@ -5762,7 +5893,7 @@ export class DeepBotApp {
       .filter(b => this.isBotExecutableQuiet(b))
       .map(b => ({
         workspace: b.workspace,
-        watch: this.isAntigravityBot(b, l),
+        watch: this.isAntigravityBot(b),
       }));
     this.agentsFiles.syncWatchers(targets, (workspace, content) => {
       if (this.closing) return;
@@ -5772,7 +5903,7 @@ export class DeepBotApp {
           if (
             !targetBot ||
             !this.isBotExecutableQuiet(targetBot) ||
-            !this.isAntigravityBot(targetBot, draft) ||
+            !this.isAntigravityBot(targetBot) ||
             targetBot.instructions === content
           ) {
             return undefined;
@@ -5790,8 +5921,8 @@ export class DeepBotApp {
     const l = await this.ledgerSnapshot();
     const b = l.data.bots.find(item => item.id === botId);
     if (!b || !this.isBotExecutableQuiet(b)) return;
-    const cfg = l.data.modelConfigs.find(c => c.id === b.modelConfigId && c.api === "antigravity-cli");
-    if (!cfg) return;
+    const modelId = this.antigravityModelForBot(b);
+    if (modelId === undefined) return;
     const thread = l.data.threads.find(t => t.id === b.threadId);
     if (!thread) return;
     await this.reconcileBotAgentsBeforeTurn(b.id);
@@ -5803,7 +5934,7 @@ export class DeepBotApp {
       additionalDirectories: [
         ...new Set([this.sharedFolder(), ...b.folders, ...l.data.settings.connectedFolders]),
       ],
-      modelId: cfg.model || "default",
+      modelId,
     });
   }
   private connectorBridgeTools(conversationId: string): BridgeToolDefinition[] {

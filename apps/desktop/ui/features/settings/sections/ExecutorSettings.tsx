@@ -1,17 +1,10 @@
 import { ListRow, SelectField, Switch } from "../../../components";
 import { setExecutor } from "../../../state/preferences";
+import { thinkingLevels } from "../../../state/local-agents";
 import { runtime } from "../../../state/runtime";
 import type { ExecutorSettings as Executor } from "../../../../../../packages/agent/src/protocol";
 
-export const thinkingLevels: { value: Executor["thinkingLevel"]; title: string }[] = [
-  { value: "off", title: "关闭" },
-  { value: "minimal", title: "最低" },
-  { value: "low", title: "低" },
-  { value: "medium", title: "中" },
-  { value: "high", title: "高" },
-  { value: "xhigh", title: "很高" },
-  { value: "max", title: "最高" },
-];
+export { thinkingLevels };
 export const contextWindows = [
   { value: "0", title: "跟随模型" },
   { value: "128000", title: "128K" },

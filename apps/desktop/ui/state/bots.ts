@@ -289,7 +289,15 @@ export function supervisorCandidates(list: readonly RuntimeBot[], supervisorId: 
     .flatMap((bot) => bot.memberBotIds ?? []));
   return list.filter((bot) => bot.id !== supervisorId && bot.supervisor !== true && !assignedElsewhere.has(bot.id));
 }
-export function createBot(input: { name: string; shape: AvatarShapeId; color: string; instructions?: string; modelConfigId?: string }) {
+export function createBot(input: {
+  name: string;
+  shape: AvatarShapeId;
+  color: string;
+  instructions?: string;
+  modelConfigId?: string;
+  agentConfig?: import("../../../../packages/agent/src/protocol").BotAgentConfig | null;
+  thinkingLevel?: import("../../../../packages/agent/src/protocol").ExecutorSettings["thinkingLevel"] | null;
+}) {
   const id = `bot-${requestId()}`;
   command({ type: "bot.upsert", bot: { ...input, id } });
   currentBotId.set(id);

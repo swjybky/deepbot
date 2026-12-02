@@ -1,0 +1,54 @@
+{
+  "feature": "bot-configuration",
+  "description": "在 Bot 信息面板的「配置」里改人设与工作要求，关闭重开后仍是新值",
+  "steps": [
+    {
+      "wait": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-info-tab-configuration"
+    },
+    {
+      "wait": "id:bot-config-instructions"
+    },
+    {
+      "clear": "id:bot-config-instructions"
+    },
+    {
+      "type": [
+        "id:bot-config-instructions",
+        "回答要简短 {{token}}"
+      ]
+    },
+    {
+      "submit": "id:bot-config-instructions"
+    },
+    {
+      "pause": 500
+    },
+    {
+      "press": "id:bot-pill"
+    },
+    {
+      "gone": "id:bot-config-instructions"
+    },
+    {
+      "press": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-info-tab-configuration"
+    },
+    {
+      "value": [
+        "id:bot-config-instructions",
+        "回答要简短 {{token}}"
+      ]
+    },
+    {
+      "screenshot": "instructions-saved"
+    }
+  ]
+}

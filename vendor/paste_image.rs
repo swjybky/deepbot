@@ -358,7 +358,7 @@ fn decode_html_data_image(src: &str) -> Option<Vec<u8>> {
 }
 
 /// Returns `true` when `text` is empty or consists solely of filenames, paths, or `file:` URIs
-/// corresponding to the resolved image files (`paths` / `uris`).
+/// corresponding to the pasted files (`paths` / `uris`).
 pub(super) fn is_file_metadata_text(text: &str, paths: &[PathBuf], uris: &[String]) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {

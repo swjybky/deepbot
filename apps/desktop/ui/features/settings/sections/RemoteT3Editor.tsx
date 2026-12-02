@@ -77,10 +77,12 @@ export function RemoteT3Editor(props: { connector?: ConnectorStatus | undefined;
           HTTP 会明文传输派活凭据，请仅在可信网络使用。审批连接需使用 HTTPS 或本机回环地址。
         </Text> : null}
         <View class="flex-row justify-end gap-2">
-          {props.connector && !props.connector.available
-            ? <Button size="sm" label="重连" disabled={pending() || !canSend()} onPress={() => connect(true)} testID="remote-t3-reconnect" /> : null}
-          {props.connector?.remoteT3?.enabled
-            ? <Button size="sm" label="断开" disabled={pending() || !canSend()} onPress={() => connect(false)} testID="remote-t3-disconnect" /> : null}
+          <If when={!!props.connector && !props.connector.available}>
+            <Button size="sm" label="重连" disabled={pending() || !canSend()} onPress={() => connect(true)} testID="remote-t3-reconnect" />
+          </If>
+          <If when={!!props.connector?.remoteT3?.enabled}>
+            <Button size="sm" label="断开" disabled={pending() || !canSend()} onPress={() => connect(false)} testID="remote-t3-disconnect" />
+          </If>
           <Button size="sm" label="取消" disabled={pending()} onPress={() => { dismissFeedback(request()); props.onClose(); }} testID="remote-t3-cancel" />
           <Button size="sm" variant="primary" disabled={!canSave()} onPress={save} testID="remote-t3-save"
             label={pending() ? "处理中" : props.connector ? "保存并连接" : "添加并连接"} />

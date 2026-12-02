@@ -20,7 +20,7 @@ fn native(registry: &mut Registry) {
     registry.module::<ChatFiles>();
 }
 
-/// Native chooser for ordinary chat attachments.
+/// Native file selection and paste for ordinary chat attachments.
 #[module]
 pub struct ChatFiles;
 
@@ -29,6 +29,15 @@ impl ChatFiles {
     /// Select regular files and return their original bytes, encoded for the sidecar.
     pub async fn pick(limit: u32, byte_limit: u32) -> Result<Vec<chat_file_picker::PickedFile>, String> {
         chat_file_picker::pick(limit, byte_limit).await
+    }
+
+    /// Read the file URLs reported by the input's system paste event.
+    pub async fn read_pasted(
+        uris: Vec<String>,
+        limit: u32,
+        byte_limit: u32,
+    ) -> Result<Vec<chat_file_picker::PickedFile>, String> {
+        chat_file_picker::read_pasted(uris, limit, byte_limit).await
     }
 }
 

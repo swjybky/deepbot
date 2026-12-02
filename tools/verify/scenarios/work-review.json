@@ -1,0 +1,73 @@
+{
+  "feature": "work",
+  "order": 60,
+  "description": "开事项→后台分身完成进入待验收→Bot 用 work_review 验收→事项进「已结束」，打开详情",
+  "steps": [
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_start {\"reply\": \"已开事项 {{token}}\", \"title\": \"验收事项{{token}}\", \"goal\": \"整理清单{{token}}\", \"criteria\": [\"清单存在\"], \"assignee\": \"self\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:已开事项 {{token}}"
+    },
+    {
+      "waitText": "目标：整理清单{{token}}"
+    },
+    {
+      "screenshot": "self-reported"
+    },
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_review {\"workId\": \"$WORK_ID(验收事项{{token}})\", \"accepted\": true, \"checks\": [\"清单存在\"], \"reply\": \"已交付 {{token}}\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:已交付 {{token}}"
+    },
+    {
+      "screenshot": "reviewed"
+    },
+    {
+      "press": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-info-tab-activity"
+    },
+    {
+      "press": "id:works-ended-toggle"
+    },
+    {
+      "wait": "id:works-ended"
+    },
+    {
+      "wait": "id:works-ended >> text:验收事项{{token}}"
+    },
+    {
+      "screenshot": "ended-list"
+    },
+    {
+      "press": "id:works-ended >> text:验收事项{{token}}"
+    },
+    {
+      "wait": "id:work-detail-dialog"
+    },
+    {
+      "screenshot": "detail"
+    }
+  ]
+}

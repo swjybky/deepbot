@@ -6,26 +6,32 @@ import { ComputerSettings } from "./sections/ComputerSettings";
 import { GeneralSettings } from "./sections/GeneralSettings";
 import { PermissionSettings } from "./sections/PermissionSettings";
 import { ModelSettings } from "./sections/ModelSettings";
-import { ConnectionSettings } from "./sections/ConnectorSettings";
+import { AgentSettings } from "./sections/AgentSettings";
+import { ExecutorPage } from "./sections/ExecutorPage";
+import { ToolSettings } from "./sections/ToolSettings";
+import { createConnectorDeleteAction, type ConnectorDeleteAction } from "./sections/connector-delete";
 
 const sections = [
   { id: "general", label: "通用", icon: "settings", render: () => <GeneralSettings /> },
-  { id: "models", label: "模型", icon: "settings", render: () => <ModelSettings /> },
-  { id: "connections", label: "连接", icon: "plug", render: () => <ConnectionSettings /> },
+  { id: "models", label: "模型", icon: "model", render: () => <ModelSettings /> },
+  { id: "agents", label: "智能体", icon: "terminal", render: () => <AgentSettings /> },
+  { id: "executors", label: "执行器", icon: "play", render: (deleteAction: ConnectorDeleteAction) => <ExecutorPage deleteAction={deleteAction} /> },
+  { id: "tools", label: "工具", icon: "plug", render: (deleteAction: ConnectorDeleteAction) => <ToolSettings deleteAction={deleteAction} /> },
   { id: "computer", label: "电脑", icon: "monitor", render: () => <ComputerSettings /> },
   { id: "permissions", label: "权限", icon: "shield", render: () => <PermissionSettings /> },
-] as const satisfies readonly { id: SettingsSection; label: string; icon: IconName; render: () => JSX.Element }[];
+] as const satisfies readonly { id: SettingsSection; label: string; icon: IconName; render: (deleteAction: ConnectorDeleteAction) => JSX.Element }[];
 
 /** 我的设置: a 920×660 modal with its categories on the left and the chosen one on the right. */
 export function SettingsDialog() {
   const current = () => sections.find((s) => s.id === settingsSection()) ?? sections[0];
+  const deleteAction = createConnectorDeleteAction();
   return (
     <Modal open={modal() === "settings"} onClose={closeModal} width={920} height={660} row testID="settings">
       <View class="w-[210px] border-r border-divider px-3 py-4">
         <NavList>
           {sections.map((s) => (
             <NavItem
-              label={s.label}
+              label={s.id === "computer" ? "连接" : s.label}
               icon={s.icon}
               selected={settingsSection() === s.id}
               onPress={() => settingsSection.set(s.id)}
@@ -38,7 +44,7 @@ export function SettingsDialog() {
         <Text role="header" class="mb-6 text-heading font-semibold text-foreground">
           {current().label}
         </Text>
-        <View class="gap-2.5">{current().render()}</View>
+        <View class="gap-2.5">{current().render(deleteAction)}</View>
       </Scroll>
       <ModalCloseButton onClose={closeModal} label="关闭设置" />
     </Modal>

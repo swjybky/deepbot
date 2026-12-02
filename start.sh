@@ -3,7 +3,7 @@
 #
 #   ./start.sh            本机后端（Linux: GTK 4 / macOS: AppKit / Windows: Win32）
 #
-# 其它参数原样传给 `nsh run`。验证改动用 skills/verify/SKILL.md 的验证 CLI。
+# 其它参数原样传给 `nsh run`。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

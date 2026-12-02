@@ -496,7 +496,7 @@ impl Ctx {
     /// A paste into the editor: reports what `pasteboard` holds
     /// (`onPaste`) if the app listens; whether the editor then pastes its
     /// text itself (`pasteBehavior`, suppressed when the clipboard text is
-    /// only filename/path metadata for pasted image files). The pasteboard
+    /// only filename/path metadata for pasted files). The pasteboard
     /// is read only here, on the user's paste.
     fn pasting(&self, pasteboard: &NSPasteboard) -> bool {
         let Some((surface, view, input)) = self.get() else {

@@ -1,0 +1,126 @@
+{
+  "feature": "sidebar",
+  "description": "侧栏右键菜单：重命名、从侧边栏隐藏再显示、置顶、删除（含系统确认框）",
+  "steps": [
+    {
+      "press": "id:sidebar-create"
+    },
+    {
+      "wait": "id:create-bot-name"
+    },
+    {
+      "type": [
+        "id:create-bot-name",
+        "菜单{{token}}"
+      ]
+    },
+    {
+      "press": "id:create-bot-submit"
+    },
+    {
+      "gone": "id:create-bot-name"
+    },
+    {
+      "wait": "id:sidebar-column >> text:菜单{{token}}"
+    },
+    {
+      "rightClick": "id:sidebar-column >> text:菜单{{token}}"
+    },
+    {
+      "chooseMenuItem": "重命名 Bot"
+    },
+    {
+      "wait": "id:rename-bot-name"
+    },
+    {
+      "value": [
+        "id:rename-bot-name",
+        "菜单{{token}}"
+      ]
+    },
+    {
+      "clear": "id:rename-bot-name"
+    },
+    {
+      "type": [
+        "id:rename-bot-name",
+        "改名{{token}}"
+      ]
+    },
+    {
+      "screenshot": "rename-dialog"
+    },
+    {
+      "press": "id:rename-bot-submit"
+    },
+    {
+      "gone": "id:rename-bot-name"
+    },
+    {
+      "wait": "id:sidebar-column >> text:改名{{token}}"
+    },
+    {
+      "rightClick": "id:sidebar-column >> text:改名{{token}}"
+    },
+    {
+      "chooseMenuItem": "从侧边栏隐藏"
+    },
+    {
+      "gone": "id:sidebar-column >> text:改名{{token}}"
+    },
+    {
+      "wait": "id:sidebar-hidden-toggle"
+    },
+    {
+      "screenshot": "hidden"
+    },
+    {
+      "press": "id:sidebar-hidden-toggle"
+    },
+    {
+      "wait": "id:sidebar-column >> text:改名{{token}}"
+    },
+    {
+      "rightClick": "id:sidebar-column >> text:改名{{token}}"
+    },
+    {
+      "chooseMenuItem": "在侧边栏显示"
+    },
+    {
+      "gone": "id:sidebar-hidden-toggle"
+    },
+    {
+      "wait": "id:sidebar-column >> text:改名{{token}}"
+    },
+    {
+      "rightClick": "id:sidebar-column >> text:改名{{token}}"
+    },
+    {
+      "chooseMenuItem": "置顶"
+    },
+    {
+      "pause": 500
+    },
+    {
+      "screenshot": "pinned"
+    },
+    {
+      "answerDialog": [
+        "删除 Bot",
+        "删除"
+      ]
+    },
+    {
+      "rightClick": "id:sidebar-column >> text:改名{{token}}"
+    },
+    {
+      "chooseMenuItem": "删除"
+    },
+    {
+      "gone": "id:sidebar-column >> text:改名{{token}}"
+    },
+    {
+      "screenshot": "deleted"
+    }
+  ]
+}

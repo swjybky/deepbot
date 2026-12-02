@@ -1,8 +1,10 @@
 import { computed, Scroll, signal, token, View, type ViewProps } from "nsh";
-import { avatarHover, BotAvatar, Button, Group, ListRow, SelectField, Modal, ModalBody, ModalFooter, ModalHeader, Pressable, SegmentedTabs, TextField } from "../../components";
+import type { BotAgentConfig, ExecutorSettings } from "../../../../../packages/agent/src/protocol";
+import { avatarHover, BotAvatar, BotModelSelector, Button, Modal, ModalBody, ModalFooter, ModalHeader, Pressable, SegmentedTabs, TextField } from "../../components";
 import { runtime } from "../../state/runtime";
 import { createBot } from "../../state/bots";
 import { dismissFeedback } from "../../state/feedback";
+import { ensureLocalAgentModelsLoaded } from "../../state/local-agents";
 import { closeModal, modal, openBot } from "../../state/ui";
 import { avatarShapes, botColors, type AvatarShapeId } from "../../theme/avatar";
 import { ImportBot } from "./ImportBot";
@@ -18,20 +20,31 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
   const open = computed(() => modal() === "createBot");
   const name = signal("");
   const modelConfigId = signal("");
+  const agentConfig = signal<BotAgentConfig | undefined>(undefined);
+  const thinkingLevel = signal<ExecutorSettings["thinkingLevel"] | undefined>(undefined);
   const selectedModel = () => modelConfigId() || runtime().defaultModelConfigId;
   const shape = signal<AvatarShapeId>("jelly");
   const color = signal<string>(botColors[2].hex);
-  const canCreate = () => name().trim().length > 0 && runtime().modelConfigs.some(c => c.id === selectedModel());
+  const canCreate = () => name().trim().length > 0 && (Boolean(agentConfig()) || runtime().modelConfigs.some(c => c.id === selectedModel()));
 
   const close = () => {
     closeModal();
     tab.set("create");
     name.set("");
     modelConfigId.set("");
+    agentConfig.set(undefined);
+    thinkingLevel.set(undefined);
   };
   const submit = () => {
     if (!canCreate()) return;
-    createBot({ name: name().trim(), shape: shape(), color: color(), modelConfigId: selectedModel() });
+    createBot({
+      name: name().trim(),
+      shape: shape(),
+      color: color(),
+      modelConfigId: selectedModel(),
+      ...(agentConfig() ? { agentConfig: agentConfig()! } : {}),
+      ...(thinkingLevel() !== undefined ? { thinkingLevel: thinkingLevel()! } : {}),
+    });
     close();
   };
 
@@ -101,7 +114,26 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
             ))}
           </View>
         </View>
-        <Group><ListRow title="模型配置" trailing={<SelectField accessibilityLabel="新 Bot 模型配置" value={selectedModel()} options={runtime().modelConfigs.map(c => ({ value: c.id, title: c.name + (c.id === runtime().defaultModelConfigId ? "（默认）" : "") }))} onChange={(id) => modelConfigId.set(id)} testID="create-bot-model" />} /></Group>
+        <BotModelSelector
+          layout="group"
+          testIdPrefix="create-bot"
+          modelConfigId={selectedModel()}
+          defaultModelConfigId={runtime().defaultModelConfigId}
+          modelConfigs={runtime().modelConfigs}
+          localAgents={runtime().localAgents ?? []}
+          agentConfig={agentConfig()}
+          thinkingLevel={thinkingLevel()}
+          showDefaultModelTag
+          modelAccessibilityLabel="新 Bot 模型配置"
+          onAutoRefresh={ensureLocalAgentModelsLoaded}
+          onChange={(patch) => {
+            if (patch.modelConfigId !== undefined) modelConfigId.set(patch.modelConfigId);
+            if (patch.agentConfig === null) agentConfig.set(undefined);
+            else if (patch.agentConfig !== undefined) agentConfig.set(patch.agentConfig);
+            if (patch.thinkingLevel === null) thinkingLevel.set(undefined);
+            else if (patch.thinkingLevel !== undefined) thinkingLevel.set(patch.thinkingLevel);
+          }}
+        />
       </ModalBody>
       </Scroll>
       <ModalFooter>

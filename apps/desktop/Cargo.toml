@@ -11,6 +11,7 @@ nsh-core = "0.4.0"
 nsh-base = "0.4.0"
 async-channel = "2"
 base64 = "0.22"
+url = "2.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk4 = { version = "0.11", features = ["v4_14"] }

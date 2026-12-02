@@ -14,6 +14,8 @@ import { createConfiguredModelRuntime } from "../src/runtime/model-config.ts";
 const fixtureCli = resolve(dirname(fileURLToPath(import.meta.url)), "./fixtures/agy-cli.mjs");
 chmodSync(fixtureCli, 0o755);
 
+const PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 async function eventually(check: () => unknown | Promise<unknown>, label: string, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
@@ -29,21 +31,29 @@ async function eventually(check: () => unknown | Promise<unknown>, label: string
   throw new Error(`Timeout waiting for ${label}${lastError ? `: ${String(lastError)}` : ""}`);
 }
 
-async function openAgyTestApp(extraEnv: Record<string, string> = {}) {
+async function openAgyTestApp(options: {
+  extraEnv?: Record<string, string>;
+  assignAntigravity?: { model: string } | false;
+  seedModelsJson?: object;
+} = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), "deepbot-agy-test-"));
   const stateFile = join(dataDir, "mock-agy-state.json");
+  const modelsPath = join(dataDir, "models.json");
+  if (options.seedModelsJson) {
+    writeFileSync(modelsPath, JSON.stringify(options.seedModelsJson), "utf8");
+  }
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     DEEPBOT_DATA_DIR: dataDir,
-    DEEPBOT_PROVIDER: "antigravity",
-    DEEPBOT_MODEL: "gemini-4-carbon-high",
-    DEEPBOT_API: "antigravity-cli",
+    DEEPBOT_PROVIDER: "openai",
+    DEEPBOT_MODEL: "gpt-text-only-alias",
+    DEEPBOT_API: "openai-responses",
     DEEPBOT_AGY_COMMAND: fixtureCli,
     DEEPBOT_AGY_MOCK_STATE: stateFile,
-    ...extraEnv,
+    ...(options.extraEnv ?? {}),
   };
   const configured = await createConfiguredModelRuntime({
-    path: join(dataDir, "models.json"),
+    path: modelsPath,
     env,
     loadDotEnv: false,
   });
@@ -59,8 +69,20 @@ async function openAgyTestApp(extraEnv: Record<string, string> = {}) {
     tickMs: 25,
     emit: ev => { events.push(ev); },
   });
+  if (options.assignAntigravity !== false) {
+    await app.command({
+      type: "bot.upsert",
+      requestId: "assign-agy",
+      bot: {
+        id: "xiaocai",
+        name: "小菜",
+        agentConfig: { agentId: "antigravity", model: options.assignAntigravity?.model ?? "gemini-4-carbon-high" },
+      },
+    });
+  }
   return {
     dataDir,
+    modelsPath,
     stateFile,
     events,
     app,
@@ -76,57 +98,86 @@ async function openAgyTestApp(extraEnv: Record<string, string> = {}) {
   };
 }
 
-test("antigravity model.list and model.test inspect local agy CLI without mutating saved models", async () => {
-  const ctx = await openAgyTestApp();
+test("localAgents auto-detects agy, loads model catalog via agent.refresh, tests connection via agent.test, and migrates legacy antigravity-cli models.json", async () => {
+  const ctx = await openAgyTestApp({ assignAntigravity: false });
   try {
-    const signal = AbortSignal.timeout(10_000);
-    const listed = await ctx.modelSettings.inspect(
-      "model.list",
-      { id: "draft-agy", provider: "antigravity", api: "antigravity-cli", model: "default" },
-      undefined,
-      signal,
+    // Snapshot exposes auto-detected localAgents separate from API modelConfigs
+    const snap = ctx.events.find(ev => ev.type === "snapshot");
+    assert.ok(snap && snap.type === "snapshot");
+    assert.ok(!snap.snapshot.modelConfigs.some(c => c.api === "antigravity-cli"), "API modelConfigs contain no CLI agent");
+    const agy = snap.snapshot.localAgents?.find(a => a.id === "antigravity");
+    assert.ok(agy && agy.supported && agy.installed && agy.commandPath === fixtureCli);
+
+    // agent.refresh loads models and emits local-agent.result + updated snapshot
+    await ctx.app.command({ type: "agent.refresh", requestId: "refresh-agy", agentId: "antigravity" });
+    await eventually(
+      () => ctx.events.some(ev => ev.type === "local-agent.result" && ev.requestId === "refresh-agy"),
+      "agent.refresh emits local-agent.result",
     );
-    assert.equal(listed.ok, true);
-    assert.deepEqual(listed.models, [
+    const refreshEv = ctx.events.find(ev => ev.type === "local-agent.result" && ev.requestId === "refresh-agy");
+    assert.ok(refreshEv && refreshEv.type === "local-agent.result" && refreshEv.ok);
+    assert.deepEqual(refreshEv.models, [
       "default",
       "gemini-4-carbon-high",
       "claude-sonnet-5-5-high",
       "claude-opus-5-5-high",
     ]);
 
-    const tested = await ctx.modelSettings.inspect(
-      "model.test",
-      { id: "draft-agy", provider: "antigravity", api: "antigravity-cli", model: "claude-sonnet-5-5-high" },
-      undefined,
-      signal,
+    // agent.test verifies connection
+    await ctx.app.command({ type: "agent.test", requestId: "test-agy", agentId: "antigravity", model: "claude-sonnet-5-5-high" });
+    await eventually(
+      () => ctx.events.some(ev => ev.type === "local-agent.result" && ev.requestId === "test-agy"),
+      "agent.test emits local-agent.result",
     );
-    assert.equal(tested.ok, true);
-    assert.match(tested.message, /反重力/);
+    const testEv = ctx.events.find(ev => ev.type === "local-agent.result" && ev.requestId === "test-agy");
+    assert.ok(testEv && testEv.type === "local-agent.result" && testEv.ok);
+    assert.match(testEv.message, /反重力/);
   } finally {
     await ctx.cleanup();
   }
 
-  const unauth = await openAgyTestApp({ DEEPBOT_AGY_MOCK_AUTH: "unauthenticated" });
+  // Unauthenticated agy reports clear Chinese error
+  const unauth = await openAgyTestApp({ extraEnv: { DEEPBOT_AGY_MOCK_AUTH: "unauthenticated" }, assignAntigravity: false });
   try {
-    await assert.rejects(
-      unauth.modelSettings.inspect(
-        "model.test",
-        { id: "draft-unauth", provider: "antigravity", api: "antigravity-cli", model: "default" },
-        undefined,
-        AbortSignal.timeout(10_000),
-      ),
-      /尚未登录/,
+    await unauth.app.command({ type: "agent.test", requestId: "test-unauth", agentId: "antigravity" });
+    await eventually(
+      () => unauth.events.some(ev => ev.type === "local-agent.result" && ev.requestId === "test-unauth"),
+      "unauthenticated agent.test emits failure",
     );
+    const ev = unauth.events.find(e => e.type === "local-agent.result" && e.requestId === "test-unauth");
+    assert.ok(ev && ev.type === "local-agent.result" && !ev.ok);
+    assert.match(ev.message, /尚未登录/);
   } finally {
     await unauth.cleanup();
   }
+
+  // Legacy models.json with antigravity-cli migrates cleanly without crashing
+  const legacy = await openAgyTestApp({
+    assignAntigravity: false,
+    seedModelsJson: {
+      version: 1,
+      configs: [
+        { id: "default", name: "反重力旧配置", provider: "antigravity", model: "claude-opus-5-5-high", api: "antigravity-cli", baseUrl: "", apiKeyEnv: "", useCodexAuth: false },
+      ],
+      defaultId: "default",
+      requests: {},
+    },
+  });
+  try {
+    const view = legacy.modelSettings.view();
+    assert.ok(view.modelConfigs.length >= 1 && view.modelConfigs.every(c => c.api !== "antigravity-cli"));
+    assert.equal(legacy.modelSettings.migratedAntigravityConfigs.get("default"), "claude-opus-5-5-high");
+  } finally {
+    await legacy.cleanup();
+  }
 });
 
-test("antigravity Bot syncs AGENTS.md bidirectionally and runs foreground chat + Bridge MCP tools in its workspace", async () => {
+test("antigravity Bot syncs AGENTS.md bidirectionally, accepts images unconditionally, runs foreground chat + Bridge MCP tools, and switches cleanly to custom model + thinkingLevel", async () => {
   const ctx = await openAgyTestApp();
   try {
     const snap0 = (await ctx.app.ledger()).data;
     const bot0 = snap0.bots.find(b => b.id === "xiaocai")!;
+    assert.deepEqual(bot0.agentConfig, { agentId: "antigravity", model: "gemini-4-carbon-high" });
     const agentsFile = join(bot0.workspace, "AGENTS.md");
     const claudeFile = join(bot0.workspace, "CLAUDE.md");
     assert.equal(existsSync(agentsFile), true, "AGENTS.md is created in Bot workspace");
@@ -159,14 +210,28 @@ test("antigravity Bot syncs AGENTS.md bidirectionally and runs foreground chat +
         (await ctx.app.ledger()).data.messages.some(
           m => m.author.kind === "bot" && m.text.includes("反重力前台回复[gemini-4-carbon-high|人设:手改人设：代号星尘]"),
         ),
-      "foreground agy replies using selected model and workspace AGENTS.md",
+      "foreground agy replies using selected agentConfig model and workspace AGENTS.md",
     );
 
     const mock = ctx.readMockState();
     assert.equal(mock.calls[0]?.cwd, bot0.workspace, "foreground agy runs inside Bot workspace");
     assert.equal(mock.calls[0]?.hasMcp, true, "foreground agy receives scoped DeepBot Bridge MCP");
 
-    // 3. Foreground Bridge MCP tool call (memory_set + pass -> turn receipt)
+    // 3. Local CLI agent natively accepts images even though fallback custom API model has unknown image capability
+    await ctx.app.command({
+      type: "message.send-images",
+      requestId: "chat-img",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "看这张图",
+      images: [{ name: "pixel.png", data: PIXEL_PNG }],
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).data.messages.some(m => m.requestId === "chat-img" && m.images?.length === 1),
+      "local CLI agent accepts image messages without model capability toggles",
+    );
+
+    // 4. Foreground Bridge MCP tool call (memory_set + pass -> turn receipt)
     await ctx.app.command({
       type: "message.send",
       requestId: "chat-mem",
@@ -183,7 +248,7 @@ test("antigravity Bot syncs AGENTS.md bidirectionally and runs foreground chat +
       "turn receipt posts confirmation after memory_set + pass",
     );
 
-    // 4. Foreground read-only permission gate blocks direct file writes
+    // 5. Foreground read-only permission gate blocks direct file writes
     await ctx.app.command({
       type: "message.send",
       requestId: "chat-try-write",
@@ -195,12 +260,22 @@ test("antigravity Bot syncs AGENTS.md bidirectionally and runs foreground chat +
       async () => (await ctx.app.ledger()).data.messages.some(m => m.author.kind === "bot" && m.text.includes("前台写文件已被权限闸拦截")),
       "foreground permission gate denies write_to_file",
     );
+
+    // 6. Switching back to custom model clears agentConfig and stores per-Bot thinkingLevel
+    await ctx.app.command({
+      type: "bot.upsert",
+      requestId: "switch-custom",
+      bot: { id: "xiaocai", name: "小菜", agentConfig: null, thinkingLevel: "high" },
+    });
+    const afterSwitch = (await ctx.app.ledger()).data.bots.find(b => b.id === "xiaocai")!;
+    assert.equal(afterSwitch.agentConfig, undefined);
+    assert.equal(afterSwitch.thinkingLevel, "high");
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("antigravity foreground and self share the same modelConfig, deliver artifacts, reuse session on reopen, enforce path boundaries, and support cancel", async () => {
+test("antigravity foreground and self share the same agentConfig, deliver artifacts, reuse session on reopen, enforce path boundaries, and support cancel", async () => {
   const ctx = await openAgyTestApp();
   try {
     await ctx.app.command({
@@ -224,6 +299,7 @@ test("antigravity foreground and self share the same modelConfig, deliver artifa
     const snap1 = (await ctx.app.ledger()).data;
     const work = snap1.works[0]!;
     const firstAssignment = snap1.assignments.find(a => a.workId === work.id)!;
+    assert.deepEqual(firstAssignment.brief.agentConfig, { agentId: "antigravity", model: "gemini-4-carbon-high" });
     assert.ok(firstAssignment.sessionRef?.conversationId?.startsWith("agy:"), "self uses agy session");
     assert.equal(snap1.artifacts.length, 1);
     assert.ok(snap1.artifacts[0]?.path?.endsWith("report.txt"));

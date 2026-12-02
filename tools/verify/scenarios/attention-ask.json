@@ -1,0 +1,36 @@
+{
+  "feature": "attention",
+  "description": "Bot 用 ask 发提问卡片，用户点选项作答",
+  "steps": [
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL ask {\"question\": \"选哪个 {{token}}\", \"options\": [\"甲{{token}}\", \"乙{{token}}\", \"丙{{token}}\"]}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "label:乙{{token}}"
+    },
+    {
+      "screenshot": "ask-card"
+    },
+    {
+      "press": "label:乙{{token}}"
+    },
+    {
+      "wait": "text:乙{{token}}"
+    },
+    {
+      "pause": 800
+    },
+    {
+      "screenshot": "answered"
+    }
+  ]
+}

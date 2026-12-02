@@ -47,20 +47,20 @@ export function McpEditor(props: { connector: ConnectorStatus | undefined; onClo
   effect(() => {
     const id = request();
     if (id && requestStatus(id)?.status === "succeeded") untracked(() => {
-      notify("success", action() === "save" ? "连接器已保存" : action() === "disconnect" ? "连接器已断开" : "连接器已重连", id);
+      notify("success", action() === "save" ? "工具已保存" : action() === "disconnect" ? "工具已断开" : "工具已重连", id);
       props.onClose();
     });
   });
 
   return <>
-    <SectionLabel title={props.connector ? "管理连接器" : "添加连接器"} first />
+    <SectionLabel title={props.connector ? "管理工具" : "添加工具"} first />
     <Group>
       <View class="w-full gap-3 px-[18px] py-2.5" testID="mcp-editor">
         <FormField label="名称">
-          <TextField value={name()} onChange={value => name.set(value)} accessibilityLabel="连接器名称" maxLength={80}
+          <TextField value={name()} onChange={value => name.set(value)} accessibilityLabel="工具名称" maxLength={80}
             readonly={pending()} testID="mcp-name" />
         </FormField>
-        {props.connector?.mcp?.kind === "stdio" ? null : <>
+        <If when={props.connector?.mcp?.kind !== "stdio"}>
           <FormField label="HTTP MCP 地址">
             <TextField value={url()} onChange={value => url.set(value)} accessibilityLabel="HTTP MCP 地址"
               placeholder={props.connector ? "留空沿用已保存地址" : "https://服务地址/mcp"}
@@ -71,9 +71,11 @@ export function McpEditor(props: { connector: ConnectorStatus | undefined; onClo
               placeholder={props.connector?.mcp?.hasCredential ? "留空沿用同一地址的凭据" : "输入令牌"}
               readonly={pending() || clearToken()} masked testID="mcp-token" />
           </FormField>
-          {props.connector?.mcp?.hasCredential ? <ListRow title="移除 Bearer 令牌"
-            trailing={<Switch label="移除 Bearer 令牌" checked={clearToken()} onChange={value => clearToken.set(value)} disabled={pending()} />} /> : null}
-        </>}
+          <If when={!!props.connector?.mcp?.hasCredential}>
+            <ListRow title="移除 Bearer 令牌"
+              trailing={<Switch label="移除 Bearer 令牌" checked={clearToken()} onChange={value => clearToken.set(value)} disabled={pending()} />} />
+          </If>
+        </If>
         <FormField label="已有 Bot">
           <MultiSelectField options={bots().map(bot => bot.id)} value={botIds()} onChange={value => botIds.set(value)}
             optionLabel={botLabel} accessibilityLabel="已有 Bot" placeholder="未授权任何 Bot" searchLabel="搜索 Bot"
@@ -88,8 +90,10 @@ export function McpEditor(props: { connector: ConnectorStatus | undefined; onClo
         </View>
         <Text class="text-caption text-muted-foreground">已授权的 Bot 可使用服务凭据调用工具，操作权限由服务决定</Text>
         <View class="flex-row justify-end gap-2">
-          {props.connector ? <Button size="sm" label={props.connector.available ? "断开" : "重连"}
-            disabled={pending() || !canSend()} onPress={() => connect(!props.connector?.available)} testID="mcp-connect" /> : null}
+          <If when={!!props.connector}>
+            <Button size="sm" label={props.connector?.available ? "断开" : "重连"}
+              disabled={pending() || !canSend()} onPress={() => connect(!props.connector?.available)} testID="mcp-connect" />
+          </If>
           <Button size="sm" label="取消" disabled={pending()} onPress={close} testID="mcp-cancel" />
           <Button size="sm" variant="primary" label={pending() ? "处理中" : props.connector ? "保存" : "添加并连接"}
             disabled={!canSave()} onPress={save} testID="mcp-save" />

@@ -1,0 +1,37 @@
+{
+  "feature": "work",
+  "order": 60,
+  "description": "让 Bot 用 work_start 开一件后台事项，回执进聊天，事项进信息面板「动态」",
+  "steps": [
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_start {\"reply\":\"已开事项 {{token}}\",\"title\":\"验证事项{{token}}\",\"goal\":\"整理一份验证清单\",\"criteria\":[\"清单存在\"],\"assignee\":\"self\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:已开事项 {{token}}"
+    },
+    {
+      "screenshot": "chat-receipt"
+    },
+    {
+      "press": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-info-tab-activity"
+    },
+    {
+      "wait": "text:验证事项{{token}}"
+    },
+    {
+      "screenshot": "work-listed"
+    }
+  ]
+}

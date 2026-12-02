@@ -163,16 +163,16 @@ function Home() {
   const connecting = computed(m.homeConnecting);
   return <View class="flex-1 bg-background">
     <HeaderBar testID="mobile-home-header">
-      <View class="shrink-0 flex-row items-center gap-2">
-        <Pressable class={round} testID="mobile-account" accessibilityLabel="我的设置" onPress={() => m.page.set("account")}>
+      <WorkOverview
+        accountButton={<Pressable class={round} testID="mobile-account" accessibilityLabel="我的设置" onPress={() => m.page.set("account")}>
           <Text class="text-[18px] font-bold text-foreground">{m.accountInitial()}</Text>
-        </Pressable>
-        <WorkOverview/>
-      </View>
-      <View class="min-w-0 flex-1">
-        <If when={connecting()}><Text testID="mobile-home-connecting" class="line-clamp-1 text-center text-label text-muted-foreground">正在连接</Text></If>
-      </View>
-      <Circle icon="plus" label="新建 Bot" testID="mobile-create-bot" press={m.create} /></HeaderBar><Notice />
+        </Pressable>}
+        createButton={<Circle icon="plus" label="新建 Bot" testID="mobile-create-bot" press={m.create} />}>
+        <View class="min-w-0 flex-1">
+          <If when={connecting()}><Text testID="mobile-home-connecting" class="line-clamp-1 text-center text-label text-muted-foreground">正在连接</Text></If>
+        </View>
+      </WorkOverview>
+    </HeaderBar><Notice />
     <If when={!!m.pending()}><View class="px-4 pb-2"><Action label="查看待确认操作" press={m.resume}/></View></If>
     <Scroll class="flex-1" contentStyle={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight(), paddingBottom: safeBottom() + 24 }}>
       <If when={pinned().length > 0}><View class="flex-row flex-wrap justify-center pb-[7.5px] pt-2" testID="mobile-pinned-bots">

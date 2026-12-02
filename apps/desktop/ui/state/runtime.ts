@@ -24,6 +24,7 @@ export type Routine = SnapshotView["routines"][number];
 export type Memory = SnapshotView["memories"][number];
 export type Artifact = SnapshotView["artifacts"][number];
 export type ConnectorStatus = SnapshotView["connectors"][number];
+export type LocalAgentStatus = NonNullable<SnapshotView["localAgents"]>[number];
 export type RemoteQuestion = ReadonlyDeep<ProtocolQuestion>;
 
 const snapshot = signal<SnapshotView>(emptySnapshot());
@@ -84,6 +85,12 @@ function receiveAgentEvent(event: AgentMessage) {
   if (event.type === "connector.t3.project-list")
     finishRequest(event.requestId, { status: "succeeded", projects: event.projects });
   if (event.type === "model.result") {
+    notify(event.ok ? "success" : "error", event.message, event.requestId);
+    finishRequest(event.requestId, event.ok
+      ? { status: "succeeded", result: { ok: event.ok, message: event.message, ...(event.models ? { models: event.models } : {}) } }
+      : { status: "failed", message: event.message });
+  }
+  if (event.type === "local-agent.result") {
     notify(event.ok ? "success" : "error", event.message, event.requestId);
     finishRequest(event.requestId, event.ok
       ? { status: "succeeded", result: { ok: event.ok, message: event.message, ...(event.models ? { models: event.models } : {}) } }

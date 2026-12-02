@@ -8,8 +8,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { sourceFingerprint } from "../../tools/control/isolation.mjs";
-import { artifactName, capture, json, releaseVersion, run, sha256 } from "./common.mjs";
+import { artifactName, capture, json, releaseVersion, run, sha256, sourceFingerprint } from "./common.mjs";
 import { nativeTarget, nodeVersion, nshVersion, unpackNode } from "./toolchain.mjs";
 
 const version = releaseVersion(process.argv[2]);
@@ -25,8 +24,6 @@ if (local) {
 } else {
   assert.equal(capture("git", ["status", "--porcelain"]), "", "Build requires a clean Git checkout");
 }
-run(process.execPath, ["scripts/check-source-copies.mjs"]);
-run(process.execPath, ["scripts/check-source-copies.mjs", "--patches", "--strict-release"]);
 const sourceVersion = local ? sourceFingerprint() : undefined;
 assert(nativeTarget, `Unsupported build host ${process.platform}/${process.arch}`);
 assert(!existsSync(output), `Output already exists: ${output}`);

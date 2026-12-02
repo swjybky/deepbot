@@ -1266,6 +1266,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "rfd",
+ "url",
 ]
 
 [[package]]

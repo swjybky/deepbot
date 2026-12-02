@@ -1,9 +1,0 @@
-# 打包与发布
-
-1. 确认要打包的源码、版本和平台。从主工作树打包，不另建冻结源码副本。打包前全仓 `node scripts/check-source-copies.mjs` 与 `node scripts/check-source-copies.mjs --patches --strict-release`（仅校验 Android 端时用 `--strict-scope mobile`）须通过：任何未合入或冲突的证据补丁（含 `externalPatches`）必须先合入主工作树并经过行为断言 `verify` 校验，或在 `test/patches-resolution.json` 写明归属、处理依据、证据路径与可执行校验断言，禁止口头放行或空元数据核销。
-2. Android 打包前须以可信基线台账 [apps/mobile/release-baseline.json](../../../apps/mobile/release-baseline.json) 与上一验收 APK 运行 `node scripts/check-android-release.mjs`（禁止选用 `revokedReleases` 中的缺陷包作基线；正式发布严格要求 `versionCode >` 已发布最高版本、全量 10 项 `configChanges`、安全属性、自适应图标与能力契约、`FileViewer`/`PeerPanel` 共享组件契约、UTF-8/UTF-16LE 禁用文案清零）。[build.sh](../../../apps/mobile/android-host/build.sh) 已内置构建前与签名后双门禁（隔离未升版 QA 构建仅在显式设置 `DEEPBOT_ANDROID_QA_BUILD=1` 时切到 `--mode dev`，仍拦截 `versionCode` 倒挂、缺失特性与不同源 APK）。
-3. `pnpm --silent verify env doctor` 的 `disk` 有 `nextAction` 时先处理。按 [Linux 与正式发布](../../../docs/release.md)、[本地 macOS](../../../docs/local-macos.md) 或 [Android](../../../apps/mobile/README.md#从源码构建) 的入口执行（Linux/macOS/Windows 正式打包脚本与 `.github/workflows/release.yml` 均内置补丁、规则、移动端与产出物检查）。把在仓库根目录 `dist/` 下的临时输出放到本轮专用目录，并记录本轮用到的输出路径。
-4. 从成品执行本轮要求的安装或验收。Android 打包后须再跑 `node scripts/check-android-release.mjs --baseline <上一可信交付APK> --candidate <新APK>`；覆盖升级实测必须保留**升级前旧版 vs 升级后新版**首页/聊天页对照截图，逐项实点核对既有界面样式和入口无回退，不能只凭版本可覆盖、全仓检查或新功能存在放行。把最终安装包、校验清单和必要的验收证据归档到 `dist/` 以外的交付位置，复核文件可读、包的 SHA-256 一致；仅在三端验收全部通过后，将新可信基线追加登记到 `apps/mobile/release-baseline.json`。失败或取消时归档必要的日志。
-   - 升级本机 Linux 安装版时，使用发行包内的安装入口。切换前记下当前安装版本并正常退出应用，安装后从新入口启动并核对版本、原 SQLite 文件的 inode 和 `quick_check`。不自建 `~/.deepbot` 数据备份或回退脚本，确认升级前后 `~/.deepbot/backups/` 和安装目录中的启动器备份条目均未增加。需要回退时指回上一已安装版本的启动器。
-5. **每轮打包结束前必须删除本轮在 `dist/` 下的残留，失败后停止或取消也要清理。** 停止本轮仍占用这些路径的进程，按记录逐项删除中间产物、解包目录、临时源码副本、构建缓存和验收镜像。删除范围以本轮实际生成的路径为准。
-6. 逐项确认本轮待清理路径已不存在，`pnpm --silent verify env doctor` 的 `disk` 不再有 `nextAction`。回报交付路径、清理结果和可用空间。有残留时列出路径和原因，并标记收尾未完成。

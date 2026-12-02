@@ -1,15 +1,22 @@
 import { computed, Scroll, signal, Text, View, windowSize } from "nsh";
 import { DEFAULT_BOT_MAX_CONCURRENT } from "../../../../../packages/agent/src/defaults";
-import { ActionRow, AutoField, BotAvatar, FormField, IconButton, Group, ListRow, Modal, ModalHeader, Pressable, SectionLabel, SelectField, TextField } from "../../components";
+import type { BotAgentConfig, ExecutorSettings } from "../../../../../packages/agent/src/protocol";
+import { ActionRow, AutoField, BotAvatar, BotModelSelector, IconButton, Group, ListRow, Modal, ModalHeader, Pressable, SectionLabel, TextField } from "../../components";
 import { botDutySummary, currentRuntimeBot, shapeOf } from "../../state/bots";
 import { notify } from "../../state/feedback";
+import { ensureLocalAgentModelsLoaded } from "../../state/local-agents";
 import { command, runtime, type RuntimeBot } from "../../state/runtime";
 import { botConfiguration, closeModal, modal, openBotConfiguration, openSupervisorMembers } from "../../state/ui";
 import { RuleConfiguration } from "./RuleConfiguration";
 import { RoutineConfiguration } from "./RoutineConfiguration";
 
 export function BotConfiguration() {
-  const update = (patch: Partial<Pick<RuntimeBot, "name" | "instructions" | "modelConfigId" | "maxConcurrent" | "folders">>) => {
+  const update = (
+    patch: Partial<Pick<RuntimeBot, "name" | "instructions" | "modelConfigId" | "maxConcurrent" | "folders">> & {
+      agentConfig?: BotAgentConfig | null;
+      thinkingLevel?: ExecutorSettings["thinkingLevel"] | null;
+    },
+  ) => {
     const bot = currentRuntimeBot();
     if (bot) command({ type: "bot.upsert", bot: { id: bot.id, name: bot.name, ...patch } });
   };
@@ -52,7 +59,19 @@ export function BotConfiguration() {
       </If>
       <AutoField identity={bot().id} label="名字" value={bot().name} onCommit={(name) => update({ name })} testID="bot-config-name" />
       <AutoField identity={bot().id} label="人设与工作要求" value={bot().instructions} allowEmpty onCommit={(instructions) => update({ instructions })} testID="bot-config-instructions" />
-      <FormField label="模型配置"><SelectField form accessibilityLabel="Bot 模型配置" value={bot().modelConfigId} options={runtime().modelConfigs.map(c => ({ value: c.id, title: c.name }))} onChange={(modelConfigId) => update({ modelConfigId })} testID="bot-config-model" /></FormField>
+      <BotModelSelector
+        layout="form"
+        testIdPrefix="bot-config"
+        modelConfigId={bot().modelConfigId}
+        defaultModelConfigId={runtime().defaultModelConfigId}
+        modelConfigs={runtime().modelConfigs}
+        localAgents={runtime().localAgents ?? []}
+        agentConfig={bot().agentConfig}
+        thinkingLevel={bot().thinkingLevel}
+        modelAccessibilityLabel="Bot 模型配置"
+        onAutoRefresh={ensureLocalAgentModelsLoaded}
+        onChange={(patch) => update(patch)}
+      />
       <AutoField identity={bot().id} label="事项并发上限" value={String(bot().maxConcurrent ?? DEFAULT_BOT_MAX_CONCURRENT)} allowEmpty validate={validateConcurrency} onCommit={(value) => update({ maxConcurrent: Number(value) })} testID="bot-config-max-concurrent" />
       <ActionRow title="规矩" onPress={() => openBotConfiguration("rules")} testID="bot-config-rules" />
       <SectionLabel title="文件夹" />

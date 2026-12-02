@@ -491,7 +491,7 @@ impl Ctx {
     /// the report may come after the text it inserts); whether the editor
     /// pastes its text (`pasteBehavior`). For image, file or HTML offers,
     /// synchronous text insertion is deferred until the clipboard
-    /// read finishes so filename/path metadata for resolved images can be
+    /// read finishes so filename/path metadata for pasted files can be
     /// suppressed while keeping genuine text captions intact.
     fn pasting(&self, widget: &gtk::Widget) -> bool {
         let Some((surface, view, input)) = self.get() else {

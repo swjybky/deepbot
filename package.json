@@ -9,9 +9,8 @@
   },
   "scripts": {
     "dev": "nsh run apps/desktop",
-    "check": "node tools/control/cli.mjs check",
     "agent": "pnpm --filter @deepbot/agent start",
-    "verify": "node tools/control/cli.mjs",
+    "verify": "node tools/verify/cli.mjs",
     "test": "pnpm --filter @deepbot/agent test && nsh test apps/desktop",
     "test:ui": "nsh test apps/desktop"
   }

@@ -37,4 +37,4 @@ nsh check apps/mobile
 apps/mobile/android-host/build.sh dist/mobile/DeepBot-Android.apk
 ```
 
-脚本会自动选择 JDK 17+ 编译宿主，并在打包前后依次执行门禁校验：打包前执行 `nsh check apps/mobile`、`scripts/check-source-copies.mjs`、`scripts/check-source-copies.mjs --patches --strict-scope mobile` 与 `scripts/check-android-release.mjs` 预检；签名与 `zipalign` 完成后再使用 `--reference-build-dir` 执行同源性与正式发包门禁复检。正式打包默认处于严格 `release` 模式（要求递增 `versionCode`）；仅做本地 QA 隔离验证、不升级版本号时可使用 `DEEPBOT_ANDROID_QA_BUILD=1 apps/mobile/android-host/build.sh /var/tmp/.../DeepBot-QA.apk`（切换为 `--mode dev` 仍保留 Manifest、资源与同源性等全部校验）。默认读取 `$HOME/Android/Sdk` 和 `$HOME/.nsh/embed/android/nsh.aar`，支持 `ANDROID_HOME`、`ANDROID_BUILD_TOOLS`、`NSH_ANDROID_AAR` 覆盖。第一个参数可指定 APK 输出位置。默认采用本机 Android 调试签名。使用自有签名时提供 `ANDROID_KEYSTORE`、`ANDROID_KEY_ALIAS`、`ANDROID_STORE_PASSWORD`、`ANDROID_KEY_PASSWORD`。覆盖安装要求包名和签名一致。
+脚本会自动选择 JDK 17+ 编译宿主，打包前执行 `nsh check apps/mobile`。默认读取 `$HOME/Android/Sdk` 和 `$HOME/.nsh/embed/android/nsh.aar`，支持 `ANDROID_HOME`、`ANDROID_BUILD_TOOLS`、`NSH_ANDROID_AAR` 覆盖。第一个参数可指定 APK 输出位置。默认采用本机 Android 调试签名。使用自有签名时提供 `ANDROID_KEYSTORE`、`ANDROID_KEY_ALIAS`、`ANDROID_STORE_PASSWORD`、`ANDROID_KEY_PASSWORD`。覆盖安装要求包名和签名一致。

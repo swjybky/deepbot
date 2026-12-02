@@ -1,0 +1,84 @@
+{
+  "feature": "settings",
+  "description": "逐个打开智能体、执行器、工具、连接分区；工具页打开 MCP 编辑器后取消；连接页添加一个公共关联文件夹",
+  "steps": [
+    {
+      "wait": "id:sidebar-account"
+    },
+    {
+      "press": "id:sidebar-account"
+    },
+    {
+      "wait": "id:settings"
+    },
+    {
+      "press": "id:settings-agents"
+    },
+    {
+      "wait": "id:agent-settings"
+    },
+    {
+      "screenshot": "agents"
+    },
+    {
+      "press": "id:settings-executors"
+    },
+    {
+      "wait": "id:connector-self"
+    },
+    {
+      "screenshot": "executors"
+    },
+    {
+      "press": "id:settings-tools"
+    },
+    {
+      "wait": "id:mcp-add"
+    },
+    {
+      "screenshot": "tools"
+    },
+    {
+      "press": "id:mcp-add"
+    },
+    {
+      "wait": "id:mcp-editor"
+    },
+    {
+      "type": [
+        "id:mcp-name",
+        "工具{{token}}"
+      ]
+    },
+    {
+      "screenshot": "mcp-editor"
+    },
+    {
+      "press": "id:mcp-cancel"
+    },
+    {
+      "gone": "id:mcp-editor"
+    },
+    {
+      "press": "id:settings-computer"
+    },
+    {
+      "wait": "id:connected-folder-input"
+    },
+    {
+      "type": [
+        "id:connected-folder-input",
+        "{{data}}"
+      ]
+    },
+    {
+      "press": "id:connected-folder-add"
+    },
+    {
+      "waitText": "{{data}}"
+    },
+    {
+      "screenshot": "computer"
+    }
+  ]
+}

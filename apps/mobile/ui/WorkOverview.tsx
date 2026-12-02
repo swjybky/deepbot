@@ -1,4 +1,4 @@
-import { safeArea, Scroll, signal, Text, token, View, windowSize } from "nsh";
+import { safeArea, Scroll, signal, Text, token, View, windowSize, type JSX } from "nsh";
 import { Popover } from "nsh/base";
 import { BotAvatar } from "../../desktop/ui/components/BotAvatar";
 import { Icon } from "../../desktop/ui/components/Icon";
@@ -8,42 +8,51 @@ import { chat, workOverview } from "./client";
 import { workRowKey, type WorkList, type WorkOverviewRow } from "./work-overview";
 
 const tabular = { fontVariant: "tabular-nums" } as const;
+const countCircle = "h-11 w-11 shrink-0 items-center justify-center gap-px rounded-full border border-edge bg-card active:bg-chip";
 
-export function WorkOverview() {
+export function WorkOverview(p: { accountButton: JSX.Element; children: JSX.Element; createButton: JSX.Element }) {
   const open = signal(false);
   const running = () => workOverview().available ? String(workOverview().runningTotal) : "–";
   const unseen = () => workOverview().available ? String(workOverview().unseenTotal) : "–";
-  const runningLabel = () => `进行中 ${running()} 件`;
-  const unseenLabel = () => `已完成未看 ${unseen()} 件`;
   const maxListHeight = () => windowSize().height - safeArea().top - safeArea().bottom - 100;
-  return <Popover open={open()} onOpenChange={event => open.set(event.open)} placement="bottom" align="start" offset={6} margin={12}
-    popupClass="rounded-sheet border border-edge bg-popover p-2 shadow-popover"
-    popupStyle={{ width: Math.min(296, windowSize().width - safeArea().left - safeArea().right - 24) }}
-    trigger={<View class="shrink-0 flex-row items-center gap-2" role="button" testID="mobile-work-overview-trigger"
-      accessibilityLabel={`运行概览，${runningLabel()}，${unseenLabel()}`}>
-      <CountCircle kind="running" icon="activity" label={runningLabel()} value={running()} active={workOverview().runningTotal > 0}/>
-      <CountCircle kind="unseen" icon="check" label={unseenLabel()} value={unseen()} active={workOverview().unseenTotal > 0}/>
-    </View>}>
-    <Scroll style={{ maxHeight: maxListHeight() }} contentClass="gap-1.5" testID="mobile-work-overview">
-      <WorkSection kind="running" rows={workOverview().running} total={workOverview().runningTotal}
-        emptyLabel={workOverview().available ? "暂无正在执行的事项" : "暂无法读取运行状态"} close={() => open.set(false)}/>
-      <If when={workOverview().available}>
-        <WorkSection kind="done" rows={workOverview().done} total={workOverview().doneTotal} unseen={workOverview().unseenTotal}
-          emptyLabel="暂无已完成的事项" close={() => open.set(false)}/>
-        <If when={workOverview().partial}>
-          <Text class="px-2 py-1 text-caption text-muted-foreground">部分 Bot 状态暂不可用</Text>
-        </If>
-      </If>
-    </Scroll>
-  </Popover>;
+  return <>
+    <View class="shrink-0 flex-row items-center gap-2" testID="mobile-work-overview-trigger">
+      {p.accountButton}
+      <Popover open={open()} onOpenChange={event => open.set(event.open)} placement="bottom" align="start" offset={6} margin={12}
+        popupClass="rounded-sheet border border-edge bg-popover p-2 shadow-popover"
+        popupStyle={{ width: Math.min(296, windowSize().width - safeArea().left - safeArea().right - 24) }}
+        trigger={<View class={countCircle} role="button" testID="mobile-work-overview-running-total" accessibilityLabel={`进行中 ${running()} 件`}>
+          <CountContents icon="activity" value={running()} active={workOverview().runningTotal > 0}/>
+        </View>}>
+        <Scroll style={{ maxHeight: maxListHeight() }} contentClass="gap-1.5" testID="mobile-work-overview">
+          <WorkSection kind="running" rows={workOverview().running} total={workOverview().runningTotal}
+            emptyLabel={workOverview().available ? "暂无正在执行的事项" : "暂无法读取运行状态"} close={() => open.set(false)}/>
+          <If when={workOverview().available}>
+            <WorkSection kind="done" rows={workOverview().done} total={workOverview().doneTotal} unseen={workOverview().unseenTotal}
+              emptyLabel="暂无已完成的事项" close={() => open.set(false)}/>
+            <If when={workOverview().partial}>
+              <Text class="px-2 py-1 text-caption text-muted-foreground">部分 Bot 状态暂不可用</Text>
+            </If>
+          </If>
+        </Scroll>
+      </Popover>
+    </View>
+    {p.children}
+    <View class="shrink-0 flex-row items-center gap-2">
+      <Pressable class={countCircle} testID="mobile-work-overview-unseen-total" accessibilityLabel={`已完成未看 ${unseen()} 件`}
+        onPress={() => open.set(!open())}>
+        <CountContents icon="check" value={unseen()} active={workOverview().unseenTotal > 0}/>
+      </Pressable>
+      {p.createButton}
+    </View>
+  </>;
 }
 
-function CountCircle(p: { kind: "running" | "unseen"; icon: "activity" | "check"; label: string; value: string; active: boolean }) {
-  return <View testID={`mobile-work-overview-${p.kind}-total`} accessibilityLabel={p.label}
-    class="h-11 w-11 shrink-0 items-center justify-center gap-px rounded-full border border-edge bg-card active:bg-chip">
+function CountContents(p: { icon: "activity" | "check"; value: string; active: boolean }) {
+  return <>
     <Icon name={p.icon} size={12} strokeWidth={2} color={token(p.active ? "foreground" : "faint-foreground")}/>
     <Text style={tabular} class={`text-caption leading-none ${p.active ? "font-semibold text-foreground" : "font-medium text-faint-foreground"}`}>{p.value}</Text>
-  </View>;
+  </>;
 }
 
 function WorkSection(p: { kind: WorkList; rows: WorkOverviewRow[]; total: number; unseen?: number; emptyLabel: string; close: () => void }) {

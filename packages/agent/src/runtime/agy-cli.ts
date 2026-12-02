@@ -89,7 +89,7 @@ export async function listAgyModels(env: NodeJS.ProcessEnv, signal?: AbortSignal
     if (code !== 0) throw new Error(classifyAgyFailure(stderr || stdout));
     const parsed: string[] = [];
     for (const rawLine of stdout.split("\n")) {
-      const line = rawLine.trim();
+      const line = rawLine.split("\r").at(-1)?.trim() ?? "";
       if (!line || line.startsWith("Fetching ") || line.startsWith("Available ")) continue;
       const id = line.split(/\t|\s{2,}/)[0]?.trim() ?? "";
       if (/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id) && !parsed.includes(id)) {

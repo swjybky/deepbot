@@ -9,7 +9,6 @@ import { readJson, writePrivateJson } from "./private-json.ts";
 import { readHttpText, requestHttp } from "./http.ts";
 import { arrayOf, boolean, isArray, isRecord, oneOf, recordOf, requireShape, shape, string } from "../wire-values.ts";
 import { createModelRuntime, resolveModelInput, type Config } from "./models.ts";
-import { listAgyModels, testAgyConnection } from "./agy-cli.ts";
 
 type MutableModels = ReturnType<typeof createModels>;
 type StoredConfig = Omit<ModelConfig, "hasApiKey"> & { apiKey?: string; codexAuthFile?: string };
@@ -53,7 +52,21 @@ export class ModelSettings {
   readonly path: string;
   readonly models: MutableModels;
   private env: NodeJS.ProcessEnv;
-  private constructor(path: string, models: MutableModels, env: NodeJS.ProcessEnv, state: FileState) { this.path = path; this.models = models; this.env = env; this.state = state; }
+  /** Legacy `antigravity-cli` model IDs migrated out of `models.json` on startup. */
+  readonly migratedAntigravityConfigs: ReadonlyMap<string, string>;
+  private constructor(
+    path: string,
+    models: MutableModels,
+    env: NodeJS.ProcessEnv,
+    state: FileState,
+    migratedAntigravityConfigs: ReadonlyMap<string, string>,
+  ) {
+    this.path = path;
+    this.models = models;
+    this.env = env;
+    this.state = state;
+    this.migratedAntigravityConfigs = migratedAntigravityConfigs;
+  }
   static async open(options: { path?: string; env?: NodeJS.ProcessEnv; legacyConfigPath?: string; loadDotEnv?: boolean } = {}) {
     const env = { ...(options.env ?? process.env) };
     const path = options.path ?? env.DEEPBOT_MODELS_FILE ?? join(dataDirectory(env), "models.json");
@@ -68,14 +81,30 @@ export class ModelSettings {
     });
     const state: FileState = exists ? readModelState(path) : { version: 1, configs: [fromLegacy("default", "默认模型", legacy.config)], defaultId: "default", requests: {} };
     if (state.version !== 1 || !Array.isArray(state.configs) || !state.configs.length || !state.requests || typeof state.requests !== "object") throw new Error("模型配置文件无效");
+    const migratedAntigravity = new Map<string, string>();
+    const keptConfigs = state.configs.filter((c) => {
+      if (c.api === "antigravity-cli") {
+        migratedAntigravity.set(c.id, c.model || "default");
+        return false;
+      }
+      return true;
+    });
+    let migratedFile = false;
+    if (migratedAntigravity.size > 0) {
+      migratedFile = true;
+      state.configs = keptConfigs.length ? keptConfigs : [fromLegacy("default", "默认模型", legacy.config)];
+      if (!state.configs.some((c) => c.id === state.defaultId)) {
+        state.defaultId = state.configs[0]!.id;
+      }
+    }
     state.configs.forEach(validate);
     if (new Set(state.configs.map(c => c.id)).size !== state.configs.length || !state.configs.some(c => c.id === state.defaultId)) throw new Error("模型配置编号或默认模型无效");
     // DEEPBOT_* only imports the initial profile; later edits are authoritative.
     Object.assign(env, legacy.env);
     for (const key of importEnvKeys) delete env[key];
-    const settings = new ModelSettings(path, legacy.models, env, state);
+    const settings = new ModelSettings(path, legacy.models, env, state, migratedAntigravity);
     for (const config of state.configs) settings.models.setProvider(await settings.prepare(config));
-    if (!exists) settings.persist(state);
+    if (!exists || migratedFile) settings.persist(state);
     else chmodSync(path, 0o600);
     return settings;
   }
@@ -115,11 +144,6 @@ export class ModelSettings {
     input.name = input.name?.trim() || input.model?.trim() || "测试模型";
     if (mode === "model.list") input.model ||= "catalog";
     validate(input);
-    if (input.api === "antigravity-cli") {
-      if (mode === "model.test") return testAgyConnection(this.env, input.model, signal);
-      const models = await listAgyModels(this.env, signal);
-      return { ok: true, message: `已从本机反重力读取 ${models.length} 个模型选项`, models };
-    }
     const runtime = await createModelRuntime({ env: this.env, config: input, loadDotEnv: false });
     const model = runtime.models.getModel(input.provider, input.model)!;
     if (mode === "model.test") {

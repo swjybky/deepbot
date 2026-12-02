@@ -1,0 +1,37 @@
+{
+  "feature": "chat",
+  "order": 10,
+  "description": "给默认 Bot 小菜发消息，经真实 sidecar 调用假模型，界面显示回复",
+  "steps": [
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "你好 {{token}}"
+      ]
+    },
+    {
+      "screenshot": "draft"
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:你好 {{token}}"
+    },
+    {
+      "waitText": "VERIFY_REPLY 你好 {{token}}"
+    },
+    {
+      "value": [
+        "id:composer-input",
+        ""
+      ]
+    },
+    {
+      "screenshot": "replied"
+    }
+  ]
+}

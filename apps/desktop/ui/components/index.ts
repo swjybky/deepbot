@@ -1,5 +1,4 @@
 // The app's design-system layer: every screen builds from these, not from raw nsh/base controls.
-// Index of constraints: DESIGN.md
 export { avatarHover, BotAvatar } from "./BotAvatar";
 export { Button } from "./Button";
 export { Pressable, pressCursor } from "./Pressable";
@@ -32,3 +31,4 @@ export { ResizableColumns } from "./ResizableColumns";
 
 export { FloatingHeader } from "./FloatingHeader";
 export { ChoiceCard } from "./ChoiceCard";
+export { BotModelSelector, type BotModelSelectionPatch } from "./BotModelSelector";

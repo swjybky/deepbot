@@ -45,7 +45,7 @@ export interface T3Options {
 export const T3_DISPATCH_TOOLS = ["t3_thread_launch", "t3_thread_send", "t3_thread_interrupt"];
 const PROJECT_TOOL = "t3_project_list";
 const REQUIRED_REMOTE_TOOLS = [...T3_DISPATCH_TOOLS, PROJECT_TOOL, "t3_thread_read"];
-const PORT_REQUIRED = "请在「我的设置 → 连接 → T3 Code」填写本机端口（1–65535）";
+const PORT_REQUIRED = "请在「我的设置 → 执行器 → T3 Code」填写本机端口（1–65535）";
 
 function portOf(url: URL) {
   return url.port || (url.protocol === "https:" ? "443" : "80");

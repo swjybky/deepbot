@@ -7,10 +7,7 @@
 apps/desktop      NSH (Native Shell) 桌面端：App.tsx + ui/（界面，QuickJS）+ src/（Rust 原生模块）
 packages/agent    Agent sidecar：Pi Durable（@earendil-works/pi-durable）运行在 Node 上，SQLite 持久化
 apps/mobile       Android 原生客户端，与桌面共用账号和加密中继
-design/           现行界面约束（入口：DESIGN.md）
 ```
-
-界面的目录分层、设计 token 和组件约束见 [DESIGN.md](DESIGN.md)。
 
 NSH 的 TSX 运行在 QuickJS 上，而 Pi Durable 需要 Node，所以 agent 作为 sidecar 进程运行：
 桌面端的 Rust 模块 `Agent`（`apps/desktop/src/sidecar.rs`）负责启动它，双方通过 stdin/stdout 上的
@@ -41,11 +38,8 @@ sudo apt install libgtk-4-dev libwebkitgtk-6.0-dev clang fonts-noto-cjk
 pnpm install
 export ANTHROPIC_API_KEY=...        # 可选；已登录本机 Codex 时可直接复用其登录态
 pnpm dev                            # nsh run apps/desktop
-pnpm --silent verify check           # 全量 lint、类型检查和离线测试，输出 JSON
 pnpm test                           # 后端集成/权限/连接器测试 + NSH 界面测试
 ```
-
-也可以用 `pnpm --silent check` 执行同一检查。新克隆后运行 `git config --local core.hooksPath .githooks`，提交前会在隔离环境检查暂存区。
 
 ## 打包与发布
 
@@ -64,7 +58,7 @@ self 在事项目录里干活；Bot 验收时只读事项目录、Bot 的工作�
 
 ### 模型配置
 
-在「设置 → 模型」中按提供方展开模型列表，添加、编辑配置并设为默认。选择提供方会预填 API 类型和地址，支持拉取模型 ID 或手动填写；测试连接使用未保存草稿且不修改当前配置，点击保存才统一生效，取消丢弃草稿。除使用 Pi 模型注册与调用 API 的自定义服务配置外，还可选「反重力 · 本机登录」（`antigravity-cli`），直接复用本机 `agy` 订阅登录态：前台对话在 Bot 自己的 `workspace` 目录启动 `agy` 会话（自动加载并双向同步 `<workspace>/AGENTS.md` 人设规则，仅接入本机回环 `deepbot` Bridge MCP），后台 `self` 在事项目录使用同一份反重力模型配置执行。新建 Bot 默认选中当前默认模型，也可选择其他配置；「设置 → Bot」可以切换已有 Bot 的模型。更改默认模型不改变已有 Bot 的选择，更改一份配置会应用于引用它的 Bot（正在运行时需先结束当前调用或事项）。self 也使用 Bot 选中的配置；T3 / ACP 的外部模型仍由对应连接器自己管理。
+在「设置 → 模型」中按提供方展开模型列表，添加、编辑自定义 API 模型配置并设为默认。选择提供方会预填 API 类型和地址，支持拉取模型 ID 或手动填写；测试连接使用未保存草稿且不修改当前配置，点击保存才统一生效，取消丢弃草稿。本机订阅 CLI 智能体独立位于「设置 → 智能体」，自动识别本机已安装的智能体（当前支持反重力 `agy`，自动检测 Claude Code 与 Codex 供后续接入），仅作检测与模型列表加载，无需配置密钥或图片能力。在「创建新 Bot」或 Bot 右侧「配置」中，可按「模型来源（自定义模型与反重力等本机智能体同级）→ 模型 → 思考等级」分层选择：选自定义模型走 Pi 引擎，选反重力则直接复用本机 `agy` 订阅（前台在 `<workspace>` 加载并双向同步 `AGENTS.md`，仅挂载本机回环 `deepbot` Bridge MCP，后台 `self` 在事项目录使用同一份反重力模型执行）。更改默认模型不改变已有 Bot 的选择，更改一份配置会应用于引用它的 Bot（正在运行时需先结束当前调用或事项）；T3 / ACP 的外部模型仍由对应连接器自己管理。
 
 模型配置与默认选择写在 `~/.deepbot/models.json`，文件权限为 `0600`；API Key 不进入协议快照或会话账本，留空编辑密钥时保留原值。已有 Bot 的提供方与模型会自动迁移为配置引用，保留会话。模型文件跟随统一用户数据目录；通过 `DEEPBOT_DATA_DIR` 隔离启动时，使用该目录下独立的 `models.json`。
 
@@ -82,11 +76,11 @@ export DEEPBOT_DATA_DIR=/绝对路径/隔离数据目录
 
 未显式配置时，优先使用已有 Anthropic/OpenAI API 环境变量；否则只读复用 `~/.codex/auth.json` 的本机登录，默认 `openai-codex / gpt-6.1-terra`。不复制、刷新或写回登录凭据；登录过期时在 Codex 中重新登录。模型凭据不会进入协议快照和账本。
 
-### 连接
+### 执行器与工具
 
-「我的设置 → 连接」的「执行器」显示 T3 Code 和 Herdr。「连接器」管理普通 MCP 和已有的自定义 ACP。「执行偏好」配置 Bot 自己的后台事项。
+「我的设置 → 执行器」管理 T3 Code、Herdr 和已有的自定义 ACP。「执行偏好」配置 Bot 自己的后台事项。「我的设置 → 工具」管理 MCP 服务和 Bot 授权。
 
-在「我的设置 → 连接 → 执行器 → T3 Code → 配置连接」填写 T3 实际监听的本机端口（1–65535），再配置新派工权限和凭据。例如 T3 监听 `3773`，端口栏就填 `3773`。
+在「我的设置 → 执行器 → T3 Code → 配置连接」填写 T3 实际监听的本机端口（1–65535），再配置新派工权限和凭据。例如 T3 监听 `3773`，端口栏就填 `3773`。
 
 - **派活连接**接受 T3 Code 的 Sharing & access 配对链接、配对码或 MCP 密钥。新派工默认「完全访问」。普通配对链接按所选档位申请，带访问级别的 MCP 码沿用该级别。已配对的低权限连接需要重新授权才能使用完全访问。
 - **审批连接**使用另一个设备配对链接或审批密钥。DeepBot 只申请 `orchestration:read` 和 `orchestration:operate`，并只读写自己派出的事项中的活跃审批。两个配对码各使用一次。本机局域网链接可通过本机回环地址完成配对。
@@ -99,7 +93,7 @@ T3 Code 的查询工具进 code mode。开线程、补充、停止和回传请�
 
 派给 T3 无需点名。你说了「不要用 T3」的那批消息不会派给它。事项目录要先登记为 T3 项目，Bot 可以用 T3 的 `t3_project_create` 登记。可显式配置 `DEEPBOT_T3_PROVIDER` 和 `DEEPBOT_T3_MODEL` 覆盖连接器默认模型；未显式覆盖时沿用目标 T3 项目保存的完整默认模型与选项，DeepBot 自身使用的模型（含本机 Codex）不会覆盖 T3。
 
-用「连接 → 添加连接器」添加 Streamable HTTP MCP，并选择可使用工具的已有 Bot。新建 Bot 的默认授权可独立设置。连接日志与界面快照只展示状态和授权。已有 HTTP、stdio 和 ACP 配置仍可从私有 `connectors.json` 读取：
+用「工具 → 添加工具」添加 Streamable HTTP MCP，并选择可使用工具的已有 Bot。新建 Bot 的默认授权可独立设置。连接日志与界面快照只展示状态和授权。已有 HTTP、stdio 和 ACP 配置仍可从私有 `connectors.json` 读取：
 
 ```json
 {
@@ -128,13 +122,7 @@ T3 自己执行运行模式控制，DeepBot 在代批前校验当前事项、实
 
 中断的读操作可恢复，写入/命令等未知副作用不会盲目重放；模型收到中断结果后先检查现场。关闭桌面会关闭 sidecar，本部分不提供后台常在线、群聊、外部 IM 或多台电脑。
 
-### 真实运行验收
-
-Agent 从 `pnpm --silent verify --help` 进入控制 CLI，按 [功能地图](references/features/README.md) 选择场景。CLI 在隔离环境启动后端、操作界面并采集证据。用法见 [控制 CLI](tools/control/README.md)。
-
-验证流程、原生截图对比与交付要求见 [verify 技能](skills/verify/SKILL.md)，历史与本次验证资料统一在 [test/](test/README.md) 按功能和日期归档。
-
-本次实施结果与真实运行证据见 [M0–M3 验收报告](test/mvp/2026-11-10/report.md)。
+### 真实运行测试
 
 自动测试不需要联网；以下命令使用实际已配置模型和连接器，会生成隔离临时工作目录和验收记录：
 

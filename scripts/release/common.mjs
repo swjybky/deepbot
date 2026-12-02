@@ -37,3 +37,12 @@ export async function sha256(path) {
   for await (const chunk of createReadStream(path)) hash.update(chunk);
   return hash.digest("hex");
 }
+
+// 本地打包前后对比工作区，防止打包过程中源码被改动。
+export function sourceFingerprint() {
+  const hash = createHash("sha256");
+  hash.update(capture("git", ["rev-parse", "HEAD"]));
+  hash.update(capture("git", ["status", "--porcelain", "--untracked-files=all"]));
+  hash.update(execFileSync("git", ["diff", "HEAD", "--binary"], { windowsHide: true, maxBuffer: 1 << 30 }));
+  return hash.digest("hex");
+}

@@ -765,9 +765,9 @@ fn read_clipboard_image(surface: &Rc<Surface>, id: u32, has_only: bool) {
 /// What `pasteboard` holds, read as the user pastes into an input
 /// (`onPaste`): its text, the same content as HTML ([`pasted_html`]), each
 /// item's image (normalized to PNG, JPEG, or WebP, including local image
-/// file URLs and HTML `<img>` payloads) and local files' `file:` URLs.
+/// file URLs and HTML `<img>` payloads) and `file:` URLs for attachments without an image representation.
 /// Also reports whether the text representation is only filename/path
-/// metadata for resolved image files and should be suppressed from text insertion.
+/// metadata for pasted files and should be suppressed from text insertion.
 pub(crate) fn pasted_for_input(pasteboard: &NSPasteboard) -> (nsh_core::PasteEvent, bool) {
     // SAFETY: an immutable AppKit constant.
     let string = unsafe { NSPasteboardTypeString };
@@ -780,9 +780,8 @@ pub(crate) fn pasted_for_input(pasteboard: &NSPasteboard) -> (nsh_core::PasteEve
     paste.html = pasted_html(pasteboard).unwrap_or_default();
 
     let file_url_type = NSString::from_str("public.file-url");
-    let mut scanned_uris = 0usize;
-    let mut resolved_paths = Vec::<PathBuf>::new();
-    let mut resolved_uris = Vec::<String>::new();
+    let mut local_paths = Vec::<PathBuf>::new();
+    let mut local_uris = Vec::<String>::new();
     let mut has_confirmed_non_image_file = false;
 
     for item in pasteboard
@@ -793,38 +792,27 @@ pub(crate) fn pasted_for_input(pasteboard: &NSPasteboard) -> (nsh_core::PasteEve
         if let Some(raw_url) = item.stringForType(&file_url_type)
             && let Some((uri, path)) = resolve_local_file_url(&raw_url)
         {
-            if !paste.uris.iter().any(|existing| existing == &uri) {
-                paste.uris.push(uri.clone());
+            if local_paths.len() >= paste_image::MAX_URI_SCAN || local_paths.contains(&path) {
+                continue;
             }
-            if scanned_uris < paste_image::MAX_URI_SCAN
-                && paste.files.len() < paste_image::MAX_FILE_IMAGES
-            {
-                scanned_uris += 1;
-                match paste_image::read_local_image(&path, to_png) {
-                    paste_image::LocalImageProbe::Loaded(file) => {
-                        paste.files.push(file);
-                        resolved_paths.push(path);
-                        resolved_uris.push(uri);
-                        continue;
-                    }
-                    paste_image::LocalImageProbe::NotImage => {
-                        has_confirmed_non_image_file = true;
-                        if let Some(file) = read_item_image(&item, &DIRECT_PASTE_IMAGE_TYPES) {
-                            paste.files.push(file);
-                            resolved_paths.push(path);
-                            resolved_uris.push(uri);
-                        }
-                        continue;
-                    }
-                    paste_image::LocalImageProbe::Unreadable => {
-                        if let Some(file) = read_item_image(&item, &PASTE_IMAGE_TYPES) {
-                            paste.files.push(file);
-                            resolved_paths.push(path);
-                            resolved_uris.push(uri);
-                        }
-                        continue;
-                    }
+            let image = match paste_image::read_local_image(&path, to_png) {
+                paste_image::LocalImageProbe::Loaded(file) => Some(file),
+                paste_image::LocalImageProbe::NotImage => {
+                    has_confirmed_non_image_file = true;
+                    read_item_image(&item, &DIRECT_PASTE_IMAGE_TYPES)
                 }
+                paste_image::LocalImageProbe::Unreadable => {
+                    read_item_image(&item, &PASTE_IMAGE_TYPES)
+                }
+            };
+            local_paths.push(path);
+            local_uris.push(uri.clone());
+            match image {
+                Some(file) if paste.files.len() < paste_image::MAX_FILE_IMAGES => {
+                    paste.files.push(file);
+                }
+                Some(_) => {}
+                None => paste.uris.push(uri),
             }
             continue;
         }
@@ -836,27 +824,28 @@ pub(crate) fn pasted_for_input(pasteboard: &NSPasteboard) -> (nsh_core::PasteEve
     }
 
     for path in legacy_filenames(pasteboard) {
-        let uri = clipboard::file_url(&path.to_string_lossy());
-        if !paste.uris.iter().any(|existing| existing == &uri) {
-            paste.uris.push(uri.clone());
+        if local_paths.len() >= paste_image::MAX_URI_SCAN {
+            break;
         }
-        if scanned_uris >= paste_image::MAX_URI_SCAN
-            || paste.files.len() >= paste_image::MAX_FILE_IMAGES
-            || resolved_paths.iter().any(|existing| existing == &path)
-        {
+        if local_paths.contains(&path) {
             continue;
         }
-        scanned_uris += 1;
-        match paste_image::read_local_image(&path, to_png) {
-            paste_image::LocalImageProbe::Loaded(file) => {
+        let uri = clipboard::file_url(&path.to_string_lossy());
+        let image = paste_image::read_local_image(&path, to_png);
+        local_paths.push(path);
+        local_uris.push(uri.clone());
+        match image {
+            paste_image::LocalImageProbe::Loaded(file)
+                if paste.files.len() < paste_image::MAX_FILE_IMAGES =>
+            {
                 paste.files.push(file);
-                resolved_paths.push(path);
-                resolved_uris.push(uri);
             }
+            paste_image::LocalImageProbe::Loaded(_) => {}
             paste_image::LocalImageProbe::NotImage => {
                 has_confirmed_non_image_file = true;
+                paste.uris.push(uri);
             }
-            paste_image::LocalImageProbe::Unreadable => {}
+            paste_image::LocalImageProbe::Unreadable => paste.uris.push(uri),
         }
     }
 
@@ -866,7 +855,7 @@ pub(crate) fn pasted_for_input(pasteboard: &NSPasteboard) -> (nsh_core::PasteEve
         } else if !has_confirmed_non_image_file {
             if let Some(file) = read_board_image(pasteboard, &PASTE_IMAGE_TYPES) {
                 paste.files.push(file);
-            } else if (paste.text.trim().is_empty() || !paste.uris.is_empty())
+            } else if (paste.text.trim().is_empty() || !local_uris.is_empty())
                 && let Some(tiff) =
                     NSImage::initWithPasteboard(NSImage::alloc(), pasteboard).and_then(|img| img.TIFFRepresentation())
                 && let Some(file) = paste_image::normalize_image_bytes(tiff.to_vec(), None, to_png)
@@ -893,16 +882,16 @@ pub(crate) fn pasted_for_input(pasteboard: &NSPasteboard) -> (nsh_core::PasteEve
                             paste_image::read_local_image(&path, to_png)
                     {
                         paste.files.push(file);
-                        resolved_paths.push(path);
-                        resolved_uris.push(uri);
+                        local_paths.push(path);
+                        local_uris.push(uri);
                     }
                 }
             }
         }
     }
 
-    let suppress_text = !paste.files.is_empty()
-        && paste_image::is_file_metadata_text(&paste.text, &resolved_paths, &resolved_uris);
+    let suppress_text = (!paste.files.is_empty() || !paste.uris.is_empty())
+        && paste_image::is_file_metadata_text(&paste.text, &local_paths, &local_uris);
     (paste, suppress_text)
 }
 

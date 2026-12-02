@@ -4,7 +4,7 @@ import { Menu } from "nsh/desktop";
 import { CHAT_FILE_BYTES, CHAT_FILE_LIMIT, CHAT_IMAGE_BYTES, CHAT_IMAGE_LIMIT, CHAT_IMAGE_PIXELS, CHAT_IMAGE_TOTAL_BYTES, type ChatImageUpload } from "../../../../../packages/agent/src/protocol";
 import { errorMessage } from "../../../../../packages/agent/src/wire-values";
 import { Button, IconButton, MessageInput } from "../../components";
-import { pickChatFiles } from "../../services/chat-file-picker";
+import { pickChatFiles, readPastedChatFiles } from "../../services/chat-file-picker";
 import { accentColor, currentBot } from "../../state/bots";
 import { readImageSize } from "../../state/chat-images";
 import { notify } from "../../state/feedback";
@@ -89,40 +89,39 @@ export function Composer() {
     }
   }
 
-  function addImages(getFiles: () => Promise<readonly InputImageFile[]>) {
-    return importAttachments(async (id, active) => {
-      for (const file of await getFiles()) {
-        if (!active()) return;
-        const current = imageDrafts()[id] ?? [];
-        if (current.length >= CHAT_IMAGE_LIMIT) throw new Error(`每条消息最多添加 ${CHAT_IMAGE_LIMIT} 张图片`);
-        if (current.reduce((total, image) => total + image.size, file.size) > CHAT_IMAGE_TOTAL_BYTES)
-          throw new Error("一条消息的图片合计不能超过 12 MiB");
-        const image = await loadImage(file, ++attachmentKey);
-        if (!active()) return;
-        if (current.reduce((total, item) => total + item.size, image.size) > CHAT_IMAGE_TOTAL_BYTES)
-          throw new Error("一条消息的图片合计不能超过 12 MiB");
-        setImages(id, [...current, image]);
-      }
-    });
+  async function appendImages(id: string, active: () => boolean, selected: readonly InputImageFile[]) {
+    for (const file of selected) {
+      if (!active()) return;
+      const current = imageDrafts()[id] ?? [];
+      if (current.length >= CHAT_IMAGE_LIMIT) throw new Error(`每条消息最多添加 ${CHAT_IMAGE_LIMIT} 张图片`);
+      if (current.reduce((total, image) => total + image.size, file.size) > CHAT_IMAGE_TOTAL_BYTES)
+        throw new Error("一条消息的图片合计不能超过 12 MiB");
+      const image = await loadImage(file, ++attachmentKey);
+      if (!active()) return;
+      if (current.reduce((total, item) => total + item.size, image.size) > CHAT_IMAGE_TOTAL_BYTES)
+        throw new Error("一条消息的图片合计不能超过 12 MiB");
+      setImages(id, [...current, image]);
+    }
   }
 
-  function addFiles() {
-    return importAttachments(async (id, active) => {
-      const previous = fileDrafts()[id] ?? [];
-      const capacity = CHAT_FILE_BYTES - previous.reduce((total, file) => total + file.size, 0);
-      const selected = await pickChatFiles(CHAT_FILE_LIMIT - previous.length, capacity);
-      if (selected.length && active()) setFiles(id, [...previous, ...selected.map(file => ({ ...file, id: `local-file-${++attachmentKey}` }))]);
-    });
+  async function appendFiles(id: string, active: () => boolean, getFiles: typeof pickChatFiles) {
+    const previous = fileDrafts()[id] ?? [];
+    const capacity = CHAT_FILE_BYTES - previous.reduce((total, file) => total + file.size, 0);
+    const selected = await getFiles(CHAT_FILE_LIMIT - previous.length, capacity);
+    if (selected.length && active()) setFiles(id, [...previous, ...selected.map(file => ({ ...file, id: `local-file-${++attachmentKey}` }))]);
   }
+
   function selectAttachments() {
     const id = currentBot().id;
     const items = [];
     if (files().length < CHAT_FILE_LIMIT) items.push({ label: "添加文件", onSelect: () => {
-      if (currentBot().id === id) void addFiles();
+      if (currentBot().id === id) void importAttachments((id, active) => appendFiles(id, active, pickChatFiles));
     } });
     if (images().length < CHAT_IMAGE_LIMIT) items.push({ label: "添加图片", onSelect: () => {
-      if (currentBot().id === id) void addImages(async () =>
-        (await Picker.pickImages({ multiple: true, limit: CHAT_IMAGE_LIMIT - images().length })).map(({ file }) => file));
+      if (currentBot().id === id) void importAttachments(async (id, active) => {
+        const selected = await Picker.pickImages({ multiple: true, limit: CHAT_IMAGE_LIMIT - images().length });
+        await appendImages(id, active, selected.map(({ file }) => file));
+      });
     } });
     void Menu.popup(items);
   }
@@ -181,12 +180,16 @@ export function Composer() {
         <View class="min-w-0" style={{ gridColumn: hasAttachments() ? "1 / 4" : 2, gridRow: 1 }}>
           <MessageInput value={draft()} onChange={setDraft} onSubmit={send} onPaste={(event) => {
             if (readOnlyReason()) return;
-            if (event.files.length) void addImages(async () => event.files);
-            else {
-              const htmlImages = extractHtmlDataImageFiles(event.html);
-              if (htmlImages.length) void addImages(async () => htmlImages);
-              else if (event.uris.length) notify("info", "剪贴板中的文件无法作为图片添加");
-            }
+            const pastedImages = event.files.length ? event.files : extractHtmlDataImageFiles(event.html);
+            if (!pastedImages.length && !event.uris.length) return;
+            void importAttachments(async (id, active) => {
+              const imports = [];
+              if (pastedImages.length) imports.push(appendImages(id, active, pastedImages));
+              if (event.uris.length) imports.push(appendFiles(id, active, (count, bytes) =>
+                readPastedChatFiles(event.uris, count, bytes)));
+              const failed = (await Promise.allSettled(imports)).find(result => result.status === "rejected");
+              if (failed) throw failed.reason;
+            });
           }} placeholder={readOnlyReason() ? "当前仅可只读查看" : `给 ${currentBot().name} 发消息`} />
         </View>
         <View class="h-10 justify-center self-end" style={{ gridColumn: 3, gridRow: actionRow() }}>

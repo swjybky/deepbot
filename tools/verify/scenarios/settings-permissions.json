@@ -1,0 +1,63 @@
+{
+  "feature": "settings",
+  "description": "在「权限」打开「允许删除文件」，在「通用」把前台最大轮数改成 7",
+  "steps": [
+    {
+      "wait": "id:sidebar-account"
+    },
+    {
+      "press": "id:sidebar-account"
+    },
+    {
+      "wait": "id:settings"
+    },
+    {
+      "press": "id:settings-permissions"
+    },
+    {
+      "wait": "label:允许删除文件"
+    },
+    {
+      "screenshot": "permissions-before"
+    },
+    {
+      "press": "label:允许删除文件"
+    },
+    {
+      "pause": 500
+    },
+    {
+      "screenshot": "permissions-after"
+    },
+    {
+      "press": "id:settings-general"
+    },
+    {
+      "wait": "id:settings-foreground-max-turns"
+    },
+    {
+      "clear": "id:settings-foreground-max-turns"
+    },
+    {
+      "type": [
+        "id:settings-foreground-max-turns",
+        "7"
+      ]
+    },
+    {
+      "submit": "id:settings-foreground-max-turns"
+    },
+    {
+      "pause": 500
+    },
+    {
+      "value": [
+        "id:settings-foreground-max-turns",
+        "7"
+      ]
+    },
+    {
+      "screenshot": "general-after"
+    }
+  ]
+}

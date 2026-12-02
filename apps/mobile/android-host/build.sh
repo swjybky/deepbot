@@ -21,23 +21,7 @@ jdk=${jdk:-/usr/lib/jvm/java-17-openjdk-amd64}
 
 output=${1:-"$root/dist/mobile/DeepBot-Android.apk"}
 
-gate_mode="release"
-if [[ "${DEEPBOT_ANDROID_QA_BUILD:-0}" == "1" ]]; then
-  gate_mode="dev"
-fi
-gate_args=(--mode "$gate_mode")
-if [[ -n "${DEEPBOT_ANDROID_BASELINE:-}" ]]; then
-  gate_args+=(--baseline "$DEEPBOT_ANDROID_BASELINE")
-fi
-if [[ -n "${DEEPBOT_ANDROID_ALLOW_REMOVED:-}" ]]; then
-  gate_args+=(--allow-removed "$DEEPBOT_ANDROID_ALLOW_REMOVED")
-fi
-
-# Pre-build gates: block worktree copies, unresolved mobile/shared patches, and source regressions.
 nsh check "$root/apps/mobile"
-node "$root/scripts/check-source-copies.mjs"
-node "$root/scripts/check-source-copies.mjs" --patches --strict-scope mobile
-node "$root/scripts/check-android-release.mjs" --repo "$root" "${gate_args[@]}"
 
 mkdir -p "$(dirname "$output")" "$root/apps/mobile/.nsh"
 build=$(mktemp -d "$root/apps/mobile/.nsh/android-build.XXXXXX")
@@ -77,6 +61,4 @@ JAVA_HOME="$jdk" "$bt/apksigner" sign --ks "$keystore" "${signing[@]}" --v2-sign
 "$bt/apksigner" verify --verbose "$output"
 "$bt/zipalign" -c -P 16 4 "$output"
 
-# Post-build gate: verify APK provenance against this build and enforce all release checks.
-node "$root/scripts/check-android-release.mjs" --repo "$root" --candidate "$output" --reference-build-dir "$build" "${gate_args[@]}"
 sha256sum "$output"

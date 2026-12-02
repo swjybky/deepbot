@@ -11,7 +11,7 @@ import { savedChatFilePath } from "../../../packages/agent/src/runtime/chat-file
 import { createDeterministicTestModels } from "../../../packages/agent/test/multihost-models.ts";
 import { loginDevice } from "../../../packages/agent/src/multihost/device-session.ts";
 import { grantPeer } from "../../../packages/agent/src/multihost/control-wire.ts";
-import { shareFixtureAccounts, startSharePeer } from "../../../tools/control/share-peer.mjs";
+import { shareFixtureAccounts, startSharePeer } from "./share-peer.mjs";
 import { deviceIdentity, signChallenge } from "../ui/crypto.ts";
 import { coordinatorPost, DeviceRelay } from "../ui/relay.ts";
 import { applyDelta, applyHistory, idleProgress, progressLabel } from "../ui/reply-progress.ts";

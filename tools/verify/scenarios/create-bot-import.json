@@ -1,0 +1,36 @@
+{
+  "feature": "create-bot",
+  "description": "未登录时「导入 Bot」页签提示先登录，「去登录」打开设置的连接分区",
+  "steps": [
+    {
+      "press": "id:sidebar-create"
+    },
+    {
+      "wait": "id:create-bot-tab-import"
+    },
+    {
+      "press": "id:create-bot-tab-import"
+    },
+    {
+      "wait": "text:登录账号后可以导入别人分享的 Bot"
+    },
+    {
+      "wait": "id:import-bot-login"
+    },
+    {
+      "screenshot": "import-logged-out"
+    },
+    {
+      "press": "id:import-bot-login"
+    },
+    {
+      "gone": "id:create-bot-tab-import"
+    },
+    {
+      "wait": "id:settings"
+    },
+    {
+      "screenshot": "login-settings"
+    }
+  ]
+}

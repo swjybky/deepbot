@@ -12,13 +12,39 @@ pub struct PickedFile {
 }
 
 pub async fn pick(limit: u32, byte_limit: u32) -> Result<Vec<PickedFile>, String> {
-    let paths = pick_paths().await?;
+    load_files(pick_paths().await?, limit, byte_limit).await
+}
+
+pub async fn read_pasted(
+    uris: Vec<String>,
+    limit: u32,
+    byte_limit: u32,
+) -> Result<Vec<PickedFile>, String> {
+    let paths = uris
+        .iter()
+        .map(|uri| pasted_file_path(uri).ok_or_else(|| "无法访问剪贴板中的附件文件".to_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    load_files(paths, limit, byte_limit).await
+}
+
+fn pasted_file_path(uri: &str) -> Option<PathBuf> {
+    if !uri.get(..7)?.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let path = url::Url::parse(uri).ok()?.to_file_path().ok()?;
+    (path.is_absolute() && !path.as_os_str().as_encoded_bytes().contains(&0)).then_some(path)
+}
+
+async fn load_files(paths: Vec<PathBuf>, limit: u32, byte_limit: u32) -> Result<Vec<PickedFile>, String> {
     if paths.len() > limit as usize {
         return Err(format!("最多还能添加 {limit} 个文件"));
     }
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
     let (sender, receiver) = async_channel::bounded(1);
     std::thread::Builder::new()
-        .name("deepbot-file-picker".into())
+        .name("deepbot-chat-files".into())
         .spawn(move || {
             let mut remaining = byte_limit.min(20 * 1024 * 1024);
             let files = paths.into_iter().map(|path| load_file(path, &mut remaining)).collect();

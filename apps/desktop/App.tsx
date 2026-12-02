@@ -1,11 +1,11 @@
-// Entry: window chrome, then the UI. Architecture and design rules: DESIGN.md at the repository root.
+// Entry: window chrome, then the UI.
 import { mount, openUrl, platform } from "nsh";
 import { isAvailable, Window } from "nsh/desktop";
 import { AppShell } from "./ui/AppShell";
 import { Agent, ChatFiles, DesktopLinks } from "deepbot/native";
 import { setAgentTransport, setPreferFileImages } from "./ui/services/agent";
 import { setT3DesktopOpener } from "./ui/state/t3-thread";
-import { setChatFilePicker } from "./ui/services/chat-file-picker";
+import { setChatFileSource } from "./ui/services/chat-file-picker";
 
 export const TITLE_BAR_HEIGHT = 64;
 
@@ -19,6 +19,6 @@ if (isAvailable) {
 
 setPreferFileImages(platform.os !== "web");
 setAgentTransport(Agent);
-setChatFilePicker(ChatFiles.pick);
+setChatFileSource(ChatFiles);
 setT3DesktopOpener(platform.os === "linux" ? DesktopLinks.openT3Thread : async url => (await openUrl(url)).opened);
 mount(AppShell);

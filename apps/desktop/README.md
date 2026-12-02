@@ -1,16 +1,13 @@
 # DeepBot desktop
 
-NSH mixed app: `App.tsx` sets up the window and mounts `ui/` (TSX on QuickJS; layers and design rules in
-[DESIGN.md](../../DESIGN.md)); this directory is also a Rust crate (`Cargo.toml`, `src/`; `nsh.json` `"rust": "."`)
+NSH mixed app: `App.tsx` sets up the window and mounts `ui/` (TSX on QuickJS); this directory is also a Rust crate (`Cargo.toml`, `src/`; `nsh.json` `"rust": "."`)
 whose `#[native_module("deepbot/native")]` exports the `Agent` module (wrapped by `ui/services/agent.ts`).
 
 `Agent` spawns the Pi Durable sidecar (`packages/agent`) with Node and relays JSON lines:
 `Agent.start()`, `Agent.send(line)`, `await Agent.next()`. Env overrides: `DEEPBOT_AGENT` (script path),
 `DEEPBOT_NODE` (node binary).
 
-Check and verify changes only through the [verify skill](../../skills/verify/SKILL.md):
-`pnpm --silent verify check` from the repository root already runs Clippy, `nsh check` and
-`nsh test`. Run the app locally with `./start.sh` from the repository root.
+Run the app locally with `./start.sh` from the repository root; `pnpm test:ui` runs `nsh test`.
 
 ```sh
 nsh package --target linux

@@ -1,0 +1,33 @@
+{
+  "feature": "model-settings",
+  "description": "打开「我的设置 → 模型」，看到从环境导入的 verify-model 默认配置",
+  "steps": [
+    {
+      "wait": "id:sidebar-account"
+    },
+    {
+      "press": "id:sidebar-account"
+    },
+    {
+      "wait": "id:settings"
+    },
+    {
+      "press": "id:settings-models"
+    },
+    {
+      "wait": "id:model-settings"
+    },
+    {
+      "wait": "id:model-summary"
+    },
+    {
+      "press": "id:model-group-openai"
+    },
+    {
+      "waitText": "verify-model"
+    },
+    {
+      "screenshot": "models"
+    }
+  ]
+}

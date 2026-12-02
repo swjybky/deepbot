@@ -5,6 +5,7 @@ import { AppShell } from "./ui/AppShell";
 import { infoTab, openModal, openWorkDetail, setInfoPanel, settingsSection } from "./ui/state/ui";
 import { notify, type Feedback } from "./ui/state/feedback";
 import { setAgentTransport } from "./ui/services/agent";
+import { setChatFileSource } from "./ui/services/chat-file-picker";
 import { setImageSizeReader } from "./ui/state/chat-images";
 import { setT3DesktopOpener } from "./ui/state/t3-thread";
 import type { EventPayload, HostMessage, ModelConfig, Snapshot } from "../../packages/agent/src/protocol";
@@ -36,6 +37,11 @@ const initial: Snapshot = {
  artifacts: [], rules: [], routines: [], memories: [], typing: { [bot.threadId]: true }, errors: {},
  settings,
  connectors: [{ id: "t3code", name: "T3 Code", transport: "mcp", builtin: true, description: "本机 T3 Code", available: false, reason: "T3 Code MCP HTTP 401，密钥无效或缺失", dispatch: { steer: false, cancel: true, reattach: true, permissionRelay: false, stream: false } }, { id: "github", name: "GitHub", transport: "mcp", builtin: false, removable: true, description: "", available: true, tools: 42, mcp: { kind: "http", enabled: true, hasCredential: false, botIds: ["xiaocai"], allowNewBots: false } }],
+ localAgents: [
+  { id: "antigravity", name: "反重力", command: "agy", description: "本机反重力 CLI 订阅智能体，原生支持文件、图片与工具执行", supported: true, installed: true, commandPath: "/usr/local/bin/agy", models: ["default", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh", "claude-opus-5-5-medium", "claude-opus-5-5-high"] },
+  { id: "claude", name: "Claude Code", command: "claude", description: "本机 Claude Code CLI 订阅智能体", supported: false, installed: true, commandPath: "/usr/local/bin/claude", models: [], reason: "已检测到本机安装，即将支持直接驱动" },
+  { id: "codex", name: "Codex", command: "codex", description: "本机 Codex CLI 订阅智能体", supported: false, installed: false, models: [], reason: "未在本机检测到 codex" },
+ ],
  sharedFolder: "/tmp/deepbot-data/shared"
 };
 let snapshot = initial;
@@ -163,6 +169,16 @@ if (typeof host.params.previewVideo === "string") snapshot = { ...snapshot, arti
 if (host.params.singleModel) snapshot = { ...snapshot, modelConfigs: snapshot.modelConfigs.slice(0, 1) };
 if (typeof host.params.modelInUse === "boolean" && host.params.modelInUse) snapshot = { ...snapshot, assignments: snapshot.assignments.map(a => ({ ...a, brief: { ...a.brief, modelConfigId: "second" } })) };
 const fixturePngDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC";
+const pastedChatFiles = host.params.pastedChatFiles;
+if (isRecord(pastedChatFiles)) setChatFileSource({
+ pick: async () => [],
+ readPasted: async uris => uris.map(uri => {
+  const file = pastedChatFiles[uri];
+  if (!isRecord(file) || typeof file.name !== "string" || typeof file.data !== "string" || typeof file.size !== "number")
+   throw new Error("无法读取测试附件");
+  return { name: file.name, data: file.data, size: file.size };
+ }),
+});
 setImageSizeReader(async (src) => {
  const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(src);
  if (!match) throw new Error("invalid image data url");
@@ -384,6 +400,21 @@ setAgentTransport({
    push({ type: "model.result", requestId: command.requestId, ok: true, message: command.type === "model.list" ? "已拉取 2 个模型" : "连接成功，模型已返回响应", ...(command.type === "model.list" ? { models: ["remote-first", "remote-second"] } : {}) });
    push({ type: "ack", requestId: command.requestId }); return;
   }
+  if (command.type === "agent.refresh" || command.type === "agent.test") {
+   const agentId = command.agentId ?? "antigravity";
+   const target = (snapshot.localAgents ?? []).find((a) => a.id === agentId);
+   push({ type: "snapshot", snapshot });
+   push({
+    type: "local-agent.result",
+    requestId: command.requestId,
+    agentId,
+    ok: true,
+    message: command.type === "agent.test" ? "已连接到本机反重力（default）" : "已加载反重力 6 个模型",
+    ...(target?.models ? { models: target.models } : {}),
+   });
+   push({ type: "ack", requestId: command.requestId });
+   return;
+  }
   if (command.type === "message.send-images") {
    const finish = () => {
     if (failImageSendCount > 0) {
@@ -453,7 +484,12 @@ setAgentTransport({
   }
   if (command.type === "bot.upsert") {
    const old = snapshot.bots.find((b) => b.id === command.bot.id);
-   const next = { ...bot, pinned: false, createdAt: Date.now(), ...old, ...command.bot, threadId: `dm:${command.bot.id}` };
+   const { agentConfig: rawAgentConfig, thinkingLevel: rawThinkingLevel, ...restBot } = command.bot;
+   const next: Snapshot["bots"][number] = { ...bot, pinned: false, createdAt: Date.now(), ...old, ...restBot, threadId: `dm:${command.bot.id}` };
+   if (rawAgentConfig === null) delete next.agentConfig;
+   else if (rawAgentConfig !== undefined) next.agentConfig = rawAgentConfig;
+   if (rawThinkingLevel === null) delete next.thinkingLevel;
+   else if (rawThinkingLevel !== undefined) next.thinkingLevel = rawThinkingLevel;
    try {
     applyBotSupervisor(next, command.bot, snapshot.bots);
    } catch (error) {
@@ -653,10 +689,10 @@ if (host.params.executorPage) {
   { id: "acp:codex", name: "Codex ACP", transport: "acp", builtin: true, available: true, description: "" },
   ...(host.params.customAcpConnector ? [{ id: "acp:hermes", name: "Hermes", transport: "acp" as const, builtin: false, removable: true, available: true, description: "" }] : []),
  ] };
- settingsSection.set("connections");
+ settingsSection.set("executors");
  openModal("settings");
 }
-if (host.params.t3Connections) { settingsSection.set("connections"); openModal("settings"); }
+if (host.params.t3Connections) { settingsSection.set("executors"); openModal("settings"); }
 if (host.params.botConfiguration) { infoTab.set("configuration"); setInfoPanel(true); }
 if (host.params.routinePanel || host.params.panelActions) setInfoPanel(true);
 if (host.params.infoTab === "library" || host.params.infoTab === "configuration") infoTab.set(host.params.infoTab);

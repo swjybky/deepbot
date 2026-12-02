@@ -1,0 +1,19 @@
+{
+  "feature": "work",
+  "order": 60,
+  "description": "侧栏左上角的事项计数打开事项总览",
+  "steps": [
+    {
+      "wait": "id:sidebar-work-overview"
+    },
+    {
+      "press": "id:sidebar-work-overview"
+    },
+    {
+      "wait": "id:work-overview"
+    },
+    {
+      "screenshot": "overview"
+    }
+  ]
+}

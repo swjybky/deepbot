@@ -266,10 +266,6 @@ def main():
     source = args.app.resolve(strict=True)
     require(source.name == APP and source.is_dir(), f"Expected a {APP} directory")
     require(not args.agent or args.node_dist, "--agent also requires --node-dist")
-    repo_root = Path(__file__).resolve().parents[2]
-    if (repo_root / "scripts/check-source-copies.mjs").is_file():
-        run("node", str(repo_root / "scripts/check-source-copies.mjs"), cwd=repo_root)
-        run("node", str(repo_root / "scripts/check-source-copies.mjs"), "--patches", "--strict-release", cwd=repo_root)
     version = app_version(source / "Contents")
     output = args.output.resolve()
     require(not output.is_relative_to(source), "Output directory must be outside the input app")

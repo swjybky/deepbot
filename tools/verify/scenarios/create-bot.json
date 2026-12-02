@@ -1,0 +1,36 @@
+{
+  "feature": "create-bot",
+  "description": "从侧栏「+」创建一个新 Bot，侧栏出现它",
+  "steps": [
+    {
+      "wait": "id:sidebar-create"
+    },
+    {
+      "press": "id:sidebar-create"
+    },
+    {
+      "wait": "id:create-bot-name"
+    },
+    {
+      "type": [
+        "id:create-bot-name",
+        "验证助手{{token}}"
+      ]
+    },
+    {
+      "screenshot": "dialog-filled"
+    },
+    {
+      "press": "id:create-bot-submit"
+    },
+    {
+      "gone": "id:create-bot-name"
+    },
+    {
+      "wait": "text:验证助手{{token}}"
+    },
+    {
+      "screenshot": "created"
+    }
+  ]
+}

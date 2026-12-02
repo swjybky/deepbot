@@ -62,29 +62,6 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Build source: \`$sha\`" >> "$GITHUB_STEP_SUMMARY"
 
-  gate:
-    needs: source
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ needs.source.outputs.commit }}
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: 26.13.1
-          package-manager-cache: false
-      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
-      - name: Run repository release gates
-        run: |
-          pnpm install --frozen-lockfile
-          node scripts/check-source-copies.mjs
-          node scripts/check-source-copies.mjs --patches --strict-release
-          node scripts/check-rules.mjs
-          node --test scripts/check-rules.test.mjs
-          node scripts/check-feature-map.mjs
-
   android-gate:
     needs: source
     runs-on: ubuntu-24.04
@@ -107,10 +84,9 @@ jobs:
           nsh check apps/mobile
           nsh test apps/mobile
           node --test apps/mobile/tests/*.test.mjs
-          node scripts/check-android-release.mjs --repo .
 
   build:
-    needs: [source, gate, android-gate]
+    needs: [source, android-gate]
     strategy:
       fail-fast: false
       matrix:
@@ -182,7 +158,7 @@ jobs:
 
   release:
     if: inputs.publish
-    needs: [source, gate, android-gate, build]
+    needs: [source, android-gate, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

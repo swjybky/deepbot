@@ -1,0 +1,75 @@
+{
+  "feature": "model-settings",
+  "description": "用模型编辑器添加一个指向假模型的「其他兼容服务」配置，拉取模型列表后保存",
+  "steps": [
+    {
+      "wait": "id:sidebar-account"
+    },
+    {
+      "press": "id:sidebar-account"
+    },
+    {
+      "wait": "id:settings"
+    },
+    {
+      "press": "id:settings-models"
+    },
+    {
+      "wait": "id:model-summary"
+    },
+    {
+      "press": "id:model-add"
+    },
+    {
+      "wait": "id:model-editor"
+    },
+    {
+      "select": [
+        "id:model-provider",
+        "text:其他兼容服务"
+      ]
+    },
+    {
+      "type": [
+        "id:model-name",
+        "fake-{{token}}"
+      ]
+    },
+    {
+      "type": [
+        "id:model-url",
+        "{{modelUrl}}"
+      ]
+    },
+    {
+      "type": [
+        "id:model-id",
+        "verify-model"
+      ]
+    },
+    {
+      "press": "id:model-fetch"
+    },
+    {
+      "wait": "id:model-remote"
+    },
+    {
+      "screenshot": "editor-filled"
+    },
+    {
+      "press": "id:model-save"
+    },
+    {
+      "gone": "id:model-editor"
+    },
+    {
+      "raw": "if (!app.shows(\"text:fake-{{token}}\")) await app.press(\"id:model-group-custom\");"
+    },
+    {
+      "wait": "text:fake-{{token}}"
+    },
+    {
+      "screenshot": "model-added"
+    }
+  ]
+}

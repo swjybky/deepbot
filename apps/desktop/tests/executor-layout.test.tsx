@@ -23,7 +23,7 @@ test("executor page renders self's settings and commits a change", async () => {
  expect(app.shows("id:connector-self >> text:关 · 开")).toBe(true);
 });
 
-test("connection tiles pair in order, with an add card after the executors and a full row for inline editors", async () => {
+test("executor and tool pages keep their own tiles and drafts", async () => {
  const app = await open("../FixtureApp.tsx", {
   width: 1280, height: 800, platform: "linux", host: { params: { executorPage: true, emptyMcp: true } },
  });
@@ -32,8 +32,8 @@ test("connection tiles pair in order, with an add card after the executors and a
  expect(app.shows("id:executor-grid-row-1 >> id:executor-add >> text:远端 T3 Code")).toBe(true);
  expect(app.shows("id:executor-grid >> id:connector-self")).toBe(false);
  expect(app.shows("id:connector-acp:codex")).toBe(false);
- expect(app.shows("id:mcp-grid-row-0 >> id:mcp-add >> text:暂无连接器")).toBe(true);
- expect(app.shows("id:mcp-grid-row-0 >> id:mcp-grid-placeholder")).toBe(true);
+ expect(app.shows("id:settings-connections")).toBe(false);
+ expect(app.shows("id:mcp-grid")).toBe(false);
 
  await app.press("id:self-configure");
  expect(app.shows("id:connector-self >> id:executor-thinking")).toBe(true);
@@ -53,7 +53,7 @@ test("connection tiles pair in order, with an add card after the executors and a
  expect(app.value("id:t3-token")).toBe("test-draft");
  await app.press("label:关闭设置");
  await app.press("id:sidebar-account");
- await app.press("id:settings-connections");
+ await app.press("id:settings-executors");
  expect(app.shows("id:t3-token-editor")).toBe(false);
  expect(app.shows("id:executor-thinking")).toBe(false);
  await app.press("id:executor-add");
@@ -61,13 +61,28 @@ test("connection tiles pair in order, with an add card after the executors and a
  await app.press("id:remote-t3-cancel");
  await app.waitFor("id:executor-add");
 
- await app.press("label:暂无连接器，添加连接器");
+ await app.press("id:settings-tools");
+ expect(app.shows("id:executor-grid")).toBe(false);
+ expect(app.shows("id:connector-self")).toBe(false);
+ expect(app.shows("id:mcp-grid-row-0 >> id:mcp-grid-placeholder")).toBe(true);
+ await app.press("label:暂无工具，添加工具");
  await app.waitFor("id:mcp-editor");
- await app.press("id:mcp-cancel");
- expect(app.shows("id:mcp-add >> text:暂无连接器")).toBe(true);
+ await app.type("label:工具名称", "待保存工具");
+ await app.type("id:mcp-url", "https://example.test/mc");
+ await app.host.send("refresh-snapshot", true);
+ await app.keyboard.press("p");
+ expect(app.value("id:mcp-name")).toBe("待保存工具");
+ expect(app.value("id:mcp-url")).toBe("https://example.test/mcp");
+ await app.press("id:settings-executors");
+ await app.waitFor("id:executor-grid");
+ expect(app.shows("id:mcp-editor")).toBe(false);
+ await app.press("id:settings-tools");
+ await app.waitFor("id:mcp-add >> text:暂无工具");
+ await app.press("id:mcp-add");
+ expect(app.value("id:mcp-name")).toBe("");
 });
 
-test("connection cards confirm deletion of custom executors and MCP connectors", async () => {
+test("executor and tool cards confirm deletion with the matching kind", async () => {
  const app = await open("../FixtureApp.tsx", {
   width: 1280, height: 800, platform: "linux", host: { params: { executorPage: true, t3RemoteConnector: true, customAcpConnector: true } },
  });
@@ -75,8 +90,8 @@ test("connection cards confirm deletion of custom executors and MCP connectors",
  const mcp = "id:connection-delete-github";
  const acp = "id:connection-delete-acp:hermes";
  await app.waitFor(executor);
- expect(app.shows("id:executor-grid >> id:connector-acp:hermes")).toBe(false);
- expect(app.shows("id:mcp-grid >> id:connector-acp:hermes")).toBe(true);
+ expect(app.shows("id:executor-grid >> id:connector-acp:hermes")).toBe(true);
+ expect(app.shows("id:connector-github")).toBe(false);
  expect(app.shows("id:connector-acp:codex")).toBe(false);
  for (const id of ["self", "t3code", "herdr"]) {
   expect(app.shows(`id:connector-${id}`)).toBe(true);
@@ -91,16 +106,20 @@ test("connection cards confirm deletion of custom executors and MCP connectors",
  app.onDialog(() => "删除");
  await app.press(executor);
  await app.waitFor(executor, { state: "gone" });
- await app.press(mcp);
- await app.waitFor(mcp, { state: "gone" });
- expect(app.dialogs().at(-1)).toMatchObject({ title: "删除连接器" });
  await app.press(acp);
  await app.waitFor(acp, { state: "gone" });
+ expect(app.dialogs().at(-1)).toMatchObject({ title: "删除执行器" });
+ await app.press("id:settings-tools");
+ expect(app.shows("id:connector-acp:hermes")).toBe(false);
+ await app.press(mcp);
+ await app.waitFor(mcp, { state: "gone" });
+ expect(app.dialogs().at(-1)).toMatchObject({ title: "删除工具" });
+ await app.waitFor("id:feedback-success >> text:/工具已删除/");
  expect(deletes()).toMatchObject([
-  { connectorId: "t3-remote-test", kind: "executor" }, { connectorId: "github", kind: "mcp" },
-  { connectorId: "acp:hermes", kind: "executor" },
+  { connectorId: "t3-remote-test", kind: "executor" }, { connectorId: "acp:hermes", kind: "executor" },
+  { connectorId: "github", kind: "mcp" },
  ]);
- await app.waitFor("id:mcp-add >> text:暂无连接器");
+ await app.waitFor("id:mcp-add >> text:暂无工具");
 });
 
 test("work detail renders self two-line live progress summary", async () => {

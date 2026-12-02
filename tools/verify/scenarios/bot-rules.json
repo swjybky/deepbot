@@ -1,0 +1,39 @@
+{
+  "feature": "bot-configuration",
+  "description": "在「配置 → 规矩」弹窗里按关键词新增一条规矩，列表出现",
+  "steps": [
+    {
+      "wait": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-info-tab-configuration"
+    },
+    {
+      "press": "id:bot-config-rules"
+    },
+    {
+      "wait": "id:bot-config-rules-editor"
+    },
+    {
+      "type": [
+        "id:rule-keywords",
+        "周报{{token}}"
+      ]
+    },
+    {
+      "screenshot": "rule-draft"
+    },
+    {
+      "press": "id:rule-add"
+    },
+    {
+      "waitText": "周报{{token}}"
+    },
+    {
+      "screenshot": "rule-added"
+    }
+  ]
+}

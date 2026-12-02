@@ -1,0 +1,46 @@
+# 侧栏
+
+侧栏左边列出用户的 Bot：置顶区显示大头像，普通列表按活跃度排序，隐藏的 Bot 收在「已隐藏的 Bot」里。右键一个 Bot 弹出系统菜单，可以置顶、标为未读、重命名、设为主管、复制对话 ID、隐藏或删除；删除前有系统确认框。
+
+## Sub-features
+
+- `sidebar-switch` 点某个 Bot 切换到它的聊天。
+- `sidebar-rename` 右键「重命名 Bot」打开改名弹窗，保存后侧栏显示新名字。
+- `sidebar-hide` 右键「从侧边栏隐藏」后，它从列表消失，出现「已隐藏的 Bot」；展开后可以右键「在侧边栏显示」恢复。
+- `sidebar-pin` 右键「置顶」后，它移到置顶区。
+- `sidebar-delete` 右键「删除」，在确认框「删除 Bot」里点「删除」后，它从侧栏和快照里消失。
+- `sidebar-unread` 右键「标为未读」/「标为已读」（未写成场景）。
+- `sidebar-supervisor` 右键「设为主管」后打开它的配置面板；主管的菜单项变成「管理成员」（未写成场景）。
+- `sidebar-drag` 把 Bot 拖进或拖出置顶区（未写成场景）。
+
+## How to get to it (user POV)
+
+- 侧栏的 Bot 行或置顶头像（`id:bot-<botId>`），在侧栏 `id:sidebar-column` 里，分为置顶区 `id:sidebar-pinned-zone` 和列表区 `id:sidebar-list-zone`。
+- 右键 Bot 弹出系统菜单。普通 Bot 的菜单项依次是：「置顶」/「取消置顶」、「标为未读」/「标为已读」、「重命名 Bot」、「设为主管」或「管理成员」、「分享 Bot…」（只在登录后出现）、「复制对话 ID」、「从侧边栏隐藏」/「在侧边栏显示」、「删除」。
+- 「已隐藏的 Bot」开关（`id:sidebar-hidden-toggle`）只在至少有一个 Bot 被隐藏时出现。
+
+## Driving it with verify CLI
+
+Preconditions:
+
+- `env doctor --run <run>` 全部通过。
+- 场景会自己创建要操作的 Bot（`菜单<token>`），不碰「小菜」。
+
+- **重命名、隐藏与恢复、置顶、删除。** 运行 `pnpm --silent verify ui run sidebar-menu --run <run>`。场景依次做这些事：
+  1. 创建 `菜单<token>`。
+  2. 右键它选「重命名 Bot」，确认 `id:rename-bot-name` 预填了原名，改成 `改名<token>`，按 `id:rename-bot-submit`（`rename-dialog.png`）。
+  3. 右键选「从侧边栏隐藏」，确认它消失并出现 `id:sidebar-hidden-toggle`（`hidden.png`）。
+  4. 展开隐藏列表，右键选「在侧边栏显示」，确认开关消失、Bot 回到列表。
+  5. 右键选「置顶」（`pinned.png`）。
+  6. 预先回答确认框 `["删除 Bot", "删除"]`，再右键选「删除」，确认它从侧栏消失（`deleted.png`）。
+- **持久化。** 运行 `pnpm --silent verify api snapshot --run <run> --pick bots`。数组里没有 `改名<token>`，也没有 `菜单<token>`。
+
+## Gotchas
+
+- 新建的 Bot 会被选中，它的名字同时出现在侧栏和聊天顶部的名片上。所有 `text:` 选择器都要限定在侧栏里：`id:sidebar-column >> text:<名字>`。
+- 菜单是系统菜单，用 `rightClick` 加 `chooseMenuItem "<菜单项文字>"` 驱动。菜单项文字要逐字一致，包括「分享 Bot…」里的省略号。
+- 确认框必须在触发**之前**用 `answerDialog [标题, 按钮]` 注册。其他标题的对话框会被回答为空（相当于直接关闭）。
+- 隐藏会同时取消置顶，置顶会同时取消隐藏。
+- 拖动只能在置顶区和列表区之间移动（即置顶或取消置顶），不能在区内调整顺序。
+- 已经是某个主管成员的 Bot，菜单里的「设为主管」是灰的。
+- 「分享 Bot…」需要登录账号和协调服务，隔离实例里不会出现这一项。

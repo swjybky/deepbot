@@ -1,0 +1,42 @@
+{
+  "feature": "bot-configuration",
+  "description": "在「配置」里关联一个已存在的文件夹，再移除",
+  "steps": [
+    {
+      "wait": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-info-tab-configuration"
+    },
+    {
+      "wait": "id:bot-folder-input"
+    },
+    {
+      "type": [
+        "id:bot-folder-input",
+        "{{data}}"
+      ]
+    },
+    {
+      "press": "id:bot-folder-add"
+    },
+    {
+      "wait": "id:bot-folder-remove-{{data}}"
+    },
+    {
+      "screenshot": "folder-added"
+    },
+    {
+      "press": "id:bot-folder-remove-{{data}}"
+    },
+    {
+      "gone": "id:bot-folder-remove-{{data}}"
+    },
+    {
+      "screenshot": "folder-removed"
+    }
+  ]
+}

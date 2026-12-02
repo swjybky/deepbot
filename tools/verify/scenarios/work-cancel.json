@@ -1,0 +1,70 @@
+{
+  "feature": "work",
+  "order": 60,
+  "description": "开一件后台长时间运行的事项，在事项详情里按「停止事项」",
+  "steps": [
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_start {\"reply\": \"已开长事项 {{token}}\", \"title\": \"长事项{{token}}\", \"goal\": \"VERIFY_TOOL bash {\\\"command\\\":\\\"sleep 120\\\"}\", \"criteria\": [\"完成\"], \"assignee\": \"self\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:已开长事项 {{token}}"
+    },
+    {
+      "pause": 1500
+    },
+    {
+      "press": "id:bot-pill"
+    },
+    {
+      "press": "id:bot-info-tab-activity"
+    },
+    {
+      "wait": "text:长事项{{token}}"
+    },
+    {
+      "press": "text:长事项{{token}}"
+    },
+    {
+      "wait": "id:work-detail-dialog"
+    },
+    {
+      "wait": "label:停止事项"
+    },
+    {
+      "screenshot": "running-detail"
+    },
+    {
+      "press": "label:停止事项"
+    },
+    {
+      "gone": "label:停止事项"
+    },
+    {
+      "screenshot": "cancelled"
+    },
+    {
+      "press": "label:关闭"
+    },
+    {
+      "gone": "id:work-detail-dialog"
+    },
+    {
+      "press": "id:works-ended-toggle"
+    },
+    {
+      "wait": "id:works-ended >> text:长事项{{token}}"
+    },
+    {
+      "screenshot": "in-ended"
+    }
+  ]
+}

@@ -7,7 +7,7 @@ import type { Artifact, Memory } from "./runtime";
 export type ModalName = "settings" | "createBot" | "renameBot" | "libraryPreview" | "workDetail" | "botConfiguration" | "supervisorMembers" | "shareBot";
 export type BotConfigurationSection = "rules" | "routines";
 type LibraryEntry = { kind: "file"; ref: import("../../../../packages/agent/src/protocol").PreviewRef; name: string; systemPath?: string } | { kind: "artifact"; item: Artifact } | { kind: "memory"; item: Memory };
-export type SettingsSection = "general" | "models" | "computer" | "permissions" | "connections";
+export type SettingsSection = "general" | "models" | "agents" | "executors" | "tools" | "computer" | "permissions";
 export type InfoTab = "activity" | "library" | "configuration";
 export type OverviewWorkList = "running" | "done";
 

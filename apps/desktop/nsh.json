@@ -1,7 +1,7 @@
 {
   "name": "DeepBot",
   "id": "com.example.deepbot",
-  "version": "1.3.4",
+  "version": "1.3.9",
   "build": 1,
   "icon": "assets/deepbot.png",
   "rust": ".",
