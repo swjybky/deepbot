@@ -142,6 +142,50 @@ if (host.params.t3WorkSession === true || typeof host.params.t3WorkSession === "
   })),
  };
 }
+if (host.params.herdrWorkSession === true || typeof host.params.herdrWorkSession === "string") {
+ const terminal = typeof host.params.herdrTerminal === "string"
+  ? host.params.herdrTerminal
+  : typeof host.params.herdrWorkSession === "string"
+   ? host.params.herdrWorkSession
+   : "t9";
+ const phase = host.params.herdrWorkPhase === "queued" || host.params.herdrWorkPhase === "done" ? host.params.herdrWorkPhase : "running";
+ const workState = phase === "done" ? "ended" : "open";
+ const assignmentState = phase === "queued" ? "pending" : phase === "done" ? "ended" : "running";
+ const unavailable = host.params.herdrUnavailable === true || typeof host.params.herdrUnavailable === "string";
+ const desktopAvailable = !host.params.herdrDesktopUnavailable;
+ const sessionAssignee = typeof host.params.herdrSessionAssignee === "string" ? host.params.herdrSessionAssignee : "herdr";
+ const sessionRef = { id: "a1", assignee: sessionAssignee, conversationId: terminal };
+ const herdrConnector: Snapshot["connectors"][number] = {
+  id: "herdr",
+  name: "Herdr",
+  transport: "mcp",
+  builtin: true,
+  description: "在 Herdr 桌面端管理空间并启动智能体",
+  available: !unavailable,
+  ...(unavailable
+   ? { reason: typeof host.params.herdrUnavailable === "string" ? host.params.herdrUnavailable : "未找到 hc，请先安装 Herdr" }
+   : { tools: 10 }),
+  dispatch: { steer: true, cancel: true, reattach: true, permissionRelay: false, stream: true },
+  herdr: {
+   controlExisting: false,
+   desktopAvailable,
+   agents: [{ id: "claude", name: "Claude Code", models: ["opus"], installed: true }],
+  },
+ };
+ snapshot = {
+  ...snapshot,
+  typing: {},
+  attentions: [],
+  connectors: [...snapshot.connectors.filter(connector => connector.id !== "herdr"), herdrConnector],
+  works: snapshot.works.map(w => w.id === "w1" ? { ...w, phase, state: workState, ...(phase === "done" ? { outcome: "done" as const } : {}) } : w),
+  assignments: snapshot.assignments.map(assignment => ({
+   ...assignment,
+   assignee: "herdr",
+   state: assignmentState,
+   ...(!host.params.herdrUnbound ? { sessionRef } : {}),
+  })),
+ };
+}
 if (host.params.t3Connections) snapshot = { ...snapshot, typing: {}, connectors: snapshot.connectors.map(connector => connector.id === "t3code"
  ? availableConnector(connector, { t3: { runtimeMode: "full-access", grantedMode: "full-access", approvalAvailable: true } }) : connector) };
 if (host.params.floatingHeader) snapshot = { ...snapshot, attentions: [], typing: {}, messages: Array.from({ length: 14 }, (_, index) => ({ id: `floating-${index}`, threadId: bot.threadId, author: { kind: "bot" as const, id: bot.id }, kind: "text" as const, text: `第 ${index + 1} 条对话\n这是用于核对悬浮效果的对话文本。滚动时，消息从 Bot 胶囊下方经过，图标和名称保持在顶部。\n\n页面优化完成后，检查胶囊周围仍能看到消息内容。`, createdAt: index + 1, requestId: `floating-${index}` })) };
@@ -247,6 +291,7 @@ let failHistory = false;
 let failImage = false;
 let delayImageSendsMs = 0;
 let failImageSendCount = 0;
+let herdrOpenFail: boolean | string = host.params.herdrOpenFail === true || typeof host.params.herdrOpenFail === "string" ? host.params.herdrOpenFail : false;
 const failedInlineOnce = new Set<string>();
 host.on("info-panel", (open) => setInfoPanel(Boolean(open)));
 host.on("fail-model", () => { failModel = true; });
@@ -272,6 +317,26 @@ host.on("attach-t3-session", (value) => {
  };
  push({ type: "snapshot", snapshot });
 });
+host.on("attach-herdr-session", (value) => {
+ const details = isRecord(value) ? value : {};
+ const assignee = typeof details.assignee === "string" ? details.assignee : "herdr";
+ const conversationId = typeof details.terminal === "string"
+  ? details.terminal
+  : typeof details.conversationId === "string"
+   ? details.conversationId
+   : "t9";
+ snapshot = {
+  ...snapshot,
+  works: snapshot.works.map(w => w.id === "w1" ? { ...w, phase: "running", revision: w.revision + 1 } : w),
+  assignments: snapshot.assignments.map(a => a.id === snapshot.works[0]?.assignmentId
+   ? { ...a, state: "running", sessionRef: { id: a.id, assignee, conversationId } }
+   : a),
+ };
+ push({ type: "snapshot", snapshot });
+});
+host.on("herdr-open-fail", (value) => {
+ herdrOpenFail = value === true || typeof value === "string" ? value : false;
+});
 host.on("disconnect", () => push(null));
 host.on("fatal", () => push({ type: "fatal", message: "后台进程已退出，请重新连接" }));
 setAgentTransport({
@@ -281,6 +346,15 @@ setAgentTransport({
   const command = decodeHostMessage(JSON.parse(line)); commands.push(command); void Storage.setItem("commands", JSON.stringify(commands));
   if (command.type === "sync" && host.params.manualSync) return;
   if (command.type === "message.open-file" || command.type === "message.reveal-file" || command.type === "message.history.close") {
+   push({ type: "ack", requestId: command.requestId });
+   return;
+  }
+  if (command.type === "work.open-herdr") {
+   if (herdrOpenFail) {
+    const message = typeof herdrOpenFail === "string" ? herdrOpenFail : "Herdr 里的终端 t9 已不存在或已关闭";
+    push({ type: "error", requestId: command.requestId, message });
+    return;
+   }
    push({ type: "ack", requestId: command.requestId });
    return;
   }

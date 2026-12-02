@@ -1,7 +1,8 @@
-import { computed, effect, Scroll, signal, untracked, View, windowSize } from "nsh";
+import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { ActivityCard, Button, ChoiceCard, EmptyState, FormField, Group, IconButton, ListRow, Modal, ModalHeader, SectionLabel, SelectField } from "../../components";
 import { T3ThreadButtons } from "../../components/T3ThreadButtons";
 import { currentWorks } from "../../state/bots";
+import { herdrWorkOpenState, openWorkHerdr } from "../../state/herdr-work";
 import { assigneeOptions, cancelWork, phaseLabels, queryT3Projects, reassignWork, requestPending, requestStatus, runtime, type Artifact, type Work } from "../../state/runtime";
 import { isT3Assignee, openWorkT3Session, workAssignment, workT3SessionOpening } from "../../state/t3-thread";
 import { closeModal, modal, workDetailId } from "../../state/ui";
@@ -55,8 +56,28 @@ function WorkDetail(props: { work: Work }) {
   const isT3Work = computed(() => isT3Assignee(assignment()?.assignee));
   const hasT3Session = computed(() => Boolean(assignment()?.sessionRef));
   const showOpenT3 = computed(() => isT3Work() && (canReassign() || hasT3Session()));
-  const showAssigneeActions = computed(() => canReassign() || showOpenT3());
+  const herdrOpen = computed(() => herdrWorkOpenState(props.work));
+  const showOpenHerdr = computed(() => herdrOpen().kind !== "hidden");
+  const showAssigneeActions = computed(() => canReassign() || showOpenT3() || showOpenHerdr());
   const openT3Disabled = () => workT3SessionOpening(props.work.id) || !hasT3Session();
+  const openHerdrDisabled = () => {
+    const state = herdrOpen();
+    return state.kind === "opening" || state.kind === "unbound" || state.kind === "unavailable";
+  };
+  const assigneeDescription = () => {
+    const state = herdrOpen();
+    if ((state.kind === "ready" || state.kind === "opening" || state.kind === "failed") && state.terminal) {
+      return `${assigneeName()} · 终端 ${state.terminal}`;
+    }
+    return assigneeName();
+  };
+  const herdrStatusHint = computed(() => {
+    const state = herdrOpen();
+    if (state.kind === "failed") return { error: true, text: `打开失败：${state.reason}` };
+    if (state.kind === "opening") return { error: false, text: "正在唤起 Herdr 桌面端…" };
+    if (state.kind === "unbound" || state.kind === "unavailable") return { error: false, text: state.reason };
+    return null;
+  });
   const showStop = computed(() => !preview() && props.work.state !== "ended");
   const summary = () => [props.work.goal, "", "验收标准", ...props.work.criteria.map((c) => `· ${c}`)].join("\n");
   return <>
@@ -77,7 +98,7 @@ function WorkDetail(props: { work: Work }) {
     <Group density="compact">
       <ListRow
         title="派活对象"
-        description={assigneeName()}
+        description={assigneeDescription()}
         singleLineDescription
         trailing={
           <If when={showAssigneeActions()}>
@@ -102,10 +123,29 @@ function WorkDetail(props: { work: Work }) {
                   testID="work-open-t3-session"
                 />
               </If>
+              <If when={showOpenHerdr()}>
+                <Button
+                  size="sm"
+                  label="在 Herdr 中打开"
+                  disabled={openHerdrDisabled()}
+                  onPress={() => { void openWorkHerdr(props.work.id); }}
+                  testID="work-open-herdr"
+                />
+              </If>
             </View>
           </If>
         }
       />
+      <If when={herdrStatusHint()}>{(hint) =>
+        <View class="px-3.5 pb-2 pt-0">
+          <Text
+            class={hint().error ? "text-caption text-destructive" : "text-caption text-muted-foreground"}
+            testID="work-herdr-status"
+          >
+            {hint().text}
+          </Text>
+        </View>
+      }</If>
       {target() && canReassign() ? <View class="gap-2 px-[18px] py-2.5">
         {projects()?.length ? <FormField label="远端项目">
           <SelectField form accessibilityLabel="选择项目并改派" value="" options={[{ value: "", title: "选择项目并改派", disabled: true },

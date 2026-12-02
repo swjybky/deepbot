@@ -26,7 +26,7 @@ type ShareResponse = Extract<AgentMessage, { type: `share.${string}` }>;
 type ShareCommand = Extract<Command, { type: `share.${string}` }>;
 type AgentError = Extract<AgentMessage, { type: "error" }>;
 type PendingResponse = ShareResponse | Extract<AgentMessage, { type: "ack" | "error" | "artifact.previewed" | "message.image.loaded" | "message.history.loaded" | "panel.result" }>;
-type PendingCommand = ShareCommand | Extract<Command, { type: "artifact.preview" | "artifact.open" | "message.image" | "message.open-file" | "message.reveal-file" | "message.history" | "panel.query" }>;
+type PendingCommand = ShareCommand | Extract<Command, { type: "artifact.preview" | "artifact.open" | "message.image" | "message.open-file" | "message.reveal-file" | "message.history" | "panel.query" | "work.open-herdr" }>;
 const pendingRequests = new Map<string, { receive: (event: PendingResponse) => void; fail: (reason: string) => void }>();
 const previewReaders = new Map<string, PreviewUpdate>();
 export function viewFile(ref: PreviewRef, update: PreviewUpdate, options?: { delivery?: "file" | "data" }) {
@@ -172,7 +172,13 @@ export class ShareRequestError extends Error {
 function requestCommand(command: PendingCommand, shareResponse?: ShareResponse["type"]): Promise<PendingResponse> {
   const id = requestId();
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => fail(shareResponse ? "未收到共享操作结果，请重试" : "后台没有返回文件结果，请重试"), 15000);
+    const timeoutMessage = shareResponse
+      ? "未收到共享操作结果，请重试"
+      : command.type === "work.open-herdr"
+        ? "打开 Herdr 超时，请重试"
+        : "后台没有返回文件结果，请重试";
+    const timeoutMs = command.type === "work.open-herdr" ? 20000 : 15000;
+    const timer = setTimeout(() => fail(timeoutMessage), timeoutMs);
     const finish = () => { clearTimeout(timer); pendingRequests.delete(id); };
     const fail = (reason: string) => { finish(); reject(new Error(reason)); };
     pendingRequests.set(id, {
@@ -217,6 +223,10 @@ export async function openArtifactFile(artifactId: string) {
 
 export async function openMessageFile(messageId: string, path: string, type: "message.open-file" | "message.reveal-file" = "message.open-file") {
   await requestCommand({ type, messageId, path });
+}
+
+export async function openWorkHerdrTerminal(workId: string): Promise<void> {
+  await requestCommand({ type: "work.open-herdr", workId });
 }
 
 export async function readArtifactPreview(artifactId: string): Promise<FilePreview> {
