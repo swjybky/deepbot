@@ -1,11 +1,12 @@
 import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
-import { ActivityCard, Button, ChoiceCard, EmptyState, FormField, Group, IconButton, ListRow, Modal, ModalHeader, SectionLabel, SelectField } from "../../components";
+import { ActionRow, ActivityCard, Button, ChoiceCard, EmptyState, FormField, Group, IconButton, ListRow, Modal, ModalHeader, SectionLabel, SelectField } from "../../components";
 import { T3ThreadButtons } from "../../components/T3ThreadButtons";
 import { currentWorks } from "../../state/bots";
 import { herdrWorkOpenState, openWorkHerdr } from "../../state/herdr-work";
+import { routineDisplay } from "../../state/routine-display";
 import { assigneeOptions, cancelWork, phaseLabels, queryT3Projects, reassignWork, requestPending, requestStatus, runtime, type Artifact, type Work } from "../../state/runtime";
 import { isT3Assignee, openWorkT3Session, workAssignment, workT3SessionOpening } from "../../state/t3-thread";
-import { closeModal, modal, workDetailId } from "../../state/ui";
+import { closeModal, modal, openBotConfiguration, workDetailId } from "../../state/ui";
 import { ArtifactCard } from "./ArtifactCard";
 import { ArtifactPreview } from "./LibraryPreviewDialog";
 
@@ -49,6 +50,15 @@ function WorkDetail(props: { work: Work }) {
       untracked(() => target.set(""));
   });
   const artifacts = () => runtime().artifacts.filter((a) => a.workId === props.work.id);
+  const relayRoutines = computed(() =>
+    runtime().routines.filter(
+      (r) =>
+        r.botId === props.work.ownerBotId &&
+        r.trigger.kind === "work_done" &&
+        r.trigger.workId === props.work.id,
+    ),
+  );
+  const singleWorkMap = computed(() => new Map<string, Work>([[props.work.id, props.work]]));
   const externalRequests = () => runtime().attentions.filter(request => request.workId === props.work.id &&
     request.assignmentId === props.work.assignmentId && request.state === "open" && request.remoteRequest?.kind === "external");
   const preview = signal<Artifact | null>(null);
@@ -167,6 +177,23 @@ function WorkDetail(props: { work: Work }) {
     <If when={props.work.botApprovals?.length ? props.work.botApprovals : null}>{(approvals) =>
       <ActivityCard title="Bot 已代批" status="" detail={approvals().join("\n")} testID={`work-approvals-${props.work.id}`} />
     }</If>
+    <If when={relayRoutines().length > 0}>
+      <SectionLabel title="完成后接力" />
+      <View class="gap-2" testID="work-relay-routines">
+        <Group density="compact">
+          <Each of={relayRoutines()} key={(r) => r.id}>{(routine) => {
+            const info = () => routineDisplay(routine(), singleWorkMap(), "manage");
+            return <ListRow
+              title={routine().name}
+              description={info().description}
+              trailing={info().badge ? <Text class="text-caption text-muted-foreground">{info().badge}</Text> : null}
+              testID={`work-relay-row-${routine().id}`}
+            />;
+          }}</Each>
+        </Group>
+        <ActionRow title="管理例行" testID="work-relay-manage" onPress={() => openBotConfiguration("routines")} />
+      </View>
+    </If>
     <SectionLabel title="产物" />
     <Each of={artifacts()} key={(a) => a.id}>{(artifact) => <ArtifactCard artifact={artifact()} onPreview={(item) => preview.set(item)} />}</Each>
     {artifacts().length === 0 ? <EmptyState text="还没有产物，完成后会出现在这里" /> : null}

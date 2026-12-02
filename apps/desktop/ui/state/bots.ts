@@ -8,6 +8,7 @@ import { threadMessages, threadOlderMessages } from "./history";
 import { pendingSendsForThread, rowKeyForMessage } from "./pending-sends";
 import { showsDeviceBots } from "./preferences";
 import { formatRoutineTime } from "./routine-time";
+import { routineDisplay } from "./routine-display";
 
 /** Empty connection placeholder contains no fabricated conversation or execution state. */
 const placeholder: Bot = { id: "", name: "DeepBot", shape: "flower", color: botColors[2].hex, messages: [], tasks: [], library: [] };
@@ -171,23 +172,34 @@ const workById = computed(() => {
 });
 type SnapshotViewRoutines = ReturnType<typeof runtime>["routines"];
 let prevRoutinesRef: SnapshotViewRoutines | undefined;
+let prevRoutinesWorksRef: SnapshotViewWorks | undefined;
 let prevRoutinesByBot: Map<string, Bot["tasks"]> = new Map();
 const routinesByBot = computed(() => {
-  const routines = runtime().routines;
-  if (routines === prevRoutinesRef) return prevRoutinesByBot;
+  const state = runtime();
+  const routines = state.routines;
+  const works = workById();
+  if (routines === prevRoutinesRef && state.works === prevRoutinesWorksRef) return prevRoutinesByBot;
   prevRoutinesRef = routines;
+  prevRoutinesWorksRef = state.works;
   const map = new Map<string, Bot["tasks"]>();
   for (const r of routines) {
+    // Keep "Upcoming" focused on active and manually paused routines; settled one-shots stay in Manage Routines & Work Detail.
+    if (r.settlement) continue;
     let list = map.get(r.botId);
     if (!list) {
       list = [];
       map.set(r.botId, list);
     }
+    const info = routineDisplay(r, works, "upcoming");
     list.push({
       id: r.id,
       name: r.name,
       enabled: r.enabled,
-      schedule: r.trigger.kind === "schedule" ? formatRoutineTime(r.trigger.nextRunAt) : "",
+      schedule: r.trigger.kind === "schedule" ? formatRoutineTime(r.trigger.nextRunAt) : info.description,
+      description: info.description,
+      triggerKind: r.trigger.kind,
+      canToggle: info.canToggle,
+      ...(r.trigger.kind === "work_done" ? { workId: r.trigger.workId } : {}),
     });
   }
   prevRoutinesByBot = map;
@@ -389,8 +401,27 @@ export function setBotHidden(id: string, hidden: boolean) { updateBot(id, hidden
 export function renameBot(id: string, name: string) { if (name.trim()) updateBot(id, { name: name.trim() }); }
 export function deleteBot(id: string) { command({ type: "bot.delete", botId: id }); }
 export function setTaskEnabled(botId: string, taskId: string, enabled: boolean) {
-  const routine = runtime().routines.find((r) => r.id === taskId && r.botId === botId);
-  if (routine) command({ type: "routine.upsert", routine: { ...routine, enabled }, updateOnly: true });
+  const state = runtime();
+  const routine = state.routines.find((r) => r.id === taskId && r.botId === botId);
+  if (!routine) return;
+  if (routine.trigger.kind === "schedule") {
+    const nextRunAt =
+      enabled && routine.trigger.nextRunAt < Date.now()
+        ? Date.now() + (routine.trigger.intervalMs ?? 60000)
+        : routine.trigger.nextRunAt;
+    command({
+      type: "routine.upsert",
+      routine: { ...routine, enabled, trigger: { ...routine.trigger, nextRunAt } },
+      updateOnly: true,
+    });
+    return;
+  }
+  const targetWorkId = routine.trigger.workId;
+  if (enabled) {
+    const upstream = state.works.find((w) => w.id === targetWorkId && w.ownerBotId === botId);
+    if (!upstream || upstream.state !== "open") return;
+  }
+  command({ type: "routine.upsert", routine: { ...routine, enabled }, updateOnly: true });
 }
 
 let prevLiveThread = "";

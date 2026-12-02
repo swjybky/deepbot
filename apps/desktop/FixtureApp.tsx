@@ -1052,6 +1052,47 @@ if (host.params.peerActivityCompare) {
  };
  setInfoPanel(true);
 }
+if (host.params.routineRelayFixture) {
+ snapshot = {
+  ...snapshot,
+  works: [
+   {
+    id: "w-open-1", ownerBotId: "xiaocai", threadId: "dm:xiaocai", title: "阶段一：数据整理",
+    goal: "整理原始数据", criteria: ["数据完整"], scope: "/tmp/deepbot-project",
+    state: "open" as const, phase: "running" as const, revision: 1, artifactIds: [],
+    progress: "整理中", createdAt: 100, updatedAt: 100, reviewAttempts: 0,
+    sourceMessageIds: ["m1"], cwd: "/tmp/deepbot-project",
+   },
+   {
+    id: "w-done-1", ownerBotId: "xiaocai", threadId: "dm:xiaocai", title: "历史验收事项",
+    goal: "已完成任务", criteria: ["达标"], scope: "/tmp/deepbot-project",
+    state: "ended" as const, phase: "done" as const, outcome: "done" as const, revision: 2, artifactIds: [],
+    progress: "验收通过", createdAt: 50, updatedAt: 90, reviewAttempts: 0,
+    sourceMessageIds: ["m1"], cwd: "/tmp/deepbot-project",
+   },
+   {
+    id: "w-fail-1", ownerBotId: "xiaocai", threadId: "dm:xiaocai", title: "历史失败事项",
+    goal: "失败任务", criteria: ["达标"], scope: "/tmp/deepbot-project",
+    state: "ended" as const, phase: "failed" as const, outcome: "failed" as const, revision: 2, artifactIds: [],
+    progress: "执行失败", createdAt: 40, updatedAt: 80, reviewAttempts: 2,
+    sourceMessageIds: ["m1"], cwd: "/tmp/deepbot-project",
+   },
+  ],
+  routines: [
+   {
+    id: "r-settled-done", botId: "xiaocai", name: "已触发的历史接力", prompt: "执行阶段二",
+    enabled: false, trigger: { kind: "work_done" as const, workId: "w-done-1" },
+    lastRunAt: 91, settlement: { reason: "triggered" as const, at: 91 },
+   },
+   {
+    id: "r-settled-fail", botId: "xiaocai", name: "失败停用的接力", prompt: "后续汇报",
+    enabled: false, trigger: { kind: "work_done" as const, workId: "w-fail-1" },
+    settlement: { reason: "work_failed" as const, at: 81 },
+   },
+  ],
+ };
+ setInfoPanel(true);
+}
 if (host.params.computerPage) { settingsSection.set("computer"); openModal("settings"); }
 setT3DesktopOpener(async url => {
  if (host.params.t3DesktopOpenFail === "throw") throw new Error("launcher failed");

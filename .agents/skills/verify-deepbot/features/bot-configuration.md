@@ -11,7 +11,8 @@
 - `config-model` 模型来源、模型和思考等级选择器（`bot-config-engine`、`bot-config-model`、`bot-config-thinking`，未写成场景）。
 - `config-folder` 关联一个已存在的文件夹，再移除。
 - `config-rules` 在「规矩」弹窗里按关键词新增规矩。
-- `config-routines` 从「动态 → 暂无例行/管理例行」打开例行弹窗，新增一条例行，「即将进行」里出现它。
+- `config-routines` 从「动态 → 暂无例行/管理例行」打开例行弹窗，新增一条定时例行，「即将进行」里出现它。
+- `config-routine-relay` 在例行弹窗切换「事项完成后」挂接进行中事项，在「动态 → 即将进行」和「事项详情 → 完成后接力」可见；上游验收完成后自动接力发起阶段二，已触发例行移出「即将进行」并在「管理例行」置灰显示已触发。
 - `config-supervisor` 侧栏菜单「设为主管」后在配置里「管理成员」（未写成场景）。
 
 ## How to get to it (user POV)
@@ -31,7 +32,8 @@ Preconditions:
 - **改人设并保存。** 运行 `pnpm --silent verify ui run bot-configuration --run <run>`。场景关闭再重开面板后，`id:bot-config-instructions` 的值仍是 `回答要简短 <token>`（`instructions-saved.png`）。
 - **关联并移除文件夹。** 运行 `pnpm --silent verify ui run bot-folders --run <run>`。在 `id:bot-folder-input` 输入实例的数据目录（`{{data}}`），按 `id:bot-folder-add` 后出现 `id:bot-folder-remove-<路径>`（`folder-added.png`）；按它后该行消失（`folder-removed.png`）。
 - **新增规矩。** 运行 `pnpm --silent verify ui run bot-rules --run <run>`。弹窗 `id:bot-config-rules-editor` 里输入关键词 `周报<token>` 并按 `id:rule-add`，列表出现该规矩（`rule-added.png`）。
-- **新增例行。** 运行 `pnpm --silent verify ui run bot-routines --run <run>`。填 `id:routine-name`、`id:routine-prompt`（`id:routine-minutes` 默认 60），按 `id:routine-add` 后列表出现 `例行<token>`；关闭弹窗后，「动态」里变成「管理例行」，并列出即将进行的例行（`upcoming.png`）。
+- **新增定时例行。** 运行 `pnpm --silent verify ui run bot-routines --run <run>`。填 `id:routine-name`、`id:routine-prompt`（`id:routine-minutes` 默认 60），按 `id:routine-add` 后列表出现 `例行<token>`；关闭弹窗后，「动态」里变成「管理例行」，并列出即将进行的例行（`upcoming.png`）。
+- **事项完成接力例行。** 运行 `pnpm --silent verify ui run routine-work-relay --run <run>`。先发起上游事项，再在「管理例行」将 `id:routine-trigger-kind` 切到「事项完成后」，选中 `id:routine-work-select` 并添加接力例行（`relay-draft.png`、`relay-added.png`）；「即将进行」显示 `等待「…」完成 · 一次`（`relay-upcoming.png`），「事项详情 → 完成后接力」可见关联条目（`work-detail-relay.png`）；上游验收通过后聊天出现阶段二自动接力回执（`stage2-relayed.png`），「即将进行」自动移出，「管理例行」显示 `已触发 · 「…」已完成` 且开关禁用（`relay-settled.png`）。
 - **持久化。** 运行 `pnpm --silent verify api snapshot --run <run>`，从返回的 `file` 读：
   - `bots[0].instructions` 等于 `回答要简短 <token>`。
   - `rules` 里有 `name` 为 `周报<token>` 的规矩。

@@ -68,6 +68,7 @@ function Activity() {
   const endedWorks = computed(() => currentWorks().filter((w) => w.state === "ended"));
   const noActiveWorks = computed(() => activeWorks().length === 0);
   const noTasks = computed(() => currentBot().tasks.length === 0);
+  const hasAnyRoutine = computed(() => runtime().routines.some((r) => r.botId === currentBot().id));
   const noEndedWorks = computed(() => endedWorks().length === 0);
   const manageRoutines = () => openBotConfiguration("routines");
   return <>
@@ -79,10 +80,10 @@ function Activity() {
     <SectionLabel title="即将进行" />
     <Each of={currentBot().tasks} key={(t) => t.id}>{(task) =>
       <RoutineContextMenu botId={currentBot().id} routineId={task().id} name={task().name} testID={`upcoming-routine-${task().id}`}>
-        <Group density="compact"><ListRow title={task().name} description={task().enabled ? task().schedule : "已暂停"} trailing={<Switch label={task().name} checked={task().enabled} onChange={(on) => setTaskEnabled(currentBot().id, task().id, on)} />} /></Group>
+        <Group density="compact"><ListRow title={task().name} description={task().description} trailing={<Switch label={task().name} checked={task().enabled} disabled={!task().canToggle} onChange={(on) => setTaskEnabled(currentBot().id, task().id, on)} />} /></Group>
       </RoutineContextMenu>
     }</Each>
-    <If when={noTasks()} else={<ActionRow title="管理例行" testID="routines-manage" onPress={manageRoutines} />}><ActionRow title="暂无例行" accessibilityLabel="暂无例行，管理例行" tooltip="管理例行" testID="routines-empty" onPress={manageRoutines} /></If>
+    <If when={noTasks() && !hasAnyRoutine()} else={<ActionRow title="管理例行" testID="routines-manage" onPress={manageRoutines} />}><ActionRow title="暂无例行" accessibilityLabel="暂无例行，管理例行" tooltip="管理例行" testID="routines-empty" onPress={manageRoutines} /></If>
     <SectionLabel title="电脑" /><Group density="compact"><ListRow title={currentBot().hostLabel || (currentBot().isRemote ? "远端电脑" : "这台电脑")} description={currentBot().readOnlyReason ?? (currentBot().isRemote ? "远端主机在线，消息与派工在其本机执行" : connected() ? "本机服务已连接" : "本机服务未连接")} /></Group>
     <DisclosureRow title="已结束" verticalChevron open={endedExpanded()} onPress={() => endedExpanded.set(!endedExpanded())} testID="works-ended-toggle" />
     <If when={endedExpanded()}><View class="gap-2" testID="works-ended">

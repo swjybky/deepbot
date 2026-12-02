@@ -61,7 +61,7 @@
 | --- | --- |
 | `chat-send`、`chat-attachments`、`chat-image` | chat.md |
 | `create-bot`、`create-bot-import` | create-bot.md |
-| `bot-configuration`、`bot-rules`、`bot-routines`、`bot-folders` | bot-configuration.md |
+| `bot-configuration`、`bot-rules`、`bot-routines`、`routine-work-relay`、`bot-folders` | bot-configuration.md |
 | `work-start`、`work-overview`、`work-review`、`work-cancel` | work.md |
 | `model-settings`、`model-add` | model-settings.md |
 | `settings-permissions`、`settings-pages` | settings.md |

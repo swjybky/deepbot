@@ -32,6 +32,10 @@ export interface BotTask {
   name: string;
   enabled: boolean;
   schedule: string;
+  description: string;
+  triggerKind: "schedule" | "work_done";
+  canToggle: boolean;
+  workId?: string;
 }
 
 export interface LibraryItem {
