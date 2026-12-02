@@ -3519,10 +3519,13 @@ export class DeepBotApp {
     sources: string[] = [],
     resolvedSources?: ReadonlyMap<string, Message>,
     herdrAgent?: string,
+    skipRecentChatFallback = false,
   ) {
-    const baseMessages = sources.length && resolvedSources
-      ? sources.map((id) => resolvedSources.get(id)).filter((m): m is Message => !!m)
-      : l.data.messages.filter((m) => m.threadId === bot.threadId && (!sources.length || sources.includes(m.id)));
+    const baseMessages = skipRecentChatFallback && !sources.length
+      ? []
+      : sources.length && resolvedSources
+        ? sources.map((id) => resolvedSources.get(id)).filter((m): m is Message => !!m)
+        : l.data.messages.filter((m) => m.threadId === bot.threadId && (!sources.length || sources.includes(m.id)));
     const sourceMessages = baseMessages
       .filter((m) => m.threadId === bot.threadId && m.author.kind === "person")
       .slice(-6);
@@ -3667,6 +3670,7 @@ export class DeepBotApp {
       folder?: string;
       parentWorkId?: string;
       sourceMessageIds?: string[];
+      skipFallbackSources?: boolean;
       context?: string;
       reply?: string;
     },
@@ -3707,10 +3711,12 @@ export class DeepBotApp {
         : (parent?.cwd ?? bot.workspace);
       const active = l.activeSources?.[bot.threadId] ?? [];
       const mergedSources = [...new Set([...requestedSources, ...active])];
-      const fallbackSources = l.data.messages
-        .filter((m) => m.threadId === bot.threadId && m.author.kind === "person")
-        .slice(-1)
-        .map((m) => m.id);
+      const fallbackSources = input.skipFallbackSources
+        ? []
+        : l.data.messages
+            .filter((m) => m.threadId === bot.threadId && m.author.kind === "person")
+            .slice(-1)
+            .map((m) => m.id);
       const rawSourceIds = mergedSources.length ? mergedSources : fallbackSources;
       const resolvedSources = new Map<string, Message>();
       for (const m of l.data.messages) {
@@ -3739,6 +3745,7 @@ export class DeepBotApp {
         sourceMessageIds,
         resolvedSources,
         input.herdrAgent,
+        Boolean(input.skipFallbackSources && !sourceMessageIds.length),
       );
       if (input.t3ProjectId !== undefined && route.assignee !== input.assignee)
         throw new Error("实际派活对象与项目所属执行器不同，请重新确认派活对象及项目");
@@ -4710,10 +4717,16 @@ export class DeepBotApp {
     if (this.closing) return;
     // Every admission/dispatch intent is already persisted; failures never drop an inbox item.
     let l = await this.ledgerSnapshot();
+    const busyThreadsThisTick = new Set<string>();
     for (const input of l.inbox.filter((i) => i.due <= Date.now())) {
       const thread = l.data.threads.find((t) => t.id === input.threadId);
       const bot = thread ? l.data.bots.find((b) => b.threadId === thread.id) : undefined;
       if (!thread || !bot || !this.isBotExecutableQuiet(bot)) continue;
+      const isUserBatch = input.id.startsWith("batch:");
+      // Keep non-batch wakeups (routines, reports, relays) persisted in l.inbox while a foreground turn is active.
+      if (!isUserBatch && (busyThreadsThisTick.has(thread.id) || this.hasActiveFrontRun(thread.id))) {
+        continue;
+      }
       const c = (await this.harness.conversation(
         Number(thread.conversationId) as ConversationId,
         ctx,
@@ -4768,6 +4781,17 @@ export class DeepBotApp {
           const currentInput = l.inbox[inboxIdx]!;
           if (this.closing || currentInput.due > Date.now() || currentInput.text !== input.text ||
               JSON.stringify(currentInput.messageIds) !== JSON.stringify(input.messageIds) || !this.isBotExecutableQuiet(bot)) return undefined;
+          if (!isUserBatch) {
+            if (isAgyBot) {
+              if (this.agyRuntime.hasActiveFrontTurn(thread.id)) return undefined;
+            } else {
+              const live = await tx.doc(LiveDoc, Number(thread.conversationId) as ConversationId);
+              if (live?.run) {
+                this.activePiFrontThreads.add(thread.id);
+                return undefined;
+              }
+            }
+          }
           const board = l.data.works
             .filter((w) => w.threadId === thread.id && w.state === "open")
             .map((w) => ({
@@ -4905,6 +4929,8 @@ export class DeepBotApp {
         throw error;
       }
       if (tickCommit) {
+        busyThreadsThisTick.add(thread.id);
+        if (!agyDispatch) this.activePiFrontThreads.add(thread.id);
         if (tickCommit.coveredByDelta) {
           this.lastPublishedSeq = Math.max(this.lastPublishedSeq, tickCommit.seq);
         }
@@ -4951,9 +4977,15 @@ export class DeepBotApp {
       });
     }
     const next = await this.ledgerSnapshot();
+    let hasDeferredInbox = false;
     for (const item of next.inbox) {
       const bot = next.data.bots.find(b => b.threadId === item.threadId);
-      if (bot && this.isBotExecutableQuiet(bot)) this.wakePump(item.due);
+      if (!bot || !this.isBotExecutableQuiet(bot)) continue;
+      if (!item.id.startsWith("batch:") && this.hasActiveFrontRun(item.threadId)) {
+        hasDeferredInbox = true;
+        continue;
+      }
+      this.wakePump(item.due);
     }
     for (const routine of next.data.routines) {
       const bot = next.data.bots.find(b => b.id === routine.botId);
@@ -4961,7 +4993,9 @@ export class DeepBotApp {
         this.wakePump(routine.trigger.nextRunAt);
       }
     }
-    if (hasActivePiRun || Object.values(next.data.typing).some(Boolean)) this.wakePump(Date.now() + (this.options.tickMs ?? 350));
+    if (hasActivePiRun || hasDeferredInbox || Object.values(next.data.typing).some(Boolean)) {
+      this.wakePump(Date.now() + (this.options.tickMs ?? 350));
+    }
   }
   private async scheduleEffect(tx: Tx, effect: Ledger["effects"][number]) {
     if (effect.taskId) return;
@@ -5393,8 +5427,12 @@ export class DeepBotApp {
           }
       }
     }
+    const freedThreads = [...this.activePiFrontThreads].filter((id) => !activePi.has(id));
     this.activePiFrontThreads.clear();
     for (const id of activePi) this.activePiFrontThreads.add(id);
+    if (freedThreads.length > 0 && l.inbox.some((item) => freedThreads.includes(item.threadId))) {
+      this.wakePump();
+    }
     return activePi.size > 0;
   }
   async close() {
@@ -6758,6 +6796,9 @@ export class DeepBotApp {
           this.emitAgentEvent({ ...commit.delta, seq: commit.seq });
           if (commit.hasMoreInbox) this.wakePump();
         }
+      },
+      onFrontTurnIdle: () => {
+        if (!this.closing) this.wakePump();
       },
       syncWorkerProgress: (assignmentId, progress) => this.syncWorkerProgress(assignmentId, progress),
       isWorkerWaiting: async (assignmentId, workId) => {

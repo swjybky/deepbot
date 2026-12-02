@@ -45,9 +45,11 @@ async function runTrigger(app: DeepBotApp, api: { conversationId: string | numbe
   const input = cliRequestId !== undefined ? undefined : (await app.sessionLive(String(api.conversationId)))?.run?.inputs.at(-1);
   const requestId = cliRequestId ?? (input === undefined ? undefined : (await app.sessionSubmissionStatus(String(input)))?.requestId);
   return {
+    requestId,
     userMessageBatch: Boolean(requestId?.startsWith("batch:")),
     reportId: requestId?.startsWith("report:") ? requestId.slice("report:".length) : undefined,
     userTriggered: Boolean(requestId && (requestId.startsWith("batch:") || requestId.startsWith("attention:"))),
+    routineTriggered: Boolean(requestId?.startsWith("routine:")),
   };
 }
 async function requireCurrentReport(app: DeepBotApp, tx: Tx, l: Ledger, work: Work, reportId: string | undefined) {
@@ -357,15 +359,20 @@ export function buildFrontToolSet(app: DeepBotApp) {
           ),
         }),
         replay: "safe",
-        execute: async (args, api) =>
-          receiptOutput(
+        execute: async (args, api) => {
+          const { routineTriggered } = await runTrigger(app, api);
+          return receiptOutput(
             await app.createWork(
               (await bot(app, api)).id,
-              args,
+              {
+                ...args,
+                ...(routineTriggered && !args.sourceMessageIds?.length ? { skipFallbackSources: true } : {}),
+              },
               `tool:${api.taskId}`,
             ),
             true,
-          ),
+          );
+        },
       }),
       defineTool({
         name: "work_detail",

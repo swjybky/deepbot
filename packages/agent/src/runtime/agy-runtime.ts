@@ -90,6 +90,7 @@ export interface AgyRuntimeHost {
       error?: string;
     },
   ): Promise<void>;
+  onFrontTurnIdle?: (threadId: string) => void;
   syncWorkerProgress(assignmentId: string, progress: string): Promise<void>;
   isWorkerWaiting(assignmentId: string, workId: string): Promise<boolean>;
   workerArtifacts(workId: string): Promise<Report["evidence"]>;
@@ -524,6 +525,7 @@ export class AgyRuntime {
   private readonly frontSlots = new Map<string, FrontSessionSlot>();
   private readonly workerSlots = new Map<string, WorkerSessionSlot>();
   private readonly activeRequestIds = new Map<string, string>();
+  private readonly pendingFrontCounts = new Map<string, number>();
   private workerStore: DurableRecords<AgyWorkerRecord> | undefined;
   private nextLogEntryId = 1;
   private closing = false;
@@ -541,7 +543,7 @@ export class AgyRuntime {
   }
 
   hasActiveFrontTurn(threadId: string): boolean {
-    return Boolean(this.frontSlots.get(threadId)?.activeTurn);
+    return Boolean(this.frontSlots.get(threadId)?.activeTurn) || (this.pendingFrontCounts.get(threadId) ?? 0) > 0;
   }
 
   /** Pre-warm a Bot's foreground `agy acp` session in `<bot.workspace>` without running a prompt. */
@@ -605,10 +607,14 @@ export class AgyRuntime {
     images: { data: string; mimeType: string }[];
   }): void {
     if (this.closing) return;
+    this.pendingFrontCounts.set(input.threadId, (this.pendingFrontCounts.get(input.threadId) ?? 0) + 1);
     let resolveSettled!: () => void;
     const settled = new Promise<void>(resolve => { resolveSettled = resolve; });
     void this.frontSerial.run(input.threadId, async () => {
       if (this.closing) {
+        const nextCount = (this.pendingFrontCounts.get(input.threadId) ?? 1) - 1;
+        if (nextCount <= 0) this.pendingFrontCounts.delete(input.threadId);
+        else this.pendingFrontCounts.set(input.threadId, nextCount);
         resolveSettled();
         return;
       }
@@ -789,13 +795,18 @@ export class AgyRuntime {
         this.activeRequestIds.delete(input.conversationId);
         slot.bridge.setHooks({});
         if (slot.activeTurn === turn) delete slot.activeTurn;
+        const nextCount = (this.pendingFrontCounts.get(input.threadId) ?? 1) - 1;
+        if (nextCount <= 0) this.pendingFrontCounts.delete(input.threadId);
+        else this.pendingFrontCounts.set(input.threadId, nextCount);
         resolveSettled();
         this.scheduleFrontIdle(slot);
+        if (nextCount <= 0 && !this.closing) this.host.onFrontTurnIdle?.(input.threadId);
       }
     });
   }
 
   dropBot(threadId: string): void {
+    this.pendingFrontCounts.delete(threadId);
     const slot = this.frontSlots.get(threadId);
     if (!slot) return;
     if (slot.idleTimer) clearTimeout(slot.idleTimer);
