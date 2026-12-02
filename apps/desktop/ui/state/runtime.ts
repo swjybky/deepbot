@@ -26,6 +26,7 @@ export type Artifact = SnapshotView["artifacts"][number];
 export type ConnectorStatus = SnapshotView["connectors"][number];
 export type LocalAgentStatus = NonNullable<SnapshotView["localAgents"]>[number];
 export type SkillEntry = NonNullable<SnapshotView["skills"]>[number];
+export type BotTeam = NonNullable<SnapshotView["teams"]>[number];
 export type RemoteQuestion = ReadonlyDeep<ProtocolQuestion>;
 
 const snapshot = signal<SnapshotView>(emptySnapshot());

@@ -13,6 +13,7 @@ import { CreateBotDialog } from "./features/create-bot/CreateBotDialog";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { RenameBotDialog } from "./features/sidebar/RenameBotDialog";
 import { Sidebar } from "./features/sidebar/Sidebar";
+import { TeamManagementDialog } from "./features/sidebar/TeamManagementDialog";
 import { watchSharedGuests } from "./state/sharing";
 
 /**
@@ -35,6 +36,7 @@ export function AppShell() {
       <WorkDetailDialog />
       <BotConfigurationDialog />
       <SupervisorMembersDialog />
+      <TeamManagementDialog />
       {modal() === null ? <FeedbackHost /> : null}
     </View>
   );

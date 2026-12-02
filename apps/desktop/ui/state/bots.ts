@@ -3,7 +3,7 @@ import type { ChatFile, ChatImage } from "../../../../packages/agent/src/protoco
 import { guestViewerOwnsAttention, isViewerMessage } from "../../../../packages/agent/src/wire-values";
 import { avatarShapes, botColors, type AvatarShapeId } from "../theme/avatar";
 import type { Bot, ChatMessage } from "./types";
-import { command, requestId, runtime, type Attention, type AttentionPlaceholder, type Message, type RuntimeBot, type Work } from "./runtime";
+import { command, requestId, runtime, type Attention, type AttentionPlaceholder, type BotTeam, type Message, type RuntimeBot, type Work } from "./runtime";
 import { threadMessages, threadOlderMessages } from "./history";
 import { pendingSendsForThread, rowKeyForMessage } from "./pending-sends";
 import { showsDeviceBots } from "./preferences";
@@ -34,6 +34,20 @@ function sameFiles(a?: readonly ChatFile[], b?: readonly ChatFile[]): boolean {
   return a === b || !!(a && b && a.length === b.length && a.every((file, i) =>
     file.id === b[i]?.id && file.name === b[i].name && file.size === b[i].size));
 }
+function sameCollaboration(a?: Message["collaboration"], b?: Message["collaboration"]): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.fromBotId === b.fromBotId &&
+    a.fromBotName === b.fromBotName &&
+    a.toBotId === b.toBotId &&
+    a.toBotName === b.toBotName &&
+    a.via === b.via &&
+    a.hop === b.hop &&
+    a.teamId === b.teamId &&
+    a.teamName === b.teamName
+  );
+}
 function sameRawMessage(a: Message, b: Message): boolean {
   return (
     a.id === b.id &&
@@ -52,7 +66,8 @@ function sameRawMessage(a: Message, b: Message): boolean {
     a.attentionId === b.attentionId &&
     sameStrings(a.reactions, b.reactions) &&
     sameImages(a.images, b.images) &&
-    sameFiles(a.files, b.files)
+    sameFiles(a.files, b.files) &&
+    sameCollaboration(a.collaboration, b.collaboration)
   );
 }
 function sameChatMessage(a: ChatMessage, b: ChatMessage): boolean {
@@ -98,11 +113,32 @@ function messageReplyText(message: Message, threadById: ReadonlyMap<string, Mess
   if (!target) return undefined;
   return singleLinePreview(target.text) || target.files?.[0]?.name || (target.images?.length ? "图片" : undefined);
 }
-function buildChatMessage(m: Message, workTitle: string | undefined, replyText: string | undefined, guestAccountId?: string): ChatMessage {
-  const role = m.author.kind !== "person" ? "assistant" : isViewerMessage(m.author, guestAccountId) ? "user" : "participant";
+function buildChatMessage(
+  m: Message,
+  workTitle: string | undefined,
+  replyText: string | undefined,
+  guestAccountId?: string,
+  threadBotId?: string,
+): ChatMessage {
+  const collab = m.collaboration;
+  const isPeerBot = !!collab && collab.fromBotId !== threadBotId;
+  const role = isPeerBot
+    ? "participant"
+    : m.author.kind !== "person"
+      ? "assistant"
+      : isViewerMessage(m.author, guestAccountId)
+        ? "user"
+        : "participant";
+  const authorName = isPeerBot
+    ? collab.teamName
+      ? `${collab.fromBotName} · ${collab.teamName}`
+      : `${collab.fromBotName} · 主管`
+    : role === "participant" && m.author.kind === "person"
+      ? m.author.name || "另一位参与者"
+      : undefined;
   return {
     id: m.id, role, kind: "text", text: m.text,
-    ...(role === "participant" && m.author.kind === "person" ? { authorName: m.author.name || "另一位参与者" } : {}),
+    ...(authorName ? { authorName } : {}),
     requestId: m.requestId, createdAt: m.createdAt,
     ...(m.workId !== undefined && guestAccountId === undefined ? { workId: m.workId } : {}),
     ...(m.workId !== undefined && m.kind === "result" ? { resultWorkId: m.workId } : {}),
@@ -115,10 +151,10 @@ function buildChatMessage(m: Message, workTitle: string | undefined, replyText: 
     ...(m.files === undefined ? {} : { files: m.files }),
   };
 }
-function projectMessages(rawMessages: readonly Message[], worksById: ReadonlyMap<string, Work>, guestAccountId?: string): ChatMessage[] {
+function projectMessages(rawMessages: readonly Message[], worksById: ReadonlyMap<string, Work>, guestAccountId?: string, threadBotId?: string): ChatMessage[] {
   const byId = new Map<string, Message>();
   for (const m of rawMessages) byId.set(m.id, m);
-  return rawMessages.map((m) => buildChatMessage(m, messageWorkTitle(m, worksById), messageReplyText(m, byId), guestAccountId));
+  return rawMessages.map((m) => buildChatMessage(m, messageWorkTitle(m, worksById), messageReplyText(m, byId), guestAccountId, threadBotId));
 }
 export const shapeOf = (shape: string): AvatarShapeId => avatarShapes.find((s) => s.id === shape)?.id ?? "flower";
 let prevWorksRef: SnapshotViewWorks | undefined;
@@ -224,7 +260,7 @@ export const bots = computed<Bot[]>(() => {
       ...(bot.ownershipStatus ? { ownershipStatus: bot.ownershipStatus } : {}),
       ...(bot.migratable !== undefined ? { migratable: bot.migratable } : {}),
       ...(readOnlyReason ? { readOnlyReason } : {}),
-      messages: projectMessages(messagesByThread.get(bot.threadId) ?? [], works, guest ? state.account?.accountId ?? "" : undefined),
+      messages: projectMessages(messagesByThread.get(bot.threadId) ?? [], works, guest ? state.account?.accountId ?? "" : undefined, bot.id),
       tasks: routines.get(bot.id) ?? [],
       library: libraries.get(bot.id) ?? [],
     };
@@ -288,6 +324,36 @@ export function supervisorCandidates(list: readonly RuntimeBot[], supervisorId: 
   const assignedElsewhere = new Set(list.filter((bot) => bot.supervisor === true && bot.id !== supervisorId)
     .flatMap((bot) => bot.memberBotIds ?? []));
   return list.filter((bot) => bot.id !== supervisorId && bot.supervisor !== true && !assignedElsewhere.has(bot.id));
+}
+
+export const teams = computed<BotTeam[]>(() =>
+  [...(runtime().teams ?? [])].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)),
+);
+
+export function teamCandidates(list: readonly RuntimeBot[]): RuntimeBot[] {
+  return list.filter((bot) => bot.share?.role !== "guest");
+}
+
+export function teamsOfBot(list: readonly BotTeam[], botId: string): BotTeam[] {
+  return list.filter((team) => team.memberBotIds.includes(botId));
+}
+
+export function upsertTeam(input: { id?: string; name: string; memberBotIds: string[] }): string | undefined {
+  const name = input.name.trim();
+  if (!name) return undefined;
+  return command({
+    type: "team.upsert",
+    team: {
+      ...(input.id ? { id: input.id } : {}),
+      name,
+      memberBotIds: input.memberBotIds,
+    },
+  });
+}
+
+export function deleteTeam(teamId: string): string | undefined {
+  if (!teamId.trim()) return undefined;
+  return command({ type: "team.delete", teamId });
 }
 export function createBot(input: {
   name: string;
@@ -403,6 +469,7 @@ export const currentMessages = computed<ChatMessage[]>(() => {
   const raw = mergeRawThreadMessages(older, live);
   const titles = currentWorkTitles();
   const guestAccountId = currentBot().share?.role === "guest" ? runtime().account?.accountId ?? "" : undefined;
+  const threadBotId = currentBot().id;
   const byId = new Map<string, Message>();
   for (const m of raw) byId.set(m.id, m);
   const nextList: ChatMessage[] = [];
@@ -415,7 +482,7 @@ export const currentMessages = computed<ChatMessage[]>(() => {
           : undefined
       ))
       : undefined;
-    const candidate = buildChatMessage(m, workTitle, messageReplyText(m, byId), guestAccountId);
+    const candidate = buildChatMessage(m, workTitle, messageReplyText(m, byId), guestAccountId, threadBotId);
     const prev = prevChatById.get(m.id);
     const stable = prev && sameChatMessage(prev, candidate) ? prev : candidate;
     nextList.push(stable);

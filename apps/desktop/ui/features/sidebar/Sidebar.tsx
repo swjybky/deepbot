@@ -1,29 +1,39 @@
-import { Clipboard, Scroll, signal, Text, token, View, type Point, type ViewRef, type GestureResponderEvent, type Accessor, type JSX } from "nsh";
+import { Clipboard, computed, Scroll, signal, Text, token, View, type Point, type ViewRef, type GestureResponderEvent, type Accessor, type JSX } from "nsh";
 import { DragPreview, DragSource } from "../../components/DragSource";
 import { AlertDialog, Tooltip } from "nsh/base";
 import { Menu, titleBar } from "nsh/desktop";
 import { avatarHover, BotAvatar, Icon, IconButton, Pressable, UserAvatar } from "../../components";
 import { ShareMarker } from "../../components/ShareMarker";
-import { currentBotId, deleteBot, hiddenBots, lastLine, otherBots, pinnedBots, setBotHidden, setBotPinned, setBotSupervisor, supervisorOfBot } from "../../state/bots";
+import { bots, currentBotId, deleteBot, hiddenBots, lastLine, otherBots, pinnedBots, setBotHidden, setBotPinned, setBotSupervisor, supervisorOfBot, teams } from "../../state/bots";
 import { notify } from "../../state/feedback";
 import { isUnread, markRead, markUnread } from "../../state/unread";
-import { requestShare, runtime } from "../../state/runtime";
+import { requestShare, runtime, type BotTeam } from "../../state/runtime";
 import { canShareBot, sharedBotLabel, shareErrorMessage } from "../../state/sharing";
-import { openBot, openBotConfigurationPanel, openModal, openShareBot, openSupervisorMembers, renamingBotId, duringNativeModal } from "../../state/ui";
+import { openBot, openBotConfigurationPanel, openModal, openShareBot, openSupervisorMembers, openTeamManagement, renamingBotId, setSidebarMode, sidebarMode, duringNativeModal } from "../../state/ui";
 import type { Bot } from "../../state/types";
 import { WorkOverview } from "./WorkOverview";
 
-/** Left column: actions, pinned bots, the bot list, hidden bots and the account. Right-click a bot for its menu. */
+/** Left column: actions, pinned bots, the bot list, team groups, hidden bots and the account. Right-click a bot for its menu. */
 export function Sidebar() {
   const hiddenOpen = signal(false);
+  const ungroupedOpen = signal(true);
+  const collapsedTeams = signal<Record<string, boolean>>({});
+  const teamMode = () => sidebarMode() === "team";
+  const isTeamCollapsed = (id: string) => !!collapsedTeams()[id];
+  const toggleTeamCollapsed = (id: string) => collapsedTeams.set({ ...collapsedTeams(), [id]: !collapsedTeams()[id] });
+  const visibleBotsById = computed(() => new Map(bots().map((b) => [b.id, b])));
+  const groupedBotIds = computed(() => new Set(teams().flatMap((t) => t.memberBotIds)));
+  const ungroupedBots = computed(() => [...pinnedBots(), ...otherBots()].filter((b) => !groupedBotIds().has(b.id)));
+  const ungroupedHiddenBots = computed(() => hiddenBots().filter((b) => !groupedBotIds().has(b.id)));
   const accountName = () => runtime().account?.email?.split("@", 1)[0] || "deepbot";
   const toolbarWidth = signal(280);
   // The native macOS controls are on the left. At narrow widths put the row below them.
-  const belowChrome = () => titleBar().left > 0 && toolbarWidth() < titleBar().left + 176;
+  const belowChrome = () => titleBar().left > 0 && toolbarWidth() < titleBar().left + 220;
   let root: ViewRef | undefined;
   let pins: ViewRef | undefined;
   let list: ViewRef | undefined;
   let overviewAction: ViewRef | undefined;
+  let teamModeAction: ViewRef | undefined;
   let createAction: ViewRef | undefined;
   type Box = { pagePosition: Point; bounds: { size: { width: number; height: number } } };
   let boxes: (Box | null | undefined)[] = [];
@@ -37,14 +47,14 @@ export function Sidebar() {
     const [sidebar, pinnedZone, listZone, ...toolbarActions] = boxes;
     const { pageX: x, pageY: y } = event;
     // The pin grid stays above the scroller. An upward drag can overshoot it into the empty title bar,
-    // but only after both toolbar cancel zones have been measured.
+    // but only after all toolbar cancel zones have been measured.
     const overTop = pinnedZone && contains(sidebar, x, y) && y < pinnedZone.pagePosition.y &&
-      toolbarActions.length === 2 && toolbarActions.every(box => box && !contains(box, x, y));
+      toolbarActions.length === 3 && toolbarActions.every(box => box && !contains(box, x, y));
     if (contains(pinnedZone, x, y) || overTop) return active.bot.pinned ? null : "pin";
     return active.bot.pinned && contains(listZone, x, y) ? "list" : null;
   };
   const cancel = () => { drag.set(null); target.set(null); };
-  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure(), overviewAction?.measure(), createAction?.measure()]).then((value) => { boxes = value; });
+  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure(), overviewAction?.measure(), teamModeAction?.measure(), createAction?.measure()]).then((value) => { boxes = value; });
   const source = (bot: Accessor<Bot>, child: JSX.Element) => <DragSource testID={`drag-${bot().id}`}
     onPrepare={() => { preparation = measure(); }}
     onMove={(event) => {
@@ -60,45 +70,160 @@ export function Sidebar() {
         onLayout={(e) => toolbarWidth.set(e.bounds.size.width)}
         style={titleBar().left > 0 ? (belowChrome() ? { paddingTop: titleBar().height } : { paddingLeft: titleBar().left + 16 }) : undefined}>
         <View ref={(node) => { overviewAction = node; }}><WorkOverview /></View>
-        <View ref={(node) => { createAction = node; }}>
-          <IconButton icon="plus" label="创建新 Bot" onPress={() => openModal("createBot")} testID="sidebar-create" />
+        <View class="flex-row items-center gap-2">
+          <View ref={(node) => { teamModeAction = node; }}>
+            <IconButton
+              icon="users"
+              variant={teamMode() ? "solid" : "outline"}
+              selected={teamMode()}
+              label={teamMode() ? "切回常规列表" : "切换到团队模式"}
+              onPress={() => { cancel(); setSidebarMode(teamMode() ? "list" : "team"); }}
+              testID="sidebar-team-mode"
+            />
+          </View>
+          <View ref={(node) => { createAction = node; }}>
+            <IconButton icon="plus" label="创建新 Bot" onPress={() => openModal("createBot")} testID="sidebar-create" />
+          </View>
         </View>
       </View>
 
-      <View ref={(node) => { pins = node; }} testID="sidebar-pinned-zone" class={`overflow-hidden rounded-card ${target() === "pin" && !drag()?.bot.pinned ? "bg-sidebar-accent" : drag() ? "bg-sidebar" : ""}`}>
-        <If when={pinnedBots().length > 0 || !!drag()}>
-          <View class="min-h-[92px] flex-row flex-wrap justify-center gap-1 px-2.5 pb-3.5 pt-1">
-            <Each of={pinnedBots()} key={(b: Bot) => b.id}>
-              {(bot) => source(bot, <PinnedBot bot={bot()} dragging={drag()?.bot.id === bot().id} />)}
-            </Each>
-          </View>
-        </If>
-      </View>
-
-      <View ref={(node) => { list = node; }} testID="sidebar-list-zone" class={`min-h-[64px] flex-1 rounded-row ${target() === "list" && drag()?.bot.pinned ? "bg-sidebar-accent/60" : ""}`}>
-      <Scroll class="flex-1" contentClass="gap-0.5 px-2.5 pb-2">
-        <Each of={otherBots()} key={(b: Bot) => b.id}>
-          {(bot) => source(bot, <BotRow bot={bot()} dragging={drag()?.bot.id === bot().id} />)}
-        </Each>
-        <If when={hiddenBots().length > 0}>
-          <Pressable
-            onPress={() => hiddenOpen.set(!hiddenOpen())}
-            selected={hiddenOpen()}
-            accessibilityLabel={hiddenOpen() ? "收起已隐藏的 Bot" : "展开已隐藏的 Bot"}
-            testID="sidebar-hidden-toggle"
-            class="mt-2 flex-row items-center gap-1 rounded-row px-2.5 py-1.5 hover:bg-sidebar-accent/60 active:bg-sidebar-accent"
-          >
-            <Text class="text-label text-muted-foreground">已隐藏的 Bot</Text>
-            <Icon name={hiddenOpen() ? "chevronDown" : "chevronRight"} size={12} color={token("faint-foreground")} />
-          </Pressable>
-          <If when={hiddenOpen()}>
-            <Each of={hiddenBots()} key={(b: Bot) => b.id}>
-              {(bot) => <BotRow bot={bot()} />}
-            </Each>
+      <If when={!teamMode()}>
+        <View ref={(node) => { pins = node; }} testID="sidebar-pinned-zone" class={`overflow-hidden rounded-card ${target() === "pin" && !drag()?.bot.pinned ? "bg-sidebar-accent" : drag() ? "bg-sidebar" : ""}`}>
+          <If when={pinnedBots().length > 0 || !!drag()}>
+            <View class="min-h-[92px] flex-row flex-wrap justify-center gap-1 px-2.5 pb-3.5 pt-1">
+              <Each of={pinnedBots()} key={(b: Bot) => b.id}>
+                {(bot) => source(bot, <PinnedBot bot={bot()} dragging={drag()?.bot.id === bot().id} />)}
+              </Each>
+            </View>
           </If>
-        </If>
-      </Scroll>
-      </View>
+        </View>
+
+        <View ref={(node) => { list = node; }} testID="sidebar-list-zone" class={`min-h-[64px] flex-1 rounded-row ${target() === "list" && drag()?.bot.pinned ? "bg-sidebar-accent/60" : ""}`}>
+        <Scroll class="flex-1" contentClass="gap-0.5 px-2.5 pb-2">
+          <Each of={otherBots()} key={(b: Bot) => b.id}>
+            {(bot) => source(bot, <BotRow bot={bot()} dragging={drag()?.bot.id === bot().id} />)}
+          </Each>
+          <If when={hiddenBots().length > 0}>
+            <Pressable
+              onPress={() => hiddenOpen.set(!hiddenOpen())}
+              selected={hiddenOpen()}
+              accessibilityLabel={hiddenOpen() ? "收起已隐藏的 Bot" : "展开已隐藏的 Bot"}
+              testID="sidebar-hidden-toggle"
+              class="mt-2 flex-row items-center gap-1 rounded-row px-2.5 py-1.5 hover:bg-sidebar-accent/60 active:bg-sidebar-accent"
+            >
+              <Text class="text-label text-muted-foreground">已隐藏的 Bot</Text>
+              <Icon name={hiddenOpen() ? "chevronDown" : "chevronRight"} size={12} color={token("faint-foreground")} />
+            </Pressable>
+            <If when={hiddenOpen()}>
+              <Each of={hiddenBots()} key={(b: Bot) => b.id}>
+                {(bot) => <BotRow bot={bot()} />}
+              </Each>
+            </If>
+          </If>
+        </Scroll>
+        </View>
+      </If>
+
+      <If when={teamMode()}>
+        <View testID="sidebar-team-zone" class="min-h-0 flex-1">
+          <View class="flex-row items-center justify-between px-4 pb-1.5 pt-0.5">
+            <Text class="text-label font-semibold text-muted-foreground">
+              {teams().length > 0 ? `Bot 团队 (${teams().length})` : "Bot 团队"}
+            </Text>
+            <Pressable
+              onPress={() => openTeamManagement({ mode: "create" })}
+              accessibilityLabel="新建团队"
+              testID="sidebar-team-create"
+              class="rounded-full px-2 py-0.5 hover:bg-sidebar-accent/60 active:bg-sidebar-accent"
+            >
+              <Text class="text-caption font-medium text-primary">+ 新建团队</Text>
+            </Pressable>
+          </View>
+          <Scroll class="flex-1" contentClass="gap-1.5 px-2.5 pb-2">
+            <If when={teams().length === 0}>
+              <View class="mx-0.5 mb-1 rounded-row border border-edge/60 bg-card/50 px-3 py-2.5">
+                <Text class="text-caption text-muted-foreground">暂无团队，点击「新建团队」或右键 Bot 组建团队</Text>
+              </View>
+            </If>
+            <Each of={teams()} key={(t: BotTeam) => t.id}>{(team) => {
+              const collapsed = () => isTeamCollapsed(team().id);
+              const members = () => team().memberBotIds
+                .map((id) => visibleBotsById().get(id))
+                .filter((b): b is Bot => !!b);
+              return (
+                <View testID={`team-group-${team().id}`} class="gap-0.5">
+                  <View class="flex-row items-center gap-1">
+                    <Pressable
+                      onPress={() => toggleTeamCollapsed(team().id)}
+                      selected={!collapsed()}
+                      accessibilityLabel={collapsed() ? `展开团队 ${team().name}` : `收起团队 ${team().name}`}
+                      testID={`team-group-toggle-${team().id}`}
+                      class="min-w-0 flex-1 flex-row items-center gap-1.5 rounded-row px-2 py-1.5 hover:bg-sidebar-accent/60 active:bg-sidebar-accent"
+                    >
+                      <Icon name={collapsed() ? "chevronRight" : "chevronDown"} size={12} color={token("faint-foreground")} />
+                      <Icon name="users" size={14} color={token("muted-foreground")} />
+                      <Text class="min-w-0 shrink line-clamp-1 text-label font-semibold text-sidebar-foreground">{team().name}</Text>
+                      <Text class="shrink-0 text-caption text-muted-foreground">{String(members().length)}</Text>
+                    </Pressable>
+                    <IconButton
+                      icon="settings"
+                      variant="ghost"
+                      label={`管理团队 ${team().name}`}
+                      onPress={() => openTeamManagement({ teamId: team().id })}
+                      testID={`team-group-manage-${team().id}`}
+                    />
+                  </View>
+                  <If when={!collapsed()}>
+                    <If when={members().length === 0}>
+                      <Text class="px-3 py-1 text-caption text-muted-foreground">暂无成员</Text>
+                    </If>
+                    <Each of={members()} key={(b: Bot) => b.id}>
+                      {(bot) => <BotRow bot={bot()} testID={`team-bot-${team().id}-${bot().id}`} />}
+                    </Each>
+                  </If>
+                </View>
+              );
+            }}</Each>
+            <If when={ungroupedBots().length > 0}>
+              <View testID="team-ungrouped-group" class="mt-1 gap-0.5">
+                <Pressable
+                  onPress={() => ungroupedOpen.set(!ungroupedOpen())}
+                  selected={ungroupedOpen()}
+                  accessibilityLabel={ungroupedOpen() ? "收起未分组 Bot" : "展开未分组 Bot"}
+                  testID="team-ungrouped-toggle"
+                  class="flex-row items-center gap-1.5 rounded-row px-2 py-1.5 hover:bg-sidebar-accent/60 active:bg-sidebar-accent"
+                >
+                  <Icon name={ungroupedOpen() ? "chevronDown" : "chevronRight"} size={12} color={token("faint-foreground")} />
+                  <Text class="text-label font-semibold text-muted-foreground">未分组 Bot</Text>
+                  <Text class="text-caption text-muted-foreground">{String(ungroupedBots().length)}</Text>
+                </Pressable>
+                <If when={ungroupedOpen()}>
+                  <Each of={ungroupedBots()} key={(b: Bot) => b.id}>
+                    {(bot) => <BotRow bot={bot()} testID={`team-ungrouped-bot-${bot().id}`} />}
+                  </Each>
+                </If>
+              </View>
+            </If>
+            <If when={ungroupedHiddenBots().length > 0}>
+              <Pressable
+                onPress={() => hiddenOpen.set(!hiddenOpen())}
+                selected={hiddenOpen()}
+                accessibilityLabel={hiddenOpen() ? "收起已隐藏的 Bot" : "展开已隐藏的 Bot"}
+                testID="sidebar-hidden-toggle"
+                class="mt-2 flex-row items-center gap-1 rounded-row px-2.5 py-1.5 hover:bg-sidebar-accent/60 active:bg-sidebar-accent"
+              >
+                <Text class="text-label text-muted-foreground">已隐藏的 Bot</Text>
+                <Icon name={hiddenOpen() ? "chevronDown" : "chevronRight"} size={12} color={token("faint-foreground")} />
+              </Pressable>
+              <If when={hiddenOpen()}>
+                <Each of={ungroupedHiddenBots()} key={(b: Bot) => b.id}>
+                  {(bot) => <BotRow bot={bot()} />}
+                </Each>
+              </If>
+            </If>
+          </Scroll>
+        </View>
+      </If>
 
       <View class="px-2 py-3.5">
         <Pressable
@@ -145,6 +270,7 @@ function showBotMenu(bot: Bot, at: Point) {
       : supervisorOfBot(list, bot.id) ? { label: "设为主管", disabled: true }
       : { label: "设为主管", onSelect: () => { setBotSupervisor(bot.id, true); openBotConfigurationPanel(bot.id); } },
     ...(canShareBot(bot) ? [{ label: "分享 Bot…", onSelect: () => openShareBot(bot.id) }] : []),
+    { label: "组建/管理团队", onSelect: () => openTeamManagement({ focusBotId: bot.id }) },
     { type: "separator" },
     { label: "复制对话 ID", onSelect: () => void copyThreadId(bot) },
     { type: "separator" },
@@ -179,11 +305,11 @@ async function confirmDelete(bot: Bot) {
   if (result.action === "delete") deleteBot(bot.id);
 }
 
-function BotName(props: { bot: Bot }) {
+function BotName(props: { bot: Bot; compact?: boolean }) {
   const hostLabel = () => props.bot.hostLabel || "远端电脑";
   return (
-    <View testID={`bot-name-${props.bot.id}`} class={`min-w-0 flex-row items-center ${props.bot.pinned ? "max-w-full justify-center gap-1 px-1" : "gap-1.5"}`}>
-      <Text class={`line-clamp-1 shrink text-sidebar-foreground ${props.bot.pinned ? "text-label font-medium" : "text-body font-semibold"}`}>{props.bot.name}</Text>
+    <View testID={`bot-name-${props.bot.id}`} class={`min-w-0 flex-row items-center ${props.compact ? "max-w-full justify-center gap-1 px-1" : "gap-1.5"}`}>
+      <Text class={`line-clamp-1 shrink text-sidebar-foreground ${props.compact ? "text-label font-medium" : "text-body font-semibold"}`}>{props.bot.name}</Text>
       <ShareMarker label={sharedBotLabel(props.bot)} testID={`bot-share-mark-${props.bot.id}`} />
       <If when={props.bot.isRemote && props.bot.share?.role !== "guest"}>
         <View
@@ -226,13 +352,13 @@ function PinnedBot(props: { bot: Bot; dragging?: boolean }) {
             <View accessibilityLabel="未读" testID={`unread-${props.bot.id}`} class="absolute -right-0.5 top-0 size-3.5 rounded-full border-2 border-card bg-primary" />
           </If>
         </View>
-        <BotName bot={props.bot} />
+        <BotName bot={props.bot} compact />
       </Pressable>
     </View>
   );
 }
 
-function BotRow(props: { bot: Bot; dragging?: boolean }) {
+function BotRow(props: { bot: Bot; dragging?: boolean; testID?: string }) {
   const hover = avatarHover();
   const dimmed = () =>
     props.bot.ownershipStatus === "remote_offline" ||
@@ -244,7 +370,7 @@ function BotRow(props: { bot: Bot; dragging?: boolean }) {
       <Pressable
         onPress={() => openBot(props.bot.id)}
         selected={currentBotId() === props.bot.id}
-        testID={`bot-${props.bot.id}`}
+        testID={props.testID ?? `bot-${props.bot.id}`}
         class={`flex-row items-center gap-3 rounded-row px-2.5 py-[9px] ${dimmed() ? "opacity-60 " : ""}${props.dragging ? "" : "hover:bg-sidebar-accent/60 selected:bg-sidebar-accent"}`}
       >
         <BotAvatar shape={props.bot.shape} color={props.bot.color} size={42} hover={hover} />

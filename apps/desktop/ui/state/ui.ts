@@ -4,7 +4,9 @@ import { preferences } from "./preferences";
 import { markRead } from "./unread";
 import type { Artifact, Memory } from "./runtime";
 
-export type ModalName = "settings" | "createBot" | "renameBot" | "libraryPreview" | "workDetail" | "botConfiguration" | "supervisorMembers" | "shareBot";
+export type ModalName = "settings" | "createBot" | "renameBot" | "libraryPreview" | "workDetail" | "botConfiguration" | "supervisorMembers" | "shareBot" | "teamManagement";
+export type SidebarMode = "list" | "team";
+export type TeamManagementTarget = { teamId?: string; focusBotId?: string; mode?: "create" | "edit" };
 export type BotConfigurationSection = "rules" | "routines";
 type LibraryEntry = { kind: "file"; ref: import("../../../../packages/agent/src/protocol").PreviewRef; name: string; systemPath?: string } | { kind: "artifact"; item: Artifact } | { kind: "memory"; item: Memory };
 export type SettingsSection = "general" | "models" | "agents" | "executors" | "tools" | "skills" | "computer" | "permissions";
@@ -29,6 +31,8 @@ export const libraryPreview = signal<LibraryEntry | null>(null);
 export const workDetailId = signal<string | null>(null);
 export const botConfiguration = signal<{ botId: string; section: BotConfigurationSection } | null>(null);
 export const supervisorMembersBotId = signal<string | null>(null);
+export const sidebarMode = signal<SidebarMode>("list");
+export const teamManagementTarget = signal<TeamManagementTarget | null>(null);
 export const settingsSection = signal<SettingsSection>("general");
 /** The Bot the 重命名 dialog edits. */
 export const renamingBotId = signal("");
@@ -40,8 +44,12 @@ export function setInfoPanel(open: boolean) {
   infoPanelOpen.set(open);
 }
 
+export function setSidebarMode(mode: SidebarMode) {
+  sidebarMode.set(mode);
+}
+
 export function openBot(id: string, overview?: OverviewWorkList) {
-  if (modal() === "workDetail" || modal() === "botConfiguration" || modal() === "libraryPreview" || modal() === "supervisorMembers") closeModal();
+  if (modal() === "workDetail" || modal() === "botConfiguration" || modal() === "libraryPreview" || modal() === "supervisorMembers" || modal() === "teamManagement") closeModal();
   currentBotId.set(id);
   markRead(id);
   infoTab.set("activity");
@@ -91,11 +99,17 @@ export function openSupervisorMembers(botId: string) {
   openModal("supervisorMembers");
 }
 
+export function openTeamManagement(target: TeamManagementTarget = {}) {
+  teamManagementTarget.set(target);
+  openModal("teamManagement");
+}
+
 export function closeModal() {
   modal.set(null);
   libraryPreview.set(null);
   workDetailId.set(null);
   botConfiguration.set(null);
   supervisorMembersBotId.set(null);
+  teamManagementTarget.set(null);
   sharingBotId.set("");
 }

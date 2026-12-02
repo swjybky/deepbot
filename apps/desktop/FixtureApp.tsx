@@ -14,6 +14,7 @@ import { defaultSettings, emptySnapshot } from "../../packages/agent/src/default
 import { decodeHostMessage } from "../../packages/agent/src/wire";
 import { isRecord } from "../../packages/agent/src/wire-values";
 import { applyBotSupervisor, removeBotFromSupervisorLists } from "../../packages/agent/src/bot/supervisor";
+import { deleteBotTeam, removeBotFromTeams, upsertBotTeam } from "../../packages/agent/src/bot/team";
 
 function availableConnector(connector: Snapshot["connectors"][number], details: Pick<Snapshot["connectors"][number], "t3" | "tools">) {
  const { reason: _reason, ...status } = connector;
@@ -619,7 +620,27 @@ setAgentTransport({
   if (command.type === "bot.delete") {
    const bots = snapshot.bots.filter((b) => b.id !== command.botId).map((b) => ({ ...b }));
    removeBotFromSupervisorLists(bots, command.botId);
-   snapshot = { ...snapshot, bots, messages: snapshot.messages.filter((m) => m.threadId !== `dm:${command.botId}`) };
+   const teams = (snapshot.teams ?? []).map((t) => ({ ...t, memberBotIds: [...t.memberBotIds] }));
+   removeBotFromTeams(teams, command.botId);
+   snapshot = { ...snapshot, bots, teams, messages: snapshot.messages.filter((m) => m.threadId !== `dm:${command.botId}`) };
+  }
+  if (command.type === "team.upsert") {
+   const teams = (snapshot.teams ?? []).map((t) => ({ ...t, memberBotIds: [...t.memberBotIds] }));
+   try {
+    upsertBotTeam(teams, command.team, snapshot.bots, undefined, Date.now(), () => `team-${commands.length}`);
+   } catch (error) {
+    push({ type: "error", requestId: command.requestId, message: error instanceof Error ? error.message : String(error) });
+    return;
+   }
+   snapshot = { ...snapshot, teams };
+  }
+  if (command.type === "team.delete") {
+   const teams = (snapshot.teams ?? []).map((t) => ({ ...t, memberBotIds: [...t.memberBotIds] }));
+   if (!deleteBotTeam(teams, command.teamId)) {
+    push({ type: "error", requestId: command.requestId, message: "找不到要解散的团队" });
+    return;
+   }
+   snapshot = { ...snapshot, teams };
   }
   if (command.type === "skill.refresh") {
    push({ type: "snapshot", snapshot });

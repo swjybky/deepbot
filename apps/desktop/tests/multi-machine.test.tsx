@@ -269,6 +269,7 @@ test("logged-out sidebar right-click menu remains unchanged without migration en
     "标为未读",
     "重命名 Bot",
     "设为主管",
+    "组建/管理团队",
     "复制对话 ID",
     "从侧边栏隐藏",
     "删除",
