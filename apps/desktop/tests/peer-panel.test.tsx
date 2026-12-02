@@ -91,3 +91,38 @@ test("local and remote bot activity panels match in populated and empty states",
   await app.waitFor("id:peer-upcoming >> id:peer-routines-empty >> text:暂无例行");
   await capture(app, "remote-empty");
 });
+
+test("remote v2 panel parses work_done upcoming subtitles and opens read-only routine details", async () => {
+  const app = await open("../PeerPanelFixture.tsx", {
+    width: 420,
+    height: 800,
+    platform: "linux",
+    host: { params: { mode: "relay-v2" } },
+  });
+  await app.waitFor("id:peer-upcoming");
+  expect(app.shows("id:peer-upcoming-routine-0 >> text:每日早报")).toBe(true);
+  expect(app.shows("id:peer-upcoming-routine-1 >> text:阶段二自动接力")).toBe(true);
+  expect(app.shows("id:peer-upcoming-routine-1 >> text:等待「整理远端项目资料」完成")).toBe(true);
+  expect(app.shows("id:peer-upcoming-routine-2 >> text:暂停的接力")).toBe(true);
+  expect(app.shows("id:peer-upcoming-routine-2 >> text:已暂停 · 等待「整理远端项目资料」")).toBe(true);
+
+  await app.press("id:peer-work-w1");
+  await app.waitFor("text:完成后接力");
+  await app.waitFor("text:阶段二自动接力 · 等待中");
+  await app.press("id:peer-panel-back");
+
+  await app.press("id:peer-routines");
+  await app.waitFor("id:peer-routines-list");
+  await app.waitFor("id:peer-routine-r-relay");
+  await app.waitFor("id:peer-routine-r-done");
+  await capture(app, "remote-routines-v2");
+
+  await app.press("id:peer-routine-r-relay");
+  await app.waitFor("text:触发方式");
+  await app.waitFor("text:事项完成后（一次）");
+  await app.waitFor("text:上游验收完成后立即汇总交付并开启阶段二发布");
+  await capture(app, "remote-routine-detail-v2");
+
+  await app.press("id:peer-panel-back");
+  await app.waitFor("id:peer-routines-list");
+});

@@ -269,8 +269,8 @@ type PeerResponseEvent = Exclude<EventPayload, { type: "message.history.loaded" 
 
 export type ControlPacket = import("../preview.ts").PreviewPacket
   | { kind: "share.directory.res"; requestId: string; seq: number; bot: DirectoryEntry; previewVersion: 1; shareVersion: 1; panelVersion?: 1 | 2; routineVersion?: 2 }
-  | { kind: "directory.page"; requestId: string; seq: number; label: string; bots: DirectoryEntry[]; canCreate?: true; previewVersion?: 1; syncVersion?: 1; signature?: string; routineVersion?: 2 }
-  | { kind: "directory.unchanged"; requestId: string; seq: number; syncVersion: 1; signature: string; routineVersion?: 2 }
+  | { kind: "directory.page"; requestId: string; seq: number; label: string; bots: DirectoryEntry[]; canCreate?: true; previewVersion?: 1; panelVersion?: 1 | 2; syncVersion?: 1; signature?: string; routineVersion?: 2 }
+  | { kind: "directory.unchanged"; requestId: string; seq: number; syncVersion: 1; signature: string; panelVersion?: 1 | 2; routineVersion?: 2 }
   | { kind: "panel.req"; requestId: string; botId: string; epoch: number; query: PanelQuery; previewVersion?: 1 }
   | { kind: "panel.res"; requestId: string; result?: PanelResult; error?: string }
   | { kind: "thread.unwatch"; threadId: string }

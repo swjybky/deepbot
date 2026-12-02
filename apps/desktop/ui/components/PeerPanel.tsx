@@ -9,15 +9,32 @@ import { PulsingDots } from "./PulsingDots";
 export type PanelReader = (q: PanelQuery) => Promise<PanelResult>;
 type Props = { scope: string; tab: PanelTab; online: boolean; reader: () => PanelReader;
   openFile?: ((id: string, name: string) => void) | undefined; registerBack?: (back?: () => boolean) => void;
-  workList?: "running" | "done" | undefined; exitWorkList?: () => void; onWorkRead?: ((id: string) => void) | undefined };
+  workList?: "running" | "done" | undefined; exitWorkList?: () => void; onWorkRead?: ((id: string) => void) | undefined;
+  canInspectRoutine?: boolean | undefined };
 const key = (row: PanelRow) => row.kind + ":" + row.id;
 const list = (topic: PanelTopic) => PANEL_LIST_TOPICS.some(t => t === topic);
 const label = "text-[16px] font-semibold text-foreground";
 const PAUSED_ROUTINE_SUFFIX = " · 已暂停";
+const WAIT_ROUTINE_MARKER = " · 等待「";
 const isRunningWork = (row: PanelRow) => row.state === "进行中" || row.state === "执行中";
 function parseUpcomingRoutine(raw: string): { title: string; description: string } {
   if (raw.endsWith(PAUSED_ROUTINE_SUFFIX)) {
-    return { title: raw.slice(0, -PAUSED_ROUTINE_SUFFIX.length) || raw, description: "已暂停" };
+    const base = raw.slice(0, -PAUSED_ROUTINE_SUFFIX.length) || raw;
+    const waitIdx = base.indexOf(WAIT_ROUTINE_MARKER);
+    if (waitIdx > 0) {
+      return {
+        title: base.slice(0, waitIdx),
+        description: `已暂停 · ${base.slice(waitIdx + 3)}`,
+      };
+    }
+    return { title: base, description: "已暂停" };
+  }
+  const waitIdx = raw.indexOf(WAIT_ROUTINE_MARKER);
+  if (waitIdx > 0 && raw.endsWith("」完成")) {
+    return {
+      title: raw.slice(0, waitIdx),
+      description: raw.slice(waitIdx + 3),
+    };
   }
   return { title: raw, description: "已启用" };
 }
@@ -39,7 +56,10 @@ function PeerWorkCard(props: { row: PanelRow; onPress: () => void }) {
     testID={`peer-work-${props.row.id}`}
   />;
 }
-function PeerRoutineRow(props: { title: string; description?: string | undefined; testID: string }) {
+function PeerRoutineRow(props: { title: string; description?: string | undefined; testID: string; onPress?: (() => void) | undefined }) {
+  if (props.onPress) {
+    return <LinkRow title={props.title} status={props.description ? `${props.description} ›` : "›"} id={props.testID} press={props.onPress} />;
+  }
   return <Group density="compact"><ListRow title={props.title} description={props.description} testID={props.testID} /></Group>;
 }
 function PeerRoutineEmpty() {
@@ -189,9 +209,16 @@ export function PeerPanel(p: Props) {
       <If when={showEndedEntry()}><View class="pt-2"><LinkRow title="已结束" id="peer-ended" press={() => enter("ended")}/></View></If>
     </If>
     <If when={isRoutinesTopic()}>
-      <SectionLabel title="即将进行" />
+      <SectionLabel title="全部例行" />
       <View class="gap-2" testID="peer-routines-list">
-        <Each of={routineTopicRows()} key={key}>{row => <PeerRoutineRow title={row().title} description={row().state} testID={`peer-routine-${row().id}`} />}</Each>
+        <Each of={routineTopicRows()} key={key}>{row => (
+          <PeerRoutineRow
+            title={row().title}
+            description={row().state}
+            testID={`peer-routine-${row().id}`}
+            onPress={p.canInspectRoutine ? () => enter("routine", row().id) : undefined}
+          />
+        )}</Each>
         <If when={noRoutineTopicRows()}><PeerRoutineEmpty /></If>
         <If when={more()}><ActionRow title="加载更多" testID="peer-panel-more" onPress={() => readMore?.()} /></If>
       </View>

@@ -231,6 +231,7 @@ export class MultiHostManager {
   // Values cache the last compact projection for peers that requested conversation previews.
   private readonly previewPeers = new Map<string, string>();
   private readonly panelPeers = new Set<string>();
+  private readonly panelV2Peers = new Set<string>();
   private readonly routineV2Peers = new Set<string>();
   private syncedPeers = new Set<string>();
   private readonly directoryRequests = new Map<string, Promise<PeerBotView | undefined>>();
@@ -425,6 +426,7 @@ export class MultiHostManager {
     this.relay?.close();
     this.syncedPeers.clear();
     this.panelPeers.clear();
+    this.panelV2Peers.clear();
     this.routineV2Peers.clear();
     this.previewPeers.clear();
     this.syncViewers.clear();
@@ -447,6 +449,7 @@ export class MultiHostManager {
           this.freshShareDirectory = false;
           this.syncedPeers.clear();
           this.panelPeers.clear();
+          this.panelV2Peers.clear();
           this.routineV2Peers.clear();
           this.previewPeers.clear();
           this.syncViewers.clear();
@@ -548,6 +551,7 @@ export class MultiHostManager {
     for (const hostId of this.syncedPeers) if (!hostId.startsWith("share:") && !online.has(hostId)) {
       this.syncedPeers.delete(hostId);
       this.panelPeers.delete(hostId);
+      this.panelV2Peers.delete(hostId);
       this.routineV2Peers.delete(hostId);
       this.panels.forget(hostId);
       this.recentRequests.delete(hostId);
@@ -643,12 +647,14 @@ export class MultiHostManager {
     this.peerViews.set(peer, { ...view, seq: packet.seq, bots: [{ ...bot, name, color, shape,
       ...(runningWorkCount !== undefined && Number.isSafeInteger(runningWorkCount) && runningWorkCount >= 0 ? { runningWorkCount } : {}),
       ...(createdAt !== undefined && Number.isFinite(createdAt) ? { createdAt } : {}), ...(replied ? { lastReplyAt: replied } : {}),
-      ...(packet.panelVersion === 1 ? doneSummary(b) : {}),
+      ...(packet.panelVersion === 1 || packet.panelVersion === 2 ? doneSummary(b) : {}),
     }] });
     this.syncedPeers.add(peer);
     this.peerDirectoryProofs.set(peer, "share-v1");
-    if (packet.panelVersion === 1) this.panelPeers.add(peer);
+    if (packet.panelVersion === 1 || packet.panelVersion === 2) this.panelPeers.add(peer);
     else this.panelPeers.delete(peer);
+    if (packet.panelVersion === 2) this.panelV2Peers.add(peer);
+    else this.panelV2Peers.delete(peer);
     this.emitMergedSnapshotNow();
   }
 
@@ -664,6 +670,7 @@ export class MultiHostManager {
     this.filePreviews.revoke(peer);
     this.panels.forget(peer);
     this.panelPeers.delete(peer);
+    this.panelV2Peers.delete(peer);
     this.directorySignatures.delete(peer);
     this.peerViews.delete(peer);
     this.peerWindows.delete(peer);
@@ -2102,7 +2109,7 @@ export class MultiHostManager {
           clearTimeout(pending.timer);
           this.pendingRpc.delete(packet.requestId);
           pending.resolve(packet);
-        } else if (packet.panelVersion === 1 && this.panelPeers.has(fromHostId)) {
+        } else if ((packet.panelVersion === 1 || packet.panelVersion === 2) && this.panelPeers.has(fromHostId)) {
           this.applySharedDirectory(fromHostId, packet);
         }
         return;
@@ -2125,6 +2132,7 @@ export class MultiHostManager {
         !this.authorizedSyncPeer(fromHostId, this.credentials)) return;
       this.syncedPeers.add(fromHostId);
       this.panelPeers.add(fromHostId);
+      if (packet.panelVersion === 2) this.panelV2Peers.add(fromHostId);
       if (packet.routineVersion === 2) this.routineV2Peers.add(fromHostId);
       this.filePreviews.capable.add(fromHostId);
       this.resumePeerThread(fromHostId, view);
@@ -2136,7 +2144,7 @@ export class MultiHostManager {
     }
     const proof = packet.kind === "directory.page" && packet.syncVersion === PEER_SYNC_VERSION && isSyncDigest(packet.signature) ? packet.signature : undefined;
     if (packet.kind === "directory.page") {
-      packet = { kind: "snapshot.sync.res", requestId: packet.requestId, directoryVersion: 2, panelVersion: 1,
+      packet = { kind: "snapshot.sync.res", requestId: packet.requestId, directoryVersion: 2, panelVersion: packet.panelVersion ?? 1,
         ...(packet.previewVersion === 1 ? { previewVersion: 1 } : {}),
         ...(packet.routineVersion === 2 ? { routineVersion: 2 } : {}),
         snapshot: expandDirectory(fromHostId, packet.label, packet.seq, packet.bots) };
@@ -2169,6 +2177,8 @@ export class MultiHostManager {
         if (packet.previewVersion === 1) this.filePreviews.capable.add(fromHostId); else this.filePreviews.capable.delete(fromHostId);
         if (packet.panelVersion === 1 || packet.panelVersion === 2) this.panelPeers.add(fromHostId);
         else this.panelPeers.delete(fromHostId);
+        if (packet.panelVersion === 2) this.panelV2Peers.add(fromHostId);
+        else this.panelV2Peers.delete(fromHostId);
         if (packet.routineVersion === 2) this.routineV2Peers.add(fromHostId);
         else this.routineV2Peers.delete(fromHostId);
         const view = receiveDirectory(fromHostId, packet.snapshot, localLegacy);
@@ -2251,8 +2261,10 @@ export class MultiHostManager {
       const peerView = await this.buildLocalPeerView();
       if (sync && (relay !== this.relay || !this.authorizedSyncPeer(fromHostId, session))) return;
       if (sync) this.syncViewers.add(fromHostId); else this.syncViewers.delete(fromHostId);
-      if (packet.panelVersion === 1 || sync) this.panelPeers.add(fromHostId);
-      this.sendPeerDirectory(fromHostId, peerView, packet.requestId, packet.panelVersion === 1 || sync, true, sync ? packet.known?.signature : undefined);
+      const peerHasPanel = packet.panelVersion === 1 || packet.panelVersion === 2;
+      if (peerHasPanel || sync) this.panelPeers.add(fromHostId);
+      if (packet.panelVersion === 2) this.panelV2Peers.add(fromHostId);
+      this.sendPeerDirectory(fromHostId, peerView, packet.requestId, peerHasPanel || sync, true, sync ? packet.known?.signature : undefined);
       return;
     }
 
@@ -2341,7 +2353,7 @@ export class MultiHostManager {
         if (bot) {
           send({ kind: "share.directory.res", requestId: packet.requestId, seq, previewVersion: 1, shareVersion: 1, panelVersion: 1, bot }, packet.requestId);
           this.directorySignatures.set(peer, JSON.stringify(bot));
-          if (packet.panelVersion === 1) this.panelPeers.add(peer);
+          if (packet.panelVersion === 1 || packet.panelVersion === 2) this.panelPeers.add(peer);
           else this.panelPeers.delete(peer);
           if (this.prevLocalSnapshot && this.prevLocalSnapshotSeq > seq) this.pushSharedDirectories(principal.botId);
         }
@@ -3437,7 +3449,7 @@ export class MultiHostManager {
     const relay = this.relay;
     const reqId = `sync:${randomUUID()}`;
     const signature = this.peerDirectoryProofs.get(hostId);
-    const request = this.sendRpc(hostId, reqId, { kind: "directory.sync.req", requestId: reqId, directoryVersion: 2, panelVersion: 1, previewVersion: 1, routineVersion: 2,
+    const request = this.sendRpc(hostId, reqId, { kind: "directory.sync.req", requestId: reqId, directoryVersion: 2, panelVersion: 2, previewVersion: 1, routineVersion: 2,
       syncVersion: PEER_SYNC_VERSION, ...(signature ? { known: { signature } } : {}) }, 8_000)
       .then(() => this.peerViews.get(hostId)).catch(error => {
         if (this.legacyWindows.has(hostId)) return this.peerViews.get(hostId);
@@ -3563,7 +3575,8 @@ export class MultiHostManager {
 
   private sendPeerDirectory(host: string, view: PeerBotView, requestId: string, compact: boolean, requested = false, known?: string) {
     if (!compact) {
-      this.relay?.sendControlPacket(host, { kind: "snapshot.sync.res", requestId, snapshot: view, directoryVersion: 2, panelVersion: 1, previewVersion: 1, routineVersion: 2 }, requestId);
+      const panelVer = this.panelV2Peers.has(host) ? 2 : 1;
+      this.relay?.sendControlPacket(host, { kind: "snapshot.sync.res", requestId, snapshot: view, directoryVersion: 2, panelVersion: panelVer, previewVersion: 1, routineVersion: 2 }, requestId);
       return;
     }
     const previews = this.previewPeers.has(host);
@@ -3573,7 +3586,7 @@ export class MultiHostManager {
     if (!requested && previews && this.previewPeers.get(host) === signature) return;
     if (sync && signature) {
       this.relay?.sendControlPacket(host, known === signature ? {
-        kind: "directory.unchanged", requestId, seq: packet.seq, syncVersion: PEER_SYNC_VERSION, signature, routineVersion: 2,
+        kind: "directory.unchanged", requestId, seq: packet.seq, syncVersion: PEER_SYNC_VERSION, signature, panelVersion: 2, routineVersion: 2,
       } : { ...packet, syncVersion: PEER_SYNC_VERSION, signature }, requestId);
     } else this.relay?.sendControlPacket(host, packet, requestId);
     if (previews && signature !== undefined) this.previewPeers.set(host, signature);
@@ -3865,6 +3878,7 @@ export class MultiHostManager {
         self: true,
         botCount: localBots.length,
         shareVersion: 1,
+        panelVersion: 2,
         routineVersion: 2,
       },
       ...this.directoryDevices
@@ -3879,6 +3893,11 @@ export class MultiHostManager {
           self: false,
           botCount: this.peerViews.get(d.hostId)?.bots.length ?? 0,
           ...(d.shareVersion ? { shareVersion: d.shareVersion } : {}),
+          ...(this.panelV2Peers.has(d.hostId)
+            ? { panelVersion: 2 as const }
+            : this.panelPeers.has(d.hostId)
+              ? { panelVersion: 1 as const }
+              : {}),
           ...(this.routineV2Peers.has(d.hostId) ? { routineVersion: 2 as const } : {}),
           ...(this.syncedPeers.has(d.hostId) ? {} : { snapshotPending: true }),
           ...(this.legacyWindows.has(d.hostId) ? { legacyPeer: true } : {}),

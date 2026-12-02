@@ -145,6 +145,7 @@ export type HostInfo = {
   snapshotPending?: boolean;
   legacyPeer?: boolean;
   shareVersion?: 1;
+  panelVersion?: 1 | 2;
   routineVersion?: 2;
 };
 export type AccountState = {
@@ -444,7 +445,7 @@ export async function previewImageKey(raw: string) {
 }
 
 export const PANEL_LIST_TOPICS = ["activity", "ended", "running", "done", "routines", "library"] as const;
-export const PANEL_TOPICS = [...PANEL_LIST_TOPICS, "configuration", "work", "memory", "artifact"] as const;
+export const PANEL_TOPICS = [...PANEL_LIST_TOPICS, "configuration", "work", "memory", "artifact", "routine"] as const;
 export type PanelTopic = typeof PANEL_TOPICS[number];
 export type PanelTab = "activity" | "library" | "configuration";
 export type PanelQuery = { watch: string; topic: PanelTopic; item?: string; after?: string; next?: boolean; close?: boolean };

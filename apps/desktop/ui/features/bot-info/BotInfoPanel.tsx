@@ -23,6 +23,13 @@ export function BotInfoPanel() {
     const bot = runtime().bots.find(b => b.id === currentBotId());
     return JSON.stringify([runtime().account?.accountId, bot?.id, bot?.homeHostId, bot?.ownerEpoch, workList()?.selection]);
   });
+  const canInspectPeerRoutine = computed(() => {
+    if (guest()) return false;
+    const rtBot = runtime().bots.find(b => b.id === currentBotId());
+    if (!rtBot?.homeHostId) return false;
+    const host = runtime().hosts?.find(h => h.hostId === rtBot.homeHostId);
+    return host?.panelVersion === 2;
+  });
   const readWork = (id: string) => {
     if (guest() && infoPanelOpen() && !modalCoversChat() && (typeof lifecycle !== "function" || lifecycle() !== "background")) {
       markDoneWorksSeen(currentBot().id, new Set([id]));
@@ -53,6 +60,7 @@ export function BotInfoPanel() {
       <If when={(currentBot().isRemote || !!guest()) && infoPanelOpen()}><PeerPanel scope={peerScope()}
           tab={infoTab()} online={connected() && currentBot().ownershipStatus === "remote_online"}
           workList={workList()?.topic} exitWorkList={() => sharedWorkList.set(null)} onWorkRead={guest() ? readWork : undefined}
+          canInspectRoutine={canInspectPeerRoutine()}
           openFile={guest() ? undefined : (id, name) => showFile(name, { kind: "artifact", artifactId: id })}
           reader={() => { const id = currentBot().id; return q => readPeerPanel(id, q); }} /></If>
     </Scroll>

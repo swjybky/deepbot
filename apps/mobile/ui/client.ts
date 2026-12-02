@@ -20,7 +20,7 @@ import { clearDraft, clearPendingForHost, identityFor, pendingFor, readHomeDirec
 import { markWorkSeen, summarizeWork, syncWorkSeen, unseenWorkIds, workCounts, type WorkList, type WorkSeen } from "./work-overview.ts";
 
 export type BotItem = DirectoryEntry & { hostId: string; epoch: number; summary: string; time: number; pinnedAt: number; share?: ShareGrant };
-type HostAccess = Pick<DeviceDirectoryEntry, "hostId" | "label" | "online"> & { available: boolean; canCreate: boolean; panel: boolean; preview?: boolean };
+type HostAccess = Pick<DeviceDirectoryEntry, "hostId" | "label" | "online"> & { available: boolean; canCreate: boolean; panel: boolean; panelVersion?: 1 | 2; preview?: boolean };
 type Peer = DeviceDirectoryEntry & HostAccess;
 type SharedHost = HostAccess & { entry: ReceivedShare };
 export type { Line };
@@ -438,8 +438,18 @@ function discover(id: string) {
 }
 function requestDirectory(host: string, requestId = uid()) {
   const signature = directories.get(host)?.signature;
-  return relay!.request(host, { kind: "directory.sync.req", requestId, directoryVersion: 2, panelVersion: 1, previewVersion: 1, previews: true,
-    syncVersion: PEER_SYNC_VERSION, ...(signature ? { known: { signature } } : {}) });
+  const isShare = sharedHosts().has(host);
+  return relay!.request(host, {
+    kind: "directory.sync.req",
+    requestId,
+    directoryVersion: 2,
+    panelVersion: isShare ? 1 : 2,
+    previewVersion: 1,
+    ...(isShare ? {} : { routineVersion: 2 }),
+    previews: true,
+    syncVersion: PEER_SYNC_VERSION,
+    ...(signature ? { known: { signature } } : {}),
+  });
 }
 function matchesLease(b: BotItem) {
   const lease = b.migratable && leases.get(b.id);
@@ -506,6 +516,9 @@ function updateBots() {
 export function canUseBot(bot: BotItem) {
   return !!owner(bot.hostId)?.available && bots().some(b => b.hostId === bot.hostId && b.id === bot.id && b.epoch === bot.epoch);
 }
+export function canInspectRoutine(bot: BotItem) {
+  return !bot.share && owner(bot.hostId)?.panelVersion === 2;
+}
 function receiveSharedBot(id: string, packet: Extract<ControlPacket, { kind: "share.directory.res" }>) {
   const current = sharedHosts().get(id), directory = directories.get(id), row = directory?.bots[0], bot = packet.bot;
   if (!current?.online || !directory || !row || bot?.id !== row.id || bot.threadId !== row.threadId ||
@@ -513,10 +526,17 @@ function receiveSharedBot(id: string, packet: Extract<ControlPacket, { kind: "sh
     typeof bot.name !== "string" || typeof bot.shape !== "string" || typeof bot.color !== "string") return;
   const { name, color, shape, lastReplyAt } = bot;
   const createdAt = Number.isFinite(bot.createdAt) ? bot.createdAt : row.createdAt;
+  const hasPanel = packet.panelVersion === 1 || packet.panelVersion === 2;
   directory.seq = packet.seq;
-  directory.bots = [{ ...row, name, color, shape, createdAt, ...workCounts(bot, packet.panelVersion === 1),
+  directory.bots = [{ ...row, name, color, shape, createdAt, ...workCounts(bot, hasPanel),
     lastReplyAt, time: Math.max(row.time, lastReplyAt ?? 0) }];
-  const next = new Map(sharedHosts()).set(id, { ...current, available: true, preview: packet.previewVersion === 1, panel: packet.panelVersion === 1 });
+  const next = new Map(sharedHosts()).set(id, {
+    ...current,
+    available: true,
+    preview: packet.previewVersion === 1,
+    panel: hasPanel,
+    ...(packet.panelVersion ? { panelVersion: packet.panelVersion } : {}),
+  });
   batch(() => { sharedHosts.set(next); updateBots(); });
   if (!watch && selected()?.hostId === id) void history();
 }
@@ -558,7 +578,18 @@ function receive(host: string, packet: ControlPacket) {
         summary: b.preview?.text ?? legacy?.summary ?? "", time: b.preview?.time ?? legacy?.time ?? b.createdAt ?? 0 };
     }) });
     batch(() => {
-      hosts.set(hosts().map(h => h.hostId === host ? { ...h, available: h.online, preview: packet.previewVersion === 1, canCreate: packet.kind === "directory.page" && packet.canCreate === true, panel: packet.kind === "directory.page" || packet.panelVersion === 1 } : h));
+      hosts.set(hosts().map(h => h.hostId === host ? {
+        ...h,
+        available: h.online,
+        preview: packet.previewVersion === 1,
+        canCreate: packet.kind === "directory.page" && packet.canCreate === true,
+        panel: packet.kind === "directory.page" || packet.panelVersion === 1 || packet.panelVersion === 2,
+        ...(packet.panelVersion === 2
+          ? { panelVersion: 2 as const }
+          : (packet.kind === "directory.page" || packet.panelVersion === 1)
+            ? { panelVersion: 1 as const }
+            : {}),
+      } : h));
       updateBots();
     });
     if (!watch && selected()?.hostId === host) void history();

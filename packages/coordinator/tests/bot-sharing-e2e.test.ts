@@ -227,6 +227,27 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
 
   const ownerWork = await owner.app.createWork(bot, { title: "所有者创建的共享事项", goal: "核对所有者的排期",
     criteria: ["产出合成结果"], assignee: dispatcher.id }, "owner-visible-work");
+  await owner.app.command({
+    type: "routine.upsert",
+    requestId: "owner-work-relay-routine",
+    routine: {
+      id: "owner-relay-routine",
+      botId: bot,
+      name: "共享事项后续接力",
+      prompt: "RELAY_PRIVATE_PROMPT_SECRET",
+      enabled: true,
+      trigger: { kind: "work_done", workId: ownerWork.id },
+    },
+  });
+  // Guest must be rejected on topic "routine" (owner-only privacy boundary) and never see routine.prompt anywhere.
+  await assert.rejects(panel("routine", "owner-relay-routine"), /仅限所有者/);
+  await assert.rejects(panel("routine", "owner-routine"), /仅限所有者/);
+  const guestActivityWithRelay = JSON.stringify(await panel("activity"));
+  assert.match(guestActivityWithRelay, /共享事项后续接力 · 等待「所有者创建的共享事项」完成/);
+  assert.doesNotMatch(guestActivityWithRelay, /RELAY_PRIVATE_PROMPT_SECRET|ROUTINE_PRIVATE_PROMPT/);
+  const guestRoutines = JSON.stringify(await panel("routines"));
+  assert.match(guestRoutines, /共享事项后续接力/);
+  assert.doesNotMatch(guestRoutines, /RELAY_PRIVATE_PROMPT_SECRET|ROUTINE_PRIVATE_PROMPT/);
   const privateWork = await owner.app.createWork("private", { title: "其他 Bot 的事项", goal: "OTHER_BOT_PRIVATE_PAYLOAD",
     criteria: ["私有验收"], assignee: dispatcher.id }, "private-work");
   const running = await findEventually("owner work is running on the real sidecar", async () =>
@@ -239,6 +260,9 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
   const workQuery: PanelQuery = { topic: "work", item: ownerWork.id, watch: crypto.randomUUID() };
   const runningDetail = await queryPanel(workQuery);
   assert.match(JSON.stringify(runningDetail), /核对所有者的排期/);
+  assert.match(JSON.stringify(runningDetail), /完成后接力/);
+  assert.match(JSON.stringify(runningDetail), /共享事项后续接力 · 等待中/);
+  assert.doesNotMatch(JSON.stringify(runningDetail), /RELAY_PRIVATE_PROMPT_SECRET/);
   const updated = queryPanel({ ...workQuery, after: runningDetail.version });
   await owner.app.acceptReport({ id: "shared-progress", assignmentId: running.assignmentId!, kind: "progress",
     text: "已走完第一步", createdAt: Date.now() });

@@ -10,6 +10,7 @@ import { arrayOf, boolean, hasKey, isRecord, number, oneOf, recordOf, shape, str
 
 const strings = arrayOf(string);
 const shareVersion = (v: unknown): v is 1 => v === 1;
+const panelVersion = (v: unknown): v is 1 | 2 => v === 1 || v === 2;
 const routineVersion = (v: unknown): v is 2 => v === 2;
 const literalTrue = (v: unknown): v is true => v === true;
 const accountPerson = (v: unknown): v is AccountPersonId => string(v) && v.startsWith("acct:") && v.length > 5;
@@ -133,7 +134,7 @@ const hostInfo: Guard<HostInfo> = shape({
   lastSeenAt: number,
   self: boolean,
   botCount: number,
-}, { snapshotPending: boolean, legacyPeer: boolean, shareVersion, routineVersion });
+}, { snapshotPending: boolean, legacyPeer: boolean, shareVersion, panelVersion, routineVersion });
 const migrationJob: Guard<MigrationJobView> = shape({
   migrationId: string,
   botId: string,

@@ -20,7 +20,7 @@ import { ReplyProgress } from "./ui/ReplyProgress";
 import { WorkOverview } from "./ui/WorkOverview";
 import { watchWorkResults } from "./ui/work-results";
 import { hasBlockMarkdown, plainSummary } from "./ui/text";
-import { activeWorkRows, activityCountBadge, applyActivityPanelResult, emptyActivityMenuState, type ActivityMenuState } from "./ui/activity-menu";
+import { activeWorkRows, activityCountBadge, applyActivityPanelResult, emptyActivityMenuState, parseMobileRoutineRow, type ActivityMenuState } from "./ui/activity-menu";
 import * as voice from "./ui/voice";
 import { languageLabels, providerInfo, providerLabel, validateEndpoint, voiceProviders, voiceReady, VOICE_MAX_MS,
   type ProviderSettings, type VoiceConfig, type VoiceProvider } from "./ui/voice-config";
@@ -1117,11 +1117,14 @@ function ActivityList(p: { bot: m.BotItem; done: () => void }) {
             <If when={routines().length > 0}><Text class="text-caption text-muted-foreground">{`${routines().length}${moreRoutines() ? "+" : ""} 项`}</Text></If>
           </View>
           <If when={!routines().length}><Text class="px-2 py-2.5 text-body text-muted-foreground">暂无例行</Text></If>
-          <Each of={routines().map((title, index) => ({ title, key: `${index}:${title}`, index }))} key={r => r.key}>{r => <Pressable
+          <Each of={routines().map((raw, index) => ({ ...parseMobileRoutineRow(raw), raw, key: `${index}:${raw}`, index }))} key={r => r.key}>{r => <Pressable
             class="min-h-11 flex-row items-center gap-2.5 rounded-control px-2 py-2 active:bg-chip"
-            accessibilityLabel={r().title} testID={`mobile-routine-${r().index}`} onPress={() => { p.done(); m.showDetails("activity"); }}>
-            <Icon name="clock" size={16} color={token("muted-foreground")}/>
-            <Text class="min-w-0 flex-1 line-clamp-2 text-label text-foreground">{r().title}</Text>
+            accessibilityLabel={r().raw} testID={`mobile-routine-${r().index}`} onPress={() => { p.done(); m.showDetails("activity"); }}>
+            <Icon name={r().kind === "work_done" ? "link" : "clock"} size={16} color={token("muted-foreground")}/>
+            <View class="min-w-0 flex-1">
+              <Text class="line-clamp-1 text-label text-foreground">{r().title}</Text>
+              <If when={!!r().subtitle}><Text class="line-clamp-1 text-caption text-muted-foreground">{r().subtitle}</Text></If>
+            </View>
           </Pressable>}</Each>
           <If when={moreRoutines()}><Pressable class="min-h-11 flex-row items-center justify-center rounded-control active:bg-chip"
             accessibilityLabel="查看全部例行" testID="mobile-routines-all" onPress={() => { p.done(); m.showDetails("activity"); }}>
@@ -1151,6 +1154,7 @@ function Detail() {
       <Notice/><If when={lifecycle() === "active"}><PeerPanel scope={JSON.stringify([m.session()?.credentials.hostId, bot().hostId, bot().id, bot().epoch])}
         tab={m.tab()} online={m.connected() && m.canUseBot(bot())} reader={m.panelReader} registerBack={m.registerPanelBack}
         workList={m.detailWorkList()} exitWorkList={() => m.setDetailTab("activity")} onWorkRead={bot().share ? readWork : undefined}
+        canInspectRoutine={m.canInspectRoutine(bot())}
         openFile={(id, name) => m.showFile(name, { kind: "artifact", artifactId: id })}/></If>
     </Scroll></View>;
 }

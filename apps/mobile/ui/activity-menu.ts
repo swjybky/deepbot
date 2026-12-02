@@ -46,6 +46,43 @@ export function activeWorkRows(state: ActivityMenuState): PanelRow[] {
   return state.rows.filter((row) => row.kind === "work");
 }
 
+export type MobileRoutineRow = {
+  title: string;
+  subtitle?: string;
+  kind: "schedule" | "work_done";
+  paused: boolean;
+};
+
+const PAUSED_SUFFIX = " · 已暂停";
+const WAIT_MARKER = " · 等待「";
+
+/** Parses an Activity panel upcoming-routine string for mobile menu icon and subtitle display. */
+export function parseMobileRoutineRow(raw: string): MobileRoutineRow {
+  if (raw.endsWith(PAUSED_SUFFIX)) {
+    const base = raw.slice(0, -PAUSED_SUFFIX.length) || raw;
+    const waitIdx = base.indexOf(WAIT_MARKER);
+    if (waitIdx > 0) {
+      return {
+        title: base.slice(0, waitIdx),
+        subtitle: `已暂停 · ${base.slice(waitIdx + 3)}`,
+        kind: "work_done",
+        paused: true,
+      };
+    }
+    return { title: base, subtitle: "已暂停", kind: "schedule", paused: true };
+  }
+  const waitIdx = raw.indexOf(WAIT_MARKER);
+  if (waitIdx > 0 && raw.endsWith("」完成")) {
+    return {
+      title: raw.slice(0, waitIdx),
+      subtitle: raw.slice(waitIdx + 3),
+      kind: "work_done",
+      paused: false,
+    };
+  }
+  return { title: raw, kind: "schedule", paused: false };
+}
+
 export type ActivityCountBadge = {
   count: number | null;
   text: string;

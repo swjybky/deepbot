@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { DEFAULT_BOT_MAX_CONCURRENT } from "../defaults.ts";
-import { PANEL_LIST_TOPICS, type Artifact, type Bot, type PanelQuery, type PanelResult, type PanelRow, type PanelSection, type Report, type Snapshot, type Work } from "../protocol.ts";
+import { PANEL_LIST_TOPICS, type Artifact, type Bot, type PanelQuery, type PanelResult, type PanelRow, type PanelSection, type Report, type Routine, type Snapshot, type Work } from "../protocol.ts";
 import { panelQuery } from "../wire.ts";
 import type { AppMultihostBridge } from "./manager.ts";
 import { isDoneWork, isRunningWork } from "./peer-directory.ts";
-import { shareWorkBelongsToBot } from "./share-access.ts";
+import { ownerOnly, shareWorkBelongsToBot } from "./share-access.ts";
 
 type PanelSource = Pick<AppMultihostBridge, "readPanelState" | "readPanelReports" | "readLocalState" | "readLocalArtifactPreview">;
 type PanelAccess =
@@ -34,6 +34,56 @@ const sharedText = (s: string) => publicText(s)
 const sharedArtifactName = (a: Artifact) => a.url && a.name === a.url ? "外部链接" : sharedText(a.name);
 const botWorks = (s: Snapshot, b: Bot, guest: boolean) =>
   s.works.filter(w => guest ? shareWorkBelongsToBot(w, b) : w.ownerBotId === b.id);
+const formatPanelTime = (ms: number): string => {
+  if (!Number.isFinite(ms)) return "未知时间";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+};
+function routineRowState(r: Routine, workTitle: string | undefined): string {
+  if (r.trigger.kind === "schedule") {
+    return r.enabled ? "定时 · 已启用" : "已暂停";
+  }
+  if (r.settlement) {
+    switch (r.settlement.reason) {
+      case "triggered": return "已触发";
+      case "work_failed": return "上游失败已停用";
+      case "work_cancelled": return "上游取消已停用";
+      case "work_missing": return "关联事项缺失已停用";
+    }
+  }
+  if (r.enabled) return `等待「${workTitle ?? "关联事项"}」完成`;
+  return "已暂停";
+}
+function relayShortState(r: Routine): string {
+  if (r.settlement?.reason === "triggered") return "已触发";
+  if (r.settlement) return "已停用";
+  return r.enabled ? "等待中" : "已暂停";
+}
+function upcomingRoutineRowText(
+  r: Routine,
+  title: (text: string) => string,
+  worksById: ReadonlyMap<string, Work>,
+): string {
+  const name = title(r.name);
+  if (r.trigger.kind === "schedule") {
+    return name + (r.enabled ? "" : " · 已暂停");
+  }
+  const upstream = worksById.get(r.trigger.workId);
+  const workLabel = title(upstream?.title ?? "关联事项");
+  return r.enabled
+    ? `${name} · 等待「${workLabel}」完成`
+    : `${name} · 等待「${workLabel}」 · 已暂停`;
+}
+function workRelaySection(s: Snapshot, b: Bot, w: Work, guest: boolean): PanelSection | undefined {
+  const textFor = (raw: string) => preview(guest ? sharedText(raw) : raw);
+  const linked = s.routines.filter(
+    r => r.botId === b.id && r.trigger.kind === "work_done" && r.trigger.workId === w.id,
+  );
+  if (!linked.length) return undefined;
+  // Never include routine.prompt here; guests only see sanitized routine name and short status.
+  return group("完成后接力", linked.map(r => `${textFor(r.name)} · ${relayShortState(r)}`));
+}
 const listMatch: Partial<Record<PanelQuery["topic"], (work: Work) => boolean>> = {
   activity: w => w.state === "open",
   ended: w => w.state === "ended",
@@ -53,13 +103,31 @@ function summary(s: Snapshot, b: Bot, label: string, topic: PanelQuery["topic"],
       rows.push({ id: w.id, kind: "work", title: title(w.title), state: status[w.phase], revision: w.revision });
     }
     if (topic === "activity") {
-      const routines = s.routines.filter(r => r.botId === b.id);
-      sections.push(group("即将进行", routines.slice(0, 8).map(r => title(r.name) + (r.enabled ? "" : " · 已暂停"))), group("电脑", [label]));
-      moreRoutines = routines.length > 8;
+      const allBotRoutines = s.routines.filter(r => r.botId === b.id);
+      const activeRoutines = allBotRoutines.filter(r => !r.settlement);
+      const worksById = new Map(botWorks(s, b, guest).map(w => [w.id, w]));
+      sections.push(
+        group("即将进行", activeRoutines.slice(0, 8).map(r => upcomingRoutineRowText(r, title, worksById))),
+        group("电脑", [label]),
+      );
+      moreRoutines = activeRoutines.length > 8 || allBotRoutines.some(r => Boolean(r.settlement));
     }
   } else if (topic === "routines") {
-    for (const r of s.routines.filter(r => r.botId === b.id).slice(0, count + 1))
-      rows.push({ id: r.id, kind: "routine", title: title(r.name), state: r.enabled ? "已启用" : "已暂停" });
+    const worksById = new Map(botWorks(s, b, guest).map(w => [w.id, w]));
+    const botRoutines = s.routines.filter(r => r.botId === b.id);
+    const ordered = [
+      ...botRoutines.filter(r => !r.settlement),
+      ...botRoutines.filter(r => Boolean(r.settlement)),
+    ];
+    for (const r of ordered.slice(0, count + 1)) {
+      const workTitle = r.trigger.kind === "work_done"
+        ? (() => {
+            const w = worksById.get(r.trigger.workId);
+            return w ? title(w.title) : undefined;
+          })()
+        : undefined;
+      rows.push({ id: r.id, kind: "routine", title: title(r.name), state: routineRowState(r, workTitle) });
+    }
   } else {
     const workIds = new Set(botWorks(s, b, guest).map(w => w.id));
     const memories = s.memories.filter(m => m.botId === b.id), artifacts = s.artifacts.filter(a => workIds.has(a.workId));
@@ -108,6 +176,8 @@ function sharedWorkDetail(s: Snapshot, b: Bot, w: Work, reports: Report[], artif
   ];
   const reportsText = shareableReports.filter(r => r.text !== result).map(r => sharedText(r.text));
   if (reportsText.length) sections.push(group("报告", reportsText));
+  const relaySection = workRelaySection(s, b, w, true);
+  if (relaySection) sections.push(relaySection);
   return { version: "item", reset: true, sections, workDone,
     files: artifacts.map(a => ({ artifactId: a.id, name: sharedArtifactName(a), hasFile: false })) };
 }
@@ -144,8 +214,51 @@ async function item(bridge: PanelSource, s: Snapshot, b: Bot, q: PanelQuery, acc
     if (guest) return sharedWorkDetail(s, b, w, reports, artifacts);
     sections = [group(w.title, [status[w.phase]]), group("目标", [w.goal]), group("验收标准", w.criteria),
       group("进展", w.progress ? [w.progress] : []), group("报告", reports.map(r => r.text))];
+    const relaySection = workRelaySection(s, b, w, false);
+    if (relaySection) sections.push(relaySection);
     if (fileRefs) files = artifacts.map(a => ({ artifactId: a.id, name: a.name, hasFile: !!a.path }));
     else sections.push(group("产物", artifacts.map(a => a.name)));
+  } else if (q.topic === "routine") {
+    // Privacy boundary: guests must never read private routine.prompt or detailed routine configuration.
+    if (guest) throw ownerOnly();
+    const r = s.routines.find(item => item.id === q.item && item.botId === b.id);
+    if (!r) throw new Error("此 Bot 没有该例行");
+    const work = r.trigger.kind === "work_done"
+      ? (() => {
+          const targetWorkId = r.trigger.workId;
+          return s.works.find(item => item.id === targetWorkId && item.ownerBotId === b.id);
+        })()
+      : undefined;
+    const triggerRows = r.trigger.kind === "schedule"
+      ? [
+          "按时间",
+          `下次运行：${formatPanelTime(r.trigger.nextRunAt)}`,
+          r.trigger.intervalMs ? `每 ${r.trigger.intervalMs / 60000} 分钟重复` : "仅运行一次",
+        ]
+      : [
+          "事项完成后（一次）",
+          work ? `上游事项：${work.title}（${status[work.phase]}）` : "上游事项：不存在",
+        ];
+    const historyRows: string[] = [];
+    if (r.settlement) {
+      const reasonMap = {
+        triggered: "已一次性触发",
+        work_failed: "上游事项失败，已自动停用",
+        work_cancelled: "上游事项取消，已自动停用",
+        work_missing: "关联事项不存在，已自动停用",
+      } as const;
+      historyRows.push(`${reasonMap[r.settlement.reason]}（${formatPanelTime(r.settlement.at)}）`);
+    } else if (r.lastRunAt !== undefined) {
+      historyRows.push(`最近触发：${formatPanelTime(r.lastRunAt)}`);
+    } else {
+      historyRows.push("尚未触发");
+    }
+    sections = [
+      group("名称与状态", [r.name, routineRowState(r, work?.title)]),
+      group("触发方式", triggerRows),
+      group("任务说明", [r.prompt]),
+      group("执行记录", historyRows),
+    ];
   } else if (q.topic === "memory") {
     const m = s.memories.find(m => m.id === q.item && m.botId === b.id);
     if (!m) throw new Error("此 Bot 没有该记忆");

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { activeWorkRows, activityCountBadge, applyActivityPanelResult, emptyActivityMenuState } from "../ui/activity-menu.ts";
+import { activeWorkRows, activityCountBadge, applyActivityPanelResult, emptyActivityMenuState, parseMobileRoutineRow } from "../ui/activity-menu.ts";
 
 const mobileDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -56,6 +56,32 @@ test("activity menu state tracks active works and routines across snapshots and 
   assert.deepEqual(activeWorkRows(emptied), []);
   assert.deepEqual(emptied.routines, []);
   assert.equal(emptied.moreRoutines, false);
+});
+
+test("parseMobileRoutineRow distinguishes scheduled and work_done routines across active and paused states", () => {
+  assert.deepEqual(parseMobileRoutineRow("每日早报"), {
+    title: "每日早报",
+    kind: "schedule",
+    paused: false,
+  });
+  assert.deepEqual(parseMobileRoutineRow("每周巡检 · 已暂停"), {
+    title: "每周巡检",
+    subtitle: "已暂停",
+    kind: "schedule",
+    paused: true,
+  });
+  assert.deepEqual(parseMobileRoutineRow("阶段二接力 · 等待「阶段一核对」完成"), {
+    title: "阶段二接力",
+    subtitle: "等待「阶段一核对」完成",
+    kind: "work_done",
+    paused: false,
+  });
+  assert.deepEqual(parseMobileRoutineRow("阶段二接力 · 等待「阶段一核对」 · 已暂停"), {
+    title: "阶段二接力",
+    subtitle: "已暂停 · 等待「阶段一核对」",
+    kind: "work_done",
+    paused: true,
+  });
 });
 
 test("activity count badge formats running work counts for zero, active, overflow, and unavailable states", () => {

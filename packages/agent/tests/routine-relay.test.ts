@@ -10,6 +10,8 @@ import type { Api, AssistantMessage, Message as ModelMessage, Model, StreamOptio
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import type { Brief, ConnectorStatus, DispatchCapabilities, Report, SessionRef } from "../src/protocol.ts";
 import type { Connector, DispatchPort } from "../src/connectors/port.ts";
+import { emptySnapshot } from "../src/defaults.ts";
+import { PanelHub } from "../src/multihost/panel.ts";
 import { DeepBotApp } from "../src/runtime/app.ts";
 import { changed, queueInput } from "../src/work/ledger.ts";
 
@@ -922,4 +924,131 @@ test("Stage 3 perf benchmark: settling 20 work_done routines with 20 large artif
     await app.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("PanelHub serves owner routine details, filters settled routines from activity, and blocks guest topic routine", async () => {
+  const snap = emptySnapshot();
+  const bot = {
+    id: "xiaocai",
+    threadId: "dm:xiaocai",
+    name: "小菜",
+    color: "coral",
+    shape: "flower",
+    instructions: "",
+    folders: [],
+    workspace: "/tmp/ws",
+    modelConfigId: "",
+    ownerEpoch: 1,
+    placement: "active" as const,
+    ownershipStatus: "active" as const,
+  };
+  snap.bots = [bot];
+  snap.works = [
+    {
+      id: "w-open",
+      ownerBotId: "xiaocai",
+      threadId: "dm:xiaocai",
+      title: "阶段一整理",
+      goal: "整理资料",
+      criteria: ["完成"],
+      scope: "/tmp/ws",
+      cwd: "/tmp/ws",
+      state: "open",
+      phase: "running",
+      revision: 1,
+      artifactIds: [],
+      progress: "进行中",
+      createdAt: 100,
+      updatedAt: 100,
+      reviewAttempts: 0,
+      sourceMessageIds: [],
+    },
+    {
+      id: "w-done",
+      ownerBotId: "xiaocai",
+      threadId: "dm:xiaocai",
+      title: "已完成上游",
+      goal: "已完成",
+      criteria: ["完成"],
+      scope: "/tmp/ws",
+      cwd: "/tmp/ws",
+      state: "ended",
+      phase: "done",
+      outcome: "done",
+      revision: 2,
+      artifactIds: [],
+      progress: "通过",
+      createdAt: 50,
+      updatedAt: 90,
+      reviewAttempts: 0,
+      sourceMessageIds: [],
+    },
+  ];
+  snap.routines = [
+    {
+      id: "r-active",
+      botId: "xiaocai",
+      name: "自动接力",
+      prompt: "OWNER_SECRET_RELAY_PROMPT",
+      enabled: true,
+      trigger: { kind: "work_done", workId: "w-open" },
+    },
+    {
+      id: "r-settled",
+      botId: "xiaocai",
+      name: "历史已触发",
+      prompt: "HISTORY_SECRET_PROMPT",
+      enabled: false,
+      trigger: { kind: "work_done", workId: "w-done" },
+      lastRunAt: 91,
+      settlement: { reason: "triggered", at: 91 },
+    },
+  ];
+
+  const hub = new PanelHub();
+  const bridge = {
+    readLocalState: async () => ({ snapshot: snap, seq: 1, localBootstrapped: true, knownRemoteBotIds: [] }),
+    readLocalArtifactPreview: async () => { throw new Error("unused"); },
+  };
+  const ownerAccess = { kind: "account" as const, active: () => true, fileRefs: true };
+  const guestAccess = { kind: "guest" as const, active: () => true, assertOwner: () => {} };
+
+  // Activity filters out settled one-shots and sets moreRoutines=true so user can still reach All Routines.
+  const activity = await hub.read(bridge, "owner-1", "h1", "本机", "xiaocai", 1, { topic: "activity", watch: "watch-act-1" }, ownerAccess);
+  const upcoming = activity.sections?.find((s) => s.title === "即将进行")?.rows ?? [];
+  assert.deepEqual(upcoming, ["自动接力 · 等待「阶段一整理」完成"]);
+  assert.equal(activity.moreRoutines, true);
+
+  // All routines includes both active and settled with precise state labels and no prompt.
+  const routines = await hub.read(bridge, "owner-1", "h1", "本机", "xiaocai", 1, { topic: "routines", watch: "watch-rt-1" }, ownerAccess);
+  assert.deepEqual(routines.rows, [
+    { id: "r-active", kind: "routine", title: "自动接力", state: "等待「阶段一整理」完成" },
+    { id: "r-settled", kind: "routine", title: "历史已触发", state: "已触发" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(routines), /OWNER_SECRET_RELAY_PROMPT|HISTORY_SECRET_PROMPT/);
+
+  // Owner can inspect routine detail with full prompt and trigger/history info.
+  const detail = await hub.read(bridge, "owner-1", "h1", "本机", "xiaocai", 1, { topic: "routine", item: "r-active", watch: "watch-rd-1" }, ownerAccess);
+  assert.match(JSON.stringify(detail), /OWNER_SECRET_RELAY_PROMPT/);
+  assert.match(JSON.stringify(detail), /事项完成后（一次）/);
+  assert.match(JSON.stringify(detail), /上游事项：阶段一整理（进行中）/);
+
+  // Owner work detail includes "完成后接力".
+  const ownerWorkDetail = await hub.read(bridge, "owner-1", "h1", "本机", "xiaocai", 1, { topic: "work", item: "w-open", watch: "watch-wd-1" }, ownerAccess);
+  assert.match(JSON.stringify(ownerWorkDetail), /完成后接力/);
+  assert.match(JSON.stringify(ownerWorkDetail), /自动接力 · 等待中/);
+
+  // Guest is strictly blocked from reading topic "routine".
+  await assert.rejects(
+    hub.read(bridge, "guest-1", "h1", "本机", "xiaocai", 1, { topic: "routine", item: "r-active", watch: "watch-gd-1" }, guestAccess),
+    /仅限所有者/,
+  );
+
+  // Guest work detail shows sanitized relay name/status without leaking prompt.
+  const guestWorkDetail = await hub.read(bridge, "guest-1", "h1", "本机", "xiaocai", 1, { topic: "work", item: "w-open", watch: "watch-gwd-1" }, guestAccess);
+  assert.match(JSON.stringify(guestWorkDetail), /完成后接力/);
+  assert.match(JSON.stringify(guestWorkDetail), /自动接力 · 等待中/);
+  assert.doesNotMatch(JSON.stringify(guestWorkDetail), /OWNER_SECRET_RELAY_PROMPT/);
+
+  hub.forget();
 });
