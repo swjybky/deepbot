@@ -174,6 +174,12 @@ export function queueInput(ledger: Ledger, input: PendingInput, merge = false) {
     pending.due = input.due;
   } else ledger.inbox.push(input);
 }
+export function clearThreadActivity(ledger: Ledger, threadId: string) {
+  if (ledger.inbox.some((i) => i.threadId === threadId)) return;
+  ledger.data.typing[threadId] = false;
+  if (ledger.data.chatActivity) delete ledger.data.chatActivity[threadId];
+  if (ledger.data.chatTools) delete ledger.data.chatTools[threadId];
+}
 export function touchWork(ledger: Ledger, workId: string) {
   const work = ledger.data.works.find((w) => w.id === workId);
   if (work) {

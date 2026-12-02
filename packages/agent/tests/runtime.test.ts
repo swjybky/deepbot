@@ -4585,7 +4585,6 @@ test("foreground status settles cleanly after work_start receipt without post-re
  const executor = new FixtureConnector("quiet-exec", "测试执行器");
  const f = await fixture({
   debounceMs: 0,
-  tickMs: 25,
   connectors: [executor],
   script: async (messages, signal) => {
    if (isWorkerRequest(messages)) {

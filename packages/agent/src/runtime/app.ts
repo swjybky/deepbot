@@ -86,6 +86,7 @@ import {
   actionKey,
   addMessage,
   changed,
+  clearThreadActivity,
   copy,
   fingerprint,
   isCurrentAssignment,
@@ -131,7 +132,7 @@ import {
   type BridgeToolFactory,
 } from "./bridge-mcp.ts";
 import { ctx, finalChatText, textOf } from "./conversation-values.ts";
-import { foregroundTools, runEntries, sameTools } from "./chat-tools.ts";
+import { foregroundRunProgress, runEntries, sameTools } from "./chat-tools.ts";
 import { projectSkillDirectory } from "./data-directory.ts";
 import { openSessionStorage, sessionDatabasePath } from "../storage/session.ts";
 import {
@@ -284,6 +285,7 @@ export class DeepBotApp {
   private readonly messageChunkHint = new Map<string, { threadId: string; chunkIndex: number }>();
   private lastPublishedSeq = -1;
   private readonly deltaSeqs = new Set<number>();
+  private readonly activePiFrontThreads = new Set<string>();
   private imageProcessor!: Awaited<ReturnType<typeof createNodePhotonImages>>;
   closing = false;
   multihost!: MultiHostManager;
@@ -1369,6 +1371,7 @@ export class DeepBotApp {
       const live = l.data.messages.find(m => m.id === messageId && m.threadId === threadId);
       if (live) {
         live.reactions = [...new Set([...(live.reactions ?? []), emoji])];
+        clearThreadActivity(l, threadId);
         changed(l);
         return;
       }
@@ -2421,6 +2424,7 @@ export class DeepBotApp {
           const assignmentIds = new Set(l.data.assignments.filter((a) => workIds.has(a.workId)).map((a) => a.id));
           if (
             l.data.typing[bot.threadId] ||
+            this.hasActiveFrontRun(bot.threadId) ||
             works.some((w) => w.state !== "ended") ||
             l.inbox.some((i) => i.threadId === bot.threadId) ||
             l.effects.some((e) => assignmentIds.has(e.assignmentId))
@@ -2470,7 +2474,7 @@ export class DeepBotApp {
         case "model.delete": {
           if (!this.options.modelSettings) throw new Error("模型管理不可用");
           const active = l.data.assignments.filter(a => a.state !== "ended");
-          if (cmd.type === "model.upsert" && (l.data.bots.some(b => b.modelConfigId === cmd.config?.id && l.data.typing[b.threadId]) || active.some(a => a.brief.modelConfigId === cmd.config?.id))) throw new Error("模型正在运行，请结束后再修改");
+          if (cmd.type === "model.upsert" && (l.data.bots.some(b => b.modelConfigId === cmd.config?.id && (l.data.typing[b.threadId] || this.hasActiveFrontRun(b.threadId))) || active.some(a => a.brief.modelConfigId === cmd.config?.id))) throw new Error("模型正在运行，请结束后再修改");
           await this.options.modelSettings.apply(cmd, [...l.data.bots.map(b => b.modelConfigId), ...active.map(a => a.brief.modelConfigId ?? "")]);
           Object.assign(l.data, this.options.modelSettings.view());
           changed(l);
@@ -3084,6 +3088,7 @@ export class DeepBotApp {
           });
         }
         l.requests[taskKey] = "done";
+        clearThreadActivity(l, a.threadId);
         changed(l);
         return {
           status: "submitted_pending_confirmation" as const,
@@ -3115,6 +3120,7 @@ export class DeepBotApp {
         });
         l.requests[receiptId] = "done";
       }
+      clearThreadActivity(l, a.threadId);
       l.requests[taskKey] = "done";
       changed(l);
       return {
@@ -3494,6 +3500,7 @@ export class DeepBotApp {
         workId: w.id,
         requestId: `work-ack:${w.id}`,
       });
+      clearThreadActivity(l, bot.threadId);
       if (route.askFirst)
         this.openAttention(l, {
           id: `dispatch:${w.id}`,
@@ -4241,6 +4248,7 @@ export class DeepBotApp {
         }
       }
       const delivered = accepted || w.outcome === "failed";
+      if (delivered) clearThreadActivity(l, w.threadId);
       l.requests[`review:${key}`] = delivered ? "delivered" : "done";
       touchWork(l, w.id);
       return delivered;
@@ -4491,7 +4499,7 @@ export class DeepBotApp {
         for (const effect of l.effects) await this.scheduleEffect(tx, effect);
       });
     }
-    await this.projectForeground();
+    const hasActivePiRun = await this.projectForeground();
     l = await this.ledgerSnapshot();
     for (const routine of l.data.routines.filter(
       (r) => r.enabled && r.nextRunAt <= Date.now(),
@@ -4527,7 +4535,7 @@ export class DeepBotApp {
       const bot = next.data.bots.find(b => b.id === routine.botId);
       if (routine.enabled && bot && this.isBotExecutableQuiet(bot)) this.wakePump(routine.nextRunAt);
     }
-    if (Object.values(next.data.typing).some(Boolean)) this.wakePump(Date.now() + (this.options.tickMs ?? 350));
+    if (hasActivePiRun || Object.values(next.data.typing).some(Boolean)) this.wakePump(Date.now() + (this.options.tickMs ?? 350));
   }
   private async scheduleEffect(tx: Tx, effect: Ledger["effects"][number]) {
     if (effect.taskId) return;
@@ -4783,8 +4791,12 @@ export class DeepBotApp {
     await this.harness.waitForTask(run.taskId, { ...ctx, abortSignal: this.connectorShutdown.signal });
     return true;
   }
-  async projectForeground() {
+  private hasActiveFrontRun(threadId: string): boolean {
+    return this.activePiFrontThreads.has(threadId) || this.agyRuntime.hasActiveFrontTurn(threadId);
+  }
+  async projectForeground(): Promise<boolean> {
     const l = await this.ledgerSnapshot();
+    const activePi = new Set<string>();
     for (const t of l.data.threads) {
       const botForThread = l.data.bots.find((b) => b.threadId === t.id);
       if (botForThread && this.isAntigravityBot(botForThread)) continue;
@@ -4792,6 +4804,7 @@ export class DeepBotApp {
       const conv = await this.harness.conversation(cid, ctx);
       if (!conv) continue;
       const live = await this.harness.snapshot(LiveDoc, cid, ctx);
+      if (live?.run) activePi.add(t.id);
       const lastProjected = l.projectedEntries[t.id];
       const page = await conv.entries(
         {
@@ -4805,10 +4818,9 @@ export class DeepBotApp {
       const hasNewEntries = page.items.some(entry => Number(entry.id) > Number(lastProjected ?? 0));
       const botPre = l.data.bots.find((b) => b.threadId === t.id);
       const pending = Boolean(botPre && this.isBotExecutableQuiet(botPre) && l.inbox.some(i => i.threadId === t.id));
-      const typing = !!live?.run || pending;
-      const activity = live ? foregroundActivity(live, pending, page.items.at(-1), Date.now()) : (pending ? "processing" : undefined);
-      const tools = foregroundTools(live, await runEntries(live, (first, cursor) =>
-        conv.entries({ order: "ascending", minEntryId: first }, 250, cursor, ctx)));
+      const runItemsPre = await runEntries(live, (first, cursor) =>
+        conv.entries({ order: "ascending", minEntryId: first }, 250, cursor, ctx));
+      const { typing, activity, tools } = foregroundRunProgress(live, runItemsPre, pending, Date.now());
       const failure = live?.runFailure?.reason === "aborted" ? undefined : live?.runFailure;
       const error = failure ? `${failure.reason}${failure.detail ? `: ${failure.detail}` : ""}` : "";
       const needsMutate =
@@ -4833,6 +4845,8 @@ export class DeepBotApp {
           const bot = l.data.bots.find((b) => b.threadId === t.id);
           if (!bot) return undefined;
           const live = await tx.doc(LiveDoc, cid);
+          if (live.run) activePi.add(t.id);
+          else activePi.delete(t.id);
           const page = await tx.scanEntries({
             conversationId: cid,
             order: "ascending",
@@ -4861,13 +4875,14 @@ export class DeepBotApp {
             }
           }
           const pending = this.isBotExecutableQuiet(bot) && l.inbox.some((i) => i.threadId === t.id);
-          const typing = !!live.run || pending;
+          const runItems = await runEntries(live, (first, cursor) =>
+            tx.scanEntries({ conversationId: cid, order: "ascending", minEntryId: first }, 250, cursor));
+          const { typing, activity, tools } = foregroundRunProgress(live, runItems, pending, Date.now());
           if (Boolean(l.data.typing[t.id]) !== typing) {
             l.data.typing[t.id] = typing;
             changed(l);
             touched = true;
           }
-          const activity = foregroundActivity(live, pending, page.items.at(-1), Date.now());
           if (!l.data.chatActivity) l.data.chatActivity = {};
           const activities = l.data.chatActivity;
           if (activities[t.id] !== activity) {
@@ -4876,8 +4891,6 @@ export class DeepBotApp {
             changed(l);
             touched = true;
           }
-          const tools = foregroundTools(live, await runEntries(live, (first, cursor) =>
-            tx.scanEntries({ conversationId: cid, order: "ascending", minEntryId: first }, 250, cursor)));
           if (!sameTools(l.data.chatTools?.[t.id], tools)) {
             const toolsByThread = l.data.chatTools ??= {};
             if (tools) toolsByThread[t.id] = tools;
@@ -4954,6 +4967,9 @@ export class DeepBotApp {
           }
       }
     }
+    this.activePiFrontThreads.clear();
+    for (const id of activePi) this.activePiFrontThreads.add(id);
+    return activePi.size > 0;
   }
   async close() {
     this.closing = true;
@@ -5110,6 +5126,7 @@ export class DeepBotApp {
     const assignmentIds = new Set(l.data.assignments.filter((a) => workIds.has(a.workId)).map((a) => a.id));
     let count = 0;
     if (live?.run) count += 1;
+    if (this.agyRuntime.hasActiveFrontTurn(bot.threadId)) count += 1;
     if (l.data.typing[bot.threadId]) count += 1;
     count += l.data.works.filter((w) => w.ownerBotId === bot.id && w.state !== "ended").length;
     count += l.data.assignments.filter((a) => workIds.has(a.workId) && a.state !== "ended").length;
@@ -6106,20 +6123,27 @@ export class DeepBotApp {
         try {
           commit = await this.updateLedger((l) => {
             const seqBefore = l.seq;
+            const bot = l.data.bots.find(item => item.threadId === threadId);
+            const hasMoreInbox = Boolean(
+              !state.typing && bot && this.isBotExecutableQuiet(bot) && l.inbox.some(i => i.threadId === threadId),
+            );
+            const targetTyping = state.typing || hasMoreInbox;
+            const targetActivity = state.typing ? state.activity : (hasMoreInbox ? "processing" : undefined);
+            const targetTools = state.typing ? state.tools : undefined;
             let touched = false;
-            if (Boolean(l.data.typing[threadId]) !== state.typing) {
-              l.data.typing[threadId] = state.typing;
+            if (Boolean(l.data.typing[threadId]) !== targetTyping) {
+              l.data.typing[threadId] = targetTyping;
               touched = true;
             }
             l.data.chatActivity ??= {};
-            if (l.data.chatActivity[threadId] !== state.activity) {
-              if (state.activity) l.data.chatActivity[threadId] = state.activity;
+            if (l.data.chatActivity[threadId] !== targetActivity) {
+              if (targetActivity) l.data.chatActivity[threadId] = targetActivity;
               else delete l.data.chatActivity[threadId];
               touched = true;
             }
-            if (!sameTools(l.data.chatTools?.[threadId], state.tools)) {
+            if (!sameTools(l.data.chatTools?.[threadId], targetTools)) {
               const toolsByThread = (l.data.chatTools ??= {});
-              if (state.tools) toolsByThread[threadId] = copy(state.tools);
+              if (targetTools) toolsByThread[threadId] = copy(targetTools);
               else delete toolsByThread[threadId];
               touched = true;
             }
@@ -6454,31 +6478,6 @@ function parseSkillMeta(raw: string, fallbackName: string) {
   }
   description = description.replace(/\s+/g, " ").trim().slice(0, 240);
   return description ? { name, description } : undefined;
-}
-const dispatchTool = (name: string) => name === "work_start" || name === "work_reassign";
-
-function foregroundActivity(live: LiveState, pending: boolean, latest: EntryRecord | undefined, now: number): ChatActivity | undefined {
-  const { run, generation } = live;
-  if (!run || run.afterRun) return pending ? "processing" : undefined;
-
-  const tools = live.tools?.filter(slot => !slot.unoffered) ?? [];
-  if (tools.some(slot => slot.status === "running")) {
-    return tools.every(slot => dispatchTool(slot.name)) ? "dispatch" : "tool";
-  }
-  if (generation?.retry || generation?.deferred || live.compactions?.some(item => item.blocking)) return "processing";
-  const content = generation?.message?.content;
-  if (content?.some(block => block.type === "text" && block.text.trim()) &&
-      !content.some(block => block.type === "toolCall")) return "reply";
-
-  // Include fast calls that complete between polls. Hold through short gaps in this
-  // run only, so consecutive tool rounds don't flash the model label between calls.
-  const result = latest?.model?.[0];
-  if (run.first !== undefined && latest?.kind === "pi.tool-result" && latest.id >= run.first &&
-      result?.role === "toolResult" && !result.isError && now - result.timestamp < 900) {
-    const dispatch = tools.length ? tools.every(slot => dispatchTool(slot.name)) : dispatchTool(result.toolName);
-    return dispatch ? "dispatch" : "tool";
-  }
-  return "thinking";
 }
 
 /**

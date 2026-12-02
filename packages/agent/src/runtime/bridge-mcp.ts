@@ -103,6 +103,8 @@ export type BridgeStepEvent = {
   callId: string;
   name: string;
   state: "running" | "done" | "failed";
+  receipt?: string | true;
+  terminate?: boolean;
 };
 
 type BridgeSession = {
@@ -314,7 +316,13 @@ export class BridgeMcpServer {
           ...(outcome.terminate ? { terminate: true } : {}),
           timestamp: Date.now(),
         });
-        session.onStep?.({ callId, name: target.name, state: isErr ? "failed" : "done" });
+        session.onStep?.({
+          callId,
+          name: target.name,
+          state: isErr ? "failed" : "done",
+          ...(outcome.receipt !== undefined ? { receipt: outcome.receipt } : {}),
+          ...(outcome.terminate ? { terminate: true } : {}),
+        });
         if (outcome.terminate) session.onTerminate?.();
         return {
           content: [{ type: "text", text: outcome.text }],

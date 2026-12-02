@@ -14,7 +14,7 @@ import { obj, str, arr, bool, num, opt, map, union } from "@earendil-works/pi-sc
 import { allowedPath } from "../policy/gate.ts";
 import type { DeepBotApp } from "../runtime/app.ts";
 import { textOf } from "../runtime/conversation-values.ts";
-import { addMessage, copy, isCurrentAssignment, touchWork, type Ledger } from "../work/ledger.ts";
+import { addMessage, clearThreadActivity, copy, isCurrentAssignment, touchWork, type Ledger } from "../work/ledger.ts";
 import type { Bot, RouteRule, Routine, Work } from "../protocol.ts";
 import { defineSharedTool, type BridgeToolFactory } from "../runtime/bridge-mcp.ts";
 import { finishTurnReceipt, receiptOutput } from "./turn-receipt.ts";
@@ -91,6 +91,7 @@ function recordWorkReceipt(l: Ledger, work: Work, requestId: string, text: strin
     workTitle: work.title,
     requestId,
   });
+  clearThreadActivity(l, work.threadId);
   l.requests[requestId] = "done";
 }
 
@@ -235,7 +236,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
           const b = await bot(app, api);
           if (!args.text.trim()) throw new Error("回复内容不能为空");
           const work = args.workId ? await ownWork(app, api, args.workId) : undefined;
-          await app.mutateState((l) =>
+          await app.mutateState((l) => {
             addMessage(l, {
               threadId: b.threadId,
               author: { kind: "bot", id: b.id },
@@ -243,8 +244,9 @@ export function buildFrontToolSet(app: DeepBotApp) {
               text: args.text,
               requestId: `say:${api.taskId}`,
               ...(work ? { workId: work.id, workTitle: work.title } : {}),
-            }),
-          );
+            });
+            clearThreadActivity(l, b.threadId);
+          });
           return receiptOutput("消息已送达", true);
         },
       }),
@@ -541,6 +543,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
                   }
                 : {}),
             });
+            clearThreadActivity(l, b.threadId);
           });
           return {
             ...receiptOutput("提问已送达，等待用户", true),
@@ -617,6 +620,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
               options: ["确认", "取消"],
               rule: r,
             });
+            clearThreadActivity(l, b.threadId);
           });
           return {
             ...receiptOutput("已提出规矩，等用户确认", true),
@@ -730,6 +734,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
               options: ["删除", "取消"],
               routineDeletion: { id, name, prompt },
             });
+            clearThreadActivity(l, b.threadId);
           });
           return {
             ...receiptOutput("等待用户在卡片上确认，尚未删除", true),

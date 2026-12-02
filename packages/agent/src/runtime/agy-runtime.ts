@@ -19,6 +19,7 @@ import {
 import { errorMessage, isArray, isRecord, number, string } from "../wire-values.ts";
 import { resolveAgyCommand, spawnAgyProcess } from "./agy-cli.ts";
 import type { BridgeCallRecord, BridgeMcpServer, BridgeToolDefinition } from "./bridge-mcp.ts";
+import { isDispatchTool, isSilentControlTool } from "./chat-tools.ts";
 
 export type AgyPromptPart =
   | { type: "text"; text: string }
@@ -132,6 +133,9 @@ const WORKER_SAFE_BUILTIN_TOOLS = new Set([
 
 function normalizeToolDisplayName(rawName: string, rawArgs: unknown): string {
   const trimmed = rawName.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  if (trimmed.startsWith("mcp__deepbot__")) {
+    return trimmed.slice("mcp__deepbot__".length).slice(0, 64) || "tool";
+  }
   if (trimmed.startsWith("mcp_deepbot_")) {
     return trimmed.slice("mcp_deepbot_".length).slice(0, 64) || "tool";
   }
@@ -142,7 +146,7 @@ function normalizeToolDisplayName(rawName: string, rawArgs: unknown): string {
 }
 
 function isDeepBotMcpTool(rawName: string, rawArgs: unknown): boolean {
-  if (rawName.startsWith("mcp_deepbot_")) return true;
+  if (rawName.startsWith("mcp_deepbot_") || rawName.startsWith("mcp__deepbot__")) return true;
   if (rawName === "call_mcp_tool" && isRecord(rawArgs) && rawArgs.ServerName === "deepbot") {
     return true;
   }
@@ -439,6 +443,10 @@ class AgyAcpSession {
           // BridgeMcpServer directly reports exact DeepBot MCP tool start/finish states.
           return;
         }
+        if (mergedName === "call_mcp_tool" && (!isRecord(mergedInput) || !string(mergedInput.ServerName))) {
+          // Wait for ServerName so DeepBot MCP calls (especially pass) don't flash as generic tools.
+          return;
+        }
         const statusStr = string(update.status) ? update.status : "running";
         const state: ChatToolStep["state"] =
           statusStr === "completed" || statusStr === "done" || statusStr === "succeeded"
@@ -532,6 +540,10 @@ export class AgyRuntime {
     return this.activeRequestIds.get(conversationId);
   }
 
+  hasActiveFrontTurn(threadId: string): boolean {
+    return Boolean(this.frontSlots.get(threadId)?.activeTurn);
+  }
+
   /** Pre-warm a Bot's foreground `agy acp` session in `<bot.workspace>` without running a prompt. */
   warmFront(input: {
     botId: string;
@@ -619,19 +631,31 @@ export class AgyRuntime {
       const stepList: { id: string; name: string; state: ChatToolStep["state"] }[] = [];
       let finalSegmentText = "";
       let terminatedByTool = false;
+      let receiptDelivered = false;
       let currentActivity: ChatActivity = "processing";
+      let liveChain = Promise.resolve();
+
+      const queueLive = (state: { typing: boolean; activity?: ChatActivity; tools?: ChatToolProgress }) => {
+        liveChain = liveChain
+          .then(() => this.host.projectFrontLive(input.threadId, state))
+          .catch(() => {});
+      };
+
+      const clearLive = () => {
+        queueLive({ typing: false });
+      };
 
       const publishLive = (nextActivity?: ChatActivity) => {
         if (nextActivity) currentActivity = nextActivity;
         const progress = summarizeSteps(stepList);
-        void this.host.projectFrontLive(input.threadId, {
+        queueLive({
           typing: true,
           activity: currentActivity,
           ...(progress ? { tools: progress } : {}),
-        }).catch(() => {});
+        });
       };
 
-      const upsertStep = (id: string, name: string, state: ChatToolStep["state"]) => {
+      const recordStep = (id: string, name: string, state: ChatToolStep["state"]) => {
         turn.hasToolCalls = true;
         if (state === "running") {
           // Discard pre-tool narration so only independent post-tool text becomes a chat bubble.
@@ -640,17 +664,49 @@ export class AgyRuntime {
         const existing = stepList.find(item => item.id === id);
         if (existing) existing.state = state;
         else stepList.push({ id, name, state });
-        const nextAct: ChatActivity =
-          name === "work_start" || name === "work_reassign" || name === "work_send"
-            ? "dispatch"
-            : "tool";
-        publishLive(nextAct);
+      };
+
+      const upsertStep = (id: string, name: string, state: ChatToolStep["state"]) => {
+        recordStep(id, name, state);
+        publishLive(isDispatchTool(name) ? "dispatch" : "tool");
       };
 
       slot.bridge.drainCalls();
       slot.bridge.setHooks({
-        onStep: ev => upsertStep(ev.callId, ev.name, ev.state),
-        onTerminate: () => { terminatedByTool = true; },
+        onStep: ev => {
+          if (isSilentControlTool(ev.name)) {
+            turn.hasToolCalls = true;
+            if (ev.terminate) {
+              terminatedByTool = true;
+              clearLive();
+            }
+            return;
+          }
+          if (ev.state === "running") {
+            receiptDelivered = false;
+            upsertStep(ev.callId, ev.name, "running");
+            return;
+          }
+          recordStep(ev.callId, ev.name, ev.state);
+          if (ev.terminate) {
+            terminatedByTool = true;
+            clearLive();
+            return;
+          }
+          if (ev.state === "done" && ev.receipt === true) {
+            receiptDelivered = true;
+            if (!stepList.some(item => item.state === "running")) {
+              clearLive();
+            }
+            return;
+          }
+          receiptDelivered = false;
+          publishLive(isDispatchTool(ev.name) ? "dispatch" : "tool");
+        },
+        onTerminate: () => {
+          terminatedByTool = true;
+          clearLive();
+        },
       });
 
       try {
@@ -681,12 +737,22 @@ export class AgyRuntime {
         ];
 
         await slot.acp.prompt(promptParts, {
-          onThought: () => publishLive("thinking"),
-          onToolUpdate: step => upsertStep(step.id, step.name, step.state),
+          onThought: () => {
+            if (terminatedByTool || receiptDelivered) return;
+            publishLive("thinking");
+          },
+          onToolUpdate: step => {
+            if (terminatedByTool || isSilentControlTool(step.name)) return;
+            if (step.state === "running") receiptDelivered = false;
+            upsertStep(step.id, step.name, step.state);
+          },
           onReplyChunk: chunk => {
             if (!terminatedByTool) {
               finalSegmentText += chunk;
-              publishLive("reply");
+              if (finalSegmentText.trim()) {
+                receiptDelivered = false;
+                publishLive("reply");
+              }
             }
           },
         });
@@ -697,6 +763,7 @@ export class AgyRuntime {
           turnCount: turnCount + 1,
         });
 
+        await liveChain;
         const calls = slot.bridge.drainCalls();
         await this.host.commitFrontTurn(input.threadId, {
           botId: input.botId,
@@ -707,6 +774,7 @@ export class AgyRuntime {
           aborted: turn.aborted,
         });
       } catch (error) {
+        await liveChain;
         const calls = slot.bridge.drainCalls();
         await this.host.commitFrontTurn(input.threadId, {
           botId: input.botId,
