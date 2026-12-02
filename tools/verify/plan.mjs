@@ -115,6 +115,8 @@ export const COVERAGE = {
   'apps/desktop/ui/features/chat/': ['chat'],
   'apps/desktop/ui/features/chat/AttentionCard.tsx': ['attention'],
   'apps/desktop/src/chat_file_picker.rs': ['chat'],
+  'apps/desktop/src/folder_picker.rs': ['skills'],
+  'apps/desktop/ui/services/folder-picker.ts': ['skills'],
   'apps/desktop/ui/features/create-bot/': ['create-bot'],
   'apps/desktop/ui/features/bot-sharing/': ['create-bot'],
   'apps/desktop/ui/features/bot-info/': ['bot-configuration'],
@@ -124,6 +126,7 @@ export const COVERAGE = {
   'apps/desktop/ui/features/bot-info/LibraryPreviewDialog.tsx': ['library'],
   'apps/desktop/ui/features/settings/': ['settings'],
   'apps/desktop/ui/features/settings/models/': ['model-settings'],
+  'apps/desktop/ui/features/settings/sections/SkillSettings.tsx': ['skills'],
   'apps/desktop/ui/features/sidebar/': ['sidebar'],
   'apps/desktop/ui/features/sidebar/WorkOverview.tsx': ['work'],
   'packages/agent/src/work/': ['work'],
@@ -133,6 +136,7 @@ export const COVERAGE = {
   'packages/agent/src/runtime/model-config.ts': ['model-settings'],
   'packages/agent/src/runtime/chat-images.ts': ['chat'],
   'packages/agent/src/runtime/chat-files.ts': ['chat'],
+  'packages/agent/src/runtime/skills.ts': ['skills'],
 };
 export const SHARED = [
   'apps/desktop/App.tsx', 'apps/desktop/ui/AppShell.tsx', 'apps/desktop/ui/state/', 'apps/desktop/ui/services/',

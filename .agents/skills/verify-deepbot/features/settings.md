@@ -1,6 +1,6 @@
 # 我的设置
 
-侧栏左下角的账号打开「我的设置」模态框，左侧导航有七个分区：通用、模型、智能体、执行器、工具、连接、权限。模型分区见 [模型设置](./model-settings.md)。本文件覆盖其余六个分区：
+侧栏左下角的账号打开「我的设置」模态框，左侧导航有八个分区：通用、模型、智能体、执行器、工具、技能、连接、权限。模型分区见 [模型设置](./model-settings.md)，技能分区见 [技能管理与加载](./skills.md)。本文件覆盖其余六个分区：
 - 通用：前台最大轮数、打开对话时是否展开 Bot 信息。
 - 智能体：本机已安装的 CLI 智能体。
 - 执行器：内置执行器的配置，以及 T3 Code 执行器。
@@ -21,7 +21,7 @@
 
 ## How to get to it (user POV)
 
-- 侧栏左下角的账号行（`id:sidebar-account`）打开 `id:settings`，左侧导航项是 `id:settings-general`、`id:settings-models`、`id:settings-agents`、`id:settings-executors`、`id:settings-tools`、`id:settings-computer`（导航里显示「连接」，页面标题是「电脑」）、`id:settings-permissions`。
+- 侧栏左下角的账号行（`id:sidebar-account`）打开 `id:settings`，左侧导航项是 `id:settings-general`、`id:settings-models`、`id:settings-agents`、`id:settings-executors`、`id:settings-tools`、`id:settings-skills`、`id:settings-computer`（导航里显示「连接」，页面标题是「电脑」）、`id:settings-permissions`。
 - 右上角的「关闭设置」（`label:关闭设置`）。
 
 ## Driving it with verify CLI

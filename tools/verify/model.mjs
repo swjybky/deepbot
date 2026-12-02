@@ -1,7 +1,11 @@
 // Deterministic OpenAI-compatible model for verification runs. No network, no real provider.
 //
 // Reply rules, decided from the last message the agent sends:
-// - last message is a tool result            -> plain text `VERIFY_DONE <tool name>`
+// - last message is a tool result            -> plain text `VERIFY_DONE <tool name>` (or with tool output when
+//                                               preceding user text has `VERIFY_ECHO_RESULT[:<tag>]`)
+// - user text contains `VERIFY_PROMPT_HAS <needle> [tag]`
+//                                            -> checks system messages only; replies `VERIFY_PROMPT_OK <needle> [tag]`
+//                                               or `VERIFY_PROMPT_MISSING <needle> [tag]`
 // - user text contains `VERIFY_TOOL <name> <json args>` and the request offers that tool
 //                                             -> one call of that tool with those args; `$WORK_ID(<title>)`
 //                                                in the args becomes that work's id (VERIFY_NO_WORK if unknown)
@@ -88,6 +92,21 @@ export function resolveWorkIds(args, context) {
   });
 }
 
+/**
+ * `$BOT_ID(<name>)` inside VERIFY_TOOL args becomes the id of a collaborating Bot with that exact
+ * name from the agent's dynamic state (`可协作 Bot`), so scenarios can message newly created Bots.
+ */
+export function resolveBotIds(args, context) {
+  return args.replace(/\$BOT_ID\(([^)]+)\)/g, (whole, name) => {
+    const quoted = JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    for (const object of context.matchAll(new RegExp(`\\{[^{}]*"name":${quoted}[^{}]*\\}`, 'g'))) {
+      const id = /"id":"([^"]+)"/.exec(object[0]);
+      if (id) return id[1];
+    }
+    return whole;
+  });
+}
+
 export function toolNames(tools) {
   return (Array.isArray(tools) ? tools : []).map(tool => tool?.function?.name ?? tool?.name).filter(Boolean);
 }
@@ -95,11 +114,25 @@ export function toolNames(tools) {
 /** Pure reply decision; exported for the CLI's self test. */
 export function decideReply({ messages = [], tools = [] }) {
   const last = messages.at(-1);
+  const text = typedText(lastUserText(messages));
   if (last?.role === 'tool') {
     const call = messages.flatMap(m => m.tool_calls ?? []).find(c => c.id === last.tool_call_id);
-    return { content: `VERIFY_DONE ${call?.function?.name ?? 'tool'}` };
+    const name = call?.function?.name ?? 'tool';
+    const echo = /VERIFY_ECHO_RESULT(?::(\S+))?/.exec(text);
+    if (echo) {
+      const tag = echo[1] ? ` ${echo[1]}` : '';
+      const snippet = messageText(last).replace(/\s+/g, ' ').trim().slice(0, 600);
+      return { content: `VERIFY_DONE ${name}${tag} ${snippet}` };
+    }
+    return { content: `VERIFY_DONE ${name}` };
   }
-  const text = typedText(lastUserText(messages));
+  const promptCheck = /VERIFY_PROMPT_HAS\s+(\S+)(?:\s+(\S+))?/.exec(text);
+  if (promptCheck && last?.role === 'user') {
+    const [, needle, tag] = promptCheck;
+    const systemText = messages.filter(m => m?.role === 'system').map(messageText).join('\n');
+    const suffix = tag ? ` ${tag}` : '';
+    return { content: `${systemText.includes(needle) ? 'VERIFY_PROMPT_OK' : 'VERIFY_PROMPT_MISSING'} ${needle}${suffix}` };
+  }
   const match = /VERIFY_TOOL\s+([A-Za-z0-9_.-]+)/.exec(text);
   if (match && last?.role === 'user') {
     const name = match[1];
@@ -108,9 +141,11 @@ export function decideReply({ messages = [], tools = [] }) {
     const raw = /^\s*\{/.test(rest) ? balancedObject(rest, 0) : undefined;
     let args = {};
     try {
-      args = raw ? JSON.parse(resolveWorkIds(raw, messages.map(messageText).join('\n'))) : {};
+      const promptContext = messages.map(messageText).join('\n');
+      args = raw ? JSON.parse(resolveBotIds(resolveWorkIds(raw, promptContext), promptContext)) : {};
     } catch { return { content: `VERIFY_BAD_ARGS ${name}` }; }
     if (JSON.stringify(args).includes('$WORK_ID(')) return { content: `VERIFY_NO_WORK ${name}` };
+    if (JSON.stringify(args).includes('$BOT_ID(')) return { content: `VERIFY_NO_BOT ${name}` };
     return { toolCall: { id: `call_${randomUUID().replaceAll('-', '')}`, name, arguments: JSON.stringify(args) } };
   }
   return { content: `VERIFY_REPLY ${text.replace(/\s+/g, ' ').trim().slice(0, 80)}` };
@@ -143,9 +178,12 @@ export function startModelServer({ requestLog, runId }) {
     let input;
     try { input = await readBody(request); } catch { return sendJson(response, 400, { error: { message: 'invalid JSON' } }); }
     const reply = decideReply(input);
+    const last = input.messages?.at(-1);
     appendFileSync(requestLog, JSON.stringify({
       at: new Date().toISOString(), lastUser: lastUserText(input.messages ?? []).slice(0, 2000),
-      lastRole: input.messages?.at(-1)?.role, tools: toolNames(input.tools), reply,
+      lastRole: last?.role,
+      ...(last?.role === 'tool' ? { lastToolOutput: messageText(last).slice(0, 1000) } : {}),
+      tools: toolNames(input.tools), reply,
     }) + '\n');
     const delta = reply.toolCall
       ? { tool_calls: [{ index: 0, id: reply.toolCall.id, type: 'function', function: { name: reply.toolCall.name, arguments: reply.toolCall.arguments } }] }

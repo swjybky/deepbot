@@ -49,6 +49,7 @@
 - [事项](./work.md)：Bot 开后台事项，回执进聊天，事项出现在信息面板「动态」。
 - [模型设置](./model-settings.md)：「我的设置 → 模型」查看、添加、编辑、删除模型配置和输入能力。
 - [我的设置](./settings.md)：通用、智能体、执行器、工具、连接、权限各分区；MCP 保存和账号登录无法在隔离实例里覆盖。
+- [技能管理与加载](./skills.md)：「我的设置 → 技能」导入/管理/删除共享技能，在 Bot 配置独立开关并在对话层按启用状态加载读取。
 - [侧栏](./sidebar.md)：右键菜单重命名、隐藏与恢复、置顶、删除 Bot。
 - [资料库](./library.md)：添加、预览、删除记忆；事项资料的做法。
 - [提问卡片](./attention.md)：Bot 用 `ask` 发问，用户点选项作答，答案回到 Bot。
@@ -63,6 +64,7 @@
 | `work-start`、`work-overview`、`work-review`、`work-cancel` | work.md |
 | `model-settings`、`model-add` | model-settings.md |
 | `settings-permissions`、`settings-pages` | settings.md |
+| `skills-manage`、`skills-chat` | skills.md |
 | `sidebar-menu` | sidebar.md |
 | `library-memory` | library.md |
 | `attention-ask` | attention.md |

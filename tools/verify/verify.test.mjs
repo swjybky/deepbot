@@ -35,6 +35,25 @@ test('fake model calls an offered tool and finishes after its result', () => {
   assert.deepEqual(decideReply({ messages: [{ role: 'user', content: batch('VERIFY_TOOL missing {}') }], tools }), { content: 'VERIFY_NO_TOOL missing' });
 });
 
+test('fake model inspects system prompt and optionally echoes tool results', () => {
+  const sys = { role: 'system', content: '已启用技能：[{"id":"verify-demo","name":"verify-demo"}]' };
+  assert.deepEqual(
+    decideReply({ messages: [sys, { role: 'user', content: batch('VERIFY_PROMPT_HAS verify-demo t1') }], tools }),
+    { content: 'VERIFY_PROMPT_OK verify-demo t1' },
+  );
+  assert.deepEqual(
+    decideReply({ messages: [{ role: 'system', content: '无技能' }, { role: 'user', content: batch('VERIFY_PROMPT_HAS verify-demo t2') }], tools }),
+    { content: 'VERIFY_PROMPT_MISSING verify-demo t2' },
+  );
+  const ask = batch('VERIFY_ECHO_RESULT:r1 VERIFY_TOOL skill_read {"skillId":"verify-demo"}');
+  const done = decideReply({ messages: [
+    { role: 'user', content: ask },
+    { role: 'assistant', tool_calls: [{ id: 'c1', function: { name: 'skill_read' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'BODY\nVERIFY_SKILL_BODY_TOKEN' },
+  ], tools: [{ function: { name: 'skill_read' } }] });
+  assert.deepEqual(done, { content: 'VERIFY_DONE skill_read r1 BODY VERIFY_SKILL_BODY_TOKEN' });
+});
+
 test('fake model parses args by balanced braces and resolves $WORK_ID by title', () => {
   const brief = 'Bot：小菜\n\n目标：VERIFY_TOOL record_artifact {"url":"https://e.x/{a}"}\n\n验收标准：\n- 有 {结果}';
   const call = decideReply({ messages: [{ role: 'user', content: brief }], tools: [{ function: { name: 'record_artifact' } }] });
@@ -44,6 +63,16 @@ test('fake model parses args by balanced braces and resolves $WORK_ID by title',
   assert.equal(JSON.parse(review.toolCall.arguments).workId, 'work:tool:9');
   const missing = board.replace('事项A1"}]', '事项C"}]');
   assert.deepEqual(decideReply({ messages: [{ role: 'user', content: missing }], tools: [{ function: { name: 'work_review' } }] }), { content: 'VERIFY_NO_WORK work_review' });
+
+  const sys = { role: 'system', content: '可协作 Bot（可通过 bot_message 发消息）：[{"id":"bot-9","name":"小研","relation":"team","teamIds":["t1"],"teamNames":["研发组"]}]' };
+  const botMsg = batch('VERIFY_TOOL bot_message {"targetBotId":"$BOT_ID(小研)","text":"同步进度"}');
+  const botCall = decideReply({ messages: [sys, { role: 'user', content: botMsg }], tools: [{ function: { name: 'bot_message' } }] });
+  assert.deepEqual(JSON.parse(botCall.toolCall.arguments), { targetBotId: 'bot-9', text: '同步进度' });
+  const missingBot = batch('VERIFY_TOOL bot_message {"targetBotId":"$BOT_ID(陌生)","text":"同步进度"}');
+  assert.deepEqual(
+    decideReply({ messages: [sys, { role: 'user', content: missingBot }], tools: [{ function: { name: 'bot_message' } }] }),
+    { content: 'VERIFY_NO_BOT bot_message' },
+  );
 });
 
 test('every shipped scenario loads, and tokens are substituted before compiling', () => {
