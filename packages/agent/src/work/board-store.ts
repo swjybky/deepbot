@@ -14,9 +14,9 @@ export const FormatDoc = defineDoc<{ active: boolean; offset: number; verified: 
 export const VisibleDoc = defineDoc({ ...semantics, kind: "deepbot.board.visible", initial: (): { seq: number; previous: number; workId: string } => ({ seq: 0, previous: -1, workId: "" }), checkpointWhen: () => true });
 const WorkflowPage = member("workflow-page", (): { ids: string[] } => ({ ids: [] }));
 const WorkflowCount = member("workflow-count", () => ({ count: 0 }));
-export const snapshotCollections = ["artifacts", "attentions", "routines", "messages", "bots", "threads", "rules", "memories", "modelConfigs", "connectors"] as const;
+export const snapshotCollections = ["artifacts", "attentions", "routines", "messages", "bots", "threads", "rules", "memories", "modelConfigs", "connectors", "teams"] as const;
 export const workflowCollections = ["inbox", "effects", "approvals", ...snapshotCollections] as const;
-type WorkflowRow = Ledger["inbox"][number] | Ledger["effects"][number] | Ledger["approvals"][number] | Ledger["data"][typeof snapshotCollections[number]][number];
+type WorkflowRow = Ledger["inbox"][number] | Ledger["effects"][number] | Ledger["approvals"][number] | NonNullable<Ledger["data"][typeof snapshotCollections[number]]>[number];
 const WorkflowItem = member("workflow-item", (): { value?: WorkflowRow } => ({}));
 type Collection = typeof workflowCollections[number];
 function collection(l: Ledger, name: Collection) {
@@ -357,6 +357,7 @@ export class BoardStore {
       }
       Object.assign(name in ledger ? ledger : ledger.data, { [name]: rows });
     }
+    if (ledger.data.teams === undefined) ledger.data.teams = [];
     return ledger;
   }
   private async workflow(tx: Tx, name: Collection) {
@@ -422,6 +423,7 @@ export class BoardStore {
       const target = name in ledger ? ledger : ledger.data;
       Object.assign(target, { [name]: await this.workflow(tx, name) });
     }
+    if (ledger.data.teams === undefined) ledger.data.teams = [];
     return ledger;
   }
   async importRow(tx: Tx, value: Assignment | Work) {

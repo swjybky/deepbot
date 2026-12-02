@@ -1,10 +1,10 @@
 import type {
-  AccountPersonId, AccountState, Action, AgentMessage, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
+  AccountPersonId, AccountState, Action, AgentMessage, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotCollaborationMeta, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
   EventPayload, ExecutorSettings, FilePreview, HostInfo, HostMessage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
   Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, Settings, ShareGrant, SkillEntry, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
 import {
-  PANEL_TOPICS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS,
+  PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS,
 } from "./protocol.ts";
 import { arrayOf, boolean, hasKey, isRecord, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
 
@@ -100,6 +100,24 @@ const ownerShare = shape({ role: oneOf("owner"), guests: number });
 const guestShare = shape({ role: oneOf("guest"), grantId: string, ownerAccountId: string, ownerName: string, hostLabel: string });
 const share: Guard<NonNullable<Bot["share"]>> = (v): v is NonNullable<Bot["share"]> => ownerShare(v) || guestShare(v);
 const bot: Guard<Bot> = shape({ id: string, name: string, ...botFields }, { ...botExtras, share });
+const botTeam: Guard<BotTeam> = shape({
+  id: string,
+  name: string,
+  memberBotIds: strings,
+  createdAt: number,
+  updatedAt: number,
+});
+const botCollaborationMeta: Guard<BotCollaborationMeta> = shape(
+  {
+    fromBotId: string,
+    fromBotName: string,
+    toBotId: string,
+    toBotName: string,
+    via: oneOf(...BOT_COLLABORATION_VIAS),
+    hop: number,
+  },
+  { teamId: string, teamName: string },
+);
 const localHost = shape({ hostId: string, label: string, platform: string });
 const accountState: Guard<AccountState> = shape(
   { loggedIn: boolean, connected: boolean },
@@ -135,7 +153,7 @@ const messageAuthor: Guard<Message["author"]> = (v): v is Message["author"] => p
 const message: Guard<Message> = shape({
   id: string, threadId: string, author: messageAuthor,
   kind: oneOf("text", "ask", "result", "notice", "work"), text: string, createdAt: number, requestId: string,
-}, { replyTo: string, replyText: string, workId: string, workTitle: string, attentionId: string, attentionReplyTo: string, reactions: strings, images: arrayOf(chatImage), files: arrayOf(chatFile) });
+}, { replyTo: string, replyText: string, workId: string, workTitle: string, attentionId: string, attentionReplyTo: string, reactions: strings, images: arrayOf(chatImage), files: arrayOf(chatFile), collaboration: botCollaborationMeta });
 const work: Guard<Work> = shape({
   id: string, ownerBotId: string, threadId: string, title: string, goal: string, criteria: strings, scope: string,
   state: oneOf("open", "ended"), phase: oneOf("queued", "running", "waiting", "review", "done", "failed", "cancelled"),
@@ -217,6 +235,7 @@ const snapshot: Guard<Snapshot> = shape({
   localAgents: arrayOf(localAgentStatus),
   skills: arrayOf(skillEntry),
   skillsFolder: string,
+  teams: arrayOf(botTeam),
   chatActivity: recordOf(chatActivity),
   chatTools: recordOf(chatTools),
   threadHistory: recordOf(threadHistorySummary),
@@ -272,6 +291,8 @@ const commandFields = {
     ),
   }),
   "bot.delete": shape({ botId: string }),
+  "team.upsert": shape({ team: shape({ name: string, memberBotIds: strings }, { id: string }) }),
+  "team.delete": shape({ teamId: string }),
   "skill.refresh": shape({}),
   "skill.import": shape({ sourcePath: string }, { conflict: skillConflictStrategy, botIds: strings, allowNewBots: boolean }),
   "skill.delete": shape({ skillId: string }),

@@ -22,6 +22,7 @@ import { toolOutput as out } from "./tool-output.ts";
 import { errorMessage } from "../wire-values.ts";
 import { mcpAllowed } from "../connectors/managed-mcp.ts";
 import { ownerOnly } from "../multihost/share-access.ts";
+import { listBotCollaborators, teamsOfBot } from "./team.ts";
 const bot = (app: DeepBotApp, api: { conversationId: string | number }) =>
   app.botForConversation(String(api.conversationId));
 async function ownerManagementBot(app: DeepBotApp, api: { conversationId: string | number }) {
@@ -206,6 +207,19 @@ export function renderFrontDynamicState(app: DeepBotApp, l: Readonly<Ledger>, b:
     .map((id) => readySkills.get(id))
     .filter((s): s is NonNullable<typeof s> => Boolean(s))
     .map(({ id, name, description }) => ({ id, name, description }));
+  const myTeams = teamsOfBot(l.data.teams, b.id).map((t) => ({
+    id: t.id,
+    name: t.name,
+    memberBotIds: t.memberBotIds,
+  }));
+  const collaborators = listBotCollaborators(l.data.bots, l.data.teams, b.id).map((c) => ({
+    id: c.id,
+    name: c.name,
+    relation: c.relation,
+    teamIds: c.teams.map((t) => t.id),
+    teamNames: c.teams.map((t) => t.name),
+    ...(c.duty ? { duty: c.duty } : {}),
+  }));
   return [
     `essential 记忆：${JSON.stringify(l.data.memories.filter((m) => m.botId === b.id))}`,
     `关联文件夹：${JSON.stringify(b.folders)}`,
@@ -233,6 +247,8 @@ export function renderFrontDynamicState(app: DeepBotApp, l: Readonly<Ledger>, b:
         (r) => r.botId === b.id && r.enabled && r.confirmed,
       ),
     )}`,
+    ...(myTeams.length ? [`所属团队：${JSON.stringify(myTeams)}`] : []),
+    ...(collaborators.length ? [`可协作 Bot（可通过 bot_message 发消息）：${JSON.stringify(collaborators)}`] : []),
   ].join("\n");
 }
 
@@ -891,6 +907,28 @@ export function buildFrontToolSet(app: DeepBotApp) {
             local: new Date().toString(),
             now: Date.now(),
           }),
+      }),
+      defineTool({
+        name: "bot_message",
+        description:
+          "向同团队成员或所管辖成员 Bot 发送协作消息。仅在需要分工、请求协助或同步关键结果时使用；收到协作消息后按需处理，避免礼貌性确认或无意义来回互发",
+        parameters: obj({
+          targetBotId: str({ description: "目标 Bot 的编号（从「可协作 Bot」列表中获取）" }),
+          text: str({ description: "发送给目标 Bot 的清晰协作内容" }),
+          teamId: opt(str({ description: "可选：当双方同属多个团队时指定团队编号" })),
+        }),
+        replay: "safe",
+        execute: async (args, api) => {
+          const b = await ownerManagementBot(app, api);
+          const result = await app.deliverBotMessage({
+            senderBotId: b.id,
+            targetBotId: args.targetBotId,
+            text: args.text,
+            ...(args.teamId !== undefined ? { teamId: args.teamId } : {}),
+            taskId: String(api.taskId),
+          });
+          return out(result);
+        },
       }),
       defineTool({
         name: "skill_read",

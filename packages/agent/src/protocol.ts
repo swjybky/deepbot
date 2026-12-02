@@ -113,6 +113,25 @@ export type Bot = {
   detachedFolders?: string[];
   share?: { role: "owner"; guests: number } | { role: "guest"; grantId: string; ownerAccountId: string; ownerName: string; hostLabel: string };
 };
+export type BotTeam = {
+  id: string;
+  name: string;
+  memberBotIds: string[];
+  createdAt: number;
+  updatedAt: number;
+};
+export const BOT_COLLABORATION_VIAS = ["team", "supervisor"] as const;
+export type BotCollaborationVia = typeof BOT_COLLABORATION_VIAS[number];
+export type BotCollaborationMeta = {
+  fromBotId: string;
+  fromBotName: string;
+  toBotId: string;
+  toBotName: string;
+  via: BotCollaborationVia;
+  hop: number;
+  teamId?: string;
+  teamName?: string;
+};
 export type HostInfo = {
   hostId: string;
   label: string;
@@ -234,6 +253,8 @@ export type Message = {
   reactions?: string[];
   images?: ChatImage[];
   files?: ChatFile[];
+  /** Provenance when this message was sent by another Bot through team/supervisor collaboration. */
+  collaboration?: BotCollaborationMeta;
 };
 export type ThreadHistorySummary = {
   hasMore: boolean;
@@ -653,6 +674,8 @@ export type Snapshot = {
   skills?: SkillEntry[];
   /** Shared skills folder path under the data root. */
   skillsFolder?: string;
+  /** Independent named Bot teams whose members can collaborate bidirectionally. */
+  teams?: BotTeam[];
   /** Folder every Bot shares, under the data root. */
   sharedFolder: string;
   typing: Record<string, boolean>;
@@ -708,6 +731,8 @@ export type Command =
       };
     }
   | { type: "bot.delete"; botId: string }
+  | { type: "team.upsert"; team: { id?: string; name: string; memberBotIds: string[] } }
+  | { type: "team.delete"; teamId: string }
   | { type: "skill.refresh" }
   | { type: "skill.import"; sourcePath: string; conflict?: SkillConflictStrategy; botIds?: string[]; allowNewBots?: boolean }
   | { type: "skill.delete"; skillId: string }

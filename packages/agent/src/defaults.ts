@@ -41,6 +41,7 @@ export function emptySnapshot(): Snapshot {
     settings: defaultSettings(),
     connectors: [],
     skills: [],
+    teams: [],
     sharedFolder: "",
     typing: {},
     errors: {},
