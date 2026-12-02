@@ -179,3 +179,55 @@ test("old and pending peers do not start done state; a fresh peer summary and re
   await app.waitFor(done("peer"));
   expect(app.shows(total("unseen", 0))).toBe(true);
 });
+
+test("overview expands beyond five bots in a tall window and shrinks cleanly to scroll in a short window", async () => {
+  const app = await open(fixture, { width: 900, height: 800, platform: "linux", host: { params: { manualSync: true, noReady: true } } });
+  await app.host.send("agent", { type: "ready", version: 2, storage: "fixture" });
+  const bots = Array.from({ length: 10 }, (_, i) => bot(`b${i}`, { name: `Bot ${i}`, createdAt: i + 1 }));
+  const works = bots.map((item, i) => work(`w${i}`, "done", item.id));
+  await sync(app, { bots, works });
+  await app.press(trigger);
+  await app.waitFor(done("b9"));
+  // Ten done bots fit without scrolling in an 800px window (previously capped at 5 rows).
+  await expect(app.scroll("id:work-overview-done-scroll", 40)).rejects.toThrow("at 0 of 0");
+
+  // Shrinking the window keeps the panel inside the viewport and enables smooth scrolling.
+  await app.setViewport(900, 360);
+  await app.scroll("id:work-overview-done-scroll", 300);
+  await app.press(done("b9"));
+  await app.waitFor(overview, { state: "gone" });
+  await app.waitFor("label:查看 Bot 9 的信息");
+});
+
+test("overview shares vertical space across running and done sections and scrolls when exceeding available height", async () => {
+  const app = await open(fixture, { width: 900, height: 800, platform: "linux", host: { params: { manualSync: true, noReady: true } } });
+  await app.host.send("agent", { type: "ready", version: 2, storage: "fixture" });
+  const bots = Array.from({ length: 16 }, (_, i) => bot(`m${i}`, { name: `成员 ${i}`, createdAt: i + 1 }));
+  const works = [
+    work("r0", "running", "m0"),
+    work("r1", "running", "m1"),
+    ...bots.map((item, i) => work(`d${i}`, "done", item.id)),
+  ];
+  await sync(app, { bots, works });
+  await app.press(trigger);
+  await app.waitFor(running("m1"));
+  await app.waitFor(done("m0"));
+  // Short running section stays unclipped while the 16-bot done section scrolls to reach the end.
+  await expect(app.scroll("id:work-overview-running-scroll", 40)).rejects.toThrow("at 0 of 0");
+  await app.scroll("id:work-overview-done-scroll", 400);
+  await app.press(done("m15"));
+  await app.waitFor(overview, { state: "gone" });
+  await app.waitFor("label:查看 成员 15 的信息");
+
+  // When both sections are long, both scroll independently without overflowing a shorter window.
+  const manyRunning = bots.slice(0, 10).map((item, i) => work(`mr${i}`, "running", item.id));
+  await sync(app, { bots, works: [...manyRunning, ...bots.map((item, i) => work(`d${i}`, "done", item.id))] });
+  await app.setViewport(900, 520);
+  await app.press(trigger);
+  await app.waitFor(running("m0"));
+  await app.scroll("id:work-overview-running-scroll", 240);
+  await app.scroll("id:work-overview-done-scroll", 300);
+  await app.press(running("m9"));
+  await app.waitFor(overview, { state: "gone" });
+  await app.waitFor("label:查看 成员 9 的信息");
+});

@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, keymap, Scroll, signal, Text, token, View } from "nsh";
+import { cleanup, computed, effect, keymap, Scroll, signal, Text, token, View, windowSize } from "nsh";
 import { Popover, Tooltip } from "nsh/base";
 import { BotAvatar, Icon, Pressable } from "../../components";
 import { useWorkOverview, type WorkOverviewRow } from "../../state/work-overview";
@@ -6,15 +6,66 @@ import { modalCoversChat, openBot, type OverviewWorkList } from "../../state/ui"
 
 const shortcut = "mod+shift+o";
 const rowHeight = 44;
-const visibleRows = 5;
+const popoverChromeHeight = 18;
+const sectionHeaderHeight = 40;
+const sectionGap = 6;
+const emptySectionHeight = 44;
+const partialNoticeHeight = 38;
+const heightSafetyMargin = 4;
+const fallbackTopInset = 72;
 const tabular = { fontVariant: "tabular-nums" } as const;
+
+type OverviewLayoutInput = {
+  availableHeight: number;
+  runningRows: number;
+  doneRows: number;
+  showDone: boolean;
+  partial: boolean;
+};
+
+function fitSectionHeight(rows: number, budget: number) {
+  if (rows <= 0 || budget <= 0) return 0;
+  const natural = rows * rowHeight;
+  if (natural <= budget) return natural;
+  return budget >= rowHeight ? Math.floor(budget / rowHeight) * rowHeight : budget;
+}
+
+function overviewListHeights({ availableHeight, runningRows, doneRows, showDone, partial }: OverviewLayoutInput) {
+  let fixedHeight = popoverChromeHeight + sectionHeaderHeight + heightSafetyMargin;
+  if (runningRows === 0) fixedHeight += emptySectionHeight;
+  if (showDone) {
+    fixedHeight += sectionGap + sectionHeaderHeight;
+    if (doneRows === 0) fixedHeight += emptySectionHeight;
+  }
+  if (partial) fixedHeight += partialNoticeHeight;
+
+  const budget = Math.max(0, Math.floor(availableHeight - fixedHeight));
+  const runningNeed = runningRows * rowHeight;
+  const doneNeed = showDone ? doneRows * rowHeight : 0;
+  if (runningNeed === 0) return { runningHeight: 0, doneHeight: fitSectionHeight(doneRows, budget) };
+  if (doneNeed === 0) return { runningHeight: fitSectionHeight(runningRows, budget), doneHeight: 0 };
+
+  const half = Math.floor(budget / 2);
+  if (runningNeed <= half) return { runningHeight: runningNeed, doneHeight: fitSectionHeight(doneRows, budget - runningNeed) };
+  if (doneNeed <= half) return { runningHeight: fitSectionHeight(runningRows, budget - doneNeed), doneHeight: doneNeed };
+  const runningHeight = fitSectionHeight(runningRows, half);
+  return { runningHeight, doneHeight: fitSectionHeight(doneRows, budget - runningHeight) };
+}
 
 export function WorkOverview() {
   const open = signal(false);
+  const topInset = signal(fallbackTopInset);
   const overview = useWorkOverview();
   const running = () => overview().available ? String(overview().runningTotal) : "–";
   const unseen = () => overview().available ? String(overview().unseenTotal) : "–";
   const label = () => `运行概览：进行中 ${running()} 件，已完成未看 ${unseen()} 件（${keymap.label(shortcut)}）`;
+  const listHeights = computed(() => overviewListHeights({
+    availableHeight: Math.max(0, windowSize().height - topInset()),
+    runningRows: overview().running.length,
+    doneRows: overview().done.length,
+    showDone: overview().available,
+    partial: overview().partial,
+  }));
   effect(() => {
     if (modalCoversChat()) {
       open.set(false);
@@ -34,6 +85,12 @@ export function WorkOverview() {
     <Popover
       open={open()}
       onOpenChange={({ open: next }) => open.set(next && !modalCoversChat())}
+      onPosition={({ placement, available }) => {
+        if (placement === "bottom" && available.height > 0) {
+          const inset = windowSize().height - available.height;
+          if (inset >= 0) topInset.set(inset);
+        }
+      }}
       align="start"
       offset={8}
       margin={12}
@@ -50,11 +107,12 @@ export function WorkOverview() {
       }
     >
       <View testID="work-overview" class="gap-1.5 select-none">
-        <OverviewSection kind="running" rows={overview().running} total={overview().runningTotal} onSelect={selectBot}
+        <OverviewSection kind="running" rows={overview().running} total={overview().runningTotal}
+          listHeight={listHeights().runningHeight} onSelect={selectBot}
           emptyLabel={overview().available ? "暂无正在执行的事项" : "暂无法读取运行状态"} />
         <If when={overview().available}>
           <OverviewSection kind="done" rows={overview().done} total={overview().doneTotal} unseen={overview().unseenTotal}
-            onSelect={selectBot} emptyLabel="暂无已完成的事项" />
+            listHeight={listHeights().doneHeight} onSelect={selectBot} emptyLabel="暂无已完成的事项" />
         </If>
         <If when={overview().partial}>
           <Text class="px-2 py-1 text-caption text-muted-foreground">部分 Bot 状态暂不可用</Text>
@@ -85,7 +143,7 @@ function CountCircle(props: { testID: string; icon: "activity" | "check"; label:
 }
 
 function OverviewSection(props: {
-  kind: OverviewWorkList; rows: WorkOverviewRow[]; total: number; unseen?: number;
+  kind: OverviewWorkList; rows: WorkOverviewRow[]; total: number; unseen?: number; listHeight: number;
   emptyLabel: string; onSelect: (id: string, kind: OverviewWorkList) => void;
 }) {
   const title = props.kind === "running" ? "正在执行" : "已完成";
@@ -106,7 +164,7 @@ function OverviewSection(props: {
           <Text class="text-label text-muted-foreground">{props.emptyLabel}</Text>
         </View>
       }>
-        <Scroll style={{ height: Math.min(props.rows.length, visibleRows) * rowHeight }}>
+        <Scroll testID={`work-overview-${props.kind}-scroll`} style={{ height: props.listHeight }}>
           <Each of={props.rows} key={bot => bot.id}>
             {(bot) => (
               <Pressable testID={`work-overview-${props.kind}-bot-${bot().id}`}
