@@ -1,0 +1,324 @@
+import type { ConnectorStatus } from "../protocol.ts";
+import type { Connector, ConnectorTool } from "./port.ts";
+import { HerdrDispatch } from "./herdr-dispatch.ts";
+import { herdrAgentStatuses, readHerdrConfig, resolveLaunch, type HerdrConfig } from "./herdr-agents.ts";
+import { executable, KeyedSerial, startConnectorProcess } from "./support.ts";
+import { errorMessage, isRecord } from "../wire-values.ts";
+
+type HerdrOutput = { code: number; stdout: string; stderr: string };
+export type HerdrRun = (bin: string, args: string[], timeoutMs: number) => Promise<HerdrOutput>;
+
+/** Beyond the base process variables, only what hc and herdr-app need to reach the person's core and window. */
+const HERDR_VARIABLES = ["XDG_RUNTIME_DIR", "HC_SESSION", "HC_SOCKET", "HERDR_APP_HOME", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"];
+const MAX_OUTPUT = 8_000_000;
+
+const runProcess: HerdrRun = (bin, args, timeoutMs) => new Promise(resolve => {
+  const env: Record<string, string> = { NO_COLOR: "1" };
+  for (const key of HERDR_VARIABLES) if (process.env[key] !== undefined) env[key] = process.env[key]!;
+  const child = startConnectorProcess(bin, args, { env });
+  child.stdin.end();
+  let stdout = "", stderr = "", settled = false;
+  const finish = (code: number, extra = "") => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    resolve({ code, stdout, stderr: stderr || extra });
+  };
+  const timer = setTimeout(() => { child.kill(); finish(124, `${bin} 超过 ${Math.round(timeoutMs / 1000)} 秒未返回`); }, timeoutMs);
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => { if (stdout.length < MAX_OUTPUT) stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => { if (stderr.length < MAX_OUTPUT) stderr += chunk; });
+  child.on("error", error => finish(1, error.message));
+  child.on("close", code => finish(code ?? 1));
+});
+
+/** Terminal addresses (`t7`, `vps/t3`) and names; never something hc could read as an option. */
+export const ADDRESS = /^[A-Za-z0-9][A-Za-z0-9_./-]{0,96}$/;
+/** Herdr space, tab and pane IDs. */
+const HERDR_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,96}$/;
+const MAX_TEXT = 20_000;
+const MAX_READ = 24_000;
+export const DEEPBOT_LABEL = "deepbot.started";
+
+const object = (properties: Record<string, object>, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
+const text = (description: string) => ({ type: "string", description });
+
+/** `observeMs`: how often a dispatched agent's terminal is checked; `bootMs`: how long a new agent may take to start (tests shorten both). */
+export type HerdrOptions = { dataDir: string; config?: HerdrConfig; run?: HerdrRun; observeMs?: number; bootMs?: number };
+
+/**
+ * Built-in Herdr tools: list and open spaces in the person's Herdr window, start configured agents there with a chosen
+ * model, then talk to them through herdr-core. Everything a Bot starts is visible in the window.
+ */
+export class HerdrConnector implements Connector {
+  readonly id = "herdr";
+  /** Work dispatched to a Herdr agent: launched in the window when it is open, else in the background. */
+  readonly dispatch: HerdrDispatch;
+  private readonly options: HerdrOptions;
+  private readonly closing = new KeyedSerial();
+  readonly run: HerdrRun;
+  constructor(options: HerdrOptions) {
+    this.options = options;
+    this.run = options.run ?? runProcess;
+    this.dispatch = new HerdrDispatch(this, options.dataDir, options.observeMs, options.bootMs);
+  }
+  config(): HerdrConfig { return this.options.config ?? readHerdrConfig(this.options.dataDir); }
+
+  /** Read once at startup, so it spawns nothing: starting hc could start a core. Tool calls report live state. */
+  async status(): Promise<ConnectorStatus> {
+    const base = { id: this.id, name: "Herdr", transport: "mcp" as const, builtin: true, description: "在 Herdr 桌面端管理空间并启动智能体" };
+    let config: HerdrConfig;
+    try { config = this.config(); }
+    catch (error) { return { ...base, available: false, reason: errorMessage(error) }; }
+    const herdr = {
+      controlExisting: config.controlExisting,
+      agents: herdrAgentStatuses(config),
+    };
+    const dispatch = this.dispatch.capabilities();
+    if (!executable(config.hc)) return { ...base, available: false, reason: `未找到 ${config.hc}，请先安装 Herdr`, dispatch, herdr };
+    if (!executable(config.app)) return { ...base, available: true, tools: TOOLS.length, reason: `未找到 ${config.app}，只能在后台运行智能体`, dispatch, herdr };
+    return { ...base, available: true, tools: TOOLS.length, dispatch, herdr };
+  }
+
+  async tools(): Promise<ConnectorTool[]> { return TOOLS; }
+
+  async callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+    const config = this.config();
+    switch (name) {
+      case "herdr_overview": return this.overview(config, args.includeFinished === true);
+      case "herdr_space_new": return this.app(config, "space.new", {
+        name: requireText(args.name, "name", 64),
+        ...optionalText(args, "folder", 1024), ...optionalText(args, "machine", 64),
+        focus: args.focus === true,
+      });
+      case "herdr_space_close":
+        // Without `confirmed`, Herdr asks the person in its own window before ending the space's terminals.
+        return this.app(config, "space.close", { id: requireId(args.space, "space") });
+      case "herdr_agent_start": return this.startAgent(config, args);
+      case "herdr_agent_status": return slimTerminal(await this.hcJson(config, ["get", "--", requireAddress(args.terminal)]));
+      case "herdr_agent_read": {
+        const lines = boundedInt(args.lines, 80, 0, 400);
+        const out = await this.hc(config, ["read", "--lines", String(lines), "--", requireAddress(args.terminal)], 20_000);
+        return out.length > MAX_READ ? `…（前面已省略）\n${out.slice(-MAX_READ)}` : out;
+      }
+      case "herdr_agent_send": {
+        const terminal = await this.controllable(config, requireAddress(args.terminal));
+        // Text meant for an agent must never run as shell commands.
+        const shell = shellInForeground(await this.hcJson(config, ["get", "--", terminal]));
+        if (shell) throw new Error(`${terminal} 里的智能体已退出，前台是 ${shell}；不会把内容发进 shell，请用 herdr_agent_start 重新启动智能体`);
+        await this.hc(config, ["send", "--", terminal, requireText(args.text, "text", MAX_TEXT)], 70_000);
+        return { sent: true, terminal };
+      }
+      case "herdr_agent_wait": {
+        const terminal = requireAddress(args.terminal);
+        const seconds = boundedInt(args.timeoutSeconds, 120, 5, 600);
+        const waited = await this.run(config.hc, ["wait", "--timeout", String(seconds), "--json", "--", terminal], (seconds + 15) * 1000);
+        if (waited.code !== 0 && waited.code !== 124) throw new Error(hcError(waited));
+        return { waited: parseJson(waited.stdout) ?? waited.stdout.trim(), terminal: slimTerminal(await this.hcJson(config, ["get", "--", terminal])) };
+      }
+      case "herdr_agent_interrupt": {
+        const terminal = await this.controllable(config, requireAddress(args.terminal));
+        return parseJson(await this.hc(config, ["interrupt", "--json", "--", terminal], 30_000)) ?? { interrupted: true };
+      }
+      case "herdr_agent_close": {
+        const terminal = requireAddress(args.terminal);
+        return this.closing.run(terminal, () => this.closeAgent(config, terminal));
+      }
+      default: throw new Error(`未知的 Herdr 工具：${name}`);
+    }
+  }
+
+  private async overview(config: HerdrConfig, includeFinished: boolean) {
+    const agents = herdrAgentStatuses(config);
+    const listed = await this.run(config.app, ["ls"], 10_000);
+    const window = listed.code === 0 ? parseJson(listed.stdout) : undefined;
+    const terminals = await this.hcJson(config, includeFinished ? ["ls", "--all", "--json"] : ["ls", "--json"]);
+    return {
+      agents,
+      window: window ?? { unavailable: "Herdr 桌面端未打开" },
+      terminals: isRecord(terminals) && Array.isArray(terminals.terminals)
+        ? terminals.terminals.map(terminal => slimTerminal(terminal, includeFinished))
+        : terminals,
+    };
+  }
+
+  private async closeAgent(config: HerdrConfig, terminal: string) {
+    const lookup = await this.run(config.hc, ["get", "--json", "--", terminal], 15_000);
+    if (lookup.code !== 0) {
+      if (hcFailure(lookup)?.kind === "not_found") return { terminal, outcome: "skipped", reason: "not_found" };
+      return { terminal, outcome: "skipped", reason: "lookup_failed", detail: hcError(lookup) };
+    }
+    const current = parseJson(lookup.stdout);
+    if (!isRecord(current)) return { terminal, outcome: "skipped", reason: "unknown_state" };
+    // A name can be reused. Require the actual address, which is stable for this terminal on its core.
+    if (current.address !== terminal) return { terminal, outcome: "skipped", reason: "address_mismatch" };
+    const reason = closeStatus(current);
+    if (reason !== "eligible") return { terminal, outcome: "skipped", reason };
+    if (!config.controlExisting && !startedByDeepBot(current))
+      return { terminal, outcome: "skipped", reason: "not_authorized" };
+
+    // Core checks that the terminal is still finished under the same lock as removal.
+    // A live "done" terminal needs a conditional close in core. An unconditional kill can race with a new turn.
+    const removed = await this.run(config.hc, ["rm", "--json", "--", terminal], 15_000);
+    if (removed.code === 0) {
+      const receipt = parseJson(removed.stdout);
+      if (isRecord(receipt) && receipt.removed === terminal) return { terminal, outcome: "closed" };
+      return { terminal, outcome: "unconfirmed", reason: "invalid_receipt" };
+    }
+    const kind = hcFailure(removed)?.kind;
+    if (kind === "not_found") return { terminal, outcome: "skipped", reason: "not_found" };
+    if (kind === "live") return { terminal, outcome: "skipped", reason: "state_changed" };
+    return { terminal, outcome: "unconfirmed", reason: "remove_failed", detail: hcError(removed) };
+  }
+
+  private async startAgent(config: HerdrConfig, args: Record<string, unknown>) {
+    const launch = resolveLaunch(config, requireText(args.agent, "agent", 96), typeof args.model === "string" ? args.model : undefined);
+    const space = args.space === undefined ? undefined : requireId(args.space, "space");
+    const created = await this.app(config, "tab.new", {
+      name: typeof args.name === "string" && args.name.trim() ? args.name.trim().slice(0, 64) : `${launch.name}${launch.model ? ` · ${launch.model}` : ""}`,
+      argv: launch.argv,
+      ...(space ? { space } : {}),
+      ...optionalText(args, "folder", 1024),
+      ...(typeof args.task === "string" && args.task.trim() ? { task: requireText(args.task, "task", MAX_TEXT) } : {}),
+      focus: args.focus === true,
+    });
+    const terminal = isRecord(created) && typeof created.terminal === "string" ? created.terminal : undefined;
+    if (terminal && ADDRESS.test(terminal)) await this.hc(config, ["label", "--", terminal, `${DEEPBOT_LABEL}=1`], 10_000).catch(() => undefined);
+    return { ...(isRecord(created) ? created : {}), agent: launch.profile.id, ...(launch.model ? { model: launch.model } : {}), argv: launch.argv };
+  }
+
+  /** Bots steer what they started unless the person opted into steering every terminal. */
+  private async controllable(config: HerdrConfig, terminal: string) {
+    if (config.controlExisting) return terminal;
+    const info = await this.hcJson(config, ["get", "--", terminal]);
+    if (!startedByDeepBot(info))
+      throw new Error(`${terminal} 不是 DeepBot 启动的终端；如需操作已有终端，请在 connectors.json 的 herdr 中开启 controlExisting`);
+    return terminal;
+  }
+
+  async app(config: HerdrConfig, command: string, args: Record<string, unknown>) {
+    if (!executable(config.app)) throw new Error(`未找到 ${config.app}`);
+    const result = await this.run(config.app, ["do", command, JSON.stringify(args)], 20_000);
+    const value = parseJson(result.stdout);
+    if (isRecord(value) && typeof value.error === "string") throw new Error(`Herdr 拒绝操作：${value.error}`);
+    if (result.code !== 0) throw new Error(`Herdr 桌面端不可用：${(result.stderr || result.stdout).trim().slice(0, 400) || `退出码 ${result.code}`}`);
+    return value ?? result.stdout.trim();
+  }
+  async hc(config: HerdrConfig, args: string[], timeoutMs: number) {
+    const result = await this.run(config.hc, args, timeoutMs);
+    if (result.code !== 0) throw new Error(hcError(result));
+    return result.stdout;
+  }
+  async hcJson(config: HerdrConfig, args: string[]) {
+    const out = await this.hc(config, args, 15_000);
+    return parseJson(out) ?? out.trim();
+  }
+}
+
+const SHELLS = new Set(["bash", "zsh", "sh", "dash", "fish", "nu", "ksh", "tcsh", "csh", "pwsh"]);
+/**
+ * The shell a terminal is at when no agent runs in it, e.g. "bash"; undefined while an agent (or anything else) is in
+ * front. hc names the detected agent in `status.app` (`agent` in `hc ls`) and the front process in `foreground.name`.
+ * Herdr starts agents by typing their command into a shell, so a new tab is briefly at its shell too.
+ */
+export function shellInForeground(value: unknown): string | undefined {
+  if (!isRecord(value)) return undefined;
+  const status = isRecord(value.status) ? value.status : {};
+  const foreground = isRecord(value.foreground) ? value.foreground : {};
+  const app = typeof status.app === "string" ? status.app : typeof value.agent === "string" ? value.agent : undefined;
+  if (app && !SHELLS.has(app)) return undefined;
+  const front = app ?? (typeof foreground.name === "string" ? foreground.name : undefined);
+  return front && SHELLS.has(front) ? front : undefined;
+}
+
+export function parseJson(value: string): unknown {
+  try { return JSON.parse(value); } catch { return undefined; }
+}
+function hcFailure(result: HerdrOutput) {
+  const parsed = parseJson(result.stderr);
+  return isRecord(parsed) && isRecord(parsed.error) ? parsed.error : undefined;
+}
+export function hcError(result: HerdrOutput) {
+  const failure = hcFailure(result);
+  if (failure) {
+    const { message, hint } = failure;
+    return `herdr-core：${typeof message === "string" ? message : "操作失败"}${typeof hint === "string" && hint ? `（${hint}）` : ""}`;
+  }
+  return `herdr-core：${(result.stderr || result.stdout).trim().slice(0, 400) || `退出码 ${result.code}`}`;
+}
+
+function startedByDeepBot(value: unknown) {
+  return isRecord(value) && isRecord(value.labels) && value.labels[DEEPBOT_LABEL] === "1";
+}
+
+function terminalStatus(value: Record<string, unknown>) {
+  const status = isRecord(value.status) ? value.status.state : value.status;
+  return typeof status === "string" ? status : null;
+}
+
+/** A live agent reporting done has finished a turn. Only a normal exit confirms the terminal itself has ended. */
+function closeStatus(value: Record<string, unknown>) {
+  const status = terminalStatus(value);
+  if (status === "working" || status === "blocked" || status === "idle" || status === "error") return status;
+  if (value.state === "live" && status === "done") return "live_done";
+  if (value.state !== "finished" || (value.status != null && status !== "done")) return "unknown_state";
+  return value.reason === "exited" && value.exit_code === 0 ? "eligible" : "not_completed";
+}
+
+/** The parts of a terminal record a Bot needs to follow an agent. */
+function slimTerminal(value: unknown, includeCloseStatus = false) {
+  if (!isRecord(value)) return value;
+  const labels = isRecord(value.labels) ? value.labels : {};
+  const foreground = isRecord(value.foreground) ? value.foreground : {};
+  const status = isRecord(value.status) ? value.status : {};
+  return {
+    // `hc get` nests status and labels; `hc ls` flattens them into `status`, `agent` and `where`.
+    terminal: value.address, name: value.name ?? null, state: value.state,
+    status: terminalStatus(value),
+    app: status.app ?? value.agent ?? foreground.name ?? null,
+    where: labels.where ?? value.where ?? null, cwd: foreground.cwd ?? value.cwd ?? null,
+    exitCode: value.exit_code ?? null,
+    // The shortened hc list rows omit labels. Cleanup checks ownership with a fresh get.
+    ...(includeCloseStatus ? { closeStatus: closeStatus(value) } : { startedByDeepBot: startedByDeepBot(value) }),
+  };
+}
+function requireText(value: unknown, field: string, max: number) {
+  if (typeof value !== "string" || !value.trim()) throw new Error(`缺少 ${field}`);
+  if (value.length > max) throw new Error(`${field} 超过 ${max} 个字符`);
+  return value;
+}
+function optionalText(args: Record<string, unknown>, field: string, max: number) {
+  return typeof args[field] === "string" && args[field].trim() ? { [field]: requireText(args[field], field, max) } : {};
+}
+function requireAddress(value: unknown) {
+  if (typeof value !== "string" || !ADDRESS.test(value)) throw new Error("terminal 必须是终端地址或名称，例如 t7");
+  return value;
+}
+function requireId(value: unknown, field: string) {
+  if (typeof value !== "string" || !HERDR_ID.test(value)) throw new Error(`${field} 必须是 herdr_overview 返回的 ID`);
+  return value;
+}
+function boundedInt(value: unknown, fallback: number, min: number, max: number) {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : fallback;
+}
+
+const TOOLS: ConnectorTool[] = [
+  { name: "herdr_overview", description: "列出可启动的 Herdr 智能体、窗口里的空间、标签页和终端，以及 Herdr Core 里的终端地址和状态。清理时传 includeFinished: true。", inputSchema: object({
+    includeFinished: { type: "boolean", description: "同时列出已退出的终端。closeStatus 为 eligible 表示已正常退出，可用地址逐个尝试关闭，权限以关闭回执为准。live_done 表示该轮完成但进程仍在线，需 Herdr Core 支持条件关闭。" },
+  }) },
+  { name: "herdr_space_new", description: "在 Herdr 桌面端新建一个空间。默认不切换用户当前看到的空间。", inputSchema: object({
+    name: text("空间名称"), folder: text("空间内终端的起始目录（绝对路径）"), machine: text("hc machine ls 中的机器名，省略为本机"), focus: { type: "boolean", description: "是否立刻切换过去，默认 false" },
+  }, ["name"]) },
+  { name: "herdr_space_close", description: "关闭一个 Herdr 空间并结束其中所有终端。Herdr 会在窗口里先请用户确认。", inputSchema: object({ space: text("herdr_overview 返回的空间 ID") }, ["space"]) },
+  { name: "herdr_agent_start", description: "在 Herdr 里新开标签页启动 herdr_overview 列出的一个智能体，可指定模型和第一条任务。返回终端地址，之后用它发送、读取、等待。只用于临时操作：要交给 Herdr 完成的事情用 work_start（assignee 为 herdr，可带 herdrAgent、herdrModel），事项会显示在动态里并由后台跟踪和取回结果。work_start 失败时如实告诉用户，不要用本工具代替。", inputSchema: object({
+    agent: text("herdr_overview 中的智能体 ID"), model: text("模型名，省略时用智能体默认模型"), task: text("启动后发给智能体的第一条任务"),
+    space: text("放入的空间 ID，省略为当前空间"), folder: text("工作目录（绝对路径）"), name: text("标签页名称"), focus: { type: "boolean", description: "是否切到新标签页，默认 false" },
+  }, ["agent"]) },
+  { name: "herdr_agent_status", description: "查看一个终端的状态：working、idle、done、blocked、error 或已结束。blocked 表示需要用户处理。", inputSchema: object({ terminal: text("终端地址，例如 t7") }, ["terminal"]) },
+  { name: "herdr_agent_read", description: "读取终端屏幕和最近的历史输出，用于查看智能体的进展和结果。", inputSchema: object({ terminal: text("终端地址"), lines: { type: "integer", description: "历史行数，默认 80，最多 400；0 只读当前屏幕" } }, ["terminal"]) },
+  { name: "herdr_agent_send", description: "给 DeepBot 启动的智能体发一条消息（粘贴并回车）。智能体处于 blocked 时不会发送，需要用户在 Herdr 里处理。", inputSchema: object({ terminal: text("终端地址"), text: text("要发送的内容") }, ["terminal", "text"]) },
+  { name: "herdr_agent_wait", description: "等待智能体停止工作或终端结束，超时后返回当前状态（不代表失败，可再次等待）。派给 Herdr 的事项由后台跟踪，不要用它在前台反复等待。", inputSchema: object({ terminal: text("终端地址"), timeoutSeconds: { type: "integer", description: "最长等待秒数，默认 120，最多 600" } }, ["terminal"]) },
+  { name: "herdr_agent_interrupt", description: "中断 DeepBot 启动的智能体当前这一轮（不结束进程）。", inputSchema: object({ terminal: text("终端地址") }, ["terminal"]) },
+  { name: "herdr_agent_close", description: "用户明确要求清理时，按地址移除一个已正常退出的 Herdr 终端及其终端历史。Herdr Core 在移除时重查终端是否已结束。outcome 为 closed 才计为已关闭，skipped 表示保留或已不存在，unconfirmed 表示关闭结果无法确认。", inputSchema: object({
+    terminal: text("herdr_overview 返回的确切终端地址，例如 t7 或 office/t7"),
+  }, ["terminal"]) },
+];

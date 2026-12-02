@@ -92,6 +92,10 @@ function legacyContextParts(rawContext: string): { background?: string; artifact
   return { ...(background ? { background } : {}), artifacts };
 }
 
+export function formatDispatchFiles(text: string, paths: readonly string[] = []) {
+  return paths.length ? `${text}\n\n附件路径：\n${paths.map(path => `- ${path}`).join("\n")}` : text;
+}
+
 /** Format the concise dispatch body shared by all executors (new, reopen, and handoff). */
 export function formatDispatchBrief(brief: Brief): string {
   const sections: string[] = [];
@@ -108,7 +112,7 @@ export function formatDispatchBrief(brief: Brief): string {
     if (latestArtifact) {
       sections.push(`上一次产物：\n${latestArtifact}`);
     }
-    return sections.join("\n\n");
+    return formatDispatchFiles(sections.join("\n\n"), brief.filePaths);
   }
 
   const goal = brief.goal.trim();
@@ -138,7 +142,7 @@ export function formatDispatchBrief(brief: Brief): string {
     sections.push(`上一次产物：\n${artifactLines.join("\n")}`);
   }
 
-  return sections.join("\n\n");
+  return formatDispatchFiles(sections.join("\n\n"), brief.filePaths);
 }
 
 export function briefText(_assignmentId: string, brief: Brief): string {

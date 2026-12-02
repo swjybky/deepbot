@@ -51,3 +51,5 @@ GDK_BACKEND=x11 xvfb-run -a dbus-run-session -- node scripts/release/package.mjs
 ```
 
 查阅 `dist/release/` 下的安装包和 `build.json`。命令同时打印临时安装位置和启动日志路径。临时目录在 Linux 上位于 `/var/tmp`，打包成功后自动删除，失败时保留以便查看日志。反复打包时，可传入新的输出目录，例如 `node scripts/release/package.mjs 1.0.99 dist/release-agent dist/release-retry`。
+
+在当前主工作树制作本地包时，可在显式指定 Agent 和输出目录后加 `--local`。`build.json` 会记录当前 HEAD 和工作树源码指纹。打包期间源码应保持一致。可用 `DEEPBOT_RELEASE_NODE_ARCHIVE` 指向本地的官方 Node 归档，脚本按固定版本的 SHA-256 核验后解包。

@@ -61,8 +61,8 @@ export async function openCheckedFile(context: ArtifactFileContext, input: strin
   return openVerifiedHandle(() => allowedPath(context, input, context.roots), allowDirectory, "产物文件路径已变化");
 }
 
-export async function openLocalReadableFile(input: string) {
-  return openVerifiedHandle(() => resolveLocalReadablePath(input), false, "文件路径已变化");
+export async function openLocalReadableFile(input: string, allowDirectory = false) {
+  return openVerifiedHandle(() => resolveLocalReadablePath(input), allowDirectory, "文件路径已变化");
 }
 
 export async function checkLocalReadablePath(input: string, expectedPath: string): Promise<void> {
@@ -145,7 +145,10 @@ export async function previewArtifactFile(context: ArtifactFileContext, input: s
 }
 
 const LINUX_VIDEO_PATH = /\.(?:mp4|m4v|mov|webm|mkv|avi|ogv|mpeg|mpg|m2ts|3gp|3g2|flv|wmv|asf)$/i;
+const LINUX_ARCHIVE_PATH = /\.(?:tar(?:\.(?:gz|bz2|xz|zst))?|tgz|tbz2|txz|zip|7z|rar)$/i;
 const TOTEM_DESKTOP = "org.gnome.Totem.desktop";
+const NAUTILUS_DESKTOP = "org.gnome.Nautilus.desktop";
+const FILE_ROLLER_DESKTOP = "org.gnome.FileRoller.desktop";
 const LINUX_VIDEO_PLAYER_DESKTOPS = new Set([
   "vlc.desktop",
   "org.videolan.VLC.desktop",
@@ -223,12 +226,16 @@ function parseGioMimeHandlers(output: string): { defaultApp?: string; registered
   return { ...(defaultApp ? { defaultApp } : {}), registered };
 }
 
+async function linuxContentType(path: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const info = await readCommandStdout("gio", ["info", "-a", "standard::content-type", path], env);
+  return info?.status === 0 ? info.stdout.match(/standard::content-type:\s*(\S+)/i)?.[1] : undefined;
+}
+
 async function openWaylandTotemVideo(path: string): Promise<boolean> {
   if (!isWaylandSession() || !LINUX_VIDEO_PATH.test(path)) return false;
   // Probe MIME handlers in C locale while keeping the user's locale for launched players.
   const probeEnv: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C" };
-  const info = await readCommandStdout("gio", ["info", "-a", "standard::content-type", path], probeEnv);
-  const mime = info?.status === 0 ? info.stdout.match(/standard::content-type:\s*(\S+)/i)?.[1] : undefined;
+  const mime = await linuxContentType(path, probeEnv);
   if (!mime?.startsWith("video/")) return false;
   const mimeResult = await readCommandStdout("gio", ["mime", mime], probeEnv);
   if (!mimeResult || mimeResult.status !== 0) return false;
@@ -251,6 +258,22 @@ async function openWaylandTotemVideo(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function openArchiveViewerOnLinux(path: string): Promise<boolean> {
+  const probeEnv = { ...process.env, LC_ALL: "C" };
+  const mime = await linuxContentType(path, probeEnv);
+  if (!mime) return false;
+  const result = await readCommandStdout("gio", ["mime", mime], probeEnv);
+  if (result?.status !== 0) return false;
+  const { defaultApp, registered } = parseGioMimeHandlers(result.stdout);
+  if (defaultApp !== NAUTILUS_DESKTOP) return false;
+
+  // Nautilus treats opening an archive as extraction. A chat link opens a viewer.
+  if (!registered.includes(FILE_ROLLER_DESKTOP)) throw new Error("找不到可查看压缩包的归档管理器");
+  const status = await requestDesktopOpen("gtk-launch", [FILE_ROLLER_DESKTOP, path]).catch(() => null);
+  if (status !== 0) throw new Error("归档管理器未能打开压缩包");
+  return true;
 }
 
 async function openOnLinux(path: string): Promise<void> {
@@ -296,7 +319,8 @@ async function showInFileManager(path: string, directory: boolean): Promise<void
 }
 
 async function openInSystem(path: string, action: SystemFileAction): Promise<void> {
-  if (action !== "open") return showInFileManager(path, action === "open-directory");
+  if (action !== "open" && !(action === "open-directory" && process.platform === "win32"))
+    return showInFileManager(path, action === "open-directory");
   if (process.platform === "linux") return openOnLinux(path);
   const program = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer.exe" : "xdg-open";
   await new Promise<void>((resolve, reject) => {
@@ -306,9 +330,27 @@ async function openInSystem(path: string, action: SystemFileAction): Promise<voi
   });
 }
 
+async function openMessageInSystem(path: string, action: SystemFileAction): Promise<void> {
+  if (process.platform === "linux" && action === "open" && LINUX_ARCHIVE_PATH.test(path) && await openArchiveViewerOnLinux(path)) return;
+  await openInSystem(path, action);
+}
+
 export async function openArtifactFile(context: ArtifactFileContext, input: string, launch = openInSystem, action: "open" | "reveal" = "open"): Promise<void> {
   await withFile(context, input, async (_file, path, directory) => {
     const target = directory ? "open-directory" : action === "reveal" ? "show-item" : "open";
     await launch(path, target);
   }, action === "reveal");
+}
+
+/** The caller has verified that this local path was linked in a saved chat reply. */
+export async function openLocalMessageFile(input: string, launch = openMessageInSystem, action: "open" | "reveal" = "open"): Promise<void> {
+  const { file, info, path } = await openLocalReadableFile(input, true);
+  try {
+    if (info.isDirectory()) {
+      await access(path, constants.X_OK).catch(() => { throw new Error("没有权限打开目录"); });
+    }
+    await launch(path, info.isDirectory() ? "open-directory" : action === "reveal" ? "show-item" : "open");
+  } finally {
+    await file.close();
+  }
 }

@@ -1,9 +1,11 @@
-import { linkPath, parseMarkdownImageTarget, previewImageKey, previewLinkKey, type PreviewRef, type PreviewSource, type PreviewUpdate } from "../../../../packages/agent/src/protocol";
+import { platform } from "nsh";
+import { PREVIEW_OPEN_IN_SYSTEM, linkPath, parseMarkdownImageTarget, previewImageKey, previewLinkKey, type PreviewRef, type PreviewSource, type PreviewUpdate } from "../../../../packages/agent/src/protocol";
+import { errorMessage } from "../../../../packages/agent/src/wire-values";
 import type { MarkdownImageSource } from "../components/MarkdownImage";
 import { currentBot } from "./bots";
 import { notify } from "./feedback";
-import { runtime, revealMessageFile, openExternal, viewFile, type MessageLinkAction } from "./runtime";
-import { openLibraryPreview } from "./ui";
+import { runtime, revealMessageFile, openMessageFile, openExternal, viewFile, type MessageLinkAction } from "./runtime";
+import { closeModal, openLibraryPreview } from "./ui";
 
 const MAX_INLINE_IMAGE_CONCURRENT = 4;
 interface InlineImageJob {
@@ -71,6 +73,27 @@ export function fileRef(source: PreviewSource, botId = currentBot().id): Preview
 export function showFile(name: string, source: PreviewSource) {
   openLibraryPreview({ kind: "file", name, ref: fileRef(source) });
 }
+
+export function viewDirectFile(ref: PreviewRef, update: PreviewUpdate, systemPath?: string) {
+  const source = ref.source;
+  if (!systemPath || source.kind !== "messageLink" || platform.os === "web" || ref.ownerHostId !== runtime().localHost?.hostId)
+    return viewFile(ref, update);
+  let active = true;
+  let opening = false;
+  const stop = viewFile(ref, state => {
+    if (opening) return;
+    if (state.status !== "error" || state.code !== PREVIEW_OPEN_IN_SYSTEM) {
+      update(state);
+      return;
+    }
+    opening = true;
+    void openMessageFile(source.messageId, systemPath).then(
+      () => { if (active) closeModal(); },
+      error => { if (active) update({ status: "error", message: `无法打开文件：${errorMessage(error)}` }); },
+    );
+  });
+  return () => { active = false; stop(); };
+}
 export function markdownImageSourceForParent(parentRef: PreviewRef): MarkdownImageSource | undefined {
   const source = parentRef.source;
   if (source.kind !== "artifact" && source.kind !== "messageLink") return undefined;
@@ -127,6 +150,7 @@ export async function openMessageLink(messageId: string, href: string, action: M
   const botId = currentBot().id;
   try {
     const source = { kind: "messageLink" as const, messageId, linkKey: await previewLinkKey(href) };
-    if (currentBot().id === botId) showFile(path.split(/[/\\]/).pop() || "文件", source);
+    if (currentBot().id === botId)
+      openLibraryPreview({ kind: "file", name: path.split(/[/\\]/).pop() || "文件", ref: fileRef(source, botId), systemPath: path });
   } catch { notify("error", "无法识别此文件引用"); }
 }

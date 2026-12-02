@@ -48,6 +48,7 @@ const APPROVAL_REQUIRED = "请在连接器设置中连接 T3 Code 审批";
 export class T3ApprovalClient {
   private readonly origin: string;
   private readonly token: string;
+  private readonly shutdown = new AbortController();
 
   constructor(endpoint: string, token: string) {
     this.origin = t3ApprovalEndpoint(endpoint).origin;
@@ -55,7 +56,7 @@ export class T3ApprovalClient {
   }
 
   async check(signal: AbortSignal) {
-    const result = await this.http("/api/auth/session", "GET", signal);
+    const result = await this.http("/api/auth/session", "GET", AbortSignal.any([signal, this.shutdown.signal]));
     const scopes = result.permissions ?? result.scopes;
     if (!result.authenticated || !Array.isArray(scopes) || !SCOPES.every(scope => scopes.includes(scope)))
       throw new Error(APPROVAL_REQUIRED);
@@ -71,6 +72,8 @@ export class T3ApprovalClient {
   async respond(threadId: string, requestId: string, commandId: string, decision: "accept" | "decline") {
     await this.rpc("orchestration.dispatchCommand", { type: "runtime-request.respond", commandId, threadId, requestId, decision });
   }
+
+  close() { this.shutdown.abort(); }
 
   private async http(path: string, method: "GET" | "POST", signal: AbortSignal): Promise<Record<string, unknown>> {
     let response: Response;
@@ -90,8 +93,9 @@ export class T3ApprovalClient {
   }
 
   private async rpc<T>(method: string, payload: object): Promise<T> {
-    const signal = AbortSignal.timeout(6_000);
+    const signal = AbortSignal.any([AbortSignal.timeout(6000), this.shutdown.signal]);
     const { ticket } = await this.http("/api/auth/websocket-ticket/rpc", "POST", signal);
+    signal.throwIfAborted();
     if (typeof ticket !== "string" || !ticket) throw new Error("T3 Code 未返回审批连接票据");
     const url = new URL("/ws", this.origin);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -105,7 +109,9 @@ export class T3ApprovalClient {
       timeout = () => fail("T3 Code 审批操作超时");
       if (signal.aborted) return timeout();
       signal.addEventListener("abort", timeout, { once: true });
-      socket.onopen = () => socket.send(JSON.stringify({ _tag: "Request", id: "1", tag: method, payload, headers: [] }));
+      socket.onopen = () => {
+        if (!signal.aborted) socket.send(JSON.stringify({ _tag: "Request", id: "1", tag: method, payload, headers: [] }));
+      };
       socket.onerror = () => fail("无法打开 T3 Code 审批通道");
       socket.onclose = () => fail(signal.aborted ? "T3 Code 审批操作超时" : "T3 Code 审批通道已断开");
       socket.onmessage = ({ data }) => {

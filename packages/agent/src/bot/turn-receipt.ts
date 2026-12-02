@@ -13,22 +13,24 @@ export function receiptOutput(output: unknown, receipt: string | true) {
 
 const batchData = shape({ messageIds: arrayOf(string) }, { requestId: string });
 const diagnostic = shape({ severity: string, message: string, code: string });
-const actions: Record<string, string> = {
+export const TURN_ACTIONS: Record<string, string> = {
   say: "发送聊天回复", react: "添加表情", ask: "发送提问", question_answer: "提交提问答复", route_propose: "提出派活规矩",
   memory_set: "保存记忆", memory_forget: "删除记忆", folder_remember: "关联文件夹", folder_forget: "解除文件夹关联",
   routine_set: "保存例行", routine_delete: "请求删除例行", work_start: "发起事项", work_send: "补充事项", work_reassign: "改派事项",
   work_cancel: "停止事项", work_review: "验收事项",
 };
-const lookups: Record<string, string> = {
+export const TURN_LOOKUPS: Record<string, string> = {
   routine_list: "查询例行", work_projects: "查询项目", work_detail: "查看事项",
   work_log: "读取事项日志", history_search: "检索历史", current_time: "查询时间",
-  read_file: "读取文件", list_files: "列出文件", web_read: "读取网页", codemode: "调用连接器",
+  read_file: "读取文件", list_files: "列出文件", web_read: "读取网页", codemode: "调用连接器", connector_call: "调用连接器",
 };
+const actions = TURN_ACTIONS;
+const lookups = TURN_LOOKUPS;
 
 // Also honor an unambiguous standalone instruction when an older model calls pass without arguments.
 const explicitSilence = /(?:^|[，。！？,;；!\n]\s*)(?:请)?(?:这次|本次)?(?:请)?(?:(?:不用|无需|不必|不要|别)(?:再|另行|另外)?(?:回复我?|回我|发消息|通知我|告诉我)|静默(?:处理|执行)|silent|no reply needed)[。！.!\s]*$/i;
 
-function requestsSilence(text: string, quote: string) {
+export function requestsSilence(text: string, quote: string) {
   if (explicitSilence.test(text)) return true;
   if (!quote || !text.includes(quote)) return false;
   // A quoted fragment such as “记住”, or “静默” inside “不要静默”, is not consent.

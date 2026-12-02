@@ -1,10 +1,9 @@
-// Headless fixture for the chat's hold-to-talk voice input (voice.test.tsx): two Bots' drafts, the real
-// recognizer controller, and a responder mic pad that tests press, hold, slide-to-cancel, release and terminate.
+// Headless fixture for both chat voice inputs, with the real controller and two Bots' drafts.
 import { mount, signal, Text, View } from "nsh";
 import { Pressable } from "../desktop/ui/components/Pressable";
 import { ChatDraft } from "./ui/drafts.ts";
 import { createVoiceInput, voiceConfig } from "./ui/voice.ts";
-import { defaultVoiceConfig, type VoiceProvider, type VoiceSendMode } from "./ui/voice-config.ts";
+import { defaultVoiceConfig, type VoiceProvider } from "./ui/voice-config.ts";
 
 const notices = signal<string[]>([]);
 const report = (e: unknown) => notices.set([...notices(), e instanceof Error ? e.message : String(e)]);
@@ -15,9 +14,9 @@ const sendable = signal(true);
 const sent = signal<string[]>([]);
 const mounted = signal(true);
 
-function configure(provider: VoiceProvider | "", sendMode: VoiceSendMode) {
+function configure(provider: VoiceProvider | "") {
   const c = defaultVoiceConfig();
-  c.provider = provider; c.sendMode = sendMode;
+  c.provider = provider;
   if (provider) c.providers[provider].apiKey = "test-key-" + provider;
   voiceConfig.set(c);
 }
@@ -51,6 +50,7 @@ function Composer() {
       <Text class="text-body text-foreground">mic-pad</Text>
     </View>
     <Pressable testID="release" accessibilityLabel="release" onPress={() => v.holdRelease()}><Text class="text-body text-foreground">release</Text></Pressable>
+    <Pressable testID="tap-record" accessibilityLabel="tap-record" onPress={() => { void v.tapRecord(); }}><Text class="text-body text-foreground">tap-record</Text></Pressable>
     <Pressable testID="terminate" accessibilityLabel="terminate" onPress={() => v.holdTerminate()}><Text class="text-body text-foreground">terminate</Text></Pressable>
     <Pressable testID="tap-while-starting" accessibilityLabel="tap-while-starting" onPress={() => { void v.holdStart(200); v.holdRelease(); }}><Text class="text-body text-foreground">tap-while-starting</Text></Pressable>
     <Pressable testID="slide-while-starting" accessibilityLabel="slide-while-starting" onPress={() => { void v.holdStart(200); v.holdMove(100); v.holdRelease(); }}><Text class="text-body text-foreground">slide-while-starting</Text></Pressable>
@@ -64,14 +64,15 @@ function Harness() {
   return <View class="flex-1 gap-1 p-4">
     <View class="h-24" />
     <If when={mounted()}><Composer/></If>
-    {button("direct-xiaomi", () => configure("xiaomi", "direct"))}
-    {button("confirm-aliyun", () => configure("aliyun", "confirm"))}
-    {button("unconfigured", () => configure("", "direct"))}
+    {button("xiaomi", () => configure("xiaomi"))}
+    {button("aliyun", () => configure("aliyun"))}
+    {button("unconfigured", () => configure(""))}
     {button("show-a", () => shown.set("a"))}
     {button("show-b", () => shown.set("b"))}
     {button("leave", () => { mounted.set(false); shown.set(""); })}
     {button("blocked-send", () => sendable.set(false))}
     {button("type-a", () => drafts.a.setText("草稿"))}
+    {button("quote-b", () => drafts.b.setReply({ messageId: "message-b", text: "原消息" }))}
     <Text testID="a" class="text-body text-foreground">{"a:" + drafts.a.text()}</Text>
     <Text testID="b" class="text-body text-foreground">{"b:" + drafts.b.text()}</Text>
     <Text testID="sent" class="text-body text-foreground">{"sent:" + sent().join("|")}</Text>

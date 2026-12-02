@@ -35,6 +35,7 @@ test("library renders authorized file content, images and links from the whole r
  expect(app.shows("id:preview-zoom-reset")).toBe(true);
  expect(app.shows("id:library-preview >> label:缩小")).toBe(true);
  expect(app.shows("id:library-preview >> label:放大")).toBe(true);
+ expect(app.shows("id:preview-image-controls >> label:全屏")).toBe(true);
  expect(app.shows("id:library-preview >> label:复位")).toBe(true);
  expect(app.shows("id:library-preview >> text:缩小")).toBe(false);
  expect(app.shows("id:library-preview >> text:放大")).toBe(false);
@@ -68,6 +69,7 @@ test("library renders authorized file content, images and links from the whole r
  await app.waitFor("id:library-preview-video");
  expect(app.shows("id:preview-video-stage")).toBe(true);
  expect(app.shows("id:preview-video-controls")).toBe(true);
+ expect(app.shows("id:preview-fullscreen")).toBe(false);
  expect(app.shows("id:preview-play")).toBe(true);
  expect(app.shows("id:library-preview >> label:播放")).toBe(true);
  expect(app.shows("id:library-preview >> text:播放")).toBe(false);

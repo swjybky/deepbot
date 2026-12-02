@@ -1,0 +1,372 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { HerdrConnector, type HerdrRun } from "../src/connectors/herdr.ts";
+import { DEFAULT_HERDR_AGENTS, readHerdrConfig, type HerdrConfig } from "../src/connectors/herdr-agents.ts";
+import type { HerdrDispatch } from "../src/connectors/herdr-dispatch.ts";
+import { fakeHerdr } from "./fixtures/herdr-core.ts";
+import type { Brief, Report, SessionRef } from "../src/protocol.ts";
+
+// Any installed executable stands in for hc, herdr-app and the agents; the fake runner answers instead.
+const bin = process.execPath;
+const config: HerdrConfig = {
+  hc: bin, app: bin, controlExisting: false,
+  agents: [
+    { id: "claude", name: "Claude Code", command: bin, modelFlag: "--model", models: ["opus"] },
+    { id: "plain", name: "Plain", command: bin, args: ["--no-daemon"] },
+    { id: "missing", name: "Missing", command: "/nonexistent/agent" },
+  ],
+};
+
+function fake(labels: Record<string, Record<string, string>> = {}) {
+  const calls: string[][] = [];
+  const run: HerdrRun = async (_bin, args) => {
+    calls.push(args);
+    if (args[0] === "do" && args[1] === "tab.new") return { code: 0, stdout: JSON.stringify({ pane: "p1", terminal: "t9" }), stderr: "" };
+    if (args[0] === "do") return { code: 0, stdout: "{}", stderr: "" };
+    if (args[0] === "get") {
+      const address = args.at(-1)!;
+      if (!labels[address]) return { code: 3, stdout: "", stderr: JSON.stringify({ error: { kind: "not_found", message: `no terminal ${address}`, hint: "hc ls" } }) };
+      return { code: 0, stdout: JSON.stringify({ address, state: "live", labels: labels[address], status: { state: "idle", app: "claude" } }), stderr: "" };
+    }
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  return { calls, connector: new HerdrConnector({ dataDir: "/nonexistent", config, run }) };
+}
+
+test("herdr agent start builds argv from the profile, picks the model, keeps focus, and labels the terminal", async () => {
+  const { calls, connector } = fake();
+  const started = await connector.callTool("herdr_agent_start", { agent: "claude", model: "opus", task: "修 x.rs", space: "sp1" }) as Record<string, unknown>;
+  assert.deepEqual(started.argv, [bin, "--model", "opus"]);
+  assert.equal(started.terminal, "t9");
+  const tab = calls.find(args => args[1] === "tab.new")!;
+  assert.deepEqual(JSON.parse(tab[2]!), { name: "Claude Code · opus", argv: [bin, "--model", "opus"], space: "sp1", task: "修 x.rs", focus: false });
+  assert.deepEqual(calls.find(args => args[0] === "label"), ["label", "--", "t9", "deepbot.started=1"]);
+
+  const plain = await connector.callTool("herdr_agent_start", { agent: "plain" }) as Record<string, unknown>;
+  assert.deepEqual(plain.argv, [bin, "--no-daemon"]);
+});
+
+test("herdr agent start refuses unknown agents, uninstalled agents, bad models, and models without a flag", async () => {
+  const { calls, connector } = fake();
+  await assert.rejects(connector.callTool("herdr_agent_start", { agent: "bash" }), /没有名为 bash/);
+  await assert.rejects(connector.callTool("herdr_agent_start", { agent: "missing" }), /未安装/);
+  await assert.rejects(connector.callTool("herdr_agent_start", { agent: "claude", model: "--dangerously" }), /模型名无效/);
+  await assert.rejects(connector.callTool("herdr_agent_start", { agent: "plain", model: "gpt" }), /未配置模型参数/);
+  assert.equal(calls.length, 0);
+});
+
+test("herdr steering is limited to terminals DeepBot started unless controlExisting is on", async () => {
+  const { calls, connector } = fake({ t9: { "deepbot.started": "1" }, t1: {} });
+  await connector.callTool("herdr_agent_send", { terminal: "t9", text: "继续" });
+  assert.deepEqual(calls.at(-1), ["send", "--", "t9", "继续"]);
+  await assert.rejects(connector.callTool("herdr_agent_send", { terminal: "t1", text: "x" }), /不是 DeepBot 启动的终端/);
+  await assert.rejects(connector.callTool("herdr_agent_interrupt", { terminal: "t1" }), /不是 DeepBot 启动的终端/);
+  await assert.rejects(connector.callTool("herdr_agent_send", { terminal: "t404", text: "x" }), /herdr-core：no terminal t404（hc ls）/);
+  await assert.rejects(connector.callTool("herdr_agent_status", { terminal: "--help" }), /终端地址/);
+
+  const open = new HerdrConnector({ dataDir: "/nonexistent", config: { ...config, controlExisting: true }, run: async () => ({ code: 0, stdout: "{}", stderr: "" }) });
+  assert.deepEqual(await open.callTool("herdr_agent_send", { terminal: "t1", text: "x" }), { sent: true, terminal: "t1" });
+});
+
+test("herdr space close leaves confirmation to the Herdr window", async () => {
+  const { calls, connector } = fake();
+  await connector.callTool("herdr_space_close", { space: "spabc" });
+  assert.deepEqual(calls.at(-1), ["do", "space.close", JSON.stringify({ id: "spabc" })]);
+  await assert.rejects(connector.callTool("herdr_space_close", { space: "../x" }), /空间 ID|space/);
+});
+
+test("Herdr cleanup lists finished terminals and removes only an authorized, normally exited address", async () => {
+  const core = fakeHerdr();
+  const connector = new HerdrConnector({ dataDir: "/nonexistent", config, run: core.run });
+  const owned = { turn: 1, labels: { "deepbot.started": "1" }, screen: "", foreground: "claude" };
+  const finished = { ...owned, state: "finished", status: "", app: null, exit: 0, reason: "exited" };
+  core.terminals.set("t1", finished);
+  core.terminals.set("t2", { ...finished, labels: {} });
+  core.terminals.set("t3", { ...finished, exit: 1 });
+  core.terminals.set("t4", { ...finished, reason: "killed" });
+  core.terminals.set("t5", { ...owned, state: "live", status: "", app: null });
+  const protectedStates = ["working", "blocked", "idle", "error", "done"];
+  for (const [i, status] of protectedStates.entries())
+    core.terminals.set(`t${i + 6}`, { ...owned, state: "live", status, app: "claude" });
+
+  type Overview = { terminals: { terminal: string; closeStatus?: string; startedByDeepBot?: boolean }[] };
+  const live = await connector.callTool("herdr_overview", {}) as Overview;
+  assert.deepEqual(live.terminals.map(t => t.terminal), ["t5", "t6", "t7", "t8", "t9", "t10"]);
+  assert.ok(live.terminals.every(t => t.closeStatus === undefined));
+  const all = await connector.callTool("herdr_overview", { includeFinished: true }) as Overview;
+  assert.deepEqual(all.terminals.map(t => t.closeStatus),
+    ["eligible", "eligible", "not_completed", "not_completed", "unknown_state", "working", "blocked", "idle", "error", "live_done"]);
+  assert.ok(all.terminals.every(t => t.startedByDeepBot === undefined));
+
+  const close = (terminal: string) => connector.callTool("herdr_agent_close", { terminal });
+  for (const [terminal, reason] of Object.entries({
+    t2: "not_authorized", t3: "not_completed", t4: "not_completed", t5: "unknown_state",
+    t6: "working", t7: "blocked", t8: "idle", t9: "error", t10: "live_done",
+  })) assert.deepEqual(await close(terminal), { terminal, outcome: "skipped", reason });
+  await assert.rejects(close("--help"), /终端地址/);
+
+  assert.deepEqual(await Promise.all([close("t1"), close("t1")]), [
+    { terminal: "t1", outcome: "closed" },
+    { terminal: "t1", outcome: "skipped", reason: "not_found" },
+  ]);
+  assert.deepEqual(core.calls.filter(([command]) => command === "rm" || command === "kill" || command === "interrupt"), [["rm", "--json", "--", "t1"]]);
+  assert.equal(core.terminals.size, 9);
+
+  const optedIn = new HerdrConnector({ dataDir: "/nonexistent", config: { ...config, controlExisting: true }, run: core.run });
+  assert.deepEqual(await optedIn.callTool("herdr_agent_close", { terminal: "t2" }), { terminal: "t2", outcome: "closed" });
+});
+
+test("Herdr cleanup rechecks stale candidates and requires a matching removal receipt", async () => {
+  const core = fakeHerdr();
+  const finished = { state: "finished", status: "", turn: 1, app: null, foreground: "", screen: "",
+    labels: { "deepbot.started": "1" }, exit: 0, reason: "exited" };
+  for (const terminal of ["t1", "t2", "t3"]) core.terminals.set(terminal, { ...finished });
+  const run: HerdrRun = async (bin, args, timeout) => {
+    const address = args.at(-1)!;
+    if (args[0] === "rm" && address === "t2") core.terminals.get("t2")!.state = "live";
+    if (args[0] === "rm" && address === "t3") return { code: 0, stdout: '{"removed":"other/t3"}', stderr: "" };
+    if (args[0] === "get" && address === "name") return core.run(bin, ["get", "--json", "--", "t3"], timeout);
+    return core.run(bin, args, timeout);
+  };
+  const connector = new HerdrConnector({ dataDir: "/nonexistent", config, run });
+  const overview = await connector.callTool("herdr_overview", { includeFinished: true }) as { terminals: { terminal: string; closeStatus: string }[] };
+  assert.ok(overview.terminals.every(terminal => terminal.closeStatus === "eligible"));
+  Object.assign(core.terminals.get("t1")!, { state: "live", app: "claude", status: "working" });
+  const close = (terminal: string) => connector.callTool("herdr_agent_close", { terminal });
+  assert.deepEqual(await close("t1"), { terminal: "t1", outcome: "skipped", reason: "working" });
+  assert.deepEqual(await close("t2"), { terminal: "t2", outcome: "skipped", reason: "state_changed" });
+  assert.deepEqual(await close("t3"), { terminal: "t3", outcome: "unconfirmed", reason: "invalid_receipt" });
+  assert.deepEqual(await close("name"), { terminal: "name", outcome: "skipped", reason: "address_mismatch" });
+  assert.deepEqual(core.calls.filter(args => args[0] === "rm"), [["rm", "--json", "--", "t2"]]);
+  assert.equal(core.terminals.size, 3);
+});
+
+test("herdr config has compatibility defaults before the menu publishes and validates connectors.json", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-herdr-"));
+  const appHome = process.env.HERDR_APP_HOME;
+  process.env.HERDR_APP_HOME = dir;
+  t.after(() => {
+    if (appHome === undefined) delete process.env.HERDR_APP_HOME;
+    else process.env.HERDR_APP_HOME = appHome;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  assert.deepEqual(readHerdrConfig(dir).agents.map(agent => agent.id), DEFAULT_HERDR_AGENTS.map(agent => agent.id));
+  writeFileSync(join(dir, "connectors.json"), JSON.stringify({ herdr: { controlExisting: true, agents: [{ id: "glm", command: "pi", modelFlag: "--model", defaultModel: "zai/glm-5" }] } }));
+  const custom = readHerdrConfig(dir);
+  assert.equal(custom.controlExisting, true);
+  assert.deepEqual(custom.agents, [{ id: "glm", name: "glm", command: "pi", modelFlag: "--model", defaultModel: "zai/glm-5" }]);
+  writeFileSync(join(dir, "connectors.json"), JSON.stringify({ herdr: { agents: [{ id: "a" }] } }));
+  assert.throws(() => readHerdrConfig(dir), /herdr 设置无效/);
+  writeFileSync(join(dir, "connectors.json"), JSON.stringify({ herdr: { agents: [{ id: "a", command: "x" }, { id: "a", command: "y" }] } }));
+  assert.throws(() => readHerdrConfig(dir), /重复/);
+});
+
+test("Herdr inventory follows the local menu and combines configured launch overrides", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-herdr-menu-"));
+  const appHome = process.env.HERDR_APP_HOME;
+  process.env.HERDR_APP_HOME = dir;
+  t.after(() => {
+    if (appHome === undefined) delete process.env.HERDR_APP_HOME;
+    else process.env.HERDR_APP_HOME = appHome;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const future = { key: "future-agent", name: "Future Agent", run: ["future-binary", "--interactive"], installed: true };
+  const missing = { key: "uninstalled", name: "Uninstalled", run: ["uninstalled-binary"], installed: false };
+  writeFileSync(join(dir, "shared.json"), JSON.stringify({ "new-menu.agents": { "": [future, missing], remote: [{ ...future, key: "remote-agent" }] } }));
+  writeFileSync(join(dir, "connectors.json"), JSON.stringify({ herdr: {
+    hc: bin, app: bin, agents: [{ id: missing.key, command: bin, name: "Local override" }],
+  } }));
+  const core = fakeHerdr();
+  const connector = new HerdrConnector({ dataDir: dir, run: core.run });
+  const status = await connector.status();
+  assert.deepEqual(status.herdr?.agents.map(({ id, installed }) => [id, installed]), [["uninstalled", true], ["future-agent", true]]);
+  await connector.callTool("herdr_agent_start", { agent: "future-agent" });
+  const tab = core.calls.find(args => args[1] === "tab.new")!;
+  assert.deepEqual(JSON.parse(tab[2]!).argv, future.run);
+
+  writeFileSync(join(dir, "shared.json"), JSON.stringify({ "new-menu.agents": { "": [{ ...future, installed: false }] } }));
+  const overview = await connector.callTool("herdr_overview", {}) as { agents: NonNullable<typeof status.herdr>["agents"] };
+  assert.deepEqual(overview.agents.map(({ id, installed }) => [id, installed]), [["uninstalled", true], ["future-agent", false]]);
+});
+
+test("herdr status reports a broken config instead of throwing", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-herdr-"));
+  writeFileSync(join(dir, "connectors.json"), JSON.stringify({ herdr: { agents: "claude" } }));
+  const status = await new HerdrConnector({ dataDir: dir }).status();
+  assert.equal(status.available, false);
+  assert.match(status.reason ?? "", /herdr 设置无效/);
+});
+
+const brief = (extra: Partial<Brief> = {}): Brief => ({
+  workId: "w1", botId: "b1", botName: "小菜", threadId: "dm:b1", goal: "修好 x.rs 的测试", criteria: ["测试通过"], scope: "",
+  cwd: "/tmp/project", instructions: "", model: "m", provider: "p",
+  permissions: { files: true, browser: false, confirmPublish: true, deleteFiles: false },
+  connectedFolders: [], context: "", ...extra,
+});
+
+async function collect(port: HerdrDispatch, session: SessionRef, cursor?: string) {
+  const reports: Report[] = [];
+  for await (const report of port.events(session, cursor)) reports.push(report);
+  return reports;
+}
+
+test("herdr dispatch opens a tab with the chosen agent and model, then reports work, a ready round, and a follow-up round", async () => {
+  const fakeCore = fakeHerdr();
+  const dataDir = mkdtempSync(join(tmpdir(), "deepbot-herdr-dispatch-"));
+  const port = new HerdrConnector({ dataDir, config, run: fakeCore.run, observeMs: 0 }).dispatch;
+  assert.deepEqual(await port.available(), { available: true });
+  const session = await port.start({ assignmentId: "a1", brief: brief({ herdrAgent: "claude", herdrModel: "opus" }) });
+  assert.deepEqual(session, { assignee: "herdr", id: "a1", conversationId: "t9" });
+  const tab = fakeCore.calls.find(args => args[1] === "tab.new")!;
+  assert.deepEqual(JSON.parse(tab[2]!), { name: "小菜 · Claude Code · opus", argv: [bin, "--model", "opus"], folder: "/tmp/project", focus: false });
+  assert.equal(fakeCore.terminals.get("t9")!.labels["deepbot.started"], "1");
+  assert.equal(fakeCore.sent.length, 1);
+  assert.match(fakeCore.sent[0]!.text, /目标：修好 x\.rs 的测试[\s\S]*测试通过/);
+  // Starting again (a replayed launch) neither relaunches nor resends.
+  assert.deepEqual(await port.start({ assignmentId: "a1", brief: brief() }), session);
+  assert.equal(fakeCore.sent.length, 1);
+
+  let reports = await collect(port, session);
+  assert.deepEqual(reports.map(report => report.kind), ["progress"]);
+  assert.match(reports[0]!.text, /已在 Herdr 启动 Claude Code · opus（t9，deepbot \/ 任务）/);
+  let cursor = reports.at(-1)!.id;
+
+  const terminal = fakeCore.terminals.get("t9")!;
+  terminal.status = "working";
+  terminal.screen = "editing x.rs";
+  reports = await collect(port, session, cursor);
+  assert.deepEqual(reports.map(report => report.kind), ["progress", "progress"]);
+  cursor = reports.at(-1)!.id;
+
+  terminal.status = "done";
+  terminal.turn = 1;
+  terminal.screen = "全部测试通过";
+  reports = await collect(port, session, cursor);
+  assert.deepEqual(reports.map(report => report.kind), ["ready"]);
+  assert.match(reports[0]!.text, /全部测试通过/);
+  assert.deepEqual(reports[0]!.evidence, [{ text: "全部测试通过" }]);
+  cursor = reports.at(-1)!.id;
+  assert.deepEqual(await collect(port, session, cursor), []);
+  assert.equal(await port.isSettled(session), true);
+
+  // A follow-up opens a new round: the old "done" at the delivery turn is not its answer.
+  await port.send(session, { inputId: "send-1", text: "再补一个用例" });
+  await port.send(session, { inputId: "send-1", text: "再补一个用例" });
+  assert.equal(fakeCore.sent.length, 2);
+  assert.deepEqual(await collect(port, session, cursor), []);
+  terminal.status = "working";
+  reports = await collect(port, session, cursor);
+  cursor = reports.at(-1)!.id;
+  terminal.status = "done";
+  terminal.turn = 2;
+  reports = await collect(port, session, cursor);
+  assert.deepEqual(reports.map(report => report.kind), ["ready"]);
+  assert.match(reports[0]!.id, /ready:2$/);
+});
+
+test("herdr dispatch relays a blocked agent to the person and refuses to type over it", async () => {
+  const fakeCore = fakeHerdr();
+  const port = new HerdrConnector({ dataDir: mkdtempSync(join(tmpdir(), "deepbot-herdr-dispatch-")), config, run: fakeCore.run, observeMs: 0 }).dispatch;
+  const session = await port.start({ assignmentId: "a1", brief: brief() });
+  const terminal = fakeCore.terminals.get("t9")!;
+  terminal.status = "blocked";
+  terminal.kind = "permission";
+  terminal.screen = "Allow edit x.rs? (y/n)";
+  const reports = await collect(port, session);
+  const blocked = reports.filter(report => report.kind === "blocked");
+  assert.equal(blocked.length, 1);
+  assert.match(blocked[0]!.text, /请求权限，请到 Herdr 的「deepbot \/ 任务」处理[\s\S]*Allow edit x\.rs/);
+  assert.equal((await collect(port, session)).filter(report => report.kind === "blocked").length, 1);
+  await assert.rejects(port.send(session, { inputId: "s1", text: "y" }), /正在等你在 Herdr 里处理/);
+  assert.equal(await port.isSettled(session), true);
+});
+
+test("herdr dispatch falls back to a background terminal, and reports exits, closed tabs, and cancellation", async () => {
+  const fakeCore = fakeHerdr(false);
+  const dataDir = mkdtempSync(join(tmpdir(), "deepbot-herdr-dispatch-"));
+  const port = new HerdrConnector({ dataDir, config, run: fakeCore.run, observeMs: 0 }).dispatch;
+  const session = await port.start({ assignmentId: "a1", brief: brief({ herdrAgent: "plain" }) });
+  assert.deepEqual(fakeCore.calls.find(args => args[0] === "run"),
+    ["run", "--bg", "--json", "--no-parent", "--outlive-parent", "--cwd", "/tmp/project", "--label", "deepbot.started=1", "--", bin, "--no-daemon"]);
+  assert.equal(fakeCore.calls.some(args => args[0] === "do"), false);
+
+  const terminal = fakeCore.terminals.get("t9")!;
+  terminal.state = "finished";
+  terminal.exit = 1;
+  terminal.screen = "panic: boom";
+  const failed = (await collect(port, session)).filter(report => report.kind === "failed");
+  assert.equal(failed.length, 1);
+  assert.match(failed[0]!.text, /退出码 1[\s\S]*panic: boom/);
+  await assert.rejects(port.send(session, { inputId: "s1", text: "x" }), /已退出/);
+
+  const second = await port.start({ assignmentId: "a2", brief: brief() });
+  fakeCore.terminals.delete(second.conversationId!);
+  assert.match((await collect(port, second)).find(report => report.kind === "failed")!.text, /已不存在/);
+
+  const third = await port.start({ assignmentId: "a3", brief: brief() });
+  await port.cancel(third, "用户停止");
+  assert.deepEqual(fakeCore.calls.filter(args => args[0] === "interrupt" || args[0] === "kill").map(args => args[0]), ["interrupt", "kill"]);
+  assert.equal(fakeCore.terminals.get(third.conversationId!)!.state, "finished");
+  assert.match((await collect(port, third)).at(-1)!.text, /已停止：用户停止/);
+
+  // The record survives a sidecar restart: the same session reattaches without a new launch.
+  const restarted = new HerdrConnector({ dataDir, config, run: fakeCore.run, observeMs: 0 }).dispatch;
+  assert.equal(await restarted.reattach(third), "alive");
+  assert.deepEqual(await restarted.start({ assignmentId: "a3", brief: brief() }), third);
+  assert.equal(await restarted.reattach({ assignee: "herdr", id: "unknown" }), "lost");
+});
+
+test("herdr dispatch rejects malformed IDs and model arguments before launching anything", async () => {
+  const fakeCore = fakeHerdr();
+  const port = new HerdrConnector({ dataDir: mkdtempSync(join(tmpdir(), "deepbot-herdr-dispatch-")), config, run: fakeCore.run, observeMs: 0 }).dispatch;
+  await assert.rejects(port.start({ assignmentId: "a1", brief: brief({ herdrAgent: "bash -c" }) }), /智能体 ID 无效/);
+  await assert.rejects(port.start({ assignmentId: "a2", brief: brief({ herdrAgent: "plain", herdrModel: "gpt" }) }), /未配置模型参数/);
+  assert.equal(fakeCore.calls.length, 0);
+});
+
+test("herdr dispatch waits for the agent to come up and never types the brief into a shell", async () => {
+  // 2026-12-01: Codex updated itself at startup and quit; the brief was pasted into bash and run line by line.
+  const fakeCore = fakeHerdr(true, { app: null, foreground: "bash" });
+  const port = new HerdrConnector({ dataDir: mkdtempSync(join(tmpdir(), "deepbot-herdr-dispatch-")), config, run: fakeCore.run, observeMs: 0, bootMs: 200 }).dispatch;
+  await assert.rejects(port.start({ assignmentId: "a1", brief: brief() }), /没有在 t9 里运行[\s\S]*前台是 bash[\s\S]*没有发出/);
+  assert.equal(fakeCore.sent.length, 0);
+
+  // Herdr types the agent's command into a shell, so the agent shows up a moment after the tab opens.
+  const booting = port.start({ assignmentId: "a2", brief: brief() });
+  setTimeout(() => Object.assign(fakeCore.terminals.get("t10")!, { app: "claude", foreground: "claude" }), 50);
+  const session = await booting;
+  assert.equal(fakeCore.sent.length, 1);
+
+  // The agent quits mid-work: the work fails instead of running forever, and nothing more is typed into the shell.
+  const terminal = fakeCore.terminals.get("t10")!;
+  Object.assign(terminal, { app: null, foreground: "bash", screen: "Update ran successfully! Please restart Codex." });
+  await assert.rejects(port.send(session, { inputId: "s1", text: "继续" }), /回到了 bash/);
+  assert.equal(fakeCore.sent.length, 1);
+  const failed = (await collect(port, session)).filter(report => report.kind === "failed");
+  assert.equal(failed.length, 1);
+  assert.match(failed[0]!.text, /终端回到了 bash[\s\S]*需要重新派工[\s\S]*Please restart Codex/);
+  assert.equal(await port.isSettled(session), true);
+  await assert.rejects(port.send(session, { inputId: "s2", text: "继续" }), /已退出/);
+});
+
+test("herdr_agent_send refuses a terminal whose agent has quit back to its shell", async () => {
+  const calls: string[][] = [];
+  const run: HerdrRun = async (_bin, args) => {
+    calls.push(args);
+    if (args[0] === "get") return { code: 0, stdout: JSON.stringify({ address: "t9", state: "live", labels: { "deepbot.started": "1" }, status: null, foreground: { name: "bash" } }), stderr: "" };
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  for (const controlExisting of [false, true]) {
+    const connector = new HerdrConnector({ dataDir: "/nonexistent", config: { ...config, controlExisting }, run });
+    await assert.rejects(connector.callTool("herdr_agent_send", { terminal: "t9", text: "rm -rf x" }), /前台是 bash/);
+  }
+  assert.equal(calls.some(args => args[0] === "send"), false);
+});
+
+test("the default Codex profile skips Codex's startup update prompt", () => {
+  // Enter on that prompt picks "Update now", which quits Codex before the task arrives.
+  assert.deepEqual(DEFAULT_HERDR_AGENTS.find(agent => agent.id === "codex")!.args, ["--no-daemon", "-c", "check_for_update_on_startup=false"]);
+});

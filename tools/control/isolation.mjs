@@ -90,7 +90,7 @@ export async function withRunLock(run, action) {
 }
 
 const sources = ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', 'rust-toolchain.toml', 'start.sh', '.cargo',
-  'apps/desktop', 'apps/mobile', 'packages/agent', 'packages/coordinator/src', 'packages/coordinator/package.json', 'vendor/link_pointer.rs', 'vendor/paste_image.rs', 'vendor/nsh-base', 'vendor/nsh-platform-linux', 'vendor/nsh-platform-macos', 'vendor/nsh-platform-windows', 'tools/control', '.lint',
+  'apps/desktop', 'apps/mobile', 'packages/agent', 'packages/coordinator/src', 'packages/coordinator/package.json', 'packages/coordinator/tsconfig.json', 'packages/coordinator/tests', 'vendor/link_pointer.rs', 'vendor/paste_image.rs', 'vendor/nsh-base', 'vendor/nsh-platform-linux', 'vendor/nsh-platform-macos', 'vendor/nsh-platform-windows', 'tools/control', '.lint',
   'references/features', 'scripts', 'rules/README.md', 'skills/verify/SKILL.md'];
 
 function includeName(name) {
@@ -300,6 +300,7 @@ export function launch(run, tools, checkOnly = false) {
     // Bounded parallelism and line tables keep rustc memory and the shared cache small.
     CARGO_BUILD_JOBS: String(cargoJobs()), CARGO_PROFILE_DEV_DEBUG: 'line-tables-only',
     DEEPBOT_DATA_DIR: '/data/agent', DEEPBOT_USE_CODEX_AUTH: '0',
+    ...(run.manifest.fixture ? { DEEPBOT_VERIFY_FIXTURE: run.manifest.fixture } : {}),
     VERIFY_BROWSER: tools.browser === '/opt/google/chrome/google-chrome' ? tools.browser : '/toolbin/browser',
   };
   for (const [key, value] of Object.entries(env)) args.push('--setenv', key, value);

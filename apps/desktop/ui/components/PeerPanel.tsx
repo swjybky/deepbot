@@ -1,15 +1,17 @@
 import { cleanup, computed, effect, Image, signal, Text, untracked, View } from "nsh";
-import type { PanelQuery, PanelResult, PanelRow, PanelSection, PanelTab, PanelTopic } from "../../../../packages/agent/src/protocol";
+import { PANEL_LIST_TOPICS, type PanelQuery, type PanelResult, type PanelRow, type PanelSection, type PanelTab, type PanelTopic } from "../../../../packages/agent/src/protocol";
 import { ActivityCard } from "./ActivityCard";
+import { IconButton } from "./IconButton";
 import { ActionRow, EmptyState, Group, ListRow, SectionLabel } from "./List";
 import { Pressable } from "./Pressable";
 import { PulsingDots } from "./PulsingDots";
 
 export type PanelReader = (q: PanelQuery) => Promise<PanelResult>;
 type Props = { scope: string; tab: PanelTab; online: boolean; reader: () => PanelReader;
-  openFile?: (id: string, name: string) => void; registerBack?: (back?: () => boolean) => void };
+  openFile?: ((id: string, name: string) => void) | undefined; registerBack?: (back?: () => boolean) => void;
+  workList?: "running" | "done" | undefined; exitWorkList?: () => void; onWorkRead?: ((id: string) => void) | undefined };
 const key = (row: PanelRow) => row.kind + ":" + row.id;
-const list = (topic: PanelTopic) => topic === "activity" || topic === "ended" || topic === "routines" || topic === "library";
+const list = (topic: PanelTopic) => PANEL_LIST_TOPICS.some(t => t === topic);
 const label = "text-[16px] font-semibold text-foreground";
 const PAUSED_ROUTINE_SUFFIX = " · 已暂停";
 const isRunningWork = (row: PanelRow) => row.state === "进行中" || row.state === "执行中";
@@ -64,22 +66,28 @@ export function PeerPanel(p: Props) {
   const files = signal<NonNullable<PanelResult["files"]>>([]);
   const moreRoutines = signal(false), loading = signal(true), error = signal("");
   const path = signal<{ topic: PanelTopic; item?: string }[]>([]);
-  const scope = computed(() => JSON.stringify([p.scope, p.tab]));
+  const rootTopic = () => p.workList ?? p.tab;
+  const scope = computed(() => JSON.stringify([p.scope, rootTopic()]));
   let lastScope = "", lastView = "", generation = 0, readMore: (() => void) | undefined, retry: (() => void) | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let leave: (() => void) | undefined;
   const clear = () => { rows.set([]); sections.set([]); files.set([]); picture.set(""); more.set(false); moreRoutines.set(false); error.set(""); loading.set(true); };
-  const back = () => { if (!path().length) return false; path.set(path().slice(0, -1)); return true; };
+  const back = () => {
+    if (path().length) path.set(path().slice(0, -1));
+    else if (p.workList && p.exitWorkList) p.exitWorkList();
+    else return false;
+    return true;
+  };
   const enter = (topic: PanelTopic, item?: string) => path.set([...path(), { topic, ...(item ? { item } : {}) }]);
-  const topic = () => path()[path().length - 1]?.topic ?? p.tab;
+  const topic = () => path()[path().length - 1]?.topic ?? rootTopic();
   p.registerBack?.(back);
   function start() {
     const n = ++generation;
     clearTimeout(retryTimer); leave?.(); leave = undefined; readMore = undefined;
     clear();
     if (!p.online) { loading.set(false); error.set("归属电脑离线"); return; }
-    const read = p.reader(), target = path()[path().length - 1] ?? { topic: p.tab };
-    const watch = crypto.randomUUID(), watching = list(target.topic);
+    const read = p.reader(), target = path()[path().length - 1] ?? { topic: rootTopic() }, readScope = scope();
+    const watch = crypto.randomUUID(), watching = list(target.topic) || target.topic === "work" && !!p.onWorkRead;
     let version = "", request = 0, retryMs = 700;
     const base: PanelQuery = { ...target, watch };
     if (watching) leave = () => { ++request; void read({ ...base, close: true }).catch(() => {}); };
@@ -89,7 +97,7 @@ export function PeerPanel(p: Props) {
       try {
         for (;;) {
           const result = await read({ ...base, ...(version ? { after: version } : {}), ...(next ? { next: true } : {}) });
-          if (n !== generation || turn !== request) return;
+          if (n !== generation || turn !== request || readScope !== scope() || !p.online) return;
           if (!result.version) throw new Error("页面订阅已失效，请重试");
           version = result.version;
           if (result.reset) rows.set(result.rows ?? []);
@@ -105,6 +113,7 @@ export function PeerPanel(p: Props) {
           if (result.more !== undefined) more.set(result.more);
           if (result.moreRoutines !== undefined) moreRoutines.set(result.moreRoutines);
           loading.set(false); error.set(""); next = false; retryMs = 700;
+          if (result.workDone && target.topic === "work" && target.item) p.onWorkRead?.(target.item);
           if (!watching) return;
         }
       } catch (e) {
@@ -133,11 +142,13 @@ export function PeerPanel(p: Props) {
     untracked(start);
   });
   cleanup(() => { ++generation; clearTimeout(retryTimer); leave?.(); p.registerBack?.(); });
-  const title = () => ({ activity: "事项", ended: "已结束", library: "资料库", routines: "即将进行" } as Record<string, string>)[topic()] ?? "";
+  const title = () => ({ ended: "已结束", done: "已完成" } as Record<string, string>)[topic()] ?? "";
   const groupRows = (kind: PanelRow["kind"]) => rows().filter(r => r.kind === kind);
   const isActivityTopic = computed(() => topic() === "activity");
+  const isRunningTopic = computed(() => topic() === "running");
+  const isWorkList = computed(() => isActivityTopic() || isRunningTopic());
   const isRoutinesTopic = computed(() => topic() === "routines");
-  const isUnifiedActivityView = computed(() => isActivityTopic() || isRoutinesTopic());
+  const isUnifiedActivityView = computed(() => isWorkList() || isRoutinesTopic());
   const activeWorkRows = computed(() => groupRows("work"));
   const noActiveWorkRows = computed(() => !loading() && !error() && activeWorkRows().length === 0);
   const upcomingSection = computed(() => sections().find(s => s.title === "即将进行"));
@@ -149,11 +160,17 @@ export function PeerPanel(p: Props) {
   const showEndedEntry = computed(() => isActivityTopic() && !loading() && !error());
   const routineTopicRows = computed(() => groupRows("routine"));
   const noRoutineTopicRows = computed(() => !loading() && !error() && routineTopicRows().length === 0);
+  const backLabel = () => path().length > 1 && topic() === "artifact" && path().at(-2)?.topic === "work"
+    ? "返回事项" : path().length ? "返回上一级" : "返回动态";
   return <View class={isUnifiedActivityView() ? "gap-2" : "gap-4 pb-3"} testID="peer-panel">
-    <If when={path().length > 0}><LinkRow title="返回上一级" id="peer-panel-back" press={back}/></If>
-    <If when={isActivityTopic()}>
-      <SectionLabel title="事项" first />
-      <View class="gap-2" testID="peer-works-active">
+    <If when={path().length > 0 || !!p.workList}>
+      <If when={!!p.onWorkRead} else={<LinkRow title="返回上一级" id="peer-panel-back" press={back} />}>
+        <View class="flex-row"><IconButton icon="arrowLeft" label={backLabel()} testID="peer-panel-back" onPress={back} /></View>
+      </If>
+    </If>
+    <If when={isWorkList()}>
+      <SectionLabel title={isRunningTopic() ? "正在执行" : "事项"} first />
+      <View class="gap-2" testID={isRunningTopic() ? "peer-works-running" : "peer-works-active"}>
         <Each of={activeWorkRows()} key={key}>{row => <PeerWorkCard row={row()} onPress={() => enter("work", row().id)} />}</Each>
         <If when={noActiveWorkRows()}><EmptyState text="暂无进行中的事项" /></If>
         <If when={more()}><ActionRow title="加载更多" testID="peer-panel-more" onPress={() => readMore?.()} /></If>
@@ -168,7 +185,7 @@ export function PeerPanel(p: Props) {
           <If when={moreRoutines()}><ActionRow title="全部例行" testID="peer-routines" onPress={() => enter("routines")} /></If>
         </View>
       </If>
-      <If when={hasOtherSections()}><View class="gap-4 pt-2"><Each of={otherSections()} key={s => s.title}>{s => <Section section={s()} />}</Each></View></If>
+      <If when={isActivityTopic() && hasOtherSections()}><View class="gap-4 pt-2"><Each of={otherSections()} key={s => s.title}>{s => <Section section={s()} />}</Each></View></If>
       <If when={showEndedEntry()}><View class="pt-2"><LinkRow title="已结束" id="peer-ended" press={() => enter("ended")}/></View></If>
     </If>
     <If when={isRoutinesTopic()}>
@@ -183,7 +200,7 @@ export function PeerPanel(p: Props) {
     </If>
     <If when={!isUnifiedActivityView()}>
       <Each of={topic() === "library" ? ["memory", "artifact"] as const : list(topic()) ? ["work"] as const : []}>{kind =>
-        <View class="gap-2">
+        <View class="gap-2" testID={topic() === "done" ? "peer-works-done" : undefined}>
           <Text class={label}>{topic() === "library" ? kind() === "memory" ? "记住的事" : "保存的资料" : title()}</Text>
           <Each of={groupRows(kind())} key={key}>{row => <LinkRow title={row().title} status={row().state} id={`peer-${row().kind}-${row().id}`}
             press={() => { const r = row(); if (r.kind !== "routine") enter(r.kind, r.id); }} />}</Each>

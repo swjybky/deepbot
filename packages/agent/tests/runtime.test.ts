@@ -11,8 +11,8 @@ import { DeepBotApp } from "../src/runtime/app.ts";
 import { isAgentMessage } from "../src/wire.ts";
 import { executeWorkSend, formatWorkReceipt } from "../src/bot/tools.ts";
 import { ctx } from "../src/runtime/conversation-values.ts";
-import { LedgerDoc, MessageArchivePageDoc, messageArchiveKey } from "../src/work/ledger.ts";
-import { readConnectorsConfig } from "../src/connectors/config.ts";
+import { fingerprint, LedgerDoc, MessageArchivePageDoc, messageArchiveKey } from "../src/work/ledger.ts";
+import { readConnectorsConfig, readRemoteT3Settings, stageConnectorDeletion, writeRemoteT3Settings } from "../src/connectors/config.ts";
 import { ACPConnector } from "../src/connectors/acp.ts";
 import { DurableRecords } from "../src/connectors/support.ts";
 import { T3CodeConnector } from "../src/connectors/t3code.ts";
@@ -21,6 +21,9 @@ import { formatBriefPrompt } from "../src/bot/self.ts";
 import { CHAT_RECENT_WINDOW, type AgentMessage, type Brief, type ConnectorStatus, type DispatchCapabilities, type Message, type Report, type SessionRef } from "../src/protocol.ts";
 import { startManagedMcpFixture } from "../test/fixtures/managed-mcp.ts";
 import { startT3Fixture } from "../test/fixtures/t3-mcp.mjs";
+import { fakeHerdr } from "../test/fixtures/herdr-core.ts";
+import { HerdrConnector } from "../src/connectors/herdr.ts";
+import { resolveLaunch } from "../src/connectors/herdr-agents.ts";
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 async function eventually(check: () => unknown | Promise<unknown>, label: string, timeout = 7000) {
@@ -94,6 +97,13 @@ async function fixture(options:{partitioned?:boolean;script?:Script;connectors?:
 }
 const send=(app:DeepBotApp,id:string,value:string,botId="xiaocai")=>app.command({type:"message.send",requestId:id,botId,threadId:`dm:${botId}`,text:value});
 const openWork=(app:DeepBotApp,key:string,assignee="fixture")=>app.createWork("xiaocai",{title:key,goal:key,criteria:["提供实际结果"],assignee},key);
+async function connectorCommand(app: DeepBotApp, events: AgentMessage[], cmd: Record<string, unknown> & { requestId: string }) {
+ const from = events.length;
+ const result = () => events.slice(from).find(event => (event.type === "ack" || event.type === "error") && event.requestId === cmd.requestId);
+ await app.command(cmd);
+ await eventually(result, cmd.requestId);
+ return result()!;
+}
 
 test("foreground tool limit upgrades legacy 8 once, preserves custom values and survives restart", async () => {
  const f = await fixture({ persistent: true, partitioned: false });
@@ -910,13 +920,7 @@ test("remote T3 persists the chosen environment through restart, reply, steering
   return workId && content(last).includes("给远端追加") ? call("work_send", { workId, text: "LONG_RUNNING 给远端追加" }) : call("pass");
  } });
  let app = f.app;
- const submit = async (cmd: Record<string, unknown> & { requestId: string }) => {
-  const from = f.events.length;
-  await app.command(cmd);
-  const result = () => f.events.slice(from).find(event => (event.type === "ack" || event.type === "error") && event.requestId === cmd.requestId);
-  await eventually(result, cmd.requestId);
-  return result()!;
- };
+ const submit = (cmd: Record<string, unknown> & { requestId: string }) => connectorCommand(app, f.events, cmd);
  const save = (requestId: string, name: string, url: string, token: string) =>
   ({ type: "connector.t3.save", requestId, name, url, token, runtimeMode: "approval-required" });
  try {
@@ -983,6 +987,83 @@ test("remote T3 persists the chosen environment through restart, reply, steering
  }
 });
 
+test("deleting a remote executor revokes its local bindings while retaining work and chat history", async t => {
+ const f = await fixture({ persistent: true, connectors: [new FixtureConnector("t3code"), new FixtureConnector("acp:codex")] });
+ const service = await startT3Fixture({ root: f.dataDir, token: "test-deleted-t3" });
+ const peer = await startT3Fixture({ root: "/isolated/kept", token: "test-kept-t3" });
+ t.after(async () => { await service.close(); await peer.close(); });
+ let app = f.app;
+ const submit = (cmd: Record<string, unknown> & { requestId: string }) => connectorCommand(app, f.events, cmd);
+ const save = (requestId: string, name: string, url: string, token: string) => submit({
+  type: "connector.t3.save", requestId, name, url, token, runtimeMode: "approval-required",
+ });
+ try {
+  assert.equal((await save("add-deleted", "待删执行器", service.url, "test-deleted-t3")).type, "ack");
+  assert.equal((await save("add-kept", "保留执行器", peer.url, "test-kept-t3")).type, "ack");
+  const [target, kept] = readRemoteT3Settings(f.dataDir);
+  assert.ok(target && kept);
+  await app.close();
+  writeRemoteT3Settings(f.dataDir, { ...target, approvalToken: "test-deleted-approval" });
+  app = await f.open();
+
+  const history = await openWork(app, "历史事项", target.id);
+  const data = async () => (await app.ledger()).data;
+  await eventually(async () => (await data()).works.some(w => w.id === history.id && w.phase === "review"), "historical executor result");
+  await app.reviewWork(history.id, true, ["核对完成"], "历史交付", "deliver-before-delete");
+  const active = await app.createWork("xiaocai", {
+   title: "等待远端答复", goal: "WAIT_QUESTION", criteria: ["等待确认"], assignee: target.id, t3ProjectId: "p1",
+  }, "active-before-delete");
+  await eventually(async () => (await data()).attentions.some(a => a.workId === active.id && a.state === "open"), "outstanding request");
+  const rule = { id: "route-deleted", botId: "xiaocai", name: "待删派活规矩", match: { keywords: ["待确认派工"] }, assignee: target.id,
+   askFirst: true, enabled: true, confirmed: true };
+  await app.command({ type: "rule.upsert", requestId: "save-delete-rule", rule });
+  await app.command({ type: "rule.upsert", requestId: "save-keep-rule", rule: { ...rule, id: "route-kept", assignee: kept.id, match: { keywords: ["保留另台"] } } });
+  const waiting = await app.createWork("xiaocai", { title: "待确认", goal: "待确认派工", criteria: ["确认派工"] }, "waiting-before-delete");
+  assert.equal(waiting.assignmentId, undefined);
+  const prior = await data();
+  const attention = prior.attentions.find(a => a.workId === active.id && a.state === "open")!;
+  await app.mutate(l => {
+   l.approvals.push({ id: "local-grant", workId: active.id, assignmentId: active.assignmentId!, fingerprint: "test", approved: true, used: false });
+  });
+
+  for (const connectorId of ["self", "t3code", "acp:codex"]) {
+   const result = await submit({ type: "connector.delete", kind: "executor", connectorId, requestId: `protect-${connectorId}` });
+   assert.ok(result.type === "error" && result.message.includes("内置"));
+  }
+  const remove = { type: "connector.delete", kind: "executor", connectorId: target.id, requestId: "delete-one-executor" };
+  assert.equal((await submit(remove)).type, "ack");
+  assert.equal((await submit(remove)).type, "ack");
+  assert.equal((await submit({ ...remove, connectorId: kept.id })).type, "error");
+  await assert.rejects(app.t3Projects(target.id), /请选择/);
+  await assert.rejects(app.command({ type: "attention.reply", attentionId: attention.id, value: "开发分支",
+   answers: { branch: ["dev"] }, requestId: "late-reply" }), /已处理/);
+  assert.equal(service.state.replies.length, 0);
+  assert.equal(service.state.interrupts.length, 0, "deletion is local and does not stop the remote run");
+  assert.deepEqual(await app.t3Projects(kept.id), [{ id: "p1", workspaceRoot: "/isolated/kept" }]);
+  assert.deepEqual(readRemoteT3Settings(f.dataDir), [kept]);
+  assert.doesNotMatch(await readFile(join(f.dataDir, "connectors.json"), "utf8"), /test-deleted-|pendingDeletion/);
+  await app.close();
+  app = await f.open();
+  const restored = await app.ledger();
+  assert.deepEqual(restored.data.connectors.map(c => c.id), ["t3code", "acp:codex", kept.id]);
+  assert.deepEqual(restored.data.rules.map(r => r.id), ["route-kept"]);
+  assert.equal(restored.approvals.some(a => a.assignmentId === active.assignmentId), false);
+  assert.equal(restored.effects.some(e => e.assignmentId === active.assignmentId), false);
+  assert.equal(restored.data.attentions.find(a => a.id === attention.id)?.value, "执行器已删除");
+  assert.equal(restored.data.works.find(w => w.id === waiting.id)?.outcome, "cancelled");
+  assert.equal(restored.data.works.find(w => w.id === active.id)?.t3Project, undefined);
+  assert.equal(restored.data.works.find(w => w.id === active.id)?.outcome, "cancelled");
+  assert.equal(restored.data.assignments.find(a => a.id === active.assignmentId)?.outcome, "interrupted");
+  assert.deepEqual(restored.data.works.find(w => w.id === history.id), prior.works.find(w => w.id === history.id));
+  assert.deepEqual(restored.data.messages, prior.messages);
+  assert.deepEqual(restored.data.bots, prior.bots);
+  assert.equal((await submit(remove)).type, "ack");
+ } finally {
+  await app.close();
+  await f.cleanup();
+ }
+});
+
 test("ready is not done; review verifies changed artifact and accepts latest rework evidence",async()=>{
  const executor=new FixtureConnector();const f=await fixture({connectors:[executor]});try{
   const w=await openWork(f.app,"review");await eventually(()=>executor.records.has(w.assignmentId!),"assignment ready");const path=join(f.dataDir,"artifact.txt");await writeFile(path,"v1");
@@ -1036,51 +1117,56 @@ test("artifact registration, review and desktop requests use the current allowed
  }
 });
 
-test("opening and revealing chat links use the same current Bot authorization and dispatch once per request", async () => {
+test("local open and reveal verify archived chat links and dispatch once per request", async () => {
  const opened: [string, string][] = [];
  const f = await fixture({ openArtifact: async (path, action) => { opened.push([path, action]); } });
  const outside = await mkdtemp(join(tmpdir(), "deepbot-link-other-"));
  try {
-  const inside = join(f.dataDir, "交付 报告.md");
-  const outsideFile = join(outside, "outside.md");
-  const symlinkPath = join(f.dataDir, "outside-link.md");
-  const missing = join(f.dataDir, "missing.md");
-  await writeFile(inside, "report");
+  const outsideFile = join(outside, "交付 报告.md");
+  const symlinkPath = join(outside, "outside-link.md");
+  const missing = join(outside, "missing.md");
+  const unlinked = join(outside, "unlinked.md");
+  const denied = join(outside, "denied.md");
   await writeFile(outsideFile, "outside");
+  await writeFile(unlinked, "not a link");
+  await writeFile(denied, "OS denied", { mode: 0o000 });
   await symlink(outsideFile, symlinkPath);
+  const { permissions } = (await f.app.ledgerSnapshot()).data.settings;
+  await f.app.command({ type: "settings.update", requestId: "lock-files", settings: {
+   permissions: { ...permissions, files: false }, connectedFolders: [],
+  } });
   await f.app.mutate(l => {
-   l.data.messages.push({ id: "historical-link", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" },
-    kind: "text", text: `[报告](<${inside}:12>)`, createdAt: 1, requestId: "history" });
+   const message: Message = { id: "historical-link", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" },
+    kind: "text", text: [
+     `[报告](${encodeURI(outsideFile)}:12:3)`, `[目录](<${outside}>)`, `[副本](<${symlinkPath}>)`,
+     `[缺失](<${missing}>)`, `[不可读](<${denied}>)`, `\`[代码里的路径](<${unlinked}>)\``,
+    ].join("\n\n"), createdAt: 1, requestId: "history" };
+   l.data.messages.push(message, { ...message, id: "person-link", author: { kind: "person", id: "me" } });
+   for (let i = 0; i < CHAT_RECENT_WINDOW; i++)
+    l.data.messages.push({ ...message, id: `later-link-${i}`, text: "后续消息", createdAt: i + 2 });
   });
-  const open = { type: "message.open-file", messageId: "historical-link", path: inside, requestId: "open-link" };
-  await f.app.command(open);
-  await f.app.command(open);
+  assert.ok(!(await f.app.ledgerSnapshot()).data.messages.some(m => m.id === "historical-link"));
+  const open = { type: "message.open-file", messageId: "historical-link", path: outsideFile, requestId: "open-link" };
+  await Promise.all([f.app.command(open), f.app.command(open)]);
   assert.ok(f.events.some(e => e.type === "ack" && e.requestId === open.requestId));
   const reveal = { ...open, type: "message.reveal-file", requestId: "reveal-link" };
   await assert.rejects(f.app.command({ ...reveal, requestId: open.requestId }), /requestId 已被其他内容使用/);
-  await f.app.command(reveal);
-  await f.app.command(reveal);
-  await f.app.command({ ...reveal, path: f.dataDir, requestId: "reveal-dir" });
-  await assert.rejects(f.app.command({ ...open, path: f.dataDir, requestId: "open-dir" }), /只能读取普通文件/);
+  await Promise.all([f.app.command(reveal), f.app.command(reveal)]);
+  await f.app.command({ ...reveal, path: outside, requestId: "reveal-dir" });
+  await f.app.command({ ...open, path: outside, requestId: "open-dir" });
+  await f.app.command({ ...reveal, path: symlinkPath, requestId: "reveal-symlink" });
   await assert.rejects(f.app.command({ ...open, path: missing }), /requestId 已被其他内容使用/);
   await assert.rejects(f.app.command({ ...open, path: missing, requestId: "missing-link" }), /找不到文件/);
   await assert.rejects(f.app.command({ ...open, path: "relative.md", requestId: "relative-link" }), /绝对路径/);
   await assert.rejects(f.app.command({ ...open, messageId: "unknown", requestId: "unknown-link" }), /找不到消息所属/);
   for (const command of [open, reveal]) {
-   for (const path of [outsideFile, outside, symlinkPath]) {
-    await assert.rejects(f.app.command({ ...command, path, requestId: "outside-link" }), /路径不在/);
-   }
+   await assert.rejects(f.app.command({ ...command, path: unlinked, requestId: "not-in-message" }), /找不到该回复中的文件链接/);
+   await assert.rejects(f.app.command({ ...command, messageId: "person-link", requestId: "person-link" }), /不是该 Bot 的回复/);
+   if (process.getuid?.() !== 0) await assert.rejects(f.app.command({ ...command, path: denied, requestId: "denied" }), /没有权限读取文件/);
   }
   await assert.rejects(f.app.command({ ...reveal, path: missing, requestId: "missing-reveal" }), /找不到文件/);
-  const { permissions } = (await f.app.ledger()).data.settings;
-  await f.app.command({ type: "settings.update", requestId: "lock-files", settings: { permissions: { ...permissions, files: false } } });
-  await assert.rejects(f.app.command({ ...open, requestId: "locked-link" }), /权限已关闭/);
-  await assert.rejects(f.app.command({ ...reveal, path: f.dataDir, requestId: "locked-reveal" }), /权限已关闭/);
-  await f.app.command({ type: "settings.update", requestId: "unlink-folder", settings: { permissions, connectedFolders: [] } });
-  await assert.rejects(f.app.command({ ...open, requestId: "unlinked-link" }), /路径不在/);
-  await assert.rejects(f.app.command({ ...reveal, requestId: "unlinked-reveal" }), /路径不在/);
-  const file = await realpath(inside);
-  assert.deepEqual(opened, [[file, "open"], [file, "show-item"], [await realpath(f.dataDir), "open-directory"]]);
+  const file = await realpath(outsideFile), directory = await realpath(outside);
+  assert.deepEqual(opened, [[file, "open"], [file, "show-item"], [directory, "open-directory"], [directory, "open-directory"], [file, "show-item"]]);
  } finally {
   await f.cleanup();
   await rm(outside, { recursive: true, force: true });
@@ -1438,9 +1524,8 @@ test("the latest confirmed rule wins when a chat follow-up matches conflicting d
   assert.equal(running.route(disabled, bot, goal, dataDir, "t3code", [rerun.id]).assignee, "self");
   await running.command({ type: "rule.upsert", requestId: "enable-t3", rule: t3Rule });
   await running.command({ type: "rule.upsert", requestId: "edit-older-rule", rule: { ...rule, askFirst: true } });
-  assert.deepEqual(running.route(await running.ledger(), bot, goal, dataDir, "t3code", [rerun.id]), {
-   assignee: "self", askFirst: true,
-  });
+  const { assignee, askFirst, reason } = running.route(await running.ledger(), bot, goal, dataDir, "t3code", [rerun.id]);
+  assert.deepEqual({ assignee, askFirst, reason }, { assignee: "self", askFirst: true, reason: "rule" });
  } finally {
   await app?.close();
   await server.close();
@@ -1868,14 +1953,7 @@ test("managed MCP grants migrate and govern real foreground and background HTTP 
  const configPath = join(dataDir, "connectors.json");
  const existing = { t3: { savedToken: "private-t3-fixture" }, acp: [{ id: "existing", command: process.execPath }] };
  const status = async (id: string) => (await app.ledger()).data.connectors.find(item => item.id === id);
- const submit = async (cmd: { requestId: string; type: string } & Record<string, unknown>) => {
-  const from = events.length;
-  await app.command(cmd);
-  await eventually(() => events.slice(from).some(event => "requestId" in event && event.requestId === cmd.requestId &&
-    (event.type === "ack" || event.type === "error")), cmd.requestId);
-  return events.slice(from).find(event => "requestId" in event && event.requestId === cmd.requestId &&
-    (event.type === "ack" || event.type === "error"));
- };
+ const submit = (cmd: { requestId: string; type: string } & Record<string, unknown>) => connectorCommand(app, events, cmd);
  const save = (requestId: string, botIds: string[], allowNewBots: boolean, config = {}) =>
   submit({ type: "connector.mcp.save", requestId, connectorId: target, name: "Legacy MCP", access: { botIds, allowNewBots }, ...config });
  const makeBot = (id: string, hidden = false) => app.command({ type: "bot.upsert", requestId: `create-${id}`, bot: { id, name: id, hidden } });
@@ -1997,10 +2075,86 @@ test("managed MCP grants migrate and govern real foreground and background HTTP 
   await send(app, "second-allowed", "MCP验收 second-allowed", "new-allowed");
   assert.match(await waitResult("second-allowed"), /MCP_ECHO_OK/);
   assert.equal(service.calls.at(-1)?.service, "/protected");
+
+  assert.equal((await save("second-revision", ["new-allowed"], true, { name: "Second MCP", token: "synthetic-mcp-token" })).type, "ack");
+  const beforeDelete = service.calls.length;
+  held = Promise.withResolvers<void>();
+  holdCall = true;
+  await send(app, "held-delete", "MCP验收 held-delete", "new-allowed");
+  await eventually(() => service.calls.length === beforeDelete + 1, "call in flight before deletion");
+  const remove = { type: "connector.delete", kind: "mcp", connectorId: second.id, requestId: "delete-mcp" };
+  assert.equal((await submit(remove)).type, "ack");
+  assert.equal(await status(second.id), undefined);
+  assert.equal((await app.ledger()).mcpPolicies?.some(p => p.id === second.id), false);
+  held.resolve();
+  const completedBeforeClose = await waitResult("held-delete");
+  assert.match(completedBeforeClose, /MCP_ECHO_OK/);
+  assert.match(completedBeforeClose, /STALE_CALL_DENIED/);
+  assert.equal(service.calls.length, beforeDelete + 1);
+  assert.doesNotMatch(await readFile(configPath, "utf8"), /synthetic-mcp-token|pendingDeletion/);
+  await app.close();
+  app = await open();
+  assert.equal(await status(second.id), undefined);
+  assert.equal((await submit(remove)).type, "ack");
+  assert.equal((await submit({ type: "connector.mcp.connect", connectorId: second.id, enabled: true, requestId: "reconnect-deleted" })).type, "error");
+
+  target = "legacy";
+  assert.equal((await save("edit-legacy-before-delete", ["new-allowed"], true, { token: "legacy-test-token" })).type, "ack");
+  await app.close();
+  // Simulate exit after the private file has committed, before the ledger transaction.
+  const removeLegacy = { ...remove, connectorId: target, requestId: "delete-legacy-mcp" };
+  stageConnectorDeletion(dataDir, { id: target, kind: "mcp", requestId: removeLegacy.requestId, digest: fingerprint(removeLegacy) });
+  app = await open();
+  assert.equal(await status(target), undefined);
+  assert.equal((await app.ledger()).mcpPolicies?.some(p => p.id === target), false);
+  assert.equal((await submit(removeLegacy)).type, "ack");
+  await makeBot("after-deletion");
+  holdCall = false;
+  await send(app, "after-delete", "MCP验收 after-delete", "after-deletion");
+  assert.match(await waitResult("after-delete"), expectedCatalog(false));
+  assert.equal(service.calls.length, beforeDelete + 1);
+  const persisted = JSON.parse(await readFile(configPath, "utf8"));
+  assert.deepEqual(persisted.mcp.map((c: { id: string }) => c.id), ["legacy-stdio"]);
+  assert.deepEqual(persisted.mcpRevisions, []);
+  assert.deepEqual(persisted.t3, existing.t3);
+  assert.deepEqual(persisted.acp, existing.acp);
+  assert.equal(persisted.pendingDeletion, undefined);
+  assert.equal((await stat(configPath)).mode & 0o777, 0o600);
  } finally {
   held.resolve();
   await app.close();
   await service.close();
+  await rm(dataDir, { recursive: true, force: true });
+ }
+});
+
+test("file-defined ACP executors can be deleted without touching Codex ACP or launcher settings", async () => {
+ const dataDir = await mkdtemp(join(tmpdir(), "deepbot-delete-acp-"));
+ const path = join(dataDir, "connectors.json");
+ const acp = [
+  { id: "codex", command: process.execPath },
+  { id: "custom", command: process.execPath, env: { FIXTURE_KEY: "test-custom-acp-secret" } },
+ ];
+ await writeFile(path, JSON.stringify({ acp }), { mode: 0o600 });
+ const mock = mockModels();
+ const events: AgentMessage[] = [];
+ const open = () => DeepBotApp.open({ dataDir, ...mock, provider: "test", modelId: "test-model",
+  connectors: readConnectorsConfig(dataDir, { DEEPBOT_ACP_COMMAND: process.execPath }).acp.map(c => new ACPConnector({ dataDir, ...c })),
+  emit: event => events.push(event),
+ });
+ let app = await open();
+ const remove = (id: string) => connectorCommand(app, events, { type: "connector.delete", kind: "executor", connectorId: id, requestId: `delete-${id}` });
+ try {
+  assert.equal((await remove("acp:codex")).type, "error");
+  const launcher = await remove("acp:hermes");
+  assert.ok(launcher.type === "error" && launcher.message.includes("外部配置"));
+  assert.equal((await remove("acp:custom")).type, "ack");
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { acp: [acp[0]] });
+  await app.close();
+  app = await open();
+  assert.deepEqual((await app.ledger()).data.connectors.map(c => c.id), ["acp:codex", "acp:hermes"]);
+ } finally {
+  await app.close();
   await rm(dataDir, { recursive: true, force: true });
  }
 });
@@ -2704,7 +2858,7 @@ test("migrates and paginates per-thread message history, backfills cross-page re
   const buildMsg = (botId: string, i: number, extra: Partial<Message> = {}): Message => ({
    id: `legacy-${botId}-${String(i).padStart(3, "0")}`,
    threadId: `dm:${botId}`,
-   author: { kind: i % 2 === 0 ? "person" : "bot", id: i % 2 === 0 ? "me" : botId },
+   author: i % 2 === 0 ? { kind: "person", id: "me" } : { kind: "bot", id: botId },
    kind: "text",
    text: i === 5 ? "第 6 条旧消息 秘钥8421\n换行内容" : `${botId} legacy ${i}`,
    createdAt: 1000 + i,
@@ -4136,4 +4290,195 @@ test("new and reopened dispatch bodies send only allowed fields across T3, ACP, 
   } finally {
     await f.cleanup();
   }
+});
+
+test("Herdr cleanup replies with the results of individual closes in the current chat", async () => {
+ const core = fakeHerdr();
+ const owned = { turn: 1, screen: "", foreground: "", labels: { "deepbot.started": "1" } };
+ core.terminals.set("t1", { ...owned, state: "finished", status: "", app: null, reason: "exited", exit: 0 });
+ core.terminals.set("t2", { ...owned, state: "finished", status: "", app: null, reason: "exited", exit: 0, labels: {} });
+ core.terminals.set("t3", { ...owned, state: "live", status: "blocked", app: "claude" });
+ const herdr = new HerdrConnector({ dataDir: "/nonexistent",
+  config: { agents: [], controlExisting: false, hc: process.execPath, app: process.execPath }, run: core.run });
+ const code = `
+   const { terminals } = await tools.mcp__herdr__herdr_overview({ includeFinished: true });
+   const counts = { closed: 0, skipped: 0, unconfirmed: 0 };
+   for (const terminal of terminals) {
+     if (terminal.closeStatus !== "eligible") { counts.skipped++; continue; }
+     const result = await tools.mcp__herdr__herdr_agent_close({ terminal: terminal.terminal });
+     counts[result.outcome]++;
+   }
+   text("已关闭 " + counts.closed + " 个，跳过 " + counts.skipped + " 个。");
+ `;
+ const f = await fixture({ connectors: [herdr], script: messages => {
+  const last = messages.at(-1);
+  return last?.role === "toolResult" ? text(content(last)) : call("codemode", { code });
+ }});
+ try {
+  await send(f.app, "herdr-cleanup", "清理没在跑的 Herdr 终端");
+  await eventually(async () => (await f.app.ledger()).data.messages.some(message =>
+   message.author.kind === "bot" && message.threadId === "dm:xiaocai" && message.text.includes("已关闭 1 个，跳过 2 个。")),
+  "Herdr cleanup reply in the same chat");
+  assert.deepEqual([...core.terminals.keys()], ["t2", "t3"]);
+  assert.equal((await f.app.ledger()).data.works.length, 0);
+ } finally {
+  await f.cleanup();
+ }
+});
+
+test("Herdr executor takes work with a chosen agent and model, and its ready report moves the work to review", async () => {
+ const herdrCore = fakeHerdr();
+ const herdrDir = await mkdtemp(join(tmpdir(), "deepbot-herdr-runtime-"));
+ const agents = [{ id: "claude", name: "Claude Code", command: process.execPath, modelFlag: "--model" }, { id: "plain", command: process.execPath }];
+ const herdr = new HerdrConnector({ dataDir: herdrDir, config: { agents, controlExisting: false, hc: process.execPath, app: process.execPath }, run: herdrCore.run, observeMs: 0 });
+ const f = await fixture({ connectors: [herdr] });
+ try {
+  const ledger = await f.app.ledger();
+  assert.equal(ledger.data.connectors.find(c => c.id === "herdr")?.dispatch?.steer, true);
+  assert.deepEqual(f.app.mentionedAssignees(ledger, ["在 Herdr 里开 Codex 修一下"]), { named: "herdr", refused: [] });
+  await assert.rejects(f.app.createWork("xiaocai", { title: "x", goal: "x", criteria: ["x"], assignee: "herdr", herdrAgent: "plain", herdrModel: "gpt" }, "bad-model"), /未配置模型参数/);
+  await assert.rejects(f.app.createWork("xiaocai", { title: "x", goal: "x", criteria: ["x"], assignee: "self", herdrAgent: "claude" }, "not-herdr"), /只对 Herdr 生效/);
+  await f.app.createWork("xiaocai", { title: "修测试", goal: "修好测试", criteria: ["测试通过"], assignee: "herdr", herdrAgent: "claude", herdrModel: "opus" }, "herdr-work");
+  const work = (await f.app.ledger()).data.works.find(w => w.title === "修测试")!;
+  assert.deepEqual(work.herdrLaunch, { assignee: "herdr", agent: "claude", model: "opus" });
+  await eventually(async () => (await f.app.ledger()).data.assignments.find(a => a.workId === work.id)?.sessionRef, "Herdr agent attached");
+  const tab = herdrCore.calls.find(args => args[1] === "tab.new")!;
+  assert.deepEqual(JSON.parse(tab[2]!).argv, [process.execPath, "--model", "opus"]);
+  assert.match(herdrCore.sent[0]!.text, /目标：修好测试/);
+  const terminal = herdrCore.terminals.get("t9")!;
+  terminal.status = "working";
+  await eventually(async () => (await f.app.ledger()).data.works.find(w => w.id === work.id)?.phase === "running", "work runs");
+  terminal.status = "done";
+  terminal.turn = 1;
+  terminal.screen = "测试全部通过";
+  await eventually(async () => (await f.app.ledger()).data.works.find(w => w.id === work.id)?.phase === "review", "ready report moves the work to review");
+ } finally {
+  await f.cleanup();
+  await rm(herdrDir, { recursive: true, force: true });
+ }
+});
+
+test("Herdr dispatch keeps the Bot's chosen agent and model when the user names that agent, and rules carry Herdr defaults", async () => {
+ const herdrCore = fakeHerdr();
+ const herdrDir = await mkdtemp(join(tmpdir(), "deepbot-herdr-route-"));
+ const agents = [
+  { id: "codex", name: "Codex", command: process.execPath, args: ["--no-daemon"], modelFlag: "--model" },
+  { id: "claude", name: "Claude Code", command: process.execPath, modelFlag: "--model", models: ["opus"] },
+ ];
+ const herdr = new HerdrConnector({ dataDir: herdrDir, config: { agents, controlExisting: false, hc: process.execPath, app: process.execPath }, run: herdrCore.run, observeMs: 0 });
+ // A Codex ACP executor whose name the user's "使用codex" also matches.
+ const f = await fixture({ connectors: [new FixtureConnector("acp:codex", "Codex ACP"), herdr], debounceMs: 600_000 });
+ const source = async (key: string, text: string) => {
+  await send(f.app, key, text);
+  return (await f.app.ledger()).data.messages.find(m => m.requestId === key)!.id;
+ };
+ const assigneeOf = async (workId: string) => (await f.app.ledger()).data.assignments.find(a => a.workId === workId)?.assignee;
+ try {
+  // The 2026-12-01 incident: the Bot picked Herdr's Codex, but "使用codex" rerouted the work to Codex ACP and the Herdr options were rejected.
+  const incident = await source("incident", "开个任务，检查下当前项目情况，默认使用codex 的gpt-6.2-sol");
+  const work = await f.app.createWork("xiaocai", { title: "检查项目", goal: "检查项目", criteria: ["报告现状"], assignee: "herdr", herdrAgent: "codex", herdrModel: "gpt-6.2-sol", sourceMessageIds: [incident] }, "incident");
+  assert.deepEqual(work.herdrLaunch, { assignee: "herdr", agent: "codex", model: "gpt-6.2-sol" });
+  assert.equal(await assigneeOf(work.id), "herdr");
+  // Chat batches stay pending here, which holds dispatch back; the launch line is what the stored options resolve to.
+  assert.deepEqual(resolveLaunch(herdr.config(), work.herdrLaunch!.agent, work.herdrLaunch!.model).argv, [process.execPath, "--no-daemon", "--model", "gpt-6.2-sol"]);
+
+  // Herdr options alone pick Herdr.
+  const plain = await source("plain", "帮我看看 README");
+  const implied = await f.app.createWork("xiaocai", { title: "隐含", goal: "隐含", criteria: ["x"], herdrAgent: "claude", sourceMessageIds: [plain] }, "implied");
+  assert.equal(await assigneeOf(implied.id), "herdr");
+
+  // Naming the ACP outright still wins, and the error says where the work went and why.
+  const acp = await source("acp", "这次用 Codex ACP 做");
+  await assert.rejects(f.app.createWork("xiaocai", { title: "x", goal: "x", criteria: ["x"], assignee: "herdr", herdrAgent: "codex", sourceMessageIds: [acp] }, "acp-named"),
+   /实际派给 Codex ACP（用户原话点名了它）.*只对 Herdr 生效/);
+
+  // A "*" rule matches everything and supplies the default agent and model; explicit options still win.
+  await f.app.command({ type: "rule.upsert", requestId: "herdr-rule", rule: { id: "herdr-default", botId: "xiaocai", name: "默认交给 Herdr", match: { keywords: ["*"] }, assignee: "herdr", herdrAgent: "codex", herdrModel: "gpt-6.2-sol", askFirst: false, enabled: true, confirmed: true } });
+  const byRule = await f.app.createWork("xiaocai", { title: "按规矩", goal: "按规矩", criteria: ["x"], sourceMessageIds: [plain] }, "by-rule");
+  assert.equal(await assigneeOf(byRule.id), "herdr");
+  assert.deepEqual(byRule.herdrLaunch, { assignee: "herdr", agent: "codex", model: "gpt-6.2-sol" });
+  const overridden = await f.app.createWork("xiaocai", { title: "覆盖", goal: "覆盖", criteria: ["x"], herdrAgent: "claude", herdrModel: "opus", sourceMessageIds: [plain] }, "overridden");
+  assert.deepEqual(overridden.herdrLaunch, { assignee: "herdr", agent: "claude", model: "opus" });
+  // Moving a rule to another executor drops its Herdr options; a bad model for Herdr is refused.
+  await f.app.command({ type: "rule.upsert", requestId: "self-rule", rule: { id: "moved", botId: "xiaocai", name: "改派", match: { keywords: ["改派"] }, assignee: "self", herdrAgent: "codex", herdrModel: "gpt", askFirst: false, enabled: true, confirmed: true } });
+  const moved = (await f.app.ledger()).data.rules.find(r => r.id === "moved")!;
+  assert.equal(moved.herdrAgent ?? moved.herdrModel, undefined);
+  await assert.rejects(f.app.command({ type: "rule.upsert", requestId: "bad-rule", rule: { id: "bad", botId: "xiaocai", name: "坏规矩", match: { keywords: ["坏"] }, assignee: "herdr", herdrModel: "-x", askFirst: false, enabled: true, confirmed: true } }), /模型名无效/);
+
+  // Without options, the agent the user named is launched.
+  await f.app.command({ type: "rule.upsert", requestId: "herdr-rule-plain", rule: { id: "herdr-default", botId: "xiaocai", name: "默认交给 Herdr", match: { keywords: ["*"] }, assignee: "herdr", askFirst: false, enabled: true, confirmed: true } });
+  const claude = await source("claude", "用 Claude Code 修一下测试");
+  const inferred = await f.app.createWork("xiaocai", { title: "推断", goal: "推断", criteria: ["x"], sourceMessageIds: [claude] }, "inferred");
+  assert.deepEqual(inferred.herdrLaunch, { assignee: "herdr", agent: "claude" });
+ } finally {
+  await f.cleanup();
+  await rm(herdrDir, { recursive: true, force: true });
+ }
+});
+
+test("Herdr work_start sees a newly announced agent and relays a real launch refusal for an explicitly named unlisted ID", async () => {
+ const herdrDir = await mkdtemp(join(tmpdir(), "deepbot-herdr-discover-"));
+ const appHome = process.env.HERDR_APP_HOME;
+ process.env.HERDR_APP_HOME = herdrDir;
+ const core = fakeHerdr();
+ const attempted: string[][] = [];
+ const missing = "future-cli-not-installed";
+ const failure = `could not start ${missing}: No such file or directory`;
+ const herdr = new HerdrConnector({
+  dataDir: herdrDir, observeMs: 0,
+  run: async (bin, args, timeout) => {
+   if (args[0] === "run" && args.at(-1) === missing) {
+    attempted.push(args);
+    return { code: 4, stdout: "", stderr: JSON.stringify({ error: { kind: "spawn_failed", message: failure } }) };
+   }
+   return core.run(bin, args, timeout);
+  },
+ });
+ await writeFile(join(herdrDir, "connectors.json"), JSON.stringify({ herdr: { hc: process.execPath, app: process.execPath, agents: [] } }));
+ const dispatched = new Set<string>();
+ const f = await fixture({ connectors: [herdr], script: messages => {
+  const user = content(messages.findLast(message => message.role === "user"));
+  if (user.includes("派活结构化汇报") || dispatched.has(user)) return call("pass");
+  if (user.includes("Future Tool")) {
+   assert.match(activeStateSection(messages), /"id":"new-tool","name":"Future Tool"/);
+   dispatched.add(user);
+   return call("work_start", { title: "新智能体", goal: "运行验证", criteria: ["回传结果"], assignee: "herdr", reply: "已发起验证" });
+  }
+  if (user.includes(missing)) {
+   dispatched.add(user);
+   return call("work_start", { title: "点名启动", goal: "运行验证", criteria: ["回传结果"], herdrAgent: missing, reply: "已发起点名启动" });
+  }
+  return call("pass");
+ } });
+ try {
+  assert.deepEqual(f.app.herdrAgents(), []);
+  await writeFile(join(herdrDir, "shared.json"), JSON.stringify({ "new-menu.agents": { "": [
+   { key: "new-tool", name: "Future Tool", run: ["future-runner", "--interactive"], installed: true },
+  ] } }));
+  await send(f.app, "discover-future", "在 Herdr 里开 Future Tool 做验证");
+  await eventually(() => core.sent.length === 1, "menu agent receives the real work brief");
+  const tab = core.calls.find(args => args[1] === "tab.new")!;
+  assert.deepEqual(JSON.parse(tab[2]!).argv, ["future-runner", "--interactive"]);
+  await assert.rejects(f.app.createWork("xiaocai", {
+   title: "未点名", goal: "运行验证", criteria: ["回传结果"], herdrAgent: missing,
+  }, "not-named"), /用户明确点名/);
+  assert.equal(attempted.length, 0);
+
+  await send(f.app, "try-missing", `用 Herdr 的 ${missing} 做验证`);
+  const failedWork = async () => (await f.app.ledger()).data.works.find(work => work.title === "点名启动" && work.phase === "failed");
+  await eventually(failedWork, "Herdr's actual spawn result is stored on the work");
+  const failed = (await failedWork())!;
+  assert.deepEqual(failed.herdrLaunch, { assignee: "herdr", agent: missing });
+  assert.equal(attempted.length, 1);
+  assert.deepEqual(attempted[0]?.slice(-2), ["--", missing]);
+  const ledger = await f.app.ledger();
+  const assignment = ledger.data.assignments.find(assignment => assignment.workId === failed.id)!;
+  assert.ok((await f.app.detailReports([assignment.id])).some(report => report.text.includes(failure)));
+  assert.equal(core.sent.length, 1);
+ } finally {
+  await f.cleanup();
+  await rm(herdrDir, { recursive: true, force: true });
+  if (appHome === undefined) delete process.env.HERDR_APP_HOME;
+  else process.env.HERDR_APP_HOME = appHome;
+ }
 });

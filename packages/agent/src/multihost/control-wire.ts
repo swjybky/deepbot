@@ -1,13 +1,18 @@
 import type { BulkFrameHeader, ControlPacket, EncryptedEnvelope } from "./types.ts";
 
-export type EnvelopeHeader = Pick<EncryptedEnvelope, "v" | "envelopeId" | "accountId" | "fromHostId" | "toHostId" | "seq" | "purpose" | "sentAt">;
+export type EnvelopeHeader = Pick<EncryptedEnvelope, "v" | "envelopeId" | "accountId" | "fromHostId" | "toHostId" | "seq" | "purpose" | "sentAt" | "grantId">;
 const utf8 = new TextEncoder();
 
 export function envelopeAad(h: EnvelopeHeader) {
+  if (h.grantId) return utf8.encode(JSON.stringify([h.v, h.envelopeId, h.accountId, h.fromHostId, h.toHostId, h.seq, h.purpose, h.sentAt, h.grantId]));
   return utf8.encode(`v=${h.v}|id=${h.envelopeId}|acc=${h.accountId}|from=${h.fromHostId}|to=${h.toHostId}|seq=${h.seq}|purpose=${h.purpose}|ts=${h.sentAt}`);
 }
 export const envelopeKeyInfo = (purpose: string) => utf8.encode(`deepbot-e2ee-v1:${purpose}`);
 export const bulkPurpose = (h: Pick<BulkFrameHeader, "channel" | "streamId" | "chunkIndex">) => `bulk:${h.channel}:${h.streamId}:${h.chunkIndex}`;
+
+export function grantPeer(grantId: string, guestHostId?: string): string {
+  return guestHostId ? `share:${grantId}:${guestHostId}` : `share:${grantId}`;
+}
 
 const DEFAULT_MAX_CLOCK_SKEW_MS = 5 * 60_000;
 const REPLAY_TTL_MS = 10 * 60_000;
@@ -65,7 +70,17 @@ export function unbase64(value: string): Uint8Array<ArrayBuffer> {
 
 export function controlFrame(envelope: EncryptedEnvelope, requestId?: string): string {
   return JSON.stringify({ type: "relay", fromHostId: envelope.fromHostId, toHostId: envelope.toHostId,
-    ...(requestId ? { requestId } : {}), envelope });
+    ...(requestId ? { requestId } : {}), ...(envelope.grantId ? { grantId: envelope.grantId } : {}), envelope });
+}
+
+/** Skip constructing a whole encrypted frame for an attachment already too large for one frame. */
+export function chunkAttachmentPacket(packet: ControlPacket): boolean {
+  if (packet.kind === "dispatch.files.put") return typeof packet.data === "string" && packet.data.length >= CONTROL_FRAME_BYTES / 2;
+  if (packet.kind !== "command.fwd") return false;
+  const command = packet.command;
+  const size = (items: readonly { data: string }[] = []) => items.reduce((total, item) => total + item.data.length, 0);
+  if (command.type === "message.send-files") return size(command.files) + size(command.images) >= CONTROL_FRAME_BYTES / 2;
+  return command.type === "message.send-images" && size(command.images) >= CONTROL_FRAME_BYTES / 2;
 }
 
 export function* splitControl(packet: ControlPacket): Generator<Extract<ControlPacket, { kind: "control.chunk" }>> {

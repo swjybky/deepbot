@@ -15,13 +15,23 @@ import { allowedPath } from "../policy/gate.ts";
 import type { DeepBotApp } from "../runtime/app.ts";
 import { textOf } from "../runtime/conversation-values.ts";
 import { addMessage, copy, isCurrentAssignment, touchWork, type Ledger } from "../work/ledger.ts";
-import type { RouteRule, Routine, Work } from "../protocol.ts";
+import type { Bot, RouteRule, Routine, Work } from "../protocol.ts";
+import { defineSharedTool, type BridgeToolFactory } from "../runtime/bridge-mcp.ts";
 import { finishTurnReceipt, receiptOutput } from "./turn-receipt.ts";
 import { toolOutput as out } from "./tool-output.ts";
 import { errorMessage } from "../wire-values.ts";
 import { mcpAllowed } from "../connectors/managed-mcp.ts";
+import { ownerOnly } from "../multihost/share-access.ts";
 const bot = (app: DeepBotApp, api: { conversationId: string | number }) =>
   app.botForConversation(String(api.conversationId));
+async function ownerManagementBot(app: DeepBotApp, api: { conversationId: string | number }) {
+  const current = await bot(app, api);
+  const state = await app.ledgerSnapshot();
+  const sources = await Promise.all((state.activeSources?.[current.threadId] ?? []).map(id =>
+    state.data.messages.find(message => message.id === id) ?? app.findMessage(id, current.threadId)));
+  if (sources.some(message => message?.author.kind === "person" && message.author.id !== "me")) throw ownerOnly();
+  return current;
+}
 async function ownWork(app: DeepBotApp, api: { conversationId: string | number }, id: string) {
   const b = await bot(app, api);
   const l = await app.ledgerSnapshot();
@@ -30,8 +40,9 @@ async function ownWork(app: DeepBotApp, api: { conversationId: string | number }
   return w;
 }
 async function runTrigger(app: DeepBotApp, api: { conversationId: string | number }) {
-  const input = (await app.sessionLive(String(api.conversationId)))?.run?.inputs.at(-1);
-  const requestId = input === undefined ? undefined : (await app.sessionSubmissionStatus(String(input)))?.requestId;
+  const cliRequestId = app.activeCliRequestId(String(api.conversationId));
+  const input = cliRequestId !== undefined ? undefined : (await app.sessionLive(String(api.conversationId)))?.run?.inputs.at(-1);
+  const requestId = cliRequestId ?? (input === undefined ? undefined : (await app.sessionSubmissionStatus(String(input)))?.requestId);
   return {
     userMessageBatch: Boolean(requestId?.startsWith("batch:")),
     reportId: requestId?.startsWith("report:") ? requestId.slice("report:".length) : undefined,
@@ -97,6 +108,7 @@ async function workSendResult(
   const acked = userTriggered || Boolean(args.reply?.trim());
   return app.mutateState(async (l, tx) => {
     const w = l.data.works.find((w) => w.id === args.workId)!;
+    const sources = userTriggered ? l.activeSources?.[w.threadId] ?? [] : [];
     await requireCurrentReport(app, tx, l, w, reportId);
     const reopenAssignmentId = `assignment:reopen:${api.taskId}`;
     const existingReopen = l.data.assignments.find((a) => a.id === reopenAssignmentId);
@@ -106,6 +118,7 @@ async function workSendResult(
       const assigneeName = app.assigneeName(l, assignee);
       if (!existingReopen) {
         w.goal += `\n后续要求：${text}`;
+        if (sources.length) w.attachmentMessageIds = [...new Set([...(w.attachmentMessageIds ?? []), ...sources])];
         w.sourceMessageIds.push(
           ...(l.activeSources?.[w.threadId] ?? []).filter((id) => !w.sourceMessageIds.includes(id)),
         );
@@ -147,13 +160,16 @@ async function workSendResult(
     const effectId = `tool-send:${api.taskId}`;
     const alreadySent = assignment?.inputIds.includes(effectId) ?? false;
     const alreadyQueued = l.effects.some((e) => e.id === effectId);
-    if (!alreadySent && !alreadyQueued)
+    if (!alreadySent && !alreadyQueued) {
+      if (sources.length) w.attachmentMessageIds = [...new Set([...(w.attachmentMessageIds ?? []), ...sources])];
       l.effects.push({
         id: effectId,
         kind: "send",
         assignmentId: w.assignmentId,
         text,
+        ...(sources.length ? { attachmentMessageIds: [...sources] } : {}),
       });
+    }
     if (
       !alreadySent &&
       !l.data.attentions.some(
@@ -178,59 +194,38 @@ export async function executeWorkSend(...args: Parameters<typeof workSendResult>
   return textOf((await workSendResult(...args)).output);
 }
 
-export function createFrontExtension(app: DeepBotApp) {
-  return defineExtension({
-    name: "deepbot.front",
-    hooks: [
-      hook(GenerationTask, {
-        afterRun: async (run, api, context) => {
-          await finishTurnReceipt(app, run, api, context);
-          return undefined;
-        },
-        beforeRequest: async (_request, api) => {
-          await app.applyForegroundTurnLimit(api.conversationId, api.taskId);
-          return undefined;
-        },
-      }),
-    ],
-    sections: [
-      section("deepbot_state", async (input, context) => {
-        const l = await app.readLedger(input.read, context);
-        if (!l) return undefined;
-        const thread = l.data.threads.find(
-          (t) => t.conversationId === String(input.conversationId),
-        );
-        const b = l.data.bots.find((x) => x.threadId === thread?.id);
-        if (!b) return undefined;
-        return [
-          `essential 记忆：${JSON.stringify(l.data.memories.filter((m) => m.botId === b.id))}`,
-          `关联文件夹：${JSON.stringify(b.folders)}`,
-          `派活对象：${JSON.stringify([
-            { id: "self", name: "Bot 自己的后台分身", available: true },
-            ...l.data.connectors
-              .filter((c) => c.dispatch)
-              .map((c) => ({
-                id: c.id,
-                name: c.name,
-                available: c.available,
-                reason: c.reason,
-                ...(c.remoteT3 ? { remoteT3: true } : {}),
-              })),
-          ])}`,
-          `工具连接器（codemode 的 tools 里）：${JSON.stringify(
-            l.data.connectors
-              .filter((c) => c.tools !== undefined && mcpAllowed(c, b.id))
-              .map((c) => ({ id: c.id, name: c.name, tools: c.tools })),
-          )}`,
-          `已确认规矩：${JSON.stringify(
-            l.data.rules.filter(
-              (r) => r.botId === b.id && r.enabled && r.confirmed,
-            ),
-          )}`,
-        ].join("\n");
-      }),
-    ],
-    tools: [
+export function renderFrontDynamicState(app: DeepBotApp, l: Readonly<Ledger>, b: Readonly<Bot>): string {
+  return [
+    `essential 记忆：${JSON.stringify(l.data.memories.filter((m) => m.botId === b.id))}`,
+    `关联文件夹：${JSON.stringify(b.folders)}`,
+    `派活对象：${JSON.stringify([
+      { id: "self", name: "Bot 自己的后台分身", available: true },
+      ...l.data.connectors
+        .filter((c) => c.dispatch)
+        .map((c) => ({
+          id: c.id,
+          name: c.name,
+          available: c.available,
+          reason: c.reason,
+          ...(c.remoteT3 ? { remoteT3: true } : {}),
+          ...(c.herdr ? { herdrAgents: app.herdrAgents().filter(agent => agent.installed).map(({ id, name, models, defaultModel }) => ({ id, name, models, ...(defaultModel ? { defaultModel } : {}) })) } : {}),
+        })),
+    ])}`,
+    `工具连接器（codemode / connector_call 可调）：${JSON.stringify(
+      l.data.connectors
+        .filter((c) => c.tools !== undefined && mcpAllowed(c, b.id))
+        .map((c) => ({ id: c.id, name: c.name, tools: c.tools })),
+    )}`,
+    `已确认规矩：${JSON.stringify(
+      l.data.rules.filter(
+        (r) => r.botId === b.id && r.enabled && r.confirmed,
+      ),
+    )}`,
+  ].join("\n");
+}
+
+export function buildFrontToolSet(app: DeepBotApp) {
+  const shared = ((defineTool: typeof defineSharedTool) => [
       defineTool({
         name: "say",
         description: "立即发出一条消息；汇报某件事项时必须传对应 workId，系统会显示事项标题。普通回执不传。验收交付用 work_review，已发的消息无需在最终回答中重复",
@@ -320,6 +315,8 @@ export function createFrontExtension(app: DeepBotApp) {
             ),
           ),
           t3RequireApproval: opt(bool({ description: "仅在用户明确要求此事项的 T3 操作都由本人审批时设为 true" })),
+          herdrAgent: opt(str({ description: "交给 Herdr 时启动的智能体 ID。用派活对象的 herdrAgents 查 ID。用户明确点名的 ID 即使未列出也照填，由 Herdr 尝试启动并回报结果。填了 herdrAgent 或 herdrModel 可省略 assignee" })),
+          herdrModel: opt(str({ description: "交给 Herdr 时智能体使用的模型，用户指定模型时照原样填写（如 gpt-6.2-sol）；省略用规矩或智能体的默认模型。派给 Herdr 后 DeepBot 在后台跟踪终端、完成时取回结果，事项显示在动态里，你不需要另开跟进事项或在前台等待" })),
           folder: opt(str()),
           parentWorkId: opt(str()),
           sourceMessageIds: opt(arr(str())),
@@ -402,6 +399,7 @@ export function createFrontExtension(app: DeepBotApp) {
         }),
         replay: "safe",
         execute: async (args, api) => {
+          await ownerManagementBot(app, api);
           await ownWork(app, api, args.workId);
           const { reportId, userTriggered } = await runTrigger(app, api);
           const ackRequestId = `work-cancel-ack:${api.taskId}`;
@@ -458,6 +456,7 @@ export function createFrontExtension(app: DeepBotApp) {
         }),
         replay: "safe",
         execute: async (args, api) => {
+          await ownerManagementBot(app, api);
           const w = await ownWork(app, api, args.workId);
           const { reportId, userTriggered } = await runTrigger(app, api);
           const acked = userTriggered || Boolean(args.reply?.trim());
@@ -573,11 +572,13 @@ export function createFrontExtension(app: DeepBotApp) {
       }),
       defineTool({
         name: "route_propose",
-        description: "将用户提出的以后规矩复述为可确认卡片，用户确认后才生效",
+        description: "将用户提出的以后规矩复述为可确认卡片，用户确认后才生效。keywords 填 [\"*\"] 表示所有事项。用户说以后默认用 Herdr 的某个智能体或模型时，assignee 为 herdr 并填 herdrAgent、herdrModel，之后匹配的事项默认用它们启动",
         parameters: obj({
           name: str(),
           keywords: arr(str()),
           assignee: str(),
+          herdrAgent: opt(str({ description: "assignee 为 herdr 时默认启动的智能体 ID，优先取派活对象的 herdrAgents。用户明确点名的 ID 可照填" })),
+          herdrModel: opt(str({ description: "assignee 为 herdr 时默认模型，仅在用户指定时填写" })),
           askFirst: bool(),
           directory: opt(str()),
           category: opt(str()),
@@ -585,7 +586,7 @@ export function createFrontExtension(app: DeepBotApp) {
         }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await bot(app, api);
+          const b = await ownerManagementBot(app, api);
           await app.mutateState((l) => {
             const sourceMessageId = args.sourceMessageId ?? l.data.messages
               .findLast((m) => m.threadId === b.threadId && m.author.kind === "person")?.id;
@@ -599,6 +600,8 @@ export function createFrontExtension(app: DeepBotApp) {
                 ...(args.category ? { category: args.category } : {}),
               },
               assignee: args.assignee,
+              ...(args.herdrAgent?.trim() ? { herdrAgent: args.herdrAgent.trim() } : {}),
+              ...(args.herdrModel?.trim() ? { herdrModel: args.herdrModel.trim() } : {}),
               askFirst: args.askFirst,
               enabled: false,
               confirmed: false,
@@ -610,7 +613,7 @@ export function createFrontExtension(app: DeepBotApp) {
               botId: b.id,
               threadId: b.threadId,
               kind: "rule",
-              question: `确认新规矩：${r.name}\n匹配 ${args.keywords.join("、")} → ${app.assigneeName(l, r.assignee)}${r.askFirst ? "，每次先问你" : ""}`,
+              question: `确认新规矩：${r.name}\n匹配 ${args.keywords.some((k) => k.trim() === "*") ? "所有事项" : args.keywords.join("、")} → ${app.assigneeName(l, r.assignee)}${[r.herdrAgent, r.herdrModel].filter(Boolean).map((part) => ` · ${part}`).join("")}${r.askFirst ? "，每次先问你" : ""}`,
               options: ["确认", "取消"],
               rule: r,
             });
@@ -628,7 +631,7 @@ export function createFrontExtension(app: DeepBotApp) {
         parameters: obj({ path: str() }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await bot(app, api);
+          const b = await ownerManagementBot(app, api);
           const status = `已关联文件夹：${await app.setFolder(b.id, args.path, true)}`;
           return receiptOutput(status, status);
         },
@@ -639,7 +642,7 @@ export function createFrontExtension(app: DeepBotApp) {
         parameters: obj({ path: str() }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await bot(app, api);
+          const b = await ownerManagementBot(app, api);
           const status = `已解除文件夹关联：${await app.setFolder(b.id, args.path, false)}`;
           return receiptOutput(status, status);
         },
@@ -655,7 +658,7 @@ export function createFrontExtension(app: DeepBotApp) {
         }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await bot(app, api);
+          const b = await ownerManagementBot(app, api);
           if (!args.sourceMessageIds.length) {
             throw new Error("记忆必须引用当前会话的真实用户消息");
           }
@@ -682,7 +685,7 @@ export function createFrontExtension(app: DeepBotApp) {
         parameters: obj({ id: str() }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await bot(app, api);
+          const b = await ownerManagementBot(app, api);
           await app.mutateState(l => app.forgetMemory(l, args.id, b.id));
           return receiptOutput("记忆已删除", "已删除这条记忆。");
         },
@@ -692,7 +695,7 @@ export function createFrontExtension(app: DeepBotApp) {
         description: "列出当前 Bot 自己的例行（含 ID、名称、任务和调度状态），据此按条定位；同名且无法确定时先问用户",
         parameters: obj({}),
         execute: async (_args, api) => {
-          const b = await bot(app, api);
+          const b = await ownerManagementBot(app, api);
           const l = await app.ledgerSnapshot();
           return out(l.data.routines.filter(r => r.botId === b.id));
         },
@@ -704,7 +707,7 @@ export function createFrontExtension(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           if (!(await runTrigger(app, api)).userMessageBatch) throw new Error("只能响应用户消息请求删除例行");
-          const b = await bot(app, api);
+          const b = await ownerManagementBot(app, api);
           await app.mutateState(l => {
             const idempotencyKey = `routine-delete:${api.taskId}`;
             if (l.data.attentions.some(a => a.id === idempotencyKey)) return;
@@ -748,7 +751,7 @@ export function createFrontExtension(app: DeepBotApp) {
         }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await bot(app, api);
+          const b = await ownerManagementBot(app, api);
           const r: Routine = {
             id: args.id ?? `routine:${api.taskId}`,
             botId: b.id,
@@ -811,6 +814,7 @@ export function createFrontExtension(app: DeepBotApp) {
                     author: m.author.kind,
                     createdAt: new Date(m.createdAt).toISOString(),
                     text: m.text.slice(0, 600),
+                    ...(m.files?.length ? { savedFiles: m.files.map(file => file.name) } : {}),
                     ...(m.workId ? { workId: m.workId } : {}),
                     ...(m.replyTo ? { replyTo: m.replyTo } : {}),
                   }));
@@ -872,11 +876,45 @@ export function createFrontExtension(app: DeepBotApp) {
             now: Date.now(),
           }),
       }),
-    ].map((tool) => ({ ...tool, executionMode: "sequential" as const })),
+    ])(defineSharedTool);
+  const extension = defineExtension({
+    name: "deepbot.front",
+    hooks: [
+      hook(GenerationTask, {
+        afterRun: async (run, api, context) => {
+          await finishTurnReceipt(app, run, api, context);
+          return undefined;
+        },
+        beforeRequest: async (_request, api) => {
+          await app.applyForegroundTurnLimit(api.conversationId, api.taskId);
+          return undefined;
+        },
+      }),
+    ],
+    sections: [
+      section("deepbot_state", async (input, context) => {
+        const l = await app.readLedger(input.read, context);
+        if (!l) return undefined;
+        const thread = l.data.threads.find(
+          (t) => t.conversationId === String(input.conversationId),
+        );
+        const b = l.data.bots.find((x) => x.threadId === thread?.id);
+        if (!b) return undefined;
+        return renderFrontDynamicState(app, l, b);
+      }),
+    ],
+    tools: shared.map((tool) => ({ ...tool.piTool, executionMode: "sequential" as const })),
   });
+  return {
+    extension,
+    bridgeFactories: shared.map((tool) => tool.toBridge) as BridgeToolFactory[],
+  };
 }
-export function createWorkerExtension(app: DeepBotApp) {
-  async function assignment(api: Pick<ToolExecutionApi, "conversationId">) {
+export function createFrontExtension(app: DeepBotApp) {
+  return buildFrontToolSet(app).extension;
+}
+export function buildWorkerToolSet(app: DeepBotApp) {
+  async function assignment(api: { conversationId: string | number }) {
     const l = await app.ledgerSnapshot();
     const a = l.data.assignments.find(
       (a) =>
@@ -886,28 +924,7 @@ export function createWorkerExtension(app: DeepBotApp) {
     if (!a) throw new Error("派工已结束");
     return a;
   }
-  return defineExtension({
-    name: "deepbot.worker",
-    hooks: [
-      hook(ToolTask, {
-        beforeTool: async (call, api) => {
-          try {
-            await assignment(api);
-            if (call.name !== "write" && call.name !== "edit") return undefined;
-            const rawPath = typeof call.arguments?.path === "string" ? call.arguments.path : "";
-            const wctx = await app.workingContext(String(api.conversationId));
-            const safePath = await allowedPath(
-              { ...wctx, roots: [...wctx.roots, app.tmpFolder()] },
-              rawPath,
-            );
-            return { arguments: { ...call.arguments, path: safePath } };
-          } catch (error) {
-            return { block: errorMessage(error) };
-          }
-        },
-      }),
-    ],
-    tools: [
+  const shared = ((defineTool: typeof defineSharedTool) => [
       defineTool({
         name: "report_progress",
         description: "更新事项进度，不向用户刷消息",
@@ -981,6 +998,30 @@ export function createWorkerExtension(app: DeepBotApp) {
           return { ...out("等待答复"), control: { terminate: true } };
         },
       }),
+  ])(defineSharedTool);
+  const extension = defineExtension({
+    name: "deepbot.worker",
+    hooks: [
+      hook(ToolTask, {
+        beforeTool: async (call, api) => {
+          try {
+            await assignment(api);
+            if (call.name !== "write" && call.name !== "edit") return undefined;
+            const rawPath = typeof call.arguments?.path === "string" ? call.arguments.path : "";
+            const wctx = await app.workingContext(String(api.conversationId));
+            const safePath = await allowedPath(
+              { ...wctx, roots: [...wctx.roots, app.tmpFolder()] },
+              rawPath,
+            );
+            return { arguments: { ...call.arguments, path: safePath } };
+          } catch (error) {
+            return { block: errorMessage(error) };
+          }
+        },
+      }),
+    ],
+    tools: [
+      ...shared.map(item => item.piTool),
       defineTool({
         name: "handoff",
         description:
@@ -1073,4 +1114,11 @@ export function createWorkerExtension(app: DeepBotApp) {
       }),
     ],
   });
+  return {
+    extension,
+    bridgeFactories: shared.map(item => item.toBridge) as BridgeToolFactory[],
+  };
+}
+export function createWorkerExtension(app: DeepBotApp) {
+  return buildWorkerToolSet(app).extension;
 }

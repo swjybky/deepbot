@@ -1,9 +1,11 @@
 import { host } from "nsh";
-import type { AccountCredentials, HostIdentity } from "../../../packages/agent/src/multihost/types.ts";
+import type { AccountCredentials, DirectoryEntry, HostIdentity } from "../../../packages/agent/src/multihost/types.ts";
 import { validateCoordinatorUrl } from "../../../packages/agent/src/multihost/device-session.ts";
+import { arrayOf, recordOf, shape, string } from "../../../packages/agent/src/wire-values.ts";
 import { deviceIdentity } from "./crypto.ts";
-import type { DraftImage } from "./attachments.ts";
+import type { DraftFile, DraftImage } from "./attachments.ts";
 import type { ReplyDraft } from "./messages.ts";
+import type { WorkSeen } from "./work-overview.ts";
 
 export type Mutation =
   | { method: "create"; name: string }
@@ -14,12 +16,16 @@ export type Mutation =
       threadId?: string;
       text: string;
       images?: DraftImage[];
+      files?: DraftFile[];
       replyTo?: string;
       replyText?: string;
       workId?: string;
     };
 export type Outbox = { scope: string; hostId: string; requestId: string; call: Mutation };
 export type Hint = { url: string; email: string };
+export type HomePreview = Pick<DirectoryEntry, "id" | "threadId" | "name" | "shape" | "color" | "pinned" | "migratable"> & {
+  hostId: string; epoch: number; summary: string; time: number; pinnedAt: number;
+};
 type OldAccount = Hint & { accountId: string; phoneId: string };
 type OldOutbox = { phoneId: string; hostId: string; call: Mutation & { id: string } };
 
@@ -30,19 +36,45 @@ const identityKey = (hint: Hint) => JSON.stringify([hint.url, hint.email.trim().
 let writes = Promise.resolve();
 const queueWrite = (write: () => Promise<void>) => (writes = writes.catch(() => {}).then(write));
 
-export async function readDraft(key: string) {
+export async function readHomeDirectory(s: string) {
   await writes.catch(() => {});
-  const [text, images, reply] = await Promise.all([
-    read<string>("draft.text:" + key),
-    read<DraftImage[]>("draft.images:" + key),
-    read<ReplyDraft>("draft.reply:" + key),
-  ]);
-  return { text: text ?? "", images: images ?? [], reply: reply ?? null };
+  const home = await read<{ scope: string; bots: HomePreview[] }>("home");
+  return home?.scope === s && Array.isArray(home.bots) ? home.bots : [];
 }
 
-export function writeDraft(key: string, part: "text" | "images" | "reply", value: string | DraftImage[] | ReplyDraft | null) {
+export function saveHomeDirectory(s: string, bots: HomePreview[]) {
+  return queueWrite(async () => { await save("home", bots.length ? { scope: s, bots } : null); });
+}
+
+const workSeenShape = recordOf(shape({ hostId: string, seen: arrayOf(string) }, { leasedBotId: string }));
+export async function readWorkSeen(s: string): Promise<WorkSeen> {
+  await writes.catch(() => {});
+  const value = await read<unknown>("work.seen:" + s);
+  return workSeenShape(value) ? value : {};
+}
+
+export function saveWorkSeen(s: string, value: WorkSeen) {
+  return queueWrite(async () => { await save("work.seen:" + s, value); });
+}
+
+export async function readDraft(key: string) {
+  await writes.catch(() => {});
+  const [text, images, files, reply] = await Promise.all([
+    read<string>("draft.text:" + key),
+    read<DraftImage[]>("draft.images:" + key),
+    read<DraftFile[]>("draft.files:" + key),
+    read<ReplyDraft>("draft.reply:" + key),
+  ]);
+  return { text: text ?? "", images: images ?? [], files: files ?? [], reply: reply ?? null };
+}
+
+export function writeDraft(key: string, part: "text" | "images" | "files" | "reply", value: string | DraftImage[] | DraftFile[] | ReplyDraft | null) {
   const empty = value === null || (typeof value === "string" && !value.length) || (Array.isArray(value) && !value.length);
   return queueWrite(async () => { await save("draft." + part + ":" + key, empty ? null : value); });
+}
+
+export async function clearDraft(key: string) {
+  await Promise.all([writeDraft(key, "text", null), writeDraft(key, "images", null), writeDraft(key, "files", null), writeDraft(key, "reply", null)]);
 }
 
 export async function identityFor(hint: Hint, create: boolean): Promise<HostIdentity> {
@@ -65,6 +97,14 @@ export function storePending(s: string, item: Outbox | null) {
   return queueWrite(async () => {
     const remaining = (await read<Outbox[]>("outbox") ?? []).filter(x => x.scope !== s);
     await save("outbox", item ? [...remaining, item] : remaining);
+  });
+}
+
+export function clearPendingForHost(s: string, hostId: string) {
+  return queueWrite(async () => {
+    const items = await read<Outbox[]>("outbox") ?? [];
+    const remaining = items.filter(x => x.scope !== s || x.hostId !== hostId);
+    if (remaining.length !== items.length) await save("outbox", remaining);
   });
 }
 

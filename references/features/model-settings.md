@@ -24,7 +24,7 @@
 | 列表 | [ModelSettings.tsx](../../apps/desktop/ui/features/settings/sections/ModelSettings.tsx)：分组、卡片按钮、删除前的保护提示，以及系统确认框 `AlertDialog` |
 | 编辑器 | [ModelEditor.tsx](../../apps/desktop/ui/features/settings/models/ModelEditor.tsx)：`model-name`、`model-provider`、`model-id`、`model-api`、`model-url`、`model-key`、`model-fetch`、`model-test`、`model-save`、`model-advanced`、`model-provider-id`、`model-env`、`model-remote`、`model-manual` |
 | 后端接口 | 写入：`model.upsert`、`model.add-many`、`model.default`、`model.delete`。只查询、不写入：`model.list`、`model.test`，返回 `model.result`。见 [protocol.ts](../../packages/agent/src/protocol.ts) |
-| 后端处理 | [runtime/app.ts](../../packages/agent/src/runtime/app.ts) 中的 `case "model.upsert"` 一组，以及处理 `model.list` 和 `model.test` 的分支，交给 [model-config.ts](../../packages/agent/src/runtime/model-config.ts) 的 `apply()` 和 `inspect()`。模型的实际调用在 [models.ts](../../packages/agent/src/runtime/models.ts) |
+| 后端处理 | [runtime/app.ts](../../packages/agent/src/runtime/app.ts) 中的 `case "model.upsert"` 一组，以及处理 `model.list` 和 `model.test` 的分支，交给 [model-config.ts](../../packages/agent/src/runtime/model-config.ts) 的 `apply()` 和 `inspect()`。API 模型的实际调用在 [models.ts](../../packages/agent/src/runtime/models.ts)；本机反重力订阅（`api: "antigravity-cli"`）由 [agy-cli.ts](../../packages/agent/src/runtime/agy-cli.ts)、[agy-runtime.ts](../../packages/agent/src/runtime/agy-runtime.ts) 与本机回环 [bridge-mcp.ts](../../packages/agent/src/runtime/bridge-mcp.ts) 驱动 |
 | 数据 | 不在 SQLite 里。配置存放在 `<数据根>/models.json`（`version`、`configs`、`defaultId`、`requests`），文件权限为 0600，原子替换写入。账本只保存 `data.modelConfigs` 和 `defaultModelConfigId` 这两份公开视图 |
 | 快照字段 | `snapshot.modelConfigs[]`：`id`、`name`、`provider`、`model`、`api`、`baseUrl`、`apiKeyEnv`、`useCodexAuth`、`hasApiKey`、可选的 `inputMode`。密钥本身不会出现在快照里。另有 `snapshot.defaultModelConfigId` |
 
@@ -36,6 +36,13 @@ R=$(pnpm --silent verify env start | node -pe 'JSON.parse(require("fs").readFile
 # 界面：打开设置 → 模型 → 展开 openai → 编辑 default → 改名「验证模型」→ 保存
 pnpm --silent verify ui run model-settings --run "$R"
 pnpm --silent verify ui run model-settings --target native --run "$R"   # 结束时读原生数据里的 models.json 核对
+
+# 原生界面：添加「反重力 · 本机登录」配置并核对本机登录卡片
+pnpm --silent verify ui run model-antigravity --target native --run "$R"
+
+# 只走后端：写入反重力订阅模型配置（无需 baseUrl 与 apiKey）
+printf '%s' '{"config":{"id":"antigravity-sub","name":"反重力订阅","provider":"antigravity","api":"antigravity-cli","baseUrl":"","model":"gemini-4-carbon-high","apiKeyEnv":"","useCodexAuth":false}}' |
+  pnpm --silent verify api call model.upsert --run "$R"
 
 # 读回
 pnpm --silent verify api snapshot --run "$R" | node -pe '
@@ -65,6 +72,7 @@ pnpm --silent verify env stop --run "$R"   # 用完停止实例。不再需要�
 - **`model.list` 和 `model.test` 不写入任何数据**，但会占用一个 `requestId`。同一个 `requestId` 用不同内容重发时，返回「requestId 已被其他内容使用」。CLI 每次都会生成新的 `requestId`。
 - **切换提供方会重新解析密钥**。同一提供方下密钥留空，表示保留原来的密钥。实例里没有真实密钥和外网，所以「拉取」和真实提供方的连接测试都没有验证过。
 - **改默认模型不会改已有 Bot 的模型**。已有 Bot 仍用它原来的 `modelConfigId`，只有新建的 Bot 才会用新的默认值。
-- **图片能力按配置解析**。`inputMode` 可取 `auto`、`text` 或 `image`，旧配置缺少该字段时按自动识别处理。自动识别匹配 Pi 目录中的模型 ID，兼容服务可沿用已知的上游 ID。私有别名由用户声明。手动选择优先于目录。批量添加时显式选择的能力用于本次所选模型。
+- **本机反重力订阅（`antigravity-cli`）**：在提供方选择「反重力 · 本机登录」会预填 `api: "antigravity-cli"` 与模型 `default`，并隐藏 API 地址和 API Key 输入框。「拉取」调用本机 `agy models` 读取订阅可用模型列表；「测试连接」通过 `agy acp` 校验本机安装与登录状态。选中该配置的 Bot 在前台对话（运行于 `<bot.workspace>`，自动加载目录内 `AGENTS.md`）与后台 `self`（运行于事项目录 `work.cwd`）共用同一份反重力模型配置，并仅挂载本机回环 `deepbot` Bridge MCP 与宿主交互；已有 API 模型配置仍走原有 `pi-durable` 引擎。反重力集成与回归覆盖 [antigravity.test.ts](../../packages/agent/test/antigravity.test.ts)。
+- **图片能力按配置解析**。`inputMode` 可取 `auto`、`text` 或 `image`，旧配置缺少该字段时按自动识别处理。自动识别匹配 Pi 目录中的模型 ID，`antigravity-cli` 默认识别为支持图片，兼容服务可沿用已知的上游 ID。私有别名由用户声明。手动选择优先于目录。批量添加时显式选择的能力用于本次所选模型。
 - **视觉上**：编辑器是两列表单，放在卡片下方；展开的分组里每张卡片各占一行。曾经出现过两张卡片横排、被裁切的问题。改列表时至少用两份配置核对。见[弹窗](../../design/components/dialog.md)、[输入](../../design/components/input.md)、[token](../../design/tokens.md)。
 - 手填模型 ID 时检查能否连续输入，曾有输入框提前失焦的问题。

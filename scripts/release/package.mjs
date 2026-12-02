@@ -8,17 +8,26 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { sourceFingerprint } from "../../tools/control/isolation.mjs";
 import { artifactName, capture, json, releaseVersion, run, sha256 } from "./common.mjs";
 import { nativeTarget, nodeVersion, nshVersion, unpackNode } from "./toolchain.mjs";
 
 const version = releaseVersion(process.argv[2]);
 const deploy = resolve(process.argv[3] || "dist/release-agent");
 const output = resolve(process.argv[4] || "dist/release");
+const mode = process.argv[5];
+assert(mode === undefined || (mode === "--local" && process.argv.length === 6), "Expected --local after the output directory");
 const commit = capture("git", ["rev-parse", "HEAD"]);
 assert(!process.env.BUILD_COMMIT || commit === process.env.BUILD_COMMIT, "Unexpected source commit");
-assert.equal(capture("git", ["status", "--porcelain"]), "", "Build requires a clean Git checkout");
+const local = mode === "--local";
+if (local) {
+  assert(!process.env.BUILD_COMMIT && !process.env.CI, "--local is for local builds only");
+} else {
+  assert.equal(capture("git", ["status", "--porcelain"]), "", "Build requires a clean Git checkout");
+}
 run(process.execPath, ["scripts/check-source-copies.mjs"]);
 run(process.execPath, ["scripts/check-source-copies.mjs", "--patches", "--strict-release"]);
+const sourceVersion = local ? sourceFingerprint() : undefined;
 assert(nativeTarget, `Unsupported build host ${process.platform}/${process.arch}`);
 assert(!existsSync(output), `Output already exists: ${output}`);
 assert.equal(json(join(deploy, "package.json")).name, "@deepbot/agent");
@@ -41,13 +50,15 @@ const windows = target === "windows";
 const mac = target === "macos";
 const nodeName = windows ? "node.exe" : "node";
 const exeName = windows ? "DeepBot.exe" : "DeepBot";
-console.log(`Building ${name} from ${commit}. Build and smoke logs: ${work}`);
+const sourceLabel = local ? `working tree at ${commit} (${sourceVersion})` : commit;
+console.log(`Building ${name} from ${sourceLabel}. Build and smoke logs: ${work}`);
 // macOS gets its own icon on the rounded-square grid; other targets use nsh.json's `icon`.
 const icon = mac ? ["--icon", "apps/desktop/assets/deepbot-macos.png"] : [];
 run("nsh", ["package", "apps/desktop", "--target", target, "--app-version", version, ...icon, "-o", native]);
 
 const app = join(native, mac ? "DeepBot.app" : "DeepBot");
-const build = { version, commit, target: nativeTarget, nsh, node: nodeVersion };
+const build = { version, commit, target: nativeTarget, nsh, node: nodeVersion,
+  ...(local ? { source: "working-tree", sourceVersion } : {}) };
 
 function layout(app) {
   const resources = mac ? join(app, "Contents", "Resources") : app;
@@ -201,6 +212,7 @@ try {
 }
 checks.push("Installed native executable starts its Agent with bundled Node and isolated data");
 
+if (local) assert.equal(sourceFingerprint(), sourceVersion, "Working tree changed during packaging");
 mkdirSync(output, { recursive: true });
 copyFileSync(artifact, join(output, name));
 const result = { ...build, name, checks, sha256: await sha256(artifact) };

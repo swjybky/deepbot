@@ -16,6 +16,7 @@
 3. **加记忆**：在「希望 Bot 长期记住的事实」输入框（`id:memory-input`）输入，点「+」（`id:memory-add`）或按回车。新记忆出现在列表里，无障碍名为「预览记忆 <内容>」。
 4. **看、改、删记忆**：点一条记忆，弹出「长期记忆」预览弹窗（`id:library-preview`，`modal = "libraryPreview"`），底部有「删除」（`id:memory-delete-<id>`）和「编辑」两个按钮。点「编辑」后可以改文字，再点「保存」。
 5. **看产物**：「保存的资料」下的卡片点开后，文本直接显示，图片显示预览，文件按引用打开同一只读查看器。文件有说明时保留说明与实际文件两者；非文件的网页资料仍可点「打开链接」。
+6. **图片全屏**：桌面图片预览里点缩放按钮旁的「全屏」，图片查看器随系统窗口占满当前显示器。再次点「退出全屏」或按 Esc 返回原预览，保留缩放比例。
 
 ## 3. 前后端对应
 
@@ -60,7 +61,8 @@ pnpm --silent verify env stop --run "$R"   # 用完停止实例。不再需要�
 - **记忆必须属于存在的 Bot**，文字不能为空，否则返回「记忆无效」。删除不存在的 id 会返回「记忆不存在」。
 - **同一实例上重跑浏览器场景会多出一条同名记忆**。所以场景用 `label:预览记忆 我每周五写周报 >> nth=0` 来点第一条。不加 `>> nth=0` 的话，第二次运行会报「matches 2 pressable views」。读回时要按 id 区分。
 - **新记忆的 id 是随机的**（`memory-desktop-…`），场景里要用 `label:预览记忆 <内容>` 定位。
-- 桌面文件与媒体预览（`FileViewer` `fill` 模式下）铺满可用弹窗正文区：图片与视频按原比例在预览区水平与垂直居中显示，图片可缩放、拖动平移和复位；图片操作（缩小、放大、复位）和视频播放/暂停改用 `outline` 圆形纯图标按钮并保留可访问名称，MP4/H.264 ≤64 MiB 完整接收并核验后才能播放和拖动进度。UTF-8 文本最多 256 KiB，截断时只展示原文；完整 Markdown 默认排版，可切原文并复制，并按原位渲染内嵌图片：相对 Markdown 文件路径、合法绝对路径（含 `file://`）经 `preview.resolve`（`source.kind = "markdownImage"`）由归属端复核父文档及当前目录权限后并发受限流式交付，网页图片地址直接加载，不支持或无权限协议原地提示错误而不阻塞其余内容与文字阅读；关闭、切回原文或失效时释放租约，重开不复用旧授权。见[协议与原生实测](../../reports/file-preview-v1/report.md)。
+- 桌面文件与媒体预览（`FileViewer` `fill` 模式下）铺满可用弹窗正文区：图片与视频按原比例在预览区水平与垂直居中显示，图片可缩放、拖动平移和复位；图片操作（缩小、放大、复位）和视频播放/暂停改用 `outline` 圆形纯图标按钮并保留可访问名称，视频 ≤64 MiB，完整接收并核验后才能播放和拖动进度。UTF-8 文本最多 256 KiB，截断时只展示原文；完整 Markdown 默认排版，可切原文并复制，并按原位渲染内嵌图片：相对 Markdown 文件路径、合法绝对路径（含 `file://`）经 `preview.resolve`（`source.kind = "markdownImage"`）由归属端复核父文档及当前目录权限后并发受限流式交付，网页图片地址直接加载，不支持或无权限协议原地提示错误而不阻塞其余内容与文字阅读；关闭、切回原文或失效时释放租约，重开不复用旧授权。见[协议与原生实测](../../reports/file-preview-v1/report.md)。
+- Linux 原生桌面通过 `ref.videoProfile = "linux"` 请求扩展的 MP4 和 WebM 支持。归属机读 MP4 的轨道和数据引用，继续拒绝外部引用及加密轨道。WebM 按 EBML 的 `DocType` 识别，本端使用 `.webm` 私有缓存。实际播放取决于 GTK/GStreamer 的解码器及媒体是否可定位。省略该字段时按原有 MP4/H.264 兼容范围处理，旧归属机也沿用旧范围。重连后重新打开预览会重新请求当前格式支持，无需迁移数据。
 - 隔离浏览器和原生场景都由归属端按引用读文件；浏览器的 `/command` 接受请求不等于读成功。用同一 requestId 的 `preview.ready` 或 `error` 核对结果，`preview.progress` 不是完成。关闭时发 `preview.release`（readId 是 resolve 的 requestId），其 ack 对应 release 自己的 requestId。
 - 兼容接口 `artifact.preview` 接收 `artifactId`，返回 `artifact.previewed`。图片、长文本和文件读取失败的界面回归通过 `check run --scope ui` 执行。 [library-preview.test.tsx](../../apps/desktop/tests/library-preview.test.tsx)
 - 文件产物必须在 Bot 当前允许的目录内。关联目录移除或关闭文件权限后，后端会在下一次预览、打开或验收时重新检查。

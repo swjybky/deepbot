@@ -28,25 +28,27 @@ test("connection tiles pair in order, with an add card after the executors and a
   width: 1280, height: 800, platform: "linux", host: { params: { executorPage: true, emptyMcp: true } },
  });
  await app.waitFor("id:executor-grid-row-0 >> id:connector-t3code");
- expect(app.shows("id:executor-grid-row-0 >> id:connector-self")).toBe(true);
- expect(app.shows("id:executor-grid-row-1 >> id:connector-acp:codex")).toBe(true);
- expect(app.shows("id:executor-grid-row-1 >> id:executor-add")).toBe(true);
+ expect(app.shows("id:executor-grid-row-0 >> id:connector-herdr")).toBe(true);
+ expect(app.shows("id:executor-grid-row-1 >> id:executor-add >> text:远端 T3 Code")).toBe(true);
+ expect(app.shows("id:executor-grid >> id:connector-self")).toBe(false);
+ expect(app.shows("id:connector-acp:codex")).toBe(false);
  expect(app.shows("id:mcp-grid-row-0 >> id:mcp-add >> text:暂无连接器")).toBe(true);
  expect(app.shows("id:mcp-grid-row-0 >> id:mcp-grid-placeholder")).toBe(true);
 
  await app.press("id:self-configure");
- expect(app.shows("id:executor-grid-row-0 >> id:executor-thinking")).toBe(true);
- expect(app.shows("id:executor-grid-row-0 >> id:executor-grid-placeholder")).toBe(false);
- expect(app.shows("id:executor-grid-row-1 >> id:connector-t3code")).toBe(true);
- expect(app.shows("id:executor-grid-row-1 >> id:connector-acp:codex")).toBe(true);
+ expect(app.shows("id:connector-self >> id:executor-thinking")).toBe(true);
+ expect(app.shows("id:executor-grid-row-0 >> id:connector-t3code")).toBe(true);
+ expect(app.shows("id:executor-grid-row-0 >> id:connector-herdr")).toBe(true);
  await app.press("id:self-configure");
 
  await app.press("id:t3-configure");
- expect(app.shows("id:executor-grid-row-1 >> id:t3-token-editor")).toBe(true);
- expect(app.shows("id:executor-grid-row-1 >> id:executor-grid-placeholder")).toBe(false);
- expect(app.shows("id:executor-grid-row-2 >> id:connector-acp:codex")).toBe(true);
+ expect(app.shows("id:executor-grid-row-0 >> id:t3-token-editor")).toBe(true);
+ expect(app.shows("id:executor-grid-row-0 >> id:executor-grid-placeholder")).toBe(false);
+ expect(app.shows("id:executor-grid-row-1 >> id:connector-herdr")).toBe(true);
  expect(app.shows("id:t3-mode-status")).toBe(false);
  await app.type("id:t3-token", "test-draft");
+ await app.host.send("refresh-snapshot", true);
+ expect(app.value("id:t3-token")).toBe("test-draft");
  await app.press("id:self-configure");
  expect(app.value("id:t3-token")).toBe("test-draft");
  await app.press("label:关闭设置");
@@ -63,6 +65,42 @@ test("connection tiles pair in order, with an add card after the executors and a
  await app.waitFor("id:mcp-editor");
  await app.press("id:mcp-cancel");
  expect(app.shows("id:mcp-add >> text:暂无连接器")).toBe(true);
+});
+
+test("connection cards confirm deletion of custom executors and MCP connectors", async () => {
+ const app = await open("../FixtureApp.tsx", {
+  width: 1280, height: 800, platform: "linux", host: { params: { executorPage: true, t3RemoteConnector: true, customAcpConnector: true } },
+ });
+ const executor = "id:connection-delete-t3-remote-test";
+ const mcp = "id:connection-delete-github";
+ const acp = "id:connection-delete-acp:hermes";
+ await app.waitFor(executor);
+ expect(app.shows("id:executor-grid >> id:connector-acp:hermes")).toBe(false);
+ expect(app.shows("id:mcp-grid >> id:connector-acp:hermes")).toBe(true);
+ expect(app.shows("id:connector-acp:codex")).toBe(false);
+ for (const id of ["self", "t3code", "herdr"]) {
+  expect(app.shows(`id:connector-${id}`)).toBe(true);
+  expect(app.shows(`id:connection-delete-${id}`)).toBe(false);
+ }
+ const deletes = () => JSON.parse(app.storage().commands ?? "[]").filter((cmd: { type: string }) => cmd.type === "connector.delete");
+ app.onDialog(() => "取消");
+ await app.press(executor);
+ expect(app.dialogs()[0]).toMatchObject({ title: "删除执行器" });
+ expect(deletes()).toHaveLength(0);
+ await app.host.send("refresh-snapshot", true);
+ app.onDialog(() => "删除");
+ await app.press(executor);
+ await app.waitFor(executor, { state: "gone" });
+ await app.press(mcp);
+ await app.waitFor(mcp, { state: "gone" });
+ expect(app.dialogs().at(-1)).toMatchObject({ title: "删除连接器" });
+ await app.press(acp);
+ await app.waitFor(acp, { state: "gone" });
+ expect(deletes()).toMatchObject([
+  { connectorId: "t3-remote-test", kind: "executor" }, { connectorId: "github", kind: "mcp" },
+  { connectorId: "acp:hermes", kind: "executor" },
+ ]);
+ await app.waitFor("id:mcp-add >> text:暂无连接器");
 });
 
 test("work detail renders self two-line live progress summary", async () => {

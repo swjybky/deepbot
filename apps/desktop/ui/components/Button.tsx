@@ -1,6 +1,8 @@
-import { Text } from "nsh";
+import { Text, token } from "nsh";
 import { Pressable } from "./Pressable";
+import { Icon } from "./Icon";
 import { botFill } from "../theme/avatar";
+import type { IconName } from "../theme/icons";
 
 export type ButtonVariant = "secondary" | "primary" | "ghost";
 export type ButtonSize = "sm" | "md";
@@ -17,6 +19,7 @@ export interface ButtonProps {
   color?: string;
   testID?: string | undefined;
   accessibilityLabel?: string;
+  icon?: IconName;
 }
 
 const base = "group flex-row items-center justify-center rounded-full disabled:opacity-50";
@@ -49,9 +52,10 @@ export function Button(props: ButtonProps) {
       disabled={props.disabled}
       testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
-      class={`${base} ${sizes[size()]} ${variants[variant()]}`}
+      class={`${base} ${sizes[size()]} ${variants[variant()]} ${props.icon ? "gap-1.5" : ""}`}
       style={variant() === "primary" ? { paddingHorizontal: 18, ...(filled() ? { backgroundColor: botFill(props.color!) } : {}) } : undefined}
     >
+      <If when={!!props.icon}><Icon name={props.icon!} size={14} color={token(variant() === "primary" ? "primary-foreground" : "foreground")} /></If>
       <Text class={`${size() === "sm" ? "text-label" : "text-body"} ${labels[variant()]}`}>{props.label}</Text>
     </Pressable>
   );

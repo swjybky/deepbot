@@ -30,3 +30,8 @@ import { SegmentedTabs } from "../components";
 - 值是 state 里的信号（`state/ui.ts` 的 `infoTab`），切换 Bot 时按需要重置。
 - 内容区紧跟在 Tab 下方，只渲染当前选中的视图。
 - 不要用 Tab 做表单里的单选；那是 [SelectField](select.md) 或单选网格（[list.md](list.md#单选网格)）。
+
+## 弹窗页眉 Tab
+
+- 页签占用标题位置，沿左侧对齐。保留右侧的独立关闭按钮，页眉上下 10pt、左 14pt、右 16pt。
+- 创建弹窗保留完整标签「创建新 Bot」「导入 Bot」。两个页签共用创建页 706pt 的弹窗高度。切换时保持页眉和页脚的位置。

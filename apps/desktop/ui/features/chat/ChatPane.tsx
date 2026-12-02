@@ -1,16 +1,19 @@
 import { computed, effect, Scroll, signal, Text, untracked, View, type ScrollRef } from "nsh";
 import { titleBar } from "nsh/desktop";
 import { avatarHover, BotAvatar, Button, EmptyState, FloatingHeader, IconButton, Pressable, ThinkingIndicator } from "../../components";
-import { conversationItems, currentBot, currentMessages, reverifyBot } from "../../state/bots";
+import { bots, conversationItems, currentBot, currentBotId, currentMessages, reverifyBot } from "../../state/bots";
 import { cancelThreadImageQueue, clearPendingImagePreviews } from "../../state/chat-images";
 import { loadMoreHistory, loadRecentRemoteHistory, setThreadScrolledUp, threadHistoryState } from "../../state/history";
 import { pendingSendsForThread } from "../../state/pending-sends";
-import { infoPanelOpen, setInfoPanel } from "../../state/ui";
+import { infoPanelOpen, openBot, setInfoPanel } from "../../state/ui";
 import { command, connectAgent, connected, conversationActivity, hydrated, runtime } from "../../state/runtime";
 import { CHAT_ACTIVITY_LABELS } from "../../../../../packages/agent/src/protocol";
-import { AttentionCard } from "./AttentionCard";
+import { AttentionCard, HeldAttentionCard } from "./AttentionCard";
+import { ShareMarker } from "../../components/ShareMarker";
+import { sharedBotLabel } from "../../state/sharing";
 import { Composer } from "./Composer";
 import { MessageBubble } from "./MessageBubble";
+import { watchVisibleResults } from "./visible-results";
 
 /** Middle column: the bot pill (opens the info panel), the conversation and the composer. */
 export function ChatPane() {
@@ -34,7 +37,7 @@ export function ChatPane() {
   effect(() => {
     const key = chosenRemote(), localReady = connected(), thread = remoteThread();
     if (key !== openedKey) {
-      if (openedThread && localReady) command({ type: "message.history.close", threadId: openedThread });
+      if (openedThread && localReady && runtime().bots.some(bot => bot.threadId === openedThread)) command({ type: "message.history.close", threadId: openedThread });
       openedKey = key;
       openedThread = key ? currentBot().threadId ?? "" : "";
       requested = false;
@@ -55,6 +58,11 @@ export function ChatPane() {
   const showReverify = computed(() => currentBot().ownershipStatus === "offline_unverified" || currentBot().ownershipStatus === "frozen_migrating");
   const showEmpty = computed(() => hydrated() && currentMessages().length === 0 && pendingSendsForThread(currentBot().threadId ?? "").length === 0 && !history().hasMore && !history().loading && !history().error);
   const disconnected = computed(() => !connected());
+  const sharedThread = computed(() => {
+    const share = currentBot().share;
+    return share?.role === "guest" || (share?.role === "owner" && share.guests > 0);
+  });
+  const viewportHeight = signal(0);
   const settledByMessage = new Map<string, Set<number>>();
   const onImageSettled = (messageId: string, index: number) => {
     const message = runtime().messages.find((item) => item.id === messageId);
@@ -72,9 +80,12 @@ export function ChatPane() {
   };
   // While the info panel is closed, the window's own controls sit over this pane's top right corner.
   let scroll: ScrollRef | undefined;
+  const visibleResults = watchVisibleResults(() => scroll);
   let followBottom = true;
   const showJumpToBottom = signal(false);
   let lastBotId = "";
+  let lastBotWasGuest = false;
+  let previousUnsharedBotId = "";
   let lastThreadId = "";
   let scrollGeometry = "";
   let lastScrollY = 0;
@@ -83,11 +94,19 @@ export function ChatPane() {
   effect(() => {
     const bot = currentBot();
     if (bot.id !== lastBotId || (bot.threadId ?? "") !== lastThreadId) {
+      const removedSelection = lastBotWasGuest && currentBotId() === lastBotId && bot.id !== lastBotId;
+      if (removedSelection) {
+        const previous = bots().find(entry => entry.id === previousUnsharedBotId);
+        untracked(() => openBot(previous?.id ?? bot.id));
+        if (previous && previous.id !== bot.id) return;
+      }
       if (lastThreadId) {
         cancelThreadImageQueue(lastThreadId);
         setThreadScrolledUp(lastThreadId, false);
       }
       lastBotId = bot.id;
+      lastBotWasGuest = bot.share?.role === "guest";
+      if (!lastBotWasGuest && bot.id === currentBotId()) previousUnsharedBotId = bot.id;
       lastThreadId = bot.threadId ?? "";
       setThreadScrolledUp(lastThreadId, false);
       followBottom = true;
@@ -120,6 +139,7 @@ export function ChatPane() {
     );
   };
   const handleContentLayout = (event: { bounds: { size: { height: number } } }) => {
+    visibleResults.schedule();
     const nextHeight = event.bounds.size.height;
     const threadId = currentBot().threadId ?? "";
     if (prependAnchor && prependAnchor.threadId === threadId) {
@@ -150,7 +170,11 @@ export function ChatPane() {
   return (
     <View class="min-w-0 flex-1 bg-background">
       <View class="min-h-0 flex-1">
-        <Scroll ref={(node) => { scroll = node; }} testID="chat-scroll" onScroll={(e) => {
+        <Scroll ref={(node) => { scroll = node; visibleResults.schedule(); }} testID="chat-scroll" onLayout={event => {
+          viewportHeight.set(event.bounds.size.height);
+          visibleResults.schedule();
+        }} onScroll={(e) => {
+          visibleResults.schedule();
           lastScrollY = e.offset.y;
           const geometry = `${e.size.width}:${e.size.height}:${e.contentSize.height}`;
           const atBottom = e.contentSize.height - e.size.height - Math.max(0, e.offset.y) <= 1;
@@ -166,7 +190,9 @@ export function ChatPane() {
           followBottom = atBottom;
           if (lastThreadId) setThreadScrolledUp(lastThreadId, !followBottom);
         }} class="flex-1" contentClass="px-6 pb-4 pt-[76px]">
-          <View onLayout={handleContentLayout} class="w-full min-w-0 max-w-[960px] gap-2.5 self-center">
+          <View onLayout={handleContentLayout}
+            class={`w-full min-w-0 gap-2.5 self-center ${sharedThread() ? "max-w-[760px]" : "max-w-[960px]"}`}
+            style={sharedThread() ? { minHeight: Math.max(0, viewportHeight() - 92) } : undefined}>
             <If when={showLoadMore()}>
               <View class="items-center gap-1 pb-1" testID="chat-history-bar">
                 <Button
@@ -200,12 +226,15 @@ export function ChatPane() {
               </View>
             </If>
             <If when={showEmpty()}><EmptyState text="开始聊天，或把一件事交给 Bot" /></If>
-            <View selectable class="w-full min-w-0 gap-2.5">
+            <View selectable class={`w-full min-w-0 ${sharedThread() ? "mt-auto gap-3.5" : "gap-2.5"}`}>
               <Each of={conversationItems()} key={(item) => item.id}>
                 {(item) => {
                   // The row key includes its kind. Keep the bubble mounted as snapshots update its props.
                   if (untracked(() => !!item().attention)) return <AttentionCard attention={item().attention!} />;
-                  return <MessageBubble threadId={currentBot().threadId ?? ""} message={item().message!} onImageSettled={onImageSettled} />;
+                  if (untracked(() => !!item().placeholder)) return <HeldAttentionCard placeholder={item().placeholder!} />;
+                  const contentRef = visibleResults.register(() => item().message!.id);
+                  return <MessageBubble threadId={currentBot().threadId ?? ""} message={item().message!} onImageSettled={onImageSettled}
+                    contentRef={contentRef} onGeometryChange={visibleResults.schedule} />;
                 }}
               </Each>
               <If when={replyPending()}><ThinkingIndicator color={currentBot().color} label={activityLabel()} /></If>
@@ -243,6 +272,7 @@ function BotPill() {
       >
         <BotAvatar shape={currentBot().shape} color={currentBot().color} size={30} hover={hover} />
         <Text class="text-body font-medium text-foreground">{currentBot().name}</Text>
+        <ShareMarker label={sharedBotLabel(currentBot())} testID="bot-pill-share-mark" />
       </Pressable>
     </View>
   );

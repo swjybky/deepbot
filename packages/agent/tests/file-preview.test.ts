@@ -12,7 +12,7 @@ import { PreviewReceiver } from "../src/multihost/preview-receiver.ts";
 import { PreviewCache } from "../src/runtime/preview-cache.ts";
 import { checkPreviewMp4 } from "../src/runtime/preview-mp4.ts";
 import { messageLinkPath, markdownImagePath, openPreviewSource } from "../src/runtime/preview-source.ts";
-import { PREVIEW_LIMIT, parseMarkdownImageTarget, previewImageKey, type PreviewMeta, type PreviewRef } from "../src/preview.ts";
+import { PREVIEW_LIMIT, SystemPreviewRequired, parseMarkdownImageTarget, previewImageKey, type PreviewMeta, type PreviewRef } from "../src/preview.ts";
 import { CHAT_RECENT_WINDOW, previewLinkKey } from "../src/protocol.ts";
 
 test("only actual Markdown links authorize a message preview, including table cells", async()=>{
@@ -68,21 +68,73 @@ test("checked owner descriptor: UTF-8 boundaries, private image membership, root
   const archived=await source({...ref,source:{kind:"messageLink",messageId:"preview-msg",linkKey:await previewLinkKey(f.href(0))}});
   assert.equal(archived.meta.mime,"text/markdown");await archived.check();await archived.close();
 });
-test("portable MP4 boundary: trailer index, H.264, AAC-LC, local data references", async t=>{
-  const root=await mkdtemp(join(tmpdir(),"preview-codecs-")); t.after(()=>rm(root,{recursive:true,force:true}));
-  const valid=await readFile(new URL("./fixtures/preview-clock.mp4",import.meta.url));
-  assert.ok(valid.indexOf("mdat")<valid.indexOf("moov"));
-  for(const variant of ["valid","video codec","audio codec","external data reference","missing index","short box"]) {
-    let b=Buffer.from(valid);
-    if(variant==="video codec")b.write("hvc1",b.lastIndexOf("avc1"));
-    if(variant==="audio codec")b.write("ac-3",b.lastIndexOf("mp4a"));
-    if(variant==="external data reference")b.writeUInt32BE(0,b.indexOf("url ")+4);
-    if(variant==="missing index")b=b.subarray(0,b.indexOf("moov")-4);
-    if(variant==="short box")b=b.subarray(0,4);
-    const p=join(root,variant);await writeFile(p,b);const f=await open(p);
-    try {if(variant==="valid")await checkPreviewMp4(f,b.length);else await assert.rejects(checkPreviewMp4(f,b.length));}
-    finally{await f.close();}
+test("MP4 preview keeps its portable subset and accepts additional Linux sample entries", async t => {
+  const root = await mkdtemp(join(tmpdir(), "preview-codecs-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const valid = await readFile(new URL("./fixtures/preview-clock.mp4", import.meta.url));
+  assert.ok(valid.indexOf("mdat") < valid.indexOf("moov"));
+  const linuxCodecs = ["High 10 profile", "video codec", "audio codec"];
+  for (const variant of ["valid", ...linuxCodecs, "encrypted video", "external data reference", "missing index", "short box"]) {
+    let b = Buffer.from(valid);
+    // Edit just the sample descriptions. Native playback tests cover actual encoded frames.
+    if (variant === "High 10 profile") b[b.indexOf("avcC") + 5] = 110;
+    if (variant === "video codec") b.write("hvc1", b.lastIndexOf("avc1"));
+    if (variant === "audio codec") b.write("ac-3", b.lastIndexOf("mp4a"));
+    if (variant === "encrypted video") b.write("encv", b.lastIndexOf("avc1"));
+    if (variant === "external data reference") b.writeUInt32BE(0, b.indexOf("url ") + 4);
+    if (variant === "missing index") b = b.subarray(0, b.indexOf("moov") - 4);
+    if (variant === "short box") b = b.subarray(0, 4);
+    const path = join(root, variant);
+    await writeFile(path, b);
+    const file = await open(path);
+    try {
+      if (variant === "valid") await checkPreviewMp4(file, b.length);
+      else await assert.rejects(checkPreviewMp4(file, b.length), /H\.264/, variant);
+      if (variant === "valid" || linuxCodecs.includes(variant)) await checkPreviewMp4(file, b.length, "linux");
+      else await assert.rejects(checkPreviewMp4(file, b.length, "linux"), /MP4 的视频轨道/, variant);
+    } finally { await file.close(); }
   }
+});
+
+test("Linux profile resolves WebM by its EBML DocType and delivers the unchanged file with the right suffix", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "preview-webm-"));
+  const env = { DEEPBOT_HOST_GUARD_DIR: join(dir, "guard") };
+  let ready: Extract<import("../src/protocol.ts").AgentMessage, { type: "preview.ready" }> | undefined;
+  const app = await DeepBotApp.open({
+    dataDir: dir, provider: "test", modelId: "test-model", models: createDeterministicTestModels("local").models,
+    hostGuardEnv: env, multihost: { env }, emit: event => { if (event.type === "preview.ready") ready = event; },
+  });
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }); });
+  const f = await seedPreview(app);
+  const artifact = f.artifacts[1]!;
+  const sourcePath = join(f.cwd, artifact.name); // The `.mp4` display name is deliberately misleading.
+  const ref: PreviewRef = {
+    ownerHostId: app.multihost.hostId, botId: f.bot.id, ownerEpoch: f.bot.ownerEpoch ?? 0,
+    source: { kind: "artifact", artifactId: artifact.id },
+  };
+  const webm = await readFile(new URL("./fixtures/preview-vp9.webm", import.meta.url));
+  await writeFile(sourcePath, webm);
+  await app.mutate(l => { l.data.artifacts.find(a => a.id === artifact.id)!.hash = createHash("sha256").update(webm).digest("hex"); });
+  await assert.rejects(app.command({ type: "preview.resolve", requestId: randomUUID(), ref }), /UTF-8|格式/);
+  const linux = { ...ref, videoProfile: "linux" as const };
+  const requestId = randomUUID();
+  await app.command({ type: "preview.resolve", requestId, ref: linux });
+  assert.equal(ready?.requestId, requestId);
+  assert.ok(ready);
+  assert.equal(ready.file.meta.mime, "video/webm");
+  assert.equal(ready.file.meta.name, artifact.name);
+  assert.match(ready.file.content, /^file:.*\.webm$/);
+  assert.deepEqual(await readFile(new URL(ready.file.content)), webm);
+  await app.command({ type: "preview.release", requestId: randomUUID(), readId: requestId });
+
+  const otherDocType = Buffer.from(webm);
+  otherDocType.write("fake", otherDocType.indexOf("webm"));
+  await writeFile(sourcePath, otherDocType);
+  await assert.rejects(app.command({ type: "preview.resolve", requestId: randomUUID(), ref: linux }), /UTF-8|格式/);
+  await writeFile(sourcePath, webm);
+  const fd = await open(sourcePath, "r+");
+  try { await fd.truncate(PREVIEW_LIMIT.video + 1); } finally { await fd.close(); }
+  await assert.rejects(app.command({ type: "preview.resolve", requestId: randomUUID(), ref: linux }), /64 MiB/);
 });
 test("receiver rejects missing meta, invalid receipts, duplicate/unsolicited blocks; no partial cache is delivered",async t=>{
   const dir=await mkdtemp(join(tmpdir(),"preview-wire-"));
@@ -269,7 +321,7 @@ test("openPreviewSource authorizes messageImage and markdownImage while preservi
   assert.deepEqual(await readdir(join(dir, "cache", "file-previews")), []);
 });
 
-test("local manual messageLink opens any OS-readable supported file outside roots while preserving all other boundaries", async (t) => {
+test("local chat links and inline images use OS read access while remote and artifact previews use Bot policy", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "preview-local-manual-"));
   const env = { DEEPBOT_HOST_GUARD_DIR: join(dir, "guard") };
   const events: import("../src/protocol.ts").AgentMessage[] = [];
@@ -341,6 +393,7 @@ test("local manual messageLink opens any OS-readable supported file outside root
   const linkSource = async (target: string): Promise<Extract<PreviewRef["source"], { kind: "messageLink" }>> => ({
     kind: "messageLink", messageId: msgId, linkKey: await previewLinkKey(target),
   });
+  const inlineSource = { kind: "messageImage" as const, messageId: msgId, imageKey: await previewImageKey(outsidePng) };
 
   // 1. Local manual messageLink opens outside-root supported files (txt, md, png, mp4, valid symlink).
   for (const [target, expectedKind] of [[outsideTxt, "text"], [outsideMd, "text"], [outsidePng, "image"], [outsideMp4, "video"], [outsideLink, "text"]] as const) {
@@ -361,6 +414,11 @@ test("local manual messageLink opens any OS-readable supported file outside root
   assert.ok(cmdReady?.type === "preview.ready");
   assert.equal(cmdReady.file.content, "工作区外普通文本");
   await app.command({ type: "preview.release", requestId: randomUUID(), readId: cmdReqId });
+  const imageReader = await openSource(inlineSource, true);
+  assert.equal(imageReader.meta.mime, "image/png");
+  await imageReader.check();
+  await imageReader.close();
+  await assert.rejects(openSource({ ...inlineSource, imageKey: await previewImageKey(outsidePdf) }, true), /找不到该回复中的图片引用/);
 
   // 3. Live lease re-check catches OS permission revocation and target changes.
   if (process.getuid?.() !== 0) {
@@ -381,22 +439,21 @@ test("local manual messageLink opens any OS-readable supported file outside root
   }
 
   // 4. Local manual open still validates file type, missing target, dangling symlink, format limits, and link membership.
-  await assert.rejects(openSource(await linkSource(outsideSubdir), true), /只能读取普通文件/);
+  await assert.rejects(openSource(await linkSource(outsideSubdir), true), SystemPreviewRequired);
   await assert.rejects(openSource(await linkSource(outsideMissing), true), /找不到文件/);
   await assert.rejects(openSource(await linkSource(outsideDangling), true), /悬空/);
-  await assert.rejects(openSource(await linkSource(outsidePdf), true), /不支持此文件格式/);
+  await assert.rejects(openSource(await linkSource(outsidePdf), true), SystemPreviewRequired);
+  await assert.rejects(app.command({ type: "preview.resolve", requestId: randomUUID(), ref: { ...base, source: await linkSource(outsidePdf) } }), SystemPreviewRequired);
   await assert.rejects(openSource({ kind: "messageLink", messageId: msgId, linkKey: "0".repeat(64) }, true), /找不到该回复中的文件链接/);
 
-  // 5. All other boundaries remain enforced!
-  // 5a. Remote/non-local messageLink still enforces permissions.files and roots.
+  // Remote chat previews use both Bot file permissions and directory roots.
   await assert.rejects(openSource(await linkSource(outsideTxt), false), /权限/);
+  await assert.rejects(openSource(inlineSource, false), /权限/);
   await app.mutate((l) => { l.data.settings.permissions.files = true; });
   await assert.rejects(openSource(await linkSource(outsideTxt), false), /路径不在/);
-  // 5b. Local artifact outside roots still rejects.
+  await assert.rejects(openSource(inlineSource, false), /路径不在/);
   await assert.rejects(openSource({ kind: "artifact", artifactId: outsideArtifactId }, true), /路径不在/);
-  // 5c. Local auto-embedded messageImage outside roots still rejects.
-  await assert.rejects(openSource({ kind: "messageImage", messageId: msgId, imageKey: await previewImageKey(outsidePng) }, true), /路径不在/);
-  // 5d. Local markdownImage inside an outside markdown file still rejects (parent check enforces roots).
+  // Images referenced inside a separate Markdown file are outside the chat message's source.
   await assert.rejects(openSource({
     kind: "markdownImage", parent: await linkSource(outsideMd), imageKey: await previewImageKey("outside.png"),
   }, true), /路径不在/);

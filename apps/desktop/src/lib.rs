@@ -7,6 +7,7 @@
 //! JSON lines both ways; `App.tsx` parses them (see `packages/agent/src/protocol.ts`).
 
 mod sidecar;
+mod chat_file_picker;
 mod t3_link;
 
 use nsh_core::prelude::*;
@@ -16,6 +17,19 @@ use nsh_core::prelude::*;
 fn native(registry: &mut Registry) {
     registry.module::<Agent>();
     registry.module::<DesktopLinks>();
+    registry.module::<ChatFiles>();
+}
+
+/// Native chooser for ordinary chat attachments.
+#[module]
+pub struct ChatFiles;
+
+#[module]
+impl ChatFiles {
+    /// Select regular files and return their original bytes, encoded for the sidecar.
+    pub async fn pick(limit: u32, byte_limit: u32) -> Result<Vec<chat_file_picker::PickedFile>, String> {
+        chat_file_picker::pick(limit, byte_limit).await
+    }
 }
 
 /// Local desktop URI dispatch with a result from the system launcher.

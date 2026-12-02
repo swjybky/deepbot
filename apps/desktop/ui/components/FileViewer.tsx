@@ -1,5 +1,6 @@
-import { Clipboard, computed, effect, Image, nativeComponent, PanResponder, platform, Scroll, signal, Text, untracked, Video, View, type NativeComponentRef, type VideoRef } from "nsh";
+import { cleanup, Clipboard, computed, effect, Image, keymap, nativeComponent, PanResponder, platform, Scroll, signal, Text, untracked, Video, View, type NativeComponentRef, type VideoRef } from "nsh";
 import { Slider, TextView } from "nsh/base";
+import { isAvailable as hasDesktopWindow, titleBar, Window } from "nsh/desktop";
 import type { PreviewState, PreviewUpdate, ViewedFile } from "../../../../packages/agent/src/protocol";
 import { Button } from "./Button";
 import { IconButton } from "./IconButton";
@@ -39,6 +40,50 @@ function TextFile(p: { file: ViewedFile; maxImageWidth: number; markdownImageSou
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
 function Picture(p: { file: ViewedFile; fill?: boolean | undefined }) {
   const z = signal(1), x = signal(0), y = signal(0), failed = signal(false);
+  const fullscreen = signal<"entering" | "active" | "exiting" | null>(null);
+  const expanded = () => fullscreen() === "active" || fullscreen() === "exiting";
+  // DeepBot uses hidden native chrome. NSH reports a zero-height title bar in system fullscreen.
+  const windowFullscreen = () => titleBar().height === 0;
+  let restoreWindow = false, cancelEntry = false;
+  const exitFullscreen = () => {
+    if (fullscreen() === "entering") {
+      cancelEntry = true;
+    } else if (fullscreen() === "active") {
+      if (restoreWindow && windowFullscreen()) {
+        fullscreen.set("exiting");
+        Window.toggleFullScreen();
+      } else {
+        fullscreen.set(null);
+      }
+    }
+  };
+  const toggleFullscreen = () => {
+    if (fullscreen()) {
+      exitFullscreen();
+      return;
+    }
+    restoreWindow = !windowFullscreen();
+    cancelEntry = false;
+    fullscreen.set(restoreWindow ? "entering" : "active");
+    if (restoreWindow) Window.toggleFullScreen();
+  };
+  effect(() => {
+    const mode = fullscreen();
+    if (!mode) return;
+    if (mode === "entering" && windowFullscreen()) {
+      fullscreen.set("active");
+      if (cancelEntry) exitFullscreen();
+    } else if (mode !== "entering" && !windowFullscreen()) {
+      fullscreen.set(null);
+    }
+  });
+  effect(() => {
+    if (fullscreen()) cleanup(keymap.bind("escape", exitFullscreen, { when: "always" }));
+  });
+  cleanup(() => {
+    if (restoreWindow && fullscreen() === "active" && windowFullscreen()) Window.toggleFullScreen();
+  });
+
   let width = 1, height = 1, startX = 0, startY = 0, pinch = 1;
   const pan = (a: number, b: number, scale = z()) => {
     const w = width * (scale - 1) / 2, h = height * (scale - 1) / 2;
@@ -52,13 +97,17 @@ function Picture(p: { file: ViewedFile; fill?: boolean | undefined }) {
     z.set(next);
     pan(x(), y(), next);
   };
-  return <View class={p.fill ? "min-h-0 flex-1 gap-3" : "gap-3"}>
+  return <View class={expanded() ? "fixed inset-0 gap-3 bg-card pb-4" : p.fill ? "min-h-0 flex-1 gap-3" : "gap-3"}>
     <If when={!failed()} else={<View class={p.fill ? "min-h-0 flex-1 items-center justify-center" : ""}>
       <Text class="text-body text-destructive">无法解码此图片</Text>
     </View>}>
-      <View class={`${p.fill ? "min-h-0 flex-1" : "h-72"} w-full items-center justify-center overflow-hidden rounded-control bg-secondary`}
+      <View class={`${expanded() || p.fill ? "min-h-0 flex-1" : "h-72"} ${expanded() ? "" : "rounded-control"} w-full items-center justify-center overflow-hidden bg-secondary`}
         testID="preview-image-stage"
-        onLayout={e => { width = e.bounds.size.width; height = e.bounds.size.height; }}
+        onLayout={e => {
+          width = e.bounds.size.width;
+          height = e.bounds.size.height;
+          if (hasDesktopWindow) pan(x(), y());
+        }}
         {...gesture.panHandlers}
         onPinchStart={() => { pinch = z(); }} onPinchEnd={e => zoom(pinch * e.scale)}>
         <Image src={p.file.content} accessibilityLabel={p.file.meta.name} testID="library-preview-image" class="h-full w-full object-contain"
@@ -67,6 +116,8 @@ function Picture(p: { file: ViewedFile; fill?: boolean | undefined }) {
       <View class="shrink-0 flex-row flex-wrap items-center justify-center gap-2" testID="preview-image-controls">
         <IconButton icon="zoomOut" label="缩小" testID="preview-zoom-out" disabled={z() <= 1} onPress={() => zoom(z() / 1.5)} />
         <IconButton icon="zoomIn" label="放大" testID="preview-zoom-in" disabled={z() >= 8} onPress={() => zoom(z() * 1.5)} />
+        {hasDesktopWindow ? <IconButton icon={fullscreen() ? "exitFullscreen" : "fullscreen"} label={fullscreen() ? "退出全屏" : "全屏"}
+          testID="preview-fullscreen" disabled={fullscreen() === "exiting"} onPress={toggleFullscreen} /> : null}
         <IconButton icon="rotateCcw" label="复位" testID="preview-zoom-reset" disabled={z() <= 1 && x() === 0 && y() === 0} onPress={() => zoom(1)} />
         <Text class="ml-1 text-label text-muted-foreground" testID="preview-zoom-value">{Math.round(z() * 100) + "%" + (p.file.meta.scaled ? " · 显示副本已缩小" : "")}</Text>
       </View>

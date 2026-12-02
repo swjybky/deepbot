@@ -2,27 +2,34 @@ import type { PreviewSource, PreviewRef, PreviewUpdate } from "../../../packages
 import { privateSink } from "./preview-store";
 import { createMarkdownImageLoader, inlineImageSink } from "./markdown-preview.ts";
 import { createChatImageStore, type CachedChatImage, type ChatImageState, type ImageDimensions } from "./chat-images.ts";
-import { batch, signal } from "nsh";
-import { PEER_SYNC_VERSION, isSyncDigest, type Attention, type ChatImage, type EventPayload, type Message, type PanelQuery, type PanelTab, type RemoteAnswers } from "../../../packages/agent/src/protocol.ts";
+import { batch, computed, signal } from "nsh";
+import { PEER_SYNC_VERSION, isSyncDigest, type Attention, type ChatImage, type EventPayload, type Message, type PanelQuery, type PanelTab, type RemoteAnswers, type ShareGrant } from "../../../packages/agent/src/protocol.ts";
+import { grantPeer } from "../../../packages/agent/src/multihost/control-wire.ts";
 import type { BotLeaseInfo, ControlPacket, DeviceDirectoryEntry, DirectoryEntry } from "../../../packages/agent/src/multihost/types.ts";
 import { loginDevice, validateCoordinatorUrl } from "../../../packages/agent/src/multihost/device-session.ts";
+import { guestViewerMayAnswer } from "../../../packages/agent/src/wire-values.ts";
 import { mergeAttentions, type Line } from "./attentions.ts";
+import { projectMessage } from "./messages.ts";
 import { signChallenge, type Session } from "./crypto.ts";
-import { DeviceRelay, coordinatorPost } from "./relay.ts";
+import { DeviceRelay, coordinatorPost, type ReceivedShare } from "./relay.ts";
 import { ChatDraft, type DraftContent } from "./drafts.ts";
 import { ThreadCache, type CachedThread, type ScrollAnchor } from "./thread-cache.ts";
 import { BACKGROUND_GRACE_MS } from "./sync-config.ts";
 import { applyDelta, applyHistory, idleProgress, type ReplyProgress } from "./reply-progress.ts";
-import { identityFor, pendingFor, restore, saveCredentials, saveHint, scope, storePending, type Hint, type Mutation, type Outbox } from "./storage";
+import { clearDraft, clearPendingForHost, identityFor, pendingFor, readHomeDirectory, readWorkSeen, restore, saveCredentials, saveHint, saveHomeDirectory, saveWorkSeen, scope, storePending, type Hint, type HomePreview, type Mutation, type Outbox } from "./storage";
+import { markWorkSeen, summarizeWork, syncWorkSeen, unseenWorkIds, workCounts, type WorkList, type WorkSeen } from "./work-overview.ts";
 
-export type BotItem = DirectoryEntry & { hostId: string; epoch: number; summary: string; time: number; pinnedAt: number };
-type Peer = DeviceDirectoryEntry & { available: boolean; canCreate: boolean; panel: boolean; preview?: boolean };
+export type BotItem = DirectoryEntry & { hostId: string; epoch: number; summary: string; time: number; pinnedAt: number; share?: ShareGrant };
+type HostAccess = Pick<DeviceDirectoryEntry, "hostId" | "label" | "online"> & { available: boolean; canCreate: boolean; panel: boolean; preview?: boolean };
+type Peer = DeviceDirectoryEntry & HostAccess;
+type SharedHost = HostAccess & { entry: ReceivedShare };
 export type { Line };
 type Screen = "loading" | "login" | "home" | "account" | "voice" | "create" | "chat" | "detail";
 export const page = signal<Screen>("loading"), session = signal<Session | null>(null), hosts = signal<Peer[]>([]);
 export const devices = signal<DeviceDirectoryEntry[]>([]);
 export const hint = signal<Hint>({ url: "", email: "" });
 export const bots = signal<BotItem[]>([]), selected = signal<BotItem | null>(null), messages = signal<Line[]>([]), attentions = signal<Attention[]>([]);
+export const homeBots = signal<(BotItem & { restored?: true })[]>([]);
 export const replyingAttention = signal<Record<string, boolean>>({});
 export const previewEntry = signal<{ name: string; ref: PreviewRef } | null>(null);
 export function showFile(name: string, source: PreviewSource) {
@@ -90,27 +97,64 @@ export const sending = signal(false), pending = signal<Outbox | null>(null), com
 export const progress = signal<ReplyProgress>(idleProgress);
 export const threadError = signal(""), loadingOlder = signal(false), connected = signal(false);
 export const firstScreen = signal<"loading" | "cached" | "ready" | "error">("loading");
-export const connectionMessage = signal("正在连接协调服务");
 export const selectedHost = signal(""), tab = signal<PanelTab>("activity");
-export const owner = (id: string) => hosts().find(h => h.hostId === id);
+export const detailWorkList = signal<WorkList | undefined>(undefined);
+const sharedHosts = signal(new Map<string, SharedHost>());
+const shareDirectoryReady = signal(false);
+export const owner = (id: string): HostAccess | undefined => id.startsWith("share:") ? sharedHosts().get(id) : hosts().find(h => h.hostId === id);
+const workSeen = signal<WorkSeen>({});
+export const workOverview = computed(() => {
+  const pcs = hosts(), shares = sharedHosts();
+  return summarizeWork(connected() ? bots() : [], owner, workSeen(), connected() && pcs.some(h => h.available),
+    connected() && (pcs.some(h => !h.available) || [...shares.values()].some(h => !h.available)));
+});
+function setWorkSeen(c: Session["credentials"], next: WorkSeen) {
+  if (workSeen() === next) return;
+  workSeen.set(next);
+  void saveWorkSeen(scope(c.coordinatorUrl, c.accountId), next).catch(() => {});
+}
+export function unseenWorkResults(bot: BotItem): ReadonlySet<string> {
+  return connected() && owner(bot.hostId)?.available ? unseenWorkIds(bot, workSeen()) : new Set();
+}
+export function markWorkResultsSeen(bot: BotItem, ids: ReadonlySet<string>) {
+  const c = session()?.credentials;
+  if (c && connected() && canUseBot(bot)) setWorkSeen(c, markWorkSeen(bot, ids, workSeen()));
+}
+export const homeConnecting = () => !connected() || hosts().some(h => h.online && !h.available) ||
+  (sharedHosts().size > 0 && (!shareDirectoryReady() || [...sharedHosts().values()].some(h => h.online && !h.available)));
+export const homeOwnerOffline = (bot: BotItem) => (bot.share ? shareDirectoryReady() : connected()) && owner(bot.hostId)?.online === false;
 const reason = (e: unknown) => e instanceof Error ? e.message : String(e);
 const uid = () => crypto.randomUUID();
 export function accountInitial() { return "D"; }
 let relay: DeviceRelay | undefined, active = true, viewToken = 0, activation = 0;
 let backgroundTimer: ReturnType<typeof setTimeout> | undefined;
 const threadCache = new ThreadCache();
+// The first directory sync seeds read positions for this signed-in app session.
+const readReplyTimes = new Map<string, number>();
 let openThread: CachedThread | undefined;
 export const chatScroll = () => openThread?.scroll;
 export function saveChatScroll(key: string, anchor: ScrollAnchor) {
   if (openThread?.draft.key === key) openThread.scroll = anchor;
 }
-function threadKey(c: Session["credentials"], b: BotItem) {
+function threadKey(c: Session["credentials"], b: Pick<BotItem, "hostId" | "id" | "threadId" | "epoch">) {
   return JSON.stringify([c.coordinatorUrl, c.accountId, b.hostId, b.id, b.threadId, b.epoch]);
+}
+function visibleThreadKey() {
+  return active && page() === "chat" && !previewEntry() ? openThread?.draft.key : undefined;
+}
+function markRepliesRead(key: string, replyAt = 0) {
+  readReplyTimes.set(key, Math.max(readReplyTimes.get(key) ?? 0, replyAt));
+}
+export function hasUnreadReply(bot: BotItem) {
+  const c = session()?.credentials;
+  const readAt = c ? readReplyTimes.get(threadKey(c, bot)) : undefined;
+  return readAt !== undefined && (bot.lastReplyAt ?? 0) > readAt;
 }
 let panelBack: (() => boolean) | undefined;
 export const registerPanelBack = (back?: () => boolean) => { panelBack = back; };
 const directories = new Map<string, { seq: number; bots: BotItem[]; signature?: string }>();
 const requested = new Map<string, { requestId: string; waiting: boolean }>();
+let savedHomeDirectory = "";
 let leases = new Map<string, BotLeaseInfo>();
 type ThreadDelta = Extract<EventPayload, { type: "thread.delta" }>;
 let watch: { id: string; ordinal: number; seq: number; windowSeq?: number; newer: { seq: number; event: ThreadDelta }[] } | undefined;
@@ -163,7 +207,7 @@ function leaveChat() {
 export function back() {
   alert.set("");
   if (previewEntry()) { previewEntry.set(null); return true; }
-  if (page() === "detail") { if (panelBack?.()) return true; page.set("chat"); return true; }
+  if (page() === "detail") { if (panelBack?.()) return true; detailWorkList.set(undefined); page.set("chat"); return true; }
   if (page() === "voice") { page.set("account"); return true; }
   if (["chat", "create", "account"].includes(page())) {
     leaveChat();
@@ -230,9 +274,17 @@ export async function login(url: string, email: string, password: string, invite
 }
 async function attach(account: Session) {
   const c = account.credentials;
-  const item = await pendingFor(scope(c.coordinatorUrl, c.accountId));
+  const accountScope = scope(c.coordinatorUrl, c.accountId);
+  const [item, cached, seen] = await Promise.all([
+    pendingFor(accountScope), readHomeDirectory(accountScope).catch(() => []), readWorkSeen(accountScope).catch(() => ({})),
+  ]);
   if (session()) resetAccount("");
-  connectionMessage.set("正在连接协调服务"); session.set(account); pending.set(item); page.set("home");
+  savedHomeDirectory = JSON.stringify(cached);
+  batch(() => {
+    homeBots.set(cached.map(bot => ({ ...bot, restored: true })));
+    workSeen.set(seen);
+    session.set(account); pending.set(item); page.set("home");
+  });
   relay = new DeviceRelay(account, {
     directory(peers, list) {
       if (session() !== account) return;
@@ -240,24 +292,39 @@ async function attach(account: Session) {
       devices.set(peers);
       const pcs = peers.filter(d => d.platform !== "android");
       const online = new Set(pcs.filter(d => d.online).map(d => d.hostId));
-      for (const id of requested.keys()) if (!online.has(id)) requested.delete(id);
+      for (const id of requested.keys()) if (!online.has(id) && !sharedHosts().has(id)) requested.delete(id);
       for (const id of directories.keys()) {
+        if (sharedHosts().has(id)) continue;
         if (!pcs.some(d => d.hostId === id)) directories.delete(id);
         else if (!online.has(id)) directories.get(id)!.seq = -1;
       }
-      hosts.set(pcs.map(d => ({ ...d, available: d.online && !!owner(d.hostId)?.available, canCreate: !!owner(d.hostId)?.canCreate, preview: !!owner(d.hostId)?.preview, panel: !!owner(d.hostId)?.panel })));
-      connected.set(true);
-      updateBots();
+      batch(() => {
+        hosts.set(pcs.map(d => ({ ...d, available: d.online && !!owner(d.hostId)?.available, canCreate: !!owner(d.hostId)?.canCreate, preview: !!owner(d.hostId)?.preview, panel: !!owner(d.hostId)?.panel })));
+        connected.set(true);
+        updateBots();
+      });
       if (selected() && !owner(selected()!.hostId)?.available) { watch = undefined; progress.set(idleProgress); }
       for (const pc of pcs) if (pc.online) discover(pc.hostId);
     },
-    packet(host, packet) { if (session() === account) receive(host, packet); },
-    disconnected(message) {
+    shares(received) { if (session() === account) updateShareDirectory(received); },
+    shareRevoked(grant) {
       if (session() !== account) return;
-      connectionMessage.set(message); requested.clear(); watch = undefined; connected.set(false); progress.set(idleProgress); loadingOlder.set(false);
+      const id = grantPeer(grant.grantId), next = new Map(sharedHosts());
+      next.delete(id);
+      forgetSharedBot(id);
+      batch(() => { sharedHosts.set(next); updateBots(); });
+    },
+    packet(host, packet) { if (session() === account) receive(host, packet); },
+    disconnected() {
+      if (session() !== account) return;
+      requested.clear(); watch = undefined;
       for (const d of directories.values()) d.seq = -1;
-      devices.set(devices().map(d => ({ ...d, online: false })));
-      hosts.set(hosts().map(d => ({ ...d, online: false, available: false })));
+      batch(() => {
+        connected.set(false); shareDirectoryReady.set(false); progress.set(idleProgress); loadingOlder.set(false);
+        devices.set(devices().map(d => ({ ...d, online: false })));
+        hosts.set(hosts().map(d => ({ ...d, online: false, available: false })));
+        sharedHosts.set(new Map([...sharedHosts()].map(([id, host]) => [id, { ...host, online: false, available: false }])));
+      });
     },
     revoked() { if (session() === account) void clearAccount("设备登录已失效，请重新登录"); },
   });
@@ -276,15 +343,84 @@ export async function logout() {
 function resetAccount(feedback: string) {
   clearTimeout(backgroundTimer);
   ++viewToken; relay?.stop(); relay = undefined; watch = undefined; requested.clear(); directories.clear(); leases.clear();
-  chatImages.clear(); threadCache.clear(); openThread = undefined;
+  chatImages.clear(); threadCache.clear(); readReplyTimes.clear(); openThread = undefined;
   batch(() => {
+    sharedHosts.set(new Map());
+    shareDirectoryReady.set(false); homeBots.set([]); workSeen.set({}); detailWorkList.set(undefined);
     session.set(null); selected.set(null); previewEntry.set(null); devices.set([]); hosts.set([]); bots.set([]); messages.set([]); attentions.set([]); replyingAttention.set({}); pending.set(null); progress.set(idleProgress);
     cursor.set(""); firstScreen.set("loading"); loadingOlder.set(false); connected.set(false); composer.set(null); name.set(""); page.set("login"); alert.set(feedback);
   });
 }
 async function clearAccount(feedback: string) {
+  const c = session()?.credentials;
   resetAccount(feedback);
-  await saveCredentials(null);
+  await Promise.all([
+    saveCredentials(null),
+    c && saveHomeDirectory(scope(c.coordinatorUrl, c.accountId), []).catch(() => {}),
+  ]);
+}
+
+function forgetSharedBot(hostId: string) {
+  const c = session()?.credentials;
+  if (!c) return;
+  const bot = directories.get(hostId)?.bots[0], item = pending();
+  directories.delete(hostId);
+  requested.delete(hostId);
+  const keys = new Set<string>();
+  if (bot) {
+    keys.add(threadKey(c, bot));
+    chatImages.clearScope(chatImageScope(bot));
+  }
+  if (item?.hostId === hostId && item.call.method === "send") {
+    const { botId: id, threadId = `dm:${id}`, epoch } = item.call;
+    keys.add(threadKey(c, { hostId, id, threadId, epoch }));
+    pending.set(null);
+  }
+  for (const key of keys) {
+    readReplyTimes.delete(key);
+    const draft = openThread?.draft.key === key ? openThread.draft : threadCache.take(key)?.draft;
+    void (draft ? draft.discard() : clearDraft(key)).catch(() => {});
+  }
+  // The write may already be queued in the vault while its pending state has yet to reach the UI.
+  void clearPendingForHost(scope(c.coordinatorUrl, c.accountId), hostId).catch(() => {});
+}
+
+function updateShareDirectory(received: ReceivedShare[]) {
+  const previous = sharedHosts(), next = new Map<string, SharedHost>();
+  const item = pending();
+  for (const entry of received) {
+    const { grant, card, home } = entry;
+    const id = grantPeer(grant.grantId), old = previous.get(id), prior = old?.entry.home;
+    const sameHome = prior?.hostId === home.hostId && prior.ownerEpoch === home.ownerEpoch &&
+      prior.boxPubKey === home.boxPubKey && prior.signPubKey === home.signPubKey;
+    if ((prior && !sameHome) || (item?.hostId === id && item.call.method === "send" && item.call.epoch !== home.ownerEpoch)) forgetSharedBot(id);
+    if (!directories.has(id)) {
+      directories.set(id, { seq: -1, bots: [{
+        id: grant.botId, threadId: `dm:${grant.botId}`, hostId: id, epoch: home.ownerEpoch,
+        name: card.name, color: card.color, shape: card.shape, share: grant, pinnedAt: 0, summary: "", time: grant.createdAt,
+      }] });
+    }
+    if (!home.online) {
+      requested.delete(id);
+      directories.get(id)!.seq = -1;
+    }
+    next.set(id, { hostId: id, label: card.hostLabel, entry, online: home.online, canCreate: false,
+      available: home.online && sameHome && !!old?.available, panel: sameHome && !!old?.panel, preview: sameHome && !!old?.preview });
+  }
+  for (const id of previous.keys()) if (!next.has(id)) forgetSharedBot(id);
+  if (item?.hostId.startsWith("share:") && !previous.has(item.hostId) && !next.has(item.hostId)) forgetSharedBot(item.hostId);
+  batch(() => {
+    sharedHosts.set(next);
+    shareDirectoryReady.set(true);
+    updateBots();
+    const bot = selected();
+    if (bot?.share && !owner(bot.hostId)?.available) {
+      watch = undefined;
+      progress.set(idleProgress);
+      loadingOlder.set(false);
+    }
+  });
+  for (const host of next.values()) if (host.online) discover(host.hostId);
 }
 
 function discover(id: string) {
@@ -305,14 +441,47 @@ function requestDirectory(host: string, requestId = uid()) {
   return relay!.request(host, { kind: "directory.sync.req", requestId, directoryVersion: 2, panelVersion: 1, previewVersion: 1, previews: true,
     syncVersion: PEER_SYNC_VERSION, ...(signature ? { known: { signature } } : {}) });
 }
-function updateBots() {
-  const rows = [...directories.values()].flatMap(d => d.bots).filter(b => {
-    const lease = b.migratable && leases.get(b.id);
-    return !lease || (lease.homeHostId === b.hostId && lease.ownerEpoch === b.epoch && lease.placement === "active");
+function matchesLease(b: BotItem) {
+  const lease = b.migratable && leases.get(b.id);
+  return !lease || (lease.homeHostId === b.hostId && lease.ownerEpoch === b.epoch && lease.placement === "active");
+}
+function updateHomeDirectory(rows: BotItem[], c: Session["credentials"] | undefined) {
+  // Restored rows are for the homepage only. A live directory replaces all restored rows for that PC.
+  const restored = homeBots().filter(b => b.restored && !directories.has(b.hostId) &&
+    (!connected() || (!!owner(b.hostId) && matchesLease(b))));
+  const next = [...rows, ...restored];
+  homeBots.set(next);
+  if (!connected() || !c) return;
+  const cache: HomePreview[] = next.filter(b => !b.share).map(({ id, threadId, name, shape, color, pinned, pinnedAt, migratable, hostId, epoch, summary, time }) =>
+    ({ id, threadId, name, shape, color, pinned, pinnedAt, migratable, hostId, epoch, summary, time }));
+  const snapshot = JSON.stringify(cache);
+  if (snapshot === savedHomeDirectory) return;
+  savedHomeDirectory = snapshot;
+  void saveHomeDirectory(scope(c.coordinatorUrl, c.accountId), cache).catch(() => {
+    if (session()?.credentials === c && savedHomeDirectory === snapshot) savedHomeDirectory = "";
   });
-  bots.set(rows);
+}
+function updateBots() {
+  const rows = [...directories.values()].flatMap(d => d.bots).filter(matchesLease);
   const c = session()?.credentials;
-  if (c) threadCache.retainKeys(new Set(rows.map(b => threadKey(c, b))));
+  if (c) {
+    const viewing = visibleThreadKey();
+    const keys = new Set<string>();
+    for (const bot of rows) {
+      const key = threadKey(c, bot);
+      keys.add(key);
+      if (!readReplyTimes.has(key) || key === viewing) markRepliesRead(key, bot.lastReplyAt);
+    }
+    threadCache.retainKeys(keys);
+    if (connected()) setWorkSeen(c, syncWorkSeen(workSeen(), rows, owner, ({ hostId, leasedBotId }) => {
+      const host = owner(hostId);
+      if (hostId.startsWith("share:")) return !shareDirectoryReady() || !!host;
+      const lease = leasedBotId && leases.get(leasedBotId);
+      return !!(lease && lease.placement !== "archived_out") || !!host && !host.available;
+    }));
+  }
+  bots.set(rows);
+  updateHomeDirectory(rows, c);
   const opened = previewEntry();
   if (opened && !rows.some(b => b.id === opened.ref.botId && b.hostId === opened.ref.ownerHostId && b.epoch === opened.ref.ownerEpoch)) previewEntry.set(null);
   const old = selected();
@@ -322,10 +491,12 @@ function updateBots() {
     if (watch) { unwatch(); ++viewToken; loadingOlder.set(false); }
     // A restarting owner advertises its device before it finishes verifying the Bot leases.
     // Keep the open chat read-only while its fresh directory catches up.
-    const lease = old.migratable && leases.get(old.id);
-    if (!owner(old.hostId) || (lease && (lease.homeHostId !== old.hostId || lease.ownerEpoch !== old.epoch || lease.placement !== "active"))) {
-      openThread = undefined;
-      batch(() => { selected.set(null); composer.set(null); messages.set([]); attentions.set([]); cursor.set(""); page.set("home"); });
+    if (!owner(old.hostId) || !matchesLease(old)) {
+      leaveChat();
+      batch(() => {
+        selected.set(null); composer.set(null); messages.set([]); attentions.set([]); replyingAttention.set({}); cursor.set(""); page.set("home");
+        if (old.share) alert.set(`${old.share.ownerName}已停止分享「${old.name}」`);
+      });
     }
     return;
   }
@@ -335,7 +506,23 @@ function updateBots() {
 export function canUseBot(bot: BotItem) {
   return !!owner(bot.hostId)?.available && bots().some(b => b.hostId === bot.hostId && b.id === bot.id && b.epoch === bot.epoch);
 }
+function receiveSharedBot(id: string, packet: Extract<ControlPacket, { kind: "share.directory.res" }>) {
+  const current = sharedHosts().get(id), directory = directories.get(id), row = directory?.bots[0], bot = packet.bot;
+  if (!current?.online || !directory || !row || bot?.id !== row.id || bot.threadId !== row.threadId ||
+    bot.ownerEpoch !== row.epoch || !Number.isSafeInteger(packet.seq) || packet.seq < 0 || packet.seq < directory.seq ||
+    typeof bot.name !== "string" || typeof bot.shape !== "string" || typeof bot.color !== "string") return;
+  const { name, color, shape, lastReplyAt } = bot;
+  const createdAt = Number.isFinite(bot.createdAt) ? bot.createdAt : row.createdAt;
+  directory.seq = packet.seq;
+  directory.bots = [{ ...row, name, color, shape, createdAt, ...workCounts(bot, packet.panelVersion === 1),
+    lastReplyAt, time: Math.max(row.time, lastReplyAt ?? 0) }];
+  const next = new Map(sharedHosts()).set(id, { ...current, available: true, preview: packet.previewVersion === 1, panel: packet.panelVersion === 1 });
+  batch(() => { sharedHosts.set(next); updateBots(); });
+  if (!watch && selected()?.hostId === id) void history();
+}
+
 function receive(host: string, packet: ControlPacket) {
+  if (packet.kind === "share.directory.res") { receiveSharedBot(host, packet); return; }
   if (packet.kind === "directory.unchanged") {
     const cached = directories.get(host);
     if (!cached || packet.syncVersion !== PEER_SYNC_VERSION || !cached.signature || packet.signature !== cached.signature || !owner(host)?.online) return;
@@ -343,29 +530,37 @@ function receive(host: string, packet: ControlPacket) {
     if (attempt?.waiting && packet.requestId !== attempt.requestId) return;
     if (attempt) attempt.waiting = false;
     cached.seq = packet.seq;
-    hosts.set(hosts().map(h => h.hostId === host ? { ...h, available: true } : h));
-    updateBots();
+    batch(() => {
+      hosts.set(hosts().map(h => h.hostId === host ? { ...h, available: true } : h));
+      updateBots();
+    });
     if (!watch && selected()?.hostId === host) void history();
     return;
   }
   if (packet.kind === "directory.page" || packet.kind === "snapshot.sync.res" && packet.directoryVersion === 2) {
+    if (sharedHosts().has(host)) return;
     if (packet.kind === "snapshot.sync.res" && packet.snapshot.hostId !== host) return;
     const attempt = requested.get(host);
-    // A restarting owner can broadcast a legacy full directory before it handles our v1
-    // probe. Wait for that probe instead of discarding the negotiated capability.
-    if (attempt?.waiting && directories.get(host)?.signature && packet.requestId !== attempt.requestId) return;
+    const current = directories.get(host);
+    const restored = current ? [] : homeBots().filter(b => b.restored && b.hostId === host);
+    // Wait for the requested directory if an unsolicited startup broadcast could lack previews.
+    if (attempt?.waiting && (current?.signature || restored.length) && packet.requestId !== attempt.requestId) return;
     if (attempt?.requestId === packet.requestId) attempt.waiting = false;
     const entries: DirectoryEntry[] = packet.kind === "directory.page" ? packet.bots : packet.snapshot.bots;
     const seq = packet.kind === "directory.page" ? packet.seq : packet.snapshot.seq;
     const signature = packet.kind === "directory.page" && packet.syncVersion === PEER_SYNC_VERSION && isSyncDigest(packet.signature) ? packet.signature : undefined;
-    if (!signature && seq < (directories.get(host)?.seq ?? -1)) return;
-    const previous = new Map(directories.get(host)?.bots.map(b => [b.id, b]));
-    directories.set(host, { seq, signature, bots: entries.filter(b => !b.hidden).map(b => ({
-      ...b, hostId: host, epoch: b.ownerEpoch ?? 0, pinnedAt: b.pinnedAt ?? 0,
-      summary: b.preview?.text ?? previous.get(b.id)?.summary ?? "", time: b.preview?.time ?? previous.get(b.id)?.time ?? b.createdAt ?? 0,
-    })) });
-    hosts.set(hosts().map(h => h.hostId === host ? { ...h, available: h.online, preview: packet.previewVersion === 1, canCreate: packet.kind === "directory.page" && packet.canCreate === true, panel: packet.kind === "directory.page" || packet.panelVersion === 1 } : h));
-    updateBots();
+    if (!signature && seq < (current?.seq ?? -1)) return;
+    const previous = new Map((current?.bots ?? restored).map(b => [b.id, b]));
+    directories.set(host, { seq, signature, bots: entries.filter(b => !b.hidden).map(b => {
+      const epoch = b.ownerEpoch ?? 0, old = previous.get(b.id);
+      const legacy = !signature && old?.epoch === epoch && old.threadId === b.threadId ? old : undefined;
+      return { ...b, ...workCounts(b), hostId: host, epoch, pinnedAt: b.pinnedAt ?? 0,
+        summary: b.preview?.text ?? legacy?.summary ?? "", time: b.preview?.time ?? legacy?.time ?? b.createdAt ?? 0 };
+    }) });
+    batch(() => {
+      hosts.set(hosts().map(h => h.hostId === host ? { ...h, available: h.online, preview: packet.previewVersion === 1, canCreate: packet.kind === "directory.page" && packet.canCreate === true, panel: packet.kind === "directory.page" || packet.panelVersion === 1 } : h));
+      updateBots();
+    });
     if (!watch && selected()?.hostId === host) void history();
     return;
   }
@@ -386,21 +581,21 @@ function receive(host: string, packet: ControlPacket) {
     batch(() => applyThreadDelta(bot.threadId, packet.seq, event));
   }
 }
+function projectLines(entries: Message[]) {
+  const guestAccountId = selected()?.share ? session()?.credentials.accountId : undefined;
+  return entries.map(message => projectMessage(message, guestAccountId));
+}
 function applyThreadDelta(threadId: string, seq: number, event: ThreadDelta) {
   if (openThread) openThread.windowDigest = undefined;
-  const lines = event.messages.filter(m => m.threadId === threadId).map(line);
+  const reading = visibleThreadKey();
+  if (reading && event.lastReplyAt !== undefined) {
+    markRepliesRead(reading, event.lastReplyAt);
+  }
+  const lines = projectLines(event.messages.filter(m => m.threadId === threadId));
   if (lines.length) messages.set(merge(messages(), lines));
   if (event.attentions?.length) attentions.set(mergeAttentions(attentions(), event.attentions));
   progress.set(applyDelta(progress(), seq, event)); threadError.set(event.error || "");
 }
-const line = (m: Message): Line => ({
-  id: m.id, mine: m.author.kind === "person", kind: m.kind, text: m.text, time: m.createdAt, images: m.images,
-  ...(m.replyTo ? { replyTo: m.replyTo } : {}),
-  ...(m.replyText ? { replyText: m.replyText } : {}),
-  ...(m.attentionId ? { attentionId: m.attentionId } : {}),
-  ...(m.workId ? { workId: m.workId } : {}),
-  ...(m.workTitle ? { workTitle: m.workTitle } : {}),
-});
 export async function loadImage(messageId: string, image: ChatImage) {
   const bot = selected(), link = relay;
   if (!bot || !link || !canUseBot(bot)) throw new Error("归属电脑离线");
@@ -462,7 +657,13 @@ export async function history(older = false) {
   }
 }
 function applyHistoryPage(event: Extract<EventPayload, { type: "message.history.loaded" }>, thread: CachedThread, older: boolean) {
-  const pageLines = event.messages.map(line), pageAttentions = event.attentions ?? [], existing = messages();
+  const pageLines = projectLines(event.messages), pageAttentions = event.attentions ?? [], existing = messages();
+  // An opened history window can show a reply before the home directory publishes it.
+  if (visibleThreadKey() === thread.draft.key) {
+    for (const message of event.messages) {
+      if (message.author.kind === "bot") markRepliesRead(thread.draft.key, message.createdAt);
+    }
+  }
   // A matching first id proves which cached rows precede the authoritative window; a rolled-back suffix is dropped.
   const boundary = !older && thread.olderLoaded ? existing.findIndex(m => m.id === pageLines[0]?.id) : -1;
   const prefix = boundary > 0 ? existing.slice(0, boundary) : [];
@@ -479,6 +680,7 @@ function pendingDraftContent(call?: Extract<Mutation, { method: "send" }>): Draf
   return {
     text: call.text,
     images: call.images,
+    files: call.files,
     reply: call.replyTo
       ? {
           messageId: call.replyTo,
@@ -488,11 +690,12 @@ function pendingDraftContent(call?: Extract<Mutation, { method: "send" }>): Draf
       : null,
   };
 }
-export function chat(bot: BotItem) {
+export function chat(bot: BotItem, workList?: WorkList) {
   const c = session()?.credentials;
-  if (!c) return;
+  if (!c || !bots().some(row => row.hostId === bot.hostId && row.id === bot.id && row.epoch === bot.epoch && row.threadId === bot.threadId)) return;
   leaveChat();
   const key = threadKey(c, bot);
+  markRepliesRead(key, bot.lastReplyAt);
   let thread = threadCache.take(key);
   if (!thread) {
     const draft: ChatDraft = new ChatDraft(key, e => { if (composer() === draft) alert.set(reason(e)); });
@@ -500,9 +703,11 @@ export function chat(bot: BotItem) {
   }
   openThread = thread;
   batch(() => {
+    detailWorkList.set(bot.share ? workList : undefined);
+    if (detailWorkList()) tab.set("activity");
     selected.set(bot); composer.set(thread.draft); messages.set(thread.messages); attentions.set(thread.attentions); cursor.set(thread.cursor);
     replyingAttention.set({}); threadError.set(""); alert.set("");
-    firstScreen.set(thread.loaded ? "cached" : "loading"); page.set("chat");
+    firstScreen.set(thread.loaded ? "cached" : "loading"); page.set(detailWorkList() ? "detail" : "chat");
   });
   void thread.draft.open(pendingDraftContent(pendingSend(bot)?.call));
   void history();
@@ -510,9 +715,11 @@ export function chat(bot: BotItem) {
 export function pendingSend(bot: BotItem) {
   const item = pending();
   if (item?.call.method === "send" && item.hostId === bot.hostId && item.call.botId === bot.id &&
+      (!bot.share || item.call.epoch === bot.epoch) &&
       (!item.call.threadId || item.call.threadId === bot.threadId)) return { requestId: item.requestId, call: item.call };
 }
-export function showDetails(next: PanelTab = "activity") { tab.set(next); alert.set(""); page.set("detail"); }
+export function setDetailTab(next: PanelTab) { batch(() => { detailWorkList.set(undefined); tab.set(next); }); }
+export function showDetails(next: PanelTab = "activity") { setDetailTab(next); alert.set(""); page.set("detail"); }
 export function panelReader() {
   const link = relay, bot = selected();
   return async (query: PanelQuery) => {
@@ -539,11 +746,13 @@ export function create() {
 export async function submit(method: "create" | "send") {
   if (sending()) return;
   const account = session(), link = relay, bot = selected(), pc = owner(method === "create" ? selectedHost() : bot?.hostId ?? "");
-  if (!account || !link || !pc?.available || !connected() || (method === "send" && (!bot || !canUseBot(bot)))) { alert.set("归属电脑不可写"); return; }
+  if (!account || !link || !pc?.available || !connected() ||
+    (method === "create" ? !pc.canCreate : !bot || !canUseBot(bot))) { alert.set("归属电脑不可写"); return; }
   const edit = composer(), old = pending();
   const value = (method === "create" ? name() : edit?.text() ?? "").trim();
   const images = method === "send" ? edit?.images() ?? [] : [];
-  if ((!value && !images.length) || (method === "send" && (!edit?.ready() || edit.importing()))) return;
+  const files = method === "send" ? edit?.files() ?? [] : [];
+  if ((!value && !images.length && !files.length) || (method === "send" && (!edit?.ready() || edit.importing()))) return;
   if (old && (old.hostId !== pc.hostId || old.call.method !== method ||
     (old.call.method === "send" ? !bot || !pendingSend(bot) : old.call.name !== value))) {
     alert.set("上次操作尚无回执，请先重试原操作"); return;
@@ -558,16 +767,19 @@ export async function submit(method: "create" | "send") {
       threadId: bot!.threadId,
       epoch: bot!.epoch,
       ...(images.length ? { images } : {}),
+      ...(files.length ? { files } : {}),
       ...(reply ? { replyTo: reply.messageId, replyText: reply.text, ...(reply.workId ? { workId: reply.workId } : {}) } : {}),
     });
   const item = old ?? { scope: s, hostId: pc.hostId, requestId: "peer:" + c.hostId + ":" + uid(), call };
   const requestId = item.requestId, token = viewToken;
+  const currentShare = () => !bot?.share || sharedHosts().get(bot.hostId)?.entry.home.ownerEpoch === bot.epoch;
   sending.set(true); alert.set("");
   try {
     await storePending(s, item);
-    if (session() !== account) return;
+    if (session() !== account || !currentShare()) return;
     pending.set(item);
     const threadId = call.method === "send" ? call.threadId ?? bot!.threadId : "";
+    const outgoingImages = call.method === "send" ? call.images?.map(({ name, data }) => ({ name, data })) : undefined;
     const result = await link.request(pc.hostId, { kind: "command.fwd", requestId: uid(),
       ...(call.method === "create" ? { command: { type: "bot.create", requestId, name: call.name } as const } :
         { expectedEpoch: call.epoch, command: {
@@ -576,17 +788,20 @@ export async function submit(method: "create" | "send") {
           threadId,
           text: call.text.trim(),
           ...(call.replyTo ? { replyTo: call.replyTo } : {}),
-          ...(call.workId ? { workId: call.workId } : {}),
-          ...(call.images?.length ? { type: "message.send-images" as const, images: call.images.map(({ name, data }) => ({ name, data })) } : { type: "message.send" as const }),
+          ...(call.workId && !bot?.share ? { workId: call.workId } : {}),
+          ...(call.files?.length ? { type: "message.send-files" as const,
+            files: call.files.map(({ name, data }) => ({ name, data })), ...(outgoingImages?.length ? { images: outgoingImages } : {}) }
+            : outgoingImages?.length ? { type: "message.send-images" as const, images: outgoingImages } : { type: "message.send" as const }),
         } }) });
-    if (session() !== account || result.kind !== "command.res") return;
+    if (session() !== account || !currentShare() || result.kind !== "command.res") return;
     // Keep the original ledger key until both the receipt and its draft update are durable.
-    if (call.method === "send" && edit) await edit.save(result.ok ? { text: "", images: [], reply: null } : pendingDraftContent(call)!);
+    if (call.method === "send" && edit) await edit.save(result.ok ? { text: "", reply: null } : pendingDraftContent(call)!);
+    if (!currentShare()) return;
     await storePending(s, null);
     if (session() !== account) return;
     if (result.ok && call.method === "send" && edit && composer()?.key === edit.key) {
       const current = composer()!;
-      batch(() => { current.text.set(""); current.images.set([]); current.reply.set(null); });
+      batch(() => { current.text.set(""); current.images.set([]); current.files.set([]); current.reply.set(null); });
     }
     pending.set(null);
     if (!result.ok) throw new Error(result.error || "归属电脑处理失败");
@@ -599,7 +814,7 @@ export async function submit(method: "create" | "send") {
       found = bots().find(b => b.hostId === pc.hostId && b.id === result.botId);
     }
     if (found && token === viewToken && session() === account) chat(found);
-  } catch (e) { if (session() === account) alert.set(pending() ? "尚无电脑回执，点重试确认" : reason(e)); }
+  } catch (e) { if (session() === account && currentShare()) alert.set(pending() ? "尚无电脑回执，点重试确认" : reason(e)); }
   finally { sending.set(false); }
 }
 
@@ -610,6 +825,7 @@ export async function replyAttention(attentionId: string, value: string, answers
     alert.set("归属电脑不可写");
     return false;
   }
+  if (bot.share && !guestViewerMayAnswer(account.credentials.accountId, attentions().find(a => a.id === attentionId))) return false;
   if (!trimmed || replyingAttention()[attentionId]) return false;
   const token = viewToken;
   replyingAttention.set({ ...replyingAttention(), [attentionId]: true });

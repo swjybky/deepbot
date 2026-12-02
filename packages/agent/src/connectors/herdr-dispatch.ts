@@ -1,0 +1,326 @@
+import type { Brief, DispatchCapabilities, Report, SessionRef } from "../protocol.ts";
+import type { DispatchPort } from "./port.ts";
+import { briefText } from "./port.ts";
+import { DurableRecords, KeyedSerial, executable } from "./support.ts";
+import type { HerdrConnector } from "./herdr.ts";
+import { ADDRESS, DEEPBOT_LABEL, hcError, parseJson, shellInForeground } from "./herdr.ts";
+import { findAgentCommand, resolveLaunch, type HerdrConfig } from "./herdr-agents.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import { errorMessage, isRecord } from "../wire-values.ts";
+
+/**
+ * What DeepBot remembers about one dispatched Herdr agent. `deliveredTurn` is hc's turn when the latest input went in;
+ * the agent has answered it once its turn moves past that and it stops working.
+ */
+type HerdrRecord = {
+  assignmentId: string;
+  brief: Brief;
+  reports: Report[];
+  ref?: SessionRef;
+  agent: string;
+  model?: string;
+  terminal?: string;
+  where?: string;
+  /** Each input (the brief, then every send) opens a round; one ready per round. */
+  round: number;
+  deliveredTurn: number;
+  sawWorking: boolean;
+  readyRound?: number;
+  inputs: string[];
+  cancelled: boolean;
+  ended: boolean;
+};
+
+/** Polls run every 750 ms; hc is asked at most this often per assignment. */
+const OBSERVE_MS = 2_500;
+/** While an agent works, its screen tail is posted as progress at most this often. */
+const SCREEN_MS = 90_000;
+const READY_LINES = 80;
+const MAX_REPORT = 6_000;
+/** How long a new agent may take to appear in its tab (Herdr types its command into a shell first). */
+const BOOT_MS = 60_000;
+
+/** `shell`: the terminal is back at this shell with no agent in front, so anything sent would run as commands. */
+type Observed = { state?: string; status?: string; agent?: string; kind?: string; message?: string; turn: number; exitCode?: number | null; where?: string; shell?: string };
+
+export class HerdrDispatch implements DispatchPort {
+  readonly id = "herdr";
+  readonly name = "Herdr";
+  private readonly connector: HerdrConnector;
+  private readonly dataDir: string;
+  private store: DurableRecords<HerdrRecord> | undefined;
+  private readonly serial = new KeyedSerial();
+  private readonly observedAt = new Map<string, number>();
+  private readonly screenAt = new Map<string, number>();
+  private readonly observeMs: number;
+  private readonly bootMs: number;
+  constructor(connector: HerdrConnector, dataDir: string, observeMs = OBSERVE_MS, bootMs = BOOT_MS) {
+    this.connector = connector;
+    this.dataDir = dataDir;
+    this.observeMs = observeMs;
+    this.bootMs = bootMs;
+  }
+  config(): HerdrConfig { return this.connector.config(); }
+  /** Created on first dispatch, so the tool-only connector never touches the data directory. */
+  private get records() { return this.store ??= new DurableRecords<HerdrRecord>(this.dataDir, this.id); }
+
+  capabilities(): DispatchCapabilities {
+    return { steer: true, cancel: true, reattach: true, permissionRelay: false, stream: false };
+  }
+  async available(): Promise<{ available: boolean; reason?: string }> {
+    let config: HerdrConfig;
+    try { config = this.connector.config(); }
+    catch (error) { return { available: false, reason: errorMessage(error) }; }
+    if (!executable(config.hc)) return { available: false, reason: `未找到 ${config.hc}，请先安装 Herdr` };
+    const server = await this.connector.run(config.hc, ["server", "status", "--json"], 10_000);
+    return server.code === 0 ? { available: true } : { available: false, reason: `herdr-core 不可用：${hcError(server)}` };
+  }
+
+  async start(input: { assignmentId: string; brief: Brief }): Promise<SessionRef> {
+    return this.serial.run(input.assignmentId, async () => {
+      const existing = this.records.get(input.assignmentId);
+      if (existing?.ref) return existing.ref;
+      const config = this.connector.config();
+      const launch = resolveLaunch(config, input.brief.herdrAgent, input.brief.herdrModel, true);
+      let record: HerdrRecord = existing ?? {
+        assignmentId: input.assignmentId, brief: input.brief, reports: [], agent: launch.profile.id,
+        ...(launch.model ? { model: launch.model } : {}), round: 0, deliveredTurn: 0, sawWorking: false, inputs: [], cancelled: false, ended: false,
+      };
+      this.records.put(record);
+      const label = `${launch.name}${launch.model ? ` · ${launch.model}` : ""}`;
+      const preferWindow = !launch.unlisted && launch.profile.installed !== false;
+      const terminal = record.terminal ?? await this.launch(config, record, launch.argv, `${input.brief.botName} · ${label}`.slice(0, 64), preferWindow);
+      record = { ...this.records.get(input.assignmentId)!, terminal };
+      this.records.put(record);
+      // Wait for the agent to boot before the first send; a send to a booting agent can be dropped.
+      const ready = await this.connector.run(config.hc, ["wait", "--timeout", "60", "--json", "--", terminal], 75_000);
+      if (ready.code !== 0 && ready.code !== 124) throw new Error(hcError(ready));
+      await this.agentUp(config, terminal, launch.name, launch.unlisted);
+      await this.deliver(config, record, `start:${input.assignmentId}`, briefText(input.assignmentId, input.brief), launch.unlisted);
+      record = this.records.get(input.assignmentId)!;
+      const observed = await this.observe(config, terminal).catch(() => undefined);
+      record.ref = { assignee: this.id, id: input.assignmentId, conversationId: terminal };
+      if (observed?.where) record.where = observed.where;
+      this.records.put(record);
+      this.records.report(record, { kind: "progress", text: `已在 Herdr 启动 ${label}（${terminal}${record.where ? `，${record.where}` : ""}）` }, "started");
+      return record.ref;
+    });
+  }
+
+  /** Unlisted and uninstalled selections go to Core directly, so it can return the actual spawn error. */
+  private async launch(config: HerdrConfig, record: HerdrRecord, argv: [string, ...string[]], name: string, preferWindow: boolean): Promise<string> {
+    const cwd = record.brief.cwd;
+    const window = preferWindow && executable(config.app) && (await this.connector.run(config.app, ["status"], 10_000)).code === 0;
+    let terminal: string | undefined;
+    if (window) {
+      const created = await this.connector.app(config, "tab.new", { name, argv, folder: cwd, focus: false });
+      terminal = isRecord(created) && typeof created.terminal === "string" ? created.terminal : undefined;
+    } else {
+      // Not tied to DeepBot's lifetime: the agent keeps running if the sidecar restarts, and reattaches.
+      const [program, ...args] = argv;
+      const started = parseJson(await this.connector.hc(config,
+        ["run", "--bg", "--json", "--no-parent", "--outlive-parent", "--cwd", cwd, "--label", `${DEEPBOT_LABEL}=1`, "--", findAgentCommand(program) ?? program, ...args], 30_000));
+      terminal = isRecord(started) && typeof started.address === "string" ? started.address : undefined;
+    }
+    if (!terminal || !ADDRESS.test(terminal)) throw new Error("Herdr 没有返回新终端的地址");
+    if (window) await this.connector.hc(config, ["label", "--", terminal, `${DEEPBOT_LABEL}=1`], 10_000).catch(() => undefined);
+    return terminal;
+  }
+
+  /** Until the agent is in front of its tab. One that quit (an update, a crash) leaves a shell, which must not get the task. */
+  private async agentUp(config: HerdrConfig, terminal: string, name: string, requireAgent: boolean) {
+    const deadline = Date.now() + this.bootMs;
+    for (;;) {
+      const observed = await this.observe(config, terminal);
+      const exited = observed.state && observed.state !== "live";
+      if (!exited && !observed.shell && (!requireAgent || observed.agent)) return;
+      if (exited || Date.now() >= deadline) {
+        const reason = exited
+          ? `在 ${terminal} 里启动后就退出了${observed.exitCode != null ? `（退出码 ${observed.exitCode}）` : ""}`
+          : `没有在 ${terminal} 里运行（${observed.shell ? `前台是 ${observed.shell}` : "Herdr 未识别到智能体"}）`;
+        const screen = await this.screen(config, terminal, 12);
+        throw new Error(`${name} ${reason}，任务没有发出。${screen ? `\n\n${screen}` : ""}`);
+      }
+      await delay(Math.min(1_000, Math.max(20, this.observeMs)));
+    }
+  }
+
+  /** Paste one input and remember the turn it went in at. Never into a shell: each line would run as a command. */
+  private async deliver(config: HerdrConfig, record: HerdrRecord, inputId: string, text: string, requireAgent = false) {
+    if (record.inputs.includes(inputId)) return;
+    const { shell, agent } = await this.observe(config, record.terminal!);
+    if (shell) throw new Error(`Herdr 里的智能体（${record.terminal}）已退出，终端回到了 ${shell}，内容没有发出，需要重新派工`);
+    if (requireAgent && !agent) throw new Error(`Herdr 未在 ${record.terminal} 识别到智能体，任务没有发出`);
+    const result = await this.connector.run(config.hc, ["send", "--json", "--", record.terminal!, text], 90_000);
+    if (result.code === 9) throw new Error(`${record.terminal} 正在等你在 Herdr 里处理（权限或提问），处理后再发`);
+    if (result.code !== 0) throw new Error(hcError(result));
+    const sent = parseJson(result.stdout);
+    const current = this.records.get(record.assignmentId)!;
+    current.inputs.push(inputId);
+    current.round += 1;
+    current.sawWorking = isRecord(sent) && sent.started === true;
+    current.deliveredTurn = isRecord(sent) && typeof sent.turn === "number" ? sent.turn : current.deliveredTurn;
+    this.records.put(current);
+  }
+
+  async send(session: SessionRef, input: { inputId: string; text: string }): Promise<void> {
+    await this.serial.run(session.id, async () => {
+      const record = this.require(session);
+      if (record.cancelled) throw new Error("Herdr 派工已取消");
+      if (record.ended) throw new Error(`Herdr 里的智能体（${record.terminal}）已退出，需要重新派工`);
+      await this.deliver(this.connector.config(), record, input.inputId, input.text);
+    });
+  }
+
+  async cancel(session: SessionRef, reason: string): Promise<void> {
+    await this.serial.run(session.id, async () => {
+      const record = this.records.get(session.id);
+      if (!record || record.cancelled) return;
+      record.cancelled = true;
+      this.records.put(record);
+      if (record.terminal && !record.ended) {
+        const config = this.connector.config();
+        await this.connector.run(config.hc, ["interrupt", "--json", "--", record.terminal], 30_000);
+        const killed = await this.connector.run(config.hc, ["kill", "--json", "--", record.terminal], 30_000);
+        // Already gone or finished is stopped too; anything else means the agent may still be running.
+        if (killed.code !== 0 && killed.code !== 3 && killed.code !== 11) {
+          record.cancelled = false;
+          this.records.put(record);
+          throw new Error(hcError(killed));
+        }
+      }
+      this.records.report(record, { kind: "progress", text: `已停止：${reason}` }, "cancelled");
+    });
+  }
+
+  /** The record is the session; a closed tab or exited agent is reported by `events`, never silently relaunched. */
+  async reattach(session: SessionRef): Promise<"alive" | "lost"> {
+    const record = this.records.get(session.id);
+    return record?.ref?.assignee === this.id ? "alive" : "lost";
+  }
+
+  async isSettled(session: SessionRef): Promise<boolean> {
+    const record = this.records.get(session.id);
+    if (!record?.terminal || record.ended || record.cancelled) return true;
+    const observed = await this.observe(this.connector.config(), record.terminal).catch(() => undefined);
+    return !observed || observed.state !== "live" || !!observed.shell || observed.status !== "working";
+  }
+
+  async *events(session: SessionRef, cursor?: string): AsyncIterable<Report> {
+    const now = Date.now();
+    if (now - (this.observedAt.get(session.id) ?? 0) >= this.observeMs) {
+      this.observedAt.set(session.id, now);
+      await this.serial.run(session.id, () => this.track(session));
+    }
+    const record = this.records.get(session.id);
+    if (record) yield* this.records.after(record, cursor);
+  }
+
+  /** Turn the terminal's current state into reports, each at most once. */
+  private async track(session: SessionRef) {
+    const record = this.records.get(session.id);
+    if (!record?.terminal || record.cancelled || record.ended) return;
+    const config = this.connector.config();
+    let observed: Observed;
+    try { observed = await this.observe(config, record.terminal); }
+    catch (error) {
+      if (!/not_found|no terminal|不存在/i.test(errorMessage(error))) throw error;
+      record.ended = true;
+      this.records.put(record);
+      this.records.report(record, { kind: "failed", text: `Herdr 里的终端 ${record.terminal} 已不存在（标签页可能被关闭），需要重新派工` }, "gone");
+      return;
+    }
+    const where = observed.where ?? record.where ?? record.terminal;
+    if (observed.state && observed.state !== "live") {
+      record.ended = true;
+      this.records.put(record);
+      const screen = await this.screen(config, record.terminal, 40);
+      if (record.readyRound === record.round && (observed.exitCode ?? 0) === 0)
+        this.records.report(record, { kind: "progress", text: `智能体已退出（${where}）` }, "exited");
+      else
+        this.records.report(record, { kind: "failed", text: `智能体已退出${observed.exitCode != null ? `（退出码 ${observed.exitCode}）` : ""}，没有完成这一轮。\n\n${screen}` }, "exited");
+      return;
+    }
+    // The agent quit but the tab lives on at its shell: hc still says "live", so this is the only sign it is gone.
+    if (observed.shell) {
+      record.ended = true;
+      this.records.put(record);
+      const screen = await this.screen(config, record.terminal, 40);
+      if (record.readyRound === record.round)
+        this.records.report(record, { kind: "progress", text: `智能体已退出（${where}）` }, "exited");
+      else
+        this.records.report(record, { kind: "failed", text: `${record.agent} 已退出，终端回到了 ${observed.shell}（${where}），这一轮没有完成，需要重新派工。\n\n${screen}` }, "exited");
+      return;
+    }
+    const answered = observed.turn > record.deliveredTurn || record.sawWorking;
+    if (observed.status === "working") {
+      if (!record.sawWorking) {
+        record.sawWorking = true;
+        this.records.put(record);
+      }
+      this.records.report(record, { kind: "progress", text: `${record.agent} 正在工作（${where}）` }, `working:${record.round}`);
+      const last = this.screenAt.get(session.id) ?? 0;
+      if (Date.now() - last >= SCREEN_MS) {
+        this.screenAt.set(session.id, Date.now());
+        const screen = await this.screen(config, record.terminal, 12);
+        if (screen) this.records.report(record, { kind: "progress", text: screen }, `screen:${record.round}:${Math.floor(Date.now() / SCREEN_MS)}`);
+      }
+    } else if (observed.status === "blocked") {
+      const screen = await this.screen(config, record.terminal, 20);
+      const why = observed.kind === "permission" ? "请求权限" : observed.kind === "question" ? "在提问" : observed.kind === "auth" ? "需要登录" : "需要人处理";
+      this.records.report(record, {
+        kind: "blocked",
+        text: `${record.agent} ${why}，请到 Herdr 的「${where}」处理，处理后会继续。${observed.message ? `\n${observed.message}` : ""}\n\n${screen}`,
+      }, `blocked:${record.round}:${observed.turn}:${observed.kind ?? ""}`);
+    } else if (observed.status === "error") {
+      const screen = await this.screen(config, record.terminal, 30);
+      this.records.report(record, { kind: "blocked", text: `${record.agent} 报告了错误（${where}）。${observed.message ?? ""}\n\n${screen}` }, `error:${record.round}:${observed.turn}`);
+    } else if ((observed.status === "done" || observed.status === "idle") && answered && record.readyRound !== record.round) {
+      const screen = await this.screen(config, record.terminal, READY_LINES);
+      record.readyRound = record.round;
+      record.sawWorking = false;
+      this.records.put(record);
+      this.records.report(record, {
+        kind: "ready",
+        text: `${record.agent} 完成了这一轮（${where}）。以下是终端最后的输出，完整过程可在 Herdr 里查看：\n\n${screen}`,
+        evidence: [{ text: screen }],
+      }, `ready:${record.round}`);
+    }
+  }
+
+  private async observe(config: HerdrConfig, terminal: string): Promise<Observed> {
+    const result = await this.connector.run(config.hc, ["get", "--json", "--", terminal], 15_000);
+    if (result.code !== 0) throw new Error(`${result.code === 3 ? "not_found " : ""}${hcError(result)}`);
+    const value = parseJson(result.stdout);
+    if (!isRecord(value)) throw new Error("herdr-core 返回的终端信息无效");
+    const status = isRecord(value.status) ? value.status : {};
+    const labels = isRecord(value.labels) ? value.labels : {};
+    return {
+      ...(typeof value.state === "string" ? { state: value.state } : {}),
+      ...(typeof status.state === "string" ? { status: status.state } : {}),
+      ...(typeof status.app === "string" && status.app ? { agent: status.app } : {}),
+      ...(typeof status.kind === "string" ? { kind: status.kind } : {}),
+      ...(typeof status.msg === "string" && status.msg ? { message: status.msg } : {}),
+      turn: typeof value.turn === "number" ? value.turn : 0,
+      exitCode: typeof value.exit_code === "number" ? value.exit_code : null,
+      ...(typeof labels.where === "string" ? { where: labels.where } : {}),
+      ...(shellInForeground(value) ? { shell: shellInForeground(value)! } : {}),
+    };
+  }
+
+  /** The screen's last lines, trimmed for a report. A failed read is not worth failing the report over. */
+  private async screen(config: HerdrConfig, terminal: string, lines: number): Promise<string> {
+    const result = await this.connector.run(config.hc, ["read", "--lines", String(lines), "--", terminal], 20_000);
+    if (result.code !== 0) return "";
+    // hc appends its own notes ("[hc] only its screen: …"); full-screen apps pad with blank rows.
+    const text = result.stdout.split("\n").map(line => line.trimEnd())
+      .filter(line => line && !line.startsWith("[hc] ")).slice(-lines).join("\n");
+    return text.length > MAX_REPORT ? `…${text.slice(-MAX_REPORT)}` : text;
+  }
+
+  private require(session: SessionRef): HerdrRecord {
+    const record = this.records.get(session.id);
+    if (!record?.terminal) throw new Error("找不到这次 Herdr 派工");
+    return record;
+  }
+}

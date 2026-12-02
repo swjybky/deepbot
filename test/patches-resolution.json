@@ -49,6 +49,7 @@
         "apps/mobile/android-host/AndroidManifest.xml",
         "apps/mobile/android-host/java/app/deepbot/mobile/MainActivity.java",
         "apps/mobile/nsh.json",
+        "apps/mobile/ui/client.ts",
         "references/features/android.md"
       ],
       "verify": [
@@ -64,7 +65,7 @@
         },
         { "kind": "file-contains", "file": "apps/mobile/android-host/java/app/deepbot/mobile/MainActivity.java", "substring": "RejectedExecutionException" },
         { "kind": "file-contains", "file": "apps/desktop/ui/components/PeerPanel.tsx", "substrings": ["ActivityCard", "PulsingDots"] },
-        { "kind": "file-contains", "file": "apps/mobile/ui/client.ts", "substring": "export function accountInitial() { return \"D\"; }" }
+        { "kind": "file-contains", "file": "apps/mobile/ui/client.ts", "substrings": ["export function accountInitial() { return \"D\"; }", "showDetails(next: PanelTab"] }
       ]
     },
     {
@@ -84,6 +85,7 @@
         "apps/mobile/android-host/AndroidManifest.xml",
         "apps/mobile/android-host/java/app/deepbot/mobile/MainActivity.java",
         "apps/mobile/nsh.json",
+        "apps/mobile/ui/client.ts",
         "references/features/android.md"
       ],
       "verify": [
@@ -99,7 +101,7 @@
         },
         { "kind": "file-contains", "file": "apps/mobile/android-host/java/app/deepbot/mobile/MainActivity.java", "substring": "RejectedExecutionException" },
         { "kind": "file-contains", "file": "apps/desktop/ui/components/PeerPanel.tsx", "substrings": ["ActivityCard", "PulsingDots"] },
-        { "kind": "file-contains", "file": "apps/mobile/ui/client.ts", "substring": "export function accountInitial() { return \"D\"; }" }
+        { "kind": "file-contains", "file": "apps/mobile/ui/client.ts", "substrings": ["export function accountInitial() { return \"D\"; }", "showDetails(next: PanelTab"] }
       ]
     },
     {
@@ -285,6 +287,7 @@
         "apps/desktop/tests/sidebar-order.test.tsx",
         "apps/desktop/ui/state/bots.ts",
         "apps/desktop/ui/state/runtime.ts",
+        "design/sidebar.md",
         "packages/agent/src/multihost/manager.ts",
         "packages/agent/src/multihost/peer-directory.ts",
         "packages/agent/src/multihost/types.ts",
@@ -311,9 +314,11 @@
       "evidence": "test/sidebar/2026-11-27/211500-reply-order/report.md",
       "files": [
         "apps/desktop/tests/sidebar-order.test.tsx",
+        "design/sidebar.md",
         "packages/agent/src/multihost/manager.ts",
         "packages/agent/src/multihost/peer-directory.ts",
         "packages/agent/src/multihost/types.ts",
+        "packages/agent/src/protocol.ts",
         "packages/agent/src/runtime/app.ts",
         "packages/agent/tests/multihost.test.ts",
         "packages/agent/tests/runtime.test.ts",

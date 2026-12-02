@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   appendFileSync, chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync,
@@ -13,6 +13,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ControlError, processTimeout } from './isolation.mjs';
 import { logRules, logViolations, prepareWorkspace, runChecks, runProcess, withBuildCache } from './checks.mjs';
 import { apiPolicy, matchesApiReply } from './api-policy.mjs';
+import { shareScenarios } from './scenario.mjs';
+import { shareApprovalPlan } from './share-model.mjs';
 
 const socket = '/control/service.sock';
 const fixturePort = 23112;
@@ -32,6 +34,8 @@ const activityReadPath = '/verify-chat-activity';
 const activityBackgroundGoal = 'DEEPBOT_VERIFY_BACKGROUND_ACTIVITY';
 const turns = [];
 let agent, ready, snapshot, fatal, busy, uiScope = false, eventNumber = 0, stopRequested = false, served;
+let shareFixture, fixtureInvite;
+let activeShareScenario;
 
 function json(response, status, data) {
   response.writeHead(status, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
@@ -118,12 +122,12 @@ async function call(command, apply) {
   return { requestId: command.requestId, event: found.event };
 }
 
-function display() {
+function display(size = '1440x900') {
   if (!existsSync('/toolbin/Xvfb')) throw new ControlError('NATIVE_DISPLAY_MISSING', '缺少独立 Xvfb 显示服务', '安装 Xvfb，或设置 DEEPBOT_VERIFY_XVFB 指向 Xvfb 可执行文件，然后执行 env restart --scope all 并重跑 ui run --target native');
   mkdirSync('/tmp/.X11-unix', { recursive: true, mode: 0o1777 });
   chmodSync('/tmp/.X11-unix', 0o1777);
   return new Promise((resolve, reject) => {
-    const child = spawn('/toolbin/Xvfb', ['-displayfd', '1', '-screen', '0', '1440x900x24', '-nolisten', 'tcp', '-extension', 'GLX'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('/toolbin/Xvfb', ['-displayfd', '1', '-screen', '0', size + 'x24', '-nolisten', 'tcp', '-extension', 'GLX'], { stdio: ['ignore', 'pipe', 'pipe'] });
     child.stderr.on('data', chunk => appendFileSync('/logs/native-display.log', chunk));
     const timeout = setTimeout(() => {
       child.kill();
@@ -219,7 +223,7 @@ function enforceLogRules(log) {
   if (rule) throw new ControlError('CHECK_RULE_FAILED', rule.id, rule.nextAction, { log });
 }
 
-function stepsSource(steps, shotPrefix) {
+function stepsSource(steps, shotPrefix, captureMenu = false) {
   return steps.map(step => {
     const [action, input] = Object.entries(step)[0];
     const value = JSON.stringify(input);
@@ -231,11 +235,19 @@ function stepsSource(steps, shotPrefix) {
       type: `await app.type(...${value});`,
       submit: `await app.submit(${value});`,
       rightClick: `await app.rightClick(${value});`,
+      hover: `await app.hover(${value});`,
       chooseMenuItem: `await app.chooseMenuItem(${value});`,
+      answerDialog: `app.onDialog(dialog => dialog.title === ${JSON.stringify(input[0])} ? ${JSON.stringify(input[1])} : null);`,
+      disabled: `await app.waitUntil(() => app.shows(${value}) && !app.enabled(${value}));`,
+      pause: `await app.wait(${value});`,
       select: `await app.press(${JSON.stringify(input[0])}); await app.waitFor(${JSON.stringify(input[1])}); await app.press(${JSON.stringify(input[1])});`,
       key: `await app.keyboard.press(${value});`,
       value: `await app.waitUntil(() => app.value(${JSON.stringify(input[0])}) === ${JSON.stringify(input[1])});`,
-      screenshot: `await app.wait(250); await app.screenshot(${JSON.stringify(`/screenshots/${shotPrefix}-${input}.png`)});`,
+      screenshot: captureMenu && input === 'share-menu'
+        ? `await app.wait(250); shareAction("capture-menu"); await app.wait(500);`
+        : `await app.wait(250); await app.screenshot(${JSON.stringify(`/screenshots/${shotPrefix}-${input}.png`)});`,
+      shareFixture: `shareAction(${value}${input === 'redeem' ? ', app.clipboard()' : ''});`,
+      pasteShareInvite: `await app.paste(${value}, { text: invite });`,
     };
     return `console.log(${JSON.stringify(`verify step ${action}: ${value}`)}); ${lines[action]}`;
   }).join('\n');
@@ -260,6 +272,7 @@ async function runUi({ target, scenario, steps, expect, apply, shotPrefix }) {
   const log = `${shotPrefix}.log`;
   const env = { ...process.env, ...modelEnv };
   let screen, agentLog, modelSnapshot, nativeData, peerFixture, peerWindow;
+  const share = Object.hasOwn(shareScenarios, scenario) ? shareScenarios[scenario] : undefined;
   try {
     const entry = 'App.tsx';
     const args = ['test', '--target', target === 'browser' ? 'web' : 'linux'];
@@ -270,7 +283,7 @@ async function runUi({ target, scenario, steps, expect, apply, shotPrefix }) {
       writeFileSync(launcher, `#!/bin/sh\nexec "${process.env.VERIFY_BROWSER}" --no-sandbox --disable-crash-reporter "$@"\n`, { mode: 0o700 });
       args.push('--browser', launcher);
     } else {
-      screen = await display();
+      screen = await display(share ? '1280x800' : undefined);
       env.DISPLAY = screen.name;
       env.GDK_BACKEND = 'x11';
       env.GSK_RENDERER = 'cairo';
@@ -281,8 +294,16 @@ async function runUi({ target, scenario, steps, expect, apply, shotPrefix }) {
       env.DEEPBOT_AGENT = '/project/packages/agent/src/main.ts';
       env.DEEPBOT_NODE = '/work/verify-native-node';
       modelSnapshot = expect?.modelConfig ? `/logs/${shotPrefix}-model-snapshot.json` : undefined;
-      const observer = modelSnapshot ? `/project/tools/control/native-peer.mjs "${modelSnapshot}" ` : '';
+      const observer = share ? `/project/tools/control/native-peer.mjs share "${shotPrefix}" ` :
+        modelSnapshot ? `/project/tools/control/native-peer.mjs "${modelSnapshot}" ` : '';
       writeFileSync(env.DEEPBOT_NODE, `#!/bin/sh\nexec /toolbin/node ${observer}"$@" 2>>"/logs/${agentLog}"\n`, { mode: 0o700 });
+    }
+    if (share) {
+      if (!nativeData) throw new Error('共享验收需要原生目标');
+      const { startShareScenario } = await import('./share-scenario.mjs');
+      activeShareScenario = await startShareScenario(share, nativeData, shotPrefix);
+      Object.assign(env, activeShareScenario.env);
+      args.push('--trace');
     }
     if (scenario === 'peer-directory') {
       if (!nativeData) throw new Error('双机验收需要原生目标');
@@ -308,12 +329,13 @@ async function runUi({ target, scenario, steps, expect, apply, shotPrefix }) {
     uiScope = apply;
     const source = `try {
   ${target === 'browser' ? 'await app.setViewport(1280, 800);' : 'await app.wait(400);'}
-  ${stepsSource(steps, shotPrefix)}
+  ${stepsSource(steps, shotPrefix, scenario === 'bot-share-owner')}
 } catch (error) {
   await app.screenshot(${JSON.stringify(`/screenshots/${shotPrefix}-failed.png`)}).catch(() => {});
   throw error;
 }`;
-    const result = peerWindow ? await directoryWindow(desktop, args, env, source, log) :
+    const result = share ? await shareWindow(desktop, args, env, source, log, activeShareScenario, shotPrefix) :
+      peerWindow ? await directoryWindow(desktop, args, env, source, log) :
       await runProcess('nsh', [...args, entry], { cwd: desktop, env, input: source, log });
     cpSync(`/logs/${log}`, `/logs/ui-${target}.log`);
     enforceLogRules(log);
@@ -327,14 +349,64 @@ async function runUi({ target, scenario, steps, expect, apply, shotPrefix }) {
         throw new ControlError('UI_STATE_MISMATCH', '公开快照里的模型名称与预期不符', '查看同一实例的 UI 日志和模型快照，核对是否保存成功', { log, modelSnapshot });
       }
     }
-    return { target, scenario, log, agentLog, shotPrefix, browserBackend: target === 'browser' ? agent.pid : undefined };
+    const snapshots = share ? Object.fromEntries(['before', 'imported', 'after'].map(phase => [phase, `${shotPrefix}-${phase}.json`])) : undefined;
+    if (snapshots && Object.values(snapshots).some(file => !existsSync('/logs/' + file))) throw new Error('缺少共享场景快照');
+    return { target, scenario, log, agentLog, shotPrefix, snapshots, browserBackend: target === 'browser' ? agent.pid : undefined };
   } finally {
     uiScope = false;
     await peerWindow;
     await peerFixture?.close();
+    await activeShareScenario?.close();
+    activeShareScenario = undefined;
     screen?.child.kill();
     if (nativeData) rmSync(nativeData, { recursive: true, force: true });
   }
+}
+
+function captureNativeMenu(env, shotPrefix) {
+  const raw = `/tmp/${shotPrefix}.xwd`;
+  try {
+    const shot = spawnSync('xwd', ['-root', '-silent', '-out', raw], { env, timeout: 3000 });
+    if (shot.status !== 0) throw new Error('无法捕获原生菜单，请检查 xwd');
+    const png = spawnSync('ffmpeg', ['-v', 'error', '-i', raw, '-frames:v', '1', '-threads', '1',
+      `/screenshots/${shotPrefix}-share-menu.png`], { env, timeout: 4000 });
+    if (png.status !== 0) throw new Error('无法转换原生菜单截图，请检查 ffmpeg');
+  } finally { rmSync(raw, { force: true }); }
+}
+
+async function shareWindow(desktop, args, env, source, log, fixture, shotPrefix) {
+  const file = 'share-window.test.tsx';
+  const invite = await fixture.invite();
+  writeFileSync(join(desktop, file), `import { open, test } from "nsh/test";
+test("Bot sharing", async () => {
+  const app = await open("./App.tsx", {width: 1280, height: 800});
+  const invite = ${JSON.stringify(invite)};
+  const shareAction = (action: string, value?: string | null) => console.log("verify share action " + JSON.stringify({action, value}));
+  ${source}
+}, 180000);`);
+  let queue = Promise.resolve(), failure;
+  const prefix = 'verify share action ';
+  const filterLine = line => {
+    if (!line.startsWith(prefix)) return line.replace(/(deepbot:\/\/share\/[\w~.-]+#)[\w.-]+/g, '$1[redacted]');
+    const { action, value } = JSON.parse(line.slice(prefix.length));
+    queue = queue.then(async () => {
+      if (failure) return;
+      try {
+        // GTK draws this popover in a separate surface from the NSH window screenshot.
+        if (action === 'capture-menu') captureNativeMenu(env, shotPrefix);
+        else await fixture.run(action, value);
+      }
+      catch (error) { failure = error; }
+    });
+    return prefix + action;
+  };
+  const result = await runProcess('nsh', [...args, file], { cwd: desktop, env, log, filterLine });
+  await queue;
+  if (failure) {
+    appendFileSync('/logs/' + log, '共享夹具：' + failure.message + '\n');
+    return { ...result, status: 1 };
+  }
+  return result;
 }
 
 async function ui(options) {
@@ -347,7 +419,8 @@ async function ui(options) {
 
 function status() {
   return { ready: Boolean(ready && snapshot && !fatal), storage: ready?.storage, backendPid: agent?.pid,
-    backendGeneration, fatal, busy, serving: Boolean(served), modelService: 'local-fixture' };
+    backendGeneration, fatal, busy, serving: Boolean(served), modelService: 'local-fixture',
+    ...(shareFixture ? { fixture: process.env.DEEPBOT_VERIFY_FIXTURE, ...(fixtureInvite ? { shareInvite: { link: fixtureInvite.link, expiresAt: fixtureInvite.expiresAt } } : {}) } : {}) };
 }
 
 const backendGeneration = randomUUID();
@@ -446,6 +519,9 @@ function fixtureReply(input) {
   }
   const hasTool = name => input.tools?.some(entry => entry.function?.name === name);
   const previous = last?.role === 'tool' ? input.messages.at(-2)?.tool_calls?.[0]?.function : undefined;
+  const sharePlan = activeShareScenario && last?.role === 'user' && hasTool('work_start') ? shareApprovalPlan(prompt) : undefined;
+  if (sharePlan) return fixtureCall('work_start', sharePlan);
+  if (activeShareScenario && previous?.name === 'work_start' && shareApprovalPlan(prompt) && hasTool('pass')) return fixtureCall('pass', {});
   if (/"text":"DEEPBOT_VERIFY_FOREGROUND_TURNS [12]"/.test(prompt) && hasTool('say')) {
     const rounds = previous?.name === 'say' ? Number(JSON.parse(previous.arguments).text.split(' ').at(-1)) : 0;
     return rounds < 10
@@ -539,6 +615,7 @@ const rpc = createServer(async (request, response) => {
       if (agent.exitCode === null && agent.signalCode === null) agent.kill('SIGTERM');
       await waitFor(() => agent.exitCode !== null || agent.signalCode !== null ? true : undefined, 2000);
       if (agent.exitCode === null && agent.signalCode === null) agent.kill('SIGKILL');
+      await shareFixture?.close();
       result = { stopped: true };
     } else throw new ControlError('COMMAND_INVALID', '不支持的实例操作', '查看 env --help');
     json(response, 200, { ok: true, result });
@@ -565,5 +642,12 @@ await Promise.all([
   new Promise(resolve => model.listen(fixturePort, '127.0.0.1', resolve)),
   new Promise(resolve => http.listen(browserPort, '127.0.0.1', resolve)),
 ]);
+const fixture = process.env.DEEPBOT_VERIFY_FIXTURE;
+if (fixture) {
+  const { startSharePeer } = await import('./share-peer.mjs');
+  shareFixture = await startSharePeer('/data/share-fixture', { role: fixture === 'share-guest' ? 'guest' : 'owner',
+    localData: '/data/agent', singleAccount: fixture === 'share-single' });
+  if (fixture === 'share-owner') fixtureInvite = await shareFixture.createInvite();
+}
 startAgent();
 rpc.listen(socket);

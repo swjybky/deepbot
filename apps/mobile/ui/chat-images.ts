@@ -305,8 +305,8 @@ export function createChatImageStore(
       active++;
       void loader(job.req).then(
         (uri) => {
-          if (inFlight.get(job.key)?.job === job) inFlight.delete(job.key);
-          if (job.generation !== generation) return;
+          if (job.generation !== generation || inFlight.get(job.key)?.job !== job) return;
+          inFlight.delete(job.key);
           const parsed = parseDataImageUri(uri);
           if (!parsed) {
             for (const waiter of job.waiters) {
@@ -388,6 +388,16 @@ export function createChatImageStore(
     }
   }
 
+  function clearScope(scopeKey: string) {
+    cancelScope(scopeKey);
+    for (const [key, { job }] of inFlight) {
+      if (job.req.scopeKey !== scopeKey) continue;
+      for (const waiter of job.waiters) waiter.cancelled = true;
+      inFlight.delete(key);
+    }
+    for (const key of cache.keys()) if (key.startsWith(scopeKey + ":")) deleteCacheKey(key);
+  }
+
   function clear() {
     generation++;
     cache.clear();
@@ -402,5 +412,5 @@ export function createChatImageStore(
     inFlight.clear();
   }
 
-  return { get, evict, updateDimensions, load, cancelScope, clear };
+  return { get, evict, updateDimensions, load, cancelScope, clearScope, clear };
 }

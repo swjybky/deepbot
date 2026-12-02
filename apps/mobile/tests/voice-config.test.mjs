@@ -5,7 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   asrErrorMessage, buildAsrRequest, defaultVoiceConfig, isVoiceCancelSlide, joinTranscript, normalizeVoiceConfig,
-  parseAsrResponse, recorderErrorMessage, validateEndpoint, VOICE_CANCEL_SLIDE_PT, voiceDelivery, voiceReady,
+  parseAsrResponse, recorderErrorMessage, validateEndpoint, VOICE_CANCEL_SLIDE_PT, voiceReady,
   wavDurationMs,
 } from "../ui/voice-config.ts";
 
@@ -17,19 +17,24 @@ const configured = (provider, patch = {}) => {
   return c;
 };
 
-test("voice settings default to unconfigured confirm sending and survive missing or damaged vault data", () => {
+test("voice settings preserve service details and ignore the legacy sending preference", () => {
   const empty = normalizeVoiceConfig(null);
-  assert.deepEqual({ provider: empty.provider, sendMode: empty.sendMode, language: empty.language }, { provider: "", sendMode: "confirm", language: "auto" });
+  assert.deepEqual({ provider: empty.provider, language: empty.language }, { provider: "", language: "auto" });
   assert.equal(voiceReady(empty), false);
   assert.equal(empty.providers.xiaomi.model, "mimo-v2.5-asr");
   assert.equal(empty.providers.aliyun.endpoint, "https://dashscope.aliyuncs.com/compatible-mode/v1");
   const odd = normalizeVoiceConfig({ provider: "baidu", sendMode: "later", language: "fr", providers: { aliyun: { apiKey: 7, model: " ", endpoint: "" } } });
-  assert.equal(odd.provider, ""); assert.equal(odd.sendMode, "confirm"); assert.equal(odd.language, "auto");
+  assert.equal(odd.provider, ""); assert.equal(odd.language, "auto");
   assert.deepEqual(odd.providers.aliyun, defaultVoiceConfig().providers.aliyun);
-  const kept = normalizeVoiceConfig({ provider: "aliyun", sendMode: "direct", providers: { aliyun: { apiKey: "k", model: "qwen3-asr-flash-2025-09-08" } } });
-  assert.equal(voiceReady(kept), true);
-  assert.equal(kept.providers.aliyun.model, "qwen3-asr-flash-2025-09-08");
-  assert.equal(kept.providers.xiaomi.apiKey, "");
+  for (const sendMode of ["direct", "confirm"]) {
+    const saved = { provider: "aliyun", language: "zh", providers: { aliyun: { apiKey: "k", model: "qwen3-asr-flash-2025-09-08" } } };
+    const kept = normalizeVoiceConfig({ ...saved, sendMode });
+    assert.equal("sendMode" in kept, false);
+    assert.equal(voiceReady(kept), true);
+    assert.equal(kept.providers.aliyun.model, saved.providers.aliyun.model);
+    assert.equal(kept.language, saved.language);
+    assert.equal(kept.providers.xiaomi.apiKey, "");
+  }
 });
 
 test("Xiaomi MiMo and Bailian requests follow each official OpenAI-compatible format", () => {
@@ -64,7 +69,7 @@ test("service addresses are HTTPS roots nsh.json grants; plain HTTP only reaches
   for (const root of ["/v1", "/compatible-mode/v1"]) assert.ok(posts.includes(root + "/chat/completions"), root);
 });
 
-test("transcripts, failures and delivery read in the user's words without echoing the key", () => {
+test("transcripts and failures read in the user's words without echoing the key", () => {
   assert.equal(parseAsrResponse({ choices: [{ message: { content: " 你好 " } }] }), "你好");
   assert.equal(parseAsrResponse({ choices: [{ message: { content: [{ type: "text", text: "a" }, "b"] } }] }), "ab");
   assert.throws(() => parseAsrResponse({}), /无法读取/);
@@ -74,10 +79,6 @@ test("transcripts, failures and delivery read in the user's words without echoin
   assert.match(asrErrorMessage(429, null), /过于频繁/);
   assert.match(asrErrorMessage(503, null), /503/);
   assert.equal(asrErrorMessage(400, { error: { message: "audio too short" } }), "识别失败（400）：audio too short");
-  assert.equal(voiceDelivery("direct", { text: "", images: 0 }), "send");
-  assert.equal(voiceDelivery("direct", { text: " 草稿 ", images: 0 }), "fill");
-  assert.equal(voiceDelivery("direct", { text: "", images: 1 }), "fill");
-  assert.equal(voiceDelivery("confirm", { text: "", images: 0 }), "fill");
   assert.equal(joinTranscript("", "你好"), "你好");
   assert.equal(joinTranscript("草稿 ", "你好"), "草稿你好");
   assert.equal(joinTranscript("hello", "world"), "hello world");
@@ -104,11 +105,11 @@ test("voice input is wired end to end and keys stay out of logs", () => {
   const activity = readFileSync(join(mobileDir, "android-host/java/app/deepbot/mobile/MainActivity.java"), "utf8");
   const manifest = readFileSync(join(mobileDir, "android-host/AndroidManifest.xml"), "utf8");
   const nsh = JSON.parse(readFileSync(join(mobileDir, "nsh.json"), "utf8"));
-  for (const id of ["mobile-voice-hold", "mobile-voice-bar", "mobile-voice-hint", "mobile-voice-cancel", "mobile-voice-settings", "mobile-voice-send-mode", "mobile-voice-save", "mobile-voice-test"])
+  for (const id of ["mobile-voice-mode", "mobile-voice-hold", "mobile-voice-tap", "mobile-voice-bar", "mobile-voice-hint", "mobile-voice-cancel", "mobile-voice-recording-cancel", "mobile-voice-settings", "mobile-voice-save", "mobile-voice-test"])
     assert.match(app, new RegExp(`testID="${id}"`), id);
   for (const prop of ["onStartShouldSetResponder", "onResponderGrant", "onResponderMove", "onResponderRelease", "onResponderTerminate"])
     assert.match(app, new RegExp(`\\b${prop}=`), prop);
-  assert.doesNotMatch(app, /点击说话|mobile-voice-talk|mobile-voice-done/);
+  assert.doesNotMatch(app, /发送方式|mobile-voice-send-mode/);
   assert.match(app, /<TopBar title="我的设置"\/>/);
   assert.match(app, /accessibilityLabel="我的设置"/);
   for (const name of ["voice.start", "voice.stop", "voice.cancel", "voice.settings"]) {

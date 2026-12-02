@@ -1,17 +1,21 @@
 import { expect, open, test } from "nsh/test";
 import { emptySnapshot } from "../../../packages/agent/src/defaults";
-import type { Bot, Snapshot, Work, WorkPhase } from "../../../packages/agent/src/protocol";
+import type { Bot, Message, Snapshot, Work, WorkPhase } from "../../../packages/agent/src/protocol";
 
-const viewport = { width: 400, height: 780, platform: "linux" } as const;
+const viewport = { width: 900, height: 540, platform: "linux" } as const;
+const fixture = "../FixtureApp.tsx";
 const trigger = "id:sidebar-work-overview";
 const overview = "id:work-overview";
-const row = (botId: string) => `id:work-overview-bot-${botId}`;
-const count = (botId: string, value: number) => `${row(botId)} >> text:${value}`;
+const running = (botId: string) => `id:work-overview-running-bot-${botId}`;
+const done = (botId: string) => `id:work-overview-done-bot-${botId}`;
+const badge = (botId: string) => `id:work-overview-done-unseen-${botId}`;
+const total = (kind: "running" | "unseen", value: number | "–") => `id:work-overview-${kind}-total >> text:${value}`;
 
 function work(id: string, phase: WorkPhase, ownerBotId = "xiaocai"): Work {
+  const ended = phase === "done" || phase === "failed" || phase === "cancelled";
   return {
     id, ownerBotId, threadId: `dm:${ownerBotId}`, title: id, goal: "合成事项", criteria: [], scope: "",
-    state: ["done", "failed", "cancelled"].includes(phase) ? "ended" : "open", phase, revision: 1,
+    state: ended ? "ended" : "open", phase, ...(ended ? { outcome: phase } : {}), revision: 1,
     artifactIds: [], progress: "", createdAt: 1, updatedAt: 1, reviewAttempts: 0, sourceMessageIds: [], cwd: "/tmp",
   };
 }
@@ -23,67 +27,155 @@ function bot(id: string, fields: Partial<Bot> = {}): Bot {
   };
 }
 
-test("running overview counts current work by owner through quick updates", async () => {
-  const app = await open("../FixtureApp.tsx", viewport);
+const result = (id: string, owner = "other", workId = id): Message => ({
+  id, threadId: `dm:${owner}`, author: { kind: "bot", id: owner }, kind: "result", text: `交付 ${id}`, workId, createdAt: 2, requestId: id,
+});
+const local = bot("xiaocai", { homeHostId: "local" });
+const peer = { hostId: "remote", label: "便携电脑", self: false, online: true, transport: "relay", platform: "linux", lastSeenAt: 0, botCount: 1 } as const;
+const snapshot = { ...emptySnapshot(), localHost: { hostId: "local", label: "本机", platform: "linux" }, bots: [local, bot("other")], works: [] } satisfies Snapshot;
+const manual = { ...viewport, host: { params: { manualSync: true, noReady: true } } };
+async function openManual() {
+  const app = await open(fixture, manual);
+  await app.host.send("agent", { type: "ready", version: 2, storage: "fixture" });
+  return app;
+}
+
+function sync(app: Awaited<ReturnType<typeof open>>, fields: Partial<Snapshot>) {
+  return app.host.send("agent", { type: "snapshot", snapshot: { ...snapshot, ...fields } });
+}
+
+test("overview updates both sections in place, including a hidden Bot and a Bot in both sections", async () => {
+  const app = await open(fixture, viewport);
   const update = (item: Work) => app.host.send("agent", { type: "work.updated", work: item });
-  await app.waitFor("id:bot-xiaocai");
+  await app.waitFor(total("running", 1));
+  await app.waitUntil(() => app.storage().workSeen?.includes("xiaocai") === true);
   await app.press(trigger);
-  await app.waitFor(count("xiaocai", 1));
-  for (const phase of ["queued", "waiting", "review", "done", "failed", "cancelled"] as const) {
-    await update(work(phase, phase));
-  }
+  await app.waitFor(`${running("xiaocai")} >> text:1`);
+  await app.hover(running("xiaocai"));
+  for (const phase of ["queued", "waiting", "review", "done", "failed", "cancelled"] as const) await update(work(phase, phase));
+  await update({ ...work("no-outcome", "done"), outcome: "failed" });
   await update(work("unlisted", "running", "no-visible-owner"));
   await update(work("second", "running"));
   await update(work("other", "running", "other"));
-  await app.waitFor(`${overview} >> text:2 个 Bot`);
-  await app.waitFor(count("xiaocai", 2));
-  await app.waitFor(count("other", 1));
-  expect(app.texts().slice(-6)).toEqual(["另一个 Bot", "1", "件", "小菜", "2", "件"]);
+  await app.waitFor("id:work-overview-running >> text:3 件");
+  await app.waitFor(`${running("xiaocai")} >> text:2`);
+  await app.waitFor(`${running("other")} >> text:1`);
+  await app.waitFor(done("xiaocai"));
+  await app.waitFor(`${badge("xiaocai")} >> text:1`);
+  await app.waitFor(total("unseen", 1));
+  expect(app.texts().slice(-15)).toEqual(["正在执行", "3 件", "另一个 Bot", "1", "件", "小菜", "2", "件", "已完成", "1 未看", "小菜", "1", "件", "1", "未看"]);
 
-  await update(work("second", "waiting"));
-  await update(work("second", "running"));
-  await update(work("second", "review"));
-  await app.waitFor(count("xiaocai", 1));
-  expect(app.texts().slice(-6)).toEqual(["另一个 Bot", "1", "件", "小菜", "1", "件"]);
+  for (const phase of ["waiting", "running", "review"] as const) await update(work("second", phase));
+  await app.waitFor(`${running("xiaocai")} >> text:1`);
   await update(work("w1", "done"));
-  await app.waitFor(row("xiaocai"), { state: "gone" });
+  await app.waitFor(running("xiaocai"), { state: "gone" });
+  await app.waitFor(`${badge("xiaocai")} >> text:2`);
   await update(work("other", "cancelled", "other"));
   await app.waitFor(`${overview} >> text:暂无正在执行的事项`);
   await app.press(trigger);
   await app.waitFor(overview, { state: "gone" });
+  await app.waitFor(total("unseen", 2));
 });
 
-test("running overview waits for current snapshots and omits stale peer counts", async () => {
-  const app = await open("../FixtureApp.tsx", { ...viewport, host: { params: { manualSync: true } } });
-  const local = bot("xiaocai", { homeHostId: "local" });
-  const remote = bot("peer", { homeHostId: "remote", ownershipStatus: "remote_online", hidden: true });
-  const peer = { hostId: "remote", label: "便携电脑", self: false, online: true, transport: "relay", platform: "linux", lastSeenAt: 0, botCount: 1 } as const;
-  const snapshot = {
-    ...emptySnapshot(), localHost: { hostId: "local", label: "本机", platform: "linux" },
-    account: { loggedIn: true, connected: true },
-    bots: [local, remote], works: [work("peer-work", "running", "peer"), work("local-work", "running")],
-  } satisfies Snapshot;
-  const setSnapshot = (fields: Partial<Snapshot>) => app.host.send("agent", { type: "snapshot", snapshot: { ...snapshot, ...fields } });
-  await app.waitFor("id:bot-xiaocai");
+test("result offscreen and linked text do not clear a badge; clicking navigates and scrolling into view clears it", async () => {
+  const app = await openManual();
+  const historic = work("historic", "done", "other");
+  const fresh = work("fresh", "done", "other");
+  await sync(app, { works: [historic] });
+  await app.waitUntil(() => app.storage().workSeen?.includes("historic") === true);
+  await app.waitFor(total("unseen", 0));
+  const filler = Array.from({ length: 22 }, (_, i): Message => ({ ...result(`later${i}`), kind: "text", workId: fresh.id, createdAt: 3 + i }));
+  const delivery = result("fresh");
+  await sync(app, { works: [historic, fresh], messages: [delivery, ...filler] });
+  await app.waitFor(total("unseen", 1));
   await app.press(trigger);
-  await setSnapshot({ hosts: [peer] });
-  await app.waitFor(count("peer", 1));
-  expect(app.shows(`${row("peer")} >> text:便携电脑`)).toBe(true);
+  await app.waitFor(`${done("other")} >> text:2`);
+  await app.waitFor(badge("other"));
+  await app.press(`${done("other")} >> text:other`);
+  await app.waitFor(overview, { state: "gone" });
+  await app.waitFor("label:查看 other 的信息");
+  expect(app.shows(total("unseen", 1))).toBe(true);
+  await app.scroll("id:chat-scroll", -2000);
+  await app.waitFor(total("unseen", 0));
+  await app.press(trigger);
+  await app.waitFor("id:work-overview-done >> text:2 件");
+  expect(app.shows(badge("other"))).toBe(false);
+});
 
-  await setSnapshot({ hosts: [{ ...peer, online: false }], bots: [local, { ...remote, ownershipStatus: "remote_offline" }] });
+test("result behind a modal or in a background window cannot clear unseen", async () => {
+  const app = await openManual();
+  await sync(app, {});
+  await app.waitUntil(() => app.storage().workSeen?.includes("xiaocai") === true);
+  const newWork = work("covered", "done");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-bot");
+  await sync(app, { works: [newWork], messages: [result("covered", "xiaocai")] });
+  expect(app.storage().workSeen?.includes("covered")).toBe(false);
+  await app.setLifecycle("background");
+  await app.press("id:create-bot >> label:关闭");
+  await app.waitFor(total("unseen", 1));
+  await app.setLifecycle("active");
+  await app.waitFor(total("unseen", 0));
+});
+
+test("two viewing installations keep independent NSH Storage and prune absent work and Bots", async () => {
+  const a = await openManual();
+  const b = await openManual();
+  await sync(a, {});
+  await sync(b, {});
+  for (const app of [a, b]) await app.waitUntil(() => app.storage().workSeen?.includes("other") === true);
+  const facts = { works: [work("independent", "done", "other")], messages: [result("independent")] };
+  for (const app of [a, b]) { await sync(app, facts); await app.waitFor(total("unseen", 1)); }
+  await a.press("id:bot-other");
+  await a.waitFor(total("unseen", 0));
+  expect(b.shows(total("unseen", 1))).toBe(true);
+  expect(a.storage().workSeen?.includes("independent")).toBe(true);
+  expect(b.storage().workSeen?.includes("independent")).toBe(false);
+  await sync(a, {});
+  await a.waitUntil(() => a.storage().workSeen?.includes("independent") === false);
+  await sync(a, { bots: [local] });
+  await a.waitUntil(() => a.storage().workSeen?.includes("other") === false);
+});
+
+test("old and pending peers do not start done state; a fresh peer summary and result use the owner's work ID", async () => {
+  const app = await openManual();
+  const remote = bot("peer", { homeHostId: "remote", ownershipStatus: "remote_online", runningWorkCount: 1, hidden: true });
+  const account = { loggedIn: true, connected: true };
+  const peerFacts = { account, hosts: [peer], bots: [local, remote], works: [work("old-peer-work", "done", "peer"), work("local-work", "running")] };
+  await sync(app, peerFacts);
+  await app.press(trigger);
+  await app.waitFor(`${running("peer")} >> text:便携电脑`);
+  expect(app.shows(done("peer"))).toBe(false);
+  expect(app.storage().workSeen?.includes("peer")).toBe(false);
+  const refs = [{ id: "old-peer-work", at: 1 }];
+  const withDone = { ...remote, doneWorkCount: 1, recentDoneWorkIds: refs };
+  await sync(app, { ...peerFacts, hosts: [{ ...peer, snapshotPending: true }], bots: [local, withDone] });
   await app.waitFor(`${overview} >> text:部分 Bot 状态暂不可用`);
-  expect(app.shows(row("peer"))).toBe(false);
-  expect(app.shows(count("xiaocai", 1))).toBe(true);
-  await setSnapshot({ hosts: [{ ...peer, snapshotPending: true }], works: [snapshot.works[0]!] });
-  await app.waitFor(row("xiaocai"), { state: "gone" });
-  expect(app.shows(row("peer"))).toBe(false);
-  expect(app.shows(`${overview} >> text:暂无正在执行的事项`)).toBe(false);
+  expect(app.shows(running("peer"))).toBe(false);
+  expect(app.shows(done("peer"))).toBe(false);
+  expect(app.storage().workSeen?.includes("peer")).toBe(false);
+  await sync(app, { ...peerFacts, bots: [local, withDone] });
+  await app.waitUntil(() => app.storage().workSeen?.includes("old-peer-work") === true);
+  await app.waitFor(done("peer"));
+  await app.waitFor(total("unseen", 0));
 
+  const news = { ...withDone, doneWorkCount: 2, recentDoneWorkIds: [{ id: "owner-work", at: 2 }, ...refs] };
+  await sync(app, { ...peerFacts, bots: [local, news], messages: [result("peer/remote/result", "peer", "owner-work")] });
+  await app.waitFor(badge("peer"));
+  await app.press(done("peer"));
+  await app.waitFor(overview, { state: "gone" });
+  await app.waitFor("label:查看 peer 的信息");
+  await app.waitFor(total("unseen", 0));
+
+  await app.press(trigger);
   await app.host.send("fatal");
   await app.waitFor(`${overview} >> text:暂无法读取运行状态`);
+  await app.waitFor(total("running", "–"));
+  await app.waitFor(total("unseen", "–"));
+  expect(app.shows("id:work-overview-done")).toBe(false);
   await app.host.send("agent", { type: "ready", version: 2, storage: "fixture" });
-  await app.waitFor("id:feedback-error", { state: "gone" });
-  expect(app.shows(`${overview} >> text:暂无法读取运行状态`)).toBe(true);
-  await setSnapshot({ hosts: [peer], works: [] });
-  await app.waitFor(`${overview} >> text:暂无正在执行的事项`);
+  expect(app.shows(total("unseen", "–"))).toBe(true);
+  await sync(app, { ...peerFacts, bots: [local, news] });
+  await app.waitFor(done("peer"));
+  expect(app.shows(total("unseen", 0))).toBe(true);
 });

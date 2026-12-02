@@ -28,10 +28,11 @@
 | 动态与事项 | 信息栏「动态」页的事项和事项详情，可停止、改派 | `work-flow` | [work.md](work.md) |
 | 资料库 | 长期记忆的增、改、删，产物预览 | `library-memory` | [library.md](library.md) |
 | Bot 配置、规矩与例行 | 主管成员、名字、人设、模型、事项并发上限、文件夹，派活规矩，定时例行 | `bot-supervisor`（原生）、`bot-concurrency`、`bot-rules`、`bot-routines` | [bot-configuration.md](bot-configuration.md) |
-| 模型设置 | 新增、编辑、测试、设默认、删除模型配置 | `model-settings` | [model-settings.md](model-settings.md) |
+| 模型设置 | 新增、编辑、测试、设默认、删除模型配置 | `model-settings`、`model-antigravity` | [model-settings.md](model-settings.md) |
 | 设置 | 通用（含前台工具轮次上限）、电脑（多机登录/设备与连接文件夹）、权限 | `settings-permissions`、`foreground-turns`、`multi-machine`（原生） | [settings.md](settings.md) |
-| Android 手机端 | 账号登录、自动发现电脑、在归属 PC 创建 Bot 和收发消息 | Android 模拟器与 ADB | [android.md](android.md) |
+| Android 手机端 | 账号登录、发现同账号和共享 Bot、查看运行概览、在归属 PC 创建 Bot 和收发消息 | Android 模拟器与 ADB | [android.md](android.md) |
 | 同账号设备 | 默认发现对端 Bot、设备显示开关、远端历史与只读边界 | `peer-directory`、`multi-machine`、`account-form-refresh`（原生） | [multi-machine.md](multi-machine.md) |
+| 跨账号共享 Bot | 邀请另一账号使用同一对话，只读查看动态、资料库、配置和事项结果，独立统计未看 | 桌面原生双账号场景、两个 sidecar 的回归及隔离 API | [bot-sharing.md](bot-sharing.md) |
 | 连接 | 执行器设置、MCP 连接与 Bot 授权 | `connectors`、`mcp-management`、`remote-t3`、`remote-t3-lan`（原生） | [connectors.md](connectors.md) |
 | 启动、数据与重连 | 正式入口、ready 和快照、数据目录、重连 | 无界面场景，用 `env` 和 `api` 命令 | [runtime.md](runtime.md) |
 

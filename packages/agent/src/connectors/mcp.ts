@@ -87,12 +87,12 @@ export class McpClient {
     this.ready = undefined;
   }
   private async request(method: string, params: Record<string, unknown>, signal?: AbortSignal, beforeSend?: () => Promise<void>): Promise<unknown> {
-    if (this.closed) throw new Error(`${this.label} 已关闭`);
     const connectSignal = method === "tools/list" ? signal : undefined;
     const send = async () => {
       await this.connect(connectSignal);
       if (beforeSend) await beforeSend();
       signal?.throwIfAborted();
+      if (this.closed) throw new Error(`${this.label} 已关闭`);
       return this.send(method, params, signal);
     };
     let response: RpcResponse;
@@ -100,12 +100,15 @@ export class McpClient {
     catch (error) {
       if (!(error instanceof SessionLost)) throw error;
       this.ready = undefined;
+      // A drained call may retry only if its connector is still authorized to reconnect.
+      await beforeSend?.();
       response = await send();
     }
     if (response.error) throw new Error(`${this.label} MCP：${response.error.message ?? "未知错误"}`);
     return response.result;
   }
   private connect(signal?: AbortSignal): Promise<void> {
+    if (this.closed) throw new Error(`${this.label} 已关闭`);
     this.ready ??= (async () => {
       this.session = undefined;
       if ("command" in this.endpoint) this.spawn();
@@ -113,6 +116,7 @@ export class McpClient {
       if (initialized.error) throw new Error(`${this.label} MCP 初始化失败：${initialized.error.message}`);
       const result = initialized.result;
       this.version = isRecord(result) && string(result.protocolVersion) ? result.protocolVersion : PROTOCOL_VERSION;
+      if (this.closed) throw new Error(`${this.label} 已关闭`);
       await this.notify("notifications/initialized", signal);
     })().catch((error) => { this.ready = undefined; throw error; });
     return this.ready;

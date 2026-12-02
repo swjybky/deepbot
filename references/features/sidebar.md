@@ -32,6 +32,7 @@
    - 「标为已读」或「标为未读」
    - 「重命名 Bot」
    - 「设为主管」或「管理成员」
+   - 「分享 Bot…」在归属电脑声明共享能力时显示，可生成邀请或管理受邀者。受邀 Bot 有「退出共享」。 [跨账号共享](bot-sharing.md)
    - 「复制对话 ID」
    - 「从侧边栏隐藏」或「在侧边栏显示」
    - 「删除」
@@ -43,7 +44,7 @@
 
 ## 3. 前后端对应
 
-- **覆盖** 界面 `modal:renameBot`；接口 `bot.delete`
+- **覆盖** 界面 `modal:renameBot`、`modal:shareBot`；接口 `bot.delete`、`share.revoke`
 
 | 层 | 位置 |
 | --- | --- |
@@ -89,6 +90,8 @@ pnpm --silent verify env stop --run "$R"   # 用完停止实例。不再需要�
 [sidebar-switch.json](../../tools/control/scenarios/sidebar-switch.json) 截图为 `01-switched`，[sidebar-context.json](../../tools/control/scenarios/sidebar-context.json) 截图为 `02-context-rename`。
 
 ## 5. 注意事项
+
+- 共享 Bot 在名字旁显示 16pt 双人图标，提示分享者或受邀者名字。受邀者从本机侧栏访问共享单聊，菜单保留读状态和复制对话 ID，管理权限留在归属端。
 
 - **右键菜单**用 `rightClick` 和 `chooseMenuItem`。原生场景打开「重命名 Bot」后用回车保存。Chromium 宿主的系统菜单未打开，切换场景可以用两种宿主执行。菜单里的「删除」仍要求声明 `destructive`，并显式传入 `--apply`。
 - **重命名草稿在打开弹窗或切换目标 Bot 时回填。** 后台消息、事项和快照会重新计算 Bot 列表。回填时只跟踪弹窗是否打开和目标 ID，避免刷新列表时用原名覆盖草稿。`input-drafts` 在另一个 Bot 派发事项时核对草稿，随后检查保存、重开和取消。

@@ -4,14 +4,12 @@
 // - Alibaba Cloud Model Studio (Bailian) Qwen-ASR: https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference
 
 export type VoiceProvider = "xiaomi" | "aliyun";
-export type VoiceSendMode = "direct" | "confirm";
 export type VoiceLanguage = "auto" | "zh" | "en";
 export type ProviderSettings = { apiKey: string; model: string; endpoint: string };
 export type VoiceConfig = {
   version: 1;
   /** The service in use; "" until the user saves one. */
   provider: VoiceProvider | "";
-  sendMode: VoiceSendMode;
   language: VoiceLanguage;
   /** Each provider keeps its own key, so switching back does not ask for it again. */
   providers: Record<VoiceProvider, ProviderSettings>;
@@ -25,7 +23,6 @@ export const voiceProviders: { id: VoiceProvider; label: string; models: string[
 ];
 export const providerInfo = (id: VoiceProvider) => voiceProviders.find(p => p.id === id)!;
 export const providerLabel = (id: VoiceProvider | "") => id ? providerInfo(id).label : "未配置";
-export const sendModeLabel = (mode: VoiceSendMode) => mode === "direct" ? "直接发送" : "确认后发送";
 export const languageLabels: { id: VoiceLanguage; label: string }[] = [{ id: "auto", label: "自动" }, { id: "zh", label: "中文" }, { id: "en", label: "英文" }];
 
 /** The longest recording the phone keeps: 60 s of 16 kHz mono PCM is under 2 MiB, far inside both services' 10 MB. */
@@ -42,7 +39,7 @@ export function isVoiceCancelSlide(startY: number, currentY: number): boolean {
 
 const defaults = (id: VoiceProvider): ProviderSettings => ({ apiKey: "", model: providerInfo(id).models[0]!, endpoint: providerInfo(id).endpoints[0]!.url });
 export const defaultVoiceConfig = (): VoiceConfig => ({
-  version: 1, provider: "", sendMode: "confirm", language: "auto", providers: { xiaomi: defaults("xiaomi"), aliyun: defaults("aliyun") },
+  version: 1, provider: "", language: "auto", providers: { xiaomi: defaults("xiaomi"), aliyun: defaults("aliyun") },
 });
 
 const text = (v: unknown, fallback: string) => typeof v === "string" && v.trim() ? v.trim() : fallback;
@@ -59,7 +56,6 @@ export function normalizeVoiceConfig(raw: unknown): VoiceConfig {
   return {
     version: 1,
     provider: v.provider === "xiaomi" || v.provider === "aliyun" ? v.provider : "",
-    sendMode: v.sendMode === "direct" ? "direct" : "confirm",
     language: v.language === "zh" || v.language === "en" ? v.language : "auto",
     providers,
   };
@@ -126,13 +122,6 @@ export function asrErrorMessage(status: number, body: unknown) {
   return `识别失败（${status}）` + (message ? "：" + message.slice(0, 120) : "");
 }
 
-/**
- * What a finished transcript does. Direct sending only goes out when the draft holds nothing the user has not
- * seen sent: hidden text or images still waiting would otherwise leave with it.
- */
-export function voiceDelivery(mode: VoiceSendMode, draft: { text: string; images: number }): "send" | "fill" {
-  return mode === "direct" && !draft.text.trim() && draft.images === 0 ? "send" : "fill";
-}
 /** The draft text after a transcript joins it: appended after what the user already typed. */
 export function joinTranscript(draft: string, transcript: string) {
   const head = draft.replace(/\s+$/, "");

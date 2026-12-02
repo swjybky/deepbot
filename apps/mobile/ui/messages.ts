@@ -1,4 +1,20 @@
 import type { Line } from "./attentions.ts";
+import type { Message } from "../../../packages/agent/src/protocol.ts";
+import { isViewerMessage } from "../../../packages/agent/src/wire-values.ts";
+
+export function projectMessage(m: Message, guestAccountId?: string): Line {
+  const mine = isViewerMessage(m.author, guestAccountId);
+  return {
+    id: m.id, mine, kind: m.kind, text: m.text, time: m.createdAt, images: m.images,
+    ...(m.files?.length ? { files: m.files } : {}),
+    ...(!mine && m.author.kind === "person" ? { authorName: m.author.name || "另一位参与者" } : {}),
+    ...(m.replyTo ? { replyTo: m.replyTo } : {}),
+    ...(m.replyText ? { replyText: m.replyText } : {}),
+    ...(m.attentionId ? { attentionId: m.attentionId } : {}),
+    ...(m.workId ? { workId: m.workId } : {}),
+    ...(m.workTitle ? { workTitle: m.workTitle } : {}),
+  };
+}
 
 export type ReplyDraft = {
   messageId: string;
@@ -10,10 +26,10 @@ export function singleLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-export function quotePreview(message: Pick<Line, "text" | "images">): string {
+export function quotePreview(message: Pick<Line, "text" | "images" | "files">): string {
   const single = singleLine(message.text);
   if (single) return Array.from(single).slice(0, 500).join("");
-  return message.images?.length ? "图片" : "";
+  return message.files?.[0]?.name ?? (message.images?.length ? "图片" : "");
 }
 
 export function createReplyDraft(line: Line): ReplyDraft {
@@ -36,7 +52,7 @@ export function resolveReplySummary(line: Line, allLines: readonly Line[]): stri
 }
 
 export function copyableText(line: Line): string {
-  return line.text;
+  return line.text || line.files?.map(file => file.name).join("\n") || "";
 }
 
 export type MessageMenuAnchor = {

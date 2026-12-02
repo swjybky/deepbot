@@ -16,7 +16,7 @@ const MAX_CACHE_ITEMS = 256;
 const MAX_CACHE_BYTES = 24 * 1024 * 1024;
 const MAX_CONCURRENT = 4;
 
-type CacheEntry = { src: string; bytes: number };
+type CacheEntry = { src: string; bytes: number; threadId: string };
 type QueueJob = {
   key: string;
   threadId: string;
@@ -70,11 +70,11 @@ export function evictChatImage(imageId: string) {
   imageCache.delete(imageId);
 }
 
-function storeCachedChatImage(imageId: string, src: string) {
+function storeCachedChatImage(imageId: string, src: string, threadId: string) {
   if (!src) return;
   evictChatImage(imageId);
   const bytes = src.length;
-  imageCache.set(imageId, { src, bytes });
+  imageCache.set(imageId, { src, bytes, threadId });
   cacheBytes += bytes;
   while (imageCache.size > MAX_CACHE_ITEMS || cacheBytes > MAX_CACHE_BYTES) {
     const oldest = imageCache.keys().next();
@@ -92,6 +92,16 @@ export function cancelThreadImageQueue(threadId: string) {
     inFlight.delete(job.key);
     const err = new Error("cancelled");
     for (const waiter of job.waiters) waiter.reject(err);
+  }
+}
+
+export function clearThreadImages(threadId: string) {
+  cancelThreadImageQueue(threadId);
+  for (const [id, entry] of imageCache) if (entry.threadId === threadId) evictChatImage(id);
+  for (const [key, { job }] of inFlight) {
+    if (job.threadId !== threadId) continue;
+    inFlight.delete(key);
+    for (const waiter of job.waiters) waiter.reject(new Error("cancelled"));
   }
 }
 
@@ -120,17 +130,19 @@ function drainQueue() {
     activeCount++;
     void readMessageImage(job.messageId, job.imageId, job.forceData ? { forceData: true } : undefined).then(
       (src) => {
+        if (inFlight.get(job.key) !== entry) return;
         if (!src) {
           const error = new Error("无法读取消息图片");
           inFlight.delete(job.key);
           for (const waiter of job.waiters) waiter.reject(error);
           return;
         }
-        storeCachedChatImage(job.imageId, src);
+        storeCachedChatImage(job.imageId, src, job.threadId);
         inFlight.delete(job.key);
         for (const waiter of job.waiters) waiter.resolve(src);
       },
       (error: unknown) => {
+        if (inFlight.get(job.key) !== entry) return;
         const err = error instanceof Error ? error : new Error(String(error));
         inFlight.delete(job.key);
         for (const waiter of job.waiters) waiter.reject(err);

@@ -1,14 +1,16 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
-import { AuthService, type AuthChallengePurpose, type DeviceIdentityInput, type DeviceRegistrationInput } from "./auth.ts";
+import { AuthService, type AuthenticatedSession, type AuthChallengePurpose, type DeviceIdentityInput, type DeviceRegistrationInput } from "./auth.ts";
 import { CoordinatorDb, CoordinatorError } from "./db.ts";
 import { LeaseService } from "./leases.ts";
+import { ShareService } from "./shares.ts";
 import type {
   CoordinatorMetrics,
   DeviceInfo,
   LaneName,
   LeaseRegistrationItem,
+  ShareGrant,
 } from "./types.ts";
 
 const MAX_HTTP_BODY_BYTES = 256 * 1024;
@@ -40,6 +42,8 @@ type BulkRouteHeader = {
   fromHostId: string;
   toHostId: string;
   streamId?: string;
+  headerLength: number;
+  fields: Record<string, unknown>;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -144,14 +148,24 @@ function parseBulkHeader(buf: Buffer): BulkRouteHeader | undefined {
     kind: parsed.kind,
     fromHostId: parsed.fromHostId,
     toHostId: parsed.toHostId,
+    headerLength: headerLen,
+    fields: parsed,
     ...(typeof parsed.streamId === "string" ? { streamId: parsed.streamId } : {}),
   };
+}
+
+function sharedBulkFrame(buf: Buffer, header: BulkRouteHeader, fromAccountId: string, grantId: string): Buffer {
+  const route = Buffer.from(JSON.stringify({ ...header.fields, fromAccountId, grantId }), "utf8");
+  const prefix = Buffer.from(buf.subarray(0, 7));
+  prefix.writeUInt32BE(route.length, 3);
+  return Buffer.concat([prefix, route, buf.subarray(7 + header.headerLength)]);
 }
 
 export class CoordinatorServer {
   readonly db: CoordinatorDb;
   readonly auth: AuthService;
   readonly leases: LeaseService;
+  readonly shares: ShareService;
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly httpServer: Server;
@@ -179,6 +193,7 @@ export class CoordinatorServer {
       ...(options.singleAccount !== undefined ? { singleAccount: options.singleAccount } : {}),
     });
     this.leases = new LeaseService(this.db);
+    this.shares = new ShareService(this.db, this.auth, this.leases, options.singleAccount ?? true);
     this.host = options.host ?? "127.0.0.1";
     this.requestedPort = options.port ?? 0;
 
@@ -340,8 +355,17 @@ export class CoordinatorServer {
         const body = await readJsonBody(req);
         const lane = body.lane === "bulk" ? "bulk" : body.lane === "control" ? "control" : undefined;
         if (!lane) throw new CoordinatorError(400, "INVALID_LANE", "WebSocket lane 必须是 control 或 bulk");
+        if (lane === "control") this.auth.setShareVersion(session, body.shareVersion === 1 ? 1 : 0);
         const issued = this.auth.issueWsTicket(session, lane);
         sendJson(res, 200, { ok: true, ...issued });
+        return;
+      }
+
+      const shareAction = /^\/api\/v1\/shares\/(create|inspect|redeem|revoke|list|bot-deleted)$/.exec(url.pathname)?.[1];
+      if (shareAction && method === (shareAction === "list" ? "GET" : "POST")) {
+        this.shares.assertEnabled();
+        const result = await this.handleShare(req, session, shareAction);
+        sendJson(res, 200, { ok: true, ...result });
         return;
       }
 
@@ -514,6 +538,42 @@ export class CoordinatorServer {
     }
   }
 
+  private async handleShare(req: IncomingMessage, session: AuthenticatedSession, action: string) {
+    if (action === "list") return this.shares.list(session.accountId);
+    const body = await readJsonBody(req);
+    // The session may have been revoked while the body was still arriving.
+    this.auth.authenticateBearer(req.headers.authorization);
+    if (action === "create") {
+      if (!isRecord(body.card)) throw new CoordinatorError(400, "SHARE_CARD_INVALID", "Bot 分享卡片无效");
+      const readCardField = (key: string, max: number) => {
+        const value = requireString(body.card as Record<string, unknown>, key);
+        if (value.length > max) throw new CoordinatorError(400, "SHARE_CARD_INVALID", "Bot 分享卡片无效");
+        return value;
+      };
+      const card = { botId: readCardField("botId", 512), name: readCardField("name", 256), shape: readCardField("shape", 64),
+        color: readCardField("color", 64), ownerName: readCardField("ownerName", 64), hostLabel: readCardField("hostLabel", 256) };
+      return this.shares.create(session, { card, ownerEpoch: typeof body.ownerEpoch === "number" ? body.ownerEpoch : -1,
+        serviceTag: requireString(body, "serviceTag"), secretHash: requireString(body, "secretHash"), cardSignature: requireString(body, "cardSignature") });
+    }
+    if (action === "revoke") {
+      const { grant, changed } = this.shares.revoke(session.accountId, requireString(body, "grantId"));
+      if (changed) this.broadcastShareRevoked(grant);
+      return { grant };
+    }
+    if (action === "bot-deleted") {
+      const grants = this.shares.botDeleted(session, requireString(body, "botId"), typeof body.ownerEpoch === "number" ? body.ownerEpoch : -1);
+      for (const grant of grants) this.broadcastShareRevoked(grant);
+      return {};
+    }
+    const address = req.socket.remoteAddress ?? "unknown";
+    const inviteId = requireString(body, "inviteId"), secret = requireString(body, "secret");
+    if (action === "inspect") return { preview: this.shares.inspect(session, address, inviteId, secret) };
+    const result = this.shares.redeem(session, address, inviteId, secret, requireString(body, "hostKeyFp"));
+    this.broadcastShareDirectory(result.grant.ownerAccountId);
+    this.broadcastShareDirectory(result.grant.guestAccountId);
+    return result;
+  }
+
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
     try {
       const url = new URL(req.url ?? "/", this.baseUrl);
@@ -564,6 +624,7 @@ export class CoordinatorServer {
         leases: this.leases.queryLeases(conn.accountId),
       });
       this.broadcastDirectory(conn.accountId);
+      if (this.shares.singleAccount) this.sendShareDirectory(conn);
     }
 
     conn.socket.on("message", (raw, isBinary) => {
@@ -631,6 +692,7 @@ export class CoordinatorServer {
         devices: this.auth.listDevices(conn.accountId),
         leases: this.leases.queryLeases(conn.accountId),
       });
+      this.sendShareDirectory(conn);
       return;
     }
 
@@ -655,12 +717,14 @@ export class CoordinatorServer {
         });
         return;
       }
-      const targetDevice = this.auth.getDevice(conn.accountId, toHostId);
+      const grantId = typeof msg.grantId === "string" ? msg.grantId : undefined;
+      const targetDevice = grantId ? this.shares.route(grantId, device, toHostId) : this.auth.getDevice(conn.accountId, toHostId);
+      if (grantId && (!isRecord(msg.envelope) || msg.envelope.grantId !== grantId || msg.envelope.accountId !== conn.accountId)) return;
       if (!targetDevice) {
         this.sendControl(conn, {
           type: "relay.error",
-          code: "CROSS_ACCOUNT_FORBIDDEN",
-          message: "目标设备不属于当前账号",
+          code: grantId ? "SHARE_UNAVAILABLE" : "CROSS_ACCOUNT_FORBIDDEN",
+          message: grantId ? "共享已停止或当前不可用" : "目标设备不属于当前账号",
           toHostId,
           ...(requestId ? { requestId } : {}),
         });
@@ -675,7 +739,7 @@ export class CoordinatorServer {
         });
         return;
       }
-      const activeTarget = this.latestOpenLane("control", conn.accountId, toHostId);
+      const activeTarget = this.latestOpenLane("control", targetDevice.accountId, toHostId);
       if (!activeTarget) {
         this.sendControl(conn, {
           type: "relay.error",
@@ -690,6 +754,7 @@ export class CoordinatorServer {
         type: "relay",
         fromHostId: conn.hostId,
         toHostId,
+        ...(grantId ? { grantId, fromAccountId: conn.accountId } : {}),
         envelope: msg.envelope,
       });
     }
@@ -733,11 +798,15 @@ export class CoordinatorServer {
       });
       return;
     }
-    const targetDevice = this.auth.getDevice(conn.accountId, header.toHostId);
+    const grantId = typeof header.fields.grantId === "string" ? header.fields.grantId : undefined;
+    if (grantId && (header.fields.accountId !== conn.accountId ||
+        (header.fields.channel !== "image" && header.fields.channel !== "preview"))) return;
+    if (!grantId && header.fields.fromAccountId !== undefined) return;
+    const targetDevice = grantId ? this.shares.route(grantId, device, header.toHostId) : this.auth.getDevice(conn.accountId, header.toHostId);
     if (!targetDevice) {
       this.sendControlToHost(conn, {
         type: "bulk.error",
-        code: "CROSS_ACCOUNT_FORBIDDEN",
+        code: grantId ? "SHARE_UNAVAILABLE" : "CROSS_ACCOUNT_FORBIDDEN",
         ...(header.streamId ? { streamId: header.streamId } : {}),
       });
       return;
@@ -750,7 +819,7 @@ export class CoordinatorServer {
       });
       return;
     }
-    const activeTarget = this.latestOpenLane("bulk", conn.accountId, header.toHostId);
+    const activeTarget = this.latestOpenLane("bulk", targetDevice.accountId, header.toHostId);
     if (!activeTarget) {
       this.sendControlToHost(conn, {
         type: "bulk.error",
@@ -769,8 +838,9 @@ export class CoordinatorServer {
       }, 25);
     }
 
-    activeTarget.socket.send(buf, { binary: true });
-    this.bulkTxBytes += buf.length;
+    const forwarded = grantId ? sharedBulkFrame(buf, header, conn.accountId, grantId) : buf;
+    activeTarget.socket.send(forwarded, { binary: true });
+    this.bulkTxBytes += forwarded.length;
     this.bulkTxFrames += 1;
   }
 
@@ -818,6 +888,32 @@ export class CoordinatorServer {
       devices,
       leases,
     });
+    if (!this.shares.singleAccount) {
+      this.broadcastShareDirectory(accountId);
+      for (const peerAccount of this.shares.relatedAccounts(accountId)) this.broadcastShareDirectory(peerAccount);
+    }
+  }
+
+  private sendShareDirectory(conn: ClientConn) {
+    if (this.auth.getDevice(conn.accountId, conn.hostId)?.shareVersion === 1) {
+      this.sendControl(conn, { type: "share.directory", ...this.shares.directory(conn.accountId, conn.hostId) });
+    }
+  }
+
+  private broadcastShareDirectory(accountId: string) {
+    for (const set of this.controlSockets.values()) {
+      for (const conn of set) if (conn.accountId === accountId && conn.socket.readyState === WebSocket.OPEN) this.sendShareDirectory(conn);
+    }
+  }
+
+  private broadcastShareRevoked(grant: ShareGrant) {
+    const payload = { type: "share.revoked", grant };
+    for (const set of this.controlSockets.values()) for (const conn of set) {
+      if ((conn.accountId === grant.ownerAccountId || conn.accountId === grant.guestAccountId) &&
+        this.auth.getDevice(conn.accountId, conn.hostId)?.shareVersion === 1) this.sendControl(conn, payload);
+    }
+    this.broadcastShareDirectory(grant.ownerAccountId);
+    this.broadcastShareDirectory(grant.guestAccountId);
   }
 
   private disconnectHost(hostId: string, code: number, reason: string, tokenHash?: string) {

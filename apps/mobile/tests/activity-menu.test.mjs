@@ -63,24 +63,26 @@ test("mobile UI contract keeps floating fade chat, borderless enlarged pinned bo
   const clientSource = readFileSync(join(mobileDir, "ui/client.ts"), "utf8");
   const nshConfig = JSON.parse(readFileSync(join(mobileDir, "nsh.json"), "utf8"));
 
-  // Home pinned area: no divider line and no solid card background/border, while keeping enlarged avatar > ordinary row (56).
+  // The pinned tiles keep enlarged avatars and a single compact name. Message previews belong to the ordinary rows.
   assert.deepEqual(nshConfig.tailwind?.fontSize?.subhead, [18, 1.4]);
   const pinnedBlock = /testID="mobile-pinned-bots"[\s\S]*?<\/Scroll>/.exec(appSource)?.[0] ?? "";
   assert.ok(pinnedBlock.includes('testID="mobile-pinned-bots"'));
   assert.doesNotMatch(pinnedBlock, /border-b/);
   assert.doesNotMatch(/testID="mobile-pinned-bots"[\s\S]*?testID=\{`mobile-pinned-bot-/.exec(appSource)?.[0] ?? "", /border-b/);
-  const pinnedItem = /testID=\{`mobile-pinned-bot-\$\{b\(\)\.id\}`\}[\s\S]*?<\/Pressable>/.exec(appSource)?.[0] ?? "";
-  assert.doesNotMatch(pinnedItem, /\bbg-card\b|\bborder\b|\bborder-edge\b/);
+  const pinnedButton = /<Pressable class="([^"]*)"\s+testID=\{`mobile-pinned-bot-\$\{b\(\)\.id\}`\}[\s\S]*?<\/Pressable>/.exec(appSource);
+  const pinnedItem = pinnedButton?.[0] ?? "";
+  assert.doesNotMatch(pinnedButton?.[1] ?? "", /\bbg-card\b|\bborder\b/);
   const pinnedAvatarSize = Number(/<Avatar bot=\{b\(\)\} size=\{(\d+)\}\/>/.exec(pinnedItem)?.[1] ?? "0");
   const ordinaryBlock = /<Each of=\{others\(\)\}[\s\S]*?<\/Each>/.exec(appSource)?.[0] ?? "";
   const ordinaryAvatarSize = Number(/<Avatar bot=\{b\(\)\} size=\{(\d+)\}/.exec(ordinaryBlock)?.[1] ?? "0");
   assert.ok(pinnedAvatarSize >= 88 && ordinaryAvatarSize >= 56 && pinnedAvatarSize > ordinaryAvatarSize, `${pinnedAvatarSize} vs ${ordinaryAvatarSize}`);
-  assert.match(pinnedItem, /\btext-subhead\b/);
-  assert.match(pinnedItem, /\btext-body\b/);
+  assert.match(pinnedItem, /line-clamp-1 text-center text-meta[^>]*>\{b\(\)\.name\}/);
+  assert.doesNotMatch(pinnedItem, /summary\(b\(\)\)/);
   assert.match(ordinaryBlock, /\bmin-h-\[84px\]/);
   assert.match(ordinaryBlock, /\btext-subhead\b/);
   assert.match(ordinaryBlock, /\btext-meta\b/);
   assert.match(ordinaryBlock, /\btext-message\b/);
+  assert.match(ordinaryBlock, /\{summary\(b\(\)\)\}/);
 
   // Left home avatar matches right '+' button size (`round`) and fixed "D".
   assert.match(appSource, /<Pressable class=\{round\} testID="mobile-account"/);

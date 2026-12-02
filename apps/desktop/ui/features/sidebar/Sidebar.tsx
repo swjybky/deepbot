@@ -1,23 +1,30 @@
 import { Clipboard, Scroll, signal, Text, token, View, type Point, type ViewRef, type GestureResponderEvent, type Accessor, type JSX } from "nsh";
 import { DragPreview, DragSource } from "../../components/DragSource";
 import { AlertDialog, Tooltip } from "nsh/base";
-import { Menu } from "nsh/desktop";
+import { Menu, titleBar } from "nsh/desktop";
 import { avatarHover, BotAvatar, Icon, IconButton, Pressable, UserAvatar } from "../../components";
+import { ShareMarker } from "../../components/ShareMarker";
 import { currentBotId, deleteBot, hiddenBots, lastLine, otherBots, pinnedBots, setBotHidden, setBotPinned, setBotSupervisor, supervisorOfBot } from "../../state/bots";
 import { notify } from "../../state/feedback";
 import { isUnread, markRead, markUnread } from "../../state/unread";
-import { runtime } from "../../state/runtime";
-import { openBot, openBotConfigurationPanel, openModal, openSupervisorMembers, renamingBotId } from "../../state/ui";
+import { requestShare, runtime } from "../../state/runtime";
+import { canShareBot, sharedBotLabel, shareErrorMessage } from "../../state/sharing";
+import { openBot, openBotConfigurationPanel, openModal, openShareBot, openSupervisorMembers, renamingBotId, duringNativeModal } from "../../state/ui";
 import type { Bot } from "../../state/types";
 import { WorkOverview } from "./WorkOverview";
 
 /** Left column: actions, pinned bots, the bot list, hidden bots and the account. Right-click a bot for its menu. */
 export function Sidebar() {
   const hiddenOpen = signal(false);
+  const accountName = () => runtime().account?.email?.split("@", 1)[0] || "deepbot";
+  const toolbarWidth = signal(280);
+  // The native macOS controls are on the left. At narrow widths put the row below them.
+  const belowChrome = () => titleBar().left > 0 && toolbarWidth() < titleBar().left + 176;
   let root: ViewRef | undefined;
   let pins: ViewRef | undefined;
   let list: ViewRef | undefined;
-  let actions: ViewRef | undefined;
+  let overviewAction: ViewRef | undefined;
+  let createAction: ViewRef | undefined;
   type Box = { pagePosition: Point; bounds: { size: { width: number; height: number } } };
   let boxes: (Box | null | undefined)[] = [];
   let preparation: Promise<void> = Promise.resolve();
@@ -27,16 +34,17 @@ export function Sidebar() {
   const destination = (event: GestureResponderEvent) => {
     const active = drag();
     if (!active) return null;
-    const [sidebar, pinnedZone, listZone, toolbarActions] = boxes;
+    const [sidebar, pinnedZone, listZone, ...toolbarActions] = boxes;
     const { pageX: x, pageY: y } = event;
-    // The pin grid stays above the scroller. An upward drag can overshoot it into the empty title bar.
-    const overTop = pinnedZone && toolbarActions && contains(sidebar, x, y) &&
-      y < pinnedZone.pagePosition.y && !contains(toolbarActions, x, y);
+    // The pin grid stays above the scroller. An upward drag can overshoot it into the empty title bar,
+    // but only after both toolbar cancel zones have been measured.
+    const overTop = pinnedZone && contains(sidebar, x, y) && y < pinnedZone.pagePosition.y &&
+      toolbarActions.length === 2 && toolbarActions.every(box => box && !contains(box, x, y));
     if (contains(pinnedZone, x, y) || overTop) return active.bot.pinned ? null : "pin";
     return active.bot.pinned && contains(listZone, x, y) ? "list" : null;
   };
   const cancel = () => { drag.set(null); target.set(null); };
-  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure(), actions?.measure()]).then((value) => { boxes = value; });
+  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure(), overviewAction?.measure(), createAction?.measure()]).then((value) => { boxes = value; });
   const source = (bot: Accessor<Bot>, child: JSX.Element) => <DragSource testID={`drag-${bot().id}`}
     onPrepare={() => { preparation = measure(); }}
     onMove={(event) => {
@@ -48,9 +56,11 @@ export function Sidebar() {
     onCancel={cancel}>{child}</DragSource>;
   return (
     <View ref={(node) => { root = node; }} class="min-w-0 flex-1 bg-sidebar">
-      <View desktop={{ windowDrag: true }} class="flex-row justify-end px-4 pb-2 pt-4">
-        <View ref={(node) => { actions = node; }} class="flex-row gap-2">
-          <WorkOverview />
+      <View desktop={{ windowDrag: true }} class="flex-row items-center justify-between px-4 pb-2 pt-4"
+        onLayout={(e) => toolbarWidth.set(e.bounds.size.width)}
+        style={titleBar().left > 0 ? (belowChrome() ? { paddingTop: titleBar().height } : { paddingLeft: titleBar().left + 16 }) : undefined}>
+        <View ref={(node) => { overviewAction = node; }}><WorkOverview /></View>
+        <View ref={(node) => { createAction = node; }}>
           <IconButton icon="plus" label="创建新 Bot" onPress={() => openModal("createBot")} testID="sidebar-create" />
         </View>
       </View>
@@ -97,8 +107,8 @@ export function Sidebar() {
           testID="sidebar-account"
           class="w-full flex-row items-center gap-2.5 rounded-field px-2 py-1 hover:bg-sidebar-accent/60 active:bg-sidebar-accent"
         >
-          <UserAvatar name="deepbot" />
-          <Text class="text-body font-semibold text-sidebar-foreground">deepbot</Text>
+          <UserAvatar name={accountName()} />
+          <Text class="min-w-0 line-clamp-1 text-body font-semibold text-sidebar-foreground">{accountName()}</Text>
         </Pressable>
       </View>
       <If when={drag()}>{() => <DragPreview testID="sidebar-drag-preview" x={(drag()?.x ?? 0) - 48} y={(drag()?.y ?? 0) - 32}>
@@ -115,14 +125,26 @@ function showBotMenu(bot: Bot, at: Point) {
   const list = state.bots;
   const rtBot = list.find((b) => b.id === bot.id);
   const supervisor = rtBot?.supervisor === true;
+  const unread = isUnread(bot) ? { label: "标为已读", onSelect: () => markRead(bot.id) } : { label: "标为未读", onSelect: () => markUnread(bot.id) };
+  const share = bot.share;
+  if (share?.role === "guest") {
+    void Menu.popup([
+      unread,
+      { label: "复制对话 ID", onSelect: () => void copyThreadId(bot) },
+      { type: "separator" },
+      { label: "退出共享", onSelect: () => void leaveShare(bot, share.grantId) },
+    ], at);
+    return;
+  }
   const items: Parameters<typeof Menu.popup>[0] = [
     { label: bot.pinned ? "取消置顶" : "置顶", onSelect: () => setBotPinned(bot.id, !bot.pinned) },
-    isUnread(bot) ? { label: "标为已读", onSelect: () => markRead(bot.id) } : { label: "标为未读", onSelect: () => markUnread(bot.id) },
+    unread,
     { type: "separator" },
     { label: "重命名 Bot", onSelect: () => { renamingBotId.set(bot.id); openModal("renameBot"); } },
     supervisor ? { label: "管理成员", onSelect: () => openSupervisorMembers(bot.id) }
       : supervisorOfBot(list, bot.id) ? { label: "设为主管", disabled: true }
       : { label: "设为主管", onSelect: () => { setBotSupervisor(bot.id, true); openBotConfigurationPanel(bot.id); } },
+    ...(canShareBot(bot) ? [{ label: "分享 Bot…", onSelect: () => openShareBot(bot.id) }] : []),
     { type: "separator" },
     { label: "复制对话 ID", onSelect: () => void copyThreadId(bot) },
     { type: "separator" },
@@ -132,17 +154,28 @@ function showBotMenu(bot: Bot, at: Point) {
   void Menu.popup(items, at);
 }
 
+async function leaveShare(bot: Bot, grantId: string) {
+  try {
+    const result = await duringNativeModal(() => AlertDialog.show({
+      title: "退出共享",
+      description: `退出后将无法继续查看「${bot.name}」的对话或发送消息`,
+      actions: [{ id: "cancel", label: "取消", role: "cancel" }, { id: "leave", label: "退出共享", role: "destructive" }],
+    }));
+    if (result.action === "leave") await requestShare({ type: "share.revoke", grantId }, "share.revoked");
+  } catch (error) { notify("error", shareErrorMessage(error)); }
+}
+
 async function copyThreadId(bot: Bot) {
   try { await Clipboard.writeText(bot.threadId ?? bot.id); notify("success", "已复制对话 ID"); }
   catch (error) { notify("error", `复制失败：${String(error)}`); }
 }
 
 async function confirmDelete(bot: Bot) {
-  const result = await AlertDialog.show({
+  const result = await duringNativeModal(() => AlertDialog.show({
     title: "删除 Bot",
     description: `删除「${bot.name}」及它的对话、事项、例行和记忆，删除后无法恢复`,
     actions: [{ id: "cancel", label: "取消", role: "cancel" }, { id: "delete", label: "删除", role: "destructive" }],
-  });
+  }));
   if (result.action === "delete") deleteBot(bot.id);
 }
 
@@ -151,7 +184,8 @@ function BotName(props: { bot: Bot }) {
   return (
     <View testID={`bot-name-${props.bot.id}`} class={`min-w-0 flex-row items-center ${props.bot.pinned ? "max-w-full justify-center gap-1 px-1" : "gap-1.5"}`}>
       <Text class={`line-clamp-1 shrink text-sidebar-foreground ${props.bot.pinned ? "text-label font-medium" : "text-body font-semibold"}`}>{props.bot.name}</Text>
-      <If when={props.bot.isRemote}>
+      <ShareMarker label={sharedBotLabel(props.bot)} testID={`bot-share-mark-${props.bot.id}`} />
+      <If when={props.bot.isRemote && props.bot.share?.role !== "guest"}>
         <View
           testID={`bot-host-${props.bot.id}`}
           class="shrink-0"

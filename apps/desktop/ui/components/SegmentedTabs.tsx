@@ -3,10 +3,11 @@ import { Tab, Tabs } from "nsh/base";
 import { pressCursor } from "./Pressable";
 
 export interface SegmentedTabsProps<T extends string> {
-  items: { value: T; label: string }[];
+  items: readonly { value: T; label: string; testID?: string }[];
   value: T;
   onChange: (value: T) => void;
   accessibilityLabel?: string;
+  align?: "start" | "center";
 }
 
 /**
@@ -15,11 +16,12 @@ export interface SegmentedTabsProps<T extends string> {
  */
 export function SegmentedTabs<T extends string>(props: SegmentedTabsProps<T>) {
   return (
-    <Tabs class="flex-row gap-1 self-center p-[3px]" indicatorClass="inset-y-[3px] rounded-control bg-muted">
+    <Tabs class={`flex-row gap-1 p-[3px] ${props.align === "start" ? "self-start" : "self-center"}`} indicatorClass="inset-y-[3px] rounded-control bg-muted">
       {props.items.map((item) => (
         <Tab
           selected={props.value === item.value}
           onPress={() => props.onChange(item.value)}
+          {...(item.testID ? { testID: item.testID } : {})}
           class={`${pressCursor} h-[30px] justify-center rounded-control px-3 hover:bg-chip`}
         >
           <Text class="text-label text-foreground">{item.label}</Text>

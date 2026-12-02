@@ -251,6 +251,17 @@ export class T3CodeConnector implements Connector, DispatchPort {
     if (await t3EnvironmentId(this.options.url!, signal) !== environmentId)
       throw new Error("T3 Code 环境与已配对的电脑不匹配");
   }
+  async attachmentEnvironment(remote: boolean): Promise<string | undefined> {
+    const url = this.options.url;
+    if (!url || this.closed) return undefined;
+    const isRemote = !!this.options.remote || !isLoopbackHost(new URL(url).hostname);
+    if (isRemote !== remote) return undefined;
+    if (this.options.remote) {
+      await this.checkEnvironment();
+      return this.options.remote.environmentId;
+    }
+    return t3EnvironmentId(url, AbortSignal.timeout(3500));
+  }
   private async callJson(tool: string, args: Record<string, unknown>, signal?: AbortSignal) {
     await this.checkEnvironment(signal);
     return this.client.callJson(tool, args, signal);
@@ -372,7 +383,7 @@ export class T3CodeConnector implements Connector, DispatchPort {
     const approvalAvailable = !!this.approval && !approvalReason && (!remote || state.available);
     return {
       id: this.id, name: this.name, transport: "mcp", builtin: !remote,
-      ...(remote ? { remoteT3: { url: this.options.url!, enabled: remote.enabled, hasApprovalCredential: !!this.options.approvalToken } } : {}),
+      ...(remote ? { removable: true, remoteT3: { url: this.options.url!, enabled: remote.enabled, hasApprovalCredential: !!this.options.approvalToken } } : {}),
       description: "查询项目和线程，在项目里派活并处理 T3 Code 请求",
       ...state,
       ...(!remote && listed ? { tools: listed.filter(tool => !internalTool(tool.name)).length } : {}),
@@ -640,6 +651,7 @@ export class T3CodeConnector implements Connector, DispatchPort {
   }
   async close(): Promise<void> {
     this.closed = true;
+    this.approval?.close();
     const remote = this.options.remote;
     await this.activeClient?.close(remote ? () => this.checkRemoteIdentity(remote.environmentId, AbortSignal.timeout(1000)) : undefined);
   }

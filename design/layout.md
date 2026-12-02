@@ -39,7 +39,7 @@
 
 ## 左侧栏
 
-自上而下：操作行（[运行概览](sidebar.md#顶部操作与运行概览)、创建新 Bot，`IconButton` outline，右对齐，`px-4 pt-4 pb-2 gap-2`）→ 置顶 Bot 磁贴（96×92，头像 64 + 星标）→
+自上而下：操作行（左侧[运行概览](sidebar.md#顶部操作与运行概览)、右侧创建新 Bot，`justify-between px-4 pt-4 pb-2`；让出原生窗口控制）→ 置顶 Bot 磁贴（96×92，头像 64 + 星标）→
 Bot 列表（`Scroll`，行见 [list.md](components/list.md#侧栏-bot-行)）→ 账户行（无顶部分隔线，左边头像 + 名字打开设置，右边"应用与插件"）。
 
 ## 对话区
@@ -64,7 +64,9 @@ Bot 列表（`Scroll`，行见 [list.md](components/list.md#侧栏-bot-行)）�
 | 共同 | 气泡 `max-w-[640px]`，含左右内边距，正文约容纳 40 个全角字。窄栏在扣除操作按钮占位后收缩换行，短消息按内容收缩 | |
 | 样式 | `min-w-0 shrink rounded-[18px] px-[15px] py-2.5 text-message font-medium`（双方正文都用 500 字重，便于看清） | |
 
-Bot 的文字回复用 `components/MarkdownText`（NSH `TextView`）渲染 Markdown：加粗、列表、标题、引用、代码、表格、链接。纯文字回复须与普通气泡一致：正文 `text-message font-medium text-foreground`，加粗 `**…**` 为 `font-semibold`，单个换行保留为换行（围栏代码除外），不套用文档排版的大标题；标题最大 `text-title`，代码块 `rounded-control border-edge bg-card`。正文里的链接点击后用 `openExternal` 打开。用户消息仍按原样显示纯文本，不解析 Markdown。
+共享对话的消息列最宽 760pt，与输入条对齐。消息较少时靠近输入条。当前查看者的消息靠右，另一位参与者使用左侧白底描边气泡，上方一行显示 18pt 头像和弱色名字。
+
+Bot 的文字回复用 `components/MarkdownText`（NSH `TextView`）渲染 Markdown：加粗、列表、标题、引用、代码、表格、链接。纯文字回复须与普通气泡一致：正文 `text-message font-medium text-foreground`，加粗 `**…**` 为 `font-semibold`，单个换行保留为换行（围栏代码除外），不套用文档排版的大标题；标题最大 `text-title`，代码块 `rounded-control border-edge bg-card`。正文网页链接用系统浏览器打开。本机文件用预览弹窗显示，目录及不支持内置预览的文件交给系统应用，成功后收起弹窗。用户消息按原样显示纯文本。
 
 Markdown 表格通过 `components/MarkdownTable` 渲染为气泡内的 `rounded-control border-edge bg-card` 卡片：表头行用 `bg-secondary` 与 `border-edge` 底线区分于灰底气泡，正文与表头单元格分别采用 `text-body font-medium` 与 `text-label font-semibold`，保留左/中/右对齐与行内样式及跨段落拖选。列宽规划根据各列自然宽与最短不可断单元在气泡可用宽度内按比例分配（紧凑短列设保守上限，长内容列通过 `minmax(..., fr)` 自适应并随窗口与面板缩放自然换行），避免普通 2–3 列表格右侧裁切或强行横滚；当真正过宽的多列表格或极窄栏位使总最小宽度超出容器时，由外层气泡约束上限并在内层 `<Scroll horizontal>` 启用底部 `pb-2.5` 通道常显的 `bg-ring/70` 横向滚动条。
 
@@ -73,7 +75,7 @@ Markdown 表格通过 `components/MarkdownTable` 渲染为气泡内的 `rounded-
 带引用的消息（`replyTo`）在气泡正文上方另起一行显示独立引用摘要条，随消息同侧对齐（用户消息靠右、Bot 消息靠左），与正文保持 `gap-1` 紧凑间距。摘要使用 `rounded-card border-edge bg-secondary px-3 py-1.5` 与 `text-label text-muted-foreground line-clamp-1`，按内容收缩并受 `max-w-[320px]` 与同侧操作按钮预留宽度（`w-8` / `w-[72px]` + `gap-2`）约束，窄栏内自动截断。空白与换行压成单空格，纯图片原消息显示「图片」，找不到原消息时不渲染。摘要仅作展示、不设点击态，并以 `computed` 布尔值加 `<If>` 挂载，后台刷新时保持稳定。
 
 链接不进气泡，显示为链接卡片：330 宽，`rounded-2xl border-edge bg-card`，地球图标 20 + 域名（semibold）+ URL（`text-meta`，单行省略）。
-附在消息上的图片放在同一气泡中，文字跟在图片下方。图片预览宽度随气泡收缩，保持原图比例。加载失败在原位置提供重试。新消息类型的组件放在 `features/chat/` 下。
+附件放在同一气泡中，文字跟在附件下方。图片预览宽度随气泡收缩，保持原图比例，加载失败在原位置提供重试。普通附件以文件图标和单行文件名显示，在窄栏内截断，文件名行只作展示。新消息类型的组件放在 `features/chat/` 下。
 
 悬停消息行时显示垂直居中的 `ghost` 图标按钮。用户气泡左侧显示「回复」，Bot 气泡右侧依次显示「回复」和三点「更多」。「更多」打开原生菜单，菜单内提供「复制」。气泡与操作区、按钮之间都留 `gap-2`，每个按钮预留 `size-8`，使消息尺寸和对齐在悬停前后保持一致。移到按钮上保持显示，离开消息行后隐藏。图标按钮带无障碍标签和悬停提示。
 

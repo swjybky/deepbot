@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { openBinaryChunk, openJsonEnvelope, ReplayGuard, sealBinaryChunk, sealJsonEnvelope } from "./crypto.ts";
-import { CONTROL_FRAME_BYTES, controlFrame, ControlChunks, splitControl } from "./control-wire.ts";
+import { CONTROL_FRAME_BYTES, chunkAttachmentPacket, controlFrame, ControlChunks, splitBinaryFrame, splitControl } from "./control-wire.ts";
 import { relayEndpoint } from "./device-session.ts";
 import { CoordinatorHttpError, coordinatorRequest } from "./http-client.ts";
+import type { ShareGrant } from "../protocol.ts";
+import { grantPeer, shareUnavailable } from "./share-access.ts";
 import type {
   AccountCredentials,
   BotLeaseInfo,
@@ -10,6 +12,9 @@ import type {
   DeviceDirectoryEntry,
   EncryptedEnvelope,
   HostIdentity,
+  RelayShareDirectory,
+  RelayShareHome,
+  ShareDeviceKey,
 } from "./types.ts";
 
 const CONTROL_PING_INTERVAL_MS = 15_000;
@@ -38,6 +43,9 @@ export type RelayClientCallbacks = {
   onRevoked?: () => void;
   onDirectoryState?: (update: RelayDirectoryUpdate) => void;
   onLeaseChanged?: (change: RelayLeaseChange) => void;
+  onShareDirectory?: (update: RelayShareDirectory) => void;
+  onShareRevoked?: (grant: ShareGrant) => void;
+  onRelayError?: (requestId: string, error: CoordinatorHttpError) => void;
   onControlPacket?: (fromHostId: string, packet: ControlPacket, seq: number) => void;
   onBulkChunk?: (params: {
     fromHostId: string;
@@ -51,6 +59,8 @@ export type RelayClientCallbacks = {
   }) => void;
   onBulkError?: (payload: { code: string; streamId?: string; message?: string }) => void;
 };
+
+type ShareEndpoint = ShareDeviceKey & { grantId: string; accountId: string; online: boolean; epoch: number };
 
 class TokenBucket {
   private readonly rateBytesPerSec: number;
@@ -98,6 +108,11 @@ export class RelayClient {
   private readonly chunkPeers = new Set<string>();
   private readonly partialPackets = new ControlChunks();
   private devices = new Map<string, DeviceDirectoryEntry>();
+  private shareEndpoints = new Map<string, ShareEndpoint>();
+  private readonly sharePins = new Map<string, RelayShareHome>();
+  private readonly unconfirmedSharePins = new Set<string>();
+  private lastShareDirectory?: RelayShareDirectory;
+  private redeeming = 0;
   private controlWs: WebSocket | undefined;
   private bulkWs: WebSocket | undefined;
   private controlTimer: ReturnType<typeof setInterval> | undefined;
@@ -151,7 +166,75 @@ export class RelayClient {
   updateDevices(devices: DeviceDirectoryEntry[]): void {
     this.devices.clear();
     for (const d of devices) if (d.accountId === this.credentials.accountId && d.revokedAt === undefined) this.devices.set(d.hostId, d);
-    this.partialPackets.retain(host => this.devices.get(host)?.online === true);
+    this.partialPackets.retain(host => this.isPeerOnline(host));
+  }
+
+  isPeerOnline(peer: string): boolean {
+    return (this.devices.get(peer) ?? this.shareEndpoints.get(peer))?.online === true;
+  }
+
+  shareHostId(peer: string): string | undefined { return this.shareEndpoints.get(peer)?.hostId; }
+
+  beginShareRedeem(): void { this.redeeming++; }
+
+  finishShareRedeem(grantId?: string, home?: RelayShareHome): void {
+    if (grantId && home) {
+      this.sharePins.set(grantId, home);
+      this.unconfirmedSharePins.add(grantId);
+    }
+    this.redeeming--;
+    if (this.lastShareDirectory) this.updateShareDirectory(this.lastShareDirectory);
+    this.requestDirectorySync();
+  }
+
+  forgetShare(grantId: string): void {
+    for (const [peer, endpoint] of this.shareEndpoints) if (endpoint.grantId === grantId) this.shareEndpoints.delete(peer);
+    this.partialPackets.retain(peer => this.isPeerOnline(peer));
+    if (this.lastShareDirectory) this.lastShareDirectory = {
+      owned: this.lastShareDirectory.owned.filter(entry => entry.grant.grantId !== grantId),
+      received: this.lastShareDirectory.received.filter(entry => entry.grant.grantId !== grantId),
+    };
+  }
+
+  private updateShareDirectory(update: RelayShareDirectory): void {
+    this.lastShareDirectory = update;
+    const endpoints = new Map<string, ShareEndpoint>();
+    const owned = update.owned.filter(entry => entry.grant?.ownerAccountId === this.credentials.accountId && Array.isArray(entry.devices));
+    for (const { grant, devices, homeHostId, ownerEpoch } of owned) {
+      if (homeHostId !== this.identity.hostId) continue;
+      for (const device of devices) endpoints.set(grantPeer(grant.grantId, device.hostId), {
+        ...device, grantId: grant.grantId, accountId: grant.guestAccountId, online: true, epoch: ownerEpoch,
+      });
+    }
+    const received = update.received.filter(({ grant, home }) => {
+      if (!grant || !home || grant.guestAccountId !== this.credentials.accountId || grant.revokedAt !== undefined) return false;
+      const peer = grantPeer(grant.grantId), pin = this.sharePins.get(grant.grantId);
+      if (this.redeeming && !pin && !this.shareEndpoints.has(peer)) return false;
+      if (pin) {
+        const sameKeys = home.hostId === pin.hostId && home.boxPubKey === pin.boxPubKey && home.signPubKey === pin.signPubKey;
+        if (home.ownerEpoch < pin.ownerEpoch || home.ownerEpoch === pin.ownerEpoch && !sameKeys ||
+          this.unconfirmedSharePins.has(grant.grantId) && (home.ownerEpoch !== pin.ownerEpoch || !sameKeys)) return false;
+      }
+      this.unconfirmedSharePins.delete(grant.grantId);
+      this.sharePins.set(grant.grantId, home);
+      endpoints.set(peer, { ...home, accountId: grant.ownerAccountId, grantId: grant.grantId, epoch: home.ownerEpoch });
+      return true;
+    });
+    this.partialPackets.retain(peer => {
+      const previous = this.shareEndpoints.get(peer), next = endpoints.get(peer);
+      return this.devices.get(peer)?.online === true || Boolean(previous && next?.online && next.hostId === previous.hostId && next.epoch === previous.epoch);
+    });
+    this.shareEndpoints = endpoints;
+    this.callbacks.onShareDirectory?.({ owned, received });
+  }
+
+  private incomingShare(hostId: string, accountId: unknown, grantId: unknown) {
+    if (typeof accountId !== "string" || typeof grantId !== "string") return;
+    for (const peer of [grantPeer(grantId), grantPeer(grantId, hostId)]) {
+      const endpoint = this.shareEndpoints.get(peer);
+      if (endpoint?.online && endpoint.accountId === accountId && endpoint.hostId === hostId) return { peer, endpoint };
+    }
+    return undefined;
   }
 
   getDevice(hostId: string): DeviceDirectoryEntry | undefined {
@@ -165,7 +248,7 @@ export class RelayClient {
   private endpoint(lane: "control" | "bulk") {
     return relayEndpoint(this.credentials, lane, (path, body, token) => coordinatorRequest({
       baseUrl: this.credentials.coordinatorUrl, path, method: "POST", body, ...(token ? { token } : {}), timeoutMs: CONTROL_OPEN_TIMEOUT_MS,
-    }));
+    }), 1);
   }
 
   get reconnecting(): boolean {
@@ -218,6 +301,8 @@ export class RelayClient {
         this.controlWs = undefined;
         this.partialPackets.clear();
         this.chunkPeers.clear();
+        this.shareEndpoints.clear();
+        delete this.lastShareDirectory;
         clearInterval(this.controlTimer);
         this.controlTimer = undefined;
         this.dropBulk();
@@ -305,6 +390,24 @@ export class RelayClient {
       });
       return;
     }
+    if (parsed.type === "share.directory" && Array.isArray(parsed.owned) && Array.isArray(parsed.received)) {
+      this.updateShareDirectory({ owned: parsed.owned as RelayShareDirectory["owned"], received: parsed.received as RelayShareDirectory["received"] });
+      return;
+    }
+    if (parsed.type === "share.revoked" && parsed.grant && typeof parsed.grant === "object") {
+      const grant = parsed.grant as ShareGrant;
+      if (typeof grant.grantId !== "string" || (grant.ownerAccountId !== this.credentials.accountId && grant.guestAccountId !== this.credentials.accountId)) return;
+      this.forgetShare(grant.grantId);
+      this.sharePins.delete(grant.grantId);
+      this.unconfirmedSharePins.delete(grant.grantId);
+      this.callbacks.onShareRevoked?.(grant);
+      return;
+    }
+    if (parsed.type === "relay.error" && typeof parsed.requestId === "string" && typeof parsed.code === "string") {
+      const message = typeof parsed.message === "string" ? parsed.message : "远端设备当前不可用";
+      this.callbacks.onRelayError?.(parsed.requestId, new CoordinatorHttpError(403, parsed.code, message));
+      return;
+    }
     if (parsed.type === "bulk.error" && typeof parsed.code === "string") {
       this.callbacks.onBulkError?.({
         code: parsed.code,
@@ -314,13 +417,17 @@ export class RelayClient {
       return;
     }
     if (parsed.type === "relay" && typeof parsed.fromHostId === "string" && parsed.envelope && typeof parsed.envelope === "object") {
-      const sender = this.devices.get(parsed.fromHostId);
-      if (!sender || sender.revokedAt !== undefined || sender.accountId !== this.credentials.accountId) return;
+      const share = this.incomingShare(parsed.fromHostId, parsed.fromAccountId, parsed.grantId);
+      if ((parsed.grantId !== undefined || parsed.fromAccountId !== undefined) && !share) return;
+      const sender = share?.endpoint ?? this.devices.get(parsed.fromHostId);
+      if (!sender) return;
+      const peer = share?.peer ?? parsed.fromHostId;
       try {
         const envelope = parsed.envelope as EncryptedEnvelope;
         let packet = openJsonEnvelope<ControlPacket>({
           envelope,
-          expectedAccountId: this.credentials.accountId,
+          expectedAccountId: sender.accountId,
+          ...(share ? { expectedGrantId: share.endpoint.grantId } : {}),
           expectedFromHostId: parsed.fromHostId,
           expectedToHostId: this.identity.hostId,
           senderSignPubKey: sender.signPubKey,
@@ -328,14 +435,15 @@ export class RelayClient {
           replayGuard: this.replayGuard,
         });
         if (packet.kind === "control.chunk") {
-          const assembled = this.partialPackets.receive(sender.hostId, packet);
+          const assembled = this.partialPackets.receive(peer, packet);
           if (!assembled) return;
           packet = assembled;
         }
-        if (packet.kind === "directory.page" || (packet.kind === "directory.sync.req" || packet.kind === "snapshot.sync.req" || packet.kind === "snapshot.sync.res") && packet.directoryVersion === 2) {
-          this.chunkPeers.add(sender.hostId);
+        if (packet.kind === "directory.page" || packet.kind === "dispatch.files.locate" || packet.kind === "dispatch.files.res" ||
+          (packet.kind === "directory.sync.req" || packet.kind === "snapshot.sync.req" || packet.kind === "snapshot.sync.res") && packet.directoryVersion === 2) {
+          this.chunkPeers.add(peer);
         }
-        if (packet.kind === "migrate.chunk.ack") {
+        if (!share && packet.kind === "migrate.chunk.ack") {
           const prev = this.inflightCounts.get(packet.streamId) ?? 0;
           this.inflightCounts.set(packet.streamId, Math.max(0, prev - 1));
           const waiter = this.inflightCreditWaiters.get(packet.streamId);
@@ -344,7 +452,7 @@ export class RelayClient {
             waiter();
           }
         }
-        this.callbacks.onControlPacket?.(parsed.fromHostId, packet, envelope.seq);
+        this.callbacks.onControlPacket?.(peer, packet, envelope.seq);
       } catch {
         // Drop tampered or replayed control envelopes.
       }
@@ -464,16 +572,20 @@ export class RelayClient {
               : undefined;
           if (!raw) return;
           try {
+            const route = splitBinaryFrame(raw).header;
+            const share = this.incomingShare(route.fromHostId, route.fromAccountId, route.grantId);
+            if ((route.grantId !== undefined || route.fromAccountId !== undefined) && !share || share && route.channel === "migration") return;
             const { header, chunk } = openBinaryChunk({
               frame: raw,
-              expectedAccountId: this.credentials.accountId,
+              expectedAccountId: share?.endpoint.accountId ?? this.credentials.accountId,
+              ...(share ? { expectedGrantId: share.endpoint.grantId } : {}),
               expectedToHostId: this.identity.hostId,
-              resolveSender: (fromHostId) => this.devices.get(fromHostId),
+              resolveSender: (fromHostId) => share?.endpoint ?? this.devices.get(fromHostId),
               recipientBoxPrivKey: this.identity.boxPrivKey,
               replayGuard: this.replayGuard,
             });
             this.callbacks.onBulkChunk?.({
-              fromHostId: header.fromHostId,
+              fromHostId: share?.peer ?? header.fromHostId,
               streamId: header.streamId,
               channel: header.channel,
               ...(header.assetKind ? { assetKind: header.assetKind } : {}),
@@ -509,16 +621,22 @@ export class RelayClient {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       throw new Error("当前未连接到协调服务");
     }
-    const target = this.devices.get(toHostId);
-    if (!target || target.revokedAt !== undefined) {
+    const share = this.shareEndpoints.get(toHostId);
+    const target = share ?? this.devices.get(toHostId);
+    if (!target) {
       throw new Error("目标设备不可用或已撤销");
+    }
+    if (chunkAttachmentPacket(packet)) {
+      this.sendControlChunks(toHostId, packet, requestId);
+      return;
     }
     this.txSeq += 1;
     const envelope = sealJsonEnvelope({
       payload: packet,
       accountId: this.credentials.accountId,
       fromHostId: this.identity.hostId,
-      toHostId,
+      toHostId: target.hostId,
+      ...(share ? { grantId: share.grantId } : {}),
       seq: this.txSeq,
       purpose: `ctrl:${packet.kind}`,
       senderSignPrivKey: this.identity.signPrivKey,
@@ -529,18 +647,22 @@ export class RelayClient {
       ws.send(frame);
       return;
     }
-    if (!this.chunkPeers.has(toHostId)) throw new Error("对端版本不支持大消息分块，请更新对端应用");
-    for (const chunk of splitControl(packet)) this.sendControlPacket(toHostId, chunk);
+    this.sendControlChunks(toHostId, packet, requestId);
+  }
+
+  private sendControlChunks(toHostId: string, packet: ControlPacket, requestId?: string) {
+    if (!this.shareEndpoints.has(toHostId) && !this.chunkPeers.has(toHostId)) throw new Error("对端版本不支持大消息分块，请更新对端应用");
+    for (const chunk of splitControl(packet)) this.sendControlPacket(toHostId, chunk, requestId);
   }
 
   async sendPreviewChunk(toHostId: string, streamId: string, chunkIndex: number, totalChunks: number, chunk: Buffer, authorized: () => boolean) {
-    const ws = await this.ensureBulkConnected(), peer = this.devices.get(toHostId);
+    const ws = await this.ensureBulkConnected(), share = this.shareEndpoints.get(toHostId), peer = share ?? this.devices.get(toHostId);
     if (!peer || !authorized()) throw new Error("设备查看授权已变化");
     const frame = sealBinaryChunk({ chunk, accountId: this.credentials.accountId, fromHostId: this.identity.hostId,
-      toHostId, streamId, channel: "preview", seq: ++this.txSeq, chunkIndex, totalChunks,
+      toHostId: peer.hostId, ...(share ? { grantId: share.grantId } : {}), streamId, channel: "preview", seq: ++this.txSeq, chunkIndex, totalChunks,
       senderSignPrivKey: this.identity.signPrivKey, recipientBoxPubKey: peer.boxPubKey });
     await this.bucket.acquire(frame.length);
-    if (!authorized() || ws.readyState !== WebSocket.OPEN) throw new Error("文件连接已断开");
+    if (!authorized() || ws.readyState !== WebSocket.OPEN || (share && !this.sameShareEndpoint(toHostId, share))) throw new Error("文件连接已断开");
     ws.send(frame);
   }
 
@@ -556,8 +678,9 @@ export class RelayClient {
     signal?: AbortSignal;
   }): Promise<{ streamId: string; totalChunks: number; sentBytes: number }> {
     const ws = await this.ensureBulkConnected();
-    const target = this.devices.get(params.toHostId);
-    if (!target || target.revokedAt !== undefined) {
+    const share = this.shareEndpoints.get(params.toHostId);
+    const target = share ?? this.devices.get(params.toHostId);
+    if (!target || share && params.channel === "migration") {
       throw new Error("目标设备不可用或已撤销");
     }
     const streamId = params.streamId ?? randomUUID();
@@ -601,7 +724,8 @@ export class RelayClient {
           chunk: slice,
           accountId: this.credentials.accountId,
           fromHostId: this.identity.hostId,
-          toHostId: params.toHostId,
+          toHostId: target.hostId,
+          ...(share ? { grantId: share.grantId } : {}),
           streamId,
           channel: params.channel,
           ...(params.assetKind ? { assetKind: params.assetKind } : {}),
@@ -614,6 +738,7 @@ export class RelayClient {
         });
 
         await this.bucket.acquire(frame.length);
+        if (share && !this.sameShareEndpoint(params.toHostId, share)) throw shareUnavailable();
         ws.send(frame);
         if (params.useCreditWindow) {
           this.inflightCounts.set(streamId, (this.inflightCounts.get(streamId) ?? 0) + 1);
@@ -630,6 +755,11 @@ export class RelayClient {
         waiter();
       }
     }
+  }
+
+  private sameShareEndpoint(peer: string, previous: ShareEndpoint): boolean {
+    const current = this.shareEndpoints.get(peer);
+    return current?.hostId === previous.hostId && current?.epoch === previous.epoch && current.online;
   }
 
   close(): void {

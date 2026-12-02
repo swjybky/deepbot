@@ -35,7 +35,7 @@ const initial: Snapshot = {
  attentions: [{ id: "q1", botId: bot.id, threadId: bot.threadId, workId: "w1", kind: "approval", question: "批准发送这份结果", options: ["批准", "拒绝"], state: "open", action: { kind: "publish", description: "发送结果", content: "测试内容", destination: "测试地址" }, createdAt: 1 }],
  artifacts: [], rules: [], routines: [], memories: [], typing: { [bot.threadId]: true }, errors: {},
  settings,
- connectors: [{ id: "t3code", name: "T3 Code", transport: "mcp", builtin: true, description: "本机 T3 Code", available: false, reason: "T3 Code MCP HTTP 401，密钥无效或缺失", dispatch: { steer: false, cancel: true, reattach: true, permissionRelay: false, stream: false } }, { id: "github", name: "GitHub", transport: "mcp", builtin: false, description: "", available: true, tools: 42, mcp: { kind: "http", enabled: true, hasCredential: false, botIds: ["xiaocai"], allowNewBots: false } }],
+ connectors: [{ id: "t3code", name: "T3 Code", transport: "mcp", builtin: true, description: "本机 T3 Code", available: false, reason: "T3 Code MCP HTTP 401，密钥无效或缺失", dispatch: { steer: false, cancel: true, reattach: true, permissionRelay: false, stream: false } }, { id: "github", name: "GitHub", transport: "mcp", builtin: false, removable: true, description: "", available: true, tools: 42, mcp: { kind: "http", enabled: true, hasCredential: false, botIds: ["xiaocai"], allowNewBots: false } }],
  sharedFolder: "/tmp/deepbot-data/shared"
 };
 let snapshot = initial;
@@ -94,6 +94,7 @@ if (host.params.t3RemoteConnector) {
     name: "测试办公机",
     transport: "mcp",
     builtin: false,
+    removable: true,
     description: "远端 T3 Code",
     available: true,
     dispatch: { steer: true, cancel: true, reattach: true, permissionRelay: false, stream: false },
@@ -182,7 +183,7 @@ if (host.params.longHistory) {
   const makeMsg = (tid: string, bid: string, i: number, extra: Partial<Snapshot["messages"][number]> = {}): Snapshot["messages"][number] => ({
     id: `long-${bid}-${String(i).padStart(3, "0")}`,
     threadId: tid,
-    author: { kind: i % 2 === 0 ? "person" : "bot", id: i % 2 === 0 ? "me" : bid },
+    author: i % 2 === 0 ? { kind: "person", id: "me" } : { kind: "bot", id: bid },
     kind: "text",
     text: `${bid} 第 ${i + 1} 条消息`,
     createdAt: 1000 + i * 10,
@@ -397,7 +398,7 @@ setAgentTransport({
     const newMsg = {
      id: `img-msg-${command.requestId}`,
      threadId: command.threadId,
-     author: { kind: "person" as const, id: "me" },
+     author: { kind: "person" as const, id: "me" as const },
      kind: "text" as const,
      text: command.text,
      createdAt: Date.now(),
@@ -417,7 +418,7 @@ setAgentTransport({
   if (command.type === "message.send" && failNext) { failNext = false; throw new Error("test transport disconnected"); }
   if (command.type === "message.send") {
    const newMsg = {
-    id: command.requestId, threadId: command.threadId, author: { kind: "person" as const, id: "me" },
+    id: command.requestId, threadId: command.threadId, author: { kind: "person" as const, id: "me" as const },
     kind: "text" as const, text: command.text, createdAt: Date.now(), requestId: command.requestId,
     ...(command.replyTo === undefined ? {} : { replyTo: command.replyTo }),
     ...(command.workId === undefined ? {} : { workId: command.workId }),
@@ -470,6 +471,7 @@ setAgentTransport({
   if (command.type === "model.upsert") snapshot = { ...snapshot, modelConfigs: [...snapshot.modelConfigs.filter(c => c.id !== command.config.id), { ...snapshot.modelConfigs.find(c => c.id === command.config.id), ...command.config, hasApiKey: !!command.apiKey || !!snapshot.modelConfigs.find(c => c.id === command.config.id)?.hasApiKey } as ModelConfig] };
   if (command.type === "model.add-many") snapshot = { ...snapshot, modelConfigs: [...snapshot.modelConfigs, ...command.models.map((model, i) => ({ ...command.config, id: `${command.config.id}-${i + 1}`, name: model, model, hasApiKey: !!command.apiKey }))] };
   if (command.type === "model.delete") snapshot = { ...snapshot, modelConfigs: snapshot.modelConfigs.filter(c => c.id !== command.modelConfigId) };
+  if (command.type === "connector.delete") snapshot = { ...snapshot, connectors: snapshot.connectors.filter(c => c.id !== command.connectorId) };
   if (command.type === "connector.t3.configure") {
    const localPort = command.localPort;
    if (localPort !== "3773" || command.token !== "http://localhost:3773/pair#token=ABCD2345WXYZ") {
@@ -644,7 +646,16 @@ if (isAvailable) {
 if (host.params.permissionPage) { settingsSection.set("permissions"); openModal("settings"); }
 if (host.params.modelPage) { settingsSection.set("models"); openModal("settings"); }
 if (host.params.emptyMcp) snapshot = { ...snapshot, connectors: snapshot.connectors.filter(connector => !connector.mcp) };
-if (host.params.executorPage) { settingsSection.set("connections"); openModal("settings"); }
+if (host.params.executorPage) {
+ snapshot = { ...snapshot, connectors: [
+  ...snapshot.connectors,
+  { id: "herdr", name: "Herdr", transport: "mcp", builtin: true, available: false, description: "", herdr: { controlExisting: false, agents: [] } },
+  { id: "acp:codex", name: "Codex ACP", transport: "acp", builtin: true, available: true, description: "" },
+  ...(host.params.customAcpConnector ? [{ id: "acp:hermes", name: "Hermes", transport: "acp" as const, builtin: false, removable: true, available: true, description: "" }] : []),
+ ] };
+ settingsSection.set("connections");
+ openModal("settings");
+}
 if (host.params.t3Connections) { settingsSection.set("connections"); openModal("settings"); }
 if (host.params.botConfiguration) { infoTab.set("configuration"); setInfoPanel(true); }
 if (host.params.routinePanel || host.params.panelActions) setInfoPanel(true);

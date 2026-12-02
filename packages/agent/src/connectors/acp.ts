@@ -24,7 +24,7 @@ interface Permission { reportId: string; rpcId: string | number; generation: str
 interface Input { inputId: string; text: string; state: "queued" | "running" | "done"; output: string; recovery?: boolean; lastProgressAt?: number; }
 interface ACPRecord { assignmentId: string; brief: Brief; reports: Report[]; ref?: SessionRef; inputs: Input[]; permissions: Permission[]; cancelled: boolean; supportsLoad?: boolean; modes?: SessionModes; toolCalls?: Record<string, ToolCall>; }
 interface RpcProcess { child: ChildProcessWithoutNullStreams; nextId: number; generation: string; pending: Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout | undefined }>; sessionId?: string | undefined; dead: boolean; pumping: boolean; loading: boolean; }
-export interface ACPOptions { dataDir: string; id: string; name: string; description?: string; command: string; args?: string[]; mode?: string; requestTimeoutMs?: number; env?: Record<string, string>; policy?: () => { permissions: Permissions; connectedFolders: string[] } | Promise<{ permissions: Permissions; connectedFolders: string[] }>; }
+export interface ACPOptions { dataDir: string; id: string; name: string; description?: string; command: string; args?: string[]; mode?: string; requestTimeoutMs?: number; env?: Record<string, string>; removable?: boolean; policy?: () => { permissions: Permissions; connectedFolders: string[] } | Promise<{ permissions: Permissions; connectedFolders: string[] }>; }
 
 /** ACP approvals are raised by attempting a typed tool call, not by writing an approval request in prose. */
 const ACP_EXECUTION_GUIDANCE = `DeepBot 宿主审批协议：当前 read-only / 需批准模式不等于永久禁止派工范围内的文件编辑。对于已派发的明确文件任务，请直接调用你实际提供的、包含具体路径和改动内容的文件编辑工具（例如 apply_patch / edit）。该工具调用会先触发 ACP session/request_permission，由 DeepBot 拦截并向用户展示一次性批准；只有批准后才会发生写入。工具不需要额外的“单次批准”参数，口头申请也不会生成批准卡片。不要仅凭 read-only 标签断言无法审批；应以实际工具返回的权限结果为准。若工具真实拒绝，必须遵守并如实汇报受阻。禁止以 shell、terminal、execute 或不透明 MCP 工具绕过文件、删除、网络或发布限制。完成后报告实际工具结果与产物路径；负责人会独立核验，不要把未执行的计划说成完成。`;
@@ -56,7 +56,9 @@ export class ACPConnector implements Connector, DispatchPort {
     return executable(this.command) ? { available: true } : { available: false, reason: `未找到 ACP 程序：${this.command}，请检查 connectors.json` };
   }
   async status(): Promise<ConnectorStatus> {
-    return { id: this.id, name: this.name, transport: "acp", builtin: false, description: this.options.description ?? "", ...(await this.available()), dispatch: this.capabilities() };
+    return { id: this.id, name: this.name, transport: "acp", builtin: this.id === "acp:codex",
+      ...(this.options.removable ? { removable: true } : {}),
+      description: this.options.description ?? "", ...(await this.available()), dispatch: this.capabilities() };
   }
   async start(input: { assignmentId: string; brief: Brief }): Promise<SessionRef> {
     return this.serial.run(input.assignmentId, async () => {
@@ -184,6 +186,7 @@ export class ACPConnector implements Connector, DispatchPort {
     return "alive";
   }
   private async connect(record: ACPRecord): Promise<RpcProcess> {
+    if (this.closing) throw new Error("ACP 执行器已关闭");
     if (!executable(this.command)) throw new Error(`未找到 ACP 执行程序：${this.command}`);
     const child = startConnectorProcess(this.command, this.args, { cwd: resolve(record.brief.cwd), env: this.options.env, detached: globalThis.process.platform !== "win32" });
     const process: RpcProcess = { child, nextId: 0, generation: `${Date.now()}:${Math.random()}`, pending: new Map(), dead: false, pumping: false, loading: false };

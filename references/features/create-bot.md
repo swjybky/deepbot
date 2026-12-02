@@ -6,7 +6,7 @@
 
 ## 2. 用户路径
 
-应用没有登录，也没有页面路由。界面是固定三栏，弹窗由 `modal` 信号控制，见 [state/ui.ts](../../apps/desktop/ui/state/ui.ts)。
+界面是固定三栏，弹窗由 `modal` 信号控制。创建本机 Bot 可以在离线本机使用。 [state/ui.ts](../../apps/desktop/ui/state/ui.ts)
 
 1. 点左侧栏右上角的「+」（`id:sidebar-create`，无障碍名「创建新 Bot」），弹出「创建新 Bot」窗口（`modal = "createBot"`）。
 2. 在「给你的 Bot 起个名字」输入框填名字。最多 24 个字，去掉首尾空格后不能为空。在框里按回车等同于点「创建」。
@@ -14,10 +14,11 @@
 4. 点一个颜色。默认是「红色」。
 5. 「模型配置」下拉框默认选当前默认模型，也可以换成别的。
 6. 点「创建」后弹窗关闭，侧栏的非置顶列表多出这个 Bot 并处于选中状态。中间头部胶囊显示新名字，对话区显示「开始聊天，或把一件事交给 Bot」。
+7. 页眉「导入 Bot」（`id:create-bot-tab-import`）用于导入另一账号的 Bot 链接。 [跨账号共享](bot-sharing.md)
 
 ## 3. 前后端对应
 
-- **覆盖** 界面 `modal:createBot`；接口 `bot.upsert`
+- **覆盖** 界面 `modal:createBot`；接口 `bot.upsert`、`share.inspect`、`share.redeem`
 
 | 层 | 位置 |
 | --- | --- |
@@ -52,6 +53,8 @@ pnpm --silent verify env stop --run "$R"   # 用完停止实例。不再需要�
 场景文件是 [create-bot.json](../../tools/control/scenarios/create-bot.json)。成功时 `ui run` 返回 `ok: true`，截图为 `<前缀>-01-create-dialog.png`（弹窗填好时）和 `<前缀>-02-bot-created.png`（创建后）。
 
 ## 5. 注意事项
+
+- 两个页签使用同一个 706pt 高的弹窗。切换时保留创建草稿，导入链接单独校验。 [页眉分段 Tab](../../design/components/tabs.md)
 
 - 创建时自动获得已启用「新建 Bot 默认可用」的连接器授权。之后可在[连接](connectors.md)编辑名单。
 

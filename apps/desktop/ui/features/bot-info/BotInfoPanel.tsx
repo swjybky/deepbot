@@ -1,8 +1,9 @@
-import { computed, effect, signal, Scroll, Text, View } from "nsh";
+import { computed, effect, lifecycle, signal, Scroll, Text, View } from "nsh";
 import { ActionRow, ActivityCard, BotAvatar, DisclosureRow, EmptyState, Group, IconButton, ListRow, PulsingDots, SectionLabel, SegmentedTabs, Switch, TextField } from "../../components";
 import { currentBot, currentBotId, currentWorks, setTaskEnabled } from "../../state/bots";
 import { command, connected, phaseLabels, requestId, runtime, type Work } from "../../state/runtime";
-import { infoPanelOpen, infoTab, openBotConfiguration, openLibraryPreview, openWorkDetail, setInfoPanel } from "../../state/ui";
+import { infoPanelOpen, infoTab, modalCoversChat, openBotConfiguration, openLibraryPreview, openWorkDetail, setInfoPanel, sharedWorkList } from "../../state/ui";
+import { markDoneWorksSeen } from "../../state/work-seen";
 import { PeerPanel } from "../../components/PeerPanel";
 import { readPeerPanel } from "../../state/runtime";
 import { showFile } from "../../state/file-preview";
@@ -10,20 +11,49 @@ import { ArtifactCard } from "./ArtifactCard";
 import { BotConfiguration } from "./BotConfiguration";
 import { RoutineContextMenu } from "./RoutineContextMenu";
 export function BotInfoPanel() {
+  const guest = computed(() => {
+    const share = currentBot().share;
+    return share?.role === "guest" ? share : undefined;
+  });
+  const workList = computed(() => {
+    const target = sharedWorkList();
+    return guest() && infoTab() === "activity" && target?.botId === currentBot().id ? target : undefined;
+  });
   const peerScope = computed(() => {
     const bot = runtime().bots.find(b => b.id === currentBotId());
-    return JSON.stringify([runtime().account?.accountId, bot?.id, bot?.homeHostId, bot?.ownerEpoch]);
+    return JSON.stringify([runtime().account?.accountId, bot?.id, bot?.homeHostId, bot?.ownerEpoch, workList()?.selection]);
   });
+  const readWork = (id: string) => {
+    if (guest() && infoPanelOpen() && !modalCoversChat() && (typeof lifecycle !== "function" || lifecycle() !== "background")) {
+      markDoneWorksSeen(currentBot().id, new Set([id]));
+    }
+  };
   return <View class="min-w-0 flex-1 overflow-hidden bg-card" testID="bot-info">
     <View desktop={{ windowDrag: true }} class="px-4 pt-3.5" testID="bot-info-navigation"><IconButton icon="close" label="关闭 Bot 信息" onPress={() => setInfoPanel(false)} /></View>
-    <View class="items-center gap-2.5 px-4 pb-3 pt-1"><BotAvatar shape={currentBot().shape} color={currentBot().color} size={84} /><Text role="header" class="text-heading font-semibold text-foreground">{currentBot().name}</Text><SegmentedTabs items={[{ value: "activity", label: "动态" }, { value: "library", label: "资料库" }, { value: "configuration", label: "配置" }]} value={infoTab()} onChange={(tab) => infoTab.set(tab)} /></View>
+    <View class="items-center gap-2.5 px-4 pb-3 pt-1">
+      <BotAvatar shape={currentBot().shape} color={currentBot().color} size={84} />
+      <Text role="header" class="text-heading font-semibold text-foreground">{currentBot().name}</Text>
+      <If when={!!guest()}>
+        <View class="items-center gap-0.5" testID="shared-bot-info">
+          <Text class="text-label text-muted-foreground">{`${guest()?.ownerName} 分享`}</Text>
+          <Text class="text-label text-muted-foreground">{`所属电脑 · ${guest()?.hostLabel}`}</Text>
+          <Text class="text-caption text-muted-foreground">{`设置由 ${guest()?.ownerName} 管理`}</Text>
+        </View>
+      </If>
+      <SegmentedTabs items={[
+        { value: "activity", label: "动态", testID: "bot-info-tab-activity" },
+        { value: "library", label: "资料库", testID: "bot-info-tab-library" },
+        { value: "configuration", label: "配置", testID: "bot-info-tab-configuration" },
+      ]} value={infoTab()} onChange={tab => { sharedWorkList.set(null); infoTab.set(tab); }} />
+    </View>
     <Scroll class="flex-1" contentClass="gap-2 px-4 pb-5 pt-1">
-      <If when={!currentBot().isRemote}>
+      <If when={!currentBot().isRemote && !guest()}>
         {infoTab() === "activity" ? <Activity /> : infoTab() === "library" ? <Library /> : <BotConfiguration />}
       </If>
-      <If when={currentBot().isRemote && infoPanelOpen()}><PeerPanel scope={peerScope()}
+      <If when={(currentBot().isRemote || !!guest()) && infoPanelOpen()}><PeerPanel scope={peerScope()}
           tab={infoTab()} online={connected() && currentBot().ownershipStatus === "remote_online"}
-          openFile={(id, name) => showFile(name, { kind: "artifact", artifactId: id })}
+          workList={workList()?.topic} exitWorkList={() => sharedWorkList.set(null)} onWorkRead={guest() ? readWork : undefined}
+          openFile={guest() ? undefined : (id, name) => showFile(name, { kind: "artifact", artifactId: id })}
           reader={() => { const id = currentBot().id; return q => readPeerPanel(id, q); }} /></If>
     </Scroll>
   </View>;

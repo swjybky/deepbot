@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, accessSync, existsSync, mkdirSync, renameSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
@@ -16,16 +16,40 @@ const processVariables = [
   "SystemRoot", "ComSpec", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
 ];
 
-export function startConnectorProcess(command: string, args: string[], options: {
-  cwd?: string | undefined;
-  env?: Record<string, string> | undefined;
-  detached?: boolean;
-}) {
+function baseEnvironment() {
   const env: Record<string, string> = {};
   for (const key of processVariables) {
     const value = process.env[key];
     if (value !== undefined) env[key] = value;
   }
+  return env;
+}
+
+/**
+ * PATH as the person's interactive shell sets it (~/.bashrc and the like). DeepBot started from the app menu has only
+ * the desktop PATH. Read once (it takes about a second), and again at most once a minute when `refresh` asks.
+ */
+let shellPath: { dirs: string[]; at: number } | undefined;
+export function interactiveShellPath(refresh = false): string[] {
+  if (shellPath && !(refresh && Date.now() - shellPath.at > 60_000)) return shellPath.dirs;
+  const marker = "__DEEPBOT_PATH__";
+  let dirs: string[] = [];
+  if (process.platform !== "win32") try {
+    const out = execFileSync(process.env.SHELL || "/bin/bash", ["-ilc", `printf '\\n${marker}%s\\n' "$PATH"`],
+      { encoding: "utf8", timeout: 8_000, stdio: ["ignore", "pipe", "ignore"], env: baseEnvironment() });
+    const line = out.split("\n").findLast(entry => entry.startsWith(marker));
+    dirs = line ? line.slice(marker.length).split(delimiter).filter(Boolean) : [];
+  } catch { /* No usable shell: the desktop PATH is all there is. */ }
+  shellPath = { dirs, at: Date.now() };
+  return dirs;
+}
+
+export function startConnectorProcess(command: string, args: string[], options: {
+  cwd?: string | undefined;
+  env?: Record<string, string> | undefined;
+  detached?: boolean;
+}) {
+  const env = baseEnvironment();
   return spawn(command, args, {
     cwd: options.cwd, detached: options.detached ?? false, env: { ...env, ...options.env },
     stdio: ["pipe", "pipe", "pipe"], windowsHide: true,

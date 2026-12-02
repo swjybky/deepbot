@@ -1,4 +1,4 @@
-import { cleanup, Clipboard, computed, effect, host, Image, keyboardFrame, lifecycle, mount, Overlay, Picker, safeArea, Scroll, signal, Text, token, untracked, View, windowSize, type JSX, type ScrollRef, type ViewRef } from "nsh";
+import { cleanup, Clipboard, computed, effect, fontScale, host, Image, Keyboard, keyboardFrame, lifecycle, mount, Overlay, Picker, safeArea, Scroll, signal, Text, token, untracked, View, windowSize, type JSX, type ScrollRef, type ViewRef } from "nsh";
 import { Input, Popover, TextView } from "nsh/base";
 import { BackHandler } from "nsh/mobile";
 import { FileViewer } from "../desktop/ui/components/FileViewer";
@@ -8,7 +8,7 @@ import { Icon } from "../desktop/ui/components/Icon";
 import { Pressable } from "../desktop/ui/components/Pressable";
 import { PulsingDots } from "../desktop/ui/components/PulsingDots";
 import { avatarShapes, botFill } from "../desktop/ui/theme/avatar";
-import { CHAT_IMAGE_LIMIT, type ChatImage, type PanelTab } from "../../packages/agent/src/protocol";
+import { CHAT_FILE_LIMIT, CHAT_IMAGE_LIMIT, type ChatImage, type PanelTab } from "../../packages/agent/src/protocol";
 import { preview } from "./ui/attachments";
 import { MobileAttentionCard } from "./ui/AttentionCard";
 import { buildMobileTimeline } from "./ui/attentions";
@@ -17,11 +17,13 @@ import * as m from "./ui/client";
 import { fitChatImageBox, INLINE_IMAGE_MAX_HEIGHT, inlineImageMaxWidth, type ChatImageState, type ImageDimensions } from "./ui/chat-images";
 import { computeMessageMenuLayout, copyableText, createReplyDraft, resolveReplySummary, type MessageMenuAnchor } from "./ui/messages";
 import { ReplyProgress } from "./ui/ReplyProgress";
+import { WorkOverview } from "./ui/WorkOverview";
+import { watchWorkResults } from "./ui/work-results";
 import { hasBlockMarkdown, plainSummary } from "./ui/text";
 import { activeWorkRows, applyActivityPanelResult, emptyActivityMenuState, type ActivityMenuState } from "./ui/activity-menu";
 import * as voice from "./ui/voice";
-import { languageLabels, providerInfo, providerLabel, validateEndpoint, voiceDelivery, voiceProviders, voiceReady, VOICE_MAX_MS,
-  type ProviderSettings, type VoiceConfig, type VoiceProvider, type VoiceSendMode } from "./ui/voice-config";
+import { languageLabels, providerInfo, providerLabel, validateEndpoint, voiceProviders, voiceReady, VOICE_MAX_MS,
+  type ProviderSettings, type VoiceConfig, type VoiceProvider } from "./ui/voice-config";
 
 const round = "h-11 w-11 shrink-0 items-center justify-center rounded-full border border-edge bg-card";
 const bar = "h-16 shrink-0 flex-row items-center justify-between gap-2 px-4";
@@ -42,12 +44,40 @@ function HeaderBar(p: { children?: JSX.Element; testID?: string }) {
 function Avatar(p: { bot: m.BotItem; size: number }) {
   return <BotAvatar shape={avatarShapes.find(s => s.id === p.bot.shape)?.id ?? "jelly"} color={p.bot.color} size={p.size} />;
 }
-type CircleIcon = "plus" | "more" | "arrowLeft" | "close";
+type CircleIcon = "plus" | "more" | "arrowLeft" | "close" | "waveform" | "keyboard";
 function Circle(p: { icon: CircleIcon; label: string; press: () => void; disabled?: boolean; testID?: string; floating?: boolean }) {
   return <Pressable class={`${round} ${p.floating ? "shadow-float" : ""}`} onPress={p.press} disabled={p.disabled} accessibilityLabel={p.label} testID={p.testID}>
     <Icon name={p.icon} size={22} /></Pressable>;
 }
 function Back(p: { floating?: boolean }) { return <Circle icon="arrowLeft" label="返回" press={m.back} floating={p.floating} />; }
+function AttachmentPicker(p: { files?: () => void; images?: () => void; testID: string; disabled: boolean }) {
+  const open = signal(false);
+  const choose = (pick: () => void) => { open.set(false); pick(); };
+  return <Popover open={open() && !p.disabled} onOpenChange={event => open.set(event.open && !p.disabled)}
+    placement="top" align="end" offset={6} margin={12}
+    trigger={<View class={`${round} ${p.disabled ? "opacity-50" : ""}`} role="button" accessibilityLabel="添加附件"
+      accessibilityState={{ disabled: p.disabled }} testID={p.testID}><Icon name="plus" size={22}/></View>}
+    popupClass="w-[160px] gap-1 rounded-card border border-edge bg-popover p-2 shadow-popover">
+    <If when={!!p.files}><Pressable class="min-h-11 flex-row items-center gap-2 rounded-control px-3 active:bg-chip"
+      accessibilityLabel="添加文件" testID="mobile-attachment-file" onPress={() => choose(p.files!)}>
+      <Icon name="file" size={18}/><Text class="text-label text-foreground">添加文件</Text>
+    </Pressable></If>
+    <If when={!!p.images}><Pressable class="min-h-11 flex-row items-center gap-2 rounded-control px-3 active:bg-chip"
+      accessibilityLabel="添加图片" testID="mobile-attachment-image" onPress={() => choose(p.images!)}>
+      <Icon name="image" size={18}/><Text class="text-label text-foreground">添加图片</Text>
+    </Pressable></If>
+  </Popover>;
+}
+function ChatFileLabel(p: { name: string; remove?: () => void; disabled?: boolean }) {
+  return <View class="max-w-full min-w-0 flex-row items-center gap-2 self-start rounded-control border border-edge bg-card px-2.5 py-1" testID="mobile-chat-file">
+    <Icon name="file" size={17}/>
+    <Text class="min-w-0 shrink line-clamp-1 text-body text-foreground">{p.name}</Text>
+    <If when={!!p.remove}><Pressable class="h-10 w-10 shrink-0 items-center justify-center rounded-full active:bg-chip"
+      accessibilityLabel={`移除 ${p.name}`} testID="mobile-draft-remove-file" disabled={p.disabled} onPress={() => p.remove?.()}>
+      <Icon name="close" size={16}/>
+    </Pressable></If>
+  </View>;
+}
 /** A page's top bar: back, a centered title and an empty slot as wide as the back button. */
 function TopBar(p: { title: string; testID?: string }) {
   return <HeaderBar testID={p.testID}><Back/><Text class={pageTitle}>{p.title}</Text><View class="w-11"/></HeaderBar>;
@@ -122,36 +152,51 @@ function fade() {
   const solid = token("background"), clear = solid.slice(0, 7) + "00";
   return `linear-gradient(to bottom, ${solid} 0%, ${solid} 35%, ${clear} 100%)`;
 }
-/** What a Bot's row says under its name: the latest message, why there is none, or that its computer is away. */
 function summary(b: m.BotItem) {
-  if (!m.owner(b.hostId)?.available) return "电脑离线";
-  return plainSummary(b.summary) || "暂无消息";
+  if (m.homeOwnerOffline(b)) return "电脑离线";
+  return plainSummary(b.summary) || (b.share ? `${b.share.ownerName} 分享` : "暂无消息");
 }
 const key = (b: m.BotItem) => b.hostId + "/" + b.id;
 function Home() {
-  const pinned = computed(() => m.bots().filter(b => b.pinned).sort((a, b) => a.pinnedAt - b.pinnedAt));
-  const others = computed(() => m.bots().filter(b => !b.pinned).sort((a, b) => b.time - a.time));
+  const pinned = computed(() => m.homeBots().filter(b => b.pinned).sort((a, b) => a.pinnedAt - b.pinnedAt));
+  const others = computed(() => m.homeBots().filter(b => !b.pinned).sort((a, b) => b.time - a.time));
+  const connecting = computed(m.homeConnecting);
   return <View class="flex-1 bg-background">
-    <HeaderBar testID="mobile-home-header"><Pressable class={round} testID="mobile-account" accessibilityLabel="我的设置" onPress={() => m.page.set("account")}>
-      <Text class="text-[18px] font-bold text-foreground">{m.accountInitial()}</Text></Pressable>
+    <HeaderBar testID="mobile-home-header">
+      <View class="shrink-0 flex-row items-center gap-2">
+        <Pressable class={round} testID="mobile-account" accessibilityLabel="我的设置" onPress={() => m.page.set("account")}>
+          <Text class="text-[18px] font-bold text-foreground">{m.accountInitial()}</Text>
+        </Pressable>
+        <WorkOverview/>
+      </View>
+      <View class="min-w-0 flex-1">
+        <If when={connecting()}><Text testID="mobile-home-connecting" class="line-clamp-1 text-center text-label text-muted-foreground">正在连接</Text></If>
+      </View>
       <Circle icon="plus" label="新建 Bot" testID="mobile-create-bot" press={m.create} /></HeaderBar><Notice />
     <If when={!!m.pending()}><View class="px-4 pb-2"><Action label="查看待确认操作" press={m.resume}/></View></If>
     <Scroll class="flex-1" contentStyle={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight(), paddingBottom: safeBottom() + 24 }}>
-      <If when={pinned().length > 0}><View class="flex-row flex-wrap justify-center pb-4 pt-3" testID="mobile-pinned-bots">
-        <Each of={pinned()} key={key}>{b => <Pressable class="w-[33.333%] items-center gap-1.5 rounded-card px-1.5 py-2.5 active:bg-chip"
-          testID={`mobile-pinned-bot-${b().id}`} accessibilityLabel={`打开 ${b().name}`} onPress={() => m.chat(b())}>
-          <Avatar bot={b()} size={88}/>
-          <Text class="mt-1.5 w-full line-clamp-1 text-center text-subhead font-semibold text-foreground">{b().name}</Text>
-          <Text class="w-full line-clamp-1 text-center text-body text-muted-foreground">{summary(b())}</Text>
-        </Pressable>}</Each></View></If>
+      <If when={pinned().length > 0}><View class="flex-row flex-wrap justify-center pb-[7.5px] pt-2" testID="mobile-pinned-bots">
+        <Each of={pinned()} key={key}>{b => {
+          const unread = computed(() => m.hasUnreadReply(b()));
+          return <Pressable class="w-[33.333%] items-center gap-1 rounded-card px-1.5 py-1 active:bg-chip"
+            testID={`mobile-pinned-bot-${b().id}`} accessibilityLabel={`打开 ${b().name}${unread() ? "，有未读消息" : ""}`} disabled={b().restored} onPress={() => m.chat(b())}>
+            <View class="relative">
+              <Avatar bot={b()} size={88}/>
+              <If when={unread()}><View class="absolute right-0 top-0 h-3.5 w-3.5 items-center justify-center rounded-full bg-background" style={{ pointerEvents: "none" }}>
+                <View class="h-2.5 w-2.5 rounded-full bg-primary"/>
+              </View></If>
+            </View>
+            <Text class="w-full line-clamp-1 text-center text-meta font-medium text-foreground">{b().name}</Text>
+          </Pressable>;
+        }}</Each></View></If>
       <Each of={others()} key={key}>{b => <Pressable class="min-h-[84px] flex-row items-center gap-3.5 rounded-card px-1.5 py-3 active:bg-chip"
-        accessibilityLabel={`打开 ${b().name}`} onPress={() => m.chat(b())}>
+        accessibilityLabel={`打开 ${b().name}`} disabled={b().restored} onPress={() => m.chat(b())}>
         <Avatar bot={b()} size={56} /><View class="min-w-0 flex-1 gap-1"><View class="flex-row items-center gap-2">
           <Text class="min-w-0 flex-1 line-clamp-1 text-subhead font-semibold text-foreground">{b().name}</Text>
           <If when={!!b().summary}><Text class="shrink-0 text-meta text-muted-foreground">{time(b().time)}</Text></If>
-        </View><Text class={`line-clamp-1 text-message ${b().summary && m.owner(b().hostId)?.available ? "text-muted-foreground" : "text-faint-foreground"}`}>{summary(b())}</Text></View>
+        </View><Text class={`line-clamp-1 text-message ${b().summary && !m.homeOwnerOffline(b()) ? "text-muted-foreground" : "text-faint-foreground"}`}>{summary(b())}</Text></View>
       </Pressable>}</Each>
-      <If when={m.bots().length === 0 && m.session() !== null}><Text class="mt-12 text-center text-label text-muted-foreground">{!m.connected() ? m.connectionMessage() : m.hosts().some(h => h.available) ? "暂无 Bot" : "等待电脑上线或更新 DeepBot"}</Text></If>
+      <If when={!connecting() && m.homeBots().length === 0 && m.session() !== null}><Text class="mt-12 text-center text-label text-muted-foreground">{m.hosts().some(h => h.available) ? "暂无 Bot" : "等待电脑上线或更新 DeepBot"}</Text></If>
     </Scroll>
   </View>;
 }
@@ -177,14 +222,10 @@ function AccountPage() {
         </View></View>
       <Notice/><Action label="退出登录" tone="outline" disabled={m.sending() || m.working()} press={() => { void m.logout(); }} /></Scroll></View>;
 }
-const sendModes = [{ id: "direct", label: "直接发送" }, { id: "confirm", label: "确认后发送" }] as const;
 const reason = (e: unknown) => e instanceof Error ? e.message : String(e);
 function VoiceSection() {
   const c = () => voice.voiceConfig();
   const status = () => !c().provider ? "未配置" : voiceReady(c()) ? providerLabel(c().provider) : "缺少 API Key";
-  const setMode = (mode: VoiceSendMode) => {
-    if (mode !== c().sendMode) void voice.saveVoiceConfig({ ...c(), sendMode: mode }).catch(() => m.alert.set("发送方式保存失败，请重试"));
-  };
   return <View class="gap-2"><Label text="语音输入"/>
     <View class="rounded-card border border-edge bg-card">
       <Pressable class="min-h-[52px] flex-row items-center gap-3 rounded-card px-4 active:bg-chip" testID="mobile-voice-settings"
@@ -193,11 +234,6 @@ function VoiceSection() {
         <Text class="min-w-0 flex-1 line-clamp-1 text-label text-foreground">语音识别</Text>
         <Text class={`shrink-0 text-meta ${voiceReady(c()) ? "text-muted-foreground" : "text-faint-foreground"}`}>{status()}</Text>
         <Icon name="chevronRight" size={16} color={token("faint-foreground")}/></Pressable>
-      <View class="gap-2 px-4 pb-3.5 pt-1">
-        <Text class="text-label text-foreground">发送方式</Text>
-        <Segment options={sendModes} value={c().sendMode} set={setMode} testID="mobile-voice-send-mode"/>
-        <Text class="text-meta text-muted-foreground">{c().sendMode === "direct" ? "按住聊天麦克风录音，松开识别后直接发给当前 Bot" : "按住聊天麦克风录音，松开识别后填入输入框，可修改后再发送"}</Text>
-      </View>
     </View></View>;
 }
 /** The recognition service: a draft of provider, key, model, address and language, applied only by 保存. */
@@ -455,33 +491,40 @@ function MobileMessageBubble(props: {
   replySummary?: string;
   selected?: boolean;
   onLongPress: (line: m.Line, node: ViewRef | undefined, pressY: number) => void;
+  resultRef: (node: ViewRef) => void;
+  onGeometryChange: () => void;
 }) {
   let bubbleRef: ViewRef | undefined;
   const isMine = computed(() => props.msg.mine);
+  const isPerson = computed(() => isMine() || !!props.msg.authorName);
   const hasReply = computed(() => !!props.replySummary);
   const hasWorkTitle = computed(() => !props.msg.mine && !!props.msg.workTitle);
   const hasText = computed(() => !!props.msg.text);
   const images = () => props.msg.images ?? [];
+  const files = () => props.msg.files ?? [];
   const hasImages = computed(() => images().length > 0);
-  const imageOnly = computed(() => hasImages() && !hasText() && !hasWorkTitle());
+  const hasFiles = computed(() => files().length > 0);
+  const imageOnly = computed(() => hasImages() && !hasFiles() && !hasText() && !hasWorkTitle());
   const imageMaxWidth = computed(() => inlineImageMaxWidth(props.listWidth, imageOnly()));
   const bubbleClass = () => {
     if (imageOnly()) {
       return `max-w-[85%] gap-1.5 ${isMine() ? "self-end items-end" : "self-start items-start"}`;
     }
     const padding = hasImages() ? "p-2" : "px-4 py-2.5";
-    return `max-w-[85%] gap-2 rounded-bubble ${padding} ${isMine() ? "self-end rounded-br-[6px]" : `self-start rounded-bl-[6px] bg-muted ${hasBlockMarkdown(props.msg.text) ? "w-[85%]" : ""}`}`;
+    return `max-w-[85%] gap-2 rounded-bubble ${padding} ${isMine() ? "self-end rounded-br-[6px]" : `self-start rounded-bl-[6px] bg-muted ${!isPerson() && hasBlockMarkdown(props.msg.text) ? "w-[85%]" : ""}`}`;
   };
   const bubbleStyle = () => ({
     ...(!imageOnly() && isMine() ? { backgroundColor: botFill(props.accent) } : {}),
     ...(props.selected ? { opacity: 0 } : {}),
   });
   return <View class={`w-full gap-1 ${isMine() ? "items-end" : "items-start"}`} testID={`mobile-message-row-${props.msg.id}`}>
+    <If when={!!props.msg.authorName}><Text class="px-1 text-caption font-semibold text-muted-foreground">{props.msg.authorName}</Text></If>
     <If when={hasReply()}><View class="max-w-[78%] rounded-[14px] border border-edge bg-secondary px-3 py-1.5" testID={`mobile-message-reply-${props.msg.id}`}>
       <Text class="line-clamp-1 text-meta text-muted-foreground">{props.replySummary ?? ""}</Text>
     </View></If>
     <View
-      ref={n => { bubbleRef = n; }}
+      ref={n => { bubbleRef = n; if (props.msg.kind === "result") props.resultRef(n); }}
+      onLayout={props.onGeometryChange}
       testID={`mobile-message-${props.msg.id}`}
       onLongPress={e => props.onLongPress(props.msg, bubbleRef, e.pagePosition.y)}
       class={bubbleClass()}
@@ -502,13 +545,16 @@ function MobileMessageBubble(props: {
           onLongPress={e => props.onLongPress(props.msg, bubbleRef, e.pagePosition.y)}
         />}</Each>
       </View></If>
-      <If when={hasText()}><View class={hasImages() ? "px-2 pb-0.5" : undefined}><If when={isMine()} else={<TextView markdown={props.msg.text} links="report" onLinkPress={e => {
+      <If when={hasFiles()}><View class="min-w-0 gap-1.5">
+        <Each of={files()} key="index">{file => <ChatFileLabel name={file().name}/>}</Each>
+      </View></If>
+      <If when={hasText()}><View class={hasImages() ? "px-2 pb-0.5" : undefined}><If when={isPerson()} else={<TextView markdown={props.msg.text} links="report" onLinkPress={e => {
         const path = linkPath(e.url), messageId = props.msg.id, bot = m.selected(); if (!path || !bot) return;
         void previewLinkKey(e.url).then(linkKey => { if (m.selected()?.id === bot.id && m.selected()?.hostId === bot.hostId && m.page() === "chat")
           m.showFile(path.split(/[/\\]/).pop() || "文件", { kind: "messageLink", messageId, linkKey }); }).catch(() => m.alert.set("无法识别文件链接"));
       }} classes={{ root: "text-message font-medium text-foreground",
         paragraph: "text-message font-medium text-foreground", strong: "font-semibold", heading: "text-nav font-semibold text-foreground" }} />}>
-        <Text class="text-message font-medium text-white">{props.msg.text}</Text></If></View></If>
+        <Text class={`text-message font-medium ${isMine() ? "text-white" : "text-foreground"}`}>{props.msg.text}</Text></If></View></If>
     </View>
   </View>;
 }
@@ -522,6 +568,7 @@ function FloatingMessagePreview(props: {
   onHeight: (height: number) => void;
 }) {
   const isMine = computed(() => props.msg.mine);
+  const isPerson = computed(() => isMine() || !!props.msg.authorName);
   const hasWorkTitle = computed(() => !props.msg.mine && !!props.msg.workTitle);
   const imageCount = computed(() => props.msg.images?.length ?? 0);
   const hasText = computed(() => !!props.msg.text);
@@ -539,15 +586,16 @@ function FloatingMessagePreview(props: {
       ...(isMine() ? { backgroundColor: botFill(props.accent) } : {}),
     }}
   >
+    <If when={!!props.msg.authorName}><Text class="text-caption font-semibold text-muted-foreground">{props.msg.authorName}</Text></If>
     <If when={hasWorkTitle()}><Text class="mb-0.5 line-clamp-1 text-caption font-semibold text-muted-foreground">{`事项 · ${props.msg.workTitle ?? ""}`}</Text></If>
     <If when={imageCount() > 0}><View class="flex-row items-center gap-1.5">
       <Icon name="image" size={16} color={isMine() ? token("primary-foreground") : token("muted-foreground")} />
       <Text class={`text-meta font-medium ${isMine() ? "text-white" : "text-muted-foreground"}`}>{imageCount() > 1 ? `${imageCount()} 张图片` : "图片"}</Text>
     </View></If>
     <If when={hasText()}><If when={isTruncated()} else={
-      <If when={isMine()} else={<TextView markdown={props.msg.text} links="report" classes={{ root: "text-message font-medium text-foreground",
+      <If when={isPerson()} else={<TextView markdown={props.msg.text} links="report" classes={{ root: "text-message font-medium text-foreground",
         paragraph: "text-message font-medium text-foreground", strong: "font-semibold", heading: "text-nav font-semibold text-foreground" }} />}>
-        <Text class="text-message font-medium text-white">{props.msg.text}</Text>
+        <Text class={`text-message font-medium ${isMine() ? "text-white" : "text-foreground"}`}>{props.msg.text}</Text>
       </If>
     }>
       <Text
@@ -561,6 +609,8 @@ function FloatingMessagePreview(props: {
   </View>;
 }
 const voiceBars = Array.from({ length: 24 }, (_, i) => i);
+const composerLineHeight = 16 * 1.55; // text-message in mobile nsh.json
+const composerVerticalPadding = 20;
 function Chat() {
   let scroll: ScrollRef | undefined, follow = true, lastHeight = 0, offset = 0, geometry = "", viewport = 0;
   // The header floats over the messages: the content starts below it and ends a little above the composer.
@@ -576,12 +626,31 @@ function Chat() {
   const bot = () => m.selected() ?? opened;
   const writable = () => m.connected() && m.canUseBot(bot());
   const edit = () => m.composer();
+  const draftText = () => edit()?.text() ?? "";
   const images = () => edit()?.images() ?? [];
+  const files = () => edit()?.files() ?? [];
   const hasImages = computed(() => images().length > 0);
+  const hasFiles = computed(() => files().length > 0);
+  const hasAttachments = computed(() => hasImages() || hasFiles());
   const reply = () => edit()?.reply() ?? null;
   const hasReply = computed(() => !!reply());
   const retry = () => !!m.pendingSend(bot());
   const locked = () => !edit()?.ready() || m.sending() || retry();
+  const hasText = computed(() => !!draftText().trim());
+  const attachmentsOnly = computed(() => hasAttachments() && !hasText());
+  const showSendInRow = computed(() => !attachmentsOnly() && (hasText() || m.sending() || retry()));
+  const voiceMode = signal(false);
+  const inputContentHeight = signal(0);
+  const inputHeight = () => {
+    const eightLines = composerVerticalPadding + 8 * composerLineHeight * fontScale();
+    const available = windowSize().height - bottomInset() - topPad() - 24;
+    return Math.max(44, Math.min(inputContentHeight() + composerVerticalPadding, eightLines, available));
+  };
+  const switchMode = () => {
+    const nextVoiceMode = !voiceMode();
+    if (nextVoiceMode) Keyboard.dismiss();
+    voiceMode.set(nextVoiceMode);
+  };
   const menuTarget = signal<m.Line | null>(null);
   const menuAnchor = signal<MessageMenuAnchor>({ top: 0, height: 0 });
   const menuPreviewHeight = signal(0);
@@ -589,6 +658,7 @@ function Chat() {
   const menuForceTruncated = signal(false);
   let menuOpening = 0;
   const menuOpen = computed(() => !!menuTarget());
+  const activityOpen = signal(false);
   const toast = signal("");
   const toastOpen = computed(() => !!toast());
   const closeMenu = () => {
@@ -622,7 +692,7 @@ function Chat() {
       bottomInset: bottomInset(),
       hasWorkTitle: !target.mine && !!target.workTitle,
       imageCount: target.images?.length ?? 0,
-      text: target.text,
+      text: target.text || target.files?.map(file => file.name).join("\n") || "",
       markdown: !target.mine,
       measuredPreviewHeight: menuPreviewHeight(),
       measuredMenuHeight: menuCardHeight(),
@@ -659,30 +729,46 @@ function Chat() {
     const target = edit();
     if (target && !locked()) void target.add(getFiles, () => m.composer() === target);
   };
-  const canSendNow = () => writable() && !m.sending() && !retry() && !!edit()?.ready() && !edit()?.importing();
+  const pickImages = () => add(async () => (await Picker.pickImages({ multiple: true, limit: CHAT_IMAGE_LIMIT - images().length, maxDimension: 2000 })).map(i => i.file));
+  const pickFiles = () => {
+    const target = edit();
+    if (target && !locked()) void target.addFiles(() => m.composer() === target);
+  };
+  const canSendNow = () => writable() && !locked() && !edit()?.importing();
+  const sendDraft = () => { follow = true; void m.submit("send"); };
   const speech = voice.createVoiceInput({
     draft: () => m.page() === "chat" && !locked() ? edit() : null,
     onScreen: () => m.page() === "chat" || m.page() === "detail" ? m.composer() : null,
-    canSend: canSendNow,
-    send: () => { follow = true; void m.submit("send"); },
+    canSend: () => m.page() === "chat" && !m.previewEntry() && lifecycle() === "active" && canSendNow(),
+    send: sendDraft,
+    filled: () => voiceMode.set(false),
     error: message => m.alert.set(message),
     info: showToast,
     started: () => m.alert.set(""),
   });
   const voiceBusy = computed(() => speech.phase() !== "idle");
   const recognizing = computed(() => speech.phase() === "recognizing");
-  const voicePanelVisible = computed(() => speech.holding() || recognizing());
-  const micDisabled = () => locked() || voiceBusy();
-  const willDirectSend = () => {
-    const d = edit();
-    return !!d && voiceDelivery(voice.voiceConfig().sendMode, { text: d.text(), images: d.images().length }) === "send" && canSendNow();
-  };
-  const releaseHint = () => willDirectSend() ? "松开发送" : "松开填入输入框";
-  const micLabel = () => speech.cancelling() ? "松开取消录音" : speech.holding() ? `正在录音，${releaseHint()}` : recognizing() ? "正在识别" : "按住说话";
-  // The detail page covers the composer: a recording must not keep running under it.
-  effect(() => { if (m.page() !== "chat") untracked(() => speech.leave()); });
+  const tapRecording = computed(() => speech.phase() === "recording" && !speech.holding());
+  const voicePanelVisible = computed(() => speech.phase() === "recording" || recognizing());
+  const holdDisabled = () => locked() || voiceBusy();
+  const canAddMore = () => files().length < CHAT_FILE_LIMIT || images().length < CHAT_IMAGE_LIMIT;
+  const addDisabled = () => locked() || voiceBusy() || !!edit()?.importing() || !canAddMore();
+  const addControl = (id: string) => <AttachmentPicker testID={id} disabled={addDisabled()}
+    files={files().length < CHAT_FILE_LIMIT ? pickFiles : undefined} images={images().length < CHAT_IMAGE_LIMIT ? pickImages : undefined}/>;
+  const sendControl = () => <SendButton sending={m.sending()} retry={retry()}
+    disabled={m.sending() || voiceBusy() || !edit()?.ready() || edit()?.importing() || (!hasText() && !hasAttachments() && !retry()) || !writable()}
+    accent={bot().color} press={sendDraft}/>;
+  const holdLabel = () => speech.cancelling() ? "松开取消录音" : speech.holding() ? "正在录音" : "按住说话";
+  // Pause direct delivery when a preview covers the chat or Android loses focus during recognition.
+  effect(() => {
+    if (m.page() !== "chat" || m.previewEntry() || (lifecycle() !== "active" && recognizing())) untracked(() => speech.leave());
+  });
   const clock = () => { const s = Math.floor(speech.elapsed() / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
   const timeline = computed(() => buildMobileTimeline(m.messages(), m.attentions()));
+  const visibleResults = watchWorkResults({
+    bot, scroll: () => scroll, headerHeight: topPad,
+    visible: () => lifecycle() === "active" && m.page() === "chat" && !m.previewEntry() && !menuOpen() && !activityOpen() && !voicePanelVisible(),
+  });
   const listWidth = signal(0);
   const draftKey = m.composer()!.key;
   let restoreScroll = m.chatScroll();
@@ -707,6 +793,7 @@ function Chat() {
     if (anchor && anchor.first === timeline()[0]?.id) anchor = undefined;
   };
   const contentLayout = (e: { bounds: { size: { width: number; height: number } } }) => {
+    visibleResults.schedule();
     const w = e.bounds.size.width;
     if (w > 0 && Math.abs(w - listWidth()) >= 1) listWidth.set(w);
     lastHeight = e.bounds.size.height;
@@ -723,10 +810,11 @@ function Chat() {
     accessibilityElementsHidden={m.page() === "detail"}>
     <View class="min-h-0 flex-1">
       <Scroll class="absolute inset-0" contentStyle={{ paddingTop: topPad(), paddingBottom: footer, paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight() }}
-        ref={n => scroll = n} keyboardDismissMode="on-drag"
-        onLayout={e => { viewport = e.bounds.size.height; placeScroll(); }}
+        ref={n => { scroll = n; visibleResults.schedule(); }} keyboardDismissMode="on-drag"
+        onLayout={e => { viewport = e.bounds.size.height; placeScroll(); visibleResults.schedule(); }}
         testID="mobile-messages"
         onScroll={e => {
+          visibleResults.schedule();
           if (restoreScroll) return;
           offset = e.offset.y; viewport = e.size.height;
           if (lastHeight && offset > end() + 1) { toEnd(); return; }
@@ -743,7 +831,12 @@ function Chat() {
         <If when={!timeline().length && !m.cursor() && !m.progress().typing && (m.firstScreen() === "loading" || m.firstScreen() === "ready")}><Text class="mt-10 text-center text-body text-faint-foreground">{m.firstScreen() === "loading" ? "正在读取会话…" : "还没有消息，发一条开始吧"}</Text></If>
         <Each of={timeline()} key={item => item.id}>{item => <>
           <If when={item().attention}>{att => <MobileAttentionCard attention={att()} accent={bot().color} writable={writable()} submitting={!!m.replyingAttention()[att().id]} onReply={(value, answers) => { void m.replyAttention(att().id, value, answers); }} />}</If>
-          <If when={item().line}>{msg => <MobileMessageBubble msg={msg()} bot={bot()} online={writable()} listWidth={listWidth()} accent={bot().color} replySummary={resolveReplySummary(msg(), m.messages())} selected={menuTarget()?.id === msg().id} onLongPress={(line, node, pressY) => { void openMenu(line, node, pressY); }} />}</If>
+          <If when={item().line}>{msg => {
+            const ref = visibleResults.register(() => msg().id);
+            return <MobileMessageBubble msg={msg()} bot={bot()} online={writable()} listWidth={listWidth()} accent={bot().color}
+              replySummary={resolveReplySummary(msg(), m.messages())} selected={menuTarget()?.id === msg().id}
+              resultRef={ref} onGeometryChange={visibleResults.schedule} onLongPress={(line, node, pressY) => { void openMenu(line, node, pressY); }}/>;
+          }}</If>
         </>}</Each>
         <If when={m.progress().typing}><ReplyProgress progress={m.progress()} color={bot().color}/></If>
         </View>
@@ -756,27 +849,31 @@ function Chat() {
           <Pressable class="h-11 max-w-full flex-row items-center gap-2 rounded-full border border-edge bg-card pl-1.5 pr-4 shadow-float active:bg-chip"
             accessibilityLabel="Bot 配置" testID="mobile-chat-config" onPress={() => m.showDetails("configuration")}>
             <Avatar bot={bot()} size={32}/><Text class="min-w-0 shrink line-clamp-1 text-title font-semibold text-foreground">{bot().name}</Text></Pressable></View>
-        <ActivityMenu bot={bot()}/>
+        <ActivityMenu bot={bot()} open={activityOpen()} setOpen={value => activityOpen.set(value)}/>
       </View>
-      <If when={voicePanelVisible()}><View class="absolute bottom-3 left-3 right-3" style={{ pointerEvents: recognizing() ? "box-none" : "none" }}>
+      <If when={voicePanelVisible()}><View class="absolute bottom-3 left-3 right-3" style={{ pointerEvents: speech.holding() ? "none" : "box-none" }}>
         <If when={recognizing()} else={
           <View
             testID="mobile-voice-bar"
             class={`gap-1.5 rounded-card border px-4 py-3 shadow-float ${speech.cancelling() ? "border-feedback-error bg-feedback-error-bg" : "border-edge bg-card"}`}
-            style={{ pointerEvents: "none" }}
+            style={{ pointerEvents: speech.holding() ? "none" : "box-none" }}
           >
-            <View class="flex-row items-center gap-3" testID="mobile-voice-status" role="text"
-              accessibilityLabel={speech.cancelling() ? "松开取消录音" : `正在录音 ${clock()}`}>
+            <View class="flex-row items-center gap-3">
               <View class="h-7 min-w-0 flex-1 flex-row items-center justify-center gap-[3px]" testID="mobile-voice-wave">
                 <Each of={voiceBars} key={i => String(i)}>{i => <View class="w-[3px] rounded-full"
                   style={{ height: 4 + Math.round((speech.levels()[i()] ?? 0) * 22), backgroundColor: speech.cancelling() ? token("feedback-error") : botFill(bot().color) }}/>}</Each>
               </View>
-              <Text class={`shrink-0 text-meta font-medium ${speech.cancelling() ? "text-feedback-error" : "text-muted-foreground"}`} testID="mobile-voice-clock">
+              <Text class={`shrink-0 text-meta font-medium ${speech.cancelling() ? "text-feedback-error" : "text-muted-foreground"}`} testID="mobile-voice-clock"
+                accessibilityLabel={speech.cancelling() ? "松开取消录音" : `正在录音 ${clock()}`}>
                 {`${clock()} / ${VOICE_MAX_MS / 60000}:00`}
               </Text>
+              <If when={tapRecording()}><Pressable class="h-11 w-11 shrink-0 items-center justify-center rounded-full active:bg-chip"
+                testID="mobile-voice-recording-cancel" accessibilityLabel="取消录音" onPress={() => speech.cancel("已取消")}>
+                <Icon name="close" size={18} color={token("icon-foreground")}/>
+              </Pressable></If>
             </View>
             <Text testID="mobile-voice-hint" class={`text-center text-meta font-medium ${speech.cancelling() ? "text-feedback-error" : "text-muted-foreground"}`}>
-              {speech.cancelling() ? "松开取消录音" : `${releaseHint()} · 上滑取消`}
+              {speech.cancelling() ? "松开取消录音" : tapRecording() ? "点停止键结束录音" : "松开识别 · 上滑取消"}
             </Text>
           </View>
         }>
@@ -797,26 +894,33 @@ function Chat() {
     <Notice/><View class="shrink-0 gap-2 pt-2" style={{ paddingLeft: 12 + safeLeft(), paddingRight: 12 + safeRight(), paddingBottom: bottomInset() + 12 }}>
       <If when={hasReply()}><View class="flex-row items-center gap-2 rounded-field border border-edge bg-card px-3 py-2" testID="mobile-draft-reply">
         <Text class="min-w-0 flex-1 line-clamp-1 text-meta text-muted-foreground">{`回复：${reply()?.text ?? ""}`}</Text>
-        <Pressable class="h-8 w-8 shrink-0 items-center justify-center rounded-full" accessibilityLabel="取消引用" testID="mobile-draft-reply-clear" disabled={locked()} onPress={() => edit()?.setReply(null)}>
+        <Pressable class="h-8 w-8 shrink-0 items-center justify-center rounded-full" accessibilityLabel="取消引用" testID="mobile-draft-reply-clear" disabled={holdDisabled()} onPress={() => edit()?.setReply(null)}>
           <Icon name="close" size={16} />
         </Pressable>
       </View></If>
-      <If when={hasImages()}><View class="flex-row flex-wrap gap-2 px-1" testID="mobile-draft-images">
-        <Each of={images()} key={i => i.key}>{i => <View class="relative h-[72px] w-[72px] items-center justify-center rounded-control border border-edge bg-card">
-          <Image src={preview(i())} accessibilityLabel={`待发送 ${i().name}`} class="h-16 w-16 rounded-[10px] object-contain"/>
-          <Pressable class="absolute right-0 top-0 h-11 w-11 items-end" accessibilityLabel={`移除 ${i().name}`}
-            disabled={locked() || edit()?.importing()} onPress={() => edit()?.remove(i().key)}>
-            <View class="h-6 w-6 items-center justify-center rounded-full border border-edge bg-card"><Icon name="close" size={14}/></View>
-          </Pressable></View>}</Each></View></If>
+      <If when={hasAttachments()}><View class="flex-row items-end gap-2" testID="mobile-draft-attachments">
+        <View class="min-w-0 flex-1 flex-row flex-wrap gap-2 px-1" testID="mobile-draft-images">
+          <Each of={images()} key={i => i.key}>{i => <View class="relative h-[72px] w-[72px] items-center justify-center rounded-control border border-edge bg-card">
+            <Image src={preview(i())} accessibilityLabel={`待发送 ${i().name}`} class="h-16 w-16 rounded-[10px] object-contain"/>
+            <Pressable class="absolute right-0 top-0 h-11 w-11 items-end" accessibilityLabel={`移除 ${i().name}`}
+              disabled={holdDisabled() || edit()?.importing()} onPress={() => edit()?.remove(i().key)}>
+              <View class="h-6 w-6 items-center justify-center rounded-full border border-edge bg-card"><Icon name="close" size={14}/></View>
+            </Pressable></View>}</Each>
+          <Each of={files()} key={file => file.key}>{file => <ChatFileLabel name={file().name}
+            disabled={holdDisabled() || edit()?.importing()} remove={() => edit()?.removeFile(file().key)}/>}</Each>
+          <If when={hasText() && canAddMore()}><View class="self-center">{addControl("mobile-draft-add-image")}</View></If>
+        </View>
+        <If when={attachmentsOnly()}>{sendControl()}</If>
+      </View></If>
       <View class="flex-row items-end gap-2" testID="mobile-composer-row">
-        <Circle icon="plus" label="添加图片"
-          disabled={locked() || voiceBusy() || edit()?.importing() || images().length >= CHAT_IMAGE_LIMIT}
-          press={() => add(async () => (await Picker.pickImages({ multiple: true, limit: CHAT_IMAGE_LIMIT - images().length, maxDimension: 2000 })).map(i => i.file))} />
-        <View class="min-h-11 min-w-0 flex-1 flex-row items-end rounded-[22px] border border-input bg-card">
+        <Circle icon={voiceMode() ? "keyboard" : "waveform"} label={voiceMode() ? "切换到文字输入" : "切换到语音输入"}
+          testID="mobile-voice-mode" disabled={voiceBusy()} press={switchMode}/>
+        <If when={voiceMode()} else={<View class="min-h-11 min-w-0 flex-1 flex-row items-end rounded-[22px] border border-input bg-card">
           <Input
-            value={edit()?.text() ?? ""}
+            value={draftText()}
             onChange={e => { if (!locked() && !voiceBusy()) edit()?.setText(e.value); }}
             onFocus={() => { follow = true; toEnd(); }}
+            onContentSizeChange={({ size }) => inputContentHeight.set(size.height)}
             pasteBehavior={legacyPaste ? "report" : "insert"}
             onPaste={e => {
               if (locked() || voiceBusy()) return;
@@ -825,44 +929,41 @@ function Chat() {
               if (e.files.length) add(async () => e.files);
               else if (e.uris.length) m.alert.set("请用「添加图片」选择这张图片");
             }}
-            accessibilityLabel="消息" placeholder="发消息…" maxLength={12000} multiline readonly={locked() || voiceBusy()}
-            class="min-h-11 max-h-[120px] min-w-0 flex-1 py-2.5 pl-4 pr-1 text-message text-foreground"
+            testID="mobile-chat-input" accessibilityLabel="消息" placeholder="发消息…" maxLength={12000} multiline submitBehavior="newline"
+            readonly={holdDisabled()}
+            class="min-w-0 flex-1 py-2.5 pl-4 pr-1 text-message text-foreground"
+            style={{ height: inputHeight() }}
           />
+          <Pressable class="h-11 w-11 shrink-0 items-center justify-center rounded-full active:bg-chip"
+            testID="mobile-voice-tap" accessibilityLabel={tapRecording() ? "停止录音" : "语音转文字"}
+            disabled={locked() || (voiceBusy() && !tapRecording())} onPress={() => { void speech.tapRecord(); }}>
+            <Icon name={tapRecording() ? "stop" : "mic"} size={18} filled={tapRecording()}
+              color={token(tapRecording() ? "feedback-error" : holdDisabled() ? "faint-foreground" : "icon-foreground")}/>
+          </Pressable>
+        </View>}>
           <View
             testID="mobile-voice-hold"
             role="button"
             accessible
-            accessibilityLabel={micLabel()}
-            accessibilityState={{ disabled: micDisabled(), busy: voiceBusy() }}
-            hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
-            class="h-11 w-11 shrink-0 items-center justify-center"
-            style={{ pointerEvents: "box-only" }}
-            onStartShouldSetResponder={() => !micDisabled()}
+            accessibilityLabel={holdLabel()}
+            accessibilityState={{ disabled: holdDisabled(), busy: voiceBusy() }}
+            class={`h-11 min-w-0 flex-1 items-center justify-center rounded-full border ${speech.cancelling() ? "border-feedback-error bg-feedback-error-bg" : "border-input bg-card"}`}
+            style={{ pointerEvents: "box-only", ...(speech.holding() && !speech.cancelling() ? { backgroundColor: botFill(bot().color) } : {}) }}
+            onStartShouldSetResponder={() => !holdDisabled()}
             onResponderTerminationRequest={() => false}
             onResponderGrant={e => { void speech.holdStart(e.pageY); return true; }}
             onResponderMove={e => speech.holdMove(e.pageY)}
             onResponderRelease={() => speech.holdRelease()}
             onResponderTerminate={() => speech.holdTerminate()}
           >
-            <View
-              class="h-9 w-9 items-center justify-center rounded-full"
-              style={speech.holding() ? { backgroundColor: speech.cancelling() ? token("feedback-error") : botFill(bot().color) } : {}}
-            >
-              <Icon
-                name={speech.cancelling() ? "close" : "mic"}
-                size={20}
-                color={speech.holding() ? token("primary-foreground") : token(micDisabled() ? "faint-foreground" : "icon-foreground")}
-              />
-            </View>
+            <Text class={`text-label font-semibold ${speech.cancelling() ? "text-feedback-error" : speech.holding() ? "text-primary-foreground" : holdDisabled() ? "text-faint-foreground" : "text-foreground"}`}>
+              {holdLabel()}
+            </Text>
           </View>
-        </View>
-        <SendButton
-          sending={m.sending()}
-          retry={retry()}
-          disabled={m.sending() || voiceBusy() || !edit()?.ready() || edit()?.importing() || (!edit()?.text().trim() && !hasImages()) || !writable()}
-          accent={bot().color}
-          press={() => { follow = true; void m.submit("send"); }}
-        />
+        </If>
+        <If when={showSendInRow()} else={addControl("mobile-chat-add-image")}>
+          {sendControl()}
+        </If>
       </View>
     </View>
     <If when={menuOpen()}><Overlay class="inset-0" onPressOutside={closeMenu} onCancel={closeMenu}>
@@ -931,17 +1032,16 @@ function Chat() {
   </View>;
 }
 /** The three dots: current Bot's works and routines, read when opened and kept live while open. */
-function ActivityMenu(p: { bot: m.BotItem }) {
-  const open = signal(false);
+function ActivityMenu(p: { bot: m.BotItem; open: boolean; setOpen: (value: boolean) => void }) {
   const scope = () => JSON.stringify([p.bot.hostId, p.bot.id, p.bot.epoch]);
   let last = scope();
-  effect(() => { const next = scope(); if (next !== last) { last = next; untracked(() => open.set(false)); } });
-  effect(() => { if (m.page() !== "chat") untracked(() => open.set(false)); });
-  return <Popover open={open()} onOpenChange={e => open.set(e.open)} placement="bottom" align="end" offset={6} margin={12}
+  effect(() => { const next = scope(); if (next !== last) { last = next; untracked(() => p.setOpen(false)); } });
+  effect(() => { if (m.page() !== "chat") untracked(() => p.setOpen(false)); });
+  return <Popover open={p.open} onOpenChange={e => p.setOpen(e.open)} placement="bottom" align="end" offset={6} margin={12}
     popupClass="w-[300px] gap-1 rounded-sheet border border-edge bg-popover p-2 shadow-popover"
     trigger={<View class={`${round} shadow-float`} accessibilityLabel="事项与例行" role="button" testID="mobile-chat-activity">
       <Icon name="more" size={22}/></View>}>
-    <ActivityList bot={p.bot} done={() => open.set(false)}/>
+    <ActivityList bot={p.bot} done={() => p.setOpen(false)}/>
   </Popover>;
 }
 function ActivityList(p: { bot: m.BotItem; done: () => void }) {
@@ -1025,16 +1125,20 @@ const tabs: { key: PanelTab; label: string }[] = [{ key: "activity", label: "动
 function Detail() {
   const opened = m.selected()!;
   const bot = () => m.selected() ?? opened;
+  const readWork = (id: string) => {
+    if (m.page() === "detail" && !m.previewEntry() && lifecycle() === "active") m.markWorkResultsSeen(bot(), new Set([id]));
+  };
   return <View class="absolute inset-0 bg-background">
     <HeaderBar testID="mobile-detail-header"><Back/><View class="min-w-0 flex-1 flex-row items-center justify-center gap-2">
       <Avatar bot={bot()} size={30}/><Text class="min-w-0 shrink line-clamp-1 text-nav font-semibold text-foreground">{bot().name}</Text></View><View class="w-11"/></HeaderBar>
     <View class="shrink-0 pb-3 pt-1" style={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight() }}><View class="flex-row rounded-full bg-muted p-1">
       <Each of={tabs} key={t => t.key}>{t => <Pressable accessibilityLabel={t().label} testID={`mobile-tab-${t().key}`} selected={t().key === m.tab()}
-        class={`h-10 flex-1 items-center justify-center rounded-full ${t().key === m.tab() ? "bg-card shadow-float" : ""}`} onPress={() => m.tab.set(t().key)}>
+        class={`h-10 flex-1 items-center justify-center rounded-full ${t().key === m.tab() ? "bg-card shadow-float" : ""}`} onPress={() => m.setDetailTab(t().key)}>
         <Text class={`text-label ${t().key === m.tab() ? "font-semibold text-foreground" : "text-muted-foreground"}`}>{t().label}</Text></Pressable>}</Each></View></View>
     <Scroll class="flex-1" contentClass="gap-3" contentStyle={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight(), paddingBottom: safeBottom() + 24 }}>
       <Notice/><If when={lifecycle() === "active"}><PeerPanel scope={JSON.stringify([m.session()?.credentials.hostId, bot().hostId, bot().id, bot().epoch])}
         tab={m.tab()} online={m.connected() && m.canUseBot(bot())} reader={m.panelReader} registerBack={m.registerPanelBack}
+        workList={m.detailWorkList()} exitWorkList={() => m.setDetailTab("activity")} onWorkRead={bot().share ? readWork : undefined}
         openFile={(id, name) => m.showFile(name, { kind: "artifact", artifactId: id })}/></If>
     </Scroll></View>;
 }

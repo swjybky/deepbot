@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
 import { DEFAULT_BOT_MAX_CONCURRENT } from "../defaults.ts";
-import type { Bot, PanelQuery, PanelResult, PanelRow, PanelSection, Snapshot } from "../protocol.ts";
+import { PANEL_LIST_TOPICS, type Artifact, type Bot, type PanelQuery, type PanelResult, type PanelRow, type PanelSection, type Report, type Snapshot, type Work } from "../protocol.ts";
 import { panelQuery } from "../wire.ts";
 import type { AppMultihostBridge } from "./manager.ts";
+import { isDoneWork, isRunningWork } from "./peer-directory.ts";
+import { shareWorkBelongsToBot } from "./share-access.ts";
 
 type PanelSource = Pick<AppMultihostBridge, "readPanelState" | "readPanelReports" | "readLocalState" | "readLocalArtifactPreview">;
+type PanelAccess =
+  | { kind: "account"; active: () => boolean; fileRefs: boolean }
+  | { kind: "guest"; active: () => boolean; assertOwner: (bot: Bot) => void };
 const PAGE = 16;
 const HOLD_MS = 6000;
 const TTL_MS = 30000;
@@ -21,30 +26,47 @@ const publicText = (s: string) => s
   .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{16,})/g, "〔已隐藏〕")
   .replace(/(https?:\/\/)[^/\s@]+@/gi, "$1");
 
-function summary(s: Snapshot, b: Bot, label: string, topic: PanelQuery["topic"], count: number): Window {
-  const works = s.works.filter(w => w.ownerBotId === b.id);
+const sharedText = (s: string) => publicText(s)
+  .replace(/((?:\b(?:[\w-]+[_-])?(?:api[_-]?key|access[_-]?key|authorization|cookie|password|passwd|secret|token)\b|密码|密钥|令牌)["']?\s*[:=：]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n,;，；]+)/gi, "$1〔已隐藏〕")
+  .replace(/(https?:\/\/[^\s<>()?#]+)[?#][^\s<>()]*/gi, "$1")
+  .replace(/\b(?:t3code|deepbot|file):\/\/[^\s<>()]+/gi, "〔链接已隐藏〕")
+  .replace(/(^|[\s([="'：:])(?:~?\/(?!\/)|[a-z]:[\\/]|\\\\)[^\s<>()[\]{}"'，；]+/gim, "$1〔文件路径〕");
+const sharedArtifactName = (a: Artifact) => a.url && a.name === a.url ? "外部链接" : sharedText(a.name);
+const botWorks = (s: Snapshot, b: Bot, guest: boolean) =>
+  s.works.filter(w => guest ? shareWorkBelongsToBot(w, b) : w.ownerBotId === b.id);
+const listMatch: Partial<Record<PanelQuery["topic"], (work: Work) => boolean>> = {
+  activity: w => w.state === "open",
+  ended: w => w.state === "ended",
+  running: isRunningWork,
+  done: isDoneWork,
+};
+
+function summary(s: Snapshot, b: Bot, label: string, topic: PanelQuery["topic"], count: number, guest: boolean): Window {
+  const title = (s: string) => preview(guest ? sharedText(s) : s);
   const rows: PanelRow[] = [];
   const sections: PanelSection[] = [];
   let moreRoutines = false;
-  if (topic === "activity" || topic === "ended") {
-    for (const w of works.filter(w => (w.state === "ended") === (topic === "ended")).sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id)).slice(0, count + 1)) {
-      rows.push({ id: w.id, kind: "work", title: preview(w.title), state: status[w.phase], revision: w.revision });
+  const matches = listMatch[topic];
+  if (matches) {
+    const time = (w: Work) => topic === "done" ? w.updatedAt : w.createdAt;
+    for (const w of botWorks(s, b, guest).filter(matches).sort((a, b) => time(b) - time(a) || a.id.localeCompare(b.id)).slice(0, count + 1)) {
+      rows.push({ id: w.id, kind: "work", title: title(w.title), state: status[w.phase], revision: w.revision });
     }
     if (topic === "activity") {
       const routines = s.routines.filter(r => r.botId === b.id);
-      sections.push(group("即将进行", routines.slice(0, 8).map(r => preview(r.name) + (r.enabled ? "" : " · 已暂停"))), group("电脑", [label]));
+      sections.push(group("即将进行", routines.slice(0, 8).map(r => title(r.name) + (r.enabled ? "" : " · 已暂停"))), group("电脑", [label]));
       moreRoutines = routines.length > 8;
     }
   } else if (topic === "routines") {
     for (const r of s.routines.filter(r => r.botId === b.id).slice(0, count + 1))
-      rows.push({ id: r.id, kind: "routine", title: preview(r.name), state: r.enabled ? "已启用" : "已暂停" });
+      rows.push({ id: r.id, kind: "routine", title: title(r.name), state: r.enabled ? "已启用" : "已暂停" });
   } else {
-    const workIds = new Set(works.map(w => w.id));
+    const workIds = new Set(botWorks(s, b, guest).map(w => w.id));
     const memories = s.memories.filter(m => m.botId === b.id), artifacts = s.artifacts.filter(a => workIds.has(a.workId));
     for (let i = 0; rows.length <= count && i < Math.max(memories.length, artifacts.length); i++) {
       const m = memories[i], a = artifacts[i];
-      if (m) rows.push({ id: m.id, kind: "memory", title: preview(m.text), revision: m.revision });
-      if (a) rows.push({ id: a.id, kind: "artifact", title: preview(a.name) });
+      if (m) rows.push({ id: m.id, kind: "memory", title: title(m.text), revision: m.revision });
+      if (a) rows.push({ id: a.id, kind: "artifact", title: preview(guest ? sharedArtifactName(a) : a.name) });
     }
   }
   return { rows: rows.slice(0, count), more: rows.length > count, sections, moreRoutines };
@@ -67,35 +89,67 @@ function delta(old: Window | undefined, current: Window, version: string): Panel
   return result;
 }
 
-async function item(bridge: PanelSource, s: Snapshot, b: Bot, q: PanelQuery, fileRefs: boolean): Promise<PanelResult> {
+const shareableReport = (r: Report) => !r.remoteRequest && !r.action && !r.botApproved &&
+  (r.kind === "ready" || r.kind === "artifact" || r.kind === "failed");
+
+function sharedWorkDetail(s: Snapshot, b: Bot, w: Work, reports: Report[], artifacts: Artifact[]): PanelResult {
+  const privateProgress = w.phase === "waiting" ||
+    reports.some(r => !shareableReport(r) && r.text === w.progress) ||
+    w.botApprovals?.some(text => w.progress === text || w.progress.startsWith(text + "\n"));
+  const workDone = isDoneWork(w), shareableReports = reports.filter(shareableReport);
+  const result = workDone ? s.messages.findLast(m => m.threadId === b.threadId && m.workId === w.id && m.kind === "result" &&
+    m.author.kind === "bot" && m.author.id === b.id)?.text ?? shareableReports.findLast(r => r.kind === "ready")?.text : undefined;
+  const sections = [
+    group("事项", [sharedText(w.title), status[w.phase]]),
+    ...(result ? [group("结果", [sharedText(result)])] : []),
+    group("目标", [sharedText(w.goal)]),
+    group("验收标准", w.criteria.map(sharedText)),
+    group("进展", w.progress ? [privateProgress ? "等待确认" : sharedText(w.progress)] : []),
+  ];
+  const reportsText = shareableReports.filter(r => r.text !== result).map(r => sharedText(r.text));
+  if (reportsText.length) sections.push(group("报告", reportsText));
+  return { version: "item", reset: true, sections, workDone,
+    files: artifacts.map(a => ({ artifactId: a.id, name: sharedArtifactName(a), hasFile: false })) };
+}
+
+async function item(bridge: PanelSource, s: Snapshot, b: Bot, q: PanelQuery, access: PanelAccess): Promise<PanelResult> {
+  const guest = access.kind === "guest", fileRefs = access.kind === "account" && access.fileRefs;
+  const textFor = guest ? sharedText : (s: string) => s;
   let files: PanelResult["files"];
   let sections: PanelSection[] = [], image: string | undefined;
   if (q.topic === "configuration") {
     const members = b.memberBotIds ?? [];
+    const modelName = s.modelConfigs.find(m => m.id === b.modelConfigId)?.name;
     sections = [
-      ...(b.supervisor ? [group("主管", s.bots.filter(m => members.includes(m.id)).map(m => m.name))] : []),
-      group("名字", [b.name]), group("人设与工作要求", b.instructions ? [publicText(b.instructions)] : []),
-      group("模型配置", [s.modelConfigs.find(m => m.id === b.modelConfigId)?.name ?? "未设置"]),
+      ...(!guest && b.supervisor ? [group("主管", s.bots.filter(m => members.includes(m.id)).map(m => m.name))] : []),
+      group("名字", [textFor(b.name)]), group("人设与工作要求", b.instructions ? [(guest ? sharedText : publicText)(b.instructions)] : []),
+      group("模型配置", [textFor(modelName ?? "未设置")]),
       group("事项并发上限", [String(b.maxConcurrent ?? DEFAULT_BOT_MAX_CONCURRENT)]),
-      group("规矩", s.rules.filter(r => r.botId === b.id).map(r => r.name)),
-      ...(s.settings.permissions.files ? [group("文件夹", [b.workspace, s.sharedFolder, ...b.folders].filter(Boolean))] : []),
+      group("规矩", s.rules.filter(r => r.botId === b.id).map(r => textFor(r.name))),
+      ...(!guest && s.settings.permissions.files ? [group("文件夹", [b.workspace, s.sharedFolder, ...b.folders].filter(Boolean))] : []),
     ];
   } else if (q.topic === "work") {
-    const w = s.works.find(w => w.id === q.item && w.ownerBotId === b.id);
+    const w = botWorks(s, b, guest).find(w => w.id === q.item);
     if (!w) throw new Error("此 Bot 没有该事项");
     const reports = await bridge.readPanelReports?.(s.assignments.filter(a => a.workId === w.id).map(a => a.id)) ?? [];
-    sections = [group(w.title, [status[w.phase]]), group("目标", [w.goal]), group("验收标准", w.criteria),
-      group("进展", w.progress ? [w.progress] : []), group("报告", reports)];
     const artifacts = s.artifacts.filter(a => a.workId === w.id);
+    if (guest) return sharedWorkDetail(s, b, w, reports, artifacts);
+    sections = [group(w.title, [status[w.phase]]), group("目标", [w.goal]), group("验收标准", w.criteria),
+      group("进展", w.progress ? [w.progress] : []), group("报告", reports.map(r => r.text))];
     if (fileRefs) files = artifacts.map(a => ({ artifactId: a.id, name: a.name, hasFile: !!a.path }));
     else sections.push(group("产物", artifacts.map(a => a.name)));
   } else if (q.topic === "memory") {
     const m = s.memories.find(m => m.id === q.item && m.botId === b.id);
     if (!m) throw new Error("此 Bot 没有该记忆");
-    sections = [group("记住的事", [m.text])];
+    sections = [group("记住的事", [textFor(m.text)])];
   } else {
     const a = s.artifacts.find(a => a.id === q.item);
-    if (!a || !s.works.some(w => w.id === a.workId && w.ownerBotId === b.id)) throw new Error("此 Bot 没有该资料");
+    if (!a || !botWorks(s, b, guest).some(w => w.id === a.workId)) throw new Error("此 Bot 没有该资料");
+    if (guest) {
+      const rows = a.text ? [sharedText(a.text)] : [];
+      if (a.path) rows.push("文件需通过已授权的聊天附件查看");
+      return { version: "item", reset: true, sections: [group(sharedArtifactName(a), rows)] };
+    }
     let text = a.text || a.url || "";
     if (fileRefs && (a.path || a.text !== undefined && !a.url)) {
       files = [{ artifactId: a.id, name: a.name, hasFile: !!a.path }];
@@ -113,8 +167,7 @@ async function item(bridge: PanelSource, s: Snapshot, b: Bot, q: PanelQuery, fil
   return { version: "item", reset: true, sections, ...(files ? { files } : {}), ...(image ? { image } : {}) };
 }
 
-/** An authenticated viewer has at most one visible list. Snapshot events wake conditional reads;
- * only the displayed window is compared and no document bodies are retained by the subscription. */
+/** Snapshot events wake conditional reads. Only list summaries are kept by the subscription. */
 export class PanelHub {
   private watches = new Map<string, Watch>();
   private generation = 0;
@@ -131,9 +184,9 @@ export class PanelHub {
     for (const [key, timer] of this.closed) if (matches(key)) { clearTimeout(timer); this.closed.delete(key); }
   }
   async read(bridge: PanelSource, viewer: string, hostId: string, label: string, botId: string, epoch: number,
-    q: PanelQuery, authorized: () => boolean, fileRefs = false): Promise<PanelResult> {
-    if (!panelQuery(q) || !/^[\w-]{8,80}$/.test(q.watch) || (q.item?.length ?? 0) > 512 || !authorized()) throw new Error("查看授权无效");
-    const scope = JSON.stringify([botId, epoch, q.topic, q.watch]);
+    q: PanelQuery, access: PanelAccess): Promise<PanelResult> {
+    if (!panelQuery(q) || !/^[\w-]{8,80}$/.test(q.watch) || (q.item?.length ?? 0) > 512 || !access.active()) throw new Error("查看授权无效");
+    const scope = JSON.stringify([botId, epoch, q.topic, q.item, q.watch]);
     const key = viewer + "/" + q.watch;
     let prev = this.watches.get(key);
     if (this.closed.has(key)) return { version: "" };
@@ -148,12 +201,15 @@ export class PanelHub {
       const s = bridge.readPanelState ? await bridge.readPanelState() : (await bridge.readLocalState()).snapshot;
       const b = s.bots.find(b => b.id === botId && !b.hidden && (!b.homeHostId || b.homeHostId === hostId) &&
         (!b.placement || b.placement === "active") && b.ownershipStatus !== "fenced_out" && b.ownershipStatus !== "promoted_superseded" && (b.ownerEpoch ?? 0) === epoch);
-      if (!authorized() || !b) throw new Error("Bot 归属或查看授权已变化");
+      if (!access.active() || !b) throw new Error("Bot 归属或查看授权已变化");
+      if (access.kind === "guest") access.assertOwner(b);
       return { s, b };
     };
-    if (!["activity", "ended", "routines", "library"].includes(q.topic)) {
+    const guest = access.kind === "guest";
+    const liveWork = guest && q.topic === "work";
+    if (!liveWork && !PANEL_LIST_TOPICS.some(topic => topic === q.topic)) {
       const { s, b } = await local();
-      const result = await item(bridge, s, b, q, fileRefs);
+      const result = await item(bridge, s, b, q, access);
       await local();
       return result;
     }
@@ -176,10 +232,24 @@ export class PanelHub {
         const generation = this.generation;
         const { s, b } = await local();
         if (this.watches.get(key) !== w || w.serial !== serial) return { version: "" };
-        const current = summary(s, b, label, q.topic, w.count), version = digest(current);
-        if (!old || q.next || version !== q.after || Date.now() >= deadline) {
-          w.version = version; w.window = current;
-          return delta(old, current, version);
+        if (liveWork) {
+          const work = s.works.find(work => work.id === q.item && shareWorkBelongsToBot(work, b));
+          if (!work) throw new Error("此 Bot 没有该事项");
+          const version = digest([work.revision, work.updatedAt]);
+          if (version !== q.after) {
+            const result = await item(bridge, s, b, q, access);
+            await local();
+            if (this.watches.get(key) !== w || w.serial !== serial) return { version: "" };
+            if (generation !== this.generation && Date.now() < deadline) continue;
+            return { ...result, version };
+          }
+          if (Date.now() >= deadline) return { version, workDone: isDoneWork(work) };
+        } else {
+          const current = summary(s, b, label, q.topic, w.count, guest), version = digest(current);
+          if (!old || q.next || version !== q.after || Date.now() >= deadline) {
+            w.version = version; w.window = current;
+            return delta(old, current, version);
+          }
         }
         if (generation !== this.generation) continue;
         await new Promise<void>(resolve => {

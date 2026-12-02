@@ -1,4 +1,4 @@
-import { PREVIEW_CHUNK, PREVIEW_WINDOW, previewChunks, validMeta, type PreviewMeta, type PreviewPacket, type PreviewRef, type ViewedFile } from "../preview.ts";
+import { PREVIEW_CHUNK, PREVIEW_OPEN_IN_SYSTEM, PREVIEW_WINDOW, previewChunks, SystemPreviewRequired, validMeta, type PreviewMeta, type PreviewPacket, type PreviewRef, type ViewedFile } from "../preview.ts";
 
 export interface PreviewSink {
   append(bytes: Uint8Array): Promise<void>;
@@ -8,13 +8,14 @@ export interface PreviewSink {
 }
 export type PreviewSinkFactory = (meta: PreviewMeta) => Promise<PreviewSink>;
 type Hooks = { send(peer: string, p: PreviewPacket): void | Promise<void>; sink: PreviewSinkFactory;
-  progress(bytes: number, total: number): void; invalidated(message: string): void; oneShot?: boolean };
+  progress(bytes: number, total: number): void; invalidated(message: string): void; oneShot?: boolean; localFileLink?: boolean };
 
 /** One read lease/stream per opening. The random request ID is also the authenticated bulk stream ID. */
 export class PreviewReceiver {
   readonly id: string;
   readonly peer: string;
   private hooks: Hooks;
+  private videoProfile: PreviewRef["videoProfile"];
   private meta?: PreviewMeta;
   private sink?: PreviewSink;
   private queued = 0;
@@ -32,6 +33,7 @@ export class PreviewReceiver {
   get isReady() { return this.ready; }
 
   start(ref: PreviewRef): Promise<ViewedFile> {
+    this.videoProfile = ref.videoProfile;
     return new Promise((resolve, reject) => {
       this.resolve = resolve; this.reject = reject;
       this.timer = setInterval(() => {
@@ -49,10 +51,14 @@ export class PreviewReceiver {
   async control(peer: string, p: PreviewPacket) {
     if (this.closed || peer !== this.peer || p.requestId !== this.id) return;
     try {
-      if (p.kind === "preview.error") { this.close(p.message); return; }
+      if (p.kind === "preview.error") {
+        this.close(this.hooks.localFileLink && p.code === PREVIEW_OPEN_IN_SYSTEM ? new SystemPreviewRequired(p.message) : p.message);
+        return;
+      }
       if (p.kind === "preview.lease" && this.ready) { this.last = Date.now(); return; }
       if (p.kind === "preview.meta") {
-        if (this.meta || !validMeta(p.meta)) throw new Error("文件元数据无效");
+        if (this.meta || !validMeta(p.meta) || (p.meta.mime === "video/webm" && this.videoProfile !== "linux"))
+          throw new Error("文件元数据无效");
         this.meta = p.meta; this.last = Date.now();
         const sink = await this.hooks.sink(p.meta);
         if (this.closed) { await sink.release(); return; }
@@ -91,14 +97,14 @@ export class PreviewReceiver {
       this.send({ kind: "preview.credit", requestId: this.id, next: this.written });
     }).catch(e => this.rejectRead(e));
   }
-  close(reason = "预览已关闭") {
+  close(reason: string | Error = "预览已关闭") {
     if (this.closed) return;
     this.closed = true; clearInterval(this.timer);
     if (!this.ready || !this.hooks.oneShot) this.send({ kind: "preview.cancel", requestId: this.id });
     if (this.ready) {
-      if (!this.hooks.oneShot) this.hooks.invalidated(reason);
+      if (!this.hooks.oneShot) this.hooks.invalidated(typeof reason === "string" ? reason : reason.message);
     } else {
-      this.reject?.(new Error(reason));
+      this.reject?.(typeof reason === "string" ? new Error(reason) : reason);
     }
     void this.queue.then(() => this.sink?.release()).catch(() => {});
   }

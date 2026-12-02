@@ -42,7 +42,10 @@ printf '%s\n' '{"bot":{"id":"verify-bot","name":"验证 Bot"}}' |
 ## 场景步骤
 
 - `wait`、`gone`、`press`、`clear`、`submit`、`rightClick` 接收定位器。侧栏系统菜单使用原生宿主，右键后用 `{"chooseMenuItem": "重命名 Bot"}` 选择菜单项。
-- `type` 和 `value` 接收 `[定位器, 文字]`，分别输入和验证字段值。`key` 给当前焦点控件发送单个英文字母、数字或 `backspace`。
+- `hover` 和 `disabled` 分别移动指针及检查可见控件是否禁用。`pause` 等待最多 3000 毫秒，用于观察原生刷新。 `answerDialog` 为下一次特定标题的系统确认框选按钮，参数为 `[标题, 按钮]`。
+- `bot-share-owner` 和 `bot-share-guest` 使用两个真实账号和独立数据库。`shareFixture` 只在这两个原生场景中允许，用于对端业务操作和快照采集。`pasteShareInvite` 走粘贴路径输入夹具生成的邀请。
+- 原生所有者场景使用 `xwd` 和 `ffmpeg` 截取私有显示内单独绘制的 GTK 菜单。
+- `type` 和 `value` 接收 `[定位器, 文字]`，分别输入和验证字段值。`key` 给当前焦点控件发送单个英文字母、数字、`backspace` 或 `mod+a`。
 - `select` 接收 `[触发器定位器, 选项定位器]`。选项出现后点击，例如 `{"select": ["id:t3-runtime-mode", "text:逐次审批"]}`。
 - `screenshot` 接收由小写字母、数字和连字符组成的名称。删除按钮、删除菜单项和停止事项需要声明 `"destructive": true` 并用 `--apply` 执行。
 - 本地模型收到 `DEEPBOT_VERIFY_WORK` 或 `DEEPBOT_VERIFY_ASK` 时，分别调用 `work_start` 或 `ask`，普通消息回复 `DEEPBOT_VERIFY_OK`。

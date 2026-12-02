@@ -12,7 +12,38 @@ export type DeviceInfo = {
   online: boolean;
   lastSeenAt: number;
   createdAt: number;
+  shareVersion?: 1;
   revokedAt?: number;
+};
+
+export type ShareCard = { botId: string; name: string; shape: string; color: string; ownerName: string; hostLabel: string };
+export type ShareRevocation = "owner" | "guest" | "bot_deleted";
+export type ShareGrant = {
+  grantId: string;
+  ownerAccountId: string;
+  guestAccountId: string;
+  ownerName: string;
+  guestName: string;
+  botId: string;
+  botName: string;
+  scope: "chat";
+  createdAt: number;
+  revokedAt?: number;
+  revokedBy?: ShareRevocation;
+};
+export type ShareDeviceKey = Pick<DeviceInfo, "hostId" | "signPubKey" | "boxPubKey">;
+export type ShareHome = ShareDeviceKey & { ownerEpoch: number; online: boolean };
+export type SharePreview = {
+  ownerAccountId: string;
+  card: ShareCard;
+  cardSignature: string;
+  home: ShareHome;
+  expiresAt: number;
+  remainingSeconds: number;
+};
+export type ShareDirectory = {
+  owned: { grant: ShareGrant; homeHostId: string; ownerEpoch: number; devices: ShareDeviceKey[] }[];
+  received: { grant: ShareGrant; card: ShareCard; home: ShareHome }[];
 };
 
 export type BotLeaseRecord = {

@@ -51,8 +51,8 @@ export async function loginDevice(
     hostId, deviceId, deviceToken: reply.deviceToken, loggedInAt: Date.now() };
 }
 
-export async function relayEndpoint(credentials: AccountCredentials, lane: "control" | "bulk", post: CoordinatorPost) {
-  const { ticket } = await post<{ ticket: string }>("/api/v1/ws-ticket", { lane }, credentials.deviceToken);
+export async function relayEndpoint(credentials: AccountCredentials, lane: "control" | "bulk", post: CoordinatorPost, shareVersion?: 1) {
+  const { ticket } = await post<{ ticket: string }>("/api/v1/ws-ticket", { lane, ...(lane === "control" && shareVersion ? { shareVersion } : {}) }, credentials.deviceToken);
   if (!ticket) throw new Error("协调服务未签发中继票据");
   return toWebSocketUrl(credentials.coordinatorUrl, "/ws/v1/" + lane, ticket);
 }

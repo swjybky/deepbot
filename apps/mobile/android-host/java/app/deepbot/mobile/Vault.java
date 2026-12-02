@@ -25,14 +25,15 @@ final class Vault {
         return generator.generateKey();
     }
     private AtomicFile file(String name) {
-        if (name.startsWith("draft.text:") || name.startsWith("draft.images:") || name.startsWith("draft.reply:")) {
+        boolean workSeen = name.startsWith("work.seen:");
+        if (workSeen || name.startsWith("draft.text:") || name.startsWith("draft.images:") || name.startsWith("draft.files:") || name.startsWith("draft.reply:")) {
             try {
                 byte[] digest = MessageDigest.getInstance("SHA-256").digest(name.getBytes(StandardCharsets.UTF_8));
                 String id = android.util.Base64.encodeToString(digest, android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP);
-                return new AtomicFile(new File(context.getNoBackupFilesDir(), "draft-" + id + ".vault"));
+                return new AtomicFile(new File(context.getNoBackupFilesDir(), (workSeen ? "work-seen-" : "draft-") + id + ".vault"));
             } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
         }
-        if (!name.equals("account") && !name.equals("outbox") && !name.equals("hint") && !name.equals("identities") && !name.equals("voice")) throw new IllegalArgumentException();
+        if (!name.equals("account") && !name.equals("outbox") && !name.equals("hint") && !name.equals("identities") && !name.equals("voice") && !name.equals("home")) throw new IllegalArgumentException();
         return new AtomicFile(new File(context.getNoBackupFilesDir(), name + ".vault"));
     }
     synchronized String read(String name) throws Exception {
@@ -46,7 +47,7 @@ final class Vault {
     }
     synchronized void write(String name, String value) throws Exception {
         AtomicFile target = file(name);
-        if (name.startsWith("draft.") && value.equals("null")) { target.delete(); return; }
+        if ((name.startsWith("draft.") || name.equals("home")) && value.equals("null")) { target.delete(); return; }
         Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
         c.init(Cipher.ENCRYPT_MODE, key());
         c.updateAAD(name.getBytes("UTF-8"));

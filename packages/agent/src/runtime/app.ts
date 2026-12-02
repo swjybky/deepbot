@@ -34,11 +34,13 @@ import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { chatImagePath, readChatImage, resolveChatImageFile, saveChatImages } from "./chat-images.ts";
+import { isChatFilePath, saveChatFiles, savedChatFilePath, transferChatFile } from "./chat-files.ts";
 import type { createModels } from "@earendil-works/pi-ai/models";
 import {
   CHAT_HISTORY_MAX_PAGE_SIZE,
   CHAT_HISTORY_PAGE_SIZE,
   CHAT_RECENT_WINDOW,
+  isChatSend,
   type AgentMessage,
   type Artifact,
   type Assignment,
@@ -48,6 +50,7 @@ import {
   type BotOwnershipStatus,
   type BotPlacement,
   type ChatImage,
+  type ChatFile,
   type ExecutorSettings,
   type Bot,
   type Brief,
@@ -72,8 +75,8 @@ import {
 import { decodeHostMessage } from "../wire.ts";
 import { DEFAULT_BOT_MAX_CONCURRENT, DEFAULT_FOREGROUND_MAX_TURNS, defaultExecutor, isForegroundMaxTurns } from "../defaults.ts";
 import { allowedUrl, within } from "../policy/gate.ts";
-import { openPreviewSource } from "./preview-source.ts";
-import { checkArtifactFile, hashArtifactFile, openArtifactFile, previewArtifactFile, type ArtifactFileContext, type SystemFileAction } from "./artifact-files.ts";
+import { messageLinkPath, openPreviewSource } from "./preview-source.ts";
+import { checkArtifactFile, hashArtifactFile, openArtifactFile, openLocalMessageFile, previewArtifactFile, type ArtifactFileContext, type SystemFileAction } from "./artifact-files.ts";
 import {
   LedgerDoc,
   LedgerFenceDoc,
@@ -94,19 +97,36 @@ import {
   type Ledger,
   type ThreadArchiveMeta,
 } from "../work/ledger.ts";
-import { createFrontExtension, createWorkerExtension } from "../bot/tools.ts";
+import {
+  buildFrontToolSet,
+  buildWorkerToolSet,
+  createFrontExtension,
+  createWorkerExtension,
+  renderFrontDynamicState,
+} from "../bot/tools.ts";
+import { TURN_ACTIONS, TURN_LOOKUPS, requestsSilence } from "../bot/turn-receipt.ts";
 import { advanceReport, BoardStore, FormatDoc, VisibleDoc, type ReportFeed } from "../work/board-store.ts";
 import { SelfWorker } from "../bot/self.ts";
 import { applyBotSupervisor, migrateBotSupervisors, removeBotFromSupervisorLists } from "../bot/supervisor.ts";
-import { isT3ReadyPlaceholderText, type Connector, type DispatchPort } from "../connectors/port.ts";
-import { readRemoteT3Settings, writeRemoteT3Settings, type McpConnectorConfig } from "../connectors/config.ts";
+import { formatDispatchFiles, isT3ReadyPlaceholderText, type Connector, type DispatchPort } from "../connectors/port.ts";
+import { clearPendingConnectorDeletion, readPendingConnectorDeletion, readRemoteT3Settings, stageConnectorDeletion, writeRemoteT3Settings, type ConnectorDeletion, type McpConnectorConfig } from "../connectors/config.ts";
 import { ManagedMcp, mcpConversationBot, updateMcpBotAccess } from "../connectors/managed-mcp.ts";
 import { MCP_TOOL_PREFIX, createConnectorTools, type ConnectorTools } from "../connectors/mcp-tools.ts";
 import { T3BoardRecords } from "../connectors/t3-records.ts";
 import { T3CodeConnector } from "../connectors/t3code.ts";
+import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
+import { herdrAgentStatuses, resolveHerdrSelection } from "../connectors/herdr-agents.ts";
 import { remoteT3Candidate, remoteT3Connector, type RemoteT3Command } from "../connectors/t3-remote.ts";
 import { validateT3Answers } from "../connectors/t3-questions.ts";
-import { createWorkingTools, type WorkingContext } from "./working-tools.ts";
+import { buildWorkingToolSet, createWorkingTools, type WorkingContext } from "./working-tools.ts";
+import { AgyRuntime, type AgyRuntimeHost } from "./agy-runtime.ts";
+import { BotAgentsFileSync } from "./bot-agents-file.ts";
+import {
+  BridgeMcpServer,
+  type BridgeCallRecord,
+  type BridgeToolDefinition,
+  type BridgeToolFactory,
+} from "./bridge-mcp.ts";
 import { ctx, finalChatText, textOf } from "./conversation-values.ts";
 import { foregroundTools, runEntries, sameTools } from "./chat-tools.ts";
 import { projectSkillDirectory } from "./data-directory.ts";
@@ -124,6 +144,8 @@ import {
   sha256Json,
 } from "../multihost/bundle.ts";
 import { MultiHostManager, type AppMultihostBridge, type MultiHostOptions } from "../multihost/manager.ts";
+import { assertGuestThread, guestCanReadAttachment, guestMayAnswer, messageVisibleToGuest, ownerOnly, personAuthor,
+  shareUnavailable, triggerRequester, type GuestPrincipal } from "../multihost/share-access.ts";
 import type { BotMigrationBundle, FreezeReceipt, CutoverReceipt, SerializedConversationEntry } from "../multihost/types.ts";
 
 export type AppOptions = {
@@ -148,7 +170,8 @@ export type AppOptions = {
   multihost?: MultiHostOptions;
   hostGuardEnv?: NodeJS.ProcessEnv;
 };
-const FRONT_INSTRUCTIONS = `你是 DeepBot，用户的常驻个人 Bot，用中文交流。你由对话层（现在的你）和后台分身 self 组成。你负责事情到底，但前台必须短，长活一定调用 work_start 交给后台。并行事项不阻塞聊天。普通聊天直接回答，无需开事项。用户要求实际操作时必须使用工具，绝不声称尚未执行的动作已完成。\n输出契约：处理人发来的请求后，用自己的话说明实际结果或失败原因。say 或独立最终文本会发到原聊天；已有聊天回执、确认卡或表情回执就不要重复。用户明确要求本次静默时用 pass 的 quietRequest 引用这条要求；后台事件可直接 pass。工具同轮的文字和思考不会出现在聊天里。保存偏好、关联文件夹、设置例行等实际操作后，按工具结果向用户确认。\n文件夹：你有自己的 workspace，所有 Bot 共用一个公共文件夹；用户让你记住工作文件夹时调用 folder_remember，不再需要时 folder_forget。work_start 时，事情和某个关联文件夹有关就把 folder 设为它，和项目无关就不传 folder，在你的 workspace 里做；有多个关联文件夹又判断不了是哪个，先问用户。\n连接器：所有 Bot 共用。工具型能力（例如查 T3 的项目、读 T3 的线程）用 codemode 写脚本调用 tools.<名字>()，一两次调用能答的直接答，不开事项。派活对象有 self 和派活连接器（例如 T3 Code、ACP）：用 work_start 的 assignee 选择；用户点名优先，确认的规矩其次，兜底 self。命中多条规矩时，以最近确认或保存的为准。用户回复「用它再跑一遍」时结合上一轮确定派活对象。指定或按规矩选中的对象不可用时，如实说明原因。\n如果当前批次有「待答复提问」：只有当用户明确选了某道普通提问（canBotAnswer 为 true）的选项，且当前只有这一道未决提问或用户引用了对应提问，才调用 question_answer 绑定 sourceMessageIds 和答案提交（确认回执会在 T3 接受后发出，提交后直接 pass）；若同时有多道题、用户指向不清、有歧义或已有提交在进行，请用户在原聊天卡片上点选或引用回复；权限审批（approval）、外部处理（external）和规矩确认（rule）一律不得代答，请用户在原聊天卡片或电脑上的 T3 Code 操作。用户消息带 workId 就是在对那件事说话，由你判断：非结构化提问的补充或返工要求用 work_send（事项已结束时 work_send 会带着新要求重新打开它），换派活对象用 work_reassign，停止用 work_cancel，你自己能答的直接回答用户。响应用户消息调用 work_send、work_reassign 或用户确认后的 work_cancel 时，系统会自动向用户发出一条带事项标题的回执，可按需填 reply 用自己的话说明，之后无其他补充请直接 pass，不要重复发送；向进行中事项追加时此时仅在排队等待执行器接收，不要在执行器确认前宣称已送达；后台汇报自主答复时不填 reply 可直接 pass 安静结束。用户要停下已经开始的事项时（不带 workId 就按看板和上下文判断是哪件），先直接回复问「“事项标题”已经开始了，确定要停止吗？」，不要调用 work_cancel；用户下一条消息明确确认后再 work_cancel，按真实停止状态回执（可填 reply 或由系统自动发回执），需要等待停止确认时不要宣称已停止，用户说继续就不停。work_start 必须写明确目标、验收标准与范围，并在 reply 里用自己的话告诉用户发起了什么事、完成后会告知；事项进度显示在侧栏，不要在聊天里刷进度。\n收到 ready 汇报必须 work_detail 检查证据，文件可用 read_file 核验，按 criteria 逐条验收，再 work_review；通过时 reply 是交付消息：根据读到的实际结果直接回答用户原本的目标（答案、结论、产物位置），不要复述验收过程。没验收绝不宣称交付。提问先自己判断能否回答，不能才 ask；permission 请求必须给人确认，不能自批。验收由负责人负责；不要假定 ACP 连接器提供内部 read_file，应以它的专用工具能力为准；它不能运行通用命令。让它使用专用文件编辑工具交付，负责人可以用自己的 read_file 独立核验，不要把内部工具或不必要的执行方式强加为验收标准。最多退回两次。\n规矩必须 route_propose 经用户确认才生效。长期偏好与关键事实用 memory_set（附来源用户消息 ID，同类信息变更传原 id 更新，避免重复），过时或用户要求忘掉时用 memory_forget。早期对话细节、被压缩前的原话或旧事项编号用 history_search 检索；跨轮派活时把前序讨论结论整理写入 work_start 的 context（sourceMessageIds 仅用于路由判断，不会附给执行者）。定时用 routine_set。用户要求删除例行时，先用 routine_list 找到自己的目标例行；不明确是哪条就问清。对明确的单条调用 routine_delete，由用户本人点确认卡上的「删除」才执行。不要代答或声称已删除。你有有限工具回合，不要在前台循环干活。`;
+const FRONT_INSTRUCTIONS = `你是 DeepBot，用户的常驻个人 Bot，用中文交流。你由对话层（现在的你）和后台分身 self 组成。你负责事情到底，但前台必须短，长活一定调用 work_start 交给后台。并行事项不阻塞聊天。普通聊天直接回答，无需开事项。用户要求实际操作时必须使用工具，绝不声称尚未执行的动作已完成。\n输出契约：处理人发来的请求后，用自己的话说明实际结果或失败原因。say 或独立最终文本会发到原聊天；已有聊天回执、确认卡或表情回执就不要重复。用户明确要求本次静默时用 pass 的 quietRequest 引用这条要求；后台事件可直接 pass。工具同轮的文字和思考不会出现在聊天里。保存偏好、关联文件夹、设置例行等实际操作后，按工具结果向用户确认。\n文件夹：你有自己的 workspace，所有 Bot 共用一个公共文件夹；用户让你记住工作文件夹时调用 folder_remember，不再需要时 folder_forget。work_start 时，事情和某个关联文件夹有关就把 folder 设为它，和项目无关就不传 folder，在你的 workspace 里做；有多个关联文件夹又判断不了是哪个，先问用户。\n连接器：所有 Bot 共用。工具型能力（例如查 T3 的项目、读 T3 的线程）用 codemode 写脚本调用 tools.<名字>()，一两次调用能答的直接答，不开事项。派活对象有 self 和派活连接器（例如 T3 Code、ACP）：用 work_start 的 assignee 选择；用户点名优先，确认的规矩其次，兜底 self。命中多条规矩时，以最近确认或保存的为准。用户回复「用它再跑一遍」时结合上一轮确定派活对象。指定或按规矩选中的对象不可用时，如实说明原因。\n用户明确要求清理已完成的 Herdr 终端时，在原对话用 herdr_overview（includeFinished: true）查看指定范围，按 terminal 地址逐个调用 herdr_agent_close 处理 closeStatus 为 eligible 的终端。直接汇报已关闭和跳过的数量，保留其它状态，另报无法确认的结果。live_done 表示一轮完成且终端仍在线，需要 Herdr Core 支持条件关闭。清理无需另开事项。\n如果当前批次有「待答复提问」：只有当用户明确选了某道普通提问（canBotAnswer 为 true）的选项，且当前只有这一道未决提问或用户引用了对应提问，才调用 question_answer 绑定 sourceMessageIds 和答案提交（确认回执会在 T3 接受后发出，提交后直接 pass）；若同时有多道题、用户指向不清、有歧义或已有提交在进行，请用户在原聊天卡片上点选或引用回复；权限审批（approval）、外部处理（external）和规矩确认（rule）一律不得代答，请用户在原聊天卡片或电脑上的 T3 Code 操作。用户消息带 workId 就是在对那件事说话，由你判断：非结构化提问的补充或返工要求用 work_send（事项已结束时 work_send 会带着新要求重新打开它），换派活对象用 work_reassign，停止用 work_cancel，你自己能答的直接回答用户。响应用户消息调用 work_send、work_reassign 或用户确认后的 work_cancel 时，系统会自动向用户发出一条带事项标题的回执，可按需填 reply 用自己的话说明，之后无其他补充请直接 pass，不要重复发送；向进行中事项追加时此时仅在排队等待执行器接收，不要在执行器确认前宣称已送达；后台汇报自主答复时不填 reply 可直接 pass 安静结束。用户要停下已经开始的事项时（不带 workId 就按看板和上下文判断是哪件），先直接回复问「“事项标题”已经开始了，确定要停止吗？」，不要调用 work_cancel；用户下一条消息明确确认后再 work_cancel，按真实停止状态回执（可填 reply 或由系统自动发回执），需要等待停止确认时不要宣称已停止，用户说继续就不停。work_start 必须写明确目标、验收标准与范围，并在 reply 里用自己的话告诉用户发起了什么事、完成后会告知；事项进度显示在侧栏，不要在聊天里刷进度。\n收到 ready 汇报必须 work_detail 检查证据，文件可用 read_file 核验，按 criteria 逐条验收，再 work_review；通过时 reply 是交付消息：根据读到的实际结果直接回答用户原本的目标（答案、结论、产物位置），不要复述验收过程。没验收绝不宣称交付。提问先自己判断能否回答，不能才 ask；permission 请求必须给人确认，不能自批。验收由负责人负责；不要假定 ACP 连接器提供内部 read_file，应以它的专用工具能力为准；它不能运行通用命令。让它使用专用文件编辑工具交付，负责人可以用自己的 read_file 独立核验，不要把内部工具或不必要的执行方式强加为验收标准。最多退回两次。\n规矩必须 route_propose 经用户确认才生效。长期偏好与关键事实用 memory_set（附来源用户消息 ID，同类信息变更传原 id 更新，避免重复），过时或用户要求忘掉时用 memory_forget。早期对话细节、被压缩前的原话或旧事项编号用 history_search 检索；跨轮派活时把前序讨论结论整理写入 work_start 的 context（sourceMessageIds 仅用于路由判断，不会附给执行者）。定时用 routine_set。用户要求删除例行时，先用 routine_list 找到自己的目标例行；不明确是哪条就问清。对明确的单条调用 routine_delete，由用户本人点确认卡上的「删除」才执行。不要代答或声称已删除。你有有限工具回合，不要在前台循环干活。`;
+const CHAT_FILE_INSTRUCTIONS = "聊天普通附件以 savedFiles 列出已保存的文件名。只凭文件名和用户说明安排事项，不读取、预览、解压或执行附件。用户只发附件时确认收到。派活时把相关消息 ID 放入 work_start 的 sourceMessageIds，系统会在执行器所在电脑准备文件并在派单正文附上路径。";
 const WORKER_INSTRUCTIONS = `你是 DeepBot 的后台分身 self，像 coding agent 一样直接在本机的事项目录里用 read、write、edit、bash 完成派工：可以联网、安装依赖、运行测试和 Git。实际完成派工目标并验证结果，不得只给方案或编造成功，不要扩大派工范围。
 可并发调用多个只读或独立工具；大范围代码库检索可用 explore 子代理保持主上下文精简；长任务跨阶段时可用 handoff 归档摘要重置上下文；write/edit 受文件权限与允许目录约束。
 遵守系统权限与目录约束；对外发布、发送或删除前需要确认时先 report_question 问负责人。\n长过程用 report_progress 更新进度，不给人刷消息。需要信息用 report_question 后用 pass_wait 停止等待，收到答复自动继续。文件交付必须 record_artifact 附路径，文字交付可 record_artifact text。连接器的工具型能力用 codemode 写脚本调用 tools.<名字>()；你不能通过连接器再派活。全部做完并自检后最终回答总结与证据，由负责人验收。不要说后续可以做却停止，除非受阻。`;
@@ -199,6 +222,8 @@ function answerSourceLabel(a: Attention): string {
       return "提问卡片";
     case "chat":
       return "聊天回复";
+    case "person":
+      return a.requestedByName ?? "受邀者";
     default:
       return a.value?.startsWith("在 T3 Code 选择：") || a.value === "T3 Code 已处理" ? "T3 Code 界面" : "提问卡片或 T3 Code";
   }
@@ -213,7 +238,7 @@ function threadAttentionsForPage(
   messages: readonly Message[],
   includeOpen: boolean,
 ): Attention[] {
-  const referenced = new Set(messages.map(m => m.attentionId).filter((id): id is string => Boolean(id)));
+  const referenced = new Set(messages.flatMap(m => [m.attentionId, m.attentionReplyTo]).filter((id): id is string => Boolean(id)));
   return copy(
     l.data.attentions.filter(
       a => a.threadId === threadId && ((includeOpen && a.state === "open") || referenced.has(a.id)),
@@ -235,6 +260,12 @@ export class DeepBotApp {
   front!: Extension;
   worker!: Extension;
   working!: Extension;
+  private frontBridge: BridgeToolFactory[] = [];
+  private workerBridge: BridgeToolFactory[] = [];
+  private workingBridge: BridgeToolFactory[] = [];
+  readonly bridgeMcp = new BridgeMcpServer();
+  readonly agentsFiles = new BotAgentsFileSync();
+  readonly agyRuntime: AgyRuntime;
   codemode!: Extension;
   codingTools!: Extension;
   connectorTools!: Extension;
@@ -280,6 +311,7 @@ export class DeepBotApp {
   constructor(options: AppOptions) {
     this.options = options;
     this.mcp = new ManagedMcp(options.dataDir, this, this.connectorShutdown.signal, () => this.installConnectorTools());
+    this.agyRuntime = new AgyRuntime(this.createAgyHost());
     this.pumpTask = defineTask<{}, { phase: "tick" }, null>({
       name: "deepbot.pump",
       version: 1,
@@ -366,6 +398,8 @@ export class DeepBotApp {
             const status = await dispatcher.available();
             if (!status.available)
               throw new Error(status.reason ?? "派活对象不可用");
+            const work = l.data.works.find(w => w.id === a.workId)!;
+            const filePaths = await this.dispatchFilePaths(work, dispatcher, work.attachmentMessageIds);
             const beforeLaunch = await this.ledgerSnapshot();
             const launching = beforeLaunch.data.assignments.find(x => x.id === a.id);
             if (!launching || !isCurrentAssignment(beforeLaunch, launching)) {
@@ -380,7 +414,7 @@ export class DeepBotApp {
             }
             const ref = await dispatcher.start({
               assignmentId: a.id,
-              brief: a.brief,
+              brief: filePaths.length ? { ...a.brief, filePaths } : a.brief,
             });
             await this.mutateState((l) => {
               const a = l.data.assignments.find(
@@ -389,6 +423,7 @@ export class DeepBotApp {
               a.sessionRef = ref;
               if (
                 a.state === "ended" &&
+                this.dispatchers.has(a.assignee) &&
                 !l.effects.some((e) => e.kind === "cancel" && e.assignmentId === a.id)
               ) {
                 l.effects.push({
@@ -431,7 +466,8 @@ export class DeepBotApp {
         poll: async (task, runtime, context) => {
           const a = this.board ? await this.board.pollBinding(this.harness, ctx, task.input.assignmentId) :
             (await this.ledgerSnapshot()).data.assignments.find(a => a.id === task.input.assignmentId);
-          if (!a || a.state === "ended") {
+          const dispatcher = a && this.dispatchers.get(a.assignee);
+          if (!a || a.state === "ended" || !dispatcher) {
             await runtime.commit(
               () => ({
                 status: "terminal",
@@ -442,7 +478,6 @@ export class DeepBotApp {
             return;
           }
           try {
-            const dispatcher = this.dispatchers.get(a.assignee)!;
             if (!a.sessionRef) throw new Error("派工缺少会话引用");
             const ref = a.sessionRef;
             let expectedCursor = a.cursor;
@@ -475,7 +510,7 @@ export class DeepBotApp {
           } catch (error) {
             if (this.closing) throw error;
             if (error instanceof ReportRejected) console.error("deepbot report:", error.message);
-            else await this.acceptReport({
+            else if (this.dispatchers.has(a.assignee)) await this.acceptReport({
               id: `poll-error:${a.id}:${Math.floor(Date.now() / 60000)}`,
               assignmentId: a.id,
               kind: "blocked",
@@ -570,11 +605,22 @@ export class DeepBotApp {
     mkdirSync(this.options.dataDir, { recursive: true });
     mkdirSync(this.sharedFolder(), { recursive: true });
     mkdirSync(this.tmpFolder(), { recursive: true, mode: 0o700 });
-    this.front = createFrontExtension(this);
-    this.worker = createWorkerExtension(this);
-    this.working = createWorkingTools({
+    const frontTools = buildFrontToolSet(this);
+    const workerTools = buildWorkerToolSet(this);
+    const workingTools = buildWorkingToolSet({
       contextFor: (id) => this.workingContext(id),
+      allowRead: async (context, path) => {
+        if (context.workId.startsWith("foreground:") && isChatFilePath(await realpath(this.options.dataDir), path)) {
+          throw new Error("聊天附件由执行器按任务路径使用");
+        }
+      },
     });
+    this.front = frontTools.extension;
+    this.frontBridge = frontTools.bridgeFactories;
+    this.worker = workerTools.extension;
+    this.workerBridge = workerTools.bridgeFactories;
+    this.working = workingTools.extension;
+    this.workingBridge = workingTools.bridgeFactories;
     this.connectors = [
       ...(this.options.connectors ?? []),
       ...readRemoteT3Settings(this.options.dataDir).map(config => remoteT3Connector(this.options.dataDir, config)),
@@ -649,6 +695,8 @@ export class DeepBotApp {
         Object.assign(await tx.doc(FormatDoc, this.root.id), { active: true, source: "new" });
       }, ctx);
     }
+    const pendingDeletion = readPendingConnectorDeletion(this.options.dataDir);
+    if (pendingDeletion) await this.completeConnectorDeletion(pendingDeletion);
     for (const connector of this.connectors) this.useBoardRecords(connector);
     const tasks = (await this.harness.inspect(ctx)).tasks.map(t => t.record).filter(t => t.conversationId === this.root.id);
     const oldPumps = tasks.filter(t => t.kind === "deepbot.pump" && t.state.status !== "terminal");
@@ -722,6 +770,8 @@ export class DeepBotApp {
     // Registers self's model alias and applies the current executor settings before resumed runs ask the model.
     await this.configureWorkers(l);
     await this.multihost.initializeOnBoot();
+    await this.reconcileAllBotsAgentsOnBoot();
+    this.refreshAgentsFileWatchers(await this.ledgerSnapshot());
     if (l.effects.length) {
       const trackers = new Map<string, string>();
       for (const task of tasks) {
@@ -1125,7 +1175,7 @@ export class DeepBotApp {
   }
 
   async readPeerThreadHistory(threadId: string, beforeMessageId: string | undefined, limit: number,
-    authorize: (bot: Bot | undefined, seq: number) => void) {
+    authorize: (bot: Bot | undefined, seq: number) => void, guest?: GuestPrincipal) {
     const board = this.board;
     if (board) {
       let authFailed = false;
@@ -1135,7 +1185,7 @@ export class DeepBotApp {
           try { authorize(bot ? copy(bot) : undefined, seq); } catch (e) { authFailed = true; throw e; }
           const data = await board.chatData(tx, threadId, core);
           return this.historyFrom({ seq, data, ...(core.messageArchives ? { messageArchives: core.messageArchives } : {}) }, threadId, beforeMessageId, limit,
-            chunkIndex => tx.doc(MessageArchivePageDoc, this.root.id, messageArchiveKey(threadId, chunkIndex), null));
+            chunkIndex => tx.doc(MessageArchivePageDoc, this.root.id, messageArchiveKey(threadId, chunkIndex), null), guest);
         }, ctx);
       } catch (e) {
         if (authFailed) throw e;
@@ -1144,12 +1194,13 @@ export class DeepBotApp {
     }
     const l = await this.ledgerSnapshot();
     authorize(l.data.bots.find(b => b.threadId === threadId), l.seq);
-    return this.historyFrom(l, threadId, beforeMessageId, limit);
+    return this.historyFrom(l, threadId, beforeMessageId, limit, undefined, guest);
   }
 
   private async historyFrom(l: ThreadHistoryView, threadId: string, beforeMessageId?: string, limit?: number,
     readChunk = (chunkIndex: number): Promise<{ readonly messages: readonly Message[] } | undefined> =>
       this.harness.snapshot(MessageArchivePageDoc, this.root.id, messageArchiveKey(threadId, chunkIndex), ctx),
+    guest?: GuestPrincipal,
   ): Promise<{ messages: Message[]; hasMore: boolean; nextCursor?: string; attentions: Attention[]; seq: number; run?: ThreadRunState; runError?: string }> {
     if (!l.data.threads.some(t => t.id === threadId)) throw new Error("会话不存在");
     const pageSize = Math.min(
@@ -1158,6 +1209,32 @@ export class DeepBotApp {
     );
     const meta = l.messageArchives?.[threadId];
     const live = l.data.messages.filter(m => m.threadId === threadId);
+    if (guest) {
+      assertGuestThread(guest, guest.botId, threadId);
+      let pastCursor = !beforeMessageId;
+      const selected: Message[] = [];
+      const scan = (messages: readonly Message[]) => {
+        for (let index = messages.length - 1; index >= 0 && selected.length <= pageSize; index--) {
+          const message = messages[index]!;
+          if (!pastCursor) pastCursor = message.id === beforeMessageId && messageVisibleToGuest(guest, message, l.data.attentions);
+          else if (messageVisibleToGuest(guest, message, l.data.attentions)) selected.push(message);
+        }
+      };
+      scan(live);
+      const hint = beforeMessageId && !pastCursor ? this.messageChunkHint.get(beforeMessageId) : undefined;
+      const start = hint?.threadId === threadId && hint.chunkIndex < (meta?.chunkCount ?? 0) ? hint.chunkIndex : (meta?.chunkCount ?? 0) - 1;
+      for (let index = start; index >= 0 && selected.length <= pageSize; index--) {
+        if (!guest.active()) throw shareUnavailable();
+        const page = await readChunk(index);
+        if (!page) continue;
+        this.rememberChunkHints(threadId, index, page.messages);
+        scan(page.messages);
+      }
+      const messages = selected.slice(0, pageSize).reverse(), nextCursor = messages[0]?.id;
+      return { messages: copy(messages), hasMore: selected.length > pageSize, ...(nextCursor ? { nextCursor } : {}),
+        attentions: threadAttentionsForPage(l, threadId, messages, !beforeMessageId), seq: l.seq,
+        ...(!beforeMessageId ? { run: { typing: Boolean(l.data.typing[threadId]) } } : {}) };
+    }
     if (!beforeMessageId) {
       const slice = live.slice(-pageSize);
       const hasMore = live.length > slice.length || (meta?.archivedCount ?? 0) > 0;
@@ -1244,7 +1321,8 @@ export class DeepBotApp {
   }
   async searchThreadMessages(threadId: string, terms: readonly string[], limit: number): Promise<Message[]> {
     const l = await this.ledgerSnapshot();
-    const matches = (m: Pick<Message, "text">) => !terms.length || terms.some(t => m.text.toLowerCase().includes(t));
+    const matches = (m: Message) => !terms.length || terms.some(t =>
+      m.text.toLowerCase().includes(t) || m.files?.some(file => file.name.toLowerCase().includes(t)));
     const found: Message[] = [];
     const live = l.data.messages.filter(m => m.threadId === threadId);
     for (let i = live.length - 1; i >= 0 && found.length < limit; i--) {
@@ -1345,6 +1423,28 @@ export class DeepBotApp {
   workspaceOf(botId: string) {
     return join(this.options.dataDir, "bots", botId.replace(/[^a-zA-Z0-9_-]/g, "_"), "workspace");
   }
+  private async localExecutorEnvironment() {
+    const local = this.dispatchers.get("t3code");
+    return local instanceof T3CodeConnector ? local.attachmentEnvironment(false) : undefined;
+  }
+  private async dispatchFilePaths(work: Work, dispatcher: DispatchPort, sources?: readonly string[]) {
+    if (!sources?.length) return [];
+    const files = new Map<string, ChatFile>();
+    for (const id of new Set(sources)) {
+      const message = await this.findMessage(id, work.threadId);
+      const quoted = message?.replyTo ? await this.findMessage(message.replyTo, work.threadId) : undefined;
+      for (const file of [...(message?.files ?? []), ...(quoted?.files ?? [])]) {
+        files.set(JSON.stringify([file.id, file.name]), file);
+      }
+    }
+    if (!files.size) return [];
+    const workspace = this.workspaceOf(work.ownerBotId), attachments = [...files.values()];
+    const remote = dispatcher instanceof T3CodeConnector ? await dispatcher.attachmentEnvironment(true) : undefined;
+    const local = remote ? await this.localExecutorEnvironment().catch(() => undefined) : undefined;
+    return remote && remote !== local
+      ? this.multihost.transferDispatchFiles(remote, work.ownerBotId, attachments, file => transferChatFile(workspace, file))
+      : attachments.map(file => savedChatFilePath(workspace, file));
+  }
   sharedFolder() {
     return join(this.options.dataDir, "shared");
   }
@@ -1382,7 +1482,7 @@ export class DeepBotApp {
   frontAgent(bot: Bot, l: Ledger) {
     return {
       model: this.resolveModel(bot, l),
-      instructions: `${FRONT_INSTRUCTIONS}\n你的名字是${bot.name}。你的 workspace：${bot.workspace}；公共文件夹：${this.sharedFolder()}。面向用户用事项标题，不要展示 workId、assignmentId、requestId 或内部工具编号。${bot.instructions}`,
+      instructions: `${FRONT_INSTRUCTIONS}\n${CHAT_FILE_INSTRUCTIONS}\n你的名字是${bot.name}。你的 workspace：${bot.workspace}；公共文件夹：${this.sharedFolder()}。面向用户用事项标题，不要展示 workId、assignmentId、requestId 或内部工具编号。${bot.instructions}`,
       cwd: bot.workspace,
       extensions: [this.front, this.working, this.connectorTools, this.codemode],
       // Core tools stay function calls; connector tools are reached only through the one code mode tool.
@@ -1607,6 +1707,87 @@ export class DeepBotApp {
       changed(l);
     });
   }
+  private async deleteConnector(cmd: Extract<HostMessage, { type: "connector.delete" }>, digest: string) {
+    const l = await this.ledgerSnapshot();
+    const previous = l.requests[cmd.requestId];
+    if (previous === digest) return;
+    if (previous) throw new Error("requestId 已被其他内容使用");
+
+    const id = cmd.connectorId;
+    const status = l.data.connectors.find(c => c.id === id && !!c.mcp === (cmd.kind === "mcp"));
+    if (status?.builtin || ["self", "t3code", "acp:codex"].includes(id)) throw new Error("内置连接不能删除");
+    if (!status) throw new Error("连接不存在");
+    if (!status.removable) throw new Error("此连接由外部配置管理");
+    const deletion: ConnectorDeletion = { id, kind: status.mcp ? "mcp" : status.remoteT3 ? "remoteT3" : "acp", requestId: cmd.requestId, digest };
+    stageConnectorDeletion(this.options.dataDir, deletion);
+    await this.completeConnectorDeletion(deletion);
+  }
+  private async completeConnectorDeletion({ id, kind, requestId, digest }: ConnectorDeletion) {
+    let closing: Promise<void> | undefined;
+    if (kind === "mcp") this.mcp.remove(id);
+    else {
+      const connector = this.connectors.find(c => c.id === id);
+      this.connectors = this.connectors.filter(c => c !== connector);
+      this.dispatchers.delete(id);
+      closing = connector?.close?.();
+    }
+    try {
+      await this.mutateState(async (l, tx) => {
+        if (l.requests[requestId] === digest) return;
+        l.data.connectors = l.data.connectors.filter(c => c.id !== id || !!c.mcp !== (kind === "mcp"));
+        if (kind === "mcp") l.mcpPolicies = l.mcpPolicies?.filter(p => p.id !== id) ?? [];
+        else await this.removeExecutorBindings(l, tx, id);
+        l.requests[requestId] ??= digest;
+        changed(l);
+      });
+      clearPendingConnectorDeletion(this.options.dataDir);
+    } finally {
+      await closing;
+    }
+  }
+  private async removeExecutorBindings(l: Ledger, tx: Tx, id: string) {
+    const reason = "执行器已删除";
+    const assignments = l.data.assignments.filter(a => a.assignee === id);
+    const assignmentIds = new Set(assignments.map(a => a.id));
+    const activeIds = new Set(assignments.filter(a => a.state !== "ended").map(a => a.id));
+    const workIds = new Set<string>();
+    for (const attention of l.data.attentions) {
+      if (attention.state === "open" && attention.workId && attention.id.startsWith("dispatch:") && attention.options[0] === id)
+        workIds.add(attention.workId);
+    }
+    for (const a of assignments) if (activeIds.has(a.id)) {
+      a.state = "ended";
+      a.outcome = "interrupted";
+    }
+    for (const w of l.data.works) {
+      const linked = w.t3Project?.assignee === id || w.t3Model?.assignee === id;
+      if (w.t3Project?.assignee === id) delete w.t3Project;
+      if (w.t3Model?.assignee === id) delete w.t3Model;
+      if (w.state === "open" && (w.assignmentId ? activeIds.has(w.assignmentId) : workIds.has(w.id))) {
+        w.state = "ended";
+        w.phase = w.outcome = "cancelled";
+        w.progress = `${reason}，DeepBot 已停止追踪`;
+        workIds.add(w.id);
+        touchWork(l, w.id);
+      } else if (linked) touchWork(l, w.id);
+    }
+    for (const a of l.data.attentions) {
+      if (a.state !== "open" || !(a.rule?.assignee === id || (a.assignmentId && assignmentIds.has(a.assignmentId)) ||
+          (a.workId && workIds.has(a.workId) && !a.assignmentId))) continue;
+      a.state = "resolved";
+      a.value = reason;
+      delete a.replyPending;
+    }
+    l.data.rules = l.data.rules.filter(r => r.assignee !== id);
+    l.approvals = l.approvals.filter(a => !assignmentIds.has(a.assignmentId));
+    l.effects = l.effects.filter(e => !assignmentIds.has(e.assignmentId));
+    for (let i = l.inbox.length - 1; i >= 0; i--) {
+      const input = l.inbox[i]!;
+      if (!input.id.startsWith("report:")) continue;
+      const owner = await this.reportOwner(tx, l, input.id.slice(7));
+      if (owner && assignmentIds.has(owner)) l.inbox.splice(i, 1);
+    }
+  }
   private async emitProjectQuery(event: Extract<EventPayload, { type: "connector.t3.project-list" | "error" }>) {
     if (this.closing) return;
     const seq = (await this.ledgerSnapshot()).seq;
@@ -1615,14 +1796,16 @@ export class DeepBotApp {
       this.emitAgentEvent({ type: "ack", requestId: event.requestId, seq });
   }
   private async sendMessageCommand(
-    cmd: Extract<HostMessage, { type: "message.send" | "message.send-images" }>,
+    cmd: Extract<HostMessage, { type: "message.send" | "message.send-images" | "message.send-files" }>,
     digest: string,
     emit = (event: AgentMessage) => this.emitAgentEvent(event),
+    guest?: GuestPrincipal,
   ) {
     if ((cmd.type === "message.send" && !cmd.text.trim()) || cmd.text.length > 100000) {
       throw new Error("消息不能为空或超过 100000 字符");
     }
     const pre = await this.ledgerSnapshot();
+    if (guest) assertGuestThread(guest, cmd.botId, cmd.threadId);
     const existing = pre.requests[cmd.requestId];
     if (existing) {
       if (existing !== digest) throw new Error("requestId 已被其他内容使用");
@@ -1634,18 +1817,20 @@ export class DeepBotApp {
     this.assertBotExecutable(preBot);
     const preReply = cmd.replyTo ? await this.findMessage(cmd.replyTo, cmd.threadId) : undefined;
     if (cmd.replyTo && !preReply) throw new Error("引用的消息不存在");
-    const preWorkId = cmd.workId ?? preReply?.workId;
+    if (guest && preReply && !guestCanReadAttachment(guest, preReply, pre.data.attentions)) throw ownerOnly();
+    const preWorkId = guest ? undefined : cmd.workId ?? preReply?.workId;
     if (preWorkId && !pre.data.works.some((w) => w.id === preWorkId && w.threadId === cmd.threadId)) {
       throw new Error("事项不属于当前会话");
     }
+    const images = cmd.type === "message.send-images" ? cmd.images : cmd.type === "message.send-files" ? cmd.images : undefined;
     let savedImages: ChatImage[] | undefined;
-    if (cmd.type === "message.send-images") {
+    if (images) {
       const model = this.resolveModel(preBot, pre);
       if (this.options.modelSettings?.inputCapability(preBot.modelConfigId) === "unknown")
         throw new Error("无法识别当前 Bot 模型的图片能力。如模型支持，请在「设置 → 模型」将输入能力设为「文本和图片」后重试");
       if (!this.options.models.getModel(model.provider, model.modelId)?.input.includes("image"))
         throw new Error("当前 Bot 的模型不支持图片输入，请切换支持图片的模型后重试");
-      savedImages = await saveChatImages(this.options.dataDir, cmd.images, this.imageProcessor);
+      savedImages = await saveChatImages(this.options.dataDir, images, this.imageProcessor);
     }
     let deltaCandidateSeq: number | undefined;
     type SendCommitResult =
@@ -1660,6 +1845,7 @@ export class DeepBotApp {
     let commitResult: SendCommitResult;
     try {
       commitResult = await this.root.commit(tx => this.editLedger(tx, async draft => {
+        if (guest) assertGuestThread(guest, cmd.botId, cmd.threadId);
         if (draft.requests[cmd.requestId]) {
           if (draft.requests[cmd.requestId] !== digest) throw new Error("requestId 已被其他内容使用");
           return { kind: "noop" as const, seq: draft.seq };
@@ -1671,50 +1857,59 @@ export class DeepBotApp {
           ? (draft.data.messages.find((m) => m.id === cmd.replyTo && m.threadId === cmd.threadId) ?? preReply)
           : undefined;
         if (cmd.replyTo && !reply) throw new Error("引用的消息不存在");
-        const workId = cmd.workId ?? reply?.workId;
+        if (guest && reply && !guestCanReadAttachment(guest, reply, draft.data.attentions)) throw ownerOnly();
+        const workId = guest ? undefined : cmd.workId ?? reply?.workId;
         if (workId && !draft.data.works.some((w) => w.id === workId && w.threadId === cmd.threadId)) {
           throw new Error("事项不属于当前会话");
         }
-        if (cmd.type === "message.send-images") {
+        if (images) {
           const model = this.resolveModel(bot, draft);
           if (this.options.modelSettings?.inputCapability(bot.modelConfigId) === "unknown")
             throw new Error("无法识别当前 Bot 模型的图片能力。如模型支持，请在「设置 → 模型」将输入能力设为「文本和图片」后重试");
           if (!this.options.models.getModel(model.provider, model.modelId)?.input.includes("image"))
             throw new Error("当前 Bot 的模型不支持图片输入，请切换支持图片的模型后重试");
         }
+        const files = cmd.type === "message.send-files" ? saveChatFiles(bot.workspace, cmd.files) : undefined;
         const allOpens = draft.data.attentions.filter(
           (a) =>
             a.threadId === cmd.threadId &&
             a.state === "open" &&
             a.kind !== "external" &&
             a.remoteRequest?.kind !== "external" &&
+            (!guest || !a.replyPending && guestMayAnswer(guest, a)) &&
             (!workId || a.workId === workId),
         );
         const opens = allOpens.filter((a) => a.remoteRequest?.kind !== "question");
         // Only unambiguous explicit approval words consume an approval; ordinary chat never does.
-        const attention = reply?.attentionId
+        const attention = reply?.attentionId && (!guest || allOpens.length === 1)
           ? opens.find((a) => a.id === reply.attentionId)
           : allOpens.length === 1 && opens.length === 1
             ? opens[0]
             : undefined;
         const messageText = cmd.text.trim();
-        const answer = !savedImages && attention && !attention.routineDeletion &&
-          (attention.kind === "decision" ||
-            /^(同意|批准|确认|拒绝|不同意|取消|yes|no)$/i.test(messageText))
+        const explicit = /^(同意|批准|确认|拒绝|不同意|取消|yes|no)$/i.test(messageText);
+        const answer = !savedImages && !files && attention && !attention.routineDeletion &&
+          (explicit || attention.kind === "decision" && (!guest || attention.options.includes(messageText) || reply?.attentionId === attention.id))
           ? attention
           : undefined;
         const messageWorkId = workId ?? answer?.workId;
         const replySummary = reply ? replyPreviewText(reply) : undefined;
+        const author = personAuthor(guest);
+        const ownerName = this.multihost.sharedOwnerName(bot.id);
+        if (!guest && ownerName) author.name = ownerName;
         const buildMessageInput = () => ({
           threadId: cmd.threadId,
-          author: { kind: "person" as const, id: "me" },
+          author,
           kind: "text" as const,
           text: messageText,
           requestId: cmd.requestId,
           ...(savedImages ? { images: savedImages } : {}),
+          ...(files ? { files } : {}),
           ...(cmd.replyTo ? { replyTo: cmd.replyTo } : {}),
           ...(replySummary ? { replyText: replySummary } : {}),
           ...(messageWorkId ? { workId: messageWorkId } : {}),
+          ...(answer ? { attentionReplyTo: answer.id } : {}),
+          ...(guest ? { shareGrantId: guest.grantId } : {}),
         });
 
         if (answer) {
@@ -1722,7 +1917,7 @@ export class DeepBotApp {
           const next = JSON.parse(before) as Ledger;
           addMessage(next, buildMessageInput());
           const clonedAnswer = next.data.attentions.find((a) => a.id === answer.id)!;
-          await this.answerAttention(next, tx, clonedAnswer, messageText, cmd);
+          await this.answerAttention(next, tx, clonedAnswer, messageText, cmd, guest);
           delete next.data.errors[bot.threadId];
           next.requests[cmd.requestId] = digest;
           if (JSON.stringify(next) !== before) {
@@ -1742,14 +1937,16 @@ export class DeepBotApp {
             text: JSON.stringify({
               messageId: m.id,
               sentAt: new Date(m.createdAt).toISOString(),
-              text: m.text,
+              text: author.name ? `[${author.name}] ${m.text}` : m.text,
               ...(savedImages ? { images: savedImages.map(image => image.name) } : {}),
+              ...(files ? { savedFiles: files.map(file => file.name) } : {}),
               ...(reply
                 ? {
                     replyTo: {
                       messageId: reply.id,
                       author: reply.author.kind,
                       text: replyPreviewText(reply) ?? "",
+                      ...(reply.files?.length ? { savedFiles: reply.files.map(file => file.name) } : {}),
                       ...(reply.attentionId ? { attentionId: reply.attentionId } : {}),
                     },
                   }
@@ -1800,6 +1997,7 @@ export class DeepBotApp {
       }
       emit({ ...commitResult.delta, seq: commitResult.seq });
     }
+    void this.warmBotIfAntigravity(cmd.botId).catch(() => {});
     emit({
       type: "ack",
       requestId: cmd.requestId,
@@ -1819,10 +2017,11 @@ export class DeepBotApp {
     }
     await this.executeLocalCommand(cmd);
   }
-  async executeLocalCommand(cmd: HostMessage, captureOnly = false): Promise<{ seq: number; events: EventPayload[] }> {
+  async executeLocalCommand(cmd: HostMessage, captureOnly = false, guest?: GuestPrincipal): Promise<{ seq: number; events: EventPayload[] }> {
     const captured: EventPayload[] = [];
     const emit = (event: AgentMessage) => {
       if (captureOnly) captured.push(event);
+      if (guest && (event.type === "ack" || event.type === "error")) return;
       this.emitAgentEvent(event);
     };
     if (cmd.type === "sync") {
@@ -1862,14 +2061,22 @@ export class DeepBotApp {
       return { seq: (await this.ledgerSnapshot()).seq, events: captured };
     }
     if (cmd.type === "message.open-file" || cmd.type === "message.reveal-file") {
+      if (guest) throw ownerOnly();
       const message = await this.findMessage(cmd.messageId);
       const l = await this.ledgerSnapshot();
       const bot = message && l.data.bots.find(item => item.threadId === message.threadId);
-      if (!bot) throw new Error("找不到消息所属的 Bot");
+      if (!bot || !message) throw new Error("找不到消息所属的 Bot");
+      if (bot.hidden || (bot.homeHostId && bot.homeHostId !== this.multihost.hostId) ||
+          (bot.placement && bot.placement !== "active") || bot.share?.role === "guest")
+        throw new Error("文件链接所属会话不可用");
+      this.assertBotExecutable(bot);
+      if (message.author.kind !== "bot" || message.author.id !== bot.id) throw new Error("不是该 Bot 的回复");
       if (!isAbsolute(cmd.path)) throw new Error("文件链接须使用绝对路径");
-      const context = { cwd: bot.workspace, roots: this.rootsOf(bot, l), settings: copy(l.data.settings) };
       const action = cmd.type === "message.reveal-file" ? "reveal" : "open";
-      await this.openFile(cmd.requestId, fingerprint([cmd.type, cmd.messageId, cmd.path]), context, cmd.path, action);
+      await this.openFile(cmd.requestId, fingerprint([cmd.type, cmd.messageId, cmd.path]), () => {
+        const path = messageLinkPath(message.text, createHash("sha256").update(cmd.path).digest("hex"));
+        return openLocalMessageFile(path, this.options.openArtifact, action);
+      });
       emit({ type: "ack", requestId: cmd.requestId, seq: l.seq });
       return { seq: l.seq, events: captured };
     }
@@ -1926,19 +2133,22 @@ export class DeepBotApp {
     }
     const digest = fingerprint(cmd);
     if (this.modelQueries.has(cmd.requestId)) throw new Error("requestId 已被其他内容使用");
-    if (cmd.type === "message.send" || cmd.type === "message.send-images") {
-      await this.sendMessageCommand(cmd, digest, emit);
+    if (isChatSend(cmd)) {
+      await this.sendMessageCommand(cmd, digest, emit, guest);
       const seq = (await this.ledgerSnapshot()).seq;
       return { seq, events: captured };
     }
     if (cmd.type === "connector.t3.configure" || cmd.type === "connector.t3.save" || cmd.type === "connector.t3.connect" ||
-        cmd.type === "connector.mcp.save" || cmd.type === "connector.mcp.connect") {
+        cmd.type === "connector.mcp.save" || cmd.type === "connector.mcp.connect" || cmd.type === "connector.delete") {
       // Serialize credential changes while the host continues to handle chat and other commands.
       this.connectorUpdate = this.connectorUpdate.then(async () => {
         if (this.closing) return;
         let result: EventPayload;
         try {
-          if (cmd.type === "connector.t3.configure") await this.configureT3Token(cmd, digest);
+          const pendingDeletion = readPendingConnectorDeletion(this.options.dataDir);
+          if (pendingDeletion) await this.completeConnectorDeletion(pendingDeletion);
+          if (cmd.type === "connector.delete") await this.deleteConnector(cmd, digest);
+          else if (cmd.type === "connector.t3.configure") await this.configureT3Token(cmd, digest);
           else if (cmd.type === "connector.t3.save" || cmd.type === "connector.t3.connect") await this.configureRemoteT3(cmd, digest);
           else await this.mcp.configure(cmd, digest);
           result = { type: "ack", requestId: cmd.requestId };
@@ -2006,7 +2216,8 @@ export class DeepBotApp {
                   migratable: false,
                   ownershipStatus: "active" as const,
                 };
-          const b = this.defaultBot({ ...old, ...cmd.bot, ...ownershipFields }, l);
+          const { share: _shareProjection, ...editable } = cmd.bot;
+          const b = this.defaultBot({ ...old, ...editable, ...ownershipFields }, l);
           // Reject the retired per-Bot provider/model fields at the shared command boundary.
           if ("provider" in cmd.bot || "model" in cmd.bot) throw new Error("请从模型配置中选择 Bot 的模型");
           if ("cwd" in cmd.bot || "enabledExecutors" in cmd.bot) throw new Error("Bot 不再有单一工作目录，请改用关联文件夹");
@@ -2034,6 +2245,18 @@ export class DeepBotApp {
             return path;
           })))];
           mkdirSync(b.workspace, { recursive: true });
+          const wasAntigravity = old ? this.isAntigravityBot(old, l) : false;
+          const nowAntigravity = this.isAntigravityBot(b, l);
+          if (nowAntigravity) {
+            if (!wasAntigravity && cmd.bot.instructions === undefined) {
+              b.instructions = this.agentsFiles.reconcile(b.workspace, b.instructions, true);
+            } else {
+              this.agentsFiles.writeFromBot(b.workspace, b.instructions, true);
+            }
+          }
+          if (old && old.modelConfigId !== b.modelConfigId) {
+            this.agyRuntime.dropBot(b.threadId);
+          }
           await this.putBot(tx, l, b);
           break;
         }
@@ -2052,6 +2275,8 @@ export class DeepBotApp {
             l.effects.some((e) => assignmentIds.has(e.assignmentId))
           )
             throw new Error("Bot 还在回复或有进行中的事项，请先停止后再删除");
+          const deletion = this.multihost.shareDeletionFor(bot);
+          if (deletion) (l.pendingShareDeletions ??= []).push(deletion);
           l.data.bots = l.data.bots.filter((b) => b.id !== bot.id);
           removeBotFromSupervisorLists(l.data.bots, bot.id);
           updateMcpBotAccess(l, bot.id, false);
@@ -2083,6 +2308,8 @@ export class DeepBotApp {
           if (l.data.chatTools) delete l.data.chatTools[bot.threadId];
           delete l.data.errors[bot.threadId];
           if (l.activeSources) delete l.activeSources[bot.threadId];
+          if (l.cliSessions) delete l.cliSessions[bot.threadId];
+          this.agyRuntime.dropBot(bot.threadId);
           changed(l);
           break;
         }
@@ -2100,12 +2327,14 @@ export class DeepBotApp {
         }
         case "attention.reply": {
           const a = l.data.attentions.find((a) => a.id === cmd.attentionId);
+          if (guest && !guest.active()) throw shareUnavailable();
+          if (guest && (!a || !guestMayAnswer(guest, a))) throw ownerOnly();
           if (!a || a.state !== "open") throw new Error("提问已处理或不存在");
           const attBot = l.data.bots.find((b) => b.id === a.botId);
           if (attBot) this.assertBotExecutable(attBot);
           if (typeof cmd.value !== "string" || !cmd.value.trim())
             throw new Error("答复不能为空");
-          await this.answerAttention(l, tx, a, cmd.value, cmd);
+          await this.answerAttention(l, tx, a, cmd.value, cmd, guest);
           break;
         }
         case "work.cancel": {
@@ -2239,12 +2468,21 @@ export class DeepBotApp {
       }
       l.requests[cmd.requestId] = digest;
     }, cmd.type === "bot.delete");
+    if (cmd.type === "bot.delete") await this.multihost.flushShareDeletions().catch(() => {});
     if (cmd.type === "bot.upsert" || cmd.type === "settings.update" || cmd.type.startsWith("model.")) {
       const l = await this.ledgerSnapshot();
-      for (const b of l.data.bots)
+      for (const b of l.data.bots) {
+        if (cmd.type.startsWith("model.") && this.isAntigravityBot(b, l) && this.isBotExecutableQuiet(b)) {
+          await this.reconcileBotAgentsBeforeTurn(b.id);
+        }
         await (
           await this.frontConversation(b.id)
         ).configure(this.frontAgent(b, l), ctx);
+      }
+      this.refreshAgentsFileWatchers(l);
+      if (cmd.type === "bot.upsert") {
+        void this.warmBotIfAntigravity(cmd.bot.id).catch(() => {});
+      }
       if (cmd.type === "settings.update") await this.configureWorkers(l);
     }
     if (cmd.type === "work.cancel" || cmd.type === "attention.reply") {
@@ -2272,6 +2510,13 @@ export class DeepBotApp {
       throw new Error("规矩需要名称、匹配条件和派活对象");
     if (r.match.keywords?.some((k) => typeof k !== "string" || !k.trim()))
       throw new Error("关键词不能为空");
+    // Herdr options belong to Herdr: switching a rule to another executor drops them, as reassigning a work does.
+    if (r.assignee !== "herdr") { delete r.herdrAgent; delete r.herdrModel; }
+    if (r.herdrAgent !== undefined || r.herdrModel !== undefined) {
+      const launch = this.herdrLaunch(r.assignee, r.herdrAgent, r.herdrModel);
+      if (launch.agent) r.herdrAgent = launch.agent; else delete r.herdrAgent;
+      if (launch.model) r.herdrModel = launch.model; else delete r.herdrModel;
+    }
   }
   private saveRule(l: Ledger, rule: RouteRule) {
     const index = l.data.rules.findIndex((r) => r.id === rule.id);
@@ -2450,9 +2695,14 @@ export class DeepBotApp {
     tx: Tx,
     a: Attention,
     value: string,
-    source: Extract<HostMessage, { type: "message.send" | "message.send-images" | "attention.reply" }>,
+    source: Extract<HostMessage, { type: "message.send" | "message.send-images" | "message.send-files" | "attention.reply" }>,
+    guest?: GuestPrincipal,
   ) {
+    if (guest && !guest.active()) throw shareUnavailable();
+    if (guest && !guestMayAnswer(guest, a)) throw ownerOnly();
     const inputId = source.requestId;
+    const answeredVia: AttentionAnswerSource = guest ? { kind: "person", id: `acct:${guest.guestAccountId}` } :
+      source.type === "attention.reply" ? { kind: "card" } : { kind: "chat" };
     if (a.routineDeletion && (source.type !== "attention.reply" || (value !== "删除" && value !== "取消"))) {
       throw new Error("请在例行删除卡片上选择删除或取消");
     }
@@ -2477,20 +2727,22 @@ export class DeepBotApp {
         if (!a.remoteRequest.options.includes(value as "批准" | "拒绝")) throw new Error("T3 Code 未提供该审批选项");
       }
       a.replyPending = true;
-      a.answeredVia = source.type === "attention.reply" ? { kind: "card" } : { kind: "chat" };
-      l.effects.push({ id: inputId, kind: "remote-reply", assignmentId: active.id, text: value, reportId, ...(answers ? { answers } : {}) });
+      a.answeredVia = answeredVia;
+      l.effects.push({ id: inputId, kind: "remote-reply", assignmentId: active.id, text: value, reportId,
+        ...(answers ? { answers } : {}), ...(guest ? { shareGrantId: guest.grantId } : {}) });
       changed(l);
       return;
     }
-    const answeredVia: AttentionAnswerSource = source.type === "attention.reply" ? { kind: "card" } : { kind: "chat" };
     await this.applyLocalAttentionResolution(l, tx, a, value, inputId, approved, answeredVia);
     if (source.type === "attention.reply") {
       addMessage(l, {
         threadId: a.threadId,
-        author: { kind: "person", id: "me" },
+        author: personAuthor(guest),
         kind: "text",
         text: value,
         requestId: `attention-answer:${inputId}`,
+        attentionReplyTo: a.id,
+        ...(guest ? { shareGrantId: guest.grantId } : {}),
         ...(a.workId ? { workId: a.workId } : {}),
       });
     }
@@ -2530,7 +2782,7 @@ export class DeepBotApp {
       if (found) archivedMessages.set(id, found);
       return found;
     };
-    for (const id of uniqueSourceIds) {
+    for (const id of new Set([...uniqueSourceIds, ...(preSnapshot.activeSources?.[preBot.threadId] ?? [])])) {
       const m = await loadMessage(id);
       if (m?.replyTo) await loadMessage(m.replyTo);
     }
@@ -2542,6 +2794,21 @@ export class DeepBotApp {
       if (!a || a.botId !== bot.id || a.threadId !== bot.threadId) {
         throw new Error("提问不属于当前会话或不存在");
       }
+      const resolvedMessages = new Map<string, Message>();
+      for (const m of l.data.messages) if (m.threadId === bot.threadId) resolvedMessages.set(m.id, m);
+      for (const [mid, m] of archivedMessages) if (m.threadId === bot.threadId && !resolvedMessages.has(mid)) resolvedMessages.set(mid, m);
+      const activeIds = l.activeSources?.[bot.threadId] ?? [];
+      const guestSources = [...new Set([...activeIds, ...uniqueSourceIds])].flatMap(id => {
+        const message = resolvedMessages.get(id);
+        return message?.author.kind === "person" && message.author.id !== "me" ? [message] : [];
+      });
+      let guestSource: GuestPrincipal | undefined;
+      for (const message of guestSources) {
+        const principal = this.multihost.principalForGuestMessage(message);
+        if (!guestMayAnswer(principal, a)) throw ownerOnly();
+        guestSource = principal;
+      }
+      if (guestSource && !guestSources.some(message => uniqueSourceIds.includes(message.id))) throw ownerOnly();
       if (a.routineDeletion || a.kind === "approval" || a.remoteRequest?.kind === "approval") {
         throw new Error("权限审批必须由你本人在卡片上操作");
       }
@@ -2586,13 +2853,6 @@ export class DeepBotApp {
         };
       }
 
-      const resolvedMessages = new Map<string, Message>();
-      for (const m of l.data.messages) {
-        if (m.threadId === bot.threadId) resolvedMessages.set(m.id, m);
-      }
-      for (const [mid, m] of archivedMessages) {
-        if (m.threadId === bot.threadId && !resolvedMessages.has(mid)) resolvedMessages.set(mid, m);
-      }
       const sourceMessages = uniqueSourceIds.map(id => resolvedMessages.get(id));
       if (sourceMessages.some((m): m is undefined => !m || m.threadId !== bot.threadId || m.author.kind !== "person")) {
         throw new Error("来源消息必须是当前会话中的用户消息");
@@ -2614,8 +2874,8 @@ export class DeepBotApp {
         other =>
           other.id !== a.id &&
           (other.state === "resolved" || other.replyPending) &&
-          other.answeredVia?.kind === "bot" &&
-          other.answeredVia.messageIds.some(mid => uniqueSourceIds.includes(mid)),
+          (other.answeredVia?.kind === "bot" || other.answeredVia?.kind === "person") &&
+          other.answeredVia.messageIds?.some(mid => uniqueSourceIds.includes(mid)),
       );
       if (duplicateBinding) {
         throw new Error("来源消息已用于答复另一张提问卡，不能重复绑定");
@@ -2631,7 +2891,7 @@ export class DeepBotApp {
           throw new Error("来源消息关联了其他事项，不能用于答复当前提问");
         }
       }
-      const openCards = l.data.attentions.filter(x => x.threadId === bot.threadId && x.state === "open");
+      const openCards = l.data.attentions.filter(x => x.threadId === bot.threadId && x.state === "open" && (!guestSource || guestMayAnswer(guestSource, x)));
       if (openCards.length > 1) {
         const explicitlyTargets = sources.some(m => {
           const quoted = m.replyTo ? resolvedMessages.get(m.replyTo) : undefined;
@@ -2644,6 +2904,8 @@ export class DeepBotApp {
       }
 
       const confirmedAt = Math.max(...sources.map(m => m.createdAt));
+      const answeredVia: AttentionAnswerSource = guestSource ? { kind: "person", id: `acct:${guestSource.guestAccountId}`, messageIds: uniqueSourceIds } :
+        { kind: "bot", messageIds: uniqueSourceIds };
       if (a.remoteRequest?.kind === "question") {
         if (typeof args.answers === "string") throw new Error("请按提问卡的问题编号传入结构化答复");
         const answers = validateT3Answers(a.remoteRequest.questions, args.answers);
@@ -2655,7 +2917,7 @@ export class DeepBotApp {
         const reportId = a.id.slice("report-attention:".length);
         const effectId = `bot-answer:${a.id}`;
         a.replyPending = true;
-        a.answeredVia = { kind: "bot", messageIds: uniqueSourceIds };
+        a.answeredVia = answeredVia;
         if (!l.effects.some(e => e.id === effectId)) {
           l.effects.push({
             id: effectId,
@@ -2664,6 +2926,7 @@ export class DeepBotApp {
             text: displayValue,
             reportId,
             answers,
+            ...(guestSource ? { shareGrantId: guestSource.grantId } : {}),
             botAnswer: {
               attentionId: a.id,
               messageIds: uniqueSourceIds,
@@ -2689,7 +2952,7 @@ export class DeepBotApp {
       const approved =
         /^(同意|批准|确认|继续|允许|yes|approve|approved)$/i.test(chosenValue) ||
         (a.id.startsWith("dispatch:") && chosenValue === a.options[0]);
-      await this.applyLocalAttentionResolution(l, tx, a, chosenValue, `bot-answer:${a.id}`, approved, { kind: "bot", messageIds: uniqueSourceIds });
+      await this.applyLocalAttentionResolution(l, tx, a, chosenValue, `bot-answer:${a.id}`, approved, answeredVia);
       const work = a.workId ? l.data.works.find(w => w.id === a.workId) : undefined;
       const receiptId = `bot-answer-receipt:${a.id}`;
       if (!l.requests[receiptId]) {
@@ -2699,6 +2962,7 @@ export class DeepBotApp {
           kind: "text",
           text: formatBotAnswerReceipt(confirmedAt, chosenValue, args.reply),
           requestId: receiptId,
+          attentionReplyTo: a.id,
           ...(work ? { workId: work.id, workTitle: work.title } : a.workId ? { workId: a.workId } : {}),
         });
         l.requests[receiptId] = "done";
@@ -2713,10 +2977,14 @@ export class DeepBotApp {
       };
     });
   }
-  openAttention(l: Ledger, input: Omit<Attention, "state" | "createdAt">) {
+  openAttention(l: Ledger, input: Omit<Attention, "state" | "createdAt" | "requestedBy" | "requestedByName" | "viewerMayAnswer">) {
     const old = l.data.attentions.find((a) => a.id === input.id);
     if (old) return old;
-    const a: Attention = { ...input, state: "open", createdAt: Date.now() };
+    const work = input.workId ? l.data.works.find(w => w.id === input.workId && w.threadId === input.threadId) : undefined;
+    const requester = input.workId ? { requestedBy: work?.requestedBy ?? "me" as const, ...(work?.requestedByName ? { requestedByName: work.requestedByName } : {}) } :
+      triggerRequester((l.activeSources?.[input.threadId] ?? []).map(id => l.data.messages.find(m => m.id === id && m.threadId === input.threadId)));
+    const attributed = (input.kind === "decision" || input.kind === "approval") && !input.rule && !input.routineDeletion && input.remoteRequest?.kind !== "external";
+    const a: Attention = { ...input, ...(attributed ? requester : {}), state: "open", createdAt: Date.now() };
     l.data.attentions.push(a);
     if (a.workId) {
       const w = l.data.works.find((w) => w.id === a.workId);
@@ -2774,6 +3042,8 @@ export class DeepBotApp {
     const remoteNames = remote.map(c => escape(c.name)).join("|");
     const remoteMention = remoteNames ? new RegExp(`(${verb})(${remoteNames})`, "gi") : undefined;
     const names: [string, RegExp][] = [
+      // First, so "在 Herdr 里开 Codex" names Herdr rather than Codex ACP.
+      ...(l.data.connectors.some(c => c.herdr && c.dispatch) ? [["herdr", /(?:(?:用|交给|派给|换成?|使用|在|到|去)\s*)Herde?r(?![a-z])/i] as [string, RegExp]] : []),
       ...remote.map((c): [string, RegExp] => [c.id, new RegExp(`${verb}${c.id}(?![\\w-])`, "i")]),
       ["t3code", new RegExp(`${verb}(?:T3\\s*Code|T3(?!-remote-))`, "i")],
       ...acp.map((c): [string, RegExp] => [c.id, new RegExp(`${verb}(?:${escape(c.name)}|${escape(c.id.slice(4))})`, "i")]),
@@ -2807,6 +3077,7 @@ export class DeepBotApp {
     requested?: string,
     sources: string[] = [],
     resolvedSources?: ReadonlyMap<string, Message>,
+    herdrAgent?: string,
   ) {
     const baseMessages = sources.length && resolvedSources
       ? sources.map((id) => resolvedSources.get(id)).filter((m): m is Message => !!m)
@@ -2815,22 +3086,29 @@ export class DeepBotApp {
       .filter((m) => m.threadId === bot.threadId && m.author.kind === "person")
       .slice(-6);
     const matchText = `${goal}\n${sourceMessages.map((m) => m.text).join("\n")}`;
-    const { named, refused } = this.mentionedAssignees(
-      l,
-      sourceMessages.map((m) => m.text),
-    );
+    const texts = sourceMessages.map((m) => m.text);
+    const mentioned = this.mentionedAssignees(l, texts);
+    const { refused } = mentioned;
+    let named = mentioned.named;
+    // "使用codex" names Codex ACP and Herdr's codex agent alike. The Bot chose Herdr's; only "ACP" spelled out names the ACP.
+    if (named?.startsWith("acp:") && requested === "herdr" && herdrAgent?.trim()) {
+      const latest = texts.findLast((text) => this.namedAssignee(l, [text]) === named);
+      if (latest && !/ACP/i.test(latest) && this.herdrAgentNamed([latest], herdrAgent.trim())) named = "herdr";
+    }
     // Use the stored order so newer rules take precedence over older matching rules.
     const rule = l.data.rules.findLast(
       (r) =>
         r.botId === bot.id &&
         r.enabled &&
         r.confirmed &&
+        // A rule for an executor that is gone no longer routes anything.
+        this.dispatchers.has(r.assignee) &&
         (!r.match.directory ||
           cwd === resolve(r.match.directory) ||
           cwd.startsWith(resolve(r.match.directory) + "/")) &&
         (!r.match.keywords?.length ||
           r.match.keywords.some((k) =>
-            matchText.toLowerCase().includes(k.toLowerCase()),
+            k.trim() === "*" || matchText.toLowerCase().includes(k.toLowerCase()),
           )) &&
         (!r.match.category ||
           matchText.toLowerCase().includes(r.match.category.toLowerCase()) ||
@@ -2842,7 +3120,36 @@ export class DeepBotApp {
     if (refused.includes(assignee))
       throw new Error(`用户说了不要交给 ${this.assigneeName(l, assignee)}，请换一个派活对象或先问用户`);
     this.requireDispatcher(l, assignee);
-    return { assignee, askFirst: !named && !!rule?.askFirst };
+    const reason = named ? "named" as const : rule ? "rule" as const : requested ? "requested" as const : "default" as const;
+    const ownerTexts = sourceMessages.at(-1)?.author.id === "me"
+      ? sourceMessages.filter(m => m.author.id === "me").map(m => m.text)
+      : [];
+    return { assignee, askFirst: !named && !!rule?.askFirst, reason, ...(rule ? { rule } : {}), texts, ownerTexts };
+  }
+  herdrAgents() {
+    const herdr = this.dispatchers.get("herdr");
+    if (!(herdr instanceof HerdrDispatch)) return [];
+    try { return herdrAgentStatuses(herdr.config()); }
+    catch { return []; }
+  }
+  /** The agent the latest source text asks to launch, including a supplied ID outside the menu. */
+  herdrAgentNamed(texts: string[], expectedId?: string): string | undefined {
+    const agents = this.herdrAgents();
+    const expected = expectedId?.toLowerCase();
+    const candidates = expectedId ? [agents.find(agent => agent.id.toLowerCase() === expected || agent.name.toLowerCase() === expected)
+      ?? { id: expectedId, name: expectedId }] : agents;
+    const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const negation = "(?<!(?:不要|不用|不必|无需|别|勿|不)[使让]?\\s*)";
+    const action = "(?:使用|用|交给|派给|换成?|让|开|启动|试试?|use\\b|launch\\b)";
+    const herdr = "Herde?r(?![\\w.-])";
+    const prefix = `(?:${action}\\s*(?:${herdr}\\s*(?:里的?|中的?|的)?\\s*(?:${action}\\s*)?)?|${herdr}\\s+${action}\\s*)`;
+    const patterns = candidates.map((agent): [string, RegExp] => [agent.id, new RegExp(
+      `${negation}${prefix}[\\x60\\x2a“‘"']*(?:${[agent.name, agent.id].map(escape).join("|")})(?![\\w.-])`, "i")]);
+    for (const text of texts.toReversed()) {
+      const hit = patterns.find(([, pattern]) => pattern.test(text));
+      if (hit) return hit[0];
+    }
+    return undefined;
   }
   /** "self", or a connector that takes work and is reachable now. */
   requireDispatcher(l: Ledger, assignee: string) {
@@ -2881,6 +3188,27 @@ export class DeepBotApp {
     }
     return { assignee, selection: { instanceId, model, ...(options.length ? { options } : {}) } };
   }
+  /**
+   * Which agent and model a Herdr work launches: what the Bot passed, else the agent the user named, else the matching
+   * rule's defaults (its model only with its own agent), else the agent's configured default. Absent: nothing to store.
+   */
+  private resolveHerdrLaunch(route: { rule?: RouteRule; texts: string[]; ownerTexts: string[] }, agent?: string, model?: string) {
+    const rule = route.rule?.assignee === "herdr" ? route.rule : undefined;
+    const chosenAgent = agent?.trim() || this.herdrAgentNamed(route.texts) || rule?.herdrAgent;
+    const ruleModel = rule?.herdrModel && (rule.herdrAgent ? chosenAgent === rule.herdrAgent : !chosenAgent) ? rule.herdrModel : undefined;
+    const chosenModel = model?.trim() || ruleModel;
+    if (!chosenAgent && !chosenModel) return undefined;
+    return this.herdrLaunch("herdr", chosenAgent, chosenModel, route.ownerTexts, rule?.herdrAgent);
+  }
+  /** Validate launch parameters at creation. Availability is decided when Herdr actually tries to launch. */
+  private herdrLaunch(assignee: string, agent?: string, model?: string, ownerTexts?: string[], ruleAgent?: string) {
+    const connector = this.dispatchers.get(assignee);
+    if (!(connector instanceof HerdrDispatch)) throw new Error("herdrAgent 和 herdrModel 只对 Herdr 生效，派活对象须为 herdr");
+    const launch = resolveHerdrSelection(connector.config(), agent, model, true);
+    if (agent && launch.unlisted && ownerTexts && launch.profile.id !== ruleAgent && !this.herdrAgentNamed(ownerTexts, launch.profile.id))
+      throw new Error(`请使用 Herdr 公布的智能体，或由用户明确点名要尝试的 ${launch.profile.id}`);
+    return { assignee, ...(agent?.trim() ? { agent: launch.profile.id } : {}), ...(model?.trim() && launch.model ? { model: launch.model } : {}) };
+  }
   async createWork(
     botId: string,
     input: {
@@ -2892,6 +3220,8 @@ export class DeepBotApp {
       t3RequireApproval?: boolean;
       t3ProjectId?: string;
       t3ModelSelection?: T3ModelSelection;
+      herdrAgent?: string;
+      herdrModel?: string;
       /** A folder of the Bot the work is about; absent: the Bot's workspace (a child work: its parent's folder). */
       folder?: string;
       parentWorkId?: string;
@@ -2957,19 +3287,27 @@ export class DeepBotApp {
         throw new Error("来源消息必须属于当前 Bot 的单聊");
       const sourceMessageIds = [...new Set(rawSourceIds)].filter((id) => resolvedSources.has(id));
       const context = input.context?.trim() || undefined;
+      const herdrRequested = !!(input.herdrAgent?.trim() || input.herdrModel?.trim());
       const route = this.route(
         l,
         bot,
         input.goal,
         cwd,
-        input.assignee,
+        // Herdr options alone say where the work goes.
+        input.assignee ?? (herdrRequested ? "herdr" : undefined),
         sourceMessageIds,
         resolvedSources,
+        input.herdrAgent,
       );
       if (input.t3ProjectId !== undefined && route.assignee !== input.assignee)
         throw new Error("实际派活对象与项目所属执行器不同，请重新确认派活对象及项目");
       if (input.t3ModelSelection !== undefined && input.assignee !== undefined && route.assignee !== input.assignee)
         throw new Error("实际派活对象与指定 T3 模型所属执行器不同，请重新确认派活对象");
+      if (herdrRequested && route.assignee !== "herdr") {
+        const why = route.reason === "named" ? "用户原话点名了它" : route.reason === "rule" ? `规矩「${route.rule!.name}」` : "你指定了它";
+        throw new Error(`本次事项实际派给 ${this.assigneeName(l, route.assignee)}（${why}），herdrAgent 和 herdrModel 只对 Herdr 生效。用户要用 Herdr 时，请告诉用户这个冲突并先问清楚，不要改用 herdr_agent_start 代替事项`);
+      }
+      const herdrLaunch = route.assignee === "herdr" ? this.resolveHerdrLaunch(route, input.herdrAgent, input.herdrModel) : undefined;
       const w: Work = {
         id,
         ownerBotId: bot.id,
@@ -2988,9 +3326,13 @@ export class DeepBotApp {
         updatedAt: Date.now(),
         reviewAttempts: 0,
         sourceMessageIds,
+        ...(requestedSources.length || active.length ? { attachmentMessageIds: requestedSources.length ? [...new Set(requestedSources)] : [...active] } : {}),
+        ...(parent ? { requestedBy: parent.requestedBy ?? "me", ...(parent.requestedByName ? { requestedByName: parent.requestedByName } : {}) } :
+          triggerRequester(active.map(id => resolvedSources.get(id)))),
         ...(input.t3RequireApproval ? { t3RequireApproval: true } : {}),
         ...(input.t3ProjectId !== undefined ? { t3Project: this.t3Project(route.assignee, input.t3ProjectId) } : {}),
         ...(input.t3ModelSelection !== undefined ? { t3Model: this.t3Model(route.assignee, input.t3ModelSelection) } : {}),
+        ...(herdrLaunch ? { herdrLaunch } : {}),
         ...(context ? { context } : {}),
         ...(input.parentWorkId ? { parentWorkId: input.parentWorkId } : {}),
       };
@@ -3098,6 +3440,7 @@ export class DeepBotApp {
     const old = l.data.assignments.filter((a) => a.workId === w.id);
     const id = `assignment:${key}`;
     if (l.data.assignments.some((a) => a.id === id)) return;
+    if (!this.dispatchers.has(assignee)) throw new Error("派活对象已移除，请重新选择");
     const lastBrief = old.at(-1)?.brief;
     const reopenGoal = options?.kind === "reopen"
       ? options.goal.trim()
@@ -3144,6 +3487,8 @@ export class DeepBotApp {
       ...(w.t3RequireApproval ? { t3RequireApproval: true } : {}),
       ...(w.t3Project?.assignee === assignee ? { t3ProjectId: w.t3Project.id } : {}),
       ...(w.t3Model?.assignee === assignee ? { t3ModelSelection: copy(w.t3Model.selection) } : {}),
+      ...(w.herdrLaunch?.assignee === assignee && w.herdrLaunch.agent ? { herdrAgent: w.herdrLaunch.agent } : {}),
+      ...(w.herdrLaunch?.assignee === assignee && w.herdrLaunch.model ? { herdrModel: w.herdrLaunch.model } : {}),
       connectedFolders: copy(l.data.settings.connectedFolders),
       context: reopenGoal !== undefined ? "" : (explicitContext ?? ""),
       dispatch,
@@ -3302,15 +3647,16 @@ export class DeepBotApp {
       const file = await previewArtifactFile(context, artifact.path);
       emit({ type: "artifact.previewed", requestId: cmd.requestId, file, seq: l.seq });
     } else {
-      await this.openFile(cmd.requestId, fingerprint([cmd.type, artifact.id]), context, artifact.path);
+      const path = artifact.path;
+      await this.openFile(cmd.requestId, fingerprint([cmd.type, artifact.id]), () => openArtifactFile(context, path, this.options.openArtifact));
     }
     emit({ type: "ack", requestId: cmd.requestId, seq: l.seq });
   }
-  private async openFile(requestId: string, key: string, context: ArtifactFileContext, path: string, action: "open" | "reveal" = "open") {
+  private async openFile(requestId: string, key: string, open: () => Promise<void>) {
     let request = this.fileOpens.get(requestId);
     if (request && request.key !== key) throw new Error("requestId 已被其他内容使用");
     if (!request) {
-      request = { key, opened: openArtifactFile(context, path, this.options.openArtifact, action) };
+      request = { key, opened: open() };
       this.fileOpens.set(requestId, request);
     }
     try {
@@ -3587,6 +3933,10 @@ export class DeepBotApp {
       details: unknown;
     }[] = [];
     for (const a of assignments) {
+      if (a.sessionRef?.conversationId?.startsWith("agy:")) {
+        logs.push(...this.agyRuntime.workerExecutionLog(a.id, before));
+        continue;
+      }
       const c = await this.harness.conversation(
         Number(a.sessionRef!.conversationId) as ConversationId,
         ctx,
@@ -3804,9 +4154,30 @@ export class DeepBotApp {
           (message?.images ?? []).map(image => readChatImage(this.options.dataDir, image).catch(() => null)),
         ),
       );
+      const isAgyBot = this.isAntigravityBot(bot, l);
       const interrupted =
         input.id.startsWith("batch:") &&
-        (await this.interruptAnswer(Number(thread.conversationId) as ConversationId));
+        (isAgyBot
+          ? await this.agyRuntime.interruptFrontAnswer(thread.id)
+          : await this.interruptAnswer(Number(thread.conversationId) as ConversationId));
+      if (isAgyBot) {
+        await this.reconcileBotAgentsBeforeTurn(bot.id);
+      }
+      let agyDispatch:
+        | {
+            botId: string;
+            threadId: string;
+            conversationId: string;
+            workspace: string;
+            additionalDirectories: string[];
+            modelId: string;
+            requestId: string;
+            userMessageIds: string[];
+            dynamicState: string;
+            turnText: string;
+            images: { data: string; mimeType: string }[];
+          }
+        | undefined;
       let tickDeltaCandidateSeq: number | undefined;
       let tickCommit:
         | {
@@ -3845,7 +4216,8 @@ export class DeepBotApp {
               updatedAt: new Date(w.updatedAt).toISOString(),
             }));
           const openAttentions = l.data.attentions
-            .filter((a) => a.threadId === thread.id && a.state === "open")
+            .filter((a) => a.threadId === thread.id && a.state === "open" && resolvedMessages.every(m =>
+              m?.author.kind !== "person" || m.author.id === "me" || guestMayAnswer(this.multihost.principalForGuestMessage(m), a)))
             .map((a) => {
               const kind = a.remoteRequest?.kind ?? a.kind;
               const canBotAnswer = a.kind === "decision" && (!a.remoteRequest || a.remoteRequest.kind === "question");
@@ -3873,24 +4245,50 @@ export class DeepBotApp {
             });
           const text = `${interrupted ? "（你上一轮的回答被这批新消息打断，没有发给用户。把此前未答复的用户消息和本批放在一起理解：后一句可能取消、修正或补充前一句，也可能是另一件事，各自处理。）\n" : ""}当前时间：${new Date().toISOString()}\n本批事件：\n${currentInput.text}\n\n当前事项看板：${JSON.stringify(board)}${openAttentions.length ? `\n待答复提问：${JSON.stringify(openAttentions)}` : ""}${recentEnded.length ? `\n近期已结束事项：${JSON.stringify(recentEnded)}` : ""}`;
           const messageIds = [...currentInput.messageIds];
-          await c.submit(tx, {
-            type: "input",
-            requestId: input.id,
-            whenBusy: input.id.startsWith("batch:") ? "steer" : "followUp",
-            entry: {
-              kind: "im.batch",
-              data: { messageIds, requestId: input.id },
-            },
-            content: images.length ? [
-              { type: "text", text },
-              ...images.map(image => image ?? { type: "text" as const, text: "此处的图片附件无法从本机读取。" }),
-            ] : text,
-          });
+          const currentBot = l.data.bots.find((x) => x.id === bot.id) ?? bot;
+          const agyModelConfig = l.data.modelConfigs.find((c) => c.id === currentBot.modelConfigId && c.api === "antigravity-cli");
+          if (agyModelConfig) {
+            agyDispatch = {
+              botId: currentBot.id,
+              threadId: thread.id,
+              conversationId: thread.conversationId,
+              workspace: currentBot.workspace,
+              additionalDirectories: [
+                ...new Set([
+                  this.sharedFolder(),
+                  ...currentBot.folders,
+                  ...l.data.settings.connectedFolders,
+                ]),
+              ],
+              modelId: agyModelConfig.model || "default",
+              requestId: input.id,
+              userMessageIds: messageIds,
+              dynamicState: renderFrontDynamicState(this, l, currentBot),
+              turnText: text,
+              images: images
+                .filter((img): img is NonNullable<typeof img> => img !== null)
+                .map((img) => ({ data: img.data, mimeType: img.mimeType })),
+            };
+          } else {
+            await c.submit(tx, {
+              type: "input",
+              requestId: input.id,
+              whenBusy: input.id.startsWith("batch:") ? "steer" : "followUp",
+              entry: {
+                kind: "im.batch",
+                data: { messageIds, requestId: input.id },
+              },
+              content: images.length ? [
+                { type: "text", text },
+                ...images.map(image => image ?? { type: "text" as const, text: "此处的图片附件无法从本机读取。" }),
+              ] : text,
+            });
+          }
           l.inbox.splice(inboxIdx, 1);
           if (messageIds.length) {
             if (!l.activeSources) l.activeSources = {};
             l.activeSources[thread.id] = messageIds;
-          }
+          } else if (l.activeSources) delete l.activeSources[thread.id];
           const seqBefore = l.seq;
           const prevTyping = Boolean(l.data.typing[thread.id]);
           const prevAct = l.data.chatActivity?.[thread.id];
@@ -3932,6 +4330,9 @@ export class DeepBotApp {
         }
         if (tickCommit.delta) {
           this.emitAgentEvent({ ...tickCommit.delta, seq: tickCommit.seq });
+        }
+        if (agyDispatch) {
+          this.agyRuntime.enqueueFrontTurn(agyDispatch);
         }
       }
     }
@@ -4025,7 +4426,8 @@ export class DeepBotApp {
       await discard();
       return true;
     }
-    const dispatcher = this.dispatchers.get(a.assignee)!;
+    const dispatcher = this.dispatchers.get(a.assignee);
+    if (!dispatcher && effect.kind !== "cancel") { await discard(); return true; }
     if (!a.sessionRef && effect.kind !== "cancel") return false;
     if (effect.kind === "remote-reply") {
       const reportId = effect.reportId!;
@@ -4053,11 +4455,28 @@ export class DeepBotApp {
         await discard();
         return true;
       }
-      const result = await dispatcher.respondRequest?.(a.sessionRef!, reportId, {
+      if (effect.shareGrantId) {
+        const authorization = this.multihost.pendingGuestApproval(effect.shareGrantId, attention);
+        if (authorization === "pending-directory") return false;
+        if (authorization === "revoked") {
+          await this.mutateState(state => {
+            state.effects = state.effects.filter(entry => entry.id !== effect.id);
+            const card = state.data.attentions.find(entry => entry.id === attention.id);
+            if (card?.state === "open" && card.replyPending) {
+              delete card.replyPending;
+              delete card.answeredVia;
+              changed(state);
+            }
+          });
+          return true;
+        }
+      }
+      const result = await dispatcher?.respondRequest?.(a.sessionRef!, reportId, {
         inputId: effect.id, value: effect.text, ...(effect.answers ? { answers: effect.answers } : {}),
       })
         ?? { error: "派活对象已不支持此类答复" };
-      await this.mutateState(l => {
+      const applied = await this.mutateState(l => {
+        if (!l.effects.some(entry => entry.id === effect.id)) return false;
         l.effects = l.effects.filter(entry => entry.id !== effect.id);
         if ("value" in result) {
           this.resolveRemoteAttention(l, a.id, reportId, result.value, result.resolvedBy === "t3" ? { kind: "t3" } : undefined);
@@ -4075,6 +4494,7 @@ export class DeepBotApp {
                 kind: "text",
                 text,
                 requestId: receiptId,
+                attentionReplyTo: current.id,
                 ...(work ? { workId: work.id, workTitle: work.title } : current.workId ? { workId: current.workId } : {}),
               });
               l.requests[receiptId] = "done";
@@ -4094,13 +4514,15 @@ export class DeepBotApp {
               kind: "text",
               text: `未能代为提交提问答复：${result.error}。请在原聊天提问卡上选择。`,
               requestId: `bot-answer-error:${effect.id}:${Date.now()}`,
+              attentionReplyTo: attention.id,
               ...(work ? { workId: work.id, workTitle: work.title } : attention.workId ? { workId: attention.workId } : {}),
             });
           }
           changed(l);
         }
+        return true;
       });
-      if ("error" in result) this.emitAgentEvent({ type: "error", requestId: effect.id, message: result.error, seq: (await this.ledgerSnapshot()).seq });
+      if (applied && "error" in result) this.emitAgentEvent({ type: "error", requestId: effect.id, message: result.error, seq: (await this.ledgerSnapshot()).seq });
       return true;
     }
     if (effect.kind === "cancel") {
@@ -4122,17 +4544,29 @@ export class DeepBotApp {
         await this.harness.waitForTask(taskId, tracking);
       }
     } else if (effect.kind === "permission")
-      await dispatcher.respondPermission?.(
+      await dispatcher?.respondPermission?.(
         a.sessionRef!,
         effect.reportId!,
         effect.approved!,
       );
-    else
-      await dispatcher.send(a.sessionRef!, {
+    else {
+      const work = l.data.works.find(w => w.id === a.workId);
+      const paths = work && dispatcher ? await this.dispatchFilePaths(work, dispatcher, effect.attachmentMessageIds) : [];
+      if (paths.length) {
+        const fresh = await this.ledgerSnapshot();
+        const current = fresh.data.assignments.find(assignment => assignment.id === a.id);
+        if (!current || !isCurrentAssignment(fresh, current)) {
+          await discard();
+          return true;
+        }
+      }
+      await dispatcher?.send(a.sessionRef!, {
         inputId: effect.id,
-        text: effect.text,
+        text: formatDispatchFiles(effect.text, paths),
       });
+    }
     await this.mutateState((l) => {
+      if (!l.effects.some(e => e.id === effect.id)) return;
       const previousError = l.effects.find((e) => e.id === effect.id)?.lastError;
       l.effects = l.effects.filter(e => e.id !== effect.id &&
         !(effect.kind === "cancel" && e.kind === "cancel" && e.assignmentId === effect.assignmentId));
@@ -4202,6 +4636,8 @@ export class DeepBotApp {
   async projectForeground() {
     const l = await this.ledgerSnapshot();
     for (const t of l.data.threads) {
+      const botForThread = l.data.bots.find((b) => b.threadId === t.id);
+      if (botForThread && this.isAntigravityBot(botForThread, l)) continue;
       const cid = Number(t.conversationId) as ConversationId;
       const conv = await this.harness.conversation(cid, ctx);
       if (!conv) continue;
@@ -4373,6 +4809,8 @@ export class DeepBotApp {
     this.closing = true;
     this.stopPump();
     this.pumpWatch?.detach();
+    this.agentsFiles.close();
+    this.agyRuntime.close();
     this.multihost?.close();
     this.connectorShutdown.abort();
     await this.pumpRun?.catch(() => {});
@@ -4382,6 +4820,7 @@ export class DeepBotApp {
     await this.harness.close(ctx);
     for (const c of this.connectors) await c.close?.();
     await this.mcp.close();
+    await this.bridgeMcp.close();
   }
   private createMultihostBridge(): AppMultihostBridge {
     return {
@@ -4447,14 +4886,40 @@ export class DeepBotApp {
         });
       },
       executeLocalCommand: (cmd) => this.executeLocalCommand(cmd, true),
+      localExecutorEnvironment: () => this.localExecutorEnvironment(),
+      executeGuestCommand: (cmd, principal) => this.executeLocalCommand({ ...cmd,
+        requestId: `share:${principal.grantId}:${createHash("sha256").update(cmd.requestId).digest("hex")}`,
+      }, true, principal),
+      syncLocalShareCounts: counts => this.mutateState(l => {
+        for (const bot of l.data.bots) {
+          const guests = counts.get(bot.id) ?? 0;
+          if (guests) {
+            if (bot.share?.role === "owner" && bot.share.guests === guests) continue;
+            bot.share = { role: "owner", guests };
+          } else {
+            if (!bot.share) continue;
+            delete bot.share;
+          }
+          changed(l);
+        }
+      }),
+      pendingShareDeletions: async () => (await this.ledgerSnapshot()).pendingShareDeletions ?? [],
+      completeShareDeletion: deletion => this.mutateState(l => {
+        l.pendingShareDeletions = l.pendingShareDeletions?.filter(entry => entry.botId !== deletion.botId || entry.ownerEpoch !== deletion.ownerEpoch ||
+          entry.accountId !== deletion.accountId || entry.coordinatorUrl !== deletion.coordinatorUrl) ?? [];
+      }),
       readPanelState: async () => (await this.ledgerSnapshot()).data,
-      readPanelReports: async owners => (await this.detailReports(owners)).map(r => r.text),
+      readPanelReports: owners => this.detailReports(owners),
       readLocalThreadHistory: (threadId, beforeMessageId, limit) =>
         this.readThreadHistory(threadId, beforeMessageId, limit),
-      readLocalPeerHistory: (threadId, beforeMessageId, limit, authorize) =>
-        this.readPeerThreadHistory(threadId, beforeMessageId, limit, authorize),
-      openPreview: (ref, active, options) => openPreviewSource({ ref, active, local: options?.local === true, hostId: this.multihost.hostId, dataDir: this.options.dataDir, images: this.imageProcessor,
-        ledger: () => this.ledgerSnapshot(), message: (id, thread) => this.findMessage(id, thread),
+      readLocalPeerHistory: (threadId, beforeMessageId, limit, authorize, guest) =>
+        this.readPeerThreadHistory(threadId, beforeMessageId, limit, authorize, guest),
+      openPreview: (ref, active, options) => openPreviewSource({ ref, active, local: options?.local === true && !options.guest, hostId: this.multihost.hostId, dataDir: this.options.dataDir, images: this.imageProcessor,
+        ledger: () => this.ledgerSnapshot(), message: async (id, thread) => {
+          const message = await this.findMessage(id, thread);
+          if (message && options?.guest && !guestCanReadAttachment(options.guest, message, (await this.ledgerSnapshot()).data.attentions)) return undefined;
+          return message;
+        },
         roots: (bot, l) => this.rootsOf(bot, l), assertOwner: bot => this.multihost.assertBotExecutable(bot) }),
       readLocalArtifactPreview: async (artifactId) => {
         const l = await this.ledgerSnapshot();
@@ -4464,9 +4929,10 @@ export class DeepBotApp {
         const file = await previewArtifactFile(this.artifactContext(l, work), artifact.path);
         return { file, seq: l.seq };
       },
-      readLocalMessageImage: async (messageId, imageId) => {
-        const message = await this.findMessage(messageId);
+      readLocalMessageImage: async (messageId, imageId, guest) => {
+        const message = await this.findMessage(messageId, guest ? `dm:${guest.botId}` : undefined);
         const { data } = await this.ledgerSnapshot();
+        if (guest && (!message || !guestCanReadAttachment(guest, message, data.attentions))) throw ownerOnly();
         const owner = data.bots.find(b => b.threadId === message?.threadId);
         if (!owner || (owner.homeHostId && owner.homeHostId !== this.multihost.hostId)) throw new Error("图片所属会话不可用");
         this.multihost.assertBotExecutable(owner);
@@ -4606,7 +5072,7 @@ export class DeepBotApp {
     const workers: Record<string, { oldConversationId: string; entries: SerializedConversationEntry[] }> = {};
     for (const a of assignments) {
       const oldCid = a.sessionRef?.conversationId;
-      if (a.assignee === "self" && oldCid && !(oldCid in workers)) {
+      if (a.assignee === "self" && oldCid && !oldCid.startsWith("agy:") && !(oldCid in workers)) {
         workers[oldCid] = {
           oldConversationId: oldCid,
           entries: await this.serializeConversationEntries(Number(oldCid) as ConversationId),
@@ -5169,7 +5635,7 @@ export class DeepBotApp {
   }
   private async recoverSelfCancellations() {
     const l = await this.ledgerSnapshot();
-    const owners = new Map(l.data.assignments.flatMap(a => a.assignee === "self" && a.sessionRef?.conversationId
+    const owners = new Map(l.data.assignments.flatMap(a => a.assignee === "self" && a.sessionRef?.conversationId && !a.sessionRef.conversationId.startsWith("agy:")
       ? [[Number(a.sessionRef.conversationId), a] as const] : []));
     const { tasks, submissions } = await this.harness.inspect(ctx);
     const needsRecovery = new Set([...tasks.map(t => Number(t.record.conversationId)), ...submissions.map(s => Number(s.conversationId))]
@@ -5199,7 +5665,7 @@ export class DeepBotApp {
   /** Applies the current executor settings to self's unfinished conversations; they take effect from the next request. */
   async configureWorkers(l: Ledger) {
     for (const a of l.data.assignments) {
-      if (a.assignee !== "self" || a.state === "ended" || !a.sessionRef?.conversationId) continue;
+      if (a.assignee !== "self" || a.state === "ended" || !a.sessionRef?.conversationId || a.sessionRef.conversationId.startsWith("agy:")) continue;
       const c = await this.harness.conversation(Number(a.sessionRef.conversationId) as ConversationId, ctx);
       await c?.configure(await this.workerAgent(a.brief, l.data.settings.executor), ctx);
     }
@@ -5245,6 +5711,458 @@ export class DeepBotApp {
       maxTurns: null,
       // Connector tools only through code mode; dispatch tools are never among them.
       extensions: [this.worker, this.codingTools, this.connectorTools, this.codemode],
+    };
+  }
+  activeCliRequestId(conversationId: string): string | undefined {
+    return this.agyRuntime.activeRequestId(conversationId);
+  }
+  isAntigravityBot(bot: Pick<Bot, "modelConfigId">, l: Readonly<Ledger>): boolean {
+    return l.data.modelConfigs.some(c => c.id === bot.modelConfigId && c.api === "antigravity-cli");
+  }
+  antigravityModelForBrief(brief: Readonly<Brief>, l: Readonly<Ledger>): string | undefined {
+    const cfg = brief.modelConfigId ? l.data.modelConfigs.find(c => c.id === brief.modelConfigId) : undefined;
+    if (cfg) return cfg.api === "antigravity-cli" ? (cfg.model || "default") : undefined;
+    return brief.provider === "antigravity" ? (brief.model || "default") : undefined;
+  }
+  private async reconcileAllBotsAgentsOnBoot(): Promise<void> {
+    await this.mutateState((l) => {
+      let dirty = false;
+      for (const b of l.data.bots) {
+        if (!this.isBotExecutableQuiet(b) || !this.isAntigravityBot(b, l)) continue;
+        const nextInstructions = this.agentsFiles.reconcile(
+          b.workspace,
+          b.instructions,
+          true,
+        );
+        if (nextInstructions !== b.instructions) {
+          b.instructions = nextInstructions;
+          dirty = true;
+        }
+      }
+      if (dirty) changed(l);
+    });
+  }
+  private async reconcileBotAgentsBeforeTurn(botId: string): Promise<void> {
+    await this.mutateState((l) => {
+      const b = l.data.bots.find(item => item.id === botId);
+      if (!b || !this.isBotExecutableQuiet(b) || !this.isAntigravityBot(b, l)) return;
+      const nextInstructions = this.agentsFiles.reconcile(
+        b.workspace,
+        b.instructions,
+        true,
+      );
+      if (nextInstructions !== b.instructions) {
+        b.instructions = nextInstructions;
+        changed(l);
+      }
+    });
+  }
+  private refreshAgentsFileWatchers(l: Readonly<Ledger>): void {
+    const targets = l.data.bots
+      .filter(b => this.isBotExecutableQuiet(b))
+      .map(b => ({
+        workspace: b.workspace,
+        watch: this.isAntigravityBot(b, l),
+      }));
+    this.agentsFiles.syncWatchers(targets, (workspace, content) => {
+      if (this.closing) return;
+      void (async () => {
+        const updatedBotId = await this.mutateState((draft) => {
+          const targetBot = draft.data.bots.find(b => b.workspace === workspace);
+          if (
+            !targetBot ||
+            !this.isBotExecutableQuiet(targetBot) ||
+            !this.isAntigravityBot(targetBot, draft) ||
+            targetBot.instructions === content
+          ) {
+            return undefined;
+          }
+          targetBot.instructions = content;
+          changed(draft);
+          return targetBot.id;
+        });
+        if (!updatedBotId || this.closing) return;
+      })().catch(() => {});
+    });
+  }
+  private async warmBotIfAntigravity(botId: string): Promise<void> {
+    if (this.closing) return;
+    const l = await this.ledgerSnapshot();
+    const b = l.data.bots.find(item => item.id === botId);
+    if (!b || !this.isBotExecutableQuiet(b)) return;
+    const cfg = l.data.modelConfigs.find(c => c.id === b.modelConfigId && c.api === "antigravity-cli");
+    if (!cfg) return;
+    const thread = l.data.threads.find(t => t.id === b.threadId);
+    if (!thread) return;
+    await this.reconcileBotAgentsBeforeTurn(b.id);
+    this.agyRuntime.warmFront({
+      botId: b.id,
+      threadId: thread.id,
+      conversationId: thread.conversationId,
+      workspace: b.workspace,
+      additionalDirectories: [
+        ...new Set([this.sharedFolder(), ...b.folders, ...l.data.settings.connectedFolders]),
+      ],
+      modelId: cfg.model || "default",
+    });
+  }
+  private connectorBridgeTools(conversationId: string): BridgeToolDefinition[] {
+    return [
+      {
+        name: "connector_list",
+        description: "列出当前 Bot 可调用的外部连接器工具（含 T3 Code 查询工具、Herdr 工具及已授权的 MCP 服务工具）",
+        inputSchema: { type: "object", properties: {} },
+        execute: async () => {
+          const l = await this.ledgerSnapshot();
+          const shared: { connectorId: string; name: string; tools: { name: string; description: string }[] }[] = [];
+          for (const connector of this.connectors) {
+            if (!connector.tools) continue;
+            const tools = await connector.tools().catch(() => []);
+            const status = await connector.status().catch(() => undefined);
+            if (!tools.length) continue;
+            shared.push({
+              connectorId: connector.id,
+              name: status?.name ?? connector.id,
+              tools: tools.map(t => ({ name: t.name, description: t.description })),
+            });
+          }
+          const managed = await this.mcp.listAllowedCatalog(l, conversationId);
+          return { text: JSON.stringify([...shared, ...managed]) };
+        },
+      },
+      {
+        name: "connector_call",
+        description: "调用指定的外部连接器查询或操作工具（先用 connector_list 查看可用的 connectorId 与 tool 名）",
+        inputSchema: {
+          type: "object",
+          properties: {
+            connectorId: { type: "string", description: "连接器 ID，例如 t3code、herdr 或已授权的 MCP ID" },
+            tool: { type: "string", description: "连接器内的原始工具名" },
+            arguments: { type: "object", description: "传给该工具的参数对象" },
+          },
+          required: ["connectorId", "tool"],
+        },
+        execute: async (rawArgs) => {
+          const connectorId = typeof rawArgs.connectorId === "string" ? rawArgs.connectorId.trim() : "";
+          const toolName = typeof rawArgs.tool === "string" ? rawArgs.tool.trim() : "";
+          const callArgs = isRecord(rawArgs.arguments) ? rawArgs.arguments : {};
+          if (!connectorId || !toolName) throw new Error("connectorId 与 tool 不能为空");
+          const shared = this.connectors.find(c => c.id === connectorId && c.callTool);
+          if (shared?.callTool) {
+            const val = await shared.callTool(toolName, callArgs, this.connectorShutdown.signal);
+            return { text: typeof val === "string" ? val : JSON.stringify(val ?? null) };
+          }
+          const l = await this.ledgerSnapshot();
+          const val = await this.mcp.callAllowedTool(
+            l,
+            conversationId,
+            connectorId,
+            toolName,
+            callArgs,
+            this.connectorShutdown.signal,
+          );
+          return { text: typeof val === "string" ? val : JSON.stringify(val ?? null) };
+        },
+      },
+    ];
+  }
+  private createAgyHost(): AgyRuntimeHost {
+    return {
+      dataDir: this.options.dataDir,
+      bridgeMcp: this.bridgeMcp,
+      env: () => this.options.modelSettings?.runtimeEnv() ?? process.env,
+      tmpFolder: () => this.tmpFolder(),
+      workingContext: (conversationId) => this.workingContext(conversationId),
+      findMessage: (messageId, threadId) => this.findMessage(messageId, threadId),
+      frontToolsFor: (conversationId, getTaskId) => [
+        ...this.frontBridge.map(factory => factory(conversationId, getTaskId, this.connectorShutdown.signal)),
+        ...this.workingBridge.map(factory => factory(conversationId, getTaskId, this.connectorShutdown.signal)),
+        ...this.connectorBridgeTools(conversationId),
+      ],
+      workerToolsFor: (conversationId, getTaskId) => [
+        ...this.workerBridge.map(factory => factory(conversationId, getTaskId, this.connectorShutdown.signal)),
+        ...this.connectorBridgeTools(conversationId),
+      ],
+      frontSystemContract: async (botId) => {
+        const l = await this.ledgerSnapshot();
+        const b = l.data.bots.find(item => item.id === botId);
+        const name = b?.name ?? botId;
+        const workspace = b?.workspace ?? "";
+        return [
+          "[DeepBot 对话层系统契约]",
+          FRONT_INSTRUCTIONS,
+          CHAT_FILE_INSTRUCTIONS,
+          `你的名字是${name}。你的专属文件夹 workspace：${workspace}（目录内的 AGENTS.md 为你的人设与工作要求，由你自动加载）；公共文件夹：${this.sharedFolder()}。`,
+          "工具调用约定：你仅通过已挂载的 deepbot MCP 服务与 DeepBot 前端交互（如 say、pass、react、work_start、work_detail、work_log、work_send、work_cancel、work_reassign、work_review、ask、question_answer、route_propose、memory_set、memory_forget、folder_remember、folder_forget、routine_list、routine_delete、routine_set、history_search、current_time、read_file、list_files、web_read）。外部连接器工具通过 deepbot MCP 的 connector_list 和 connector_call 调用。前台严禁直接修改业务项目文件或执行耗时命令，长任务必须调用 work_start(assignee: \"self\") 派给你的后台分身执行。面向用户用事项标题，不要展示 workId、assignmentId、requestId 或内部工具编号。",
+        ].join("\n");
+      },
+      workerSystemContract: (brief) => [
+        "[DeepBot 后台分身 self 系统契约]",
+        WORKER_INSTRUCTIONS,
+        `当前事项目录：${brief.cwd}。请使用你自身的文件读写和命令执行工具直接完成任务，并通过 deepbot MCP 服务调用 report_progress（更新事项进度）、report_question + pass_wait（遇阻向负责人提问并暂停等待）、record_artifact（登记真实生成的文件路径或文字产物），以及 connector_list / connector_call（调用外部连接器工具）。`,
+        `权限边界：允许写文件=${brief.permissions.files}，允许联网浏览=${brief.permissions.browser}，发布前需确认=${brief.permissions.confirmPublish}，允许删除文件=${brief.permissions.deleteFiles}。`,
+      ].join("\n"),
+      getFrontSessionState: async (threadId) => {
+        const l = await this.ledgerSnapshot();
+        const saved = l.cliSessions?.[threadId];
+        const recent = l.data.messages
+          .filter(m => m.threadId === threadId && m.kind === "text")
+          .slice(-8)
+          .map(m => `${m.author.kind === "person" ? "用户" : "Bot"}：${m.text.slice(0, 400)}`)
+          .join("\n");
+        return {
+          ...(saved?.engine === "antigravity-cli"
+            ? { sessionId: saved.sessionId, model: saved.model, turnCount: saved.turnCount }
+            : {}),
+          ...(recent ? { recentContext: recent } : {}),
+        };
+      },
+      saveFrontSessionState: async (threadId, state) => {
+        await this.mutateState((l) => {
+          l.cliSessions ??= {};
+          const prev = l.cliSessions[threadId];
+          if (
+            prev?.engine === "antigravity-cli" &&
+            prev.sessionId === state.sessionId &&
+            prev.model === state.model &&
+            prev.turnCount === state.turnCount
+          ) {
+            return;
+          }
+          l.cliSessions[threadId] = {
+            engine: "antigravity-cli",
+            sessionId: state.sessionId,
+            model: state.model,
+            turnCount: state.turnCount,
+          };
+        });
+      },
+      projectFrontLive: async (threadId, state) => {
+        let deltaCandidateSeq: number | undefined;
+        let commit:
+          | {
+              seq: number;
+              coveredByDelta: boolean;
+              delta: Extract<EventPayload, { type: "thread.delta" }>;
+            }
+          | undefined;
+        try {
+          commit = await this.updateLedger((l) => {
+            const seqBefore = l.seq;
+            let touched = false;
+            if (Boolean(l.data.typing[threadId]) !== state.typing) {
+              l.data.typing[threadId] = state.typing;
+              touched = true;
+            }
+            l.data.chatActivity ??= {};
+            if (l.data.chatActivity[threadId] !== state.activity) {
+              if (state.activity) l.data.chatActivity[threadId] = state.activity;
+              else delete l.data.chatActivity[threadId];
+              touched = true;
+            }
+            if (!sameTools(l.data.chatTools?.[threadId], state.tools)) {
+              const toolsByThread = (l.data.chatTools ??= {});
+              if (state.tools) toolsByThread[threadId] = copy(state.tools);
+              else delete toolsByThread[threadId];
+              touched = true;
+            }
+            if (!touched) return undefined;
+            changed(l);
+            const coveredByDelta = this.recordDeltaCommit(seqBefore, l.seq);
+            if (coveredByDelta) deltaCandidateSeq = l.seq;
+            const nextAct = l.data.chatActivity[threadId];
+            const nextTools = l.data.chatTools?.[threadId];
+            const nextErr = l.data.errors[threadId];
+            return {
+              seq: l.seq,
+              coveredByDelta,
+              delta: {
+                type: "thread.delta" as const,
+                threadId,
+                messages: [],
+                typing: Boolean(l.data.typing[threadId]),
+                ...(nextAct ? { chatActivity: nextAct } : {}),
+                ...(nextTools ? { chatTools: copy(nextTools) } : {}),
+                ...(nextErr ? { error: nextErr } : {}),
+              },
+            };
+          });
+        } catch (error) {
+          if (deltaCandidateSeq !== undefined) this.deltaSeqs.delete(deltaCandidateSeq);
+          throw error;
+        }
+        if (commit) {
+          if (commit.coveredByDelta) {
+            this.lastPublishedSeq = Math.max(this.lastPublishedSeq, commit.seq);
+          }
+          this.emitAgentEvent({ ...commit.delta, seq: commit.seq });
+        }
+      },
+      commitFrontTurn: async (threadId, outcome) => {
+        let fallbackReceiptText: string | undefined;
+        const userTriggered =
+          outcome.requestId.startsWith("batch:") || outcome.requestId.startsWith("attention:");
+        if (!outcome.aborted && !outcome.error && !outcome.finalText && userTriggered) {
+          const summaries = new Set<string>();
+          const errors = new Set<string>();
+          let delivered = false;
+          let explicitReply = false;
+          let lastLookup = "";
+          let quietRequest = "";
+          for (const call of outcome.calls) {
+            if (call.isError) {
+              const detail = Object.hasOwn(TURN_ACTIONS, call.name) && call.errorDetail
+                ? call.errorDetail.split("\n", 1)[0]?.trim().slice(0, 240)
+                : undefined;
+              errors.add(`${TURN_ACTIONS[call.name] ?? TURN_LOOKUPS[call.name] ?? "工具调用"}失败${detail ? `：${detail}` : "，未能确认结果。"}`);
+            } else if (call.name === "pass") {
+              if (call.quietRequest) quietRequest = call.quietRequest;
+            } else if (call.receipt === true) {
+              delivered = true;
+              if (call.name === "say" || call.name === "react" || call.name === "ask") {
+                explicitReply = true;
+                summaries.clear();
+                errors.clear();
+              }
+            } else if (typeof call.receipt === "string") {
+              if (!explicitReply) summaries.add(call.receipt);
+            } else {
+              lastLookup = TURN_LOOKUPS[call.name] ?? "本次操作";
+            }
+          }
+          if (!delivered || summaries.size > 0 || errors.size > 0) {
+            const lastSourceId = outcome.userMessageIds.at(-1);
+            const sourceMsg = lastSourceId ? await this.findMessage(lastSourceId, threadId) : undefined;
+            const silenced =
+              sourceMsg?.author.kind === "person" && requestsSilence(sourceMsg.text, quietRequest);
+            if (!silenced) {
+              fallbackReceiptText =
+                [...summaries, ...errors].join("\n") ||
+                (lastLookup ? `${lastLookup}没有生成可向你确认的结果。` : "这次请求没有生成可向你确认的结果。");
+            }
+          }
+        }
+
+        let deltaCandidateSeq: number | undefined;
+        let commit:
+          | {
+              seq: number;
+              coveredByDelta: boolean;
+              delta: Extract<EventPayload, { type: "thread.delta" }>;
+              hasMoreInbox: boolean;
+            }
+          | undefined;
+        try {
+          commit = await this.updateLedger(async (l, tx) => {
+            const seqBefore = l.seq;
+            const b = l.data.bots.find(item => item.id === outcome.botId);
+            const addedMessages: Message[] = [];
+            let touched = false;
+
+            if (!outcome.aborted) {
+              const alreadySaidSame =
+                Boolean(outcome.finalText) &&
+                outcome.calls.some(
+                  c => !c.isError && c.name === "say" && String(c.args.text ?? "").trim() === outcome.finalText,
+                );
+              const replyBody = !alreadySaidSame && outcome.finalText ? outcome.finalText : fallbackReceiptText;
+              if (replyBody) {
+                const reqKey = `agy-turn:${outcome.requestId}`;
+                if (!l.requests[reqKey]) {
+                  const msg = addMessage(l, {
+                    threadId,
+                    author: { kind: "bot", id: outcome.botId },
+                    kind: "text",
+                    text: replyBody,
+                    requestId: reqKey,
+                  });
+                  l.requests[reqKey] = "done";
+                  addedMessages.push(copy(msg));
+                  touched = true;
+                }
+              }
+              if (outcome.error && l.data.errors[threadId] !== outcome.error) {
+                l.data.errors[threadId] = outcome.error;
+                touched = true;
+              }
+            }
+
+            const hasMoreInbox = Boolean(
+              b && this.isBotExecutableQuiet(b) && l.inbox.some(i => i.threadId === threadId),
+            );
+            if (Boolean(l.data.typing[threadId]) !== hasMoreInbox) {
+              l.data.typing[threadId] = hasMoreInbox;
+              touched = true;
+            }
+            l.data.chatActivity ??= {};
+            const nextActivity: ChatActivity | undefined = hasMoreInbox ? "processing" : undefined;
+            if (l.data.chatActivity[threadId] !== nextActivity) {
+              if (nextActivity) l.data.chatActivity[threadId] = nextActivity;
+              else delete l.data.chatActivity[threadId];
+              touched = true;
+            }
+            if (l.data.chatTools?.[threadId]) {
+              delete l.data.chatTools[threadId];
+              touched = true;
+            }
+            if (!touched) return undefined;
+            changed(l);
+            const threadHistory = addedMessages.length > 0
+              ? await this.archiveOverflowForThread(tx, l, threadId)
+              : undefined;
+            const coveredByDelta = this.recordDeltaCommit(seqBefore, l.seq);
+            if (coveredByDelta) deltaCandidateSeq = l.seq;
+            const nextErr = l.data.errors[threadId];
+            return {
+              seq: l.seq,
+              coveredByDelta,
+              hasMoreInbox,
+              delta: {
+                type: "thread.delta" as const,
+                threadId,
+                messages: addedMessages,
+                typing: Boolean(l.data.typing[threadId]),
+                ...(nextActivity ? { chatActivity: nextActivity } : {}),
+                ...(nextErr ? { error: nextErr } : {}),
+                ...(threadHistory ? { threadHistory } : {}),
+                ...(b?.lastReplyAt === undefined ? {} : { lastReplyAt: b.lastReplyAt }),
+              },
+            };
+          });
+        } catch (error) {
+          if (deltaCandidateSeq !== undefined) this.deltaSeqs.delete(deltaCandidateSeq);
+          throw error;
+        }
+        if (commit) {
+          if (commit.coveredByDelta) {
+            this.lastPublishedSeq = Math.max(this.lastPublishedSeq, commit.seq);
+          }
+          this.emitAgentEvent({ ...commit.delta, seq: commit.seq });
+          if (commit.hasMoreInbox) this.wakePump();
+        }
+      },
+      syncWorkerProgress: (assignmentId, progress) => this.syncWorkerProgress(assignmentId, progress),
+      isWorkerWaiting: async (assignmentId, workId) => {
+        const l = await this.ledgerSnapshot();
+        const work = l.data.works.find(w => w.id === workId);
+        const hasPendingSend = l.effects.some(e => e.assignmentId === assignmentId && e.kind === "send");
+        return (
+          work?.phase === "waiting" ||
+          hasPendingSend ||
+          l.data.attentions.some(x => x.assignmentId === assignmentId && x.state === "open")
+        );
+      },
+      workerArtifacts: async (workId) => {
+        const l = await this.ledgerSnapshot();
+        return l.data.artifacts
+          .filter(x => x.workId === workId)
+          .map(x => ({
+            ...(x.path ? { path: x.path } : {}),
+            ...(x.hash ? { hash: x.hash } : {}),
+            ...(x.url ? { url: x.url } : {}),
+            ...(x.text ? { text: x.text } : {}),
+          }));
+      },
     };
   }
 }

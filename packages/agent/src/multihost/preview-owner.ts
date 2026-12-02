@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { PREVIEW_CHUNK, PREVIEW_WINDOW, previewChunks, type PreviewPacket, type PreviewRef } from "../preview.ts";
+import { PREVIEW_CHUNK, PREVIEW_OPEN_IN_SYSTEM, PREVIEW_WINDOW, previewChunks, SystemPreviewRequired, type PreviewPacket, type PreviewRef } from "../preview.ts";
 import type { PreviewReader } from "../runtime/preview-source.ts";
 import { previewRef } from "../wire.ts";
 
@@ -34,9 +34,10 @@ export class PreviewOwner {
     if (p.kind === "preview.ping") existing.ping();
   }
   clear() {
-    for (const peerMap of [...this.sessions.values()]) {
-      for (const s of [...peerMap.values()]) s.stop();
-    }
+    for (const peer of this.sessions.keys()) this.clearPeer(peer);
+  }
+  clearPeer(peer: string) {
+    for (const session of this.sessions.get(peer)?.values() ?? []) session.stop();
   }
   private serve(peer: string, p: Extract<PreviewPacket,{kind:"preview.req"}>, h: Hooks) {
     const id = p.requestId, started = Date.now();
@@ -54,7 +55,8 @@ export class PreviewOwner {
     const fail = (e: unknown) => {
       if (closed) return;
       try { if (h.authorized()) h.send({ kind: "preview.error", requestId: id, message: e instanceof Error ?
-        (("code" in e && typeof e.code === "string") ? "文件不可读或已移动" : e.message.slice(0, 240)) : "文件不可读" }); } catch { /* peer already disconnected */ } finally { stop(); }
+        (("code" in e && typeof e.code === "string") ? "文件不可读或已移动" : e.message.slice(0, 240)) : "文件不可读",
+        ...(e instanceof SystemPreviewRequired ? { code: PREVIEW_OPEN_IN_SYSTEM } : {}) }); } catch { /* peer already disconnected */ } finally { stop(); }
     };
     const guard = () => { if (closed || !h.authorized()) throw new Error("设备查看授权已变化"); };
     const check = async () => { guard(); await reader!.check(); guard(); };

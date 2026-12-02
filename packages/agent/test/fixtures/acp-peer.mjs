@@ -27,7 +27,17 @@ for await (const line of createInterface({input:process.stdin})) {
   current=m; state.prompts++;save(); const text=m.params.prompt.map(p=>p.text).join('');
   if(text.includes('NEED_PERMISSION')) {
    permission={path:join(state.sessions[m.params.sessionId].cwd,'artifact.txt'),type:text.includes('OPAQUE_COMMAND')?'execute':text.includes('DELETE_OPERATION')?'delete':'edit'};
-   send({id:9001,method:'session/request_permission',params:{sessionId:m.params.sessionId,toolCall:{toolCallId:'tool1',title:'write fixture artifact',kind:permission.type,rawInput:{path:permission.path,content:'真实的中文产物'},locations:[{path:permission.path}]},options:[{optionId:'once',kind:'allow_once',name:'Allow once'},{optionId:'no',kind:'reject_once',name:'Reject'}]}});
+   const title = mode === 'share' ? text.includes('修改共享日历') ? '修改共享日历「展会排期」' : '确认工作室排期' : 'write fixture artifact';
+   send({id:9001,method:'session/request_permission',params:{sessionId:m.params.sessionId,toolCall:{toolCallId:'tool1',title,kind:permission.type,rawInput:{path:permission.path,content:'真实的中文产物'},locations:[{path:permission.path}]},options:[{optionId:'once',kind:'allow_once',name:'Allow once'},{optionId:'no',kind:'reject_once',name:'Reject'}]}});
+  } else if (mode === 'share' && text.includes('汇总展会登记并核对三条合成记录')) {
+   const prompt = current;
+   const timer = setInterval(() => {
+    if (current !== prompt || existsSync(statePath + '.release')) {
+     clearInterval(timer);
+     if (current === prompt) finish('三条合成登记均已核对');
+    }
+   }, 40);
+   timer.unref();
   } else if(text.includes('SLOW')) setTimeout(()=>finish('慢任务完成'),300);
   else finish('ACP 真实进程已完成：中文正常');
  }

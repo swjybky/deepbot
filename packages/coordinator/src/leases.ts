@@ -66,7 +66,7 @@ export class LeaseService {
     return this.db.immediate(() => {
       const results: Record<string, LeaseVerificationOutcome> = {};
       for (const item of items) {
-        if (!item.botId.trim() || !Number.isInteger(item.ownerEpoch) || item.ownerEpoch < 1) {
+        if (!item.botId.trim() || item.botId.startsWith("share-local:") || !Number.isInteger(item.ownerEpoch) || item.ownerEpoch < 1) {
           throw new CoordinatorError(400, "INVALID_LEASE_ITEM", `Bot 租约参数无效：${item.botId}`);
         }
         const existingRow = this.db.sqlite
@@ -172,7 +172,7 @@ export class LeaseService {
 
   queryLeases(accountId: string): BotLeaseRecord[] {
     const rows = this.db.sqlite
-      .prepare("SELECT * FROM bot_leases WHERE account_id = ? ORDER BY updated_at ASC")
+      .prepare("SELECT * FROM bot_leases WHERE account_id = ? AND bot_id NOT GLOB 'share-local:*' ORDER BY updated_at ASC")
       .all(accountId) as Record<string, unknown>[];
     return rows.map(rowToLease);
   }

@@ -1,3 +1,5 @@
+import type { Attention, MessageAuthor } from "./protocol.ts";
+
 /** JSON values enter the application as unknown, including values from local storage. */
 export type Guard<T> = (value: unknown) => value is T;
 export const string = (value: unknown): value is string => typeof value === "string";
@@ -10,6 +12,18 @@ export const isRecord = (value: unknown): value is Record<string, unknown> =>
 export const hasKey = <T extends object>(object: T, key: PropertyKey): key is keyof T => Object.hasOwn(object, key);
 export const errorMessage = (error: unknown, fallback?: string): string =>
   error instanceof Error ? error.message : fallback ?? String(error);
+
+export function guestViewerOwnsAttention(accountId: string | undefined, attention: Pick<Attention, "viewerMayAnswer" | "requestedBy"> | undefined): boolean {
+  return Boolean(accountId && attention?.viewerMayAnswer === true && attention.requestedBy === `acct:${accountId}`);
+}
+
+export function guestViewerMayAnswer(accountId: string | undefined, attention: Pick<Attention, "viewerMayAnswer" | "requestedBy" | "state" | "replyPending"> | undefined): boolean {
+  return attention?.state === "open" && !attention.replyPending && guestViewerOwnsAttention(accountId, attention);
+}
+
+export function isViewerMessage(author: MessageAuthor, guestAccountId?: string): boolean {
+  return author.kind === "person" && author.id === (guestAccountId === undefined ? "me" : `acct:${guestAccountId}`);
+}
 
 export function oneOf<const T extends readonly string[]>(...values: T): Guard<T[number]> {
   const allowed: readonly string[] = values;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { emptySnapshot } from "../src/defaults.ts";
-import type { Bot, PanelQuery, Work } from "../src/protocol.ts";
+import type { Bot, PanelQuery, Report, Work } from "../src/protocol.ts";
 import { compactDirectory, emptyDirectory, expandDirectory, receiveDirectory } from "../src/multihost/peer-directory.ts";
 import { PanelHub } from "../src/multihost/panel.ts";
 
@@ -21,9 +21,13 @@ test("panel windows page and update only visible summaries; subjects, epochs, do
   s.artifacts = [{ id: "a", name: "文档", workId: "w0", text: work.progress, createdAt: 1 }];
   let reportReads = 0;
   const bridge = { readLocalState: async () => ({ snapshot: s, seq: 0, localBootstrapped: true, knownRemoteBotIds: [] }),
-    readLocalArtifactPreview: async () => { throw new Error("unexpected file access"); }, readPanelState: async () => s, readPanelReports: async () => { ++reportReads; return ["报告正文"]; } };
+    readLocalArtifactPreview: async () => { throw new Error("unexpected file access"); }, readPanelState: async () => s,
+    readPanelReports: async (): Promise<Report[]> => {
+      ++reportReads;
+      return [{ id: "report", assignmentId: "a", kind: "ready", text: "报告正文", createdAt: 1 }];
+    } };
   const read = (q: Partial<PanelQuery> = {}, b = "owner", epoch = 3, authorized = true) => hub.read(bridge, "viewer", "pc", "电脑", b, epoch,
-    { watch: "view-123456", topic: "activity", ...q }, () => authorized);
+    { watch: "view-123456", topic: "activity", ...q }, { kind: "account", active: () => authorized, fileRefs: false });
   try {
     const first = await read();
     assert.equal(first.rows?.length, 16); assert.equal(first.more, true);

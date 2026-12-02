@@ -93,9 +93,9 @@ artificial delays:
 
 ## Clipboard image paste, local image URIs, and metadata suppression
 
-- `vendor/paste_image.rs`, `vendor/nsh-platform-linux/src/system.rs` (`read_pasted`), and `vendor/nsh-platform-linux/src/text_input.rs` (`Ctx::pasting`):
-  - Reads direct `image/png`, `image/jpeg`, `image/webp`, converts `gdk::Texture` / GIF / BMP / TIFF / ICO to PNG, resolves local image files from `text/uri-list` (`gdk::FileList`) and `x-special/gnome-copied-files` (including `.pic` and extensionless images via magic-byte sniffing even when paired with image MIME types), and falls back to `<img src="data:.../file://...">` in `text/html`.
-  - Defers synchronous GTK text insertion when images or files are present on the clipboard so filename/path metadata (`text/plain`) is suppressed when image files resolve while preserving real text captions.
+- `read_pasted` in `src/system.rs` decodes regular local files from file URI lists, then tries offered bitmap and custom binary formats if the file representation yields no image. It also handles typed GDK textures and HTML image data or file references.
+- Validation uses the actual bytes. PNG, JPEG and WebP keep their encoding, while other decoded formats become PNG. A failed representation leaves the remaining offers eligible.
+- `Ctx::pasting` defers GTK text insertion for image, file or HTML offers. Successful image import suppresses text that consists solely of file metadata and preserves captions.
 
 Run regression tests under a display (`xvfb-run -a`):
 

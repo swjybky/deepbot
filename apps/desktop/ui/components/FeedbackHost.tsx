@@ -1,9 +1,9 @@
-import { cleanup, Overlay, Text } from "nsh";
+import { cleanup, Overlay, Text, type ViewRef } from "nsh";
 import { Toast, ToastStack } from "nsh/base";
 import { dismissFeedback, feedbackEntries, pauseFeedback, type Feedback, type FeedbackLevel } from "../state/feedback";
 import { IconButton } from "./IconButton";
 
-const labels: Record<FeedbackLevel, string> = { success: "成功", info: "提示", warning: "警告", error: "错误" };
+const labels: Record<FeedbackLevel, string> = { success: "成功", info: "信息", warning: "警告", error: "错误" };
 const colors: Record<FeedbackLevel, string> = {
   success: "bg-feedback-success-bg border-feedback-success text-feedback-success",
   info: "bg-feedback-info-bg border-feedback-info text-feedback-info",
@@ -12,14 +12,17 @@ const colors: Record<FeedbackLevel, string> = {
 };
 
 /** Mount in each native root: the surface, or the currently open Modal. */
-export function FeedbackHost() {
+export function FeedbackHost(props: { anchor?: ViewRef | null; width?: number }) {
   cleanup(() => pauseFeedback(false));
   const newest = () => feedbackEntries().filter(entry => entry.status !== "ending").at(-1);
-  return <If when={feedbackEntries().length > 0}><Overlay class="top-16 left-4 right-4 items-center" style={{ pointerEvents: "box-none" }} onCancel={newest() ? () => { const entry = newest(); if (entry) dismissFeedback(entry.id); } : undefined}>
-    <ToastStack class="w-full max-w-[480px]" placement="topCenter" onExpandedChange={({ expanded }) => pauseFeedback(expanded)} closeOnEscape={false}>
+  return <If when={feedbackEntries().length > 0}><Overlay anchor={props.anchor ?? null} placement="bottom" margin={16}
+    class={props.anchor ? "items-center" : "top-16 left-4 right-4 items-center"} style={{ pointerEvents: "box-none" }}
+    onCancel={newest() ? () => { const entry = newest(); if (entry) dismissFeedback(entry.id); } : undefined}>
+    <ToastStack class="w-full max-w-[480px]" style={props.anchor && props.width ? { width: props.width } : undefined}
+      placement="topCenter" onExpandedChange={({ expanded }) => pauseFeedback(expanded)} closeOnEscape={false}>
       <Each of={feedbackEntries()} key={entry => entry.id}>{(entry) => {
         const value = () => entry().value as Feedback;
-        return <Toast transitionStatus={entry().status} accessibilityLabel={`${labels[value().level]}：${value().message}`} onDismissRequest={() => dismissFeedback(entry().id)} testID={`feedback-${value().level}`} class={`w-full flex-row items-center gap-3 rounded-card border px-4 py-3 shadow-popover ${colors[value().level]}`}>
+        return <Toast transitionStatus={entry().status} accessibilityLabel={`${labels[value().level]}：${value().message}`} onDismissRequest={() => dismissFeedback(entry().id)} testID={`feedback-${value().level}`} class={`w-full flex-row items-center rounded-card border shadow-popover ${props.anchor ? "gap-1 py-[7px] pl-4 pr-2" : "gap-3 px-4 py-3"} ${colors[value().level]}`}>
           <Text class={`min-w-0 flex-1 text-body text-feedback-${value().level}`} testID="feedback-message">{labels[value().level]}：{value().message}</Text>
           <IconButton icon="close" variant="ghost" label="关闭提示" onPress={() => dismissFeedback(entry().id)} />
         </Toast>;

@@ -1,9 +1,15 @@
 import { Buffer } from "buffer";
 import { host, Image } from "nsh";
-import { CHAT_IMAGE_BYTES, CHAT_IMAGE_PIXELS, type ChatImageUpload } from "../../../packages/agent/src/protocol.ts";
+import { CHAT_IMAGE_BYTES, CHAT_IMAGE_PIXELS, type ChatFileUpload, type ChatImageUpload } from "../../../packages/agent/src/protocol.ts";
 
 export type DraftImage = ChatImageUpload & { key: string; mimeType: string; size: number };
+export type DraftFile = ChatFileUpload & { key: string; size: number };
 export const preview = (image: Pick<DraftImage, "mimeType" | "data">) => `data:${image.mimeType};base64,${image.data}`;
+
+export async function pickChatFiles(limit: number, bytes: number): Promise<DraftFile[]> {
+  const picked: Omit<DraftFile, "key">[] = JSON.parse(String(await host.call("composer.pickFiles", JSON.stringify({ limit, bytes }))));
+  return picked.map(file => ({ ...file, key: crypto.randomUUID() }));
+}
 
 export async function prepareImage(file: File): Promise<DraftImage> {
   if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) throw new Error("请选择 PNG、JPEG 或 WebP 图片");

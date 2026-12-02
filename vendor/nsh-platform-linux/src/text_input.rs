@@ -489,8 +489,8 @@ impl Ctx {
     /// `widget`: reports what the clipboard holds (`onPaste`) if the app
     /// listens, read now, on the user's paste (GTK reads it asynchronously:
     /// the report may come after the text it inserts); whether the editor
-    /// pastes its text (`pasteBehavior`). When the clipboard offers images or
-    /// file URIs, synchronous text insertion is deferred until the clipboard
+    /// pastes its text (`pasteBehavior`). For image, file or HTML offers,
+    /// synchronous text insertion is deferred until the clipboard
     /// read finishes so filename/path metadata for resolved images can be
     /// suppressed while keeping genuine text captions intact.
     fn pasting(&self, widget: &gtk::Widget) -> bool {

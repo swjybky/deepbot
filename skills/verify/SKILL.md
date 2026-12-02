@@ -84,7 +84,7 @@ pnpm --silent verify env stop --run "$R"
    - 返回的 `result.screenshots[].path` 是截图位置。
    - 失败时会留下 `<前缀>-failed.png`，并在错误详情里列出截图。
 3. **调接口**：
-   - `api snapshot` 返回完整状态，数据在 `result.event.snapshot` 下。
+   - `api snapshot` 返回完整状态，数据在 `result.event.snapshot` 下。两个共享原生场景可加 `--scenario bot-share-owner` 或 `--scenario bot-share-guest`，再选 `--checkpoint before`、`imported` 或 `after`，读取同轮原生 sidecar 和对端的快照。
    - `api call <type>` 从 stdin 读命令 JSON，字段见 `packages/agent/src/protocol.ts` 的 `Command` 类型。不用自己写 `requestId`，CLI 会补上。
    - 允许的命令和需要 `--apply` 的操作见 [API 命令策略](../../tools/control/api-policy.mjs)。未列出的类型返回 `COMMAND_INVALID`，按[CLI 做不到时](#cli-做不到时)处理。
    - 删除和取消类命令（`bot.delete`、`model.delete`、`memory.delete`、`work.cancel`）默认只预演，要执行须加 `--apply`。
@@ -172,11 +172,13 @@ pnpm --silent verify data reset --apply --run "$R"
 ```
 
 - 支持的步骤：
-  - `wait`、`gone`、`press`、`clear`、`submit`（在输入框上提交）、`rightClick` 接收一个定位器。
+  - `wait`、`gone`、`press`、`clear`、`submit`（在输入框上提交）、`rightClick`、`hover`、`disabled` 接收一个定位器。
   - `type` 和 `value` 接收 `[定位器, 文字]`，分别输入文字和核对字段值。
   - `select` 接收 `[触发器定位器, 选项定位器]`，例如 `{"select": ["id:t3-runtime-mode", "text:逐次审批"]}`。
   - `chooseMenuItem` 接收菜单项文字，用于右键后的原生系统菜单，例如 `{"chooseMenuItem": "重命名 Bot"}`。
-  - `key` 给当前焦点控件发送单个英文字母、数字或 `backspace`。
+  - `key` 给当前焦点控件发送单个英文字母、数字、`backspace` 或 `mod+a`。
+  - `pause` 最多等待 3000 毫秒。`answerDialog` 为后续系统确认框按标题选择按钮，参数为 `[标题, 按钮]`。
+  - 共享原生场景可用 `shareFixture` 触发另一账号的操作和快照，`pasteShareInvite` 粘贴对端邀请链接。
   - `screenshot` 接收截图名称。
 - 定位写法有三种：
   - `id:<testID>`，对应组件的 `testID` 属性，在 `apps/desktop/ui/` 中搜索。
@@ -189,7 +191,7 @@ pnpm --silent verify data reset --apply --run "$R"
 
 ## CLI 做不到时
 
-场景能完成[场景文件](#场景文件)列出的步骤。滚动、拖拽、悬停、组合键和除字母、数字、退格以外的按键（例如 Esc、方向键）等操作，场景表达不了。
+场景能完成[场景文件](#场景文件)列出的步骤。滚动、拖拽及未列出的组合键和其它按键（例如 Esc、方向键）仍需要其它驱动。
 
 1. 执行 `pnpm --silent verify ui serve --run "$R"`，返回 `url` 和 `api`，都只监听 127.0.0.1。网页连的是本轮 CLI 后端，数据和 `api call` 共用。
 2. 用当前环境的浏览器工具打开 `url`，例如 T3 的 `preview_open`、Playwright 或 Chrome DevTools。等页面出现「小菜」后再操作。删除类操作需要以 `ui serve --apply` 启动。

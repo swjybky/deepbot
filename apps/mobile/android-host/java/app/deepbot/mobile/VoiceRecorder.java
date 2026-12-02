@@ -135,14 +135,16 @@ final class VoiceRecorder {
         } catch (Exception e) { reply.reject("failed"); }
     }
 
-    void cancel() { halt(); }
-
-    void onDestroy() {
-        destroyed = true;
+    void cancel() {
         NshHostReply pending = waiting;
         waiting = null;
         if (pending != null) pending.reject("idle");
         halt();
+    }
+
+    void onDestroy() {
+        destroyed = true;
+        cancel();
     }
 
     /** Backgrounding the app ends any recording: the microphone never runs where the user cannot see it. */

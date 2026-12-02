@@ -16,6 +16,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { openAICodexResponsesApi } from "@earendil-works/pi-ai/api/openai-codex-responses.lazy";
 import type { Model, Api } from "@earendil-works/pi-ai";
 import type { ModelInputMode } from "../protocol.ts";
+import { resolveAgyCommand } from "./agy-cli.ts";
 
 export interface Config { provider?: string; model?: string; baseUrl?: string; api?: string; apiKey?: string; apiKeyEnv?: string; codexAuthFile?: string; useCodexAuth?: boolean; inputMode?: ModelInputMode; }
 const catalogInputs = new Map<string, Map<string, "image" | "text">>(getBuiltinProviders().map(provider => [
@@ -23,8 +24,9 @@ const catalogInputs = new Map<string, Map<string, "image" | "text">>(getBuiltinP
   new Map(getBuiltinModels(provider).map(model => [model.id, model.input.includes("image") ? "image" : "text"])),
 ]));
 
-export function resolveModelInput({ provider, model, inputMode }: { provider: string; model: string; inputMode?: ModelInputMode }) {
+export function resolveModelInput({ provider, model, api, inputMode }: { provider: string; model: string; api?: string; inputMode?: ModelInputMode }) {
   if (inputMode === "image" || inputMode === "text") return inputMode;
+  if (api === "antigravity-cli" || provider === "antigravity") return "image";
   // Compatible gateways can pass through catalog IDs. Match exact IDs and leave opaque aliases unknown.
   return catalogInputs.get(provider)?.get(model)
     ?? catalogInputs.get("openrouter")?.get(model)
@@ -73,7 +75,7 @@ export async function createModelRuntime(options: { env?: NodeJS.ProcessEnv; con
   const authFile = env.DEEPBOT_CODEX_AUTH_FILE ?? cfg.codexAuthFile ?? join(homedir(), ".codex", "auth.json");
   const canUseCodex = cfg.useCodexAuth !== false && env.DEEPBOT_USE_CODEX_AUTH !== "0" && !!codexAccess(authFile);
   const provider = env.DEEPBOT_PROVIDER ?? cfg.provider ?? (env.ANTHROPIC_API_KEY ? "anthropic" : env.OPENAI_API_KEY ? "openai" : canUseCodex ? "openai-codex" : "anthropic");
-  const modelId = env.DEEPBOT_MODEL ?? cfg.model ?? (provider === "anthropic" ? "claude-sonnet-5-5" : provider === "openai-codex" ? "gpt-6.1-terra" : "gpt-6-sol");
+  const modelId = env.DEEPBOT_MODEL ?? cfg.model ?? (provider === "antigravity" ? "default" : provider === "anthropic" ? "claude-sonnet-5-5" : provider === "openai-codex" ? "gpt-6.1-terra" : "gpt-6-sol");
   const models = createModels({ authContext: { env: async key => env[key], fileExists: async path => existsSync(path) }, identity: { attribution: null } });
   models.setProvider(anthropicProvider()); models.setProvider(openaiProvider());
   // Read the local CLI's current access token. Deliberately do not rotate or copy its refresh token.
@@ -88,27 +90,36 @@ export async function createModelRuntime(options: { env?: NodeJS.ProcessEnv; con
     : env[provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"];
   const apiKey = env.DEEPBOT_API_KEY ?? cfg.apiKey ?? (cfg.apiKeyEnv ? env[cfg.apiKeyEnv] : undefined) ?? defaultKey;
   const inputMode = cfg.inputMode ?? "auto";
+  const resolvedApi = env.DEEPBOT_API ?? cfg.api ?? (provider === "antigravity" ? "antigravity-cli" : provider === "anthropic" ? "anthropic-messages" : provider === "openai-codex" ? "openai-codex-responses" : "openai-responses");
   if (cfg.api || env.DEEPBOT_API || baseUrl || inputMode !== "auto" || apiKey && (env.DEEPBOT_API_KEY || cfg.apiKey || cfg.apiKeyEnv) || !models.getModel(provider, modelId)) {
-    const api = env.DEEPBOT_API ?? cfg.api ?? (provider === "anthropic" ? "anthropic-messages" : provider === "openai-codex" ? "openai-codex-responses" : "openai-responses");
-    if (!["anthropic-messages", "openai-responses", "openai-completions", "openai-codex-responses"].includes(api)) throw new Error("不支持的 DEEPBOT_API");
+    if (!["anthropic-messages", "openai-responses", "openai-completions", "openai-codex-responses", "antigravity-cli"].includes(resolvedApi)) throw new Error("不支持的 DEEPBOT_API");
+    const piApi: Api = resolvedApi === "antigravity-cli" ? "openai-responses" : resolvedApi;
     const original = models.getModel(provider, modelId);
-    const capability = resolveModelInput({ provider, model: modelId, inputMode });
+    const capability = resolveModelInput({ provider, model: modelId, api: resolvedApi, inputMode });
     const model: Model<Api> = {
-      reasoning: false, contextWindow: 128000, maxTokens: 16384, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      ...original, id: modelId, name: original?.name ?? modelId, provider, api,
-      baseUrl: baseUrl ?? original?.baseUrl ?? models.getProvider(provider)?.baseUrl ?? (api === "anthropic-messages" ? "https://api.anthropic.com" : "https://api.openai.com/v1"),
+      reasoning: resolvedApi === "antigravity-cli", contextWindow: resolvedApi === "antigravity-cli" ? 1_000_000 : 128000, maxTokens: 16384, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      ...original, id: modelId, name: original?.name ?? modelId, provider, api: piApi,
+      baseUrl: baseUrl ?? original?.baseUrl ?? models.getProvider(provider)?.baseUrl ?? (piApi === "anthropic-messages" ? "https://api.anthropic.com" : "https://api.openai.com/v1"),
       input: capability === "image" ? ["text", "image"] : ["text"],
     };
-    models.setProvider(createProvider({ id: provider, models: [...(models.getModels(provider).filter(m => m.id !== modelId)), model], baseUrl: model.baseUrl, api: api === "anthropic-messages" ? anthropicMessagesApi() : api === "openai-completions" ? openAICompletionsApi() : api === "openai-codex-responses" ? openAICodexResponsesApi() : openAIResponsesApi(), auth: { apiKey: {
-      name: "DeepBot 模型凭据", login: async () => { throw new Error("请配置 DEEPBOT_API_KEY"); },
-      resolve: async () => { const key = apiKey ?? (provider === "openai-codex" && canUseCodex ? codexAccess(authFile) : undefined); return key ? { auth: { apiKey: key, baseUrl: model.baseUrl }, source: "DeepBot 本机配置" } : undefined; },
+    models.setProvider(createProvider({ id: provider, models: [...(models.getModels(provider).filter(m => m.id !== modelId)), model], baseUrl: model.baseUrl, api: piApi === "anthropic-messages" ? anthropicMessagesApi() : piApi === "openai-completions" ? openAICompletionsApi() : piApi === "openai-codex-responses" ? openAICodexResponsesApi() : openAIResponsesApi(), auth: { apiKey: {
+      name: resolvedApi === "antigravity-cli" ? "本机反重力登录" : "DeepBot 模型凭据",
+      login: async () => { throw new Error(resolvedApi === "antigravity-cli" ? "请在本机运行 agy 完成登录" : "请配置 DEEPBOT_API_KEY"); },
+      resolve: async () => {
+        if (resolvedApi === "antigravity-cli") {
+          try { resolveAgyCommand(env); return { auth: { apiKey: "antigravity-cli" }, source: "本机反重力登录" }; }
+          catch { return undefined; }
+        }
+        const key = apiKey ?? (provider === "openai-codex" && canUseCodex ? codexAccess(authFile) : undefined);
+        return key ? { auth: { apiKey: key, baseUrl: model.baseUrl }, source: "DeepBot 本机配置" } : undefined;
+      },
     } } }));
   }
   const importedKey = env.DEEPBOT_API_KEY ?? cfg.apiKey;
   const config: Config = {
     ...cfg, provider, model: modelId,
     ...(baseUrl !== undefined ? { baseUrl } : {}),
-    api: env.DEEPBOT_API ?? cfg.api ?? (provider === "anthropic" ? "anthropic-messages" : provider === "openai-codex" ? "openai-codex-responses" : "openai-responses"),
+    api: resolvedApi,
     ...(importedKey !== undefined ? { apiKey: importedKey } : {}),
     apiKeyEnv: cfg.apiKeyEnv ?? (provider === "anthropic" ? "ANTHROPIC_API_KEY" : provider === "openai" ? "OPENAI_API_KEY" : ""),
     codexAuthFile: authFile, useCodexAuth: provider === "openai-codex" && canUseCodex,

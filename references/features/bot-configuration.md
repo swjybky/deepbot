@@ -95,7 +95,7 @@ pnpm --silent verify env stop --run "$R"   # 用完停止实例。不再需要�
 
 ## 5. 注意事项
 
-- **名字和人设在回车或失焦时保存。** `bot-rules` 用 `submit` 步骤验证回车保存。
+- **名字和人设在回车或失焦时保存，反重力 Bot 与 `<bot.workspace>/AGENTS.md` 双向同步。** `bot-rules` 用 `submit` 步骤验证回车保存。当 Bot 选用反重力订阅（`antigravity-cli`）时，后端在 `<bot.workspace>` 自动维护 `AGENTS.md`（及缺失时的 `@AGENTS.md` 兼容文件 `CLAUDE.md`）；直接在磁盘修改 `<bot.workspace>/AGENTS.md` 也会自动同步回 `bot.instructions` 快照，由 [bot-agents-file.ts](../../packages/agent/src/runtime/bot-agents-file.ts) 处理防环写入与监听。使用自定义 API 模型的 Bot 继续由引擎直接承载 `bot.instructions`，不覆写 `<bot.workspace>` 下供 `self` 读取的项目级 `AGENTS.md`。
 - **`bot.upsert`** 每次须带 `id` 和 `name`，已有 Bot 的其他字段可按需提交。
 - **主管关系仅一层**。每位成员最多归属一位主管，候选名单排除所有主管及已归属其他主管的普通 Bot。删除成员会同步更新主管名单，删除主管会释放其成员。成员清空后保留主管身份。省略主管字段的更新保留已有关系，旧数据在加载时清理无效关系，重连从快照回填已保存名单。
 - **后台刷新**会更新可选成员和已保存名单。弹窗草稿仅在打开或切换主管时回填，保存失败时可继续编辑。
@@ -105,6 +105,8 @@ pnpm --silent verify env stop --run "$R"   # 用完停止实例。不再需要�
   - 必须有名称、至少一个匹配条件（关键词、目录或类别），派活对象也必须是后端已注册的对象，否则返回「规矩需要名称、匹配条件和派活对象」。
   - 派活对象只看后端有没有注册，不看连接器能不能用。T3 连接器在测试实例里不可用（`available: false`），界面上这个选项是禁用的，但用 `api call` 写 `"assignee":"t3code"` 照样会被接受（实测如此）。
   - `rule.upsert` 总会把 `confirmed` 置为 true。
+  - 关键词 `*` 匹配所有事项（以前按字面找星号，从不命中）。派活对象已不再注册的规矩不参与路由。
+  - 派给 Herdr 的规矩可带 `herdrAgent`、`herdrModel`，作为匹配事项的默认智能体和模型（Bot 显式传的优先），保存时按 `connectors.json` 校验（例如「模型名无效」）；派活对象改成别的执行器时这两项会被丢弃，和事项改派一致。Bot 用 `route_propose` 提议时一并填写，确认卡片显示为「→ Herdr · codex · gpt-6.2-sol」。
   - 聊天中由 Bot 提议的规矩，要你在卡片上确认后才会生效，见[提问与审批](attention.md)。
 - **例行的限制**：
   - 名称、任务和时间都要有效，重复间隔至少 1 秒。

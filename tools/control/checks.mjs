@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, constants, cpSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { buildLockWait, ControlError, processTimeout } from './isolation.mjs';
 
 const target = '/work/target';
@@ -102,14 +103,19 @@ export function prepareWorkspace(path = '/work/source', source = '/project', dep
   return path;
 }
 
-export function runProcess(command, args, { cwd, env = process.env, input, log, logDir = '/logs' }) {
+export function runProcess(command, args, { cwd, env = process.env, input, log, logDir = '/logs', filterLine }) {
   return new Promise((resolve, reject) => {
     const fd = openSync(join(logDir, log), constants.O_WRONLY | constants.O_CREAT |
       constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
     const child = spawn(command, args, {
-      cwd, env, detached: true, stdio: [input ? 'pipe' : 'ignore', fd, fd],
+      cwd, env, detached: true, stdio: [input ? 'pipe' : 'ignore', ...(filterLine ? ['pipe', 'pipe'] : [fd, fd])],
     });
-    closeSync(fd);
+    if (filterLine) {
+      for (const stream of [child.stdout, child.stderr]) createInterface({ input: stream }).on('line', line => {
+        const output = filterLine(line);
+        if (output !== undefined) writeSync(fd, output + '\n');
+      });
+    } else closeSync(fd);
     let timedOut = false;
     const timeout = setTimeout(() => {
       timedOut = true;
@@ -118,6 +124,7 @@ export function runProcess(command, args, { cwd, env = process.env, input, log, 
     child.once('error', error => { clearTimeout(timeout); reject(error); });
     child.once('close', (status, signal) => {
       clearTimeout(timeout);
+      if (filterLine) closeSync(fd);
       resolve(timedOut ? { status, signal, timedOut } : { status, signal });
     });
     if (input) {
@@ -168,6 +175,7 @@ async function checkWorkspace(scope) {
   try { rules = logRules(cwd); }
   catch { /* source-rules reports the configuration error. Other checks can still run. */ }
   const agent = join(cwd, 'packages/agent');
+  const coordinator = join(cwd, 'packages/coordinator');
   const steps = [
     { id: 'feature-map', scope: 'shared', kind: 'lint', command: 'node',
       args: ['scripts/check-feature-map.mjs'], log: 'map-check.log',
@@ -190,6 +198,12 @@ async function checkWorkspace(scope) {
       { id: 'agent-tests', scope: 'agent', kind: 'test', command: 'node',
         args: ['--test', 'tests/*.test.ts', 'test/*.test.ts'], cwd: agent, log: 'agent-test.log',
         nextAction: '查看 Agent 失败用例和断言' },
+      { id: 'coordinator-types', scope: 'agent', kind: 'typecheck', command: 'node',
+        args: ['node_modules/typescript/bin/tsc', '--noEmit', '--pretty', 'false'], cwd: coordinator, log: 'coordinator-types.log',
+        nextAction: '按协调服务 TypeScript 诊断修复源码或测试' },
+      { id: 'coordinator-tests', scope: 'agent', kind: 'test', command: 'node',
+        args: ['--test', 'tests/*.test.ts'], cwd: coordinator, log: 'coordinator-test.log',
+        nextAction: '查看协调服务失败用例和断言' },
     );
   }
   if (scope !== 'agent') {

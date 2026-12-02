@@ -39,7 +39,7 @@ test("keeps pasted multiline drafts across bot switches and preserves newlines o
  expect(app.value(input)).toBe("另一个草稿");
 });
 
-test("rejects a non-image attachment with the supported formats and keeps the draft", async () => {
+test("the image picker rejects a non-image file and keeps the draft", async () => {
  const app = await open("../FixtureApp.tsx", desktop);
  const input = "id:composer-input";
  await app.waitFor("id:message-m1");
@@ -47,6 +47,7 @@ test("rejects a non-image attachment with the supported formats and keeps the dr
  app.onPick(() => [{ name: "note.txt", type: "text/plain", data: new Uint8Array([65]) }]);
  expect(app.shows("label:添加附件")).toBe(true);
  await app.press("id:composer-add-attachment");
+ await app.chooseMenuItem("添加图片");
  await app.waitFor("text:/当前附件仅支持 PNG、JPEG、WebP 图片/");
  expect(app.shows("id:composer-images")).toBe(false);
  expect(app.value(input)).toBe("保留\n两行");
@@ -589,6 +590,34 @@ test("new bots use the configured default and allow a different model", async ()
  expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({ bot: { name: "指定 Bot", modelConfigId: "second" } });
 });
 
+test("antigravity local subscription preset hides API url/key and saves antigravity-cli profile", async () => {
+ const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: { modelPage: true } } });
+ await app.waitFor("id:model-settings");
+ await app.press("id:model-add");
+ await app.waitFor("id:model-editor");
+ await app.press("id:model-provider");
+ await app.press("text:反重力 · 本机登录");
+ expect(app.shows("id:model-url")).toBe(false);
+ expect(app.shows("id:model-key")).toBe(false);
+ expect(app.shows("text:使用本机反重力登录，无需填写服务地址或 API Key")).toBe(true);
+ expect(app.value("id:model-id")).toBe("default");
+ await app.press("id:model-save");
+ await app.waitFor("id:model-editor", { state: "gone" });
+ expect(commands(app).find(c => c.type === "model.upsert")).toMatchObject({
+  config: {
+   name: "反重力默认",
+   provider: "antigravity",
+   model: "default",
+   api: "antigravity-cli",
+   baseUrl: "",
+   apiKeyEnv: "",
+   useCodexAuth: false,
+  },
+ });
+ expect(app.shows("id:model-group-antigravity")).toBe(true);
+ expect(app.shows("text:本机反重力登录")).toBe(true);
+});
+
 test("model deletion explains default and Bot protections with switching instructions", async () => {
  const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: { modelPage: true } } });
  await app.waitFor("id:model-settings"); await app.press("id:model-group-openai");
@@ -918,6 +947,7 @@ test("staged image send unlocks composer immediately, allows next message mid-up
  // Attach image and type caption.
  app.onPick(() => [{ name: "shot.png", type: "image/png", data: pngBytes }]);
  await app.press("id:composer-add-attachment");
+ await app.chooseMenuItem("添加图片");
  await app.waitFor("id:composer-images");
  await app.type("id:composer-input", "附图说明");
  await app.press("id:composer-send");
@@ -953,7 +983,7 @@ test("staged image send unlocks composer immediately, allows next message mid-up
  const retriedCmd = commands(app).filter((c) => c.type === "message.send-images").at(-1);
  if (!retriedCmd || typeof retriedCmd.requestId !== "string") throw new Error("Missing retried image command");
  const retriedReqId = retriedCmd.requestId;
- expect(retriedReqId).not.toBe(firstReqId);
+ expect(retriedReqId).toBe(firstReqId);
  await app.waitFor(`id:chat-image-img-msg-${retriedReqId}`);
  expect(app.shows(`id:pending-failed-${firstReqId}`)).toBe(false);
  expect(app.count("text:附图说明")).toBe(1);
@@ -963,6 +993,7 @@ test("staged image send unlocks composer immediately, allows next message mid-up
  await app.host.send("fail-image-send", 1);
  app.onPick(() => [{ name: "bad.png", type: "image/png", data: pngBytes }]);
  await app.press("id:composer-add-attachment");
+ await app.chooseMenuItem("添加图片");
  await app.waitFor("id:composer-images");
  await app.press("id:composer-send");
  const secondImgCmd = commands(app).filter((c) => c.type === "message.send-images").at(-1);
@@ -1052,13 +1083,13 @@ test("extracts data URI image from pasted HTML into composer draft and removes c
  await app.waitFor("id:composer-images", { state: "gone" });
 });
 
-test("guides to attachment picker when pasting non-image file URIs without losing draft", async () => {
+test("reports a non-image file paste without losing the text draft", async () => {
  const app = await open("../FixtureApp.tsx", desktop);
  const input = "id:composer-input";
  await app.waitFor("id:message-m1");
  await app.type(input, "保留文字草稿");
  await app.paste(input, { uris: ["file:///tmp/report.pdf"] });
- await app.waitFor("text:/请用「添加附件」选择 PNG、JPEG 或 WebP 图片，或粘贴截图/");
+ await app.waitFor("text:/剪贴板中的文件无法作为图片添加/");
  expect(app.shows("id:composer-images")).toBe(false);
  expect(app.value(input)).toBe("保留文字草稿");
 });

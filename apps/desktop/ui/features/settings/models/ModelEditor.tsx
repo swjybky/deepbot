@@ -40,16 +40,32 @@ export function ModelEditor(props: { onLayout?: ViewProps["onLayout"]; id: strin
     selected.set(models);
   };
   const providers = () => [...providerPresets, ...[...new Set([...runtime().modelConfigs.map(c => c.provider), draft().provider])].filter(p => !providerPresets.some(o => o.value === p)).map(value => ({ value, title: value }))];
+  const isAntigravity = () => draft().api === "antigravity-cli";
   const setProvider = (provider: string) => {
     const preset = providerPresets.find(p => p.value === provider);
-    patch({ provider, ...(preset ? { api: preset.api, baseUrl: preset.baseUrl, apiKeyEnv: preset.apiKeyEnv } : {}), useCodexAuth: provider === "openai-codex", model: "" });
+    patch({
+      provider,
+      ...(preset ? { api: preset.api, baseUrl: preset.baseUrl, apiKeyEnv: preset.apiKeyEnv } : {}),
+      useCodexAuth: provider === "openai-codex",
+      model: provider === "antigravity" ? "default" : "",
+    });
     key.set("");
   };
-  const model = () => choosingRemote() ? selected()[0] ?? "" : draft().model.trim();
+  const model = () => choosingRemote() ? selected()[0] ?? "" : (draft().model.trim() || (isAntigravity() ? "default" : ""));
   const valid = () => !!draft().provider.trim() && !!model();
   const batch = () => canMultiSelect() && selected().length > 1;
   const busy = () => !!testing() || !!listing() || props.saving;
-  const config = (): Config => ({ id: draft().id, api: draft().api, useCodexAuth: draft().useCodexAuth, name: draft().name.trim() || model(), provider: draft().provider.trim(), model: model(), baseUrl: draft().baseUrl.trim(), apiKeyEnv: draft().apiKeyEnv.trim(), inputMode: draft().inputMode ?? "auto" });
+  const config = (): Config => ({
+    id: draft().id,
+    api: draft().api,
+    useCodexAuth: draft().useCodexAuth,
+    name: draft().name.trim() || (isAntigravity() && model() === "default" ? "反重力默认" : model()),
+    provider: draft().provider.trim(),
+    model: model(),
+    baseUrl: isAntigravity() ? "" : draft().baseUrl.trim(),
+    apiKeyEnv: isAntigravity() ? "" : draft().apiKeyEnv.trim(),
+    inputMode: draft().inputMode ?? "auto",
+  });
   const keyPlaceholder = () => {
     if (props.original?.hasApiKey && props.original.provider === draft().provider) return "已配置，留空保留原密钥";
     return draft().provider === "magpie" ? "本机网关可留空，远程网关填写密钥" : "填写 API Key，或在高级设置中使用环境变量";
@@ -91,21 +107,23 @@ export function ModelEditor(props: { onLayout?: ViewProps["onLayout"]; id: strin
               selectedLabel={count => `已选 ${count} 个模型`} accessibilityLabel="可用模型" disabled={busy()} testID="model-remote" /> :
             <SelectField form searchable value={model()} options={[{ value: "", title: "选择模型" }, ...remote().map(value => ({ value, title: value }))]}
               onChange={value => selectModels(value ? [value] : [])} disabled={busy()} accessibilityLabel="可用模型" testID="model-remote" />
-          ) : <TextField value={draft().model} onChange={(model) => patch({ model })} placeholder="提供方给出的模型 ID" accessibilityLabel="模型 ID" testID="model-id" />}
+          ) : <TextField value={draft().model} onChange={(model) => patch({ model })} placeholder={isAntigravity() ? "默认 default，也可点击拉取选择具体模型" : "提供方给出的模型 ID"} accessibilityLabel="模型 ID" testID="model-id" />}
         </View>
         <Button label={listing() ? "拉取中" : "拉取"} size="sm" onPress={() => query("model.list")} disabled={!!listing() || !!testing() || props.saving} testID="model-fetch" />
       </View>
       {choosingRemote() ? <View class="flex-row"><Button label="手动填写" size="sm" variant="ghost" onPress={clearRemote} testID="model-manual" /></View> : null}
     </FormField>
     <FormRow>
-      <FormField label="API 类型"><SelectField form value={draft().api} options={apiOptions} onChange={(api) => patch({ api })} accessibilityLabel="模型 API 类型" testID="model-api" /></FormField>
+      <FormField label="API 类型"><SelectField form value={draft().api} options={apiOptions} onChange={(api) => patch({ api, ...(api === "antigravity-cli" && !draft().model.trim() ? { model: "default" } : {}) })} accessibilityLabel="模型 API 类型" testID="model-api" /></FormField>
       <FormField label="输入能力"><SelectField form value={draft().inputMode ?? "auto"} options={inputOptions} onChange={value => {
         const mode = inputOptions.find(option => option.value === value)?.value;
         if (mode) draft.set({ ...draft(), inputMode: mode });
       }} accessibilityLabel="输入能力" testID="model-input-mode" /></FormField>
     </FormRow>
-    <FormField label="API 地址"><TextField value={draft().baseUrl} onChange={(baseUrl) => patch({ baseUrl })} placeholder="内置模型可留空，自定义服务填写完整地址" accessibilityLabel="模型 API 地址" testID="model-url" /></FormField>
-    {draft().useCodexAuth ? <Text class="text-caption text-muted-foreground">使用本机 Codex 登录，无需填写 API Key</Text> : <FormField label="API Key"><TextField value={key()} onChange={(v) => { key.set(v); resetConnection(); }} masked placeholder={keyPlaceholder()} accessibilityLabel="模型 API Key" testID="model-key" /></FormField>}
+    {isAntigravity() ? <Text class="text-caption text-muted-foreground">使用本机反重力登录，无需填写服务地址或 API Key</Text> : <>
+      <FormField label="API 地址"><TextField value={draft().baseUrl} onChange={(baseUrl) => patch({ baseUrl })} placeholder="内置模型可留空，自定义服务填写完整地址" accessibilityLabel="模型 API 地址" testID="model-url" /></FormField>
+      {draft().useCodexAuth ? <Text class="text-caption text-muted-foreground">使用本机 Codex 登录，无需填写 API Key</Text> : <FormField label="API Key"><TextField value={key()} onChange={(v) => { key.set(v); resetConnection(); }} masked placeholder={keyPlaceholder()} accessibilityLabel="模型 API Key" testID="model-key" /></FormField>}
+    </>}
     <View class="flex-row"><Button label={advanced() ? "收起高级设置" : "高级设置"} size="sm" variant="ghost" onPress={() => advanced.set(!advanced())} testID="model-advanced" /></View>
     {advanced() ? <View class="gap-3">
       <FormRow>

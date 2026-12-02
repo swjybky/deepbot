@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { startConnectorProcess } from "../src/connectors/support.ts";
 import { defaultSettings } from "../src/defaults.ts";
 import { pathInRoots } from "../src/policy/gate.ts";
-import { hashArtifactFile, openArtifactFile, previewArtifactFile } from "../src/runtime/artifact-files.ts";
+import { hashArtifactFile, openArtifactFile, openLocalMessageFile, previewArtifactFile } from "../src/runtime/artifact-files.ts";
 import { readHttpText, requestHttp } from "../src/runtime/http.ts";
 import { readJson, writePrivateJson } from "../src/runtime/private-json.ts";
 import { processStatus, staleProcessLock } from "../src/runtime/process-id.ts";
@@ -115,6 +115,49 @@ test("Linux file open reports the launcher's result", { skip: process.platform !
   await writeFile(join(fallback, "xdg-open"), '#!/bin/sh\nprintf "%s\\n" "$@" > "$1.args"\n', { mode: 0o700 });
   await openArtifactFile(context, path);
   assert.equal(await readFile(path + ".args", "utf8"), `${path}\n`);
+});
+
+test("Linux chat archive links open a viewer when Nautilus is the default", { skip: process.platform !== "linux" }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "deepbot-archive-viewer-"));
+  const previousPath = process.env.PATH;
+  t.after(async () => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    await rm(directory, { recursive: true, force: true });
+  });
+  const archive = join(directory, "交付 安装包.tar.gz");
+  const log = join(directory, "open.log");
+  const gio = join(directory, "gio");
+  const nautilus = "org.gnome.Nautilus.desktop";
+  const roller = "org.gnome.FileRoller.desktop";
+  const setAssociation = (app: string, apps: string[]) => writeFile(gio, `#!/bin/sh
+case "$1" in
+  info) printf 'standard::content-type: application/x-compressed-tar\\n';;
+  mime) printf '%s\\n' 'Default application for application/x-compressed-tar: ${app}' 'Registered applications:' ${apps.map(id => `'\t${id}'`).join(" ")};;
+  open) printf 'gio:%s\\n' "$2" >> "${log}";;
+  *) exit 2;;
+esac
+`, { mode: 0o700 });
+  await writeFile(archive, "test archive");
+  await writeFile(join(directory, "gtk-launch"), `#!/bin/sh
+printf 'gtk-launch:%s:%s\\n' "$1" "$2" >> "${log}"
+`, { mode: 0o700 });
+  process.env.PATH = directory;
+
+  await setAssociation(nautilus, [nautilus, roller]);
+  await openLocalMessageFile(archive);
+  assert.equal(await readFile(log, "utf8"), `gtk-launch:${roller}:${archive}\n`);
+  const context = { cwd: directory, roots: [directory], settings: defaultSettings() };
+  await openArtifactFile(context, archive);
+  assert.equal(await readFile(log, "utf8"), `gtk-launch:${roller}:${archive}\ngio:${archive}\n`);
+
+  await writeFile(log, "");
+  await setAssociation(roller, [nautilus, roller]);
+  await openLocalMessageFile(archive);
+  assert.equal(await readFile(log, "utf8"), `gio:${archive}\n`);
+  await setAssociation(nautilus, [nautilus]);
+  await assert.rejects(openLocalMessageFile(archive), /找不到可查看压缩包的归档管理器/);
+  assert.equal(await readFile(log, "utf8"), `gio:${archive}\n`);
 });
 
 test("Linux Wayland video open avoids broken Totem OpenGL default without mutating global associations", { skip: process.platform !== "linux" }, async t => {

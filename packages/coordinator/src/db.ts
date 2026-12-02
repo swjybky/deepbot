@@ -130,7 +130,43 @@ export class CoordinatorDb {
 
       CREATE INDEX IF NOT EXISTS idx_auth_challenges_expires ON auth_challenges(expires_at);
       CREATE INDEX IF NOT EXISTS idx_auth_challenges_host ON auth_challenges(host_id);
+
+      CREATE TABLE IF NOT EXISTS bot_share_invites (
+        invite_id TEXT PRIMARY KEY,
+        secret_hash TEXT NOT NULL,
+        owner_account_id TEXT NOT NULL REFERENCES accounts(id),
+        bot_id TEXT NOT NULL,
+        home_host_id TEXT NOT NULL REFERENCES devices(host_id),
+        owner_epoch INTEGER NOT NULL,
+        bot_card_json TEXT NOT NULL,
+        card_signature TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        failed_checks INTEGER NOT NULL DEFAULT 0,
+        redeemed_at INTEGER,
+        redeemed_by_account_id TEXT REFERENCES accounts(id),
+        cancelled_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_share_invites_bot
+        ON bot_share_invites(owner_account_id, bot_id);
+
+      CREATE TABLE IF NOT EXISTS bot_share_grants (
+        grant_id TEXT PRIMARY KEY,
+        owner_account_id TEXT NOT NULL REFERENCES accounts(id),
+        bot_id TEXT NOT NULL,
+        guest_account_id TEXT NOT NULL REFERENCES accounts(id),
+        scope TEXT NOT NULL DEFAULT 'chat' CHECK (scope = 'chat'),
+        invite_id TEXT NOT NULL REFERENCES bot_share_invites(invite_id),
+        created_at INTEGER NOT NULL,
+        revoked_at INTEGER,
+        revoked_by TEXT CHECK (revoked_by IN ('owner', 'guest', 'bot_deleted')),
+        UNIQUE (owner_account_id, bot_id, guest_account_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_share_grants_guest ON bot_share_grants(guest_account_id);
     `);
+    if (!(this.sqlite.prepare("PRAGMA table_info(devices)").all()).some(column => column.name === "share_version")) {
+      this.sqlite.exec("ALTER TABLE devices ADD COLUMN share_version INTEGER NOT NULL DEFAULT 0;");
+    }
   }
 
   immediate<T>(fn: () => T): T {

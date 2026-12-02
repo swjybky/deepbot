@@ -4,6 +4,7 @@ import { fingerprint } from "../runtime/fingerprint.ts";
 import { emptySnapshot } from "../defaults.ts";
 export { fingerprint } from "../runtime/fingerprint.ts";
 import type { Action, Assignment, McpAccess, Message, RemoteAnswers, Report, Snapshot } from "../protocol.ts";
+import type { PendingShareDeletion } from "../multihost/types.ts";
 
 export type McpPolicy = McpAccess & { id: string; enabled: boolean; revision?: string };
 
@@ -25,8 +26,10 @@ export type Effect = {
   assignmentId: string;
   text: string;
   reportId?: string;
+  attachmentMessageIds?: string[];
   approved?: boolean;
   answers?: RemoteAnswers;
+  shareGrantId?: string;
   botAnswer?: {
     attentionId: string;
     messageIds: string[];
@@ -79,12 +82,15 @@ export type Ledger = {
   foregroundTurnDefaultUpgraded?: true;
   foregroundBudgetTasks?: Record<string, string>;
   activeSources?: Record<string, string[]>;
+  pendingShareDeletions?: PendingShareDeletion[];
   mcpPolicies?: McpPolicy[];
   pumpTaskId?: string;
   /** Set once initial bootstrap finished so migrating the last local Bot does not respawn default xiaocai. */
   localBootstrapped?: true;
   /** Account-known remote/migrated member Bot IDs preserved across reboots. */
   knownRemoteBotIds?: string[];
+  /** Persistent local CLI conversation bindings by threadId. */
+  cliSessions?: Record<string, { engine: "antigravity-cli"; sessionId: string; model: string; turnCount: number }>;
 };
 export const LedgerDoc = defineDoc<Ledger>({
   kind: "deepbot.ledger",
@@ -118,10 +124,10 @@ export const actionKey = (action: Action) => fingerprint(action);
 export function messageArchiveKey(threadId: string, chunkIndex: number): string {
   return `${threadId}:${chunkIndex}`;
 }
-export function replyPreviewText(message: Pick<Message, "text" | "images">): string | undefined {
+export function replyPreviewText(message: Pick<Message, "text" | "images" | "files">): string | undefined {
   const single = message.text.replace(/\s+/g, " ").trim();
   if (single) return Array.from(single).slice(0, 500).join("");
-  return message.images?.length ? "图片" : undefined;
+  return message.files?.[0]?.name ?? (message.images?.length ? "图片" : undefined);
 }
 export function isCurrentAssignment(ledger: Ledger, assignment: Assignment) {
   return assignment.state === "running" && ledger.data.works.some(

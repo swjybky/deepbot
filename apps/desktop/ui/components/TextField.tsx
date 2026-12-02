@@ -1,5 +1,5 @@
 import { Input } from "nsh/base";
-import type { InputRef } from "nsh";
+import { View, type InputRef, type JSX } from "nsh";
 
 export interface TextFieldProps {
   value: string;
@@ -16,12 +16,16 @@ export interface TextFieldProps {
   maxLength?: number;
   masked?: boolean;
   readonly?: boolean;
+  leading?: JSX.Element;
+  trailing?: JSX.Element;
+  monospace?: boolean;
   testID?: string | undefined;
 }
 
 /** A bordered single-line text field. Constraints: design/components/input.md */
 export function TextField(props: TextFieldProps) {
-  return (
+  const decorated = Boolean(props.leading || props.trailing);
+  const field = (
     <Input
       value={props.value}
       onChange={({ value }) => props.onChange(value)}
@@ -35,8 +39,11 @@ export function TextField(props: TextFieldProps) {
       masked={props.masked}
       readonly={props.readonly}
       testID={props.testID}
-      class="h-10 w-full rounded-field border border-input bg-card px-3 text-body text-foreground placeholder:text-faint-foreground focus:border-ring"
+      class={`text-foreground placeholder:text-faint-foreground ${props.monospace ? "font-mono text-label" : "text-body"} ${decorated ? "h-full min-w-0 flex-1" : "h-10 w-full rounded-field border border-input bg-card px-3 focus:border-ring"}`}
       style={{ textAlign: props.align === "center" ? "center" : "left" }}
     />
   );
+  return decorated ? <View class="h-10 w-full flex-row items-center gap-2 rounded-field border border-input bg-card px-3 focus-within:border-ring">
+    {props.leading}{field}{props.trailing}
+  </View> : field;
 }

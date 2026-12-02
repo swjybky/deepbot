@@ -7,7 +7,7 @@ import test from "node:test";
 const vault = new Map();
 const fixture = {
   ns: {
-    batch: fn => fn(), Image: {},
+    batch: fn => fn(), computed: fn => fn, Image: {},
     signal: initial => {
       const get = () => initial;
       get.set = value => { initial = value; };
@@ -44,7 +44,7 @@ const hooks = registerHooks({
   resolve(specifier, ctx, next) {
     const fromClient = ctx.parentURL?.endsWith("/mobile/ui/client.ts");
     const ref = `globalThis[Symbol.for(${JSON.stringify(Symbol.keyFor(mock))})]`;
-    const source = specifier === "nsh" ? `export const { batch, signal, host, Image } = ${ref}.ns;`
+    const source = specifier === "nsh" ? `export const { batch, computed, signal, host, Image } = ${ref}.ns;`
       : fromClient && specifier === "./relay.ts" ? `export const DeviceRelay = ${ref}.relay, coordinatorPost = () => async () => ({});` : "";
     if (source) return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
     if (fromClient && ["./storage", "./preview-store"].includes(specifier)) return next(specifier + ".ts", ctx);
@@ -62,14 +62,22 @@ const bot = (id, ownerEpoch = 0) => ({ id, threadId: "dm:" + id, ownerEpoch, nam
 const findBot = id => m.bots().find(b => b.id === id);
 const line = (threadId, id, text = id, createdAt = 1) => ({ threadId, id, text, author: { kind: "bot" }, kind: "text", createdAt });
 const flush = () => new Promise(resolve => setImmediate(resolve));
+const completions = (...ids) => ({ doneWorkCount: ids.length, recentDoneWorkIds: ids.map((id, at) => ({ id, at })) });
+const totals = () => {
+  const { available, partial, runningTotal, doneTotal, unseenTotal } = m.workOverview();
+  return [available, partial, runningTotal, doneTotal, unseenTotal];
+};
 
-async function setup(account = credentials) {
+async function restoreAccount(account = credentials) {
   vault.set("account", JSON.stringify(account));
   vault.set("identities", JSON.stringify({ [JSON.stringify([url, email])]: {} }));
   await m.init();
-  const relay = fixture.relay.latest;
+  return fixture.relay.latest;
+}
+async function setup(account = credentials) {
+  const relay = await restoreAccount(account);
   relay.handlers.directory([pc], []);
-  list(relay, [bot("alpha"), bot("beta")]);
+  list(relay, [bot("alpha"), bot("beta")], 1, { requestId: relay.requests[0].requestId });
   return relay;
 }
 function list(relay, bots, seq = 1, fields = {}) {
@@ -89,6 +97,142 @@ function delta(relay, req, seq, ordinal, messages, fields = {}) {
   });
 }
 
+test("homepage retains previews until each owner syncs or is confirmed offline", async () => {
+  const relay = await setup(), signature = "a".repeat(64);
+  const alpha = text => ({ ...bot("alpha"), preview: { text, time: 20 } });
+  const row = () => m.homeBots().find(b => b.id === "alpha");
+  list(relay, [alpha("上次的摘要")], 2, { syncVersion: 1, signature });
+  assert.equal(m.homeConnecting(), false);
+
+  relay.handlers.disconnected("test");
+  assert.equal(m.homeConnecting(), true);
+  assert.equal(m.homeOwnerOffline(row()), false);
+  assert.equal(row().summary, "上次的摘要");
+  relay.handlers.directory([pc], []);
+  assert.equal(m.homeConnecting(), true);
+  assert.equal(m.homeOwnerOffline(row()), false);
+  assert.equal(row().summary, "上次的摘要");
+
+  const { requestId } = relay.requests.at(-1);
+  list(relay, [alpha("最新摘要")], 3, { requestId, syncVersion: 1, signature: "b".repeat(64) });
+  assert.equal(m.homeConnecting(), false);
+  assert.equal(row().summary, "最新摘要");
+  relay.handlers.directory([{ ...pc, online: false }], []);
+  assert.equal(m.homeConnecting(), false);
+  assert.equal(m.homeOwnerOffline(row()), true);
+  await m.logout();
+});
+
+test("cold startup restores only the signed-in account's homepage, then replaces it from the synced PC", async () => {
+  const first = await setup();
+  list(first, [{ ...bot("alpha"), preview: { text: "保存在首页的摘要", time: 12 } }, bot("retired")], 2);
+  await flush();
+  const saved = vault.get("home");
+  const relay = await restoreAccount();
+  assert.deepEqual(m.homeBots().map(b => [b.id, b.summary, b.restored]), [["alpha", "保存在首页的摘要", true], ["retired", "", true]]);
+  assert.deepEqual(m.bots(), []);
+  assert.equal(m.homeConnecting(), true);
+  m.chat(m.homeBots()[0]);
+  assert.equal(m.page(), "home");
+
+  relay.handlers.directory([pc], []);
+  list(relay, [bot("alpha")], 1, { requestId: "push:startup" });
+  assert.equal(m.homeBots()[0].summary, "保存在首页的摘要");
+  assert.equal(m.homeConnecting(), true);
+  const { requestId } = relay.requests.at(-1);
+  list(relay, [bot("alpha")], 2, { requestId, syncVersion: 1, signature: "b".repeat(64) });
+  assert.deepEqual(m.homeBots().map(b => [b.id, b.summary, b.restored]), [["alpha", "", undefined]]);
+  assert.equal(m.homeConnecting(), false);
+  await m.logout();
+  assert.equal(vault.get("home"), "null");
+
+  vault.set("home", saved);
+  await restoreAccount({ ...credentials, accountId: "other-account" });
+  assert.deepEqual(m.homeBots(), []);
+  await m.logout();
+});
+
+test("unread tracks new Bot replies and clears when their chat is viewed", async () => {
+  const relay = await setup();
+  const alpha = (lastReplyAt, time = lastReplyAt) => ({
+    ...bot("alpha"), pinned: true, lastReplyAt, preview: { text: "latest message", time },
+  });
+  const beta = { ...bot("existing-history"), pinned: true, lastReplyAt: 10 };
+  const unread = () => m.hasUnreadReply(findBot("alpha"));
+  list(relay, [alpha(0, 10), beta], 2);
+  assert.equal(unread(), false);
+  assert.equal(m.hasUnreadReply(findBot(beta.id)), false);
+
+  list(relay, [alpha(20), beta], 3);
+  assert.equal(unread(), true);
+  m.chat(findBot("alpha"));
+  assert.equal(unread(), false);
+  const first = request(relay);
+  resolve(first, [line(first.command.threadId, "m1", "reply already visible in history", 25)]);
+  await flush();
+  m.back();
+  list(relay, [alpha(25), beta], 4);
+  assert.equal(unread(), false);
+
+  m.chat(findBot("alpha"));
+  const next = request(relay);
+  resolve(next, [line(next.command.threadId, "m1", "reply already visible in history", 25)], { seq: 4 });
+  await flush();
+  delta(relay, next, 5, 1, [line(next.command.threadId, "m2", "visible reply", 30)], { lastReplyAt: 30 });
+  m.back();
+  list(relay, [alpha(30), beta], 5);
+  assert.equal(unread(), false);
+
+  list(relay, [alpha(40), beta], 6);
+  assert.equal(unread(), true);
+});
+
+test("overview uses live visible directories, preserves the completion baseline and scopes viewed results to the account", async () => {
+  const account = { ...credentials, accountId: "work-viewer" };
+  const alpha = (fields = {}) => ({ ...bot("alpha"), ...fields });
+  const legacy = { ...bot("legacy"), runningWorkCount: 1 };
+  const hidden = { ...bot("hidden"), hidden: true, runningWorkCount: 9, ...completions("hidden-work") };
+  const offline = { ...pc, hostId: "offline", online: false };
+  const signature = "a".repeat(64);
+  let relay = await restoreAccount(account);
+  assert.equal(m.workOverview().available, false);
+  relay.handlers.directory([pc, offline], []);
+  list(relay, [alpha(completions("baseline")), legacy, hidden], 1,
+    { requestId: relay.requests.at(-1).requestId, syncVersion: 1, signature: "b".repeat(64) });
+  assert.deepEqual(totals(), [true, true, 1, 1, 0]);
+  list(relay, [alpha({ runningWorkCount: 2, ...completions("baseline", "new", "later") }), legacy, hidden], 2,
+    { syncVersion: 1, signature });
+  assert.deepEqual(totals(), [true, true, 3, 3, 2]);
+  assert.deepEqual(m.workOverview().running.map(row => row.bot.id), ["alpha", "legacy"]);
+
+  m.chat(findBot("alpha"), "done");
+  assert.equal(m.page(), "chat");
+  assert.deepEqual([...m.unseenWorkResults(findBot("alpha"))], ["new", "later"]);
+  m.markWorkResultsSeen(findBot("alpha"), new Set(["new", "other-bot-id"]));
+  assert.deepEqual(totals(), [true, true, 3, 3, 1]);
+  m.back();
+  relay.handlers.disconnected("test");
+  assert.deepEqual(totals(), [false, false, 0, 0, 0]);
+  relay.handlers.directory([pc, offline], []);
+  const { requestId } = relay.requests.at(-1);
+  relay.handlers.packet(hostId, { kind: "directory.unchanged", seq: 2, requestId, syncVersion: 1, signature });
+  assert.deepEqual(totals(), [true, true, 3, 3, 1]);
+
+  relay = await restoreAccount(account);
+  relay.handlers.directory([pc], []);
+  list(relay, [alpha(completions("baseline", "new", "later")), { ...legacy, doneWorkCount: 4 }], 3,
+    { requestId: relay.requests.at(-1).requestId });
+  assert.deepEqual(totals(), [true, false, 1, 3, 1]);
+  assert.deepEqual([...m.unseenWorkResults(findBot("alpha"))], ["later"]);
+  await m.logout();
+
+  relay = await restoreAccount({ ...account, accountId: "another-work-viewer" });
+  relay.handlers.directory([pc], []);
+  list(relay, [alpha(completions("baseline", "new", "later"))], 3);
+  assert.deepEqual(totals(), [true, false, 0, 3, 0]);
+  await m.logout();
+});
+
 test("idle thread cache is LRU bounded and expires after five minutes", t => {
   let now = 0;
   t.mock.method(Date, "now", () => now);
@@ -101,6 +245,88 @@ test("idle thread cache is LRU bounded and expires after five minutes", t => {
   cache.retain(cache.take("0"));
   now = 5 * 60_000;
   assert.equal(cache.take("0"), undefined);
+});
+
+test("a received grant is scoped to one homepage row and revocation drops the open session and pending draft", async () => {
+  const relay = await setup();
+  const share = {
+    grant: { grantId: "share-1", guestAccountId: credentials.accountId, ownerName: "林夏", botId: "alpha", createdAt: 10 },
+    card: { botId: "alpha", name: "共享 Alpha", hostLabel: "林夏的电脑" },
+    home: { hostId: "owner-pc", ownerEpoch: 5, online: true },
+  };
+  const peer = "share:" + share.grant.grantId;
+  const sharedBot = () => m.bots().find(b => b.hostId === peer);
+  const sharedDirectory = (id, seq = 1, fields = completions()) => relay.handlers.packet(peer, { kind: "share.directory.res", seq,
+    previewVersion: 1, panelVersion: 1, bot: {
+      ...bot(id, 5), color: "#123456", shape: "circle", name: "共享 Alpha", runningWorkCount: 0, ...fields,
+    } });
+  relay.handlers.shares([share]);
+  assert.equal(relay.requests.at(-1).host, peer);
+  assert.equal(m.bots().filter(b => b.id === "alpha").length, 2);
+  assert.deepEqual(m.hosts().map(h => h.hostId), [hostId]);
+  sharedDirectory("private");
+  assert.equal(m.canUseBot(sharedBot()), false);
+  assert.equal(m.bots().some(b => b.id === "private"), false);
+  sharedDirectory("alpha");
+
+  // Reconnecting the ordinary directory doesn't confirm the shared owner's presence.
+  relay.handlers.disconnected("test");
+  relay.handlers.directory([pc], []);
+  list(relay, [bot("alpha"), bot("beta")]);
+  assert.equal(m.homeConnecting(), true);
+  assert.equal(m.homeOwnerOffline(sharedBot()), false);
+  relay.handlers.shares([{ ...share, home: { ...share.home, online: false } }]);
+  assert.equal(m.homeConnecting(), false);
+  assert.equal(m.homeOwnerOffline(sharedBot()), true);
+  relay.handlers.shares([share]);
+  sharedDirectory("alpha");
+  assert.equal(m.homeOwnerOffline(sharedBot()), false);
+  sharedDirectory("alpha", 2, { runningWorkCount: 1, ...completions("shared-work") });
+  assert.deepEqual(totals(), [true, false, 1, 1, 1]);
+  const opened = sharedBot();
+  m.chat(opened, "done");
+  assert.equal(m.page(), "detail");
+  assert.equal(m.detailWorkList(), "done");
+  m.back();
+  assert.equal(m.page(), "chat");
+  assert.equal(m.detailWorkList(), undefined);
+  assert.deepEqual(totals(), [true, false, 1, 1, 1]);
+  const history = request(relay);
+  assert.equal(history.host, peer);
+  assert.equal(history.expectedEpoch, 5);
+  resolve(history, [{ ...line("dm:alpha", "owner-line"), author: { kind: "person", id: "me", name: "林夏" } },
+    { ...line("dm:alpha", "guest-line"), author: { kind: "person", id: `acct:${credentials.accountId}` } }]);
+  await flush();
+  assert.deepEqual(m.messages().map(m => [m.mine, m.authorName]), [[false, "林夏"], [true, undefined]]);
+
+  const draft = m.composer();
+  draft.setText("未发送的共享草稿");
+  const sending = m.submit("send");
+  await flush();
+  const write = relay.requests.findLast(p => p.command?.type === "message.send");
+  assert.equal(write.host, peer);
+  assert.equal(JSON.parse(vault.get("home")).bots.some(b => b.hostId === peer), false);
+  assert.ok(m.pendingSend(opened));
+  m.showDetails();
+  m.showFile("共享图片", { kind: "chatImage", messageId: "owner-line", imageId: "image" });
+  relay.handlers.shareRevoked(share.grant);
+  write.resolve({ kind: "command.res", ok: true });
+  await sending;
+  await flush();
+  assert.equal(m.page(), "home");
+  assert.equal(m.previewEntry(), null);
+  assert.equal(m.composer(), null);
+  assert.equal(m.pending(), null);
+  assert.deepEqual(m.messages(), []);
+  assert.equal(vault.get("draft.text:" + draft.key), "null");
+  assert.equal(vault.get("outbox"), "[]");
+  assert.equal(sharedBot(), undefined);
+  assert.deepEqual(totals(), [true, false, 0, 0, 0]);
+  assert.equal(vault.get("work.seen:" + JSON.stringify([url, credentials.accountId])), "{}");
+  m.chat(opened);
+  assert.equal(m.page(), "home");
+  assert.ok(m.canUseBot(findBot("alpha")));
+  await m.logout();
 });
 
 test("returning to the same Bot displays the cached window, older cursor, scroll anchor and draft before legacy sync", async () => {

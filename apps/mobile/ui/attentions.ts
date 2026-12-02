@@ -3,10 +3,12 @@ import type { Attention, Message, RemoteAnswers, RemoteQuestion } from "../../..
 export type Line = {
   id: string;
   mine: boolean;
+  authorName?: string;
   kind: Message["kind"];
   text: string;
   time: number;
   images?: Message["images"];
+  files?: Message["files"];
   replyTo?: string;
   replyText?: string;
   attentionId?: string;

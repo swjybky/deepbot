@@ -1,14 +1,17 @@
-import { computed, Image, Picker, signal, Text, View } from "nsh";
+import { computed, effect, Image, Picker, signal, Text, untracked, View } from "nsh";
 import { Tooltip } from "nsh/base";
-import { CHAT_IMAGE_BYTES, CHAT_IMAGE_LIMIT, CHAT_IMAGE_PIXELS, CHAT_IMAGE_TOTAL_BYTES, type ChatImageUpload } from "../../../../../packages/agent/src/protocol";
+import { Menu } from "nsh/desktop";
+import { CHAT_FILE_BYTES, CHAT_FILE_LIMIT, CHAT_IMAGE_BYTES, CHAT_IMAGE_LIMIT, CHAT_IMAGE_PIXELS, CHAT_IMAGE_TOTAL_BYTES, type ChatImageUpload } from "../../../../../packages/agent/src/protocol";
 import { errorMessage } from "../../../../../packages/agent/src/wire-values";
 import { Button, IconButton, MessageInput } from "../../components";
+import { pickChatFiles } from "../../services/chat-file-picker";
 import { accentColor, currentBot } from "../../state/bots";
 import { readImageSize } from "../../state/chat-images";
 import { notify } from "../../state/feedback";
-import { stageImageSend } from "../../state/pending-sends";
-import { canSend, command, replyTarget } from "../../state/runtime";
+import { stageAttachmentSend, type PendingSendFile } from "../../state/pending-sends";
+import { canSend, command, replyTarget, runtime } from "../../state/runtime";
 import { extractHtmlDataImageFiles, sniffSupportedImageMime, type InputImageFile } from "./pasted-images";
+import { ChatFileRow } from "./ChatFileRow";
 
 type DraftImage = ChatImageUpload & { key: number; id: string; mimeType: string; size: number; src: string };
 const addAttachmentLabel = "添加附件";
@@ -34,43 +37,95 @@ async function loadImage(file: InputImageFile, key: number): Promise<DraftImage>
 export function Composer() {
   const drafts = signal<Record<string, string>>({});
   const imageDrafts = signal<Record<string, readonly DraftImage[]>>({});
-  const importing = signal<Record<string, boolean>>({});
-  let imageKey = 0;
+  const fileDrafts = signal<Record<string, readonly PendingSendFile[]>>({});
+  const importing = signal<Record<string, symbol>>({});
+  let previousGuests = new Set<string>();
+  effect(() => {
+    const guests = new Set(runtime().bots.filter(bot => bot.share?.role === "guest").map(bot => bot.id));
+    const removed = [...previousGuests].filter(id => !guests.has(id));
+    previousGuests = guests;
+    if (!removed.length) return;
+    untracked(() => {
+      const keep = <T,>(items: Record<string, T>) => Object.fromEntries(Object.entries(items).filter(([id]) => !removed.includes(id)));
+      drafts.set(keep(drafts()));
+      imageDrafts.set(keep(imageDrafts()));
+      fileDrafts.set(keep(fileDrafts()));
+      importing.set(keep(importing()));
+    });
+  });
+  let attachmentKey = 0;
   const draft = () => drafts()[currentBot().id] ?? "";
   const images = () => imageDrafts()[currentBot().id] ?? [];
   const hasImages = computed(() => images().length > 0);
-  const actionRow = () => hasImages() ? 2 : 1;
+  const files = () => fileDrafts()[currentBot().id] ?? [];
+  const hasFiles = computed(() => files().length > 0);
+  const hasAttachments = computed(() => hasImages() || hasFiles());
+  const actionRow = () => hasAttachments() ? 2 : 1;
   const setDraft = (text: string) => drafts.set({ ...drafts(), [currentBot().id]: text });
   const setImages = (id: string, list: readonly DraftImage[]) => imageDrafts.set({ ...imageDrafts(), [id]: list });
+  const setFiles = (id: string, list: readonly PendingSendFile[]) => fileDrafts.set({ ...fileDrafts(), [id]: list });
   const reply = () => replyTarget()?.threadId === currentBot().threadId ? replyTarget() : null;
   const hasReply = computed(() => !!reply());
   const readOnlyReason = () => currentBot().readOnlyReason;
   const isBusy = () => !!importing()[currentBot().id];
-  const sendable = () => canSend() && !readOnlyReason() && !isBusy() && (!!draft().trim() || hasImages());
+  const sendable = () => canSend() && !readOnlyReason() && !isBusy() && (!!draft().trim() || hasAttachments());
 
-  async function addImages(getFiles: () => Promise<readonly InputImageFile[]>) {
+  async function importAttachments(run: (id: string, active: () => boolean) => Promise<void>) {
     const id = currentBot().id;
-    if (!id || importing()[id]) return;
-    importing.set({ ...importing(), [id]: true });
+    if (!id || importing()[id] || readOnlyReason()) return;
+    const edit = Symbol();
+    importing.set({ ...importing(), [id]: edit });
+    const active = () => importing()[id] === edit;
     try {
-      const files = await getFiles();
-      for (const file of files) {
+      await run(id, active);
+    } catch (error) {
+      if (active()) notify("error", errorMessage(error, "无法添加附件"), "composer-attachment");
+    } finally {
+      if (active()) {
+        const next = { ...importing() };
+        delete next[id];
+        importing.set(next);
+      }
+    }
+  }
+
+  function addImages(getFiles: () => Promise<readonly InputImageFile[]>) {
+    return importAttachments(async (id, active) => {
+      for (const file of await getFiles()) {
+        if (!active()) return;
         const current = imageDrafts()[id] ?? [];
         if (current.length >= CHAT_IMAGE_LIMIT) throw new Error(`每条消息最多添加 ${CHAT_IMAGE_LIMIT} 张图片`);
         if (current.reduce((total, image) => total + image.size, file.size) > CHAT_IMAGE_TOTAL_BYTES)
           throw new Error("一条消息的图片合计不能超过 12 MiB");
-        const image = await loadImage(file, ++imageKey);
+        const image = await loadImage(file, ++attachmentKey);
+        if (!active()) return;
         if (current.reduce((total, item) => total + item.size, image.size) > CHAT_IMAGE_TOTAL_BYTES)
           throw new Error("一条消息的图片合计不能超过 12 MiB");
         setImages(id, [...current, image]);
       }
-    } catch (error) {
-      notify("error", errorMessage(error, "无法添加附件"), "composer-attachment");
-    } finally {
-      importing.set({ ...importing(), [id]: false });
-    }
+    });
   }
 
+  function addFiles() {
+    return importAttachments(async (id, active) => {
+      const previous = fileDrafts()[id] ?? [];
+      const capacity = CHAT_FILE_BYTES - previous.reduce((total, file) => total + file.size, 0);
+      const selected = await pickChatFiles(CHAT_FILE_LIMIT - previous.length, capacity);
+      if (selected.length && active()) setFiles(id, [...previous, ...selected.map(file => ({ ...file, id: `local-file-${++attachmentKey}` }))]);
+    });
+  }
+  function selectAttachments() {
+    const id = currentBot().id;
+    const items = [];
+    if (files().length < CHAT_FILE_LIMIT) items.push({ label: "添加文件", onSelect: () => {
+      if (currentBot().id === id) void addFiles();
+    } });
+    if (images().length < CHAT_IMAGE_LIMIT) items.push({ label: "添加图片", onSelect: () => {
+      if (currentBot().id === id) void addImages(async () =>
+        (await Picker.pickImages({ multiple: true, limit: CHAT_IMAGE_LIMIT - images().length })).map(({ file }) => file));
+    } });
+    void Menu.popup(items);
+  }
   const send = () => {
     const bot = currentBot();
     if (!bot.threadId || !sendable()) return;
@@ -80,15 +135,16 @@ export function Composer() {
       ...(target?.messageId === undefined ? {} : { replyTo: target.messageId }),
       ...(target?.workId === undefined ? {} : { workId: target.workId }),
     };
-    const attachments = images();
-    if (attachments.length) {
-      stageImageSend({
+    if (hasAttachments()) {
+      stageAttachmentSend({
         ...fields,
         ...(target ? { replyText: target.text } : {}),
-        images: attachments,
+        images: images(),
+        files: files(),
       });
       setDraft("");
       setImages(bot.id, []);
+      setFiles(bot.id, []);
       if (target) replyTarget.set(null);
       return;
     }
@@ -97,7 +153,7 @@ export function Composer() {
   };
   return <View class="shrink-0 gap-2 px-6 pb-5 pt-2">
     <If when={hasReply()}><View class="w-full max-w-[760px] flex-row items-center gap-2 self-center rounded-card border border-border bg-card px-3 py-2"><Text class="line-clamp-1 flex-1 text-caption text-muted-foreground">{`回复：${reply()?.text ?? ""}`}</Text><Button label="取消引用" variant="ghost" size="sm" onPress={() => replyTarget.set(null)} /></View></If>
-    <View class={`min-h-12 w-full max-w-[760px] self-center rounded-[24px] border border-input bg-card px-2 shadow-composer ${hasImages() ? "pt-2 pb-1" : "py-[3px]"}`}>
+    <View class={`min-h-12 w-full max-w-[760px] self-center rounded-[24px] border border-input bg-card px-2 shadow-composer ${hasAttachments() ? "pt-2 pb-1" : "py-[3px]"}`}>
       <If when={hasImages()}><View class="w-full flex-row flex-wrap gap-2" testID="composer-images">
         <Each of={images()} key={(image) => image.key}>{(image) =>
           <View class="relative overflow-hidden rounded-control border border-edge bg-card">
@@ -108,24 +164,28 @@ export function Composer() {
           </View>
         }</Each>
       </View></If>
+      <If when={hasFiles()}><View class="w-full min-w-0 flex-row flex-wrap gap-2" testID="composer-files">
+        <Each of={files()} key={file => file.id}>{file => <ChatFileRow name={file().name} disabled={isBusy()}
+          onRemove={() => setFiles(currentBot().id, files().filter(item => item.id !== file().id))} />}</Each>
+      </View></If>
       <View class="grid w-full gap-x-2.5" style={{ gridTemplateColumns: "auto minmax(0, 1fr) auto" }}>
         <View class="h-10 justify-center self-end" style={{ gridColumn: 1, gridRow: actionRow() }} tooltip={
           <Tooltip class="rounded-control border border-edge bg-card px-2 py-1 shadow-popover">
             <Text class="text-caption text-foreground">{addAttachmentLabel}</Text>
           </Tooltip>
         }>
-          <IconButton icon="plus" label={addAttachmentLabel} variant="soft" testID="composer-add-attachment" disabled={Boolean(readOnlyReason()) || isBusy() || !currentBot().threadId || images().length >= CHAT_IMAGE_LIMIT} onPress={() => {
-            void addImages(async () => (await Picker.pickImages({ multiple: true, limit: CHAT_IMAGE_LIMIT - images().length })).map(({ file }) => file));
-          }} />
+          <IconButton icon="plus" label={addAttachmentLabel} variant="soft" testID="composer-add-attachment"
+            disabled={Boolean(readOnlyReason()) || isBusy() || !currentBot().threadId || (images().length >= CHAT_IMAGE_LIMIT && files().length >= CHAT_FILE_LIMIT)}
+            onPress={selectAttachments} />
         </View>
-        <View class="min-w-0" style={{ gridColumn: hasImages() ? "1 / 4" : 2, gridRow: 1 }}>
+        <View class="min-w-0" style={{ gridColumn: hasAttachments() ? "1 / 4" : 2, gridRow: 1 }}>
           <MessageInput value={draft()} onChange={setDraft} onSubmit={send} onPaste={(event) => {
             if (readOnlyReason()) return;
             if (event.files.length) void addImages(async () => event.files);
             else {
               const htmlImages = extractHtmlDataImageFiles(event.html);
               if (htmlImages.length) void addImages(async () => htmlImages);
-              else if (event.uris.length) notify("info", "请用「添加附件」选择 PNG、JPEG 或 WebP 图片，或粘贴截图");
+              else if (event.uris.length) notify("info", "剪贴板中的文件无法作为图片添加");
             }
           }} placeholder={readOnlyReason() ? "当前仅可只读查看" : `给 ${currentBot().name} 发消息`} />
         </View>

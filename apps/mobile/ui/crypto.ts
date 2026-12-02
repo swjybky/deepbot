@@ -1,9 +1,10 @@
 import type { webcrypto } from "@nsh/llrt-types/crypto";
-import type { AccountCredentials, BulkFrameHeader, ControlPacket, DeviceDirectoryEntry, EncryptedEnvelope, HostIdentity } from "../../../packages/agent/src/multihost/types.ts";
+import type { AccountCredentials, BulkFrameHeader, ControlPacket, DeviceDirectoryEntry, EncryptedEnvelope, HostIdentity, ShareDeviceKey } from "../../../packages/agent/src/multihost/types.ts";
 import { base64, unbase64 as bin, bulkPurpose, envelopeAad, envelopeKeyInfo, ReplayGuard, type EnvelopeHeader } from "../../../packages/agent/src/multihost/control-wire.ts";
 import { challengeMessage, type AuthChallengeTranscript } from "../../../packages/agent/src/multihost/device-session.ts";
 
 export type Session = { credentials: AccountCredentials; identity: HostIdentity };
+export type RelayPeer = ShareDeviceKey & Pick<DeviceDirectoryEntry, "accountId" | "online"> & { grantId?: string };
 const utf8 = new TextEncoder();
 const b64 = (bytes: ArrayBuffer | Uint8Array) => base64(new Uint8Array(bytes));
 function join(...parts: Uint8Array[]) {
@@ -38,9 +39,9 @@ async function aes(h: EnvelopeHeader, privateKey: webcrypto.CryptoKey, pub: Uint
   return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 let seq = 0;
-export async function seal(session: Session, peer: DeviceDirectoryEntry, packet: ControlPacket): Promise<EncryptedEnvelope> {
+export async function seal(session: Session, peer: RelayPeer, packet: ControlPacket): Promise<EncryptedEnvelope> {
   const h: EnvelopeHeader = { v: 1, envelopeId: crypto.randomUUID(), accountId: session.credentials.accountId, fromHostId: session.identity.hostId,
-    toHostId: peer.hostId, seq: ++seq, purpose: "ctrl:" + packet.kind, sentAt: Date.now() };
+    toHostId: peer.hostId, ...(peer.grantId ? { grantId: peer.grantId } : {}), seq: ++seq, purpose: "ctrl:" + packet.kind, sentAt: Date.now() };
   const eph = await keyPair("X25519");
   const pub = new Uint8Array(await crypto.subtle.exportKey("spki", eph.publicKey));
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -52,8 +53,12 @@ export async function seal(session: Session, peer: DeviceDirectoryEntry, packet:
   const sign = await crypto.subtle.importKey("pkcs8", bin(session.identity.signPrivKey), "Ed25519", false, ["sign"]);
   return { ...h, ephPubKey: b64(pub), iv: b64(iv), tag: b64(tag), ciphertext: b64(ciphertext), sig: b64(await crypto.subtle.sign("Ed25519", sign, digest)) };
 }
-export async function open(session: Session, peer: DeviceDirectoryEntry, h: EncryptedEnvelope, guard: ReplayGuard): Promise<ControlPacket> {
-  if (!h || h.v !== 1 || h.accountId !== session.credentials.accountId || h.fromHostId !== peer.hostId ||
+export function matchesPeer(peer: RelayPeer, h: Pick<EnvelopeHeader, "accountId" | "fromHostId" | "grantId">): boolean {
+  return h.accountId === peer.accountId && h.fromHostId === peer.hostId && h.grantId === peer.grantId;
+}
+
+export async function open(session: Session, peer: RelayPeer, h: EncryptedEnvelope, guard: ReplayGuard): Promise<ControlPacket> {
+  if (!h || h.v !== 1 || !matchesPeer(peer, h) ||
     h.toHostId !== session.identity.hostId || !h.purpose?.startsWith("ctrl:")) throw new Error("中继信封身份不匹配");
   guard.assertFresh(h.fromHostId, h.envelopeId, h.sentAt);
   const bytes = await decrypt(session, peer, h, bin(h.ciphertext));
@@ -63,7 +68,7 @@ export async function open(session: Session, peer: DeviceDirectoryEntry, h: Encr
   return result;
 }
 
-async function decrypt(session: Session, peer: DeviceDirectoryEntry, h: EnvelopeHeader & Pick<EncryptedEnvelope, "ephPubKey" | "iv" | "tag" | "sig">, ciphertext: Uint8Array) {
+async function decrypt(session: Session, peer: RelayPeer, h: EnvelopeHeader & Pick<EncryptedEnvelope, "ephPubKey" | "iv" | "tag" | "sig">, ciphertext: Uint8Array) {
   const pub = bin(h.ephPubKey), iv = bin(h.iv), tag = bin(h.tag);
   const aad = envelopeAad(h);
   const digest = await hash(join(aad, pub, iv, tag, await hash(ciphertext)));
@@ -77,9 +82,9 @@ async function decrypt(session: Session, peer: DeviceDirectoryEntry, h: Envelope
 export async function sha256Hex(bytes: Uint8Array) {
   return Array.from(await hash(bytes), n => n.toString(16).padStart(2, "0")).join("");
 }
-export async function openImageChunk(session: Session, peer: DeviceDirectoryEntry, header: BulkFrameHeader, ciphertext: Uint8Array, guard: ReplayGuard, channel: "image" | "preview" = "image") {
-  if (header.v !== 1 || header.kind !== "relay.bulk" || header.channel !== channel || header.fromHostId !== peer.hostId ||
-    header.toHostId !== session.identity.hostId || header.accountId !== session.credentials.accountId) throw new Error("图片来源不匹配");
+export async function openImageChunk(session: Session, peer: RelayPeer, header: BulkFrameHeader, ciphertext: Uint8Array, guard: ReplayGuard, channel: "image" | "preview" = "image") {
+  if (header.v !== 1 || header.kind !== "relay.bulk" || header.channel !== channel || !matchesPeer(peer, header) ||
+    header.toHostId !== session.identity.hostId) throw new Error("图片来源不匹配");
   guard.assertFresh(peer.hostId, header.envelopeId, header.sentAt);
   const chunk = await decrypt(session, peer, { ...header, purpose: bulkPurpose(header) }, ciphertext);
   if (chunk.length !== header.plainBytes || await sha256Hex(chunk) !== header.plainSha256) throw new Error("图片分块校验失败");

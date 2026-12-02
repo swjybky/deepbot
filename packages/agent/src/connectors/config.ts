@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { McpEndpoint } from "./mcp.ts";
 import type { T3RuntimeMode } from "../protocol.ts";
@@ -8,7 +7,7 @@ import { arrayOf, boolean, isArray, isRecord, oneOf, recordOf, requireShape, sha
 /** A user MCP connector: tools only. */
 export type McpConnectorConfig = { id: string; name: string; description?: string } & McpEndpoint;
 /** A user ACP connector: dispatch only. */
-export type AcpConnectorConfig = { id: string; name: string; description?: string; command: string; args?: string[]; mode?: string; env?: Record<string, string> };
+export type AcpConnectorConfig = { id: string; name: string; description?: string; command: string; args?: string[]; mode?: string; env?: Record<string, string>; removable?: boolean };
 export type ConnectorsConfig = {
   /** The built-in T3 Code connector. */
   t3: { url?: string; token?: string; provider?: string; model?: string; runtimeMode?: T3RuntimeMode; approvalToken?: string };
@@ -59,6 +58,46 @@ const remoteT3Fields = shape({
   runtimeMode: oneOf("approval-required", "auto-accept-edits", "auto", "full-access"),
   enabled: boolean, requestId: string, digest: string,
 }, { approvalToken: string });
+const connectorDeletion = shape({ id: string, kind: oneOf("mcp", "remoteT3", "acp"), requestId: string, digest: string });
+export type ConnectorDeletion = NonNullable<ReturnType<typeof readPendingConnectorDeletion>>;
+
+export function readPendingConnectorDeletion(dataDir: string) {
+  const { pendingDeletion } = readConfigFile(join(dataDir, "connectors.json"));
+  return pendingDeletion === undefined ? undefined :
+    requireShape(pendingDeletion, connectorDeletion, "connectors.json 的待清理连接无效");
+}
+
+function acpId(id: string) {
+  return id.startsWith("acp:") ? id : `acp:${id}`;
+}
+
+/** Remove the credentials and record what remains to be cleaned in the ledger in the same write. */
+export function stageConnectorDeletion(dataDir: string, deletion: ConnectorDeletion) {
+  const path = join(dataDir, "connectors.json");
+  const raw = readConfigFile(path);
+  const keys = deletion.kind === "mcp" ? ["mcp", "mcpRevisions"] : [deletion.kind];
+  for (const key of keys) {
+    if (raw[key] === undefined) continue;
+    raw[key] = configuredEntries(raw[key], key).filter(entry => {
+      if (!isRecord(entry) || !string(entry.id)) return true;
+      return (key === "acp" ? acpId(entry.id) : entry.id) !== deletion.id;
+    });
+  }
+  raw.pendingDeletion = deletion;
+  writeConnectorDeletion(path, raw);
+}
+
+export function clearPendingConnectorDeletion(dataDir: string) {
+  const path = join(dataDir, "connectors.json");
+  const raw = readConfigFile(path);
+  delete raw.pendingDeletion;
+  writeConnectorDeletion(path, raw);
+}
+
+function writeConnectorDeletion(path: string, raw: Record<string, unknown>) {
+  try { writePrivateJson(path, raw); }
+  catch { throw new Error("无法删除连接配置，请检查数据目录权限"); }
+}
 
 export function readRemoteT3Settings(dataDir: string) {
   const raw = readConfigFile(join(dataDir, "connectors.json"));
@@ -145,13 +184,15 @@ export function readConnectorsConfig(dataDir: string, env: NodeJS.ProcessEnv = p
     checkId(config.id, "MCP");
     return mcpConfig(entry);
   });
+  const envAcpId = env.DEEPBOT_ACP_COMMAND ? (env.DEEPBOT_ACP_ID ?? "acp:hermes") : undefined;
   const acp: AcpConnectorConfig[] = configuredEntries(raw.acp, "ACP").map(entry => {
     const config = requireShape(entry, connectorFields, "connectors.json 的 ACP 连接器 id 无效");
     const process = requireShape(entry, processEndpoint, `ACP 连接器 ${config.id} 需要有效的 command`);
     if (!process.command) throw new Error(`ACP 连接器 ${config.id} 需要 command`);
-    const id = config.id.startsWith("acp:") ? config.id : `acp:${config.id}`;
+    const id = acpId(config.id);
     checkId(id.slice(4), "ACP");
     return { id, name: config.name ?? id.slice(4), command: process.command,
+      ...(id !== "acp:codex" && id !== envAcpId ? { removable: true } : {}),
       ...(config.description !== undefined ? { description: config.description } : {}),
       ...(process.args ? { args: process.args } : {}), ...(process.env ? { env: process.env } : {}),
       ...(process.mode !== undefined ? { mode: process.mode } : {}) };
@@ -161,8 +202,6 @@ export function readConnectorsConfig(dataDir: string, env: NodeJS.ProcessEnv = p
     if (!acp.some((entry) => entry.id === id))
       acp.push({ id, name: id === "acp:hermes" ? "Hermes" : id.replace(/^acp:/, ""), command: env.DEEPBOT_ACP_COMMAND, args: env.DEEPBOT_ACP_ARGS ? requireShape(JSON.parse(env.DEEPBOT_ACP_ARGS), strings, "DEEPBOT_ACP_ARGS 必须是字符串列表") : ["acp"], ...(env.DEEPBOT_ACP_MODE ? { mode: env.DEEPBOT_ACP_MODE } : {}) });
   }
-  const installed = join(dataDir, "tools", "codex-acp", "node_modules", ".bin", "codex-acp");
-  if (!acp.length && existsSync(installed))
-    acp.push({ id: "acp:codex", name: "Codex ACP", description: "本机安装的 Codex ACP", command: installed, args: [], mode: "read-only" });
+  // Codex ACP is retired: a leftover tools/codex-acp install no longer registers a hidden executor. Codex runs in Herdr or T3 Code.
   return { t3, mcp, acp };
 }

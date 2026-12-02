@@ -15,6 +15,19 @@ export const BOT_OWNERSHIP_STATUSES = [
 ] as const;
 export type BotOwnershipStatus = typeof BOT_OWNERSHIP_STATUSES[number];
 
+export const RECENT_DONE_WORK_LIMIT = 50;
+export type DoneWorkRef = { id: string; at: number };
+
+export type AccountPersonId = `acct:${string}`;
+export type PersonId = "me" | AccountPersonId;
+export type ShareRevocation = "owner" | "guest" | "bot_deleted";
+export type ShareCard = { botId: string; name: string; shape: string; color: string; ownerName: string; hostLabel: string };
+export type ShareGrant = {
+  grantId: string; ownerAccountId: string; guestAccountId: string; ownerName: string; guestName: string;
+  botId: string; botName: string; scope: "chat"; createdAt: number; revokedAt?: number; revokedBy?: ShareRevocation;
+};
+export type ShareInvitePreview = { ownerAccountId: string; card: ShareCard; expiresAt: number; remainingSeconds: number; online: boolean };
+
 export type Bot = {
   id: string;
   threadId: string;
@@ -22,6 +35,9 @@ export type Bot = {
   shape: string;
   color: string;
   runningWorkCount?: number;
+  /** Directory-only summary. Omitted by older owners; IDs stay in the owner's namespace. */
+  doneWorkCount?: number;
+  recentDoneWorkIds?: DoneWorkRef[];
   /** Sidebar state: pinned Bots sit on top (oldest pin first); hidden ones fold into their own section. */
   pinned?: boolean;
   pinnedAt?: number;
@@ -51,6 +67,7 @@ export type Bot = {
   ownershipStatus?: BotOwnershipStatus;
   /** Source-host folders detached during migration for user review. */
   detachedFolders?: string[];
+  share?: { role: "owner"; guests: number } | { role: "guest"; grantId: string; ownerAccountId: string; ownerName: string; hostLabel: string };
 };
 export type HostInfo = {
   hostId: string;
@@ -64,6 +81,7 @@ export type HostInfo = {
   /** The remote Bot view has yet to synchronize on this connection. */
   snapshotPending?: boolean;
   legacyPeer?: boolean;
+  shareVersion?: 1;
 };
 export type AccountState = {
   loggedIn: boolean;
@@ -73,6 +91,7 @@ export type AccountState = {
   connected: boolean;
   reconnecting?: boolean;
   lastError?: string;
+  shareVersion?: 1;
 };
 export const MIGRATION_JOB_STATES = [
   "PRECHECK",
@@ -109,7 +128,7 @@ export type Thread = {
   conversationId: string;
 };
 /** Public model settings. API keys never enter snapshots or the ledger. */
-export const MODEL_API_IDS = ["openai-responses", "openai-completions", "anthropic-messages", "openai-codex-responses"] as const;
+export const MODEL_API_IDS = ["openai-responses", "openai-completions", "anthropic-messages", "openai-codex-responses", "antigravity-cli"] as const;
 export const MODEL_INPUT_MODES = ["auto", "text", "image"] as const;
 export type ModelInputMode = typeof MODEL_INPUT_MODES[number];
 export type ModelConfig = {
@@ -130,16 +149,29 @@ export const CHAT_IMAGE_LIMIT = 3;
 export const CHAT_IMAGE_BYTES = 6 * 1024 * 1024;
 export const CHAT_IMAGE_TOTAL_BYTES = 12 * 1024 * 1024;
 export const CHAT_IMAGE_PIXELS = 36_000_000;
+export const CHAT_FILE_LIMIT = 5;
+export const CHAT_FILE_BYTES = 20 * 1024 * 1024;
 export const CHAT_RECENT_WINDOW = 40;
 export const REMOTE_HISTORY_PAGE_SIZE = 10;
 export const CHAT_HISTORY_PAGE_SIZE = 40;
 export const CHAT_HISTORY_MAX_PAGE_SIZE = 100;
 export type ChatImageUpload = { name: string; data: string };
 export type ChatImage = { id: string; name: string; mimeType: string };
+export type ChatFileUpload = { name: string; data: string };
+/** Opaque file identity and display metadata, independent of the Bot's current host. */
+export type ChatFile = { id: string; name: string; size: number };
+type AttachmentSendType = "message.send-images" | "message.send-files";
+export function isAttachmentSend(type: unknown): type is AttachmentSendType {
+  return type === "message.send-images" || type === "message.send-files";
+}
+export function isChatSend<T extends { type: string }>(cmd: T): cmd is Extract<T, { type: "message.send" | AttachmentSendType }> {
+  return cmd.type === "message.send" || isAttachmentSend(cmd.type);
+}
+export type MessageAuthor = { kind: "person"; id: PersonId; name?: string } | { kind: "bot" | "system"; id: string };
 export type Message = {
   id: string;
   threadId: string;
-  author: { kind: "person" | "bot" | "system"; id: string };
+  author: MessageAuthor;
   kind: "text" | "ask" | "result" | "notice" | "work";
   text: string;
   createdAt: number;
@@ -151,8 +183,13 @@ export type Message = {
   /** Title captured when the Bot sends a work delivery or a work-linked report. */
   workTitle?: string;
   attentionId?: string;
+  /** Ledger provenance for an answer displayed as a separate text message. */
+  attentionReplyTo?: string;
+  /** Ledger-only grant bound to the guest's message at admission. */
+  shareGrantId?: string;
   reactions?: string[];
   images?: ChatImage[];
+  files?: ChatFile[];
 };
 export type ThreadHistorySummary = {
   hasMore: boolean;
@@ -187,10 +224,14 @@ export type Work = {
   t3RequireApproval?: boolean;
   t3Project?: { assignee: string; id: string };
   t3Model?: { assignee: string; selection: T3ModelSelection };
+  herdrLaunch?: { assignee: string; agent?: string; model?: string };
   createdAt: number;
   updatedAt: number;
   reviewAttempts: number;
   sourceMessageIds: string[];
+  attachmentMessageIds?: string[];
+  requestedBy?: PersonId;
+  requestedByName?: string;
   /** Prior discussion context passed to the background worker. */
   context?: string;
   /** Where the work runs: a project folder of the Bot, or its workspace. */
@@ -223,8 +264,13 @@ export type Brief = {
   t3RequireApproval?: boolean;
   t3ProjectId?: string;
   t3ModelSelection?: T3ModelSelection;
+  /** Herdr dispatch: which configured agent to start, and its model; absent: the configured defaults. */
+  herdrAgent?: string;
+  herdrModel?: string;
   connectedFolders: string[];
   context: string;
+  /** Resolved on the executor's host immediately before dispatch. */
+  filePaths?: string[];
   dispatch?: BriefDispatch;
 };
 export type SessionRef = {
@@ -269,11 +315,13 @@ export type PreviewSource =
   | { kind: "chatImage"; messageId: string; imageId: string }
   | { kind: "messageImage"; messageId: string; imageKey: string }
   | { kind: "markdownImage"; parent: PreviewParentSource; imageKey: string };
-export type PreviewRef = { ownerHostId: string; botId: string; ownerEpoch: number; source: PreviewSource };
+/** The viewer may opt into Linux formats. An omitted profile keeps the portable MP4 subset. */
+export type PreviewRef = { ownerHostId: string; botId: string; ownerEpoch: number; source: PreviewSource; videoProfile?: "linux" };
 export type PreviewMeta = { kind: "video" | "image" | "text"; name: string; mime: string; bytes: number; originalBytes: number; truncated: boolean; scaled?: boolean; version: string };
 /** Only a verified receiver constructs these sources (local file URL, data URI or opaque Android handle). */
 export type ViewedFile = { meta: PreviewMeta; content: string };
-export type PreviewState = { status: "loading"; received?: number; total?: number } | { status: "ready"; file: ViewedFile } | { status: "error"; message: string };
+export const PREVIEW_OPEN_IN_SYSTEM = "PREVIEW_OPEN_IN_SYSTEM";
+export type PreviewState = { status: "loading"; received?: number; total?: number } | { status: "ready"; file: ViewedFile } | { status: "error"; message: string; code?: string };
 export type PreviewUpdate = (state: PreviewState) => void;
 export const isFileHref = (href: string) => /^(?:\/(?!\/)|[a-z]:[/\\])/i.test(href);
 export function linkPath(href: string) {
@@ -327,7 +375,8 @@ export async function previewImageKey(raw: string) {
   return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
 }
 
-export const PANEL_TOPICS = ["activity", "ended", "routines", "library", "configuration", "work", "memory", "artifact"] as const;
+export const PANEL_LIST_TOPICS = ["activity", "ended", "running", "done", "routines", "library"] as const;
+export const PANEL_TOPICS = [...PANEL_LIST_TOPICS, "configuration", "work", "memory", "artifact"] as const;
 export type PanelTopic = typeof PANEL_TOPICS[number];
 export type PanelTab = "activity" | "library" | "configuration";
 export type PanelQuery = { watch: string; topic: PanelTopic; item?: string; after?: string; next?: boolean; close?: boolean };
@@ -335,7 +384,7 @@ export type PanelRow = { id: string; kind: "work" | "memory" | "artifact" | "rou
 export type PanelSection = { title: string; rows: string[] };
 export type PanelFile = { artifactId: string; name: string; hasFile: boolean };
 export type PanelResult = { version: string; reset?: boolean; rows?: PanelRow[]; remove?: string[]; order?: string[];
-  more?: boolean; sections?: PanelSection[]; files?: PanelFile[]; image?: string; moreRoutines?: boolean };
+  more?: boolean; sections?: PanelSection[]; files?: PanelFile[]; image?: string; moreRoutines?: boolean; workDone?: boolean };
 export type FilePreview =
   | { kind: "text"; text: string; truncated: boolean }
   | { kind: "image"; image: string };
@@ -385,7 +434,8 @@ export type AttentionAnswerSource =
   | { kind: "bot"; messageIds: string[] }
   | { kind: "card" }
   | { kind: "chat" }
-  | { kind: "t3" };
+  | { kind: "t3" }
+  | { kind: "person"; id: AccountPersonId; messageIds?: string[] };
 export type Attention = {
   id: string;
   botId: string;
@@ -405,6 +455,13 @@ export type Attention = {
   replyPending?: boolean;
   answeredVia?: AttentionAnswerSource;
   createdAt: number;
+  requestedBy?: PersonId;
+  requestedByName?: string;
+  viewerMayAnswer?: true;
+};
+export type ShareAttentionPlaceholder = Pick<Attention, "id" | "kind" | "state"> & {
+  requestedByName: string;
+  resolution?: "confirmed" | "rejected";
 };
 export type RouteRule = {
   id: string;
@@ -412,6 +469,9 @@ export type RouteRule = {
   name: string;
   match: { keywords?: string[]; directory?: string; category?: string };
   assignee: string;
+  /** Only for a Herdr rule: the agent and model its work launches with unless the Bot names others. */
+  herdrAgent?: string;
+  herdrModel?: string;
   askFirst: boolean;
   enabled: boolean;
   confirmed: boolean;
@@ -478,6 +538,8 @@ export type ConnectorStatus = {
   name: string;
   transport: "mcp" | "acp";
   builtin: boolean;
+  /** Has a user-owned definition that DeepBot can remove. */
+  removable?: boolean;
   description: string;
   available: boolean;
   reason?: string;
@@ -488,7 +550,11 @@ export type ConnectorStatus = {
   t3?: { localPort?: string; runtimeMode: T3RuntimeMode; grantedMode?: T3RuntimeMode; approvalAvailable: boolean; approvalReason?: string; desktopLocal?: boolean };
   remoteT3?: { url: string; enabled: boolean; hasApprovalCredential: boolean };
   mcp?: McpAccess & { kind: "http" | "stdio"; enabled: boolean; hasCredential: boolean };
+  /** The built-in Herdr connector: the agents Bots may start, and whether each is installed. */
+  herdr?: { controlExisting: boolean; agents: { id: string; name: string; models: string[]; defaultModel?: string; installed: boolean }[] };
 };
+/** One agent a Bot may start in Herdr: `command args… [modelFlag model]`, as configured in connectors.json. */
+export type HerdrAgentProfile = { id: string; name?: string; command: string; args?: string[]; modelFlag?: string; models?: string[]; defaultModel?: string };
 export const CHAT_ACTIVITIES = ["processing", "thinking", "tool", "dispatch", "reply"] as const;
 export type ChatActivity = typeof CHAT_ACTIVITIES[number];
 /** What every chat view shows next to the waiting dots, desktop and phone alike. */
@@ -526,6 +592,7 @@ export type Snapshot = {
   works: Work[];
   assignments: Assignment[];
   attentions: Attention[];
+  attentionPlaceholders?: ShareAttentionPlaceholder[];
   artifacts: Artifact[];
   rules: RouteRule[];
   routines: Routine[];
@@ -558,7 +625,11 @@ export type Command =
       text: string;
       replyTo?: string;
       workId?: string;
-    } & ({ type: "message.send" } | { type: "message.send-images"; images: ChatImageUpload[] }))
+    } & (
+      | { type: "message.send" }
+      | { type: "message.send-images"; images: ChatImageUpload[] }
+      | { type: "message.send-files"; files: ChatFileUpload[]; images?: ChatImageUpload[] }
+    ))
   | { type: "message.image"; messageId: string; imageId: string; delivery?: "data" | "file" }
   | { type: "panel.query"; botId: string; query: PanelQuery }
   | { type: "message.history.close"; threadId: string }
@@ -585,6 +656,7 @@ export type Command =
   | { type: "connector.t3.projects"; connectorId: string }
   | { type: "connector.mcp.save"; connectorId?: string; name: string; url?: string; token?: string; access: McpAccess }
   | { type: "connector.mcp.connect"; connectorId: string; enabled: boolean }
+  | { type: "connector.delete"; connectorId: string; kind: "mcp" | "executor" }
   | { type: "settings.update"; settings: Partial<Settings> }
   | { type: "rule.upsert"; rule: RouteRule }
   | { type: "routine.upsert"; routine: Routine; updateOnly?: boolean }
@@ -595,6 +667,11 @@ export type Command =
   | { type: "account.logout" }
   | { type: "host.rename"; hostId?: string; label: string }
   | { type: "host.revoke"; hostId: string }
+  | { type: "share.create"; botId: string }
+  | { type: "share.inspect"; link: string }
+  | { type: "share.redeem"; link: string }
+  | { type: "share.revoke"; grantId: string }
+  | { type: "share.list"; botId?: string }
   | { type: "bot.promote"; botId: string }
   | { type: "bot.migrate"; botId: string; targetHostId: string }
   | { type: "bot.migrate.cancel"; migrationId: string }
@@ -610,6 +687,11 @@ export type EventPayload =
   | { type: "artifact.previewed"; requestId: string; file: FilePreview }
   | { type: "message.image.loaded"; requestId: string; file: Extract<FilePreview, { kind: "image" }> }
   | { type: "panel.result"; requestId: string; panel: PanelResult }
+  | { type: "share.created"; requestId: string; botId: string; link: string; expiresAt: number }
+  | { type: "share.inspected"; requestId: string; preview: ShareInvitePreview }
+  | { type: "share.redeemed"; requestId: string; grant: ShareGrant; botId: string; existing: boolean }
+  | { type: "share.revoked"; requestId?: string; grant: ShareGrant; botId: string; threadId: string; message?: string }
+  | { type: "share.listed"; requestId: string; owned: ShareGrant[]; received: ShareGrant[] }
   | {
       type: "message.history.loaded";
       requestId: string;
@@ -618,6 +700,7 @@ export type EventPayload =
       hasMore: boolean;
       nextCursor?: string;
       attentions?: Attention[];
+      attentionPlaceholders?: ShareAttentionPlaceholder[];
       /** Latest page only, on owners that publish reply progress: the thread's run state at the page's `seq`. */
       typing?: boolean;
       chatActivity?: ChatActivity;
@@ -636,6 +719,8 @@ export type EventPayload =
       error?: string;
       threadHistory?: ThreadHistorySummary;
       attentions?: Attention[];
+      attentionPlaceholders?: ShareAttentionPlaceholder[];
+      runningWorkCount?: number;
       /** The owner's `Bot.lastReplyAt` for this thread after the commit. Older owners omit it. */
       lastReplyAt?: number;
     }
@@ -643,6 +728,6 @@ export type EventPayload =
   | { type: "attention.opened"; attention: Attention }
   | { type: "attention.resolved"; attentionId: string }
   | { type: "ack"; requestId: string }
-  | { type: "error"; requestId?: string; message: string }
+  | { type: "error"; requestId?: string; message: string; code?: string; deviceNames?: string[] }
   | { type: "fatal"; message: string };
 export type AgentMessage = EventPayload & { seq: number };

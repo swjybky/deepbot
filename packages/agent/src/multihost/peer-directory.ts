@@ -1,4 +1,5 @@
-import type { Attention, Bot, Message, Snapshot } from "../protocol.ts";
+import { RECENT_DONE_WORK_LIMIT, type Attention, type Bot, type DoneWorkRef, type Message, type Snapshot } from "../protocol.ts";
+import { doneWorkCount, recentDoneWorkIds } from "../wire.ts";
 import type { ControlPacket, DirectoryEntry, PeerBotView } from "./types.ts";
 
 // The prefix includes the authenticated host. Ledger IDs stay untouched on the owner.
@@ -9,6 +10,14 @@ export function peerId(host: string, id: string): string {
 export function ownerId(host: string, id: string): string {
   const prefix = peerId(host, "");
   return id.startsWith(prefix) ? id.slice(prefix.length) : id;
+}
+
+// Directory packets are decoded separately from the desktop wire. Ignore malformed or
+// incomplete summaries without dropping the Bot or its running count.
+export function doneSummary(b: Pick<Bot, "doneWorkCount" | "recentDoneWorkIds">) {
+  const count = b.doneWorkCount, recent = b.recentDoneWorkIds;
+  return doneWorkCount(count) && recentDoneWorkIds(recent) && recent.length === Math.min(count, RECENT_DONE_WORK_LIMIT) &&
+    new Set(recent.map(work => work.id)).size === recent.length ? { doneWorkCount: count, recentDoneWorkIds: recent } : {};
 }
 
 export function directoryBot(b: Bot): Bot {
@@ -27,6 +36,7 @@ export function directoryBot(b: Bot): Bot {
     ...(b.migratable !== undefined ? { migratable: b.migratable } : {}),
     ...(b.ownershipStatus !== undefined ? { ownershipStatus: b.ownershipStatus } : {}),
     ...(b.runningWorkCount !== undefined ? { runningWorkCount: b.runningWorkCount } : {}),
+    ...doneSummary(b),
   };
 }
 
@@ -40,17 +50,21 @@ export function compactDirectory(view: PeerBotView, requestId: string, messages?
   const previews = new Map<string, Message>();
   for (const m of messages ?? []) previews.set(m.threadId, m);
   return { kind: "directory.page", requestId, canCreate: true, previewVersion: 1, seq: view.seq, label: view.hostLabel,
-    bots: view.bots.map(({ id, threadId, name, color, shape, createdAt, pinned, pinnedAt, lastReplyAt, supervisor, ownerEpoch, migratable, runningWorkCount, hidden }) => ({
-      id, threadId, name, color, shape, ...(hidden ? { hidden } : {}),
-      ...previewEntry(previews.get(threadId)), ...(createdAt !== undefined ? { createdAt } : {}),
-      ...(pinned !== undefined ? { pinned } : {}), ...(pinnedAt !== undefined ? { pinnedAt } : {}),
-      ...(lastReplyAt !== undefined ? { lastReplyAt } : {}), ...(supervisor ? { supervisor } : {}),
-      ...(ownerEpoch !== undefined ? { ownerEpoch } : {}), ...(migratable ? { migratable } : {}), ...(runningWorkCount ? { runningWorkCount } : {}),
-    })) };
+    bots: view.bots.map(b => {
+      const { id, threadId, name, color, shape, createdAt, pinned, pinnedAt, lastReplyAt, supervisor, ownerEpoch, migratable, runningWorkCount, hidden } = b;
+      return {
+        id, threadId, name, color, shape, ...(hidden ? { hidden } : {}),
+        ...previewEntry(previews.get(threadId)), ...(createdAt !== undefined ? { createdAt } : {}),
+        ...(pinned !== undefined ? { pinned } : {}), ...(pinnedAt !== undefined ? { pinnedAt } : {}),
+        ...(lastReplyAt !== undefined ? { lastReplyAt } : {}), ...(supervisor ? { supervisor } : {}),
+        ...(ownerEpoch !== undefined ? { ownerEpoch } : {}), ...(migratable ? { migratable } : {}), ...(runningWorkCount ? { runningWorkCount } : {}),
+        ...doneSummary(b),
+      };
+    }) };
 }
 function previewEntry(message?: Message): Pick<DirectoryEntry, "preview"> {
   if (!message) return {};
-  const text = (message.text || (message.images?.length ? "图片" : "")).replace(/\s+/g, " ").slice(0, 160);
+  const text = (message.text || message.files?.[0]?.name || (message.images?.length ? "图片" : "")).replace(/\s+/g, " ").slice(0, 160);
   return { preview: { text, time: message.createdAt } };
 }
 export function expandDirectory(hostId: string, label: string, seq: number, entries: DirectoryEntry[]) {
@@ -70,6 +84,7 @@ export function receiveDirectory(host: string, view: PeerBotView, localLegacy: R
 export function peerMessage(host: string, bot: Bot, m: Message): Message {
   return { ...m, id: peerId(host, m.id), threadId: bot.threadId,
     ...(m.replyTo ? { replyTo: peerId(host, m.replyTo) } : {}),
+    ...(m.attentionId && bot.share?.role === "guest" ? { attentionId: peerId(host, m.attentionId) } : {}),
     ...(m.author.kind === "bot" ? { author: { ...m.author, id: bot.id } } : {}) };
 }
 
@@ -79,8 +94,24 @@ export function peerAttention(host: string, bot: Bot, a: Attention): Attention {
 
 export function runningCounts(works: Snapshot["works"]): Map<string, number> {
   const counts = new Map<string, number>();
-  for (const work of works) if (work.state === "open" && work.phase === "running") {
+  for (const work of works) if (isRunningWork(work)) {
     counts.set(work.ownerBotId, (counts.get(work.ownerBotId) ?? 0) + 1);
   }
   return counts;
+}
+
+export const isRunningWork = (work: Pick<Snapshot["works"][number], "state" | "phase">) => work.state === "open" && work.phase === "running";
+export const isDoneWork = (work: Pick<Snapshot["works"][number], "state" | "outcome">) => work.state === "ended" && work.outcome === "done";
+
+export function doneCounts(works: Snapshot["works"]): Map<string, { doneWorkCount: number; recentDoneWorkIds: DoneWorkRef[] }> {
+  const byBot = new Map<string, DoneWorkRef[]>();
+  for (const work of works) if (isDoneWork(work)) {
+    const refs = byBot.get(work.ownerBotId) ?? [];
+    refs.push({ id: work.id, at: work.updatedAt });
+    byBot.set(work.ownerBotId, refs);
+  }
+  return new Map([...byBot].map(([botId, refs]) => [botId, {
+    doneWorkCount: refs.length,
+    recentDoneWorkIds: refs.sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : a.id === b.id ? 0 : 1)).slice(0, RECENT_DONE_WORK_LIMIT),
+  }]));
 }

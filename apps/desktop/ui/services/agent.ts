@@ -1,3 +1,4 @@
+import { platform } from "nsh";
 import type { PreviewRef, PreviewUpdate } from "../../../../packages/agent/src/protocol";
 import type { AgentMessage, Command, FilePreview, PanelQuery, PanelResult, HostMessage, Message, ReadonlyDeep } from "../../../../packages/agent/src/protocol";
 import { isAgentMessage } from "../../../../packages/agent/src/wire";
@@ -20,17 +21,22 @@ let resumeAfterEof: (() => void) | undefined;
 let sequence = 0;
 let listener: (event: AgentMessage) => void = () => {};
 let connection: (ready: boolean, error: string) => void = () => {};
-const pending = new Map<string, string>();
-type PendingResponse = Extract<AgentMessage, { type: "ack" | "error" | "artifact.previewed" | "message.image.loaded" | "message.history.loaded" | "panel.result" }>;
-type PendingCommand = Extract<Command, { type: "artifact.preview" | "artifact.open" | "message.image" | "message.open-file" | "message.reveal-file" | "message.history" | "panel.query" }>;
+const pending = new Map<string, { line: string; threadId?: string; attentionId?: string }>();
+type ShareResponse = Extract<AgentMessage, { type: `share.${string}` }>;
+type ShareCommand = Extract<Command, { type: `share.${string}` }>;
+type AgentError = Extract<AgentMessage, { type: "error" }>;
+type PendingResponse = ShareResponse | Extract<AgentMessage, { type: "ack" | "error" | "artifact.previewed" | "message.image.loaded" | "message.history.loaded" | "panel.result" }>;
+type PendingCommand = ShareCommand | Extract<Command, { type: "artifact.preview" | "artifact.open" | "message.image" | "message.open-file" | "message.reveal-file" | "message.history" | "panel.query" }>;
 const pendingRequests = new Map<string, { receive: (event: PendingResponse) => void; fail: (reason: string) => void }>();
 const previewReaders = new Map<string, PreviewUpdate>();
 export function viewFile(ref: PreviewRef, update: PreviewUpdate, options?: { delivery?: "file" | "data" }) {
   const id = requestId();
   const delivery = options?.delivery ?? (preferFileImages ? "file" : "data");
+  const requestRef: PreviewRef = platform.os === "linux" && delivery === "file" &&
+    (ref.source.kind === "artifact" || ref.source.kind === "messageLink") ? { ...ref, videoProfile: "linux" } : ref;
   const timeout = setTimeout(() => update({ status: "error", message: "后台尚未响应文件预览，请更新或重试" }), 185000);
   previewReaders.set(id, state => { if (state.status !== "loading") clearTimeout(timeout); update(state); });
-  try { transport.send(JSON.stringify({ type: "preview.resolve", requestId: id, ref, delivery })); }
+  try { transport.send(JSON.stringify({ type: "preview.resolve", requestId: id, ref: requestRef, delivery })); }
   catch (e) { update({ status: "error", message: errorMessage(e) }); }
   return () => {
     clearTimeout(timeout); previewReaders.delete(id);
@@ -47,15 +53,26 @@ export function subscribeAgent(onEvent: typeof listener, onConnection: typeof co
 export function sendCommand(command: ReadonlyDeep<Command>, id = requestId()): string {
   const message: ReadonlyDeep<HostMessage> = { ...command, requestId: id };
   const line = JSON.stringify(message);
-  pending.set(id, line);
+  pending.set(id, { line, ...("threadId" in command ? { threadId: command.threadId } : {}),
+    ...(command.type === "attention.reply" ? { attentionId: command.attentionId } : {}) });
   try { transport.send(line); }
   catch (error) { disconnect(`发送失败，重连后将重试：${errorMessage(error)}`); }
   return id;
 }
 
+export function forgetThreadCommands(threadId: string, attentionIds: ReadonlySet<string>) {
+  for (const [id, command] of pending) {
+    if (command.threadId === threadId || (command.attentionId && attentionIds.has(command.attentionId))) pending.delete(id);
+  }
+}
+
+export function forgetCommand(id: string) {
+  pending.delete(id);
+}
+
 function synchronize(sendSync = true) {
   if (sendSync) transport.send(JSON.stringify({ type: "sync", requestId: requestId(), afterSeq: sequence }));
-  for (const line of pending.values()) transport.send(line);
+  for (const { line } of pending.values()) transport.send(line);
 }
 
 function disconnect(reason: string) {
@@ -101,7 +118,7 @@ export async function startAgent() {
         const update = previewReaders.get(event.requestId!);
         if (event.type === "preview.progress") update?.({ status: "loading", received: event.received, total: event.total });
         else if (event.type === "preview.ready") update?.({ status: "ready", file: event.file });
-        else update?.({ status: "error", message: event.message });
+        else update?.({ status: "error", message: event.message, ...(event.type === "error" && event.code ? { code: event.code } : {}) });
         continue;
       }
       if (event.type === "ready") {
@@ -116,6 +133,8 @@ export async function startAgent() {
         event.type === "artifact.previewed" ||
         event.type === "message.image.loaded" ||
         event.type === "message.history.loaded" || event.type === "panel.result" ||
+        event.type === "share.created" || event.type === "share.inspected" || event.type === "share.redeemed" ||
+        event.type === "share.revoked" || event.type === "share.listed" ||
         event.type === "ack" ||
         event.type === "error"
       ) {
@@ -123,7 +142,7 @@ export async function startAgent() {
         if (pendingRequest) {
           sequence = Math.max(sequence, event.seq);
           pendingRequest.receive(event);
-          continue;
+          if (event.type !== "share.revoked") continue;
         }
       }
       if (event.type === "ack") pending.delete(event.requestId);
@@ -146,16 +165,25 @@ export async function startAgent() {
   finally { consuming = false; }
 }
 
-function requestCommand(command: PendingCommand): Promise<PendingResponse> {
+export class ShareRequestError extends Error {
+  constructor(readonly event: AgentError) { super(event.message); }
+}
+
+function requestCommand(command: PendingCommand, shareResponse?: ShareResponse["type"]): Promise<PendingResponse> {
   const id = requestId();
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => fail("后台没有返回文件结果，请重试"), 15000);
+    const timer = setTimeout(() => fail(shareResponse ? "未收到共享操作结果，请重试" : "后台没有返回文件结果，请重试"), 15000);
     const finish = () => { clearTimeout(timer); pendingRequests.delete(id); };
     const fail = (reason: string) => { finish(); reject(new Error(reason)); };
     pendingRequests.set(id, {
       fail,
       receive(event) {
-        if (event.type === "error") { fail(event.message); return; }
+        if (event.type === "error") {
+          if (shareResponse) { finish(); reject(new ShareRequestError(event)); }
+          else fail(event.message);
+          return;
+        }
+        if (shareResponse && event.type !== shareResponse) return;
         if (
           event.type === "ack" &&
           (command.type === "artifact.preview" || command.type === "message.image" || command.type === "message.history" || command.type === "panel.query")
@@ -169,6 +197,13 @@ function requestCommand(command: PendingCommand): Promise<PendingResponse> {
     try { transport.send(JSON.stringify({ ...command, requestId: id })); }
     catch (error) { fail(errorMessage(error)); }
   });
+}
+
+export async function requestShare<T extends ShareResponse["type"]>(command: ShareCommand, expected: T): Promise<Extract<ShareResponse, { type: T }>> {
+  const matches = (event: PendingResponse): event is Extract<ShareResponse, { type: T }> => event.type === expected;
+  const event = await requestCommand(command, expected);
+  if (!matches(event)) throw new Error("后台没有返回共享操作结果");
+  return event;
 }
 
 async function requestFile(command: Extract<PendingCommand, { type: "artifact.preview" | "artifact.open" | "message.image" }>): Promise<FilePreview | undefined> {

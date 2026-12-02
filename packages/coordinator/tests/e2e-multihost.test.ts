@@ -352,7 +352,7 @@ test("E2E multi-machine closed loop: login, remote browse/pagination/image, sing
       l.data.messages.push({
         id: `alpha-seed-${String(i).padStart(3, "0")}`,
         threadId: "dm:bot-alpha",
-        author: { kind: i % 2 === 0 ? "bot" : "person", id: i % 2 === 0 ? "bot-alpha" : "me" },
+        author: i % 2 === 0 ? { kind: "bot", id: "bot-alpha" } : { kind: "person", id: "me" },
         kind: "text",
         text: `SEED_HISTORY_${i}_CONFIDENTIAL_BODY` + (i === 8 ? "长".repeat(110_000) : ""),
         createdAt: 1000 + i,

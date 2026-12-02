@@ -15,10 +15,13 @@ import { createConfiguredModelRuntime } from "./runtime/model-config.ts";
 import { dataDirectory, prepareDataDirectory } from "./runtime/data-directory.ts";
 import { resolveExplicitT3ConnectorModel, T3CodeConnector } from "./connectors/t3code.ts";
 import { ACPConnector } from "./connectors/acp.ts";
+import { HerdrConnector } from "./connectors/herdr.ts";
 import { readConnectorsConfig } from "./connectors/config.ts";
-import { CHAT_IMAGE_TOTAL_BYTES, type AgentMessage } from "./protocol.ts";
+import { CHAT_FILE_BYTES, CHAT_IMAGE_TOTAL_BYTES, isAttachmentSend, type AgentMessage } from "./protocol.ts";
 import { errorMessage, isRecord } from "./wire-values.ts";
 import { staleProcessLock } from "./runtime/process-id.ts";
+import { CoordinatorHttpError } from "./multihost/http-client.ts";
+import { PREVIEW_OPEN_IN_SYSTEM, SystemPreviewRequired } from "./preview.ts";
 
 const dataDir = dataDirectory();
 function emit(event: AgentMessage) {
@@ -71,6 +74,7 @@ async function main() {
           activePermissions: async assignmentId => app?.activeAssignmentPermissions(assignmentId),
         }),
         ...config.acp.map((entry) => new ACPConnector({ dataDir, ...entry, policy: () => app!.connectorPolicy() })),
+        new HerdrConnector({ dataDir }),
       ],
     });
     const lines = createInterface({ input: process.stdin });
@@ -121,6 +125,9 @@ async function main() {
             ? { requestId: raw.requestId }
             : {}),
           message: errorMessage(error),
+          ...(error instanceof CoordinatorHttpError ? { code: error.code,
+            ...(Array.isArray(error.details.deviceNames) ? { deviceNames: error.details.deviceNames.filter((name): name is string => typeof name === "string") } : {}) } : {}),
+          ...(error instanceof SystemPreviewRequired ? { code: PREVIEW_OPEN_IN_SYSTEM } : {}),
         });
       }
     };
@@ -129,10 +136,10 @@ async function main() {
       let raw: unknown;
       try {
         const commandLimit = 1024 * 1024;
-        if (line.length > commandLimit + Math.ceil(CHAT_IMAGE_TOTAL_BYTES / 3) * 4 + 12)
-          throw new Error("图片消息超过大小上限");
+        if (line.length > commandLimit + Math.ceil((CHAT_FILE_BYTES + CHAT_IMAGE_TOTAL_BYTES) / 3) * 4 + 32)
+          throw new Error("附件消息超过大小上限");
         raw = JSON.parse(line);
-        if (line.length > commandLimit && (!isRecord(raw) || raw.type !== "message.send-images"))
+        if (line.length > commandLimit && (!isRecord(raw) || !isAttachmentSend(raw.type)))
           throw new Error("命令超过 1 MB");
       } catch (error) {
         emit({

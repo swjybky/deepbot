@@ -39,7 +39,9 @@ async function download(dir, url, name, expected) {
 export async function unpackNode(dir) {
   const [suffix, digest] = assets[nativeTarget].node;
   const name = `node-v${nodeVersion}-${suffix}`;
-  const archive = await download(dir, nodeUrl, name, digest);
+  const localArchive = process.env.DEEPBOT_RELEASE_NODE_ARCHIVE;
+  const archive = localArchive ? resolve(localArchive) : await download(dir, nodeUrl, name, digest);
+  if (localArchive && await sha256(archive) !== digest) throw new Error(`Checksum mismatch for ${name}`);
   run("tar", ["-xf", archive, "-C", dir]);
   return join(dir, name.replace(/\.(tar\.xz|tar\.gz|zip)$/, ""));
 }

@@ -1,5 +1,5 @@
 import { FeedbackHost, ResizableColumns } from "./components";
-import { infoPanelOpen, modal } from "./state/ui";
+import { infoPanelOpen, modal, sharingBotId } from "./state/ui";
 import { View } from "nsh";
 import { connectAgent } from "./state/runtime";
 import { BotInfoPanel } from "./features/bot-info/BotInfoPanel";
@@ -8,10 +8,12 @@ import { SupervisorMembersDialog } from "./features/bot-info/SupervisorMembersDi
 import { LibraryPreviewDialog } from "./features/bot-info/LibraryPreviewDialog";
 import { WorkDetailDialog } from "./features/bot-info/WorkDetail";
 import { ChatPane } from "./features/chat/ChatPane";
+import { ShareBotDialog } from "./features/bot-sharing/ShareBotDialog";
 import { CreateBotDialog } from "./features/create-bot/CreateBotDialog";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { RenameBotDialog } from "./features/sidebar/RenameBotDialog";
 import { Sidebar } from "./features/sidebar/Sidebar";
+import { watchSharedGuests } from "./state/sharing";
 
 /**
  * The window: resizable sidebar | conversation | bot info, and the modals over
@@ -19,6 +21,7 @@ import { Sidebar } from "./features/sidebar/Sidebar";
  */
 export function AppShell() {
   connectAgent();
+  watchSharedGuests(() => modal() === "shareBot" ? sharingBotId() : "");
   return (
     <View class="flex-1 flex-row bg-background">
       <ResizableColumns leading={<Sidebar />} trailing={<BotInfoPanel />} trailingVisible={infoPanelOpen()}>
@@ -26,6 +29,7 @@ export function AppShell() {
       </ResizableColumns>
       <SettingsDialog />
       <CreateBotDialog />
+      <ShareBotDialog />
       <RenameBotDialog />
       <LibraryPreviewDialog />
       <WorkDetailDialog />

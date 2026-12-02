@@ -273,18 +273,27 @@ test("local manual message links open outside-root readable files while cross-ho
   assert.equal(localOpen.file.content, "主机本地任意可读文件");
   await owner.command({ type: "preview.release", requestId: randomUUID(), readId: localOpen.id });
 
-  // Local auto-embedded chat image outside roots is still rejected.
-  await assert.rejects(resolveOn(owner, ownerEvents, {
-    ownerHostId, botId: "xiaocai", ownerEpoch: epoch,
+  const localImageRef = {
+    ...localRef,
     source: { kind: "messageImage", messageId: linkMsgId, imageKey: await previewImageKey(outsidePng) },
-  }), /路径不在/);
+  } satisfies PreviewRef;
+  const localImage = await resolveOn(owner, ownerEvents, localImageRef);
+  assert.equal(localImage.file.meta.kind, "image");
+  await owner.command({ type: "preview.release", requestId: randomUUID(), readId: localImage.id });
 
   // Remote peer clicking the exact same message link is still blocked by owner roots/permissions.
   const remoteRef: PreviewRef = {
     ownerHostId, botId: peerBotId, ownerEpoch: epoch,
     source: { kind: "messageLink", messageId: "peer/" + ownerHostId + "/" + linkMsgId, linkKey: noteLinkKey },
   };
+  const remoteImageRef: PreviewRef = { ...remoteRef,
+    source: { ...localImageRef.source, messageId: "peer/" + ownerHostId + "/" + linkMsgId } };
   await assert.rejects(resolveOn(viewer, viewerEvents, remoteRef), /路径不在/);
+  await assert.rejects(resolveOn(viewer, viewerEvents, remoteImageRef), /路径不在/);
+  for (const type of ["message.open-file", "message.reveal-file"] as const) {
+    await assert.rejects(viewer.command({ type, messageId: "peer/" + ownerHostId + "/" + linkMsgId,
+      path: outsideNote, requestId: randomUUID() }), /远端主机上的文件不能/);
+  }
 
   const perms = (await owner.ledgerSnapshot()).data.settings.permissions;
   await owner.command({ type: "settings.update", requestId: randomUUID(), settings: { permissions: { ...perms, files: false } } });
@@ -292,4 +301,5 @@ test("local manual message links open outside-root readable files while cross-ho
   assert.equal(localWithPermsOff.file.content, "主机本地任意可读文件");
   await owner.command({ type: "preview.release", requestId: randomUUID(), readId: localWithPermsOff.id });
   await assert.rejects(resolveOn(viewer, viewerEvents, remoteRef), /权限/);
+  await assert.rejects(resolveOn(viewer, viewerEvents, remoteImageRef), /权限/);
 });

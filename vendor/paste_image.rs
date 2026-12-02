@@ -114,10 +114,24 @@ pub(super) fn normalize_image_bytes(
     Some(nsh_core::PastedFile::new(name, "image/png", png))
 }
 
-/// Reads and normalizes a local image file at `path` after checking its magic header.
+/// Reads a local file using the macOS paste handler's image signature check.
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn read_local_image(
     path: &Path,
     convert_to_png: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> LocalImageProbe {
+    read_local_image_with(
+        path,
+        Some(|header| sniff_kind(header).is_some()),
+        |bytes, name| normalize_image_bytes(bytes, name, convert_to_png),
+    )
+}
+
+/// Reads only bounded, regular local files and lets the platform try its image decoders.
+pub(super) fn read_local_image_with(
+    path: &Path,
+    check_header: Option<fn(&[u8]) -> bool>,
+    normalize: impl FnOnce(Vec<u8>, Option<&str>) -> Option<nsh_core::PastedFile>,
 ) -> LocalImageProbe {
     let Ok(meta) = std::fs::metadata(path) else {
         return LocalImageProbe::Unreadable;
@@ -125,26 +139,36 @@ pub(super) fn read_local_image(
     if !meta.is_file() || meta.len() == 0 {
         return LocalImageProbe::NotImage;
     }
-    let Ok(mut file) = File::open(path) else {
+    let Ok(file) = File::open(path) else {
         return LocalImageProbe::Unreadable;
     };
-    let mut header = [0u8; 64];
-    let Ok(read_len) = file.read(&mut header) else {
-        return LocalImageProbe::Unreadable;
+    let mut file = file.take(MAX_IMAGE_BYTES as u64 + 1);
+    let mut header = [0; 64];
+    let header = if let Some(check) = check_header {
+        let Ok(length) = file.read(&mut header) else {
+            return LocalImageProbe::Unreadable;
+        };
+        if !check(&header[..length]) {
+            return LocalImageProbe::NotImage;
+        }
+        &header[..length]
+    } else {
+        &[]
     };
-    if sniff_kind(&header[..read_len]).is_none() {
-        return LocalImageProbe::NotImage;
-    }
     if meta.len() > MAX_IMAGE_BYTES as u64 {
         return LocalImageProbe::Unreadable;
     }
-    let Ok(bytes) = std::fs::read(path) else {
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    bytes.extend_from_slice(header);
+    if file.read_to_end(&mut bytes).is_err() || bytes.len() > MAX_IMAGE_BYTES {
         return LocalImageProbe::Unreadable;
-    };
+    }
+    let recognizable = sniff_kind(&bytes).is_some();
     let name_hint = path.file_name().and_then(|n| n.to_str());
-    match normalize_image_bytes(bytes, name_hint, convert_to_png) {
+    match normalize(bytes, name_hint) {
         Some(pasted) => LocalImageProbe::Loaded(pasted),
-        None => LocalImageProbe::Unreadable,
+        None if recognizable => LocalImageProbe::Unreadable,
+        None => LocalImageProbe::NotImage,
     }
 }
 

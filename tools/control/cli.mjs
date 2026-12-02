@@ -11,7 +11,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { buildCacheLimit, buildCacheLog, prepareWorkspace, runCheck } from './checks.mjs';
-import { validateScenario } from './scenario.mjs';
+import { shareScenarios, validateScenario } from './scenario.mjs';
 import { dataDirectory } from '../../packages/agent/src/runtime/data-directory.ts';
 import { apiPolicy } from './api-policy.mjs';
 import {
@@ -24,13 +24,13 @@ const dry = { 'dry-run': flag('boolean'), apply: flag('boolean') };
 const fields = flags => Object.fromEntries(Object.entries(flags).map(([name, value]) => [name, flag(typeof value === 'boolean' ? 'boolean' : 'string')]));
 const commands = {
   'env doctor': ['检查 Linux、Bubblewrap、界面工具和共享构建缓存。', '', noOptions, {}, '报告本机依赖、共享 Cargo 缓存占用、沙箱内的 Cargo 并行数，以及可用空间、dist/ 残留和数据目录下的升级备份，无数据写入'],
-  'env start': ['启动真实 Node 后端和本地模型替身。', '', fields({ scenario: '', run: '' }), { scenario: 'model-settings' },
+  'env start': ['启动真实 Node 后端和本地模型替身。', '', fields({ scenario: '', run: '', fixture: '' }), { scenario: 'model-settings' },
     '默认创建实例。指定 --run 时沿用该轮数据和证据，源码变化时重启'],
   'env status': ['查看测试实例状态、后端代次和源码指纹。', '', noOptions, {}, '返回 ready、backendGeneration、sourceVersion、fresh（实例代码是否等于当前工作区）和日志目录'],
   'env restart': ['保留数据并加载当前代码，ui 仅重新载入桌面源码。', '', fields({ scope: '' }), { scope: 'all' }, 'all 重启隔离进程，ui 保留后端代次，下次 UI 用例打开新页面'],
   'env stop': ['结束 CLI 自己创建的测试实例进程。', '', noOptions, {}, '保留数据库、日志和截图'],
   'api call': ['向测试后端发送 JSON-lines 协议命令。', '<type>', { ...fields({ input: '' }), ...dry }, { input: '-' }, '从 stdin 读取 JSON，返回协议响应。删数据、取消事项或打开系统应用需明确应用'],
-  'api snapshot': ['发送 sync，查询当前测试数据。', '', noOptions, {}, '返回快照和序号'],
+  'api snapshot': ['查询测试数据或读取同轮原生场景快照。', '', fields({ scenario: '', checkpoint: '' }), {}, '默认发送 sync。指定 --scenario bot-share-owner 或 bot-share-guest 和 --checkpoint before、imported 或 after 读取该原生场景的快照'],
   'ui run': ['按场景操作真实 UI，断言、截图并检查日志。', '<scenario>', { ...fields({ target: '' }), ...dry }, { target: 'browser' }, 'browser 使用无头 Chromium 和同一后端。native 使用私有显示和独立数据库，等待共享构建锁的进度写到 stderr'],
   'ui serve': ['在宿主 127.0.0.1 端口提供连接本轮测试后端的网页，供浏览器工具打开。', '', { ...fields({ port: '' }), apply: flag('boolean') }, { port: '自动' },
     '返回 url。网页与 CLI 共用本轮后端和合成数据，代码改动不会热更新。删除类操作需 --apply。用完运行 ui close'],
@@ -48,6 +48,7 @@ const commands = {
 const groupNames = new Set(Object.keys(commands).map(key => key.split(' ')[0]));
 const runLess = new Set(['env doctor', 'env start', 'check']);
 const testScopes = ['ui', 'agent', 'control', 'all'];
+const shareFixtures = ['share-single', 'share-owner', 'share-guest'];
 
 function help(key) {
   const command = commands[key];
@@ -67,9 +68,10 @@ function help(key) {
     options: { ...(requiredRun ? { run: 'CLI 返回的测试实例 ID，必需' } : {}),
       ...Object.fromEntries(Object.entries(options).map(([name, spec]) => [name, {
         type: spec.type, values: name === 'scope' ? (key === 'env restart' ? ['ui', 'all'] : testScopes) :
-          name === 'target' ? ['browser', 'native'] : undefined,
+          name === 'target' ? ['browser', 'native'] : name === 'fixture' ? shareFixtures : undefined,
         description: {
           scenario: 'tools/control/scenarios 下的场景名', scope: '选择作用于哪个部分',
+          fixture: '测试协调服务，share-owner 和 share-guest 表示对端角色',
           target: '无头浏览器或私有显示中的原生窗口', input: '使用 - 从 stdin 读测试 JSON',
           source: 'agent、ui、browser、native、serve、forward、protocol、worker、native-display、build-cache 或各检查日志名',
           port: '宿主端网页端口，1024 到 65535，默认自动选择',
@@ -271,7 +273,7 @@ function loadScenario(name) {
   const path = join(project, 'tools/control/scenarios', name + '.json');
   if (!existsSync(path)) fail('SCENARIO_NOT_FOUND', `找不到场景 ${name}`, '在 tools/control/scenarios 下选择或添加场景');
   const value = JSON.parse(readFileSync(path, 'utf8'));
-  validateScenario(value);
+  validateScenario(value, name);
   return value;
 }
 
@@ -283,6 +285,7 @@ const aliases = {
   'android-release-precheck': 'android-release-precheck.log', 'source-patches': 'source-patches.log', 'source-copies-host': 'source-copies-host.log',
   'map-check': 'map-check.log', 'control-test': 'control-test.log', 'build-cache': buildCacheLog,
   'source-rules': 'source-rules.log', 'source-copies': 'source-copies.log', 'rules-test': 'rules-test.log', 'ui-clippy': 'ui-clippy.log',
+  'coordinator-types': 'coordinator-types.log', 'coordinator-test': 'coordinator-test.log',
 };
 
 function readLog(run, flags) {
@@ -480,6 +483,11 @@ async function execute(key, flags, positional, run) {
   if (key === 'env start') {
     const scenario = flags.scenario ?? run.manifest.scenario ?? 'model-settings';
     loadScenario(scenario);
+    if (flags.fixture !== undefined) {
+      const fixture = member(flags.fixture, shareFixtures, 'fixture');
+      if (flags.run !== undefined && run.manifest.fixture !== fixture) fail('USAGE', '测试实例的夹具类型已固定', '启动新测试实例并指定 --fixture');
+      run.manifest.fixture = fixture;
+    }
     const current = flags.run === undefined ? { stopped: true } : await status(run);
     const fresh = flags.run !== undefined && run.manifest.sourceVersion === sourceFingerprint();
     if (!fresh) {
@@ -519,6 +527,14 @@ async function execute(key, flags, positional, run) {
   if (key === 'logs read') return readLog(run, flags);
   if (key === 'ui serve') return serve(run, flags);
   if (key === 'ui close') return closeServe(run);
+  if (key === 'api snapshot' && (flags.scenario !== undefined || flags.checkpoint !== undefined)) {
+    const scenario = member(flags.scenario, Object.keys(shareScenarios), 'scenario');
+    const checkpoint = member(flags.checkpoint, ['before', 'imported', 'after'], 'checkpoint');
+    const entry = visual(run).ui.native.findLast(result => result.scenario === scenario && result.status === 'passed');
+    const file = entry?.snapshots?.[checkpoint];
+    if (!file) fail('API_SNAPSHOT_MISSING', '没有此原生快照', `先运行 ui run ${scenario} --target native --apply`);
+    return { scenario, checkpoint, ...JSON.parse(readOwned(join(run.dir, 'logs'), file).toString()) };
+  }
   if (key === 'api snapshot' || key === 'api call') {
     const command = key === 'api snapshot' ? { type: 'sync' } : { ...input(flags.input ?? '-'), type: positional };
     command.requestId ??= randomUUID();
@@ -528,7 +544,7 @@ async function execute(key, flags, positional, run) {
     }
     if (flags['dry-run'] || policy.requiresApply && !flags.apply) {
       return { dryRun: true, type: command.type, requestId: command.requestId,
-        target: command.botId ?? command.modelConfigId ?? command.memoryId ?? command.workId ?? command.artifactId, writes: false };
+        target: command.botId ?? command.modelConfigId ?? command.memoryId ?? command.workId ?? command.artifactId ?? command.grantId, writes: false };
     }
     await ensureReady(run);
     const result = await rpc(run, { type: 'api', command, apply: flags.apply === true });
@@ -542,6 +558,7 @@ async function execute(key, flags, positional, run) {
     const name = positional;
     const scenario = loadScenario(name);
     const target = member(flags.target ?? 'browser', ['browser', 'native'], 'target');
+    if (Object.hasOwn(shareScenarios, name) && target !== 'native') fail('USAGE', '共享验收需要原生目标', '使用 --target native');
     if (flags['dry-run'] || scenario.destructive && !flags.apply) {
       return { dryRun: true, scenario: name, target, steps: scenario.steps, writes: false };
     }

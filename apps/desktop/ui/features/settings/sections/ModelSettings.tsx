@@ -73,7 +73,7 @@ export function ModelSettings() {
                 {model().id === runtime().defaultModelConfigId ? <Text class="rounded-full bg-chip px-2 py-0.5 text-caption text-muted-foreground">默认</Text> : null}
               </View>
               <Text class="text-caption text-muted-foreground">{model().model} · {apiOptions.find(a => a.value === model().api)?.title ?? model().api}</Text>
-              <Text class="text-caption text-faint-foreground">{model().useCodexAuth ? "本机 Codex 登录" : model().hasApiKey ? "已配置密钥" : model().apiKeyEnv ? `使用环境变量 ${model().apiKeyEnv}` : "未配置密钥"}</Text>
+              <Text class="text-caption text-faint-foreground">{model().api === "antigravity-cli" ? "本机反重力登录" : model().useCodexAuth ? "本机 Codex 登录" : model().hasApiKey ? "已配置密钥" : model().apiKeyEnv ? `使用环境变量 ${model().apiKeyEnv}` : "未配置密钥"}</Text>
               <View class="flex-row flex-wrap items-center gap-1">
                 <Button label={model().id === runtime().defaultModelConfigId ? "默认模型" : "设为默认"} size="sm" variant="ghost" disabled={model().id === runtime().defaultModelConfigId || !!pending() || !!editor()} onPress={() => mutate(command({ type: "model.default", modelConfigId: model().id }))} testID={`model-default-${model().id}`} />
                 <Button label="编辑" size="sm" variant="ghost" onPress={() => open(model())} disabled={!!pending() || !!editor()} testID={`model-edit-${model().id}`} />

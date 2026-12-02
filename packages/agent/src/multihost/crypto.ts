@@ -88,6 +88,7 @@ function encryptRaw(params: {
   plaintext: Buffer;
   envelopeId: string;
   accountId: string;
+  grantId?: string;
   fromHostId: string;
   toHostId: string;
   seq: number;
@@ -138,6 +139,7 @@ function encryptRaw(params: {
 function decryptRaw(params: {
   envelopeId: string;
   accountId: string;
+  grantId?: string;
   fromHostId: string;
   toHostId: string;
   seq: number;
@@ -194,6 +196,7 @@ function decryptRaw(params: {
 export function sealJsonEnvelope<T>(params: {
   payload: T;
   accountId: string;
+  grantId?: string;
   fromHostId: string;
   toHostId: string;
   seq: number;
@@ -208,6 +211,7 @@ export function sealJsonEnvelope<T>(params: {
     plaintext,
     envelopeId,
     accountId: params.accountId,
+    ...(params.grantId ? { grantId: params.grantId } : {}),
     fromHostId: params.fromHostId,
     toHostId: params.toHostId,
     seq: params.seq,
@@ -220,6 +224,7 @@ export function sealJsonEnvelope<T>(params: {
     v: 1,
     envelopeId,
     accountId: params.accountId,
+    ...(params.grantId ? { grantId: params.grantId } : {}),
     fromHostId: params.fromHostId,
     toHostId: params.toHostId,
     seq: params.seq,
@@ -236,6 +241,7 @@ export function sealJsonEnvelope<T>(params: {
 export function openJsonEnvelope<T>(params: {
   envelope: EncryptedEnvelope;
   expectedAccountId: string;
+  expectedGrantId?: string;
   expectedFromHostId: string;
   expectedToHostId: string;
   senderSignPubKey: string;
@@ -246,6 +252,7 @@ export function openJsonEnvelope<T>(params: {
   if (
     env.v !== 1 ||
     env.accountId !== params.expectedAccountId ||
+    env.grantId !== params.expectedGrantId ||
     env.fromHostId !== params.expectedFromHostId ||
     env.toHostId !== params.expectedToHostId
   ) {
@@ -255,6 +262,7 @@ export function openJsonEnvelope<T>(params: {
   const plaintext = decryptRaw({
     envelopeId: env.envelopeId,
     accountId: env.accountId,
+    ...(env.grantId ? { grantId: env.grantId } : {}),
     fromHostId: env.fromHostId,
     toHostId: env.toHostId,
     seq: env.seq,
@@ -292,6 +300,7 @@ export function parseBinaryChunkFrame(frame: Buffer): { header: BulkFrameHeader;
 export function sealBinaryChunk(params: {
   chunk: Buffer;
   accountId: string;
+  grantId?: string;
   fromHostId: string;
   toHostId: string;
   streamId: string;
@@ -312,6 +321,7 @@ export function sealBinaryChunk(params: {
     plaintext: params.chunk,
     envelopeId,
     accountId: params.accountId,
+    ...(params.grantId ? { grantId: params.grantId } : {}),
     fromHostId: params.fromHostId,
     toHostId: params.toHostId,
     seq: params.seq,
@@ -325,6 +335,7 @@ export function sealBinaryChunk(params: {
     kind: "relay.bulk",
     envelopeId,
     accountId: params.accountId,
+    ...(params.grantId ? { grantId: params.grantId } : {}),
     fromHostId: params.fromHostId,
     toHostId: params.toHostId,
     streamId: params.streamId,
@@ -348,6 +359,7 @@ export function sealBinaryChunk(params: {
 export function openBinaryChunk(params: {
   frame: Buffer;
   expectedAccountId: string;
+  expectedGrantId?: string;
   expectedToHostId: string;
   resolveSender: (fromHostId: string) => { signPubKey: string; boxPubKey: string } | undefined;
   recipientBoxPrivKey: string;
@@ -358,6 +370,7 @@ export function openBinaryChunk(params: {
     header.v !== 1 ||
     header.kind !== "relay.bulk" ||
     header.accountId !== params.expectedAccountId ||
+    header.grantId !== params.expectedGrantId ||
     header.toHostId !== params.expectedToHostId
   ) {
     throw new Error("E2EE_BULK_HEADER_MISMATCH");
@@ -371,6 +384,7 @@ export function openBinaryChunk(params: {
   const chunk = decryptRaw({
     envelopeId: header.envelopeId,
     accountId: header.accountId,
+    ...(header.grantId ? { grantId: header.grantId } : {}),
     fromHostId: header.fromHostId,
     toHostId: header.toHostId,
     seq: header.seq,

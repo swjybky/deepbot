@@ -1,10 +1,11 @@
-import { CONTROL_FRAME_BYTES, ControlChunks, ReplayGuard, controlFrame, splitControl } from "../../../packages/agent/src/multihost/control-wire.ts";
+import { CONTROL_FRAME_BYTES, ControlChunks, ReplayGuard, chunkAttachmentPacket, controlFrame, grantPeer, splitControl } from "../../../packages/agent/src/multihost/control-wire.ts";
 import { isLoopbackHost, relayEndpoint, type CoordinatorPost } from "../../../packages/agent/src/multihost/device-session.ts";
-import type { BotLeaseInfo, ControlPacket, DeviceDirectoryEntry } from "../../../packages/agent/src/multihost/types.ts";
+import type { BotLeaseInfo, ControlPacket, DeviceDirectoryEntry, RelayShareDirectory } from "../../../packages/agent/src/multihost/types.ts";
+import { isAttachmentSend, type ShareGrant } from "../../../packages/agent/src/protocol.ts";
 import type { PreviewRef, PreviewUpdate } from "../../../packages/agent/src/preview.ts";
 import { PreviewReceiver, type PreviewSinkFactory } from "../../../packages/agent/src/multihost/preview-receiver.ts";
 import { ImageRelay } from "./image-relay.ts";
-import { open, seal, type Session } from "./crypto.ts";
+import { open, seal, type RelayPeer, type Session } from "./crypto.ts";
 import { LOOPBACK_PROBE_MS, RECONNECT_BASE_MS, RECONNECT_CAP_MS, REMOTE_PROBE_MS } from "./sync-config.ts";
 
 class CoordinatorError extends Error {
@@ -29,8 +30,12 @@ export function coordinatorPost(origin: string): CoordinatorPost {
   };
 }
 
+export type ReceivedShare = RelayShareDirectory["received"][number];
+type ShareEndpoint = RelayPeer & { grantId: string; ownerEpoch: number };
 type Handlers = {
   directory: (devices: DeviceDirectoryEntry[], leases: BotLeaseInfo[]) => void;
+  shares: (received: ReceivedShare[]) => void;
+  shareRevoked: (grant: ShareGrant) => void;
   packet: (peer: string, packet: ControlPacket) => void;
   disconnected: (message: string) => void;
   revoked: () => void;
@@ -44,6 +49,7 @@ export class DeviceRelay {
   private readonly replay = new ReplayGuard();
   private readonly chunks = new ControlChunks();
   private readonly peers = new Map<string, DeviceDirectoryEntry>();
+  private shares = new Map<string, ShareEndpoint>();
   private readonly waiters = new Map<string, Waiter>();
   private socket?: WebSocket;
   private mainPreview?: PreviewReceiver;
@@ -58,7 +64,7 @@ export class DeviceRelay {
 
   constructor(session: Session, handlers: Handlers) {
     this.session = session; this.handlers = handlers;
-    this.images = new ImageRelay(session, id => this.peers.get(id), (host, packet) => this.send(host, packet), async () => {
+    this.images = new ImageRelay(session, id => this.peer(id), (host, packet) => this.send(host, packet), async () => {
       const ws = await this.socketFor("bulk", this.generation);
       return new Promise<WebSocket>((resolve, reject) => {
         const timer = setTimeout(() => { ws.close(); reject(new Error("数据通道连接超时")); }, 10000);
@@ -68,9 +74,44 @@ export class DeviceRelay {
     });
   }
 
+  private peer(id: string): RelayPeer | undefined {
+    return id.startsWith("share:") ? this.shares.get(id) : this.peers.get(id);
+  }
+
+  private updateShares(received: ReceivedShare[]) {
+    const next = new Map<string, ShareEndpoint>();
+    const valid = received.filter(entry => {
+      const grant = entry?.grant, home = entry?.home;
+      if (grant?.guestAccountId !== this.session.credentials.accountId || grant.scope !== "chat" ||
+        grant.revokedAt !== undefined || typeof grant.grantId !== "string" ||
+        typeof grant.ownerAccountId !== "string" || entry.card?.botId !== grant.botId ||
+        !home || !Number.isSafeInteger(home.ownerEpoch) || typeof home.hostId !== "string" ||
+        typeof home.boxPubKey !== "string" || typeof home.signPubKey !== "string") return false;
+      const id = grantPeer(grant.grantId), old = this.shares.get(id);
+      const sameHome = old?.accountId === grant.ownerAccountId && old.hostId === home.hostId &&
+        old.boxPubKey === home.boxPubKey && old.signPubKey === home.signPubKey;
+      if (old && (home.ownerEpoch < old.ownerEpoch || home.ownerEpoch === old.ownerEpoch && !sameHome)) return false;
+      const endpoint = sameHome && old.ownerEpoch === home.ownerEpoch && old.online === home.online
+        ? old : { ...home, accountId: grant.ownerAccountId, grantId: grant.grantId };
+      next.set(id, endpoint);
+      return true;
+    });
+    const previous = this.shares;
+    this.shares = next;
+    this.prunePeerIO(id => !previous.has(id) || previous.get(id) === next.get(id));
+    this.handlers.shares(valid);
+  }
+
+  private prunePeerIO(keep = (_id: string) => true) {
+    const online = (id: string) => this.peer(id)?.online === true && keep(id);
+    this.chunks.retain(online);
+    this.images.retain(online);
+    for (const [id, waiter] of this.waiters) if (!online(waiter.peer)) this.fail(id, "归属电脑不可用");
+  }
+
   private async socketFor(lane: "control" | "bulk", generation: number) {
     const c = this.session.credentials;
-    const url = await relayEndpoint(c, lane, coordinatorPost(c.coordinatorUrl));
+    const url = await relayEndpoint(c, lane, coordinatorPost(c.coordinatorUrl), 1);
     if (!this.active || this.generation !== generation) throw new Error("连接已变更");
     return new WebSocket(url);
   }
@@ -124,6 +165,7 @@ export class DeviceRelay {
     clearInterval(this.heartbeat);
     this.pendingProbe?.finish(false);
     this.peers.clear();
+    this.shares.clear();
     this.mainPreview = undefined;
     this.images.close();
     this.chunks.clear();
@@ -188,16 +230,20 @@ export class DeviceRelay {
       for (const d of frame.devices as DeviceDirectoryEntry[]) {
         if (d.accountId === c.accountId && d.hostId !== c.hostId && d.revokedAt === undefined) this.peers.set(d.hostId, d);
       }
-      for (const view of [...this.images.previews.values()]) {
-        if (!this.peers.get(view.peer)?.online) {
-          this.images.previews.delete(view.id);
-          if (this.mainPreview === view) this.mainPreview = undefined;
-          view.close("归属电脑离线");
-        }
-      }
-      this.chunks.retain(host => this.peers.get(host)?.online === true);
-      for (const [id, waiter] of this.waiters) if (!this.peers.get(waiter.peer)?.online) this.fail(id, "归属电脑离线");
+      this.prunePeerIO();
       this.handlers.directory([...this.peers.values()], frame.leases);
+      return;
+    }
+    if (frame.type === "share.directory" && Array.isArray(frame.received)) {
+      this.updateShares(frame.received);
+      return;
+    }
+    if (frame.type === "share.revoked") {
+      const grant = frame.grant as ShareGrant | undefined;
+      if (grant?.guestAccountId !== c.accountId || typeof grant.grantId !== "string") return;
+      this.shares.delete(grantPeer(grant.grantId));
+      this.prunePeerIO();
+      this.handlers.shareRevoked(grant);
       return;
     }
     if (frame.type === "relay.error") {
@@ -212,30 +258,37 @@ export class DeviceRelay {
       }
       return;
     }
-    if (frame.type !== "relay" || frame.toHostId !== c.hostId) return;
-    const peer = this.peers.get(frame.fromHostId);
-    if (!peer?.online) return;
+    if (frame.type !== "relay" || frame.toHostId !== c.hostId || typeof frame.fromHostId !== "string") return;
+    const id = typeof frame.grantId === "string" ? grantPeer(frame.grantId) : frame.fromHostId;
+    const peer = this.peer(id);
+    if (!peer?.online || peer.hostId !== frame.fromHostId || peer.grantId !== frame.grantId ||
+      (peer.grantId ? frame.fromAccountId !== peer.accountId : frame.fromAccountId !== undefined)) return;
     let packet = await open(this.session, peer, frame.envelope, this.replay);
     if (!current()) return;
     if (packet.kind === "control.chunk") {
-      const complete = this.chunks.receive(peer.hostId, packet);
+      const complete = this.chunks.receive(id, packet);
       if (!complete) return;
       packet = complete;
     }
     if (packet.kind === "directory.sync.req" || packet.kind === "snapshot.sync.req") {
-      void this.send(peer.hostId, { kind: "directory.page", requestId: packet.requestId, label: this.session.identity.label, seq: 0, bots: [], previewVersion: 1 }).catch(() => {});
+      if (!peer.grantId) void this.send(id, { kind: "directory.page", requestId: packet.requestId, label: this.session.identity.label, seq: 0, bots: [], previewVersion: 1 }).catch(() => {});
       return;
     }
     if (packet.kind === "preview.meta" || packet.kind === "preview.done" || packet.kind === "preview.error" || packet.kind === "preview.lease") {
       const receiver = this.images.previews.get(packet.requestId);
-      if (receiver) await receiver.control(peer.hostId, packet);
+      if (receiver) await receiver.control(id, packet);
       return;
     }
-    if (packet.kind === "image.meta" || packet.kind === "image.err") { this.images.control(peer.hostId, packet); return; }
-    this.handlers.packet(peer.hostId, packet);
-    if (packet.kind !== "directory.page" && packet.kind !== "directory.unchanged" && packet.kind !== "snapshot.sync.res" && packet.kind !== "command.res" && packet.kind !== "panel.res") return;
+    if (packet.kind === "image.meta" || packet.kind === "image.err") { this.images.control(id, packet); return; }
+    if (packet.kind === "event.push") {
+      if (packet.fromHostId !== peer.hostId) return;
+      packet = { ...packet, fromHostId: id };
+    }
+    this.handlers.packet(id, packet);
+    if (packet.kind !== "directory.page" && packet.kind !== "share.directory.res" && packet.kind !== "directory.unchanged" &&
+      packet.kind !== "snapshot.sync.res" && packet.kind !== "command.res" && packet.kind !== "panel.res") return;
     const waiter = this.waiters.get(packet.requestId);
-    if (waiter?.peer === peer.hostId) {
+    if (waiter && waiter.peer === id) {
       clearTimeout(waiter.timer);
       this.waiters.delete(packet.requestId);
       waiter.resolve(packet);
@@ -243,7 +296,7 @@ export class DeviceRelay {
   }
 
   send(host: string, packet: ControlPacket): Promise<void> {
-    const ws = this.socket, peer = this.peers.get(host);
+    const ws = this.socket, peer = this.peer(host);
     if (!ws || ws.readyState !== WebSocket.OPEN || !peer?.online) return Promise.reject(new Error("归属电脑离线"));
     const write = async (p: ControlPacket) => {
       const envelope = await seal(this.session, peer, p);
@@ -251,20 +304,19 @@ export class DeviceRelay {
       if (new TextEncoder().encode(frame).length > CONTROL_FRAME_BYTES) return false;
       const deadline = Date.now() + 15000;
       while (ws === this.socket && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > 4 * CONTROL_FRAME_BYTES) {
-        if (Date.now() >= deadline) throw new Error("发送图片超时");
+        if (Date.now() >= deadline) throw new Error("发送附件超时");
         await new Promise(resolve => setTimeout(resolve, 20));
       }
-      if (ws !== this.socket || ws.readyState !== WebSocket.OPEN || !this.peers.get(host)?.online) throw new Error("归属电脑离线");
+      const current = this.peer(host);
+      if (ws !== this.socket || ws.readyState !== WebSocket.OPEN || !current?.online ||
+        (peer.grantId && current !== peer)) throw new Error("归属电脑不可用");
       ws.send(frame);
       return true;
     };
     const result = this.outbound.then(async () => {
-      // A full encrypted copy of a large image command would be discarded before sending its first chunk.
-      const large = packet.kind === "command.fwd" && packet.command.type === "message.send-images" &&
-        packet.command.images.reduce((sum, i) => sum + i.data.length, 0) >= CONTROL_FRAME_BYTES / 2;
-      if (!large && await write(packet)) return;
+      if (!chunkAttachmentPacket(packet) && await write(packet)) return;
       for (const chunk of splitControl(packet)) {
-        if (!await write(chunk)) throw new Error("图片分块超过中继上限");
+        if (!await write(chunk)) throw new Error("附件分块超过中继上限");
       }
     });
     this.outbound = result.catch(() => {});
@@ -302,7 +354,8 @@ export class DeviceRelay {
     });
     this.images.previews.set(reader.id, reader);
     if (!inline) this.mainPreview = reader;
-    void reader.start(ref).then(
+    const share = this.shares.get(ref.ownerHostId);
+    void reader.start(share ? { ...ref, ownerHostId: share.hostId } : ref).then(
       file => {
         if (inline) this.images.previews.delete(reader.id);
         if (!stopped && !reader.closed) update({ status: "ready", file });
@@ -330,8 +383,8 @@ export class DeviceRelay {
   request(host: string, packet: ControlPacket & { requestId: string }): Promise<ControlPacket> {
     return new Promise((resolve, reject) => {
       const id = packet.requestId;
-      const imageSend = packet.kind === "command.fwd" && packet.command.type === "message.send-images";
-      const timer = setTimeout(() => this.fail(id, "归属电脑响应超时"), imageSend ? 75000 : 18000);
+      const attachmentSend = packet.kind === "command.fwd" && isAttachmentSend(packet.command.type);
+      const timer = setTimeout(() => this.fail(id, "归属电脑响应超时"), attachmentSend ? 75000 : 18000);
       this.waiters.set(id, { peer: host, resolve, reject, timer });
       void this.send(host, packet).catch(e => this.fail(id, String(e.message || e)));
     });

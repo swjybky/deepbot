@@ -25,6 +25,8 @@ export function ChoiceCard(props: {
   answer?: string | undefined;
   /** Optional source attribution shown beneath the answered choice (e.g. Bot-submitted confirmation). */
   answerNote?: string | undefined;
+  /** Context for a card the viewer can also answer. */
+  note?: string | undefined;
   /** A reply is on its way: rows stop taking presses. */
   pending?: boolean;
   allowOther?: boolean | undefined;
@@ -78,6 +80,7 @@ export function ChoiceCard(props: {
             {other().trim() ? <Button label={props.pending ? "提交中" : props.inline ? "选用" : "答复"} size="sm" disabled={props.pending} onPress={() => choose(other())} testID={id("submit")} /> : null}
           </View> : null}
         </View>}
+      <If when={!answered() && !!props.note}><Text testID={id("note")} class="px-2 pb-1 text-caption text-muted-foreground">{props.note}</Text></If>
       {props.children ? <View class="flex-row gap-2 px-2 pb-1.5 pt-1">{props.children}</View> : null}
     </View>
   );

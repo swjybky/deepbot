@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { crc32, deflateSync } from "node:zlib";
 import { CoordinatorServer } from "../../../packages/coordinator/src/server.ts";
 import { DeepBotApp } from "../../../packages/agent/src/runtime/app.ts";
+import { savedChatFilePath } from "../../../packages/agent/src/runtime/chat-files.ts";
 import { createDeterministicTestModels } from "../../../packages/agent/test/multihost-models.ts";
 import { loginDevice } from "../../../packages/agent/src/multihost/device-session.ts";
+import { grantPeer } from "../../../packages/agent/src/multihost/control-wire.ts";
+import { shareFixtureAccounts, startSharePeer } from "../../../tools/control/share-peer.mjs";
 import { deviceIdentity, signChallenge } from "../ui/crypto.ts";
 import { coordinatorPost, DeviceRelay } from "../ui/relay.ts";
 import { applyDelta, applyHistory, idleProgress, progressLabel } from "../ui/reply-progress.ts";
@@ -93,12 +96,14 @@ test("Android and a desktop share account discovery, forwarded writes, thread pu
     const packets = [];
     link = new DeviceRelay({ identity: id, credentials }, {
       directory(list) { online = list; connected = true; },
+      shares() {}, shareRevoked() {},
       disconnected() { connected = false; },
       packet(from, packet) { packets.push({ from, packet }); },
       revoked() { revoked = true; },
     });
     link.start();
     await until(() => connected);
+    assert.equal(server.auth.getDevice(credentials.accountId, id.hostId).shareVersion, 1);
     assert.equal(online.length, 0);
     assert.equal(await link.probe(), true, "the coordinator echoes a probe on the existing socket");
     const env = { DEEPBOT_HOST_GUARD_DIR: join(dir, "guard") };
@@ -156,6 +161,16 @@ test("Android and a desktop share account discovery, forwarded writes, thread pu
     const bytes = Buffer.from((await link.images.load(host, saved[0].id, saved[0].images[0])).split(",")[1], "base64");
     assert.equal(createHash("sha256").update(bytes).digest("hex"), saved[0].images[0].id);
 
+    const document = Buffer.from("<p>隔离文件</p>".repeat(28_000));
+    const fileUpload = {
+      ...upload, type: "message.send-files", requestId: "peer:" + randomUUID(),
+      files: [{ name: "说明.html", data: document.toString("base64") }],
+    };
+    assert.ok((await forward(fileUpload, bot.ownerEpoch)).ok);
+    const fileMsg = (await pc.ledgerSnapshot()).data.messages.find(m => m.requestId === fileUpload.requestId);
+    assert.deepEqual(readFileSync(savedChatFilePath(pc.workspaceOf(botId), fileMsg.files[0])), document);
+    assert.equal(fileMsg.images[0].id, saved[0].images[0].id);
+
     const long = "跨设备正文".repeat(26000);
     await pc.mutate(l => { l.data.messages.push({ id: "long", threadId: bot.threadId, author: { kind: "person", id: "me" },
       kind: "text", text: long, createdAt: Date.now(), requestId: "long" }); });
@@ -188,6 +203,7 @@ test("the phone follows the owner's reply progress in the PC's order and drops i
     const packets = [];
     link = new DeviceRelay({ identity: id, credentials }, {
       directory(list) { online = list; connected = true; },
+      shares() {}, shareRevoked() {},
       disconnected() { connected = false; },
       packet(from, packet) { packets.push({ from, packet }); },
       revoked() {},
@@ -270,5 +286,81 @@ test("the phone follows the owner's reply progress in the PC's order and drops i
   } finally {
     tools.open(); answer.open();
     link?.stop(); await pc?.close(); await server.close(); rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Android discovers a grant redeemed on the guest desktop and uses only that Bot until revocation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-android-share-"));
+  let fixture, desktop, phone;
+  try {
+    fixture = await startSharePeer(dir, { role: "owner", port: 0, native: true });
+    const { coordinatorUrl } = fixture.localLogin;
+    const guest = shareFixtureAccounts.guest, desktopEvents = [];
+    const env = { DEEPBOT_HOST_GUARD_DIR: join(dir, "guest-guard") };
+    desktop = await DeepBotApp.open({ dataDir: join(dir, "guest"), hostGuardEnv: env, multihost: { env },
+      models: createDeterministicTestModels("guest desktop").models, provider: "test", modelId: "test-model", emit: event => desktopEvents.push(event) });
+    await desktop.command({ type: "account.login", requestId: "desktop-login", coordinatorUrl, ...guest });
+
+    const invite = await fixture.createInvite();
+    assert.ok(invite?.link);
+    await desktop.command({ type: "share.redeem", requestId: "desktop-import", link: invite.link });
+    const imported = desktopEvents.find(e => e.type === "share.redeemed" && e.requestId === "desktop-import");
+    assert.ok(imported?.grant);
+
+    const identity = await deviceIdentity("Android 手机");
+    const credentials = await loginDevice(identity, { coordinatorUrl, ...guest }, coordinatorPost(coordinatorUrl), challenge => signChallenge(identity, challenge));
+    const packets = [];
+    let received = [], peers = [], revoked;
+    phone = new DeviceRelay({ identity, credentials }, {
+      directory(list) { peers = list; },
+      shares(entries) { received = entries; },
+      shareRevoked(grant) { revoked = grant; },
+      packet(host, packet) { packets.push({ host, packet }); },
+      disconnected() {}, revoked() {},
+    });
+    phone.start();
+    const { grant, card, home } = await until(() => received.find(entry => entry.grant.grantId === imported.grant.grantId));
+    assert.equal(card.name, fixture.bot.name);
+    assert.equal(grant.guestAccountId, credentials.accountId);
+    assert.ok(!peers.some(pc => pc.hostId === home.hostId));
+
+    const peer = grantPeer(grant.grantId);
+    const list = () => phone.request(peer, { kind: "directory.sync.req", requestId: randomUUID(), directoryVersion: 2, panelVersion: 1 });
+    const directory = await list();
+    assert.equal(directory.kind, "share.directory.res");
+    assert.equal(directory.bot.id, grant.botId);
+    assert.equal(directory.bot.ownerEpoch, home.ownerEpoch);
+    const { id: botId, threadId } = directory.bot;
+    const forward = command => phone.request(peer, { kind: "command.fwd", requestId: randomUUID(), expectedEpoch: home.ownerEpoch, command });
+    const watchId = randomUUID();
+    const history = await forward({ type: "message.history", requestId: watchId, threadId, limit: 10 });
+    assert.equal(history.event?.type, "message.history.loaded");
+    const previous = history.event.messages.find(m => m.text === fixture.history.text);
+    assert.ok(previous?.images?.length);
+    assert.ok((await phone.images.load(peer, previous.id, previous.images[0])).startsWith("data:image/png;base64,"));
+    const panel = await phone.request(peer, { kind: "panel.req", requestId: randomUUID(), botId, epoch: home.ownerEpoch,
+      query: { topic: "configuration", watch: randomUUID() } });
+    assert.ok(panel.kind === "panel.res" && panel.result);
+
+    const sendId = "peer:" + randomUUID(), text = "Android shares the desktop conversation";
+    assert.ok((await forward({ type: "message.send", requestId: sendId, botId, threadId, text })).ok);
+    const pushed = await until(() => packets.find(p => p.host === peer && p.packet.kind === "event.push" && p.packet.stream?.requestId === watchId &&
+      p.packet.event.messages?.some(m => m.text === text)));
+    assert.equal(pushed.packet.fromHostId, peer);
+    assert.equal(pushed.packet.event.messages.find(m => m.text === text).author.id, `acct:${credentials.accountId}`);
+    const denied = await forward({ type: "message.history", requestId: randomUUID(), threadId: "dm:xiaocai", limit: 10 });
+    assert.equal(denied.code, "SHARE_OWNER_ONLY");
+
+    await fixture.peer.command({ type: "share.revoke", requestId: "owner-revoke", grantId: grant.grantId });
+    await until(() => revoked?.grantId === grant.grantId && !received.length);
+    await assert.rejects(list());
+    phone.stop();
+    received = null;
+    phone.start();
+    await until(() => received);
+    assert.equal(received.length, 0);
+    await assert.rejects(list());
+  } finally {
+    phone?.stop(); await desktop?.close(); await fixture?.close(); rmSync(dir, { recursive: true, force: true });
   }
 });

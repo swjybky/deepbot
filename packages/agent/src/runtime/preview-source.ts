@@ -1,16 +1,17 @@
 import { createHash } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
-import { basename, dirname, isAbsolute } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { marked, type Token } from "marked";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
-import { allowedPath } from "../policy/gate.ts";
-import { linkPath, parseMarkdownImageTarget, PREVIEW_CHUNK, PREVIEW_LIMIT, type PreviewMeta, type PreviewParentSource, type PreviewRef } from "../preview.ts";
+import { allowedPath, normalizeToolPathInput } from "../policy/gate.ts";
+import { linkPath, parseMarkdownImageTarget, PREVIEW_CHUNK, PREVIEW_LIMIT, SystemPreviewRequired, type PreviewMeta, type PreviewParentSource, type PreviewRef } from "../preview.ts";
 import type { Bot, Message } from "../protocol.ts";
 import type { Ledger } from "../work/ledger.ts";
 import { checkLocalReadablePath, imageMime, openCheckedFile, openLocalReadableFile, readPrefix, type ArtifactFileContext } from "./artifact-files.ts";
 import { chatImagePath, imageHeader } from "./chat-images.ts";
 import { checkPreviewMp4 } from "./preview-mp4.ts";
+import { isPreviewWebm } from "./preview-webm.ts";
 
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const changed = () => new Error("文件或读取授权已变化，请重新打开");
@@ -61,7 +62,10 @@ type Inputs = {
   roots(bot: Bot, l: Readonly<Ledger>): string[]; assertOwner(bot: Bot): void;
 };
 export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
-  const { ref, hostId } = i, source = ref.source, localManualLink = i.local === true && source.kind === "messageLink";
+  const { ref, hostId } = i, source = ref.source;
+  const localLink = i.local === true && source.kind === "messageLink";
+  const localChatPath = localLink || (i.local === true && source.kind === "messageImage");
+  const unsupported = (message: string) => localLink ? new SystemPreviewRequired(message) : new Error(message);
   if (ref.ownerHostId !== hostId) throw changed();
   async function owner() {
     const l = await i.ledger(), b = l.data.bots.find(b => b.id === ref.botId);
@@ -232,21 +236,26 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
     return { cwd, roots: i.roots(b, l), settings: l.data.settings };
   }
   const trustedImage = source.kind === "chatImage";
-  const opened = trustedImage ? { file: await open(input, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK), path: input } :
-    localManualLink ? (await context(), await openLocalReadableFile(input)) :
-    await openCheckedFile(await context(), input);
-  const { file, path } = opened;
+  const localPath = (cwd: string) => resolve(cwd, normalizeToolPathInput(input));
+  async function openSourceFile() {
+    if (trustedImage) return { file: await open(input, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK), path: input };
+    const ctx = await context();
+    if (localChatPath) return openLocalReadableFile(localPath(ctx.cwd), localLink);
+    return openCheckedFile(ctx, input);
+  }
+  const { file, path } = await openSourceFile();
   try {
     const s = await file.stat();
-    if (!s.isFile()) throw new Error("只能读取普通文件");
+    if (!s.isFile()) throw unsupported("只能读取普通文件");
     const version = digest(versionOf(s));
     const check = async () => {
       const ctx = await context();
-      if (localManualLink) await checkLocalReadablePath(input, path);
+      if (localChatPath) await checkLocalReadablePath(localPath(ctx.cwd), path);
       else if (!trustedImage && await allowedPath(ctx, input, ctx.roots) !== path) throw changed();
       if (versionOf(await stat(path)) !== versionOf(s) || versionOf(await file.stat()) !== versionOf(s)) throw changed();
     };
     const head = await readPrefix(file, 16), mime = imageMime(head);
+    const mp4 = head.toString("ascii", 4, 8) === "ftyp";
     let data: Buffer | undefined;
     const meta: PreviewMeta = { name: name.slice(0, 256), kind: "text", mime: "text/plain", bytes: s.size, originalBytes: s.size, truncated: false, version };
     if (mime) {
@@ -263,9 +272,11 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
       data = Buffer.from(image.data, "base64"); meta.kind = "image"; meta.mime = image.mimeType;
     } else if (imageOnly) {
       throw new Error("目标不是支持的图片格式");
-    } else if (head.toString("ascii", 4, 8) === "ftyp" && !trustedImage) {
+    } else if (!trustedImage && (mp4 || (ref.videoProfile === "linux" && await isPreviewWebm(file, head)))) {
       if (s.size > PREVIEW_LIMIT.video) throw new Error("视频超过 64 MiB");
-      await checkPreviewMp4(file, s.size); meta.kind = "video"; meta.mime = "video/mp4";
+      if (mp4) await checkPreviewMp4(file, s.size, ref.videoProfile);
+      meta.kind = "video";
+      meta.mime = mp4 ? "video/mp4" : "video/webm";
       if (expected) {
         const hash = createHash("sha256");
         for (let pos = 0; pos < s.size; pos += PREVIEW_CHUNK) {
@@ -275,13 +286,13 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
         if (hash.digest("hex") !== expected) throw mismatch();
       }
     } else {
-      if (trustedImage || head.toString("latin1", 0, 5) === "%PDF-") throw new Error("不支持此文件格式");
+      if (trustedImage || head.toString("latin1", 0, 5) === "%PDF-") throw unsupported("不支持此文件格式");
       const bytes = await readPrefix(file, Math.min(s.size, PREVIEW_LIMIT.text));
       meta.truncated = bytes.length < s.size;
       let text: string;
       try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: meta.truncated }); }
-      catch { throw new Error("不是可预览的 UTF-8 文本"); }
-      if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(text)) throw new Error("不支持此文件格式");
+      catch { throw unsupported("不是可预览的 UTF-8 文本"); }
+      if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(text)) throw unsupported("不支持此文件格式");
       if (expected) {
         const hash = createHash("sha256").update(bytes);
         for (let pos = bytes.length; pos < s.size;) {

@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { apiPolicy, matchesApiReply } from './api-policy.mjs';
 import { withBuildLock } from './checks.mjs';
 import { buildCache, cargoJobs, createRun, pruneLegacyCaches, resolveRun, sourceFingerprint, stage } from './isolation.mjs';
-import { validateScenario } from './scenario.mjs';
+import { shareScenarios, validateScenario } from './scenario.mjs';
 
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
 const mapCheck = fileURLToPath(new URL('../../scripts/check-feature-map.mjs', import.meta.url));
@@ -47,6 +47,70 @@ test('preview bridge waits for this read’s verified result and for the release
   }
   assert.equal(matchesApiReply(release, { type: 'ack', requestId: read.requestId }), false);
   assert.equal(matchesApiReply(release, { type: 'ack', requestId: release.requestId }), true);
+});
+
+test('Bot sharing API replies correlate requests and revoke requires apply', () => {
+  const replies = { create: 'created', inspect: 'inspected', redeem: 'redeemed', revoke: 'revoked', list: 'listed' };
+  for (const [action, reply] of Object.entries(replies)) {
+    const command = { type: `share.${action}`, requestId: 'share-fixture-command' };
+    assert.equal(Boolean(apiPolicy(command.type).requiresApply), action === 'revoke');
+    assert.equal(matchesApiReply(command, { type: `share.${reply}`, requestId: command.requestId }), true);
+    assert.equal(matchesApiReply(command, { type: `share.${reply}` }), false);
+    assert.equal(matchesApiReply(command, { type: 'ack', requestId: command.requestId }), false);
+    assert.equal(matchesApiReply(command, { type: 'error', requestId: command.requestId }), true);
+  }
+  const help = run(['env', 'start', '--help']);
+  assert.deepEqual(help.result.options.fixture.values, ['share-single', 'share-owner', 'share-guest']);
+});
+
+test('native sharing actions are scoped to the two scenario files and revocation requires apply', () => {
+  for (const name of Object.keys(shareScenarios)) {
+    const scenario = JSON.parse(readFileSync(join(repo, 'tools/control/scenarios', name + '.json')));
+    validateScenario(scenario, name);
+    assert.throws(() => validateScenario(scenario, 'chat-send'), { code: 'SCENARIO_INVALID' });
+    assert.throws(() => validateScenario({ ...scenario, destructive: false }, name), { code: 'SCENARIO_INVALID' });
+    assert.ok(scenario.steps.some(step => step.shareFixture === 'snapshot-before'));
+    assert.ok(scenario.steps.some(step => step.shareFixture === 'snapshot-after'));
+  }
+  const invalid = { steps: [{ shareFixture: 'anything-else' }] };
+  assert.throws(() => validateScenario(invalid, 'bot-share-owner'), { code: 'SCENARIO_INVALID' });
+  const help = run(['api', 'snapshot', '--help']);
+  assert.ok(help.result.options.scenario && help.result.options.checkpoint);
+});
+
+test('Bot sharing fixture can run either peer role with a real account and pre-share history', async t => {
+  const { startSharePeer, shareFixtureAccounts, shareFixtureBot, shareFixtureHistory } = await import('./share-peer.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'deepbot-verify-sharing-fixture-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const role of ['owner', 'guest']) {
+    const localData = join(root, role, 'local'), localEnv = { DEEPBOT_HOST_GUARD_DIR: join(root, role, 'local-guard') };
+    const fixture = await startSharePeer(join(root, role), { role, port: 0, localData, localEnv });
+    try {
+      assert.equal(fixture.peerLogin.email, shareFixtureAccounts[role].email);
+      assert.notEqual(fixture.localLogin.email, fixture.peerLogin.email);
+      assert.deepEqual(fixture.bot, shareFixtureBot);
+      assert.equal(fixture.peer.multihost.isLoggedIn, true);
+      if (role === 'owner') {
+        const { link } = await fixture.createInvite();
+        assert.match(link, /^deepbot:\/\/share\//);
+        const { messages } = (await fixture.peer.ledgerSnapshot()).data;
+        assert.ok(messages.some(m => m.text === shareFixtureHistory.text && m.images?.[0]?.name === shareFixtureHistory.image));
+      } else {
+        const { DeepBotApp } = await import('../../packages/agent/src/runtime/app.ts');
+        const { createDeterministicTestModels } = await import('../../packages/agent/test/multihost-models.ts');
+        const events = [];
+        const local = await DeepBotApp.open({ dataDir: localData, hostGuardEnv: localEnv, multihost: { env: localEnv },
+          models: createDeterministicTestModels('夹具所有者').models, provider: 'test', modelId: 'test-model', emit: event => events.push(event) });
+        try {
+          assert.ok((await local.ledgerSnapshot()).data.messages.some(m => m.text === shareFixtureHistory.text && m.images?.length));
+          await local.command({ type: 'share.create', requestId: 'fixture-create', botId: fixture.bot.id });
+          const invite = events.find(event => event.type === 'share.created');
+          const imported = await fixture.redeem(invite.link);
+          assert.equal(imported.grant.botId, fixture.bot.id);
+        } finally { await local.close(); }
+      }
+    } finally { await fixture.close(); }
+  }
 });
 
 test('every checkout shares one Cargo cache with bounded build jobs', () => {

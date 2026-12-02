@@ -1,5 +1,5 @@
 import type { AvatarShapeId } from "../theme/avatar";
-import type { BotOwnershipStatus, ChatImage } from "../../../../packages/agent/src/protocol";
+import type { Bot as ProtocolBot, BotOwnershipStatus, ChatFile, ChatImage } from "../../../../packages/agent/src/protocol";
 
 export interface Bot {
   id: string;
@@ -21,6 +21,7 @@ export interface Bot {
   ownershipStatus?: BotOwnershipStatus;
   migratable?: boolean;
   readOnlyReason?: string;
+  share?: ProtocolBot["share"];
   tasks: BotTask[];
   library: LibraryItem[];
   messages: ChatMessage[];
@@ -39,5 +40,5 @@ export interface LibraryItem {
 }
 
 export type ChatMessage =
-  | { id: string; role: "user" | "assistant"; kind: "text"; text: string; requestId?: string; createdAt?: number; workId?: string; workTitle?: string; attentionId?: string; replyTo?: string; replyText?: string; reactions?: readonly string[]; images?: readonly ChatImage[]; pendingStatus?: "sending" | "failed"; pendingError?: string }
+  | { id: string; role: "user" | "assistant" | "participant"; kind: "text"; text: string; authorName?: string; requestId?: string; createdAt?: number; workId?: string; resultWorkId?: string; workTitle?: string; attentionId?: string; replyTo?: string; replyText?: string; reactions?: readonly string[]; images?: readonly ChatImage[]; files?: readonly ChatFile[]; pendingStatus?: "sending" | "failed"; pendingError?: string }
   | { id: string; role: "user" | "assistant"; kind: "link"; host: string; url: string };

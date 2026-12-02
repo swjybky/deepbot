@@ -87,8 +87,51 @@ export class SelfWorker implements DispatchPort {
           .filter((x) => x.workId === current.workId && x.id !== input.assignmentId)
           .at(-1)
       : undefined;
+    const agyModel = this.app.antigravityModelForBrief(input.brief, ledger);
+    if (agyModel !== undefined) {
+      const reuseAgySessionId =
+        prev?.assignee === "self" && prev.sessionRef?.conversationId?.startsWith("agy:")
+          ? prev.sessionRef.conversationId.slice("agy:".length)
+          : undefined;
+      const existingRef = await this.app.mutateState((l) => {
+        const a = l.data.assignments.find((a) => a.id === input.assignmentId);
+        if (!a || !isCurrentAssignment(l, a)) throw new Error("派工已停止");
+        if (!a.taskId) throw new Error("后台执行必须由持久后台任务持有");
+        return a.sessionRef;
+      });
+      const extraDirectories = [
+        ...new Set([
+          bot.workspace,
+          ledger.data.sharedFolder,
+          ...bot.folders,
+          ...ledger.data.settings.connectedFolders,
+          this.app.tmpFolder(),
+        ]),
+      ];
+      const ref =
+        existingRef ??
+        (await this.app.agyRuntime.startWorker({
+          assignmentId: input.assignmentId,
+          brief: input.brief,
+          modelId: agyModel,
+          ...(reuseAgySessionId ? { reuseSessionId: reuseAgySessionId } : {}),
+          extraDirectories,
+        }));
+      await this.app.mutateState((l) => {
+        const a = l.data.assignments.find((a) => a.id === input.assignmentId);
+        if (!a || !isCurrentAssignment(l, a)) throw new Error("派工已停止");
+        a.sessionRef = ref;
+        changed(l);
+      });
+      await this.send(ref, {
+        inputId: `initial:${input.assignmentId}`,
+        text: formatBriefPrompt(input.brief, Boolean(reuseAgySessionId)),
+      });
+      return ref;
+    }
     let reuseConversationId: string | undefined;
     if (prev?.assignee === "self" && prev.sessionRef?.conversationId &&
+        !prev.sessionRef.conversationId.startsWith("agy:") &&
         await this.app.sessionConversation(prev.sessionRef.conversationId))
       reuseConversationId = prev.sessionRef.conversationId;
     const agent = await this.app.workerAgent(input.brief, ledger.data.settings.executor);
@@ -130,6 +173,22 @@ export class SelfWorker implements DispatchPort {
     ref: SessionRef,
     input: { inputId: string; text: string },
   ): Promise<void> {
+    if (ref.conversationId?.startsWith("agy:")) {
+      const l = await this.app.ledgerSnapshot();
+      const current = l.data.assignments.find((a) => a.id === ref.id);
+      if (!current || !isCurrentAssignment(l, current)) throw new Error("派工已停止");
+      const bot = l.data.bots.find((b) => b.id === current.brief.botId);
+      if (!bot) throw new Error("Bot 不存在");
+      this.app.assertBotExecutable(bot);
+      await this.app.agyRuntime.sendWorker(ref, input);
+      await this.app.mutateState((l) => {
+        const a = l.data.assignments.find((a) => a.id === ref.id);
+        if (!a || !isCurrentAssignment(l, a)) throw new Error("派工已停止");
+        if (!a.inputIds.includes(input.inputId)) a.inputIds.push(input.inputId);
+        changed(l);
+      });
+      return;
+    }
     const c = await this.app.sessionConversation(ref.conversationId);
     if (!c) throw new Error("后台执行会话不存在");
     // A reopened or restarted work runs with the current executor settings and model alias.
@@ -163,6 +222,10 @@ export class SelfWorker implements DispatchPort {
     const { data } = await this.app.ledgerSnapshot();
     const owner = data.assignments.findLast(a => a.sessionRef?.conversationId === ref.conversationId && a.assignee === this.id);
     if (owner?.id !== ref.id) throw new Error("后台会话已归属其他派工");
+    if (ref.conversationId.startsWith("agy:")) {
+      await this.app.agyRuntime.cancelWorker(ref);
+      return;
+    }
     const c = await this.app.sessionConversation(ref.conversationId);
     if (!c) throw new Error("后台执行会话不存在");
     const signal = AbortSignal.timeout(5000);
@@ -174,6 +237,9 @@ export class SelfWorker implements DispatchPort {
     }
   }
   async reattach(ref: SessionRef): Promise<"alive" | "lost"> {
+    if (ref.conversationId?.startsWith("agy:")) {
+      return this.app.agyRuntime.reattachWorker(ref);
+    }
     return await this.app.sessionConversation(ref.conversationId) ? "alive" : "lost";
   }
   private async syncLiveProgress(assignmentId: string, live: LiveState) {
@@ -181,7 +247,13 @@ export class SelfWorker implements DispatchPort {
     if (!status) return;
     await this.app.syncWorkerProgress(assignmentId, status);
   }
-  async *events(ref: SessionRef, _cursor?: string): AsyncIterable<Report> {
+  async *events(ref: SessionRef, cursor?: string): AsyncIterable<Report> {
+    if (ref.conversationId?.startsWith("agy:")) {
+      for (const report of this.app.agyRuntime.workerEvents(ref, cursor)) {
+        yield report;
+      }
+      return;
+    }
     const live = await this.app.sessionLive(ref.conversationId);
     if (live?.run) {
       await this.syncLiveProgress(ref.id, live);

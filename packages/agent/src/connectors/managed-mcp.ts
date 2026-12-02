@@ -30,7 +30,7 @@ export function mcpConversationBot(ledger: Ledger, conversationId: string) {
 function statusOf(policy: McpPolicy, entry: Entry, failure?: string): ConnectorStatus {
   const { config, connection } = entry;
   return {
-    id: config.id, name: config.name, transport: "mcp", builtin: false, description: config.description ?? "",
+    id: config.id, name: config.name, transport: "mcp", builtin: false, removable: true, description: config.description ?? "",
     available: !!connection,
     ...(connection ? { tools: connection.catalog.tools.length } :
       { reason: failure ?? (policy.enabled ? "连接失败，请检查配置后重连" : "已断开") }),
@@ -104,6 +104,47 @@ export class ManagedMcp {
     return new Set(tools);
   }
 
+  async listAllowedCatalog(ledger: Ledger, conversationId: string) {
+    const botId = mcpConversationBot(ledger, conversationId);
+    const out: { connectorId: string; name: string; tools: { name: string; description: string }[] }[] = [];
+    for (const status of ledger.data.connectors) {
+      if (!status.mcp || !mcpAllowed(status, botId)) continue;
+      const conn = this.entries.get(status.id)?.connection;
+      if (!conn) continue;
+      const listed = await conn.client.tools().catch(() => []);
+      out.push({
+        connectorId: status.id,
+        name: status.name,
+        tools: listed.map(item => ({ name: item.name, description: item.description })),
+      });
+    }
+    return out;
+  }
+
+  async callAllowedTool(
+    ledger: Ledger,
+    conversationId: string,
+    connectorId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const botId = mcpConversationBot(ledger, conversationId);
+    const status = ledger.data.connectors.find(item => item.id === connectorId && item.mcp);
+    if (!status || !mcpAllowed(status, botId)) {
+      throw new Error(`当前 Bot 未获授权调用连接器 ${connectorId}`);
+    }
+    const policy = ledger.mcpPolicies?.find(item => item.id === connectorId);
+    const conn = this.entries.get(connectorId)?.connection;
+    if (!conn || !policy?.enabled) throw new Error(`MCP 连接器 ${connectorId} 当前不可用`);
+    const revision = policy.revision;
+    return conn.client.callTool(toolName, args, signal, async () => {
+      if (!(await this.app.mcpInvocationAllowed(connectorId, revision, conversationId))) {
+        throw new Error("MCP 连接器授权或状态已变更");
+      }
+    });
+  }
+
   async configure(cmd: McpCommand, digest: string) {
     const id = cmd.connectorId ?? `mcp-${randomUUID().replaceAll("-", "")}`;
     const { previous, policy, botIds: originalBots } = await this.app.mcpSettings(id, cmd.requestId);
@@ -152,14 +193,26 @@ export class ManagedMcp {
       if (current !== entry) {
         this.entries.set(id, entry);
         this.publishTools();
-        const close = retire(current);
-        this.retiring.add(close);
-        void close.finally(() => this.retiring.delete(close));
+        this.retire(current);
       }
     } catch (error) {
       if (next !== current) await retire(next);
       throw error;
     }
+  }
+
+  remove(id: string) {
+    const current = this.entries.get(id);
+    if (!this.entries.delete(id)) return;
+    this.retire(current);
+    this.publishTools();
+  }
+
+  private retire(entry: Entry | undefined) {
+    if (!entry?.connection) return;
+    const close = retire(entry);
+    this.retiring.add(close);
+    void close.finally(() => this.retiring.delete(close));
   }
 
   async close() {

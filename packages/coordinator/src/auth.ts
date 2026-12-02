@@ -197,6 +197,7 @@ function rowToDevice(row: Record<string, unknown>): DeviceInfo {
     online: Number(row.online) === 1 && revokedAt === undefined,
     lastSeenAt: Number(row.last_seen_at),
     createdAt: Number(row.created_at),
+    ...(row.share_version === 1 ? { shareVersion: 1 as const } : {}),
     ...(revokedAt !== undefined ? { revokedAt } : {}),
   };
 }
@@ -850,6 +851,11 @@ export class AuthService {
     this.db.sqlite
       .prepare("UPDATE devices SET last_seen_at = ? WHERE account_id = ? AND host_id = ? AND revoked_at IS NULL")
       .run(this.now(), accountId, hostId);
+  }
+
+  setShareVersion(session: AuthenticatedSession, version: 0 | 1): void {
+    this.db.sqlite.prepare("UPDATE devices SET share_version = ? WHERE host_id = ? AND account_id = ? AND revoked_at IS NULL")
+      .run(version, session.hostId, session.accountId);
   }
 
   issueWsTicket(session: AuthenticatedSession, lane: LaneName): { ticket: string; expiresAt: number } {

@@ -9,6 +9,7 @@ import { readJson, writePrivateJson } from "./private-json.ts";
 import { readHttpText, requestHttp } from "./http.ts";
 import { arrayOf, boolean, isArray, isRecord, oneOf, recordOf, requireShape, shape, string } from "../wire-values.ts";
 import { createModelRuntime, resolveModelInput, type Config } from "./models.ts";
+import { listAgyModels, testAgyConnection } from "./agy-cli.ts";
 
 type MutableModels = ReturnType<typeof createModels>;
 type StoredConfig = Omit<ModelConfig, "hasApiKey"> & { apiKey?: string; codexAuthFile?: string };
@@ -82,6 +83,7 @@ export class ModelSettings {
     return { modelConfigs: this.state.configs.map(({ apiKey, codexAuthFile: _authFile, ...config }) => ({ ...config, hasApiKey: !!apiKey })), defaultModelConfigId: this.state.defaultId };
   }
   providerId(id: string) { return `deepbot:${id}`; }
+  runtimeEnv() { return this.env; }
   inputCapability(id: string) {
     const config = this.state.configs.find(c => c.id === id);
     return config ? resolveModelInput(config) : "unknown";
@@ -100,13 +102,24 @@ export class ModelSettings {
   /** Discovery and connection tests use an unsaved draft and never mutate profiles or the ledger. */
   async inspect(mode: "model.list" | "model.test", draft: ModelDraft, apiKey: string | undefined, signal: AbortSignal): Promise<ModelResult> {
     const saved = this.state.configs.find(c => c.id === draft?.id);
-    const input = { ...saved, ...draft } as StoredConfig;
+    const input = {
+      baseUrl: "",
+      apiKeyEnv: "",
+      useCodexAuth: false,
+      ...saved,
+      ...draft,
+    } as StoredConfig;
     const effectiveKey = apiKey?.trim() || (saved?.provider === input.provider ? saved?.apiKey : undefined);
     if (effectiveKey === undefined) delete input.apiKey;
     else input.apiKey = effectiveKey;
     input.name = input.name?.trim() || input.model?.trim() || "测试模型";
     if (mode === "model.list") input.model ||= "catalog";
     validate(input);
+    if (input.api === "antigravity-cli") {
+      if (mode === "model.test") return testAgyConnection(this.env, input.model, signal);
+      const models = await listAgyModels(this.env, signal);
+      return { ok: true, message: `已从本机反重力读取 ${models.length} 个模型选项`, models };
+    }
     const runtime = await createModelRuntime({ env: this.env, config: input, loadDotEnv: false });
     const model = runtime.models.getModel(input.provider, input.model)!;
     if (mode === "model.test") {

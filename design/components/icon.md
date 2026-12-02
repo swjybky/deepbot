@@ -34,3 +34,4 @@ import { Icon } from "../components";
 - **图标只能来自 `theme/icons.ts`**。新图标：从设计稿拷 path（必须是 24×24 viewBox 的线性图标），在 `icons` 里加一个语义名（按"是什么"命名：`share`、`lock`，不按"在哪用"命名），然后用 `name` 引用。
 - 不在屏幕代码里写 path 字符串，不用 emoji 或文字符号（"▾"、"✕"）代替图标。
 - 图标是装饰：可点击的图标一定包在 [IconButton](button.md) 或带 `accessibilityLabel` 的按钮里。
+- `users` 用于共享 Bot，侧栏名字后和顶部胶囊均为 16pt 弱色。链接输入、邀请链接与导入空态使用 `link`。

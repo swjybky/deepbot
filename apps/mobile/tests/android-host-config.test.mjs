@@ -60,5 +60,6 @@ test("MainActivity, PreviewFiles, and VoiceRecorder guard host and lifecycle cal
   assert.match(voice, /private void start\(NshHostReply reply\)\s*\{\s*if \(isUnavailable\(\)\)/);
   assert.match(voice, /void onPermissionResult\(int\[\] results\)[\s\S]*?if \(isUnavailable\(\)\)/);
   assert.match(voice, /"voice\.settings"[\s\S]*?if \(isUnavailable\(\)\)/);
-  assert.match(voice, /void onDestroy\(\)[\s\S]*?destroyed\s*=\s*true[\s\S]*?pending\.reject\("idle"\)[\s\S]*?halt\(\)/);
+  assert.match(voice, /void cancel\(\)[\s\S]*?waiting\s*=\s*null[\s\S]*?pending\.reject\("idle"\)[\s\S]*?halt\(\)/);
+  assert.match(voice, /void onDestroy\(\)\s*\{\s*destroyed\s*=\s*true;\s*cancel\(\);/);
 });

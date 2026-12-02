@@ -1,17 +1,29 @@
 import type {
-  AccountState, Action, AgentMessage, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus,
+  AccountPersonId, AccountState, Action, AgentMessage, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
   EventPayload, ExecutorSettings, FilePreview, HostInfo, HostMessage, Memory, Message, MigrationJobView, ModelConfig,
-  Permissions, RemoteQuestion, RemoteRequest, RouteRule, Routine, Settings, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
+  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, Settings, ShareGrant, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
 import {
-  PANEL_TOPICS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES,
+  PANEL_TOPICS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT,
 } from "./protocol.ts";
 import { arrayOf, boolean, hasKey, isRecord, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
 
 const strings = arrayOf(string);
+const shareVersion = (v: unknown): v is 1 => v === 1;
+const literalTrue = (v: unknown): v is true => v === true;
+const accountPerson = (v: unknown): v is AccountPersonId => string(v) && v.startsWith("acct:") && v.length > 5;
+const person = (v: unknown): v is PersonId => v === "me" || accountPerson(v);
+const shareCard = shape({ botId: string, name: string, shape: string, color: string, ownerName: string, hostLabel: string });
+const shareGrant: Guard<ShareGrant> = shape({ grantId: string, ownerAccountId: string, guestAccountId: string, ownerName: string,
+  guestName: string, botId: string, botName: string, scope: oneOf("chat"), createdAt: number },
+{ revokedAt: number, revokedBy: oneOf("owner", "guest", "bot_deleted") });
+const attentionKind = oneOf("decision", "approval", "external", "rule");
+const attentionState = oneOf("open", "resolved");
+const attentionPlaceholders = arrayOf(shape({ id: string, kind: attentionKind, state: attentionState, requestedByName: string },
+  { resolution: oneOf("confirmed", "rejected") }));
 export const panelQuery = shape({ watch: string, topic: oneOf(...PANEL_TOPICS) },
   { item: string, after: string, next: boolean, close: boolean });
-export const panelResult = shape({ version: string }, { reset: boolean, more: boolean, moreRoutines: boolean, image: string,
+export const panelResult = shape({ version: string }, { reset: boolean, more: boolean, moreRoutines: boolean, workDone: boolean, image: string,
   rows: arrayOf(shape({ id: string, kind: oneOf("work", "memory", "artifact", "routine"), title: string }, { state: string, revision: number })),
   files: arrayOf(shape({ artifactId: string, name: string, hasFile: boolean })), remove: strings, order: strings, sections: arrayOf(shape({ title: string, rows: strings })) });
 const artRef = shape({ kind: oneOf("artifact"), artifactId: string });
@@ -21,7 +33,8 @@ const parentRef: Guard<import("./protocol.ts").PreviewParentSource> = (v): v is 
 const msgImgRef = shape({ kind: oneOf("messageImage"), messageId: string, imageKey: string });
 const mdImgRef = shape({ kind: oneOf("markdownImage"), parent: parentRef, imageKey: string });
 export const previewRef = shape({ ownerHostId: string, botId: string, ownerEpoch: number,
-  source: (v): v is import("./protocol.ts").PreviewSource => parentRef(v) || imgRef(v) || msgImgRef(v) || mdImgRef(v) });
+  source: (v): v is import("./protocol.ts").PreviewSource => parentRef(v) || imgRef(v) || msgImgRef(v) || mdImgRef(v) },
+  { videoProfile: oneOf("linux") });
 const viewedFile = shape({ content: string, meta: shape({ kind: oneOf("image", "video", "text"), name: string, mime: string,
   originalBytes: number, bytes: number, version: string, truncated: boolean }, { scaled: boolean }) });
 const mode = oneOf("approval-required", "auto-accept-edits", "auto", "full-access");
@@ -46,6 +59,10 @@ const modelFields = { name: string, provider: string, model: string, api: string
 const modelExtras = { inputMode: oneOf(...MODEL_INPUT_MODES) };
 const modelConfig: Guard<ModelConfig> = shape({ id: string, ...modelFields, hasApiKey: boolean }, modelExtras);
 const botFields = { threadId: string, shape: string, color: string, instructions: string, modelConfigId: string, folders: strings, workspace: string };
+export const doneWorkCount: Guard<number> = (v): v is number => number(v) && Number.isSafeInteger(v) && v >= 0;
+const doneWorkRefs = arrayOf(shape({ id: string, at: number }));
+export const recentDoneWorkIds: Guard<DoneWorkRef[]> = (v): v is DoneWorkRef[] =>
+  Array.isArray(v) && v.length <= RECENT_DONE_WORK_LIMIT && doneWorkRefs(v);
 const botExtras = {
   pinned: boolean,
   pinnedAt: number,
@@ -58,15 +75,18 @@ const botExtras = {
   homeHostId: string,
   ownerEpoch: number,
   placement: oneOf(...BOT_PLACEMENTS),
-  migratable: boolean, runningWorkCount: number,
+  migratable: boolean, runningWorkCount: number, doneWorkCount, recentDoneWorkIds,
   ownershipStatus: oneOf(...BOT_OWNERSHIP_STATUSES),
   detachedFolders: strings,
 };
-const bot: Guard<Bot> = shape({ id: string, name: string, ...botFields }, botExtras);
+const ownerShare = shape({ role: oneOf("owner"), guests: number });
+const guestShare = shape({ role: oneOf("guest"), grantId: string, ownerAccountId: string, ownerName: string, hostLabel: string });
+const share: Guard<NonNullable<Bot["share"]>> = (v): v is NonNullable<Bot["share"]> => ownerShare(v) || guestShare(v);
+const bot: Guard<Bot> = shape({ id: string, name: string, ...botFields }, { ...botExtras, share });
 const localHost = shape({ hostId: string, label: string, platform: string });
 const accountState: Guard<AccountState> = shape(
   { loggedIn: boolean, connected: boolean },
-  { coordinatorUrl: string, email: string, accountId: string, reconnecting: boolean, lastError: string },
+  { coordinatorUrl: string, email: string, accountId: string, reconnecting: boolean, lastError: string, shareVersion },
 );
 const hostInfo: Guard<HostInfo> = shape({
   hostId: string,
@@ -77,7 +97,7 @@ const hostInfo: Guard<HostInfo> = shape({
   lastSeenAt: number,
   self: boolean,
   botCount: number,
-}, { snapshotPending: boolean, legacyPeer: boolean });
+}, { snapshotPending: boolean, legacyPeer: boolean, shareVersion });
 const migrationJob: Guard<MigrationJobView> = shape({
   migrationId: string,
   botId: string,
@@ -91,17 +111,22 @@ const thread: Guard<Thread> = shape({
   id: string, kind: oneOf("dm"), members: arrayOf(shape({ kind: oneOf("person", "bot"), id: string })), conversationId: string,
 });
 const chatImage = shape({ id: string, name: string, mimeType: oneOf("image/png", "image/jpeg", "image/webp") });
+const chatFile = shape({ id: string, name: string, size: number });
+const personAuthor = shape({ kind: oneOf("person"), id: person }, { name: string });
+const otherAuthor = shape({ kind: oneOf("bot", "system"), id: string });
+const messageAuthor: Guard<Message["author"]> = (v): v is Message["author"] => personAuthor(v) || otherAuthor(v);
 const message: Guard<Message> = shape({
-  id: string, threadId: string, author: shape({ kind: oneOf("person", "bot", "system"), id: string }),
+  id: string, threadId: string, author: messageAuthor,
   kind: oneOf("text", "ask", "result", "notice", "work"), text: string, createdAt: number, requestId: string,
-}, { replyTo: string, replyText: string, workId: string, workTitle: string, attentionId: string, reactions: strings, images: arrayOf(chatImage) });
+}, { replyTo: string, replyText: string, workId: string, workTitle: string, attentionId: string, attentionReplyTo: string, reactions: strings, images: arrayOf(chatImage), files: arrayOf(chatFile) });
 const work: Guard<Work> = shape({
   id: string, ownerBotId: string, threadId: string, title: string, goal: string, criteria: strings, scope: string,
   state: oneOf("open", "ended"), phase: oneOf("queued", "running", "waiting", "review", "done", "failed", "cancelled"),
   revision: number, artifactIds: strings, progress: string, createdAt: number, updatedAt: number, reviewAttempts: number,
   sourceMessageIds: strings, cwd: string,
 }, { outcome: oneOf("done", "failed", "cancelled"), parentWorkId: string, assignmentId: string, botApprovals: strings, t3RequireApproval: boolean,
-  t3Project: shape({ assignee: string, id: string }), t3Model: shape({ assignee: string, selection: t3ModelSelection }), context: string });
+  t3Project: shape({ assignee: string, id: string }), t3Model: shape({ assignee: string, selection: t3ModelSelection }), herdrLaunch: shape({ assignee: string }, { agent: string, model: string }), context: string,
+  requestedBy: person, requestedByName: string, attachmentMessageIds: strings });
 const briefArtifact: Guard<BriefArtifact> = shape(
   { name: string },
   { path: string, url: string, text: string },
@@ -113,7 +138,7 @@ const briefDispatch: Guard<BriefDispatch> = (value): value is BriefDispatch =>
 const brief: Guard<Brief> = shape({
   workId: string, botId: string, botName: string, threadId: string, goal: string, criteria: strings, scope: string,
   cwd: string, instructions: string, model: string, provider: string, permissions, connectedFolders: strings, context: string,
-}, { modelConfigId: string, t3RequireApproval: boolean, t3ProjectId: string, t3ModelSelection, dispatch: briefDispatch });
+}, { modelConfigId: string, t3RequireApproval: boolean, t3ProjectId: string, t3ModelSelection, herdrAgent: string, herdrModel: string, filePaths: strings, dispatch: briefDispatch });
 const assignment: Guard<Assignment> = shape({
   id: string, workId: string, assignee: string, brief, state: oneOf("pending", "running", "ended"),
   attempt: number, inputIds: strings, createdAt: number,
@@ -137,14 +162,16 @@ const remoteRequest: Guard<RemoteRequest> = (value): value is RemoteRequest =>
 const rule: Guard<RouteRule> = shape({
   id: string, botId: string, name: string, match: shape({}, { keywords: strings, directory: string, category: string }),
   assignee: string, askFirst: boolean, enabled: boolean, confirmed: boolean,
-}, { sourceMessageId: string });
+}, { sourceMessageId: string, herdrAgent: string, herdrModel: string });
 const answeredVia: Guard<AttentionAnswerSource> = (value): value is AttentionAnswerSource =>
   shape({ kind: oneOf("bot"), messageIds: strings })(value) ||
+  shape({ kind: oneOf("person"), id: accountPerson }, { messageIds: strings })(value) ||
   shape({ kind: oneOf("card", "chat", "t3") })(value);
 const attention: Guard<Attention> = shape({
-  id: string, botId: string, threadId: string, kind: oneOf("decision", "approval", "external", "rule"),
-  question: string, options: strings, state: oneOf("open", "resolved"), createdAt: number,
-}, { workId: string, assignmentId: string, value: string, action, rule, routineDeletion: shape({ id: string, name: string, prompt: string }), externalUrl: string, remoteRequest, replyPending: boolean, answeredVia });
+  id: string, botId: string, threadId: string, kind: attentionKind,
+  question: string, options: strings, state: attentionState, createdAt: number,
+}, { workId: string, assignmentId: string, value: string, action, rule, routineDeletion: shape({ id: string, name: string, prompt: string }),
+  externalUrl: string, remoteRequest, replyPending: boolean, answeredVia, requestedBy: person, requestedByName: string, viewerMayAnswer: literalTrue });
 const routine: Guard<Routine> = shape({ id: string, botId: string, name: string, prompt: string, enabled: boolean, nextRunAt: number },
   { intervalMs: number, lastRunAt: number });
 const memory: Guard<Memory> = shape({ id: string, botId: string, text: string, sourceMessageIds: strings, revision: number });
@@ -152,11 +179,13 @@ const mcpAccessFields = { botIds: strings, allowNewBots: boolean };
 const connector: Guard<ConnectorStatus> = shape({
   id: string, name: string, transport: oneOf("mcp", "acp"), builtin: boolean, description: string, available: boolean,
 }, {
-  reason: string, tools: number,
+  reason: string, tools: number, removable: boolean,
   dispatch: shape({ steer: boolean, cancel: boolean, reattach: boolean, permissionRelay: boolean, stream: boolean }),
   t3: shape({ runtimeMode: mode, approvalAvailable: boolean }, { localPort: string, grantedMode: mode, approvalReason: string, desktopLocal: boolean }),
   remoteT3: shape({ url: string, enabled: boolean, hasApprovalCredential: boolean }),
   mcp: shape({ ...mcpAccessFields, kind: oneOf("http", "stdio"), enabled: boolean, hasCredential: boolean }),
+  herdr: shape({ controlExisting: boolean,
+    agents: arrayOf(shape({ id: string, name: string, models: strings, installed: boolean }, { defaultModel: string })) }),
 });
 const chatActivity = oneOf(...CHAT_ACTIVITIES);
 const chatTools = shape({ steps: arrayOf(shape({ name: string, state: oneOf(...CHAT_TOOL_STATES) })) }, { earlier: number });
@@ -174,6 +203,7 @@ const snapshot: Guard<Snapshot> = shape({
   account: accountState,
   hosts: arrayOf(hostInfo),
   migrations: arrayOf(migrationJob),
+  attentionPlaceholders,
 });
 const textPreview = shape({ kind: oneOf("text"), text: string, truncated: boolean });
 const imagePreview = shape({ kind: oneOf("image"), image: string });
@@ -190,9 +220,11 @@ type TaggedFields<Message extends { type: string }> = {
 const modelQuery = shape({ config: shape({ id: string }, { ...modelFields, ...modelExtras }) }, { apiKey: string });
 const sendFields = { botId: string, threadId: string, text: string };
 const sendExtras = { replyTo: string, workId: string };
+const attachmentUploads = arrayOf(shape({ name: string, data: string }));
 const commandFields = {
   "message.send": shape(sendFields, sendExtras),
-  "message.send-images": shape({ ...sendFields, images: arrayOf(shape({ name: string, data: string })) }, sendExtras),
+  "message.send-images": shape({ ...sendFields, images: attachmentUploads }, sendExtras),
+  "message.send-files": shape({ ...sendFields, files: attachmentUploads }, { ...sendExtras, images: attachmentUploads }),
   "message.image": shape({ messageId: string, imageId: string }, { delivery: oneOf("data", "file") }),
   "panel.query": shape({ botId: string, query: panelQuery }),
   "message.history.close": shape({ threadId: string }),
@@ -222,6 +254,7 @@ const commandFields = {
   "connector.t3.projects": shape({ connectorId: string }),
   "connector.mcp.save": shape({ name: string, access: shape(mcpAccessFields) }, { connectorId: string, url: string, token: string }),
   "connector.mcp.connect": shape({ connectorId: string, enabled: boolean }),
+  "connector.delete": shape({ connectorId: string, kind: oneOf("mcp", "executor") }),
   "settings.update": shape({ settings: shape({}, settingFields) }),
   "rule.upsert": shape({ rule }),
   "routine.upsert": shape({ routine }, { updateOnly: boolean }),
@@ -232,12 +265,18 @@ const commandFields = {
   "account.logout": shape({}),
   "host.rename": shape({ label: string }, { hostId: string }),
   "host.revoke": shape({ hostId: string }),
+  "share.create": shape({ botId: string }),
+  "share.inspect": shape({ link: string }),
+  "share.redeem": shape({ link: string }),
+  "share.revoke": shape({ grantId: string }),
+  "share.list": shape({}, { botId: string }),
   "bot.promote": shape({ botId: string }),
   "bot.migrate": shape({ botId: string, targetHostId: string }),
   "bot.migrate.cancel": shape({ migrationId: string }),
   "bot.reverify": shape({}, { botId: string }),
   sync: shape({}, { threadId: string, afterSeq: number }),
 } satisfies TaggedFields<Command>;
+export const HOST_COMMAND_TYPES = Object.keys(commandFields) as Command["type"][];
 
 const eventFields = {
   "model.result": shape({ requestId: string, ok: boolean, message: string }, { models: strings }),
@@ -248,19 +287,24 @@ const eventFields = {
   "artifact.previewed": shape({ requestId: string, file }),
   "message.image.loaded": shape({ requestId: string, file: imagePreview }),
   "panel.result": shape({ requestId: string, panel: panelResult }),
+  "share.created": shape({ requestId: string, botId: string, link: string, expiresAt: number }),
+  "share.inspected": shape({ requestId: string, preview: shape({ ownerAccountId: string, card: shareCard, expiresAt: number, remainingSeconds: number, online: boolean }) }),
+  "share.redeemed": shape({ requestId: string, grant: shareGrant, botId: string, existing: boolean }),
+  "share.revoked": shape({ grant: shareGrant, botId: string, threadId: string }, { requestId: string, message: string }),
+  "share.listed": shape({ requestId: string, owned: arrayOf(shareGrant), received: arrayOf(shareGrant) }),
   "message.history.loaded": shape({ requestId: string, threadId: string, messages: arrayOf(message), hasMore: boolean },
-    { nextCursor: string, attentions: arrayOf(attention), typing: boolean, chatActivity, chatTools }),
+    { nextCursor: string, attentions: arrayOf(attention), attentionPlaceholders, typing: boolean, chatActivity, chatTools }),
   ready: shape({ version: (value: unknown): value is 2 => value === 2, storage: string }),
   snapshot: shape({ snapshot }),
   "thread.delta": shape(
     { threadId: string, messages: arrayOf(message), typing: boolean },
-    { error: string, chatActivity, chatTools, threadHistory: threadHistorySummary, attentions: arrayOf(attention), lastReplyAt: number },
+    { error: string, chatActivity, chatTools, threadHistory: threadHistorySummary, attentions: arrayOf(attention), lastReplyAt: number, attentionPlaceholders, runningWorkCount: number },
   ),
   "work.updated": shape({ work }),
   "attention.opened": shape({ attention }),
   "attention.resolved": shape({ attentionId: string }),
   ack: shape({ requestId: string }),
-  error: shape({ message: string }, { requestId: string }),
+  error: shape({ message: string }, { requestId: string, code: string, deviceNames: strings }),
   fatal: shape({ message: string }),
 } satisfies TaggedFields<EventPayload>;
 

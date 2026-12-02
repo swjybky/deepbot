@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import { previewImageKey, previewLinkKey, type PreviewRef } from "../../../packages/agent/src/protocol";
+import { PREVIEW_OPEN_IN_SYSTEM, previewImageKey, previewLinkKey, type PreviewRef } from "../../../packages/agent/src/protocol";
 import { TextView, type TextViewInline, type TextViewTable } from "nsh/base";
 import { fitMarkdownImageBox, normalizeImageBlocks } from "../ui/components/markdown-image";
 import { keepLineBreaks, planTableColumns, prepareMarkdown } from "../ui/components/markdown-table";
@@ -280,7 +280,7 @@ test("renders responsive Markdown tables in bot messages with styles, links, hor
   expect(app.shows("id:message-markdown-tbl-compact >> text:38ms")).toBe(true);
 });
 
-test("resolves historical Markdown links by the clicked message and target fingerprint, never by an open command", async () => {
+test("starts historical Markdown links with a preview of the clicked message and target fingerprint", async () => {
   const app = await open("../FixtureApp.tsx", desktop);
   await app.waitFor("id:message-m1");
   const screenshot = "/tmp/deepbot-project/screenshot.png";
@@ -307,6 +307,26 @@ test("resolves historical Markdown links by the clicked message and target finge
   })));
   expect(commands.some(c => c.type === "message.open-file")).toBe(false);
   expect(app.openedUrls()).toEqual([]);
+});
+
+test("hands off a local chat link only when preview reports a system-openable target", async () => {
+  const app = await open("../FixtureApp.tsx", desktop);
+  await app.waitFor("id:message-m1");
+  const path = "/tmp/releases/candidate.tar.gz";
+  await app.host.send("agent", { type: "thread.delta", threadId: "dm:xiaocai", typing: false, messages: [
+    { id: "archive-link", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" },
+      kind: "text", text: `[安装包](${path})`, createdAt: 2, requestId: "archive-link" },
+  ] });
+  await app.press("id:message-markdown-archive-link >> text:安装包");
+  await app.waitFor("text:找不到文件");
+  const commands = () => JSON.parse(app.storage().commands ?? "[]") as {
+    type: string; requestId: string; messageId?: string; path?: string;
+  }[];
+  expect(commands().some(c => c.type === "message.open-file")).toBe(false);
+  const requestId = commands().find(c => c.type === "preview.resolve")!.requestId;
+  await app.host.send("agent", { type: "error", requestId, code: PREVIEW_OPEN_IN_SYSTEM, message: "不支持此文件格式" });
+  await app.waitFor("id:library-preview", { state: "gone" });
+  expect(commands().filter(c => c.type === "message.open-file").map(c => [c.messageId, c.path])).toEqual([["archive-link", path]]);
 });
 
 for (const [platform, label] of [["linux", "在文件管理器中显示"], ["macos", "在访达中显示"]] as const) {

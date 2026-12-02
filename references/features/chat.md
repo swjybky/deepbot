@@ -14,25 +14,28 @@
 4. 点「发送」或按回车。你的消息以 Bot 颜色的气泡出现在右侧，并在同一批提交内连带显示应呈现的处理状态（运行/排队、不可运行或远程等按真实语义），输入框清空（连打产生的新字不会覆盖或混入上一条）。
 5. 稍等片刻，左侧出现 Bot 的灰色回复气泡。悬停在这一行，气泡右侧显示「回复」和三点「更多」。
 6. 点「回复」会在输入框上方添加引用（换行折叠为空格单行），可点「取消引用」。发送后，用户回复正文上方会另起一行显示右对齐的浅色引用摘要条（单行省略、按内容收缩并在窄栏受宽度约束；引用纯图片消息时显示「图片」），重连或重启读回历史记录时同样还原，普通消息样式不变。点「更多」并选「复制」会把该条回复的正文原文写入系统剪贴板，窗口顶部显示「成功：已复制回复」。
-7. 聚焦输入框后用 Ctrl+V（macOS 用 ⌘V）粘贴截图，或点输入框左侧加号「添加附件」（`id:composer-add-attachment`）选择 PNG、JPEG 或 WebP 图片。选择其他格式时顶部显示支持格式。待发图片排在圆角输入框内的正文上方，加号与发送键位于底部两端。点缩略图右上角可移除。可只发图片，也可附文字或引用。发送带图消息后立即清空并解锁输入框，以带解码预览的暂存气泡呈现并按 `requestId` 关联持久化回执（后台落盘期间可继续输入和发送下一条，失败可重试或丢弃，切 Bot 保留）。已发送图片随聊天记录保留。
+7. 聚焦输入框后用 Ctrl+V（macOS 用 ⌘V）粘贴复制的图片或截图，也可点左侧加号「添加附件」（`id:composer-add-attachment`）选择「添加图片」或「添加文件」。待发图片排在圆角输入框内的正文上方，加号与发送键位于底部两端。点缩略图右上角可移除。可只发图片，也可附文字或引用。发送带图消息后立即清空并解锁输入框，以带解码预览的暂存气泡呈现并按 `requestId` 关联持久化回执（后台落盘期间可继续输入和发送下一条，失败可重试或丢弃，切 Bot 保留）。普通文件发送前显示文件名，可移除，支持仅发文件或与图片、文字混发。已发文件名和图片随历史保留。
 8. 收到事项交付或关联汇报时，在 Bot 气泡正文上方看「事项 · 标题」。长标题单行省略。复制仍取正文，引用保留事项关联。
-9. 点击 Bot 回复的 Markdown 链接。网页交给系统浏览器，本地文件交给对应的系统应用。右击本地路径，在「复制链接地址」下选「在文件管理器中显示」（Linux）或「在访达中显示」（macOS）。文件会在父目录中被选中，目录直接打开。网页右键菜单只有「打开链接」「复制链接地址」。目标不存在、路径超出权限或系统无法打开时，在顶部查看失败原因。
+9. 点击 Bot 回复的 Markdown 链接。网页交给系统浏览器。桌面端点击本机链接时，文本、图片和支持的视频在弹窗中预览，目录及内置预览不支持的文件由系统应用打开。右击路径，在「复制链接地址」下选「在文件管理器中显示」（Linux）或「在访达中显示」（macOS）。文件会在父目录中被选中，目录直接打开。点击回复内已加载的图片可查看大图。链接失效或系统拒绝访问时，在预览或顶部反馈中查看原因。
 
 10. 向上滚动长会话，输入框正上方会出现圆形「回到底部」按钮（`id:chat-jump-to-bottom`）。阅读历史时新消息保留当前视口；点击按钮或手动滚到底部后，按钮隐藏，后续回复自动跟随。短会话没有可滚动内容时按钮隐藏。
 
 ## 3. 前后端对应
 
-- **覆盖** 接口 `message.send`、`message.send-images`、`message.image`、`message.history`、`message.history.close`、`message.open-file`、`message.reveal-file`
+- **覆盖** 共享对话作者和会话窗口，接口 `message.send`、`message.send-images`、`message.send-files`、`message.image`、`message.history`、`message.history.close`、`message.open-file`、`message.reveal-file`
 
 | 层 | 位置 |
 | --- | --- |
 | 对话区 | [ChatPane.tsx](../../apps/desktop/ui/features/chat/ChatPane.tsx) 的 `chat-scroll`、`chat-history-bar`、`chat-load-more`、`bot-pill`、`agent-reconnect`。[MessageBubble.tsx](../../apps/desktop/ui/features/chat/MessageBubble.tsx) 的 `message-<messageId>`、`message-reply-<messageId>`、`reply-<messageId>`、`message-more-<messageId>`。[MessageImage.tsx](../../apps/desktop/ui/features/chat/MessageImage.tsx) 处理本地缓存、优先队列和失败重试。复制走原生 `Menu` 和 `Clipboard`。审批和提问卡片在 [AttentionCard.tsx](../../apps/desktop/ui/features/chat/AttentionCard.tsx) |
 | 输入框 | [Composer.tsx](../../apps/desktop/ui/features/chat/Composer.tsx)：`composer-send`。[MessageInput.tsx](../../apps/desktop/ui/components/MessageInput.tsx)：`composer-input`，无障碍名「消息」。草稿按 Bot 分开保存 |
 | 前端状态 | [state/bots.ts](../../apps/desktop/ui/state/bots.ts)：`currentBot`、`currentMessages`、`conversationItems`（按 `works`/`routines`/`artifacts` 引用记忆化并合入待发气泡）。[state/pending-sends.ts](../../apps/desktop/ui/state/pending-sends.ts)：管理带图发送暂存气泡的入列、按 `requestId` 去重收敛、失败重试与移除。[state/history.ts](../../apps/desktop/ui/state/history.ts)：按 Bot 维护分页历史与滚动拼接。[state/chat-images.ts](../../apps/desktop/ui/state/chat-images.ts)：图片 LRU 缓存、并发优先队列及新发图预览交接。[state/runtime.ts](../../apps/desktop/ui/state/runtime.ts)：`canSend = connected && hydrated` |
-| 后端接口 | 纯文本用 `message.send`（`botId`、`threadId`、`text`，可选 `replyTo`、`workId`）。附图用 `message.send-images`，另含 `images: [{name, data}]`（Base64），允许空正文。读取气泡图片用 `message.image`（`messageId`、`imageId`，可选 `delivery: "data" \| "file"`），返回 `message.image.loaded`。读取更早历史用 `message.history`（`threadId`，可选 `beforeMessageId`、`limit`），返回 `message.history.loaded`。回复审批用 `attention.reply`。[protocol.ts](../../packages/agent/src/protocol.ts) |
+| 后端接口 | 纯文本用 `message.send`（`botId`、`threadId`、`text`，可选 `replyTo`、`workId`）。附图用 `message.send-images`，另含 `images: [{name, data}]`（Base64），允许空正文。普通附件用 `message.send-files`，含 `files: [{name, data}]`，可以同时附带 `images`。读取气泡图片用 `message.image`（`messageId`、`imageId`，可选 `delivery: "data" \| "file"`），返回 `message.image.loaded`。读取更早历史用 `message.history`（`threadId`，可选 `beforeMessageId`、`limit`），返回 `message.history.loaded`。回复审批用 `attention.reply`。[protocol.ts](../../packages/agent/src/protocol.ts) |
 | 后端处理 | [runtime/app.ts](../../packages/agent/src/runtime/app.ts) 的 `sendMessageCommand` 校验消息、同会话引用并捕获 `replyText`，在非问答回复热路径直接变更 Chord 草稿并在同一次事务内设置 `typing` 与 `chatActivity: "processing"`（仅当已排队且 Bot 可运行），只对该会话裁切归档溢出窗口，通过增量 `thread.delta`（可携带更新后的 `threadHistory`）发布；命令路由在 [multihost/manager.ts](../../packages/agent/src/multihost/manager.ts) 通过零拷贝轻量桥接查询避免读取整份账本。历史分页通过 `readThreadHistory()` 只读取所需归档页。[main.ts](../../packages/agent/src/main.ts) 将图片和历史读请求放入并发读通道。普通聊天由 [work/ledger.ts](../../packages/agent/src/work/ledger.ts) 的 `queueInput()` 放进待处理队列，等待 `settings.debounceMs`（默认 1200 毫秒）后由前台对话调用模型 |
 | 数据 | 近期消息、附件元数据、思考状态和错误在 `session.sqlite` 的 `deepbot.ledger` 文档；超出近期窗口的历史消息按会话分页存在 `deepbot.messages` 文档族（[work/ledger.ts](../../packages/agent/src/work/ledger.ts) 的 `MessageArchivePageDoc`）。图片字节以 SHA-256 摘要命名保存在数据根目录 `chat-images/`，原生桌面经后端鉴权与文件头校验后可用 `file://` 读取并缓存于客户端 LRU |
 | 快照字段 | `snapshot.messages[]`（每会话最多近期 40 条）与 `snapshot.threadHistory[threadId]`（`hasMore`、`archivedCount`、`oldestMessageId`）：消息带 `threadId`、`author.kind`、`kind`、`text`、`requestId`，引用消息带 `replyTo` 与 `replyText`，事项消息可带 `workId`、`workTitle`。运行状态用 `snapshot.chatActivity[threadId]` |
+
+
+普通附件在 Bot 归属端的 `workspace/chat-attachments/` 内按摘要保存原字节，最多 5 个、每条合计 20 MiB，支持空文件。聊天、历史和中继推送只投影文件元数据。Bot 前台收到文件名，执行端收到实际路径。随 Bot 迁移时沿工作区迁移，旧消息无需补写字段。详见 [事项派单](work.md)。
 
 ## 4. 用 verify CLI 怎么驱动
 
@@ -68,7 +71,12 @@ pnpm --silent verify env stop --run "$R"   # 用完停止实例。不再需要�
 
 场景文件是 [chat-send.json](../../tools/control/scenarios/chat-send.json)（截图 `01-typed`、`02-replied`，本地替身回复固定 `DEEPBOT_VERIFY_OK`）和 [chat-markdown-table.json](../../tools/control/scenarios/chat-markdown-table.json)（截图 `01-two-col-1280`、`02-two-col-panel-open`、`03-wide-and-variants-1280`）。
 
+
+附件中继、重试去重及派单路径回归可运行 `node --test packages/coordinator/tests/chat-files-e2e.test.ts`。
+
 ## 5. 注意事项
+
+- 共享线程按当前查看账号识别发送者。其他参与者以带名字和小头像的白底描边气泡显示。旧消息的 `me` 标记表示 Bot 所有者，受邀端也按此规则显示分享前历史。收到撤销时释放共享线程的图片和草稿，保留其他对话草稿。 [跨账号共享](bot-sharing.md)
 
 - **`threadId` 是 `dm:<botId>`，不是 Bot id 本身**。两者对不上时返回 `API_REJECTED`「Bot 与会话不匹配」。
 - **`message.send` 的 ack 早于回复**。回复要等 1.2 秒的合并窗口，再加上模型调用的时间。用 API 验证时要轮询快照，直到 `author.kind === "bot"` 的消息出现；用场景验证时等 `text:DEEPBOT_VERIFY_OK`。
@@ -77,16 +85,17 @@ pnpm --silent verify env stop --run "$R"   # 用完停止实例。不再需要�
 - **核对重复气泡时沿请求 ID 查入库和处理日志**。相同内容主动发送两次会生成不同的请求 ID，各保存一条消息。重连重放同一请求会再次收到 `ack`，只保留原消息和原处理记录。
 - **聊天状态按会话读取**。Agent 在前台运行投影中读取 `LiveDoc`。模型处理显示「正在思考」，实际执行工具显示「正在使用工具」，独立的创建或改派轮次显示「正在安排事项」，观察到流式正文显示「正在组织回复」。同一轮里刚成功执行的工具结果最多保留 900 毫秒，减少连续调用之间的闪动。排队、模型重试等显示「正在处理」，后台执行进度看「动态」。断线时收起动画，重连通过最新快照恢复，旧历史无需迁移。
 - **只有一个待处理审批时，单独发「同意、批准、确认、拒绝、不同意、取消、yes、no」会被当成审批回复**，不会进入普通聊天。验证普通聊天时不要用这些词。
-- **图片来源和限制**：NSH 输入框使用宿主的原生图片粘贴，支持直接剪贴板 PNG、JPEG、WebP 以及宿主侧转换为 PNG 的其他格式（GIF、BMP、TIFF、HEIC/HEIF/AVIF、ICO/ICNS、JP2/PICT），并解析 `file:` URI（含 `.pic` 与无扩展名本地图片，按文件头魔数识别）及 HTML `<img>` 中的 `data:` / `file:` 图片；当附带文本仅为对应图片的文件名或路径时自动抑制插入输入框，桌面端对传入 `File` 与 HTML `data:image/*` 同样按魔数兜底校验。文件选择使用 NSH 系统图片选择器。支持 PNG、JPEG、WebP，每条最多三张，单张 6 MiB、合计 12 MiB、单张上限 3600 万像素。入库前会校验，必要时缩小到最长边 2000 像素。非图片文件 URI 提示改用选择器，不直接发送。
+- **图片粘贴**由 NSH 宿主读取剪贴板提供的本地文件、位图数据和 HTML `<img>` 的本地或内嵌数据。Linux 按实际字节尝试系统和内置解码器，常见 MIME 优先，解码失败继续尝试其余可用格式。有效的 PNG、JPEG、WebP 保留原编码，其他解码成功的图片转成 PNG。复制同时附带文件名或路径时，导入图片后抑制纯文件元数据，正文和图片说明仍可粘贴。定位问题时记录隔离会话收到的 MIME 和文件实际格式，使用对应来源应用实操粘贴。
+- **图片附件限制**适用于选图和粘贴。每条最多三张，单张 6 MiB，合计 12 MiB，单张 3600 万像素。入库前会校验，必要时缩小到最长边 2000 像素。
 - **图片发送范围与失败恢复**：提交给当前 Bot 绑定的模型配置。确定仅支持文本时提示切换模型，无法自动识别时提示到「设置 → 模型」声明输入能力。两种拒绝均发生在图片入库前；已点击发送后暂存气泡会就地转为失败态并保留「重试」与「移除」，不覆盖输入条内已继续输入的新草稿或新附件。T3/ACP 事项的补发仍使用文本协议。新版界面连旧后台时，独立的图片发送命令会被明确拒绝。
 - **发图失败的临时提示**：`state/runtime.ts` 将拒绝事件交给共用 `notify()`，错误提示按[统一反馈](../../design/components/feedback.md)计时关闭，同时将对应 `pending-sends` 条目标记失败以便原地重试或移除。
 - **确认到显示的过渡**：发送点击时输入条即时清空且不锁输入，[state/pending-sends.ts](../../apps/desktop/ui/state/pending-sends.ts) 为每批传图保留稳定行键 `send:<clientKey>`，气泡立即渲染已解码预览图；收到落盘消息（匹配同一 `requestId`）后保持气泡原位无闪烁切换到持久化 `messageId`，并在后台队列加载缓存完成后回收临时预览图。切到其他 Bot 再切回或断线重连后仍按 `requestId` 去重，绝不产生重复气泡。
 - **跨页引用摘要与分页加载**：每条带 `replyTo` 的新消息在后端入库时保存单行摘要 `replyText`（纯图片为「图片」），迁移旧库时亦先为全量消息补齐 `replyText` 再归档；即使原消息尚未随「加载更多」载入，已加载回复仍能直接显示引用摘要，无需额外读取整页历史。点击「加载更多」时按会话记录游标，后台刷新导致最新窗口前滚时把滑出的消息无缝并入已加载历史，避免重复、漏条或跨 Bot 串页；失败后展示错误并支持点击「重试加载」。
 - **回复链接与代码块**：悬停正文或表格内的链接可查看目标地址。右击点中的链接选择「打开链接」或「复制链接地址」，复制保留查询串、编码、fragment 和本地行列号。代码块右上角「复制代码块」复制该块的内容，长行可在块内横向滚动。「更多 → 复制」仍取整条回复的 Markdown。
 - **链接命中与滚动复测**：将指针停在两条相邻历史消息的链接列，向下滚到下一条、继续滚到行间空白，再从空白反向滚回链接。浮层应随指针下方的文字切换，离开文字时消失；在原位右击复制应读回当前行的完整地址。正文由 `TextView` 上报命中的 span，表格内联文字传入同一套菜单处理。`.cargo/config.toml` 将 NSH 基础组件和桌面后端补丁接入正式应用及生成的原生宿主。[窄窗口回归脚本](../../test/chat/2026-11-27/003000-markdown-copy/artifacts/resumed/scroll-hit.py)
-- **历史 Markdown 文件链接**：含空格的路径可用尖括号或 `%20`，末尾 `:行` 或 `:行:列` 指向同一个文件。点击预览传归属、Bot/epoch、消息 ID 和实际 Markdown 目标的指纹；归属端从含归档的原消息重解链接。当用户在本机桌面明确点击当前电脑上的本地文件链接（`local === true && source.kind === "messageLink"`）时，只要操作系统允许当前账户读取普通文件且预览支持该格式，即可只读打开（包含工作区和已连接目录之外的文件，且不受 Bot 文件开关限制）；跨设备查看的 `messageLink`、聊天与 Markdown 自动内嵌图片、资料库产物、本机「显示位置」（`message.reveal-file`）以及 Bot 自动读取仍保留原有的当前 Bot 权限与目录边界。代码示例和普通路径文字不能授权。点已发送图片也进同一查看器，不以缩略图缓存命中代替授权。独立的 `message.reveal-file` 命令让旧后台明确拒绝新操作。正文和表格共用菜单，远端消息沿用所属电脑的限制。历史正文无需迁移，重连后由用户重新点击。
-- **Bot 回复内嵌 Markdown 图片**：Bot 回复正文中 `![alt](...)` 形式的图片由共用 `MarkdownImage` 在原位渲染：`http://` / `https://` 网页图片直接加载；本机或跨电脑文件引用不直接读取查看端本地磁盘，而是通过 `preview.resolve`（`source.kind = "messageImage"`）由归属端从原消息 Markdown 语法树重解图片引用并校验文件权限、目录及支持的图片格式后经加密通道交付，并发受限、支持单张失败提示与原地重试、后台快照刷新不重复拉取，点击已加载的本地或跨电脑图片可打开大图预览。
-- **旧版 Linux 系统打开命令（不是预览回退）**：使用旧命令后若文件存在却没有打开，按请求 ID 对照 `message.open-file` 的回包和系统打开器的退出状态。后台使用 GIO 交接给默认应用，GIO 缺失时使用 `xdg-open`。启动进程后还要等待交接结果，失败或超时会在对话顶部显示。在 Wayland 会话中打开视频文件且系统默认处理器为 `org.gnome.Totem.desktop`（`DBusActivatable=true`，`gio open` 会丢弃调用方环境变量，且其 GTK3 `gtkglsink` 在部分驱动下会报「无法初始化 OpenGL 支持」）时，优先通过 `gtk-launch` 交接已注册的其他原生视频播放器（如 `vlc.desktop`），否则以 `TOTEM_USE_GST_GTKSINK=1` 直接启动 `totem`；非视频文件、X11 会话或非 Totem 默认应用仍走 `gio open` / `xdg-open`。
+- **历史 Markdown 文件链接**：含空格的路径可用尖括号或 `%20`，末尾 `:行` 或 `:行:列` 指向同一个文件。预览传归属、Bot/epoch、消息 ID 和链接指纹。系统打开与定位也从归档在内的原消息校验 Bot、会话及实际 Markdown 目标。代码示例和普通路径文字不能授权。桌面查看本机回复中直接引用的文件、目录和图片依照当前系统账号的权限，Bot 的工作区、关联目录和文件开关用于后台工具、产物以及远端和跨账号查看。独立 Markdown 文档内附带的图片继续按文档预览权限核验。历史正文无需迁移，重连后重新点击即可。正文和表格共用菜单。
+- **Bot 回复内嵌 Markdown 图片**：`http://` / `https://` 图片直接加载。本机和跨电脑路径通过 `preview.resolve`（`source.kind = "messageImage"`）读取，归属端校验原消息中的图片引用和文件格式，跨电脑传输使用加密通道。失败时单张在原位提示并提供重试，后台快照刷新不重复拉取。点击已加载的图片时重新核验引用后打开大图。
+- **系统打开与定位**：本机链接的预览器遇到目录或不支持的文件格式时，桌面端使用 `message.open-file` 交给系统应用，成功后关闭预览弹窗。定位使用 `message.reveal-file`。Linux 通过 GIO 交接给默认应用，GIO 缺失时使用 `xdg-open`。Nautilus 关联的聊天压缩包交给已安装的归档管理器 File Roller 查看。按请求 ID 核对返回结果，失败或超时在当前操作位置提示。在 Wayland 会话中，默认视频处理器为 `org.gnome.Totem.desktop` 时，优先使用 `gtk-launch` 调用其他已注册播放器，否则以 `TOTEM_USE_GST_GTKSINK=1` 启动 Totem。
 - **原生图片验收**：`chat-send` 回归文本发送。截图剪贴板和系统文件选择器用私有 GTK 显示实操，截图、模型接收摘要和重启回读随验证报告归档。
 - **回车提交**：原生 `chat-composer` 复核短句、折行、达到上限和点击发送后的回缩。多行输入使用私有 GTK 显示补充实操回车、Shift+Enter、系统剪贴板和滚轮。
 - **悬停和系统剪贴板读回**需要补充原生操作。用 `chat-send --target native` 核对发送与收到回复，再在隔离显示上悬停 Bot 气泡，依次核对「回复」「更多」、菜单中的「复制」和顶部反馈。同一显示上读回剪贴板，与该条消息正文逐字比较。自己的消息在气泡左侧保留「回复」入口。

@@ -15,10 +15,21 @@ import type {
   PanelQuery, PanelResult, Report,
   RouteRule,
   Routine,
+  ShareCard,
+  ShareGrant,
   Thread,
   ThreadHistorySummary,
   Work,
 } from "../protocol.ts";
+
+export type ShareDeviceKey = Pick<DeviceDirectoryEntry, "hostId" | "signPubKey" | "boxPubKey">;
+export type RelayShareHome = ShareDeviceKey & { ownerEpoch: number; online: boolean };
+export type RelaySharePreview = { ownerAccountId: string; card: ShareCard; cardSignature: string; home: RelayShareHome; expiresAt: number; remainingSeconds: number };
+export type RelayShareDirectory = {
+  owned: { grant: ShareGrant; homeHostId: string; ownerEpoch: number; devices: ShareDeviceKey[] }[];
+  received: { grant: ShareGrant; card: ShareCard; home: RelayShareHome }[];
+};
+export type PendingShareDeletion = { botId: string; ownerEpoch: number; accountId: string; coordinatorUrl: string };
 
 export type ExportedApproval = {
   id: string;
@@ -41,6 +52,7 @@ export type DeviceDirectoryEntry = {
   online: boolean;
   lastSeenAt: number;
   createdAt: number;
+  shareVersion?: 1;
   revokedAt?: number;
 };
 
@@ -238,6 +250,7 @@ export type EncryptedEnvelope = {
   v: 1;
   envelopeId: string;
   accountId: string;
+  grantId?: string;
   fromHostId: string;
   toHostId: string;
   seq: number;
@@ -250,11 +263,12 @@ export type EncryptedEnvelope = {
   sig: string;
 };
 
-export type DirectoryEntry = Pick<Bot, "id" | "threadId" | "name" | "color" | "shape" | "createdAt" | "pinned" | "pinnedAt" | "lastReplyAt" | "supervisor" | "ownerEpoch" | "migratable" | "runningWorkCount" | "hidden"> & { preview?: { text: string; time: number } };
+export type DirectoryEntry = Pick<Bot, "id" | "threadId" | "name" | "color" | "shape" | "createdAt" | "pinned" | "pinnedAt" | "lastReplyAt" | "supervisor" | "ownerEpoch" | "migratable" | "runningWorkCount" | "doneWorkCount" | "recentDoneWorkIds" | "hidden"> & { preview?: { text: string; time: number } };
 type PeerResponseEvent = Exclude<EventPayload, { type: "message.history.loaded" }> | HistoryUnchanged |
   (Extract<EventPayload, { type: "message.history.loaded" }> & { mode?: "window"; windowDigest?: string; error?: string });
 
 export type ControlPacket = import("../preview.ts").PreviewPacket
+  | { kind: "share.directory.res"; requestId: string; seq: number; bot: DirectoryEntry; previewVersion: 1; shareVersion: 1; panelVersion?: 1 }
   | { kind: "directory.page"; requestId: string; seq: number; label: string; bots: DirectoryEntry[]; canCreate?: true; previewVersion?: 1; syncVersion?: 1; signature?: string }
   | { kind: "directory.unchanged"; requestId: string; seq: number; syncVersion: 1; signature: string }
   | { kind: "panel.req"; requestId: string; botId: string; epoch: number; query: PanelQuery; previewVersion?: 1 }
@@ -266,6 +280,9 @@ export type ControlPacket = import("../preview.ts").PreviewPacket
   | { kind: "event.push"; fromHostId: string; seq: number; event: EventPayload; stream?: { requestId: string; ordinal: number; ownerEpoch?: number } }
   | { kind: "command.fwd"; requestId: string; expectedEpoch?: number; command: HostMessage | { type: "bot.create"; requestId: string; name: string } }
   | { kind: "command.res"; requestId: string; ok: boolean; seq: number; botId?: string; event?: PeerResponseEvent; error?: string; code?: string }
+  | { kind: "dispatch.files.locate"; requestId: string }
+  | { kind: "dispatch.files.put"; requestId: string; environmentId: string; botId: string; fileId: string; name: string; data: string }
+  | { kind: "dispatch.files.res"; requestId: string; environmentId?: string; path?: string; error?: string }
   | { kind: "image.req"; requestId: string; messageId: string; imageId: string; streamId: string }
   | { kind: "image.meta"; requestId: string; streamId: string; mimeType: string; totalBytes: number; sha256: string }
   | { kind: "image.err"; requestId: string; streamId: string; message: string }
@@ -292,6 +309,8 @@ export type BulkFrameHeader = {
   kind: "relay.bulk";
   envelopeId: string;
   accountId: string;
+  grantId?: string;
+  fromAccountId?: string;
   fromHostId: string;
   toHostId: string;
   streamId: string;

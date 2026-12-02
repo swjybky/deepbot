@@ -1,20 +1,30 @@
-import { signal } from "nsh";
+import { signal, untracked } from "nsh";
 import { currentBot, currentBotId } from "./bots";
 import { preferences } from "./preferences";
 import { markRead } from "./unread";
 import type { Artifact, Memory } from "./runtime";
 
-export type ModalName = "settings" | "createBot" | "renameBot" | "libraryPreview" | "workDetail" | "botConfiguration" | "supervisorMembers";
+export type ModalName = "settings" | "createBot" | "renameBot" | "libraryPreview" | "workDetail" | "botConfiguration" | "supervisorMembers" | "shareBot";
 export type BotConfigurationSection = "rules" | "routines";
-type LibraryEntry = { kind: "file"; ref: import("../../../../packages/agent/src/protocol").PreviewRef; name: string } | { kind: "artifact"; item: Artifact } | { kind: "memory"; item: Memory };
+type LibraryEntry = { kind: "file"; ref: import("../../../../packages/agent/src/protocol").PreviewRef; name: string; systemPath?: string } | { kind: "artifact"; item: Artifact } | { kind: "memory"; item: Memory };
 export type SettingsSection = "general" | "models" | "computer" | "permissions" | "connections";
 export type InfoTab = "activity" | "library" | "configuration";
+export type OverviewWorkList = "running" | "done";
 
 /** The right-hand bot info panel (点击头像拉出). */
 export const infoPanelOpen = signal(false);
 export const infoTab = signal<InfoTab>("activity");
+export const sharedWorkList = signal<{ botId: string; topic: OverviewWorkList; selection: number } | null>(null);
+let workListSelection = 0;
 /** At most one modal is open at a time. */
 export const modal = signal<ModalName | null>(null);
+const nativeModals = signal(0);
+export const modalCoversChat = () => modal() !== null || nativeModals() > 0;
+export async function duringNativeModal<T>(show: () => Promise<T>) {
+  nativeModals.set(untracked(nativeModals) + 1);
+  try { return await show(); }
+  finally { nativeModals.set(untracked(nativeModals) - 1); }
+}
 export const libraryPreview = signal<LibraryEntry | null>(null);
 export const workDetailId = signal<string | null>(null);
 export const botConfiguration = signal<{ botId: string; section: BotConfigurationSection } | null>(null);
@@ -22,22 +32,31 @@ export const supervisorMembersBotId = signal<string | null>(null);
 export const settingsSection = signal<SettingsSection>("general");
 /** The Bot the 重命名 dialog edits. */
 export const renamingBotId = signal("");
+export const sharingBotId = signal("");
 
 export function setInfoPanel(open: boolean) {
+  if (!open) sharedWorkList.set(null);
   if (open === infoPanelOpen()) return;
   infoPanelOpen.set(open);
 }
 
-export function openBot(id: string) {
+export function openBot(id: string, overview?: OverviewWorkList) {
   if (modal() === "workDetail" || modal() === "botConfiguration" || modal() === "libraryPreview" || modal() === "supervisorMembers") closeModal();
   currentBotId.set(id);
   markRead(id);
   infoTab.set("activity");
-  if (preferences().autoOpenInfo) setInfoPanel(true);
+  const topic = overview && currentBot().share?.role === "guest" ? overview : undefined;
+  sharedWorkList.set(topic ? { botId: id, topic, selection: ++workListSelection } : null);
+  if (topic || preferences().autoOpenInfo) setInfoPanel(true);
 }
 
 export function openModal(name: ModalName) {
   modal.set(name);
+}
+
+export function openShareBot(id: string) {
+  sharingBotId.set(id);
+  openModal("shareBot");
 }
 
 export function openLibraryPreview(entry: LibraryEntry) {
@@ -78,4 +97,5 @@ export function closeModal() {
   workDetailId.set(null);
   botConfiguration.set(null);
   supervisorMembersBotId.set(null);
+  sharingBotId.set("");
 }

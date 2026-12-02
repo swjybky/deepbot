@@ -558,7 +558,7 @@ test("connectors.json gives user MCP and ACP connectors; T3 settings come from t
  writeFileSync(join(directory,'connectors.json'),JSON.stringify({}));
  assert.deepEqual(readConnectorsConfig(directory,{DEEPBOT_ACP_COMMAND:'hermes'}).acp.map(x=>x.id),['acp:hermes'],"the old single-ACP variables still work");
  const installed=join(directory,'tools','codex-acp','node_modules','.bin');mkdirSync(installed,{recursive:true});writeFileSync(join(installed,'codex-acp'),'');
- assert.deepEqual(readConnectorsConfig(directory,{}).acp.map(x=>x.id),['acp:codex']);
+ assert.deepEqual(readConnectorsConfig(directory,{}).acp.map(x=>x.id),[],"a leftover Codex ACP install registers no hidden executor");
 });
 
 test("T3 dispatch sends target project's full defaultModelSelection over exhausted fallback, ignores Bot model, and leaves existing threads untouched", async t => {

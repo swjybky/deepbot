@@ -2,36 +2,45 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import {
-  CHAT_RECENT_WINDOW, PEER_SYNC_VERSION, REMOTE_HISTORY_PAGE_SIZE, REMOTE_THREAD_CACHE_LIMIT, REMOTE_THREAD_CACHE_TTL_MS, isSyncDigest,
+  CHAT_RECENT_WINDOW, PEER_SYNC_VERSION, REMOTE_HISTORY_PAGE_SIZE, REMOTE_THREAD_CACHE_LIMIT, REMOTE_THREAD_CACHE_TTL_MS, isAttachmentSend, isChatSend, isSyncDigest,
   type AgentMessage,
   type Attention,
   type Bot,
   type BotOwnershipStatus,
   type BotPlacement,
+  type ChatFile,
+  type ChatFileUpload,
   type EventPayload,
   type FilePreview,
   type HostInfo,
   type HostMessage,
   type Message,
   type MigrationJobView,
+  type Report,
+  type ShareAttentionPlaceholder,
+  type ShareGrant,
   type Snapshot,
   type ThreadHistorySummary,
   type ThreadRunState,
 } from "../protocol.ts";
+import { saveTransferredChatFile } from "../runtime/chat-files.ts";
 import { readJson, writePrivateJson } from "../runtime/private-json.ts";
 import { atomicWriteBytes, sha256Buffer, sha256Json } from "./bundle.ts";
 import { coordinatorRequest, CoordinatorHttpError } from "./http-client.ts";
 import { HostIdentityStore, resolveBootDecision, validateCoordinatorUrl } from "./identity.ts";
 import { signAuthChallenge } from "./crypto.ts";
 import { loginDevice } from "./device-session.ts";
-import { compactDirectory, expandDirectory, directoryBot, emptyDirectory, ownerId, peerAttention, peerId, peerMessage, receiveDirectory, runningCounts } from "./peer-directory.ts";
+import { compactDirectory, expandDirectory, directoryBot, emptyDirectory, ownerId, peerAttention, peerId, peerMessage, receiveDirectory, runningCounts, doneCounts, doneSummary, isDoneWork } from "./peer-directory.ts";
 import type { PreviewPacket, PreviewRef } from "../preview.ts";
 import type { PreviewReader } from "../runtime/preview-source.ts";
 import { FilePreviews } from "./file-previews.ts";
 import { PanelHub } from "./panel.ts";
-import { panelResult } from "../wire.ts";
+import { decodeHostMessage, panelResult, previewRef } from "../wire.ts";
 import { RelayClient } from "./relay-client.ts";
 import { historyWindowDigest } from "./window-digest.ts";
+import { assertGuestThread, grantPeer, guestMayAnswer, guestPrincipal, guestViewerMayAnswer, isGuestCommand, ownerOnly, projectShareHistory,
+  sharedPreviewMessageId, shareUnavailable, shareWorkBelongsToBot, type GuestCommand, type GuestPrincipal, type GuestWriteCommand } from "./share-access.ts";
+import { createShareProof, isShareCommand, parseShareLink, shareDisplayName, verifySharePreview, type ShareCommand } from "./share-link.ts";
 import type {
   AbortReceipt,
   AccountCredentials,
@@ -41,10 +50,14 @@ import type {
   ControlPacket,
   CutoverReceipt,
   DeviceDirectoryEntry,
+  DirectoryEntry,
   FreezeReceipt,
   HostIdentity,
   MigrationJobDisk,
   PeerBotView,
+  PendingShareDeletion,
+  RelayShareDirectory,
+  RelaySharePreview,
 } from "./types.ts";
 
 const DEFAULT_BOOT_VERIFY_TIMEOUT_MS = 4_500;
@@ -66,11 +79,12 @@ export type AppMultihostBridge = {
     knownRemoteBotIds: string[];
   }>;
   readPanelState?: () => Promise<Snapshot>;
-  readPanelReports?: (owners: string[]) => Promise<string[]>;
+  readPanelReports?: (owners: string[]) => Promise<Report[]>;
   readLocalSeq?: () => Promise<number>;
   hasLocalBot?: (botId: string) => Promise<boolean>;
   hasLocalMessage?: (messageId: string) => Promise<boolean>;
   findLocalBot?: (botId: string) => Promise<{ bot?: Bot; seq: number }>;
+  localExecutorEnvironment?: () => Promise<string | undefined>;
   syncLocalBotsMetadata: (
     updates: ReadonlyMap<
       string,
@@ -85,18 +99,23 @@ export type AppMultihostBridge = {
     knownRemoteBotIds?: string[],
   ) => Promise<void>;
   executeLocalCommand: (cmd: HostMessage) => Promise<{ seq: number; events: EventPayload[] }>;
+  executeGuestCommand?: (cmd: GuestWriteCommand, principal: GuestPrincipal) => Promise<{ seq: number }>;
+  syncLocalShareCounts?: (counts: ReadonlyMap<string, number>) => Promise<void>;
+  pendingShareDeletions?: () => Promise<PendingShareDeletion[]>;
+  completeShareDeletion?: (deletion: PendingShareDeletion) => Promise<void>;
   readLocalThreadHistory: (
     threadId: string,
     beforeMessageId?: string,
     limit?: number,
   ) => Promise<ThreadHistoryRead>;
   readLocalPeerHistory?: (threadId: string, beforeMessageId: string | undefined, limit: number,
-    authorize: (bot: Bot | undefined, seq: number) => void) => Promise<ThreadHistoryRead>;
-  openPreview: (ref: PreviewRef, active: () => boolean, options?: { local?: boolean }) => Promise<PreviewReader>;
+    authorize: (bot: Bot | undefined, seq: number) => void, guest?: GuestPrincipal) => Promise<ThreadHistoryRead>;
+  openPreview: (ref: PreviewRef, active: () => boolean, options?: { local?: boolean; guest?: GuestPrincipal }) => Promise<PreviewReader>;
   readLocalArtifactPreview: (artifactId: string) => Promise<{ file: FilePreview; seq: number }>;
   readLocalMessageImage: (
     messageId: string,
     imageId: string,
+    guest?: GuestPrincipal,
   ) => Promise<{ mimeType: string; bytes: Buffer; sha256: string }>;
   countBotInFlight: (botId: string) => Promise<number>;
   exportBotBundle: (params: {
@@ -200,6 +219,11 @@ export class MultiHostManager {
   private lastAccountError: string | undefined;
   private directoryDevices: DeviceDirectoryEntry[] = [];
   private directoryLeases = new Map<string, BotLeaseInfo>();
+  private ownedShares = new Map<string, RelayShareDirectory["owned"][number]>();
+  private receivedShares = new Map<string, RelayShareDirectory["received"][number]>();
+  private guestPeers = new Map<string, { grantId: string; epoch: number }>();
+  private shareDeletions?: Promise<void>;
+  private freshShareDirectory = false;
   private bootGates = new Map<string, { status: BootGateStatus; ownershipStatus: BotOwnershipStatus; reason?: string }>();
   private peerViews = new Map<string, PeerBotView>();
   private readonly filePreviews: FilePreviews;
@@ -251,7 +275,7 @@ export class MultiHostManager {
     this.store = new HostIdentityStore(bridge.dataDir, options.env ?? bridge.hostGuardEnv);
     this.identity = this.store.ensureIdentity();
     this.filePreviews = new FilePreviews({ host: this.hostId, dataDir: bridge.dataDir, relay: () => this.relay,
-      online: host => this.isConnected && this.directoryDevices.some(d => d.hostId === host && d.online && d.revokedAt === undefined && d.accountId === this.credentials?.accountId),
+      online: host => this.isConnected && this.relay?.isPeerOnline(host) === true,
       visible: ref => this.peerViews.get(ref.ownerHostId)?.bots.some(b => b.id === ref.botId && !b.hidden && (b.ownerEpoch ?? 0) === ref.ownerEpoch && this.isVisiblePeerBot(b, ref.ownerHostId)) ?? false,
       open: (ref, active, local) => bridge.openPreview(ref, active, { local }) });
     this.credentials = this.store.readAccount();
@@ -415,8 +439,10 @@ export class MultiHostManager {
         onControlConnected: () => {
           this.lastAccountError = undefined;
           void this.reconcileWithCoordinator().catch(() => {});
+          void this.flushShareDeletions().catch(() => {});
         },
         onControlDisconnected: (_code, reason) => {
+          this.freshShareDirectory = false;
           this.syncedPeers.clear();
           this.panelPeers.clear();
           this.previewPeers.clear();
@@ -430,6 +456,7 @@ export class MultiHostManager {
           this.emitMergedSnapshotNow();
         },
         onRevoked: () => {
+          this.clearShareSession();
           this.updateDirectoryDevices([]);
           this.peerViews.clear();
           this.peerDirectoryProofs.clear();
@@ -464,6 +491,19 @@ export class MultiHostManager {
           this.directoryLeases.set(botId, lease);
           void this.handleLeaseChanged(botId, lease).catch(() => {});
         },
+        onShareDirectory: update => {
+          if (this.credentials === session && !this.closing) this.updateShareDirectory(update);
+        },
+        onShareRevoked: grant => {
+          if (this.credentials === session && !this.closing) this.removeShare(grant);
+        },
+        onRelayError: (requestId, error) => {
+          const pending = this.pendingRpc.get(requestId);
+          if (!pending) return;
+          clearTimeout(pending.timer);
+          this.pendingRpc.delete(requestId);
+          pending.reject(error);
+        },
         onControlPacket: (fromHostId, packet, seq) => {
           if (this.credentials !== session || this.closing) return;
           void this.handleIncomingControlPacket(fromHostId, packet, seq).catch(() => {});
@@ -492,23 +532,300 @@ export class MultiHostManager {
   private updateDirectoryDevices(devices: DeviceDirectoryEntry[]): void {
     this.directoryDevices = devices.filter(d => d.accountId === this.credentials?.accountId);
     this.filePreviews.directory();
-    for (const host of this.peerSubscriptions.keys()) if (!this.directoryDevices.some(d => d.hostId === host && d.online && !d.revokedAt)) this.peerSubscriptions.delete(host);
+    for (const host of this.peerSubscriptions.keys()) if (!host.startsWith("share:") && !this.directoryDevices.some(d => d.hostId === host && d.online && !d.revokedAt)) this.peerSubscriptions.delete(host);
     const online = new Set(devices.filter(d => d.online && d.revokedAt === undefined).map(d => d.hostId));
     for (const hostId of this.previewPeers.keys()) if (!online.has(hostId)) this.previewPeers.delete(hostId);
     for (const hostId of this.syncViewers) if (!online.has(hostId)) this.syncViewers.delete(hostId);
     const authorized = new Set(this.directoryDevices.filter(d => d.revokedAt === undefined).map(d => d.hostId));
-    for (const hostId of this.peerDirectoryProofs.keys()) if (!authorized.has(hostId)) this.peerDirectoryProofs.delete(hostId);
-    for (const hostId of this.peerWindows.keys()) if (!authorized.has(hostId)) {
+    for (const hostId of this.peerDirectoryProofs.keys()) if (!this.receivedShares.has(hostId) && !authorized.has(hostId)) this.peerDirectoryProofs.delete(hostId);
+    for (const hostId of this.peerWindows.keys()) if (!this.receivedShares.has(hostId) && !authorized.has(hostId)) {
       this.peerWindows.delete(hostId);
       this.activePeerThreads.delete(hostId);
     }
-    for (const hostId of this.syncedPeers) if (!online.has(hostId)) {
+    for (const hostId of this.syncedPeers) if (!hostId.startsWith("share:") && !online.has(hostId)) {
       this.syncedPeers.delete(hostId);
       this.panelPeers.delete(hostId);
       this.panels.forget(hostId);
       this.recentRequests.delete(hostId);
       this.outboundStreams.delete(hostId);
     }
+  }
+
+  private updateShareDirectory(directory: RelayShareDirectory): void {
+    this.freshShareDirectory = true;
+    const nextOwned = new Map(directory.owned.map(entry => [entry.grant.grantId, entry]));
+    const nextReceived = new Map(directory.received.map(entry => [grantPeer(entry.grant.grantId), entry]));
+    for (const [id, entry] of this.ownedShares) {
+      if (!nextOwned.has(id)) this.removeShare({ ...entry.grant, revokedAt: Date.now(), revokedBy: "owner" });
+    }
+    for (const [peer, entry] of this.receivedShares) {
+      if (!nextReceived.has(peer)) this.removeShare({ ...entry.grant, revokedAt: Date.now(), revokedBy: "owner" });
+    }
+    this.ownedShares = nextOwned;
+    const nextGuests = new Map<string, { grantId: string; epoch: number }>();
+    for (const { grant, homeHostId, ownerEpoch, devices } of nextOwned.values()) {
+      if (homeHostId !== this.hostId) continue;
+      for (const { hostId } of devices) nextGuests.set(grantPeer(grant.grantId, hostId), { grantId: grant.grantId, epoch: ownerEpoch });
+    }
+    for (const [peer, previous] of this.guestPeers) {
+      if (nextGuests.get(peer)?.epoch !== previous.epoch) this.clearSharePeer(peer);
+    }
+    this.guestPeers = nextGuests;
+    const previousReceived = this.receivedShares;
+    this.receivedShares = nextReceived;
+    for (const [peer, { card, home, grant }] of nextReceived) {
+      const previous = previousReceived.get(peer);
+      if (previous && (previous.home.hostId !== home.hostId || previous.home.ownerEpoch !== home.ownerEpoch)) {
+        const selected = this.activePeerThreads.get(peer);
+        this.clearSharePeer(peer);
+        if (selected) this.activePeerThreads.set(peer, selected);
+      }
+      const botId = peerId(peer, grant.botId), threadId = peerId(peer, `dm:${grant.botId}`);
+      const current = this.peerViews.get(peer);
+      const bot: Bot = {
+        id: botId, threadId, name: card.name, color: card.color, shape: card.shape,
+        instructions: "", folders: [], workspace: "", modelConfigId: "", ownerEpoch: home.ownerEpoch, homeHostId: peer,
+        ...(current?.bots[0] ? { ...current.bots[0], ownerEpoch: home.ownerEpoch } : {}),
+        share: { role: "guest", grantId: grant.grantId, ownerAccountId: grant.ownerAccountId, ownerName: grant.ownerName, hostLabel: card.hostLabel },
+      };
+      if (!home.online) {
+        this.syncedPeers.delete(peer);
+        this.panelPeers.delete(peer);
+      }
+      if (!this.syncedPeers.has(peer)) {
+        delete bot.runningWorkCount;
+        delete bot.doneWorkCount;
+        delete bot.recentDoneWorkIds;
+      }
+      const view = emptyDirectory(peer, card.hostLabel, current?.seq ?? 0, [bot]);
+      view.accountScope = this.accountScope();
+      this.peerViews.set(peer, view);
+      if (home.online) {
+        this.filePreviews.capable.add(peer);
+        if (!this.syncedPeers.has(peer)) void this.syncSharedDirectory(peer, home.ownerEpoch).catch(() => {});
+        this.resumePeerThread(peer, view);
+      } else {
+        this.recentRequests.delete(peer);
+        this.filePreviews.revoke(peer);
+      }
+    }
+    this.persistShareCounts();
+    this.emitMergedSnapshotNow();
+  }
+
+  private async syncSharedDirectory(peer: string, epoch: number): Promise<void> {
+    if (this.directoryRequests.has(peer)) return;
+    const requestId = `share-dir:${randomUUID()}`;
+    const pending = this.sendRpc(peer, requestId, { kind: "directory.sync.req", requestId, directoryVersion: 2,
+      panelVersion: 1, previewVersion: 1, syncVersion: 1 }, 8_000).then(() => {
+        const view = this.peerViews.get(peer);
+        return view?.bots[0]?.ownerEpoch === epoch && this.syncedPeers.has(peer) ? view : undefined;
+      });
+    this.directoryRequests.set(peer, pending);
+    try { await pending; } finally { if (this.directoryRequests.get(peer) === pending) this.directoryRequests.delete(peer); }
+  }
+
+  private applySharedDirectory(peer: string, packet: Extract<ControlPacket, { kind: "share.directory.res" }>): void {
+    const entry = this.receivedShares.get(peer), view = this.peerViews.get(peer), current = view?.bots[0];
+    const b = packet.bot;
+    if (!this.freshShareDirectory || !entry || !view || !current || !b || !this.relay?.isPeerOnline(peer) ||
+        b.id !== entry.grant.botId || b.threadId !== `dm:${b.id}` || b.ownerEpoch !== entry.home.ownerEpoch ||
+        b.ownerEpoch !== current.ownerEpoch || !Number.isSafeInteger(packet.seq) || packet.seq < 0 ||
+        this.syncedPeers.has(peer) && packet.seq < view.seq ||
+        typeof b.name !== "string" || typeof b.color !== "string" || typeof b.shape !== "string") return;
+    const { runningWorkCount: _running, doneWorkCount: _done, recentDoneWorkIds: _ids, ...bot } = current;
+    const { name, color, shape, runningWorkCount, createdAt, lastReplyAt } = b;
+    const replied = Math.max(bot.lastReplyAt ?? 0, Number.isFinite(lastReplyAt) ? lastReplyAt! : 0);
+    this.peerViews.set(peer, { ...view, seq: packet.seq, bots: [{ ...bot, name, color, shape,
+      ...(runningWorkCount !== undefined && Number.isSafeInteger(runningWorkCount) && runningWorkCount >= 0 ? { runningWorkCount } : {}),
+      ...(createdAt !== undefined && Number.isFinite(createdAt) ? { createdAt } : {}), ...(replied ? { lastReplyAt: replied } : {}),
+      ...(packet.panelVersion === 1 ? doneSummary(b) : {}),
+    }] });
+    this.syncedPeers.add(peer);
+    this.peerDirectoryProofs.set(peer, "share-v1");
+    if (packet.panelVersion === 1) this.panelPeers.add(peer);
+    else this.panelPeers.delete(peer);
+    this.emitMergedSnapshotNow();
+  }
+
+  private persistShareCounts(): void {
+    const counts = new Map<string, number>();
+    for (const { grant, homeHostId } of this.ownedShares.values()) {
+      if (homeHostId === this.hostId) counts.set(grant.botId, (counts.get(grant.botId) ?? 0) + 1);
+    }
+    void this.bridge.syncLocalShareCounts?.(counts).catch(() => {});
+  }
+
+  private clearSharePeer(peer: string): void {
+    this.filePreviews.revoke(peer);
+    this.panels.forget(peer);
+    this.panelPeers.delete(peer);
+    this.directorySignatures.delete(peer);
+    this.peerViews.delete(peer);
+    this.peerWindows.delete(peer);
+    this.activePeerThreads.delete(peer);
+    this.peerWindowSeq.delete(peer);
+    this.inboundOrdinals.delete(peer);
+    this.lastPeerDelta.delete(peer);
+    this.syncedPeers.delete(peer);
+    this.peerDirectoryProofs.delete(peer);
+    this.directoryRequests.delete(peer);
+    this.pendingHistory.delete(peer);
+    this.recentRequests.delete(peer);
+    this.peerSubscriptions.delete(peer);
+    this.outboundStreams.delete(peer);
+    for (const [id, pending] of this.pendingRpc) {
+      if (pending.targetHostId !== peer) continue;
+      clearTimeout(pending.timer);
+      this.pendingRpc.delete(id);
+      pending.reject(shareUnavailable());
+    }
+    for (const [id, pending] of this.pendingImages) {
+      if (pending.hostId !== peer) continue;
+      clearTimeout(pending.timer);
+      this.pendingImages.delete(id);
+      this.bulkBuffers.delete(id);
+      pending.reject(shareUnavailable());
+    }
+  }
+
+  private clearShareSession(): void {
+    this.freshShareDirectory = false;
+    for (const peer of [...this.receivedShares.keys(), ...this.guestPeers.keys()]) this.clearSharePeer(peer);
+    this.ownedShares.clear();
+    this.receivedShares.clear();
+    this.guestPeers.clear();
+  }
+
+  private removeShare(grant: ShareGrant, requestId?: string): void {
+    this.relay?.forgetShare(grant.grantId);
+    const wasOwned = this.ownedShares.delete(grant.grantId);
+    const peer = grantPeer(grant.grantId), wasReceived = this.receivedShares.delete(peer);
+    for (const [viewer, scope] of this.guestPeers) if (scope.grantId === grant.grantId) {
+      this.guestPeers.delete(viewer);
+      this.clearSharePeer(viewer);
+    }
+    if (wasReceived) this.clearSharePeer(peer);
+    if (wasOwned) this.persistShareCounts();
+    if (!wasOwned && !wasReceived && !requestId) return;
+    const viewer = this.credentials?.accountId === grant.guestAccountId;
+    const message = wasReceived && grant.revokedBy !== "guest" ? `${grant.ownerName} 已停止分享「${grant.botName}」` : undefined;
+    this.bridge.emitRaw({ type: "share.revoked", seq: this.nextEmitSeq(this.lastLocalSeq), grant,
+      botId: viewer ? peerId(peer, grant.botId) : grant.botId, threadId: viewer ? peerId(peer, `dm:${grant.botId}`) : `dm:${grant.botId}`,
+      ...(requestId ? { requestId } : {}), ...(message ? { message } : {}) });
+    this.emitMergedSnapshotNow();
+  }
+
+  principalForGuestMessage(message: Message): GuestPrincipal | undefined {
+    const entry = message.shareGrantId ? this.ownedShares.get(message.shareGrantId) : undefined;
+    if (!entry || message.author.kind !== "person" || message.author.id !== `acct:${entry.grant.guestAccountId}` ||
+      message.threadId !== `dm:${entry.grant.botId}` || entry.homeHostId !== this.hostId) return undefined;
+    return guestPrincipal(entry.grant, () => this.isConnected && this.ownedShares.get(entry.grant.grantId)?.homeHostId === this.hostId);
+  }
+
+  pendingGuestApproval(grantId: string, attention: Attention): "pending-directory" | "revoked" | "active" {
+    if (!this.isConnected || !this.freshShareDirectory) return this.isLoggedIn ? "pending-directory" : "revoked";
+    const entry = this.ownedShares.get(grantId);
+    return entry && guestMayAnswer(guestPrincipal(entry.grant, () => entry.homeHostId === this.hostId), attention) ? "active" : "revoked";
+  }
+
+  sharedOwnerName(botId: string): string | undefined {
+    const entry = [...this.ownedShares.values()].find(({ grant, homeHostId }) => grant.botId === botId && homeHostId === this.hostId);
+    return entry?.grant.ownerName;
+  }
+
+  shareDeletionFor(bot: Bot): PendingShareDeletion | undefined {
+    const guard = this.store.readHostGuard();
+    const accountId = this.credentials?.accountId ?? guard.boundAccountId;
+    const coordinatorUrl = this.credentials?.coordinatorUrl ?? guard.boundCoordinatorUrl;
+    return accountId && coordinatorUrl ? { botId: bot.id, ownerEpoch: bot.ownerEpoch ?? 0, accountId, coordinatorUrl } : undefined;
+  }
+
+  async flushShareDeletions(): Promise<void> {
+    if (this.shareDeletions) return this.shareDeletions;
+    const credentials = this.credentials;
+    if (!credentials || !this.isConnected || !this.bridge.pendingShareDeletions) return;
+    this.shareDeletions = (async () => {
+      for (const deletion of await this.bridge.pendingShareDeletions!()) {
+        if (credentials !== this.credentials || !this.isConnected) return;
+        if (deletion.accountId !== credentials.accountId || deletion.coordinatorUrl !== credentials.coordinatorUrl) continue;
+        try {
+          await coordinatorRequest({ baseUrl: credentials.coordinatorUrl, path: "/api/v1/shares/bot-deleted", method: "POST",
+            token: credentials.deviceToken, body: { botId: deletion.botId, ownerEpoch: deletion.ownerEpoch } });
+        } catch (e) {
+          if (!(e instanceof CoordinatorHttpError) || e.code !== "SHARE_HOME_REQUIRED") throw e;
+          // A migration moved this lease away before the old copy's deletion reached the coordinator.
+        }
+        await this.bridge.completeShareDeletion?.(deletion);
+      }
+    })();
+    try { await this.shareDeletions; } finally { delete this.shareDeletions; }
+  }
+
+  private async handleShareCommand(cmd: ShareCommand): Promise<void> {
+    const credentials = this.credentials, relay = this.relay;
+    if (!credentials) throw new CoordinatorHttpError(401, "SHARE_LOGIN_REQUIRED", "登录账号后可以分享或导入 Bot");
+    const request = <T extends Record<string, unknown>>(action: string, body?: Record<string, unknown>) => coordinatorRequest<T>({
+      baseUrl: credentials.coordinatorUrl, path: `/api/v1/shares/${action}`, method: body ? "POST" : "GET",
+      token: credentials.deviceToken, ...(body ? { body } : {}),
+    });
+    const { requestId } = cmd;
+    let event: EventPayload | undefined;
+    switch (cmd.type) {
+      case "share.create": {
+        const found = await this.bridge.findLocalBot?.(cmd.botId);
+        if (!found?.bot || found.bot.threadId !== `dm:${cmd.botId}`) throw new CoordinatorHttpError(403, "SHARE_HOME_REQUIRED", "请在 Bot 的归属电脑上分享");
+        const { id: botId, name, shape, color, ownerEpoch = 0 } = found.bot;
+        this.assertLocalTarget(found.bot, ownerEpoch);
+        await this.flushShareDeletions();
+        const proof = createShareProof({ botId, name, shape, color, ownerName: shareDisplayName(credentials.email), hostLabel: this.identity.label }, ownerEpoch, credentials, this.identity);
+        const { inviteId, expiresAt } = await request<{ inviteId: string; expiresAt: number }>("create", proof.body);
+        event = { type: "share.created", requestId, botId, link: `deepbot://share/${inviteId}#${proof.secret}.${proof.hostKeyFp}`, expiresAt };
+        break;
+      }
+      case "share.inspect":
+      case "share.redeem": {
+        const link = parseShareLink(cmd.link, credentials.coordinatorUrl);
+        const { inviteId, secret, hostKeyFp } = link;
+        const { preview } = await request<{ preview: RelaySharePreview }>("inspect", { inviteId, secret });
+        verifySharePreview(preview, link);
+        if (cmd.type === "share.inspect") {
+          event = { type: "share.inspected", requestId, preview: { ownerAccountId: preview.ownerAccountId, card: preview.card,
+            expiresAt: preview.expiresAt, remainingSeconds: preview.remainingSeconds, online: preview.home.online } };
+          break;
+        }
+        if (!relay) throw shareUnavailable();
+        relay.beginShareRedeem();
+        let pin: { grantId: string; home: RelaySharePreview["home"] } | undefined;
+        try {
+          const result = await request<{ grant: ShareGrant; preview: RelaySharePreview; existing: boolean }>("redeem", { inviteId, secret, hostKeyFp });
+          const { grant, existing } = result;
+          if (grant.ownerAccountId !== preview.ownerAccountId || grant.botId !== preview.card.botId || grant.guestAccountId !== credentials.accountId) throw shareUnavailable();
+          pin = { grantId: grant.grantId, home: preview.home };
+          verifySharePreview(result.preview, link);
+          event = { type: "share.redeemed", requestId, grant, existing, botId: peerId(grantPeer(grant.grantId), grant.botId) };
+        } finally {
+          relay.finishShareRedeem(pin?.grantId, pin?.home);
+        }
+        break;
+      }
+      case "share.revoke": {
+        const { grant } = await request<{ grant: ShareGrant }>("revoke", { grantId: cmd.grantId });
+        if (credentials !== this.credentials) throw shareUnavailable();
+        this.removeShare(grant, requestId);
+        break;
+      }
+      case "share.list": {
+        const { owned, received } = await request<{ owned: ShareGrant[]; received: ShareGrant[] }>("list");
+        const filtered = cmd.botId ? owned.filter(g => g.botId === cmd.botId && this.ownedShares.get(g.grantId)?.homeHostId === this.hostId) : owned;
+        event = { type: "share.listed", requestId, owned: filtered, received: cmd.botId ? [] : received };
+        break;
+      }
+    }
+    if (credentials !== this.credentials) throw shareUnavailable();
+    const seq = this.nextEmitSeq(this.lastLocalSeq);
+    if (event) this.bridge.emitRaw({ ...event, seq });
+    this.bridge.emitRaw({ type: "ack", requestId, seq });
   }
 
   private failPendingRpcForDisconnected(message: string): void {
@@ -977,6 +1294,7 @@ export class MultiHostManager {
     | { location: "multihost" }
     | { location: "remote"; targetHostId: string; expectedEpoch?: number }
   > {
+    if (isShareCommand(cmd)) return { location: "multihost" };
     if (
       cmd.type === "preview.resolve" || cmd.type === "preview.release" || cmd.type === "panel.query" ||
       cmd.type === "account.login" ||
@@ -992,6 +1310,10 @@ export class MultiHostManager {
       return { location: "multihost" };
     }
     if (cmd.type === "message.image" || cmd.type === "message.open-file" || cmd.type === "message.reveal-file") {
+      for (const peer of this.receivedShares.keys()) if (cmd.messageId.startsWith(peerId(peer, ""))) {
+        return { location: "remote", targetHostId: peer };
+      }
+      if (cmd.messageId.startsWith("peer/share%3A")) throw shareUnavailable();
       const device = this.directoryDevices.find(d => d.hostId !== this.hostId && !d.revokedAt && cmd.messageId.startsWith(peerId(d.hostId, "")));
       if (device) return { location: "remote", targetHostId: device.hostId };
       const hasLocalMsg = this.bridge.hasLocalMessage
@@ -1002,6 +1324,10 @@ export class MultiHostManager {
       }
     }
     const botId = this.targetBotIdForCommand(cmd);
+    if (cmd.type === "attention.reply" && !botId && cmd.attentionId.startsWith("peer/share%3A")) {
+      for (const peer of this.receivedShares.keys()) if (cmd.attentionId.startsWith(peerId(peer, ""))) throw ownerOnly();
+      throw shareUnavailable();
+    }
     if (!botId) return { location: "local" };
 
     const hasBot = this.bridge.hasLocalBot
@@ -1018,6 +1344,7 @@ export class MultiHostManager {
         ...(remoteOwner.ownerEpoch !== undefined ? { expectedEpoch: remoteOwner.ownerEpoch } : {}),
       };
     }
+    if (botId.startsWith("peer/share%3A")) throw shareUnavailable();
     if (botId.startsWith("peer/")) throw new Error("远端设备不可用，请刷新后重试");
     return { location: "local" };
   }
@@ -1026,6 +1353,7 @@ export class MultiHostManager {
     switch (cmd.type) {
       case "message.send":
       case "message.send-images":
+      case "message.send-files":
         return cmd.botId;
       case "message.history":
         return this.findBotIdForThread(cmd.threadId);
@@ -1112,6 +1440,9 @@ export class MultiHostManager {
   }
 
   private findRemoteHostForBot(botId: string): { hostId: string; ownerEpoch?: number } | undefined {
+    for (const [peer, entry] of this.receivedShares) if (botId === peerId(peer, entry.grant.botId)) {
+      return { hostId: peer, ownerEpoch: entry.home.ownerEpoch };
+    }
     const lease = this.directoryLeases.get(botId);
     if (lease && lease.homeHostId !== this.identity.hostId && this.peerViews.has(lease.homeHostId)) {
       return { hostId: lease.homeHostId, ownerEpoch: lease.ownerEpoch };
@@ -1131,11 +1462,14 @@ export class MultiHostManager {
   }
 
   async handleMultiHostCommand(cmd: HostMessage): Promise<void> {
+    if (isShareCommand(cmd)) return this.handleShareCommand(cmd);
     if (cmd.type === "preview.resolve" || cmd.type === "preview.release") {
       const stamp = () => ({ seq: this.currentSeq(this.lastLocalSeq), requestId: cmd.requestId });
       if (cmd.type === "preview.release") {
         this.filePreviews.release(cmd.readId); this.bridge.emitRaw({ type: "ack", ...stamp() });
       } else {
+        if (cmd.ref.ownerHostId.startsWith("share:") && !this.receivedShares.has(cmd.ref.ownerHostId)) throw shareUnavailable();
+        if (this.receivedShares.has(cmd.ref.ownerHostId) && !sharedPreviewMessageId(cmd.ref.source)) throw ownerOnly();
         const file = await this.filePreviews.resolve(cmd.requestId, cmd.ref,
           (received, total) => this.bridge.emitRaw({ type: "preview.progress", ...stamp(), received, total }),
           message => this.bridge.emitRaw({ type: "preview.invalidated", ...stamp(), message }),
@@ -1146,11 +1480,23 @@ export class MultiHostManager {
     }
     if (cmd.type === "panel.query") {
       const owner = this.findRemoteHostForBot(cmd.botId);
-      if (!owner || !this.isConnected || !this.relay?.getDevice(owner.hostId)?.online) throw new Error("归属电脑离线");
+      if (!owner && cmd.botId.startsWith("peer/share%3A")) throw shareUnavailable();
+      if (!owner || !this.isConnected || !this.relay?.isPeerOnline(owner.hostId)) throw new Error("归属电脑离线");
+      const shared = this.receivedShares.get(owner.hostId);
+      const currentShare = () => {
+        const home = this.receivedShares.get(owner.hostId)?.home;
+        return this.freshShareDirectory && home?.online && home.hostId === shared?.home.hostId && home.ownerEpoch === owner.ownerEpoch;
+      };
+      if (shared) {
+        if (!currentShare()) throw shareUnavailable();
+        if (!this.syncedPeers.has(owner.hostId)) await this.directoryRequests.get(owner.hostId);
+        if (!currentShare()) throw shareUnavailable();
+      }
       if (!this.panelPeers.has(owner.hostId)) throw new Error("请更新归属电脑以查看 Bot 详情");
       const requestId = "panel:" + randomUUID();
       const response = await this.sendRpc(owner.hostId, requestId, { kind: "panel.req", requestId, botId: ownerId(owner.hostId, cmd.botId),
         epoch: owner.ownerEpoch ?? 0, query: cmd.query, previewVersion: 1 }, 13000);
+      if (shared && !currentShare()) throw shareUnavailable();
       if (response.kind !== "panel.res" || !panelResult(response.result)) throw new Error(response.kind === "panel.res" && response.error || "电脑返回了无效的详情");
       this.bridge.emitRaw({ type: "panel.result", requestId: cmd.requestId, seq: this.currentSeq(this.lastLocalSeq), panel: response.result });
       return;
@@ -1161,7 +1507,7 @@ export class MultiHostManager {
         this.markPeerThreadIdle(host);
         this.recentRequests.delete(host);
         this.pendingHistory.delete(host);
-        if (this.isConnected && this.relay?.getDevice(host)?.online) this.relay.sendControlPacket(host, { kind: "thread.unwatch", threadId: ownerId(host, thread) });
+        if (this.isConnected && this.relay?.isPeerOnline(host)) this.relay.sendControlPacket(host, { kind: "thread.unwatch", threadId: ownerId(host, thread) });
       }
       this.bridge.emitRaw({ type: "ack", requestId: cmd.requestId, seq: this.currentSeq(this.lastLocalSeq) });
       return;
@@ -1186,6 +1532,7 @@ export class MultiHostManager {
         return;
       }
       case "account.logout": {
+        this.clearShareSession();
         this.filePreviews.clear();
         if (this.credentials) {
           await coordinatorRequest({
@@ -1358,11 +1705,13 @@ export class MultiHostManager {
   }
 
   async forwardRemoteCommand(cmd: HostMessage, targetHostId: string, expectedEpoch?: number): Promise<void> {
+    const shared = this.receivedShares.get(targetHostId);
+    if (targetHostId.startsWith("share:") && !shared) throw shareUnavailable();
+    if (shared && cmd.type !== "message.image" && !isGuestCommand(cmd)) throw ownerOnly();
     if (!this.relay || !this.relay.controlConnected) {
       throw new Error("当前离线，无法操作远端 Bot");
     }
-    const targetDev = this.relay.getDevice(targetHostId);
-    if (!targetDev || !targetDev.online || targetDev.revokedAt !== undefined) {
+    if (!this.relay.isPeerOnline(targetHostId)) {
       throw new Error("目标主机当前离线，仅可只读查看");
     }
     if (cmd.type === "artifact.open" || cmd.type === "message.open-file" || cmd.type === "message.reveal-file") {
@@ -1401,10 +1750,14 @@ export class MultiHostManager {
       remoteCommand = { ...history, threadId: rawThreadId, limit,
         ...(cmd.beforeMessageId ? { beforeMessageId: ownerId(targetHostId, cmd.beforeMessageId) } : {}),
         ...(knownDigest ? { known: { digest: knownDigest } } : {}) };
-    } else if (cmd.type === "message.send" || cmd.type === "message.send-images") {
+    } else if (isChatSend(cmd)) {
       if (cmd.threadId !== bot.threadId) throw new Error("消息与 Bot 会话不匹配");
       remoteCommand = { ...cmd, botId: rawBotId, threadId: rawThreadId, ...(cmd.replyTo ? { replyTo: ownerId(targetHostId, cmd.replyTo) } : {}) };
-    } else if (cmd.type === "attention.reply") remoteCommand = { ...cmd, attentionId: ownerId(targetHostId, cmd.attentionId) };
+    } else if (cmd.type === "attention.reply") {
+      const attention = this.peerWindows.get(targetHostId)?.get(bot.threadId)?.attentions.find(a => a.id === cmd.attentionId);
+      if (shared && !guestViewerMayAnswer(this.credentials?.accountId, attention)) throw ownerOnly();
+      remoteCommand = { ...cmd, attentionId: ownerId(targetHostId, cmd.attentionId) };
+    }
     else if (cmd.type === "bot.upsert") remoteCommand = { ...cmd, bot: { ...cmd.bot, id: rawBotId } };
     else if (cmd.type === "bot.delete") remoteCommand = { ...cmd, botId: rawBotId };
     else if (cmd.type === "rule.upsert") remoteCommand = { ...cmd, rule: { ...cmd.rule, botId: rawBotId } };
@@ -1420,8 +1773,10 @@ export class MultiHostManager {
     const legacy = this.legacyWindows.get(targetHostId);
     const res = await (async () => {
       try {
-        const reply = legacy ? this.readLegacyWindow(legacy, remoteCommand, reqId) : await this.sendRpc(targetHostId, reqId, packet, REMOTE_RPC_TIMEOUT_MS);
-        if (reply.kind !== "command.res" || !reply.ok) throw new Error(reply.kind === "command.res" ? reply.error ?? "远端执行失败" : "远端返回了无效的控制响应");
+        const reply = legacy ? this.readLegacyWindow(legacy, remoteCommand, reqId) : await this.sendRpc(targetHostId, reqId, packet,
+          isAttachmentSend(remoteCommand.type) ? 75_000 : REMOTE_RPC_TIMEOUT_MS);
+        if (reply.kind !== "command.res") throw new Error("远端返回了无效的控制响应");
+        if (!reply.ok) throw reply.code ? new CoordinatorHttpError(403, reply.code, reply.error ?? "远端执行失败") : new Error(reply.error ?? "远端执行失败");
         return reply;
       } catch (e) {
         if (this.pendingHistory.get(targetHostId)?.requestId === cmd.requestId) {
@@ -1434,6 +1789,7 @@ export class MultiHostManager {
     const localSeq = this.bridge.readLocalSeq
       ? await this.bridge.readLocalSeq()
       : (await this.bridge.readLocalState()).seq;
+    if (shared && this.receivedShares.get(targetHostId)?.home.ownerEpoch !== shared.home.ownerEpoch) throw shareUnavailable();
     const emitSeq = this.nextEmitSeq(localSeq);
     if (cmd.type === "message.history") {
       const event = res.event;
@@ -1451,6 +1807,7 @@ export class MultiHostManager {
         }
         const messages = unchanged ? [] : event.messages.slice(-REMOTE_HISTORY_PAGE_SIZE).map(m => peerMessage(targetHostId, bot, m));
         const attentions = unchanged ? [] : (event.attentions ?? []).map(a => peerAttention(targetHostId, bot, a));
+        const attentionPlaceholders = unchanged ? [] : (event.attentionPlaceholders ?? []).map(a => ({ ...a, id: peerId(targetHostId, a.id) }));
         const hasMore = unchanged ? Boolean(cached?.threadHistory?.[bot.threadId]?.hasMore) : event.hasMore || event.messages.length > messages.length;
         const first = messages[0]?.id;
         if (latest) {
@@ -1465,6 +1822,7 @@ export class MultiHostManager {
               ? window.attentions.filter(a => !olderIds.has(a.id) && a.state !== "open" && a.createdAt < (messages[0]?.createdAt ?? 0)) : [];
             window.messages = messages;
             window.attentions = mergePeerAttentions(retained, attentions);
+            window.attentionPlaceholders = mergePlaceholders(window.attentionPlaceholders, attentionPlaceholders);
             window.threadHistory = { [bot.threadId]: { hasMore, archivedCount: Number(hasMore), ...(first ? { oldestMessageId: first } : {}) } };
             if (event.mode === "window" && isSyncDigest(event.windowDigest) && remoteCommand.type === "message.history") {
               window.proof = { limit: remoteCommand.limit!, digest: event.windowDigest };
@@ -1474,14 +1832,16 @@ export class MultiHostManager {
           for (const d of newer) this.applyPeerDelta(targetHostId, view, window, d.event, d.seq, false);
           this.lastPeerDelta.set(targetHostId, Math.max(res.seq, this.lastPeerDelta.get(targetHostId) ?? -1));
           if (!unchanged || runChanged || newer.length) this.emitMergedSnapshotNow();
-        } else if (attentions.length) {
+        } else if (attentions.length || attentionPlaceholders.length) {
           const window = this.touchPeerWindow(targetHostId, bot);
           window.attentions = mergePeerAttentions(window.attentions, attentions);
+          window.attentionPlaceholders = mergePlaceholders(window.attentionPlaceholders, attentionPlaceholders);
           this.emitMergedSnapshotNow();
         }
         // The UI consumes an empty completion for an unchanged recent read; no messages are projected or retransmitted.
         this.bridge.emitRaw({ type: "message.history.loaded", seq: emitSeq, requestId: cmd.requestId, threadId: bot.threadId,
-          messages, hasMore, ...(first ? { nextCursor: first } : {}), ...(attentions.length ? { attentions } : {}) });
+          messages, hasMore, ...(first ? { nextCursor: first } : {}), ...(attentions.length ? { attentions } : {}),
+          ...(attentionPlaceholders.length ? { attentionPlaceholders } : {}) });
       } catch (error) {
         if (this.pendingHistory.get(targetHostId)?.requestId === cmd.requestId) {
           this.pendingHistory.delete(targetHostId);
@@ -1572,6 +1932,7 @@ export class MultiHostManager {
     cmd: Extract<HostMessage, { type: "message.image" }>,
     targetHostId: string,
   ): Promise<void> {
+    const shared = this.receivedShares.get(targetHostId);
     if (!this.relay) throw new Error("未连接到协调服务");
     await this.relay.ensureBulkConnected();
     const streamId = `img:${randomUUID()}`;
@@ -1605,9 +1966,10 @@ export class MultiHostManager {
     const localSeq = this.bridge.readLocalSeq
       ? await this.bridge.readLocalSeq()
       : (await this.bridge.readLocalState()).seq;
+    if (shared && this.receivedShares.get(targetHostId)?.home.ownerEpoch !== shared.home.ownerEpoch) throw shareUnavailable();
     const seq = this.nextEmitSeq(localSeq);
     let imagePayload: string;
-    if (cmd.delivery === "file") {
+    if (cmd.delivery === "file" && !shared) {
       if (!/^[a-f0-9]{64}$/.test(cmd.imageId)) throw new Error("远端图片标识无效");
       const ext = imageData.mimeType === "image/png" ? "png" : imageData.mimeType === "image/webp" ? "webp" : "jpg";
       const filePath = join(this.bridge.dataDir, "cache", "remote-images", `${cmd.imageId}.${ext}`);
@@ -1649,9 +2011,93 @@ export class MultiHostManager {
     });
   }
 
+  async transferDispatchFiles(environmentId: string, botId: string, files: readonly ChatFile[], read: (file: ChatFile) => ChatFileUpload) {
+    const session = this.credentials, relay = this.relay;
+    const peers = this.directoryDevices.filter(device => device.hostId !== this.hostId && this.authorizedSyncPeer(device.hostId, session));
+    const targets = (await Promise.all(peers.map(async peer => {
+      const requestId = randomUUID();
+      const result = await this.sendRpc(peer.hostId, requestId, { kind: "dispatch.files.locate", requestId }, 5000).catch(() => undefined);
+      return result?.kind === "dispatch.files.res" && result.environmentId === environmentId ? peer.hostId : undefined;
+    }))).filter((host): host is string => host !== undefined);
+    const [target] = targets;
+    if (!target || targets.length !== 1 || !this.authorizedSyncPeer(target, session) || relay !== this.relay)
+      throw new Error("找不到与远端执行器对应的唯一在线 DeepBot 电脑，请确认两台电脑登录同一账号，且目标电脑已连接本机 T3 Code");
+    const paths: string[] = [];
+    for (const file of files) {
+      if (relay !== this.relay || !this.authorizedSyncPeer(target, session)) throw new Error("远端附件连接已变化，请重试派工");
+      const requestId = randomUUID();
+      const result = await this.sendRpc(target, requestId, {
+        kind: "dispatch.files.put", requestId, environmentId, botId, fileId: file.id, ...read(file),
+      }, 75_000);
+      if (result.kind !== "dispatch.files.res" || typeof result.path !== "string" || !/^(?:\/|[a-z]:[\\/])/i.test(result.path) ||
+        /[\r\n\0]/.test(result.path)) {
+        throw new Error(result.kind === "dispatch.files.res" && result.error || "归属电脑未确认附件保存");
+      }
+      paths.push(result.path);
+    }
+    return paths;
+  }
+
+  private async receiveDispatchFile(peer: string, packet: Extract<ControlPacket, { kind: "dispatch.files.locate" | "dispatch.files.put" }>) {
+    const session = this.credentials, relay = this.relay, { requestId } = packet;
+    const active = () => relay === this.relay && this.isConnected && this.authorizedSyncPeer(peer, session);
+    if (peer === this.hostId || !active() || typeof requestId !== "string" || requestId.length > 256) return;
+    let response: Extract<ControlPacket, { kind: "dispatch.files.res" }>;
+    try {
+      const local = await this.bridge.localExecutorEnvironment?.();
+      if (!active()) return;
+      if (packet.kind === "dispatch.files.locate") {
+        response = { kind: "dispatch.files.res", requestId, ...(local ? { environmentId: local } : {}) };
+      } else {
+        if (!local || local !== packet.environmentId) throw new Error("远端执行器与附件保存电脑不匹配");
+        if (typeof packet.botId !== "string" || !packet.botId || packet.botId.length > 256 ||
+          typeof packet.fileId !== "string" || typeof packet.name !== "string" || typeof packet.data !== "string")
+          throw new Error("远端附件参数无效");
+        // A source Bot's files live in a private workspace, even if this host has a different Bot with the same id.
+        const folderId = sha256Json([session!.accountId, peer, packet.botId]);
+        const workspace = join(this.bridge.dataDir, "bots", `dispatch-${folderId}`, "workspace");
+        const path = saveTransferredChatFile(workspace, packet.fileId, packet);
+        response = { kind: "dispatch.files.res", requestId, path };
+      }
+    } catch (error) {
+      response = { kind: "dispatch.files.res", requestId, error: error instanceof Error ? error.message : "无法保存远端附件" };
+    }
+    if (active()) relay?.sendControlPacket(peer, response, requestId);
+  }
+
   private async handleIncomingControlPacket(fromHostId: string, packet: ControlPacket, _seq: number): Promise<void> {
+    if (fromHostId.startsWith("share:")) {
+      const scope = this.guestPeers.get(fromHostId), entry = scope && this.ownedShares.get(scope.grantId);
+      if (scope && entry) {
+        const relay = this.relay;
+        const principal = guestPrincipal(entry.grant, () => this.freshShareDirectory && this.isConnected && relay === this.relay &&
+          relay?.isPeerOnline(fromHostId) === true &&
+          this.guestPeers.get(fromHostId)?.epoch === scope.epoch);
+        await this.handleGuestPacket(fromHostId, scope.epoch, principal, packet);
+        return;
+      }
+      if (!this.receivedShares.has(fromHostId)) return;
+      if (packet.kind === "share.directory.res") {
+        const pending = this.pendingRpc.get(packet.requestId);
+        if (pending?.targetHostId === fromHostId) {
+          this.applySharedDirectory(fromHostId, packet);
+          clearTimeout(pending.timer);
+          this.pendingRpc.delete(packet.requestId);
+          pending.resolve(packet);
+        } else if (packet.panelVersion === 1 && this.panelPeers.has(fromHostId)) {
+          this.applySharedDirectory(fromHostId, packet);
+        }
+        return;
+      }
+      if (packet.kind !== "command.res" && packet.kind !== "panel.res" && packet.kind !== "event.push" && packet.kind !== "image.meta" && packet.kind !== "image.err" &&
+          !isPreviewReply(packet)) return;
+    }
     if (packet.kind.startsWith("preview.")) {
       if (fromHostId !== this.hostId) this.filePreviews.receive(fromHostId, packet as PreviewPacket);
+      return;
+    }
+    if (packet.kind === "dispatch.files.locate" || packet.kind === "dispatch.files.put") {
+      await this.receiveDispatchFile(fromHostId, packet);
       return;
     }
     if (packet.kind === "directory.unchanged") {
@@ -1676,7 +2122,7 @@ export class MultiHostManager {
     }
     if (
       packet.kind === "snapshot.sync.res" ||
-      packet.kind === "command.res" || packet.kind === "panel.res" ||
+      packet.kind === "command.res" || packet.kind === "panel.res" || packet.kind === "dispatch.files.res" ||
       packet.kind === "migrate.stage.ready" ||
       packet.kind === "migrate.verify.res" ||
       packet.kind === "migrate.commit.res"
@@ -1738,14 +2184,7 @@ export class MultiHostManager {
       const relay = this.relay, session = this.credentials;
       const authorized = () => Boolean(session && this.credentials === session && relay === this.relay && this.isConnected &&
         this.directoryDevices.some(d => d.hostId === fromHostId && d.accountId === session.accountId && d.online && !d.revokedAt));
-      let response: Extract<ControlPacket, { kind: "panel.res" }>;
-      try {
-        const result = await this.panels.read(this.bridge, fromHostId, this.hostId, this.identity.label, packet.botId, packet.epoch, packet.query, authorized, packet.previewVersion === 1);
-        response = { kind: "panel.res", requestId: packet.requestId, result };
-      } catch (error) {
-        response = { kind: "panel.res", requestId: packet.requestId, error: error instanceof Error ? error.message : "读取失败" };
-      }
-      if (authorized()) relay?.sendControlPacket(fromHostId, response, packet.requestId);
+      await this.respondToPanel(fromHostId, packet, authorized);
       return;
     }
     if (packet.kind === "thread.unwatch") {
@@ -1794,37 +2233,12 @@ export class MultiHostManager {
     }
 
     if (packet.kind === "event.push") {
-      if (packet.fromHostId === fromHostId) this.applyRemoteDeltaEvent(fromHostId, packet);
+      if (packet.fromHostId === (this.receivedShares.get(fromHostId)?.home.hostId ?? fromHostId)) this.applyRemoteDeltaEvent(fromHostId, packet);
       return;
     }
 
     if (packet.kind === "image.req") {
-      try {
-        const img = await this.bridge.readLocalMessageImage(packet.messageId, packet.imageId);
-        this.relay?.sendControlPacket(fromHostId, {
-          kind: "image.meta",
-          requestId: packet.requestId,
-          streamId: packet.streamId,
-          mimeType: img.mimeType,
-          totalBytes: img.bytes.length,
-          sha256: img.sha256,
-        });
-        await this.relay?.sendBulkBuffer({
-          toHostId: fromHostId,
-          streamId: packet.streamId,
-          channel: "image",
-          assetKind: "image",
-          assetName: packet.imageId,
-          data: img.bytes,
-        });
-      } catch (error) {
-        this.relay?.sendControlPacket(fromHostId, {
-          kind: "image.err",
-          requestId: packet.requestId,
-          streamId: packet.streamId,
-          message: error instanceof Error ? error.message : String(error),
-        });
-      }
+      await this.servePeerImage(fromHostId, packet);
       return;
     }
 
@@ -1856,6 +2270,120 @@ export class MultiHostManager {
     if (packet.kind === "migrate.abort.notice") {
       this.handleTargetAbortNotice(packet);
     }
+  }
+
+  private async respondToPanel(peer: string, packet: Extract<ControlPacket, { kind: "panel.req" }>, active: () => boolean,
+    guest?: { principal: GuestPrincipal; epoch: number }) {
+    const relay = this.relay, { requestId, botId, epoch, query } = packet;
+    let response: Extract<ControlPacket, { kind: "panel.res" }>;
+    try {
+      if (guest && (botId !== guest.principal.botId || epoch !== guest.epoch)) throw ownerOnly();
+      const access = guest ? { kind: "guest" as const, active,
+        assertOwner: (bot: Bot) => this.assertLocalTarget(bot, guest.epoch, `dm:${guest.principal.botId}`) }
+        : { kind: "account" as const, active, fileRefs: packet.previewVersion === 1 };
+      const result = await this.panels.read(this.bridge, peer, this.hostId, this.identity.label, botId, epoch, query, access);
+      response = { kind: "panel.res", requestId, result };
+    } catch (error) {
+      response = { kind: "panel.res", requestId, error: error instanceof Error ? error.message : "读取失败" };
+    }
+    if (active() && relay === this.relay) relay?.sendControlPacket(peer, response, requestId);
+  }
+
+  private async servePeerImage(peer: string, packet: Extract<ControlPacket, { kind: "image.req" }>, guest?: GuestPrincipal): Promise<void> {
+    const relay = this.relay;
+    const active = () => relay === this.relay && (!guest || guest.active());
+    const { requestId, streamId, imageId, messageId } = packet;
+    try {
+      const { mimeType, bytes, sha256 } = await this.bridge.readLocalMessageImage(messageId, imageId, guest);
+      if (!active()) return;
+      relay?.sendControlPacket(peer, { kind: "image.meta", requestId, streamId, mimeType, totalBytes: bytes.length, sha256 });
+      await relay?.sendBulkBuffer({ toHostId: peer, streamId, channel: "image", assetKind: "image", assetName: imageId, data: bytes });
+    } catch (error) {
+      if (active()) relay?.sendControlPacket(peer, { kind: "image.err", requestId, streamId, message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  private async handleGuestPacket(peer: string, epoch: number, principal: GuestPrincipal, packet: ControlPacket): Promise<void> {
+    const relay = this.relay;
+    const send = (response: ControlPacket, requestId?: string) => {
+      if (principal.active() && relay === this.relay) relay?.sendControlPacket(peer, response, requestId);
+    };
+    if (!principal.active()) return;
+    switch (packet.kind) {
+      case "directory.sync.req": {
+        const { snapshot, seq } = await this.bridge.readLocalState();
+        if (!principal.active() || relay !== this.relay) return;
+        const bot = this.sharedDirectoryBot(snapshot, principal.botId, epoch);
+        if (bot) {
+          send({ kind: "share.directory.res", requestId: packet.requestId, seq, previewVersion: 1, shareVersion: 1, panelVersion: 1, bot }, packet.requestId);
+          this.directorySignatures.set(peer, JSON.stringify(bot));
+          if (packet.panelVersion === 1) this.panelPeers.add(peer);
+          else this.panelPeers.delete(peer);
+          if (this.prevLocalSnapshot && this.prevLocalSnapshotSeq > seq) this.pushSharedDirectories(principal.botId);
+        }
+        return;
+      }
+      case "panel.req":
+        await this.respondToPanel(peer, packet, principal.active, { principal, epoch });
+        return;
+      case "command.fwd": {
+        const requestId = packet.requestId;
+        try {
+          if (!packet.command || !isGuestCommand(packet.command)) throw ownerOnly();
+          const command = decodeHostMessage(packet.command);
+          if (!isGuestCommand(command)) throw ownerOnly();
+          if (packet.expectedEpoch !== epoch) throw shareUnavailable();
+          await this.handleGuestCommand(peer, epoch, principal, requestId, command);
+        } catch (error) {
+          send({ kind: "command.res", requestId, seq: this.lastLocalSeq, ok: false, error: error instanceof Error ? error.message : String(error),
+            ...(error instanceof CoordinatorHttpError ? { code: error.code } : {}) }, requestId);
+        }
+        return;
+      }
+      case "thread.unwatch":
+        if (this.peerSubscriptions.get(peer) === packet.threadId) {
+          this.peerSubscriptions.delete(peer);
+          this.outboundStreams.delete(peer);
+        }
+        return;
+      case "image.req":
+        await this.servePeerImage(peer, packet, principal);
+        return;
+      case "preview.req":
+      case "preview.ping":
+      case "preview.credit":
+      case "preview.cancel":
+        if (packet.kind === "preview.req" && (!previewRef(packet.ref) || packet.ref.botId !== principal.botId ||
+            packet.ref.ownerEpoch !== epoch || !sharedPreviewMessageId(packet.ref.source))) {
+          send({ kind: "preview.error", requestId: packet.requestId, message: ownerOnly().message });
+          return;
+        }
+        this.filePreviews.receive(peer, packet, { authorized: principal.active,
+          open: (ref, active) => this.bridge.openPreview(ref, active, { guest: principal }) });
+        return;
+      default:
+        if ("requestId" in packet && typeof packet.requestId === "string") {
+          const { requestId } = packet;
+          send({ kind: "command.res", requestId, seq: this.lastLocalSeq, ok: false, code: "SHARE_OWNER_ONLY", error: ownerOnly().message }, requestId);
+        }
+    }
+  }
+
+  private async handleGuestCommand(peer: string, epoch: number, principal: GuestPrincipal, requestId: string, cmd: GuestCommand): Promise<void> {
+    if (cmd.type === "message.history") {
+      assertGuestThread(principal, principal.botId, cmd.threadId);
+      await this.handlePeerHistory(peer, { kind: "command.fwd", requestId, expectedEpoch: epoch, command: cmd }, cmd, principal);
+      return;
+    }
+    if (isChatSend(cmd)) {
+      assertGuestThread(principal, cmd.botId, cmd.threadId);
+      if (cmd.workId !== undefined) throw ownerOnly();
+    }
+    const found = await this.bridge.findLocalBot?.(principal.botId);
+    this.assertLocalTarget(found?.bot, epoch, `dm:${principal.botId}`);
+    if (!principal.active() || !this.bridge.executeGuestCommand) throw shareUnavailable();
+    const result = await this.bridge.executeGuestCommand(cmd, principal);
+    if (principal.active()) this.relay?.sendControlPacket(peer, { kind: "command.res", requestId, seq: result.seq, ok: true }, requestId);
   }
 
   private async handleForwardedCommand(
@@ -1894,7 +2422,7 @@ export class MultiHostManager {
     }
     let bot: Bot | undefined;
     let localSeq: number;
-    if ((cmd.type === "message.send" || cmd.type === "message.send-images") && this.bridge.findLocalBot) {
+    if (isChatSend(cmd) && this.bridge.findLocalBot) {
       const found = await this.bridge.findLocalBot(cmd.botId);
       bot = found.bot;
       localSeq = found.seq;
@@ -1907,7 +2435,7 @@ export class MultiHostManager {
     {
       try {
         this.assertLocalTarget(bot, packet.expectedEpoch,
-          cmd.type === "message.send" || cmd.type === "message.send-images" ? cmd.threadId : undefined);
+          isChatSend(cmd) ? cmd.threadId : undefined);
       } catch (error) {
         this.relay?.sendControlPacket(
           fromHostId,
@@ -1983,13 +2511,13 @@ export class MultiHostManager {
   }
 
   private async handlePeerHistory(fromHostId: string, packet: Extract<ControlPacket, { kind: "command.fwd" }>,
-    cmd: Extract<HostMessage, { type: "message.history" }>) {
+    cmd: Extract<HostMessage, { type: "message.history" }>, guest?: GuestPrincipal) {
     const relay = this.relay, session = this.credentials;
-    const sync = !cmd.beforeMessageId && this.syncViewers.has(fromHostId);
-    if (sync && !this.authorizedSyncPeer(fromHostId, session)) return;
+    const sync = !cmd.beforeMessageId && (guest !== undefined || this.syncViewers.has(fromHostId));
+    if (sync && !(guest ? guest.active() : this.authorizedSyncPeer(fromHostId, session))) return;
     const limit = Math.min(cmd.limit ?? REMOTE_HISTORY_PAGE_SIZE, REMOTE_HISTORY_PAGE_SIZE);
     let seq = this.lastLocalSeq, subscribed = false, owner: Bot | undefined;
-    const current = () => relay === this.relay && (!sync || this.authorizedSyncPeer(fromHostId, session));
+    const current = () => relay === this.relay && (guest ? guest.active() : !sync || this.authorizedSyncPeer(fromHostId, session));
     const authorize = (bot: Bot | undefined, readSeq: number) => {
       if (!current()) throw new Error("连接已变更");
       seq = readSeq;
@@ -2004,7 +2532,7 @@ export class MultiHostManager {
     try {
       let res: ThreadHistoryRead;
       if (this.bridge.readLocalPeerHistory) {
-        res = await this.bridge.readLocalPeerHistory(cmd.threadId, cmd.beforeMessageId, limit, authorize);
+        res = await this.bridge.readLocalPeerHistory(cmd.threadId, cmd.beforeMessageId, limit, authorize, guest);
       } else {
         const local = await this.bridge.readLocalState();
         authorize(local.snapshot.bots.find(b => b.threadId === cmd.threadId), local.seq);
@@ -2013,20 +2541,24 @@ export class MultiHostManager {
       if (!current()) throw new Error("连接已变更");
       // Re-check the in-memory lease gate after the async read before serving its result.
       this.assertLocalTarget(owner, packet.expectedEpoch, cmd.threadId);
+      const projected = guest ? projectShareHistory(guest, res.messages, res.attentions ?? []) : { messages: res.messages, attentions: res.attentions };
+      const placeholders = "attentionPlaceholders" in projected ? projected.attentionPlaceholders : undefined;
       const windowDigest = sync ? historyWindowDigest({ hostId: this.hostId, botId: owner!.id, threadId: cmd.threadId,
-        ownerEpoch: owner!.ownerEpoch ?? 0, messages: res.messages, hasMore: res.hasMore,
-        ...(res.nextCursor ? { nextCursor: res.nextCursor } : {}), ...(res.attentions ? { attentions: res.attentions } : {}),
+        ownerEpoch: owner!.ownerEpoch ?? 0, messages: projected.messages, hasMore: res.hasMore,
+        ...(guest ? { viewer: guest.grantId } : {}), ...(placeholders?.length ? { attentionPlaceholders: placeholders } : {}),
+        ...(res.nextCursor ? { nextCursor: res.nextCursor } : {}), ...(projected.attentions ? { attentions: projected.attentions } : {}),
       }) : undefined;
       const base = { type: "message.history.loaded" as const, requestId: cmd.requestId, threadId: cmd.threadId };
-      const run = { ...res.run, ...(res.runError ? { error: res.runError } : {}) };
+      const run = guest ? { typing: res.run?.typing ?? false } : { ...res.run, ...(res.runError ? { error: res.runError } : {}) };
       relay?.sendControlPacket(fromHostId, {
         kind: "command.res", requestId: packet.requestId, ok: true, seq: res.seq,
         event: windowDigest && cmd.known?.digest === windowDigest ? {
           ...base, mode: "unchanged", windowDigest, ...run,
         } : {
-          ...base, messages: res.messages, hasMore: res.hasMore,
+          ...base, messages: projected.messages, hasMore: res.hasMore,
           ...(res.nextCursor ? { nextCursor: res.nextCursor } : {}),
-          ...(res.attentions?.length ? { attentions: res.attentions } : {}),
+          ...(projected.attentions?.length ? { attentions: projected.attentions } : {}),
+          ...(placeholders?.length ? { attentionPlaceholders: placeholders } : {}),
           ...(windowDigest ? { mode: "window" as const, windowDigest, ...run } : cmd.beforeMessageId ? {} : res.run),
         },
       }, packet.requestId);
@@ -2047,6 +2579,7 @@ export class MultiHostManager {
       case "artifact.preview": return snapshot.works.find(w => w.id === snapshot.artifacts.find(a => a.id === cmd.artifactId)?.workId)?.ownerBotId;
       case "message.send":
       case "message.send-images":
+      case "message.send-files":
         return cmd.botId;
       case "rule.upsert":
         return cmd.rule.botId;
@@ -2890,12 +3423,15 @@ export class MultiHostManager {
   private projectLocalPeerView(snapshot: Snapshot, seq: number): PeerBotView {
     const placements = this.store.readPlacementState().bots;
     const counts = runningCounts(snapshot.works);
+    const completions = doneCounts(snapshot.works);
     const bots = snapshot.bots.filter(b => {
       const p = placements[b.id];
       const status = this.bootGates.get(b.id)?.ownershipStatus ?? b.ownershipStatus;
       return (p?.homeHostId ?? b.homeHostId ?? this.hostId) === this.hostId &&
         (p?.placement ?? b.placement ?? "active") === "active" && (!status || status === "active");
-    }).map(b => ({ ...directoryBot(b), homeHostId: this.hostId, runningWorkCount: counts.get(b.id) ?? 0 }));
+    }).map(b => ({ ...directoryBot(b), homeHostId: this.hostId, runningWorkCount: counts.get(b.id) ?? 0,
+      ...(completions.get(b.id) ?? { doneWorkCount: 0, recentDoneWorkIds: [] }),
+    }));
     const directory = emptyDirectory(this.hostId, this.identity.label, seq, bots);
     // Older clients open their history reader only if this marker exists. A missing cursor requests the tail.
     const hasMessages = new Set(snapshot.messages.map(m => m.threadId));
@@ -2927,8 +3463,15 @@ export class MultiHostManager {
         this.prevLocalSnapshot = { ...this.prevLocalSnapshot, works: previous
           ? this.prevLocalSnapshot.works.map(w => w.id === msg.work.id ? msg.work : w)
           : [...this.prevLocalSnapshot.works, msg.work] };
-        // Directory v2 exposes running counts. A progress-only revision changes no peer-visible field.
-        if (!previous || previous.state !== msg.work.state || (previous.phase === "running") !== (msg.work.phase === "running") || previous.ownerBotId !== msg.work.ownerBotId) void this.pushPeerViewToOnlinePeers();
+        // Publish when running or completed summaries may change, not for progress-only updates.
+        if (!previous || previous.state !== msg.work.state || (previous.phase === "running") !== (msg.work.phase === "running") ||
+            previous.ownerBotId !== msg.work.ownerBotId || isDoneWork(previous) !== isDoneWork(msg.work) ||
+            (isDoneWork(msg.work) && previous.updatedAt !== msg.work.updatedAt)) {
+          this.pushPeerViewToOnlinePeers();
+          this.pushSharedDirectories(previous && previous.ownerBotId !== msg.work.ownerBotId ? undefined : msg.work.ownerBotId);
+          this.broadcastGuestDelta(msg.seq, { type: "thread.delta", threadId: msg.work.threadId, messages: [],
+            typing: Boolean(this.prevLocalSnapshot.typing[msg.work.threadId]) });
+        }
       }
       if (msg.type === "thread.delta") {
         this.broadcastDeltaToPeers(msg.seq, msg);
@@ -2954,6 +3497,7 @@ export class MultiHostManager {
                 b.shape, b.color, b.supervisor, b.hidden, b.pinned, b.pinnedAt, b.lastReplyAt,
               ]),
               running: [...runningCounts(s.works)],
+              done: [...doneCounts(s.works)],
             })
           : "";
       const prevBotSig = botSignature(this.prevLocalSnapshot);
@@ -2964,7 +3508,10 @@ export class MultiHostManager {
       for (const delta of deltas) {
         this.broadcastDeltaToPeers(msg.seq, delta);
       }
-      if (prevBotSig !== nextBotSig) void this.pushPeerViewToOnlinePeers();
+      if (prevBotSig !== nextBotSig) {
+        this.pushPeerViewToOnlinePeers();
+        this.pushSharedDirectories();
+      }
       else if (this.previewPeers.size) void this.pushPeerViewToOnlinePeers(true);
       const merged = this.mergeSnapshot(msg.snapshot);
       this.bridge.emitRaw({
@@ -3013,9 +3560,43 @@ export class MultiHostManager {
     }
   }
 
+  private sharedDirectoryBot(snapshot: Snapshot, botId: string, epoch: number): DirectoryEntry | undefined {
+    const bot = snapshot.bots.find(b => b.id === botId);
+    if (!bot) return;
+    this.assertLocalTarget(bot, epoch, `dm:${botId}`);
+    const { id, threadId, name, color, shape, createdAt, lastReplyAt } = bot;
+    const base = { id, threadId, name, color, shape, ownerEpoch: epoch,
+      ...(createdAt !== undefined ? { createdAt } : {}), ...(lastReplyAt !== undefined ? { lastReplyAt } : {}) };
+    if (bot.hidden) return base;
+    const works = snapshot.works.filter(w => shareWorkBelongsToBot(w, bot));
+    return { ...base, runningWorkCount: runningCounts(works).get(id) ?? 0,
+      ...(doneCounts(works).get(id) ?? { doneWorkCount: 0, recentDoneWorkIds: [] }) };
+  }
+
+  private pushSharedDirectories(botId?: string): void {
+    const relay = this.relay, snapshot = this.prevLocalSnapshot;
+    if (!relay?.controlConnected || !this.freshShareDirectory || this.closing || !snapshot) return;
+    for (const [peer, { grantId, epoch }] of this.guestPeers) {
+      const owner = this.ownedShares.get(grantId)?.grant.botId;
+      if (!owner || botId && owner !== botId || !this.panelPeers.has(peer) || !relay.isPeerOnline(peer)) continue;
+      try {
+        const bot = this.sharedDirectoryBot(snapshot, owner, epoch);
+        if (!bot) continue;
+        const signature = JSON.stringify(bot);
+        if (signature === this.directorySignatures.get(peer)) continue;
+        relay.sendControlPacket(peer, { kind: "share.directory.res", requestId: `share-dir-push:${randomUUID()}`,
+          seq: this.prevLocalSnapshotSeq, previewVersion: 1, shareVersion: 1, panelVersion: 1, bot });
+        this.directorySignatures.set(peer, signature);
+      } catch {
+        // The lease or connection changed while publishing.
+      }
+    }
+  }
+
   private broadcastDeltaToPeers(seq: number, event: EventPayload): void {
     if (!this.relay || !this.relay.controlConnected) return;
     if (event.type !== "thread.delta") return;
+    this.broadcastGuestDelta(seq, event);
     for (const dev of this.directoryDevices) {
       if (dev.hostId !== this.identity.hostId && dev.online && dev.revokedAt === undefined && this.peerSubscriptions.get(dev.hostId) === event.threadId) {
         try {
@@ -3038,7 +3619,39 @@ export class MultiHostManager {
     }
   }
 
+  private broadcastGuestDelta(seq: number, event: ThreadDelta): void {
+    const relay = this.relay, snapshot = this.prevLocalSnapshot;
+    if (!relay?.controlConnected || !snapshot || !this.guestPeers.size) return;
+    const bot = snapshot.bots.find(b => b.threadId === event.threadId);
+    if (!bot) return;
+    const count = runningCounts(snapshot.works).get(bot.id) ?? 0;
+    const selectedCards = new Set([...(event.attentions ?? []).map(a => a.id), ...event.messages.flatMap(m => m.attentionId ? [m.attentionId] : [])]);
+    const attentionById = new Map(snapshot.attentions.filter(a => a.threadId === event.threadId).map(a => [a.id, a]));
+    for (const attention of event.attentions ?? []) attentionById.set(attention.id, attention);
+    for (const [peer, { grantId, epoch }] of this.guestPeers) {
+      const entry = this.ownedShares.get(grantId), stream = this.outboundStreams.get(peer);
+      if (!entry || entry.grant.botId !== bot.id || this.peerSubscriptions.get(peer) !== event.threadId || !stream || !relay.isPeerOnline(peer)) continue;
+      const principal = guestPrincipal(entry.grant, () => this.guestPeers.has(peer) && relay === this.relay && relay.isPeerOnline(peer));
+      try {
+        this.assertLocalTarget(bot, epoch, event.threadId);
+        const projected = projectShareHistory(principal, event.messages, [...attentionById.values()]);
+        const { threadId, typing, lastReplyAt } = event;
+        relay.sendControlPacket(peer, { kind: "event.push", fromHostId: this.hostId, seq,
+          stream: { requestId: stream.requestId, ordinal: ++stream.ordinal, ownerEpoch: epoch },
+          event: { type: "thread.delta", threadId, typing, messages: projected.messages,
+            ...(!this.panelPeers.has(peer) ? { runningWorkCount: count } : {}),
+            attentions: projected.attentions.filter(a => selectedCards.has(a.id)),
+            attentionPlaceholders: projected.attentionPlaceholders.filter(a => selectedCards.has(a.id)),
+            ...(lastReplyAt !== undefined ? { lastReplyAt } : {}) },
+        });
+      } catch {
+        // The authoritative lease or connection changed while publishing.
+      }
+    }
+  }
+
   private isVisiblePeerBot(bot: Bot, hostId: string): boolean {
+    if (bot.share?.role === "guest") return this.receivedShares.get(hostId)?.home.ownerEpoch === bot.ownerEpoch;
     const lease = bot.migratable ? this.directoryLeases.get(ownerId(hostId, bot.id)) : undefined;
     return bot.placement !== "archived_out" && (!lease || lease.homeHostId === hostId);
   }
@@ -3065,7 +3678,9 @@ export class MultiHostManager {
     } else if (seq < (this.lastPeerDelta.get(fromHostId) ?? -1)) return;
     if (seq <= windowSeq) return;
     const attentions = event.attentions?.map(a => peerAttention(fromHostId, bot, a));
-    const delta = { ...event, threadId: bot.threadId, messages: event.messages.filter(m => m.threadId === event.threadId).map(m => peerMessage(fromHostId, bot, m)), ...(attentions?.length ? { attentions } : {}) };
+    const placeholders = event.attentionPlaceholders?.map(a => ({ ...a, id: peerId(fromHostId, a.id) }));
+    const delta = { ...event, threadId: bot.threadId, messages: event.messages.filter(m => m.threadId === event.threadId).map(m => peerMessage(fromHostId, bot, m)),
+      ...(attentions ? { attentions } : {}), ...(placeholders ? { attentionPlaceholders: placeholders } : {}) };
     const pending = this.pendingHistory.get(fromHostId);
     if (pending && pending.requestId === this.recentRequests.get(fromHostId)) {
       pending.deltas.push({ seq, event: delta });
@@ -3094,6 +3709,7 @@ export class MultiHostManager {
     delete window.proof;
     const hadMore = window.threadHistory?.[threadId]?.hasMore;
     applyReplyTime(view, threadId, delta.lastReplyAt);
+    if (delta.runningWorkCount !== undefined) view.bots = view.bots.map(bot => bot.threadId === threadId ? { ...bot, runningWorkCount: delta.runningWorkCount! } : bot);
     applyThreadDeltaToTarget(window, delta);
     const hasMore = Boolean(hadMore || delta.threadHistory?.hasMore || window.messages.length > REMOTE_HISTORY_PAGE_SIZE);
     window.messages = window.messages.slice(-REMOTE_HISTORY_PAGE_SIZE);
@@ -3150,6 +3766,7 @@ export class MultiHostManager {
     const remoteWorks = [...localSnapshot.works];
     const remoteAssignments = [...localSnapshot.assignments];
     const remoteAttentions = [...localSnapshot.attentions];
+    const attentionPlaceholders: ShareAttentionPlaceholder[] = [];
     const remoteArtifacts = [...localSnapshot.artifacts];
     const remoteRules = [...localSnapshot.rules];
     const remoteRoutines = [...localSnapshot.routines];
@@ -3160,7 +3777,9 @@ export class MultiHostManager {
     const threadHistory = { ...localSnapshot.threadHistory };
     const errors = { ...localSnapshot.errors };
 
-    for (const dev of this.directoryDevices) {
+    const visibleDevices: { hostId: string; online: boolean; revokedAt?: number }[] = [...this.directoryDevices,
+      ...[...this.receivedShares].map(([hostId, { home }]) => ({ hostId, online: home.online && this.relay?.isPeerOnline(hostId) === true }))];
+    for (const dev of visibleDevices) {
       if (dev.hostId === this.identity.hostId || dev.revokedAt !== undefined) continue;
       const view = this.peerViews.get(dev.hostId);
       if (!view || view.accountScope !== this.accountScope()) continue;
@@ -3181,6 +3800,7 @@ export class MultiHostManager {
           if (window) {
             for (const m of window.messages) remoteMessages.push(m);
             for (const a of window.attentions) remoteAttentions.push(a);
+            if (window.attentionPlaceholders) attentionPlaceholders.push(...window.attentionPlaceholders);
             if (b.threadId in window.typing) typing[b.threadId] = window.typing[b.threadId]!;
             if (window.chatActivity && b.threadId in window.chatActivity) chatActivity[b.threadId] = window.chatActivity[b.threadId]!;
             if (window.chatTools && b.threadId in window.chatTools) chatTools[b.threadId] = window.chatTools[b.threadId]!;
@@ -3208,6 +3828,7 @@ export class MultiHostManager {
         lastSeenAt: Date.now(),
         self: true,
         botCount: localBots.length,
+        shareVersion: 1,
       },
       ...this.directoryDevices
         .filter((d) => d.hostId !== this.identity.hostId && d.revokedAt === undefined)
@@ -3220,6 +3841,7 @@ export class MultiHostManager {
           lastSeenAt: d.lastSeenAt,
           self: false,
           botCount: this.peerViews.get(d.hostId)?.bots.length ?? 0,
+          ...(d.shareVersion ? { shareVersion: d.shareVersion } : {}),
           ...(this.syncedPeers.has(d.hostId) ? {} : { snapshotPending: true }),
           ...(this.legacyWindows.has(d.hostId) ? { legacyPeer: true } : {}),
         })),
@@ -3249,6 +3871,7 @@ export class MultiHostManager {
       works: remoteWorks,
       assignments: remoteAssignments,
       attentions: remoteAttentions,
+      ...(attentionPlaceholders.length ? { attentionPlaceholders } : {}),
       artifacts: remoteArtifacts,
       rules: remoteRules,
       routines: remoteRoutines,
@@ -3269,6 +3892,7 @@ export class MultiHostManager {
           coordinatorUrl: this.credentials.coordinatorUrl,
           email: this.credentials.email,
           accountId: this.credentials.accountId,
+          shareVersion: 1,
         } : {}),
         connected: this.isConnected,
         ...(this.relay?.reconnecting ? { reconnecting: true } : {}),
@@ -3295,6 +3919,10 @@ export class MultiHostManager {
 
 function basenameSafe(name: string): string {
   return name.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+function isPreviewReply(packet: ControlPacket): boolean {
+  return packet.kind === "preview.meta" || packet.kind === "preview.done" || packet.kind === "preview.lease" || packet.kind === "preview.error";
 }
 
 function safeJoinedPath(root: string, rel: string): string | undefined {
@@ -3345,6 +3973,7 @@ function verifyStagedSession(session: StagingSession): { ok: boolean; error?: st
 type ThreadDeltaTarget = {
   messages: Message[];
   attentions?: Attention[];
+  attentionPlaceholders?: ShareAttentionPlaceholder[];
   typing: Record<string, boolean>;
   chatActivity?: Record<string, Snapshot["chatActivity"] extends Record<string, infer V> | undefined ? V : never>;
   chatTools?: Snapshot["chatTools"];
@@ -3365,6 +3994,12 @@ function mergePeerAttentions(current: readonly Attention[], next: readonly Atten
   for (const a of current) byId.set(a.id, a);
   for (const a of next) byId.set(a.id, a);
   return [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
+}
+
+function mergePlaceholders(current: readonly ShareAttentionPlaceholder[] = [], next: readonly ShareAttentionPlaceholder[]): ShareAttentionPlaceholder[] {
+  const byId = new Map(current.map(card => [card.id, card]));
+  for (const card of next) byId.set(card.id, card);
+  return [...byId.values()];
 }
 
 /** Raises a Bot's reply time from an owner delta. Older or replayed deltas leave it unchanged. */
@@ -3402,6 +4037,7 @@ function applyThreadDeltaToTarget(
   if (event.attentions?.length && target.attentions) {
     target.attentions = mergePeerAttentions(target.attentions, event.attentions);
   }
+  if (event.attentionPlaceholders?.length) target.attentionPlaceholders = mergePlaceholders(target.attentionPlaceholders, event.attentionPlaceholders);
   target.typing = { ...target.typing, [event.threadId]: event.typing };
   if (event.chatActivity) {
     target.chatActivity = { ...target.chatActivity, [event.threadId]: event.chatActivity };

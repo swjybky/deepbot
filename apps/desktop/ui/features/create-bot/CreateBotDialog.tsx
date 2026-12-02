@@ -1,12 +1,21 @@
-import { signal, token, View } from "nsh";
-import { avatarHover, BotAvatar, Button, Group, ListRow, SelectField, Modal, ModalBody, ModalFooter, ModalHeader, Pressable, TextField } from "../../components";
+import { computed, Scroll, signal, token, View, type ViewProps } from "nsh";
+import { avatarHover, BotAvatar, Button, Group, ListRow, SelectField, Modal, ModalBody, ModalFooter, ModalHeader, Pressable, SegmentedTabs, TextField } from "../../components";
 import { runtime } from "../../state/runtime";
 import { createBot } from "../../state/bots";
-import { closeModal, modal } from "../../state/ui";
+import { dismissFeedback } from "../../state/feedback";
+import { closeModal, modal, openBot } from "../../state/ui";
 import { avatarShapes, botColors, type AvatarShapeId } from "../../theme/avatar";
+import { ImportBot } from "./ImportBot";
+
+const tabs = [
+  { value: "create", label: "创建新 Bot", testID: "create-bot-tab-create" },
+  { value: "import", label: "导入 Bot", testID: "create-bot-tab-import" },
+] as const;
 
 /** 创建新 Bot: a name, a shape and a color, previewed as the avatar on top. */
-export function CreateBotDialog() {
+export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
+  const tab = signal<"create" | "import">("create");
+  const open = computed(() => modal() === "createBot");
   const name = signal("");
   const modelConfigId = signal("");
   const selectedModel = () => modelConfigId() || runtime().defaultModelConfigId;
@@ -16,6 +25,7 @@ export function CreateBotDialog() {
 
   const close = () => {
     closeModal();
+    tab.set("create");
     name.set("");
     modelConfigId.set("");
   };
@@ -26,8 +36,14 @@ export function CreateBotDialog() {
   };
 
   return (
-    <Modal open={modal() === "createBot"} onClose={close} width={440} testID="create-bot">
-      <ModalHeader title="创建新 Bot" onClose={close} />
+    <Modal open={open()} onClose={close} width={440} height={706} feedbackWithinCard testID="create-bot">
+      <View class="min-h-0 flex-1" onLayout={props.onLayout}>
+      <ModalHeader tabs={<SegmentedTabs items={tabs} value={tab()} align="start" onChange={value => {
+        dismissFeedback("import-bot");
+        tab.set(value);
+      }} />} onClose={close} />
+      <If when={open() && tab() === "create"}>
+      <Scroll class="min-h-0 flex-1">
       <ModalBody>
         <View class="items-center gap-5">
           <BotAvatar shape={shape()} color={color()} size={120} />
@@ -87,10 +103,16 @@ export function CreateBotDialog() {
         </View>
         <Group><ListRow title="模型配置" trailing={<SelectField accessibilityLabel="新 Bot 模型配置" value={selectedModel()} options={runtime().modelConfigs.map(c => ({ value: c.id, title: c.name + (c.id === runtime().defaultModelConfigId ? "（默认）" : "") }))} onChange={(id) => modelConfigId.set(id)} testID="create-bot-model" />} /></Group>
       </ModalBody>
+      </Scroll>
       <ModalFooter>
         <Button label="取消" onPress={close} />
         <Button variant="primary" label="创建" disabled={!canCreate()} onPress={submit} testID="create-bot-submit" />
       </ModalFooter>
+      </If>
+      <If when={open() && tab() === "import"}>
+        <ImportBot onClose={close} onImported={id => { close(); openBot(id); }} />
+      </If>
+      </View>
     </Modal>
   );
 }
