@@ -51,6 +51,7 @@
 - [我的设置](./settings.md)：通用、智能体、执行器、工具、连接、权限各分区；MCP 保存和账号登录无法在隔离实例里覆盖。
 - [技能管理与加载](./skills.md)：「我的设置 → 技能」导入/管理/删除共享技能，在 Bot 配置独立开关并在对话层按启用状态加载读取。
 - [侧栏](./sidebar.md)：右键菜单重命名、隐藏与恢复、置顶、删除 Bot。
+- [Bot 团队与协作](./team.md)：组建/管理独立团队、侧栏团队模式分组视图、同团队 Bot 双向互发消息协作。
 - [资料库](./library.md)：添加、预览、删除记忆；事项资料的做法。
 - [提问卡片](./attention.md)：Bot 用 `ask` 发问，用户点选项作答，答案回到 Bot。
 
@@ -66,5 +67,6 @@
 | `settings-permissions`、`settings-pages` | settings.md |
 | `skills-manage`、`skills-chat` | skills.md |
 | `sidebar-menu` | sidebar.md |
+| `team-collaboration` | team.md |
 | `library-memory` | library.md |
 | `attention-ask` | attention.md |

@@ -1,0 +1,169 @@
+{
+  "feature": "team",
+  "description": "Bot 团队管理（右键组建团队）、侧栏团队模式分组视图与切回、以及同团队 Bot 双向互发消息协作",
+  "order": 42,
+  "steps": [
+    {
+      "press": "id:sidebar-create"
+    },
+    {
+      "wait": "id:create-bot-name"
+    },
+    {
+      "type": [
+        "id:create-bot-name",
+        "甲{{token}}"
+      ]
+    },
+    {
+      "press": "id:create-bot-submit"
+    },
+    {
+      "gone": "id:create-bot-name"
+    },
+    {
+      "wait": "id:sidebar-column >> text:甲{{token}}"
+    },
+    {
+      "press": "id:sidebar-create"
+    },
+    {
+      "wait": "id:create-bot-name"
+    },
+    {
+      "type": [
+        "id:create-bot-name",
+        "乙{{token}}"
+      ]
+    },
+    {
+      "press": "id:create-bot-submit"
+    },
+    {
+      "gone": "id:create-bot-name"
+    },
+    {
+      "wait": "id:sidebar-column >> text:乙{{token}}"
+    },
+    {
+      "rightClick": "id:sidebar-column >> text:甲{{token}}"
+    },
+    {
+      "chooseMenuItem": "组建/管理团队"
+    },
+    {
+      "wait": "id:team-dialog"
+    },
+    {
+      "wait": "id:team-dialog >> text:已选 1 个 Bot"
+    },
+    {
+      "type": [
+        "id:team-name-input",
+        "研发组{{token}}"
+      ]
+    },
+    {
+      "press": "id:team-dialog >> text:乙{{token}}"
+    },
+    {
+      "wait": "id:team-dialog >> text:已选 2 个 Bot"
+    },
+    {
+      "screenshot": "team-create-dialog"
+    },
+    {
+      "press": "id:team-save"
+    },
+    {
+      "gone": "id:team-dialog"
+    },
+    {
+      "press": "id:sidebar-team-mode"
+    },
+    {
+      "wait": "id:sidebar-team-zone"
+    },
+    {
+      "wait": "id:sidebar-team-zone >> text:研发组{{token}}"
+    },
+    {
+      "wait": "id:team-ungrouped-group >> text:小菜"
+    },
+    {
+      "screenshot": "sidebar-team-mode"
+    },
+    {
+      "press": "id:sidebar-team-zone >> text:甲{{token}}"
+    },
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL bot_message {\"targetBotId\":\"$BOT_ID(乙{{token}})\",\"text\":\"来自甲的协作请求 {{token}}\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "waitText": "VERIFY_DONE bot_message"
+    },
+    {
+      "press": "id:sidebar-team-zone >> text:乙{{token}}"
+    },
+    {
+      "waitText": "甲{{token}} · 研发组{{token}}"
+    },
+    {
+      "waitText": "来自甲的协作请求 {{token}}"
+    },
+    {
+      "waitText": "VERIFY_REPLY 来自甲的协作请求 {{token}}"
+    },
+    {
+      "screenshot": "team-collab-b-received"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL bot_message {\"targetBotId\":\"$BOT_ID(甲{{token}})\",\"text\":\"来自乙的回传结果 {{token}}\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "waitText": "VERIFY_DONE bot_message"
+    },
+    {
+      "press": "id:sidebar-team-zone >> text:甲{{token}}"
+    },
+    {
+      "waitText": "乙{{token}} · 研发组{{token}}"
+    },
+    {
+      "waitText": "来自乙的回传结果 {{token}}"
+    },
+    {
+      "waitText": "VERIFY_REPLY 来自乙的回传结果 {{token}}"
+    },
+    {
+      "screenshot": "team-collab-a-received"
+    },
+    {
+      "press": "id:sidebar-team-mode"
+    },
+    {
+      "wait": "id:sidebar-pinned-zone"
+    },
+    {
+      "wait": "id:sidebar-list-zone"
+    },
+    {
+      "screenshot": "sidebar-back-to-list"
+    }
+  ]
+}
