@@ -120,12 +120,20 @@ async function item(bridge: PanelSource, s: Snapshot, b: Bot, q: PanelQuery, acc
   if (q.topic === "configuration") {
     const members = b.memberBotIds ?? [];
     const modelName = s.modelConfigs.find(m => m.id === b.modelConfigId)?.name;
+    const enabledSkillRows = !guest && b.skillIds?.length
+      ? b.skillIds.map(id => {
+          const found = s.skills?.find(skill => skill.id === id);
+          if (!found) return `${id}（已缺失）`;
+          return found.health === "ready" ? found.name : `${found.name}（${found.reason ?? "不可用"}）`;
+        })
+      : [];
     sections = [
       ...(!guest && b.supervisor ? [group("主管", s.bots.filter(m => members.includes(m.id)).map(m => m.name))] : []),
       group("名字", [textFor(b.name)]), group("人设与工作要求", b.instructions ? [(guest ? sharedText : publicText)(b.instructions)] : []),
       group("模型配置", [textFor(modelName ?? "未设置")]),
       group("事项并发上限", [String(b.maxConcurrent ?? DEFAULT_BOT_MAX_CONCURRENT)]),
       group("规矩", s.rules.filter(r => r.botId === b.id).map(r => textFor(r.name))),
+      ...(enabledSkillRows.length ? [group("已启用技能", enabledSkillRows)] : []),
       ...(!guest && s.settings.permissions.files ? [group("文件夹", [b.workspace, s.sharedFolder, ...b.folders].filter(Boolean))] : []),
     ];
   } else if (q.topic === "work") {

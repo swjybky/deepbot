@@ -1373,6 +1373,7 @@ export class MultiHostManager {
       case "bot.upsert":
         return cmd.bot.id;
       case "bot.delete":
+      case "bot.skill.set":
         return cmd.botId;
       case "rule.upsert":
         return cmd.rule.botId;
@@ -1763,7 +1764,7 @@ export class MultiHostManager {
       remoteCommand = { ...cmd, attentionId: ownerId(targetHostId, cmd.attentionId) };
     }
     else if (cmd.type === "bot.upsert") remoteCommand = { ...cmd, bot: { ...cmd.bot, id: rawBotId } };
-    else if (cmd.type === "bot.delete") remoteCommand = { ...cmd, botId: rawBotId };
+    else if (cmd.type === "bot.delete" || cmd.type === "bot.skill.set") remoteCommand = { ...cmd, botId: rawBotId };
     else if (cmd.type === "rule.upsert") remoteCommand = { ...cmd, rule: { ...cmd.rule, botId: rawBotId } };
     else if (cmd.type === "routine.upsert") remoteCommand = { ...cmd, routine: { ...cmd.routine, botId: rawBotId } };
     else if (cmd.type === "memory.upsert") remoteCommand = { ...cmd, memory: { ...cmd.memory, botId: rawBotId } };
@@ -2609,6 +2610,7 @@ export class MultiHostManager {
       case "bot.upsert":
         return cmd.bot.id;
       case "bot.delete":
+      case "bot.skill.set":
         return cmd.botId;
       default:
         return undefined;

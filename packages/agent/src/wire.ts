@@ -1,10 +1,10 @@
 import type {
   AccountPersonId, AccountState, Action, AgentMessage, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
   EventPayload, ExecutorSettings, FilePreview, HostInfo, HostMessage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
-  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, Settings, ShareGrant, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
+  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, Settings, ShareGrant, SkillEntry, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
 import {
-  PANEL_TOPICS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT,
+  PANEL_TOPICS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS,
 } from "./protocol.ts";
 import { arrayOf, boolean, hasKey, isRecord, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
 
@@ -54,6 +54,12 @@ const localAgentStatus: Guard<LocalAgentStatus> = shape(
   { id: localAgentId, name: string, command: string, description: string, supported: boolean, installed: boolean, models: strings },
   { commandPath: string, reason: string },
 );
+const skillHealth = oneOf(...SKILL_HEALTHS);
+const skillConflictStrategy = oneOf(...SKILL_CONFLICT_STRATEGIES);
+const skillEntry: Guard<SkillEntry> = shape(
+  { id: string, name: string, description: string, health: skillHealth, fileCount: number, totalBytes: number, updatedAt: number },
+  { reason: string },
+);
 const executor: Guard<ExecutorSettings> = shape({
   thinkingLevel,
   contextWindow: number, images: boolean, projectInstructions: boolean,
@@ -61,7 +67,8 @@ const executor: Guard<ExecutorSettings> = shape({
 const settingFields = {
   permissions, executor, connectedFolders: strings, debounceMs: number, foregroundMaxTurns: number, maxConcurrent: number,
 };
-const settings: Guard<Settings> = shape(settingFields);
+const settingExtras = { defaultSkillIds: strings };
+const settings: Guard<Settings> = shape(settingFields, settingExtras);
 const modelFields = { name: string, provider: string, model: string, api: string, baseUrl: string, apiKeyEnv: string, useCodexAuth: boolean };
 const modelExtras = { inputMode: oneOf(...MODEL_INPUT_MODES) };
 const modelConfig: Guard<ModelConfig> = shape({ id: string, ...modelFields, hasApiKey: boolean }, modelExtras);
@@ -87,6 +94,7 @@ const botExtras = {
   migratable: boolean, runningWorkCount: number, doneWorkCount, recentDoneWorkIds,
   ownershipStatus: oneOf(...BOT_OWNERSHIP_STATUSES),
   detachedFolders: strings,
+  skillIds: strings,
 };
 const ownerShare = shape({ role: oneOf("owner"), guests: number });
 const guestShare = shape({ role: oneOf("guest"), grantId: string, ownerAccountId: string, ownerName: string, hostLabel: string });
@@ -207,6 +215,8 @@ const snapshot: Guard<Snapshot> = shape({
   settings, connectors: arrayOf(connector), sharedFolder: string, typing: recordOf(boolean), errors: recordOf(string),
 }, {
   localAgents: arrayOf(localAgentStatus),
+  skills: arrayOf(skillEntry),
+  skillsFolder: string,
   chatActivity: recordOf(chatActivity),
   chatTools: recordOf(chatTools),
   threadHistory: recordOf(threadHistorySummary),
@@ -262,6 +272,11 @@ const commandFields = {
     ),
   }),
   "bot.delete": shape({ botId: string }),
+  "skill.refresh": shape({}),
+  "skill.import": shape({ sourcePath: string }, { conflict: skillConflictStrategy, botIds: strings, allowNewBots: boolean }),
+  "skill.delete": shape({ skillId: string }),
+  "skill.access.update": shape({ skillId: string, botIds: strings, allowNewBots: boolean }),
+  "bot.skill.set": shape({ botId: string, skillId: string, enabled: boolean }),
   "agent.refresh": shape({}, { agentId: localAgentId }),
   "agent.test": shape({ agentId: localAgentId }, { model: string }),
   "model.upsert": modelQuery,
@@ -279,7 +294,7 @@ const commandFields = {
   "connector.mcp.save": shape({ name: string, access: shape(mcpAccessFields) }, { connectorId: string, url: string, token: string }),
   "connector.mcp.connect": shape({ connectorId: string, enabled: boolean }),
   "connector.delete": shape({ connectorId: string, kind: oneOf("mcp", "executor") }),
-  "settings.update": shape({ settings: shape({}, settingFields) }),
+  "settings.update": shape({ settings: shape({}, { ...settingFields, ...settingExtras }) }),
   "rule.upsert": shape({ rule }),
   "routine.upsert": shape({ routine }, { updateOnly: boolean }),
   "routine.delete": shape({ botId: string, routineId: string }),

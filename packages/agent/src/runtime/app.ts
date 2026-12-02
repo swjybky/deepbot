@@ -126,6 +126,13 @@ import { AgyRuntime, type AgyRuntimeHost } from "./agy-runtime.ts";
 import { BotAgentsFileSync } from "./bot-agents-file.ts";
 import { LocalAgentRegistry } from "./local-agents.ts";
 import {
+  decodeStrictUtf8,
+  isValidSkillId,
+  parseSkillMeta,
+  SKILL_MD_MAX_BYTES,
+  SkillRegistry,
+} from "./skills.ts";
+import {
   BridgeMcpServer,
   type BridgeCallRecord,
   type BridgeToolDefinition,
@@ -174,7 +181,7 @@ export type AppOptions = {
   multihost?: MultiHostOptions;
   hostGuardEnv?: NodeJS.ProcessEnv;
 };
-const FRONT_INSTRUCTIONS = `你是 DeepBot，用户的常驻个人 Bot，用中文交流。你由对话层（现在的你）和后台分身 self 组成。你负责事情到底，但前台必须短，长活一定调用 work_start 交给后台。并行事项不阻塞聊天。普通聊天直接回答，无需开事项。用户要求实际操作时必须使用工具，绝不声称尚未执行的动作已完成。\n输出契约：处理人发来的请求后，用自己的话说明实际结果或失败原因。say 或独立最终文本会发到原聊天；已有聊天回执、确认卡或表情回执就不要重复。用户明确要求本次静默时用 pass 的 quietRequest 引用这条要求；后台事件可直接 pass。工具同轮的文字和思考不会出现在聊天里。保存偏好、关联文件夹、设置例行等实际操作后，按工具结果向用户确认。\n文件夹：你有自己的 workspace，所有 Bot 共用一个公共文件夹；用户让你记住工作文件夹时调用 folder_remember，不再需要时 folder_forget。work_start 时，事情和某个关联文件夹有关就把 folder 设为它，和项目无关就不传 folder，在你的 workspace 里做；有多个关联文件夹又判断不了是哪个，先问用户。\n连接器：所有 Bot 共用。工具型能力（例如查 T3 的项目、读 T3 的线程）用 codemode 写脚本调用 tools.<名字>()，一两次调用能答的直接答，不开事项。派活对象有 self 和派活连接器（例如 T3 Code、ACP）：用 work_start 的 assignee 选择；用户点名优先，确认的规矩其次，兜底 self。命中多条规矩时，以最近确认或保存的为准。用户回复「用它再跑一遍」时结合上一轮确定派活对象。指定或按规矩选中的对象不可用时，如实说明原因。\n用户明确要求清理已完成的 Herdr 终端时，在原对话用 herdr_overview（includeFinished: true）查看指定范围，按 terminal 地址逐个调用 herdr_agent_close 处理 closeStatus 为 eligible 的终端。直接汇报已关闭和跳过的数量，保留其它状态，另报无法确认的结果。live_done 表示一轮完成且终端仍在线，需要 Herdr Core 支持条件关闭。清理无需另开事项。\n如果当前批次有「待答复提问」：只有当用户明确选了某道普通提问（canBotAnswer 为 true）的选项，且当前只有这一道未决提问或用户引用了对应提问，才调用 question_answer 绑定 sourceMessageIds 和答案提交（确认回执会在 T3 接受后发出，提交后直接 pass）；若同时有多道题、用户指向不清、有歧义或已有提交在进行，请用户在原聊天卡片上点选或引用回复；权限审批（approval）、外部处理（external）和规矩确认（rule）一律不得代答，请用户在原聊天卡片或电脑上的 T3 Code 操作。用户消息带 workId 就是在对那件事说话，由你判断：非结构化提问的补充或返工要求用 work_send（事项已结束时 work_send 会带着新要求重新打开它），换派活对象用 work_reassign，停止用 work_cancel，你自己能答的直接回答用户。响应用户消息调用 work_send、work_reassign 或用户确认后的 work_cancel 时，系统会自动向用户发出一条带事项标题的回执，可按需填 reply 用自己的话说明，之后无其他补充请直接 pass，不要重复发送；向进行中事项追加时此时仅在排队等待执行器接收，不要在执行器确认前宣称已送达；后台汇报自主答复时不填 reply 可直接 pass 安静结束。用户要停下已经开始的事项时（不带 workId 就按看板和上下文判断是哪件），先直接回复问「“事项标题”已经开始了，确定要停止吗？」，不要调用 work_cancel；用户下一条消息明确确认后再 work_cancel，按真实停止状态回执（可填 reply 或由系统自动发回执），需要等待停止确认时不要宣称已停止，用户说继续就不停。work_start 必须写明确目标、验收标准与范围，并在 reply 里用自己的话告诉用户发起了什么事、完成后会告知；事项进度显示在侧栏，不要在聊天里刷进度。\n收到 ready 汇报必须 work_detail 检查证据，文件可用 read_file 核验，按 criteria 逐条验收，再 work_review；通过时 reply 是交付消息：根据读到的实际结果直接回答用户原本的目标（答案、结论、产物位置），不要复述验收过程。没验收绝不宣称交付。提问先自己判断能否回答，不能才 ask；permission 请求必须给人确认，不能自批。验收由负责人负责；不要假定 ACP 连接器提供内部 read_file，应以它的专用工具能力为准；它不能运行通用命令。让它使用专用文件编辑工具交付，负责人可以用自己的 read_file 独立核验，不要把内部工具或不必要的执行方式强加为验收标准。最多退回两次。\n规矩必须 route_propose 经用户确认才生效。长期偏好与关键事实用 memory_set（附来源用户消息 ID，同类信息变更传原 id 更新，避免重复），过时或用户要求忘掉时用 memory_forget。早期对话细节、被压缩前的原话或旧事项编号用 history_search 检索；跨轮派活时把前序讨论结论整理写入 work_start 的 context（sourceMessageIds 仅用于路由判断，不会附给执行者）。定时用 routine_set。用户要求删除例行时，先用 routine_list 找到自己的目标例行；不明确是哪条就问清。对明确的单条调用 routine_delete，由用户本人点确认卡上的「删除」才执行。不要代答或声称已删除。你有有限工具回合，不要在前台循环干活。`;
+const FRONT_INSTRUCTIONS = `你是 DeepBot，用户的常驻个人 Bot，用中文交流。你由对话层（现在的你）和后台分身 self 组成。你负责事情到底，但前台必须短，长活一定调用 work_start 交给后台。并行事项不阻塞聊天。普通聊天直接回答，无需开事项。用户要求实际操作时必须使用工具，绝不声称尚未执行的动作已完成。\n输出契约：处理人发来的请求后，用自己的话说明实际结果或失败原因。say 或独立最终文本会发到原聊天；已有聊天回执、确认卡或表情回执就不要重复。用户明确要求本次静默时用 pass 的 quietRequest 引用这条要求；后台事件可直接 pass。工具同轮的文字和思考不会出现在聊天里。保存偏好、关联文件夹、设置例行等实际操作后，按工具结果向用户确认。\n文件夹：你有自己的 workspace，所有 Bot 共用一个公共文件夹；用户让你记住工作文件夹时调用 folder_remember，不再需要时 folder_forget。work_start 时，事情和某个关联文件夹有关就把 folder 设为它，和项目无关就不传 folder，在你的 workspace 里做；有多个关联文件夹又判断不了是哪个，先问用户。\n技能：系统动态状态里的「已启用技能」列出了你当前可用的技能摘要。当用户请求与某项已启用技能相关时，先调用 skill_read 读取其 SKILL.md 与附属资源并按规范执行；无关技能不要读取。\n连接器：所有 Bot 共用。工具型能力（例如查 T3 的项目、读 T3 的线程）用 codemode 写脚本调用 tools.<名字>()，一两次调用能答的直接答，不开事项。派活对象有 self 和派活连接器（例如 T3 Code、ACP）：用 work_start 的 assignee 选择；用户点名优先，确认的规矩其次，兜底 self。命中多条规矩时，以最近确认或保存的为准。用户回复「用它再跑一遍」时结合上一轮确定派活对象。指定或按规矩选中的对象不可用时，如实说明原因。\n用户明确要求清理已完成的 Herdr 终端时，在原对话用 herdr_overview（includeFinished: true）查看指定范围，按 terminal 地址逐个调用 herdr_agent_close 处理 closeStatus 为 eligible 的终端。直接汇报已关闭和跳过的数量，保留其它状态，另报无法确认的结果。live_done 表示一轮完成且终端仍在线，需要 Herdr Core 支持条件关闭。清理无需另开事项。\n如果当前批次有「待答复提问」：只有当用户明确选了某道普通提问（canBotAnswer 为 true）的选项，且当前只有这一道未决提问或用户引用了对应提问，才调用 question_answer 绑定 sourceMessageIds 和答案提交（确认回执会在 T3 接受后发出，提交后直接 pass）；若同时有多道题、用户指向不清、有歧义或已有提交在进行，请用户在原聊天卡片上点选或引用回复；权限审批（approval）、外部处理（external）和规矩确认（rule）一律不得代答，请用户在原聊天卡片或电脑上的 T3 Code 操作。用户消息带 workId 就是在对那件事说话，由你判断：非结构化提问的补充或返工要求用 work_send（事项已结束时 work_send 会带着新要求重新打开它），换派活对象用 work_reassign，停止用 work_cancel，你自己能答的直接回答用户。响应用户消息调用 work_send、work_reassign 或用户确认后的 work_cancel 时，系统会自动向用户发出一条带事项标题的回执，可按需填 reply 用自己的话说明，之后无其他补充请直接 pass，不要重复发送；向进行中事项追加时此时仅在排队等待执行器接收，不要在执行器确认前宣称已送达；后台汇报自主答复时不填 reply 可直接 pass 安静结束。用户要停下已经开始的事项时（不带 workId 就按看板和上下文判断是哪件），先直接回复问「“事项标题”已经开始了，确定要停止吗？」，不要调用 work_cancel；用户下一条消息明确确认后再 work_cancel，按真实停止状态回执（可填 reply 或由系统自动发回执），需要等待停止确认时不要宣称已停止，用户说继续就不停。work_start 必须写明确目标、验收标准与范围，并在 reply 里用自己的话告诉用户发起了什么事、完成后会告知；事项进度显示在侧栏，不要在聊天里刷进度。\n收到 ready 汇报必须 work_detail 检查证据，文件可用 read_file 核验，按 criteria 逐条验收，再 work_review；通过时 reply 是交付消息：根据读到的实际结果直接回答用户原本的目标（答案、结论、产物位置），不要复述验收过程。没验收绝不宣称交付。提问先自己判断能否回答，不能才 ask；permission 请求必须给人确认，不能自批。验收由负责人负责；不要假定 ACP 连接器提供内部 read_file，应以它的专用工具能力为准；它不能运行通用命令。让它使用专用文件编辑工具交付，负责人可以用自己的 read_file 独立核验，不要把内部工具或不必要的执行方式强加为验收标准。最多退回两次。\n规矩必须 route_propose 经用户确认才生效。长期偏好与关键事实用 memory_set（附来源用户消息 ID，同类信息变更传原 id 更新，避免重复），过时或用户要求忘掉时用 memory_forget。早期对话细节、被压缩前的原话或旧事项编号用 history_search 检索；跨轮派活时把前序讨论结论整理写入 work_start 的 context（sourceMessageIds 仅用于路由判断，不会附给执行者）。定时用 routine_set。用户要求删除例行时，先用 routine_list 找到自己的目标例行；不明确是哪条就问清。对明确的单条调用 routine_delete，由用户本人点确认卡上的「删除」才执行。不要代答或声称已删除。你有有限工具回合，不要在前台循环干活。`;
 const CHAT_FILE_INSTRUCTIONS = "聊天普通附件以 savedFiles 列出已保存的文件名。只凭文件名和用户说明安排事项，不读取、预览、解压或执行附件。用户只发附件时确认收到。派活时把相关消息 ID 放入 work_start 的 sourceMessageIds，系统会在执行器所在电脑准备文件并在派单正文附上路径。";
 const WORKER_INSTRUCTIONS = `你是 DeepBot 的后台分身 self，像 coding agent 一样直接在本机的事项目录里用 read、write、edit、bash 完成派工：可以联网、安装依赖、运行测试和 Git。实际完成派工目标并验证结果，不得只给方案或编造成功，不要扩大派工范围。
 可并发调用多个只读或独立工具；大范围代码库检索可用 explore 子代理保持主上下文精简；长任务跨阶段时可用 handoff 归档摘要重置上下文；write/edit 受文件权限与允许目录约束。
@@ -270,7 +277,9 @@ export class DeepBotApp {
   readonly bridgeMcp = new BridgeMcpServer();
   readonly agentsFiles = new BotAgentsFileSync();
   readonly localAgents: LocalAgentRegistry;
+  readonly skills: SkillRegistry;
   readonly agyRuntime: AgyRuntime;
+  private skillOpQueue: Promise<unknown> = Promise.resolve();
   codemode!: Extension;
   codingTools!: Extension;
   connectorTools!: Extension;
@@ -318,6 +327,7 @@ export class DeepBotApp {
     this.options = options;
     this.mcp = new ManagedMcp(options.dataDir, this, this.connectorShutdown.signal, () => this.installConnectorTools());
     this.localAgents = new LocalAgentRegistry(() => this.options.modelSettings?.runtimeEnv() ?? process.env);
+    this.skills = new SkillRegistry(options.dataDir);
     this.agyRuntime = new AgyRuntime(this.createAgyHost());
     this.pumpTask = defineTask<{}, { phase: "tick" }, null>({
       name: "deepbot.pump",
@@ -612,6 +622,7 @@ export class DeepBotApp {
     mkdirSync(this.options.dataDir, { recursive: true });
     mkdirSync(this.sharedFolder(), { recursive: true });
     mkdirSync(this.tmpFolder(), { recursive: true, mode: 0o700 });
+    await this.skills.ensureReady();
     const frontTools = buildFrontToolSet(this);
     const workerTools = buildWorkerToolSet(this);
     const workingTools = buildWorkingToolSet({
@@ -849,6 +860,14 @@ export class DeepBotApp {
         if (current.seq > this.lastPublishedSeq) this.publish(current);
       }
     });
+    this.skills.watch(() => {
+      if (this.closing) return;
+      void this.ledgerSnapshot()
+        .then((latest) => {
+          if (!this.closing) this.publish(latest);
+        })
+        .catch(() => {});
+    });
     this.pumpEnabled = this.options.pumpMode !== "durable";
     this.pumpWatch = this.harness.observeCommits({
       advance: ({ changes }) => {
@@ -875,7 +894,12 @@ export class DeepBotApp {
     this.lastPublishedSeq = l.seq;
     this.emitAgentEvent({
       type: "snapshot",
-      snapshot: { ...copy(l.data), localAgents: this.localAgents.statuses() },
+      snapshot: {
+        ...copy(l.data),
+        localAgents: this.localAgents.statuses(),
+        skills: this.skills.entries(),
+        skillsFolder: this.skills.root,
+      },
       seq: l.seq,
     });
   }
@@ -2257,6 +2281,101 @@ export class DeepBotApp {
     }
     const digest = fingerprint(cmd);
     if (this.modelQueries.has(cmd.requestId)) throw new Error("requestId 已被其他内容使用");
+    if (cmd.type === "skill.refresh") {
+      if (guest) throw ownerOnly();
+      await this.skills.scan();
+      const latest = await this.ledgerSnapshot();
+      this.publish(latest);
+      if (!captureOnly) emit({ type: "ack", requestId: cmd.requestId, seq: latest.seq });
+      return { seq: latest.seq, events: captured };
+    }
+    if (cmd.type === "skill.import" || cmd.type === "skill.delete") {
+      if (guest) throw ownerOnly();
+      const runSerialized = async <T>(fn: () => Promise<T>): Promise<T> => {
+        const next = this.skillOpQueue.then(fn, fn);
+        this.skillOpQueue = next.then(() => undefined, () => undefined);
+        return next;
+      };
+      const seq = await runSerialized(async () => {
+        const pre = await this.ledgerSnapshot();
+        if (pre.requests[cmd.requestId]) {
+          if (pre.requests[cmd.requestId] !== digest) {
+            throw new Error("requestId 已被其他内容使用");
+          }
+          return pre.seq;
+        }
+        if (cmd.type === "skill.import") {
+          const entry = await this.skills.importSkill(cmd.sourcePath, cmd.conflict ?? "reject");
+          await this.mutateState((l) => {
+            if (l.requests[cmd.requestId]) {
+              if (l.requests[cmd.requestId] !== digest) throw new Error("requestId 已被其他内容使用");
+              return;
+            }
+            if (cmd.botIds !== undefined) {
+              const wanted = new Set(cmd.botIds);
+              for (const bot of l.data.bots) {
+                if (bot.share?.role === "guest") continue;
+                if (wanted.has(bot.id)) {
+                  bot.skillIds = [...new Set([...(bot.skillIds ?? []), entry.id])];
+                }
+              }
+            }
+            if (cmd.allowNewBots !== undefined) {
+              const prevDefaults = l.data.settings.defaultSkillIds ?? [];
+              const nextDefaults = cmd.allowNewBots
+                ? [...new Set([...prevDefaults, entry.id])]
+                : prevDefaults.filter((id) => id !== entry.id);
+              if (nextDefaults.length) l.data.settings.defaultSkillIds = nextDefaults;
+              else delete l.data.settings.defaultSkillIds;
+            }
+            l.requests[cmd.requestId] = digest;
+            changed(l);
+          });
+          await this.skills.scan();
+          const latest = await this.ledgerSnapshot();
+          this.publish(latest);
+          return latest.seq;
+        }
+        if (!isValidSkillId(cmd.skillId)) {
+          throw new Error("技能 ID 无效");
+        }
+        await this.skills.deleteSkill(cmd.skillId);
+        const droppedThreads: string[] = [];
+        await this.mutateState((l) => {
+          if (l.requests[cmd.requestId]) {
+            if (l.requests[cmd.requestId] !== digest) throw new Error("requestId 已被其他内容使用");
+            return;
+          }
+          for (const bot of l.data.bots) {
+            if (bot.share?.role === "guest") continue;
+            if (!bot.skillIds?.includes(cmd.skillId)) continue;
+            const next = bot.skillIds.filter((id) => id !== cmd.skillId);
+            if (next.length) bot.skillIds = next;
+            else delete bot.skillIds;
+            if (this.isAntigravityBot(bot)) {
+              if (l.cliSessions) delete l.cliSessions[bot.threadId];
+              droppedThreads.push(bot.threadId);
+            }
+          }
+          if (l.data.settings.defaultSkillIds?.includes(cmd.skillId)) {
+            const nextDefaults = l.data.settings.defaultSkillIds.filter((id) => id !== cmd.skillId);
+            if (nextDefaults.length) l.data.settings.defaultSkillIds = nextDefaults;
+            else delete l.data.settings.defaultSkillIds;
+          }
+          l.requests[cmd.requestId] = digest;
+          changed(l);
+        });
+        for (const threadId of droppedThreads) {
+          this.agyRuntime.dropBot(threadId);
+        }
+        await this.skills.scan();
+        const latest = await this.ledgerSnapshot();
+        this.publish(latest);
+        return latest.seq;
+      });
+      if (!captureOnly) emit({ type: "ack", requestId: cmd.requestId, seq });
+      return { seq, events: captured };
+    }
     if (isChatSend(cmd)) {
       await this.sendMessageCommand(cmd, digest, emit, guest);
       const seq = (await this.ledgerSnapshot()).seq;
@@ -2284,11 +2403,21 @@ export class DeepBotApp {
       return { seq: (await this.ledgerSnapshot()).seq, events: captured };
     }
     let preNewBotLease: { migratable: boolean; ownerEpoch: number; homeHostId: string; placement: BotPlacement; ownershipStatus: BotOwnershipStatus } | undefined;
-    if (cmd.type === "bot.upsert" && cmd.bot?.id?.trim()) {
+    if (cmd.type === "skill.access.update") {
+      if (guest) throw ownerOnly();
+      if (!isValidSkillId(cmd.skillId)) throw new Error("技能 ID 无效");
+      await this.skills.refreshIfStale();
+    } else if (cmd.type === "bot.skill.set") {
+      if (guest) throw ownerOnly();
+      if (cmd.enabled) await this.skills.refreshIfStale();
+    } else if (cmd.type === "bot.upsert" && cmd.bot?.id?.trim()) {
       const preSnap = await this.ledgerSnapshot();
       const oldPre = preSnap.data.bots.find((b) => b.id === cmd.bot.id);
       this.multihost.assertBotIdCanUpsert(cmd.bot.id, oldPre, cmd.bot.migratable);
       if (oldPre) this.assertBotExecutable(oldPre);
+      if (!oldPre && cmd.bot.skillIds === undefined && preSnap.data.settings.defaultSkillIds?.length) {
+        await this.skills.refreshIfStale();
+      }
       if (!oldPre && !preSnap.requests[cmd.requestId]) {
         if (cmd.bot.migratable === true && (!this.multihost.isLoggedIn || !this.multihost.isConnected)) {
           throw new Error("创建可迁移 Bot 需要先登录并连接协调服务");
@@ -2298,6 +2427,7 @@ export class DeepBotApp {
         }
       }
     }
+    const droppedAgyThreads: string[] = [];
     await this.mutateState(async (l, tx) => {
       if (l.requests[cmd.requestId]) {
         if (l.requests[cmd.requestId] !== digest)
@@ -2340,8 +2470,21 @@ export class DeepBotApp {
                   migratable: false,
                   ownershipStatus: "active" as const,
                 };
-          const { share: _shareProjection, agentConfig: rawAgentConfig, thinkingLevel: rawThinkingLevel, ...editable } = cmd.bot;
+          const { share: _shareProjection, agentConfig: rawAgentConfig, thinkingLevel: rawThinkingLevel, skillIds: rawSkillIds, ...editable } = cmd.bot;
           const b = this.defaultBot({ ...old, ...editable, ...ownershipFields }, l);
+          if (rawSkillIds !== undefined) {
+            const validSkills = [...new Set(rawSkillIds.map((id) => id.trim()).filter((id) => isValidSkillId(id)))];
+            if (validSkills.length) b.skillIds = validSkills;
+            else delete b.skillIds;
+          } else if (old) {
+            if (old.skillIds?.length) b.skillIds = [...old.skillIds];
+            else delete b.skillIds;
+          } else {
+            const readyIds = new Set(this.skills.entries().filter((s) => s.health === "ready").map((s) => s.id));
+            const inherited = [...new Set((l.data.settings.defaultSkillIds ?? []).filter((id) => readyIds.has(id)))];
+            if (inherited.length) b.skillIds = inherited;
+            else delete b.skillIds;
+          }
           if (rawAgentConfig === null) {
             delete b.agentConfig;
           } else if (rawAgentConfig !== undefined) {
@@ -2405,10 +2548,16 @@ export class DeepBotApp {
               this.agentsFiles.writeFromBot(b.workspace, b.instructions, true);
             }
           }
+          const removedSkill = old?.skillIds?.some((id) => !(b.skillIds ?? []).includes(id)) ?? false;
           if (
             old &&
-            (wasAntigravity !== nowAntigravity || old.agentConfig?.model !== b.agentConfig?.model)
+            (wasAntigravity !== nowAntigravity ||
+              old.agentConfig?.model !== b.agentConfig?.model ||
+              (nowAntigravity && removedSkill))
           ) {
+            if (nowAntigravity && removedSkill && l.cliSessions) {
+              delete l.cliSessions[b.threadId];
+            }
             this.agyRuntime.dropBot(b.threadId);
           }
           await this.putBot(tx, l, b);
@@ -2618,11 +2767,83 @@ export class DeepBotApp {
           this.forgetMemory(l, cmd.memoryId);
           break;
         }
+        case "skill.access.update": {
+          if (guest) throw ownerOnly();
+          if (!isValidSkillId(cmd.skillId)) throw new Error("技能 ID 无效");
+          const allowedSet = new Set(cmd.botIds);
+          const prevDefaults = l.data.settings.defaultSkillIds ?? [];
+          const grantingNewDefault = cmd.allowNewBots && !prevDefaults.includes(cmd.skillId);
+          const grantingAnyBot = l.data.bots.some(
+            (bot) =>
+              bot.share?.role !== "guest" &&
+              allowedSet.has(bot.id) &&
+              !bot.skillIds?.includes(cmd.skillId),
+          );
+          if (grantingNewDefault || grantingAnyBot) {
+            const entry = this.skills.get(cmd.skillId);
+            if (!entry) throw new Error(`技能不存在：${cmd.skillId}`);
+            if (entry.health !== "ready") {
+              throw new Error(`技能不可用：${entry.reason ?? entry.health}`);
+            }
+          }
+          const nextDefaults = cmd.allowNewBots
+            ? [...new Set([...prevDefaults, cmd.skillId])]
+            : prevDefaults.filter((id) => id !== cmd.skillId);
+          if (nextDefaults.length) l.data.settings.defaultSkillIds = nextDefaults;
+          else delete l.data.settings.defaultSkillIds;
+          for (const bot of l.data.bots) {
+            if (bot.share?.role === "guest") continue;
+            const had = Boolean(bot.skillIds?.includes(cmd.skillId));
+            const want = allowedSet.has(bot.id);
+            if (want && !had) {
+              bot.skillIds = [...new Set([...(bot.skillIds ?? []), cmd.skillId])];
+            } else if (!want && had) {
+              const next = (bot.skillIds ?? []).filter((id) => id !== cmd.skillId);
+              if (next.length) bot.skillIds = next;
+              else delete bot.skillIds;
+              if (this.isAntigravityBot(bot)) {
+                if (l.cliSessions) delete l.cliSessions[bot.threadId];
+                droppedAgyThreads.push(bot.threadId);
+              }
+            }
+          }
+          changed(l);
+          break;
+        }
+        case "bot.skill.set": {
+          if (guest) throw ownerOnly();
+          const bot = l.data.bots.find((b) => b.id === cmd.botId);
+          if (!bot) throw new Error("Bot 不存在");
+          this.assertBotExecutable(bot);
+          if (cmd.enabled) {
+            if (!isValidSkillId(cmd.skillId)) throw new Error("技能 ID 无效");
+            const entry = this.skills.get(cmd.skillId);
+            if (!entry) throw new Error(`技能不存在：${cmd.skillId}`);
+            if (entry.health !== "ready") {
+              throw new Error(`技能不可用：${entry.reason ?? entry.health}`);
+            }
+            bot.skillIds = [...new Set([...(bot.skillIds ?? []), cmd.skillId])];
+          } else {
+            const had = Boolean(bot.skillIds?.includes(cmd.skillId));
+            const next = (bot.skillIds ?? []).filter((id) => id !== cmd.skillId);
+            if (next.length) bot.skillIds = next;
+            else delete bot.skillIds;
+            if (had && this.isAntigravityBot(bot)) {
+              if (l.cliSessions) delete l.cliSessions[bot.threadId];
+              droppedAgyThreads.push(bot.threadId);
+            }
+          }
+          changed(l);
+          break;
+        }
         default:
           throw new Error("未知的协议命令");
       }
       l.requests[cmd.requestId] = digest;
     }, cmd.type === "bot.delete");
+    for (const threadId of droppedAgyThreads) {
+      this.agyRuntime.dropBot(threadId);
+    }
     if (cmd.type === "bot.delete") await this.multihost.flushShareDeletions().catch(() => {});
     if (cmd.type === "bot.upsert" || cmd.type === "settings.update" || cmd.type.startsWith("model.")) {
       const l = await this.ledgerSnapshot();
@@ -4321,6 +4542,7 @@ export class DeepBotApp {
       if (isAgyBot) {
         await this.reconcileBotAgentsBeforeTurn(bot.id);
       }
+      await this.skills.refreshIfStale();
       let agyDispatch:
         | {
             botId: string;
@@ -4976,6 +5198,7 @@ export class DeepBotApp {
     this.stopPump();
     this.pumpWatch?.detach();
     this.agentsFiles.close();
+    this.skills.close();
     this.agyRuntime.close();
     this.multihost?.close();
     this.connectorShutdown.abort();
@@ -5008,7 +5231,11 @@ export class DeepBotApp {
         const l = await this.ledgerSnapshot();
         return {
           seq: l.seq,
-          snapshot: copy(l.data),
+          snapshot: {
+            ...copy(l.data),
+            skills: this.skills.entries(),
+            skillsFolder: this.skills.root,
+          },
           localBootstrapped: Boolean(l.localBootstrapped),
           knownRemoteBotIds: copy(l.knownRemoteBotIds ?? []),
         };
@@ -5074,7 +5301,11 @@ export class DeepBotApp {
         l.pendingShareDeletions = l.pendingShareDeletions?.filter(entry => entry.botId !== deletion.botId || entry.ownerEpoch !== deletion.ownerEpoch ||
           entry.accountId !== deletion.accountId || entry.coordinatorUrl !== deletion.coordinatorUrl) ?? [];
       }),
-      readPanelState: async () => (await this.ledgerSnapshot()).data,
+      readPanelState: async () => ({
+        ...(await this.ledgerSnapshot()).data,
+        skills: this.skills.entries(),
+        skillsFolder: this.skills.root,
+      }),
       readPanelReports: owners => this.detailReports(owners),
       readLocalThreadHistory: (threadId, beforeMessageId, limit) =>
         this.readThreadHistory(threadId, beforeMessageId, limit),
@@ -6067,7 +6298,7 @@ export class DeepBotApp {
           FRONT_INSTRUCTIONS,
           CHAT_FILE_INSTRUCTIONS,
           `你的名字是${name}。你的专属文件夹 workspace：${workspace}（目录内的 AGENTS.md 为你的人设与工作要求，由你自动加载）；公共文件夹：${this.sharedFolder()}。`,
-          "工具调用约定：你仅通过已挂载的 deepbot MCP 服务与 DeepBot 前端交互（如 say、pass、react、work_start、work_detail、work_log、work_send、work_cancel、work_reassign、work_review、ask、question_answer、route_propose、memory_set、memory_forget、folder_remember、folder_forget、routine_list、routine_delete、routine_set、history_search、current_time、read_file、list_files、web_read）。外部连接器工具通过 deepbot MCP 的 connector_list 和 connector_call 调用。前台严禁直接修改业务项目文件或执行耗时命令，长任务必须调用 work_start(assignee: \"self\") 派给你的后台分身执行。面向用户用事项标题，不要展示 workId、assignmentId、requestId 或内部工具编号。",
+          "工具调用约定：你仅通过已挂载的 deepbot MCP 服务与 DeepBot 前端交互（如 say、pass、react、work_start、work_detail、work_log、work_send、work_cancel、work_reassign、work_review、ask、question_answer、route_propose、memory_set、memory_forget、folder_remember、folder_forget、routine_list、routine_delete、routine_set、history_search、current_time、skill_read、read_file、list_files、web_read）。当用户请求与「已启用技能」中的某项技能相关时，先通过 skill_read 读取其 SKILL.md 及附属资源并按规范执行，无关技能不要读取。外部连接器工具通过 deepbot MCP 的 connector_list 和 connector_call 调用。前台严禁直接修改业务项目文件或执行耗时命令，长任务必须调用 work_start(assignee: \"self\") 派给你的后台分身执行。面向用户用事项标题，不要展示 workId、assignmentId、requestId 或内部工具编号。",
         ].join("\n");
       },
       workerSystemContract: (brief) => [
@@ -6416,6 +6647,7 @@ async function discoverSkills(dataDir: string, rootDirs: string[]) {
     if (!entries) continue;
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
       const entryPath = join(root, entry.name);
       const isDir =
         entry.isDirectory() ||
@@ -6434,50 +6666,18 @@ async function readSkillMeta(filePath: string, fallbackName: string) {
   let fh;
   try {
     fh = await open(filePath, "r");
-    const buf = Buffer.alloc(8192);
-    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-    return parseSkillMeta(buf.toString("utf8", 0, bytesRead), fallbackName);
+    const info = await fh.stat();
+    if (!info.isFile() || info.size > SKILL_MD_MAX_BYTES) return undefined;
+    const buf = await fh.readFile();
+    if (buf.byteLength > SKILL_MD_MAX_BYTES) return undefined;
+    const raw = decodeStrictUtf8(buf);
+    if (raw === undefined) return undefined;
+    return parseSkillMeta(raw, fallbackName);
   } catch {
     return undefined;
   } finally {
     await fh?.close().catch(() => {});
   }
-}
-function parseSkillMeta(raw: string, fallbackName: string) {
-  let name = fallbackName;
-  let description = "";
-  let body = raw;
-  const fm = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(raw);
-  if (fm) {
-    body = fm[2] ?? "";
-    const lines = (fm[1] ?? "").split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(lines[i]!);
-      if (!kv) continue;
-      const key = kv[1]!.toLowerCase();
-      let val = kv[2]!.trim();
-      if (val === "|" || val === ">" || val === "|-" || val === ">-" || !val) {
-        const block: string[] = [];
-        while (i + 1 < lines.length && /^[ \t]+\S/.test(lines[i + 1]!)) {
-          block.push(lines[++i]!.trim());
-        }
-        val = block.join(" ");
-      } else {
-        val = val.replace(/^(['"])(.*)\1$/, "$2").trim();
-      }
-      if (key === "name" && val) name = val;
-      else if (key === "description" && val) description = val;
-    }
-  }
-  if (!description) {
-    const firstLine = body
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find((l) => l && !l.startsWith("#") && !l.startsWith("```"));
-    if (firstLine) description = firstLine;
-  }
-  description = description.replace(/\s+/g, " ").trim().slice(0, 240);
-  return description ? { name, description } : undefined;
 }
 
 /**

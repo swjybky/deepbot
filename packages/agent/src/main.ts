@@ -22,6 +22,7 @@ import { errorMessage, isRecord } from "./wire-values.ts";
 import { staleProcessLock } from "./runtime/process-id.ts";
 import { CoordinatorHttpError } from "./multihost/http-client.ts";
 import { PREVIEW_OPEN_IN_SYSTEM, SystemPreviewRequired } from "./preview.ts";
+import { SkillError } from "./runtime/skills.ts";
 
 const dataDir = dataDirectory();
 function emit(event: AgentMessage) {
@@ -129,6 +130,7 @@ async function main() {
           ...(error instanceof CoordinatorHttpError ? { code: error.code,
             ...(Array.isArray(error.details.deviceNames) ? { deviceNames: error.details.deviceNames.filter((name): name is string => typeof name === "string") } : {}) } : {}),
           ...(error instanceof SystemPreviewRequired ? { code: PREVIEW_OPEN_IN_SYSTEM } : {}),
+          ...(error instanceof SkillError ? { code: error.code } : {}),
         });
       }
     };

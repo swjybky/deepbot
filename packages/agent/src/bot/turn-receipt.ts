@@ -22,7 +22,7 @@ export const TURN_ACTIONS: Record<string, string> = {
 export const TURN_LOOKUPS: Record<string, string> = {
   routine_list: "查询例行", work_projects: "查询项目", work_detail: "查看事项",
   work_log: "读取事项日志", history_search: "检索历史", current_time: "查询时间",
-  read_file: "读取文件", list_files: "列出文件", web_read: "读取网页", codemode: "调用连接器", connector_call: "调用连接器",
+  read_file: "读取文件", list_files: "列出文件", web_read: "读取网页", skill_read: "读取技能", codemode: "调用连接器", connector_call: "调用连接器",
 };
 const actions = TURN_ACTIONS;
 const lookups = TURN_LOOKUPS;

@@ -40,6 +40,7 @@ export function emptySnapshot(): Snapshot {
     memories: [],
     settings: defaultSettings(),
     connectors: [],
+    skills: [],
     sharedFolder: "",
     typing: {},
     errors: {},

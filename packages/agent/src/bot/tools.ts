@@ -196,9 +196,20 @@ export async function executeWorkSend(...args: Parameters<typeof workSendResult>
 }
 
 export function renderFrontDynamicState(app: DeepBotApp, l: Readonly<Ledger>, b: Readonly<Bot>): string {
+  const readySkills = new Map(
+    app.skills
+      .entries()
+      .filter((s) => s.health === "ready")
+      .map((s) => [s.id, s]),
+  );
+  const enabledSkills = (b.skillIds ?? [])
+    .map((id) => readySkills.get(id))
+    .filter((s): s is NonNullable<typeof s> => Boolean(s))
+    .map(({ id, name, description }) => ({ id, name, description }));
   return [
     `essential 记忆：${JSON.stringify(l.data.memories.filter((m) => m.botId === b.id))}`,
     `关联文件夹：${JSON.stringify(b.folders)}`,
+    `已启用技能（仅可通过 skill_read 读取完整说明与附属资源）：${JSON.stringify(enabledSkills)}`,
     `派活对象：${JSON.stringify([
       { id: "self", name: "Bot 自己的后台分身", available: true },
       ...l.data.connectors
@@ -880,6 +891,27 @@ export function buildFrontToolSet(app: DeepBotApp) {
             local: new Date().toString(),
             now: Date.now(),
           }),
+      }),
+      defineTool({
+        name: "skill_read",
+        description:
+          "读取当前 Bot 已启用技能的 SKILL.md 完整说明或技能包内的附属文件/目录列表（默认读取 SKILL.md；传 path: \".\" 或子目录路径可列出文件）",
+        parameters: obj({
+          skillId: str({ description: "已启用技能的 ID" }),
+          path: opt(str({ description: "技能目录内的相对路径，默认 SKILL.md；传 . 可列出技能包目录文件" })),
+          startLine: opt(num({ description: "起始行号（从 1 开始），默认 1" })),
+          maxLines: opt(num({ description: "最多读取行数，默认 400，上限 800" })),
+        }),
+        replay: "safe",
+        execute: async (args, api) => {
+          const b = await bot(app, api);
+          if (!b.skillIds?.includes(args.skillId)) {
+            throw new Error("该技能未对当前 Bot 启用或已被移除");
+          }
+          return out(
+            await app.skills.readSkillResource(args.skillId, args.path, args.startLine, args.maxLines),
+          );
+        },
       }),
     ])(defineSharedTool);
   const extension = defineExtension({

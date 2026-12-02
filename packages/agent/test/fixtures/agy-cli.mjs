@@ -356,6 +356,26 @@ async function handleLine(line) {
         answer(msg.id, { stopReason: "end_turn" });
         return;
       }
+      const currentTurn = promptText.split("本批事件：").at(-1) ?? promptText;
+      if (currentTurn.includes("USE_SKILL:") && mcp) {
+        const match = currentTurn.match(/USE_SKILL:([a-zA-Z0-9._-]+)/);
+        const skillId = match?.[1] ?? "";
+        const dynamicBlock = (promptText.split("当前 Bot 状态：").at(-1) ?? "").split("本批事件：")[0] ?? "";
+        const hasInState = dynamicBlock.includes(`"id":"${skillId}"`);
+        let readText = "";
+        let isErr = false;
+        try {
+          const res = await postMcp(mcp, "tools/call", { name: "skill_read", arguments: { skillId } });
+          isErr = Boolean(res?.isError);
+          readText = res?.content?.[0]?.text ?? "";
+        } catch (err) {
+          isErr = true;
+          readText = String(err);
+        }
+        emitText(`AGY_SKILL[sess=${sessionId}|inState=${hasInState}|err=${isErr}|body=${readText}]`);
+        answer(msg.id, { stopReason: "end_turn" });
+        return;
+      }
       if (promptText.includes("START_SELF_WORK") && mcp) {
         emitText("这段工具前的思考文字不应单独发成气泡");
         const outWrite = promptText.includes("OUTSIDE_WRITE");

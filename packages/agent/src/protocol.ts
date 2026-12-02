@@ -51,6 +51,21 @@ export type LocalAgentStatus = {
   reason?: string;
 };
 
+export const SKILL_HEALTHS = ["ready", "missing_skill_md", "invalid", "unreadable"] as const;
+export type SkillHealth = typeof SKILL_HEALTHS[number];
+export const SKILL_CONFLICT_STRATEGIES = ["reject", "overwrite", "rename"] as const;
+export type SkillConflictStrategy = typeof SKILL_CONFLICT_STRATEGIES[number];
+export type SkillEntry = {
+  id: string;
+  name: string;
+  description: string;
+  health: SkillHealth;
+  reason?: string;
+  fileCount: number;
+  totalBytes: number;
+  updatedAt: number;
+};
+
 export type Bot = {
   id: string;
   threadId: string;
@@ -80,6 +95,8 @@ export type Bot = {
   maxConcurrent?: number;
   /** Project folders the Bot remembers; work about one of them runs there. */
   folders: string[];
+  /** Enabled skill IDs from the shared skills directory (SSOT; omitted means []). */
+  skillIds?: string[];
   /** The Bot's own folder under the data root, set by the sidecar; work unrelated to a project runs here. */
   workspace: string;
   /** Authoritative host ID currently owning this Bot. */
@@ -544,6 +561,8 @@ export type Settings = {
   permissions: Permissions;
   executor: ExecutorSettings;
   connectedFolders: string[];
+  /** Skill IDs automatically enabled for newly created Bots. */
+  defaultSkillIds?: string[];
   debounceMs: number;
   foregroundMaxTurns: number;
   /** Legacy global setting retained for protocol compatibility. Dispatch uses the Bot's limit. */
@@ -630,6 +649,10 @@ export type Snapshot = {
   connectors: ConnectorStatus[];
   /** Auto-detected local CLI agents installed on this host (separate from API models). */
   localAgents?: LocalAgentStatus[];
+  /** Shared skills discovered under `<dataDir>/skills`. */
+  skills?: SkillEntry[];
+  /** Shared skills folder path under the data root. */
+  skillsFolder?: string;
   /** Folder every Bot shares, under the data root. */
   sharedFolder: string;
   typing: Record<string, boolean>;
@@ -685,6 +708,11 @@ export type Command =
       };
     }
   | { type: "bot.delete"; botId: string }
+  | { type: "skill.refresh" }
+  | { type: "skill.import"; sourcePath: string; conflict?: SkillConflictStrategy; botIds?: string[]; allowNewBots?: boolean }
+  | { type: "skill.delete"; skillId: string }
+  | { type: "skill.access.update"; skillId: string; botIds: string[]; allowNewBots: boolean }
+  | { type: "bot.skill.set"; botId: string; skillId: string; enabled: boolean }
   | { type: "agent.refresh"; agentId?: LocalAgentId }
   | { type: "agent.test"; agentId: LocalAgentId; model?: string }
   | { type: "model.upsert"; config: ModelDraft; apiKey?: string }

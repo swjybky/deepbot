@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -441,5 +441,114 @@ test("antigravity foreground settles cleanly after work_start receipt without po
     );
   } finally {
     await ctx.cleanup();
+  }
+});
+
+test("antigravity foreground injects enabled skills, reads via Bridge MCP skill_read, denies disabled skills, and drops session on revoke", async () => {
+  const ctx = await openAgyTestApp();
+  const srcRoot = await mkdtemp(join(tmpdir(), "deepbot-agy-skill-src-"));
+  try {
+    const enabledSrc = join(srcRoot, "agy-checklist");
+    const disabledSrc = join(srcRoot, "agy-hidden");
+    mkdirSync(join(enabledSrc, "references"), { recursive: true });
+    writeFileSync(
+      join(enabledSrc, "SKILL.md"),
+      "---\nname: agy-checklist\ndescription: 反重力发布核对清单\n---\nAGY_SKILL_BODY_OK\n",
+      "utf8",
+    );
+    writeFileSync(join(enabledSrc, "references", "extra.md"), "EXTRA_REF\n", "utf8");
+    mkdirSync(disabledSrc, { recursive: true });
+    writeFileSync(
+      join(disabledSrc, "SKILL.md"),
+      "---\nname: agy-hidden\ndescription: 未授权给小菜的技能\n---\nHIDDEN_SECRET\n",
+      "utf8",
+    );
+
+    await ctx.app.command({
+      type: "skill.import",
+      requestId: "agy-imp-1",
+      sourcePath: enabledSrc,
+      botIds: ["xiaocai"],
+    });
+    await ctx.app.command({
+      type: "skill.import",
+      requestId: "agy-imp-2",
+      sourcePath: disabledSrc,
+    });
+
+    // 1. Enabled skill appears in dynamic state and Bridge MCP skill_read succeeds
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "agy-skill-ok",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "USE_SKILL:agy-checklist",
+    });
+    await eventually(
+      async () =>
+        (await ctx.app.ledger()).data.messages.some(
+          m => m.author.kind === "bot" && m.text.includes("AGY_SKILL_BODY_OK"),
+        ),
+      "antigravity foreground reads enabled skill via Bridge MCP",
+    );
+    const okMsg = (await ctx.app.ledger()).data.messages.findLast(m => m.author.kind === "bot")!.text;
+    assert.ok(okMsg.includes("inState=true"), "enabled skill injected into Agy dynamic state");
+    assert.ok(okMsg.includes("err=false"), "skill_read succeeds for enabled skill");
+    assert.ok(okMsg.includes("references/extra.md"), "companion files listed");
+    const firstSession = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId;
+    assert.ok(firstSession, "Agy CLI session persisted");
+
+    // 2. Disabled skill is absent from dynamic state and Bridge MCP skill_read is denied
+    const countBeforeDeny = (await ctx.app.ledger()).data.messages.length;
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "agy-skill-deny",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "USE_SKILL:agy-hidden",
+    });
+    await eventually(
+      async () =>
+        (await ctx.app.ledger()).data.messages.slice(countBeforeDeny).some(
+          m => m.author.kind === "bot" && m.text.includes("AGY_SKILL["),
+        ),
+      "antigravity foreground denies disabled skill",
+    );
+    const denyMsg = (await ctx.app.ledger()).data.messages.findLast(m => m.author.kind === "bot")!.text;
+    assert.ok(denyMsg.includes("inState=false"), "disabled skill omitted from Agy dynamic state");
+    assert.ok(denyMsg.includes("err=true") && denyMsg.includes("未对当前 Bot 启用"), "skill_read rejected");
+
+    // 3. Disabling the skill clears persisted cliSessions and forces a fresh Agy session
+    await ctx.app.command({
+      type: "bot.skill.set",
+      requestId: "agy-skill-revoke",
+      botId: "xiaocai",
+      skillId: "agy-checklist",
+      enabled: false,
+    });
+    assert.equal((await ctx.app.ledger()).cliSessions?.["dm:xiaocai"], undefined, "cliSession cleared on skill disable");
+
+    const countBeforeAfterRevoke = (await ctx.app.ledger()).data.messages.length;
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "agy-skill-after-revoke",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "USE_SKILL:agy-checklist",
+    });
+    await eventually(
+      async () =>
+        (await ctx.app.ledger()).data.messages.slice(countBeforeAfterRevoke).some(
+          m => m.author.kind === "bot" && m.text.includes("AGY_SKILL["),
+        ),
+      "antigravity starts fresh session after skill revoke",
+    );
+    const afterRevokeMsg = (await ctx.app.ledger()).data.messages.findLast(m => m.author.kind === "bot")!.text;
+    const secondSession = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId;
+    assert.ok(secondSession && secondSession !== firstSession, "fresh Agy session created after revoke");
+    assert.ok(afterRevokeMsg.includes("inState=false") && afterRevokeMsg.includes("err=true"));
+  } finally {
+    await ctx.cleanup();
+    await rm(srcRoot, { recursive: true, force: true });
   }
 });
