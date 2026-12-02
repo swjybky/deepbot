@@ -307,6 +307,55 @@ async function handleLine(line) {
         answer(msg.id, { stopReason: "end_turn" });
         return;
       }
+      if (promptText.includes("START_WORK_AND_PASS_QUIET") && mcp) {
+        send({
+          method: "session/update",
+          params: {
+            sessionId,
+            update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "准备开事项" } },
+          },
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        await postMcp(mcp, "tools/call", {
+          name: "work_start",
+          arguments: {
+            reply: "已发起反重力静默收尾事项",
+            title: "反重力静默收尾事项",
+            goal: "HANG_WORKER",
+            criteria: ["完成"],
+            assignee: "self",
+          },
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        // Simulate realistic post-receipt thinking + pass call + wrap-up thought before end_turn.
+        send({
+          method: "session/update",
+          params: {
+            sessionId,
+            update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "已回执，准备调用 pass 结束本轮" } },
+          },
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        send({
+          method: "session/update",
+          params: {
+            sessionId,
+            update: { sessionUpdate: "tool_call", toolCallId: "acp-pass-1", name: "mcp__deepbot__pass", status: "running" },
+          },
+        });
+        await postMcp(mcp, "tools/call", { name: "pass", arguments: {} });
+        await new Promise((r) => setTimeout(r, 40));
+        send({
+          method: "session/update",
+          params: {
+            sessionId,
+            update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "收尾中" } },
+          },
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        answer(msg.id, { stopReason: "end_turn" });
+        return;
+      }
       if (promptText.includes("START_SELF_WORK") && mcp) {
         emitText("这段工具前的思考文字不应单独发成气泡");
         const outWrite = promptText.includes("OUTSIDE_WRITE");

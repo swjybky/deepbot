@@ -388,3 +388,58 @@ test("antigravity foreground and self share the same agentConfig, deliver artifa
     await ctx.cleanup();
   }
 });
+
+test("antigravity foreground settles cleanly after work_start receipt without post-receipt thinking or pass tool flicker", async () => {
+  const ctx = await openAgyTestApp();
+  try {
+    const eventsBefore = ctx.events.length;
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "agy-quiet-work",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "START_WORK_AND_PASS_QUIET 帮我发起事项",
+    });
+
+    await eventually(
+      async () =>
+        (await ctx.app.ledger()).data.messages.some(
+          m => m.author.kind === "bot" && m.text === "已发起反重力静默收尾事项",
+        ) && !(await ctx.app.ledger()).data.typing["dm:xiaocai"],
+      "antigravity work_start receipt delivered and settled",
+    );
+    await sleep(250);
+
+    const receiptIndex = ctx.events.findIndex(
+      (ev, i) =>
+        i >= eventsBefore &&
+        ev.type === "snapshot" &&
+        ev.snapshot.messages.some(m => m.text === "已发起反重力静默收尾事项"),
+    );
+    assert.ok(receiptIndex >= 0, "receipt snapshot emitted");
+
+    const preReceiptDeltas = ctx.events
+      .slice(eventsBefore, receiptIndex)
+      .filter((e): e is Extract<AgentMessage, { type: "thread.delta" }> => e.type === "thread.delta" && e.threadId === "dm:xiaocai");
+    assert.ok(preReceiptDeltas.some(d => d.chatActivity === "thinking"), "initial thinking still appears before work_start");
+    assert.ok(preReceiptDeltas.some(d => d.chatActivity === "dispatch"), "dispatch activity still appears while calling work_start");
+
+    const postReceiptDeltas = ctx.events
+      .slice(receiptIndex)
+      .filter((e): e is Extract<AgentMessage, { type: "thread.delta" }> => e.type === "thread.delta" && e.threadId === "dm:xiaocai");
+    assert.equal(
+      postReceiptDeltas.some(d => d.typing === true || d.chatActivity !== undefined),
+      false,
+      `unexpected post-receipt deltas: ${JSON.stringify(postReceiptDeltas.map(d => ({ typing: d.typing, chatActivity: d.chatActivity, chatTools: d.chatTools })))}`,
+    );
+    assert.equal(
+      ctx.events.slice(eventsBefore).some(
+        e => e.type === "thread.delta" && e.chatTools?.steps.some(s => s.name === "pass" || s.name.includes("pass")),
+      ),
+      false,
+      "pass should never appear in chatTools",
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});

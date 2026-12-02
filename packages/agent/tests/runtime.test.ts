@@ -4577,3 +4577,115 @@ test("work.open-herdr focuses the bound Herdr terminal and rejects non-Herdr, un
   await rm(herdrDir, { recursive: true, force: true });
  }
 });
+
+test("foreground status settles cleanly after work_start receipt without post-receipt thinking or pass tool flicker, while preserving genuine follow-up work", async () => {
+ const heldWorker = Promise.withResolvers<void>();
+ const heldFollowupThink = Promise.withResolvers<void>();
+ let quietPassReturned = false;
+ const executor = new FixtureConnector("quiet-exec", "测试执行器");
+ const f = await fixture({
+  debounceMs: 0,
+  tickMs: 25,
+  connectors: [executor],
+  script: async (messages, signal) => {
+   if (isWorkerRequest(messages)) {
+    await until(heldWorker.promise, signal);
+    return text("done");
+   }
+   const last = messages.filter(m => m.role !== "system").at(-1);
+   const prompt = content(messages.filter(m => m.role === "user").at(-1));
+   const batch = prompt.split("\n\n当前事项看板")[0] ?? prompt;
+   if (batch.includes("派活结构化汇报")) return call("pass");
+
+   if (batch.includes("测试回执后安静收尾")) {
+    if (last?.role === "toolResult") {
+     await sleep(1100);
+     quietPassReturned = true;
+     return call("pass");
+    }
+    return call("work_start", {
+     reply: "已发起无闪烁验证事项",
+     title: "无闪烁验证事项",
+     goal: "验证回执后不再闪烁思考和工具提示",
+     criteria: ["完成"],
+     assignee: executor.id,
+    });
+   }
+
+   if (batch.includes("测试回执后继续干活")) {
+    if (last?.role === "toolResult") {
+     if (last.toolName === "work_start") return call("current_time");
+     if (last.toolName === "current_time") {
+      await until(heldFollowupThink.promise, signal);
+      return text("顺便查好了当前时间");
+     }
+     return call("pass");
+    }
+    return call("work_start", {
+     reply: "已先发起事项，我再帮你查下时间",
+     title: "继续干活验证事项",
+     goal: "验证后续工具调用仍显示状态",
+     criteria: ["完成"],
+     assignee: executor.id,
+    });
+   }
+
+   return call("pass");
+  },
+ });
+
+ try {
+  // 1. Single work_start + delayed pass: once receipt message lands, no thinking/tool flicker appears.
+  const eventsBefore = f.events.length;
+  await send(f.app, "quiet-receipt-1", "测试回执后安静收尾");
+  await eventually(
+   async () => (await f.app.ledger()).data.messages.some(m => m.author.kind === "bot" && m.text === "已发起无闪烁验证事项"),
+   "work_start receipt message committed",
+  );
+  const receiptEventIndex = f.events.findIndex(
+   (e, i) => i >= eventsBefore && e.type === "snapshot" && e.snapshot.messages.some(m => m.text === "已发起无闪烁验证事项"),
+  );
+  assert.ok(receiptEventIndex >= 0, "receipt snapshot emitted");
+
+  // Wait until round 2 (pass) has finished sleeping, returned pass, and settled.
+  await eventually(() => quietPassReturned, "round 2 pass returned");
+  await sleep(150);
+
+  const postReceiptEvents = f.events.slice(receiptEventIndex);
+  const postReceiptDeltas = postReceiptEvents.filter(
+   (e): e is Extract<AgentMessage, { type: "thread.delta" }> => e.type === "thread.delta" && e.threadId === "dm:xiaocai",
+  );
+  assert.equal(
+   postReceiptDeltas.some(d => d.typing === true || d.chatActivity !== undefined),
+   false,
+   `unexpected post-receipt activity deltas: ${JSON.stringify(postReceiptDeltas.map(d => ({ typing: d.typing, chatActivity: d.chatActivity, chatTools: d.chatTools })))}`,
+  );
+  const receiptSnap = f.events[receiptEventIndex];
+  assert.ok(receiptSnap?.type === "snapshot");
+  assert.equal(receiptSnap.snapshot.typing["dm:xiaocai"], false, "receipt snapshot clears typing atomically");
+  assert.equal(receiptSnap.snapshot.chatActivity?.["dm:xiaocai"], undefined, "receipt snapshot clears chatActivity atomically");
+  assert.equal(
+   postReceiptEvents.some(e => e.type === "thread.delta" && e.chatTools?.steps.some(s => s.name === "pass")),
+   false,
+   "pass should never appear in chatTools",
+  );
+
+  // 2. work_start followed by a genuine lookup tool (current_time) still shows thinking while processing its result.
+  await send(f.app, "continue-after-receipt", "测试回执后继续干活");
+  await eventually(
+   async () => (await f.app.ledger()).data.chatActivity?.["dm:xiaocai"] === "thinking" &&
+    (await f.app.ledger()).data.chatTools?.["dm:xiaocai"]?.steps.some(s => s.name === "current_time" && s.state === "done"),
+   "follow-up lookup tool restores thinking progress",
+  );
+  heldFollowupThink.resolve();
+  await eventually(
+   async () => (await f.app.ledger()).data.messages.some(m => m.author.kind === "bot" && m.text === "顺便查好了当前时间") &&
+    !(await f.app.ledger()).data.typing["dm:xiaocai"],
+   "follow-up reply delivered and settled",
+  );
+ } finally {
+  heldWorker.resolve();
+  heldFollowupThink.resolve();
+  await f.cleanup();
+ }
+});
