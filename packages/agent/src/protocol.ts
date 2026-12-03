@@ -180,6 +180,12 @@ export type Bot = {
   createdAt?: number;
   /** When this Bot last posted in its own thread. Only the owning host sets it; history reads and directory refreshes never change it. */
   lastReplyAt?: number;
+  /** Owner's monotonic read cursor across all of the owner's devices. Omitted by older owners and shared guest views. */
+  readAt?: number;
+  /** Owner manually marked this Bot unread from the sidebar; cleared when marked read. */
+  markedUnread?: boolean;
+  /** Owner's viewed completed work IDs across all of the owner's devices. Omitted by older owners and shared guest views. */
+  seenDoneWorkIds?: string[];
   /** Remote directory-only summary of the latest thread message; omitted for local Bots. */
   preview?: BotPreview;
   supervisor?: boolean;
@@ -868,6 +874,7 @@ export type Command =
       };
     }
   | { type: "bot.approval-policy.set"; botId: string; policy: BotApprovalPolicy | null }
+  | { type: "bot.read"; botId: string; readAt?: number; markedUnread?: boolean; seenDoneWorkIds?: string[] }
   | { type: "bot.delete"; botId: string }
   | { type: "team.upsert"; team: { id?: string; name: string; memberBotIds: string[] } }
   | { type: "team.delete"; teamId: string }

@@ -572,6 +572,9 @@ export async function assignWork(
   w.phase = "queued";
   w.state = "open";
   delete w.outcome;
+  if (bot.seenDoneWorkIds?.includes(w.id)) {
+    bot.seenDoneWorkIds = bot.seenDoneWorkIds.filter((id) => id !== w.id);
+  }
   touchWork(l, w.id);
 }
 

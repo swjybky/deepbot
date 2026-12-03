@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { emptySnapshot } from "../src/defaults.ts";
 import { compactDirectory, doneCounts, emptyDirectory, expandDirectory, peerMessage, receiveDirectory } from "../src/multihost/peer-directory.ts";
+import { isGuestCommand } from "../src/multihost/share-access.ts";
 import type { Bot, Work } from "../src/protocol.ts";
+import { migrateLedger } from "../src/runtime/app-setup.ts";
 import { isAgentMessage } from "../src/wire.ts";
+import { LedgerDoc } from "../src/work/ledger.ts";
 
 const bot: Bot = { id: "bot", threadId: "dm:bot", name: "Bot", shape: "flower", color: "", instructions: "", folders: [], workspace: "", modelConfigId: "" };
 function work(id: string, at: number, fields: Partial<Work> = {}): Work {
@@ -91,4 +94,30 @@ test("directory projects owner readAt, markedUnread, and seenDoneWorkIds while d
   assert.equal(malformed.readAt, undefined);
   assert.equal(malformed.markedUnread, undefined);
   assert.equal(malformed.seenDoneWorkIds, undefined);
+  assert.equal(isGuestCommand({ type: "bot.read" }), false);
+});
+
+test("migrateLedger seeds readAt and seenDoneWorkIds from existing history without overwriting synced values", () => {
+  const ledger = LedgerDoc.definition.initial();
+  ledger.data.bots.push(
+    { ...bot, id: "legacy", threadId: "dm:legacy" },
+    { ...bot, id: "synced", threadId: "dm:synced", lastReplyAt: 500, readAt: 100, seenDoneWorkIds: ["s1"] },
+  );
+  ledger.data.messages.push({
+    id: "m1", threadId: "dm:legacy", author: { kind: "bot", id: "legacy" }, kind: "text", text: "hi", createdAt: 321, requestId: "r1",
+  });
+  const { outcome: _openOutcome, ...openWork } = work("l-open", 20, { ownerBotId: "legacy", threadId: "dm:legacy", state: "open", phase: "running" });
+  ledger.data.works.push(
+    work("l1", 10, { ownerBotId: "legacy", threadId: "dm:legacy" }),
+    openWork,
+    work("s1", 10, { ownerBotId: "synced", threadId: "dm:synced" }),
+    work("s2", 20, { ownerBotId: "synced", threadId: "dm:synced" }),
+  );
+  migrateLedger(ledger, (id) => `/tmp/${id}`);
+  const legacy = ledger.data.bots.find((b) => b.id === "legacy")!;
+  const synced = ledger.data.bots.find((b) => b.id === "synced")!;
+  assert.equal(legacy.readAt, 321);
+  assert.deepEqual(legacy.seenDoneWorkIds, ["l1"]);
+  assert.equal(synced.readAt, 100);
+  assert.deepEqual(synced.seenDoneWorkIds, ["s1"]);
 });

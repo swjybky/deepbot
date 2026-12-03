@@ -6,6 +6,7 @@ import { createChatImageStore, type CachedChatImage, type ChatImageState, type I
 import { batch, computed, signal } from "nsh";
 import { PEER_SYNC_VERSION, isSyncDigest, type Attention, type ChatImage, type EventPayload, type Message, type PanelQuery, type PanelTab, type RemoteAnswers, type ShareGrant } from "../../../packages/agent/src/protocol.ts";
 import { grantPeer } from "../../../packages/agent/src/multihost/control-wire.ts";
+import { readSummary } from "../../../packages/agent/src/multihost/peer-directory.ts";
 import type { BotLeaseInfo, ControlPacket, DeviceDirectoryEntry, DirectoryEntry } from "../../../packages/agent/src/multihost/types.ts";
 import { loginDevice, validateCoordinatorUrl } from "../../../packages/agent/src/multihost/device-session.ts";
 import { guestViewerMayAnswer } from "../../../packages/agent/src/wire-values.ts";
@@ -18,7 +19,7 @@ import { ThreadCache, type CachedThread, type ScrollAnchor } from "./thread-cach
 import { BACKGROUND_GRACE_MS } from "./sync-config.ts";
 import { applyDelta, applyHistory, idleProgress, type ReplyProgress } from "./reply-progress.ts";
 import { clearDraft, clearPendingForHost, identityFor, pendingFor, readHomeDirectory, readWorkSeen, restore, saveCredentials, saveHint, saveHomeDirectory, saveWorkSeen, scope, storePending, type Hint, type HomePreview, type Mutation, type Outbox } from "./storage";
-import { markWorkSeen, summarizeWork, syncWorkSeen, unseenWorkIds, workCounts, type WorkList, type WorkSeen } from "./work-overview.ts";
+import { markWorkSeen, seenKey, summarizeWork, syncWorkSeen, unseenWorkIds, workCounts, type WorkList, type WorkSeen } from "./work-overview.ts";
 
 export type BotItem = DirectoryEntry & { hostId: string; epoch: number; summary: string; time: number; pinnedAt: number; share?: ShareGrant };
 type HostAccess = Pick<DeviceDirectoryEntry, "hostId" | "label" | "online"> & { available: boolean; canCreate: boolean; panel: boolean; panelVersion?: 1 | 2; preview?: boolean };
@@ -122,22 +123,47 @@ const sharedHosts = signal(new Map<string, SharedHost>());
 const shareDirectoryReady = signal(false);
 export const owner = (id: string): HostAccess | undefined => id.startsWith("share:") ? sharedHosts().get(id) : hosts().find(h => h.hostId === id);
 const workSeen = signal<WorkSeen>({});
+const pendingSeenWorks = signal<Record<string, readonly string[]>>({});
+const pendingReadAt = signal<Record<string, number>>({});
+const pendingClearedMark = signal<Record<string, boolean>>({});
 export const workOverview = computed(() => {
-  const pcs = hosts(), shares = sharedHosts();
+  const pcs = hosts(), shares = sharedHosts(), pendingSeen = pendingSeenWorks();
   return summarizeWork(connected() ? bots() : [], owner, workSeen(), connected() && pcs.some(h => h.available),
-    connected() && (pcs.some(h => !h.available) || [...shares.values()].some(h => !h.available)));
+    connected() && (pcs.some(h => !h.available) || [...shares.values()].some(h => !h.available)),
+    bot => pendingSeen[seenKey(bot)]);
 });
 function setWorkSeen(c: Session["credentials"], next: WorkSeen) {
   if (workSeen() === next) return;
   workSeen.set(next);
   void saveWorkSeen(scope(c.coordinatorUrl, c.accountId), next).catch(() => {});
 }
+function sendBotRead(bot: BotItem, patch: { readAt?: number; markedUnread?: boolean; seenDoneWorkIds?: string[] }) {
+  const link = relay;
+  if (!link || !connected() || bot.share || !canUseBot(bot)) return;
+  const requestId = uid();
+  void link.request(bot.hostId, {
+    kind: "command.fwd",
+    requestId,
+    expectedEpoch: bot.epoch,
+    command: { type: "bot.read", requestId, botId: bot.id, ...patch },
+  }).catch(() => {});
+}
 export function unseenWorkResults(bot: BotItem): ReadonlySet<string> {
-  return connected() && owner(bot.hostId)?.available ? unseenWorkIds(bot, workSeen()) : new Set();
+  return connected() && owner(bot.hostId)?.available ? unseenWorkIds(bot, workSeen(), pendingSeenWorks()[seenKey(bot)]) : new Set();
 }
 export function markWorkResultsSeen(bot: BotItem, ids: ReadonlySet<string>) {
   const c = session()?.credentials;
-  if (c && connected() && canUseBot(bot)) setWorkSeen(c, markWorkSeen(bot, ids, workSeen()));
+  if (!c || !connected() || !canUseBot(bot)) return;
+  if (bot.seenDoneWorkIds !== undefined && !bot.share) {
+    const unseen = unseenWorkResults(bot);
+    const newlySeen = [...ids].filter(id => unseen.has(id));
+    if (!newlySeen.length) return;
+    const key = seenKey(bot), cur = pendingSeenWorks();
+    pendingSeenWorks.set({ ...cur, [key]: [...new Set([...(cur[key] ?? []), ...newlySeen])] });
+    sendBotRead(bot, { seenDoneWorkIds: newlySeen });
+    return;
+  }
+  setWorkSeen(c, markWorkSeen(bot, ids, workSeen()));
 }
 export const homeConnecting = () => !connected() || hosts().some(h => h.online && !h.available) ||
   (sharedHosts().size > 0 && (!shareDirectoryReady() || [...sharedHosts().values()].some(h => h.online && !h.available)));
@@ -164,9 +190,32 @@ function visibleThreadKey() {
 function markRepliesRead(key: string, replyAt = 0) {
   readReplyTimes.set(key, Math.max(readReplyTimes.get(key) ?? 0, replyAt));
 }
+function syncReadReply(c: Session["credentials"], bot: BotItem, replyAt = 0, clearMark = false) {
+  const key = threadKey(c, bot);
+  markRepliesRead(key, replyAt);
+  if (bot.readAt === undefined || bot.share) return;
+  const curRead = pendingReadAt();
+  const effRead = Math.max(bot.readAt, curRead[key] ?? 0);
+  const targetRead = Math.max(effRead, replyAt);
+  const needsRead = targetRead > effRead;
+  const curCleared = pendingClearedMark();
+  const needsClear = clearMark && bot.markedUnread === true && !curCleared[key];
+  if (targetRead > bot.readAt) pendingReadAt.set({ ...curRead, [key]: targetRead });
+  if (needsClear) pendingClearedMark.set({ ...curCleared, [key]: true });
+  if (needsRead || needsClear) {
+    sendBotRead(bot, { readAt: targetRead, ...(clearMark ? { markedUnread: false } : {}) });
+  }
+}
 export function hasUnreadReply(bot: BotItem) {
   const c = session()?.credentials;
-  const readAt = c ? readReplyTimes.get(threadKey(c, bot)) : undefined;
+  if (!c) return false;
+  const key = threadKey(c, bot);
+  if (bot.readAt !== undefined && !bot.share) {
+    const effRead = Math.max(bot.readAt, pendingReadAt()[key] ?? 0);
+    const effMarked = bot.markedUnread === true && !pendingClearedMark()[key];
+    return effMarked || (bot.lastReplyAt ?? 0) > effRead;
+  }
+  const readAt = readReplyTimes.get(key);
   return readAt !== undefined && (bot.lastReplyAt ?? 0) > readAt;
 }
 let panelBack: (() => boolean) | undefined;
@@ -342,6 +391,7 @@ async function attach(account: Session) {
       for (const d of directories.values()) d.seq = -1;
       batch(() => {
         connected.set(false); shareDirectoryReady.set(false); progress.set(idleProgress); loadingOlder.set(false);
+        pendingSeenWorks.set({}); pendingReadAt.set({}); pendingClearedMark.set({});
         devices.set(devices().map(d => ({ ...d, online: false })));
         hosts.set(hosts().map(d => ({ ...d, online: false, available: false })));
         sharedHosts.set(new Map([...sharedHosts()].map(([id, host]) => [id, { ...host, online: false, available: false }])));
@@ -368,6 +418,7 @@ function resetAccount(feedback: string) {
   batch(() => {
     sharedHosts.set(new Map());
     shareDirectoryReady.set(false); homeBots.set([]); workSeen.set({}); detailWorkList.set(undefined);
+    pendingSeenWorks.set({}); pendingReadAt.set({}); pendingClearedMark.set({});
     session.set(null); selected.set(null); previewEntry.set(null); devices.set([]); hosts.set([]); bots.set([]); messages.set([]); attentions.set([]); replyingAttention.set({}); pending.set(null); progress.set(idleProgress);
     cursor.set(""); firstScreen.set("loading"); loadingOlder.set(false); connected.set(false); composer.set(null); name.set(""); page.set("login"); alert.set(feedback);
   });
@@ -498,11 +549,53 @@ function updateBots() {
   if (c) {
     const viewing = visibleThreadKey();
     const keys = new Set<string>();
+    const rowByKey = new Map<string, BotItem>();
+    const rowBySeenKey = new Map<string, BotItem>();
     for (const bot of rows) {
       const key = threadKey(c, bot);
       keys.add(key);
-      if (!readReplyTimes.has(key) || key === viewing) markRepliesRead(key, bot.lastReplyAt);
+      rowByKey.set(key, bot);
+      rowBySeenKey.set(seenKey(bot), bot);
+      if (bot.readAt !== undefined && !bot.share) {
+        if (key === viewing) syncReadReply(c, bot, bot.lastReplyAt ?? 0, false);
+      } else if (!readReplyTimes.has(key) || key === viewing) {
+        markRepliesRead(key, bot.lastReplyAt);
+      }
     }
+    const curPendingRead = pendingReadAt();
+    let readChanged = false;
+    const nextPendingRead: Record<string, number> = {};
+    for (const [key, at] of Object.entries(curPendingRead)) {
+      const bot = rowByKey.get(key);
+      if (bot && bot.readAt !== undefined && at > bot.readAt) nextPendingRead[key] = at;
+      else readChanged = true;
+    }
+    if (readChanged) pendingReadAt.set(nextPendingRead);
+
+    const curCleared = pendingClearedMark();
+    let clearChanged = false;
+    const nextCleared: Record<string, boolean> = {};
+    for (const [key, cleared] of Object.entries(curCleared)) {
+      const bot = rowByKey.get(key);
+      if (cleared && bot?.markedUnread === true) nextCleared[key] = true;
+      else clearChanged = true;
+    }
+    if (clearChanged) pendingClearedMark.set(nextCleared);
+
+    const curPendingSeen = pendingSeenWorks();
+    let seenChanged = false;
+    const nextPendingSeen: Record<string, readonly string[]> = {};
+    for (const [key, ids] of Object.entries(curPendingSeen)) {
+      const bot = rowBySeenKey.get(key);
+      if (!bot || bot.seenDoneWorkIds === undefined || !bot.recentDoneWorkIds) { seenChanged = true; continue; }
+      const recent = new Set(bot.recentDoneWorkIds.map(w => w.id));
+      const synced = new Set(bot.seenDoneWorkIds);
+      const remaining = ids.filter(id => recent.has(id) && !synced.has(id));
+      if (remaining.length) nextPendingSeen[key] = remaining;
+      if (remaining.length !== ids.length) seenChanged = true;
+    }
+    if (seenChanged) pendingSeenWorks.set(nextPendingSeen);
+
     threadCache.retainKeys(keys);
     if (connected()) setWorkSeen(c, syncWorkSeen(workSeen(), rows, owner, ({ hostId, leasedBotId }) => {
       const host = owner(hostId);
@@ -595,7 +688,9 @@ function receive(host: string, packet: ControlPacket) {
     directories.set(host, { seq, signature, bots: entries.filter(b => !b.hidden).map(b => {
       const epoch = b.ownerEpoch ?? 0, old = previous.get(b.id);
       const legacy = !signature && old?.epoch === epoch && old.threadId === b.threadId ? old : undefined;
-      return { ...b, ...workCounts(b), hostId: host, epoch, pinnedAt: b.pinnedAt ?? 0,
+      const { readAt: _rawReadAt, markedUnread: _rawMarked, seenDoneWorkIds: _rawSeen, ...cleanEntry } = b;
+      const { seenDoneWorkIds: _fromRead, ...readFields } = readSummary(b);
+      return { ...cleanEntry, ...readFields, ...workCounts(b), hostId: host, epoch, pinnedAt: b.pinnedAt ?? 0,
         summary: b.preview?.text ?? legacy?.summary ?? "", time: b.preview?.time ?? legacy?.time ?? b.createdAt ?? 0 };
     }) });
     batch(() => {
@@ -641,7 +736,9 @@ function applyThreadDelta(threadId: string, seq: number, event: ThreadDelta) {
   if (openThread) openThread.windowDigest = undefined;
   const reading = visibleThreadKey();
   if (reading && event.lastReplyAt !== undefined) {
-    markRepliesRead(reading, event.lastReplyAt);
+    const c = session()?.credentials, bot = selected();
+    if (c && bot) syncReadReply(c, bot, event.lastReplyAt, false);
+    else markRepliesRead(reading, event.lastReplyAt);
   }
   const lines = projectLines(event.messages.filter(m => m.threadId === threadId));
   if (lines.length) messages.set(merge(messages(), lines));
@@ -712,8 +809,14 @@ function applyHistoryPage(event: Extract<EventPayload, { type: "message.history.
   const pageLines = projectLines(event.messages), pageAttentions = event.attentions ?? [], existing = messages();
   // An opened history window can show a reply before the home directory publishes it.
   if (visibleThreadKey() === thread.draft.key) {
+    let latestBotAt = 0;
     for (const message of event.messages) {
-      if (message.author.kind === "bot") markRepliesRead(thread.draft.key, message.createdAt);
+      if (message.author.kind === "bot" && message.createdAt > latestBotAt) latestBotAt = message.createdAt;
+    }
+    if (latestBotAt > 0) {
+      const c = session()?.credentials, bot = selected();
+      if (c && bot) syncReadReply(c, bot, latestBotAt, false);
+      else markRepliesRead(thread.draft.key, latestBotAt);
     }
   }
   // A matching first id proves which cached rows precede the authoritative window; a rolled-back suffix is dropped.
@@ -747,7 +850,7 @@ export function chat(bot: BotItem, workList?: WorkList) {
   if (!c || !bots().some(row => row.hostId === bot.hostId && row.id === bot.id && row.epoch === bot.epoch && row.threadId === bot.threadId)) return;
   leaveChat();
   const key = threadKey(c, bot);
-  markRepliesRead(key, bot.lastReplyAt);
+  syncReadReply(c, bot, bot.lastReplyAt ?? 0, true);
   let thread = threadCache.take(key);
   if (!thread) {
     const draft: ChatDraft = new ChatDraft(key, e => { if (composer() === draft) alert.set(reason(e)); });

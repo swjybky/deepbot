@@ -165,6 +165,7 @@ export class PeerRpcCoordinator {
       case "bot.delete":
       case "bot.skill.set":
       case "bot.approval-policy.set":
+      case "bot.read":
         return cmd.botId;
       case "rule.upsert":
         return cmd.rule.botId;
@@ -629,6 +630,7 @@ export class PeerRpcCoordinator {
       case "bot.delete":
       case "bot.skill.set":
       case "bot.approval-policy.set":
+      case "bot.read":
         return cmd.botId;
       default:
         return undefined;

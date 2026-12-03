@@ -1,5 +1,5 @@
 import { RECENT_DONE_WORK_LIMIT, type Attention, type Bot, type DoneWorkRef, type Message, type Snapshot } from "../protocol.ts";
-import { botPreview, doneWorkCount, recentDoneWorkIds } from "../wire.ts";
+import { botPreview, doneWorkCount, nonNegativeTime, recentDoneWorkIds } from "../wire.ts";
 import type { ControlPacket, DirectoryEntry, PeerBotView } from "./types.ts";
 
 // The prefix includes the authenticated host. Ledger IDs stay untouched on the owner.
@@ -24,6 +24,18 @@ export function previewSummary(b: Pick<Bot, "preview">): Pick<Bot, "preview"> {
   return botPreview(b.preview) ? { preview: { text: b.preview.text.slice(0, 160), time: b.preview.time } } : {};
 }
 
+export function readSummary(
+  b: Pick<Bot, "readAt" | "markedUnread" | "seenDoneWorkIds">,
+): Pick<Bot, "readAt" | "markedUnread" | "seenDoneWorkIds"> {
+  return {
+    ...(nonNegativeTime(b.readAt) ? { readAt: b.readAt } : {}),
+    ...(b.markedUnread === true ? { markedUnread: true } : {}),
+    ...(Array.isArray(b.seenDoneWorkIds) && b.seenDoneWorkIds.every((id) => typeof id === "string")
+      ? { seenDoneWorkIds: [...new Set(b.seenDoneWorkIds)] }
+      : {}),
+  };
+}
+
 export function directoryBot(b: Bot): Bot {
   return {
     id: b.id, threadId: b.threadId, name: b.name, color: b.color, shape: b.shape,
@@ -33,6 +45,7 @@ export function directoryBot(b: Bot): Bot {
     ...(b.pinned !== undefined ? { pinned: b.pinned } : {}),
     ...(b.pinnedAt !== undefined ? { pinnedAt: b.pinnedAt } : {}),
     ...(b.lastReplyAt !== undefined ? { lastReplyAt: b.lastReplyAt } : {}),
+    ...readSummary(b),
     ...previewSummary(b),
     ...(b.supervisor !== undefined ? { supervisor: b.supervisor } : {}),
     ...(b.homeHostId !== undefined ? { homeHostId: b.homeHostId } : {}),
@@ -61,7 +74,7 @@ export function compactDirectory(view: PeerBotView, requestId: string, messages?
         id, threadId, name, color, shape, ...(hidden ? { hidden } : {}),
         ...previewEntry(previews.get(threadId)), ...(createdAt !== undefined ? { createdAt } : {}),
         ...(pinned !== undefined ? { pinned } : {}), ...(pinnedAt !== undefined ? { pinnedAt } : {}),
-        ...(lastReplyAt !== undefined ? { lastReplyAt } : {}), ...(supervisor ? { supervisor } : {}),
+        ...(lastReplyAt !== undefined ? { lastReplyAt } : {}), ...readSummary(b), ...(supervisor ? { supervisor } : {}),
         ...(ownerEpoch !== undefined ? { ownerEpoch } : {}), ...(migratable ? { migratable } : {}), ...(runningWorkCount ? { runningWorkCount } : {}),
         ...doneSummary(b),
       };

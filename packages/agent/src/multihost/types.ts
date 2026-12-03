@@ -263,7 +263,7 @@ export type EncryptedEnvelope = {
   sig: string;
 };
 
-export type DirectoryEntry = Pick<Bot, "id" | "threadId" | "name" | "color" | "shape" | "createdAt" | "pinned" | "pinnedAt" | "lastReplyAt" | "preview" | "supervisor" | "ownerEpoch" | "migratable" | "runningWorkCount" | "doneWorkCount" | "recentDoneWorkIds" | "hidden">;
+export type DirectoryEntry = Pick<Bot, "id" | "threadId" | "name" | "color" | "shape" | "createdAt" | "pinned" | "pinnedAt" | "lastReplyAt" | "readAt" | "markedUnread" | "seenDoneWorkIds" | "preview" | "supervisor" | "ownerEpoch" | "migratable" | "runningWorkCount" | "doneWorkCount" | "recentDoneWorkIds" | "hidden">;
 type PeerResponseEvent = Exclude<EventPayload, { type: "message.history.loaded" }> | HistoryUnchanged |
   (Extract<EventPayload, { type: "message.history.loaded" }> & { mode?: "window"; windowDigest?: string; error?: string });
 

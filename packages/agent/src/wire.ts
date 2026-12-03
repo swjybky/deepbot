@@ -116,6 +116,7 @@ const modelExtras = { inputMode: oneOf(...MODEL_INPUT_MODES) };
 const modelConfig: Guard<ModelConfig> = shape({ id: string, ...modelFields, hasApiKey: boolean }, modelExtras);
 const botFields = { threadId: string, shape: string, color: string, instructions: string, modelConfigId: string, folders: strings, workspace: string };
 export const doneWorkCount: Guard<number> = (v): v is number => number(v) && Number.isSafeInteger(v) && v >= 0;
+export const nonNegativeTime: Guard<number> = (v): v is number => number(v) && v >= 0;
 const doneWorkRefs = arrayOf(shape({ id: string, at: number }));
 export const recentDoneWorkIds: Guard<DoneWorkRef[]> = (v): v is DoneWorkRef[] =>
   Array.isArray(v) && v.length <= RECENT_DONE_WORK_LIMIT && doneWorkRefs(v);
@@ -128,6 +129,9 @@ const botExtras = {
   hidden: boolean,
   createdAt: number,
   lastReplyAt: number,
+  readAt: nonNegativeTime,
+  markedUnread: boolean,
+  seenDoneWorkIds: strings,
   preview: botPreview,
   maxConcurrent: number,
   supervisor: boolean,
@@ -378,6 +382,7 @@ const commandFields = {
     ),
   }),
   "bot.approval-policy.set": shape({ botId: string, policy: nullable(botApprovalPolicy) }),
+  "bot.read": shape({ botId: string }, { readAt: nonNegativeTime, markedUnread: boolean, seenDoneWorkIds: strings }),
   "bot.delete": shape({ botId: string }),
   "team.upsert": shape({ team: shape({ name: string, memberBotIds: strings }, { id: string }) }),
   "team.delete": shape({ teamId: string }),

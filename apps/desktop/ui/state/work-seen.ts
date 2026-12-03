@@ -1,6 +1,6 @@
 import { computed, effect, signal, untracked } from "nsh";
 import { arrayOf, recordOf, shape, string, type Guard } from "../../../../packages/agent/src/wire-values";
-import { hasCurrentSnapshot, rtAccount, rtBots, rtHosts, rtLocalHost, rtWorks, type RuntimeBot } from "./runtime";
+import { hasCurrentSnapshot, rtAccount, rtBots, rtHosts, rtLocalHost, rtWorks, silentCommand, type RuntimeBot } from "./runtime";
 import { readLocalJson, writeLocalJson } from "./local-json";
 
 export const unavailableOwnership = (bot: RuntimeBot) =>
@@ -19,7 +19,7 @@ export const workHosts = computed(() => {
   };
 });
 
-type DoneList = { total: number; items: ReadonlyMap<string, number>; host?: string };
+type DoneList = { total: number; items: ReadonlyMap<string, number>; host?: string; syncedSeen?: ReadonlySet<string> };
 export const doneWorkByBot = computed(() => {
   const result = new Map<string, DoneList>();
   if (!hasCurrentSnapshot()) return result;
@@ -37,12 +37,18 @@ export const doneWorkByBot = computed(() => {
     if (excludedOwnership(bot) || unavailableOwnership(bot) || (bot.homeHostId && unavailable.has(bot.homeHostId))) continue;
     const host = bot.homeHostId;
     const remote = host && (host !== localHost?.hostId);
+    const syncedSeen = bot.seenDoneWorkIds !== undefined && bot.share?.role !== "guest" ? new Set(bot.seenDoneWorkIds) : undefined;
     if (remote || bot.ownershipStatus === "remote_online") {
       if (accountOffline || bot.doneWorkCount === undefined || bot.recentDoneWorkIds === undefined) continue;
-      result.set(bot.id, { total: bot.doneWorkCount, items: new Map(bot.recentDoneWorkIds.map(({ id, at }) => [id, at])), ...(host ? { host } : {}) });
+      result.set(bot.id, {
+        total: bot.doneWorkCount,
+        items: new Map(bot.recentDoneWorkIds.map(({ id, at }) => [id, at])),
+        ...(host ? { host } : {}),
+        ...(syncedSeen ? { syncedSeen } : {}),
+      });
     } else {
       const items = localItems.get(bot.id) ?? new Map<string, number>();
-      result.set(bot.id, { total: items.size, items });
+      result.set(bot.id, { total: items.size, items, ...(syncedSeen ? { syncedSeen } : {}) });
     }
   }
   return result;
@@ -53,6 +59,7 @@ export const doneWorkByBot = computed(() => {
 type Saved = Record<string, { seen: string[]; host?: string }>;
 const savedShape: Guard<Saved> = recordOf(shape({ seen: arrayOf(string) }, { host: string }));
 const saved = signal<Saved | null>(null);
+const pendingSeen = signal<Record<string, readonly string[]>>({});
 const key = "workSeen";
 void readLocalJson(key, savedShape).then(value => saved.set(value ?? {}));
 
@@ -62,16 +69,33 @@ function save(next: Saved) {
 }
 
 effect(() => {
-  const previous = saved();
-  if (!previous || !hasCurrentSnapshot()) return;
+  if (!hasCurrentSnapshot()) {
+    if (Object.keys(untracked(pendingSeen)).length) pendingSeen.set({});
+    return;
+  }
   const lists = doneWorkByBot();
+  const curPending = untracked(pendingSeen);
+  const nextPending: Record<string, readonly string[]> = {};
+  let pendingChanged = false;
+  for (const [id, ids] of Object.entries(curPending)) {
+    const list = lists.get(id);
+    if (!list?.syncedSeen) { pendingChanged = true; continue; }
+    const remaining = ids.filter(workId => list.items.has(workId) && !list.syncedSeen!.has(workId));
+    if (remaining.length) nextPending[id] = remaining;
+    if (remaining.length !== ids.length) pendingChanged = true;
+  }
+  if (pendingChanged) pendingSeen.set(nextPending);
+
+  const previous = saved();
+  if (!previous) return;
   const { unavailable, accountOffline } = workHosts();
-  const knownBots = new Set(rtBots().filter(bot => !excludedOwnership(bot)).map(bot => bot.id));
+  const knownLocalBots = new Set(rtBots().filter(bot => !excludedOwnership(bot) && bot.seenDoneWorkIds === undefined).map(bot => bot.id));
   const next: Saved = Object.create(null);
   for (const [id, old] of Object.entries(previous)) {
-    if (!lists.has(id) && (knownBots.has(id) || (old.host && (unavailable.has(old.host) || accountOffline)))) next[id] = old;
+    if (!lists.has(id) && (knownLocalBots.has(id) || (old.host && (unavailable.has(old.host) || accountOffline)))) next[id] = old;
   }
-  for (const [id, { items, host }] of lists) {
+  for (const [id, { items, host, syncedSeen }] of lists) {
+    if (syncedSeen !== undefined) continue;
     const old = Object.hasOwn(previous, id) ? previous[id] : undefined;
     const seen = old ? old.seen.filter(workId => items.has(workId)) : [...items.keys()];
     next[id] = { seen, ...(host ? { host } : {}) };
@@ -84,17 +108,32 @@ effect(() => {
 });
 
 export function unseenDoneWorkIds(botId: string): ReadonlyMap<string, number> {
+  const list = doneWorkByBot().get(botId);
+  if (!list) return new Map();
+  if (list.syncedSeen !== undefined) {
+    const pending = pendingSeen()[botId];
+    return new Map([...list.items].filter(([id]) => !list.syncedSeen!.has(id) && !pending?.includes(id)));
+  }
   const state = saved();
-  const items = doneWorkByBot().get(botId)?.items;
   const entry = state && Object.hasOwn(state, botId) ? state[botId] : undefined;
-  if (!items || !entry) return new Map();
+  if (!entry) return new Map();
   const seen = new Set(entry.seen);
-  return new Map([...items].filter(([id]) => !seen.has(id)));
+  return new Map([...list.items].filter(([id]) => !seen.has(id)));
 }
 
 export function markDoneWorksSeen(botId: string, ids: ReadonlySet<string>) {
   if (!ids.size) return;
   untracked(() => {
+    const list = doneWorkByBot().get(botId);
+    if (list?.syncedSeen !== undefined) {
+      const unseen = unseenDoneWorkIds(botId);
+      const newlySeen = [...ids].filter(id => unseen.has(id));
+      if (!newlySeen.length) return;
+      const cur = pendingSeen();
+      pendingSeen.set({ ...cur, [botId]: [...new Set([...(cur[botId] ?? []), ...newlySeen])] });
+      silentCommand({ type: "bot.read", botId, seenDoneWorkIds: newlySeen });
+      return;
+    }
     const state = saved();
     if (!state || !Object.hasOwn(state, botId)) return;
     const entry = state[botId]!;

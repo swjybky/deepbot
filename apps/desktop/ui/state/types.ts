@@ -13,6 +13,8 @@ export interface Bot {
   createdAt?: number;
   /** Set by the owning host when the Bot posts; drives the unpinned sidebar order. */
   lastReplyAt?: number;
+  readAt?: number;
+  markedUnread?: boolean;
   preview?: Readonly<BotPreview>;
   supervisor?: boolean;
   memberBotIds?: readonly string[];

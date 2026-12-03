@@ -204,6 +204,8 @@ function sameBot(a: Bot, b: Bot): boolean {
     a.hidden === b.hidden &&
     a.createdAt === b.createdAt &&
     a.lastReplyAt === b.lastReplyAt &&
+    a.readAt === b.readAt &&
+    a.markedUnread === b.markedUnread &&
     samePreview(a.preview, b.preview) &&
     a.supervisor === b.supervisor &&
     sameStrings(a.memberBotIds, b.memberBotIds) &&

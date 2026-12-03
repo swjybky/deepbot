@@ -98,6 +98,7 @@ type RequestStatus =
   | { status: "succeeded"; result?: ModelResult; projects?: T3Project[] }
   | { status: "failed"; message: string; code?: string };
 const requests = signal<Record<string, RequestStatus>>({});
+const silentRequests = new Set<string>();
 export const requestStatus = (id: string): ReadonlyDeep<RequestStatus> | undefined => requests()[id];
 export const requestPending = (id: string) => requestStatus(id)?.status === "pending";
 export function modelRequestResult(id: string): ReadonlyDeep<ModelResult> | undefined {
@@ -131,7 +132,10 @@ function clearGuestThread(previous: SnapshotView, threadId: string) {
 }
 let reconnectedOnNextSnapshot = false;
 function receiveAgentEvent(event: AgentMessage) {
-  if (event.type === "ack" && requestPending(event.requestId)) finishRequest(event.requestId, { status: "succeeded" });
+  if (event.type === "ack") {
+    silentRequests.delete(event.requestId);
+    if (requestPending(event.requestId)) finishRequest(event.requestId, { status: "succeeded" });
+  }
   if (event.type === "connector.t3.project-list")
     finishRequest(event.requestId, { status: "succeeded", projects: event.projects });
   if (event.type === "model.result") {
@@ -147,7 +151,10 @@ function receiveAgentEvent(event: AgentMessage) {
       ? { status: "succeeded", result: { ok: event.ok, message: event.message, ...(event.models ? { models: event.models } : {}) } }
       : { status: "failed", message: event.message });
   }
-  if (event.type === "error") notify("error", event.message, event.requestId);
+  if (event.type === "error") {
+    const silent = event.requestId ? silentRequests.delete(event.requestId) : false;
+    if (!silent) notify("error", event.message, event.requestId);
+  }
   if (event.type === "error" && event.requestId) {
     finishRequest(event.requestId, {
       status: "failed",
@@ -302,6 +309,10 @@ subscribeAgent(
 );
 export function command(value: ReadonlyDeep<Command>, id = requestId()) {
   requests.set({ ...requests(), [id]: { status: "pending" } });
+  return sendCommand(value, id);
+}
+export function silentCommand(value: ReadonlyDeep<Command>, id = requestId()) {
+  silentRequests.add(id);
   return sendCommand(value, id);
 }
 export function connectAgent() { void startAgent(); }

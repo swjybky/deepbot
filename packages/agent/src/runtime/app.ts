@@ -815,6 +815,8 @@ export class DeepBotApp {
       modelConfigId: l.data.defaultModelConfigId,
       maxConcurrent: DEFAULT_BOT_MAX_CONCURRENT,
       folders: [],
+      readAt: 0,
+      seenDoneWorkIds: [],
       ...input,
       // The workspace always follows the data root; the host cannot move it.
       workspace: this.workspaceOf(input.id),

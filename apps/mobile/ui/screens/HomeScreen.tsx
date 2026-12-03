@@ -67,11 +67,17 @@ export function HomeScreen(p: { obscured?: boolean }) {
           </View>;
         }}</Each></View></If>
       <Each of={others()} key={key}>{b => {
+        const unread = computed(() => m.hasUnreadReply(b()));
         let rowRef: ViewRef | undefined;
         return <View ref={n => { rowRef = n; }}>
           <Pressable class="min-h-[84px] flex-row items-center gap-3.5 rounded-card px-1.5 py-3 active:bg-chip"
-            accessibilityLabel={`打开 ${b().name}`} disabled={b().restored} onPress={() => openBotFrom(b(), rowRef)}>
-            <Avatar bot={b()} size={56} /><View class="min-w-0 flex-1 gap-1"><View class="flex-row items-center gap-2">
+            accessibilityLabel={`打开 ${b().name}${unread() ? "，有未读消息" : ""}`} disabled={b().restored} onPress={() => openBotFrom(b(), rowRef)}>
+            <View class="relative">
+              <Avatar bot={b()} size={56} />
+              <If when={unread()}><View class="absolute right-0 top-0 h-3 w-3 items-center justify-center rounded-full bg-background" style={{ pointerEvents: "none" }}>
+                <View class="h-2 w-2 rounded-full bg-primary"/>
+              </View></If>
+            </View><View class="min-w-0 flex-1 gap-1"><View class="flex-row items-center gap-2">
               <Text class="min-w-0 flex-1 line-clamp-1 text-subhead font-semibold text-foreground">{b().name}</Text>
               <If when={!!b().summary}><Text class="shrink-0 text-meta text-muted-foreground">{time(b().time)}</Text></If>
             </View><Text class={`line-clamp-1 text-message ${b().summary && !m.homeOwnerOffline(b()) ? "text-muted-foreground" : "text-faint-foreground"}`}>{summary(b())}</Text></View>

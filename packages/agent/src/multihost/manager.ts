@@ -919,7 +919,7 @@ export class MultiHostManager {
       remoteCommand = { ...cmd, attentionId: ownerId(targetHostId, cmd.attentionId) };
     }
     else if (cmd.type === "bot.upsert") remoteCommand = { ...cmd, bot: { ...cmd.bot, id: rawBotId } };
-    else if (cmd.type === "bot.delete" || cmd.type === "bot.skill.set" || cmd.type === "bot.approval-policy.set") remoteCommand = { ...cmd, botId: rawBotId };
+    else if (cmd.type === "bot.delete" || cmd.type === "bot.skill.set" || cmd.type === "bot.approval-policy.set" || cmd.type === "bot.read") remoteCommand = { ...cmd, botId: rawBotId };
     else if (cmd.type === "rule.upsert") remoteCommand = { ...cmd, rule: { ...cmd.rule, botId: rawBotId } };
     else if (cmd.type === "routine.upsert") remoteCommand = {
       ...cmd,
@@ -1399,9 +1399,17 @@ export class MultiHostManager {
       const status = this.reconciler.bootGates.get(b.id)?.ownershipStatus ?? b.ownershipStatus;
       return (p?.homeHostId ?? b.homeHostId ?? this.hostId) === this.hostId &&
         (p?.placement ?? b.placement ?? "active") === "active" && (!status || status === "active");
-    }).map(b => ({ ...directoryBot(b), homeHostId: this.hostId, runningWorkCount: counts.get(b.id) ?? 0,
-      ...(completions.get(b.id) ?? { doneWorkCount: 0, recentDoneWorkIds: [] }),
-    }));
+    }).map(b => {
+      const done = completions.get(b.id) ?? { doneWorkCount: 0, recentDoneWorkIds: [] };
+      const recentIds = new Set(done.recentDoneWorkIds.map(w => w.id));
+      return {
+        ...directoryBot(b),
+        homeHostId: this.hostId,
+        runningWorkCount: counts.get(b.id) ?? 0,
+        ...done,
+        ...(b.seenDoneWorkIds !== undefined ? { seenDoneWorkIds: b.seenDoneWorkIds.filter(id => recentIds.has(id)) } : {}),
+      };
+    });
     const directory = emptyDirectory(this.hostId, this.identity.label, seq, bots);
     // Older clients open their history reader only if this marker exists. A missing cursor requests the tail.
     const hasMessages = new Set(snapshot.messages.map(m => m.threadId));
@@ -1499,6 +1507,7 @@ export class MultiHostManager {
                 b.ownershipStatus ?? "",
                 b.migratable ?? false,
                 b.shape, b.color, b.supervisor, b.hidden, b.pinned, b.pinnedAt, b.lastReplyAt,
+                b.readAt, b.markedUnread, b.seenDoneWorkIds,
               ]),
               running: [...runningCounts(s.works)],
               done: [...doneCounts(s.works)],

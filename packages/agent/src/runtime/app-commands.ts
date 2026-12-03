@@ -937,6 +937,10 @@ export async function executeLocalCommand(
         else b.createdAt = createdAt;
         if (old?.lastReplyAt === undefined) delete b.lastReplyAt;
         else b.lastReplyAt = old.lastReplyAt;
+        b.readAt = old?.readAt ?? 0;
+        if (old?.markedUnread) b.markedUnread = true;
+        else delete b.markedUnread;
+        b.seenDoneWorkIds = old?.seenDoneWorkIds ? [...old.seenDoneWorkIds] : [];
         b.name = b.name.trim();
         applyBotSupervisor(b, cmd.bot, l.data.bots, new Set(l.knownRemoteBotIds ?? []));
         if (!Array.isArray(b.folders) || b.folders.some((p) => typeof p !== "string" || !p.trim()))
@@ -1279,6 +1283,50 @@ export async function executeLocalCommand(
           const normalizedPolicy = normalizeBotApprovalPolicy(cmd.policy);
           bot.approvalPolicy = { ...normalizedPolicy, updatedAt: Date.now() };
         }
+        changed(l);
+        break;
+      }
+      case "bot.read": {
+        if (guest) throw ownerOnly();
+        const bot = l.data.bots.find((b) => b.id === cmd.botId);
+        if (!bot) throw new Error("Bot 不存在");
+        app.assertBotExecutable(bot);
+        let updated = false;
+        if (cmd.readAt !== undefined) {
+          const nextReadAt = Math.max(bot.readAt ?? 0, cmd.readAt);
+          if (bot.readAt !== nextReadAt) {
+            bot.readAt = nextReadAt;
+            updated = true;
+          }
+        } else if (bot.readAt === undefined) {
+          bot.readAt = bot.lastReplyAt ?? 0;
+          updated = true;
+        }
+        if (cmd.markedUnread !== undefined) {
+          const nextMarked = cmd.markedUnread === true;
+          if (Boolean(bot.markedUnread) !== nextMarked) {
+            if (nextMarked) bot.markedUnread = true;
+            else delete bot.markedUnread;
+            updated = true;
+          }
+        }
+        if (cmd.seenDoneWorkIds !== undefined) {
+          const doneIds = new Set(
+            l.data.works
+              .filter((w) => w.ownerBotId === bot.id && w.state === "ended" && w.outcome === "done")
+              .map((w) => w.id),
+          );
+          const prev = bot.seenDoneWorkIds ?? [];
+          const nextSet = new Set<string>();
+          for (const id of prev) if (doneIds.has(id)) nextSet.add(id);
+          for (const id of cmd.seenDoneWorkIds) if (doneIds.has(id)) nextSet.add(id);
+          const next = [...nextSet];
+          if (bot.seenDoneWorkIds === undefined || next.length !== prev.length || next.some((id, i) => prev[i] !== id)) {
+            bot.seenDoneWorkIds = next;
+            updated = true;
+          }
+        }
+        if (!updated) return;
         changed(l);
         break;
       }

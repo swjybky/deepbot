@@ -153,6 +153,15 @@ export function migrateLedger(l: Ledger, workspaceOf: (botId: string) => string)
       if (m.threadId === bot.threadId && m.author.kind === "bot") latest = Math.max(latest ?? 0, m.createdAt);
     if (latest !== undefined) bot.lastReplyAt = latest;
   }
+  // Ledgers from before cross-device read sync: seed existing history as read/seen so upgrades avoid a false unread storm.
+  for (const bot of data.bots) {
+    if (bot.readAt === undefined) bot.readAt = bot.lastReplyAt ?? 0;
+    if (bot.seenDoneWorkIds === undefined) {
+      bot.seenDoneWorkIds = data.works
+        .filter((w) => w.ownerBotId === bot.id && w.state === "ended" && w.outcome === "done")
+        .map((w) => w.id);
+    }
+  }
   migrateBotSupervisors(data.bots, new Set(l.knownRemoteBotIds ?? []));
   data.teams = migrateBotTeams(data.teams, data.bots, new Set(l.knownRemoteBotIds ?? []));
   for (const a of data.assignments) {

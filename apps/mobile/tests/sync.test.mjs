@@ -301,7 +301,8 @@ test("synced readAt and markedUnread work across mobile restart and send bot.rea
 
   // HomeScreen renders unread indicator on non-pinned (others) bots as well.
   const source = readMobileAppSource();
-  const othersBlock = source.slice(source.indexOf("<Each of={others()}"), source.indexOf("</Scroll>"));
+  const othersStart = source.indexOf("<Each of={others()}");
+  const othersBlock = source.slice(othersStart, source.indexOf("</Scroll>", othersStart));
   assert.ok(othersBlock.includes("hasUnreadReply"), "HomeScreen non-pinned bot rows should render unread state");
   await m.logout();
 });

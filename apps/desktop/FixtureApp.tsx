@@ -963,6 +963,26 @@ setAgentTransport({
     ),
    };
   }
+  if (command.type === "bot.read") {
+   if (host.params.manualSync) {
+    push({ type: "ack", requestId: command.requestId });
+    return;
+   }
+   snapshot = {
+    ...snapshot,
+    bots: snapshot.bots.map((b) => {
+     if (b.id !== command.botId) return b;
+     const next = { ...b };
+     if (command.readAt !== undefined) next.readAt = Math.max(b.readAt ?? 0, command.readAt);
+     if (command.markedUnread === true) next.markedUnread = true;
+     else if (command.markedUnread === false) delete next.markedUnread;
+     if (command.seenDoneWorkIds !== undefined) {
+      next.seenDoneWorkIds = [...new Set([...(b.seenDoneWorkIds ?? []), ...command.seenDoneWorkIds])];
+     }
+     return next;
+    }),
+   };
+  }
   push({ type: "snapshot", snapshot }); push({ type: "ack", requestId: command.requestId });
  }
 });
