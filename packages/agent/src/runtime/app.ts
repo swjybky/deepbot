@@ -104,6 +104,9 @@ import {
   replyPreviewText,
   touchWork,
   uid,
+  type FrontDispatchAnchor,
+  type FrontHandoffMessage,
+  type FrontHandoffPacket,
   type Ledger,
   type ThreadArchiveMeta,
 } from "../work/ledger.ts";
@@ -150,7 +153,7 @@ import { herdrAgentStatuses, resolveHerdrSelection } from "../connectors/herdr-a
 import { remoteT3Candidate, remoteT3Connector, type RemoteT3Command } from "../connectors/t3-remote.ts";
 import { validateT3Answers } from "../connectors/t3-questions.ts";
 import { buildWorkingToolSet, createWorkingTools, type WorkingContext } from "./working-tools.ts";
-import { AgyRuntime, type AgyRuntimeHost } from "./agy-runtime.ts";
+import { AgyRuntime, isPendingStopConfirmationMessage, type AgyRuntimeHost } from "./agy-runtime.ts";
 import { BotAgentsFileSync } from "./bot-agents-file.ts";
 import { LocalAgentRegistry } from "./local-agents.ts";
 import {
@@ -222,6 +225,82 @@ function formatCompactMinuteIso(date = new Date()): string {
   const abs = Math.abs(offsetMin);
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+}
+
+function formatHandoffTimestamp(ts: number): string {
+  const date = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function hasPendingStopConfirmation(l: Readonly<Ledger>, threadId: string): boolean {
+  const hasOpenWork = l.data.works.some(w => w.threadId === threadId && w.state === "open");
+  if (!hasOpenWork) return false;
+  for (let i = l.data.messages.length - 1; i >= 0; i -= 1) {
+    const msg = l.data.messages[i]!;
+    if (msg.threadId !== threadId || msg.kind !== "text") continue;
+    if (msg.author.kind === "bot" && msg.text.trim()) {
+      return isPendingStopConfirmationMessage(msg.text);
+    }
+  }
+  return false;
+}
+
+export function buildFrontHandoffPacket(
+  l: Readonly<Ledger>,
+  threadId: string,
+  excludeMessageIds?: readonly string[],
+): FrontHandoffPacket {
+  const excluded = excludeMessageIds?.length ? new Set(excludeMessageIds) : undefined;
+  const threadTextMessages = l.data.messages.filter(
+    m =>
+      m.threadId === threadId &&
+      m.kind === "text" &&
+      m.text.trim().length > 0 &&
+      (!excluded || !excluded.has(m.id)),
+  );
+  const recentRaw = threadTextMessages.slice(-8);
+  const recentMessages: FrontHandoffMessage[] = recentRaw.map(m => ({
+    id: m.id,
+    role: m.author.kind === "person" ? "用户" : "Bot",
+    at: formatHandoffTimestamp(m.createdAt),
+    ...(m.workId ? { workId: m.workId } : {}),
+    ...(m.workTitle ? { workTitle: m.workTitle } : {}),
+    ...(m.replyTo ? { replyToId: m.replyTo } : {}),
+    ...(m.files?.length ? { files: m.files.map(f => f.name) } : {}),
+    text: m.text,
+  }));
+
+  const worksById = new Map(
+    l.data.works.filter(w => w.threadId === threadId).map(w => [w.id, w] as const),
+  );
+  let lastDispatchAnchor: FrontDispatchAnchor | undefined;
+  let latestAssignmentAt = -1;
+  for (const assignment of l.data.assignments) {
+    const work = worksById.get(assignment.workId);
+    if (!work) continue;
+    if (assignment.createdAt >= latestAssignmentAt) {
+      latestAssignmentAt = assignment.createdAt;
+      const herdrAgent = assignment.brief.herdrAgent ?? work.herdrLaunch?.agent;
+      const herdrModel = assignment.brief.herdrModel ?? work.herdrLaunch?.model;
+      lastDispatchAnchor = {
+        workTitle: work.title,
+        assignee: assignment.assignee,
+        ...(herdrAgent ? { herdrAgent } : {}),
+        ...(herdrModel ? { herdrModel } : {}),
+        ...(work.cwd ? { folder: work.cwd } : {}),
+      };
+    }
+  }
+
+  const archivedCount = l.messageArchives?.[threadId]?.archivedCount ?? 0;
+  const hasEarlierHistory = archivedCount > 0 || threadTextMessages.length > recentMessages.length;
+
+  return {
+    recentMessages,
+    ...(lastDispatchAnchor ? { lastDispatchAnchor } : {}),
+    hasEarlierHistory,
+  };
 }
 
 const CHAT_FILE_INSTRUCTIONS = "聊天普通附件以 savedFiles 列出已保存的文件名。只凭文件名和用户说明安排事项，不读取、预览、解压或执行附件。用户只发附件时确认收到。派活时把相关消息 ID 放入 work_start 的 sourceMessageIds，系统会在执行器所在电脑准备文件并在派单正文附上路径。";
@@ -7026,14 +7105,14 @@ export class DeepBotApp {
         `当前事项目录：${brief.cwd}。请使用你自身的文件读写和命令执行工具直接完成任务，并通过 deepbot MCP 服务调用 report_progress（更新事项进度）、report_question + pass_wait（遇阻向负责人提问并暂停等待）、record_artifact（登记真实生成的文件路径或文字产物），以及 connector_list / connector_call（调用外部连接器工具）。`,
         `权限边界：允许写文件=${brief.permissions.files}，允许联网浏览=${brief.permissions.browser}，发布前需确认=${brief.permissions.confirmPublish}，允许删除文件=${brief.permissions.deleteFiles}。`,
       ].join("\n"),
-      getFrontSessionState: async (threadId) => {
+      getFrontSessionState: async (threadId, options) => {
         const l = await this.ledgerSnapshot();
         const saved = l.cliSessions?.[threadId];
-        const recent = l.data.messages
-          .filter(m => m.threadId === threadId && m.kind === "text")
-          .slice(-8)
-          .map(m => `${m.author.kind === "person" ? "用户" : "Bot"}：${m.text.slice(0, 400)}`)
-          .join("\n");
+        const handoffPacket = buildFrontHandoffPacket(l, threadId, options?.excludeMessageIds);
+        const hasOpenAttentions = l.data.attentions.some(
+          a => a.threadId === threadId && a.state === "open",
+        );
+        const pendingStopConfirmation = hasPendingStopConfirmation(l, threadId);
         return {
           ...(saved?.engine === "antigravity-cli"
             ? {
@@ -7050,7 +7129,9 @@ export class DeepBotApp {
                 ...(saved.rotationPending !== undefined ? { rotationPending: saved.rotationPending } : {}),
               }
             : {}),
-          ...(recent ? { recentContext: recent } : {}),
+          handoffPacket,
+          hasOpenAttentions,
+          pendingStopConfirmation,
         };
       },
       saveFrontSessionState: async (threadId, state) => {

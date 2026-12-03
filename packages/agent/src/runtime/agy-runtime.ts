@@ -32,9 +32,22 @@ import type { BridgeCallRecord, BridgeMcpServer, BridgeToolDefinition } from "./
 import { isDispatchTool, isSilentControlTool } from "./chat-tools.ts";
 import { fingerprint } from "./fingerprint.ts";
 import { extractProducedPathsFromToolCall } from "./outbound-images.ts";
-import type { CliFrontSessionRecord, FrontStateHashes, FrontStateSlice } from "../work/ledger.ts";
+import type {
+  CliFrontSessionRecord,
+  FrontDispatchAnchor,
+  FrontHandoffMessage,
+  FrontHandoffPacket,
+  FrontStateHashes,
+  FrontStateSlice,
+} from "../work/ledger.ts";
 
-export { AgyRpcError, type AgyFailureKind };
+export {
+  AgyRpcError,
+  type AgyFailureKind,
+  type FrontDispatchAnchor,
+  type FrontHandoffMessage,
+  type FrontHandoffPacket,
+};
 
 const EMPTY_SLICE_HASH = fingerprint("");
 
@@ -102,12 +115,347 @@ export type AgyRuntimeOptions = {
   warmDebounceMs?: number;
   frontIdleMs?: number;
   frontMaxProcessAgeMs?: number;
+  frontMaxSessionTurns?: number;
+  frontMaxSessionDeltaTokens?: number;
+  frontMaxSessionTotalTokens?: number;
+  frontHardDeltaTokens?: number;
+  frontFallbackMaxChars?: number;
+  frontStaleGapMs?: number;
+  frontHeavyReviewDeltaTokens?: number;
   breakerWindowMs?: number;
   breakerThreshold?: number;
   breakerCooldownsMs?: readonly number[];
   catalogRefreshMinIntervalMs?: number;
   workerRecoveryBackoffMs?: number;
 };
+
+export type FrontContextBudgetConfig = {
+  maxTurns: number;
+  maxDeltaTokens: number;
+  maxTotalTokens: number;
+  hardDeltaTokens: number;
+  fallbackMaxChars: number;
+  staleGapMs: number;
+  heavyReviewDeltaTokens: number;
+};
+
+export type FrontRotationReason =
+  | "rotation_pending"
+  | "contract_changed"
+  | "stale_gap"
+  | "max_turns"
+  | "max_delta_tokens"
+  | "max_total_tokens"
+  | "fallback_max_chars"
+  | "heavy_review";
+
+export type FrontRotationDecision = {
+  shouldRotate: boolean;
+  deferred: boolean;
+  reason?: FrontRotationReason;
+  deltaTokens?: number;
+  totalTokens?: number;
+  hardLimitExceeded: boolean;
+};
+
+export type FrontContextRotateEvent = {
+  scope: "front";
+  threadId: string;
+  modelId: string;
+  mode: "pre_turn_hot" | "cold_fresh" | "idle_pre_rotate" | "warm_hot" | "warm_cold_fresh";
+  reason: FrontRotationReason;
+  generation: number;
+  oldTurnCount: number;
+  deltaTokens?: number;
+  totalTokens?: number;
+  durationMs: number;
+};
+
+export const DEFAULT_FRONT_CONTEXT_BUDGET: FrontContextBudgetConfig = {
+  maxTurns: 10,
+  maxDeltaTokens: 18_000,
+  maxTotalTokens: 45_000,
+  hardDeltaTokens: 35_000,
+  fallbackMaxChars: 32_000,
+  staleGapMs: 30 * 60_000,
+  heavyReviewDeltaTokens: 10_000,
+};
+
+const FRONT_STALE_MIN_TURNS = 2;
+const FRONT_STALE_MIN_DELTA_TOKENS = 4_000;
+const FRONT_STALE_MIN_FALLBACK_CHARS = 7_000;
+export const HANDOFF_PACKET_MAX_CHARS = 4_000;
+const HANDOFF_PACKET_HEADER =
+  "[会话窗口交接摘要] 本窗口已精简重启，仅载入近期对话与当前工作态；无需重复回答旧消息。若用户提及更早讨论细节、旧决定或已结束事项，请直接调用 history_search 检索原文。";
+
+export function isPendingStopConfirmationMessage(text: string): boolean {
+  const normalized = text.replace(/\s+/g, "");
+  return (
+    normalized.includes("确定要停止吗") ||
+    normalized.includes("确认要停止吗") ||
+    /已经开始了.*(?:确定|确认).*(?:停止|取消)/.test(normalized)
+  );
+}
+
+function computeDeltaTokens(baseTokens: number | undefined, lastUsedTokens: number | undefined): number | undefined {
+  if (baseTokens === undefined || lastUsedTokens === undefined) return undefined;
+  return Math.max(0, lastUsedTokens - baseTokens);
+}
+
+function isHardLimitExceeded(
+  deltaTokens: number | undefined,
+  estimatedChars: number,
+  budget: FrontContextBudgetConfig,
+): boolean {
+  if (deltaTokens !== undefined) {
+    return budget.hardDeltaTokens > 0 && deltaTokens >= budget.hardDeltaTokens;
+  }
+  if (budget.fallbackMaxChars <= 0 || budget.hardDeltaTokens <= 0) return false;
+  const ratio = budget.maxDeltaTokens > 0 ? budget.hardDeltaTokens / budget.maxDeltaTokens : 2;
+  return estimatedChars >= Math.round(budget.fallbackMaxChars * Math.max(1, ratio));
+}
+
+export function evaluateFrontContextBudget(input: {
+  persisted: {
+    sessionId?: string;
+    turnCount?: number;
+    baseTokens?: number;
+    lastUsedTokens?: number;
+    estimatedChars?: number;
+    lastActiveAt?: number;
+    systemContractHash?: string;
+    rotationPending?: boolean;
+  };
+  systemContractHash?: string;
+  now?: number;
+  guardActive?: boolean;
+  budget?: Partial<FrontContextBudgetConfig>;
+}): FrontRotationDecision {
+  const budget: FrontContextBudgetConfig = { ...DEFAULT_FRONT_CONTEXT_BUDGET, ...input.budget };
+  const { persisted } = input;
+  if (!persisted.sessionId) {
+    return { shouldRotate: false, deferred: false, hardLimitExceeded: false };
+  }
+
+  const turns = persisted.turnCount ?? 0;
+  const deltaTokens = computeDeltaTokens(persisted.baseTokens, persisted.lastUsedTokens);
+  const totalTokens = persisted.lastUsedTokens;
+  const estimatedChars = persisted.estimatedChars ?? 0;
+  const hardLimitExceeded = isHardLimitExceeded(deltaTokens, estimatedChars, budget);
+
+  // Structural contract changes (Bot rename / AGENTS.md edit) always rotate immediately.
+  if (
+    persisted.systemContractHash !== undefined &&
+    input.systemContractHash !== undefined &&
+    persisted.systemContractHash !== input.systemContractHash
+  ) {
+    return {
+      shouldRotate: true,
+      deferred: false,
+      reason: "contract_changed",
+      ...(deltaTokens !== undefined ? { deltaTokens } : {}),
+      ...(totalTokens !== undefined ? { totalTokens } : {}),
+      hardLimitExceeded,
+    };
+  }
+
+  if (turns <= 0) {
+    return {
+      shouldRotate: false,
+      deferred: false,
+      ...(deltaTokens !== undefined ? { deltaTokens } : {}),
+      ...(totalTokens !== undefined ? { totalTokens } : {}),
+      hardLimitExceeded: false,
+    };
+  }
+
+  const now = input.now ?? Date.now();
+  let reason: FrontRotationReason | undefined;
+
+  const staleEnoughActivity =
+    turns >= FRONT_STALE_MIN_TURNS ||
+    (deltaTokens !== undefined ? deltaTokens >= FRONT_STALE_MIN_DELTA_TOKENS : estimatedChars >= FRONT_STALE_MIN_FALLBACK_CHARS);
+  if (
+    persisted.lastActiveAt !== undefined &&
+    budget.staleGapMs > 0 &&
+    now - persisted.lastActiveAt >= budget.staleGapMs &&
+    staleEnoughActivity
+  ) {
+    reason = "stale_gap";
+  } else if (totalTokens !== undefined && budget.maxTotalTokens > 0 && totalTokens >= budget.maxTotalTokens) {
+    reason = "max_total_tokens";
+  } else if (deltaTokens !== undefined && budget.maxDeltaTokens > 0 && deltaTokens >= budget.maxDeltaTokens) {
+    reason = "max_delta_tokens";
+  } else if (deltaTokens === undefined && budget.fallbackMaxChars > 0 && estimatedChars >= budget.fallbackMaxChars) {
+    reason = "fallback_max_chars";
+  } else if (budget.maxTurns > 0 && turns >= budget.maxTurns) {
+    reason = "max_turns";
+  } else if (persisted.rotationPending === true) {
+    reason = "rotation_pending";
+  }
+
+  if (!reason) {
+    return {
+      shouldRotate: false,
+      deferred: false,
+      ...(deltaTokens !== undefined ? { deltaTokens } : {}),
+      ...(totalTokens !== undefined ? { totalTokens } : {}),
+      hardLimitExceeded,
+    };
+  }
+
+  if (input.guardActive && !hardLimitExceeded) {
+    return {
+      shouldRotate: false,
+      deferred: true,
+      reason,
+      ...(deltaTokens !== undefined ? { deltaTokens } : {}),
+      ...(totalTokens !== undefined ? { totalTokens } : {}),
+      hardLimitExceeded: false,
+    };
+  }
+
+  return {
+    shouldRotate: true,
+    deferred: false,
+    reason,
+    ...(deltaTokens !== undefined ? { deltaTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    hardLimitExceeded,
+  };
+}
+
+export function evaluatePostTurnRotation(input: {
+  turnCount: number;
+  baseTokens?: number;
+  lastUsedTokens?: number;
+  estimatedChars: number;
+  prevRotationPending?: boolean;
+  calls: readonly BridgeCallRecord[];
+  budget?: Partial<FrontContextBudgetConfig>;
+}): {
+  shouldMarkPending: boolean;
+  reason?: FrontRotationReason;
+  deltaTokens?: number;
+  totalTokens?: number;
+  hardLimitExceeded: boolean;
+} {
+  const budget: FrontContextBudgetConfig = { ...DEFAULT_FRONT_CONTEXT_BUDGET, ...input.budget };
+  const deltaTokens = computeDeltaTokens(input.baseTokens, input.lastUsedTokens);
+  const totalTokens = input.lastUsedTokens;
+  const hardLimitExceeded = isHardLimitExceeded(deltaTokens, input.estimatedChars, budget);
+
+  const acceptedReview = input.calls.some(
+    call => !call.isError && call.name === "work_review" && call.args?.accepted === true,
+  );
+  const calledAsk = input.calls.some(call => !call.isError && call.name === "ask");
+  const heavyReviewHit =
+    acceptedReview &&
+    !calledAsk &&
+    budget.heavyReviewDeltaTokens > 0 &&
+    (deltaTokens !== undefined
+      ? deltaTokens >= budget.heavyReviewDeltaTokens
+      : input.estimatedChars >= Math.round(budget.heavyReviewDeltaTokens * 1.75));
+
+  let reason: FrontRotationReason | undefined;
+  if (totalTokens !== undefined && budget.maxTotalTokens > 0 && totalTokens >= budget.maxTotalTokens) {
+    reason = "max_total_tokens";
+  } else if (deltaTokens !== undefined && budget.maxDeltaTokens > 0 && deltaTokens >= budget.maxDeltaTokens) {
+    reason = "max_delta_tokens";
+  } else if (deltaTokens === undefined && budget.fallbackMaxChars > 0 && input.estimatedChars >= budget.fallbackMaxChars) {
+    reason = "fallback_max_chars";
+  } else if (heavyReviewHit) {
+    reason = "heavy_review";
+  } else if (budget.maxTurns > 0 && input.turnCount >= budget.maxTurns) {
+    reason = "max_turns";
+  } else if (input.prevRotationPending) {
+    reason = "rotation_pending";
+  }
+
+  return {
+    shouldMarkPending: Boolean(reason),
+    ...(reason ? { reason } : {}),
+    ...(deltaTokens !== undefined ? { deltaTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    hardLimitExceeded,
+  };
+}
+
+function truncateHandoffText(raw: string, maxChars: number): string {
+  const compact = raw.replace(/\s+/g, " ").trim();
+  const chars = Array.from(compact);
+  if (chars.length <= maxChars) return compact;
+  const suffix = "…（已截断）";
+  const keep = Math.max(1, maxChars - suffix.length);
+  return `${chars.slice(0, keep).join("")}${suffix}`;
+}
+
+function formatHandoffMessageLine(message: FrontHandoffMessage, textLimit: number): string {
+  const metaParts: string[] = [`msgId=${message.id}`];
+  if (message.workId) metaParts.push(`workId=${message.workId}`);
+  if (message.workTitle) metaParts.push(`事项=${truncateHandoffText(message.workTitle, 40)}`);
+  if (message.replyToId) metaParts.push(`replyTo=${message.replyToId}`);
+  if (message.files?.length) metaParts.push(`files=${message.files.slice(0, 4).join(",")}`);
+  return `- [${message.at}] ${message.role}(${metaParts.join(", ")})：${truncateHandoffText(message.text, textLimit)}`;
+}
+
+/**
+ * Deterministically renders a bounded (<= 4,000 chars) cross-window handoff packet with zero LLM latency.
+ */
+export function renderFrontHandoffPacket(
+  packet: FrontHandoffPacket | undefined,
+  maxChars = HANDOFF_PACKET_MAX_CHARS,
+): string | undefined {
+  if (!packet) return undefined;
+  const hasMessages = packet.recentMessages.length > 0;
+  if (!hasMessages && !packet.lastDispatchAnchor) return undefined;
+
+  const prefixLines: string[] = [HANDOFF_PACKET_HEADER];
+  if (packet.lastDispatchAnchor) {
+    prefixLines.push(`最近派活锚点：${JSON.stringify(packet.lastDispatchAnchor)}`);
+  }
+  if (packet.hasEarlierHistory) {
+    prefixLines.push("更早历史：存在更早对话记录未载入本窗口，如需引用早期讨论、旧决定或已结束事项请调用 history_search。");
+  }
+
+  const buildCandidate = (messages: readonly FrontHandoffMessage[], textLimit: number): string => {
+    const lines = [...prefixLines];
+    if (messages.length > 0) {
+      lines.push("近期对话滑窗：");
+      for (const message of messages) {
+        lines.push(formatHandoffMessageLine(message, textLimit));
+      }
+    }
+    return lines.join("\n");
+  };
+
+  const all = packet.recentMessages.slice(-8);
+  let rendered = buildCandidate(all, 280);
+  if (rendered.length <= Math.min(3_200, maxChars)) {
+    return rendered;
+  }
+
+  const trimmed6 = all.slice(-6);
+  rendered = buildCandidate(trimmed6, 280);
+  if (rendered.length <= Math.min(3_600, maxChars)) {
+    return rendered;
+  }
+
+  rendered = buildCandidate(trimmed6, 180);
+  if (rendered.length <= maxChars) {
+    return rendered;
+  }
+
+  // Progressively trim oldest messages and per-message text limit to strictly honor maxChars.
+  for (const count of [6, 5, 4, 3, 2, 1]) {
+    for (const limit of [140, 100, 72, 48]) {
+      rendered = buildCandidate(all.slice(-count), limit);
+      if (rendered.length <= maxChars) return rendered;
+    }
+  }
+
+  return Array.from(rendered).slice(0, maxChars).join("");
+}
 
 export type ModelBreakerState = "closed" | "open" | "half_open";
 
@@ -401,11 +749,17 @@ export interface AgyRuntimeHost {
   workerToolsFor(conversationId: string, getTaskId: () => string): BridgeToolDefinition[];
   frontSystemContract(botId: string): Promise<{ text: string; hash: string }>;
   workerSystemContract(brief: Brief): string;
-  getFrontSessionState(threadId: string): Promise<{
+  getFrontSessionState(
+    threadId: string,
+    options?: { excludeMessageIds?: readonly string[] },
+  ): Promise<{
     sessionId?: string;
     model?: string;
     turnCount?: number;
     recentContext?: string;
+    handoffPacket?: FrontHandoffPacket;
+    hasOpenAttentions?: boolean;
+    pendingStopConfirmation?: boolean;
     baseTokens?: number;
     lastUsedTokens?: number;
     estimatedChars?: number;
@@ -1488,6 +1842,54 @@ export class AgyRuntime {
     return fallback;
   }
 
+  private logContextRotateEvent(event: FrontContextRotateEvent): void {
+    try {
+      process.stderr.write(`${JSON.stringify({ event: "agy.context.rotate", ...event })}\n`);
+    } catch {
+      // Ignore stderr write failures.
+    }
+  }
+
+  private frontContextBudget(): FrontContextBudgetConfig {
+    return {
+      maxTurns: this.resolveTimingMs(
+        this.options.frontMaxSessionTurns,
+        "DEEPBOT_AGY_FRONT_MAX_TURNS",
+        DEFAULT_FRONT_CONTEXT_BUDGET.maxTurns,
+      ),
+      maxDeltaTokens: this.resolveTimingMs(
+        this.options.frontMaxSessionDeltaTokens,
+        "DEEPBOT_AGY_FRONT_MAX_DELTA_TOKENS",
+        DEFAULT_FRONT_CONTEXT_BUDGET.maxDeltaTokens,
+      ),
+      maxTotalTokens: this.resolveTimingMs(
+        this.options.frontMaxSessionTotalTokens,
+        "DEEPBOT_AGY_FRONT_MAX_TOTAL_TOKENS",
+        DEFAULT_FRONT_CONTEXT_BUDGET.maxTotalTokens,
+      ),
+      hardDeltaTokens: this.resolveTimingMs(
+        this.options.frontHardDeltaTokens,
+        "DEEPBOT_AGY_FRONT_HARD_DELTA_TOKENS",
+        DEFAULT_FRONT_CONTEXT_BUDGET.hardDeltaTokens,
+      ),
+      fallbackMaxChars: this.resolveTimingMs(
+        this.options.frontFallbackMaxChars,
+        "DEEPBOT_AGY_FRONT_MAX_CHARS",
+        DEFAULT_FRONT_CONTEXT_BUDGET.fallbackMaxChars,
+      ),
+      staleGapMs: this.resolveTimingMs(
+        this.options.frontStaleGapMs,
+        "DEEPBOT_AGY_FRONT_STALE_GAP_MS",
+        DEFAULT_FRONT_CONTEXT_BUDGET.staleGapMs,
+      ),
+      heavyReviewDeltaTokens: this.resolveTimingMs(
+        this.options.frontHeavyReviewDeltaTokens,
+        "DEEPBOT_AGY_FRONT_HEAVY_REVIEW_TOKENS",
+        DEFAULT_FRONT_CONTEXT_BUDGET.heavyReviewDeltaTokens,
+      ),
+    };
+  }
+
   private frontIdleMs(): number {
     return this.resolveTimingMs(this.options.frontIdleMs, "DEEPBOT_AGY_FRONT_IDLE_MS", FRONT_IDLE_MS);
   }
@@ -1639,21 +2041,84 @@ export class AgyRuntime {
         }
         try {
           const persisted = await this.host.getFrontSessionState(input.threadId);
-          const canResume = persisted.model === input.modelId ? persisted.sessionId : undefined;
           const systemContract = await this.host.frontSystemContract(input.botId);
-          const opened = await slot.acp.ensureOpen({
-            env: this.host.env(),
-            cwd: input.workspace,
-            additionalDirectories: input.additionalDirectories,
-            mcpServer: slot.bridge.mcpServer,
-            ...(canResume ? { resumeSessionId: canResume } : {}),
-            systemPromptAppend: systemContract.text,
-            modelId: input.modelId,
-            onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
-            onResumeFallback: () => {
-              void this.host.clearFrontSessionState?.(input.threadId).catch(() => {});
-            },
-          });
+          const guardActive = Boolean(persisted.hasOpenAttentions || persisted.pendingStopConfirmation);
+          const budgetDecision =
+            persisted.model === input.modelId
+              ? evaluateFrontContextBudget({
+                  persisted,
+                  systemContractHash: systemContract.hash,
+                  now: Date.now(),
+                  guardActive,
+                  budget: this.frontContextBudget(),
+                })
+              : { shouldRotate: false, deferred: false, hardLimitExceeded: false };
+          let opened: AgyOpenResult;
+          if (budgetDecision.shouldRotate && budgetDecision.reason) {
+            const rotateStart = Date.now();
+            if (slot.acp.isHealthy() && slot.acp.processAgeMs() < this.frontMaxProcessAgeMs()) {
+              opened = await slot.acp.rotateSession({
+                cwd: input.workspace,
+                additionalDirectories: input.additionalDirectories,
+                mcpServer: slot.bridge.mcpServer,
+                modelId: input.modelId,
+                systemPromptAppend: systemContract.text,
+                onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+              });
+              this.logContextRotateEvent({
+                scope: "front",
+                threadId: input.threadId,
+                modelId: input.modelId,
+                mode: "warm_hot",
+                reason: budgetDecision.reason,
+                generation: opened.generation,
+                oldTurnCount: persisted.turnCount ?? 0,
+                ...(budgetDecision.deltaTokens !== undefined ? { deltaTokens: budgetDecision.deltaTokens } : {}),
+                ...(budgetDecision.totalTokens !== undefined ? { totalTokens: budgetDecision.totalTokens } : {}),
+                durationMs: Date.now() - rotateStart,
+              });
+            } else {
+              if (slot.acp.isHealthy()) {
+                slot.acp.kill({ byHost: true });
+              }
+              opened = await slot.acp.ensureOpen({
+                env: this.host.env(),
+                cwd: input.workspace,
+                additionalDirectories: input.additionalDirectories,
+                mcpServer: slot.bridge.mcpServer,
+                systemPromptAppend: systemContract.text,
+                modelId: input.modelId,
+                onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+              });
+              this.logContextRotateEvent({
+                scope: "front",
+                threadId: input.threadId,
+                modelId: input.modelId,
+                mode: "warm_cold_fresh",
+                reason: budgetDecision.reason,
+                generation: opened.generation,
+                oldTurnCount: persisted.turnCount ?? 0,
+                ...(budgetDecision.deltaTokens !== undefined ? { deltaTokens: budgetDecision.deltaTokens } : {}),
+                ...(budgetDecision.totalTokens !== undefined ? { totalTokens: budgetDecision.totalTokens } : {}),
+                durationMs: Date.now() - rotateStart,
+              });
+            }
+          } else {
+            const canResume = persisted.model === input.modelId ? persisted.sessionId : undefined;
+            opened = await slot.acp.ensureOpen({
+              env: this.host.env(),
+              cwd: input.workspace,
+              additionalDirectories: input.additionalDirectories,
+              mcpServer: slot.bridge.mcpServer,
+              ...(canResume ? { resumeSessionId: canResume } : {}),
+              systemPromptAppend: systemContract.text,
+              modelId: input.modelId,
+              onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+              onResumeFallback: () => {
+                void this.host.clearFrontSessionState?.(input.threadId).catch(() => {});
+              },
+            });
+          }
           if (this.closing || this.currentFrontEpoch(input.threadId) !== scheduledEpoch) {
             this.disposeFrontSlot(input.threadId, slot, true);
             return;
@@ -1903,23 +2368,91 @@ export class AgyRuntime {
           let resumeFallbackTriggered = false;
           let openedMode: AgyOpenMode | undefined;
           try {
-            const persisted = await this.host.getFrontSessionState(input.threadId);
-            const canResume = !forceFresh && persisted.model === input.modelId ? persisted.sessionId : undefined;
-            const systemContract = await this.host.frontSystemContract(input.botId);
-            const opened = await slot.acp.ensureOpen({
-              env: this.host.env(),
-              cwd: input.workspace,
-              additionalDirectories: input.additionalDirectories,
-              mcpServer: slot.bridge.mcpServer,
-              ...(canResume ? { resumeSessionId: canResume } : {}),
-              systemPromptAppend: systemContract.text,
-              modelId: input.modelId,
-              onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
-              onResumeFallback: () => {
-                resumeFallbackTriggered = true;
-                void this.host.clearFrontSessionState?.(input.threadId).catch(() => {});
-              },
+            const persisted = await this.host.getFrontSessionState(input.threadId, {
+              excludeMessageIds: input.userMessageIds,
             });
+            const systemContract = await this.host.frontSystemContract(input.botId);
+            const budget = this.frontContextBudget();
+            const preGuardActive = Boolean(persisted.hasOpenAttentions || persisted.pendingStopConfirmation);
+            const preDecision =
+              !forceFresh && persisted.model === input.modelId
+                ? evaluateFrontContextBudget({
+                    persisted,
+                    systemContractHash: systemContract.hash,
+                    now: Date.now(),
+                    guardActive: preGuardActive,
+                    budget,
+                  })
+                : { shouldRotate: false, deferred: false, hardLimitExceeded: false };
+
+            let opened: AgyOpenResult;
+            if (!forceFresh && preDecision.shouldRotate && preDecision.reason) {
+              const rotateStart = Date.now();
+              if (slot.acp.isHealthy() && slot.acp.processAgeMs() < this.frontMaxProcessAgeMs()) {
+                opened = await slot.acp.rotateSession({
+                  cwd: input.workspace,
+                  additionalDirectories: input.additionalDirectories,
+                  mcpServer: slot.bridge.mcpServer,
+                  modelId: input.modelId,
+                  systemPromptAppend: systemContract.text,
+                  onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+                });
+                this.logContextRotateEvent({
+                  scope: "front",
+                  threadId: input.threadId,
+                  modelId: input.modelId,
+                  mode: "pre_turn_hot",
+                  reason: preDecision.reason,
+                  generation: opened.generation,
+                  oldTurnCount: persisted.turnCount ?? 0,
+                  ...(preDecision.deltaTokens !== undefined ? { deltaTokens: preDecision.deltaTokens } : {}),
+                  ...(preDecision.totalTokens !== undefined ? { totalTokens: preDecision.totalTokens } : {}),
+                  durationMs: Date.now() - rotateStart,
+                });
+              } else {
+                if (slot.acp.isHealthy()) {
+                  // Merge aged process soft rotation with session rotation in a single fresh spawn.
+                  slot.acp.kill({ byHost: true });
+                }
+                opened = await slot.acp.ensureOpen({
+                  env: this.host.env(),
+                  cwd: input.workspace,
+                  additionalDirectories: input.additionalDirectories,
+                  mcpServer: slot.bridge.mcpServer,
+                  systemPromptAppend: systemContract.text,
+                  modelId: input.modelId,
+                  onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+                });
+                this.logContextRotateEvent({
+                  scope: "front",
+                  threadId: input.threadId,
+                  modelId: input.modelId,
+                  mode: "cold_fresh",
+                  reason: preDecision.reason,
+                  generation: opened.generation,
+                  oldTurnCount: persisted.turnCount ?? 0,
+                  ...(preDecision.deltaTokens !== undefined ? { deltaTokens: preDecision.deltaTokens } : {}),
+                  ...(preDecision.totalTokens !== undefined ? { totalTokens: preDecision.totalTokens } : {}),
+                  durationMs: Date.now() - rotateStart,
+                });
+              }
+            } else {
+              const canResume = !forceFresh && persisted.model === input.modelId ? persisted.sessionId : undefined;
+              opened = await slot.acp.ensureOpen({
+                env: this.host.env(),
+                cwd: input.workspace,
+                additionalDirectories: input.additionalDirectories,
+                mcpServer: slot.bridge.mcpServer,
+                ...(canResume ? { resumeSessionId: canResume } : {}),
+                systemPromptAppend: systemContract.text,
+                modelId: input.modelId,
+                onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+                onResumeFallback: () => {
+                  resumeFallbackTriggered = true;
+                  void this.host.clearFrontSessionState?.(input.threadId).catch(() => {});
+                },
+              });
+            }
             openedMode = opened.openMode;
             const isFreshSession = opened.openMode === "created_fresh";
             const turnCount = isFreshSession ? 0 : (persisted.turnCount ?? 0);
@@ -1933,7 +2466,10 @@ export class AgyRuntime {
               if (!contractAppliedViaSystemPrompt) {
                 preambleParts.push(systemContract.text);
               }
-              if (persisted.recentContext) {
+              const handoffBlock = renderFrontHandoffPacket(persisted.handoffPacket);
+              if (handoffBlock) {
+                preambleParts.push(handoffBlock);
+              } else if (persisted.recentContext) {
                 preambleParts.push(`近期对话背景（切换引擎/恢复会话参考，无需重复回答旧消息）：\n${persisted.recentContext}`);
               }
             }
@@ -2038,27 +2574,6 @@ export class AgyRuntime {
               if (changed) this.syncUnavailableModels("antigravity");
             }
 
-            if (!isHostCancelled()) {
-              const prevBaseTokens = isFreshSession ? undefined : persisted.baseTokens;
-              const nextBaseTokens = prevBaseTokens ?? latestUsedTokens;
-              const nextLastUsedTokens = latestUsedTokens ?? (isFreshSession ? undefined : persisted.lastUsedTokens);
-              const nextEstimatedChars =
-                (isFreshSession ? 0 : (persisted.estimatedChars ?? 0)) + promptText.length + finalSegmentText.length;
-              await this.host.saveFrontSessionState(input.threadId, {
-                sessionId: opened.sessionId,
-                model: input.modelId,
-                turnCount: turnCount + 1,
-                ...(nextBaseTokens !== undefined ? { baseTokens: nextBaseTokens } : {}),
-                ...(nextLastUsedTokens !== undefined ? { lastUsedTokens: nextLastUsedTokens } : {}),
-                estimatedChars: nextEstimatedChars,
-                lastActiveAt: Date.now(),
-                systemContractHash: systemContract.hash,
-                stateHashes: stateDelta.nextHashes,
-                lastBoardEmpty: isBoardEmpty,
-                ...(!isFreshSession && persisted.rotationPending !== undefined ? { rotationPending: persisted.rotationPending } : {}),
-              });
-            }
-
             await liveChain;
             const calls = slot.bridge.drainCalls();
             await this.host.commitFrontTurn(input.threadId, {
@@ -2071,6 +2586,102 @@ export class AgyRuntime {
               outputTexts: [...turn.outputTexts],
               aborted: turn.aborted,
             });
+
+            if (!isHostCancelled()) {
+              const nextTurnCount = turnCount + 1;
+              const prevBaseTokens = isFreshSession || turnCount === 0 ? undefined : persisted.baseTokens;
+              const nextBaseTokens = prevBaseTokens ?? latestUsedTokens;
+              const nextLastUsedTokens = latestUsedTokens ?? (isFreshSession || turnCount === 0 ? undefined : persisted.lastUsedTokens);
+              const nextEstimatedChars =
+                (isFreshSession || turnCount === 0 ? 0 : (persisted.estimatedChars ?? 0)) +
+                promptText.length +
+                finalSegmentText.length;
+              const postDecision = evaluatePostTurnRotation({
+                turnCount: nextTurnCount,
+                ...(nextBaseTokens !== undefined ? { baseTokens: nextBaseTokens } : {}),
+                ...(nextLastUsedTokens !== undefined ? { lastUsedTokens: nextLastUsedTokens } : {}),
+                estimatedChars: nextEstimatedChars,
+                prevRotationPending: !isFreshSession && persisted.rotationPending === true,
+                calls,
+                budget,
+              });
+              await this.host.saveFrontSessionState(input.threadId, {
+                sessionId: opened.sessionId,
+                model: input.modelId,
+                turnCount: nextTurnCount,
+                ...(nextBaseTokens !== undefined ? { baseTokens: nextBaseTokens } : {}),
+                ...(nextLastUsedTokens !== undefined ? { lastUsedTokens: nextLastUsedTokens } : {}),
+                estimatedChars: nextEstimatedChars,
+                lastActiveAt: Date.now(),
+                systemContractHash: systemContract.hash,
+                stateHashes: stateDelta.nextHashes,
+                lastBoardEmpty: isBoardEmpty,
+                ...(postDecision.shouldMarkPending ? { rotationPending: true } : {}),
+              });
+
+              // Inter-turn idle background pre-rotation (~8 ms, zero user-perceived latency on next turn).
+              const queuedCount = this.pendingFrontCounts.get(input.threadId) ?? 1;
+              if (
+                postDecision.shouldMarkPending &&
+                postDecision.reason &&
+                queuedCount <= 1 &&
+                !this.closing &&
+                !isHostCancelled() &&
+                slot.acp.isHealthy() &&
+                !this.breaker.isOpen("antigravity", input.modelId)
+              ) {
+                const postState = await this.host.getFrontSessionState(input.threadId);
+                const postGuardActive = Boolean(postState.hasOpenAttentions || postState.pendingStopConfirmation);
+                if (!postGuardActive || postDecision.hardLimitExceeded) {
+                  if (slot.acp.processAgeMs() >= this.frontMaxProcessAgeMs()) {
+                    // Merge aged process disposal with pending rotation so next turn cold-starts fresh once.
+                    this.disposeFrontSlot(input.threadId, slot, true);
+                    activeSlot = undefined;
+                  } else {
+                    const rotateStart = Date.now();
+                    try {
+                      const nextContract = await this.host.frontSystemContract(input.botId);
+                      const rotated = await slot.acp.rotateSession({
+                        cwd: input.workspace,
+                        additionalDirectories: input.additionalDirectories,
+                        mcpServer: slot.bridge.mcpServer,
+                        modelId: input.modelId,
+                        systemPromptAppend: nextContract.text,
+                        onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+                      });
+                      if (isHostCancelled()) {
+                        this.disposeFrontSlot(input.threadId, slot, true);
+                        activeSlot = undefined;
+                      } else {
+                        await this.host.saveFrontSessionState(input.threadId, {
+                          sessionId: rotated.sessionId,
+                          model: input.modelId,
+                          turnCount: 0,
+                          ...(rotated.systemPromptApplied ? { systemContractHash: nextContract.hash } : {}),
+                          lastBoardEmpty: isBoardEmpty,
+                        });
+                        this.logContextRotateEvent({
+                          scope: "front",
+                          threadId: input.threadId,
+                          modelId: input.modelId,
+                          mode: "idle_pre_rotate",
+                          reason: postDecision.reason,
+                          generation: rotated.generation,
+                          oldTurnCount: nextTurnCount,
+                          ...(postDecision.deltaTokens !== undefined ? { deltaTokens: postDecision.deltaTokens } : {}),
+                          ...(postDecision.totalTokens !== undefined ? { totalTokens: postDecision.totalTokens } : {}),
+                          durationMs: Date.now() - rotateStart,
+                        });
+                      }
+                    } catch {
+                      // rotateSession already tore down the process; leave rotationPending=true for next turn cold fresh.
+                      this.disposeFrontSlot(input.threadId, slot, false);
+                      activeSlot = undefined;
+                    }
+                  }
+                }
+              }
+            }
             break;
           } catch (error) {
             const rpcError = error instanceof AgyRpcError ? error : undefined;

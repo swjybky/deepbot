@@ -88,6 +88,31 @@ export type FrontStateSlice = {
 
 export type FrontStateHashes = Partial<Record<FrontStateSectionKey, string>>;
 
+export type FrontHandoffMessage = {
+  id: string;
+  role: "用户" | "Bot";
+  at: string;
+  workId?: string;
+  workTitle?: string;
+  replyToId?: string;
+  files?: string[];
+  text: string;
+};
+
+export type FrontDispatchAnchor = {
+  workTitle: string;
+  assignee: string;
+  herdrAgent?: string;
+  herdrModel?: string;
+  folder?: string;
+};
+
+export type FrontHandoffPacket = {
+  recentMessages: FrontHandoffMessage[];
+  lastDispatchAnchor?: FrontDispatchAnchor;
+  hasEarlierHistory: boolean;
+};
+
 export type CliFrontSessionRecord = {
   engine: "antigravity-cli";
   sessionId: string;
