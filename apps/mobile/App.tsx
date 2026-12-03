@@ -1,7 +1,8 @@
 import { cleanup, Clipboard, computed, effect, fontScale, host, Image, Keyboard, keyboardFrame, lifecycle, mount, Overlay, Picker, safeArea, Scroll, signal, Text, token, untracked, View, windowSize, type JSX, type ScrollRef, type ViewRef } from "nsh";
-import { Input, Popover, TextView } from "nsh/base";
+import { Input, Popover, TextView, type TextViewImage } from "nsh/base";
 import { BackHandler } from "nsh/mobile";
 import { FileViewer } from "../desktop/ui/components/FileViewer";
+import { MarkdownImage } from "../desktop/ui/components/MarkdownImage";
 import { linkPath, previewLinkKey } from "../../packages/agent/src/preview";
 import { BotAvatar } from "../desktop/ui/components/BotAvatar";
 import { Icon } from "../desktop/ui/components/Icon";
@@ -15,6 +16,8 @@ import { buildMobileTimeline } from "./ui/attentions";
 import { PeerPanel } from "../desktop/ui/components/PeerPanel";
 import * as m from "./ui/client";
 import { fitChatImageBox, INLINE_IMAGE_MAX_HEIGHT, inlineImageMaxWidth, type ChatImageState, type ImageDimensions } from "./ui/chat-images";
+import { prepareMobileMarkdown } from "./ui/markdown-document";
+import { markdownBubbleImageMaxWidth, resolveMessageImagePreview } from "./ui/markdown-preview";
 import { computeMessageMenuLayout, copyableText, createReplyDraft, resolveReplySummary, type MessageMenuAnchor } from "./ui/messages";
 import { ReplyProgress } from "./ui/ReplyProgress";
 import { WorkOverview } from "./ui/WorkOverview";
@@ -506,6 +509,22 @@ function MobileMessageBubble(props: {
   const hasFiles = computed(() => files().length > 0);
   const imageOnly = computed(() => hasImages() && !hasFiles() && !hasText() && !hasWorkTitle());
   const imageMaxWidth = computed(() => inlineImageMaxWidth(props.listWidth, imageOnly()));
+  const ownerIdentity = computed(() => JSON.stringify([props.bot.hostId, props.bot.id, props.bot.epoch, props.msg.id]));
+  const markdownImageSource = computed(() => {
+    ownerIdentity();
+    return m.markdownImageSourceForMessage(
+      untracked(() => props.bot),
+      untracked(() => props.msg.id),
+    );
+  });
+  const markdownImageMaxWidth = computed(() => markdownBubbleImageMaxWidth(props.listWidth));
+  const markdownText = computed(() => (isPerson() ? "" : props.msg.text));
+  const preparedMarkdown = computed(() => (markdownText() ? prepareMobileMarkdown(markdownText()) : null));
+  const readyMarkdownImages = new Set<string>();
+  effect(() => {
+    ownerIdentity();
+    readyMarkdownImages.clear();
+  });
   const bubbleClass = () => {
     if (imageOnly()) {
       return `max-w-[85%] gap-1.5 ${isMine() ? "self-end items-end" : "self-start items-start"}`;
@@ -548,12 +567,41 @@ function MobileMessageBubble(props: {
       <If when={hasFiles()}><View class="min-w-0 gap-1.5">
         <Each of={files()} key="index">{file => <ChatFileLabel name={file().name}/>}</Each>
       </View></If>
-      <If when={hasText()}><View class={hasImages() ? "px-2 pb-0.5" : undefined}><If when={isPerson()} else={<TextView markdown={props.msg.text} links="report" onLinkPress={e => {
-        const path = linkPath(e.url), messageId = props.msg.id, bot = m.selected(); if (!path || !bot) return;
-        void previewLinkKey(e.url).then(linkKey => { if (m.selected()?.id === bot.id && m.selected()?.hostId === bot.hostId && m.page() === "chat")
-          m.showFile(path.split(/[/\\]/).pop() || "文件", { kind: "messageLink", messageId, linkKey }); }).catch(() => m.alert.set("无法识别文件链接"));
-      }} classes={{ root: "text-message font-medium text-foreground",
-        paragraph: "text-message font-medium text-foreground", strong: "font-semibold", heading: "text-nav font-semibold text-foreground" }} />}>
+      <If when={hasText()}><View class={hasImages() ? "px-2 pb-0.5" : undefined}><If when={isPerson()} else={<TextView
+        markdown={preparedMarkdown()?.markdown}
+        document={preparedMarkdown()?.document}
+        testID={`mobile-message-markdown-${props.msg.id}`}
+        links="report"
+        renderImage={(image: TextViewImage) => (
+          <MarkdownImage
+            image={image}
+            maxWidth={markdownImageMaxWidth()}
+            maxHeight={INLINE_IMAGE_MAX_HEIGHT}
+            source={markdownImageSource()}
+            ready={props.online}
+            onStateChange={(src, loaded) => {
+              if (loaded) readyMarkdownImages.add(src);
+              else readyMarkdownImages.delete(src);
+            }}
+          />
+        )}
+        onImagePress={({ image }) => {
+          if (!readyMarkdownImages.has(image.src)) return;
+          const messageId = props.msg.id, bot = m.selected();
+          if (!bot) return;
+          void resolveMessageImagePreview(messageId, image.src, image.alt).then(resolved => {
+            if (resolved && m.selected()?.id === bot.id && m.selected()?.hostId === bot.hostId && m.page() === "chat") {
+              m.showFile(resolved.name, resolved.source);
+            }
+          }).catch(() => m.alert.set("无法识别此图片引用"));
+        }}
+        onLinkPress={e => {
+          const path = linkPath(e.url), messageId = props.msg.id, bot = m.selected(); if (!path || !bot) return;
+          void previewLinkKey(e.url).then(linkKey => { if (m.selected()?.id === bot.id && m.selected()?.hostId === bot.hostId && m.page() === "chat")
+            m.showFile(path.split(/[/\\]/).pop() || "文件", { kind: "messageLink", messageId, linkKey }); }).catch(() => m.alert.set("无法识别文件链接"));
+        }}
+        classes={{ root: "text-message font-medium text-foreground",
+          paragraph: "text-message font-medium text-foreground", strong: "font-semibold", heading: "text-nav font-semibold text-foreground" }} />}>
         <Text class={`text-message font-medium ${isMine() ? "text-white" : "text-foreground"}`}>{props.msg.text}</Text></If></View></If>
     </View>
   </View>;

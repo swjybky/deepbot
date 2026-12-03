@@ -91,6 +91,14 @@ const inlineImages = createMarkdownImageLoader(viewInlineImage);
 export function markdownImageSourceForParent(ref: PreviewRef) {
   return inlineImages.sourceForParent(ref);
 }
+export function markdownImageSourceForMessage(bot: Pick<BotItem, "hostId" | "id" | "epoch">, messageId: string) {
+  return inlineImages.sourceForMessage({
+    ownerHostId: bot.hostId,
+    botId: bot.id,
+    ownerEpoch: bot.epoch,
+    messageId,
+  });
+}
 export const cursor = signal(""), working = signal(false), alert = signal("");
 export const sending = signal(false), pending = signal<Outbox | null>(null), composer = signal<ChatDraft | null>(null), name = signal("");
 /** The owner's reply progress for the open chat: the desktop's status words and this run's tool calls. */

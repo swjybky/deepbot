@@ -1,4 +1,13 @@
-import { PREVIEW_LIMIT, validMeta, type PreviewMeta, type PreviewRef, type PreviewUpdate } from "../../../packages/agent/src/preview.ts";
+import {
+  PREVIEW_LIMIT,
+  parseMarkdownImageTarget,
+  previewImageKey,
+  validMeta,
+  type PreviewMeta,
+  type PreviewRef,
+  type PreviewSource,
+  type PreviewUpdate,
+} from "../../../packages/agent/src/preview.ts";
 import type { PreviewSinkFactory } from "../../../packages/agent/src/multihost/preview-receiver.ts";
 import { base64 } from "../../../packages/agent/src/multihost/control-wire.ts";
 import { sha256Hex } from "./crypto.ts";
@@ -6,6 +15,35 @@ import { sha256Hex } from "./crypto.ts";
 export interface InlineMarkdownImageSource {
   readonly scopeKey: string;
   load(imageKey: string, update: PreviewUpdate, options?: { delivery?: "file" | "data" }): () => void;
+}
+
+export interface MessageMarkdownImageTarget {
+  ownerHostId: string;
+  botId: string;
+  ownerEpoch: number;
+  messageId: string;
+}
+
+export function markdownBubbleImageMaxWidth(listWidth: number): number {
+  const base = listWidth > 0 ? listWidth : 360;
+  const bubbleMax = Math.floor(base * 0.85);
+  return Math.min(360, Math.max(160, bubbleMax - 32));
+}
+
+export async function resolveMessageImagePreview(
+  messageId: string,
+  href: string,
+  alt?: string,
+): Promise<{ name: string; source: Extract<PreviewSource, { kind: "messageImage" }> } | null> {
+  const target = parseMarkdownImageTarget(href);
+  if (target.kind !== "file") return null;
+  const imageKey = await previewImageKey(href);
+  if (!imageKey) return null;
+  const name = alt?.trim() || target.path.split(/[/\\]/).pop() || "图片";
+  return {
+    name,
+    source: { kind: "messageImage", messageId, imageKey },
+  };
 }
 
 const DEFAULT_MAX_IN_FLIGHT_BYTES = 24 * 1024 * 1024;
@@ -172,5 +210,23 @@ export function createMarkdownImageLoader(
     };
   }
 
-  return { enqueue, sourceForParent };
+  function sourceForMessage(target: MessageMarkdownImageTarget): InlineMarkdownImageSource {
+    const scopeKey = `${target.ownerHostId}:${target.botId}:${target.ownerEpoch}:message:${target.messageId}`;
+    return {
+      scopeKey,
+      load(imageKey, update) {
+        return enqueue(
+          {
+            ownerHostId: target.ownerHostId,
+            botId: target.botId,
+            ownerEpoch: target.ownerEpoch,
+            source: { kind: "messageImage", messageId: target.messageId, imageKey },
+          },
+          update,
+        );
+      },
+    };
+  }
+
+  return { enqueue, sourceForParent, sourceForMessage };
 }

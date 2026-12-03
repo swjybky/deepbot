@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -13,7 +13,13 @@ import { loginDevice } from "../../../packages/agent/src/multihost/device-sessio
 import { PREVIEW_LIMIT, previewImageKey, previewLinkKey } from "../../../packages/agent/src/preview.ts";
 import { deviceIdentity, signChallenge } from "../ui/crypto.ts";
 import { coordinatorPost, DeviceRelay } from "../ui/relay.ts";
-import { createInlineImageSink, createMarkdownImageLoader, inlineImageSink } from "../ui/markdown-preview.ts";
+import {
+  createInlineImageSink,
+  createMarkdownImageLoader,
+  inlineImageSink,
+  markdownBubbleImageMaxWidth,
+  resolveMessageImagePreview,
+} from "../ui/markdown-preview.ts";
 
 const mobileDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -363,7 +369,290 @@ test("Android DeviceRelay loads Markdown inline images over preview channel with
   }
 });
 
-test("apps/mobile/App.tsx wires markdownImageSource to FileViewer", () => {
+test("sourceForMessage isolates scopeKey, produces messageImage refs, and shares concurrency and cancellation with sourceForParent", () => {
+  const active = [];
+  const cancelled = [];
+  const loader = createMarkdownImageLoader((ref, update) => {
+    active.push({ ref, update });
+    return () => {
+      const key = ref.source.kind === "messageImage" || ref.source.kind === "markdownImage" ? ref.source.imageKey : "";
+      cancelled.push(`${ref.source.kind}:${key}`);
+    };
+  }, 2);
+
+  const parentRef = { ownerHostId: "host-1", botId: "bot-1", ownerEpoch: 3, source: { kind: "artifact", artifactId: "art-1" } };
+  const linkRef = { ownerHostId: "host-1", botId: "bot-1", ownerEpoch: 3, source: { kind: "messageLink", messageId: "msg-42", linkKey: "lk-1" } };
+  const parentSrc = loader.sourceForParent(parentRef);
+  const linkSrc = loader.sourceForParent(linkRef);
+  const msgSrc = loader.sourceForMessage({ ownerHostId: "host-1", botId: "bot-1", ownerEpoch: 3, messageId: "msg-42" });
+
+  assert.equal(msgSrc.scopeKey, "host-1:bot-1:3:message:msg-42");
+  assert.notEqual(msgSrc.scopeKey, parentSrc?.scopeKey);
+  assert.notEqual(msgSrc.scopeKey, linkSrc?.scopeKey);
+
+  const seen = { parent: [], msg1: [], msg2: [] };
+  const stopParent = parentSrc.load("p-1", s => seen.parent.push(s));
+  const stopMsg1 = msgSrc.load("m-1", s => seen.msg1.push(s));
+  const stopMsg2 = msgSrc.load("m-2", s => seen.msg2.push(s));
+  assert.equal(active.length, 2);
+  assert.deepEqual(active[1].ref, {
+    ownerHostId: "host-1",
+    botId: "bot-1",
+    ownerEpoch: 3,
+    source: { kind: "messageImage", messageId: "msg-42", imageKey: "m-1" },
+  });
+
+  // Cancel queued messageImage job before it starts, then finish parent job.
+  stopMsg2();
+  active[0].update({
+    status: "ready",
+    file: { meta: { name: "p.png", kind: "image", mime: "image/png", bytes: 4, originalBytes: 4, truncated: false, version: "1" }, content: "data:image/png;base64,AAAA" },
+  });
+  assert.equal(active.length, 2);
+  assert.equal(seen.msg2.length, 0);
+
+  // Cancel active messageImage job: cleanup runs and late updates are ignored.
+  stopMsg1();
+  assert.deepEqual(cancelled, ["messageImage:m-1"]);
+  active[1].update({ status: "error", message: "late" });
+  assert.equal(seen.msg1.length, 0);
+  stopParent();
+});
+
+test("markdownBubbleImageMaxWidth and resolveMessageImagePreview handle paths, alt fallbacks, and non-file URLs", async () => {
+  assert.equal(markdownBubbleImageMaxWidth(0), 274);
+  assert.equal(markdownBubbleImageMaxWidth(-120), 274);
+  assert.equal(markdownBubbleImageMaxWidth(200), 160);
+  assert.equal(markdownBubbleImageMaxWidth(400), 308);
+  assert.equal(markdownBubbleImageMaxWidth(600), 360);
+
+  const relWithAlt = await resolveMessageImagePreview("msg-1", "shots/sub.png", "  对比图  ");
+  assert.deepEqual(relWithAlt, {
+    name: "对比图",
+    source: { kind: "messageImage", messageId: "msg-1", imageKey: await previewImageKey("shots/sub.png") },
+  });
+
+  const relNoAlt = await resolveMessageImagePreview("msg-1", "shots/sub.png", "   ");
+  assert.deepEqual(relNoAlt, {
+    name: "sub.png",
+    source: { kind: "messageImage", messageId: "msg-1", imageKey: await previewImageKey("shots/sub.png") },
+  });
+
+  const absRes = await resolveMessageImagePreview("msg-2", "/tmp/demo/report.png");
+  assert.deepEqual(absRes, {
+    name: "report.png",
+    source: { kind: "messageImage", messageId: "msg-2", imageKey: await previewImageKey("/tmp/demo/report.png") },
+  });
+
+  const fileUrl = "file:///tmp/demo/preview%20shot.png";
+  const fileUrlRes = await resolveMessageImagePreview("msg-3", fileUrl);
+  assert.deepEqual(fileUrlRes, {
+    name: "preview shot.png",
+    source: { kind: "messageImage", messageId: "msg-3", imageKey: await previewImageKey(fileUrl) },
+  });
+
+  const winPath = "C:\\Users\\demo\\chart.png";
+  const winRes = await resolveMessageImagePreview("msg-4", winPath);
+  assert.deepEqual(winRes, {
+    name: "chart.png",
+    source: { kind: "messageImage", messageId: "msg-4", imageKey: await previewImageKey(winPath) },
+  });
+
+  const fallbackName = await resolveMessageImagePreview("msg-5", "/");
+  assert.equal(fallbackName?.name, "图片");
+
+  assert.equal(await resolveMessageImagePreview("msg-6", "https://example.com/a.png", "网页"), null);
+  assert.equal(await resolveMessageImagePreview("msg-6", "http://example.com/a.png"), null);
+  assert.equal(await resolveMessageImagePreview("msg-6", "javascript:alert(1)"), null);
+  assert.equal(await resolveMessageImagePreview("msg-6", "data:image/png;base64,AAAA"), null);
+  assert.equal(await resolveMessageImagePreview("msg-6", "ftp://example.com/a.png"), null);
+  assert.equal(await resolveMessageImagePreview("msg-6", "   "), null);
+});
+
+test("Android DeviceRelay loads chat message Markdown images via sourceForMessage with hostedImages priority, workspace fallback, retry, and full preview", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-android-msg-md-img-"));
+  const server = new CoordinatorServer({ dbPath: ":memory:", host: "127.0.0.1", port: 0 });
+  let pc, link;
+  try {
+    const { baseUrl: coordinatorUrl } = await server.start();
+    const email = "msg-img@example.test", password = "isolated-account";
+    server.auth.provisionAccount(email, password);
+    const id = await deviceIdentity("Android 手机");
+    const credentials = await loginDevice(id, { coordinatorUrl, email, password }, coordinatorPost(coordinatorUrl), challenge => signChallenge(id, challenge));
+
+    let online = [], connected = false;
+    link = new DeviceRelay({ identity: id, credentials }, {
+      directory(list) { online = list; connected = true; },
+      disconnected() { connected = false; },
+      packet() {},
+      revoked() {},
+    });
+    link.start();
+    await until(() => connected);
+
+    const pcDataDir = join(dir, "pc");
+    const env = { DEEPBOT_HOST_GUARD_DIR: join(dir, "guard") };
+    pc = await DeepBotApp.open({
+      dataDir: pcDataDir,
+      provider: "test",
+      modelId: "test-model",
+      hostGuardEnv: env,
+      multihost: { env },
+      models: createDeterministicTestModels("PC").models,
+      emit() {},
+    });
+    await pc.command({ type: "account.login", requestId: "pc-login", coordinatorUrl, email, password, deviceLabel: "PC" });
+    const host = (await until(() => online.find(h => h.online))).hostId;
+    const listing = await link.request(host, { kind: "directory.sync.req", requestId: randomUUID(), directoryVersion: 2, panelVersion: 1, previewVersion: 1, previews: true });
+    assert.equal(listing.previewVersion, 1);
+    const bot = listing.bots.find(b => b.id === "xiaocai");
+    assert.ok(bot);
+
+    const snap = await pc.ledgerSnapshot();
+    const pcBot = snap.data.bots.find(b => b.id === bot.id);
+    const ws = pcBot.workspace;
+    mkdirSync(join(ws, "shots"), { recursive: true });
+    const outsideDir = join(dir, "outside");
+    mkdirSync(outsideDir, { recursive: true });
+
+    const hostedPng = makePng(48, 36, [220, 60, 80]);
+    const hostedSha = createHash("sha256").update(hostedPng).digest("hex");
+    mkdirSync(join(pcDataDir, "chat-images"), { recursive: true });
+    writeFileSync(join(pcDataDir, "chat-images", hostedSha), hostedPng);
+
+    // Create and immediately delete the original file outside workspace to prove hostedImages takes priority.
+    const vanishedOriginal = join(outsideDir, "hosted-shot.png");
+    writeFileSync(vanishedOriginal, hostedPng);
+    unlinkSync(vanishedOriginal);
+
+    const wsPng = makePng(64, 48, [30, 120, 230]);
+    const absPng = makePng(72, 54, [170, 70, 210]);
+    const retryPng = makePng(60, 60, [230, 150, 30]);
+    writeFileSync(join(ws, "shots", "ws-pic.png"), wsPng);
+    const absMsgPath = join(ws, "abs-msg.png");
+    writeFileSync(absMsgPath, absPng);
+    writeFileSync(join(ws, "not-an-image.txt"), "plain text", "utf8");
+    const secretPath = join(outsideDir, "secret.png");
+    writeFileSync(secretPath, wsPng);
+    symlinkSync(secretPath, join(ws, "shots", "msg-escaped.png"));
+
+    const hostedKey = await previewImageKey(vanishedOriginal);
+    const msgId = "msg-inline-images";
+    const msgText = [
+      "下面是本次执行的结果截图：",
+      `![托管快照](${vanishedOriginal})`,
+      "![工作区相对](shots/ws-pic.png)",
+      `![工作区绝对](<${absMsgPath}>)`,
+      "![待恢复图片](shots/msg-retry.png)",
+      "![越界目录](../../outside/secret.png)",
+      "![符号链接](shots/msg-escaped.png)",
+      "![非图片文本](not-an-image.txt)",
+    ].join("\n\n");
+
+    await pc.mutate(l => {
+      l.data.messages.push({
+        id: msgId,
+        threadId: bot.threadId,
+        author: { kind: "bot", id: bot.id },
+        kind: "text",
+        text: msgText,
+        hostedImages: {
+          [hostedKey]: {
+            id: hostedSha,
+            name: "hosted-shot.png",
+            mimeType: "image/png",
+            source: "turn",
+          },
+        },
+        createdAt: Date.now(),
+        requestId: "seed-msg-inline-images",
+      });
+    });
+
+    const loader = createMarkdownImageLoader((ref, update) => link.viewFile(ref, inlineImageSink, update), 3);
+    const msgSource = loader.sourceForMessage({
+      ownerHostId: host,
+      botId: bot.id,
+      ownerEpoch: bot.ownerEpoch,
+      messageId: msgId,
+    });
+
+    // 1. Hosted snapshot priority: loads cleanly even after original file is deleted and outside workspace.
+    const hostedRes = await loadInline(msgSource, hostedKey);
+    assert.equal(hostedRes.state.status, "ready");
+    assert.equal(hostedRes.state.file.meta.kind, "image");
+    assert.equal(hostedRes.state.file.meta.name, "hosted-shot.png");
+    assert.ok(hostedRes.state.file.content.startsWith("data:image/png;base64,"));
+    assert.deepEqual(Buffer.from(hostedRes.state.file.content.split(",")[1], "base64"), hostedPng);
+
+    // 2. Workspace fallback when not hosted.
+    const wsRes = await loadInline(msgSource, await previewImageKey("shots/ws-pic.png"));
+    assert.equal(wsRes.state.status, "ready");
+    assert.deepEqual(Buffer.from(wsRes.state.file.content.split(",")[1], "base64"), wsPng);
+
+    const absRes = await loadInline(msgSource, await previewImageKey(absMsgPath));
+    assert.equal(absRes.state.status, "ready");
+    assert.deepEqual(Buffer.from(absRes.state.file.content.split(",")[1], "base64"), absPng);
+
+    // 3. Missing image error + retry recovery after file creation.
+    const retryKey = await previewImageKey("shots/msg-retry.png");
+    const missingRes = await loadInline(msgSource, retryKey);
+    assert.equal(missingRes.state.status, "error");
+    assert.match(missingRes.state.message, /找不到文件/);
+
+    writeFileSync(join(ws, "shots", "msg-retry.png"), retryPng);
+    const recoveredRes = await loadInline(msgSource, retryKey);
+    assert.equal(recoveredRes.state.status, "ready");
+    assert.deepEqual(Buffer.from(recoveredRes.state.file.content.split(",")[1], "base64"), retryPng);
+
+    // 4. Unreferenced key, traversal, symlink, and non-image rejections.
+    const unrefRes = await loadInline(msgSource, "0".repeat(64));
+    assert.equal(unrefRes.state.status, "error");
+    assert.match(unrefRes.state.message, /找不到该回复中的图片引用/);
+
+    const traversalRes = await loadInline(msgSource, await previewImageKey("../../outside/secret.png"));
+    assert.equal(traversalRes.state.status, "error");
+    assert.match(traversalRes.state.message, /路径不在/);
+
+    const symlinkRes = await loadInline(msgSource, await previewImageKey("shots/msg-escaped.png"));
+    assert.equal(symlinkRes.state.status, "error");
+    assert.match(symlinkRes.state.message, /路径不在/);
+
+    const nonImageRes = await loadInline(msgSource, await previewImageKey("not-an-image.txt"));
+    assert.equal(nonImageRes.state.status, "error");
+    assert.match(nonImageRes.state.message, /支持的图片格式/);
+
+    // 5. Click-to-zoom full preview: resolveMessageImagePreview -> link.viewFile.
+    const resolvedHosted = await resolveMessageImagePreview(msgId, vanishedOriginal, "托管快照");
+    assert.deepEqual(resolvedHosted, {
+      name: "托管快照",
+      source: { kind: "messageImage", messageId: msgId, imageKey: hostedKey },
+    });
+    const fullView = await new Promise((resolve, reject) => {
+      const stop = link.viewFile(
+        { ownerHostId: host, botId: bot.id, ownerEpoch: bot.ownerEpoch, source: resolvedHosted.source },
+        inlineImageSink,
+        (state) => {
+          if (state.status === "ready") { stop(); resolve(state.file); }
+          else if (state.status === "error") { stop(); reject(new Error(state.message)); }
+        },
+      );
+    });
+    assert.equal(fullView.meta.kind, "image");
+    assert.deepEqual(Buffer.from(fullView.content.split(",")[1], "base64"), hostedPng);
+  } finally {
+    link?.stop();
+    await pc?.close();
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("apps/mobile/App.tsx wires markdownImageSource to FileViewer and MobileMessageBubble", () => {
   const appSource = readFileSync(join(mobileDir, "App.tsx"), "utf8");
   assert.match(appSource, /<FileViewer\b[^\n]*\bmarkdownImageSource=\{m\.markdownImageSourceForParent\(/);
+  assert.match(appSource, /markdownImageSourceForMessage\(/);
+  assert.match(appSource, /renderImage=\{\(image:\s*TextViewImage\)\s*=>[\s\S]*?<MarkdownImage\b/);
+  assert.match(appSource, /onImagePress=\{\(\{\s*image\s*\}\)\s*=>[\s\S]*?resolveMessageImagePreview\(/);
+  assert.match(appSource, /prepareMobileMarkdown\(/);
 });
