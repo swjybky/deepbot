@@ -1,7 +1,7 @@
-import { effect, signal, Text, untracked, View } from "nsh";
+import { signal, Text, View } from "nsh";
 import { Button, FormField, Group, SectionLabel, SelectField, TextField } from "../../../components";
-import { dismissFeedback, notify } from "../../../state/feedback";
-import { canSend, command, requestPending, requestStatus, type ConnectorStatus, type T3RuntimeMode } from "../../../state/runtime";
+import { createCommandAction } from "../../../state/command-action";
+import { canSend, command, type ConnectorStatus, type T3RuntimeMode } from "../../../state/runtime";
 
 export const t3Modes = [
   { value: "full-access", title: "完全访问" },
@@ -17,35 +17,29 @@ export function RemoteT3Editor(props: { connector?: ConnectorStatus | undefined;
   const token = signal("");
   const approval = signal("");
   const mode = signal<T3RuntimeMode>(props.connector?.t3?.runtimeMode ?? "approval-required");
-  const request = signal("");
-  const result = signal("");
-  const pending = () => requestPending(request());
+  const action = createCommandAction<string>({
+    successMessage: (message) => message,
+    onSuccess: () => props.onClose(),
+  });
+  const pending = () => action.pending();
   const sameAddress = () => url().trim() === props.connector?.remoteT3?.url;
   const canSave = () => canSend() && !pending() && !!name().trim() && !!url().trim() && (sameAddress() || !!token().trim());
   const save = () => {
     if (!canSave()) return;
-    dismissFeedback(request());
-    result.set("执行器已保存");
-    request.set(command({
+    action.track(command({
       type: "connector.t3.save", name: name().trim(), url: url().trim(), runtimeMode: mode(),
       ...(props.connector ? { connectorId: props.connector.id } : {}),
       ...(token().trim() ? { token: token().trim() } : {}),
       ...(approval().trim() ? { approvalCredential: approval().trim() } : {}),
-    }));
+    }), "执行器已保存");
   };
   const connect = (enabled: boolean) => {
     if (!props.connector || !canSend() || pending()) return;
-    dismissFeedback(request());
-    result.set(enabled ? "执行器已重连" : "执行器已断开");
-    request.set(command({ type: "connector.t3.connect", connectorId: props.connector.id, enabled }));
+    action.track(
+      command({ type: "connector.t3.connect", connectorId: props.connector.id, enabled }),
+      enabled ? "执行器已重连" : "执行器已断开",
+    );
   };
-  effect(() => {
-    const id = request();
-    if (requestStatus(id)?.status === "succeeded") untracked(() => {
-      notify("success", result(), id);
-      props.onClose();
-    });
-  });
 
   return <>
     <SectionLabel title={props.connector ? "管理远端 T3 Code" : "添加远端 T3 Code"} first />
@@ -83,7 +77,7 @@ export function RemoteT3Editor(props: { connector?: ConnectorStatus | undefined;
           <If when={!!props.connector?.remoteT3?.enabled}>
             <Button size="sm" label="断开" disabled={pending() || !canSend()} onPress={() => connect(false)} testID="remote-t3-disconnect" />
           </If>
-          <Button size="sm" label="取消" disabled={pending()} onPress={() => { dismissFeedback(request()); props.onClose(); }} testID="remote-t3-cancel" />
+          <Button size="sm" label="取消" disabled={pending()} onPress={() => { action.dismiss(); props.onClose(); }} testID="remote-t3-cancel" />
           <Button size="sm" variant="primary" disabled={!canSave()} onPress={save} testID="remote-t3-save"
             label={pending() ? "处理中" : props.connector ? "保存并连接" : "添加并连接"} />
         </View>

@@ -64,28 +64,22 @@ fn load_file(path: PathBuf, remaining: &mut u32) -> Result<PickedFile, String> {
     if info.len() > u64::from(*remaining) {
         return Err(too_large.into());
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(info.len().min(u64::from(*remaining)) as usize);
     File::open(path)
         .and_then(|file| file.take(u64::from(*remaining) + 1).read_to_end(&mut bytes))
         .map_err(|_| format!("无法读取附件：{name}"))?;
     let size = bytes.len() as u32;
     *remaining = remaining.checked_sub(size).ok_or(too_large)?;
-    Ok(PickedFile { name, data: STANDARD.encode(bytes), size })
+    let data = STANDARD.encode(&bytes);
+    drop(bytes);
+    Ok(PickedFile { name, data, size })
 }
 
 #[cfg(target_os = "linux")]
 async fn pick_paths() -> Result<Vec<PathBuf>, String> {
-    use gtk4::{DialogError, FileDialog, Window, gio, glib, prelude::*};
+    use gtk4::{DialogError, gio, prelude::*};
 
-    let (sender, receiver) = async_channel::bounded(1);
-    glib::idle_add_once(move || {
-        let windows: Vec<_> = Window::list_toplevels()
-            .into_iter()
-            .filter_map(|widget| widget.downcast::<Window>().ok())
-            .filter(|window| window.is_visible())
-            .collect();
-        let parent = windows.iter().find(|window| window.is_active()).or_else(|| windows.first());
-        let dialog = FileDialog::builder().title("添加文件").modal(true).build();
+    crate::gtk_dialog::run_file_dialog("添加文件".to_owned(), |dialog, parent, sender| {
         dialog.open_multiple(parent, gio::Cancellable::NONE, move |result| {
             let paths = match result {
                 Ok(files) => (0..files.n_items())
@@ -101,8 +95,8 @@ async fn pick_paths() -> Result<Vec<PathBuf>, String> {
             };
             let _ = sender.try_send(paths);
         });
-    });
-    receiver.recv().await.map_err(|error| error.to_string())?
+    })
+    .await
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

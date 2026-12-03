@@ -1,14 +1,13 @@
-import { computed, effect, Scroll, signal, Text, token, untracked, View, windowSize } from "nsh";
+import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { AlertDialog } from "nsh/base";
 import { TEAM_NAME_MAX_LENGTH } from "../../../../../packages/agent/src/bot/team";
-import { BotAvatar, Button, EmptyState, Icon, Modal, ModalFooter, ModalHeader, Pressable, TextField } from "../../components";
-import { botDutySummary, deleteTeam, shapeOf, teamCandidates, teams, upsertTeam } from "../../state/bots";
-import { notify } from "../../state/feedback";
-import { requestStatus, runtime } from "../../state/runtime";
+import { BotMemberChecklist, Button, Modal, ModalFooter, ModalHeader, Pressable, TextField } from "../../components";
+import { deleteTeam, teamCandidates, teams, upsertTeam } from "../../state/bots";
+import { createCommandAction } from "../../state/command-action";
+import { runtime } from "../../state/runtime";
 import { closeModal, duringNativeModal, modal, teamManagementTarget } from "../../state/ui";
 
-type PendingTeamAction = {
-  requestId: string;
+type PendingTeamMeta = {
   kind: "create" | "update" | "delete";
   teamName: string;
 };
@@ -23,11 +22,21 @@ export function TeamManagementDialog() {
   const selectedTeamId = signal<string | null>(null);
   const draftName = signal("");
   const draftMemberIds = signal<string[]>([]);
-  const pendingAction = signal<PendingTeamAction | null>(null);
+  const action = createCommandAction<PendingTeamMeta>({
+    successMessage: (meta) =>
+      !meta
+        ? undefined
+        : meta.kind === "create"
+          ? `已创建团队「${meta.teamName}」`
+          : meta.kind === "update"
+            ? `已保存团队「${meta.teamName}」`
+            : `已解散团队「${meta.teamName}」`,
+    onSuccess: () => closeModal(),
+  });
 
   effect(() => {
     if (!isOpen()) {
-      untracked(() => pendingAction.set(null));
+      untracked(() => action.reset());
       return;
     }
     const target = teamManagementTarget();
@@ -36,7 +45,7 @@ export function TeamManagementDialog() {
       const list = allTeams();
       const eligible = new Set(candidates().map((b) => b.id));
       const focus = target?.focusBotId && eligible.has(target.focusBotId) ? target.focusBotId : undefined;
-      pendingAction.set(null);
+      action.reset();
 
       if (target?.mode === "create") {
         selectedTeamId.set(null);
@@ -111,31 +120,11 @@ export function TeamManagementDialog() {
     return saved.length !== next.length || saved.some((id) => !next.includes(id));
   });
 
-  const saving = () => {
-    const action = pendingAction();
-    return !!action && requestStatus(action.requestId)?.status === "pending";
-  };
+  const saving = () => action.pending();
 
   const canSubmit = () => trimmedName().length > 0 && !duplicateName() && hasChanges() && !saving();
 
   const close = () => closeModal();
-
-  effect(() => {
-    const action = pendingAction();
-    if (!action) return;
-    const status = requestStatus(action.requestId);
-    if (status?.status === "succeeded") {
-      untracked(() => {
-        pendingAction.set(null);
-        if (action.kind === "create") notify("success", `已创建团队「${action.teamName}」`);
-        else if (action.kind === "update") notify("success", `已保存团队「${action.teamName}」`);
-        else notify("success", `已解散团队「${action.teamName}」`);
-        closeModal();
-      });
-    } else if (status?.status === "failed") {
-      untracked(() => pendingAction.set(null));
-    }
-  });
 
   const selectCreate = () => {
     if (saving()) return;
@@ -144,7 +133,7 @@ export function TeamManagementDialog() {
     selectedTeamId.set(null);
     draftName.set("");
     draftMemberIds.set(focus && eligible.has(focus) ? [focus] : []);
-    pendingAction.set(null);
+    action.reset();
   };
 
   const selectTeam = (teamId: string) => {
@@ -155,7 +144,7 @@ export function TeamManagementDialog() {
     selectedTeamId.set(team.id);
     draftName.set(team.name);
     draftMemberIds.set(team.memberBotIds.filter((id) => eligible.has(id)));
-    pendingAction.set(null);
+    action.reset();
   };
 
   const toggleMember = (id: string) => {
@@ -171,14 +160,14 @@ export function TeamManagementDialog() {
     if (!canSubmit()) return;
     const team = activeTeam();
     const name = trimmedName();
-    const reqId = upsertTeam({
-      ...(team ? { id: team.id } : {}),
-      name,
-      memberBotIds: effectiveMemberIds(),
-    });
-    if (reqId) {
-      pendingAction.set({ requestId: reqId, kind: team ? "update" : "create", teamName: name });
-    }
+    action.track(
+      upsertTeam({
+        ...(team ? { id: team.id } : {}),
+        name,
+        memberBotIds: effectiveMemberIds(),
+      }),
+      { kind: team ? "update" : "create", teamName: name },
+    );
   };
 
   const confirmDeleteTeam = async () => {
@@ -193,10 +182,7 @@ export function TeamManagementDialog() {
       ],
     }));
     if (result.action === "delete") {
-      const reqId = deleteTeam(team.id);
-      if (reqId) {
-        pendingAction.set({ requestId: reqId, kind: "delete", teamName: team.name });
-      }
+      action.track(deleteTeam(team.id), { kind: "delete", teamName: team.name });
     }
   };
 
@@ -273,42 +259,15 @@ export function TeamManagementDialog() {
             <View class="px-5 pb-1.5 pt-3">
               <Text class="text-label font-semibold text-foreground">团队成员（同团队 Bot 可双向协作）</Text>
             </View>
-            <Scroll class="min-h-0 flex-1" contentClass="gap-1 px-4 pb-4">
-              <If when={candidates().length === 0}>
-                <EmptyState text="暂无可选 Bot" />
-              </If>
-              <Each of={candidates()} key={(bot) => bot.id}>{(candidate) => {
-                const duty = () => botDutySummary(candidate());
-                return (
-                  <Pressable
-                    role="checkbox"
-                    selected={isSelected(candidate().id)}
-                    onPress={() => toggleMember(candidate().id)}
-                    testID={`team-member-${candidate().id}`}
-                    accessibilityLabel={duty() ? `${candidate().name}，${duty()}` : candidate().name}
-                    class="group w-full flex-row items-center gap-3 rounded-row px-3 py-2.5 hover:bg-chip active:bg-muted selected:bg-muted"
-                  >
-                    <BotAvatar shape={shapeOf(candidate().shape)} color={candidate().color} size={34} />
-                    <View class="min-w-0 flex-1 gap-0.5">
-                      <View class="flex-row items-center gap-1.5">
-                        <Text class="line-clamp-1 shrink text-body font-semibold text-foreground">{candidate().name}</Text>
-                        <If when={candidate().supervisor === true}>
-                          <Text class="shrink-0 text-caption text-muted-foreground">主管</Text>
-                        </If>
-                      </View>
-                      <If when={!!duty()}>
-                        <Text class="line-clamp-1 text-caption text-muted-foreground">{duty()}</Text>
-                      </If>
-                    </View>
-                    <View class="size-4 shrink-0 items-center justify-center rounded border border-ring bg-card group-selected:border-primary group-selected:bg-primary">
-                      <If when={isSelected(candidate().id)}>
-                        <Icon name="check" size={12} strokeWidth={2} color={token("primary-foreground")} />
-                      </If>
-                    </View>
-                  </Pressable>
-                );
-              }}</Each>
-            </Scroll>
+            <BotMemberChecklist
+              candidates={candidates()}
+              isSelected={isSelected}
+              onToggle={toggleMember}
+              testIdPrefix="team-member"
+              emptyText="暂无可选 Bot"
+              contentClass="gap-1 px-4 pb-4"
+              showSupervisorBadge
+            />
           </View>
         </View>
       </View>

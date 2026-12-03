@@ -18,17 +18,9 @@ pub async fn pick(title: Option<String>) -> Result<Option<String>, String> {
 
 #[cfg(target_os = "linux")]
 async fn pick_path(title: String) -> Result<Option<PathBuf>, String> {
-    use gtk4::{DialogError, FileDialog, Window, gio, glib, prelude::*};
+    use gtk4::{DialogError, gio, prelude::*};
 
-    let (sender, receiver) = async_channel::bounded(1);
-    glib::idle_add_once(move || {
-        let windows: Vec<_> = Window::list_toplevels()
-            .into_iter()
-            .filter_map(|widget| widget.downcast::<Window>().ok())
-            .filter(|window| window.is_visible())
-            .collect();
-        let parent = windows.iter().find(|window| window.is_active()).or_else(|| windows.first());
-        let dialog = FileDialog::builder().title(&title).modal(true).build();
+    crate::gtk_dialog::run_file_dialog(title, |dialog, parent, sender| {
         dialog.select_folder(parent, gio::Cancellable::NONE, move |result| {
             let selected = match result {
                 Ok(file) => file
@@ -40,8 +32,8 @@ async fn pick_path(title: String) -> Result<Option<PathBuf>, String> {
             };
             let _ = sender.try_send(selected);
         });
-    });
-    receiver.recv().await.map_err(|error| error.to_string())?
+    })
+    .await
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

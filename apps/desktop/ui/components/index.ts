@@ -31,6 +31,7 @@ export { ResizableColumns } from "./ResizableColumns";
 
 export { FloatingHeader } from "./FloatingHeader";
 export { ChoiceCard } from "./ChoiceCard";
+export { BotMemberChecklist } from "./BotMemberChecklist";
 export { BotModelSelector, type BotModelSelectionPatch } from "./BotModelSelector";
 export {
   computeFlip,

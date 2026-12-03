@@ -6,26 +6,25 @@ import {
   Button,
   FormField,
   Group,
-  MultiSelectField,
   SectionLabel,
   StatusDot,
-  Switch,
   TextField,
   TileCard,
   TileGrid,
 } from "../../../components";
 import { pickFolder } from "../../../services/folder-picker";
+import { createCommandAction } from "../../../state/command-action";
 import { dismissFeedback, notify } from "../../../state/feedback";
 import {
   canSend,
   command,
   requestPending,
-  requestStatus,
   runtime,
   type RuntimeBot,
   type SkillEntry,
 } from "../../../state/runtime";
 import { duringNativeModal, modal } from "../../../state/ui";
+import { BotAccessFields } from "./BotAccessFields";
 
 type SkillView =
   | { kind: "list" }
@@ -63,13 +62,6 @@ function localOwnedBots(): RuntimeBot[] {
       bot.share?.role !== "guest" &&
       (!bot.homeHostId || !localHostId || bot.homeHostId === localHostId),
   );
-}
-
-function formatBotLabel(list: readonly RuntimeBot[], id: string): string {
-  const bot = list.find((item) => item.id === id);
-  if (!bot) return "已移除的 Bot";
-  const duplicate = list.some((item) => item.id !== id && item.name === bot.name);
-  return `${bot.name}${bot.hidden ? "（已隐藏）" : ""}${duplicate ? ` · ${id.slice(-8)}` : ""}`;
 }
 
 function SkillTile(props: {
@@ -131,19 +123,28 @@ function SkillImportView(props: { onClose: () => void }) {
   const allowNewBots = signal(false);
   const picking = signal(false);
   const resolvingConflict = signal(false);
-  const request = signal("");
-  let handledRequest = "";
   let closed = false;
 
   const bots = () => localOwnedBots();
-  const botLabel = (id: string) => formatBotLabel(bots(), id);
-  const pending = () => requestPending(request()) || resolvingConflict();
+  const action = createCommandAction<undefined>({
+    successMessage: () => "技能已导入",
+    onSuccess: () => {
+      closed = true;
+      props.onClose();
+    },
+    onFailure: (id, status) => {
+      if (status.code === "SKILL_CONFLICT") {
+        dismissFeedback(id);
+        void resolveConflict(status.message);
+      }
+    },
+  });
+  const pending = () => action.pending() || resolvingConflict();
   const canSubmit = () => canSend() && !pending() && !picking() && !!sourcePath().trim();
 
   const close = () => {
     closed = true;
-    const id = request();
-    if (id && requestStatus(id)?.status === "failed") dismissFeedback(id);
+    action.dismissFailed();
     props.onClose();
   };
 
@@ -162,10 +163,9 @@ function SkillImportView(props: { onClose: () => void }) {
 
   const submit = (conflict?: "overwrite" | "rename") => {
     const trimmed = sourcePath().trim();
-    if (!trimmed || !canSend() || requestPending(request())) return;
-    dismissFeedback(request());
+    if (!trimmed || !canSend() || action.pending()) return;
     const validBotIds = botIds().filter((id) => bots().some((bot) => bot.id === id));
-    request.set(
+    action.track(
       command({
         type: "skill.import",
         sourcePath: trimmed,
@@ -198,28 +198,6 @@ function SkillImportView(props: { onClose: () => void }) {
     }
   };
 
-  effect(() => {
-    const id = request();
-    if (!id || id === handledRequest) return;
-    const status = requestStatus(id);
-    if (!status || status.status === "pending") return;
-    handledRequest = id;
-    if (status.status === "succeeded") {
-      untracked(() => {
-        notify("success", "技能已导入", id);
-        closed = true;
-        props.onClose();
-      });
-      return;
-    }
-    if (status.status === "failed" && status.code === "SKILL_CONFLICT") {
-      untracked(() => {
-        dismissFeedback(id);
-        void resolveConflict(status.message);
-      });
-    }
-  });
-
   return (
     <>
       <SectionLabel title="导入技能" first />
@@ -247,34 +225,19 @@ function SkillImportView(props: { onClose: () => void }) {
               />
             </View>
           </FormField>
-          <FormField label="初始启用 Bot（选填）">
-            <MultiSelectField
-              options={bots().map((bot) => bot.id)}
-              value={botIds()}
-              onChange={(value) => botIds.set(value)}
-              optionLabel={botLabel}
-              accessibilityLabel="初始启用 Bot"
-              placeholder="暂不启用任何 Bot"
-              searchLabel="搜索 Bot"
-              emptyLabel="暂无匹配的 Bot"
-              selectedLabel={(count) => `已选 ${count} 个 Bot`}
-              disabled={pending()}
-              testID="skill-import-bots"
-            />
-          </FormField>
-          <View class="flex-row items-center justify-between gap-3">
-            <View class="flex-1 gap-0.5">
-              <Text class="text-body text-foreground">新建 Bot 默认可用</Text>
-              <Text class="text-caption text-muted-foreground">仅影响之后创建的 Bot</Text>
-            </View>
-            <Switch
-              label="新建 Bot 默认可用"
-              checked={allowNewBots()}
-              onChange={(value) => allowNewBots.set(value)}
-              disabled={pending()}
-              testID="skill-import-allow-new"
-            />
-          </View>
+          <BotAccessFields
+            bots={bots()}
+            botIds={botIds()}
+            onBotIdsChange={(value) => botIds.set(value)}
+            allowNewBots={allowNewBots()}
+            onAllowNewBotsChange={(value) => allowNewBots.set(value)}
+            fieldLabel="初始启用 Bot（选填）"
+            accessibilityLabel="初始启用 Bot"
+            placeholder="暂不启用任何 Bot"
+            disabled={pending()}
+            botsTestID="skill-import-bots"
+            allowNewTestID="skill-import-allow-new"
+          />
           <Text class="text-caption text-muted-foreground">
             会将所选文件夹复制到共享技能目录，原目录不会被修改
           </Text>
@@ -310,8 +273,10 @@ function SkillManageView(props: { skill: SkillEntry; onClose: () => void }) {
 
   const botIds = signal<string[]>([...initialBotIds]);
   const allowNewBots = signal<boolean>(initialAllowNew);
-  const request = signal("");
-  let handledRequest = "";
+  const action = createCommandAction<undefined>({
+    successMessage: () => "技能设置已保存",
+    onSuccess: () => props.onClose(),
+  });
 
   const latestSkill = () =>
     (runtime().skills ?? []).find((item) => item.id === props.skill.id) ?? props.skill;
@@ -320,21 +285,18 @@ function SkillManageView(props: { skill: SkillEntry; onClose: () => void }) {
   const bots = () => localOwnedBots();
   const selectableBotIds = () =>
     isReady() ? bots().map((bot) => bot.id) : bots().filter((bot) => initialBotSet.has(bot.id)).map((bot) => bot.id);
-  const botLabel = (id: string) => formatBotLabel(bots(), id);
-  const pending = () => requestPending(request());
+  const pending = () => action.pending();
   const canSave = () => canSend() && !pending();
 
   const close = () => {
-    const id = request();
-    if (id && requestStatus(id)?.status === "failed") dismissFeedback(id);
+    action.dismissFailed();
     props.onClose();
   };
 
   const save = () => {
     if (!canSave()) return;
-    dismissFeedback(request());
     const validIds = botIds().filter((id) => bots().some((bot) => bot.id === id));
-    request.set(
+    action.track(
       command({
         type: "skill.access.update",
         skillId: props.skill.id,
@@ -343,20 +305,6 @@ function SkillManageView(props: { skill: SkillEntry; onClose: () => void }) {
       }),
     );
   };
-
-  effect(() => {
-    const id = request();
-    if (!id || id === handledRequest) return;
-    const status = requestStatus(id);
-    if (!status || status.status === "pending") return;
-    handledRequest = id;
-    if (status.status === "succeeded") {
-      untracked(() => {
-        notify("success", "技能设置已保存", id);
-        props.onClose();
-      });
-    }
-  });
 
   return (
     <>
@@ -388,39 +336,26 @@ function SkillManageView(props: { skill: SkillEntry; onClose: () => void }) {
               该技能当前异常，修复后方可为新 Bot 启用或设为新建默认；仍可取消已有 Bot 的勾选
             </Text>
           </If>
-          <FormField label="已启用 Bot">
-            <MultiSelectField
-              options={selectableBotIds()}
-              value={botIds()}
-              onChange={(value) =>
-                botIds.set(isReady() ? value : value.filter((id) => initialBotSet.has(id)))
-              }
-              optionLabel={botLabel}
-              accessibilityLabel="已启用 Bot"
-              placeholder="未启用任何 Bot"
-              searchLabel="搜索 Bot"
-              emptyLabel={isReady() ? "暂无匹配的 Bot" : "修复技能后方可新启用"}
-              selectedLabel={(count) => `已选 ${count} 个 Bot`}
-              disabled={pending()}
-              testID="skill-editor-bots"
-            />
-          </FormField>
-          <View class="flex-row items-center justify-between gap-3">
-            <View class="flex-1 gap-0.5">
-              <Text class="text-body text-foreground">新建 Bot 默认可用</Text>
-              <Text class="text-caption text-muted-foreground">仅影响之后创建的 Bot</Text>
-            </View>
-            <Switch
-              label="新建 Bot 默认可用"
-              checked={allowNewBots()}
-              onChange={(value) => {
-                if (!isReady() && value && !initialAllowNew) return;
-                allowNewBots.set(value);
-              }}
-              disabled={pending() || (!isReady() && !allowNewBots())}
-              testID="skill-editor-allow-new"
-            />
-          </View>
+          <BotAccessFields
+            bots={bots()}
+            options={selectableBotIds()}
+            botIds={botIds()}
+            onBotIdsChange={(value) =>
+              botIds.set(isReady() ? value : value.filter((id) => initialBotSet.has(id)))
+            }
+            allowNewBots={allowNewBots()}
+            onAllowNewBotsChange={(value) => {
+              if (!isReady() && value && !initialAllowNew) return;
+              allowNewBots.set(value);
+            }}
+            fieldLabel="已启用 Bot"
+            placeholder="未启用任何 Bot"
+            emptyLabel={isReady() ? "暂无匹配的 Bot" : "修复技能后方可新启用"}
+            disabled={pending()}
+            allowNewDisabled={pending() || (!isReady() && !allowNewBots())}
+            botsTestID="skill-editor-bots"
+            allowNewTestID="skill-editor-allow-new"
+          />
           <View class="flex-row justify-end gap-2">
             <Button
               size="sm"
@@ -447,14 +382,17 @@ function SkillManageView(props: { skill: SkillEntry; onClose: () => void }) {
 export function SkillSettings() {
   const view = signal<SkillView>({ kind: "list" });
   const refreshReq = signal("");
-  const deletingReq = signal<{ id: string } | null>(null);
+  const confirmingDelete = signal(false);
+  const deleteAction = createCommandAction<undefined>({
+    successMessage: () => "技能已删除",
+  });
 
   const skills = () => runtime().skills ?? [];
   const skillsFolder = () => runtime().skillsFolder ?? "";
   const readyCount = () => skills().filter((skill) => skill.health === "ready").length;
   const empty = () => skills().length === 0;
   const refreshing = () => requestPending(refreshReq());
-  const deleting = () => deletingReq() !== null;
+  const deleting = () => confirmingDelete() || deleteAction.pending();
 
   const refresh = () => {
     if (!canSend() || refreshing()) return;
@@ -463,7 +401,7 @@ export function SkillSettings() {
 
   const removeSkill = async (skill: SkillEntry) => {
     if (!canSend() || deleting()) return;
-    deletingReq.set({ id: "" });
+    confirmingDelete.set(true);
     try {
       const result = await duringNativeModal(() =>
         AlertDialog.show({
@@ -476,24 +414,12 @@ export function SkillSettings() {
         }),
       );
       if (result.action === "delete" && canSend()) {
-        deletingReq.set({ id: command({ type: "skill.delete", skillId: skill.id }) });
+        deleteAction.track(command({ type: "skill.delete", skillId: skill.id }));
       }
     } finally {
-      if (deletingReq()?.id === "") deletingReq.set(null);
+      confirmingDelete.set(false);
     }
   };
-
-  effect(() => {
-    const pending = deletingReq();
-    if (!pending?.id) return;
-    const status = requestStatus(pending.id)?.status;
-    if (status === "succeeded" || status === "failed") {
-      untracked(() => {
-        if (status === "succeeded") notify("success", "技能已删除", pending.id);
-        deletingReq.set(null);
-      });
-    }
-  });
 
   effect(() => {
     if (modal() !== "settings") untracked(() => view.set({ kind: "list" }));

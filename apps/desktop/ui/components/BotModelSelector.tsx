@@ -321,33 +321,43 @@ export function BotModelSelector(props: {
     </If>
   );
 
-  if (props.layout === "group") {
+  const isForm = props.layout === "form";
+  const engineSelect = () => (
+    <SelectField
+      form={isForm}
+      accessibilityLabel={isForm ? "Bot 模型来源" : "模型来源"}
+      value={engineValue()}
+      options={engineOptions()}
+      onChange={onEngineChange}
+      testID={`${props.testIdPrefix}-engine`}
+    />
+  );
+  const modelSelect = () => (
+    <SelectField
+      form={isForm}
+      accessibilityLabel={props.modelAccessibilityLabel ?? (isForm ? "Bot 模型配置" : "选择模型")}
+      value={modelValue()}
+      options={modelOptions()}
+      onChange={onModelChange}
+      testID={`${props.testIdPrefix}-model`}
+    />
+  );
+  const thinkingSelect = () => (
+    <SelectField
+      form={isForm}
+      accessibilityLabel={isForm ? "Bot 思考等级" : "思考等级"}
+      value={thinkingValue()}
+      options={thinkingOptions()}
+      onChange={onThinkingChange}
+      testID={`${props.testIdPrefix}-thinking`}
+    />
+  );
+
+  if (!isForm) {
     return (
       <Group>
-        <ListRow
-          title="模型来源"
-          trailing={
-            <SelectField
-              accessibilityLabel="模型来源"
-              value={engineValue()}
-              options={engineOptions()}
-              onChange={onEngineChange}
-              testID={`${props.testIdPrefix}-engine`}
-            />
-          }
-        />
-        <ListRow
-          title="模型"
-          trailing={
-            <SelectField
-              accessibilityLabel={props.modelAccessibilityLabel ?? "选择模型"}
-              value={modelValue()}
-              options={modelOptions()}
-              onChange={onModelChange}
-              testID={`${props.testIdPrefix}-model`}
-            />
-          }
-        />
+        <ListRow title="模型来源" trailing={engineSelect()} />
+        <ListRow title="模型" trailing={modelSelect()} />
         <If when={currentModelUnavailable() || catalogDegraded()}>
           <View
             class="w-full min-w-0 gap-1 px-[18px] pb-2 pt-0.5"
@@ -360,18 +370,7 @@ export function BotModelSelector(props: {
           </View>
         </If>
         <If when={showThinking()}>
-          <ListRow
-            title="思考等级"
-            trailing={
-              <SelectField
-                accessibilityLabel="思考等级"
-                value={thinkingValue()}
-                options={thinkingOptions()}
-                onChange={onThinkingChange}
-                testID={`${props.testIdPrefix}-thinking`}
-              />
-            }
-          />
+          <ListRow title="思考等级" trailing={thinkingSelect()} />
         </If>
       </Group>
     );
@@ -379,16 +378,7 @@ export function BotModelSelector(props: {
 
   return (
     <>
-      <FormField label="模型来源">
-        <SelectField
-          form
-          accessibilityLabel="Bot 模型来源"
-          value={engineValue()}
-          options={engineOptions()}
-          onChange={onEngineChange}
-          testID={`${props.testIdPrefix}-engine`}
-        />
-      </FormField>
+      <FormField label="模型来源">{engineSelect()}</FormField>
       <View class="w-full min-w-0 gap-1.5">
         <View class="flex-row items-center justify-between gap-2">
           <Text class="text-caption text-muted-foreground">
@@ -396,27 +386,11 @@ export function BotModelSelector(props: {
           </Text>
           {renderRefreshButton()}
         </View>
-        <SelectField
-          form
-          accessibilityLabel={props.modelAccessibilityLabel ?? "Bot 模型配置"}
-          value={modelValue()}
-          options={modelOptions()}
-          onChange={onModelChange}
-          testID={`${props.testIdPrefix}-model`}
-        />
+        {modelSelect()}
         {renderStatusText()}
       </View>
       <If when={showThinking()}>
-        <FormField label="思考等级">
-          <SelectField
-            form
-            accessibilityLabel="Bot 思考等级"
-            value={thinkingValue()}
-            options={thinkingOptions()}
-            onChange={onThinkingChange}
-            testID={`${props.testIdPrefix}-thinking`}
-          />
-        </FormField>
+        <FormField label="思考等级">{thinkingSelect()}</FormField>
       </If>
     </>
   );

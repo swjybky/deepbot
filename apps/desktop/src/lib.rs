@@ -7,6 +7,8 @@
 //! JSON lines both ways; `App.tsx` parses them (see `packages/agent/src/protocol.ts`).
 
 mod sidecar;
+#[cfg(target_os = "linux")]
+mod gtk_dialog;
 mod chat_file_picker;
 mod folder_picker;
 mod t3_link;
