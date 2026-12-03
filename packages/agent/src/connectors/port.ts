@@ -36,10 +36,6 @@ export interface Connector {
   close?(): Promise<void>;
 }
 
-export class UnsupportedCancellationError extends Error {
-  constructor(message: string) { super(message); this.name = "UnsupportedCancellationError"; }
-}
-
 const T3_READY_PLACEHOLDER = /^T3 Code 运行 .+ 的完成汇报；尚需 Bot 验收$/;
 
 /** Whether text is the synthetic placeholder attached to T3 completion reports rather than a real artifact. */

@@ -23,7 +23,6 @@ export interface Bot {
   readOnlyReason?: string;
   share?: ProtocolBot["share"];
   tasks: BotTask[];
-  library: LibraryItem[];
   messages: ChatMessage[];
 }
 
@@ -38,11 +37,23 @@ export interface BotTask {
   workId?: string;
 }
 
-export interface LibraryItem {
-  name: string;
-  meta: string;
-}
-
-export type ChatMessage =
-  | { id: string; role: "user" | "assistant" | "participant"; kind: "text"; text: string; authorName?: string; requestId?: string; createdAt?: number; workId?: string; resultWorkId?: string; workTitle?: string; attentionId?: string; replyTo?: string; replyText?: string; reactions?: readonly string[]; images?: readonly ChatImage[]; files?: readonly ChatFile[]; pendingStatus?: "sending" | "failed"; pendingError?: string }
-  | { id: string; role: "user" | "assistant"; kind: "link"; host: string; url: string };
+export type ChatMessage = {
+  id: string;
+  role: "user" | "assistant" | "participant";
+  kind: "text";
+  text: string;
+  authorName?: string;
+  requestId?: string;
+  createdAt?: number;
+  workId?: string;
+  resultWorkId?: string;
+  workTitle?: string;
+  attentionId?: string;
+  replyTo?: string;
+  replyText?: string;
+  reactions?: readonly string[];
+  images?: readonly ChatImage[];
+  files?: readonly ChatFile[];
+  pendingStatus?: "sending" | "failed";
+  pendingError?: string;
+};

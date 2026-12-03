@@ -8,7 +8,7 @@ import { reconcileHistorySnapshot } from "./history";
 import { clearPendingThreadSends, failPendingSend, failSendingOnDisconnect, reconcilePendingSends } from "./pending-sends";
 import { clearThreadImages } from "./chat-images";
 import { recordLocalAgentRefreshResult, syncLocalAgentsFromSnapshot } from "./local-agents";
-export { viewFile, openMessageFile, readPeerPanel, readArtifactPreview, readMessageHistory, readMessageImage, requestId, forgetCommand } from "../services/agent";
+export { viewFile, openMessageFile, readPeerPanel, readMessageHistory, readMessageImage, requestId, forgetCommand } from "../services/agent";
 export { requestShare, ShareRequestError } from "../services/agent";
 export type { RemoteAnswers, T3RuntimeMode } from "../../../../packages/agent/src/protocol";
 
@@ -44,7 +44,6 @@ export function conversationActivity(threadId: string): ChatActivity | undefined
   return chatActivity ? chatActivity[threadId] : typing[threadId] ? "processing" : undefined;
 }
 export const connected = () => connectionReady();
-export const connectionError = () => connectionMessage();
 export const hydrated = () => snapshotReceived();
 type RequestStatus =
   | { status: "pending" }
@@ -210,7 +209,7 @@ subscribeAgent(event => batch(() => receiveAgentEvent(event)), (ready, error) =>
   }
   connectionReady.set(ready);
   if (ready) dismissFeedback("connection-error");
-  else if (error && error !== "正在连接" && error !== connectionError()) notify("error", error, "connection-error");
+  else if (error && error !== "正在连接" && error !== connectionMessage()) notify("error", error, "connection-error");
   connectionMessage.set(error);
 });
 export function command(value: ReadonlyDeep<Command>, id = requestId()) {

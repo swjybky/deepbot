@@ -38,7 +38,3 @@ export function buildWorkingToolSet(host: WorkingToolsHost) {
     bridgeFactories: shared.map(item => item.toBridge) as BridgeToolFactory[],
   };
 }
-/** Read-only tools the Bot uses to verify delivered work; real permission data is read for every call. */
-export function createWorkingTools(host: WorkingToolsHost) {
-  return buildWorkingToolSet(host).extension;
-}

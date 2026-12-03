@@ -346,7 +346,3 @@ export type MigrationJobDisk = {
   error?: string;
   updatedAt: number;
 };
-
-export type OwnershipCheckResult =
-  | { ok: true; ownerEpoch: number }
-  | { ok: false; code: string; message: string; ownershipStatus: BotOwnershipStatus; currentHomeHostId?: string };

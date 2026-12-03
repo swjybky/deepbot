@@ -14,9 +14,6 @@ export type HerdrWorkOpenState =
 
 type FailedAttempt = { assignmentId: string; terminal: string; reason: string };
 
-let opener: ((workId: string) => Promise<void>) | undefined;
-export function setHerdrWorkOpener(value: typeof opener) { opener = value; }
-
 const openingWorks = signal(new Set<string>());
 const failedAttempts = signal(new Map<string, FailedAttempt>());
 
@@ -92,7 +89,7 @@ export async function openWorkHerdr(workId: string): Promise<void> {
   next.add(workId);
   openingWorks.set(next);
   try {
-    await (opener ?? openWorkHerdrTerminal)(workId);
+    await openWorkHerdrTerminal(workId);
     dismissFeedback(feedbackId);
   } catch (error) {
     const reason = errorMessage(error);

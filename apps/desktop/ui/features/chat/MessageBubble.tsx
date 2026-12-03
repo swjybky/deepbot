@@ -35,7 +35,7 @@ export function MessageBubble(props: {
   const mine = computed(() => props.message.role === "user");
   const participant = computed(() => props.message.role === "participant");
   const markdown = computed(() => !mine() && !participant());
-  const authorName = () => props.message.kind === "text" ? props.message.authorName ?? "" : "";
+  const authorName = () => props.message.authorName ?? "";
   const ownerIdentity = computed(() => {
     const s = runtime();
     const bot = s.bots.find((b) => b.id === currentBot().id);
@@ -50,27 +50,27 @@ export function MessageBubble(props: {
     if (w <= 0) return 480;
     return Math.min(560, Math.max(160, Math.floor(Math.min(640, w * 0.85 - 80) - 30)));
   });
-  const text = () => props.message.kind === "text" ? props.message.text : props.message.url;
-  const images = () => props.message.kind === "text" ? props.message.images ?? [] : [];
-  const files = () => props.message.kind === "text" ? props.message.files ?? [] : [];
+  const text = () => props.message.text;
+  const images = () => props.message.images ?? [];
+  const files = () => props.message.files ?? [];
   const hasFiles = computed(() => files().length > 0);
   const showText = computed(() => !!text() || (!images().length && !hasFiles()));
-  const workTitle = () => !mine() && props.message.kind === "text" && props.message.workTitle ? singleLine(props.message.workTitle) : undefined;
+  const workTitle = () => !mine() && props.message.workTitle ? singleLine(props.message.workTitle) : undefined;
   const hasWorkTitle = computed(() => !!workTitle());
-  const replyText = () => props.message.kind === "text" && props.message.replyText ? singleLine(props.message.replyText) : undefined;
+  const replyText = () => props.message.replyText ? singleLine(props.message.replyText) : undefined;
   const hasReplyText = computed(() => !!replyText());
-  const reactions = () => props.message.kind === "text" ? props.message.reactions ?? [] : [];
+  const reactions = () => props.message.reactions ?? [];
   const hasReactions = computed(() => reactions().length > 0);
-  const pendingStatus = () => props.message.kind === "text" ? props.message.pendingStatus : undefined;
+  const pendingStatus = () => props.message.pendingStatus;
   const isSending = computed(() => pendingStatus() === "sending");
   const isFailed = computed(() => pendingStatus() === "failed");
-  const pendingError = () => props.message.kind === "text" ? (props.message.pendingError ?? "发送失败") : "";
-  const requestId = () => props.message.kind === "text" ? (props.message.requestId ?? "") : "";
+  const pendingError = () => props.message.pendingError ?? "发送失败";
+  const requestId = () => props.message.requestId ?? "";
   const allowHoverActions = computed(() => hovered() && pendingStatus() === undefined);
   const retryDisabled = () => !canSend() || !!currentBot().readOnlyReason;
   const reply = () => {
     const message = props.message;
-    const workId = message.kind === "text" ? message.workId : undefined;
+    const workId = message.workId;
     replyTarget.set({
       threadId: currentBot().threadId ?? "", messageId: message.id, text: singleLine(text()) || files()[0]?.name || (images().length ? "图片" : ""),
       ...(workId === undefined ? {} : { workId }),
@@ -98,8 +98,8 @@ export function MessageBubble(props: {
           <Each of={images()} key="index">
             {(image, index) => <MessageImage messageId={props.message.id} image={image()}
               threadId={props.threadId}
-              requestId={props.message.kind === "text" ? props.message.requestId : undefined}
-              createdAt={props.message.kind === "text" ? props.message.createdAt : undefined}
+              requestId={props.message.requestId}
+              createdAt={props.message.createdAt}
               imageIndex={index()}
               localOnly={pendingStatus() !== undefined}
               onSettled={() => props.onImageSettled?.(props.message.id, index())} />}

@@ -455,14 +455,6 @@ export class HostIdentityStore {
     });
   }
 
-  readMigrationJob(migrationId: string): MigrationJobDisk | undefined {
-    const raw = readOptionalJson(join(this.migrationsDir, `${migrationId}.json`));
-    if (isRecord(raw) && typeof raw.migrationId === "string" && typeof raw.botId === "string") {
-      return raw as MigrationJobDisk;
-    }
-    return undefined;
-  }
-
   saveRemotePeerCache(view: PeerBotView): void {
     mkdirSync(this.remoteCacheDir, { recursive: true, mode: 0o700 });
     const capped: PeerBotView = {
@@ -508,10 +500,5 @@ export class HostIdentityStore {
       }
     }
     return views;
-  }
-
-  readLastHostIdentityFileSize(): number {
-    if (!existsSync(this.identityPath)) return 0;
-    return readFileSync(this.identityPath).byteLength;
   }
 }

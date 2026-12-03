@@ -191,10 +191,3 @@ export function loadChatImage(params: {
     drainQueue();
   });
 }
-
-/** Test-only reset for isolated runs. */
-export function clearChatImageCache() {
-  imageCache.clear();
-  cacheBytes = 0;
-  pendingSendPreviews.clear();
-}

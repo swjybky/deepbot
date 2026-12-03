@@ -146,10 +146,3 @@ export function rowKeyForMessage(message: Pick<Message, "id" | "requestId">): st
   const clientKey = message.requestId ? requestClientKeys.get(message.requestId) : undefined;
   return clientKey ? `send:${clientKey}` : `message:${message.id}`;
 }
-
-/** Test-only reset for isolated runs. */
-export function clearPendingSends() {
-  pendingSends.set([]);
-  requestClientKeys.clear();
-  nextClientSeq = 0;
-}

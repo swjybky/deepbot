@@ -88,11 +88,6 @@ export function syncLocalAgentsFromSnapshot(
   }
 }
 
-export function resetLocalAgentRefreshState(): void {
-  autoRefreshedAgents.clear();
-  refreshRequestIds.set({});
-}
-
 /** Triggers a TTL-aware background model catalog fetch with failure retry backoff. */
 export function ensureLocalAgentModelsLoaded(
   agentId: LocalAgentId,

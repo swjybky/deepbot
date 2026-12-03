@@ -27,7 +27,7 @@ export function watchVisibleResults(scroll: () => ScrollRef | undefined) {
     if (!eligible()) return result;
     const unseen = unseenDoneWorkIds(currentBot().id);
     if (unseen.size) for (const message of currentMessages()) {
-      if (message.kind === "text" && message.resultWorkId && unseen.has(message.resultWorkId)) {
+      if (message.resultWorkId && unseen.has(message.resultWorkId)) {
         // Only the most recent loaded result counts when a work was reopened and delivered again.
         result.set(message.resultWorkId, message.id);
       }

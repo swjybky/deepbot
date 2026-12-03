@@ -114,8 +114,6 @@ import {
   buildFrontStateSlices,
   buildFrontToolSet,
   buildWorkerToolSet,
-  createFrontExtension,
-  createWorkerExtension,
 } from "../bot/tools.ts";
 import { TURN_ACTIONS, TURN_LOOKUPS, requestsSilence } from "../bot/turn-receipt.ts";
 import { advanceReport, BoardStore, FormatDoc, VisibleDoc, type ReportFeed } from "../work/board-store.ts";
@@ -152,7 +150,7 @@ import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
 import { herdrAgentStatuses, resolveHerdrSelection } from "../connectors/herdr-agents.ts";
 import { remoteT3Candidate, remoteT3Connector, type RemoteT3Command } from "../connectors/t3-remote.ts";
 import { validateT3Answers } from "../connectors/t3-questions.ts";
-import { buildWorkingToolSet, createWorkingTools, type WorkingContext } from "./working-tools.ts";
+import { buildWorkingToolSet, type WorkingContext } from "./working-tools.ts";
 import { AgyRuntime, isPendingStopConfirmationMessage, type AgyRuntimeHost } from "./agy-runtime.ts";
 import { BotAgentsFileSync } from "./bot-agents-file.ts";
 import { LocalAgentRegistry } from "./local-agents.ts";

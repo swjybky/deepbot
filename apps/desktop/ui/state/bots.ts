@@ -4,14 +4,14 @@ import { guestViewerOwnsAttention, isViewerMessage } from "../../../../packages/
 import { avatarShapes, botColors, type AvatarShapeId } from "../theme/avatar";
 import type { Bot, ChatMessage } from "./types";
 import { command, requestId, runtime, type Attention, type AttentionPlaceholder, type BotTeam, type Message, type RuntimeBot, type Work } from "./runtime";
-import { threadMessages, threadOlderMessages } from "./history";
+import { threadOlderMessages } from "./history";
 import { pendingSendsForThread, rowKeyForMessage } from "./pending-sends";
 import { showsDeviceBots } from "./preferences";
 import { formatRoutineTime } from "./routine-time";
 import { routineDisplay } from "./routine-display";
 
 /** Empty connection placeholder contains no fabricated conversation or execution state. */
-const placeholder: Bot = { id: "", name: "DeepBot", shape: "flower", color: botColors[2].hex, messages: [], tasks: [], library: [] };
+const placeholder: Bot = { id: "", name: "DeepBot", shape: "flower", color: botColors[2].hex, messages: [], tasks: [] };
 function singleLinePreview(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
@@ -72,7 +72,6 @@ function sameRawMessage(a: Message, b: Message): boolean {
   );
 }
 function sameChatMessage(a: ChatMessage, b: ChatMessage): boolean {
-  if (a.kind !== "text" || b.kind !== "text") return a.id === b.id && a.kind === b.kind;
   return (
     a.id === b.id &&
     a.role === b.role &&
@@ -205,30 +204,6 @@ const routinesByBot = computed(() => {
   prevRoutinesByBot = map;
   return map;
 });
-type SnapshotViewArtifacts = ReturnType<typeof runtime>["artifacts"];
-let prevArtifactsRef: SnapshotViewArtifacts | undefined;
-let prevLibraryWorkRef: SnapshotViewWorks | undefined;
-let prevLibraryByBot: Map<string, Bot["library"]> = new Map();
-const libraryByBot = computed(() => {
-  const state = runtime();
-  const works = workById();
-  if (state.artifacts === prevArtifactsRef && state.works === prevLibraryWorkRef) return prevLibraryByBot;
-  prevArtifactsRef = state.artifacts;
-  prevLibraryWorkRef = state.works;
-  const map = new Map<string, Bot["library"]>();
-  for (const a of state.artifacts) {
-    const owner = works.get(a.workId)?.ownerBotId;
-    if (!owner) continue;
-    let list = map.get(owner);
-    if (!list) {
-      list = [];
-      map.set(owner, list);
-    }
-    list.push({ name: a.name, meta: a.path ?? a.url ?? a.text ?? "" });
-  }
-  prevLibraryByBot = map;
-  return map;
-});
 function readOnlyReasonOf(rtBot: RuntimeBot, localHostId: string | undefined, reconnecting: boolean): string | undefined {
   const isRemote = Boolean(rtBot.homeHostId && localHostId && rtBot.homeHostId !== localHostId);
   switch (rtBot.ownershipStatus) {
@@ -251,7 +226,6 @@ export const bots = computed<Bot[]>(() => {
   const state = runtime();
   const works = workById();
   const routines = routinesByBot();
-  const libraries = libraryByBot();
   const hostMap = new Map((state.hosts ?? []).map((h) => [h.hostId, h.label]));
   const localHostId = state.localHost?.hostId;
   const messagesByThread = new Map<string, Message[]>();
@@ -279,7 +253,6 @@ export const bots = computed<Bot[]>(() => {
       ...(readOnlyReason ? { readOnlyReason } : {}),
       messages: projectMessages(messagesByThread.get(bot.threadId) ?? [], works, guest ? state.account?.accountId ?? "" : undefined, bot.id),
       tasks: routines.get(bot.id) ?? [],
-      library: libraries.get(bot.id) ?? [],
     };
   });
 });
@@ -308,7 +281,7 @@ export const currentWorks = computed(() => {
 });
 let prevAttentionsThread = "";
 let prevAttentionsList: readonly Attention[] = [];
-export const currentAttentions = computed(() => {
+const currentAttentions = computed(() => {
   const tid = currentThreadId();
   if (tid !== prevAttentionsThread) {
     prevAttentionsThread = tid;
@@ -324,7 +297,7 @@ export const currentAttentions = computed(() => {
   prevAttentionsList = next;
   return next;
 });
-export function lastLine(bot: Bot) { const last = bot.messages[bot.messages.length - 1]; return last ? last.kind === "text" ? last.text || last.files?.[0]?.name || (last.images?.length ? "图片" : "") : last.url : "打个招呼，或交代一件事"; }
+export function lastLine(bot: Bot) { const last = bot.messages[bot.messages.length - 1]; return last ? last.text || last.files?.[0]?.name || (last.images?.length ? "图片" : "") : "打个招呼，或交代一件事"; }
 
 export function botDutySummary(bot: { instructions?: string }): string | undefined {
   const text = bot.instructions?.replace(/\s+/g, " ").trim();
@@ -594,7 +567,6 @@ export const conversationItems = computed(() => {
       prev &&
       prev.time === pending.createdAt &&
       prev.message &&
-      prev.message.kind === "text" &&
       prev.message.pendingStatus === message.pendingStatus &&
       prev.message.pendingError === message.pendingError &&
       sameChatMessage(prev.message, message)

@@ -177,13 +177,6 @@ export class LeaseService {
     return rows.map(rowToLease);
   }
 
-  getMigration(accountId: string, migrationId: string): MigrationRecord | null {
-    const row = this.db.sqlite
-      .prepare("SELECT * FROM migrations WHERE account_id = ? AND migration_id = ?")
-      .get(accountId, migrationId) as Record<string, unknown> | undefined;
-    return row ? rowToMigration(row) : null;
-  }
-
   registerFreeze(params: {
     accountId: string;
     callerHostId: string;

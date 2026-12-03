@@ -9,7 +9,7 @@ import { repo } from './paths.mjs';
  * Files with at least this many top-level tests are split: desktop into one job per test, agent
  * into groups of NODE_GROUP tests. Tests of one file then run in parallel instead of one by one.
  */
-export const SPLIT_MIN = { desktop: 6, agent: 10 };
+export const SPLIT_MIN = { desktop: 16, agent: 10 };
 const NODE_GROUP = 6;
 
 /**
@@ -55,10 +55,11 @@ export function suiteJobs(suite) {
   if (suite === 'agent-types') return [{ key: 'agent-types', suite, command: 'pnpm', args: ['--filter', '@deepbot/agent', 'typecheck'] }];
   if (suite === 'verify') return [{ key: 'verify', suite, command: 'node', args: ['--test', 'tools/verify/'] }];
   if (suite === 'mobile') {
+    const nodeFiles = listTests(join(repo, 'apps/mobile/tests'), '.test.mjs');
     return [
       { key: 'mobile:check', suite, command: 'nsh', args: ['check', 'apps/mobile'] },
       { key: 'mobile:nsh-test', suite, command: 'nsh', args: ['test', 'apps/mobile'] },
-      { key: 'mobile:node-test', suite, command: 'node', args: ['--test', 'apps/mobile/tests/'] },
+      ...nodeFiles.map(f => ({ key: `mobile:${f}`, suite, command: 'node', args: ['--test', `apps/mobile/tests/${f}`] })),
     ];
   }
   if (suite === 'agent') {

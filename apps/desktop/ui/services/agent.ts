@@ -25,8 +25,8 @@ const pending = new Map<string, { line: string; threadId?: string; attentionId?:
 type ShareResponse = Extract<AgentMessage, { type: `share.${string}` }>;
 type ShareCommand = Extract<Command, { type: `share.${string}` }>;
 type AgentError = Extract<AgentMessage, { type: "error" }>;
-type PendingResponse = ShareResponse | Extract<AgentMessage, { type: "ack" | "error" | "artifact.previewed" | "message.image.loaded" | "message.history.loaded" | "panel.result" }>;
-type PendingCommand = ShareCommand | Extract<Command, { type: "artifact.preview" | "artifact.open" | "message.image" | "message.open-file" | "message.reveal-file" | "message.history" | "panel.query" | "work.open-herdr" }>;
+type PendingResponse = ShareResponse | Extract<AgentMessage, { type: "ack" | "error" | "message.image.loaded" | "message.history.loaded" | "panel.result" }>;
+type PendingCommand = ShareCommand | Extract<Command, { type: "artifact.open" | "message.image" | "message.open-file" | "message.reveal-file" | "message.history" | "panel.query" | "work.open-herdr" }>;
 const pendingRequests = new Map<string, { receive: (event: PendingResponse) => void; fail: (reason: string) => void }>();
 const previewReaders = new Map<string, PreviewUpdate>();
 export function viewFile(ref: PreviewRef, update: PreviewUpdate, options?: { delivery?: "file" | "data" }) {
@@ -130,7 +130,6 @@ export async function startAgent() {
         connection(true, "");
       }
       if (
-        event.type === "artifact.previewed" ||
         event.type === "message.image.loaded" ||
         event.type === "message.history.loaded" || event.type === "panel.result" ||
         event.type === "share.created" || event.type === "share.inspected" || event.type === "share.redeemed" ||
@@ -192,7 +191,7 @@ function requestCommand(command: PendingCommand, shareResponse?: ShareResponse["
         if (shareResponse && event.type !== shareResponse) return;
         if (
           event.type === "ack" &&
-          (command.type === "artifact.preview" || command.type === "message.image" || command.type === "message.history" || command.type === "panel.query")
+          (command.type === "message.image" || command.type === "message.history" || command.type === "panel.query")
         ) {
           return;
         }
@@ -212,9 +211,9 @@ export async function requestShare<T extends ShareResponse["type"]>(command: Sha
   return event;
 }
 
-async function requestFile(command: Extract<PendingCommand, { type: "artifact.preview" | "artifact.open" | "message.image" }>): Promise<FilePreview | undefined> {
+async function requestFile(command: Extract<PendingCommand, { type: "artifact.open" | "message.image" }>): Promise<FilePreview | undefined> {
   const event = await requestCommand(command);
-  return event.type === "artifact.previewed" || event.type === "message.image.loaded" ? event.file : undefined;
+  return event.type === "message.image.loaded" ? event.file : undefined;
 }
 
 export async function openArtifactFile(artifactId: string) {
@@ -227,12 +226,6 @@ export async function openMessageFile(messageId: string, path: string, type: "me
 
 export async function openWorkHerdrTerminal(workId: string): Promise<void> {
   await requestCommand({ type: "work.open-herdr", workId });
-}
-
-export async function readArtifactPreview(artifactId: string): Promise<FilePreview> {
-  const file = await requestFile({ type: "artifact.preview", artifactId });
-  if (!file) throw new Error("后台没有返回可预览的文件");
-  return file;
 }
 
 export async function readMessageImage(messageId: string, imageId: string, options?: { forceData?: boolean }): Promise<string> {

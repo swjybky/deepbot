@@ -2,21 +2,13 @@ import { signal } from "nsh";
 import { command, runtime } from "./runtime";
 import { readLocalJson, writeLocalJson } from "./local-json";
 import type { ExecutorSettings, Permissions } from "../../../../packages/agent/src/protocol";
-import { arrayOf, boolean, hasKey, oneOf, shape, string } from "../../../../packages/agent/src/wire-values";
+import { arrayOf, boolean, hasKey, shape, string } from "../../../../packages/agent/src/wire-values";
 
 /** Local display preferences persist in NSH Storage; execution permissions come from the sidecar. */
 export interface Preferences {
-  theme: "system" | "light" | "dark";
-  language: "system" | "zh-CN" | "en-US";
-  microphone: "default";
-  defaultBotId: string;
-  spellCheck: boolean;
-  hardwareAcceleration: boolean;
   /** 打开对话时展开 Bot 信息 */
   autoOpenInfo: boolean;
   hiddenPeerDevices: string[];
-  autoUpdate: boolean;
-  voice: { voice: string; speed: string; language: string };
 }
 
 export type PermissionId = keyof Permissions;
@@ -29,28 +21,12 @@ export const permissionList: { id: PermissionId; label: string; description: str
 ];
 
 const defaults: Preferences = {
-  theme: "system",
-  language: "system",
-  microphone: "default",
-  defaultBotId: "xiaocai",
-  spellCheck: true,
-  hardwareAcceleration: false,
   autoOpenInfo: false,
   hiddenPeerDevices: [],
-  autoUpdate: true,
-  voice: { voice: "helix", speed: "1x", language: "auto" },
 };
 const savedPreferences = shape({}, {
-  theme: oneOf("system", "light", "dark"),
-  language: oneOf("system", "zh-CN", "en-US"),
-  microphone: oneOf("default"),
-  defaultBotId: string,
-  spellCheck: boolean,
-  hardwareAcceleration: boolean,
   autoOpenInfo: boolean,
   hiddenPeerDevices: arrayOf(string),
-  autoUpdate: boolean,
-  voice: shape({ voice: string, speed: string, language: string }),
 });
 export const preferences = signal<Preferences>(defaults);
 void readLocalJson("preferences", savedPreferences).then(saved => {

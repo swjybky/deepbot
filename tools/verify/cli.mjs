@@ -642,12 +642,30 @@ async function runTests(positional, flags) {
  * Content hashes of every file git knows or would add (tracked and untracked, not ignored).
  * `verify quick` compares them with the ones stored after its last green run to find what changed.
  */
+function blobSha1(buf) {
+  return createHash('sha1').update(`blob ${buf.length}\0`).update(buf).digest('hex');
+}
+
 function workingTreeHashes() {
-  const list = spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], { cwd: repo, encoding: 'utf8', maxBuffer: 64 << 20 });
-  if (list.status !== 0) throw new VerifyError('GIT_FAILED', 'git ls-files 失败', '在仓库根目录运行');
+  const stage = spawnSync('git', ['ls-files', '-s', '-z'], { cwd: repo, encoding: 'utf8', maxBuffer: 64 << 20 });
+  if (stage.status !== 0) throw new VerifyError('GIT_FAILED', 'git ls-files 失败', '在仓库根目录运行');
   const hashes = {};
-  for (const file of new Set(list.stdout.split('\0').filter(Boolean))) {
-    try { hashes[file] = createHash('sha1').update(readFileSync(join(repo, file))).digest('hex'); } catch {}
+  for (const entry of stage.stdout.split('\0')) {
+    if (!entry) continue;
+    const tab = entry.indexOf('\t');
+    if (tab < 0) continue;
+    const hash = entry.slice(0, tab).split(' ')[1];
+    const file = entry.slice(tab + 1);
+    if (hash && file) hashes[file] = hash;
+  }
+  const dirty = spawnSync('git', ['diff-files', '--name-only', '-z'], { cwd: repo, encoding: 'utf8', maxBuffer: 64 << 20 });
+  const others = spawnSync('git', ['ls-files', '-z', '--others', '--exclude-standard'], { cwd: repo, encoding: 'utf8', maxBuffer: 64 << 20 });
+  const toRead = new Set([
+    ...(dirty.status === 0 ? dirty.stdout.split('\0') : []),
+    ...(others.status === 0 ? others.stdout.split('\0') : []),
+  ].filter(Boolean));
+  for (const file of toRead) {
+    try { hashes[file] = blobSha1(readFileSync(join(repo, file))); } catch { delete hashes[file]; }
   }
   return hashes;
 }

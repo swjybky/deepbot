@@ -1228,9 +1228,6 @@ export function buildFrontToolSet(app: DeepBotApp) {
     bridgeFactories: shared.map((tool) => tool.toBridge) as BridgeToolFactory[],
   };
 }
-export function createFrontExtension(app: DeepBotApp) {
-  return buildFrontToolSet(app).extension;
-}
 export function buildWorkerToolSet(app: DeepBotApp) {
   async function assignment(api: { conversationId: string | number }) {
     const l = await app.ledgerSnapshot();
@@ -1436,7 +1433,4 @@ export function buildWorkerToolSet(app: DeepBotApp) {
     extension,
     bridgeFactories: shared.map(item => item.toBridge) as BridgeToolFactory[],
   };
-}
-export function createWorkerExtension(app: DeepBotApp) {
-  return buildWorkerToolSet(app).extension;
 }
