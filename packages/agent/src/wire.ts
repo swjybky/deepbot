@@ -1,12 +1,12 @@
 import type {
-  AccountPersonId, AccountState, Action, AgentMessage, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotCollaborationMeta, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
+  AccountPersonId, AccountState, Action, AgentMessage, ApprovalAuditActor, ApprovalAuditOutcome, ApprovalAuditRecord, ApprovalExecutorMeta, ApprovalRiskAssessment, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotApprovalPolicy, BotCollaborationMeta, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
   EventPayload, ExecutorSettings, FilePreview, HostInfo, HostMessage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
   Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
 import {
-  PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS,
+  APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS,
 } from "./protocol.ts";
-import { arrayOf, boolean, hasKey, isRecord, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
+import { arrayOf, boolean, hasKey, isRecord, nullable, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
 
 const strings = arrayOf(string);
 const shareVersion = (v: unknown): v is 1 => v === 1;
@@ -62,6 +62,46 @@ const skillEntry: Guard<SkillEntry> = shape(
   { id: string, name: string, description: string, health: skillHealth, fileCount: number, totalBytes: number, updatedAt: number },
   { reason: string },
 );
+const approvalExecutorKind = oneOf(...APPROVAL_EXECUTOR_KINDS);
+const approvalRiskLevel = oneOf(...APPROVAL_RISK_LEVELS);
+const approvalCategory = oneOf(...APPROVAL_CATEGORIES);
+export const approvalExecutorMeta: Guard<ApprovalExecutorMeta> = shape(
+  { kind: approvalExecutorKind, assignee: string, label: string },
+  { terminal: string, where: string, agent: string },
+);
+export const approvalRiskAssessment: Guard<ApprovalRiskAssessment> = shape({
+  level: approvalRiskLevel,
+  category: approvalCategory,
+  parseConfidence: oneOf("structured", "high", "low"),
+  reasons: strings,
+  hardBlocked: boolean,
+});
+export const botApprovalPolicy: Guard<BotApprovalPolicy> = shape(
+  { mode: oneOf(...BOT_APPROVAL_MODES) },
+  {
+    allowCategories: shape({ readInspect: boolean, testLintBuild: boolean, workspaceEdit: boolean }),
+    customAllowCommandPrefixes: strings,
+    allowHerdrAutoApprove: boolean,
+    llmAssistLowRisk: boolean,
+    maxAutoApprovalsPerWork: number,
+    updatedAt: number,
+  },
+);
+const approvalAuditActor: Guard<ApprovalAuditActor> = (value): value is ApprovalAuditActor =>
+  shape({ kind: oneOf("owner_card", "owner_chat") }, { hostId: string })(value) ||
+  shape({ kind: oneOf("owner_executor"), executor: approvalExecutorKind })(value) ||
+  shape({ kind: oneOf("bot_policy"), ruleId: string })(value) ||
+  shape({ kind: oneOf("bot_llm_assist"), ruleId: string, rationale: string })(value) ||
+  shape({ kind: oneOf("system_guard"), reason: string })(value);
+const approvalAuditOutcome: Guard<ApprovalAuditOutcome> = oneOf(
+  "approved",
+  "rejected",
+  "escalated_to_human",
+  "hard_denied",
+  "external_resolved",
+  "stale_aborted",
+  "delivery_failed",
+);
 const executor: Guard<ExecutorSettings> = shape({
   thinkingLevel,
   contextWindow: number, images: boolean, projectInstructions: boolean,
@@ -97,6 +137,7 @@ const botExtras = {
   ownershipStatus: oneOf(...BOT_OWNERSHIP_STATUSES),
   detachedFolders: strings,
   skillIds: strings,
+  approvalPolicy: botApprovalPolicy,
 };
 const ownerShare = shape({ role: oneOf("owner"), guests: number });
 const guestShare = shape({ role: oneOf("guest"), grantId: string, ownerAccountId: string, ownerName: string, hostLabel: string });
@@ -163,7 +204,7 @@ const work: Guard<Work> = shape({
   sourceMessageIds: strings, cwd: string,
 }, { outcome: oneOf("done", "failed", "cancelled"), parentWorkId: string, assignmentId: string, botApprovals: strings, t3RequireApproval: boolean,
   t3Project: shape({ assignee: string, id: string }), t3Model: shape({ assignee: string, selection: t3ModelSelection }), herdrLaunch: shape({ assignee: string }, { agent: string, model: string }), context: string,
-  requestedBy: person, requestedByName: string, attachmentMessageIds: strings });
+  requestedBy: person, requestedByName: string, guestTouched: literalTrue, attachmentMessageIds: strings });
 const briefArtifact: Guard<BriefArtifact> = shape(
   { name: string },
   { path: string, url: string, text: string },
@@ -188,22 +229,47 @@ const artifact: Guard<Artifact> = shape({ id: string, workId: string, name: stri
   { assignmentId: string, fromReport: boolean, path: string, url: string, hash: string, text: string });
 const action: Guard<Action> = shape({ kind: oneOf("files", "browser", "publish", "delete", "command"), description: string },
   { path: string, content: string, destination: string });
+export const approvalAuditRecord: Guard<ApprovalAuditRecord> = shape(
+  {
+    id: string,
+    botId: string,
+    workId: string,
+    assignmentId: string,
+    reportId: string,
+    executor: approvalExecutorMeta,
+    action,
+    risk: approvalRiskAssessment,
+    decision: oneOf("approve", "reject", "escalate", "deny"),
+    outcome: approvalAuditOutcome,
+    actor: approvalAuditActor,
+    createdAt: number,
+  },
+  {
+    attentionId: string,
+    deliveryMeta: shape({}, { keys: strings, commandId: string, terminal: string, error: string }),
+    settledAt: number,
+  },
+);
 const question: Guard<RemoteQuestion> = shape({
   id: string, question: string, options: arrayOf(shape({ label: string, value: string }, { description: string })),
 }, { multiSelect: boolean, allowCustomAnswer: boolean, required: boolean, initialAnswer: string });
-const questions = shape({ kind: oneOf("question"), questions: arrayOf(question) });
-const approval = shape({ kind: oneOf("approval"), options: arrayOf(oneOf("批准", "拒绝")) });
-const external = shape({ kind: oneOf("external") });
-const remoteRequest: Guard<RemoteRequest> = (value): value is RemoteRequest =>
+const questions = shape({ kind: oneOf("question"), questions: arrayOf(question) }, { executor: approvalExecutorMeta });
+const approval = shape(
+  { kind: oneOf("approval"), options: arrayOf(oneOf("批准", "拒绝")) },
+  { executor: approvalExecutorMeta, risk: approvalRiskAssessment, screenExcerpt: string, singleShotOnly: literalTrue },
+);
+const external = shape({ kind: oneOf("external") }, { executor: approvalExecutorMeta, reason: string });
+export const remoteRequest: Guard<RemoteRequest> = (value): value is RemoteRequest =>
   questions(value) || approval(value) || external(value);
 const rule: Guard<RouteRule> = shape({
   id: string, botId: string, name: string, match: shape({}, { keywords: strings, directory: string, category: string }),
   assignee: string, askFirst: boolean, enabled: boolean, confirmed: boolean,
 }, { sourceMessageId: string, herdrAgent: string, herdrModel: string });
-const answeredVia: Guard<AttentionAnswerSource> = (value): value is AttentionAnswerSource =>
+export const answeredVia: Guard<AttentionAnswerSource> = (value): value is AttentionAnswerSource =>
   shape({ kind: oneOf("bot"), messageIds: strings })(value) ||
+  shape({ kind: oneOf("bot_policy"), ruleId: string, riskLevel: approvalRiskLevel })(value) ||
   shape({ kind: oneOf("person"), id: accountPerson }, { messageIds: strings })(value) ||
-  shape({ kind: oneOf("card", "chat", "t3") })(value);
+  shape({ kind: oneOf("card", "chat", "t3", "herdr") })(value);
 const attention: Guard<Attention> = shape({
   id: string, botId: string, threadId: string, kind: attentionKind,
   question: string, options: strings, state: attentionState, createdAt: number,
@@ -297,11 +363,13 @@ const commandFields = {
       {
         ...botFields,
         ...botExtras,
-        agentConfig: (v: unknown): v is BotAgentConfig | null => v === null || botAgentConfig(v),
-        thinkingLevel: (v: unknown): v is ExecutorSettings["thinkingLevel"] | null => v === null || thinkingLevel(v),
+        agentConfig: nullable(botAgentConfig),
+        thinkingLevel: nullable(thinkingLevel),
+        approvalPolicy: nullable(botApprovalPolicy),
       },
     ),
   }),
+  "bot.approval-policy.set": shape({ botId: string, policy: nullable(botApprovalPolicy) }),
   "bot.delete": shape({ botId: string }),
   "team.upsert": shape({ team: shape({ name: string, memberBotIds: strings }, { id: string }) }),
   "team.delete": shape({ teamId: string }),

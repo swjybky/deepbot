@@ -66,6 +66,96 @@ export type SkillEntry = {
   updatedAt: number;
 };
 
+export const APPROVAL_EXECUTOR_KINDS = ["t3", "herdr", "acp"] as const;
+export type ApprovalExecutorKind = typeof APPROVAL_EXECUTOR_KINDS[number];
+
+export const APPROVAL_RISK_LEVELS = ["low", "medium", "high", "critical"] as const;
+export type ApprovalRiskLevel = typeof APPROVAL_RISK_LEVELS[number];
+
+export const APPROVAL_CATEGORIES = [
+  "read_inspect",
+  "test_lint_build",
+  "workspace_edit",
+  "workspace_create",
+  "command_general",
+  "network_external",
+  "delete_destructive",
+  "vcs_publish",
+  "out_of_bounds",
+  "system_privileged",
+  "unknown",
+] as const;
+export type ApprovalCategory = typeof APPROVAL_CATEGORIES[number];
+
+export type ApprovalExecutorMeta = {
+  kind: ApprovalExecutorKind;
+  assignee: string;
+  label: string;
+  terminal?: string;
+  where?: string;
+  agent?: string;
+};
+
+export type ApprovalRiskAssessment = {
+  level: ApprovalRiskLevel;
+  category: ApprovalCategory;
+  parseConfidence: "structured" | "high" | "low";
+  reasons: string[];
+  hardBlocked: boolean;
+};
+
+export const BOT_APPROVAL_MODES = ["manual", "low_risk_auto", "custom"] as const;
+export type BotApprovalMode = typeof BOT_APPROVAL_MODES[number];
+
+export type BotApprovalPolicy = {
+  mode: BotApprovalMode;
+  allowCategories?: {
+    readInspect: boolean;
+    testLintBuild: boolean;
+    workspaceEdit: boolean;
+  };
+  customAllowCommandPrefixes?: string[];
+  allowHerdrAutoApprove?: boolean;
+  llmAssistLowRisk?: boolean;
+  maxAutoApprovalsPerWork?: number;
+  updatedAt?: number;
+};
+
+export type ApprovalAuditActor =
+  | { kind: "owner_card"; hostId?: string }
+  | { kind: "owner_chat"; hostId?: string }
+  | { kind: "owner_executor"; executor: ApprovalExecutorKind }
+  | { kind: "bot_policy"; ruleId: string }
+  | { kind: "bot_llm_assist"; ruleId: string; rationale: string }
+  | { kind: "system_guard"; reason: string };
+
+export type ApprovalAuditOutcome =
+  | "approved"
+  | "rejected"
+  | "escalated_to_human"
+  | "hard_denied"
+  | "external_resolved"
+  | "stale_aborted"
+  | "delivery_failed";
+
+export type ApprovalAuditRecord = {
+  id: string;
+  botId: string;
+  workId: string;
+  assignmentId: string;
+  attentionId?: string;
+  reportId: string;
+  executor: ApprovalExecutorMeta;
+  action: Action;
+  risk: ApprovalRiskAssessment;
+  decision: "approve" | "reject" | "escalate" | "deny";
+  outcome: ApprovalAuditOutcome;
+  actor: ApprovalAuditActor;
+  deliveryMeta?: { keys?: string[]; commandId?: string; terminal?: string; error?: string };
+  createdAt: number;
+  settledAt?: number;
+};
+
 export type Bot = {
   id: string;
   threadId: string;
@@ -111,6 +201,8 @@ export type Bot = {
   ownershipStatus?: BotOwnershipStatus;
   /** Source-host folders detached during migration for user review. */
   detachedFolders?: string[];
+  /** Per-Bot executor permission auto-approval policy. Omitted means manual. */
+  approvalPolicy?: BotApprovalPolicy;
   share?: { role: "owner"; guests: number } | { role: "guest"; grantId: string; ownerAccountId: string; ownerName: string; hostLabel: string };
 };
 export type BotTeam = {
@@ -299,6 +391,8 @@ export type Work = {
   attachmentMessageIds?: string[];
   requestedBy?: PersonId;
   requestedByName?: string;
+  /** Set once a shared guest has sent follow-up input to this work; permanently blocks auto-approval. */
+  guestTouched?: true;
   /** Prior discussion context passed to the background worker. */
   context?: string;
   /** Where the work runs: a project folder of the Bot, or its workspace. */
@@ -445,7 +539,7 @@ export async function previewImageKey(raw: string) {
 }
 
 export const PANEL_LIST_TOPICS = ["activity", "ended", "running", "done", "routines", "library"] as const;
-export const PANEL_TOPICS = [...PANEL_LIST_TOPICS, "configuration", "work", "memory", "artifact", "routine"] as const;
+export const PANEL_TOPICS = [...PANEL_LIST_TOPICS, "configuration", "work", "memory", "artifact", "routine", "approvals"] as const;
 export type PanelTopic = typeof PANEL_TOPICS[number];
 export type PanelTab = "activity" | "library" | "configuration";
 export type PanelQuery = { watch: string; topic: PanelTopic; item?: string; after?: string; next?: boolean; close?: boolean };
@@ -474,6 +568,7 @@ export type Report = {
   externalUrl?: string;
   remoteRequest?: RemoteRequest;
   botApproved?: boolean;
+  approvalAudit?: ApprovalAuditRecord;
   resolvedRequests?: { reportId: string; value: string }[];
   invalidatedPermissionIds?: string[];
   createdAt: number;
@@ -496,14 +591,23 @@ export type RemoteQuestion = {
 };
 export type RemoteAnswers = Record<string, string[]>;
 export type RemoteRequest =
-  | { kind: "question"; questions: RemoteQuestion[] }
-  | { kind: "approval"; options: ("批准" | "拒绝")[] }
-  | { kind: "external" };
+  | { kind: "question"; questions: RemoteQuestion[]; executor?: ApprovalExecutorMeta }
+  | {
+      kind: "approval";
+      options: ("批准" | "拒绝")[];
+      executor?: ApprovalExecutorMeta;
+      risk?: ApprovalRiskAssessment;
+      screenExcerpt?: string;
+      singleShotOnly?: true;
+    }
+  | { kind: "external"; executor?: ApprovalExecutorMeta; reason?: string };
 export type AttentionAnswerSource =
   | { kind: "bot"; messageIds: string[] }
+  | { kind: "bot_policy"; ruleId: string; riskLevel: ApprovalRiskLevel }
   | { kind: "card" }
   | { kind: "chat" }
   | { kind: "t3" }
+  | { kind: "herdr" }
   | { kind: "person"; id: AccountPersonId; messageIds?: string[] };
 export type Attention = {
   id: string;
@@ -737,13 +841,15 @@ export type Command =
   | { type: "artifact.open"; artifactId: string }
   | {
       type: "bot.upsert";
-      bot: Omit<Partial<Bot>, "agentConfig" | "thinkingLevel"> & {
+      bot: Omit<Partial<Bot>, "agentConfig" | "thinkingLevel" | "approvalPolicy"> & {
         id: string;
         name: string;
         agentConfig?: BotAgentConfig | null;
         thinkingLevel?: ExecutorSettings["thinkingLevel"] | null;
+        approvalPolicy?: BotApprovalPolicy | null;
       };
     }
+  | { type: "bot.approval-policy.set"; botId: string; policy: BotApprovalPolicy | null }
   | { type: "bot.delete"; botId: string }
   | { type: "team.upsert"; team: { id?: string; name: string; memberBotIds: string[] } }
   | { type: "team.delete"; teamId: string }

@@ -35,7 +35,7 @@ export function within(root: string, target: string): boolean {
   const r = relative(root, target); return r === "" || (r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r));
 }
 /** Resolve each existing ancestor, including symlinks, even when creating a new file. */
-async function canonical(target: string): Promise<string> {
+export async function canonical(target: string): Promise<string> {
   try { return await realpath(target); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
