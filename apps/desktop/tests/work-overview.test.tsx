@@ -231,3 +231,49 @@ test("overview shares vertical space across running and done sections and scroll
   await app.waitFor(overview, { state: "gone" });
   await app.waitFor("label:查看 成员 9 的信息");
 });
+
+test("synced seenDoneWorkIds keeps desktop unseen count aligned across devices and sends bot.read when viewed", async () => {
+  const app = await openManual();
+  const commands = () => JSON.parse(app.storage().commands ?? "[]") as Record<string, unknown>[];
+  const remoteDone = Array.from({ length: 25 }, (_, i) => ({ id: `rw-${i + 1}`, at: i + 1 }));
+  const remoteBot = (seenDoneWorkIds: string[]) => bot("peer-synced", {
+    homeHostId: "remote",
+    ownershipStatus: "remote_online",
+    doneWorkCount: remoteDone.length,
+    recentDoneWorkIds: remoteDone,
+    seenDoneWorkIds,
+  });
+  const localSynced = (seenDoneWorkIds: string[]) => bot("other", { homeHostId: "local", seenDoneWorkIds });
+  const account = { loggedIn: true, connected: true };
+
+  // 24 of 25 remote done works already seen on another device -> desktop shows 1 unseen, not 25 or 0.
+  await sync(app, {
+    account,
+    hosts: [peer],
+    bots: [local, localSynced(["lw-1"]), remoteBot(remoteDone.slice(0, 24).map(w => w.id))],
+    works: [work("lw-1", "done", "other")],
+  });
+  await app.waitFor(total("unseen", 1));
+
+  // Another device marks rw-25 seen -> desktop immediately drops to 0.
+  await sync(app, {
+    account,
+    hosts: [peer],
+    bots: [local, localSynced(["lw-1"]), remoteBot(remoteDone.map(w => w.id))],
+    works: [work("lw-1", "done", "other")],
+  });
+  await app.waitFor(total("unseen", 0));
+
+  // A new local done work arrives unseen; viewing its result bubble clears it and emits bot.read.
+  await sync(app, {
+    account,
+    hosts: [peer],
+    bots: [local, localSynced(["lw-1"]), remoteBot(remoteDone.map(w => w.id))],
+    works: [work("lw-1", "done", "other"), work("lw-2", "done", "other")],
+    messages: [result("lw-2", "other", "lw-2")],
+  });
+  await app.waitFor(total("unseen", 1));
+  await app.press("id:bot-other");
+  await app.waitFor(total("unseen", 0));
+  expect(commands().some(c => c.type === "bot.read" && c.botId === "other" && Array.isArray(c.seenDoneWorkIds) && c.seenDoneWorkIds.includes("lw-2"))).toBe(true);
+});

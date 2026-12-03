@@ -393,3 +393,65 @@ test("sidebar renders remote bot previews without loaded messages, updates on sn
   await app.waitFor("id:bot-remote-cached >> text:实时推送的最新消息");
   expect(app.shows("id:bot-remote-cached >> text:目录推送的更新预览")).toBe(false);
 });
+
+test("sidebar syncs unread dot from owner readAt and markedUnread for remote bots and emits bot.read", async () => {
+  const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: { manualSync: true } } });
+  await app.waitFor("id:bot-xiaocai");
+
+  const baseBot = {
+    shape: "flower",
+    color: "#9EC5A7",
+    modelConfigId: "default",
+    instructions: "",
+    folders: [] as string[],
+    pinned: false,
+  };
+  const hosts: Snapshot["hosts"] = [
+    { hostId: "host-local", label: "Mac", platform: "macos", online: true, transport: "local", lastSeenAt: 1, self: true, botCount: 1 },
+    { hostId: "host-b", label: "Linux", platform: "linux", online: true, transport: "relay", lastSeenAt: 1, self: false, botCount: 1 },
+  ];
+  const makeSnapshot = (remoteFields: Partial<Bot>): Snapshot => ({
+    ...emptySnapshot(),
+    localHost: { hostId: "host-local", label: "Mac", platform: "macos" },
+    account: { loggedIn: true, coordinatorUrl: "https://sync.example.com", email: "owner@example.com", accountId: "acc-1", connected: true },
+    hosts,
+    bots: [
+      { ...baseBot, id: "local-bot", threadId: "dm:local-bot", name: "本机助手", pinned: true, workspace: "/tmp/local", homeHostId: "host-local", readAt: 0 },
+      {
+        ...baseBot,
+        id: "remote-sync",
+        threadId: "dm:remote-sync",
+        name: "远端同步助手",
+        workspace: "/tmp/remote-sync",
+        homeHostId: "host-b",
+        ownershipStatus: "remote_online",
+        lastReplyAt: 200,
+        readAt: 100,
+        ...remoteFields,
+      },
+    ],
+  });
+
+  // Remote bot has unread reply (lastReplyAt 200 > readAt 100) without loaded messages.
+  await app.host.send("agent", { type: "snapshot", snapshot: makeSnapshot({}) });
+  await app.waitFor("id:unread-remote-sync");
+
+  // Another device reads it -> owner readAt advances to 200 -> desktop clears dot immediately.
+  await app.host.send("agent", { type: "snapshot", snapshot: makeSnapshot({ readAt: 200 }) });
+  await app.waitUntil(() => !app.shows("id:unread-remote-sync"));
+
+  // Another device manually marks unread -> desktop shows dot.
+  await app.host.send("agent", { type: "snapshot", snapshot: makeSnapshot({ readAt: 200, markedUnread: true }) });
+  await app.waitFor("id:unread-remote-sync");
+
+  // Clicking the remote bot clears the dot and sends bot.read to the owner.
+  await app.press("id:bot-remote-sync");
+  await app.waitUntil(() => !app.shows("id:unread-remote-sync"));
+  expect(commands(app).some((c) => c.type === "bot.read" && c.botId === "remote-sync" && c.readAt === 200 && c.markedUnread === false)).toBe(true);
+
+  // Marking unread from context menu shows dot and sends bot.read(markedUnread: true).
+  await app.rightClick("id:bot-remote-sync");
+  await app.chooseMenuItem("标为未读");
+  await app.waitFor("id:unread-remote-sync");
+  expect(commands(app).some((c) => c.type === "bot.read" && c.botId === "remote-sync" && c.markedUnread === true)).toBe(true);
+});

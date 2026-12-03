@@ -57,3 +57,38 @@ test("legacy or invalid directory summaries are dropped without breaking running
   assert.equal(packet.bots[0]!.doneWorkCount, 0);
   assert.deepEqual(packet.bots[0]!.recentDoneWorkIds, []);
 });
+
+test("directory projects owner readAt, markedUnread, and seenDoneWorkIds while dropping malformed values", () => {
+  const owner = emptyDirectory("owner", "电脑", 3, [{
+    ...bot,
+    lastReplyAt: 300,
+    readAt: 200,
+    markedUnread: true,
+    doneWorkCount: 2,
+    recentDoneWorkIds: [{ id: "w2", at: 20 }, { id: "w1", at: 10 }],
+    seenDoneWorkIds: ["w1", "w1"],
+  }]);
+  const packet = compactDirectory(owner, "dir-read");
+  assert.equal(packet.bots[0]!.readAt, 200);
+  assert.equal(packet.bots[0]!.markedUnread, true);
+  assert.deepEqual(packet.bots[0]!.seenDoneWorkIds, ["w1"]);
+
+  const visible = receiveDirectory("owner", expandDirectory("owner", packet.label, packet.seq, packet.bots)).bots[0]!;
+  assert.equal(visible.readAt, 200);
+  assert.equal(visible.markedUnread, true);
+  assert.deepEqual(visible.seenDoneWorkIds, ["w1"]);
+  const isValid = (entry: Bot) => isAgentMessage({ type: "snapshot", seq: 3, snapshot: { ...emptySnapshot(), bots: [entry] } });
+  assert.equal(isValid(visible), true);
+  assert.equal(isValid({ ...visible, readAt: -1 }), false);
+  assert.equal(isValid({ ...visible, seenDoneWorkIds: [123 as unknown as string] }), false);
+
+  const malformed = receiveDirectory("owner", expandDirectory("owner", "电脑", 4, [{
+    ...bot,
+    readAt: -5,
+    markedUnread: false,
+    seenDoneWorkIds: ["ok", 42 as unknown as string],
+  }])).bots[0]!;
+  assert.equal(malformed.readAt, undefined);
+  assert.equal(malformed.markedUnread, undefined);
+  assert.equal(malformed.seenDoneWorkIds, undefined);
+});

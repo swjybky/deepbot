@@ -1065,3 +1065,156 @@ test("MultiHostManager syncs, caches, and orders remote directory previews even 
     .find((v) => v.hostId === ownerHostId);
   assert.deepEqual(reloadedAfterUpdate?.bots.find((b) => b.id === remoteChatId)?.preview, { text: "更新的远端用户消息", time: 300 });
 });
+
+test("MultiHostManager syncs readAt, markedUnread, and seenDoneWorkIds across owner, remote desktop, and mobile", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "deepbot-read-sync-"));
+  const ownerDataDir = join(root, "owner-data");
+  const ownerGuardDir = join(root, "owner-guard");
+  const viewerDataDir = join(root, "viewer-data");
+  const viewerGuardDir = join(root, "viewer-guard");
+  const { models } = createTestModels();
+  const openOpts = (dataDir: string, guardDir: string) => ({
+    dataDir, models, provider: "test", modelId: "test-model", tickMs: 60_000, debounceMs: 60_000,
+    hostGuardEnv: { DEEPBOT_HOST_GUARD_DIR: guardDir }, multihost: { env: { DEEPBOT_HOST_GUARD_DIR: guardDir } }, emit() {},
+  });
+  let ownerApp = await DeepBotApp.open(openOpts(ownerDataDir, ownerGuardDir));
+  const viewerApp = await DeepBotApp.open(openOpts(viewerDataDir, viewerGuardDir));
+  t.after(async () => {
+    await viewerApp.close().catch(() => {});
+    await ownerApp.close().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  await ownerApp.command({ type: "bot.upsert", requestId: randomUUID(), bot: { id: "sync-bot", name: "同步助手" } });
+  const doneIds = Array.from({ length: 25 }, (_, i) => `w-${String(i + 1).padStart(2, "0")}`);
+  await ownerApp.mutate((l) => {
+    const bot = l.data.bots.find((b) => b.id === "sync-bot")!;
+    bot.ownerEpoch = 1;
+    bot.lastReplyAt = 200;
+    bot.readAt = 100;
+    bot.seenDoneWorkIds = doneIds.slice(0, 24);
+    for (let i = 0; i < doneIds.length; i++) {
+      const id = doneIds[i]!;
+      l.data.works.push({
+        id, ownerBotId: "sync-bot", threadId: "dm:sync-bot", title: id, goal: id, criteria: [], scope: "",
+        state: "ended", phase: "done", outcome: "done", revision: 1, artifactIds: [], progress: "",
+        createdAt: i + 1, updatedAt: i + 1, reviewAttempts: 0, sourceMessageIds: [], cwd: "/tmp",
+      });
+    }
+    changed(l);
+  });
+  ownerApp["stopPump"]();
+  viewerApp["stopPump"]();
+
+  const ownerManager = ownerApp.multihost;
+  const viewerManager = viewerApp.multihost;
+  const ownerHostId = ownerManager.hostId;
+  const viewerHostId = viewerManager.hostId;
+  const phoneHostId = "android-phone";
+
+  const phonePackets: ControlPacket[] = [];
+  class BridgeRelay extends RelayClient {
+    private readonly onSend: (host: string, packet: ControlPacket) => void;
+    constructor(
+      options: ConstructorParameters<typeof RelayClient>[0],
+      onSend: (host: string, packet: ControlPacket) => void,
+    ) {
+      super(options);
+      this.onSend = onSend;
+    }
+    override get controlConnected() { return true; }
+    override isPeerOnline(host: string) { return host === ownerHostId || host === viewerHostId || host === phoneHostId; }
+    override sendControlPacket(host: string, packet: ControlPacket) { this.onSend(host, packet); }
+  }
+  const creds = (hostId: string, deviceId: string) => ({
+    version: 1 as const, coordinatorUrl: "http://127.0.0.1", accountId: "acc-read-sync", email: "test@example.test",
+    hostId, deviceId, deviceToken: "test-only", loggedInAt: 0,
+  });
+  const devices = [
+    { hostId: ownerHostId, accountId: "acc-read-sync", deviceId: ownerManager.identity.deviceId, label: "Mac", platform: "macos",
+      signPubKey: "", boxPubKey: "", pubKeyFingerprint: "", online: true, lastSeenAt: 1, createdAt: 1 },
+    { hostId: viewerHostId, accountId: "acc-read-sync", deviceId: viewerManager.identity.deviceId, label: "Linux", platform: "linux",
+      signPubKey: "", boxPubKey: "", pubKeyFingerprint: "", online: true, lastSeenAt: 1, createdAt: 1 },
+    { hostId: phoneHostId, accountId: "acc-read-sync", deviceId: "dev-phone", label: "Android", platform: "android",
+      signPubKey: "", boxPubKey: "", pubKeyFingerprint: "", online: true, lastSeenAt: 1, createdAt: 1 },
+  ];
+  const ownerRelay = new BridgeRelay({ identity: ownerManager.identity, callbacks: {}, credentials: creds(ownerHostId, ownerManager.identity.deviceId) }, (host, packet) => {
+    if (host === viewerHostId) queueMicrotask(() => void viewerManager["handleIncomingControlPacket"](ownerHostId, packet, 1));
+    if (host === phoneHostId) phonePackets.push(packet);
+  });
+  const viewerRelay = new BridgeRelay({ identity: viewerManager.identity, callbacks: {}, credentials: creds(viewerHostId, viewerManager.identity.deviceId) }, (host, packet) => {
+    if (host === ownerHostId) queueMicrotask(() => void ownerManager["handleIncomingControlPacket"](viewerHostId, packet, 1));
+  });
+  t.after(() => {
+    viewerRelay.close();
+    ownerRelay.close();
+  });
+
+  ownerManager["credentials"] = creds(ownerHostId, ownerManager.identity.deviceId);
+  ownerManager["directoryDevices"] = devices;
+  ownerManager["relay"] = ownerRelay;
+  viewerManager["credentials"] = creds(viewerHostId, viewerManager.identity.deviceId);
+  viewerManager["directoryDevices"] = devices;
+  viewerManager["relay"] = viewerRelay;
+
+  await viewerManager.syncPeerSnapshot(ownerHostId);
+  await ownerManager["handleIncomingControlPacket"](phoneHostId, {
+    kind: "directory.sync.req", requestId: "phone-dir-1", directoryVersion: 2, panelVersion: 2, previewVersion: 1, previews: true, syncVersion: 1,
+  }, 1);
+
+  const remoteBotId = peerId(ownerHostId, "sync-bot");
+  const viewerBot = async () => viewerManager.mergeSnapshot((await viewerApp.ledgerSnapshot()).data).bots.find((b) => b.id === remoteBotId);
+  const latestPhoneBot = () => [...phonePackets].reverse()
+    .find((p): p is Extract<ControlPacket, { kind: "directory.page" }> => p.kind === "directory.page")
+    ?.bots.find((b) => b.id === "sync-bot");
+
+  assert.equal((await viewerBot())?.readAt, 100);
+  assert.equal((await viewerBot())?.seenDoneWorkIds?.length, 24);
+  assert.equal(latestPhoneBot()?.readAt, 100);
+  assert.equal(latestPhoneBot()?.seenDoneWorkIds?.length, 24);
+
+  // Android marks reply read (200) and final work w-25 seen -> owner persists and pushes to Linux + Android.
+  const phoneReqId = "phone-read-1";
+  await ownerManager["handleIncomingControlPacket"](phoneHostId, {
+    kind: "command.fwd",
+    requestId: phoneReqId,
+    expectedEpoch: 1,
+    command: { type: "bot.read", requestId: phoneReqId, botId: "sync-bot", readAt: 200, markedUnread: false, seenDoneWorkIds: ["w-25"] },
+  }, 2);
+  await new Promise((r) => setTimeout(r, 40));
+
+  const ownerBotAfterPhone = (await ownerApp.ledgerSnapshot()).data.bots.find((b) => b.id === "sync-bot")!;
+  assert.equal(ownerBotAfterPhone.readAt, 200);
+  assert.equal(ownerBotAfterPhone.seenDoneWorkIds?.length, 25);
+  assert.equal((await viewerBot())?.readAt, 200);
+  assert.equal((await viewerBot())?.seenDoneWorkIds?.length, 25);
+  assert.equal(latestPhoneBot()?.readAt, 200);
+  assert.equal(latestPhoneBot()?.seenDoneWorkIds?.length, 25);
+
+  // Linux (remote desktop) marks bot manually unread -> owner persists and broadcasts to Android + Linux.
+  await viewerApp.command({ type: "bot.read", requestId: randomUUID(), botId: remoteBotId, markedUnread: true });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal((await ownerApp.ledgerSnapshot()).data.bots.find((b) => b.id === "sync-bot")?.markedUnread, true);
+  assert.equal((await viewerBot())?.markedUnread, true);
+  assert.equal(latestPhoneBot()?.markedUnread, true);
+
+  // Duplicate/stale bot.read is an idempotent no-op (does not regress readAt or bump ledger seq).
+  const seqBeforeNoop = (await ownerApp.ledgerSnapshot()).seq;
+  await ownerApp.command({ type: "bot.read", requestId: randomUUID(), botId: "sync-bot", readAt: 150, seenDoneWorkIds: ["w-25"] });
+  assert.equal((await ownerApp.ledgerSnapshot()).seq, seqBeforeNoop);
+  assert.equal((await ownerApp.ledgerSnapshot()).data.bots.find((b) => b.id === "sync-bot")?.readAt, 200);
+
+  // Owner clears markedUnread -> cleared everywhere.
+  await ownerApp.command({ type: "bot.read", requestId: randomUUID(), botId: "sync-bot", readAt: 200, markedUnread: false });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal((await ownerApp.ledgerSnapshot()).data.bots.find((b) => b.id === "sync-bot")?.markedUnread, undefined);
+  assert.equal((await viewerBot())?.markedUnread, undefined);
+  assert.equal(latestPhoneBot()?.markedUnread, undefined);
+
+  // Owner restart preserves synced readAt and seenDoneWorkIds from SQLite.
+  await ownerApp.close();
+  ownerApp = await DeepBotApp.open(openOpts(ownerDataDir, ownerGuardDir));
+  const persisted = (await ownerApp.ledgerSnapshot()).data.bots.find((b) => b.id === "sync-bot")!;
+  assert.equal(persisted.readAt, 200);
+  assert.equal(persisted.seenDoneWorkIds?.length, 25);
+});

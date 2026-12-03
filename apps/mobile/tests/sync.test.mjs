@@ -234,6 +234,78 @@ test("overview uses live visible directories, preserves the completion baseline 
   await m.logout();
 });
 
+test("synced seenDoneWorkIds overrides stale local work.seen and syncs mobile seen works back to owner", async () => {
+  const account = { ...credentials, accountId: "synced-work-viewer" };
+  const workIds = Array.from({ length: 25 }, (_, i) => `w-${String(i + 1).padStart(2, "0")}`);
+  // Simulate stale mobile local Vault baseline that only saw w-01 while desktop already saw w-01..w-25.
+  vault.set("work.seen:" + JSON.stringify([url, account.accountId]), JSON.stringify({
+    [JSON.stringify([hostId, "alpha"])]: { hostId, seen: ["w-01"] },
+  }));
+  const relay = await restoreAccount(account);
+  relay.handlers.directory([pc], []);
+  list(relay, [{ ...bot("alpha"), ...completions(...workIds), seenDoneWorkIds: workIds }], 1, { requestId: relay.requests.at(-1).requestId });
+  // Previously mobile showed 24 unseen while desktop showed 0; synced seenDoneWorkIds aligns mobile to 0.
+  assert.deepEqual(totals(), [true, false, 0, 25, 0]);
+
+  // New work w-26 completes -> mobile shows 1 unseen.
+  list(relay, [{ ...bot("alpha"), ...completions(...workIds, "w-26"), seenDoneWorkIds: workIds }], 2);
+  assert.deepEqual(totals(), [true, false, 0, 26, 1]);
+
+  // Mobile views w-26 -> immediately drops to 0 and sends bot.read to owner PC.
+  m.markWorkResultsSeen(findBot("alpha"), new Set(["w-26"]));
+  assert.deepEqual(totals(), [true, false, 0, 26, 0]);
+  const readReq = relay.requests.findLast(p => p.command?.type === "bot.read");
+  assert.ok(readReq);
+  assert.equal(readReq.host, hostId);
+  assert.equal(readReq.command.botId, "alpha");
+  assert.deepEqual(readReq.command.seenDoneWorkIds, ["w-26"]);
+
+  // Desktop views another new work w-27 and pushes directory -> mobile drops to 0 without opening chat.
+  list(relay, [{ ...bot("alpha"), ...completions(...workIds, "w-26", "w-27"), seenDoneWorkIds: [...workIds, "w-26"] }], 3);
+  assert.deepEqual(totals(), [true, false, 0, 27, 1]);
+  list(relay, [{ ...bot("alpha"), ...completions(...workIds, "w-26", "w-27"), seenDoneWorkIds: [...workIds, "w-26", "w-27"] }], 4);
+  assert.deepEqual(totals(), [true, false, 0, 27, 0]);
+  await m.logout();
+});
+
+test("synced readAt and markedUnread work across mobile restart and send bot.read to owner", async () => {
+  const relay = await restoreAccount({ ...credentials, accountId: "synced-read-viewer" });
+  relay.handlers.directory([pc], []);
+  list(relay, [{ ...bot("alpha"), pinned: false, lastReplyAt: 200, readAt: 100 }], 1, { requestId: relay.requests.at(-1).requestId });
+  // On cold startup, synced readAt < lastReplyAt must show unread instead of being swallowed by first-sight seeding.
+  assert.equal(m.hasUnreadReply(findBot("alpha")), true);
+
+  // Opening chat clears unread immediately and sends bot.read(readAt: 200, markedUnread: false).
+  m.chat(findBot("alpha"));
+  assert.equal(m.hasUnreadReply(findBot("alpha")), false);
+  const openRead = relay.requests.findLast(p => p.command?.type === "bot.read");
+  assert.ok(openRead);
+  assert.equal(openRead.command.botId, "alpha");
+  assert.equal(openRead.command.readAt, 200);
+  assert.equal(openRead.command.markedUnread, false);
+
+  // Live reply arriving while chat is open advances readAt on owner.
+  const hist = request(relay);
+  resolve(hist, [line(hist.command.threadId, "m1", "hi", 200)], { seq: 2 });
+  await flush();
+  delta(relay, hist, 3, 1, [line(hist.command.threadId, "m2", "next", 300)], { lastReplyAt: 300 });
+  const liveRead = relay.requests.findLast(p => p.command?.type === "bot.read");
+  assert.equal(liveRead.command.readAt, 300);
+
+  // Back on home screen: desktop marks unread -> mobile shows unread; desktop reads -> mobile clears.
+  m.back();
+  list(relay, [{ ...bot("alpha"), pinned: false, lastReplyAt: 300, readAt: 300, markedUnread: true }], 4);
+  assert.equal(m.hasUnreadReply(findBot("alpha")), true);
+  list(relay, [{ ...bot("alpha"), pinned: false, lastReplyAt: 300, readAt: 300 }], 5);
+  assert.equal(m.hasUnreadReply(findBot("alpha")), false);
+
+  // HomeScreen renders unread indicator on non-pinned (others) bots as well.
+  const source = readMobileAppSource();
+  const othersBlock = source.slice(source.indexOf("<Each of={others()}"), source.indexOf("</Scroll>"));
+  assert.ok(othersBlock.includes("hasUnreadReply"), "HomeScreen non-pinned bot rows should render unread state");
+  await m.logout();
+});
+
 test("idle thread cache is LRU bounded and expires after five minutes", t => {
   let now = 0;
   t.mock.method(Date, "now", () => now);
