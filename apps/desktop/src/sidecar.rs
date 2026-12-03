@@ -3,7 +3,7 @@
 //! Installed apps resolve the Agent and Node relative to their executable.
 //! The development fallback uses the checkout and Node from PATH.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Mutex, OnceLock};
@@ -84,12 +84,13 @@ pub fn start() -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("could not start `{} {}`: {e}", node.display(), script.display()))?;
 
-    let mut stdin = child.stdin.take().ok_or("sidecar has no stdin")?;
+    let stdin = child.stdin.take().ok_or("sidecar has no stdin")?;
     let stdout = child.stdout.take().ok_or("sidecar has no stdout")?;
     let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
     let writer = thread::Builder::new()
         .name("deepbot-agent-stdin".into())
         .spawn(move || {
+            let mut stdin = BufWriter::with_capacity(64 * 1024, stdin);
             while let Ok(line) = stdin_rx.recv() {
                 if writeln!(stdin, "{line}").is_err() {
                     break;
@@ -111,10 +112,23 @@ pub fn start() -> Result<(), String> {
     let reader = thread::Builder::new()
         .name("deepbot-agent-stdout".into())
         .spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if sender.send_blocking(line).is_err() {
-                    break;
+            let mut reader = BufReader::with_capacity(256 * 1024, stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if line.ends_with('\n') {
+                            line.pop();
+                            if line.ends_with('\r') {
+                                line.pop();
+                            }
+                        }
+                        if sender.send_blocking(std::mem::take(&mut line)).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             // A channel sender is retained globally, so EOF must be an explicit protocol event.
@@ -138,4 +152,21 @@ pub fn send(line: &str) -> Result<(), String> {
 
 pub async fn next() -> Option<String> {
     lines().1.recv().await.ok()
+}
+
+pub async fn next_batch(max_lines: u32) -> Vec<String> {
+    let limit = (max_lines as usize).clamp(1, 256);
+    let rx = &lines().1;
+    let Ok(first) = rx.recv().await else {
+        return Vec::new();
+    };
+    let mut batch = Vec::with_capacity(limit.min(16));
+    batch.push(first);
+    while batch.len() < limit {
+        match rx.try_recv() {
+            Ok(line) => batch.push(line),
+            Err(_) => break,
+        }
+    }
+    batch
 }

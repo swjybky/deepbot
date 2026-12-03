@@ -2,10 +2,42 @@ import { platform } from "nsh";
 import type { PreviewRef, PreviewUpdate } from "../../../../packages/agent/src/protocol";
 import type { AgentMessage, Command, FilePreview, PanelQuery, PanelResult, HostMessage, Message, ReadonlyDeep } from "../../../../packages/agent/src/protocol";
 import { isAgentMessage } from "../../../../packages/agent/src/wire";
-import { errorMessage } from "../../../../packages/agent/src/wire-values";
+import { errorMessage, isRecord } from "../../../../packages/agent/src/wire-values";
 
 /** Wire only. Domain state lives in state/runtime.ts. Injectable transport is also used by headless tests. */
-export interface AgentTransport { start(): void; send(line: string): void; next(): Promise<string | null> }
+export interface AgentTransport {
+  start(): void;
+  send(line: string): void;
+  next(): Promise<string | null>;
+  nextBatch?(maxLines: number): Promise<string[]>;
+}
+
+/**
+ * Local stdio sidecar snapshots are same-origin trusted payloads. Full recursive schema checking
+ * of 1000+ messages and 300+ works blocks QuickJS; verify top-level envelope & collections instead.
+ */
+function isFastSnapshotMessage(raw: unknown): raw is Extract<AgentMessage, { type: "snapshot" }> {
+  if (!isRecord(raw) || raw.type !== "snapshot" || typeof raw.seq !== "number") return false;
+  const s = raw.snapshot;
+  return (
+    isRecord(s) &&
+    Array.isArray(s.bots) &&
+    Array.isArray(s.threads) &&
+    Array.isArray(s.messages) &&
+    Array.isArray(s.works) &&
+    Array.isArray(s.assignments) &&
+    Array.isArray(s.attentions) &&
+    Array.isArray(s.artifacts) &&
+    Array.isArray(s.rules) &&
+    Array.isArray(s.routines) &&
+    Array.isArray(s.memories) &&
+    Array.isArray(s.modelConfigs) &&
+    Array.isArray(s.connectors) &&
+    isRecord(s.settings) &&
+    isRecord(s.typing) &&
+    isRecord(s.errors)
+  );
+}
 export interface MessageHistoryPage {
   threadId: string;
   messages: Message[];
@@ -20,6 +52,7 @@ let initialSyncInFlight = false;
 let resumeAfterEof: (() => void) | undefined;
 let sequence = 0;
 let listener: (event: AgentMessage) => void = () => {};
+let batchListener: ((events: AgentMessage[]) => void) | undefined;
 let connection: (ready: boolean, error: string) => void = () => {};
 const pending = new Map<string, { line: string; threadId?: string; attentionId?: string }>();
 type ShareResponse = Extract<AgentMessage, { type: `share.${string}` }>;
@@ -48,7 +81,15 @@ let serial = 0;
 export function requestId() { return `desktop-${Date.now()}-${++serial}-${Math.random().toString(36).slice(2, 9)}`; }
 export function setAgentTransport(value: AgentTransport) { transport = value; }
 export function setPreferFileImages(value: boolean) { preferFileImages = value; }
-export function subscribeAgent(onEvent: typeof listener, onConnection: typeof connection) { listener = onEvent; connection = onConnection; }
+export function subscribeAgent(
+  onEvent: typeof listener,
+  onConnection: typeof connection,
+  onBatch?: (events: AgentMessage[]) => void,
+) {
+  listener = onEvent;
+  batchListener = onBatch;
+  connection = onConnection;
+}
 
 export function sendCommand(command: ReadonlyDeep<Command>, id = requestId()): string {
   const message: ReadonlyDeep<HostMessage> = { ...command, requestId: id };
@@ -101,64 +142,96 @@ export async function startAgent() {
     initialSyncInFlight = true;
     synchronize(true);
     for (;;) {
-      const line = await transport.next();
-      if (line === null) {
+      let lines: string[] | null;
+      if (transport.nextBatch) {
+        const chunk = await transport.nextBatch(64);
+        lines = chunk.length ? chunk : null;
+      } else {
+        const line = await transport.next();
+        lines = line === null ? null : [line];
+      }
+      if (lines === null) {
         disconnect("本机服务已退出，请重新连接");
         // A closed transport must not spin. Keep this consumer's lifetime and
         // wait until an explicit reconnect starts the next transport session.
         await new Promise<void>((resolve) => { resumeAfterEof = resolve; });
         continue;
       }
-      let raw: unknown;
-      try { raw = JSON.parse(line); } catch { continue; }
-      if (!isAgentMessage(raw)) continue;
-      let event = raw;
-      if (event.type === "preview.progress" || event.type === "preview.ready" || event.type === "preview.invalidated" ||
-          event.type === "error" && event.requestId && previewReaders.has(event.requestId)) {
-        const update = previewReaders.get(event.requestId!);
-        if (event.type === "preview.progress") update?.({ status: "loading", received: event.received, total: event.total });
-        else if (event.type === "preview.ready") update?.({ status: "ready", file: event.file });
-        else update?.({ status: "error", message: event.message, ...(event.type === "error" && event.code ? { code: event.code } : {}) });
-        continue;
+      const parsed: AgentMessage[] = [];
+      for (const line of lines) {
+        let raw: unknown;
+        try { raw = JSON.parse(line); } catch { continue; }
+        if (isFastSnapshotMessage(raw)) {
+          parsed.push(raw);
+          continue;
+        }
+        if (!isAgentMessage(raw)) continue;
+        parsed.push(raw);
       }
-      if (event.type === "ready") {
-        connection(true, "");
-        synchronize(!initialSyncInFlight);
-      }
-      if (event.type === "snapshot") {
-        initialSyncInFlight = false;
-        connection(true, "");
-      }
-      if (
-        event.type === "message.image.loaded" ||
-        event.type === "message.history.loaded" || event.type === "panel.result" ||
-        event.type === "share.created" || event.type === "share.inspected" || event.type === "share.redeemed" ||
-        event.type === "share.revoked" || event.type === "share.listed" ||
-        event.type === "ack" ||
-        event.type === "error"
-      ) {
-        const pendingRequest = event.requestId ? pendingRequests.get(event.requestId) : undefined;
-        if (pendingRequest) {
-          sequence = Math.max(sequence, event.seq);
-          pendingRequest.receive(event);
-          if (event.type !== "share.revoked") continue;
+      // If multiple full snapshots arrived in the same batch, older ones are superseded.
+      let lastSnapshotIdx = -1;
+      for (let i = parsed.length - 1; i >= 0; i--) {
+        if (parsed[i]!.type === "snapshot") {
+          lastSnapshotIdx = i;
+          break;
         }
       }
-      if (event.type === "ack") pending.delete(event.requestId);
-      if (event.type === "error") {
-        if (event.message === "未知的协议命令") event = { ...event, message: "DeepBot 后台尚未加载此操作，请重启应用后重试" };
-        if (event.requestId) pending.delete(event.requestId);
-        connection(true, event.message);
+      const toDispatch: AgentMessage[] = [];
+      for (let i = 0; i < parsed.length; i++) {
+        let event = parsed[i]!;
+        if (event.type === "snapshot" && i < lastSnapshotIdx) continue;
+        if (event.type === "preview.progress" || event.type === "preview.ready" || event.type === "preview.invalidated" ||
+            event.type === "error" && event.requestId && previewReaders.has(event.requestId)) {
+          const update = previewReaders.get(event.requestId!);
+          if (event.type === "preview.progress") update?.({ status: "loading", received: event.received, total: event.total });
+          else if (event.type === "preview.ready") update?.({ status: "ready", file: event.file });
+          else update?.({ status: "error", message: event.message, ...(event.type === "error" && event.code ? { code: event.code } : {}) });
+          continue;
+        }
+        if (event.type === "ready") {
+          connection(true, "");
+          synchronize(!initialSyncInFlight);
+        }
+        if (event.type === "snapshot") {
+          initialSyncInFlight = false;
+          connection(true, "");
+        }
+        if (
+          event.type === "message.image.loaded" ||
+          event.type === "message.history.loaded" || event.type === "panel.result" ||
+          event.type === "share.created" || event.type === "share.inspected" || event.type === "share.redeemed" ||
+          event.type === "share.revoked" || event.type === "share.listed" ||
+          event.type === "ack" ||
+          event.type === "error"
+        ) {
+          const pendingRequest = event.requestId ? pendingRequests.get(event.requestId) : undefined;
+          if (pendingRequest) {
+            sequence = Math.max(sequence, event.seq);
+            pendingRequest.receive(event);
+            if (event.type !== "share.revoked") continue;
+          }
+        }
+        if (event.type === "ack") pending.delete(event.requestId);
+        if (event.type === "error") {
+          if (event.message === "未知的协议命令") event = { ...event, message: "DeepBot 后台尚未加载此操作，请重启应用后重试" };
+          if (event.requestId) pending.delete(event.requestId);
+          connection(true, event.message);
+        }
+        if (event.type === "fatal") {
+          // The Rust queue survives Node generations. Its EOF notification is a
+          // disconnect, not the end of this desktop consumer: keep next() active
+          // so a reconnect can deliver the replacement process's ready/snapshot.
+          disconnect(event.message);
+          continue;
+        }
+        sequence = Math.max(sequence, event.seq ?? 0);
+        toDispatch.push(event);
       }
-      if (event.type === "fatal") {
-        // The Rust queue survives Node generations. Its EOF notification is a
-        // disconnect, not the end of this desktop consumer: keep next() active
-        // so a reconnect can deliver the replacement process's ready/snapshot.
-        disconnect(event.message);
-        continue;
+      if (toDispatch.length === 1) listener(toDispatch[0]!);
+      else if (toDispatch.length > 1) {
+        if (batchListener) batchListener(toDispatch);
+        else for (const ev of toDispatch) listener(ev);
       }
-      sequence = Math.max(sequence, event.seq ?? 0);
-      listener(event);
     }
   } catch (error) { disconnect(errorMessage(error)); }
   finally { consuming = false; }

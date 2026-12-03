@@ -200,18 +200,24 @@ function receiveAgentEvent(event: AgentMessage) {
   if (event.type === "attention.opened") snapshot.set({ ...snapshot(), attentions: replace(snapshot().attentions, event.attention) });
   if (event.type === "attention.resolved") snapshot.set({ ...snapshot(), attentions: snapshot().attentions.map((a) => a.id === event.attentionId ? { ...a, state: "resolved" } : a) });
 }
-subscribeAgent(event => batch(() => receiveAgentEvent(event)), (ready, error) => {
-  if (!ready && hydrated()) reconnectedOnNextSnapshot = true;
-  if (!ready && connected()) snapshot.set({ ...snapshot(), typing: {}, chatActivity: {} });
-  if (!ready) {
-    currentSessionSnapshot.set(false);
-    failSendingOnDisconnect();
-  }
-  connectionReady.set(ready);
-  if (ready) dismissFeedback("connection-error");
-  else if (error && error !== "正在连接" && error !== connectionMessage()) notify("error", error, "connection-error");
-  connectionMessage.set(error);
-});
+subscribeAgent(
+  event => batch(() => receiveAgentEvent(event)),
+  (ready, error) => {
+    if (!ready && hydrated()) reconnectedOnNextSnapshot = true;
+    if (!ready && connected()) snapshot.set({ ...snapshot(), typing: {}, chatActivity: {} });
+    if (!ready) {
+      currentSessionSnapshot.set(false);
+      failSendingOnDisconnect();
+    }
+    connectionReady.set(ready);
+    if (ready) dismissFeedback("connection-error");
+    else if (error && error !== "正在连接" && error !== connectionMessage()) notify("error", error, "connection-error");
+    connectionMessage.set(error);
+  },
+  events => batch(() => {
+    for (const event of events) receiveAgentEvent(event);
+  }),
+);
 export function command(value: ReadonlyDeep<Command>, id = requestId()) {
   requests.set({ ...requests(), [id]: { status: "pending" } });
   return sendCommand(value, id);

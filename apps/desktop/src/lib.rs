@@ -89,4 +89,9 @@ impl Agent {
         sidecar::next().await
     }
 
+    /// Wait for the next JSON line and greedily drain up to `max_lines` buffered lines in one FFI hop.
+    pub async fn next_batch(max_lines: u32) -> Vec<String> {
+        sidecar::next_batch(max_lines).await
+    }
+
 }

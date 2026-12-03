@@ -140,6 +140,7 @@ import {
   type BotRelayLimits,
 } from "../bot/team.ts";
 import { formatDispatchFiles, isT3ReadyPlaceholderText, type Connector, type DispatchPort } from "../connectors/port.ts";
+import { warmInteractiveShellPath } from "../connectors/support.ts";
 import { clearPendingConnectorDeletion, readPendingConnectorDeletion, readRemoteT3Settings, stageConnectorDeletion, writeRemoteT3Settings, type ConnectorDeletion, type McpConnectorConfig } from "../connectors/config.ts";
 import { ManagedMcp, mcpConversationBot, updateMcpBotAccess } from "../connectors/managed-mcp.ts";
 import { MCP_TOOL_PREFIX, createConnectorTools, type ConnectorTools } from "../connectors/mcp-tools.ts";
@@ -850,9 +851,9 @@ export class DeepBotApp {
       ...this.connectors.flatMap((c) => (c.dispatch ? [c.dispatch] : [])),
     ])
       this.dispatchers.set(dispatcher.id, dispatcher);
-    const stored = await this.updateLedger(l => copy(l));
+    const stored = (await this.ledgerSnapshot()) ?? (await this.updateLedger(l => copy(l)));
     const [statuses, mcp] = await Promise.all([
-      Promise.all(this.connectors.map((c) => c.status())),
+      warmInteractiveShellPath().then(() => Promise.all(this.connectors.map((c) => c.status()))),
       this.mcp.load(stored, this.options.mcp ?? []),
     ]);
     this.installConnectorTools();
@@ -909,10 +910,14 @@ export class DeepBotApp {
     });
     // Reapply shipped instructions/tool registrations after upgrades without losing identity/history.
     const l = await this.ledgerSnapshot();
-    for (const bot of l.data.bots) {
-      const c = await this.frontConversation(bot.id);
-      await c.configure(this.frontAgent(bot, l), ctx);
-    }
+    const threadById = new Map(l.data.threads.map(t => [t.id, t]));
+    await Promise.all(l.data.bots.map(async (bot) => {
+      const thread = threadById.get(bot.threadId);
+      const c = thread
+        ? await this.harness.conversation(Number(thread.conversationId) as ConversationId, ctx)
+        : await this.frontConversation(bot.id);
+      if (c) await c.configure(this.frontAgent(bot, l), ctx);
+    }));
     // Registers self's model alias and applies the current executor settings before resumed runs ask the model.
     await this.configureWorkers(l);
     await this.multihost.initializeOnBoot();
@@ -1021,7 +1026,7 @@ export class DeepBotApp {
     this.emitAgentEvent({
       type: "snapshot",
       snapshot: {
-        ...copy(l.data),
+        ...(this.board ? l.data : copy(l.data)),
         localAgents: this.localAgents.statuses(),
         skills: this.skills.entries(),
         skillsFolder: this.skills.root,
@@ -1557,35 +1562,121 @@ export class DeepBotApp {
     }
     return found;
   }
+  async sayMessage(input: {
+    botId: string;
+    threadId: string;
+    text: string;
+    requestId: string;
+    workId?: string;
+    workTitle?: string;
+    hostedImages?: Record<string, HostedMessageImage>;
+  }) {
+    let deltaCandidateSeq: number | undefined;
+    let commit:
+      | { seq: number; coveredByDelta: boolean; delta: Extract<EventPayload, { type: "thread.delta" }> }
+      | undefined;
+    try {
+      commit = await this.root.commit(tx => this.editLedger(tx, async (l) => {
+        const seqBefore = l.seq;
+        const m = addMessage(l, {
+          threadId: input.threadId,
+          author: { kind: "bot", id: input.botId },
+          kind: "text",
+          text: input.text,
+          requestId: input.requestId,
+          ...(input.workId ? { workId: input.workId, ...(input.workTitle ? { workTitle: input.workTitle } : {}) } : {}),
+          ...(input.hostedImages ? { hostedImages: input.hostedImages } : {}),
+        });
+        clearThreadActivity(l, input.threadId);
+        const threadHistory = await this.archiveOverflowForThread(tx, l, input.threadId);
+        const bot = l.data.bots.find(b => b.threadId === input.threadId);
+        const nextAct = l.data.chatActivity?.[input.threadId];
+        const nextTools = l.data.chatTools?.[input.threadId];
+        const coveredByDelta = this.recordDeltaCommit(seqBefore, l.seq);
+        if (coveredByDelta) deltaCandidateSeq = l.seq;
+        return {
+          seq: l.seq,
+          coveredByDelta,
+          delta: {
+            type: "thread.delta" as const,
+            threadId: input.threadId,
+            messages: [copy(m)],
+            typing: Boolean(l.data.typing[input.threadId]),
+            ...(nextAct ? { chatActivity: nextAct } : {}),
+            ...(nextTools ? { chatTools: copy(nextTools) } : {}),
+            ...(threadHistory ? { threadHistory } : {}),
+            ...(bot?.lastReplyAt === undefined ? {} : { lastReplyAt: bot.lastReplyAt }),
+          },
+        };
+      }, false), ctx);
+      this.board?.commitCache();
+    } catch (error) {
+      if (deltaCandidateSeq !== undefined) this.deltaSeqs.delete(deltaCandidateSeq);
+      throw error;
+    }
+    if (commit) {
+      if (commit.coveredByDelta) this.lastPublishedSeq = Math.max(this.lastPublishedSeq, commit.seq);
+      this.emitAgentEvent({ ...commit.delta, seq: commit.seq });
+    }
+  }
   async reactToMessage(threadId: string, messageId: string, emoji: string) {
-    await this.mutateState(async (l, tx) => {
-      const live = l.data.messages.find(m => m.id === messageId && m.threadId === threadId);
-      if (live) {
-        live.reactions = [...new Set([...(live.reactions ?? []), emoji])];
-        clearThreadActivity(l, threadId);
-        changed(l);
-        return;
-      }
-      const meta = l.messageArchives?.[threadId];
-      if (!meta || meta.chunkCount === 0) throw new Error("消息不存在");
-      const hint = this.messageChunkHint.get(messageId);
-      const tryIndices = [
-        ...(hint && hint.threadId === threadId && hint.chunkIndex >= 0 && hint.chunkIndex < meta.chunkCount ? [hint.chunkIndex] : []),
-        ...Array.from({ length: meta.chunkCount }, (_, idx) => meta.chunkCount - 1 - idx).filter(idx => !hint || hint.threadId !== threadId || idx !== hint.chunkIndex),
-      ];
-      for (const chunkIndex of tryIndices) {
-        const chunk = await tx.doc(MessageArchivePageDoc, this.root.id, messageArchiveKey(threadId, chunkIndex), null);
-        const archived = chunk.messages.find(m => m.id === messageId && m.threadId === threadId);
-        if (archived) {
-          chunk.messages = chunk.messages.map(m =>
-            m.id === messageId ? { ...m, reactions: [...new Set([...(m.reactions ?? []), emoji])] } : m,
-          );
+    let deltaCandidateSeq: number | undefined;
+    let commit:
+      | { seq: number; coveredByDelta: boolean; delta: Extract<EventPayload, { type: "thread.delta" }> }
+      | undefined;
+    try {
+      commit = await this.mutateState(async (l, tx) => {
+        const seqBefore = l.seq;
+        const live = l.data.messages.find(m => m.id === messageId && m.threadId === threadId);
+        if (live) {
+          live.reactions = [...new Set([...(live.reactions ?? []), emoji])];
+          clearThreadActivity(l, threadId);
           changed(l);
-          return;
+          const coveredByDelta = this.recordDeltaCommit(seqBefore, l.seq);
+          if (coveredByDelta) deltaCandidateSeq = l.seq;
+          const nextAct = l.data.chatActivity?.[threadId];
+          const nextTools = l.data.chatTools?.[threadId];
+          return {
+            seq: l.seq,
+            coveredByDelta,
+            delta: {
+              type: "thread.delta" as const,
+              threadId,
+              messages: [copy(live)],
+              typing: Boolean(l.data.typing[threadId]),
+              ...(nextAct ? { chatActivity: nextAct } : {}),
+              ...(nextTools ? { chatTools: copy(nextTools) } : {}),
+            },
+          };
         }
-      }
-      throw new Error("消息不存在");
-    });
+        const meta = l.messageArchives?.[threadId];
+        if (!meta || meta.chunkCount === 0) throw new Error("消息不存在");
+        const hint = this.messageChunkHint.get(messageId);
+        const tryIndices = [
+          ...(hint && hint.threadId === threadId && hint.chunkIndex >= 0 && hint.chunkIndex < meta.chunkCount ? [hint.chunkIndex] : []),
+          ...Array.from({ length: meta.chunkCount }, (_, idx) => meta.chunkCount - 1 - idx).filter(idx => !hint || hint.threadId !== threadId || idx !== hint.chunkIndex),
+        ];
+        for (const chunkIndex of tryIndices) {
+          const chunk = await tx.doc(MessageArchivePageDoc, this.root.id, messageArchiveKey(threadId, chunkIndex), null);
+          const archived = chunk.messages.find(m => m.id === messageId && m.threadId === threadId);
+          if (archived) {
+            chunk.messages = chunk.messages.map(m =>
+              m.id === messageId ? { ...m, reactions: [...new Set([...(m.reactions ?? []), emoji])] } : m,
+            );
+            changed(l);
+            return undefined;
+          }
+        }
+        throw new Error("消息不存在");
+      });
+    } catch (error) {
+      if (deltaCandidateSeq !== undefined) this.deltaSeqs.delete(deltaCandidateSeq);
+      throw error;
+    }
+    if (commit) {
+      if (commit.coveredByDelta) this.lastPublishedSeq = Math.max(this.lastPublishedSeq, commit.seq);
+      this.emitAgentEvent({ ...commit.delta, seq: commit.seq });
+    }
   }
   async updateLedger<T>(fn: (l: Ledger, tx: Tx) => T | Promise<T>): Promise<T> {
     const result = await this.root.commit(tx => this.editLedger(tx, fn), ctx);
@@ -6144,7 +6235,7 @@ export class DeepBotApp {
         this.multihost.assertBotExecutable(owner);
         const image = message?.images?.find((i) => i.id === imageId);
         if (!image) throw new Error("找不到该消息的图片");
-        const bytes = readFileSync(chatImagePath(this.options.dataDir, image.id));
+        const bytes = await readFile(chatImagePath(this.options.dataDir, image.id));
         return { mimeType: image.mimeType, bytes, sha256: sha256Buffer(bytes) };
       },
       countBotInFlight: (botId) => this.countBotInFlight(botId),

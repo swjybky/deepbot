@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, accessSync, existsSync, mkdirSync, renameSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
@@ -41,7 +41,43 @@ function readShellPath(shell: string, flag: "-ilc" | "-lc"): string[] {
  * PATH as the person's interactive shell sets it (~/.bashrc, ~/.zshrc, ~/.zprofile). DeepBot started from a GUI menu
  * or Dock has only the desktop PATH. Read once (it takes about a second), and again at most once a minute on refresh.
  */
+function readShellPathAsync(shell: string, flag: "-ilc" | "-lc"): Promise<string[]> {
+  const marker = "__DEEPBOT_PATH__";
+  return new Promise((resolveDirs) => {
+    execFile(
+      shell,
+      [flag, `printf '\\n${marker}%s\\n' "$PATH"`],
+      { encoding: "utf8", timeout: 8_000, env: baseEnvironment() },
+      (err, out) => {
+        if (err || !out) { resolveDirs([]); return; }
+        const line = out.split("\n").findLast(entry => entry.startsWith(marker));
+        resolveDirs(line ? line.slice(marker.length).split(delimiter).filter(Boolean) : []);
+      },
+    );
+  });
+}
+
 let shellPath: { shell: string; dirs: string[]; at: number } | undefined;
+let shellPathWarming: Promise<string[]> | undefined;
+
+/** Pre-populate interactive shell PATH off the main thread so cold-start status checks never block on execFileSync. */
+export function warmInteractiveShellPath(): Promise<string[]> {
+  const shell = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
+  if (shellPath && shellPath.shell === shell) return Promise.resolve(shellPath.dirs);
+  if (process.platform === "win32") {
+    shellPath = { shell, dirs: [], at: Date.now() };
+    return Promise.resolve([]);
+  }
+  shellPathWarming ??= (async () => {
+    let dirs = await readShellPathAsync(shell, "-ilc");
+    if (dirs.length === 0) dirs = await readShellPathAsync(shell, "-lc");
+    shellPath = { shell, dirs, at: Date.now() };
+    shellPathWarming = undefined;
+    return dirs;
+  })();
+  return shellPathWarming;
+}
+
 export function interactiveShellPath(refresh = false): string[] {
   const shell = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
   if (shellPath && shellPath.shell === shell && !(refresh && Date.now() - shellPath.at > 60_000)) return shellPath.dirs;

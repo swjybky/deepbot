@@ -103,7 +103,8 @@ export class ModelSettings {
     Object.assign(env, legacy.env);
     for (const key of importEnvKeys) delete env[key];
     const settings = new ModelSettings(path, legacy.models, env, state, migratedAntigravity);
-    for (const config of state.configs) settings.models.setProvider(await settings.prepare(config));
+    const prepared = await Promise.all(state.configs.map(config => settings.prepare(config)));
+    for (const provider of prepared) settings.models.setProvider(provider);
     if (!exists || migratedFile) settings.persist(state);
     else chmodSync(path, 0o600);
     return settings;

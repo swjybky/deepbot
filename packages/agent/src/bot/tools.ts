@@ -419,17 +419,13 @@ export function buildFrontToolSet(app: DeepBotApp) {
             ...(work ? { workId: work.id } : {}),
             conversationId: String(api.conversationId),
           });
-          await app.mutateState((l) => {
-            addMessage(l, {
-              threadId: b.threadId,
-              author: { kind: "bot", id: b.id },
-              kind: "text",
-              text: args.text,
-              requestId: `say:${api.taskId}`,
-              ...(work ? { workId: work.id, workTitle: work.title } : {}),
-              ...(hostedImages ? { hostedImages } : {}),
-            });
-            clearThreadActivity(l, b.threadId);
+          await app.sayMessage({
+            botId: b.id,
+            threadId: b.threadId,
+            text: args.text,
+            requestId: `say:${api.taskId}`,
+            ...(work ? { workId: work.id, workTitle: work.title } : {}),
+            ...(hostedImages ? { hostedImages } : {}),
           });
           return receiptOutput("消息已送达", true);
         },

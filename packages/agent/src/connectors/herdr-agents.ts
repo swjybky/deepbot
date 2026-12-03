@@ -160,7 +160,7 @@ export function resolveHerdrBinary(command: string, kind: HerdrBinaryKind, conte
   const ownDirs = (env.PATH ?? "").split(delimiter).filter(Boolean);
   const readShell = context.shellPath ?? interactiveShellPath;
   const commonDirs = commonHerdrDirs(platform, home);
-  const direct = findIn(ownDirs) ?? findIn(readShell(false)) ?? findIn(commonDirs);
+  const direct = findIn(ownDirs) ?? findIn(commonDirs) ?? findIn(readShell(false));
   if (direct) return direct;
 
   if (platform === "darwin" && ((kind === "app" && trimmed === "herdr-app") || (kind === "hc" && trimmed === "hc"))) {
