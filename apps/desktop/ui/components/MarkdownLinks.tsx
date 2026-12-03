@@ -15,9 +15,12 @@ async function copyAddress(url: string) {
   }
 }
 
+const sharedLinkHint = signal<{ url: string; at: Point } | null>(null);
+let globalHintHostMounted = false;
+
 /** Both TextView and the table's inline Text spans report the destination they hit. */
 export function markdownLinks(open: (url: string, action?: MessageLinkAction) => void) {
-  const hint = signal<{ url: string; at: Point } | null>(null);
+  const hint = sharedLinkHint;
   function pointer({ action, url, pagePosition }: LinkPointer) {
     if (action === "enter") {
       hint.set({ url, at: pagePosition });
@@ -51,6 +54,19 @@ export function markdownLinks(open: (url: string, action?: MessageLinkAction) =>
 }
 
 export type MarkdownLinks = ReturnType<typeof markdownLinks>;
+
+export function hasGlobalMarkdownLinkHint() {
+  return globalHintHostMounted;
+}
+
+export function GlobalMarkdownLinkHint() {
+  globalHintHostMounted = true;
+  return <If when={!!sharedLinkHint()}><Overlay anchor={sharedLinkHint()?.at ?? null} placement="bottom" align="start" offset={12} margin={8}
+    class="rounded-control border border-edge bg-popover px-2 py-1 shadow-popover"
+    style={{ pointerEvents: "none", maxWidth: Math.min(480, Math.max(1, windowSize().width - 16)) }}>
+    <Text class="min-w-0 line-clamp-1 text-caption text-muted-foreground" testID="markdown-link-address">{sharedLinkHint()?.url}</Text>
+  </Overlay></If>;
+}
 
 export function MarkdownLinkHint(props: { links: MarkdownLinks }) {
   return <If when={!!props.links.hint()}><Overlay anchor={props.links.hint()?.at ?? null} placement="bottom" align="start" offset={12} margin={8}

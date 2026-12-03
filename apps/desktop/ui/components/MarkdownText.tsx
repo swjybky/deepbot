@@ -2,9 +2,9 @@ import { computed } from "nsh";
 import { TextView, type TextViewImage } from "nsh/base";
 import type { MessageLinkAction } from "../state/runtime";
 import { MarkdownImage, type MarkdownImageSource } from "./MarkdownImage";
-import { MarkdownLinkHint, markdownLinks } from "./MarkdownLinks";
+import { hasGlobalMarkdownLinkHint, MarkdownLinkHint, markdownLinks } from "./MarkdownLinks";
 import { MarkdownTable } from "./MarkdownTable";
-import { isTextViewTable, keepLineBreaks, prepareMarkdown, TABLE_NODE_NAME } from "./markdown-table";
+import { keepLineBreaks, prepareMarkdown, TABLE_NODE_NAME } from "./markdown-table";
 
 export { keepLineBreaks, prepareMarkdown };
 
@@ -41,8 +41,8 @@ export function MarkdownText(props: {
       markdown={prepared().markdown}
       document={prepared().document}
       renderCustom={(node) => {
-        if (node.name === TABLE_NODE_NAME && isTextViewTable(node.data)) {
-          return <MarkdownTable table={node.data} links={links} renderImage={renderImage} />;
+        if (node.name === TABLE_NODE_NAME && node.data && typeof node.data === "object" && Array.isArray((node.data as { head?: unknown }).head)) {
+          return <MarkdownTable table={node.data as import("nsh/base").TextViewTable} links={links} renderImage={renderImage} />;
         }
         return undefined;
       }}
@@ -71,7 +71,7 @@ export function MarkdownText(props: {
         tableHeaderCell: "text-label font-semibold text-muted-foreground",
       }}
     />
-    <MarkdownLinkHint links={links} />
+    {hasGlobalMarkdownLinkHint() ? null : <MarkdownLinkHint links={links} />}
     </>
   );
 }

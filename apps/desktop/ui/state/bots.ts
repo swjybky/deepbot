@@ -3,7 +3,26 @@ import type { ChatFile, ChatImage } from "../../../../packages/agent/src/protoco
 import { guestViewerOwnsAttention, isViewerMessage } from "../../../../packages/agent/src/wire-values";
 import { avatarShapes, botColors, type AvatarShapeId } from "../theme/avatar";
 import type { Bot, ChatMessage } from "./types";
-import { command, requestId, runtime, type Attention, type AttentionPlaceholder, type BotTeam, type Message, type RuntimeBot, type Work } from "./runtime";
+import {
+  command,
+  requestId,
+  rtAccount,
+  rtAttentionPlaceholders,
+  rtAttentions,
+  rtBots,
+  rtHosts,
+  rtLocalHost,
+  rtMessagesByThread,
+  rtRoutines,
+  rtWorks,
+  runtime,
+  type Attention,
+  type AttentionPlaceholder,
+  type BotTeam,
+  type Message,
+  type RuntimeBot,
+  type Work,
+} from "./runtime";
 import { threadOlderMessages } from "./history";
 import { pendingSendsForThread, rowKeyForMessage } from "./pending-sends";
 import { showsDeviceBots } from "./preferences";
@@ -11,7 +30,7 @@ import { formatRoutineTime } from "./routine-time";
 import { routineDisplay } from "./routine-display";
 
 /** Empty connection placeholder contains no fabricated conversation or execution state. */
-const placeholder: Bot = { id: "", name: "DeepBot", shape: "flower", color: botColors[2].hex, messages: [], tasks: [] };
+const placeholder: Bot = { id: "", name: "DeepBot", shape: "flower", color: botColors[2].hex, tasks: [] };
 function singleLinePreview(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
@@ -93,19 +112,6 @@ function sameChatMessage(a: ChatMessage, b: ChatMessage): boolean {
 function workDisplayTitle(work: Pick<Work, "title" | "goal">): string {
   return work.title.trim() || work.goal.trim().slice(0, 40);
 }
-function messageWorkTitle(message: Message, worksById: ReadonlyMap<string, Work>) {
-  if (message.author.kind !== "bot") return undefined;
-  if (message.workTitle?.trim()) return message.workTitle;
-  if (!message.workId) return undefined;
-  // Older deliveries and linked say messages already have the association in the ledger.
-  if (message.kind === "result" || (message.kind === "text" && message.requestId.startsWith("say:"))) {
-    const work = worksById.get(message.workId);
-    if (work && work.threadId === message.threadId && work.ownerBotId === message.author.id) {
-      return workDisplayTitle(work);
-    }
-  }
-  return undefined;
-}
 function messageReplyText(message: Message, threadById: ReadonlyMap<string, Message>): string | undefined {
   if (message.replyText?.trim()) return singleLinePreview(message.replyText);
   if (!message.replyTo) return undefined;
@@ -151,35 +157,15 @@ function buildChatMessage(
     ...(m.files === undefined ? {} : { files: m.files }),
   };
 }
-function projectMessages(rawMessages: readonly Message[], worksById: ReadonlyMap<string, Work>, guestAccountId?: string, threadBotId?: string): ChatMessage[] {
-  const byId = new Map<string, Message>();
-  for (const m of rawMessages) byId.set(m.id, m);
-  return rawMessages.map((m) => buildChatMessage(m, messageWorkTitle(m, worksById), messageReplyText(m, byId), guestAccountId, threadBotId));
-}
 export const shapeOf = (shape: string): AvatarShapeId => avatarShapes.find((s) => s.id === shape)?.id ?? "flower";
-let prevWorksRef: SnapshotViewWorks | undefined;
-let prevWorkById: Map<string, Work> = new Map();
-type SnapshotViewWorks = ReturnType<typeof runtime>["works"];
 const workById = computed(() => {
-  const works = runtime().works;
-  if (works === prevWorksRef) return prevWorkById;
-  prevWorksRef = works;
   const map = new Map<string, Work>();
-  for (const work of works) map.set(work.id, work);
-  prevWorkById = map;
+  for (const work of rtWorks()) map.set(work.id, work);
   return map;
 });
-type SnapshotViewRoutines = ReturnType<typeof runtime>["routines"];
-let prevRoutinesRef: SnapshotViewRoutines | undefined;
-let prevRoutinesWorksRef: SnapshotViewWorks | undefined;
-let prevRoutinesByBot: Map<string, Bot["tasks"]> = new Map();
 const routinesByBot = computed(() => {
-  const state = runtime();
-  const routines = state.routines;
+  const routines = rtRoutines();
   const works = workById();
-  if (routines === prevRoutinesRef && state.works === prevRoutinesWorksRef) return prevRoutinesByBot;
-  prevRoutinesRef = routines;
-  prevRoutinesWorksRef = state.works;
   const map = new Map<string, Bot["tasks"]>();
   for (const r of routines) {
     // Keep "Upcoming" focused on active and manually paused routines; settled one-shots stay in Manage Routines & Work Detail.
@@ -201,9 +187,32 @@ const routinesByBot = computed(() => {
       ...(r.trigger.kind === "work_done" ? { workId: r.trigger.workId } : {}),
     });
   }
-  prevRoutinesByBot = map;
   return map;
 });
+const emptyTasks: Bot["tasks"] = [];
+function sameBot(a: Bot, b: Bot): boolean {
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.shape === b.shape &&
+    a.color === b.color &&
+    a.pinned === b.pinned &&
+    a.pinnedAt === b.pinnedAt &&
+    a.hidden === b.hidden &&
+    a.createdAt === b.createdAt &&
+    a.lastReplyAt === b.lastReplyAt &&
+    a.supervisor === b.supervisor &&
+    sameStrings(a.memberBotIds, b.memberBotIds) &&
+    a.threadId === b.threadId &&
+    a.hostLabel === b.hostLabel &&
+    a.isRemote === b.isRemote &&
+    a.ownershipStatus === b.ownershipStatus &&
+    a.migratable === b.migratable &&
+    a.readOnlyReason === b.readOnlyReason &&
+    a.share === b.share &&
+    a.tasks === b.tasks
+  );
+}
 function readOnlyReasonOf(rtBot: RuntimeBot, localHostId: string | undefined, reconnecting: boolean): string | undefined {
   const isRemote = Boolean(rtBot.homeHostId && localHostId && rtBot.homeHostId !== localHostId);
   switch (rtBot.ownershipStatus) {
@@ -222,28 +231,25 @@ function readOnlyReasonOf(rtBot: RuntimeBot, localHostId: string | undefined, re
   }
 }
 
+let prevBotsById = new Map<string, Bot>();
+let prevBotsList: Bot[] = [];
 export const bots = computed<Bot[]>(() => {
-  const state = runtime();
-  const works = workById();
+  const rawBots = rtBots();
   const routines = routinesByBot();
-  const hostMap = new Map((state.hosts ?? []).map((h) => [h.hostId, h.label]));
-  const localHostId = state.localHost?.hostId;
-  const messagesByThread = new Map<string, Message[]>();
-  for (const m of state.messages) {
-    let list = messagesByThread.get(m.threadId);
-    if (!list) {
-      list = [];
-      messagesByThread.set(m.threadId, list);
-    }
-    list.push(m);
-  }
-  return state.bots.filter(bot => bot.share?.role === "guest" || !bot.homeHostId || bot.homeHostId === localHostId || showsDeviceBots(bot.homeHostId)).map((bot) => {
+  const hostMap = new Map((rtHosts() ?? []).map((h) => [h.hostId, h.label]));
+  const localHost = rtLocalHost();
+  const localHostId = localHost?.hostId;
+  const reconnecting = rtAccount()?.reconnecting === true;
+  const nextList: Bot[] = [];
+  const nextById = new Map<string, Bot>();
+  for (const bot of rawBots) {
+    if (!(bot.share?.role === "guest" || !bot.homeHostId || bot.homeHostId === localHostId || showsDeviceBots(bot.homeHostId))) continue;
     const isRemote = Boolean(bot.homeHostId && localHostId && bot.homeHostId !== localHostId);
     const homeHostLabel = bot.homeHostId ? hostMap.get(bot.homeHostId) : undefined;
     const guest = bot.share?.role === "guest" ? bot.share : undefined;
-    const hostLabel = guest?.hostLabel ?? homeHostLabel ?? (isRemote ? undefined : state.localHost?.label);
-    const readOnlyReason = readOnlyReasonOf(bot, localHostId, state.account?.reconnecting === true);
-    return {
+    const hostLabel = guest?.hostLabel ?? homeHostLabel ?? (isRemote ? undefined : localHost?.label);
+    const readOnlyReason = readOnlyReasonOf(bot, localHostId, reconnecting);
+    const candidate: Bot = {
       ...bot,
       shape: shapeOf(bot.shape),
       ...(hostLabel ? { hostLabel } : {}),
@@ -251,10 +257,19 @@ export const bots = computed<Bot[]>(() => {
       ...(bot.ownershipStatus ? { ownershipStatus: bot.ownershipStatus } : {}),
       ...(bot.migratable !== undefined ? { migratable: bot.migratable } : {}),
       ...(readOnlyReason ? { readOnlyReason } : {}),
-      messages: projectMessages(messagesByThread.get(bot.threadId) ?? [], works, guest ? state.account?.accountId ?? "" : undefined, bot.id),
-      tasks: routines.get(bot.id) ?? [],
+      tasks: routines.get(bot.id) ?? emptyTasks,
     };
-  });
+    const prev = prevBotsById.get(bot.id);
+    const stable = prev && sameBot(prev, candidate) ? prev : candidate;
+    nextList.push(stable);
+    nextById.set(bot.id, stable);
+  }
+  prevBotsById = nextById;
+  if (nextList.length === prevBotsList.length && nextList.every((b, i) => b === prevBotsList[i])) {
+    return prevBotsList;
+  }
+  prevBotsList = nextList;
+  return nextList;
 });
 
 export function accountLogin(input: { coordinatorUrl: string; email: string; password: string; inviteCode?: string; deviceLabel?: string }) {
@@ -272,12 +287,26 @@ export const otherBots = computed(() => bots().filter((b) => !b.pinned && !b.hid
 export const hiddenBots = computed(() => bots().filter((b) => !b.pinned && b.hidden).sort(byActivity));
 export const currentBotId = signal("xiaocai");
 export const currentBot = computed<Bot>(() => bots().find((b) => b.id === currentBotId()) ?? [...pinnedBots(), ...otherBots(), ...hiddenBots()][0] ?? placeholder);
-export const currentRuntimeBot = computed(() => runtime().bots.find((b) => b.id === currentBot().id));
+export const currentRuntimeBot = computed(() => rtBots().find((b) => b.id === currentBot().id));
+let prevOwnerIdentity: { hostId: string; botId: string; epoch: number } = { hostId: "", botId: "", epoch: 0 };
+export const currentBotOwner = computed(() => {
+  const bot = currentRuntimeBot();
+  const hostId = bot?.homeHostId || rtLocalHost()?.hostId || "";
+  const botId = bot?.id ?? currentBot().id;
+  const epoch = bot?.ownerEpoch ?? 0;
+  if (prevOwnerIdentity.hostId === hostId && prevOwnerIdentity.botId === botId && prevOwnerIdentity.epoch === epoch) {
+    return prevOwnerIdentity;
+  }
+  prevOwnerIdentity = { hostId, botId, epoch };
+  return prevOwnerIdentity;
+});
 const currentThreadId = computed(() => currentBot().threadId ?? "");
+const currentSelectedBotId = computed(() => currentBot().id);
+const currentGuestAccountId = computed(() => currentBot().share?.role === "guest" ? (rtAccount()?.accountId ?? "") : undefined);
 export const accentColor = computed(() => currentBot().color);
 export const currentWorks = computed(() => {
   const tid = currentThreadId();
-  return tid ? runtime().works.filter((w) => w.threadId === tid) : [];
+  return tid ? rtWorks().filter((w) => w.threadId === tid) : [];
 });
 let prevAttentionsThread = "";
 let prevAttentionsList: readonly Attention[] = [];
@@ -287,17 +316,31 @@ const currentAttentions = computed(() => {
     prevAttentionsThread = tid;
     prevAttentionsList = [];
   }
-  const next = tid ? runtime().attentions.filter((a) => a.threadId === tid) : [];
+  const next = tid ? rtAttentions().filter((a) => a.threadId === tid) : [];
   if (
     next.length === prevAttentionsList.length &&
-    next.every((a, i) => a === prevAttentionsList[i] || JSON.stringify(a) === JSON.stringify(prevAttentionsList[i]))
+    next.every((a, i) => a === prevAttentionsList[i] || (
+      a.id === prevAttentionsList[i]!.id &&
+      a.state === prevAttentionsList[i]!.state &&
+      a.value === prevAttentionsList[i]!.value &&
+      a.replyPending === prevAttentionsList[i]!.replyPending &&
+      a.question === prevAttentionsList[i]!.question &&
+      (a.remoteRequest === prevAttentionsList[i]!.remoteRequest ||
+        JSON.stringify(a.remoteRequest) === JSON.stringify(prevAttentionsList[i]!.remoteRequest)) &&
+      (a.answeredVia === prevAttentionsList[i]!.answeredVia ||
+        JSON.stringify(a.answeredVia) === JSON.stringify(prevAttentionsList[i]!.answeredVia))
+    ))
   ) {
     return prevAttentionsList;
   }
   prevAttentionsList = next;
   return next;
 });
-export function lastLine(bot: Bot) { const last = bot.messages[bot.messages.length - 1]; return last ? last.text || last.files?.[0]?.name || (last.images?.length ? "图片" : "") : "打个招呼，或交代一件事"; }
+export function lastLine(bot: Bot) {
+  const list = bot.threadId ? rtMessagesByThread().get(bot.threadId) : undefined;
+  const last = list?.length ? list[list.length - 1] : undefined;
+  return last ? last.text || last.files?.[0]?.name || (last.images?.length ? "图片" : "") : "打个招呼，或交代一件事";
+}
 
 export function botDutySummary(bot: { instructions?: string }): string | undefined {
   const text = bot.instructions?.replace(/\s+/g, " ").trim();
@@ -408,10 +451,16 @@ const currentLiveMessages = computed<readonly Message[]>(() => {
     prevLiveArray = [];
   }
   if (!tid) return prevLiveArray;
+  const source = rtMessagesByThread().get(tid);
+  if (!source?.length) {
+    if (prevLiveArray.length === 0) return prevLiveArray;
+    prevLiveById = new Map();
+    prevLiveArray = [];
+    return prevLiveArray;
+  }
   const nextList: Message[] = [];
   const nextById = new Map<string, Message>();
-  for (const m of runtime().messages) {
-    if (m.threadId !== tid) continue;
+  for (const m of source) {
     const prev = prevLiveById.get(m.id);
     const stable = prev && sameRawMessage(prev, m) ? prev : m;
     nextList.push(stable);
@@ -435,7 +484,7 @@ const currentWorkTitles = computed<ReadonlyMap<string, string>>(() => {
   }
   const next = new Map<string, string>();
   if (tid) {
-    for (const work of runtime().works) {
+    for (const work of rtWorks()) {
       if (work.threadId !== tid) continue;
       const title = workDisplayTitle(work);
       if (title) next.set(`${work.ownerBotId}:${work.id}`, title);
@@ -477,8 +526,8 @@ export const currentMessages = computed<ChatMessage[]>(() => {
   const live = currentLiveMessages();
   const raw = mergeRawThreadMessages(older, live);
   const titles = currentWorkTitles();
-  const guestAccountId = currentBot().share?.role === "guest" ? runtime().account?.accountId ?? "" : undefined;
-  const threadBotId = currentBot().id;
+  const guestAccountId = currentGuestAccountId();
+  const threadBotId = currentSelectedBotId();
   const byId = new Map<string, Message>();
   for (const m of raw) byId.set(m.id, m);
   const nextList: ChatMessage[] = [];
@@ -575,9 +624,9 @@ export const conversationItems = computed(() => {
     items.push(item);
     nextById.set(id, item);
   }
-  const share = currentBot().share;
+  const guestAccountId = currentGuestAccountId();
   for (const attention of currentAttentions()) {
-    if (share?.role === "guest" && !guestViewerOwnsAttention(runtime().account?.accountId, attention)) continue;
+    if (guestAccountId !== undefined && !guestViewerOwnsAttention(guestAccountId, attention)) continue;
     const id = `attention:${attention.id}`;
     const time = attentionTimes.get(attention.id) ?? attention.createdAt;
     const prev = prevItemsById.get(id);
@@ -587,13 +636,18 @@ export const conversationItems = computed(() => {
     items.push(item);
     nextById.set(id, item);
   }
-  if (share?.role === "guest") {
-    for (const placeholder of runtime().attentionPlaceholders ?? []) {
+  if (guestAccountId !== undefined) {
+    for (const placeholder of rtAttentionPlaceholders() ?? []) {
       const time = attentionTimes.get(placeholder.id);
       if (time === undefined) continue;
       const id = `held-attention:${placeholder.id}`;
       const prev = prevItemsById.get(id);
-      const item = prev?.time === time && JSON.stringify(prev.placeholder) === JSON.stringify(placeholder)
+      const item = prev?.time === time &&
+        prev.placeholder?.id === placeholder.id &&
+        prev.placeholder?.state === placeholder.state &&
+        prev.placeholder?.resolution === placeholder.resolution &&
+        prev.placeholder?.kind === placeholder.kind &&
+        prev.placeholder?.requestedByName === placeholder.requestedByName
         ? prev : { id, time, placeholder };
       items.push(item);
       nextById.set(id, item);

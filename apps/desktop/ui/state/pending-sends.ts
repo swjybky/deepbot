@@ -83,8 +83,16 @@ export function reconcilePendingSends(messages: readonly Message[]) {
   for (const m of messages) {
     if (m.requestId) persisted.add(m.requestId);
   }
-  const next = current.filter((item) => !persisted.has(item.requestId));
-  if (next.length !== current.length) pendingSends.set(next);
+  const removed = current.filter((item) => persisted.has(item.requestId));
+  if (removed.length) {
+    pendingSends.set(current.filter((item) => !persisted.has(item.requestId)));
+    for (const item of removed) {
+      if (item.images.length) {
+        const reqId = item.requestId;
+        setTimeout(() => clearPendingImagePreviews(reqId), 15_000);
+      }
+    }
+  }
 }
 
 export function failPendingSend(reqId: string, error: string) {

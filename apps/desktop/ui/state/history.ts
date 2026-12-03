@@ -1,7 +1,7 @@
 import { signal } from "nsh";
 import { CHAT_HISTORY_PAGE_SIZE, REMOTE_HISTORY_PAGE_SIZE, type Message, type ReadonlyDeep, type Snapshot } from "../../../../packages/agent/src/protocol";
 import { errorMessage } from "../../../../packages/agent/src/wire-values";
-import { connected, readMessageHistory, runtime } from "./runtime";
+import { connected, readMessageHistory, rtBots, rtLocalHost, rtMessagesByThread, rtThreadHistory, runtime } from "./runtime";
 
 type HistoryError = { request: "recent" | "older"; message: string };
 
@@ -35,19 +35,34 @@ export function reconcileHistorySnapshot(
   prev: ReadonlyDeep<Snapshot>,
   next: ReadonlyDeep<Snapshot>,
   reconnected: boolean,
+  changedThreadId?: string,
 ) {
   const current = threadPages();
-  const threadSet = new Set([...Object.keys(current), ...scrolledUpThreads]);
+  const threadSet = changedThreadId !== undefined
+    ? (current[changedThreadId] || scrolledUpThreads.has(changedThreadId) ? new Set([changedThreadId]) : new Set<string>())
+    : new Set([...Object.keys(current), ...scrolledUpThreads]);
   if (!threadSet.size) return;
   const activeThreads = new Set<string>();
-  for (const t of next.threads) activeThreads.add(t.id);
-  for (const b of next.bots) activeThreads.add(b.threadId);
-  for (const m of next.messages) activeThreads.add(m.threadId);
-  if (next.threadHistory) {
-    for (const tid of Object.keys(next.threadHistory)) activeThreads.add(tid);
+  if (changedThreadId !== undefined) {
+    if (
+      next.threads.some(t => t.id === changedThreadId) ||
+      next.bots.some(b => b.threadId === changedThreadId) ||
+      next.messages.some(m => m.threadId === changedThreadId) ||
+      (next.threadHistory && Object.hasOwn(next.threadHistory, changedThreadId))
+    ) {
+      activeThreads.add(changedThreadId);
+    }
+  } else {
+    for (const t of next.threads) activeThreads.add(t.id);
+    for (const b of next.bots) activeThreads.add(b.threadId);
+    for (const m of next.messages) activeThreads.add(m.threadId);
+    if (next.threadHistory) {
+      for (const tid of Object.keys(next.threadHistory)) activeThreads.add(tid);
+    }
   }
   const prevByThread = new Map<string, ReadonlyDeep<Message>[]>();
   for (const m of prev.messages) {
+    if (!threadSet.has(m.threadId)) continue;
     let list = prevByThread.get(m.threadId);
     if (!list) {
       list = [];
@@ -57,6 +72,7 @@ export function reconcileHistorySnapshot(
   }
   const nextByThread = new Map<string, ReadonlyDeep<Message>[]>();
   for (const m of next.messages) {
+    if (!threadSet.has(m.threadId)) continue;
     let list = nextByThread.get(m.threadId);
     if (!list) {
       list = [];
@@ -135,7 +151,7 @@ export function reconcileHistorySnapshot(
 }
 
 export function threadMessages(threadId: string): readonly ReadonlyDeep<Message>[] {
-  const live = runtime().messages.filter((m) => m.threadId === threadId);
+  const live = threadId ? (rtMessagesByThread().get(threadId) ?? emptyMessages) : emptyMessages;
   if (!threadId) return live;
   const page = threadPages()[threadId];
   if (!page?.olderMessages.length) return live;
@@ -147,7 +163,7 @@ export function threadMessages(threadId: string): readonly ReadonlyDeep<Message>
 export function threadHistoryState(threadId: string): { hasMore: boolean; loading: boolean; error: HistoryError | undefined } {
   if (!threadId) return { hasMore: false, loading: false, error: undefined };
   const page = threadPages()[threadId];
-  const summary = runtime().threadHistory?.[threadId];
+  const summary = rtThreadHistory()?.[threadId];
   return {
     hasMore: page?.initialized ? page.hasMore : Boolean(summary?.hasMore),
     loading: page?.loading ?? false,
@@ -198,7 +214,7 @@ export async function loadMoreHistory(threadId: string): Promise<number> {
     [threadId]: { ...baseState, loading: true, error: undefined },
   });
   try {
-    const remote = runtime().bots.some(b => b.threadId === threadId && b.homeHostId && b.homeHostId !== runtime().localHost?.hostId);
+    const remote = rtBots().some(b => b.threadId === threadId && b.homeHostId && b.homeHostId !== rtLocalHost()?.hostId);
     const result = await readMessageHistory(threadId, beforeMessageId, remote ? REMOTE_HISTORY_PAGE_SIZE : CHAT_HISTORY_PAGE_SIZE);
     const latest = threadPages()[threadId];
     if (!latest || latest.generation !== generation) return 0;

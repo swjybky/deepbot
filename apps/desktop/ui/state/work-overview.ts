@@ -1,7 +1,7 @@
 import { computed } from "nsh";
 import { showsDeviceBots } from "./preferences";
 import { shapeOf } from "./bots";
-import { hasCurrentSnapshot, runtime } from "./runtime";
+import { hasCurrentSnapshot, rtBots, rtLocalHost, rtWorks } from "./runtime";
 import { doneWorkByBot, excludedOwnership, unavailableOwnership, unseenDoneWorkIds, workHosts } from "./work-seen";
 
 export type WorkOverviewRow = {
@@ -16,7 +16,9 @@ export function useWorkOverview() {
     const available = hasCurrentSnapshot();
     if (!available) return { available, partial: false, running, done, runningTotal, doneTotal, unseenTotal };
 
-    const { bots, localHost, works } = runtime();
+    const bots = rtBots();
+    const localHost = rtLocalHost();
+    const works = rtWorks();
     const { hostById, unavailable, accountOffline } = workHosts();
     let partial = accountOffline || unavailable.size > 0;
     const countByBot = new Map<string, number>();

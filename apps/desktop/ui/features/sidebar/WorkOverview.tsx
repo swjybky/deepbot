@@ -106,18 +106,20 @@ export function WorkOverview() {
         </View>
       }
     >
-      <View testID="work-overview" class="gap-1.5 select-none">
-        <OverviewSection kind="running" rows={overview().running} total={overview().runningTotal}
-          listHeight={listHeights().runningHeight} onSelect={selectBot}
-          emptyLabel={overview().available ? "暂无正在执行的事项" : "暂无法读取运行状态"} />
-        <If when={overview().available}>
-          <OverviewSection kind="done" rows={overview().done} total={overview().doneTotal} unseen={overview().unseenTotal}
-            listHeight={listHeights().doneHeight} onSelect={selectBot} emptyLabel="暂无已完成的事项" />
-        </If>
-        <If when={overview().partial}>
-          <Text class="px-2 py-1 text-caption text-muted-foreground">部分 Bot 状态暂不可用</Text>
-        </If>
-      </View>
+      <If when={open()}>
+        <View testID="work-overview" class="gap-1.5 select-none">
+          <OverviewSection kind="running" rows={overview().running} total={overview().runningTotal}
+            listHeight={listHeights().runningHeight} onSelect={selectBot}
+            emptyLabel={overview().available ? "暂无正在执行的事项" : "暂无法读取运行状态"} />
+          <If when={overview().available}>
+            <OverviewSection kind="done" rows={overview().done} total={overview().doneTotal} unseen={overview().unseenTotal}
+              listHeight={listHeights().doneHeight} onSelect={selectBot} emptyLabel="暂无已完成的事项" />
+          </If>
+          <If when={overview().partial}>
+            <Text class="px-2 py-1 text-caption text-muted-foreground">部分 Bot 状态暂不可用</Text>
+          </If>
+        </View>
+      </If>
     </Popover>
   );
   // Keep the tooltip on its own anchor so the Popover trigger's overlay does not replace it.

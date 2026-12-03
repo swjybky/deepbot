@@ -1,7 +1,7 @@
 import { computed, effect, signal } from "nsh";
 import { boolean, number, recordOf, shape } from "../../../../packages/agent/src/wire-values";
 import { bots, currentBot } from "./bots";
-import { hydrated, runtime } from "./runtime";
+import { hydrated, rtMessagesByThread } from "./runtime";
 import type { Bot } from "./types";
 import { readLocalJson, writeLocalJson } from "./local-json";
 
@@ -26,20 +26,34 @@ function save(next: ReadState) {
 /** Latest message from the Bot side (not the user) per thread. */
 const lastIncoming = computed(() => {
   const times: Record<string, number> = {};
-  for (const m of runtime().messages) if (m.author.kind !== "person") times[m.threadId] = Math.max(times[m.threadId] ?? 0, m.createdAt);
+  for (const [threadId, list] of rtMessagesByThread()) {
+    let max = 0;
+    for (const m of list) if (m.author.kind !== "person" && m.createdAt > max) max = m.createdAt;
+    if (max > 0) times[threadId] = max;
+  }
   return times;
 });
 const latest = (bot: Bot) => lastIncoming()[bot.threadId ?? ""] ?? 0;
+
+function sameRecord<T>(a: Record<string, T>, b: Record<string, T>): boolean {
+  const keysA = Object.keys(a);
+  if (keysA.length !== Object.keys(b).length) return false;
+  for (const k of keysA) if (a[k] !== b[k]) return false;
+  return true;
+}
 
 // Bots seen for the first time start read; the open Bot stays read as messages arrive; deleted Bots are forgotten.
 effect(() => {
   const state = readState();
   if (!state || !hydrated()) return;
-  const ids = new Set(bots().map((b) => b.id));
+  const list = bots();
+  const currentId = currentBot().id;
+  const ids = new Set(list.map((b) => b.id));
   const readAt: Record<string, number> = {};
-  for (const bot of bots()) readAt[bot.id] = state.readAt[bot.id] === undefined || bot.id === currentBot().id ? Math.max(state.readAt[bot.id] ?? 0, latest(bot)) : state.readAt[bot.id]!;
-  const marked = Object.fromEntries(Object.entries(state.marked).filter(([id]) => ids.has(id)));
-  if (JSON.stringify({ readAt, marked }) !== JSON.stringify(state)) save({ readAt, marked });
+  for (const bot of list) readAt[bot.id] = state.readAt[bot.id] === undefined || bot.id === currentId ? Math.max(state.readAt[bot.id] ?? 0, latest(bot)) : state.readAt[bot.id]!;
+  const marked: Record<string, boolean> = {};
+  for (const [id, v] of Object.entries(state.marked)) if (ids.has(id)) marked[id] = v;
+  if (!sameRecord(readAt, state.readAt) || !sameRecord(marked, state.marked)) save({ readAt, marked });
 });
 
 export function isUnread(bot: Bot) {

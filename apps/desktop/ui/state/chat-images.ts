@@ -34,12 +34,31 @@ const queue: QueueJob[] = [];
 let activeCount = 0;
 
 /** Short-lived optimistic preview data URLs keyed by `${requestId}:${index}` for zero-wait send handoff. */
+const MAX_PENDING_PREVIEW_ITEMS = 16;
+const MAX_PENDING_PREVIEW_BYTES = 24 * 1024 * 1024;
 const pendingSendPreviews = new Map<string, string>();
+let pendingPreviewBytes = 0;
+
+function deletePendingPreviewKey(key: string) {
+  const existing = pendingSendPreviews.get(key);
+  if (existing === undefined) return;
+  pendingSendPreviews.delete(key);
+  pendingPreviewBytes = Math.max(0, pendingPreviewBytes - existing.length);
+}
 
 export function registerPendingImagePreviews(requestId: string, srcs: readonly string[]) {
   srcs.forEach((src, index) => {
-    if (src) pendingSendPreviews.set(`${requestId}:${index}`, src);
+    if (!src) return;
+    const key = `${requestId}:${index}`;
+    deletePendingPreviewKey(key);
+    pendingSendPreviews.set(key, src);
+    pendingPreviewBytes += src.length;
   });
+  while (pendingSendPreviews.size > MAX_PENDING_PREVIEW_ITEMS || pendingPreviewBytes > MAX_PENDING_PREVIEW_BYTES) {
+    const oldest = pendingSendPreviews.keys().next().value;
+    if (oldest === undefined) break;
+    deletePendingPreviewKey(oldest);
+  }
 }
 
 export function getPendingImagePreview(requestId: string | undefined, index: number): string | undefined {
@@ -49,8 +68,8 @@ export function getPendingImagePreview(requestId: string | undefined, index: num
 
 export function clearPendingImagePreviews(requestId: string) {
   const prefix = `${requestId}:`;
-  for (const key of pendingSendPreviews.keys()) {
-    if (key.startsWith(prefix)) pendingSendPreviews.delete(key);
+  for (const key of [...pendingSendPreviews.keys()]) {
+    if (key.startsWith(prefix)) deletePendingPreviewKey(key);
   }
 }
 

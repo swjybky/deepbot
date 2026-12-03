@@ -6,7 +6,7 @@ import { cancelThreadImageQueue, clearPendingImagePreviews } from "../../state/c
 import { loadMoreHistory, loadRecentRemoteHistory, setThreadScrolledUp, threadHistoryState } from "../../state/history";
 import { pendingSendsForThread } from "../../state/pending-sends";
 import { infoPanelOpen, openBot, setInfoPanel } from "../../state/ui";
-import { command, connectAgent, connected, conversationActivity, hydrated, runtime } from "../../state/runtime";
+import { command, connectAgent, connected, conversationActivity, hydrated, rtBots, rtHosts, rtMessagesByThread } from "../../state/runtime";
 import { CHAT_ACTIVITY_LABELS } from "../../../../../packages/agent/src/protocol";
 import { AttentionCard, HeldAttentionCard } from "./AttentionCard";
 import { ShareMarker } from "../../components/ShareMarker";
@@ -26,19 +26,19 @@ export function ChatPane() {
   const history = computed(() => threadHistoryState(currentBot().threadId ?? ""));
   const remoteThread = computed(() => {
     const bot = currentBot();
-    const host = runtime().bots.find(b => b.id === bot.id)?.homeHostId;
-    return hydrated() && connected() && bot.ownershipStatus === "remote_online" && !runtime().hosts?.find(h => h.hostId === host)?.snapshotPending ? bot.threadId ?? "" : "";
+    const host = rtBots().find(b => b.id === bot.id)?.homeHostId;
+    return hydrated() && connected() && bot.ownershipStatus === "remote_online" && !rtHosts()?.find(h => h.hostId === host)?.snapshotPending ? bot.threadId ?? "" : "";
   });
   const chosenRemote = computed(() => {
     const bot = currentBot();
-    const entry = bot.isRemote ? runtime().bots.find(b => b.id === bot.id) : undefined;
+    const entry = bot.isRemote ? rtBots().find(b => b.id === bot.id) : undefined;
     return entry ? JSON.stringify([entry.homeHostId, entry.threadId, entry.ownerEpoch]) : "";
   });
   let openedThread = "", openedKey = "", requested = false;
   effect(() => {
     const key = chosenRemote(), localReady = connected(), thread = remoteThread();
     if (key !== openedKey) {
-      if (openedThread && localReady && runtime().bots.some(bot => bot.threadId === openedThread)) command({ type: "message.history.close", threadId: openedThread });
+      if (openedThread && localReady && rtBots().some(bot => bot.threadId === openedThread)) command({ type: "message.history.close", threadId: openedThread });
       openedKey = key;
       openedThread = key ? currentBot().threadId ?? "" : "";
       requested = false;
@@ -64,9 +64,16 @@ export function ChatPane() {
     return share?.role === "guest" || (share?.role === "owner" && share.guests > 0);
   });
   const viewportHeight = signal(0);
+  const contentWidth = signal(0);
+  const maxImageWidth = computed(() => {
+    const w = contentWidth();
+    if (w <= 0) return 480;
+    return Math.min(560, Math.max(160, Math.floor(Math.min(640, w * 0.85 - 80) - 30)));
+  });
   const settledByMessage = new Map<string, Set<number>>();
   const onImageSettled = (messageId: string, index: number) => {
-    const message = runtime().messages.find((item) => item.id === messageId);
+    const tid = currentBot().threadId ?? "";
+    const message = rtMessagesByThread().get(tid)?.find((item) => item.id === messageId);
     if (!message || !message.requestId || !message.images?.length) return;
     let settled = settledByMessage.get(messageId);
     if (!settled) {
@@ -107,6 +114,7 @@ export function ChatPane() {
       if (lastThreadId) {
         cancelThreadImageQueue(lastThreadId);
         setThreadScrolledUp(lastThreadId, false);
+        settledByMessage.clear();
       }
       lastBotId = bot.id;
       lastBotWasGuest = bot.share?.role === "guest";
@@ -138,8 +146,10 @@ export function ChatPane() {
       },
     );
   };
-  const handleContentLayout = (event: { bounds: { size: { height: number } } }) => {
+  const handleContentLayout = (event: { bounds: { size: { width: number; height: number } } }) => {
     visibleResults.schedule();
+    const nextWidth = event.bounds.size.width;
+    if (Math.abs(nextWidth - untracked(contentWidth)) >= 1) contentWidth.set(nextWidth);
     const nextHeight = event.bounds.size.height;
     const threadId = currentBot().threadId ?? "";
     if (prependAnchor && prependAnchor.threadId === threadId) {
@@ -224,9 +234,10 @@ export function ChatPane() {
                   // The row key includes its kind. Keep the bubble mounted as snapshots update its props.
                   if (untracked(() => !!item().attention)) return <AttentionCard attention={item().attention!} />;
                   if (untracked(() => !!item().placeholder)) return <HeldAttentionCard placeholder={item().placeholder!} />;
-                  const contentRef = visibleResults.register(() => item().message!.id);
-                  return <MessageBubble threadId={currentBot().threadId ?? ""} message={item().message!} onImageSettled={onImageSettled}
-                    contentRef={contentRef} onGeometryChange={visibleResults.schedule} />;
+                  const hasResult = untracked(() => !!item().message?.resultWorkId);
+                  const contentRef = hasResult ? visibleResults.register(() => item().message!.id) : undefined;
+                  return <MessageBubble threadId={currentBot().threadId ?? ""} message={item().message!} maxImageWidth={maxImageWidth()} onImageSettled={onImageSettled}
+                    {...(contentRef ? { contentRef, onGeometryChange: visibleResults.schedule } : {})} />;
                 }}
               </Each>
               <If when={replyPending()}><ThinkingIndicator color={currentBot().color} label={activityLabel()} /></If>

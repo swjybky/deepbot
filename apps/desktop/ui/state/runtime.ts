@@ -30,7 +30,55 @@ export type SkillEntry = NonNullable<SnapshotView["skills"]>[number];
 export type BotTeam = NonNullable<SnapshotView["teams"]>[number];
 export type RemoteQuestion = ReadonlyDeep<ProtocolQuestion>;
 
-const snapshot = signal<SnapshotView>(emptySnapshot());
+const initial = emptySnapshot();
+const snapshot = signal<SnapshotView>(initial);
+export const rtBots = signal<SnapshotView["bots"]>(initial.bots);
+export const rtMessages = signal<SnapshotView["messages"]>(initial.messages);
+export const rtMessagesByThread = signal<ReadonlyMap<string, readonly Message[]>>(new Map());
+export const rtWorks = signal<SnapshotView["works"]>(initial.works);
+export const rtRoutines = signal<SnapshotView["routines"]>(initial.routines);
+export const rtAttentions = signal<SnapshotView["attentions"]>(initial.attentions);
+export const rtAttentionPlaceholders = signal<SnapshotView["attentionPlaceholders"]>(initial.attentionPlaceholders);
+export const rtHosts = signal<SnapshotView["hosts"]>(initial.hosts);
+export const rtAccount = signal<SnapshotView["account"]>(initial.account);
+export const rtLocalHost = signal<SnapshotView["localHost"]>(initial.localHost);
+export const rtTyping = signal<SnapshotView["typing"]>(initial.typing);
+export const rtChatActivity = signal<SnapshotView["chatActivity"]>(initial.chatActivity);
+export const rtThreadHistory = signal<SnapshotView["threadHistory"]>(initial.threadHistory);
+
+function indexMessagesByThread(messages: readonly Message[]): Map<string, Message[]> {
+  const map = new Map<string, Message[]>();
+  for (const m of messages) {
+    let list = map.get(m.threadId);
+    if (!list) {
+      list = [];
+      map.set(m.threadId, list);
+    }
+    list.push(m);
+  }
+  return map;
+}
+
+function setSnapshot(next: SnapshotView, nextMessagesByThread?: ReadonlyMap<string, readonly Message[]>) {
+  const prev = snapshot();
+  snapshot.set(next);
+  if (next.bots !== prev.bots) rtBots.set(next.bots);
+  if (next.messages !== prev.messages) {
+    rtMessages.set(next.messages);
+    rtMessagesByThread.set(nextMessagesByThread ?? indexMessagesByThread(next.messages));
+  }
+  if (next.works !== prev.works) rtWorks.set(next.works);
+  if (next.routines !== prev.routines) rtRoutines.set(next.routines);
+  if (next.attentions !== prev.attentions) rtAttentions.set(next.attentions);
+  if (next.attentionPlaceholders !== prev.attentionPlaceholders) rtAttentionPlaceholders.set(next.attentionPlaceholders);
+  if (next.hosts !== prev.hosts) rtHosts.set(next.hosts);
+  if (next.account !== prev.account) rtAccount.set(next.account);
+  if (next.localHost !== prev.localHost) rtLocalHost.set(next.localHost);
+  if (next.typing !== prev.typing) rtTyping.set(next.typing);
+  if (next.chatActivity !== prev.chatActivity) rtChatActivity.set(next.chatActivity);
+  if (next.threadHistory !== prev.threadHistory) rtThreadHistory.set(next.threadHistory);
+}
+
 const connectionReady = signal(false);
 const connectionMessage = signal("");
 const snapshotReceived = signal(false);
@@ -40,8 +88,8 @@ export const hasCurrentSnapshot = () => connected() && currentSessionSnapshot();
 export const runtime = (): SnapshotView => snapshot();
 export function conversationActivity(threadId: string): ChatActivity | undefined {
   if (!connected()) return undefined;
-  const { chatActivity, typing } = runtime();
-  return chatActivity ? chatActivity[threadId] : typing[threadId] ? "processing" : undefined;
+  const activity = rtChatActivity();
+  return activity ? activity[threadId] : rtTyping()[threadId] ? "processing" : undefined;
 }
 export const connected = () => connectionReady();
 export const hydrated = () => snapshotReceived();
@@ -128,8 +176,8 @@ function receiveAgentEvent(event: AgentMessage) {
         threadHistory: withoutThread(previous.threadHistory ?? {}, threadId),
       };
       clearGuestThread(previous, threadId);
-      snapshot.set(next);
-      reconcileHistorySnapshot(previous, next, false);
+      setSnapshot(next);
+      reconcileHistorySnapshot(previous, next, false, threadId);
     }
     if ((bot || event.message) && event.grant.revokedBy !== "guest") {
       notify("info", `${event.grant.ownerName}已停止分享「${event.grant.botName}」`, `share-revoked:${event.grant.grantId}`);
@@ -144,7 +192,7 @@ function receiveAgentEvent(event: AgentMessage) {
     for (const [threadId, error] of Object.entries(event.snapshot.errors)) {
       if (error && error !== previous.errors[threadId]) notify("error", error, `thread-error:${threadId}`);
     }
-    snapshot.set(event.snapshot);
+    setSnapshot(event.snapshot);
     syncLocalAgentsFromSnapshot(event.snapshot.localAgents);
     reconcileHistorySnapshot(previous, event.snapshot, reconnectedOnNextSnapshot);
     reconcilePendingSends(event.snapshot.messages);
@@ -157,54 +205,88 @@ function receiveAgentEvent(event: AgentMessage) {
     const current = snapshot();
     if (threadId.startsWith("peer/share%3A") && !current.bots.some(bot => bot.threadId === threadId)) return;
     if (error && error !== current.errors[threadId]) notify("error", error, `thread-error:${threadId}`);
-    const chatActivity = { ...(current.chatActivity ?? Object.fromEntries(
-      Object.keys(current.typing).filter(id => current.typing[id]).map(id => [id, "processing" as const]),
-    )) };
-    if (typing) chatActivity[threadId] = event.chatActivity ?? "processing";
-    else delete chatActivity[threadId];
-    const mergedMessages = messages.reduce((all, item) => replace(all, item), [...current.messages]);
-    const others: Message[] = [];
-    const threadMsgs: Message[] = [];
-    for (const item of mergedMessages) {
-      if (item.threadId === threadId) threadMsgs.push(item);
-      else others.push(item);
+    const nextActivityValue = typing ? (event.chatActivity ?? "processing") : undefined;
+    const prevActivityMap = current.chatActivity;
+    const activityChanged = prevActivityMap
+      ? prevActivityMap[threadId] !== nextActivityValue
+      : true;
+    const chatActivity = activityChanged
+      ? (() => {
+          const map = { ...(prevActivityMap ?? Object.fromEntries(
+            Object.keys(current.typing).filter(id => current.typing[id]).map(id => [id, "processing" as const]),
+          )) };
+          if (nextActivityValue) map[threadId] = nextActivityValue;
+          else delete map[threadId];
+          return map;
+        })()
+      : prevActivityMap;
+    const typingChanged = Boolean(current.typing[threadId]) !== typing;
+    const nextTyping = typingChanged ? { ...current.typing, [threadId]: typing } : current.typing;
+    const nextError = error ?? "";
+    const errorChanged = (current.errors[threadId] ?? "") !== nextError;
+    const nextErrors = errorChanged ? { ...current.errors, [threadId]: nextError } : current.errors;
+
+    let nextMessages = current.messages;
+    let nextByThread: Map<string, readonly Message[]> | undefined;
+    if (messages.length > 0) {
+      const prevMap = rtMessagesByThread();
+      const prevThreadMsgs = prevMap.get(threadId) ?? [];
+      const mergedThread = [...prevThreadMsgs];
+      const idxById = new Map<string, number>();
+      for (let i = 0; i < mergedThread.length; i++) idxById.set(mergedThread[i]!.id, i);
+      for (const item of messages) {
+        const idx = idxById.get(item.id);
+        if (idx !== undefined) mergedThread[idx] = item;
+        else {
+          idxById.set(item.id, mergedThread.length);
+          mergedThread.push(item);
+        }
+      }
+      const remote = current.bots.some(b => b.threadId === threadId && b.homeHostId && b.homeHostId !== current.localHost?.hostId);
+      const window = remote ? REMOTE_HISTORY_PAGE_SIZE : CHAT_RECENT_WINDOW;
+      const finalThread = mergedThread.length > window ? mergedThread.slice(-window) : mergedThread;
+      nextByThread = new Map(prevMap);
+      nextByThread.set(threadId, finalThread);
+      const flat: Message[] = [];
+      for (const item of current.messages) {
+        if (item.threadId !== threadId) flat.push(item);
+      }
+      for (const item of finalThread) flat.push(item);
+      nextMessages = flat;
     }
-    const remote = current.bots.some(b => b.threadId === threadId && b.homeHostId && b.homeHostId !== current.localHost?.hostId);
-    const window = remote ? REMOTE_HISTORY_PAGE_SIZE : CHAT_RECENT_WINDOW;
-    const trimmedMessages = threadMsgs.length > window
-      ? [...others, ...threadMsgs.slice(-window)]
-      : mergedMessages;
     // Only the owner's reply time moves a Bot up. Replayed or older deltas never lower it.
     const repliedAt = event.lastReplyAt;
     const replied = repliedAt !== undefined && current.bots.some(b => b.threadId === threadId && (b.lastReplyAt ?? 0) < repliedAt);
     const nextSnapshot: SnapshotView = {
       ...current,
       ...(replied ? { bots: current.bots.map(b => b.threadId === threadId ? { ...b, lastReplyAt: repliedAt } : b) } : {}),
-      messages: trimmedMessages,
+      messages: nextMessages,
       ...(event.attentions?.length
         ? { attentions: event.attentions.reduce((all, item) => replace(all, item), [...current.attentions]) }
         : {}),
       ...(event.attentionPlaceholders?.length
         ? { attentionPlaceholders: event.attentionPlaceholders.reduce((all, item) => replace(all, item), [...(current.attentionPlaceholders ?? [])]) }
         : {}),
-      typing: { ...current.typing, [threadId]: typing },
-      chatActivity,
+      typing: nextTyping,
+      ...(chatActivity ? { chatActivity } : {}),
       ...(threadHistory ? { threadHistory: { ...(current.threadHistory ?? {}), [threadId]: threadHistory } } : {}),
-      errors: { ...current.errors, [threadId]: error ?? "" },
+      errors: nextErrors,
     };
-    snapshot.set(nextSnapshot);
-    reconcileHistorySnapshot(current, nextSnapshot, false);
-    reconcilePendingSends(nextSnapshot.messages);
+    setSnapshot(nextSnapshot, nextByThread);
+    if (messages.length > 0 || threadHistory) {
+      reconcileHistorySnapshot(current, nextSnapshot, false, threadId);
+    }
+    if (messages.length > 0) reconcilePendingSends(nextSnapshot.messages);
   }
-  if (event.type === "work.updated") snapshot.set({ ...snapshot(), works: replace(snapshot().works, event.work) });
-  if (event.type === "attention.opened") snapshot.set({ ...snapshot(), attentions: replace(snapshot().attentions, event.attention) });
-  if (event.type === "attention.resolved") snapshot.set({ ...snapshot(), attentions: snapshot().attentions.map((a) => a.id === event.attentionId ? { ...a, state: "resolved" } : a) });
+  if (event.type === "work.updated") setSnapshot({ ...snapshot(), works: replace(snapshot().works, event.work) });
+  if (event.type === "attention.opened") setSnapshot({ ...snapshot(), attentions: replace(snapshot().attentions, event.attention) });
+  if (event.type === "attention.resolved") setSnapshot({ ...snapshot(), attentions: snapshot().attentions.map((a) => a.id === event.attentionId ? { ...a, state: "resolved" } : a) });
 }
 subscribeAgent(
   event => batch(() => receiveAgentEvent(event)),
   (ready, error) => {
     if (!ready && hydrated()) reconnectedOnNextSnapshot = true;
-    if (!ready && connected()) snapshot.set({ ...snapshot(), typing: {}, chatActivity: {} });
+    if (!ready && connected()) setSnapshot({ ...snapshot(), typing: {}, chatActivity: {} });
     if (!ready) {
       currentSessionSnapshot.set(false);
       failSendingOnDisconnect();

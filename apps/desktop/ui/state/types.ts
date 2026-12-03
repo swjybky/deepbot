@@ -23,7 +23,6 @@ export interface Bot {
   readOnlyReason?: string;
   share?: ProtocolBot["share"];
   tasks: BotTask[];
-  messages: ChatMessage[];
 }
 
 export interface BotTask {

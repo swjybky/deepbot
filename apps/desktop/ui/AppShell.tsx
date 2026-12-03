@@ -1,4 +1,5 @@
 import { FeedbackHost, ResizableColumns } from "./components";
+import { GlobalMarkdownLinkHint } from "./components/MarkdownLinks";
 import { infoPanelOpen, modal, sharingBotId } from "./state/ui";
 import { View } from "nsh";
 import { connectAgent } from "./state/runtime";
@@ -37,6 +38,7 @@ export function AppShell() {
       <BotConfigurationDialog />
       <SupervisorMembersDialog />
       <TeamManagementDialog />
+      <GlobalMarkdownLinkHint />
       {modal() === null ? <FeedbackHost /> : null}
     </View>
   );

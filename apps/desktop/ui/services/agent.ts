@@ -67,7 +67,10 @@ export function viewFile(ref: PreviewRef, update: PreviewUpdate, options?: { del
   const delivery = options?.delivery ?? (preferFileImages ? "file" : "data");
   const requestRef: PreviewRef = platform.os === "linux" && delivery === "file" &&
     (ref.source.kind === "artifact" || ref.source.kind === "messageLink") ? { ...ref, videoProfile: "linux" } : ref;
-  const timeout = setTimeout(() => update({ status: "error", message: "后台尚未响应文件预览，请更新或重试" }), 185000);
+  const timeout = setTimeout(() => {
+    previewReaders.delete(id);
+    update({ status: "error", message: "后台尚未响应文件预览，请更新或重试" });
+  }, 185000);
   previewReaders.set(id, state => { if (state.status !== "loading") clearTimeout(timeout); update(state); });
   try { transport.send(JSON.stringify({ type: "preview.resolve", requestId: id, ref: requestRef, delivery })); }
   catch (e) { update({ status: "error", message: errorMessage(e) }); }

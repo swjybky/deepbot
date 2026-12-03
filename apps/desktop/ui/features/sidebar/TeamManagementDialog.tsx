@@ -208,6 +208,7 @@ export function TeamManagementDialog() {
       height={Math.min(540, windowSize().height - 32)}
       testID="team-dialog"
     >
+      <If when={isOpen()}>
       <ModalHeader title="Bot 团队管理" onClose={close} />
       <View class="min-h-0 flex-1 flex-row">
         <View class="w-[210px] shrink-0 border-r border-edge bg-sidebar/40">
@@ -338,6 +339,7 @@ export function TeamManagementDialog() {
           testID="team-save"
         />
       </ModalFooter>
+      </If>
     </Modal>
   );
 }

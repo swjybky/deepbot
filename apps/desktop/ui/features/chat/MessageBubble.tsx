@@ -1,12 +1,12 @@
 import { Clipboard, computed, signal, Text, View, type ViewRef } from "nsh";
 import { Menu } from "nsh/desktop";
 import { Button, IconButton, MarkdownText, UserAvatar } from "../../components";
-import { accentColor, currentBot } from "../../state/bots";
+import { accentColor, currentBot, currentBotOwner } from "../../state/bots";
 import { notify } from "../../state/feedback";
 import { discardPendingSend, retryPendingSend } from "../../state/pending-sends";
 import { botFill } from "../../theme/avatar";
 import { markdownImageSourceForMessage, openMessageImagePreview, openMessageLink } from "../../state/file-preview";
-import { canSend, replyTarget, runtime } from "../../state/runtime";
+import { canSend, replyTarget } from "../../state/runtime";
 import type { ChatMessage } from "../../state/types";
 import { MessageImage } from "./MessageImage";
 import { ChatFileRow } from "./ChatFileRow";
@@ -25,32 +25,23 @@ function singleLine(text: string): string {
 }
 
 export function MessageBubble(props: {
-  message: ChatMessage; threadId?: string; onImageSettled?: (messageId: string, index: number) => void;
+  message: ChatMessage; threadId?: string; maxImageWidth?: number; onImageSettled?: (messageId: string, index: number) => void;
   contentRef?: (node: ViewRef) => void; onGeometryChange?: () => void;
 }) {
   const hovered = signal(false);
-  const rowWidth = signal(0);
   // Every snapshot hands the bubble a new message object. Branches switch on these stable values so a refresh
   // updates the mounted texts instead of rebuilding them, which would drop a text selection made across them.
   const mine = computed(() => props.message.role === "user");
   const participant = computed(() => props.message.role === "participant");
   const markdown = computed(() => !mine() && !participant());
   const authorName = () => props.message.authorName ?? "";
-  const ownerIdentity = computed(() => {
-    const s = runtime();
-    const bot = s.bots.find((b) => b.id === currentBot().id);
-    return JSON.stringify([bot?.homeHostId || s.localHost?.hostId || "", bot?.id ?? currentBot().id, bot?.ownerEpoch ?? 0]);
-  });
+  const text = () => props.message.text;
   const imageSource = computed(() => {
-    const [hostId, botId, epoch] = JSON.parse(ownerIdentity()) as [string, string, number];
+    if (!markdown() || !text().includes("![")) return undefined;
+    const { hostId, botId, epoch } = currentBotOwner();
     return markdownImageSourceForMessage(botId, props.message.id, hostId, epoch);
   });
-  const maxImageWidth = computed(() => {
-    const w = rowWidth();
-    if (w <= 0) return 480;
-    return Math.min(560, Math.max(160, Math.floor(Math.min(640, w * 0.85 - 80) - 30)));
-  });
-  const text = () => props.message.text;
+  const maxImageWidth = () => props.maxImageWidth ?? 480;
   const images = () => props.message.images ?? [];
   const files = () => props.message.files ?? [];
   const hasFiles = computed(() => files().length > 0);
@@ -80,7 +71,7 @@ export function MessageBubble(props: {
     const body = text();
     void Menu.popup([{ label: "复制", onSelect: () => void copyReply(body) }]);
   };
-  return <View class={`gap-1 ${mine() ? "items-end" : "items-start"}`} testID={`message-${props.message.id}`} onLayout={(e) => { rowWidth.set(e.bounds.size.width); props.onGeometryChange?.(); }}>
+  return <View class={`gap-1 ${mine() ? "items-end" : "items-start"}`} testID={`message-${props.message.id}`}>
     <If when={participant()}><View class="flex-row items-center gap-1.5 px-1" testID={`message-author-${props.message.id}`}>
       <UserAvatar name={authorName()} size={18} />
       <Text class="text-caption font-semibold text-muted-foreground">{authorName()}</Text>

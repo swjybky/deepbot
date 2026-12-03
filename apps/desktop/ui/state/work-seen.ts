@@ -1,16 +1,17 @@
 import { computed, effect, signal, untracked } from "nsh";
 import { arrayOf, recordOf, shape, string, type Guard } from "../../../../packages/agent/src/wire-values";
-import { hasCurrentSnapshot, runtime } from "./runtime";
+import { hasCurrentSnapshot, rtAccount, rtBots, rtHosts, rtLocalHost, rtWorks, type RuntimeBot } from "./runtime";
 import { readLocalJson, writeLocalJson } from "./local-json";
 
-export const unavailableOwnership = (bot: ReturnType<typeof runtime>["bots"][number]) =>
+export const unavailableOwnership = (bot: RuntimeBot) =>
   bot.ownershipStatus === "remote_offline" || bot.ownershipStatus === "offline_unverified" ||
   bot.ownershipStatus === "frozen_migrating" || (!!bot.placement && bot.placement !== "active");
-export const excludedOwnership = (bot: ReturnType<typeof runtime>["bots"][number]) =>
+export const excludedOwnership = (bot: RuntimeBot) =>
   bot.placement === "archived_out" || bot.ownershipStatus === "fenced_out" || bot.ownershipStatus === "promoted_superseded";
 
 export const workHosts = computed(() => {
-  const { hosts, account } = runtime();
+  const hosts = rtHosts();
+  const account = rtAccount();
   return {
     hostById: new Map(hosts?.map(host => [host.hostId, host])),
     unavailable: new Set(hosts?.filter(host => !host.self && (!host.online || host.snapshotPending)).map(host => host.hostId)),
@@ -22,7 +23,9 @@ type DoneList = { total: number; items: ReadonlyMap<string, number>; host?: stri
 export const doneWorkByBot = computed(() => {
   const result = new Map<string, DoneList>();
   if (!hasCurrentSnapshot()) return result;
-  const { bots, localHost, works } = runtime();
+  const bots = rtBots();
+  const localHost = rtLocalHost();
+  const works = rtWorks();
   const { unavailable, accountOffline } = workHosts();
   const localItems = new Map<string, Map<string, number>>();
   for (const work of works) if (work.state === "ended" && work.outcome === "done") {
@@ -63,7 +66,7 @@ effect(() => {
   if (!previous || !hasCurrentSnapshot()) return;
   const lists = doneWorkByBot();
   const { unavailable, accountOffline } = workHosts();
-  const knownBots = new Set(runtime().bots.filter(bot => !excludedOwnership(bot)).map(bot => bot.id));
+  const knownBots = new Set(rtBots().filter(bot => !excludedOwnership(bot)).map(bot => bot.id));
   const next: Saved = Object.create(null);
   for (const [id, old] of Object.entries(previous)) {
     if (!lists.has(id) && (knownBots.has(id) || (old.host && (unavailable.has(old.host) || accountOffline)))) next[id] = old;

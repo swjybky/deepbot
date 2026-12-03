@@ -162,8 +162,18 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+const tablePlanCache = new WeakMap<TextViewTable, TableColumnPlan>();
+
 /** Computes responsive column track definitions that keep 2-3 column tables readable without clipping. */
 export function planTableColumns(table: TextViewTable): TableColumnPlan {
+  const cached = tablePlanCache.get(table);
+  if (cached) return cached;
+  const plan = computeTableColumns(table);
+  tablePlanCache.set(table, plan);
+  return plan;
+}
+
+function computeTableColumns(table: TextViewTable): TableColumnPlan {
   const rows = table.rows ?? [];
   const spanSum = (cells: TableCellData[]) => cells.reduce((sum, cell) => sum + cellSpan(cell), 0);
   const columns = Math.max(1, spanSum(table.head), ...rows.map(spanSum));
@@ -347,13 +357,49 @@ function replaceTableBlocks(blocks: TextViewBlock[]): { blocks: TextViewBlock[];
   return { blocks: nextBlocks, replaced };
 }
 
+type PreparedMarkdown = { markdown: string | null; document: TextViewDocument | null };
+const MARKDOWN_CACHE_MAX_ENTRIES = 256;
+const MARKDOWN_CACHE_MAX_CHARS = 2 * 1024 * 1024;
+const markdownCache = new Map<string, PreparedMarkdown>();
+let markdownCacheChars = 0;
+
+function getCachedMarkdown(raw: string): PreparedMarkdown | undefined {
+  const hit = markdownCache.get(raw);
+  if (!hit) return undefined;
+  markdownCache.delete(raw);
+  markdownCache.set(raw, hit);
+  return hit;
+}
+
+function setCachedMarkdown(raw: string, value: PreparedMarkdown) {
+  if (raw.length > 64 * 1024) return;
+  if (markdownCache.has(raw)) {
+    markdownCache.delete(raw);
+    markdownCacheChars -= raw.length;
+  }
+  markdownCache.set(raw, value);
+  markdownCacheChars += raw.length;
+  while (markdownCache.size > MARKDOWN_CACHE_MAX_ENTRIES || markdownCacheChars > MARKDOWN_CACHE_MAX_CHARS) {
+    const oldest = markdownCache.keys().next().value;
+    if (oldest === undefined) break;
+    markdownCache.delete(oldest);
+    markdownCacheChars -= oldest.length;
+  }
+}
+
+const TABLE_DELIMITER_RE = /^\s*(?:>\s*)*\|?\s*:?-{1,}:?\s*\|/m;
+
 /** Normalizes line breaks, replaces parsed Markdown table blocks, and converts consecutive image lines into image block columns. */
-export function prepareMarkdown(raw: string): { markdown: string | null; document: TextViewDocument | null } {
+export function prepareMarkdown(raw: string): PreparedMarkdown {
+  const cached = getCachedMarkdown(raw);
+  if (cached) return cached;
   const normalized = keepLineBreaks(raw);
-  const maybeTable = /\|/.test(normalized) || /<table\b/i.test(normalized);
-  const maybeImage = /!\[/.test(normalized);
+  const maybeTable = TABLE_DELIMITER_RE.test(normalized) || /<table\b/i.test(normalized);
+  const maybeImage = normalized.includes("![");
   if (!maybeTable && !maybeImage) {
-    return { markdown: normalized, document: null };
+    const result: PreparedMarkdown = { markdown: normalized, document: null };
+    setCachedMarkdown(raw, result);
+    return result;
   }
   const parsed = TextView.parse(normalized);
   const tables = maybeTable ? replaceTableBlocks(parsed.blocks) : { blocks: parsed.blocks, replaced: false };
@@ -366,14 +412,15 @@ export function prepareMarkdown(raw: string): { markdown: string | null; documen
     footnotesChanged = true;
     return { ...note, children: fi.blocks };
   });
-  if (!tables.replaced && !images.changed && !footnotesChanged) {
-    return { markdown: normalized, document: null };
-  }
-  return {
-    markdown: null,
-    document: {
-      blocks: images.blocks,
-      ...(footnotes ? { footnotes } : {}),
-    },
-  };
+  const result: PreparedMarkdown = !tables.replaced && !images.changed && !footnotesChanged
+    ? { markdown: normalized, document: null }
+    : {
+        markdown: null,
+        document: {
+          blocks: images.blocks,
+          ...(footnotes ? { footnotes } : {}),
+        },
+      };
+  setCachedMarkdown(raw, result);
+  return result;
 }

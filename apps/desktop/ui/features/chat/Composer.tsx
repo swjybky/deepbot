@@ -22,11 +22,16 @@ async function loadImage(file: InputImageFile, key: number): Promise<DraftImage>
   if (bytes.byteLength > CHAT_IMAGE_BYTES) throw new Error("单张图片不能超过 6 MiB，请缩小后重试");
   const mimeType = sniffSupportedImageMime(bytes);
   if (!mimeType) throw new Error("当前附件仅支持 PNG、JPEG、WebP 图片");
-  const chunks: string[] = [];
-  for (let offset = 0; offset < bytes.length; offset += 8192) {
-    chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 8192)));
+  let data: string;
+  if (typeof Buffer !== "undefined") {
+    data = Buffer.from(bytes).toString("base64");
+  } else {
+    const chunks: string[] = [];
+    for (let offset = 0; offset < bytes.length; offset += 8192) {
+      chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 8192)));
+    }
+    data = btoa(chunks.join(""));
   }
-  const data = btoa(chunks.join(""));
   const src = `data:${mimeType};base64,${data}`;
   const size = await readImageSize(src).catch(() => { throw new Error("无法显示此图片，请重新截图或选择其他图片"); });
   if (size.width * size.height > CHAT_IMAGE_PIXELS) throw new Error("图片像素过多，请裁剪或缩小后重试");
