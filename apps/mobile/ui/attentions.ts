@@ -1,4 +1,11 @@
-import type { Attention, Message, RemoteAnswers, RemoteQuestion } from "../../../packages/agent/src/protocol.ts";
+import type { Attention, Message } from "../../../packages/agent/src/protocol.ts";
+export {
+  attentionSourceNote,
+  disambiguatedOptions,
+  formatQuestionSelectionSummary,
+  isQuestionFormValid,
+  type DisambiguatedOption,
+} from "../../../packages/agent/src/shared/attention-form.ts";
 
 export type Line = {
   id: string;
@@ -21,13 +28,6 @@ export type MobileTimelineItem = {
   time: number;
   line?: Line;
   attention?: Attention;
-};
-
-export type DisambiguatedOption = {
-  label: string;
-  rawLabel: string;
-  value: string;
-  description?: string;
 };
 
 export function mergeAttentions(current: readonly Attention[], next: readonly Attention[]): Attention[] {
@@ -85,48 +85,4 @@ export function buildMobileTimeline(
   items.sort((a, b) => a.time - b.time);
   if (!previous) prevTimelineById = nextById;
   return items;
-}
-
-export function disambiguatedOptions(question: RemoteQuestion): DisambiguatedOption[] {
-  return question.options.map((option, index, all) => ({
-    label: all.some((other, otherIndex) => otherIndex !== index && other.label === option.label)
-      ? `${option.label}（${index + 1}）`
-      : option.label,
-    rawLabel: option.label,
-    value: option.value,
-    ...(option.description ? { description: option.description } : {}),
-  }));
-}
-
-export function isQuestionFormValid(questions: readonly RemoteQuestion[], draft: RemoteAnswers): boolean {
-  return questions.every((question) => {
-    const selected = Object.hasOwn(draft, question.id)
-      ? draft[question.id]!
-      : question.initialAnswer
-        ? [question.initialAnswer]
-        : [];
-    return question.required === false || selected.length > 0;
-  });
-}
-
-export function formatQuestionSelectionSummary(
-  questions: readonly RemoteQuestion[],
-  answers: RemoteAnswers,
-): string {
-  return (
-    questions
-      .flatMap((question) =>
-        (answers[question.id] ?? []).map(
-          (answer) => question.options.find((option) => option.value === answer)?.label ?? answer,
-        ),
-      )
-      .join(" / ") || "已提交答复"
-  );
-}
-
-export function attentionSourceNote(attention: Attention): string | undefined {
-  if (attention.state === "resolved" && attention.answeredVia?.kind === "bot") {
-    return "由 Bot 按你的消息代选";
-  }
-  return undefined;
 }

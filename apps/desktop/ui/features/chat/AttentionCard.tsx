@@ -3,6 +3,7 @@ import { Button, ChoiceCard, Icon } from "../../components";
 import { accentColor, currentBot } from "../../state/bots";
 import { canSend, respond, openExternal, requestPending, runtime, type Attention, type AttentionPlaceholder, type RemoteAnswers, type RemoteQuestion } from "../../state/runtime";
 import { guestViewerMayAnswer } from "../../../../../packages/agent/src/wire-values";
+import { attentionSourceNote, disambiguatedOptions, isQuestionFormValid, questionSelectedValues } from "../../../../../packages/agent/src/shared/attention-form";
 import { isT3Request } from "../../state/t3-thread";
 import { T3ThreadButtons } from "../../components/T3ThreadButtons";
 export function AttentionCard(props: { attention: Attention }) {
@@ -28,9 +29,10 @@ export function AttentionCard(props: { attention: Attention }) {
   const testID = () => `attention-${props.attention.id}`;
   const note = () => guest() ? `你发起的事项 · 你和${guest()?.ownerName}都可以确认` : undefined;
   const answerNote = () => {
+    const botNote = attentionSourceNote(props.attention);
+    if (botNote) return botNote;
     const { state, answeredVia, requestedBy, requestedByName, kind, value } = props.attention;
     if (state !== "resolved") return;
-    if (answeredVia?.kind === "bot") return "由 Bot 按你的消息代选";
     if (answeredVia?.kind === "person" && answeredVia.id === requestedBy && requestedByName) {
       const action = kind === "approval" ? value === "拒绝" ? "拒绝" : "批准" : "答复";
       return `由 ${requestedByName} ${action} · ${requestedByName}发起的事项`;
@@ -65,13 +67,10 @@ export function HeldAttentionCard(props: { placeholder: AttentionPlaceholder }) 
 
 function RemoteQuestionForm(props: { questions: readonly RemoteQuestion[]; pending: boolean; onSubmit: (answers: RemoteAnswers) => void; testID: string; note?: string | undefined }) {
   const draft = signal<RemoteAnswers>({});
-  const options = (question: RemoteQuestion) => question.options.map((option, index, all) => ({ ...option,
-    label: all.some((other, otherIndex) => otherIndex !== index && other.label === option.label) ? `${option.label}（${index + 1}）` : option.label,
-  }));
-  const optionValue = (question: RemoteQuestion, label: string) => options(question).find(option => option.label === label)?.value ?? label.trim();
-  const detail = (question: RemoteQuestion) => options(question).filter(option => option.description && option.description !== option.label).map(option => `${option.label} · ${option.description}`).join("\n");
-  const current = (question: RemoteQuestion) => Object.hasOwn(draft(), question.id) ? draft()[question.id]! : question.initialAnswer ? [question.initialAnswer] : [];
-  const valid = () => props.questions.every(question => question.required === false || current(question).length > 0);
+  const optionValue = (question: RemoteQuestion, label: string) => disambiguatedOptions(question).find(option => option.label === label)?.value ?? label.trim();
+  const detail = (question: RemoteQuestion) => disambiguatedOptions(question).filter(option => option.description && option.description !== option.label).map(option => `${option.label} · ${option.description}`).join("\n");
+  const current = (question: RemoteQuestion) => questionSelectedValues(question, draft());
+  const valid = () => isQuestionFormValid(props.questions, draft());
   const submit = () => { if (valid() && !props.pending) props.onSubmit(Object.fromEntries(props.questions.map(question => [question.id, current(question)]))); };
   const choose = (question: RemoteQuestion, label: string) => {
     const value = optionValue(question, label);
@@ -85,8 +84,8 @@ function RemoteQuestionForm(props: { questions: readonly RemoteQuestion[]; pendi
   return <If when={simple()} else={
       <View class="w-full max-w-[560px] gap-2 self-start rounded-card border border-border bg-card p-2" testID={props.testID}>
         <Each of={props.questions} key={item => item.id}>{item => <ChoiceCard inline question={item().question} detail={detail(item())}
-          options={[...options(item()).map(option => option.label), ...current(item()).filter(value => !item().options.some(option => option.value === value))]}
-          selectedOptions={current(item()).map(value => options(item()).find(option => option.value === value)?.label ?? value)} multiple={item().multiSelect}
+          options={[...disambiguatedOptions(item()).map(option => option.label), ...current(item()).filter(value => !item().options.some(option => option.value === value))]}
+          selectedOptions={current(item()).map(value => disambiguatedOptions(item()).find(option => option.value === value)?.label ?? value)} multiple={item().multiSelect}
           allowOther={item().allowCustomAnswer} pending={props.pending} onChoose={value => choose(item(), value)}
           accent={accentColor()} label="T3 Code 提问" testID={`${props.testID}-${item().id}`} />}</Each>
         <View class="flex-row justify-end px-2 pb-1.5"><Button label={props.pending ? "提交中" : "提交答复"} size="sm" variant="primary" disabled={!valid() || props.pending} onPress={submit} testID={`${props.testID}-send`} /></View>
@@ -94,7 +93,7 @@ function RemoteQuestionForm(props: { questions: readonly RemoteQuestion[]; pendi
       </View>
   }>
     <Each of={props.questions} key={item => item.id}>{item => <ChoiceCard
-      question={item().question} detail={detail(item())} options={options(item()).map(option => option.label)}
+      question={item().question} detail={detail(item())} options={disambiguatedOptions(item()).map(option => option.label)}
       allowOther={item().allowCustomAnswer} pending={props.pending} note={props.note} onChoose={value => props.onSubmit({ [item().id]: [optionValue(item(), value)] })}
       accent={accentColor()} label="T3 Code 提问" testID={props.testID} />}</Each>
   </If>;

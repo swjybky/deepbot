@@ -4,25 +4,16 @@ import {
   previewImageKey,
   validMeta,
   type PreviewMeta,
-  type PreviewRef,
   type PreviewSource,
-  type PreviewUpdate,
 } from "../../../packages/agent/src/preview.ts";
 import type { PreviewSinkFactory } from "../../../packages/agent/src/multihost/preview-receiver.ts";
 import { base64 } from "../../../packages/agent/src/multihost/control-wire.ts";
 import { sha256Hex } from "./crypto.ts";
-
-export interface InlineMarkdownImageSource {
-  readonly scopeKey: string;
-  load(imageKey: string, update: PreviewUpdate, options?: { delivery?: "file" | "data" }): () => void;
-}
-
-export interface MessageMarkdownImageTarget {
-  ownerHostId: string;
-  botId: string;
-  ownerEpoch: number;
-  messageId: string;
-}
+export {
+  createMarkdownImageLoader,
+  type InlineMarkdownImageSource,
+  type MessageMarkdownImageTarget,
+} from "../../../packages/agent/src/shared/inline-image-loader.ts";
 
 export function markdownBubbleImageMaxWidth(listWidth: number): number {
   const base = listWidth > 0 ? listWidth : 360;
@@ -47,7 +38,6 @@ export async function resolveMessageImagePreview(
 }
 
 const DEFAULT_MAX_IN_FLIGHT_BYTES = 24 * 1024 * 1024;
-const DEFAULT_MAX_CONCURRENT = 3;
 const SUPPORTED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
 
 /** Bounded in-memory sink for one-shot inline Markdown images delivered over the authenticated preview stream. */
@@ -112,121 +102,3 @@ export function createInlineImageSink(maxInFlightBytes = DEFAULT_MAX_IN_FLIGHT_B
 }
 
 export const inlineImageSink = createInlineImageSink();
-
-interface InlineImageJob {
-  start: () => void;
-  cancelled: boolean;
-}
-
-/** Queues inline Markdown image fetches with bounded concurrency and per-parent scoping. */
-export function createMarkdownImageLoader(
-  viewInline: (ref: PreviewRef, update: PreviewUpdate) => () => void,
-  maxConcurrent = DEFAULT_MAX_CONCURRENT,
-) {
-  const queue: InlineImageJob[] = [];
-  let active = 0;
-
-  function drain() {
-    while (active < maxConcurrent && queue.length > 0) {
-      const job = queue.shift()!;
-      if (job.cancelled) continue;
-      active++;
-      job.start();
-    }
-  }
-
-  function enqueue(ref: PreviewRef, update: PreviewUpdate): () => void {
-    let finished = false;
-    let stopView: (() => void) | undefined;
-    const releaseSlot = () => {
-      if (finished) return;
-      finished = true;
-      active = Math.max(0, active - 1);
-      drain();
-    };
-    const job: InlineImageJob = {
-      cancelled: false,
-      start: () => {
-        if (job.cancelled) {
-          releaseSlot();
-          return;
-        }
-        let startedStop: (() => void) | undefined;
-        try {
-          startedStop = viewInline(ref, (state) => {
-            if (job.cancelled) return;
-            if (state.status !== "loading") releaseSlot();
-            update(state);
-          });
-        } catch (error) {
-          releaseSlot();
-          if (!job.cancelled) {
-            update({ status: "error", message: error instanceof Error ? error.message : "图片加载失败" });
-          }
-          return;
-        }
-        if (job.cancelled) {
-          releaseSlot();
-          startedStop();
-          return;
-        }
-        stopView = startedStop;
-      },
-    };
-    queue.push(job);
-    drain();
-    return () => {
-      if (job.cancelled) return;
-      job.cancelled = true;
-      const idx = queue.indexOf(job);
-      if (idx >= 0) {
-        queue.splice(idx, 1);
-        return;
-      }
-      releaseSlot();
-      stopView?.();
-    };
-  }
-
-  function sourceForParent(parentRef: PreviewRef): InlineMarkdownImageSource | undefined {
-    const source = parentRef.source;
-    if (source.kind !== "artifact" && source.kind !== "messageLink") return undefined;
-    const scopeKey = `${parentRef.ownerHostId}:${parentRef.botId}:${parentRef.ownerEpoch}:${
-      source.kind === "artifact" ? `artifact:${source.artifactId}` : `link:${source.messageId}:${source.linkKey}`
-    }`;
-    return {
-      scopeKey,
-      load(imageKey, update) {
-        return enqueue(
-          {
-            ownerHostId: parentRef.ownerHostId,
-            botId: parentRef.botId,
-            ownerEpoch: parentRef.ownerEpoch,
-            source: { kind: "markdownImage", parent: source, imageKey },
-          },
-          update,
-        );
-      },
-    };
-  }
-
-  function sourceForMessage(target: MessageMarkdownImageTarget): InlineMarkdownImageSource {
-    const scopeKey = `${target.ownerHostId}:${target.botId}:${target.ownerEpoch}:message:${target.messageId}`;
-    return {
-      scopeKey,
-      load(imageKey, update) {
-        return enqueue(
-          {
-            ownerHostId: target.ownerHostId,
-            botId: target.botId,
-            ownerEpoch: target.ownerEpoch,
-            source: { kind: "messageImage", messageId: target.messageId, imageKey },
-          },
-          update,
-        );
-      },
-    };
-  }
-
-  return { enqueue, sourceForParent, sourceForMessage };
-}

@@ -1,4 +1,5 @@
 import { Image } from "nsh";
+import { BoundedByteLru, popHighestPriority } from "../../../../packages/agent/src/shared/priority-lru";
 import { readMessageImage } from "./runtime";
 
 export type ImageSizeReader = (src: string) => Promise<{ width: number; height: number }>;
@@ -27,8 +28,7 @@ type QueueJob = {
   waiters: { resolve: (src: string) => void; reject: (error: Error) => void }[];
 };
 
-const imageCache = new Map<string, CacheEntry>();
-let cacheBytes = 0;
+const imageCache = new BoundedByteLru<CacheEntry>(MAX_CACHE_ITEMS, MAX_CACHE_BYTES);
 const inFlight = new Map<string, { state: "queued" | "running"; job: QueueJob }>();
 const queue: QueueJob[] = [];
 let activeCount = 0;
@@ -36,70 +36,37 @@ let activeCount = 0;
 /** Short-lived optimistic preview data URLs keyed by `${requestId}:${index}` for zero-wait send handoff. */
 const MAX_PENDING_PREVIEW_ITEMS = 16;
 const MAX_PENDING_PREVIEW_BYTES = 24 * 1024 * 1024;
-const pendingSendPreviews = new Map<string, string>();
-let pendingPreviewBytes = 0;
-
-function deletePendingPreviewKey(key: string) {
-  const existing = pendingSendPreviews.get(key);
-  if (existing === undefined) return;
-  pendingSendPreviews.delete(key);
-  pendingPreviewBytes = Math.max(0, pendingPreviewBytes - existing.length);
-}
+const pendingSendPreviews = new BoundedByteLru<string>(MAX_PENDING_PREVIEW_ITEMS, MAX_PENDING_PREVIEW_BYTES);
 
 export function registerPendingImagePreviews(requestId: string, srcs: readonly string[]) {
   srcs.forEach((src, index) => {
     if (!src) return;
-    const key = `${requestId}:${index}`;
-    deletePendingPreviewKey(key);
-    pendingSendPreviews.set(key, src);
-    pendingPreviewBytes += src.length;
+    pendingSendPreviews.set(`${requestId}:${index}`, src, src.length);
   });
-  while (pendingSendPreviews.size > MAX_PENDING_PREVIEW_ITEMS || pendingPreviewBytes > MAX_PENDING_PREVIEW_BYTES) {
-    const oldest = pendingSendPreviews.keys().next().value;
-    if (oldest === undefined) break;
-    deletePendingPreviewKey(oldest);
-  }
 }
 
 export function getPendingImagePreview(requestId: string | undefined, index: number): string | undefined {
   if (!requestId) return undefined;
-  return pendingSendPreviews.get(`${requestId}:${index}`);
+  return pendingSendPreviews.peek(`${requestId}:${index}`);
 }
 
 export function clearPendingImagePreviews(requestId: string) {
   const prefix = `${requestId}:`;
-  for (const key of [...pendingSendPreviews.keys()]) {
-    if (key.startsWith(prefix)) deletePendingPreviewKey(key);
-  }
+  pendingSendPreviews.deleteWhere((key) => key.startsWith(prefix));
 }
 
 export function getCachedChatImage(imageId: string): string | undefined {
-  const hit = imageCache.get(imageId);
-  if (!hit) return undefined;
-  // Refresh LRU recency.
-  imageCache.delete(imageId);
-  imageCache.set(imageId, hit);
-  return hit.src;
+  return imageCache.get(imageId)?.src;
 }
 
 export function evictChatImage(imageId: string) {
-  const existing = imageCache.get(imageId);
-  if (!existing) return;
-  cacheBytes = Math.max(0, cacheBytes - existing.bytes);
   imageCache.delete(imageId);
 }
 
 function storeCachedChatImage(imageId: string, src: string, threadId: string) {
   if (!src) return;
-  evictChatImage(imageId);
   const bytes = src.length;
-  imageCache.set(imageId, { src, bytes, threadId });
-  cacheBytes += bytes;
-  while (imageCache.size > MAX_CACHE_ITEMS || cacheBytes > MAX_CACHE_BYTES) {
-    const oldest = imageCache.keys().next();
-    if (oldest.done) break;
-    evictChatImage(oldest.value);
-  }
+  imageCache.set(imageId, { src, bytes, threadId }, bytes);
 }
 
 export function cancelThreadImageQueue(threadId: string) {
@@ -116,7 +83,7 @@ export function cancelThreadImageQueue(threadId: string) {
 
 export function clearThreadImages(threadId: string) {
   cancelThreadImageQueue(threadId);
-  for (const [id, entry] of imageCache) if (entry.threadId === threadId) evictChatImage(id);
+  imageCache.deleteWhere((_id, entry) => entry.threadId === threadId);
   for (const [key, { job }] of inFlight) {
     if (job.threadId !== threadId) continue;
     inFlight.delete(key);
@@ -124,24 +91,9 @@ export function clearThreadImages(threadId: string) {
   }
 }
 
-function nextHighestPriorityJob(): QueueJob | undefined {
-  if (!queue.length) return undefined;
-  let bestIdx = 0;
-  let bestPriority = queue[0]!.priority;
-  for (let i = 1; i < queue.length; i++) {
-    const candidate = queue[i];
-    if (candidate && candidate.priority > bestPriority) {
-      bestPriority = candidate.priority;
-      bestIdx = i;
-    }
-  }
-  const [picked] = queue.splice(bestIdx, 1);
-  return picked;
-}
-
 function drainQueue() {
   while (activeCount < MAX_CONCURRENT && queue.length > 0) {
-    const job = nextHighestPriorityJob();
+    const job = popHighestPriority(queue);
     if (!job) break;
     const entry = inFlight.get(job.key);
     if (!entry) continue;

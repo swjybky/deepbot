@@ -1,4 +1,5 @@
 import type { ChatImage } from "../../../packages/agent/src/protocol.ts";
+import { BoundedByteLru, popHighestPriority } from "../../../packages/agent/src/shared/priority-lru.ts";
 
 export type ImageDimensions = { width: number; height: number };
 
@@ -265,8 +266,7 @@ export function createChatImageStore(
   const maxBytes = options?.maxBytes ?? DEFAULT_MAX_BYTES;
   const maxConcurrent = options?.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
 
-  const cache = new Map<string, CachedChatImage>();
-  let totalBytes = 0;
+  const cache = new BoundedByteLru<CachedChatImage>(maxItems, maxBytes);
   let generation = 0;
   const inFlight = new Map<string, { state: "queued" | "running"; job: QueueJob }>();
   const queue: QueueJob[] = [];
@@ -274,60 +274,23 @@ export function createChatImageStore(
 
   const keyFor = (scopeKey: string, imageId: string) => `${scopeKey}:${imageId}`;
 
-  function deleteCacheKey(key: string) {
-    const existing = cache.get(key);
-    if (!existing) return;
-    totalBytes = Math.max(0, totalBytes - existing.bytes);
-    cache.delete(key);
-  }
-
-  function storeCache(key: string, entry: CachedChatImage) {
-    deleteCacheKey(key);
-    cache.set(key, entry);
-    totalBytes += entry.bytes;
-    while (cache.size > maxItems || totalBytes > maxBytes) {
-      const oldest = cache.keys().next();
-      if (oldest.done) break;
-      deleteCacheKey(oldest.value);
-    }
-  }
-
   function get(scopeKey: string, imageId: string): CachedChatImage | undefined {
-    const key = keyFor(scopeKey, imageId);
-    const hit = cache.get(key);
-    if (!hit) return undefined;
-    cache.delete(key);
-    cache.set(key, hit);
-    return hit;
+    return cache.get(keyFor(scopeKey, imageId));
   }
 
   function evict(scopeKey: string, imageId: string) {
-    deleteCacheKey(keyFor(scopeKey, imageId));
+    cache.delete(keyFor(scopeKey, imageId));
   }
 
   function updateDimensions(scopeKey: string, imageId: string, dims: ImageDimensions) {
     if (!Number.isFinite(dims.width) || !Number.isFinite(dims.height) || dims.width <= 0 || dims.height <= 0) return;
-    const hit = cache.get(keyFor(scopeKey, imageId));
+    const hit = cache.peek(keyFor(scopeKey, imageId));
     if (hit) hit.dimensions = { width: dims.width, height: dims.height };
-  }
-
-  function nextHighestPriorityJob(): QueueJob | undefined {
-    if (queue.length === 0) return undefined;
-    let bestIdx = 0;
-    let bestPriority = queue[0]!.priority;
-    for (let i = 1; i < queue.length; i++) {
-      const candidate = queue[i]!;
-      if (candidate.priority > bestPriority) {
-        bestPriority = candidate.priority;
-        bestIdx = i;
-      }
-    }
-    return queue.splice(bestIdx, 1)[0];
   }
 
   function drain() {
     while (active < maxConcurrent && queue.length > 0) {
-      const job = nextHighestPriorityJob();
+      const job = popHighestPriority(queue);
       if (!job) break;
       const entry = inFlight.get(job.key);
       if (!entry || entry.job !== job) continue;
@@ -350,7 +313,7 @@ export function createChatImageStore(
             bytes: parsed.bytes,
             dimensions: parseDimensionsFromParsedUri(uri, parsed),
           };
-          storeCache(job.key, cached);
+          cache.set(job.key, cached, cached.bytes);
           for (const waiter of job.waiters) {
             if (!waiter.cancelled) waiter.onUpdate({ status: "ready", entry: cached });
           }
@@ -425,13 +388,12 @@ export function createChatImageStore(
       for (const waiter of job.waiters) waiter.cancelled = true;
       inFlight.delete(key);
     }
-    for (const key of cache.keys()) if (key.startsWith(scopeKey + ":")) deleteCacheKey(key);
+    cache.deleteWhere((key) => key.startsWith(scopeKey + ":"));
   }
 
   function clear() {
     generation++;
     cache.clear();
-    totalBytes = 0;
     for (const job of queue) {
       for (const waiter of job.waiters) waiter.cancelled = true;
     }
