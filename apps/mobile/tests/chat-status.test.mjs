@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { readMobileAppSource } from "./app-source.mjs";
 import { fileURLToPath } from "node:url";
 import { idleProgress, progressAccessibilityLabel } from "../ui/reply-progress.ts";
 
@@ -41,7 +42,7 @@ test("progressAccessibilityLabel preserves desktop status and active tool semant
 
 test("mobile chat sending and reply indicators use desktop PulsingDots without visible process text", () => {
   const replySource = readFileSync(join(mobileDir, "ui/ReplyProgress.tsx"), "utf8");
-  const appSource = readFileSync(join(mobileDir, "App.tsx"), "utf8");
+  const appSource = readMobileAppSource(mobileDir);
 
   assert.match(replySource, /desktop\/ui\/components\/PulsingDots/);
   assert.match(replySource, /testID="mobile-reply-progress"/);

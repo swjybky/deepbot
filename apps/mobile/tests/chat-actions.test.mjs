@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { readMobileAppSource } from "./app-source.mjs";
 import { fileURLToPath } from "node:url";
 import { CoordinatorServer } from "../../../packages/coordinator/src/server.ts";
 import { DeepBotApp } from "../../../packages/agent/src/runtime/app.ts";
@@ -338,7 +339,7 @@ test("floating long-press preview layout keeps normal bubbles anchored, clamps e
 
 test("mobile App.tsx wires floating message preview, backdrop, and two-item menu actions", () => {
   const mobileDir = join(dirname(fileURLToPath(import.meta.url)), "..");
-  const appSource = readFileSync(join(mobileDir, "App.tsx"), "utf8");
+  const appSource = readMobileAppSource(mobileDir);
   for (const id of [
     "mobile-message-menu-backdrop",
     "mobile-message-menu-preview",

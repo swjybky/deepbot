@@ -13,7 +13,7 @@ import { mergeAttentions, type Line } from "./attentions.ts";
 import { projectMessage } from "./messages.ts";
 import { signChallenge, type Session } from "./crypto.ts";
 import { DeviceRelay, coordinatorPost, type ReceivedShare } from "./relay.ts";
-import { ChatDraft, type DraftContent } from "./drafts.ts";
+import { ChatDraft, flushActiveDrafts, type DraftContent } from "./drafts.ts";
 import { ThreadCache, type CachedThread, type ScrollAnchor } from "./thread-cache.ts";
 import { BACKGROUND_GRACE_MS } from "./sync-config.ts";
 import { applyDelta, applyHistory, idleProgress, type ReplyProgress } from "./reply-progress.ts";
@@ -210,6 +210,7 @@ export function updateChatImageDimensions(bot: Pick<BotItem, "hostId" | "id">, i
 }
 
 function leaveChat() {
+  void flushActiveDrafts();
   const bot = selected(), account = session(), thread = openThread;
   if (bot) {
     const scopeKey = chatImageScope(bot);
@@ -246,6 +247,7 @@ export function setActive(value: boolean) {
   const wake = ++activation, link = relay;
   clearTimeout(backgroundTimer);
   if (!value) {
+    void flushActiveDrafts();
     previewEntry.set(null);
     if (link) backgroundTimer = setTimeout(() => { if (!active && relay === link) link.stop(); }, BACKGROUND_GRACE_MS);
     return;

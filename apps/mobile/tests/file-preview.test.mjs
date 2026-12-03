@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readMobileAppSource } from "./app-source.mjs";
 import test from "node:test";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -649,7 +650,7 @@ test("Android DeviceRelay loads chat message Markdown images via sourceForMessag
 });
 
 test("apps/mobile/App.tsx wires markdownImageSource to FileViewer and MobileMessageBubble", () => {
-  const appSource = readFileSync(join(mobileDir, "App.tsx"), "utf8");
+  const appSource = readMobileAppSource(mobileDir);
   assert.match(appSource, /<FileViewer\b[^\n]*\bmarkdownImageSource=\{m\.markdownImageSourceForParent\(/);
   assert.match(appSource, /markdownImageSourceForMessage\(/);
   assert.match(appSource, /renderImage=\{\(image:\s*TextViewImage\)\s*=>[\s\S]*?<MarkdownImage\b/);

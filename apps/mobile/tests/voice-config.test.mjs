@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { readMobileAppSource } from "./app-source.mjs";
 import { fileURLToPath } from "node:url";
 import {
   asrErrorMessage, buildAsrRequest, defaultVoiceConfig, isVoiceCancelSlide, joinTranscript, normalizeVoiceConfig,
@@ -100,7 +101,7 @@ test("WAV durations read from the header the Android recorder writes", () => {
 });
 
 test("voice input is wired end to end and keys stay out of logs", () => {
-  const app = readFileSync(join(mobileDir, "App.tsx"), "utf8");
+  const app = readMobileAppSource(mobileDir);
   const java = readFileSync(join(mobileDir, "android-host/java/app/deepbot/mobile/VoiceRecorder.java"), "utf8");
   const activity = readFileSync(join(mobileDir, "android-host/java/app/deepbot/mobile/MainActivity.java"), "utf8");
   const manifest = readFileSync(join(mobileDir, "android-host/AndroidManifest.xml"), "utf8");

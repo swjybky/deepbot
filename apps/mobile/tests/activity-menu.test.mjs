@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { readMobileAppSource } from "./app-source.mjs";
 import { activeWorkRows, activityCountBadge, applyActivityPanelResult, emptyActivityMenuState, parseMobileRoutineRow } from "../ui/activity-menu.ts";
 
 const mobileDir = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -130,7 +131,7 @@ test("activity count badge formats running work counts for zero, active, overflo
 });
 
 test("mobile UI contract keeps floating fade chat, borderless enlarged pinned bots, dual header actions, and 1.3.0 features", () => {
-  const appSource = readFileSync(join(mobileDir, "App.tsx"), "utf8");
+  const appSource = readMobileAppSource(mobileDir);
   const clientSource = readFileSync(join(mobileDir, "ui/client.ts"), "utf8");
   const nshConfig = JSON.parse(readFileSync(join(mobileDir, "nsh.json"), "utf8"));
 

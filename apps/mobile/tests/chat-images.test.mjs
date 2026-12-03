@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { readMobileAppSource } from "./app-source.mjs";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
 import { CoordinatorServer } from "../../../packages/coordinator/src/server.ts";
@@ -387,7 +388,7 @@ test("Android DeviceRelay auto-loads pure-image and image+text attachments with 
 });
 
 test("apps/mobile/App.tsx renders chat images inline above text without 查看图片 button and keeps long-press menu", () => {
-  const appSource = readFileSync(join(mobileDir, "App.tsx"), "utf8");
+  const appSource = readMobileAppSource(mobileDir);
   assert.doesNotMatch(appSource, /查看图片/);
   assert.match(appSource, /<Image[\s\S]*?fadeDuration=\{0\}/);
   assert.match(appSource, /onPress=\{openPreview\}/);

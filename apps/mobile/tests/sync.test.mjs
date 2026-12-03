@@ -1,3 +1,4 @@
+import { readMobileAppSource } from "./app-source.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
@@ -362,7 +363,7 @@ test("cold empty chat is still loading until the authoritative response and App 
   m.chat(findBot("alpha"));
   assert.equal(m.firstScreen(), "loading");
   assert.equal(m.messages().length, 0);
-  assert.match(readFileSync(new URL("../App.tsx", import.meta.url), "utf8"),
+  assert.match(readMobileAppSource(),
     /m\.firstScreen\(\) === "loading" \|\| m\.firstScreen\(\) === "ready"[^\n]+m\.firstScreen\(\) === "loading" \? "正在读取会话…" : "还没有消息，发一条开始吧"/);
   resolve(request(relay), []);
   await flush();
