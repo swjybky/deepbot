@@ -168,6 +168,9 @@ test("mobile UI contract keeps floating fade chat, borderless enlarged pinned bo
   assert.match(appSource, /testID="mobile-chat-activity-count"/);
   const activityTrigger = /function ActivityMenu[\s\S]*?<ActivityList/.exec(appSource)?.[0] ?? "";
   assert.doesNotMatch(activityTrigger, /<Icon name="more"/);
+  assert.doesNotMatch(activityTrigger, /\bbotFill\b/);
+  assert.match(activityTrigger, /class=\{`\$\{round\} shadow-float`\}/);
+  assert.match(activityTrigger, /badge\(\)\.active \? "font-bold text-foreground" : "font-medium text-faint-foreground"/);
   assert.match(appSource, /testID="mobile-activity-works"/);
   assert.match(appSource, /testID="mobile-activity-routines"/);
 

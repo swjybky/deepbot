@@ -1041,14 +1041,13 @@ function ActivityMenu(p: { bot: m.BotItem; open: boolean; setOpen: (value: boole
   return <Popover open={p.open} onOpenChange={e => p.setOpen(e.open)} placement="bottom" align="end" offset={6} margin={12}
     popupClass="w-[300px] gap-1 rounded-sheet border border-edge bg-popover p-2 shadow-popover"
     trigger={<View
-      class={`h-11 w-11 shrink-0 items-center justify-center rounded-full border shadow-float ${badge().active ? "border-transparent" : "border-edge"}`}
-      style={{ backgroundColor: badge().active ? botFill(p.bot.color) : token("card") }}
+      class={`${round} shadow-float`}
       accessibilityLabel={badge().accessibilityLabel}
       role="button"
       testID="mobile-chat-activity">
       <Text
         style={{ fontVariant: "tabular-nums" }}
-        class={`leading-none ${badge().text.length > 2 ? "text-meta" : "text-title"} ${badge().active ? "font-semibold text-primary-foreground" : "font-medium text-faint-foreground"}`}
+        class={`leading-none ${badge().text.length > 2 ? "text-meta" : "text-title"} ${badge().active ? "font-bold text-foreground" : "font-medium text-faint-foreground"}`}
         testID="mobile-chat-activity-count">
         {badge().text}
       </Text>
