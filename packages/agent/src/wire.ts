@@ -54,7 +54,7 @@ const localAgentId = oneOf(...LOCAL_AGENT_IDS);
 const botAgentConfig: Guard<BotAgentConfig> = shape({ agentId: localAgentId }, { model: string });
 const localAgentStatus: Guard<LocalAgentStatus> = shape(
   { id: localAgentId, name: string, command: string, description: string, supported: boolean, installed: boolean, models: strings },
-  { commandPath: string, reason: string },
+  { commandPath: string, reason: string, modelsUpdatedAt: number, catalogDegraded: boolean, unavailableModels: strings },
 );
 const skillHealth = oneOf(...SKILL_HEALTHS);
 const skillConflictStrategy = oneOf(...SKILL_CONFLICT_STRATEGIES);

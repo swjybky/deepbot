@@ -49,6 +49,12 @@ export type LocalAgentStatus = {
   models: string[];
   /** Human-readable status hint when not installed or awaiting support. */
   reason?: string;
+  /** Timestamp (ms) of the last successful non-empty concrete model catalog update. */
+  modelsUpdatedAt?: number;
+  /** True when the latest catalog refresh degraded/failed and last-known-good models are retained. */
+  catalogDegraded?: boolean;
+  /** Concrete model IDs currently marked unavailable for UI hinting. */
+  unavailableModels?: string[];
 };
 
 export const SKILL_HEALTHS = ["ready", "missing_skill_md", "invalid", "unreadable"] as const;

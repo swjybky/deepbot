@@ -68,7 +68,9 @@ export class LocalAgentRegistry {
         ? `未在本机检测到 ${spec.command}`
         : !spec.supported
           ? "已检测到本机安装，即将支持直接驱动"
-          : undefined;
+          : prev?.catalogDegraded
+            ? prev.reason
+            : undefined;
       const status: LocalAgentStatus = {
         id: spec.id,
         name: spec.name,
@@ -79,6 +81,15 @@ export class LocalAgentRegistry {
         ...(commandPath ? { commandPath } : {}),
         models,
         ...(reason ? { reason } : {}),
+        ...(installed && spec.supported && prev?.modelsUpdatedAt !== undefined
+          ? { modelsUpdatedAt: prev.modelsUpdatedAt }
+          : {}),
+        ...(installed && spec.supported && prev?.catalogDegraded !== undefined
+          ? { catalogDegraded: prev.catalogDegraded }
+          : {}),
+        ...(installed && spec.supported && prev?.unavailableModels?.length
+          ? { unavailableModels: [...prev.unavailableModels] }
+          : {}),
       };
       this.cache.set(spec.id, status);
       return status;
@@ -89,8 +100,50 @@ export class LocalAgentRegistry {
     if (this.cache.size === 0) return this.detect();
     return SPECS.map((spec) => {
       const current = this.cache.get(spec.id)!;
-      return { ...current, models: [...current.models] };
+      return {
+        ...current,
+        models: [...current.models],
+        ...(current.unavailableModels ? { unavailableModels: [...current.unavailableModels] } : {}),
+      };
     });
+  }
+
+  private applyHealthyCatalog(
+    agentId: LocalAgentId,
+    current: LocalAgentStatus,
+    nextModels: string[],
+    concrete: readonly string[],
+  ): boolean {
+    const nextUnavailable = current.unavailableModels?.filter(id => !concrete.includes(id));
+    const modelsChanged =
+      nextModels.length !== current.models.length ||
+      nextModels.some((id, idx) => current.models[idx] !== id);
+    const unavailableChanged =
+      (nextUnavailable?.length ?? 0) !== (current.unavailableModels?.length ?? 0);
+    const next: LocalAgentStatus = {
+      ...current,
+      models: nextModels,
+      modelsUpdatedAt: Date.now(),
+      catalogDegraded: false,
+    };
+    delete next.reason;
+    if (nextUnavailable?.length) next.unavailableModels = nextUnavailable;
+    else delete next.unavailableModels;
+    this.cache.set(agentId, next);
+    return modelsChanged || unavailableChanged || current.catalogDegraded === true;
+  }
+
+  /**
+   * Synchronizes concrete model IDs advertised by a live ACP session (`session/new` / `session/load`)
+   * into the cached catalog without ever overwriting last-known-good models with an empty list.
+   */
+  observeLiveCatalog(agentId: LocalAgentId, advertisedModels: readonly string[]): boolean {
+    const concrete = [...new Set(advertisedModels.map(id => id.trim()).filter(id => id && id !== "default"))];
+    if (concrete.length === 0) return false;
+    if (this.cache.size === 0) this.detect();
+    const current = this.cache.get(agentId);
+    if (!current || !current.supported || !current.installed) return false;
+    return this.applyHealthyCatalog(agentId, current, ["default", ...concrete], concrete);
   }
 
   /** Re-detect local CLI binaries and fetch available model catalogs for installed supported agents. */
@@ -123,14 +176,39 @@ export class LocalAgentRegistry {
       if (spec.id === "antigravity") {
         try {
           const loaded = await listAgyModels(env, signal);
-          const next: LocalAgentStatus = { ...current, models: loaded };
-          delete next.reason;
-          this.cache.set(spec.id, next);
+          const concrete = loaded.filter(id => id !== "default");
+          const existingConcrete = current.models.filter(id => id !== "default");
+          if (concrete.length === 0) {
+            // Preserve last-known-good models when upstream returns an empty page transiently.
+            const retained = existingConcrete.length > 0 ? [...current.models] : ["default"];
+            const degradedReason = existingConcrete.length > 0
+              ? "本次刷新未获取到具体模型，暂时沿用上次可用列表"
+              : "本次刷新未获取到可用模型，请确认本机 agy 登录与网络状态";
+            const next: LocalAgentStatus = {
+              ...current,
+              models: retained,
+              catalogDegraded: true,
+              reason: degradedReason,
+            };
+            this.cache.set(spec.id, next);
+            models = retained;
+            if (agentId === spec.id) {
+              ok = false;
+              message = degradedReason;
+            }
+            continue;
+          }
+          this.applyHealthyCatalog(spec.id, current, loaded, concrete);
           models = loaded;
-          message = `已加载${spec.name} ${Math.max(0, loaded.length - 1)} 个模型`;
+          message = `已加载${spec.name} ${concrete.length} 个模型`;
         } catch (err) {
           const errText = errorMessage(err);
-          const next: LocalAgentStatus = { ...current, models: current.models.length ? current.models : ["default"], reason: errText };
+          const next: LocalAgentStatus = {
+            ...current,
+            models: current.models.length ? [...current.models] : ["default"],
+            catalogDegraded: true,
+            reason: errText,
+          };
           this.cache.set(spec.id, next);
           if (agentId === spec.id) {
             ok = false;

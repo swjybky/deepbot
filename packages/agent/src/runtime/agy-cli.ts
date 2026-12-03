@@ -46,19 +46,160 @@ export function spawnAgyProcess(
   });
 }
 
-function classifyAgyFailure(raw: string): string {
-  const lower = raw.toLowerCase();
+export type AgyFailureKind =
+  | "cancelled_by_host"
+  | "model_not_found"
+  | "session_not_found"
+  | "auth_error"
+  | "process_crashed"
+  | "rpc_timeout"
+  | "unknown";
+
+export type AgyAdvertisedModels = {
+  /** Concrete model IDs advertised by `session/new` or `session/load` (`result.models.availableModels`). Undefined when the field is absent. */
+  models?: readonly string[];
+  /** Server's default/current concrete model ID (`result.models.currentModelId`). */
+  currentModel?: string;
+};
+
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
+const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+
+export function classifyAgyFailureKind(input: {
+  message: string;
+  method?: string;
+  code?: number;
+  closedByHost?: boolean;
+  timedOut?: boolean;
+  processCrashed?: boolean;
+}): AgyFailureKind {
+  if (input.closedByHost) return "cancelled_by_host";
+  const msg = input.message || "";
   if (
-    lower.includes("unauthenticated") ||
-    lower.includes("not logged in") ||
-    lower.includes("authentication") ||
-    lower.includes("login") ||
-    lower.includes("oauth") ||
-    lower.includes("401")
+    /unknown model(?:\s+(?:key|id))?\b/i.test(msg) ||
+    /model not found/i.test(msg) ||
+    /failed to construct executor/i.test(msg) ||
+    /failed to resolve cascade config/i.test(msg) ||
+    ((input.method === "session/set_model" || /\bmodel\b/i.test(msg)) &&
+      /invalid model|unsupported model|model\b.*\bunavailable/i.test(msg)) ||
+    (input.method === "session/set_model" && input.code === -32602)
   ) {
+    return "model_not_found";
+  }
+  if (/unauthenticated|not logged in|authentication|login|oauth|\b401\b/i.test(msg)) {
+    return "auth_error";
+  }
+  if (
+    input.method === "session/load" &&
+    (input.code === -32002 || /session not found|conversation\b.*\bnot found|unknown session/i.test(msg))
+  ) {
+    return "session_not_found";
+  }
+  if (input.timedOut || /请求超时|连接超时|\btimed?\s*out\b/i.test(msg)) {
+    return "rpc_timeout";
+  }
+  if (input.processCrashed || /epipe|broken pipe|进程已退出|进程提前退出|进程未运行/i.test(msg)) {
+    return "process_crashed";
+  }
+  return "unknown";
+}
+
+export class AgyRpcError extends Error {
+  readonly method: string;
+  readonly code?: number;
+  readonly data?: unknown;
+  readonly stderrTail: string;
+  readonly generation: number;
+  readonly processAgeMs: number;
+  readonly modelId: string;
+  readonly sessionId?: string;
+  readonly failureKind: AgyFailureKind;
+
+  constructor(params: {
+    message: string;
+    method: string;
+    code?: number;
+    data?: unknown;
+    stderrTail?: string;
+    generation?: number;
+    processAgeMs?: number;
+    modelId?: string;
+    sessionId?: string;
+    failureKind?: AgyFailureKind;
+    closedByHost?: boolean;
+    timedOut?: boolean;
+    processCrashed?: boolean;
+  }) {
+    super(params.message);
+    this.name = "AgyRpcError";
+    this.method = params.method;
+    if (params.code !== undefined) this.code = params.code;
+    if (params.data !== undefined) this.data = params.data;
+    this.stderrTail = params.stderrTail ?? "";
+    this.generation = params.generation ?? 0;
+    this.processAgeMs = params.processAgeMs ?? 0;
+    this.modelId = params.modelId ?? "";
+    if (params.sessionId !== undefined) this.sessionId = params.sessionId;
+    this.failureKind =
+      params.failureKind ??
+      classifyAgyFailureKind({
+        message: params.message,
+        method: params.method,
+        ...(params.code !== undefined ? { code: params.code } : {}),
+        ...(params.closedByHost ? { closedByHost: true } : {}),
+        ...(params.timedOut ? { timedOut: true } : {}),
+        ...(params.processCrashed ? { processCrashed: true } : {}),
+      });
+  }
+}
+
+/**
+ * Defensively extracts concrete advertised model IDs from `session/new` or `session/load`.
+ * `configOptions` only carries model families (without thinking-level suffixes), so only
+ * `result.models.availableModels` is trusted for concrete `session/set_model` IDs.
+ */
+export function parseAdvertisedAgyModels(result: unknown): AgyAdvertisedModels {
+  if (!isRecord(result) || !isRecord(result.models)) return {};
+  const currentModel =
+    string(result.models.currentModelId) && result.models.currentModelId.trim()
+      ? result.models.currentModelId.trim()
+      : undefined;
+  if (!isArray(result.models.availableModels)) {
+    return currentModel ? { currentModel } : {};
+  }
+  const models: string[] = [];
+  for (const item of result.models.availableModels) {
+    if (!isRecord(item) || !string(item.modelId)) continue;
+    const id = item.modelId.trim();
+    if (id && id !== "default" && MODEL_ID_RE.test(id) && !models.includes(id)) {
+      models.push(id);
+    }
+  }
+  return {
+    models,
+    ...(currentModel ? { currentModel } : {}),
+  };
+}
+
+export function classifyAgyFailure(
+  raw: string,
+  context?: { method?: string; code?: number; modelId?: string },
+): string {
+  const kind = classifyAgyFailureKind({
+    message: raw,
+    ...(context?.method ? { method: context.method } : {}),
+    ...(context?.code !== undefined ? { code: context.code } : {}),
+  });
+  if (kind === "auth_error") {
     return "本机反重力尚未登录或登录已过期，请在终端运行 agy 完成登录";
   }
-  const clean = raw.trim().split("\n").map(line => line.trim()).filter(Boolean).at(-1);
+  if (kind === "model_not_found") {
+    const model = context?.modelId?.trim();
+    const label = model && model !== "default" ? `（${model}）` : "";
+    return `所选模型${label}当前不可用或已下线，请点击「刷新模型」后切换其他模型或改用默认模型`;
+  }
+  const clean = raw.replace(ANSI_ESCAPE_RE, "").trim().split("\n").map(line => line.trim()).filter(Boolean).at(-1);
   return clean ? `反重力连接失败：${clean.slice(0, 200)}` : "连接失败，请确认本机 agy 已安装并完成登录";
 }
 
@@ -89,10 +230,11 @@ export async function listAgyModels(env: NodeJS.ProcessEnv, signal?: AbortSignal
     if (code !== 0) throw new Error(classifyAgyFailure(stderr || stdout));
     const parsed: string[] = [];
     for (const rawLine of stdout.split("\n")) {
-      const line = rawLine.split("\r").at(-1)?.trim() ?? "";
+      const stripped = rawLine.replace(ANSI_ESCAPE_RE, "");
+      const line = stripped.split("\r").at(-1)?.trim() ?? "";
       if (!line || line.startsWith("Fetching ") || line.startsWith("Available ")) continue;
       const id = line.split(/\t|\s{2,}/)[0]?.trim() ?? "";
-      if (/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id) && !parsed.includes(id)) {
+      if (MODEL_ID_RE.test(id) && !parsed.includes(id)) {
         parsed.push(id);
       }
     }
@@ -110,6 +252,7 @@ export async function testAgyConnection(
   signal?: AbortSignal,
 ): Promise<{ ok: true; message: string }> {
   const command = resolveAgyCommand(env);
+  const trimmedModel = modelId.trim();
   const probeDir = mkdtempSync(join(tmpdir(), "deepbot-agy-probe-"));
   const child = spawnAgyProcess(command, ["acp", "--include-default-customizations=false"], {
     cwd: probeDir,
@@ -117,25 +260,58 @@ export async function testAgyConnection(
   });
   let stderr = "";
   let buffer = "";
+  let closedByHost = false;
+  const spawnedAt = Date.now();
   const outDec = new StringDecoder("utf8");
   const errDec = new StringDecoder("utf8");
   let nextId = 1;
-  const pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
+  const pending = new Map<
+    number,
+    { method: string; resolve: (value: unknown) => void; reject: (err: Error) => void }
+  >();
 
-  const rejectAll = (err: Error) => {
-    for (const waiter of pending.values()) waiter.reject(err);
+  const makeError = (
+    method: string,
+    extra: {
+      message: string;
+      code?: number;
+      data?: unknown;
+      closedByHost?: boolean;
+      timedOut?: boolean;
+      processCrashed?: boolean;
+    },
+  ) =>
+    new AgyRpcError({
+      ...extra,
+      method,
+      stderrTail: stderr,
+      generation: 1,
+      processAgeMs: Date.now() - spawnedAt,
+      modelId: trimmedModel || "default",
+    });
+
+  const rejectAll = (factory: (method: string) => Error) => {
+    for (const waiter of pending.values()) waiter.reject(factory(waiter.method));
     pending.clear();
   };
 
   const rpc = (method: string, params: Record<string, unknown>) =>
     new Promise<unknown>((resolve, reject) => {
       const id = nextId++;
-      pending.set(id, { resolve, reject });
-      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      pending.set(id, { method, resolve, reject });
+      try {
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      } catch (err) {
+        pending.delete(id);
+        reject(makeError(method, { message: errorMessage(err), processCrashed: true }));
+      }
     });
 
   child.stderr.on("data", (chunk: Buffer) => {
     if (stderr.length < 64_000) stderr += errDec.write(chunk);
+  });
+  child.stdin.on("error", err => {
+    rejectAll(method => makeError(method, { message: errorMessage(err), closedByHost, processCrashed: !closedByHost }));
   });
   child.stdout.on("data", (chunk: Buffer) => {
     buffer += outDec.write(chunk);
@@ -163,22 +339,42 @@ export async function testAgyConnection(
         if (!waiter) continue;
         pending.delete(frame.id);
         if (isRecord(frame.error)) {
-          waiter.reject(new Error(string(frame.error.message) ? frame.error.message : "ACP 请求失败"));
+          const code = number(frame.error.code) ? frame.error.code : undefined;
+          const message = string(frame.error.message) ? frame.error.message : "ACP 请求失败";
+          waiter.reject(
+            makeError(waiter.method, {
+              message,
+              ...(code !== undefined ? { code } : {}),
+              ...(frame.error.data !== undefined ? { data: frame.error.data } : {}),
+            }),
+          );
         } else {
           waiter.resolve(frame.result);
         }
       }
     }
   });
-  child.once("error", err => rejectAll(err));
-  child.once("close", () => rejectAll(new Error(stderr.trim() || "agy acp 进程提前退出")));
+  child.once("error", err => {
+    rejectAll(method => makeError(method, { message: errorMessage(err), closedByHost, processCrashed: !closedByHost }));
+  });
+  child.once("close", () => {
+    rejectAll(method =>
+      makeError(method, {
+        message: stderr.trim() || "agy acp 进程提前退出",
+        closedByHost,
+        processCrashed: !closedByHost,
+      }),
+    );
+  });
 
   const timer = setTimeout(() => {
-    rejectAll(new Error("连接超时"));
+    closedByHost = true;
+    rejectAll(method => makeError(method, { message: "连接超时", timedOut: true }));
     child.kill();
   }, 25_000);
   const onAbort = () => {
-    rejectAll(new Error("已取消连接测试"));
+    closedByHost = true;
+    rejectAll(method => makeError(method, { message: "已取消连接测试", closedByHost: true }));
     child.kill();
   };
   signal?.addEventListener("abort", onAbort, { once: true });
@@ -189,7 +385,6 @@ export async function testAgyConnection(
     if (!isRecord(created) || !string(created.sessionId)) {
       throw new Error("反重力未返回有效会话");
     }
-    const trimmedModel = modelId.trim();
     if (trimmedModel && trimmedModel !== "default") {
       await rpc("session/set_model", { sessionId: created.sessionId, modelId: trimmedModel });
     }
@@ -199,8 +394,30 @@ export async function testAgyConnection(
     });
     return { ok: true, message: "连接成功，本机反重力已返回响应" };
   } catch (error) {
-    throw new Error(classifyAgyFailure(stderr || errorMessage(error)));
+    if (error instanceof AgyRpcError) {
+      if (error.failureKind === "cancelled_by_host") {
+        throw new Error(error.message);
+      }
+      // Prefer the structured JSON-RPC error over routine startup stderr noise; only fall back to stderr on early exit.
+      const primary =
+        error.failureKind === "process_crashed"
+          ? (stderr.trim() || error.message)
+          : (error.message.trim() || stderr.trim());
+      throw new Error(
+        classifyAgyFailure(primary, {
+          method: error.method,
+          ...(error.code !== undefined ? { code: error.code } : {}),
+          modelId: trimmedModel || "default",
+        }),
+      );
+    }
+    throw new Error(
+      classifyAgyFailure(errorMessage(error) || stderr, {
+        modelId: trimmedModel || "default",
+      }),
+    );
   } finally {
+    closedByHost = true;
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
     child.kill();
