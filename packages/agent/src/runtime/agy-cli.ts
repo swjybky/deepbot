@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { findAgentCommand } from "../connectors/herdr-agents.ts";
-import { errorMessage, isArray, isRecord, number, string } from "../wire-values.ts";
+import { errorMessage, isArray, isRecord, string } from "../wire-values.ts";
 
 const ENV_KEYS = [
   "PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TERM",
@@ -254,149 +254,30 @@ export async function testAgyConnection(
   modelId: string,
   signal?: AbortSignal,
 ): Promise<{ ok: true; message: string }> {
-  const command = resolveAgyCommand(env);
+  resolveAgyCommand(env);
   const trimmedModel = modelId.trim();
   const probeDir = mkdtempSync(join(tmpdir(), "deepbot-agy-probe-"));
-  const child = spawnAgyProcess(command, ["acp", "--include-default-customizations=false"], {
-    cwd: probeDir,
-    env,
-  });
-  let stderr = "";
-  let buffer = "";
-  let closedByHost = false;
-  const spawnedAt = Date.now();
-  const outDec = new StringDecoder("utf8");
-  const errDec = new StringDecoder("utf8");
-  let nextId = 1;
-  const pending = new Map<
-    number,
-    { method: string; resolve: (value: unknown) => void; reject: (err: Error) => void }
-  >();
-
-  const makeError = (
-    method: string,
-    extra: {
-      message: string;
-      code?: number;
-      data?: unknown;
-      closedByHost?: boolean;
-      timedOut?: boolean;
-      processCrashed?: boolean;
-    },
-  ) =>
-    new AgyRpcError({
-      ...extra,
-      method,
-      stderrTail: stderr,
-      generation: 1,
-      processAgeMs: Date.now() - spawnedAt,
-      modelId: trimmedModel || "default",
-    });
-
-  const rejectAll = (factory: (method: string) => Error) => {
-    for (const waiter of pending.values()) waiter.reject(factory(waiter.method));
-    pending.clear();
-  };
-
-  const rpc = (method: string, params: Record<string, unknown>) =>
-    new Promise<unknown>((resolve, reject) => {
-      const id = nextId++;
-      pending.set(id, { method, resolve, reject });
-      try {
-        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-      } catch (err) {
-        pending.delete(id);
-        reject(makeError(method, { message: errorMessage(err), processCrashed: true }));
-      }
-    });
-
-  child.stderr.on("data", (chunk: Buffer) => {
-    if (stderr.length < 64_000) stderr += errDec.write(chunk);
-  });
-  child.stdin.on("error", err => {
-    rejectAll(method => makeError(method, { message: errorMessage(err), closedByHost, processCrashed: !closedByHost }));
-  });
-  child.stdout.on("data", (chunk: Buffer) => {
-    buffer += outDec.write(chunk);
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let frame: unknown;
-      try { frame = JSON.parse(trimmed); } catch { continue; }
-      if (!isRecord(frame)) continue;
-      if (string(frame.method) && frame.id !== undefined && frame.id !== null) {
-        if (frame.method === "session/request_permission") {
-          const options = isRecord(frame.params) && isArray(frame.params.options) ? frame.params.options : [];
-          const reject = options.find(opt => isRecord(opt) && opt.kind === "reject_once" && string(opt.optionId));
-          const outcome = isRecord(reject) && string(reject.optionId)
-            ? { outcome: "selected", optionId: reject.optionId }
-            : { outcome: "cancelled" };
-          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { outcome } })}\n`);
-        }
-        continue;
-      }
-      if (!string(frame.method) && number(frame.id)) {
-        const waiter = pending.get(frame.id);
-        if (!waiter) continue;
-        pending.delete(frame.id);
-        if (isRecord(frame.error)) {
-          const code = number(frame.error.code) ? frame.error.code : undefined;
-          const message = string(frame.error.message) ? frame.error.message : "ACP 请求失败";
-          waiter.reject(
-            makeError(waiter.method, {
-              message,
-              ...(code !== undefined ? { code } : {}),
-              ...(frame.error.data !== undefined ? { data: frame.error.data } : {}),
-            }),
-          );
-        } else {
-          waiter.resolve(frame.result);
-        }
-      }
-    }
-  });
-  child.once("error", err => {
-    rejectAll(method => makeError(method, { message: errorMessage(err), closedByHost, processCrashed: !closedByHost }));
-  });
-  child.once("close", () => {
-    rejectAll(method =>
-      makeError(method, {
-        message: stderr.trim() || "agy acp 进程提前退出",
-        closedByHost,
-        processCrashed: !closedByHost,
-      }),
-    );
-  });
-
+  const { AgyAcpSession } = await import("./agy-acp-session.ts");
+  const session = new AgyAcpSession(async () => false);
   const timer = setTimeout(() => {
-    closedByHost = true;
-    rejectAll(method => makeError(method, { message: "连接超时", timedOut: true }));
-    child.kill();
+    session.kill({ byHost: true, message: "连接超时", timedOut: true });
   }, 25_000);
   const onAbort = () => {
-    closedByHost = true;
-    rejectAll(method => makeError(method, { message: "已取消连接测试", closedByHost: true }));
-    child.kill();
+    session.kill({ byHost: true, message: "已取消连接测试" });
   };
   signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
-    await rpc("initialize", { protocolVersion: 1, clientCapabilities: {} });
-    const created = await rpc("session/new", { cwd: probeDir, mcpServers: [] });
-    if (!isRecord(created) || !string(created.sessionId)) {
-      throw new Error("反重力未返回有效会话");
-    }
-    if (trimmedModel && trimmedModel !== "default") {
-      await rpc("session/set_model", { sessionId: created.sessionId, modelId: trimmedModel });
-    }
-    await rpc("session/prompt", {
-      sessionId: created.sessionId,
-      prompt: [{ type: "text", text: "Reply with OK only." }],
+    await session.ensureOpen({
+      env,
+      cwd: probeDir,
+      modelId: trimmedModel || "default",
+      skipAdvertisedCheck: true,
     });
+    await session.prompt([{ type: "text", text: "Reply with OK only." }]);
     return { ok: true, message: "连接成功，本机反重力已返回响应" };
   } catch (error) {
+    const stderr = session.stderr;
     if (error instanceof AgyRpcError) {
       if (error.failureKind === "cancelled_by_host") {
         throw new Error(error.message);
@@ -420,10 +301,9 @@ export async function testAgyConnection(
       }),
     );
   } finally {
-    closedByHost = true;
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
-    child.kill();
+    session.kill({ byHost: true });
     try { rmSync(probeDir, { recursive: true, force: true }); } catch { /* ignore */ }
   }
 }
