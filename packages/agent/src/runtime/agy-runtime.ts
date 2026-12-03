@@ -31,6 +31,7 @@ import {
 import type { BridgeCallRecord, BridgeMcpServer, BridgeToolDefinition } from "./bridge-mcp.ts";
 import { isDispatchTool, isSilentControlTool } from "./chat-tools.ts";
 import { fingerprint } from "./fingerprint.ts";
+import { extractProducedPathsFromToolCall } from "./outbound-images.ts";
 import type { CliFrontSessionRecord, FrontStateHashes, FrontStateSlice } from "../work/ledger.ts";
 
 export { AgyRpcError, type AgyFailureKind };
@@ -434,6 +435,8 @@ export interface AgyRuntimeHost {
       userMessageIds: string[];
       finalText: string;
       calls: BridgeCallRecord[];
+      producedPaths?: string[];
+      outputTexts?: string[];
       aborted: boolean;
       error?: string;
     },
@@ -566,7 +569,15 @@ function parseAgyProtocolCapabilities(result: unknown): AgyProtocolCapabilities 
 
 type ActivePromptCallbacks = {
   onThought: () => void;
-  onToolUpdate: (step: { id: string; name: string; state: ChatToolStep["state"]; rawArgs?: unknown }) => void;
+  onToolUpdate: (step: {
+    id: string;
+    name: string;
+    rawName?: string;
+    state: ChatToolStep["state"];
+    rawArgs?: unknown;
+    locations?: unknown;
+    rawOutput?: unknown;
+  }) => void;
   onReplyChunk: (chunk: string) => void;
   onUsageUpdate?: (usage: AgyUsageUpdate) => void;
 };
@@ -584,7 +595,7 @@ export class AgyAcpSession {
       timer?: ReturnType<typeof setTimeout>;
     }
   >();
-  private readonly cachedToolCalls = new Map<string, { name: string; rawInput: unknown; locations: unknown }>();
+  private readonly cachedToolCalls = new Map<string, { name: string; rawInput: unknown; locations: unknown; rawOutput: unknown }>();
   private loading = false;
   private _health: AgySessionHealth = "idle_unspawned";
   private _generation = 0;
@@ -1220,14 +1231,17 @@ export class AgyAcpSession {
         const rawName = string(update.name) ? update.name : string(update.title) ? update.title : "tool";
         const rawArgs = update.args ?? update.rawInput;
         const locations = update.locations;
+        const rawOutput = update.rawOutput !== undefined ? update.rawOutput : update.content;
         const prev = this.cachedToolCalls.get(callId);
         const mergedName = rawName !== "tool" ? rawName : prev?.name ?? "tool";
         const mergedInput = rawArgs !== undefined ? rawArgs : prev?.rawInput;
         const mergedLocations = locations !== undefined ? locations : prev?.locations;
+        const mergedOutput = rawOutput !== undefined ? rawOutput : prev?.rawOutput;
         this.cachedToolCalls.set(callId, {
           name: mergedName,
           rawInput: mergedInput,
           locations: mergedLocations,
+          rawOutput: mergedOutput,
         });
         if (isDeepBotMcpTool(mergedName, mergedInput)) {
           // BridgeMcpServer directly reports exact DeepBot MCP tool start/finish states.
@@ -1247,8 +1261,11 @@ export class AgyAcpSession {
         this.activeCallbacks?.onToolUpdate({
           id: callId,
           name: normalizeToolDisplayName(mergedName, mergedInput),
+          rawName: mergedName,
           state,
           rawArgs: mergedInput,
+          locations: mergedLocations,
+          rawOutput: mergedOutput,
         });
       }
       return;
@@ -1294,6 +1311,8 @@ type FrontSessionSlot = {
     hasToolCalls: boolean;
     aborted: boolean;
     settled: Promise<void>;
+    producedPaths: Set<string>;
+    outputTexts: string[];
   };
   idleTimer?: ReturnType<typeof setTimeout>;
 };
@@ -1566,6 +1585,20 @@ export class AgyRuntime {
     return Boolean(this.frontSlots.get(threadId)?.activeTurn) || (this.pendingFrontCounts.get(threadId) ?? 0) > 0;
   }
 
+  activeFrontTurnEvidence(threadId: string): {
+    producedPaths: string[];
+    outputTexts: string[];
+    calls: readonly BridgeCallRecord[];
+  } {
+    const slot = this.frontSlots.get(threadId);
+    if (!slot?.activeTurn) return { producedPaths: [], outputTexts: [], calls: [] };
+    return {
+      producedPaths: [...slot.activeTurn.producedPaths],
+      outputTexts: [...slot.activeTurn.outputTexts],
+      calls: slot.bridge.peekCalls(),
+    };
+  }
+
   /** Pre-warm a Bot's foreground `agy acp` session in `<bot.workspace>` without running a prompt. */
   warmFront(input: {
     botId: string;
@@ -1760,6 +1793,8 @@ export class AgyRuntime {
         hasToolCalls: false,
         aborted: false,
         settled,
+        producedPaths: new Set<string>(),
+        outputTexts: [] as string[],
       };
       this.activeRequestIds.set(input.conversationId, input.requestId);
 
@@ -1937,6 +1972,16 @@ export class AgyRuntime {
                 publishLive("thinking");
               },
               onToolUpdate: step => {
+                if (step.state === "done") {
+                  const extracted = extractProducedPathsFromToolCall({
+                    name: step.rawName ?? step.name,
+                    rawInput: step.rawArgs,
+                    locations: step.locations,
+                    output: step.rawOutput,
+                  });
+                  for (const p of extracted.paths) turn.producedPaths.add(p);
+                  turn.outputTexts.push(...extracted.outputTexts);
+                }
                 if (terminatedByTool || isSilentControlTool(step.name)) return;
                 if (step.state === "running") receiptDelivered = false;
                 upsertStep(step.id, step.name, step.state);
@@ -2022,6 +2067,8 @@ export class AgyRuntime {
               userMessageIds: input.userMessageIds,
               finalText: terminatedByTool ? "" : finalSegmentText.trim(),
               calls,
+              producedPaths: [...turn.producedPaths],
+              outputTexts: [...turn.outputTexts],
               aborted: turn.aborted,
             });
             break;

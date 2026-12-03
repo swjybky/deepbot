@@ -60,6 +60,7 @@ import {
   type ChatActivity,
   type DispatchCapabilities,
   type HostMessage,
+  type HostedMessageImage,
   type Memory,
   type Message,
   type RemoteAnswers,
@@ -77,7 +78,13 @@ import { decodeHostMessage } from "../wire.ts";
 import { DEFAULT_BOT_MAX_CONCURRENT, DEFAULT_FOREGROUND_MAX_TURNS, defaultExecutor, isForegroundMaxTurns } from "../defaults.ts";
 import { allowedUrl, within } from "../policy/gate.ts";
 import { DEFAULT_BOT_APPROVAL_POLICY, normalizeBotApprovalPolicy, type ActiveApprovalContext } from "../policy/approval-policy.ts";
-import { messageLinkPath, openPreviewSource } from "./preview-source.ts";
+import { extractMarkdownImageTargets, messageLinkPath, openPreviewSource } from "./preview-source.ts";
+import {
+  extractImagePathsFromText,
+  extractProducedPathsFromToolCall,
+  extractTurnEvidenceFromPiEntries,
+  snapshotOutboundMarkdownImages,
+} from "./outbound-images.ts";
 import { checkArtifactFile, hashArtifactFile, openArtifactFile, openLocalMessageFile, previewArtifactFile, type ArtifactFileContext, type SystemFileAction } from "./artifact-files.ts";
 import {
   LedgerDoc,
@@ -1719,6 +1726,157 @@ export class DeepBotApp {
   /** Folders a Bot may read and work in: its workspace and folders, the shared folder, the connected folders. */
   rootsOf(bot: Readonly<Bot>, l: Readonly<Ledger>) {
     return [bot.workspace, this.sharedFolder(), ...bot.folders, ...l.data.settings.connectedFolders];
+  }
+  async prepareOutboundHostedImages(input: {
+    botId: string;
+    text: string;
+    workId?: string;
+    guestTriggered?: boolean;
+    userMessageIds?: readonly string[];
+    conversationId?: string;
+    piEntries?: readonly EntryRecord[];
+    bridgeCalls?: readonly BridgeCallRecord[];
+    extraProducedPaths?: readonly string[];
+    extraOutputTexts?: readonly string[];
+  }): Promise<Record<string, HostedMessageImage> | undefined> {
+    if (extractMarkdownImageTargets(input.text).length === 0) return undefined;
+    const l = await this.ledgerSnapshot();
+    const bot = l.data.bots.find((b) => b.id === input.botId);
+    if (!bot) return undefined;
+    const work = input.workId ? l.data.works.find((w) => w.id === input.workId && w.ownerBotId === bot.id) : undefined;
+
+    let guestTriggered = Boolean(
+      input.guestTriggered || work?.guestTouched || (work?.requestedBy && work.requestedBy !== "me"),
+    );
+    if (!guestTriggered) {
+      const sourceIds = new Set<string>([
+        ...(input.userMessageIds ?? []),
+        ...(l.activeSources?.[bot.threadId] ?? []),
+      ]);
+      for (const id of sourceIds) {
+        const msg =
+          l.data.messages.find((m) => m.id === id && m.threadId === bot.threadId) ??
+          (await this.findMessage(id, bot.threadId));
+        if (msg?.author.kind === "person" && msg.author.id !== "me") {
+          guestTriggered = true;
+          break;
+        }
+      }
+    }
+
+    const roots = [
+      ...(work ? [work.cwd] : []),
+      ...this.rootsOf(bot, l),
+    ];
+    const cwd = work?.cwd ?? bot.workspace;
+    const producedPaths = new Set<string>();
+    const outputTexts: string[] = [];
+
+    if (!guestTriggered) {
+      const collectReport = (report: Report) => {
+        extractImagePathsFromText(report.text, producedPaths);
+        outputTexts.push(report.text);
+        for (const ev of report.evidence ?? []) {
+          if (ev.path) producedPaths.add(ev.path);
+        }
+      };
+      for (const p of input.extraProducedPaths ?? []) producedPaths.add(p);
+      for (const t of input.extraOutputTexts ?? []) outputTexts.push(t);
+      const referencedWorkIds = new Set<string>(work ? [work.id] : []);
+
+      let piEntries = input.piEntries;
+      if (!piEntries) {
+        const rawCid =
+          input.conversationId ??
+          l.data.threads.find((t) => t.id === bot.threadId)?.conversationId;
+        const cidNum = rawCid ? Number(rawCid) : Number.NaN;
+        if (Number.isInteger(cidNum) && cidNum > 0) {
+          const conv = await this.harness.conversation(cidNum as ConversationId, ctx).catch(() => undefined);
+          if (conv) {
+            const recent = await conv.entries({ order: "descending" }, 64, undefined, ctx).catch(() => undefined);
+            if (recent?.items.length) piEntries = [...recent.items].reverse();
+          }
+        }
+      }
+      if (piEntries?.length) {
+        const piEvidence = extractTurnEvidenceFromPiEntries(piEntries);
+        for (const p of piEvidence.producedPaths) producedPaths.add(p);
+        outputTexts.push(...piEvidence.outputTexts);
+        for (const wid of piEvidence.referencedWorkIds) referencedWorkIds.add(wid);
+      }
+
+      const agyEvidence = this.agyRuntime.activeFrontTurnEvidence(bot.threadId);
+      for (const p of agyEvidence.producedPaths) producedPaths.add(p);
+      outputTexts.push(...agyEvidence.outputTexts);
+      const calls = [...(input.bridgeCalls ?? []), ...agyEvidence.calls];
+      for (const call of calls) {
+        if (call.isError) continue;
+        if (
+          (call.name === "work_detail" || call.name === "work_log" || call.name === "work_review") &&
+          typeof call.args.workId === "string"
+        ) {
+          referencedWorkIds.add(call.args.workId);
+        }
+        const extracted = extractProducedPathsFromToolCall({
+          name: call.name,
+          rawInput: call.args,
+          output: call.outputText,
+          isError: call.isError,
+        });
+        for (const p of extracted.paths) producedPaths.add(p);
+        outputTexts.push(...extracted.outputTexts);
+      }
+
+      for (const refWorkId of referencedWorkIds) {
+        const refWork = l.data.works.find((w) => w.id === refWorkId && w.ownerBotId === bot.id);
+        if (!refWork || refWork.guestTouched || (refWork.requestedBy && refWork.requestedBy !== "me")) continue;
+        if (!roots.includes(refWork.cwd)) roots.push(refWork.cwd);
+        for (const art of l.data.artifacts) {
+          if (art.workId === refWork.id && art.path) producedPaths.add(art.path);
+        }
+        const assignmentIds = new Set(
+          l.data.assignments.filter((a) => a.workId === refWork.id).map((a) => a.id),
+        );
+        if (refWork.assignmentId) assignmentIds.add(refWork.assignmentId);
+        for (const report of l.reports) {
+          if (assignmentIds.has(report.assignmentId)) collectReport(report);
+        }
+        if (this.board && refWork.assignmentId) {
+          const ready = await this.root
+            .commit(async (tx) => {
+              const report = await this.board!.ready(tx, refWork.assignmentId!);
+              return report && copy(report);
+            }, ctx)
+            .catch(() => undefined);
+          if (ready) collectReport(ready);
+        }
+        if (l.data.assignments.some((a) => a.workId === refWork.id && a.assignee === "self")) {
+          const logs = (await this.executionLog(refWork.id).catch(() => ({ items: [] }))).items;
+          for (const entry of logs) {
+            const isErr = isRecord(entry.details) && entry.details.isError === true;
+            const extracted = extractProducedPathsFromToolCall({
+              name: entry.tool,
+              ...(entry.kind === "call" ? { rawInput: entry.details } : { output: entry.details }),
+              isError: isErr,
+            });
+            for (const p of extracted.paths) producedPaths.add(p);
+            outputTexts.push(...extracted.outputTexts);
+          }
+        }
+      }
+    }
+
+    return snapshotOutboundMarkdownImages({
+      dataDir: this.options.dataDir,
+      images: this.imageProcessor,
+      text: input.text,
+      cwd,
+      roots,
+      allowRoots: l.data.settings.permissions.files,
+      guestTriggered,
+      turnProducedPaths: [...producedPaths],
+      turnOutputTexts: outputTexts,
+    });
   }
   /** A folder the Bot already may use, as a real path; work runs only in such folders. */
   async allowedFolder(bot: Bot, l: Ledger, folder: string) {
@@ -3437,6 +3595,15 @@ export class DeepBotApp {
       const m = await loadMessage(id);
       if (m?.replyTo) await loadMessage(m.replyTo);
     }
+    const preAttention = preSnapshot.data.attentions.find((item) => item.id === args.attentionId);
+    const replyHostedImages = args.reply?.trim()
+      ? await this.prepareOutboundHostedImages({
+          botId,
+          text: args.reply.trim(),
+          ...(preAttention?.workId ? { workId: preAttention.workId } : {}),
+          userMessageIds: uniqueSourceIds,
+        })
+      : undefined;
     return this.mutateState(async (l, tx) => {
       const bot = l.data.bots.find(b => b.id === botId);
       if (!bot) throw new Error("Bot 不存在");
@@ -3616,6 +3783,7 @@ export class DeepBotApp {
           requestId: receiptId,
           attentionReplyTo: a.id,
           ...(work ? { workId: work.id, workTitle: work.title } : a.workId ? { workId: a.workId } : {}),
+          ...(replyHostedImages ? { hostedImages: replyHostedImages } : {}),
         });
         l.requests[receiptId] = "done";
       }
@@ -3630,7 +3798,11 @@ export class DeepBotApp {
       };
     });
   }
-  openAttention(l: Ledger, input: Omit<Attention, "state" | "createdAt" | "requestedBy" | "requestedByName" | "viewerMayAnswer">) {
+  openAttention(
+    l: Ledger,
+    input: Omit<Attention, "state" | "createdAt" | "requestedBy" | "requestedByName" | "viewerMayAnswer">,
+    hostedImages?: Record<string, HostedMessageImage>,
+  ) {
     const old = l.data.attentions.find((a) => a.id === input.id);
     if (old) return old;
     const work = input.workId ? l.data.works.find(w => w.id === input.workId && w.threadId === input.threadId) : undefined;
@@ -3653,6 +3825,7 @@ export class DeepBotApp {
       text: a.question,
       requestId: `ask:${a.id}`,
       attentionId: a.id,
+      ...(hostedImages ? { hostedImages } : {}),
       ...(a.workId ? { workId: a.workId } : {}),
     });
     return a;
@@ -3900,6 +4073,14 @@ export class DeepBotApp {
         if (hit) archivedSourceMap.set(hit.id, hit);
       }
     }
+    const ackHostedImages = input.reply?.trim()
+      ? await this.prepareOutboundHostedImages({
+          botId,
+          text: input.reply.trim(),
+          ...(input.parentWorkId ? { workId: input.parentWorkId } : {}),
+          userMessageIds: requestedSources,
+        })
+      : undefined;
     return this.mutateState(async (l, tx) => {
       const id = `work:${key}`;
       const old = l.data.works.find((w) => w.id === id);
@@ -4005,6 +4186,7 @@ export class DeepBotApp {
         text: input.reply?.trim() || `已发起事项「${w.title}」，完成后告诉你`,
         workId: w.id,
         requestId: `work-ack:${w.id}`,
+        ...(ackHostedImages ? { hostedImages: ackHostedImages } : {}),
       });
       clearThreadActivity(l, bot.threadId);
       if (route.askFirst)
@@ -4698,6 +4880,12 @@ export class DeepBotApp {
     }
     const expectedAssignment = w.assignmentId,
       expectedRevision = w.revision;
+    const deliveryText = accepted ? text.trim() : `${w.title} 在两次返工后仍未通过验收：${text}`;
+    const deliveryHostedImages = await this.prepareOutboundHostedImages({
+      botId: w.ownerBotId,
+      text: deliveryText,
+      workId: w.id,
+    });
     const delivered = await this.mutateState((l) => {
       const w = l.data.works.find((w) => w.id === workId)!;
       if (
@@ -4727,6 +4915,7 @@ export class DeepBotApp {
           workId: w.id,
           workTitle: w.title,
           requestId: `delivery:${key}`,
+          ...(deliveryHostedImages ? { hostedImages: deliveryHostedImages } : {}),
         });
       } else {
         w.reviewAttempts++;
@@ -4744,6 +4933,7 @@ export class DeepBotApp {
             text: `${w.title} 在两次返工后仍未通过验收：${text}`,
             workId: w.id,
             requestId: `review-failed:${key}`,
+            ...(deliveryHostedImages ? { hostedImages: deliveryHostedImages } : {}),
           });
         } else {
           w.phase = "running";
@@ -4782,6 +4972,10 @@ export class DeepBotApp {
     if (!trimmed) throw new Error("消息内容不能为空");
     if (trimmed.length > 100_000) throw new Error("消息内容过长");
     const requestId = `bot-msg:${params.taskId}`;
+    const hostedImages = await this.prepareOutboundHostedImages({
+      botId: params.senderBotId,
+      text: trimmed,
+    });
     let delivered = false;
     const receipt = await this.mutateState((l) => {
       const existing = l.data.messages.find((m) => m.requestId === requestId);
@@ -4839,6 +5033,7 @@ export class DeepBotApp {
         kind: "text",
         text: trimmed,
         requestId,
+        ...(hostedImages ? { hostedImages } : {}),
         collaboration: {
           fromBotId: sender.id,
           fromBotName: sender.name,
@@ -5535,6 +5730,28 @@ export class DeepBotApp {
         !sameTools(l.data.chatTools?.[t.id], tools) ||
         Boolean(error && l.data.errors[t.id] !== error);
       if (!needsMutate) continue;
+      const preparedEntryIds = new Set<string>();
+      const preHostedByEntry = new Map<string, Record<string, HostedMessageImage>>();
+      if (botPre && hasNewEntries) {
+        const mergedEntries = new Map<number, EntryRecord>();
+        for (const item of runItemsPre) mergedEntries.set(Number(item.id), item);
+        for (const item of page.items) mergedEntries.set(Number(item.id), item);
+        const orderedEntries = [...mergedEntries.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item);
+        for (const entry of page.items) {
+          if (Number(entry.id) <= Number(lastProjected ?? 0)) continue;
+          const entryKey = String(entry.id);
+          preparedEntryIds.add(entryKey);
+          const text = finalChatText(entry);
+          if (!text || extractMarkdownImageTargets(text).length === 0) continue;
+          const hosted = await this.prepareOutboundHostedImages({
+            botId: botPre.id,
+            text,
+            conversationId: t.conversationId,
+            piEntries: orderedEntries.filter((item) => Number(item.id) <= Number(entry.id)),
+          });
+          if (hosted) preHostedByEntry.set(entryKey, hosted);
+        }
+      }
       // Read the run and its entries in the same transaction as the chat projection.
       let projDeltaCandidateSeq: number | undefined;
       let projCommit:
@@ -5568,12 +5785,24 @@ export class DeepBotApp {
             l.projectedEntries[t.id] = String(entry.id);
             const text = finalChatText(entry);
             if (text) {
+              const entryKey = String(entry.id);
+              const hostedImages = preparedEntryIds.has(entryKey)
+                ? preHostedByEntry.get(entryKey)
+                : extractMarkdownImageTargets(text).length > 0
+                  ? await this.prepareOutboundHostedImages({
+                      botId: bot.id,
+                      text,
+                      conversationId: t.conversationId,
+                      piEntries: page.items.filter((item) => Number(item.id) <= Number(entry.id)),
+                    })
+                  : undefined;
               const added = addMessage(l, {
                 threadId: t.id,
                 author: { kind: "bot", id: bot.id },
                 kind: "text",
                 text,
                 requestId: `assistant:${cid}:${entry.id}`,
+                ...(hostedImages ? { hostedImages } : {}),
               });
               addedMessages.push(copy(added));
               touched = true;
@@ -5798,7 +6027,7 @@ export class DeepBotApp {
         this.readThreadHistory(threadId, beforeMessageId, limit),
       readLocalPeerHistory: (threadId, beforeMessageId, limit, authorize, guest) =>
         this.readPeerThreadHistory(threadId, beforeMessageId, limit, authorize, guest),
-      openPreview: (ref, active, options) => openPreviewSource({ ref, active, local: options?.local === true && !options.guest, hostId: this.multihost.hostId, dataDir: this.options.dataDir, images: this.imageProcessor,
+      openPreview: (ref, active, options) => openPreviewSource({ ref, active, local: options?.local === true && !options.guest, guest: Boolean(options?.guest), hostId: this.multihost.hostId, dataDir: this.options.dataDir, images: this.imageProcessor,
         ledger: () => this.ledgerSnapshot(), message: async (id, thread) => {
           const message = await this.findMessage(id, thread);
           if (message && options?.guest && !guestCanReadAttachment(options.guest, message, (await this.ledgerSnapshot()).data.attentions)) return undefined;
@@ -6997,6 +7226,26 @@ export class DeepBotApp {
           }
         }
 
+        const alreadySaidSame =
+          !outcome.aborted &&
+          Boolean(outcome.finalText) &&
+          outcome.calls.some(
+            c => !c.isError && c.name === "say" && String(c.args.text ?? "").trim() === outcome.finalText,
+          );
+        const replyBody = !outcome.aborted
+          ? (!alreadySaidSame && outcome.finalText ? outcome.finalText : fallbackReceiptText)
+          : undefined;
+        const replyHostedImages = replyBody
+          ? await this.prepareOutboundHostedImages({
+              botId: outcome.botId,
+              text: replyBody,
+              userMessageIds: outcome.userMessageIds,
+              bridgeCalls: outcome.calls,
+              ...(outcome.producedPaths ? { extraProducedPaths: outcome.producedPaths } : {}),
+              ...(outcome.outputTexts ? { extraOutputTexts: outcome.outputTexts } : {}),
+            })
+          : undefined;
+
         let deltaCandidateSeq: number | undefined;
         let commit:
           | {
@@ -7014,12 +7263,6 @@ export class DeepBotApp {
             let touched = false;
 
             if (!outcome.aborted) {
-              const alreadySaidSame =
-                Boolean(outcome.finalText) &&
-                outcome.calls.some(
-                  c => !c.isError && c.name === "say" && String(c.args.text ?? "").trim() === outcome.finalText,
-                );
-              const replyBody = !alreadySaidSame && outcome.finalText ? outcome.finalText : fallbackReceiptText;
               if (replyBody) {
                 const reqKey = `agy-turn:${outcome.requestId}`;
                 if (!l.requests[reqKey]) {
@@ -7029,6 +7272,7 @@ export class DeepBotApp {
                     kind: "text",
                     text: replyBody,
                     requestId: reqKey,
+                    ...(replyHostedImages ? { hostedImages: replyHostedImages } : {}),
                   });
                   l.requests[reqKey] = "done";
                   addedMessages.push(copy(msg));

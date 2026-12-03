@@ -320,6 +320,14 @@ export const CHAT_HISTORY_PAGE_SIZE = 40;
 export const CHAT_HISTORY_MAX_PAGE_SIZE = 100;
 export type ChatImageUpload = { name: string; data: string };
 export type ChatImage = { id: string; name: string; mimeType: string };
+export type HostedMessageImageSource = "roots" | "turn";
+/** Content-addressed snapshot of an outbound Markdown image, independent of the original host path. */
+export type HostedMessageImage = {
+  id: string;
+  name: string;
+  mimeType: "image/png" | "image/jpeg" | "image/webp";
+  source: HostedMessageImageSource;
+};
 export type ChatFileUpload = { name: string; data: string };
 /** Opaque file identity and display metadata, independent of the Bot's current host. */
 export type ChatFile = { id: string; name: string; size: number };
@@ -352,6 +360,8 @@ export type Message = {
   shareGrantId?: string;
   reactions?: string[];
   images?: ChatImage[];
+  /** Snapshots of controlled outbound Markdown images keyed by `previewImageKey(href)`. */
+  hostedImages?: Record<string, HostedMessageImage>;
   files?: ChatFile[];
   /** Provenance when this message was sent by another Bot through team/supervisor collaboration. */
   collaboration?: BotCollaborationMeta;

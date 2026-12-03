@@ -143,9 +143,22 @@ export async function finishTurnReceipt(app: DeepBotApp, run: RunSummary, api: H
   const text = [...summaries, ...errors].join("\n") ||
     (lastLookup ? `${lastLookup}没有生成可向你确认的结果。` : "这次请求没有生成可向你确认的结果。");
   const requestId = `turn-receipt:${api.conversationId}:${run.answer}`;
+  const hostedImages = await app.prepareOutboundHostedImages({
+    botId: bot.id,
+    text,
+    userMessageIds: userMessages,
+    conversationId: String(api.conversationId),
+  });
   await app.mutateState(l => {
     if (l.requests[requestId]) return;
-    addMessage(l, { threadId: bot.threadId, author: { kind: "bot", id: bot.id }, kind: "text", text, requestId });
+    addMessage(l, {
+      threadId: bot.threadId,
+      author: { kind: "bot", id: bot.id },
+      kind: "text",
+      text,
+      requestId,
+      ...(hostedImages ? { hostedImages } : {}),
+    });
     l.requests[requestId] = "done";
   });
 }

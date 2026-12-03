@@ -6,10 +6,10 @@ import { marked, type Token } from "marked";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { allowedPath, normalizeToolPathInput } from "../policy/gate.ts";
 import { linkPath, parseMarkdownImageTarget, PREVIEW_CHUNK, PREVIEW_LIMIT, SystemPreviewRequired, type PreviewMeta, type PreviewParentSource, type PreviewRef } from "../preview.ts";
-import type { Bot, Message } from "../protocol.ts";
+import type { Bot, HostedMessageImage, Message } from "../protocol.ts";
 import type { Ledger } from "../work/ledger.ts";
 import { checkLocalReadablePath, imageMime, openCheckedFile, openLocalReadableFile, readPrefix, type ArtifactFileContext } from "./artifact-files.ts";
-import { chatImagePath, imageHeader } from "./chat-images.ts";
+import { chatImagePath, imageHeader, storedChatImageId } from "./chat-images.ts";
 import { checkPreviewMp4 } from "./preview-mp4.ts";
 import { isPreviewWebm } from "./preview-webm.ts";
 
@@ -34,30 +34,42 @@ export function messageLinkPath(text: string, key: string) {
   if (!path) throw new Error("找不到该回复中的文件链接");
   return path;
 }
-export function markdownImagePath(text: string, key: string, notFound = "找不到该文档中的图片引用") {
-  let path = "";
+export function extractMarkdownImageTargets(text: string): Array<{ key: string; path: string }> {
+  const targets: Array<{ key: string; path: string }> = [];
+  if (!text || text.length > 1024 * 1024 || !text.includes("![")) return targets;
+  const seen = new Set<string>();
   function images(tokens: Token[], depth: number) {
     if (depth > 48) return;
     for (const t of tokens) {
       if (t.type === "image") {
         const parsed = parseMarkdownImageTarget(t.href);
-        if (parsed.kind === "file" && digest(parsed.path) === key) path = parsed.path;
+        if (parsed.kind === "file") {
+          const key = digest(parsed.path);
+          if (!seen.has(key)) {
+            seen.add(key);
+            targets.push({ key, path: parsed.path });
+          }
+        }
       } else if (t.type === "table") {
         for (const cell of [...t.header, ...t.rows.flat()]) images(cell.tokens, depth + 1);
       } else if (t.type === "list") images(t.items, depth + 1);
       else if (["heading","paragraph","blockquote","list_item","text","strong","em","del","link"].includes(t.type) && "tokens" in t && t.tokens) images(t.tokens, depth + 1);
-      if (path) return;
     }
   }
-  if (/^[0-9a-f]{64}$/.test(key) && text.length <= 1024 * 1024) images(marked.lexer(text), 0);
-  if (!path) throw new Error(notFound);
-  return path;
+  images(marked.lexer(text), 0);
+  return targets;
+}
+export function markdownImagePath(text: string, key: string, notFound = "找不到该文档中的图片引用") {
+  const match = /^[0-9a-f]{64}$/.test(key) ? extractMarkdownImageTargets(text).find(t => t.key === key) : undefined;
+  if (!match) throw new Error(notFound);
+  return match.path;
 }
 export type PreviewReader = { meta: PreviewMeta; read(offset: number, length: number): Promise<Buffer>;
   check(): Promise<void>; close(): Promise<void>; expected?: string; oneShot?: boolean };
 type Inputs = {
   ref: PreviewRef; hostId: string; dataDir: string; images: ImageProcessor;
   local?: boolean | undefined;
+  guest?: boolean | undefined;
   active(): boolean; ledger(): Promise<Readonly<Ledger>>; message(id: string, thread: string): Promise<Message | undefined>;
   roots(bot: Bot, l: Readonly<Ledger>): string[]; assertOwner(bot: Bot): void;
 };
@@ -167,6 +179,7 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
   }
   const first = await owner();
   let name: string, input: string, expected: string | undefined, replyText: string | undefined;
+  let hostedImage: HostedMessageImage | undefined;
   let imageOnly = false, oneShot = false;
   let parentDoc: { markdown: string; baseDir: string; checkParent(): Promise<void> } | undefined;
   if (source.kind === "artifact") {
@@ -205,6 +218,12 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
       name = basename(input);
       imageOnly = true;
       oneShot = true;
+      const candidate = m.hostedImages?.[source.imageKey];
+      const candidateId = candidate ? storedChatImageId(candidate.id) : undefined;
+      // Cross-account guests may only read hosted snapshots captured from policy-allowed roots.
+      if (candidate && candidateId && (!i.guest || candidate.source === "roots")) {
+        hostedImage = { ...candidate, id: candidateId };
+      }
     } else {
       if (m.author.kind !== "bot" || m.author.id !== ref.botId) throw new Error("不是该 Bot 的回复");
       replyText = m.text;
@@ -227,7 +246,8 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
       if (b.threadId !== first.b.threadId) throw changed();
       const m = l.data.messages.find(m => m.id === source.messageId && m.threadId === b.threadId) ?? await i.message(source.messageId, b.threadId);
       if (!m || m.threadId !== b.threadId || (source.kind === "chatImage" ? !m.images?.some(img => img.id === source.imageId) :
-        m.author.kind !== "bot" || m.author.id !== ref.botId || m.text !== replyText)) throw changed();
+        m.author.kind !== "bot" || m.author.id !== ref.botId || m.text !== replyText ||
+        (source.kind === "messageImage" && hostedImage && (m.hostedImages?.[source.imageKey]?.id !== hostedImage.id || (i.guest && m.hostedImages?.[source.imageKey]?.source !== "roots"))))) throw changed();
       if (source.kind === "messageImage" && m.workId) {
         const w = l.data.works.find(w => w.id === m.workId && w.ownerBotId === b.id);
         if (w) cwd = w.cwd;
@@ -235,10 +255,26 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
     }
     return { cwd, roots: i.roots(b, l), settings: l.data.settings };
   }
-  const trustedImage = source.kind === "chatImage";
+  let usingHostedSnapshot = source.kind === "chatImage";
   const localPath = (cwd: string) => resolve(cwd, normalizeToolPathInput(input));
   async function openSourceFile() {
-    if (trustedImage) return { file: await open(input, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK), path: input };
+    if (source.kind === "chatImage") {
+      return { file: await open(input, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK), path: input };
+    }
+    if (source.kind === "messageImage" && hostedImage) {
+      const snapshotPath = chatImagePath(i.dataDir, hostedImage.id);
+      try {
+        const file = await open(snapshotPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        usingHostedSnapshot = true;
+        expected = hostedImage.id;
+        if (hostedImage.name) name = hostedImage.name;
+        return { file, path: snapshotPath };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        // Fall back to the original path only when the hosted copy is missing on disk.
+        hostedImage = undefined;
+      }
+    }
     const ctx = await context();
     if (localChatPath) return openLocalReadableFile(localPath(ctx.cwd), localLink);
     return openCheckedFile(ctx, input);
@@ -250,8 +286,10 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
     const version = digest(versionOf(s));
     const check = async () => {
       const ctx = await context();
-      if (localChatPath) await checkLocalReadablePath(localPath(ctx.cwd), path);
-      else if (!trustedImage && await allowedPath(ctx, input, ctx.roots) !== path) throw changed();
+      if (!usingHostedSnapshot) {
+        if (localChatPath) await checkLocalReadablePath(localPath(ctx.cwd), path);
+        else if (await allowedPath(ctx, input, ctx.roots) !== path) throw changed();
+      }
       if (versionOf(await stat(path)) !== versionOf(s) || versionOf(await file.stat()) !== versionOf(s)) throw changed();
     };
     const head = await readPrefix(file, 16), mime = imageMime(head);
@@ -272,7 +310,7 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
       data = Buffer.from(image.data, "base64"); meta.kind = "image"; meta.mime = image.mimeType;
     } else if (imageOnly) {
       throw new Error("目标不是支持的图片格式");
-    } else if (!trustedImage && (mp4 || (ref.videoProfile === "linux" && await isPreviewWebm(file, head)))) {
+    } else if (!usingHostedSnapshot && (mp4 || (ref.videoProfile === "linux" && await isPreviewWebm(file, head)))) {
       if (s.size > PREVIEW_LIMIT.video) throw new Error("视频超过 64 MiB");
       if (mp4) await checkPreviewMp4(file, s.size, ref.videoProfile);
       meta.kind = "video";
@@ -286,7 +324,7 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
         if (hash.digest("hex") !== expected) throw mismatch();
       }
     } else {
-      if (trustedImage || head.toString("latin1", 0, 5) === "%PDF-") throw unsupported("不支持此文件格式");
+      if (usingHostedSnapshot || head.toString("latin1", 0, 5) === "%PDF-") throw unsupported("不支持此文件格式");
       const bytes = await readPrefix(file, Math.min(s.size, PREVIEW_LIMIT.text));
       meta.truncated = bytes.length < s.size;
       let text: string;

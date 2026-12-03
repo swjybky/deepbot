@@ -25,7 +25,7 @@ import {
   type FrontStateSlice,
   type Ledger,
 } from "../work/ledger.ts";
-import type { Bot, RouteRule, Routine, Work } from "../protocol.ts";
+import type { Bot, HostedMessageImage, RouteRule, Routine, Work } from "../protocol.ts";
 import { defineSharedTool, type BridgeToolFactory } from "../runtime/bridge-mcp.ts";
 import { finishTurnReceipt, receiptOutput } from "./turn-receipt.ts";
 import { toolOutput as out } from "./tool-output.ts";
@@ -94,7 +94,13 @@ export function formatWorkReceipt(kind: WorkReceiptKind, reply: string | undefin
   return hasState ? custom : `${custom}\n（${status}）`;
 }
 
-function recordWorkReceipt(l: Ledger, work: Work, requestId: string, text: string) {
+function recordWorkReceipt(
+  l: Ledger,
+  work: Work,
+  requestId: string,
+  text: string,
+  hostedImages?: Record<string, HostedMessageImage>,
+) {
   if (l.requests[requestId] || l.data.messages.some((m) => m.requestId === requestId)) return;
   addMessage(l, {
     threadId: work.threadId,
@@ -104,6 +110,7 @@ function recordWorkReceipt(l: Ledger, work: Work, requestId: string, text: strin
     workId: work.id,
     workTitle: work.title,
     requestId,
+    ...(hostedImages ? { hostedImages } : {}),
   });
   clearThreadActivity(l, work.threadId);
   l.requests[requestId] = "done";
@@ -115,12 +122,20 @@ async function workSendResult(
   args: { workId: string; text: string; reply?: string },
   api: { conversationId: string | number; taskId: string | number },
 ) {
-  await ownWork(app, api, args.workId);
+  const preWork = await ownWork(app, api, args.workId);
   const text = args.text.trim();
   if (!text) throw new Error("补充或重开目标不能为空");
   const { reportId, userTriggered } = await runTrigger(app, api);
   const ackRequestId = `work-send-ack:${api.taskId}`;
   const acked = userTriggered || Boolean(args.reply?.trim());
+  const replyHostedImages = acked && args.reply?.trim()
+    ? await app.prepareOutboundHostedImages({
+        botId: preWork.ownerBotId,
+        text: args.reply.trim(),
+        workId: preWork.id,
+        conversationId: String(api.conversationId),
+      })
+    : undefined;
   return app.mutateState(async (l, tx) => {
     const w = l.data.works.find((w) => w.id === args.workId)!;
     const activeSources = l.activeSources?.[w.threadId] ?? [];
@@ -149,7 +164,7 @@ async function workSendResult(
       }
       if (acked) {
         const status = `已带着新要求重新打开，排队交给 ${assigneeName} 继续处理，完成后告诉你`;
-        recordWorkReceipt(l, w, ackRequestId, formatWorkReceipt("reopen", args.reply, status));
+        recordWorkReceipt(l, w, ackRequestId, formatWorkReceipt("reopen", args.reply, status), replyHostedImages);
       }
       return receiptOutput(
         acked ? "事项已带新要求重新打开；已向用户发出带事项标题的回执，如无其他需要说明请调用 pass，不要重复发送"
@@ -202,7 +217,7 @@ async function workSendResult(
       touchWork(l, w.id);
     }
     if (acked) {
-      recordWorkReceipt(l, w, ackRequestId, formatWorkReceipt("append", args.reply, receiptStatus));
+      recordWorkReceipt(l, w, ackRequestId, formatWorkReceipt("append", args.reply, receiptStatus), replyHostedImages);
     }
     return receiptOutput(
       acked ? `${queued}；已向用户发出带事项标题的排队回执，如无其他需要说明请调用 pass，不要重复发送`
@@ -398,6 +413,12 @@ export function buildFrontToolSet(app: DeepBotApp) {
           const b = await bot(app, api);
           if (!args.text.trim()) throw new Error("回复内容不能为空");
           const work = args.workId ? await ownWork(app, api, args.workId) : undefined;
+          const hostedImages = await app.prepareOutboundHostedImages({
+            botId: b.id,
+            text: args.text,
+            ...(work ? { workId: work.id } : {}),
+            conversationId: String(api.conversationId),
+          });
           await app.mutateState((l) => {
             addMessage(l, {
               threadId: b.threadId,
@@ -406,6 +427,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
               text: args.text,
               requestId: `say:${api.taskId}`,
               ...(work ? { workId: work.id, workTitle: work.title } : {}),
+              ...(hostedImages ? { hostedImages } : {}),
             });
             clearThreadActivity(l, b.threadId);
           });
@@ -569,9 +591,17 @@ export function buildFrontToolSet(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           await ownerManagementBot(app, api);
-          await ownWork(app, api, args.workId);
+          const preWork = await ownWork(app, api, args.workId);
           const { reportId, userTriggered } = await runTrigger(app, api);
           const ackRequestId = `work-cancel-ack:${api.taskId}`;
+          const replyHostedImages = args.reply?.trim()
+            ? await app.prepareOutboundHostedImages({
+                botId: preWork.ownerBotId,
+                text: args.reply.trim(),
+                workId: preWork.id,
+                conversationId: String(api.conversationId),
+              })
+            : undefined;
           const result = await app.mutateState(async (l, tx) => {
             const current = l.data.works.find((w) => w.id === args.workId)!;
             await requireCurrentReport(app, tx, l, current, reportId);
@@ -588,6 +618,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
                 ackRequestId,
                 wasOpen || alreadyAcked ? formatWorkReceipt("cancel", args.reply, current.progress)
                   : `事项此前已结束，当前状态：${current.progress}`,
+                replyHostedImages,
               );
             }
             return { progress: current.progress, wasOpen, alreadyAcked, acked };
@@ -629,6 +660,14 @@ export function buildFrontToolSet(app: DeepBotApp) {
           const w = await ownWork(app, api, args.workId);
           const { reportId, userTriggered } = await runTrigger(app, api);
           const acked = userTriggered || Boolean(args.reply?.trim());
+          const replyHostedImages = acked && args.reply?.trim()
+            ? await app.prepareOutboundHostedImages({
+                botId: w.ownerBotId,
+                text: args.reply.trim(),
+                workId: w.id,
+                conversationId: String(api.conversationId),
+              })
+            : undefined;
           const progress = await app.mutateState(async (l, tx) => {
             const current = l.data.works.find((item) => item.id === w.id)!;
             await requireCurrentReport(app, tx, l, current, reportId);
@@ -639,6 +678,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
                 current,
                 `work-reassign-ack:${api.taskId}`,
                 formatWorkReceipt("reassign", args.reply, current.progress),
+                replyHostedImages,
               );
             }
             return current.progress;
@@ -694,6 +734,12 @@ export function buildFrontToolSet(app: DeepBotApp) {
           const b = await bot(app, api);
           if (!args.question.trim()) throw new Error("提问内容不能为空");
           if (args.workId) await ownWork(app, api, args.workId);
+          const hostedImages = await app.prepareOutboundHostedImages({
+            botId: b.id,
+            text: args.question,
+            ...(args.workId ? { workId: args.workId } : {}),
+            conversationId: String(api.conversationId),
+          });
           await app.mutateState((l) => {
             const w = l.data.works.find((w) => w.id === args.workId);
             app.openAttention(l, {
@@ -709,7 +755,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
                     ...(w.assignmentId ? { assignmentId: w.assignmentId } : {}),
                   }
                 : {}),
-            });
+            }, hostedImages);
             clearThreadActivity(l, b.threadId);
           });
           return {

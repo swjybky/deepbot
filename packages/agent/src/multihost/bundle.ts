@@ -56,13 +56,23 @@ export function rewriteStructuredPaths(
   return input;
 }
 
+export function messageStoredImageIds(message: Pick<Message, "images" | "hostedImages">): string[] {
+  const ids: string[] = [];
+  for (const img of message.images ?? []) {
+    const parsed = storedChatImageId(img.id);
+    if (parsed) ids.push(parsed);
+  }
+  for (const img of Object.values(message.hostedImages ?? {})) {
+    const parsed = storedChatImageId(img.id);
+    if (parsed) ids.push(parsed);
+  }
+  return ids;
+}
+
 export function collectBotImageIds(messages: Message[]): Set<string> {
   const ids = new Set<string>();
   for (const m of messages) {
-    for (const img of m.images ?? []) {
-      const parsed = storedChatImageId(img.id);
-      if (parsed) ids.add(parsed);
-    }
+    for (const id of messageStoredImageIds(m)) ids.add(id);
   }
   return ids;
 }
@@ -122,10 +132,7 @@ export function archiveUnreferencedImages(params: {
   const survivingThreadIds = new Set(params.survivingBots.map((b) => b.threadId));
   for (const m of params.survivingMessages) {
     if (!survivingThreadIds.has(m.threadId)) continue;
-    for (const img of m.images ?? []) {
-      const parsed = storedChatImageId(img.id);
-      if (parsed) referencedElsewhere.add(parsed);
-    }
+    for (const id of messageStoredImageIds(m)) referencedElsewhere.add(id);
   }
   const moved: string[] = [];
   mkdirSync(params.archiveDir, { recursive: true, mode: 0o700 });

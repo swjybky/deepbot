@@ -1,6 +1,6 @@
 import type {
   AccountPersonId, AccountState, Action, AgentMessage, ApprovalAuditActor, ApprovalAuditOutcome, ApprovalAuditRecord, ApprovalExecutorMeta, ApprovalRiskAssessment, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotApprovalPolicy, BotCollaborationMeta, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
-  EventPayload, ExecutorSettings, FilePreview, HostInfo, HostMessage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
+  EventPayload, ExecutorSettings, FilePreview, HostInfo, HostMessage, HostedMessageImage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
   Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
 import {
@@ -189,6 +189,12 @@ const thread: Guard<Thread> = shape({
   id: string, kind: oneOf("dm"), members: arrayOf(shape({ kind: oneOf("person", "bot"), id: string })), conversationId: string,
 });
 const chatImage = shape({ id: string, name: string, mimeType: oneOf("image/png", "image/jpeg", "image/webp") });
+const hostedMessageImage: Guard<HostedMessageImage> = shape({
+  id: string,
+  name: string,
+  mimeType: oneOf("image/png", "image/jpeg", "image/webp"),
+  source: oneOf("roots", "turn"),
+});
 const chatFile = shape({ id: string, name: string, size: number });
 const personAuthor = shape({ kind: oneOf("person"), id: person }, { name: string });
 const otherAuthor = shape({ kind: oneOf("bot", "system"), id: string });
@@ -196,7 +202,7 @@ const messageAuthor: Guard<Message["author"]> = (v): v is Message["author"] => p
 const message: Guard<Message> = shape({
   id: string, threadId: string, author: messageAuthor,
   kind: oneOf("text", "ask", "result", "notice", "work"), text: string, createdAt: number, requestId: string,
-}, { replyTo: string, replyText: string, workId: string, workTitle: string, attentionId: string, attentionReplyTo: string, reactions: strings, images: arrayOf(chatImage), files: arrayOf(chatFile), collaboration: botCollaborationMeta });
+}, { replyTo: string, replyText: string, workId: string, workTitle: string, attentionId: string, attentionReplyTo: string, reactions: strings, images: arrayOf(chatImage), hostedImages: recordOf(hostedMessageImage), files: arrayOf(chatFile), collaboration: botCollaborationMeta });
 const work: Guard<Work> = shape({
   id: string, ownerBotId: string, threadId: string, title: string, goal: string, criteria: strings, scope: string,
   state: oneOf("open", "ended"), phase: oneOf("queued", "running", "waiting", "review", "done", "failed", "cancelled"),
