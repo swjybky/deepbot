@@ -21,7 +21,7 @@ import {
 } from "../src/multihost/crypto.ts";
 import { HostIdentityStore, resolveBootDecision, validateCoordinatorUrl } from "../src/multihost/identity.ts";
 import { MultiHostManager, type AppMultihostBridge } from "../src/multihost/manager.ts";
-import { emptyDirectory } from "../src/multihost/peer-directory.ts";
+import { emptyDirectory, peerId } from "../src/multihost/peer-directory.ts";
 import { RelayClient } from "../src/multihost/relay-client.ts";
 import { canonicalHistoryWindow, historyWindowDigest } from "../src/multihost/window-digest.ts";
 import type { ControlPacket } from "../src/multihost/types.ts";
@@ -913,4 +913,155 @@ test("an owner reply pushes the light directory once, and peers never lower a kn
     bots: [{ id: "peer-bot", threadId: "dm:peer-bot", name: "远端助手", shape: "flower", color: "#9EC5A7", migratable: true, ownerEpoch: 1 }],
   }, 1);
   assert.equal(manager["peerViews"].get("owner")!.bots[0]!.lastReplyAt, 950);
+});
+
+test("MultiHostManager syncs, caches, and orders remote directory previews even before prevLocalSnapshot exists", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "deepbot-dir-preview-"));
+  const ownerDataDir = join(root, "owner-data");
+  const ownerGuardDir = join(root, "owner-guard");
+  const viewerDataDir = join(root, "viewer-data");
+  const viewerGuardDir = join(root, "viewer-guard");
+  const { models } = createTestModels();
+  const openOpts = (dataDir: string, guardDir: string) => ({
+    dataDir, models, provider: "test", modelId: "test-model", tickMs: 60_000, debounceMs: 60_000,
+    hostGuardEnv: { DEEPBOT_HOST_GUARD_DIR: guardDir }, multihost: { env: { DEEPBOT_HOST_GUARD_DIR: guardDir } }, emit() {},
+  });
+  const ownerApp = await DeepBotApp.open(openOpts(ownerDataDir, ownerGuardDir));
+  const viewerApp = await DeepBotApp.open(openOpts(viewerDataDir, viewerGuardDir));
+  t.after(async () => {
+    await viewerApp.close().catch(() => {});
+    await ownerApp.close().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  await ownerApp.command({ type: "bot.upsert", requestId: randomUUID(), bot: { id: "chat-bot", name: "对话助手" } });
+  await ownerApp.command({ type: "bot.upsert", requestId: randomUUID(), bot: { id: "empty-bot", name: "空闲助手" } });
+  await ownerApp.mutate((l) => {
+    for (const id of ["chat-bot", "empty-bot"]) {
+      const bot = l.data.bots.find((b) => b.id === id);
+      if (bot) bot.ownerEpoch = 1;
+    }
+    l.data.messages.push(
+      { id: "m1", threadId: "dm:chat-bot", author: { kind: "person", id: "me" }, kind: "text", text: "早期消息", createdAt: 100, requestId: "req-1" },
+      { id: "m2", threadId: "dm:chat-bot", author: { kind: "bot", id: "chat-bot" }, kind: "text", text: "最新回复内容", createdAt: 200, requestId: "req-2" },
+    );
+    const chatBot = l.data.bots.find((b) => b.id === "chat-bot");
+    if (chatBot) chatBot.lastReplyAt = 200;
+    changed(l);
+  });
+  ownerApp["stopPump"]();
+  viewerApp["stopPump"]();
+
+  const ownerManager = ownerApp.multihost;
+  const viewerManager = viewerApp.multihost;
+  ownerManager["prevLocalSnapshot"] = undefined;
+  ownerManager["prevLocalSnapshotSeq"] = -1;
+  const ownerHostId = ownerManager.hostId;
+  const viewerHostId = viewerManager.hostId;
+  assert.equal(ownerManager["prevLocalSnapshot"], undefined);
+
+  const ownerSent: ControlPacket[] = [];
+  const viewerSent: ControlPacket[] = [];
+  class BridgeRelay extends RelayClient {
+    private readonly onSend: (host: string, packet: ControlPacket) => void;
+    constructor(
+      options: ConstructorParameters<typeof RelayClient>[0],
+      onSend: (host: string, packet: ControlPacket) => void,
+    ) {
+      super(options);
+      this.onSend = onSend;
+    }
+    override get controlConnected() { return true; }
+    override sendControlPacket(host: string, packet: ControlPacket) { this.onSend(host, packet); }
+  }
+  const ownerCreds = {
+    version: 1 as const, coordinatorUrl: "http://127.0.0.1", accountId: "acc-preview", email: "test@example.test",
+    hostId: ownerHostId, deviceId: ownerManager.identity.deviceId, deviceToken: "test-only", loggedInAt: 0,
+  };
+  const viewerCreds = {
+    version: 1 as const, coordinatorUrl: "http://127.0.0.1", accountId: "acc-preview", email: "test@example.test",
+    hostId: viewerHostId, deviceId: viewerManager.identity.deviceId, deviceToken: "test-only", loggedInAt: 0,
+  };
+  const devices = [
+    { hostId: ownerHostId, accountId: "acc-preview", deviceId: ownerManager.identity.deviceId, label: "所属电脑", platform: "linux",
+      signPubKey: "", boxPubKey: "", pubKeyFingerprint: "", online: true, lastSeenAt: 1, createdAt: 1 },
+    { hostId: viewerHostId, accountId: "acc-preview", deviceId: viewerManager.identity.deviceId, label: "查看电脑", platform: "linux",
+      signPubKey: "", boxPubKey: "", pubKeyFingerprint: "", online: true, lastSeenAt: 1, createdAt: 1 },
+  ];
+  const ownerRelay = new BridgeRelay({ identity: ownerManager.identity, callbacks: {}, credentials: ownerCreds }, (host, packet) => {
+    ownerSent.push(packet);
+    if (host === viewerHostId) queueMicrotask(() => void viewerManager["handleIncomingControlPacket"](ownerHostId, packet, 1));
+  });
+  const viewerRelay = new BridgeRelay({ identity: viewerManager.identity, callbacks: {}, credentials: viewerCreds }, (host, packet) => {
+    viewerSent.push(packet);
+    if (host === ownerHostId) queueMicrotask(() => void ownerManager["handleIncomingControlPacket"](viewerHostId, packet, 1));
+  });
+  t.after(() => {
+    viewerRelay.close();
+    ownerRelay.close();
+  });
+
+  ownerManager["credentials"] = ownerCreds;
+  ownerManager["directoryDevices"] = devices;
+  ownerManager["relay"] = ownerRelay;
+  viewerManager["credentials"] = viewerCreds;
+  viewerManager["directoryDevices"] = devices;
+  viewerManager["relay"] = viewerRelay;
+
+  await viewerManager.syncPeerSnapshot(ownerHostId);
+
+  const syncReq = viewerSent.find(
+    (p): p is Extract<ControlPacket, { kind: "snapshot.sync.req" | "directory.sync.req" }> => p.kind === "directory.sync.req",
+  );
+  assert.ok(syncReq);
+  assert.equal(syncReq.previews, true);
+
+  const dirPage = ownerSent.find((p): p is Extract<ControlPacket, { kind: "directory.page" }> => p.kind === "directory.page");
+  assert.ok(dirPage);
+  const ownerChatEntry = dirPage.bots.find((b) => b.id === "chat-bot");
+  const ownerEmptyEntry = dirPage.bots.find((b) => b.id === "empty-bot");
+  assert.ok(ownerChatEntry && ownerEmptyEntry);
+  assert.deepEqual(ownerChatEntry.preview, { text: "最新回复内容", time: 200 });
+  assert.equal(ownerEmptyEntry.preview, undefined);
+
+  const remoteChatId = peerId(ownerHostId, "chat-bot");
+  const remoteEmptyId = peerId(ownerHostId, "empty-bot");
+  const viewerLocal = (await viewerApp.ledgerSnapshot()).data;
+  const merged = viewerManager.mergeSnapshot(viewerLocal);
+  assert.deepEqual(merged.bots.find((b) => b.id === remoteChatId)?.preview, { text: "最新回复内容", time: 200 });
+  assert.equal(merged.bots.find((b) => b.id === remoteEmptyId)?.preview, undefined);
+
+  const reloaded = new HostIdentityStore(viewerDataDir, { DEEPBOT_HOST_GUARD_DIR: viewerGuardDir })
+    .loadAllRemotePeerCaches()
+    .find((v) => v.hostId === ownerHostId);
+  assert.deepEqual(reloaded?.bots.find((b) => b.id === remoteChatId)?.preview, { text: "最新回复内容", time: 200 });
+  assert.equal(reloaded?.bots.find((b) => b.id === remoteEmptyId)?.preview, undefined);
+
+  await viewerManager["handleIncomingControlPacket"](ownerHostId, {
+    kind: "directory.page",
+    requestId: "stale-preview",
+    seq: 1,
+    label: dirPage.label,
+    bots: [
+      { ...ownerChatEntry, preview: { text: "乱序旧消息", time: 150 } },
+      ownerEmptyEntry,
+    ],
+  }, 2);
+  assert.deepEqual(viewerManager.mergeSnapshot(viewerLocal).bots.find((b) => b.id === remoteChatId)?.preview, { text: "最新回复内容", time: 200 });
+
+  await viewerManager["handleIncomingControlPacket"](ownerHostId, {
+    kind: "directory.page",
+    requestId: "newer-preview",
+    seq: 2,
+    label: dirPage.label,
+    bots: [
+      { ...ownerChatEntry, preview: { text: "更新的远端用户消息", time: 300 } },
+      ownerEmptyEntry,
+    ],
+  }, 3);
+  assert.deepEqual(viewerManager.mergeSnapshot(viewerLocal).bots.find((b) => b.id === remoteChatId)?.preview, { text: "更新的远端用户消息", time: 300 });
+  const reloadedAfterUpdate = new HostIdentityStore(viewerDataDir, { DEEPBOT_HOST_GUARD_DIR: viewerGuardDir })
+    .loadAllRemotePeerCaches()
+    .find((v) => v.hostId === ownerHostId);
+  assert.deepEqual(reloadedAfterUpdate?.bots.find((b) => b.id === remoteChatId)?.preview, { text: "更新的远端用户消息", time: 300 });
 });

@@ -275,3 +275,121 @@ test("logged-out sidebar right-click menu remains unchanged without migration en
     "删除",
   ]);
 });
+
+test("sidebar renders remote bot previews without loaded messages, updates on snapshot and thread delta, and preserves local previews", async () => {
+  const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: { manualSync: true } } });
+  await app.waitFor("id:bot-xiaocai");
+
+  const baseBot = {
+    shape: "flower",
+    color: "#9EC5A7",
+    modelConfigId: "default",
+    instructions: "",
+    folders: [] as string[],
+    pinned: false,
+  };
+  const localChat: Bot = {
+    ...baseBot,
+    id: "local-chat",
+    threadId: "dm:local-chat",
+    name: "本机对话",
+    workspace: "/tmp/local-chat",
+    homeHostId: "host-local",
+    createdAt: 500,
+  };
+  const localEmpty: Bot = {
+    ...baseBot,
+    id: "local-empty",
+    threadId: "dm:local-empty",
+    name: "本机空闲",
+    workspace: "/tmp/local-empty",
+    homeHostId: "host-local",
+    createdAt: 400,
+  };
+  const remotePreview: Bot = {
+    ...baseBot,
+    id: "remote-preview",
+    threadId: "dm:remote-preview",
+    name: "远端预览",
+    workspace: "/tmp/remote-preview",
+    homeHostId: "host-b",
+    ownershipStatus: "remote_online",
+    createdAt: 300,
+    lastReplyAt: 100,
+    preview: { text: "远端同步的预览", time: 100 },
+  };
+  const remoteEmpty: Bot = {
+    ...baseBot,
+    id: "remote-empty",
+    threadId: "dm:remote-empty",
+    name: "远端空闲",
+    workspace: "/tmp/remote-empty",
+    homeHostId: "host-b",
+    ownershipStatus: "remote_online",
+    createdAt: 200,
+  };
+  const remoteCached: Bot = {
+    ...baseBot,
+    id: "remote-cached",
+    threadId: "dm:remote-cached",
+    name: "远端缓存",
+    workspace: "/tmp/remote-cached",
+    homeHostId: "host-b",
+    ownershipStatus: "remote_online",
+    createdAt: 100,
+    lastReplyAt: 100,
+  };
+  const hosts: Snapshot["hosts"] = [
+    { hostId: "host-local", label: "办公电脑 A", platform: "linux", online: true, transport: "local", lastSeenAt: 1, self: true, botCount: 2 },
+    { hostId: "host-b", label: "便携电脑 B", platform: "linux", online: true, transport: "relay", lastSeenAt: 1, self: false, botCount: 3 },
+  ];
+  const baseSnapshot: Snapshot = {
+    ...emptySnapshot(),
+    localHost: { hostId: "host-local", label: "办公电脑 A", platform: "linux" },
+    account: { loggedIn: true, coordinatorUrl: "https://sync.example.com", email: "owner@example.com", accountId: "acc-1", connected: true },
+    hosts,
+    bots: [localChat, localEmpty, remotePreview, remoteEmpty, remoteCached],
+    messages: [
+      { id: "lc-1", threadId: "dm:local-chat", author: { kind: "bot", id: "local-chat" }, kind: "text", text: "本机最后一条消息", createdAt: 100, requestId: "req-lc-1" },
+      { id: "rc-1", threadId: "dm:remote-cached", author: { kind: "bot", id: "remote-cached" }, kind: "text", text: "内存缓存的旧消息", createdAt: 100, requestId: "req-rc-1" },
+    ],
+  };
+
+  await app.host.send("agent", { type: "snapshot", snapshot: baseSnapshot });
+  await app.waitFor("id:bot-remote-cached");
+
+  expect(app.shows("id:bot-remote-preview >> text:远端同步的预览")).toBe(true);
+  expect(app.shows("id:bot-remote-preview >> text:打个招呼，或交代一件事")).toBe(false);
+  expect(app.shows("id:bot-remote-empty >> text:打个招呼，或交代一件事")).toBe(true);
+  expect(app.shows("id:bot-remote-cached >> text:内存缓存的旧消息")).toBe(true);
+  expect(app.shows("id:bot-local-chat >> text:本机最后一条消息")).toBe(true);
+  expect(app.shows("id:bot-local-empty >> text:打个招呼，或交代一件事")).toBe(true);
+
+  await app.host.send("agent", {
+    type: "snapshot",
+    snapshot: {
+      ...baseSnapshot,
+      bots: baseSnapshot.bots.map((b) =>
+        b.id === "remote-preview"
+          ? { ...b, preview: { text: "远端刚发的用户消息", time: 150 } }
+          : b.id === "remote-cached"
+            ? { ...b, preview: { text: "目录推送的更新预览", time: 200 } }
+            : b),
+    } satisfies Snapshot,
+  });
+  await app.waitFor("id:bot-remote-preview >> text:远端刚发的用户消息");
+  expect(app.shows("id:bot-remote-preview >> text:远端同步的预览")).toBe(false);
+  await app.waitFor("id:bot-remote-cached >> text:目录推送的更新预览");
+  expect(app.shows("id:bot-remote-cached >> text:内存缓存的旧消息")).toBe(false);
+
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:remote-cached",
+    messages: [
+      { id: "rc-2", threadId: "dm:remote-cached", author: { kind: "bot", id: "remote-cached" }, kind: "text", text: "实时推送的最新消息", createdAt: 300, requestId: "req-rc-2" },
+    ],
+    typing: false,
+  });
+  await app.waitFor("id:bot-remote-cached >> text:实时推送的最新消息");
+  expect(app.shows("id:bot-remote-cached >> text:目录推送的更新预览")).toBe(false);
+});

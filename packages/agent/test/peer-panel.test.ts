@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { emptySnapshot } from "../src/defaults.ts";
-import type { Bot, PanelQuery, Report, Work } from "../src/protocol.ts";
+import type { Bot, Message, PanelQuery, Report, Work } from "../src/protocol.ts";
+import type { DirectoryEntry } from "../src/multihost/types.ts";
 import { compactDirectory, emptyDirectory, expandDirectory, receiveDirectory } from "../src/multihost/peer-directory.ts";
 import { PanelHub } from "../src/multihost/panel.ts";
 
@@ -82,4 +83,47 @@ test("peer directories carry the owner's reply time and older directories omit i
       assert.equal(remote.createdAt, 10);
     }
   }
+});
+
+test("peer directories preserve message previews, omit empty threads, and ignore malformed previews", () => {
+  const makeBot = (id: string): Bot => ({
+    id, threadId: `dm:${id}`, name: id, shape: "cloud", color: "#aaa",
+    instructions: "", modelConfigId: "", folders: [], workspace: "",
+  });
+  const plain = makeBot("plain");
+  const multiline = makeBot("multiline");
+  const fileOnly = makeBot("file-only");
+  const imageOnly = makeBot("image-only");
+  const empty = makeBot("empty");
+  const messages: Message[] = [
+    { id: "m0", threadId: "dm:plain", author: { kind: "person", id: "me" }, kind: "text", text: "更早消息", createdAt: 50, requestId: "r0" },
+    { id: "m1", threadId: "dm:plain", author: { kind: "bot", id: "plain" }, kind: "text", text: "纯文本最新消息", createdAt: 100, requestId: "r1" },
+    { id: "m2", threadId: "dm:multiline", author: { kind: "bot", id: "multiline" }, kind: "text", text: "第一行\n  第二行\t第三行", createdAt: 200, requestId: "r2" },
+    { id: "m3", threadId: "dm:file-only", author: { kind: "person", id: "me" }, kind: "text", text: "", createdAt: 300, requestId: "r3",
+      files: [{ id: "f1", name: "总结.pdf", size: 128 }] },
+    { id: "m4", threadId: "dm:image-only", author: { kind: "person", id: "me" }, kind: "text", text: "", createdAt: 400, requestId: "r4",
+      images: [{ id: "i1", name: "shot.png", mimeType: "image/png" }] },
+  ];
+
+  const packet = compactDirectory(emptyDirectory("owner", "PC", 7, [plain, multiline, fileOnly, imageOnly, empty]), "preview", messages);
+  assert.ok(packet.kind === "directory.page");
+  assert.equal("preview" in packet.bots[4]!, false);
+
+  const remote = receiveDirectory("owner", expandDirectory("owner", "PC", packet.seq, packet.bots)).bots;
+  assert.deepEqual(remote[0]!.preview, { text: "纯文本最新消息", time: 100 });
+  assert.deepEqual(remote[1]!.preview, { text: "第一行 第二行 第三行", time: 200 });
+  assert.deepEqual(remote[2]!.preview, { text: "总结.pdf", time: 300 });
+  assert.deepEqual(remote[3]!.preview, { text: "图片", time: 400 });
+  assert.equal(remote[4]!.preview, undefined);
+
+  const malformed = receiveDirectory("owner", expandDirectory("owner", "PC", 8, [
+    { id: "no-text", threadId: "dm:no-text", name: "NoText", shape: "cloud", color: "#aaa",
+      preview: { time: 100 } as unknown as NonNullable<DirectoryEntry["preview"]> },
+    { id: "nan-time", threadId: "dm:nan-time", name: "NanTime", shape: "cloud", color: "#aaa",
+      preview: { text: "坏时间", time: Number.NaN } },
+    { id: "bad-type", threadId: "dm:bad-type", name: "BadType", shape: "cloud", color: "#aaa",
+      preview: "invalid" as unknown as NonNullable<DirectoryEntry["preview"]> },
+  ])).bots;
+  assert.equal(malformed.length, 3);
+  for (const bot of malformed) assert.equal(bot.preview, undefined);
 });
