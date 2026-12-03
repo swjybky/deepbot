@@ -16,31 +16,42 @@ const processVariables = [
   "SystemRoot", "ComSpec", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
 ];
 
-export function baseEnvironment() {
+export function baseEnvironment(source: NodeJS.ProcessEnv = process.env) {
   const env: Record<string, string> = {};
   for (const key of processVariables) {
-    const value = process.env[key];
+    const value = source[key];
     if (value !== undefined) env[key] = value;
   }
   return env;
 }
 
-/**
- * PATH as the person's interactive shell sets it (~/.bashrc and the like). DeepBot started from the app menu has only
- * the desktop PATH. Read once (it takes about a second), and again at most once a minute when `refresh` asks.
- */
-let shellPath: { dirs: string[]; at: number } | undefined;
-export function interactiveShellPath(refresh = false): string[] {
-  if (shellPath && !(refresh && Date.now() - shellPath.at > 60_000)) return shellPath.dirs;
+function readShellPath(shell: string, flag: "-ilc" | "-lc"): string[] {
   const marker = "__DEEPBOT_PATH__";
-  let dirs: string[] = [];
-  if (process.platform !== "win32") try {
-    const out = execFileSync(process.env.SHELL || "/bin/bash", ["-ilc", `printf '\\n${marker}%s\\n' "$PATH"`],
+  try {
+    const out = execFileSync(shell, [flag, `printf '\\n${marker}%s\\n' "$PATH"`],
       { encoding: "utf8", timeout: 8_000, stdio: ["ignore", "pipe", "ignore"], env: baseEnvironment() });
     const line = out.split("\n").findLast(entry => entry.startsWith(marker));
-    dirs = line ? line.slice(marker.length).split(delimiter).filter(Boolean) : [];
-  } catch { /* No usable shell: the desktop PATH is all there is. */ }
-  shellPath = { dirs, at: Date.now() };
+    return line ? line.slice(marker.length).split(delimiter).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * PATH as the person's interactive shell sets it (~/.bashrc, ~/.zshrc, ~/.zprofile). DeepBot started from a GUI menu
+ * or Dock has only the desktop PATH. Read once (it takes about a second), and again at most once a minute on refresh.
+ */
+let shellPath: { shell: string; dirs: string[]; at: number } | undefined;
+export function interactiveShellPath(refresh = false): string[] {
+  const shell = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
+  if (shellPath && shellPath.shell === shell && !(refresh && Date.now() - shellPath.at > 60_000)) return shellPath.dirs;
+  let dirs: string[] = [];
+  if (process.platform !== "win32") {
+    dirs = readShellPath(shell, "-ilc");
+    // Some interactive rc files fail without a TTY; a login shell still loads ~/.zprofile / path_helper / brew shellenv.
+    if (dirs.length === 0) dirs = readShellPath(shell, "-lc");
+  }
+  shellPath = { shell, dirs, at: Date.now() };
   return dirs;
 }
 

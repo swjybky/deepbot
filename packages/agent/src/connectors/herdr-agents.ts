@@ -1,6 +1,6 @@
-import { accessSync, constants, readFileSync } from "node:fs";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import type { ConnectorStatus, HerdrAgentProfile } from "../protocol.ts";
 import { arrayOf, boolean, isRecord, shape, string } from "../wire-values.ts";
 import { interactiveShellPath } from "./support.ts";
@@ -66,30 +66,144 @@ export function readHerdrConfig(dataDir: string): HerdrConfig {
   return { agents, ...(entry?.defaultAgent ? { defaultAgent: entry.defaultAgent } : {}), controlExisting: entry?.controlExisting ?? false, hc: entry?.hc ?? "hc", app: entry?.app ?? "herdr-app" };
 }
 
-function findOn(dirs: string[], command: string) {
-  for (const dir of dirs) {
-    const path = join(dir, command);
-    try { accessSync(path, constants.X_OK); return path; } catch { /* next */ }
+export type HerdrBinaryKind = "hc" | "app" | "agent";
+export type HerdrPathContext = {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  shellPath?: (refresh?: boolean) => string[];
+  isExecutable?: (path: string) => boolean;
+};
+
+function isExecutableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
   }
-  return undefined;
 }
 
-/** GUI sessions may lack paths set up by interactive shells, such as the nvm bin directory. */
-export function findAgentCommand(command: string): string | undefined {
-  if (command.includes("/")) return findOn([""], resolve(command));
-  const own = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
-  return findOn(own, command) ?? findOn(interactiveShellPath(), command) ?? findOn(interactiveShellPath(true), command);
+function uniqueDirs(dirs: Iterable<string>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const dir of dirs) {
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+    out.push(dir);
+  }
+  return out;
 }
 
-function installed(agent: HerdrProfile): boolean {
-  return agent.installed ?? !!findAgentCommand(agent.command);
+function commonHerdrDirs(platform: NodeJS.Platform, home: string): string[] {
+  if (platform === "win32") return [];
+  const userDirs = home ? [join(home, ".local", "bin"), join(home, "bin"), join(home, ".cargo", "bin")] : [];
+  if (platform === "darwin") {
+    return ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin", ...userDirs];
+  }
+  return [...userDirs, "/usr/local/bin"];
 }
 
-export function herdrAgentStatuses(config: HerdrConfig): NonNullable<ConnectorStatus["herdr"]>["agents"] {
+function macAppBundleCandidates(bundleDir: string, kind: "hc" | "app"): string[] {
+  if (kind === "app") {
+    return [
+      join(bundleDir, "Contents", "MacOS", "herdr-app"),
+      join(bundleDir, "Contents", "MacOS", "Herdr"),
+      join(bundleDir, "Contents", "Resources", "bin", "herdr-app"),
+    ];
+  }
+  return [
+    join(bundleDir, "Contents", "MacOS", "hc"),
+    join(bundleDir, "Contents", "Resources", "bin", "hc"),
+  ];
+}
+
+function hasPathSeparator(command: string): boolean {
+  return command.includes("/") || command.includes("\\");
+}
+
+function expandExplicitPath(command: string, home: string): string {
+  return home && command.startsWith("~/") ? resolve(home, command.slice(2)) : resolve(command);
+}
+
+/**
+ * Resolve a Herdr executable (`hc`, `herdr-app`, or an agent CLI). Explicit paths in connectors.json are strictly
+ * honored without falling back; bare command names search process PATH, the interactive shell PATH, common install
+ * directories (Homebrew, /usr/local/bin, user local bins), and macOS Herdr.app bundle locations.
+ */
+export function resolveHerdrBinary(command: string, kind: HerdrBinaryKind, context: HerdrPathContext = {}): string | undefined {
+  const trimmed = command.trim();
+  if (!trimmed) return undefined;
+  const platform = context.platform ?? process.platform;
+  const env = context.env ?? process.env;
+  const home = context.homeDir ?? env.HOME ?? homedir();
+  const check = context.isExecutable ?? isExecutableFile;
+
+  if (hasPathSeparator(trimmed)) {
+    const explicit = expandExplicitPath(trimmed, home);
+    if (check(explicit)) return explicit;
+    if (platform === "darwin" && kind === "app" && explicit.endsWith(".app")) {
+      return macAppBundleCandidates(explicit, "app").find(check);
+    }
+    return undefined;
+  }
+
+  const findIn = (dirs: string[]) => {
+    for (const dir of dirs) {
+      const candidate = join(dir, trimmed);
+      if (check(candidate)) return candidate;
+    }
+    return undefined;
+  };
+
+  const ownDirs = (env.PATH ?? "").split(delimiter).filter(Boolean);
+  const readShell = context.shellPath ?? interactiveShellPath;
+  const commonDirs = commonHerdrDirs(platform, home);
+  const direct = findIn(ownDirs) ?? findIn(readShell(false)) ?? findIn(commonDirs);
+  if (direct) return direct;
+
+  if (platform === "darwin" && ((kind === "app" && trimmed === "herdr-app") || (kind === "hc" && trimmed === "hc"))) {
+    const bundles = uniqueDirs(["/Applications/Herdr.app", ...(home ? [join(home, "Applications", "Herdr.app")] : [])]);
+    for (const bundle of bundles) {
+      const candidate = macAppBundleCandidates(bundle, kind).find(check);
+      if (candidate) return candidate;
+    }
+  }
+
+  return findIn(readShell(true));
+}
+
+/** Enriched PATH for spawned Herdr processes so hc and herdr-app can locate sibling binaries in minimal GUI sessions. */
+export function herdrProcessPath(bin?: string, context: HerdrPathContext = {}): string {
+  const platform = context.platform ?? process.platform;
+  const env = context.env ?? process.env;
+  const home = context.homeDir ?? env.HOME ?? homedir();
+  const readShell = context.shellPath ?? interactiveShellPath;
+  const ownDirs = (env.PATH ?? "").split(delimiter).filter(Boolean);
+  const binDir = bin && hasPathSeparator(bin) ? dirname(expandExplicitPath(bin, home)) : undefined;
+  return uniqueDirs([
+    ...ownDirs,
+    ...(binDir ? [binDir] : []),
+    ...readShell(false),
+    ...commonHerdrDirs(platform, home),
+  ]).join(delimiter);
+}
+
+/** GUI sessions may lack paths set up by interactive shells, such as the nvm or Homebrew bin directory. */
+export function findAgentCommand(command: string, context?: HerdrPathContext): string | undefined {
+  return resolveHerdrBinary(command, "agent", context);
+}
+
+function installed(agent: HerdrProfile, context?: HerdrPathContext): boolean {
+  return agent.installed ?? !!findAgentCommand(agent.command, context);
+}
+
+export function herdrAgentStatuses(config: HerdrConfig, context?: HerdrPathContext): NonNullable<ConnectorStatus["herdr"]>["agents"] {
   return config.agents.map(agent => ({
     id: agent.id, name: agent.name ?? agent.id, models: agent.models ?? [],
     ...(agent.defaultModel ? { defaultModel: agent.defaultModel } : {}),
-    installed: installed(agent),
+    installed: installed(agent, context),
   }));
 }
 
@@ -100,9 +214,9 @@ export function findHerdrAgent(config: HerdrConfig, id: string) {
 }
 
 /** Validate the selection without gating named dispatches on installation. */
-export function resolveHerdrSelection(config: HerdrConfig, agentId?: string, requestedModel?: string, tryNamed = false) {
+export function resolveHerdrSelection(config: HerdrConfig, agentId?: string, requestedModel?: string, tryNamed = false, context?: HerdrPathContext) {
   const id = agentId?.trim() || config.defaultAgent;
-  const known = id ? findHerdrAgent(config, id) : config.agents.find(installed);
+  const known = id ? findHerdrAgent(config, id) : config.agents.find(agent => installed(agent, context));
   if (!known && !id) throw new Error("本机没有可启动的 Herdr 智能体");
   if (id && !known) {
     if (!HERDR_AGENT_ID.test(id)) throw new Error(`Herdr 智能体 ID 无效：${id}`);
@@ -116,10 +230,10 @@ export function resolveHerdrSelection(config: HerdrConfig, agentId?: string, req
   return { profile, name, model, unlisted: !known };
 }
 
-export function resolveLaunch(config: HerdrConfig, agentId?: string, requestedModel?: string, tryNamed = false) {
-  const launch = resolveHerdrSelection(config, agentId, requestedModel, tryNamed);
+export function resolveLaunch(config: HerdrConfig, agentId?: string, requestedModel?: string, tryNamed = false, context?: HerdrPathContext) {
+  const launch = resolveHerdrSelection(config, agentId, requestedModel, tryNamed, context);
   const { profile, model } = launch;
-  const command = profile.installed ? profile.command : findAgentCommand(profile.command);
+  const command = profile.installed ? profile.command : findAgentCommand(profile.command, context);
   if (!command && !tryNamed)
     throw new Error(`本机未安装 ${launch.name}（在 DeepBot 和终端的 PATH 里都找不到 ${profile.command}）`);
   const argv: [string, ...string[]] = [command ?? profile.command, ...(profile.args ?? []), ...(model && profile.modelFlag ? [profile.modelFlag, model] : [])];

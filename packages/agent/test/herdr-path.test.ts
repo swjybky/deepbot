@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HerdrConnector } from "../src/connectors/herdr.ts";
-import { findAgentCommand, resolveLaunch, type HerdrConfig } from "../src/connectors/herdr-agents.ts";
+import { findAgentCommand, resolveHerdrBinary, resolveLaunch, type HerdrConfig } from "../src/connectors/herdr-agents.ts";
 
 const MINIMAL_GUI_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -42,28 +42,20 @@ echo '{}'
   return { hc, app };
 }
 
-function withEnv(overrides: Record<string, string | undefined>, fn: () => Promise<void> | void) {
+async function withEnv(overrides: Record<string, string | undefined>, fn: () => Promise<void> | void): Promise<void> {
   const saved: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(overrides)) {
     saved[key] = process.env[key];
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
   }
-  const restore = () => {
+  try {
+    await fn();
+  } finally {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-  };
-  try {
-    const result = fn();
-    if (result && typeof (result as Promise<void>).then === "function") {
-      return (result as Promise<void>).finally(restore);
-    }
-    restore();
-  } catch (error) {
-    restore();
-    throw error;
   }
 }
 
@@ -188,5 +180,107 @@ test("Herdr reports clear unavailable reasons when hc or herdr-app is genuinely 
     assert.equal(status.reason, "未找到 hc，请先安装 Herdr");
     assert.deepEqual(await connector.dispatch.available(), { available: false, reason: "未找到 hc，请先安装 Herdr" });
     await assert.rejects(connector.openTerminal("t9"), /未找到 Herdr 桌面端（herdr-app），请先安装 Herdr/);
+
+    // Only hc installed: backend available, desktop reports unavailable without blocking Core usage.
+    const hcOnlyDir = join(dir, ".local", "bin");
+    mkdirSync(hcOnlyDir, { recursive: true });
+    writeExecutable(join(hcOnlyDir, "hc"), "#!/bin/sh\necho '{}'\n");
+    const hcOnlyStatus = await connector.status();
+    assert.equal(hcOnlyStatus.available, true);
+    assert.equal(hcOnlyStatus.herdr?.desktopAvailable, false);
+    assert.equal(hcOnlyStatus.reason, "未找到 herdr-app，只能在后台运行智能体");
   });
+});
+
+test("Herdr falls back to login shell (-lc) when interactive shell (-ilc) fails", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-herdr-login-shell-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const brewBin = join(dir, "brew-bin");
+  const logFile = join(dir, "invocations.log");
+  writeFakeHerdrBinaries(brewBin, logFile);
+  const shell = join(dir, "flaky-interactive-shell");
+  writeExecutable(shell, `#!/bin/sh
+if [ "$1" = "-ilc" ]; then exit 1; fi
+printf '\\n__DEEPBOT_PATH__%s\\n' "${brewBin}:${MINIMAL_GUI_PATH}"
+`);
+
+  await withEnv({ PATH: MINIMAL_GUI_PATH, SHELL: shell, HOME: dir, HERDR_APP_HOME: dir }, async () => {
+    const connector = new HerdrConnector({ dataDir: dir });
+    const status = await connector.status();
+    assert.equal(status.available, true);
+    assert.equal(status.herdr?.desktopAvailable, true);
+    assert.deepEqual(await connector.dispatch.available(), { available: true });
+  });
+});
+
+test("Herdr resolves macOS Homebrew, user local bins, and Herdr.app bundles under minimal GUI PATH", async (t) => {
+  const minimalMacContext = (present: string[], homeDir = "/Users/alice") => {
+    const files = new Set(present);
+    return {
+      platform: "darwin" as const,
+      env: { PATH: MINIMAL_GUI_PATH, HOME: homeDir },
+      homeDir,
+      shellPath: () => [],
+      isExecutable: (path: string) => files.has(path),
+    };
+  };
+
+  // Homebrew Apple Silicon + /Applications/Herdr.app
+  const brewAndApp = minimalMacContext([
+    "/opt/homebrew/bin/hc",
+    "/Applications/Herdr.app/Contents/MacOS/herdr-app",
+  ]);
+  assert.equal(resolveHerdrBinary("hc", "hc", brewAndApp), "/opt/homebrew/bin/hc");
+  assert.equal(resolveHerdrBinary("herdr-app", "app", brewAndApp), "/Applications/Herdr.app/Contents/MacOS/herdr-app");
+
+  // /Applications/Herdr.app with macOS bundle binary named Herdr + bundled hc
+  const bundledApp = minimalMacContext([
+    "/Applications/Herdr.app/Contents/Resources/bin/hc",
+    "/Applications/Herdr.app/Contents/MacOS/Herdr",
+  ]);
+  assert.equal(resolveHerdrBinary("hc", "hc", bundledApp), "/Applications/Herdr.app/Contents/Resources/bin/hc");
+  assert.equal(resolveHerdrBinary("herdr-app", "app", bundledApp), "/Applications/Herdr.app/Contents/MacOS/Herdr");
+
+  // Intel Homebrew (/usr/local/bin) and ~/.cargo/bin
+  assert.equal(resolveHerdrBinary("hc", "hc", minimalMacContext(["/usr/local/bin/hc"])), "/usr/local/bin/hc");
+  assert.equal(resolveHerdrBinary("hc", "hc", minimalMacContext(["/Users/alice/.cargo/bin/hc"])), "/Users/alice/.cargo/bin/hc");
+
+  // Explicit connectors.json .app bundle path resolves inside that bundle; missing explicit path never falls back.
+  const explicitBundle = minimalMacContext([
+    "/opt/homebrew/bin/hc",
+    "/Applications/Herdr.app/Contents/MacOS/herdr-app",
+    "/Users/alice/Custom/Herdr.app/Contents/MacOS/Herdr",
+  ]);
+  assert.equal(resolveHerdrBinary("/Users/alice/Custom/Herdr.app", "app", explicitBundle), "/Users/alice/Custom/Herdr.app/Contents/MacOS/Herdr");
+  assert.equal(resolveHerdrBinary("/Users/alice/Missing/hc", "hc", explicitBundle), undefined);
+  assert.equal(resolveHerdrBinary("/Users/alice/Missing/Herdr.app", "app", explicitBundle), undefined);
+
+  // Real executable scripts inside ~/Applications/Herdr.app execute and launch end-to-end under simulated darwin.
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-herdr-mac-bundle-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const macosDir = join(dir, "Applications", "Herdr.app", "Contents", "MacOS");
+  const logFile = join(dir, "mac-bundle.log");
+  writeFakeHerdrBinaries(macosDir, logFile);
+  // A directory named `hc` in PATH must not be mistaken for an executable file.
+  const decoyDir = join(dir, "decoy-path");
+  mkdirSync(join(decoyDir, "hc"), { recursive: true });
+
+  const connector = new HerdrConnector({
+    dataDir: dir,
+    openTimeoutMs: 2_000,
+    pathContext: {
+      platform: "darwin",
+      env: { PATH: `${decoyDir}:${MINIMAL_GUI_PATH}`, HOME: dir, HERDR_APP_HOME: dir },
+      homeDir: dir,
+      shellPath: () => [],
+    },
+  });
+  const status = await connector.status();
+  assert.equal(status.available, true);
+  assert.equal(status.herdr?.desktopAvailable, true);
+  assert.deepEqual(await connector.dispatch.available(), { available: true });
+  await connector.openTerminal("t9");
+  const lines = readFileSync(logFile, "utf8").trim().split("\n");
+  assert.ok(lines.some(line => line.startsWith("hc|get --json -- t9|") && line.includes(macosDir)));
+  assert.ok(lines.some(line => line.startsWith("app|do pane.focus ") && line.includes(macosDir)));
 });

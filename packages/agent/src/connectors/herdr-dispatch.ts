@@ -1,7 +1,7 @@
 import type { Brief, DispatchCapabilities, Report, SessionRef } from "../protocol.ts";
 import type { DispatchPort } from "./port.ts";
 import { briefText } from "./port.ts";
-import { DurableRecords, KeyedSerial, executable } from "./support.ts";
+import { DurableRecords, KeyedSerial } from "./support.ts";
 import type { HerdrConnector } from "./herdr.ts";
 import { ADDRESS, DEEPBOT_LABEL, hcError, parseJson, shellInForeground } from "./herdr.ts";
 import { findAgentCommand, resolveLaunch, type HerdrConfig } from "./herdr-agents.ts";
@@ -71,8 +71,9 @@ export class HerdrDispatch implements DispatchPort {
     let config: HerdrConfig;
     try { config = this.connector.config(); }
     catch (error) { return { available: false, reason: errorMessage(error) }; }
-    if (!executable(config.hc)) return { available: false, reason: `未找到 ${config.hc}，请先安装 Herdr` };
-    const server = await this.connector.run(config.hc, ["server", "status", "--json"], 10_000);
+    const hcBin = this.connector.resolveHc(config);
+    if (!hcBin) return { available: false, reason: `未找到 ${config.hc}，请先安装 Herdr` };
+    const server = await this.connector.run(hcBin, ["server", "status", "--json"], 10_000);
     return server.code === 0 ? { available: true } : { available: false, reason: `herdr-core 不可用：${hcError(server)}` };
   }
 
@@ -81,7 +82,7 @@ export class HerdrDispatch implements DispatchPort {
       const existing = this.records.get(input.assignmentId);
       if (existing?.ref) return existing.ref;
       const config = this.connector.config();
-      const launch = resolveLaunch(config, input.brief.herdrAgent, input.brief.herdrModel, true);
+      const launch = resolveLaunch(config, input.brief.herdrAgent, input.brief.herdrModel, true, this.connector.pathContext);
       let record: HerdrRecord = existing ?? {
         assignmentId: input.assignmentId, brief: input.brief, reports: [], agent: launch.profile.id,
         ...(launch.model ? { model: launch.model } : {}), round: 0, deliveredTurn: 0, sawWorking: false, inputs: [], cancelled: false, ended: false,
@@ -93,7 +94,7 @@ export class HerdrDispatch implements DispatchPort {
       record = { ...this.records.get(input.assignmentId)!, terminal };
       this.records.put(record);
       // Wait for the agent to boot before the first send; a send to a booting agent can be dropped.
-      const ready = await this.connector.run(config.hc, ["wait", "--timeout", "60", "--json", "--", terminal], 75_000);
+      const ready = await this.connector.runHc(config, ["wait", "--timeout", "60", "--json", "--", terminal], 75_000);
       if (ready.code !== 0 && ready.code !== 124) throw new Error(hcError(ready));
       await this.agentUp(config, terminal, launch.name, launch.unlisted);
       await this.deliver(config, record, `start:${input.assignmentId}`, briefText(input.assignmentId, input.brief), launch.unlisted);
@@ -110,7 +111,8 @@ export class HerdrDispatch implements DispatchPort {
   /** Unlisted and uninstalled selections go to Core directly, so it can return the actual spawn error. */
   private async launch(config: HerdrConfig, record: HerdrRecord, argv: [string, ...string[]], name: string, preferWindow: boolean): Promise<string> {
     const cwd = record.brief.cwd;
-    const window = preferWindow && executable(config.app) && (await this.connector.run(config.app, ["status"], 10_000)).code === 0;
+    const appBin = preferWindow ? this.connector.resolveApp(config) : undefined;
+    const window = !!appBin && (await this.connector.run(appBin, ["status"], 10_000)).code === 0;
     let terminal: string | undefined;
     if (window) {
       const created = await this.connector.app(config, "tab.new", { name, argv, folder: cwd, focus: false });
@@ -119,7 +121,7 @@ export class HerdrDispatch implements DispatchPort {
       // Not tied to DeepBot's lifetime: the agent keeps running if the sidecar restarts, and reattaches.
       const [program, ...args] = argv;
       const started = parseJson(await this.connector.hc(config,
-        ["run", "--bg", "--json", "--no-parent", "--outlive-parent", "--cwd", cwd, "--label", `${DEEPBOT_LABEL}=1`, "--", findAgentCommand(program) ?? program, ...args], 30_000));
+        ["run", "--bg", "--json", "--no-parent", "--outlive-parent", "--cwd", cwd, "--label", `${DEEPBOT_LABEL}=1`, "--", findAgentCommand(program, this.connector.pathContext) ?? program, ...args], 30_000));
       terminal = isRecord(started) && typeof started.address === "string" ? started.address : undefined;
     }
     if (!terminal || !ADDRESS.test(terminal)) throw new Error("Herdr 没有返回新终端的地址");
@@ -151,7 +153,7 @@ export class HerdrDispatch implements DispatchPort {
     const { shell, agent } = await this.observe(config, record.terminal!);
     if (shell) throw new Error(`Herdr 里的智能体（${record.terminal}）已退出，终端回到了 ${shell}，内容没有发出，需要重新派工`);
     if (requireAgent && !agent) throw new Error(`Herdr 未在 ${record.terminal} 识别到智能体，任务没有发出`);
-    const result = await this.connector.run(config.hc, ["send", "--json", "--", record.terminal!, text], 90_000);
+    const result = await this.connector.runHc(config, ["send", "--json", "--", record.terminal!, text], 90_000);
     if (result.code === 9) throw new Error(`${record.terminal} 正在等你在 Herdr 里处理（权限或提问），处理后再发`);
     if (result.code !== 0) throw new Error(hcError(result));
     const sent = parseJson(result.stdout);
@@ -180,8 +182,8 @@ export class HerdrDispatch implements DispatchPort {
       this.records.put(record);
       if (record.terminal && !record.ended) {
         const config = this.connector.config();
-        await this.connector.run(config.hc, ["interrupt", "--json", "--", record.terminal], 30_000);
-        const killed = await this.connector.run(config.hc, ["kill", "--json", "--", record.terminal], 30_000);
+        await this.connector.runHc(config, ["interrupt", "--json", "--", record.terminal], 30_000);
+        const killed = await this.connector.runHc(config, ["kill", "--json", "--", record.terminal], 30_000);
         // Already gone or finished is stopped too; anything else means the agent may still be running.
         if (killed.code !== 0 && killed.code !== 3 && killed.code !== 11) {
           record.cancelled = false;
@@ -289,7 +291,7 @@ export class HerdrDispatch implements DispatchPort {
   }
 
   private async observe(config: HerdrConfig, terminal: string): Promise<Observed> {
-    const result = await this.connector.run(config.hc, ["get", "--json", "--", terminal], 15_000);
+    const result = await this.connector.runHc(config, ["get", "--json", "--", terminal], 15_000);
     if (result.code !== 0) throw new Error(`${result.code === 3 ? "not_found " : ""}${hcError(result)}`);
     const value = parseJson(result.stdout);
     if (!isRecord(value)) throw new Error("herdr-core 返回的终端信息无效");
@@ -310,7 +312,7 @@ export class HerdrDispatch implements DispatchPort {
 
   /** The screen's last lines, trimmed for a report. A failed read is not worth failing the report over. */
   private async screen(config: HerdrConfig, terminal: string, lines: number): Promise<string> {
-    const result = await this.connector.run(config.hc, ["read", "--lines", String(lines), "--", terminal], 20_000);
+    const result = await this.connector.runHc(config, ["read", "--lines", String(lines), "--", terminal], 20_000);
     if (result.code !== 0) return "";
     // hc appends its own notes ("[hc] only its screen: …"); full-screen apps pad with blank rows.
     const text = result.stdout.split("\n").map(line => line.trimEnd())
