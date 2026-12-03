@@ -439,7 +439,8 @@ async function handleLine(line) {
         hasFrontContract: promptText.includes("[DeepBot 对话层系统契约]"),
         hasSystemPromptContract: Boolean(sess.systemPromptAppend?.includes("[DeepBot 对话层系统契约]")),
         systemPromptAppend: sess.systemPromptAppend ?? null,
-        hasRecentContext: promptText.includes("近期对话背景"),
+        hasRecentContext: promptText.includes("[会话窗口交接摘要]") || promptText.includes("近期对话背景"),
+        hasHandoffPacket: promptText.includes("[会话窗口交接摘要]"),
         hasWorkerContract: promptText.includes("[DeepBot 后台分身 self 系统契约]"),
         promptLength: promptText.length,
         promptText,
@@ -486,11 +487,14 @@ async function handleLine(line) {
       });
     }
 
-    const emitUsage = () => {
+    const emitUsage = (extraDelta = 0) => {
       const latestState = loadState();
       const seq = latestState.mock?.usageSequence;
       if (Array.isArray(seq) && seq.length > 0) {
         const nextUsed = seq.shift();
+        if (latestState.calls.length > 0 && typeof nextUsed === "number") {
+          latestState.calls[latestState.calls.length - 1].usedTokens = nextUsed;
+        }
         saveState(latestState);
         // Mirror real agy 1.5.22: emit an initial used=0 frame before reporting positive token usage.
         send({
@@ -503,6 +507,29 @@ async function handleLine(line) {
             params: { sessionId, update: { sessionUpdate: "usage_update", used: nextUsed, size: 1048576 } },
           });
         }
+        return;
+      }
+      const sim = latestState.mock?.simulateRealisticUsage;
+      if (sim && latestState.sessions[sessionId]) {
+        const currentSess = latestState.sessions[sessionId];
+        const base = Number(sim.baseTokens ?? 20000);
+        const perTurn = Number(sim.normalTurnDelta ?? 350);
+        const charSlope = Number(sim.charSlope ?? 0.55);
+        const prevUsed = typeof currentSess.simulatedUsedTokens === "number" ? currentSess.simulatedUsedTokens : base;
+        const nextUsed = prevUsed + Math.round(promptText.length * charSlope) + perTurn + extraDelta;
+        currentSess.simulatedUsedTokens = nextUsed;
+        if (latestState.calls.length > 0) {
+          latestState.calls[latestState.calls.length - 1].usedTokens = nextUsed;
+        }
+        saveState(latestState);
+        send({
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "usage_update", used: 0, size: 1048576 } },
+        });
+        send({
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "usage_update", used: nextUsed, size: 1048576 } },
+        });
       }
     };
 
@@ -586,6 +613,47 @@ async function handleLine(line) {
           });
           await postMcp(mcp, "tools/call", { name: "pass", arguments: {} });
         }
+        emitUsage(Number(loadState().mock?.simulateRealisticUsage?.heavyReviewDelta ?? 0));
+        answer(msg.id, { stopReason: "end_turn" });
+        return;
+      }
+      if (currentTurn.includes("MOCK_WORK_REVIEW:") && mcp) {
+        const match = currentTurn.match(/MOCK_WORK_REVIEW:(accept|reject):([^\s\n"]+)/);
+        const accepted = match?.[1] === "accept";
+        const workId = match?.[2] ?? "";
+        if (workId) {
+          await postMcp(mcp, "tools/call", {
+            name: "work_review",
+            arguments: {
+              workId,
+              accepted,
+              checks: [accepted ? "重验收证据已核验通过" : "需要补充返工证据"],
+              ...(accepted
+                ? { reply: `重验收已交付（${workId}）` }
+                : { feedback: `退回返工（${workId}）` }),
+            },
+          });
+          await postMcp(mcp, "tools/call", { name: "pass", arguments: {} });
+        }
+        emitUsage(Number(loadState().mock?.simulateRealisticUsage?.heavyReviewDelta ?? 0));
+        answer(msg.id, { stopReason: "end_turn" });
+        return;
+      }
+      if (currentTurn.includes("MOCK_STOP_CONFIRM:")) {
+        const match = currentTurn.match(/MOCK_STOP_CONFIRM:([^\s\n"]+)/);
+        const title = match?.[1] ?? "当前事项";
+        emitUsage();
+        emitText(`“${title}”已经开始了，确定要停止吗？`);
+        answer(msg.id, { stopReason: "end_turn" });
+        return;
+      }
+      if (currentTurn.includes("MOCK_ASK_USER") && mcp) {
+        await postMcp(mcp, "tools/call", {
+          name: "ask",
+          arguments: { question: "需要确认部署环境？", options: ["测试环境", "生产环境"] },
+        });
+        await postMcp(mcp, "tools/call", { name: "pass", arguments: {} });
+        emitUsage();
         answer(msg.id, { stopReason: "end_turn" });
         return;
       }
@@ -607,6 +675,7 @@ async function handleLine(line) {
           arguments: { text: "用户偏好深色终端", sourceMessageIds: sourceId ? [sourceId] : [] },
         });
         await postMcp(mcp, "tools/call", { name: "pass", arguments: {} });
+        emitUsage();
         answer(msg.id, { stopReason: "end_turn" });
         return;
       }
@@ -750,6 +819,12 @@ async function handleLine(line) {
     }
 
     // Worker ("self") prompts
+    if (promptText.includes("WORKER_LONG_TRAJECTORY")) {
+      emitUsage(50000);
+      emitText(`后台长轨迹步骤完成[session=${sessionId}|prompts=${sess?.prompts ?? 0}]`);
+      answer(msg.id, { stopReason: "end_turn" });
+      return;
+    }
     if (promptText.includes("WORKER_WAIT_AND_CONTINUE")) {
       if (mcp) {
         await postMcp(mcp, "tools/call", {

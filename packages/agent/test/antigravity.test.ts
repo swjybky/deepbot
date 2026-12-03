@@ -13,11 +13,19 @@ import {
   AgyAcpSession,
   AgyModelBreaker,
   AgyRpcError,
+  DEFAULT_FRONT_CONTEXT_BUDGET,
+  HANDOFF_PACKET_MAX_CHARS,
+  evaluateFrontContextBudget,
+  evaluatePostTurnRotation,
+  isPendingStopConfirmationMessage,
+  renderFrontHandoffPacket,
   renderFrontStateDelta,
   type AgyUsageUpdate,
+  type FrontContextRotateEvent,
+  type FrontHandoffPacket,
 } from "../src/runtime/agy-runtime.ts";
 import { BridgeMcpServer } from "../src/runtime/bridge-mcp.ts";
-import { DeepBotApp } from "../src/runtime/app.ts";
+import { DeepBotApp, buildFrontHandoffPacket, hasPendingStopConfirmation } from "../src/runtime/app.ts";
 import { createConfiguredModelRuntime } from "../src/runtime/model-config.ts";
 
 const fixtureCli = resolve(dirname(fileURLToPath(import.meta.url)), "./fixtures/agy-cli.mjs");
@@ -117,7 +125,9 @@ async function openAgyTestApp(options: {
         hasSystemPromptContract?: boolean;
         systemPromptAppend?: string | null;
         hasRecentContext?: boolean;
+        hasHandoffPacket?: boolean;
         hasWorkerContract?: boolean;
+        usedTokens?: number;
         promptLength?: number;
         promptText?: string;
         promptSnippet: string;
@@ -1915,7 +1925,7 @@ test("Front Context Phase 1: capability negotiation, systemPrompt.append, sessio
 
 test("Front Context Phase 2: lossless state slice slimming, transactional fingerprint delta, board/recentEnded dedup, interrupt rollback, legacy cliSessions compatibility, and >=80% 10-turn reduction", async () => {
   const ctx = await openAgyTestApp({
-    extraEnv: { DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000" },
+    extraEnv: { DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000", DEEPBOT_AGY_FRONT_MAX_TURNS: "100" },
   });
   try {
     ctx.patchMockState({ modernCapabilities: true });
@@ -2259,6 +2269,1007 @@ test("Front Context Phase 2: lossless state slice slimming, transactional finger
       `expected >= 80% dynamic state reduction across 10 turns, got ${(reductionRatio * 100).toFixed(1)}% (legacy=${legacy10TurnsChars}, optimized=${optimized10TurnsChars})`,
     );
   } finally {
+    await ctx.cleanup();
+  }
+});
+
+function captureRotateEvents(): { events: FrontContextRotateEvent[]; restore: () => void } {
+  const events: FrontContextRotateEvent[] = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: unknown, ...rest: unknown[]) => {
+    const text = typeof chunk === "string" ? chunk : Buffer.isBuffer(chunk) ? chunk.toString("utf8") : "";
+    for (const line of text.split("\n")) {
+      if (!line.includes("agy.context.rotate")) continue;
+      try {
+        const parsed = JSON.parse(line) as { event?: string } & FrontContextRotateEvent;
+        if (parsed.event === "agy.context.rotate") events.push(parsed);
+      } catch {
+        // Ignore non-JSON stderr output.
+      }
+    }
+    return (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+  }) as typeof process.stderr.write;
+  return {
+    events,
+    restore: () => {
+      process.stderr.write = origWrite;
+    },
+  };
+}
+
+test("Front Context Phase 3 (unit): FrontContextBudget thresholds, deferral guardrail + hard redline, stop-confirm matcher, and <=4000-char HandoffPacket", () => {
+  const now = 1_700_000_000_000;
+
+  // 1. Healthy session stays active
+  const healthy = evaluateFrontContextBudget({
+    persisted: {
+      sessionId: "s1",
+      turnCount: 4,
+      baseTokens: 20_000,
+      lastUsedTokens: 28_000,
+      estimatedChars: 12_000,
+      lastActiveAt: now - 5 * 60_000,
+      systemContractHash: "hash-v1",
+    },
+    systemContractHash: "hash-v1",
+    now,
+    budget: DEFAULT_FRONT_CONTEXT_BUDGET,
+  });
+  assert.equal(healthy.shouldRotate, false);
+  assert.equal(healthy.deferred, false);
+
+  // 2. Threshold triggers: max_turns (10), max_delta_tokens (+18k), max_total_tokens (45k), fallback_max_chars (32k), stale_gap (30m)
+  assert.equal(
+    evaluateFrontContextBudget({
+      persisted: { sessionId: "s1", turnCount: 10, baseTokens: 20_000, lastUsedTokens: 24_000, lastActiveAt: now - 1000 },
+      now,
+    }).reason,
+    "max_turns",
+  );
+  assert.equal(
+    evaluateFrontContextBudget({
+      persisted: { sessionId: "s1", turnCount: 3, baseTokens: 20_000, lastUsedTokens: 38_000, lastActiveAt: now - 1000 },
+      now,
+    }).reason,
+    "max_delta_tokens",
+  );
+  assert.equal(
+    evaluateFrontContextBudget({
+      persisted: { sessionId: "s1", turnCount: 2, baseTokens: 30_000, lastUsedTokens: 45_000, lastActiveAt: now - 1000 },
+      now,
+    }).reason,
+    "max_total_tokens",
+  );
+  assert.equal(
+    evaluateFrontContextBudget({
+      persisted: { sessionId: "s1", turnCount: 3, estimatedChars: 32_000, lastActiveAt: now - 1000 },
+      now,
+    }).reason,
+    "fallback_max_chars",
+  );
+  assert.equal(
+    evaluateFrontContextBudget({
+      persisted: { sessionId: "s1", turnCount: 2, baseTokens: 20_000, lastUsedTokens: 21_000, lastActiveAt: now - 30 * 60_000 },
+      now,
+    }).reason,
+    "stale_gap",
+  );
+  // Stale gap with tiny 1-turn session (< 2 turns & < 4k delta) does NOT rotate unnecessarily
+  assert.equal(
+    evaluateFrontContextBudget({
+      persisted: { sessionId: "s1", turnCount: 1, baseTokens: 20_000, lastUsedTokens: 21_000, lastActiveAt: now - 35 * 60_000 },
+      now,
+    }).shouldRotate,
+    false,
+  );
+
+  // 3. Deferral guardrail protects pending openAttentions / stop confirmation below +35k hard redline
+  const deferred = evaluateFrontContextBudget({
+    persisted: { sessionId: "s1", turnCount: 10, baseTokens: 20_000, lastUsedTokens: 42_000, lastActiveAt: now - 1000 },
+    now,
+    guardActive: true,
+  });
+  assert.equal(deferred.shouldRotate, false);
+  assert.equal(deferred.deferred, true);
+  assert.equal(deferred.reason, "max_delta_tokens");
+
+  // Hard redline (+35k deltaTokens) overrides deferral guardrail
+  const hardOverride = evaluateFrontContextBudget({
+    persisted: { sessionId: "s1", turnCount: 4, baseTokens: 20_000, lastUsedTokens: 55_000, lastActiveAt: now - 1000 },
+    now,
+    guardActive: true,
+  });
+  assert.equal(hardOverride.shouldRotate, true);
+  assert.equal(hardOverride.deferred, false);
+  assert.equal(hardOverride.hardLimitExceeded, true);
+
+  // Contract change (Bot rename / AGENTS.md) rotates immediately even when guardActive is true
+  const contractChanged = evaluateFrontContextBudget({
+    persisted: { sessionId: "s1", turnCount: 2, systemContractHash: "hash-v1" },
+    systemContractHash: "hash-v2",
+    guardActive: true,
+  });
+  assert.equal(contractChanged.shouldRotate, true);
+  assert.equal(contractChanged.deferred, false);
+  assert.equal(contractChanged.reason, "contract_changed");
+
+  // 4. Post-turn heavy accepted work_review detection vs rejected review / ask
+  const heavyAccepted = evaluatePostTurnRotation({
+    turnCount: 2,
+    baseTokens: 20_000,
+    lastUsedTokens: 31_000, // +11k >= 10k heavyReview, < 18k maxDelta
+    estimatedChars: 5_000,
+    calls: [{ callId: "c1", name: "work_review", args: { workId: "w1", accepted: true }, outputText: "ok", isError: false, timestamp: now }],
+  });
+  assert.equal(heavyAccepted.shouldMarkPending, true);
+  assert.equal(heavyAccepted.reason, "heavy_review");
+
+  const rejectedReview = evaluatePostTurnRotation({
+    turnCount: 2,
+    baseTokens: 20_000,
+    lastUsedTokens: 31_000,
+    estimatedChars: 5_000,
+    calls: [{ callId: "c2", name: "work_review", args: { workId: "w1", accepted: false }, outputText: "ok", isError: false, timestamp: now }],
+  });
+  assert.equal(rejectedReview.shouldMarkPending, false, "rejected work_review retains evidence for rework");
+
+  const acceptedWithAsk = evaluatePostTurnRotation({
+    turnCount: 2,
+    baseTokens: 20_000,
+    lastUsedTokens: 31_000,
+    estimatedChars: 5_000,
+    calls: [
+      { callId: "c3", name: "work_review", args: { workId: "w1", accepted: true }, outputText: "ok", isError: false, timestamp: now },
+      { callId: "c4", name: "ask", args: { question: "继续下一步？" }, outputText: "ok", isError: false, timestamp: now },
+    ],
+  });
+  assert.equal(acceptedWithAsk.shouldMarkPending, false, "accepted review with ask does not force heavy_review cleanup");
+
+  // 5. Stop confirmation matcher
+  assert.equal(isPendingStopConfirmationMessage("“导出月报”已经开始了，确定要停止吗？"), true);
+  assert.equal(isPendingStopConfirmationMessage("确认要停止吗？"), true);
+  assert.equal(isPendingStopConfirmationMessage("已停止「导出月报」"), false);
+  assert.equal(isPendingStopConfirmationMessage("好的，继续执行。"), false);
+
+  // 6. Deterministic HandoffPacket strict <= 4,000 char bound & anchor preservation
+  assert.equal(renderFrontHandoffPacket({ recentMessages: [], hasEarlierHistory: false }), undefined);
+  const bigPacket: FrontHandoffPacket = {
+    recentMessages: Array.from({ length: 10 }, (_, idx) => ({
+      id: `msg-${idx + 1}`,
+      role: idx % 2 === 0 ? "用户" : "Bot",
+      at: `12-02 20:${String(idx).padStart(2, "0")}`,
+      ...(idx === 8 ? { workId: "work:demo", workTitle: "核心交付事项", replyToId: "msg-7", files: ["spec.md"] } : {}),
+      text: `第${idx + 1}条长消息：${"详细业务上下文记录".repeat(80)}`,
+    })),
+    lastDispatchAnchor: {
+      workTitle: "核心交付事项",
+      assignee: "herdr",
+      herdrAgent: "codex",
+      herdrModel: "gpt-5",
+      folder: "/tmp/proj-demo",
+    },
+    hasEarlierHistory: true,
+  };
+  const rendered = renderFrontHandoffPacket(bigPacket)!;
+  assert.ok(rendered.length <= HANDOFF_PACKET_MAX_CHARS, `handoff length ${rendered.length} exceeds ${HANDOFF_PACKET_MAX_CHARS}`);
+  assert.ok(rendered.includes("[会话窗口交接摘要]"));
+  assert.ok(rendered.includes("history_search"));
+  assert.ok(rendered.includes('"assignee":"herdr"'));
+  assert.ok(rendered.includes('"herdrAgent":"codex"'));
+  assert.ok(rendered.includes("msgId=msg-10"));
+  assert.ok(rendered.includes("workId=work:demo"));
+  assert.ok(rendered.includes("已截断"));
+});
+
+test("Front Context Phase 3 (e2e): maxTurns & deltaTokens idle pre-rotation, heavy work_review cleanup, and AGENTS.md/rename contract hot rotation with zero process respawn", async () => {
+  const ctx = await openAgyTestApp({
+    extraEnv: {
+      DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000",
+      DEEPBOT_AGY_FRONT_MAX_TURNS: "3",
+      DEEPBOT_AGY_FRONT_MAX_DELTA_TOKENS: "18000",
+      DEEPBOT_AGY_FRONT_HEAVY_REVIEW_TOKENS: "10000",
+    },
+  });
+  const rotCapture = captureRotateEvents();
+  try {
+    ctx.patchMockState({ modernCapabilities: true });
+
+    // (1) Turns 1..3 hit maxTurns=3 -> idle background pre-rotation rotates on SAME live process (generation=1, 0 respawn)
+    for (let i = 1; i <= 2; i += 1) {
+      await ctx.app.command({
+        type: "message.send",
+        requestId: `p3c-t${i}`,
+        botId: "xiaocai",
+        threadId: "dm:xiaocai",
+        text: `第 ${i} 轮普通对话`,
+      });
+      await eventually(
+        async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === i,
+        `turn ${i} completes`,
+      );
+    }
+    const sid1 = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId!;
+    const spawnsAfterT2 = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    assert.equal(ctx.app.agyRuntime.frontSlotSnapshot("dm:xiaocai")?.generation, 1);
+
+    // Turn 3 triggers max_turns=3 -> idle pre-rotation immediately switches sid1 -> sid2 with turnCount=0
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3c-t3",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第 3 轮触发轮数阈值",
+    });
+    await eventually(
+      async () => {
+        const rec = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"];
+        return Boolean(rec && rec.sessionId !== sid1 && rec.turnCount === 0);
+      },
+      "idle background pre-rotation opens clean sid2 after turn 3",
+    );
+    const sid2 = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId!;
+    assert.equal(
+      (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length,
+      spawnsAfterT2,
+      "idle pre-rotation spawns zero new ACP processes",
+    );
+    assert.equal(ctx.app.agyRuntime.frontSlotSnapshot("dm:xiaocai")?.generation, 1, "generation stays 1 across hot rotation");
+    assert.ok(ctx.readMockState().closedSessions?.includes(sid1), "old session sid1 closed");
+    const rot1 = rotCapture.events.find(e => e.reason === "max_turns");
+    assert.ok(rot1, "emits structured agy.context.rotate telemetry");
+    assert.equal(rot1.mode, "idle_pre_rotate");
+    assert.equal(rot1.oldTurnCount, 3);
+    assert.ok(rot1.durationMs < 200);
+
+    // Turn 4 runs directly on pre-rotated sid2 (zero rotation wait!) with HandoffPacket + baseline slices
+    ctx.patchMockState({ usageSequence: [20_000, 40_500] });
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3c-t4",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第 4 轮直接命中预换新窗",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 1,
+      "turn 4 completes on pre-rotated sid2",
+    );
+    const call4 = ctx.readMockState().calls.at(-1)!;
+    assert.equal(call4.sessionId, sid2, "turn 4 runs directly on already pre-rotated sid2");
+    assert.equal(call4.hasHandoffPacket, true, "fresh window injects deterministic HandoffPacket");
+    assert.ok(call4.promptText?.includes("msgId="), "HandoffPacket retains real messageIds");
+    assert.ok(call4.promptText?.includes("[Bot 状态基线]"), "fresh window injects baseline slices");
+
+    // (2) Turn 5 jumps usage_update by +20,500 (> 18,000 deltaTokens) -> idle pre-rotation opens sid3 on same process
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3c-t5",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第 5 轮模拟 +20k 增量 token 跃升",
+    });
+    await eventually(
+      async () => {
+        const rec = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"];
+        return Boolean(rec && rec.sessionId !== sid2 && rec.turnCount === 0);
+      },
+      "deltaTokens +20.5k triggers idle pre-rotation to sid3",
+    );
+    const sid3 = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId!;
+    assert.equal(ctx.app.agyRuntime.frontSlotSnapshot("dm:xiaocai")?.generation, 1);
+    assert.ok(rotCapture.events.some(e => e.mode === "idle_pre_rotate" && e.reason === "max_delta_tokens"));
+
+    // (3) Heavy work_review: rejected review retains session; accepted review (+12.5k >= 10k) cleans up via idle pre-rotation
+    await ctx.app.mutateState(l => {
+      const bot = l.data.bots.find(b => b.id === "xiaocai")!;
+      for (const id of ["w-rev-reject", "w-rev-accept"]) {
+        l.data.works.push({
+          id,
+          ownerBotId: "xiaocai",
+          threadId: "dm:xiaocai",
+          title: id === "w-rev-accept" ? "重验收通过事项" : "退回返工事项",
+          goal: "验收测试",
+          criteria: ["ok"],
+          scope: "",
+          cwd: bot.workspace,
+          state: "open",
+          phase: "review",
+          progress: "待验收",
+          assignmentId: `asg-${id}`,
+          artifactIds: [],
+          reviewAttempts: 0,
+          sourceMessageIds: [],
+          revision: 1,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+        l.data.assignments.push({
+          id: `asg-${id}`,
+          workId: id,
+          assignee: "self",
+          brief: {
+            workId: id,
+            botId: "xiaocai",
+            botName: "小菜",
+            threadId: "dm:xiaocai",
+            goal: "验收测试",
+            criteria: ["ok"],
+            scope: "",
+            cwd: bot.workspace,
+            instructions: "",
+            model: "gemini-4-carbon-high",
+            provider: "antigravity",
+            permissions: l.data.settings.permissions,
+            connectedFolders: [],
+            context: "",
+          },
+          state: "ended",
+          outcome: "completed",
+          attempt: 1,
+          inputIds: [],
+          createdAt: Date.now(),
+        });
+        l.reports.push({
+          id: `rep-${id}`,
+          assignmentId: `asg-${id}`,
+          kind: "ready",
+          text: "已完成全部交付产物并通过自检",
+          createdAt: Date.now(),
+        });
+      }
+    }, true);
+
+    // Turn 1 on sid3 establishes baseTokens=20,000; Turn 2 rejects review with +12k (should NOT rotate!)
+    ctx.patchMockState({ usageSequence: [20_000, 32_000] });
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3c-rev-base",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "建立重验收测试基线",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 1,
+      "sid3 base turn completes",
+    );
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3c-rev-reject",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "MOCK_WORK_REVIEW:reject:w-rev-reject",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 2,
+      "rejected review completes",
+    );
+    assert.equal(
+      (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId,
+      sid3,
+      "rejected work_review does NOT rotate away evidence",
+    );
+
+    // Next turn accepts review with +12.5k delta (on sid3, wait: maxTurns=3 would also fire at turn 3, so bump to fresh check)
+    // Reset turnCount to 1 on sid3 so ONLY heavy_review (not maxTurns) can trigger!
+    await ctx.app.mutateState(l => {
+      if (l.cliSessions?.["dm:xiaocai"]) l.cliSessions["dm:xiaocai"].turnCount = 1;
+    });
+    ctx.patchMockState({ usageSequence: [32_500] });
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3c-rev-accept",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "MOCK_WORK_REVIEW:accept:w-rev-accept",
+    });
+    await eventually(
+      async () => {
+        const rec = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"];
+        return Boolean(rec && rec.sessionId !== sid3 && rec.turnCount === 0);
+      },
+      "heavy accepted work_review triggers idle cleanup rotation to sid4",
+    );
+    const sid4 = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId!;
+    assert.ok(
+      rotCapture.events.some(e => e.reason === "heavy_review" && e.mode === "idle_pre_rotate"),
+      "heavy_review reason recorded in agy.context.rotate telemetry",
+    );
+
+    // (4) AGENTS.md edit & Bot rename trigger systemContractHash mismatch -> pre_turn_hot rotation on SAME live process
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3c-c-seed",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "契约变更前正常一轮",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 1,
+      "turn 1 on sid4 completes",
+    );
+
+    const bot = (await ctx.app.ledger()).data.bots.find(b => b.id === "xiaocai")!;
+    writeFileSync(join(bot.workspace, "AGENTS.md"), "新版人设：严苛架构师", "utf8");
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3c-c-agents",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "修改 AGENTS.md 后首轮",
+    });
+    await eventually(
+      async () => {
+        const rec = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"];
+        return Boolean(rec && rec.sessionId !== sid4 && rec.turnCount === 1);
+      },
+      "AGENTS.md change triggers hot rotation to sid5",
+    );
+    const sid5 = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId!;
+    assert.ok(
+      rotCapture.events.some(e => e.reason === "contract_changed" && e.mode === "pre_turn_hot"),
+      "AGENTS.md edit triggers pre_turn_hot contract_changed rotation",
+    );
+
+    // Bot rename triggers contract_changed hot rotation as well
+    await ctx.app.command({
+      type: "bot.upsert",
+      requestId: "p3c-rename",
+      bot: { id: "xiaocai", name: "小菜Pro" },
+    });
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3c-c-rename",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "改名后首轮",
+    });
+    await eventually(
+      async () => {
+        const rec = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"];
+        return Boolean(rec && rec.sessionId !== sid5 && rec.turnCount === 1);
+      },
+      "Bot rename triggers hot rotation to sid6",
+    );
+    const callAfterRename = ctx.readMockState().calls.at(-1)!;
+    assert.ok(
+      callAfterRename.systemPromptAppend?.includes("你的名字是小菜Pro"),
+      "rotated session receives updated Bot name in systemPrompt.append",
+    );
+    assert.equal(
+      (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length,
+      spawnsAfterT2,
+      "entire sequence across 6 sessions ran on 1 single live ACP process (zero cold respawns)",
+    );
+  } finally {
+    rotCapture.restore();
+    await ctx.cleanup();
+  }
+});
+
+test("Front Context Phase 3 (e2e): openAttentions & stop-confirm deferral guardrails, hard redline override, lastDispatchAnchor handoff, 30m stale-gap cold fresh, soft-age merge, and Worker isolation", async () => {
+  const ctx = await openAgyTestApp({
+    extraEnv: {
+      DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000",
+      DEEPBOT_AGY_FRONT_MAX_TURNS: "2",
+      DEEPBOT_AGY_FRONT_MAX_DELTA_TOKENS: "18000",
+      DEEPBOT_AGY_FRONT_HARD_DELTA_TOKENS: "35000",
+      DEEPBOT_AGY_FRONT_STALE_GAP_MS: "1800000",
+    },
+  });
+  const rotCapture = captureRotateEvents();
+  try {
+    ctx.patchMockState({ modernCapabilities: true });
+
+    // (1) openAttentions deferral guardrail + hard redline (+35k) override
+    ctx.patchMockState({ usageSequence: [20_000, 39_000, 41_000, 56_000] });
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3g-a1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "提问前第一轮",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 1,
+      "turn 1 completes",
+    );
+    const sidA = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId!;
+
+    // Turn 2 creates an open attention AND exceeds both maxTurns=2 & deltaTokens (+19k >= 18k), but < 35k hard limit
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3g-a2",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "MOCK_ASK_USER 发起提问卡",
+    });
+    await eventually(
+      async () => {
+        const l = await ctx.app.ledger();
+        return l.cliSessions?.["dm:xiaocai"]?.turnCount === 2 && l.data.attentions.some(a => a.state === "open");
+      },
+      "turn 2 creates open attention and marks rotationPending without rotating",
+    );
+    const recAfterAsk = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]!;
+    assert.equal(recAfterAsk.sessionId, sidA, "openAttention defers idle pre-rotation");
+    assert.equal(recAfterAsk.rotationPending, true, "rotationPending persisted while deferred");
+
+    // Seed a non-auto-consumed approval attention so ordinary chat Turn 3 keeps hasOpenAttentions=true
+    await ctx.app.mutateState(l => {
+      l.data.attentions.push({
+        id: "att-approval-guard",
+        botId: "xiaocai",
+        threadId: "dm:xiaocai",
+        kind: "approval",
+        question: "是否允许执行高危命令？",
+        options: ["同意", "拒绝"],
+        state: "open",
+        createdAt: Date.now(),
+        viewerMayAnswer: true,
+      });
+    });
+
+    // Turn 3 while approval attention is still open and delta (+21k) < 35k -> STILL deferred on pre-turn & post-turn!
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3g-a3",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "追问细节，审批提问卡仍未答复",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 3,
+      "turn 3 runs on same session while attention open",
+    );
+    assert.equal((await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId, sidA, "pre-turn rotation deferred by openAttention");
+
+    // Turn 4 hits +36k delta (>= 35k hard redline!) -> overrides deferral and rotates safely to sidB
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3g-a4",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "撞上硬红线 +36k",
+    });
+    await eventually(
+      async () => {
+        const rec = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"];
+        return Boolean(rec && rec.sessionId !== sidA && rec.turnCount === 0);
+      },
+      "hard redline (+36k >= 35k) overrides openAttention deferral and rotates safely",
+    );
+    const sidB = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId!;
+
+    // Close open attention + seed open work & herdr dispatch anchor for stop-confirmation and HandoffPacket tests
+    await ctx.app.mutateState(l => {
+      for (const a of l.data.attentions) a.state = "resolved";
+      const bot = l.data.bots.find(b => b.id === "xiaocai")!;
+      l.data.works.push({
+        id: "work:stop-demo",
+        ownerBotId: "xiaocai",
+        threadId: "dm:xiaocai",
+        title: "导出月报",
+        goal: "导出月报",
+        criteria: ["ok"],
+        scope: "",
+        cwd: "/tmp/proj-monthly",
+        state: "open",
+        phase: "running",
+        progress: "处理中",
+        assignmentId: "asg:stop-demo",
+        herdrLaunch: { assignee: "herdr", agent: "codex", model: "gpt-5" },
+        artifactIds: [],
+        reviewAttempts: 0,
+        sourceMessageIds: [],
+        revision: 1,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      l.data.assignments.push({
+        id: "asg:stop-demo",
+        workId: "work:stop-demo",
+        assignee: "herdr",
+        brief: {
+          workId: "work:stop-demo",
+          botId: "xiaocai",
+          botName: "小菜",
+          threadId: "dm:xiaocai",
+          goal: "导出月报",
+          criteria: ["ok"],
+          scope: "",
+          cwd: "/tmp/proj-monthly",
+          instructions: "",
+          model: "gpt-5",
+          provider: "herdr",
+          herdrAgent: "codex",
+          herdrModel: "gpt-5",
+          permissions: l.data.settings.permissions,
+          connectedFolders: [],
+          context: "",
+        },
+        state: "running",
+        attempt: 1,
+        inputIds: [],
+        createdAt: Date.now() + 100,
+      });
+      void bot;
+    });
+
+    // (2) Two-turn stop confirmation deferral + lastDispatchAnchor preservation across rotation
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3g-s1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "先聊一句开启新窗",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 1,
+      "turn 1 on sidB completes",
+    );
+    // Verify HandoffPacket on sidB turn 1 carried lastDispatchAnchor
+    const callSidB1 = ctx.readMockState().calls.at(-1)!;
+    assert.equal(callSidB1.hasHandoffPacket, true);
+    assert.ok(callSidB1.promptText?.includes('"assignee":"herdr"'), "HandoffPacket preserves lastDispatchAnchor assignee");
+    assert.ok(callSidB1.promptText?.includes('"herdrAgent":"codex"'), "HandoffPacket preserves herdrAgent");
+    assert.ok(callSidB1.promptText?.includes('"folder":"/tmp/proj-monthly"'), "HandoffPacket preserves dispatch folder");
+
+    // Turn 2 asks stop confirmation AND reaches maxTurns=2 -> deferred!
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3g-s2",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "MOCK_STOP_CONFIRM:导出月报",
+    });
+    await eventually(
+      async () => {
+        const l = await ctx.app.ledger();
+        return l.cliSessions?.["dm:xiaocai"]?.turnCount === 2 && hasPendingStopConfirmation(l, "dm:xiaocai");
+      },
+      "stop confirmation reply persisted and detected",
+    );
+    assert.equal(
+      (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId,
+      sidB,
+      "pending stop confirmation defers idle pre-rotation",
+    );
+
+    // Turn 3 user answers confirmation -> pre-turn STILL deferred so Bot handles it in sidB; after normal reply, idle pre-rotation fires!
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3g-s3",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "算了继续执行吧",
+    });
+    await eventually(
+      async () => {
+        const rec = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"];
+        return Boolean(rec && rec.sessionId !== sidB && rec.turnCount === 0);
+      },
+      "after stop confirmation closes, idle pre-rotation immediately rotates sidB -> sidC",
+    );
+    // Confirm turn 3 itself ran on sidB (did not cut window before user's confirmation reply!)
+    const callS3 = ctx.readMockState().calls.find(c => c.promptText?.includes("算了继续执行吧"))!;
+    assert.equal(callS3.sessionId, sidB, "confirmation reply turn ran inside the same hot window sidB");
+
+    // (3) Cold 30-minute stale gap -> direct session/new (0 session/resume, 0 session/load on old session)
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3g-stale-1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "冷场前第一轮",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 1,
+      "stale test turn 1 completes",
+    );
+    const staleSid = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId!;
+    ctx.app.agyRuntime.dropBot("dm:xiaocai");
+    // Simulate 35 minutes of silence + 2 turns of prior activity
+    await ctx.app.mutateState(l => {
+      if (l.cliSessions?.["dm:xiaocai"]) {
+        l.cliSessions["dm:xiaocai"].turnCount = 2;
+        l.cliSessions["dm:xiaocai"].lastActiveAt = Date.now() - 35 * 60_000;
+      }
+      // Close open work so stop-confirm guard doesn't interfere
+      for (const w of l.data.works) {
+        w.state = "ended";
+        w.phase = "done";
+      }
+    });
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3g-stale-2",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "35分钟冷场后重新发消息",
+    });
+    await eventually(
+      async () => {
+        const rec = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"];
+        return Boolean(rec && rec.sessionId !== staleSid && rec.turnCount === 1);
+      },
+      "stale gap cold-starts fresh session/new directly",
+    );
+    const staleSessState = ctx.readMockState().sessions[staleSid];
+    assert.equal(staleSessState?.resumes ?? 0, 0, "stale gap skips session/resume");
+    assert.equal(staleSessState?.loads ?? 0, 0, "stale gap skips session/load");
+    assert.ok(
+      rotCapture.events.some(e => e.mode === "cold_fresh" && e.reason === "stale_gap"),
+      "emits cold_fresh stale_gap telemetry",
+    );
+    const staleCall = ctx.readMockState().calls.at(-1)!;
+    assert.equal(staleCall.hasHandoffPacket, true, "cold stale-gap fresh window injects HandoffPacket");
+
+    // Verify buildFrontHandoffPacket directly reflects archived/earlier history
+    const packetSnap = buildFrontHandoffPacket(await ctx.app.ledger(), "dm:xiaocai");
+    assert.equal(packetSnap.hasEarlierHistory, true);
+    assert.ok(packetSnap.lastDispatchAnchor?.assignee === "herdr");
+  } finally {
+    rotCapture.restore();
+    await ctx.cleanup();
+  }
+
+  // (4) Soft process age merge + Background self Worker isolation under aggressive foreground budget
+  const isoCtx = await openAgyTestApp({
+    extraEnv: {
+      DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000",
+      DEEPBOT_AGY_FRONT_MAX_TURNS: "1",
+      DEEPBOT_AGY_FRONT_MAX_DELTA_TOKENS: "1000",
+      DEEPBOT_AGY_FRONT_MAX_TOTAL_TOKENS: "2000",
+      DEEPBOT_AGY_FRONT_MAX_AGE_MS: "60",
+    },
+  });
+  try {
+    isoCtx.patchMockState({ modernCapabilities: true });
+
+    // Soft process age merge: process ages past 60ms -> idle pre-rotation disposes aged slot instead of hot-rotating
+    await isoCtx.app.command({
+      type: "message.send",
+      requestId: "p3iso-f1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "老化合并测试第一轮",
+    });
+    await eventually(
+      async () => Boolean((await isoCtx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId) &&
+        !isoCtx.app.agyRuntime.hasActiveFrontTurn("dm:xiaocai"),
+      "front turn 1 completes",
+    );
+    await sleep(80);
+    const spawnsBeforeAgedTurn = (isoCtx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    await isoCtx.app.command({
+      type: "message.send",
+      requestId: "p3iso-f2",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "老化合并测试第二轮",
+    });
+    await eventually(
+      async () =>
+        isoCtx.readMockState().calls.some(c => c.promptText?.includes("老化合并测试第二轮")) &&
+        !isoCtx.app.agyRuntime.hasActiveFrontTurn("dm:xiaocai"),
+      "front turn 2 completes with merged single fresh spawn",
+    );
+    assert.equal(
+      (isoCtx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length,
+      spawnsBeforeAgedTurn + 1,
+      "aged process merges process renewal + session rotation into strictly 1 fresh spawn",
+    );
+
+    // Background self Worker isolation: 3 sequential heavy (+50k tokens each) inputs keep the EXACT SAME sessionId
+    const bot = (await isoCtx.app.ledger()).data.bots.find(b => b.id === "xiaocai")!;
+    const ref = await isoCtx.app.agyRuntime.startWorker({
+      assignmentId: "asg-worker-iso-1",
+      brief: {
+        workId: "w-worker-iso-1",
+        botId: "xiaocai",
+        botName: "小菜",
+        threadId: "dm:xiaocai",
+        goal: "长轨迹后台任务",
+        criteria: ["全部步骤完成"],
+        scope: "",
+        cwd: bot.workspace,
+        instructions: "",
+        model: "gemini-4-carbon-high",
+        provider: "antigravity",
+        permissions: (await isoCtx.app.ledger()).data.settings.permissions,
+        connectedFolders: [],
+        context: "",
+      },
+      modelId: "gemini-4-carbon-high",
+      extraDirectories: [],
+    });
+    for (let step = 1; step <= 3; step += 1) {
+      await isoCtx.app.agyRuntime.sendWorker(ref, {
+        inputId: `iso-step-${step}`,
+        text: `WORKER_LONG_TRAJECTORY 步骤 ${step}`,
+      });
+      await eventually(
+        () => isoCtx.app.agyRuntime.workerEvents(ref).filter(r => r.kind === "ready").length >= step,
+        `worker step ${step} completes`,
+      );
+    }
+    const workerReports = isoCtx.app.agyRuntime.workerEvents(ref).filter(r => r.kind === "ready");
+    assert.equal(workerReports.length, 3);
+    const workerSessionIds = new Set(
+      workerReports.map(r => r.text.match(/session=([^|\]]+)/)?.[1]).filter(Boolean),
+    );
+    assert.equal(workerSessionIds.size, 1, "background self Worker stays on ONE continuous session across 3 heavy turns");
+    const workerSid = [...workerSessionIds][0]!;
+    assert.ok(
+      !(isoCtx.readMockState().closedSessions ?? []).includes(workerSid),
+      "background self Worker session is NEVER closed or rotated by foreground budget",
+    );
+  } finally {
+    await isoCtx.cleanup();
+  }
+});
+
+test("Front Context Phase 4 (30-turn stress benchmark): continuous 30-turn foreground dialogue + 5 heavy reviews stays strictly bounded on 1 live ACP process with >=75% reduction", async () => {
+  const ctx = await openAgyTestApp({
+    extraEnv: {
+      DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000",
+      // Default production Phase 3 budget: 10 turns / +18k delta / 45k total / +10k heavy review
+      DEEPBOT_AGY_FRONT_MAX_TURNS: "10",
+      DEEPBOT_AGY_FRONT_MAX_DELTA_TOKENS: "18000",
+      DEEPBOT_AGY_FRONT_MAX_TOTAL_TOKENS: "45000",
+      DEEPBOT_AGY_FRONT_HEAVY_REVIEW_TOKENS: "10000",
+    },
+  });
+  const rotCapture = captureRotateEvents();
+  try {
+    const BASE_TOKENS = 20_000;
+    const HEAVY_REVIEW_DELTA = 18_000;
+    const NORMAL_TURN_DELTA = 400;
+    ctx.patchMockState({
+      modernCapabilities: true,
+      simulateRealisticUsage: {
+        baseTokens: BASE_TOKENS,
+        normalTurnDelta: NORMAL_TURN_DELTA,
+        heavyReviewDelta: HEAVY_REVIEW_DELTA,
+        charSlope: 0.55,
+      },
+    });
+
+    // Seed 5 open works in review phase (reviewed on turns 6, 12, 18, 24, 30) + baseline memories/rules
+    const reviewTurns = new Set([6, 12, 18, 24, 30]);
+    await ctx.app.mutateState(l => {
+      const bot = l.data.bots.find(b => b.id === "xiaocai")!;
+      l.data.memories.push(
+        { id: "m-s1", botId: "xiaocai", text: "偏好简洁中文汇报", sourceMessageIds: ["src-1"], revision: 1 },
+        { id: "m-s2", botId: "xiaocai", text: "测试必须全绿才能提交", sourceMessageIds: ["src-2"], revision: 1 },
+      );
+      for (const turn of reviewTurns) {
+        const workId = `w-stress-${turn}`;
+        l.data.works.push({
+          id: workId,
+          ownerBotId: "xiaocai",
+          threadId: "dm:xiaocai",
+          title: `压测交付事项-${turn}`,
+          goal: `完成第 ${turn} 阶段交付`,
+          criteria: ["通过验收"],
+          scope: "",
+          cwd: bot.workspace,
+          state: "open",
+          phase: "review",
+          progress: "待验收",
+          assignmentId: `asg-stress-${turn}`,
+          artifactIds: [],
+          reviewAttempts: 0,
+          sourceMessageIds: [],
+          revision: 1,
+          createdAt: Date.now() + turn,
+          updatedAt: Date.now() + turn,
+        });
+        l.data.assignments.push({
+          id: `asg-stress-${turn}`,
+          workId,
+          assignee: "self",
+          brief: {
+            workId,
+            botId: "xiaocai",
+            botName: "小菜",
+            threadId: "dm:xiaocai",
+            goal: `完成第 ${turn} 阶段交付`,
+            criteria: ["通过验收"],
+            scope: "",
+            cwd: bot.workspace,
+            instructions: "",
+            model: "gemini-4-carbon-high",
+            provider: "antigravity",
+            permissions: l.data.settings.permissions,
+            connectedFolders: [],
+            context: "",
+          },
+          state: "ended",
+          outcome: "completed",
+          attempt: 1,
+          inputIds: [],
+          createdAt: Date.now() + turn,
+        });
+        l.reports.push({
+          id: `rep-stress-${turn}`,
+          assignmentId: `asg-stress-${turn}`,
+          kind: "ready",
+          text: `第 ${turn} 阶段压测交付已完成`,
+          createdAt: Date.now() + turn,
+        });
+      }
+    }, true);
+
+    const perTurnUsed: number[] = [];
+    for (let turn = 1; turn <= 30; turn += 1) {
+      const callsBefore = ctx.readMockState().calls.length;
+      const text = reviewTurns.has(turn)
+        ? `MOCK_WORK_REVIEW:accept:w-stress-${turn}`
+        : turn === 15
+          ? "REMEMBER_PREF 压测中途记录一条新偏好"
+          : `第 ${turn} 轮长程压测对话：继续推进当前计划并确认进度`;
+      await ctx.app.command({
+        type: "message.send",
+        requestId: `p4-stress-${turn}`,
+        botId: "xiaocai",
+        threadId: "dm:xiaocai",
+        text,
+      });
+      await eventually(
+        () =>
+          ctx.readMockState().calls.length === callsBefore + 1 &&
+          !ctx.app.agyRuntime.hasActiveFrontTurn("dm:xiaocai"),
+        `stress turn ${turn} settles (including any idle pre-rotation)`,
+      );
+      const call = ctx.readMockState().calls.at(-1)!;
+      assert.equal(typeof call.usedTokens, "number", `turn ${turn} recorded usage_update.used`);
+      perTurnUsed.push(call.usedTokens!);
+    }
+
+    const finalMock = ctx.readMockState();
+    const acpSpawns = (finalMock.spawns ?? []).filter(s => s.mode === "acp").length;
+    const peakUsed = Math.max(...perTurnUsed);
+    const nonReviewPeak = Math.max(...perTurnUsed.filter((_, idx) => !reviewTurns.has(idx + 1)));
+    const postReviewTurns = [7, 13, 19, 25].map(t => perTurnUsed[t - 1]!);
+    const unboundedBaselineTurn30 =
+      BASE_TOKENS + 30 * (NORMAL_TURN_DELTA + 3_000) + reviewTurns.size * HEAVY_REVIEW_DELTA;
+    const steadyStateTurn29 = perTurnUsed[28]!;
+    const reductionRatio = 1 - steadyStateTurn29 / unboundedBaselineTurn30;
+
+    // 1. Single live ACP process across all 30 turns (zero process cold restarts)
+    assert.equal(acpSpawns, 1, `expected 1 single live ACP process across 30 turns, got ${acpSpawns}`);
+    assert.equal(ctx.app.agyRuntime.frontSlotSnapshot("dm:xiaocai")?.generation, 1);
+
+    // 2. Context watermark strictly bounded throughout all 30 turns
+    assert.ok(peakUsed <= 45_000, `peak watermark ${peakUsed} exceeded 45k redline`);
+    assert.ok(nonReviewPeak <= 28_000, `non-review steady watermark ${nonReviewPeak} exceeded 28k`);
+    for (const postUsed of postReviewTurns) {
+      assert.ok(
+        postUsed <= BASE_TOKENS + 3_500,
+        `turn right after heavy review should drop back to baseline ± 3.5k, got ${postUsed}`,
+      );
+    }
+
+    // 3. Steady-state reduction >= 75% vs unbounded baseline
+    assert.ok(
+      reductionRatio >= 0.75,
+      `expected >= 75% steady-state reduction, got ${(reductionRatio * 100).toFixed(1)}% (steady=${steadyStateTurn29}, baseline=${unboundedBaselineTurn30})`,
+    );
+
+    // 4. All rotations were fast idle_pre_rotate (< 100ms) and all 5 reviews delivered
+    assert.ok(rotCapture.events.length >= 5, `expected >= 5 rotations across 30 turns + 5 heavy reviews, got ${rotCapture.events.length}`);
+    for (const ev of rotCapture.events) {
+      assert.equal(ev.mode, "idle_pre_rotate", "all rotations executed silently between turns (0ms user wait)");
+      assert.ok(ev.durationMs < 100, `hot rotation took ${ev.durationMs}ms (must be < 100ms)`);
+    }
+    const finalLedger = await ctx.app.ledger();
+    for (const turn of reviewTurns) {
+      const w = finalLedger.data.works.find(item => item.id === `w-stress-${turn}`);
+      assert.equal(w?.outcome, "done", `stress review work w-stress-${turn} delivered cleanly`);
+    }
+  } finally {
+    rotCapture.restore();
     await ctx.cleanup();
   }
 });

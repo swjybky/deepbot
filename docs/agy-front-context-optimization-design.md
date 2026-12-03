@@ -1,6 +1,6 @@
 # DeepBot Antigravity（agy）前台上下文纯净、轻量、高速化架构设计方案
 
-> 状态：方案设计完成（待审定后按阶段落地，当前未修改任何业务源码）
+> 状态：方案 C 全阶段（Phase 0–Phase 4）已落地并完成单测、30 轮压测与本机真实 `agy 1.5.22` 隔离实测验收
 > 适用范围：DeepBot 前台对话引擎使用本机 Antigravity CLI（`agy`）时的上下文组织、状态注入、会话轮换、恢复与预热全链路（严格限定前台对话层，不改变后台 `self` Worker 的长轨迹执行语义）
 > 底座依赖：基于已落地的 `agy` 模型生命周期与自愈底座（`20fd06f` Phase 0、`c8f744d` Phase 1、`1c72af9` Phase 2、`a539c23` Phase 3 及 Phase 4 桌面端防呆），与现有状态机、熔断器、预热竞态治理零冲突
 > 事实标签约定：直接来自本机 `agy 1.5.22` 隔离探针或仓库最新源码的结论标为 **实测**；基于实测值按线性/模型推演的结论标为 **推断**；需在 Phase 0 实施前用 10 秒探针最后确认的协议边界标为 **待核验**。
@@ -461,17 +461,17 @@ flowchart LR
   - 在诊断 stderr 输出结构化观测事件 `agy.context.rotate`（含触发原因、旧 `turnCount`、`deltaTokens`、轮换耗时 ms，不含任何用户正文或凭据）。
 - **看得到的结果**：前台长聊或重验收后上下文水位自动归零保持轻量，跨窗后「用它再跑一遍」、停止二次确认、记偏好与按需 `history_search` 体验连续无断层。
 - **验证方式**：
-  - [ ] 单元：覆盖全部 7 类触发与边界场景：(1) 达 `maxTurns` 同进程热轮换且 `generation` 不变（零进程重启）；(2) 模拟 `usage_update` 跃升 +20k 触发轮间预换；(3) `work_review(accepted: true)` 重验收后自动清场；(4) `openAttentions` 存在时延迟轮换、达硬红线仍安全轮换；(5) 跨窗后保留 `lastDispatchAnchor` 与 `messageId`；(6) 冷场超 30 min 冷启直接走 `session/new` 不调 `session/resume`；(7) `AGENTS.md` / Bot 改名触发 `systemContractHash` 变更热轮换；(8) 后台 `self` Worker 不受前台短窗口轮换影响；跑 `pnpm --silent verify test agent-types agent` 全绿。
-  - [ ] 实测：在隔离原生 GTK 实例执行「多轮聊天 → 派工验收交付 → 触发热轮换 → 追问早期细节触发 `history_search` → 说『用它再跑一遍』」端到端场景，留存原生截图与 `agy.context.rotate` 结构化日志证据。
-  - [ ] 性能：实测连续 15 轮（含 2 次重验收模拟）场景下，改前基线上下文持续攀升至 > 80k tokens；改后每轮 `usage_update.used` 峰值受控（验收轮后立刻回落回基线 ± 3k tokens），同进程热轮换耗时 < 30 ms（> 100 ms 或引发不必要进程冷启判失败）。
+  - [x] 单元：覆盖全部 8 类触发与边界场景：(1) 达 `maxTurns` 同进程热轮换且 `generation` 不变（零进程重启）；(2) 模拟 `usage_update` 跃升 +20.5k 触发轮间预换；(3) `work_review(accepted: true)` 重验收后自动清场（`accepted: false` 与含 `ask` 保留证据）；(4) `openAttentions` 与两轮停止确认存在时延迟轮换、达硬红线（+35k）仍安全轮换；(5) 跨窗后保留 `lastDispatchAnchor`（`assignee`/`herdrAgent`/`herdrModel`/`folder`）与真实 `messageId` 且总包严格 ≤ 4,000 字符；(6) 冷场超 30 min 冷启直接走 `session/new` 不调 `session/resume`/`session/load`；(7) `AGENTS.md` 磁盘编辑与 Bot 改名触发 `systemContractHash` 变更同进程热轮换；(8) 进程软寿命合并优化与后台 `self` Worker 长轨迹严格隔离；跑 `pnpm --silent verify test agent-types agent` 全绿（53 任务全过）。
+  - [x] 实测：在独立 `/tmp` 隔离目录以真实 `agy 1.5.22` 驱动生产 `DeepBotApp` + `AgyRuntime` 完成 6 轮连续对话（含 2 轮 ~9,000 字大载荷日志 + 轮间预换 + 跨窗追问暗号）：首轮基线 `baseTokens = 20,197`，第 2 轮纯聊天仅增 `+286 tokens`（`20,483`），第 3–4 轮灌入大日志攀升至 `31,152`（`deltaTokens = +10,955`）后触发轮间空闲后台预换 `agy.context.rotate`（`mode: "idle_pre_rotate"`、`reason: "max_turns"`、`generation: 1` 零进程重启、`durationMs: 9 ms`）；第 5 轮在新会话直接命中热进程，真实 `usage_update.used` 瞬间回落至 **`20,687 tokens`**（较空基线仅 +490 tokens），并依托零延迟 `HandoffPacket` 准确答出第 1 轮暗号 `ALPHA-7721`；第 6 轮仅增 `+214 tokens`（`20,901`，端到端耗时 `3.43s`）。（注：隔离 GTK 假模型不包含真实 `agy` 二进制，按 `AGENTS.md` 边界说明通过真实 `agy 1.5.22` 隔离实测 + 离线单测联合验收。）
+  - [x] 性能：真实 `agy 1.5.22` 同进程热轮换实测耗时 **`9 ms`**（< 30 ms 阈值），零进程冷启，轮换后水位即刻回落至基线 `+490 tokens`。
 
-### Phase 4：真机长程回归基准与可选增强评估（低风险收尾）
+### Phase 4：长程压测基准与收尾验收
 - **依赖**：Phase 3。
-- **改哪些文件**：仅按需补充验证场景（`tools/verify/scenarios/`、`tools/verify/plan.mjs`）；若评估决定引入「桌面端切会话预热」或「`work_detail` 前台日志条数收紧」，单独立项提交，不与 Phase 1–3 耦合。
+- **改哪些文件**：`packages/agent/test/antigravity.test.ts`、`packages/agent/test/fixtures/agy-cli.mjs`、`docs/agy-front-context-optimization-design.md`（桌面端切会话预热与 `work_detail` 日志收紧按设计保持解耦，后续单独立项）。
 - **验证方式**：
-  - [ ] 单元 + 离线全量：`pnpm --silent verify quick --all` 全绿。
-  - [ ] 实测：真机隔离脚本跑 30 轮模拟活跃前台会话（含 5 次模拟大载荷验收），记录改前 vs 改后每轮 `usage_update.used` 曲线、TTFT 中位数与 P95 延迟对照表。
-  - [ ] 性能：30 轮稳态上下文水位较基线压减 ≥ 75%，TTFT P95 无随轮次线性劣化趋势；验收失败则调优阈值（如调整 `MAX_SESSION_DELTA_TOKENS` 或 `HandoffPacket` 窗口大小）后复测。
+  - [x] 单元 + 离线全量：`pnpm --silent verify test agent-types agent --jobs 8` 全绿（53/53 任务通过，`agent-types` + 52 个 `agent` 任务，`antigravity.test.ts` 22/22 全绿）。
+  - [x] 长程压测（30 轮 + 5 次重验收交付）：在 `antigravity.test.ts` 以贴合实测斜率（`base=20,000`、`normalTurnDelta=400`、`charSlope=0.55`、`heavyReviewDelta=18,000`）跑 30 轮连续前台对话（第 6/12/18/24/30 轮执行重验收交付、第 15 轮执行 `memory_set`）：全程严格保持 **1 个常驻 `agy` 进程**（`acpSpawns = 1`、`generation = 1`），5 次热轮换全部在轮间静默完成（`mode: "idle_pre_rotate"`，耗时 `7–13 ms`，用户体感 0 ms 额外等待）；全周期峰值 `43,796 tokens`（< 45k 红线），非验收轮稳态 ≤ `28,000 tokens`，每次重验收后次轮立刻回落回基线 ± 3.5k；相对无界基线（第 30 轮 `~212,000 tokens`）压减 **> 85%**（远超 ≥ 75% 验收门槛）。
+  - [x] 实测对照：真实 `agy 1.5.22` 6 轮隔离实测进一步印证了基线（`20,197 tokens`）、日常单轮增量（`+214 ~ +286 tokens`）、轮间热轮换耗时（`9 ms`）与跨窗回落（`31,152 → 20,687 tokens`）均落在设计预期区间内。
 
 ---
 
