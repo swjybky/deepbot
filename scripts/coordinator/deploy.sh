@@ -5,6 +5,8 @@ set -euo pipefail
 # Self-contained inside each versioned tarball; requires zero git/node/pnpm/curl/sqlite3 on target host.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib-common.sh
+. "$SCRIPT_DIR/lib-common.sh"
 PKG_RELEASE_DIR="$SCRIPT_DIR/release"
 RELEASE_JSON="$PKG_RELEASE_DIR/release.json"
 
@@ -22,12 +24,6 @@ DeepBot Coordinator 部署与更新脚本 (deploy.sh)
   --host  127.0.0.1
   --port  8787
 EOF
-}
-
-extract_json_field() {
-  local key="$1"
-  local file="$2"
-  sed -n "s/^[[:space:]]*\"$key\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$file" | head -n 1
 }
 
 if [[ ! -f "$RELEASE_JSON" ]]; then
@@ -111,53 +107,8 @@ if [[ -z "$DEPLOY_ROOT" || "$DEPLOY_ROOT" == *'$'* || "$DEPLOY_ROOT" == *'`'* ||
   exit 2
 fi
 
-# Normalize relative --dir into an absolute path before symlinking/writing coordinator.env.
-normalize_target_dir() {
-  local raw="$1"
-  if [[ "$raw" == /* ]]; then
-    printf '%s\n' "${raw%/}"
-  else
-    printf '%s/%s\n' "$(pwd -P)" "${raw%/}"
-  fi
-}
-
 DEPLOY_ROOT="$(normalize_target_dir "$DEPLOY_ROOT")"
 [[ -n "$DEPLOY_ROOT" ]] || DEPLOY_ROOT="/"
-
-version_ge() {
-  local actual="$1"
-  local min="$2"
-  local a_maj a_min m_maj m_min
-  a_maj="${actual%%.*}"
-  a_min="${actual#*.}"
-  a_min="${a_min%%[^0-9]*}"
-  m_maj="${min%%.*}"
-  m_min="${min#*.}"
-  m_min="${m_min%%[^0-9]*}"
-  if ((a_maj > m_maj)); then
-    return 0
-  fi
-  if ((a_maj == m_maj && a_min >= m_min)); then
-    return 0
-  fi
-  return 1
-}
-
-check_writable_target() {
-  local probe="$DEPLOY_ROOT"
-  while [[ ! -e "$probe" ]]; do
-    local parent
-    parent="$(dirname "$probe")"
-    if [[ "$parent" == "$probe" ]]; then
-      break
-    fi
-    probe="$parent"
-  done
-  if [[ ! -w "$probe" ]]; then
-    echo "[preflight] 目标路径不可写：$DEPLOY_ROOT（检查节点：$probe）" >&2
-    exit 1
-  fi
-}
 
 run_preflight() {
   local os_name raw_arch host_arch
@@ -222,14 +173,6 @@ run_preflight() {
   fi
 
   echo "[preflight] 通过：arch=${raw_arch}(${host_arch}), pkg=${PKG_TARGET}@${PKG_VERSION}, bundledNode=v${PKG_NODE_VERSION}"
-}
-
-swap_symlink_atomic() {
-  local target="$1"
-  local link_path="$2"
-  local tmp_link="${link_path}.tmp.$$"
-  ln -sfn "$target" "$tmp_link"
-  mv -Tf "$tmp_link" "$link_path"
 }
 
 stage_release_dir() {

@@ -4,6 +4,10 @@ set -euo pipefail
 # DeepBot Coordinator target-host control CLI.
 # Runs purely on the bundled Node.js runtime; requires no system git/node/pnpm/curl/sqlite3.
 
+COORDCTL_REAL_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=lib-common.sh
+. "$COORDCTL_REAL_DIR/lib-common.sh"
+
 print_usage() {
   cat <<'EOF'
 DeepBot Coordinator 服务管理命令 (coordctl)
@@ -61,52 +65,7 @@ if [[ "$SUBCOMMAND" == "help" || "$SUBCOMMAND" == "--help" || "$SUBCOMMAND" == "
   exit 0
 fi
 
-resolve_deploy_root() {
-  if [[ -n "$ARG_DIR" ]]; then
-    if [[ ! -d "$ARG_DIR" ]]; then
-      echo "[coordctl] 部署目录不存在：$ARG_DIR" >&2
-      exit 1
-    fi
-    (cd "$ARG_DIR" && pwd -P)
-    return 0
-  fi
-  if [[ -n "${DEEPBOT_COORDINATOR_HOME:-}" ]]; then
-    if [[ ! -d "$DEEPBOT_COORDINATOR_HOME" ]]; then
-      echo "[coordctl] DEEPBOT_COORDINATOR_HOME 不存在：$DEEPBOT_COORDINATOR_HOME" >&2
-      exit 1
-    fi
-    (cd "$DEEPBOT_COORDINATOR_HOME" && pwd -P)
-    return 0
-  fi
-  local script_dir
-  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  if [[ "$(basename "$script_dir")" == "bin" ]]; then
-    local parent_dir
-    parent_dir="$(cd "$script_dir/.." && pwd)"
-    if [[ -e "$parent_dir/current" || -d "$parent_dir/config" || -d "$parent_dir/releases" ]]; then
-      printf '%s\n' "$parent_dir"
-      return 0
-    fi
-  fi
-  local real_script
-  real_script="$(readlink -f "${BASH_SOURCE[0]}")"
-  local real_dir
-  real_dir="$(dirname "$real_script")"
-  if [[ "$(basename "$real_dir")" == "bin" ]]; then
-    local release_dir
-    release_dir="$(cd "$real_dir/.." && pwd)"
-    local releases_parent
-    releases_parent="$(dirname "$release_dir")"
-    if [[ "$(basename "$releases_parent")" == "releases" ]]; then
-      (cd "$releases_parent/.." && pwd -P)
-      return 0
-    fi
-  fi
-  echo "[coordctl] 无法确定部署目录，请传入 --dir <部署目录> 或设置 DEEPBOT_COORDINATOR_HOME" >&2
-  exit 1
-}
-
-DEPLOY_ROOT="$(resolve_deploy_root)"
+DEPLOY_ROOT="$(resolve_deploy_root "${BASH_SOURCE[0]}")"
 ENV_FILE="$DEPLOY_ROOT/config/coordinator.env"
 PID_FILE="$DEPLOY_ROOT/run/coordinator.pid"
 LOG_FILE="$DEPLOY_ROOT/logs/coordinator.log"
@@ -463,77 +422,11 @@ cmd_provision() {
   load_env_file
   load_release_context
   mkdir -p "$(dirname "$DEEPBOT_COORDINATOR_DB")"
-
-  local email=""
-  local use_stdin=0
-  local i=1
-  while ((i < ${#SUB_ARGS[@]})); do
-    case "${SUB_ARGS[$i]}" in
-      --email)
-        if ((i + 1 >= ${#SUB_ARGS[@]})); then
-          echo "[coordctl] --email 缺少参数值" >&2
-          exit 2
-        fi
-        email="${SUB_ARGS[$((i + 1))]}"
-        i=$((i + 2))
-        ;;
-      --password-stdin)
-        use_stdin=1
-        i=$((i + 1))
-        ;;
-      --password|--password=*)
-        echo "[coordctl] 出于堡垒机安全考虑，禁止通过命令行参数传入 --password；请省略口令进行无回显交互输入，或使用 --password-stdin" >&2
-        exit 2
-        ;;
-      *)
-        echo "[coordctl] provision 未知参数：${SUB_ARGS[$i]}" >&2
-        exit 2
-        ;;
-    esac
-  done
-
-  if [[ -z "$email" ]]; then
-    echo "[coordctl] 用法：coordctl provision --email <邮箱> [--password-stdin]" >&2
-    exit 2
-  fi
-
-  if [[ "$use_stdin" -eq 1 ]]; then
-    "$NODE_BIN" "$CLI_TS" provision --db "$DEEPBOT_COORDINATOR_DB" --email "$email" --password-stdin
-    return 0
-  fi
-
-  local tty_fd="/dev/tty"
-  if [[ ! -r "$tty_fd" ]]; then
-    if [[ -t 0 ]]; then
-      tty_fd="/dev/stdin"
-    else
-      echo "[coordctl] 未检测到交互终端；请改用 --password-stdin 或在交互终端执行" >&2
-      exit 1
-    fi
-  fi
-
-  local pw1="" pw2=""
-  IFS= read -r -s -p "请输入管理员口令 (8-256位，不回显): " pw1 < "$tty_fd"
-  printf '\n' > /dev/stderr
-  IFS= read -r -s -p "请再次输入以确认口令: " pw2 < "$tty_fd"
-  printf '\n' > /dev/stderr
-
-  if [[ "$pw1" != "$pw2" ]]; then
-    pw1=""
-    pw2=""
-    echo "[coordctl] 两次输入的口令不一致，已取消" >&2
-    exit 1
-  fi
-  if ((${#pw1} < 8 || ${#pw1} > 256)); then
-    pw1=""
-    pw2=""
-    echo "[coordctl] 口令长度须在 8 到 256 个字符之间" >&2
-    exit 1
-  fi
-
-  printf '%s\n' "$pw1" | "$NODE_BIN" "$CLI_TS" provision --db "$DEEPBOT_COORDINATOR_DB" --email "$email" --password-stdin
-  pw1=""
-  pw2=""
+  parse_provision_args
+  _run_native_provision() {
+    "$NODE_BIN" "$CLI_TS" provision --db "$DEEPBOT_COORDINATOR_DB" --email "$PROVISION_EMAIL" --password-stdin
+  }
+  run_provision_with_password _run_native_provision
 }
 
 cmd_backup() {
@@ -598,24 +491,6 @@ cmd_verify_db() {
     esac
   done
   "$NODE_BIN" "$CLI_TS" verify-db --db "$target_db"
-}
-
-swap_symlink_atomic() {
-  local target="$1"
-  local link_path="$2"
-  local tmp_link="${link_path}.tmp.$$"
-  ln -sfn "$target" "$tmp_link"
-  mv -Tf "$tmp_link" "$link_path"
-}
-
-release_link_target() {
-  local abs_dir="$1"
-  local releases_root="$DEPLOY_ROOT/releases"
-  if [[ "$(dirname "$abs_dir")" == "$releases_root" ]]; then
-    printf 'releases/%s\n' "$(basename "$abs_dir")"
-  else
-    printf '%s\n' "$abs_dir"
-  fi
 }
 
 cmd_rollback() {
