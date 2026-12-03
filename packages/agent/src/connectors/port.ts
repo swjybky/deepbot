@@ -27,6 +27,8 @@ export type ConnectorTool = { name: string; description: string; inputSchema: ob
 /** A connector every Bot shares. */
 export interface Connector {
   readonly id: string;
+  readonly name?: string;
+  readonly description?: string;
   status(): Promise<ConnectorStatus>;
   /** Tools for code mode. */
   tools?(): Promise<ConnectorTool[]>;

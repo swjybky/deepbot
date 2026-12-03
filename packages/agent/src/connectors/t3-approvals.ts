@@ -49,6 +49,11 @@ export class T3ApprovalClient {
   private readonly origin: string;
   private readonly token: string;
   private readonly shutdown = new AbortController();
+  private socket: WebSocket | undefined;
+  private connecting: Promise<WebSocket> | undefined;
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private nextRequestId = 0;
+  private readonly pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
 
   constructor(endpoint: string, token: string) {
     this.origin = t3ApprovalEndpoint(endpoint).origin;
@@ -73,7 +78,89 @@ export class T3ApprovalClient {
     await this.rpc("orchestration.dispatchCommand", { type: "runtime-request.respond", commandId, threadId, requestId, decision });
   }
 
-  close() { this.shutdown.abort(); }
+  close() {
+    this.shutdown.abort();
+    this.dropSocket("T3 Code 审批通道已关闭");
+  }
+
+  private dropSocket(reason: string) {
+    if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = undefined; }
+    const sock = this.socket;
+    this.socket = undefined;
+    this.connecting = undefined;
+    for (const entry of this.pending.values()) entry.reject(new Error(reason));
+    this.pending.clear();
+    if (sock) {
+      sock.onopen = sock.onmessage = sock.onerror = sock.onclose = null;
+      try { sock.close(); } catch {}
+    }
+  }
+
+  private touchIdle() {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      if (this.pending.size === 0) this.dropSocket("T3 Code 审批通道空闲关闭");
+    }, 60_000);
+    this.idleTimer.unref?.();
+  }
+
+  private async ensureSocket(signal: AbortSignal): Promise<WebSocket> {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) return this.socket;
+    if (this.connecting) return this.connecting;
+    const opening = (async () => {
+      const { ticket } = await this.http("/api/auth/websocket-ticket/rpc", "POST", signal);
+      signal.throwIfAborted();
+      if (typeof ticket !== "string" || !ticket) throw new Error("T3 Code 未返回审批连接票据");
+      const url = new URL("/ws", this.origin);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      url.searchParams.set("orchestrationProtocol", "2");
+      url.searchParams.set("wsTicket", ticket);
+      const socket = new WebSocket(url);
+      await new Promise<void>((resolveOpen, rejectOpen) => {
+        const onAbort = () => rejectOpen(new Error("T3 Code 审批操作超时"));
+        if (signal.aborted) return onAbort();
+        signal.addEventListener("abort", onAbort, { once: true });
+        socket.onopen = () => { signal.removeEventListener("abort", onAbort); resolveOpen(); };
+        socket.onerror = () => { signal.removeEventListener("abort", onAbort); rejectOpen(new Error("无法打开 T3 Code 审批通道")); };
+        socket.onclose = () => { signal.removeEventListener("abort", onAbort); rejectOpen(new Error(signal.aborted ? "T3 Code 审批操作超时" : "T3 Code 审批通道已断开")); };
+      });
+      socket.onerror = () => this.dropSocket("无法打开 T3 Code 审批通道");
+      socket.onclose = () => this.dropSocket("T3 Code 审批通道已断开");
+      socket.onmessage = ({ data }) => {
+        if (typeof data !== "string" || data.length > 16_000_000) {
+          this.dropSocket("T3 Code 审批响应无效");
+          return;
+        }
+        let frame;
+        try { frame = JSON.parse(data); } catch { this.dropSocket("T3 Code 审批响应无效"); return; }
+        if (frame?._tag === "Ping") {
+          if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ _tag: "Pong" }));
+          return;
+        }
+        if (frame?._tag === "Defect") {
+          this.dropSocket("T3 Code 审批通道返回错误");
+          return;
+        }
+        if (frame?._tag !== "Exit" || typeof frame.requestId !== "string") return;
+        const entry = this.pending.get(frame.requestId);
+        if (!entry) return;
+        this.pending.delete(frame.requestId);
+        this.touchIdle();
+        if (frame.exit?._tag === "Success") entry.resolve(frame.exit.value);
+        else entry.reject(new Error("T3 Code 拒绝了审批操作，请检查请求是否仍待处理"));
+      };
+      this.socket = socket;
+      this.touchIdle();
+      return socket;
+    })();
+    this.connecting = opening;
+    try {
+      return await opening;
+    } catch (error) {
+      if (this.connecting === opening) this.connecting = undefined;
+      throw error;
+    }
+  }
 
   private async http(path: string, method: "GET" | "POST", signal: AbortSignal): Promise<Record<string, unknown>> {
     let response: Response;
@@ -94,37 +181,28 @@ export class T3ApprovalClient {
 
   private async rpc<T>(method: string, payload: object): Promise<T> {
     const signal = AbortSignal.any([AbortSignal.timeout(6000), this.shutdown.signal]);
-    const { ticket } = await this.http("/api/auth/websocket-ticket/rpc", "POST", signal);
-    signal.throwIfAborted();
-    if (typeof ticket !== "string" || !ticket) throw new Error("T3 Code 未返回审批连接票据");
-    const url = new URL("/ws", this.origin);
-    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    url.searchParams.set("orchestrationProtocol", "2");
-    url.searchParams.set("wsTicket", ticket);
-
-    const socket = new WebSocket(url);
-    let timeout: () => void;
+    const socket = await this.ensureSocket(signal);
+    const id = String(++this.nextRequestId);
     return new Promise<T>((resolveResult, reject) => {
-      const fail = (message: string) => reject(new Error(message));
-      timeout = () => fail("T3 Code 审批操作超时");
-      if (signal.aborted) return timeout();
-      signal.addEventListener("abort", timeout, { once: true });
-      socket.onopen = () => {
-        if (!signal.aborted) socket.send(JSON.stringify({ _tag: "Request", id: "1", tag: method, payload, headers: [] }));
+      const onAbort = () => {
+        this.pending.delete(id);
+        reject(new Error("T3 Code 审批操作超时"));
       };
-      socket.onerror = () => fail("无法打开 T3 Code 审批通道");
-      socket.onclose = () => fail(signal.aborted ? "T3 Code 审批操作超时" : "T3 Code 审批通道已断开");
-      socket.onmessage = ({ data }) => {
-        if (typeof data !== "string" || data.length > 16_000_000) return fail("T3 Code 审批响应无效");
-        let frame;
-        try { frame = JSON.parse(data); } catch { return fail("T3 Code 审批响应无效"); }
-        if (frame?._tag === "Ping") { socket.send(JSON.stringify({ _tag: "Pong" })); return; }
-        if (frame?._tag === "Defect") return fail("T3 Code 审批通道返回错误");
-        if (frame?._tag !== "Exit" || frame.requestId !== "1") return;
-        if (frame.exit?._tag === "Success") resolveResult(frame.exit.value as T);
-        else fail("T3 Code 拒绝了审批操作，请检查请求是否仍待处理");
-      };
-    }).finally(() => { signal.removeEventListener("abort", timeout); socket.close(); });
+      if (signal.aborted) return onAbort();
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, {
+        resolve: (value) => { signal.removeEventListener("abort", onAbort); resolveResult(value as T); },
+        reject: (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+      });
+      try {
+        socket.send(JSON.stringify({ _tag: "Request", id, tag: method, payload, headers: [] }));
+      } catch {
+        this.pending.delete(id);
+        signal.removeEventListener("abort", onAbort);
+        this.dropSocket("T3 Code 审批通道已断开");
+        reject(new Error("T3 Code 审批通道已断开"));
+      }
+    });
   }
 }
 

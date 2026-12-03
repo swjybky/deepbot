@@ -241,7 +241,6 @@ export type HostInfo = {
   botCount: number;
   /** The remote Bot view has yet to synchronize on this connection. */
   snapshotPending?: boolean;
-  legacyPeer?: boolean;
   shareVersion?: 1;
   panelVersion?: 1 | 2;
   routineVersion?: 2;

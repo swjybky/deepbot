@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import type { Bot, BotOwnershipStatus, BotPlacement } from "../protocol.ts";
@@ -147,6 +147,10 @@ export class HostIdentityStore {
   readonly migrationsDir: string;
   readonly remoteCacheDir: string;
   readonly guardPath: string;
+  private identityCache: HostIdentity | undefined;
+  private accountCache: AccountCredentials | null | undefined;
+  private placementCache: ExtendedPlacementFile | undefined;
+  private guardCache: HostGuardSnapshot | undefined;
 
   constructor(dataDir = dataDirectory(), env: NodeJS.ProcessEnv = process.env) {
     this.dataDir = resolve(dataDir);
@@ -159,6 +163,7 @@ export class HostIdentityStore {
   }
 
   ensureIdentity(defaultLabel?: string): HostIdentity {
+    if (this.identityCache) return this.identityCache;
     const existing = readOptionalJson(this.identityPath);
     if (
       isRecord(existing) &&
@@ -170,7 +175,7 @@ export class HostIdentityStore {
       typeof existing.boxPubKey === "string" &&
       typeof existing.boxPrivKey === "string"
     ) {
-      return {
+      const loaded: HostIdentity = {
         version: 1,
         hostId: existing.hostId,
         deviceId: existing.deviceId,
@@ -186,6 +191,8 @@ export class HostIdentityStore {
             : computePubKeyFingerprint(existing.signPubKey),
         createdAt: typeof existing.createdAt === "number" ? existing.createdAt : Date.now(),
       };
+      this.identityCache = loaded;
+      return loaded;
     }
     const keys = generateHostKeyPairs();
     const created: HostIdentity = {
@@ -202,6 +209,7 @@ export class HostIdentityStore {
       createdAt: Date.now(),
     };
     writePrivateJson(this.identityPath, created);
+    this.identityCache = created;
     return created;
   }
 
@@ -212,10 +220,12 @@ export class HostIdentityStore {
       label: label.trim() || current.label,
     };
     writePrivateJson(this.identityPath, next);
+    this.identityCache = next;
     return next;
   }
 
   readAccount(): AccountCredentials | undefined {
+    if (this.accountCache !== undefined) return this.accountCache ?? undefined;
     const raw = readOptionalJson(this.accountPath);
     if (
       !isRecord(raw) ||
@@ -227,9 +237,10 @@ export class HostIdentityStore {
       typeof raw.deviceId !== "string" ||
       typeof raw.deviceToken !== "string"
     ) {
+      this.accountCache = null;
       return undefined;
     }
-    return {
+    const creds: AccountCredentials = {
       version: 1,
       coordinatorUrl: raw.coordinatorUrl,
       accountId: raw.accountId,
@@ -239,10 +250,13 @@ export class HostIdentityStore {
       deviceToken: raw.deviceToken,
       loggedInAt: typeof raw.loggedInAt === "number" ? raw.loggedInAt : Date.now(),
     };
+    this.accountCache = creds;
+    return creds;
   }
 
   writeAccount(creds: AccountCredentials): void {
     writePrivateJson(this.accountPath, creds);
+    this.accountCache = creds;
     this.bumpMonotonicBinding({
       accountId: creds.accountId,
       coordinatorUrl: creds.coordinatorUrl,
@@ -261,13 +275,16 @@ export class HostIdentityStore {
         writePrivateJson(this.accountPath, { cleared: true, clearedAt: Date.now() });
       }
     }
+    this.accountCache = null;
     this.bumpMonotonicBinding({ loggedOutCleanly: true });
   }
 
   readPlacementState(): ExtendedPlacementFile {
+    if (this.placementCache) return this.placementCache;
     const raw = readOptionalJson(this.placementPath);
     if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.bots)) {
-      return { version: 1, bots: {}, stateCounter: 0 };
+      this.placementCache = { version: 1, bots: {}, stateCounter: 0 };
+      return this.placementCache;
     }
     const bots: Record<string, LocalBotPlacement> = {};
     for (const [botId, entry] of Object.entries(raw.bots)) {
@@ -287,23 +304,26 @@ export class HostIdentityStore {
         updatedAt: typeof entry.updatedAt === "number" ? entry.updatedAt : Date.now(),
       };
     }
-    return {
+    this.placementCache = {
       version: 1,
       bots,
       stateCounter: typeof raw.stateCounter === "number" ? raw.stateCounter : 0,
     };
+    return this.placementCache;
   }
 
   readHostGuard(): HostGuardSnapshot {
+    if (this.guardCache) return this.guardCache;
     const raw = readOptionalJson(this.guardPath);
     if (!isRecord(raw) || raw.version !== 1) {
-      return {
+      this.guardCache = {
         version: 1,
         dataDir: this.dataDir,
         migratableBots: {},
         promotedSourceBots: {},
         minStateCounter: 0,
       };
+      return this.guardCache;
     }
     const migratableBots: HostGuardSnapshot["migratableBots"] = {};
     if (isRecord(raw.migratableBots)) {
@@ -333,7 +353,7 @@ export class HostIdentityStore {
         };
       }
     }
-    return {
+    this.guardCache = {
       version: 1,
       dataDir: typeof raw.dataDir === "string" ? raw.dataDir : this.dataDir,
       ...(typeof raw.boundAccountId === "string" ? { boundAccountId: raw.boundAccountId } : {}),
@@ -345,6 +365,7 @@ export class HostIdentityStore {
       promotedSourceBots,
       minStateCounter: typeof raw.minStateCounter === "number" ? raw.minStateCounter : 0,
     };
+    return this.guardCache;
   }
 
   private bumpMonotonicBinding(patch: {
@@ -353,30 +374,38 @@ export class HostIdentityStore {
     hostId?: string;
     loggedOutCleanly?: boolean;
   }): number {
-    const placement = this.readPlacementState();
-    const guard = this.readHostGuard();
-    const nextCounter = Math.max(placement.stateCounter ?? 0, guard.minStateCounter) + 1;
-    placement.stateCounter = nextCounter;
-    writePrivateJson(this.placementPath, placement);
+    const prevPlacement = this.readPlacementState();
+    const prevGuard = this.readHostGuard();
+    const nextCounter = Math.max(prevPlacement.stateCounter ?? 0, prevGuard.minStateCounter) + 1;
+    const nextPlacement: ExtendedPlacementFile = {
+      ...prevPlacement,
+      bots: { ...prevPlacement.bots },
+      stateCounter: nextCounter,
+    };
+    writePrivateJson(this.placementPath, nextPlacement);
+    this.placementCache = nextPlacement;
     const nextGuard: HostGuardSnapshot = {
-      ...guard,
+      ...prevGuard,
+      migratableBots: { ...prevGuard.migratableBots },
+      promotedSourceBots: { ...prevGuard.promotedSourceBots },
       version: 1,
       dataDir: this.dataDir,
-      ...(patch.accountId !== undefined ? { boundAccountId: patch.accountId, boundAt: guard.boundAt ?? Date.now() } : {}),
+      ...(patch.accountId !== undefined ? { boundAccountId: patch.accountId, boundAt: prevGuard.boundAt ?? Date.now() } : {}),
       ...(patch.coordinatorUrl !== undefined ? { boundCoordinatorUrl: patch.coordinatorUrl } : {}),
       ...(patch.hostId !== undefined ? { boundHostId: patch.hostId } : {}),
       ...(patch.loggedOutCleanly !== undefined ? { loggedOutCleanly: patch.loggedOutCleanly } : {}),
       minStateCounter: nextCounter,
     };
     writePrivateJson(this.guardPath, nextGuard);
+    this.guardCache = nextGuard;
     return nextCounter;
   }
 
   upsertBotPlacement(entry: LocalBotPlacement, options?: { bumpCounter?: boolean }): void {
-    const placement = this.readPlacementState();
-    const guard = this.readHostGuard();
-    const prev = placement.bots[entry.botId];
-    const prevGuard = guard.migratableBots[entry.botId];
+    const prevPlacement = this.readPlacementState();
+    const prevGuardDoc = this.readHostGuard();
+    const prev = prevPlacement.bots[entry.botId];
+    const prevGuard = prevGuardDoc.migratableBots[entry.botId];
 
     // Monotonicity: once migratable is true or epoch is raised, local metadata cannot regress it.
     const migratable = Boolean(entry.migratable || prev?.migratable || prevGuard?.migratable);
@@ -387,18 +416,27 @@ export class HostIdentityStore {
       ownerEpoch,
       updatedAt: Date.now(),
     };
-    placement.bots[entry.botId] = nextEntry;
+    const nextPlacement: ExtendedPlacementFile = {
+      ...prevPlacement,
+      bots: { ...prevPlacement.bots, [entry.botId]: nextEntry },
+    };
+    const nextGuardDoc: HostGuardSnapshot = {
+      ...prevGuardDoc,
+      migratableBots: { ...prevGuardDoc.migratableBots },
+      promotedSourceBots: { ...prevGuardDoc.promotedSourceBots },
+    };
 
     if (options?.bumpCounter || migratable || prevGuard) {
-      const nextCounter = Math.max(placement.stateCounter ?? 0, guard.minStateCounter) + (options?.bumpCounter ? 1 : 0);
-      placement.stateCounter = nextCounter;
-      guard.minStateCounter = Math.max(guard.minStateCounter, nextCounter);
+      const nextCounter = Math.max(nextPlacement.stateCounter ?? 0, nextGuardDoc.minStateCounter) + (options?.bumpCounter ? 1 : 0);
+      nextPlacement.stateCounter = nextCounter;
+      nextGuardDoc.minStateCounter = Math.max(nextGuardDoc.minStateCounter, nextCounter);
     }
 
-    writePrivateJson(this.placementPath, placement);
+    writePrivateJson(this.placementPath, nextPlacement);
+    this.placementCache = nextPlacement;
 
     if (migratable) {
-      guard.migratableBots[entry.botId] = {
+      nextGuardDoc.migratableBots[entry.botId] = {
         migratable: true,
         maxEpochSeen: ownerEpoch,
         lastKnownHomeHostId: nextEntry.homeHostId,
@@ -406,32 +444,45 @@ export class HostIdentityStore {
         ...(nextEntry.activeMigrationId ? { activeMigrationId: nextEntry.activeMigrationId } : {}),
         updatedAt: Date.now(),
       };
-      writePrivateJson(this.guardPath, guard);
+      writePrivateJson(this.guardPath, nextGuardDoc);
+      this.guardCache = nextGuardDoc;
     }
   }
 
   recordPromotedSourceBot(oldBotId: string, newBotId: string, homeHostId: string): void {
-    const placement = this.readPlacementState();
-    const guard = this.readHostGuard();
-    const nextCounter = Math.max(placement.stateCounter ?? 0, guard.minStateCounter) + 1;
-    placement.stateCounter = nextCounter;
-    placement.bots[oldBotId] = {
-      botId: oldBotId,
-      homeHostId,
-      ownerEpoch: 0,
-      placement: "archived_out",
-      migratable: false,
-      promotedToBotId: newBotId,
-      updatedAt: Date.now(),
+    const prevPlacement = this.readPlacementState();
+    const prevGuard = this.readHostGuard();
+    const nextCounter = Math.max(prevPlacement.stateCounter ?? 0, prevGuard.minStateCounter) + 1;
+    const nextPlacement: ExtendedPlacementFile = {
+      ...prevPlacement,
+      stateCounter: nextCounter,
+      bots: {
+        ...prevPlacement.bots,
+        [oldBotId]: {
+          botId: oldBotId,
+          homeHostId,
+          ownerEpoch: 0,
+          placement: "archived_out",
+          migratable: false,
+          promotedToBotId: newBotId,
+          updatedAt: Date.now(),
+        },
+      },
     };
-    writePrivateJson(this.placementPath, placement);
+    writePrivateJson(this.placementPath, nextPlacement);
+    this.placementCache = nextPlacement;
 
-    guard.minStateCounter = nextCounter;
-    guard.promotedSourceBots[oldBotId] = {
-      newBotId,
-      promotedAt: Date.now(),
+    const nextGuard: HostGuardSnapshot = {
+      ...prevGuard,
+      minStateCounter: nextCounter,
+      migratableBots: { ...prevGuard.migratableBots },
+      promotedSourceBots: {
+        ...prevGuard.promotedSourceBots,
+        [oldBotId]: { newBotId, promotedAt: Date.now() },
+      },
     };
-    writePrivateJson(this.guardPath, guard);
+    writePrivateJson(this.guardPath, nextGuard);
+    this.guardCache = nextGuard;
   }
 
   listMigrationJobs(): MigrationJobDisk[] {
@@ -472,6 +523,27 @@ export class HostIdentityStore {
     });
     // Publish the complete membership only after all referenced immutable objects exist.
     writePrivateJson(join(this.remoteCacheDir, `${encodeURIComponent(view.hostId)}.json`), { version: 3, base: { ...capped, bots: [] }, members });
+    this.pruneOrphanMemberCaches(parts);
+  }
+
+  private pruneOrphanMemberCaches(partsDir: string): void {
+    try {
+      const referenced = new Set<string>();
+      for (const file of readdirSync(this.remoteCacheDir)) {
+        if (!file.endsWith(".json")) continue;
+        const raw = readOptionalJson(join(this.remoteCacheDir, file));
+        if (isRecord(raw) && raw.version === 3 && Array.isArray(raw.members)) {
+          for (const key of raw.members) if (typeof key === "string") referenced.add(`${key}.json`);
+        }
+      }
+      for (const file of readdirSync(partsDir)) {
+        if (file.endsWith(".json") && !referenced.has(file)) {
+          rmSync(join(partsDir, file), { force: true });
+        }
+      }
+    } catch {
+      // Best-effort garbage collection of unreferenced member cache objects.
+    }
   }
 
   loadAllRemotePeerCaches(): PeerBotView[] {

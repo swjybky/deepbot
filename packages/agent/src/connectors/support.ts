@@ -103,8 +103,12 @@ export function startConnectorProcess(command: string, args: string[], options: 
   });
 }
 
+const durableRecordVersion = new Map<string, number>();
+
 export class DurableRecords<T extends { assignmentId: string; reports: Report[] }> {
   readonly directory: string;
+  private cache = new Map<string, { value: T; version: number }>();
+  private paths = new Map<string, string>();
   constructor(dataDir: string, name: string) {
     // Records written before connectors replaced executors keep their files.
     const legacy = join(dataDir, "executors"), root = join(dataDir, "connectors");
@@ -112,21 +116,47 @@ export class DurableRecords<T extends { assignmentId: string; reports: Report[] 
     this.directory = join(root, name.replace(/[^a-zA-Z0-9_-]/g, "_"));
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
   }
-  path(id: string): string { return join(this.directory, `${createHash("sha256").update(id).digest("hex")}.json`); }
+  path(id: string): string {
+    let cached = this.paths.get(id);
+    if (!cached) {
+      cached = join(this.directory, `${createHash("sha256").update(id).digest("hex")}.json`);
+      this.paths.set(id, cached);
+    }
+    return cached;
+  }
   get(id: string): T | undefined {
-    try { return readJson(this.path(id)) as T; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+    const filePath = this.path(id);
+    const currentVersion = durableRecordVersion.get(filePath) ?? 0;
+    const hit = this.cache.get(id);
+    if (hit && hit.version === currentVersion) return hit.value;
+    try {
+      const loaded = readJson(filePath) as T;
+      this.cache.set(id, { value: loaded, version: currentVersion });
+      return loaded;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
   }
   put(record: T): void {
-    writePrivateJson(this.path(record.assignmentId), record);
+    const filePath = this.path(record.assignmentId);
+    writePrivateJson(filePath, record);
+    const nextVersion = (durableRecordVersion.get(filePath) ?? 0) + 1;
+    durableRecordVersion.set(filePath, nextVersion);
+    this.cache.set(record.assignmentId, { value: record, version: nextVersion });
   }
   report(record: T, input: Omit<Report, "id" | "assignmentId" | "createdAt">, key?: string): Report {
     const id = `${record.assignmentId}:${key ?? randomUUID()}`;
     const previous = record.reports.find((report) => report.id === id);
     if (previous) return previous;
     const report: Report = { ...input, id, assignmentId: record.assignmentId, createdAt: Date.now() };
-    this.put({ ...record, reports: [...record.reports, report] });
     record.reports.push(report);
+    try {
+      this.put(record);
+    } catch (error) {
+      record.reports.pop();
+      throw error;
+    }
     return report;
   }
   after(record: T, cursor?: string): Report[] {

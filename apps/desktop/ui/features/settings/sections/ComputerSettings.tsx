@@ -8,8 +8,7 @@ import { command, connected, runtime } from "../../../state/runtime";
 function deviceDescription(host: HostInfo, reconnecting: boolean) {
   const status = host.online ? "在线" : reconnecting ? "等待中继重连" : "离线";
   const directory = host.online && host.snapshotPending ? "正在同步 Bot 目录" : `${host.botCount} 个 Bot`;
-  const legacyHint = host.legacyPeer ? " · 更新对端 DeepBot 可查看完整目录和历史" : "";
-  return `${host.platform} · ${status} · ${directory}${legacyHint}`;
+  return `${host.platform} · ${status} · ${directory}`;
 }
 
 export function ComputerSettings() {

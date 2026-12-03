@@ -1,3 +1,4 @@
+import type { StatementSync } from "node:sqlite";
 import { CoordinatorDb, CoordinatorError } from "./db.ts";
 import type {
   AbortReceipt,
@@ -52,9 +53,29 @@ function rowToMigration(row: Record<string, unknown>): MigrationRecord {
 
 export class LeaseService {
   private readonly db: CoordinatorDb;
+  private readonly stmtQueryLease: StatementSync;
+  private readonly stmtQueryLeases: StatementSync;
+  private readonly leaseCache = new Map<string, BotLeaseRecord | null>();
+  private readonly accountLeasesCache = new Map<string, BotLeaseRecord[]>();
 
   constructor(db: CoordinatorDb) {
     this.db = db;
+    this.stmtQueryLease = this.db.sqlite.prepare("SELECT * FROM bot_leases WHERE account_id = ? AND bot_id = ?");
+    this.stmtQueryLeases = this.db.sqlite.prepare(
+      "SELECT * FROM bot_leases WHERE account_id = ? AND bot_id NOT GLOB 'share-local:*' ORDER BY updated_at ASC",
+    );
+  }
+
+  invalidate(accountId: string, botId?: string): void {
+    this.accountLeasesCache.delete(accountId);
+    if (botId !== undefined) {
+      this.leaseCache.delete(`${accountId}\0${botId}`);
+    } else {
+      const prefix = `${accountId}\0`;
+      for (const key of this.leaseCache.keys()) {
+        if (key.startsWith(prefix)) this.leaseCache.delete(key);
+      }
+    }
   }
 
   registerBotLeases(
@@ -159,22 +180,28 @@ export class LeaseService {
           migratable: auth.migratable,
         };
       }
+      this.invalidate(accountId);
       return results;
     });
   }
 
   queryLease(accountId: string, botId: string): BotLeaseRecord | null {
-    const row = this.db.sqlite
-      .prepare("SELECT * FROM bot_leases WHERE account_id = ? AND bot_id = ?")
-      .get(accountId, botId) as Record<string, unknown> | undefined;
-    return row ? rowToLease(row) : null;
+    const key = `${accountId}\0${botId}`;
+    const cached = this.leaseCache.get(key);
+    if (cached !== undefined) return cached;
+    const row = this.stmtQueryLease.get(accountId, botId) as Record<string, unknown> | undefined;
+    const result = row ? rowToLease(row) : null;
+    this.leaseCache.set(key, result);
+    return result;
   }
 
   queryLeases(accountId: string): BotLeaseRecord[] {
-    const rows = this.db.sqlite
-      .prepare("SELECT * FROM bot_leases WHERE account_id = ? AND bot_id NOT GLOB 'share-local:*' ORDER BY updated_at ASC")
-      .all(accountId) as Record<string, unknown>[];
-    return rows.map(rowToLease);
+    const cached = this.accountLeasesCache.get(accountId);
+    if (cached) return cached;
+    const rows = this.stmtQueryLeases.all(accountId) as Record<string, unknown>[];
+    const result = rows.map(rowToLease);
+    this.accountLeasesCache.set(accountId, result);
+    return result;
   }
 
   registerFreeze(params: {
@@ -281,6 +308,7 @@ export class LeaseService {
           "UPDATE bot_leases SET placement = 'migrating_out', active_migration_id = ?, updated_at = ? WHERE account_id = ? AND bot_id = ?",
         )
         .run(params.migrationId, now, params.accountId, params.botId);
+      this.invalidate(params.accountId, params.botId);
 
       return { ok: true, freezeReceipt, idempotentReplay: false };
     });
@@ -397,6 +425,7 @@ export class LeaseService {
           .prepare("SELECT * FROM bot_leases WHERE account_id = ? AND bot_id = ?")
           .get(params.accountId, params.botId) as Record<string, unknown>,
       );
+      this.invalidate(params.accountId, params.botId);
 
       return {
         ok: true,
@@ -500,6 +529,7 @@ export class LeaseService {
           "UPDATE bot_leases SET placement = 'active', active_migration_id = NULL, updated_at = ? WHERE account_id = ? AND bot_id = ? AND home_host_id = ? AND owner_epoch = ?",
         )
         .run(now, params.accountId, params.botId, params.fromHostId, params.expectedEpoch);
+      this.invalidate(params.accountId, params.botId);
 
       return {
         ok: true,

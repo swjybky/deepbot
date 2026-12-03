@@ -1,4 +1,5 @@
-import { createHash, createPublicKey, randomBytes, randomUUID, scryptSync, timingSafeEqual, verify } from "node:crypto";
+import { createHash, createPublicKey, randomBytes, randomUUID, scrypt, scryptSync, timingSafeEqual, verify } from "node:crypto";
+import type { StatementSync } from "node:sqlite";
 import { CoordinatorDb, CoordinatorError } from "./db.ts";
 import type { DeviceInfo, LaneName } from "./types.ts";
 
@@ -7,6 +8,7 @@ const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const SCRYPT_KEYLEN = 64;
 const TICKET_TTL_MS = 30_000;
+const TOUCH_PERSIST_INTERVAL_MS = 30_000;
 export const AUTH_CHALLENGE_TTL_MS = 60_000;
 
 export type AuthChallengePurpose = "login" | "register";
@@ -86,6 +88,44 @@ export function hashPassword(password: string): string {
     p: SCRYPT_P,
   });
   return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString("hex")}$${derived.toString("hex")}`;
+}
+
+function scryptAsync(password: string, salt: Buffer, keylen: number, options: { N: number; r: number; p: number }): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, keylen, options, (err, derived) => {
+      if (err) reject(err);
+      else resolve(derived);
+    });
+  });
+}
+
+export async function hashPasswordAsync(password: string): Promise<string> {
+  assertPasswordPolicy(password);
+  const salt = randomBytes(16);
+  const derived = await scryptAsync(password, salt, SCRYPT_KEYLEN, {
+    N: SCRYPT_N,
+    r: SCRYPT_R,
+    p: SCRYPT_P,
+  });
+  return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString("hex")}$${derived.toString("hex")}`;
+}
+
+export async function verifyPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  const parts = storedHash.split("$");
+  if (parts.length !== 6 || parts[0] !== "scrypt") return false;
+  const n = Number(parts[1]);
+  const r = Number(parts[2]);
+  const p = Number(parts[3]);
+  const saltHex = parts[4];
+  const expectedHex = parts[5];
+  if (!Number.isSafeInteger(n) || !Number.isSafeInteger(r) || !Number.isSafeInteger(p) || !saltHex || !expectedHex) {
+    return false;
+  }
+  const salt = Buffer.from(saltHex, "hex");
+  const expected = Buffer.from(expectedHex, "hex");
+  if (!salt.length || !expected.length) return false;
+  const actual = await scryptAsync(password, salt, expected.length, { N: n, r, p });
+  return timingSafeEqual(actual, expected);
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
@@ -208,6 +248,13 @@ export class AuthService {
   private readonly challengeTtlMs: number;
   private readonly now: () => number;
   private readonly tickets = new Map<string, WsTicketEntry>();
+  private readonly devicesByHost = new Map<string, DeviceInfo>();
+  private readonly devicesByAccount = new Map<string, Map<string, DeviceInfo>>();
+  private readonly lastTouchPersisted = new Map<string, number>();
+  private readonly stmtAuthBearer: StatementSync;
+  private readonly stmtSetOnline: StatementSync;
+  private readonly stmtTouchDevice: StatementSync;
+  private readonly stmtSetShareVersion: StatementSync;
 
   constructor(
     db: CoordinatorDb,
@@ -217,6 +264,42 @@ export class AuthService {
     this.singleAccount = options.singleAccount ?? true;
     this.challengeTtlMs = Math.max(100, options.challengeTtlMs ?? AUTH_CHALLENGE_TTL_MS);
     this.now = options.now ?? Date.now;
+    this.stmtAuthBearer = this.db.sqlite.prepare(
+      `SELECT s.account_id, a.email, s.host_id, s.device_id, s.revoked_at AS session_revoked, d.revoked_at AS device_revoked
+       FROM device_sessions s
+       JOIN accounts a ON a.id = s.account_id
+       JOIN devices d ON d.host_id = s.host_id
+       WHERE s.token_hash = ?`,
+    );
+    this.stmtSetOnline = this.db.sqlite.prepare(
+      "UPDATE devices SET online = ?, last_seen_at = ? WHERE account_id = ? AND host_id = ? AND revoked_at IS NULL",
+    );
+    this.stmtTouchDevice = this.db.sqlite.prepare(
+      "UPDATE devices SET last_seen_at = ? WHERE account_id = ? AND host_id = ? AND revoked_at IS NULL",
+    );
+    this.stmtSetShareVersion = this.db.sqlite.prepare(
+      "UPDATE devices SET share_version = ? WHERE host_id = ? AND account_id = ? AND revoked_at IS NULL",
+    );
+    this.hydrateDeviceCache();
+  }
+
+  private hydrateDeviceCache(): void {
+    const rows = this.db.sqlite
+      .prepare("SELECT * FROM devices ORDER BY created_at ASC")
+      .all() as Record<string, unknown>[];
+    for (const row of rows) {
+      this.cacheDevice(rowToDevice(row));
+    }
+  }
+
+  private cacheDevice(device: DeviceInfo): void {
+    this.devicesByHost.set(device.hostId, device);
+    let bucket = this.devicesByAccount.get(device.accountId);
+    if (!bucket) {
+      bucket = new Map();
+      this.devicesByAccount.set(device.accountId, bucket);
+    }
+    bucket.set(device.hostId, device);
   }
 
   assertExistingDeviceIdentityImmutable(
@@ -261,15 +344,30 @@ export class AuthService {
     });
   }
 
-  issueAuthChallenge(
+  async issueAuthChallenge(
     input: DeviceIdentityInput & { purpose: AuthChallengePurpose; inviteCode?: string },
-  ): AuthChallengeTranscript {
+  ): Promise<AuthChallengeTranscript> {
     if (input.purpose !== "login" && input.purpose !== "register") {
       throw new CoordinatorError(400, "INVALID_CHALLENGE_PURPOSE", "无效的认证挑战用途");
     }
     const cleanEmail = normalizeEmail(input.email);
     const { cleanLabel, cleanPlatform } = assertRequiredDeviceIdentityFields(input);
     const expectedFingerprint = assertValidDeviceKeys(input.signPubKey, input.boxPubKey, input.pubKeyFingerprint);
+
+    let verifiedAccountId: string | undefined;
+    if (input.purpose === "login") {
+      if (!input.password) {
+        throw new CoordinatorError(401, "INVALID_CREDENTIALS", "账号或口令错误");
+      }
+      const account = this.db.sqlite
+        .prepare("SELECT id, email, password_hash FROM accounts WHERE email = ?")
+        .get(cleanEmail) as { id: string; email: string; password_hash: string } | undefined;
+      if (!account || !(await verifyPasswordAsync(input.password, account.password_hash))) {
+        throw new CoordinatorError(401, "INVALID_CREDENTIALS", "账号或口令错误");
+      }
+      verifiedAccountId = account.id;
+    }
+
     const now = this.now();
 
     return this.db.immediate(() => {
@@ -279,15 +377,7 @@ export class AuthService {
       let inviteCodeHash: string | undefined;
 
       if (input.purpose === "login") {
-        if (!input.password) {
-          throw new CoordinatorError(401, "INVALID_CREDENTIALS", "账号或口令错误");
-        }
-        const account = this.db.sqlite
-          .prepare("SELECT id, email, password_hash FROM accounts WHERE email = ?")
-          .get(cleanEmail) as { id: string; email: string; password_hash: string } | undefined;
-        if (!account || !verifyPassword(input.password, account.password_hash)) {
-          throw new CoordinatorError(401, "INVALID_CREDENTIALS", "账号或口令错误");
-        }
+        accountId = verifiedAccountId!;
         const existingDevice = this.db.sqlite
           .prepare(
             "SELECT host_id, account_id, device_id, sign_pub_key, box_pub_key, pub_key_fingerprint, revoked_at FROM devices WHERE host_id = ?",
@@ -304,9 +394,8 @@ export class AuthService {
             }
           | undefined;
         if (existingDevice) {
-          this.assertExistingDeviceIdentityImmutable(existingDevice, account.id, input, expectedFingerprint);
+          this.assertExistingDeviceIdentityImmutable(existingDevice, accountId, input, expectedFingerprint);
         }
-        accountId = account.id;
       } else {
         assertPasswordPolicy(input.password);
         const cleanInvite = input.inviteCode?.trim() ?? "";
@@ -436,9 +525,9 @@ export class AuthService {
     return { inviteCode, expiresAt };
   }
 
-  registerWithInvite(
+  async registerWithInvite(
     input: DeviceRegistrationInput & { inviteCode: string },
-  ): { accountId: string; email: string; hostId: string; deviceToken: string } {
+  ): Promise<{ accountId: string; email: string; hostId: string; deviceToken: string }> {
     const cleanEmail = normalizeEmail(input.email);
     if (!input.inviteCode.trim()) {
       throw new CoordinatorError(403, "INVITE_REQUIRED", "仅支持预置账号或邀请码注册");
@@ -447,7 +536,7 @@ export class AuthService {
       throw new CoordinatorError(401, "AUTH_CHALLENGE_REQUIRED", "注册必须完成设备私钥挑战签名");
     }
     assertRequiredDeviceIdentityFields(input);
-    const passwordHash = hashPassword(input.password);
+    const passwordHash = await hashPasswordAsync(input.password);
     const codeHash = sha256Hex(input.inviteCode.trim());
     const now = this.now();
 
@@ -509,7 +598,7 @@ export class AuthService {
     }
   }
 
-  loginDevice(input: DeviceRegistrationInput): { accountId: string; email: string; hostId: string; deviceToken: string } {
+  async loginDevice(input: DeviceRegistrationInput): Promise<{ accountId: string; email: string; hostId: string; deviceToken: string }> {
     const cleanEmail = normalizeEmail(input.email);
     if (!input.password) {
       throw new CoordinatorError(401, "INVALID_CREDENTIALS", "账号或口令错误");
@@ -518,17 +607,17 @@ export class AuthService {
       throw new CoordinatorError(401, "AUTH_CHALLENGE_REQUIRED", "登录必须完成设备私钥挑战签名");
     }
     assertRequiredDeviceIdentityFields(input);
+    const account = this.db.sqlite
+      .prepare("SELECT id, email, password_hash FROM accounts WHERE email = ?")
+      .get(cleanEmail) as { id: string; email: string; password_hash: string } | undefined;
+    if (!account || !(await verifyPasswordAsync(input.password, account.password_hash))) {
+      throw new CoordinatorError(401, "INVALID_CREDENTIALS", "账号或口令错误");
+    }
     const now = this.now();
 
     let burnChallengeId: string | undefined;
     try {
       return this.db.immediate(() => {
-        const account = this.db.sqlite
-          .prepare("SELECT id, email, password_hash FROM accounts WHERE email = ?")
-          .get(cleanEmail) as { id: string; email: string; password_hash: string } | undefined;
-        if (!account || !verifyPassword(input.password, account.password_hash)) {
-          throw new CoordinatorError(401, "INVALID_CREDENTIALS", "账号或口令错误");
-        }
         const deviceToken = this.upsertDeviceAndSession(
           account.id,
           account.email,
@@ -715,6 +804,11 @@ export class AuthService {
           now,
         );
     }
+    const freshDeviceRow = this.db.sqlite.prepare("SELECT * FROM devices WHERE host_id = ?").get(input.hostId) as Record<string, unknown> | undefined;
+    if (freshDeviceRow) {
+      this.cacheDevice(rowToDevice(freshDeviceRow));
+      this.lastTouchPersisted.set(input.hostId, now);
+    }
 
     const deviceToken = `dbdev_${randomBytes(32).toString("base64url")}`;
     const tokenHash = sha256Hex(deviceToken);
@@ -734,15 +828,7 @@ export class AuthService {
     const token = authHeader.slice("Bearer ".length).trim();
     if (!token) throw new CoordinatorError(401, "UNAUTHORIZED", "缺少设备凭证");
     const tokenHash = sha256Hex(token);
-    const row = this.db.sqlite
-      .prepare(
-        `SELECT s.account_id, a.email, s.host_id, s.device_id, s.revoked_at AS session_revoked, d.revoked_at AS device_revoked
-         FROM device_sessions s
-         JOIN accounts a ON a.id = s.account_id
-         JOIN devices d ON d.host_id = s.host_id
-         WHERE s.token_hash = ?`,
-      )
-      .get(tokenHash) as
+    const row = this.stmtAuthBearer.get(tokenHash) as
       | {
           account_id: string;
           email: string;
@@ -800,7 +886,9 @@ export class AuthService {
         .prepare("DELETE FROM auth_challenges WHERE host_id = ? AND account_id = ?")
         .run(targetHostId, accountId);
       const updated = this.db.sqlite.prepare("SELECT * FROM devices WHERE host_id = ?").get(targetHostId) as Record<string, unknown>;
-      return rowToDevice(updated);
+      const info = rowToDevice(updated);
+      this.cacheDevice(info);
+      return info;
     });
     for (const [ticket, entry] of this.tickets) {
       if (entry.hostId === targetHostId) this.tickets.delete(ticket);
@@ -822,40 +910,54 @@ export class AuthService {
       if (existing.revoked_at !== null) throw new CoordinatorError(403, "DEVICE_REVOKED", "已撤销设备不能改名");
       this.db.sqlite.prepare("UPDATE devices SET label = ? WHERE host_id = ?").run(clean, targetHostId);
       const updated = this.db.sqlite.prepare("SELECT * FROM devices WHERE host_id = ?").get(targetHostId) as Record<string, unknown>;
-      return rowToDevice(updated);
+      const info = rowToDevice(updated);
+      this.cacheDevice(info);
+      return info;
     });
   }
 
   listDevices(accountId: string): DeviceInfo[] {
-    const rows = this.db.sqlite
-      .prepare("SELECT * FROM devices WHERE account_id = ? ORDER BY created_at ASC")
-      .all(accountId) as Record<string, unknown>[];
-    return rows.map(rowToDevice);
+    const bucket = this.devicesByAccount.get(accountId);
+    return bucket ? [...bucket.values()] : [];
   }
 
   getDevice(accountId: string, hostId: string): DeviceInfo | undefined {
-    const row = this.db.sqlite
-      .prepare("SELECT * FROM devices WHERE account_id = ? AND host_id = ?")
-      .get(accountId, hostId) as Record<string, unknown> | undefined;
-    return row ? rowToDevice(row) : undefined;
+    const dev = this.devicesByHost.get(hostId);
+    return dev && dev.accountId === accountId ? dev : undefined;
   }
 
   setDeviceOnline(accountId: string, hostId: string, online: boolean) {
     const now = this.now();
-    this.db.sqlite
-      .prepare("UPDATE devices SET online = ?, last_seen_at = ? WHERE account_id = ? AND host_id = ? AND revoked_at IS NULL")
-      .run(online ? 1 : 0, now, accountId, hostId);
+    this.stmtSetOnline.run(online ? 1 : 0, now, accountId, hostId);
+    const dev = this.devicesByHost.get(hostId);
+    if (dev && dev.accountId === accountId && dev.revokedAt === undefined) {
+      this.cacheDevice({ ...dev, online, lastSeenAt: now });
+      this.lastTouchPersisted.set(hostId, now);
+    }
   }
 
   touchDevice(accountId: string, hostId: string) {
-    this.db.sqlite
-      .prepare("UPDATE devices SET last_seen_at = ? WHERE account_id = ? AND host_id = ? AND revoked_at IS NULL")
-      .run(this.now(), accountId, hostId);
+    const now = this.now();
+    const dev = this.devicesByHost.get(hostId);
+    if (dev && dev.accountId === accountId && dev.revokedAt === undefined) {
+      dev.lastSeenAt = now;
+    }
+    const lastPersisted = this.lastTouchPersisted.get(hostId) ?? 0;
+    if (now - lastPersisted >= TOUCH_PERSIST_INTERVAL_MS) {
+      this.stmtTouchDevice.run(now, accountId, hostId);
+      this.lastTouchPersisted.set(hostId, now);
+    }
   }
 
   setShareVersion(session: AuthenticatedSession, version: 0 | 1): void {
-    this.db.sqlite.prepare("UPDATE devices SET share_version = ? WHERE host_id = ? AND account_id = ? AND revoked_at IS NULL")
-      .run(version, session.hostId, session.accountId);
+    this.stmtSetShareVersion.run(version, session.hostId, session.accountId);
+    const dev = this.devicesByHost.get(session.hostId);
+    if (dev && dev.accountId === session.accountId && dev.revokedAt === undefined) {
+      const next = { ...dev };
+      if (version === 1) next.shareVersion = 1;
+      else delete next.shareVersion;
+      this.cacheDevice(next);
+    }
   }
 
   issueWsTicket(session: AuthenticatedSession, lane: LaneName): { ticket: string; expiresAt: number } {

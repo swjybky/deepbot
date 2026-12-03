@@ -248,8 +248,6 @@ export class MultiHostManager {
     }
   >();
   private pendingImages = new Map<string, PendingImageDownload>();
-  // V1 may publish one bounded legacy window unsolicited. Never request an unbounded V1 snapshot or history response.
-  private readonly legacyWindows = new Map<string, Pick<PeerBotView, "messages" | "threadHistory">>();
   private readonly peerSubscriptions = new Map<string, string>();
   private readonly outboundStreams = new Map<string, { requestId: string; ordinal: number }>();
   private readonly inboundOrdinals = new Map<string, number>();
@@ -269,6 +267,10 @@ export class MultiHostManager {
   private lastLocalSeq = 0;
   private closing = false;
   private reconcileInFlight: Promise<void> | undefined;
+  private previewPushTimer: ReturnType<typeof setTimeout> | undefined;
+  private emitSnapshotInFlight = false;
+  private emitSnapshotQueued = false;
+  private emitSnapshotPendingBump = false;
   private readonly activeMigrationRequests = new Map<string, string>();
 
   constructor(bridge: AppMultihostBridge, options: MultiHostOptions = {}) {
@@ -1562,7 +1564,10 @@ export class MultiHostManager {
         this.updateDirectoryDevices([]);
         this.directoryLeases.clear();
         this.peerViews.clear();
-        this.legacyWindows.clear();
+        if (this.previewPushTimer) {
+          clearTimeout(this.previewPushTimer);
+          this.previewPushTimer = undefined;
+        }
         this.directorySignatures.clear();
         this.peerDirectoryProofs.clear();
         this.peerWindows.clear();
@@ -1796,10 +1801,9 @@ export class MultiHostManager {
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       command: remoteCommand,
     };
-    const legacy = this.legacyWindows.get(targetHostId);
     const res = await (async () => {
       try {
-        const reply = legacy ? this.readLegacyWindow(legacy, remoteCommand, reqId) : await this.sendRpc(targetHostId, reqId, packet,
+        const reply = await this.sendRpc(targetHostId, reqId, packet,
           isAttachmentSend(remoteCommand.type) ? 75_000 : REMOTE_RPC_TIMEOUT_MS);
         if (reply.kind !== "command.res") throw new Error("远端返回了无效的控制响应");
         if (!reply.ok) throw reply.code ? new CoordinatorHttpError(403, reply.code, reply.error ?? "远端执行失败") : new Error(reply.error ?? "远端执行失败");
@@ -1940,18 +1944,6 @@ export class MultiHostManager {
     if (bot && this.isConnected && !this.recentRequests.has(hostId)) {
       void this.forwardRemoteCommand({ type: "message.history", threadId: bot.threadId, requestId: `resync:${randomUUID()}` }, hostId, bot.ownerEpoch ?? 0).catch(() => {});
     }
-  }
-
-  private readLegacyWindow(view: Pick<PeerBotView, "messages" | "threadHistory">, cmd: HostMessage, requestId: string): Extract<ControlPacket, { kind: "command.res" }> {
-    if (cmd.type !== "message.history") throw new Error("请更新对端 DeepBot 后再操作此 Bot");
-    const rows = view.messages.filter(m => m.threadId === cmd.threadId);
-    const end = cmd.beforeMessageId ? rows.findIndex(m => m.id === cmd.beforeMessageId) : rows.length;
-    const archived = Boolean(view.threadHistory?.[cmd.threadId]?.hasMore);
-    if (end < 0 || (end === 0 && archived)) throw new Error("请更新对端 DeepBot 以读取更早历史");
-    const start = Math.max(0, end - (cmd.limit ?? REMOTE_HISTORY_PAGE_SIZE));
-    const messages = rows.slice(start, end);
-    return { kind: "command.res", requestId, ok: true, seq: 0, event: { type: "message.history.loaded", requestId: cmd.requestId,
-      threadId: cmd.threadId, messages, hasMore: start > 0 || archived } };
   }
 
   private async fetchRemoteImageBinary(
@@ -2173,8 +2165,6 @@ export class MultiHostManager {
           for (const window of this.peerWindows.get(fromHostId)?.values() ?? []) delete window.proof;
         }
         const localLegacy = new Set(local.bots.filter(b => !b.migratable).flatMap(b => [b.id, b.threadId]));
-        if (packet.directoryVersion === 2) this.legacyWindows.delete(fromHostId);
-        else this.legacyWindows.set(fromHostId, { messages: packet.snapshot.messages, threadHistory: packet.snapshot.threadHistory ?? {} });
         if (packet.previewVersion === 1) this.filePreviews.capable.add(fromHostId); else this.filePreviews.capable.delete(fromHostId);
         if (packet.panelVersion === 1 || packet.panelVersion === 2) this.panelPeers.add(fromHostId);
         else this.panelPeers.delete(fromHostId);
@@ -2246,12 +2236,6 @@ export class MultiHostManager {
     }
 
     if (packet.kind === "directory.sync.req" || packet.kind === "snapshot.sync.req") {
-      if (packet.directoryVersion === 2) this.legacyWindows.delete(fromHostId);
-      else {
-        if (!this.legacyWindows.has(fromHostId)) this.legacyWindows.set(fromHostId, { messages: [] });
-        this.syncedPeers.add(fromHostId);
-        this.emitMergedSnapshotNow();
-      }
       if (packet.previewVersion === 1) this.filePreviews.capable.add(fromHostId);
       if (packet.routineVersion === 2) this.routineV2Peers.add(fromHostId);
       if (packet.previews) this.previewPeers.set(fromHostId, "");
@@ -3014,14 +2998,14 @@ export class MultiHostManager {
     }
   }
 
-  private updateJob(job: MigrationJobDisk, patch: Partial<MigrationJobDisk>): MigrationJobDisk {
+  private updateJob(job: MigrationJobDisk, patch: Partial<MigrationJobDisk>, persist = true): MigrationJobDisk {
     const next: MigrationJobDisk = {
       ...job,
       ...patch,
       updatedAt: Date.now(),
     };
     this.jobs.set(next.migrationId, next);
-    this.store.saveMigrationJob(next);
+    if (persist) this.store.saveMigrationJob(next);
     this.emitMergedSnapshotNow();
     return next;
   }
@@ -3189,6 +3173,7 @@ export class MultiHostManager {
       }
 
       let transferred = 0;
+      let lastProgressEmitAt = 0;
       for (let idx = 0; idx < assets.length; idx += 1) {
         const asset = assets[idx]!;
         const streamId = asset.kind === "bundle" ? `${migrationId}:bundle` : `${migrationId}:${asset.kind}:${idx}`;
@@ -3201,7 +3186,11 @@ export class MultiHostManager {
           data: asset.data,
           useCreditWindow: true,
           onProgress: (sent) => {
-            this.updateJob(job, { progressBytes: transferred + sent });
+            const now = Date.now();
+            if (now - lastProgressEmitAt >= 250) {
+              lastProgressEmitAt = now;
+              job = this.updateJob(job, { progressBytes: transferred + sent }, false);
+            }
           },
         });
         transferred += asset.data.length;
@@ -3445,7 +3434,6 @@ export class MultiHostManager {
 
   async syncPeerSnapshot(hostId: string): Promise<PeerBotView | undefined> {
     if (!this.relay || !this.relay.controlConnected) return undefined;
-    if (this.legacyWindows.has(hostId) && this.syncedPeers.has(hostId)) return this.peerViews.get(hostId);
     const existing = this.directoryRequests.get(hostId);
     if (existing) return existing;
     const relay = this.relay;
@@ -3454,7 +3442,6 @@ export class MultiHostManager {
     const request = this.sendRpc(hostId, reqId, { kind: "directory.sync.req", requestId: reqId, directoryVersion: 2, panelVersion: 2, previewVersion: 1, routineVersion: 2,
       syncVersion: PEER_SYNC_VERSION, ...(signature ? { known: { signature } } : {}) }, 8_000)
       .then(() => this.peerViews.get(hostId)).catch(error => {
-        if (this.legacyWindows.has(hostId)) return this.peerViews.get(hostId);
         if (relay === this.relay && relay.controlConnected && relay.getDevice(hostId)?.online) relay.requestDirectorySync();
         throw error;
       });
@@ -3494,10 +3481,33 @@ export class MultiHostManager {
     return localSeq + this.virtualSeqOffset;
   }
 
+  private isSingleHostIdle(): boolean {
+    return !this.credentials && !this.relay && this.directoryDevices.length === 0 &&
+      this.peerViews.size === 0 && this.receivedShares.size === 0 && this.guestPeers.size === 0 && this.peerSubscriptions.size === 0;
+  }
+
+  private schedulePreviewPush(): void {
+    if (this.previewPushTimer || this.closing || !this.previewPeers.size) return;
+    this.previewPushTimer = setTimeout(() => {
+      this.previewPushTimer = undefined;
+      if (!this.closing && this.previewPeers.size) void this.pushPeerViewToOnlinePeers(true);
+    }, 350);
+    this.previewPushTimer.unref();
+  }
+
   onLocalAgentEvent(msg: AgentMessage): void {
-    if (msg.type === "snapshot" || msg.type === "work.updated") this.panels.notify();
+    if (msg.type === "snapshot") this.panels.notify();
+    else if (msg.type === "work.updated") this.panels.notify(msg.work.ownerBotId);
     this.lastLocalSeq = Math.max(this.lastLocalSeq, msg.seq);
     if (msg.type !== "snapshot" && msg.type !== "ready") {
+      if (this.isSingleHostIdle()) {
+        if (msg.type === "thread.delta" || msg.type === "work.updated") {
+          this.prevLocalSnapshot = undefined;
+          this.prevLocalSnapshotSeq = -1;
+        }
+        this.bridge.emitRaw({ ...msg, seq: this.nextEmitSeq(msg.seq) });
+        return;
+      }
       let replied = false;
       const projectionCurrent = this.prevLocalSnapshot && msg.seq >= this.prevLocalSnapshotSeq;
       if (projectionCurrent && msg.type === "thread.delta" && this.prevLocalSnapshot) {
@@ -3527,13 +3537,24 @@ export class MultiHostManager {
         this.broadcastDeltaToPeers(msg.seq, msg);
         // Peers watching another thread learn about the reply from the directory.
         if (replied) void this.pushPeerViewToOnlinePeers();
-        else if (msg.messages.length && this.previewPeers.size) void this.pushPeerViewToOnlinePeers(true);
+        else if (msg.messages.length && this.previewPeers.size) this.schedulePreviewPush();
       }
       this.bridge.emitRaw({ ...msg, seq: this.nextEmitSeq(msg.seq) });
       return;
     }
 
     if (msg.type === "snapshot") {
+      if (this.isSingleHostIdle()) {
+        this.prevLocalSnapshot = msg.snapshot;
+        this.prevLocalSnapshotSeq = msg.seq;
+        const merged = this.mergeSnapshot(msg.snapshot);
+        this.bridge.emitRaw({
+          type: "snapshot",
+          snapshot: merged,
+          seq: this.nextEmitSeq(msg.seq),
+        });
+        return;
+      }
       const botSignature = (s?: Snapshot): string =>
         s
           ? JSON.stringify({
@@ -3562,7 +3583,7 @@ export class MultiHostManager {
         this.pushPeerViewToOnlinePeers();
         this.pushSharedDirectories();
       }
-      else if (this.previewPeers.size) void this.pushPeerViewToOnlinePeers(true);
+      else if (this.previewPeers.size) this.schedulePreviewPush();
       const merged = this.mergeSnapshot(msg.snapshot);
       this.bridge.emitRaw({
         type: "snapshot",
@@ -3575,16 +3596,33 @@ export class MultiHostManager {
     this.bridge.emitRaw({ ...msg, seq: this.nextEmitSeq(msg.seq) });
   }
 
-  private sendPeerDirectory(host: string, view: PeerBotView, requestId: string, compact: boolean, requested = false, known?: string) {
+  private sendPeerDirectory(
+    host: string,
+    view: PeerBotView,
+    requestId: string,
+    compact: boolean,
+    requested = false,
+    known?: string,
+    precomputed?: Map<boolean, { packet: ReturnType<typeof compactDirectory>; signature: string }>,
+  ) {
     if (!compact) {
       const panelVer = this.panelV2Peers.has(host) ? 2 : 1;
       this.relay?.sendControlPacket(host, { kind: "snapshot.sync.res", requestId, snapshot: view, directoryVersion: 2, panelVersion: panelVer, previewVersion: 1, routineVersion: 2 }, requestId);
       return;
     }
     const previews = this.previewPeers.has(host);
-    const packet = compactDirectory(view, requestId, previews ? this.prevLocalSnapshot?.messages : undefined);
     const sync = this.syncViewers.has(host);
-    const signature = previews || sync ? createHash("sha256").update(JSON.stringify([packet.label, packet.bots])).digest("hex") : undefined;
+    let packet: ReturnType<typeof compactDirectory>;
+    let signature: string | undefined;
+    const cached = precomputed?.get(previews);
+    if (cached) {
+      packet = { ...cached.packet, requestId };
+      signature = previews || sync ? cached.signature : undefined;
+    } else {
+      packet = compactDirectory(view, requestId, previews ? this.prevLocalSnapshot?.messages : undefined);
+      signature = previews || sync ? createHash("sha256").update(JSON.stringify([packet.label, packet.bots])).digest("hex") : undefined;
+      if (precomputed && signature !== undefined) precomputed.set(previews, { packet, signature });
+    }
     if (!requested && previews && this.previewPeers.get(host) === signature) return;
     if (sync && signature) {
       this.relay?.sendControlPacket(host, known === signature ? {
@@ -3601,10 +3639,11 @@ export class MultiHostManager {
     );
     if (onlinePeers.length === 0) return;
     const peerView = this.projectLocalPeerView(this.prevLocalSnapshot, this.prevLocalSnapshotSeq);
+    const precomputed = new Map<boolean, { packet: ReturnType<typeof compactDirectory>; signature: string }>();
     for (const dev of onlinePeers) {
       try {
         const requestId = `push:${randomUUID()}`;
-        this.sendPeerDirectory(dev.hostId, peerView, requestId, this.panelPeers.has(dev.hostId));
+        this.sendPeerDirectory(dev.hostId, peerView, requestId, this.panelPeers.has(dev.hostId), false, undefined, precomputed);
       } catch {
         // Peer went offline mid-broadcast.
       }
@@ -3774,19 +3813,34 @@ export class MultiHostManager {
 
   emitMergedSnapshotNow(bumpOffset = true): void {
     if (this.closing) return;
+    if (bumpOffset) this.emitSnapshotPendingBump = true;
+    if (this.emitSnapshotInFlight) {
+      this.emitSnapshotQueued = true;
+      return;
+    }
+    this.emitSnapshotInFlight = true;
+    const shouldBump = this.emitSnapshotPendingBump;
+    this.emitSnapshotPendingBump = false;
     void this.bridge
       .readLocalState()
       .then((local) => {
         if (this.closing) return;
         this.lastLocalSeq = Math.max(this.lastLocalSeq, local.seq);
-        if (bumpOffset) this.virtualSeqOffset += 1;
+        if (shouldBump) this.virtualSeqOffset += 1;
         this.bridge.emitRaw({
           type: "snapshot",
           snapshot: this.mergeSnapshot(local.snapshot),
           seq: this.nextEmitSeq(local.seq),
         });
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        this.emitSnapshotInFlight = false;
+        if (this.emitSnapshotQueued && !this.closing) {
+          this.emitSnapshotQueued = false;
+          this.emitMergedSnapshotNow(false);
+        }
+      });
   }
 
   private nextEmitSeq(localSeq: number): number {
@@ -3808,6 +3862,39 @@ export class MultiHostManager {
         ownershipStatus: gate?.ownershipStatus ?? b.ownershipStatus ?? "active",
       };
     });
+    const selfHost: HostInfo = {
+      hostId: this.identity.hostId,
+      label: this.identity.label,
+      platform: this.identity.platform,
+      online: true,
+      transport: "local",
+      lastSeenAt: Date.now(),
+      self: true,
+      botCount: localBots.length,
+      shareVersion: 1,
+      panelVersion: 2,
+      routineVersion: 2,
+    };
+
+    if (!this.credentials && this.directoryDevices.length === 0 && this.receivedShares.size === 0 && this.jobs.size === 0) {
+      return {
+        ...localSnapshot,
+        bots: localBots,
+        localHost: {
+          hostId: this.identity.hostId,
+          label: this.identity.label,
+          platform: this.identity.platform,
+        },
+        account: {
+          loggedIn: false,
+          connected: false,
+          ...(this.lastAccountError ? { lastError: this.lastAccountError } : {}),
+        },
+        hosts: [selfHost],
+        migrations: [],
+      };
+    }
+
     const localBotIds = new Set(localBots.map((b) => b.id));
     const localThreadIds = new Set(localBots.map((b) => b.threadId));
 
@@ -3870,19 +3957,7 @@ export class MultiHostManager {
     }
 
     const hosts: HostInfo[] = [
-      {
-        hostId: this.identity.hostId,
-        label: this.identity.label,
-        platform: this.identity.platform,
-        online: true,
-        transport: "local",
-        lastSeenAt: Date.now(),
-        self: true,
-        botCount: localBots.length,
-        shareVersion: 1,
-        panelVersion: 2,
-        routineVersion: 2,
-      },
+      selfHost,
       ...this.directoryDevices
         .filter((d) => d.hostId !== this.identity.hostId && d.revokedAt === undefined)
         .map((d): HostInfo => ({
@@ -3902,7 +3977,6 @@ export class MultiHostManager {
               : {}),
           ...(this.routineV2Peers.has(d.hostId) ? { routineVersion: 2 as const } : {}),
           ...(this.syncedPeers.has(d.hostId) ? {} : { snapshotPending: true }),
-          ...(this.legacyWindows.has(d.hostId) ? { legacyPeer: true } : {}),
         })),
     ];
 
@@ -3963,6 +4037,10 @@ export class MultiHostManager {
   }
 
   close(): void {
+    if (this.previewPushTimer) {
+      clearTimeout(this.previewPushTimer);
+      this.previewPushTimer = undefined;
+    }
     this.filePreviews.clear();
     this.closing = true;
     this.failPendingRpcForDisconnected("主机服务正在关闭");

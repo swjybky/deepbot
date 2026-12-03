@@ -278,9 +278,9 @@ test("E2E multi-machine closed loop: login, remote browse/pagination/image, sing
     boxPubKey: boxPubC,
     pubKeyFingerprint: fpC,
   };
-  const chC = coord.auth.issueAuthChallenge({ ...cBase, purpose: "login" });
+  const chC = await coord.auth.issueAuthChallenge({ ...cBase, purpose: "login" });
   const sigC = sign(null, buildAuthChallengeMessage(chC), createPrivateKey({ key: edC.privateKey, format: "der", type: "pkcs8" })).toString("base64");
-  const regC = coord.auth.loginDevice({ ...cBase, challengeId: chC.challengeId, signature: sigC });
+  const regC = await coord.auth.loginDevice({ ...cBase, challengeId: chC.challengeId, signature: sigC });
   await appA.command({ type: "host.revoke", requestId: "revoke-c", hostId: "host-revoked" });
   const revokedRes = await fetch(new URL("/api/v1/leases", coord.baseUrl), {
     headers: { authorization: `Bearer ${regC.deviceToken}` },

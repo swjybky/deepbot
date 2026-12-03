@@ -23,6 +23,8 @@ const COORDINATOR_TABLES = [
   "bot_leases",
   "migrations",
   "auth_challenges",
+  "bot_share_invites",
+  "bot_share_grants",
 ] as const;
 
 type DbInspection = {

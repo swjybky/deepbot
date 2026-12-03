@@ -18,7 +18,7 @@ const preview = (text: string) => text.slice(0, 192).replace(/\s+/g, " ").trim()
 const group = (title: string, rows: string[]): PanelSection => ({ title, rows });
 const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex").slice(0, 24);
 type Window = { rows: PanelRow[]; more: boolean; sections: PanelSection[]; moreRoutines: boolean };
-type Watch = { scope: string; count: number; version: string; window?: Window; wake?: () => void; expiry?: NodeJS.Timeout; serial: number };
+type Watch = { botId: string; scope: string; count: number; version: string; window?: Window; wake?: () => void; expiry?: NodeJS.Timeout; serial: number };
 const status = { queued: "排队", running: "进行中", waiting: "等待", review: "待检查", done: "完成", failed: "失败", cancelled: "已取消" };
 const publicText = (s: string) => s
   .replace(/-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?-----END [\w ]*PRIVATE KEY-----/gi, "〔已隐藏〕")
@@ -301,7 +301,12 @@ export class PanelHub {
     this.watches.delete(key);
     if (watch) { clearTimeout(watch.expiry); watch.wake?.(); }
   }
-  notify() { ++this.generation; for (const watch of this.watches.values()) watch.wake?.(); }
+  notify(botId?: string) {
+    ++this.generation;
+    for (const watch of this.watches.values()) {
+      if (botId === undefined || watch.botId === botId) watch.wake?.();
+    }
+  }
   forget(viewer?: string) {
     const matches = (key: string) => viewer === undefined || key.startsWith(viewer + "/");
     for (const key of this.watches.keys()) if (matches(key)) this.drop(key);
@@ -341,7 +346,7 @@ export class PanelHub {
       this.drop(key);
       const sameViewer = [...this.watches.keys()].filter(k => k.startsWith(viewer + "/"));
       if (sameViewer.length >= 4) this.drop(sameViewer[0]!);
-      prev = { scope, count: PAGE, version: "", serial: 0 };
+      prev = { botId, scope, count: PAGE, version: "", serial: 0 };
       this.watches.set(key, prev);
     }
     const w = prev, serial = ++w.serial;

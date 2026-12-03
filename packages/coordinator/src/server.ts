@@ -172,6 +172,7 @@ export class CoordinatorServer {
   private readonly controlWss: WebSocketServer;
   private readonly bulkWss: WebSocketServer;
   private readonly controlSockets = new Map<string, Set<ClientConn>>();
+  private readonly controlByAccount = new Map<string, Set<ClientConn>>();
   private readonly bulkSockets = new Map<string, Set<ClientConn>>();
   private readonly startedAt = Date.now();
   private readonly startCpu = process.cpuUsage();
@@ -253,6 +254,7 @@ export class CoordinatorServer {
       }
     }
     this.controlSockets.clear();
+    this.controlByAccount.clear();
     this.bulkSockets.clear();
     await new Promise<void>((resolve) => this.controlWss.close(() => resolve()));
     await new Promise<void>((resolve) => this.bulkWss.close(() => resolve()));
@@ -316,7 +318,7 @@ export class CoordinatorServer {
         const inviteCode = typeof body.inviteCode === "string" && body.inviteCode.trim() ? body.inviteCode.trim() : undefined;
         const purpose: AuthChallengePurpose =
           body.purpose === "register" ? "register" : body.purpose === "login" ? "login" : inviteCode ? "register" : "login";
-        const challenge = this.auth.issueAuthChallenge({
+        const challenge = await this.auth.issueAuthChallenge({
           ...input,
           purpose,
           ...(inviteCode ? { inviteCode } : {}),
@@ -329,7 +331,7 @@ export class CoordinatorServer {
         const body = await readJsonBody(req);
         const input = parseDeviceAuthInput(body);
         const inviteCode = requireString(body, "inviteCode");
-        const result = this.auth.registerWithInvite({ ...input, inviteCode });
+        const result = await this.auth.registerWithInvite({ ...input, inviteCode });
         sendJson(res, 200, { ok: true, ...result });
         return;
       }
@@ -337,7 +339,7 @@ export class CoordinatorServer {
       if (method === "POST" && url.pathname === "/api/v1/auth/login") {
         const body = await readJsonBody(req);
         const input = parseDeviceAuthInput(body);
-        const result = this.auth.loginDevice(input);
+        const result = await this.auth.loginDevice(input);
         sendJson(res, 200, { ok: true, ...result });
         return;
       }
@@ -617,12 +619,13 @@ export class CoordinatorServer {
     set.add(conn);
 
     if (conn.lane === "control") {
+      let acctSet = this.controlByAccount.get(conn.accountId);
+      if (!acctSet) {
+        acctSet = new Set();
+        this.controlByAccount.set(conn.accountId, acctSet);
+      }
+      acctSet.add(conn);
       this.auth.setDeviceOnline(conn.accountId, conn.hostId, true);
-      this.sendControl(conn, {
-        type: "directory.state",
-        devices: this.auth.listDevices(conn.accountId),
-        leases: this.leases.queryLeases(conn.accountId),
-      });
       this.broadcastDirectory(conn.accountId);
       if (this.shares.singleAccount) this.sendShareDirectory(conn);
     }
@@ -641,9 +644,16 @@ export class CoordinatorServer {
         bucket.delete(conn);
         if (bucket.size === 0) map.delete(conn.hostId);
       }
-      if (conn.lane === "control" && (!bucket || ![...bucket].some((c) => c.accountId === conn.accountId))) {
-        this.auth.setDeviceOnline(conn.accountId, conn.hostId, false);
-        this.broadcastDirectory(conn.accountId);
+      if (conn.lane === "control") {
+        const acctSet = this.controlByAccount.get(conn.accountId);
+        if (acctSet) {
+          acctSet.delete(conn);
+          if (acctSet.size === 0) this.controlByAccount.delete(conn.accountId);
+        }
+        if (!bucket || ![...bucket].some((c) => c.accountId === conn.accountId)) {
+          this.auth.setDeviceOnline(conn.accountId, conn.hostId, false);
+          this.broadcastDirectory(conn.accountId);
+        }
       }
     });
 
@@ -847,7 +857,12 @@ export class CoordinatorServer {
   private sendControl(conn: ClientConn, payload: unknown) {
     if (conn.socket.readyState !== WebSocket.OPEN) return;
     const text = JSON.stringify(payload);
-    this.controlTxBytes += Buffer.byteLength(text);
+    this.sendControlText(conn, text, Buffer.byteLength(text));
+  }
+
+  private sendControlText(conn: ClientConn, text: string, byteLength: number) {
+    if (conn.socket.readyState !== WebSocket.OPEN) return;
+    this.controlTxBytes += byteLength;
     this.controlTxFrames += 1;
     conn.socket.send(text);
   }
@@ -871,11 +886,13 @@ export class CoordinatorServer {
   }
 
   private broadcastAccountControl(accountId: string, payload: unknown) {
-    for (const set of this.controlSockets.values()) {
-      for (const conn of set) {
-        if (conn.accountId === accountId && conn.socket.readyState === WebSocket.OPEN) {
-          this.sendControl(conn, payload);
-        }
+    const set = this.controlByAccount.get(accountId);
+    if (!set || set.size === 0) return;
+    const text = JSON.stringify(payload);
+    const byteLength = Buffer.byteLength(text);
+    for (const conn of set) {
+      if (conn.socket.readyState === WebSocket.OPEN) {
+        this.sendControlText(conn, text, byteLength);
       }
     }
   }
@@ -901,16 +918,27 @@ export class CoordinatorServer {
   }
 
   private broadcastShareDirectory(accountId: string) {
-    for (const set of this.controlSockets.values()) {
-      for (const conn of set) if (conn.accountId === accountId && conn.socket.readyState === WebSocket.OPEN) this.sendShareDirectory(conn);
+    const set = this.controlByAccount.get(accountId);
+    if (!set) return;
+    for (const conn of set) {
+      if (conn.socket.readyState === WebSocket.OPEN) this.sendShareDirectory(conn);
     }
   }
 
   private broadcastShareRevoked(grant: ShareGrant) {
-    const payload = { type: "share.revoked", grant };
-    for (const set of this.controlSockets.values()) for (const conn of set) {
-      if ((conn.accountId === grant.ownerAccountId || conn.accountId === grant.guestAccountId) &&
-        this.auth.getDevice(conn.accountId, conn.hostId)?.shareVersion === 1) this.sendControl(conn, payload);
+    const text = JSON.stringify({ type: "share.revoked", grant });
+    const byteLength = Buffer.byteLength(text);
+    const accounts = grant.ownerAccountId === grant.guestAccountId
+      ? [grant.ownerAccountId]
+      : [grant.ownerAccountId, grant.guestAccountId];
+    for (const accountId of accounts) {
+      const set = this.controlByAccount.get(accountId);
+      if (!set) continue;
+      for (const conn of set) {
+        if (this.auth.getDevice(conn.accountId, conn.hostId)?.shareVersion === 1) {
+          this.sendControlText(conn, text, byteLength);
+        }
+      }
     }
     this.broadcastShareDirectory(grant.ownerAccountId);
     this.broadcastShareDirectory(grant.guestAccountId);

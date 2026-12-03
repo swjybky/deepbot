@@ -175,7 +175,7 @@ const hostInfo: Guard<HostInfo> = shape({
   lastSeenAt: number,
   self: boolean,
   botCount: number,
-}, { snapshotPending: boolean, legacyPeer: boolean, shareVersion, panelVersion, routineVersion });
+}, { snapshotPending: boolean, shareVersion, panelVersion, routineVersion });
 const migrationJob: Guard<MigrationJobView> = shape({
   migrationId: string,
   botId: string,

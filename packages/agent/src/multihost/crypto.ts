@@ -11,6 +11,7 @@ import {
   randomUUID,
   sign,
   verify,
+  type KeyObject,
 } from "node:crypto";
 import type { BulkFrameHeader, EncryptedEnvelope } from "./types.ts";
 
@@ -22,6 +23,31 @@ export type { AuthChallengePurpose, AuthChallengeTranscript } from "./device-ses
 const BINARY_MAGIC_0 = 0x44; // 'D'
 const BINARY_MAGIC_1 = 0x42; // 'B'
 const BINARY_VERSION = 1;
+const KEY_CACHE_LIMIT = 256;
+const privateKeyCache = new Map<string, KeyObject>();
+const publicKeyCache = new Map<string, KeyObject>();
+
+function getCachedPrivateKey(derBase64: string): KeyObject {
+  const existing = privateKeyCache.get(derBase64);
+  if (existing) return existing;
+  const key = createPrivateKey({ key: Buffer.from(derBase64, "base64"), format: "der", type: "pkcs8" });
+  if (privateKeyCache.size >= KEY_CACHE_LIMIT) {
+    privateKeyCache.delete(privateKeyCache.keys().next().value!);
+  }
+  privateKeyCache.set(derBase64, key);
+  return key;
+}
+
+function getCachedPublicKey(derBase64: string): KeyObject {
+  const existing = publicKeyCache.get(derBase64);
+  if (existing) return existing;
+  const key = createPublicKey({ key: Buffer.from(derBase64, "base64"), format: "der", type: "spki" });
+  if (publicKeyCache.size >= KEY_CACHE_LIMIT) {
+    publicKeyCache.delete(publicKeyCache.keys().next().value!);
+  }
+  publicKeyCache.set(derBase64, key);
+  return key;
+}
 export type HostKeys = {
   signPubKey: string;
   signPrivKey: string;
@@ -39,15 +65,7 @@ export function buildAuthChallengeMessage(transcript: AuthChallengeTranscript): 
 }
 
 export function signAuthChallenge(transcript: AuthChallengeTranscript, signPrivKey: string): string {
-  return sign(
-    null,
-    buildAuthChallengeMessage(transcript),
-    createPrivateKey({
-      key: Buffer.from(signPrivKey, "base64"),
-      format: "der",
-      type: "pkcs8",
-    }),
-  ).toString("base64");
+  return sign(null, buildAuthChallengeMessage(transcript), getCachedPrivateKey(signPrivKey)).toString("base64");
 }
 
 export function generateHostKeyPairs(): HostKeys {
@@ -97,13 +115,11 @@ function encryptRaw(params: {
   senderSignPrivKey: string;
   recipientBoxPubKey: string;
 }) {
-  const eph = generateKeyPairSync("x25519", {
-    publicKeyEncoding: { type: "spki", format: "der" },
-    privateKeyEncoding: { type: "pkcs8", format: "der" },
-  });
+  const eph = generateKeyPairSync("x25519");
+  const ephPubDer = eph.publicKey.export({ type: "spki", format: "der" });
   const shared = diffieHellman({
-    privateKey: createPrivateKey({ key: eph.privateKey, format: "der", type: "pkcs8" }),
-    publicKey: createPublicKey({ key: Buffer.from(params.recipientBoxPubKey, "base64"), format: "der", type: "spki" }),
+    privateKey: eph.privateKey,
+    publicKey: getCachedPublicKey(params.recipientBoxPubKey),
   });
   const aesKey = Buffer.from(
     hkdfSync(
@@ -120,15 +136,11 @@ function encryptRaw(params: {
   cipher.setAAD(aad);
   const ciphertext = Buffer.concat([cipher.update(params.plaintext), cipher.final()]);
   const tag = cipher.getAuthTag();
-  const digest = transcriptDigest(aad, eph.publicKey, iv, tag, ciphertext);
-  const sig = sign(null, digest, createPrivateKey({
-    key: Buffer.from(params.senderSignPrivKey, "base64"),
-    format: "der",
-    type: "pkcs8",
-  })).toString("base64");
+  const digest = transcriptDigest(aad, ephPubDer, iv, tag, ciphertext);
+  const sig = sign(null, digest, getCachedPrivateKey(params.senderSignPrivKey)).toString("base64");
 
   return {
-    ephPubKey: eph.publicKey.toString("base64"),
+    ephPubKey: ephPubDer.toString("base64"),
     iv: iv.toString("base64"),
     tag: tag.toString("base64"),
     ciphertext,
@@ -160,18 +172,13 @@ function decryptRaw(params: {
   const sig = Buffer.from(params.sig, "base64");
   const digest = transcriptDigest(aad, ephPubDer, iv, tag, params.ciphertext);
 
-  const sigOk = verify(
-    null,
-    digest,
-    createPublicKey({ key: Buffer.from(params.senderSignPubKey, "base64"), format: "der", type: "spki" }),
-    sig,
-  );
+  const sigOk = verify(null, digest, getCachedPublicKey(params.senderSignPubKey), sig);
   if (!sigOk) {
     throw new Error("E2EE_SIGNATURE_INVALID");
   }
 
   const shared = diffieHellman({
-    privateKey: createPrivateKey({ key: Buffer.from(params.recipientBoxPrivKey, "base64"), format: "der", type: "pkcs8" }),
+    privateKey: getCachedPrivateKey(params.recipientBoxPrivKey),
     publicKey: createPublicKey({ key: ephPubDer, format: "der", type: "spki" }),
   });
   const aesKey = Buffer.from(

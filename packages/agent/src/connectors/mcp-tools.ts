@@ -10,6 +10,8 @@ import { errorMessage, isRecord } from "../wire-values.ts";
 /** A user MCP connector: its tools for code mode scripts, nothing else. */
 export class McpToolConnector implements Connector {
   readonly id: string;
+  readonly name: string;
+  readonly description: string;
   private config: McpConnectorConfig;
   private client: McpClient;
   private listed: Promise<ConnectorTool[]> | undefined;
@@ -17,6 +19,8 @@ export class McpToolConnector implements Connector {
   private closing = false;
   constructor(config: McpConnectorConfig) {
     this.id = config.id;
+    this.name = config.name;
+    this.description = config.description ?? "";
     this.config = config;
     this.client = new McpClient(config, config.name);
   }
@@ -65,10 +69,16 @@ export async function createConnectorTools(connector: Connector, options?: {
     console.error(`deepbot connector ${connector.id}:`, errorMessage(error));
     return;
   }
-  const status = await connector.status();
+  let name = connector.name;
+  let description = connector.description;
+  if (name === undefined) {
+    const status = await connector.status();
+    name = status.name;
+    description = status.description;
+  }
   const prefix = connectorToolPrefix(options?.revision ? `${connector.id}__${options.revision}` : connector.id);
   return {
-    namespace: { name: connector.id, description: `${status.name}${status.description ? `：${status.description}` : ""}`, prefix },
+    namespace: { name: connector.id, description: `${name}${description ? `：${description}` : ""}`, prefix },
     tools: listed.map((tool) => defineTool({
       name: `${prefix}${tool.name}`,
       description: tool.description,

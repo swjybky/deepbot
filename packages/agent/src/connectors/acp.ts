@@ -33,6 +33,7 @@ const ACP_EXECUTION_GUIDANCE = `DeepBot 宿主审批协议：当前 read-only / 
 export class ACPConnector implements Connector, DispatchPort {
   readonly id: string;
   readonly name: string;
+  readonly description: string;
   readonly dispatch = this;
   private options: ACPOptions;
   private command: string;
@@ -45,6 +46,7 @@ export class ACPConnector implements Connector, DispatchPort {
     this.options = options;
     this.id = options.id;
     this.name = options.name;
+    this.description = options.description ?? "";
     this.command = options.command;
     this.args = options.args ?? [];
     this.records = new DurableRecords(options.dataDir, this.id);
@@ -291,7 +293,7 @@ export class ACPConnector implements Connector, DispatchPort {
         input.output = (input.output + update.content.text).slice(-200_000);
         if (Date.now() - (input.lastProgressAt ?? 0) >= 250) {
           input.lastProgressAt = Date.now(); this.records.report(record, { kind: "progress", text: input.output.slice(-1000) });
-        } else this.records.put(record);
+        }
       } else if ((update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") && toolCall(update) && update.toolCallId) {
         const id = update.toolCallId;
         const previous = record.toolCalls && Object.hasOwn(record.toolCalls, id) ? record.toolCalls[id] : undefined;

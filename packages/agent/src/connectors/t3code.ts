@@ -210,9 +210,12 @@ const internalTool = (name: string) => T3_DISPATCH_TOOLS.includes(name) || name 
 export class T3CodeConnector implements Connector, DispatchPort {
   get id() { return this.options.remote?.id ?? "t3code"; }
   get name() { return this.options.remote?.name ?? "T3 Code"; }
+  readonly description = "查询项目和线程，在项目里派活并处理 T3 Code 请求";
   readonly dispatch = this;
   private records: T3Records;
   private lastPoll = new Map<string, number>();
+  private readCache = new Map<string, { afterPosition: number; itemCount: number; messages: TimelineItem[] }>();
+  private remoteIdentityCache: { url: string; environmentId: string; checkedAt: number } | undefined;
   useRecords(records: T3Records) { this.records = records; }
   private serial: KeyedSerial;
   private activeClient?: McpClient;
@@ -239,17 +242,26 @@ export class T3CodeConnector implements Connector, DispatchPort {
       "T3 Code", { allowPrivateHttp: !!this.options.remote },
     );
   }
-  private async checkEnvironment(signal = AbortSignal.timeout(3500)) {
+  private async checkEnvironment(signal = AbortSignal.timeout(3500), force = false) {
     if (this.closed) throw new Error("T3 Code 连接已更新，请重试");
     const remote = this.options.remote;
     if (!remote) return;
     if (!remote.enabled) throw new Error("执行器已断开，请在连接设置中重连");
-    await this.checkRemoteIdentity(remote.environmentId, signal);
+    await this.checkRemoteIdentity(remote.environmentId, signal, force);
     if (this.closed) throw new Error("T3 Code 连接已更新，请重试");
   }
-  private async checkRemoteIdentity(environmentId: string, signal: AbortSignal) {
-    if (await t3EnvironmentId(this.options.url!, signal) !== environmentId)
+  private async checkRemoteIdentity(environmentId: string, signal: AbortSignal, force = false) {
+    const url = this.options.url!;
+    const now = Date.now();
+    if (!force && this.remoteIdentityCache && this.remoteIdentityCache.url === url &&
+        this.remoteIdentityCache.environmentId === environmentId && now - this.remoteIdentityCache.checkedAt < 30_000) {
+      return;
+    }
+    if (await t3EnvironmentId(url, signal) !== environmentId) {
+      this.remoteIdentityCache = undefined;
       throw new Error("T3 Code 环境与已配对的电脑不匹配");
+    }
+    this.remoteIdentityCache = { url, environmentId, checkedAt: Date.now() };
   }
   async attachmentEnvironment(remote: boolean): Promise<string | undefined> {
     const url = this.options.url;
@@ -266,8 +278,8 @@ export class T3CodeConnector implements Connector, DispatchPort {
     await this.checkEnvironment(signal);
     return this.client.callJson(tool, args, signal);
   }
-  private async discoverDispatch(signal = AbortSignal.timeout(3500)) {
-    await this.checkEnvironment(signal);
+  private async discoverDispatch(signal = AbortSignal.timeout(3500), forceIdentity = false) {
+    await this.checkEnvironment(signal, forceIdentity);
     const tools = await this.discover(this.client, signal);
     if (REQUIRED_REMOTE_TOOLS.some(name => !tools.some(tool => tool.name === name)))
       throw new Error("此 T3 Code 连接缺少派工权限或必要工具");
@@ -275,7 +287,7 @@ export class T3CodeConnector implements Connector, DispatchPort {
     return tools;
   }
   async validateRemote(signal: AbortSignal) {
-    await this.discoverDispatch(signal);
+    await this.discoverDispatch(signal, true);
     await this.projectPage(0, signal);
     await this.approval?.check(signal);
   }
@@ -653,7 +665,7 @@ export class T3CodeConnector implements Connector, DispatchPort {
     this.closed = true;
     this.approval?.close();
     const remote = this.options.remote;
-    await this.activeClient?.close(remote ? () => this.checkRemoteIdentity(remote.environmentId, AbortSignal.timeout(1000)) : undefined);
+    await this.activeClient?.close(remote ? () => this.checkRemoteIdentity(remote.environmentId, AbortSignal.timeout(1000), true) : undefined);
   }
   private hasDirectDelegatedWait(thread: ThreadSummary): boolean {
     return thread.blockedOnThreadWait === true || (thread.pendingBackgroundTasks?.length ?? 0) > 0;
@@ -898,16 +910,57 @@ export class T3CodeConnector implements Connector, DispatchPort {
     if (!record?.ref || record.ref.conversationId !== session.conversationId) throw new Error("T3 Code 派工记录不存在");
     return record;
   }
-  private async read(record: T3Record) {
-    const args = { threadId: record.ref!.conversationId, view: "messages", limit: 100, maxCharsPerItem: 20_000, runLimit: 50 };
-    // Page through every timeline item; completion is matched to the launched run, not an unrelated later run.
-    let afterPosition = -1;
-    const messages = [];
+  private async read(record: T3Record): Promise<{
+    thread?: ThreadSummary | null;
+    items?: TimelineItem[];
+    recentRuns?: { runId: string; status: string; startedAt?: string | null }[];
+    hasMore?: boolean;
+    nextPosition?: number | null;
+    messages: TimelineItem[];
+  }> {
+    const threadId = record.ref!.conversationId!;
+    const args = { threadId, view: "messages", limit: 100, maxCharsPerItem: 20_000, runLimit: 50 };
+    const cached = this.readCache.get(threadId);
+    let afterPosition = cached ? cached.afterPosition : -1;
+    let messages: TimelineItem[] = cached ? [...cached.messages] : [];
+    const seenIndex = new Map<string, number>();
+    if (cached) {
+      for (let i = 0; i < messages.length; i++) {
+        const key = messages[i]!.itemId ?? messages[i]!.messageId;
+        if (key) seenIndex.set(key, i);
+      }
+    }
+    // Page incrementally when the server provides a monotonic cursor; fall back to full read on rollback.
     for (;;) {
       const page = requireShape(await this.callJson("t3_thread_read", { ...args, afterPosition }), threadPage, "T3 Code 返回的消息页无效");
-      messages.push(...(page.items ?? []).filter(item => item.type === "user_message" || item.type === "assistant_message"));
+      const rolledBack = page.thread?.status === "rolled_back" ||
+        (cached && page.thread?.itemCount !== undefined && page.thread.itemCount < cached.itemCount) ||
+        (cached && page.nextPosition != null && page.nextPosition < cached.afterPosition);
+      if (cached && rolledBack) {
+        this.readCache.delete(threadId);
+        return this.read(record);
+      }
+      for (const item of page.items ?? []) {
+        if (item.type !== "user_message" && item.type !== "assistant_message") continue;
+        const key = item.itemId ?? item.messageId;
+        if (key && seenIndex.has(key)) {
+          messages[seenIndex.get(key)!] = item;
+        } else {
+          if (key) seenIndex.set(key, messages.length);
+          messages.push(item);
+        }
+      }
       if (messages.length > 10_000) throw new Error("T3 Code 消息数量超过同步上限");
-      if (!page.hasMore) return { ...page, messages };
+      if (!page.hasMore) {
+        if (page.nextPosition != null && page.nextPosition > -1 && page.thread?.status !== "rolled_back") {
+          this.readCache.set(threadId, {
+            afterPosition: page.nextPosition,
+            itemCount: page.thread?.itemCount ?? messages.length,
+            messages,
+          });
+        }
+        return { ...page, messages };
+      }
       if (page.nextPosition == null || page.nextPosition <= afterPosition) throw new Error("T3 Code 返回的消息分页游标无效");
       afterPosition = page.nextPosition;
     }

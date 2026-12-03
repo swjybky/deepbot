@@ -758,13 +758,13 @@ test("coordinator auth PoP: rejects public-material replay, boxPubKey substituti
       const expAuth = new AuthService(expDb, { singleAccount: true, challengeTtlMs: 1_000, now: () => nowMs });
       expAuth.provisionAccount("exp@example.com", "exp-pass-123");
       const expDev = createTestDeviceIdentity("host-exp", "Clock Host");
-      const expCh = expAuth.issueAuthChallenge({
+      const expCh = await expAuth.issueAuthChallenge({
         ...publicIdentityPayload(expDev, "exp@example.com", "exp-pass-123"),
         purpose: "login",
       });
       const expSig = signAuthTranscript(expCh, expDev.signPrivKey);
       nowMs += 1_500;
-      assert.throws(
+      await assert.rejects(
         () =>
           expAuth.loginDevice({
             ...publicIdentityPayload(expDev, "exp@example.com", "exp-pass-123"),
@@ -775,7 +775,7 @@ test("coordinator auth PoP: rejects public-material replay, boxPubKey substituti
       );
       // Even if clock rewinds, burned expired challenge cannot be reused.
       nowMs -= 1_000;
-      assert.throws(
+      await assert.rejects(
         () =>
           expAuth.loginDevice({
             ...publicIdentityPayload(expDev, "exp@example.com", "exp-pass-123"),

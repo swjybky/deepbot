@@ -1,4 +1,5 @@
 import { createHash, createPublicKey, randomBytes, randomUUID, timingSafeEqual, verify } from "node:crypto";
+import type { StatementSync } from "node:sqlite";
 import { sha256Hex, type AuthenticatedSession, type AuthService } from "./auth.ts";
 import { CoordinatorDb, CoordinatorError } from "./db.ts";
 import type { LeaseService } from "./leases.ts";
@@ -63,6 +64,8 @@ export class ShareService {
   private readonly now: () => number;
   private rateWindow = -1;
   private readonly attempts = new Map<string, number>();
+  private readonly stmtGrantRoute: StatementSync;
+  private readonly grantCache = new Map<string, { ownerAccountId: string; guestAccountId: string; botId: string } | null>();
 
   constructor(db: CoordinatorDb, auth: AuthService, leases: LeaseService, singleAccount: boolean, now = Date.now) {
     this.db = db;
@@ -70,6 +73,9 @@ export class ShareService {
     this.leases = leases;
     this.singleAccount = singleAccount;
     this.now = now;
+    this.stmtGrantRoute = this.db.sqlite.prepare(
+      "SELECT owner_account_id, guest_account_id, bot_id FROM bot_share_grants WHERE grant_id = ? AND revoked_at IS NULL",
+    );
   }
 
   assertEnabled(): void {
@@ -101,9 +107,12 @@ export class ShareService {
       // Give it a share-only lease without changing same-account ownership or migration.
       const botId = lease ? lease.botId : localLeaseId(host.hostId, card.botId);
       const now = this.now();
-      if (!lease) this.db.sqlite.prepare(`INSERT OR IGNORE INTO bot_leases
-        (account_id, bot_id, home_host_id, owner_epoch, migratable, placement, updated_at)
-        VALUES (?, ?, ?, 0, 0, 'active', ?)`).run(session.accountId, botId, host.hostId, now);
+      if (!lease) {
+        this.db.sqlite.prepare(`INSERT OR IGNORE INTO bot_leases
+          (account_id, bot_id, home_host_id, owner_epoch, migratable, placement, updated_at)
+          VALUES (?, ?, ?, 0, 0, 'active', ?)`).run(session.accountId, botId, host.hostId, now);
+        this.leases.invalidate(session.accountId, botId);
+      }
       const inviteId = `${serviceTag}~${keyTag(host.signPubKey)}~${randomBytes(18).toString("base64url")}`;
       const expiresAt = now + INVITE_TTL_MS;
       this.cancelInvites(session.accountId, botId, now);
@@ -151,6 +160,7 @@ export class ShareService {
         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (owner_account_id, bot_id, guest_account_id) DO UPDATE SET
         grant_id = excluded.grant_id, invite_id = excluded.invite_id, created_at = excluded.created_at, revoked_at = NULL, revoked_by = NULL`)
         .run(grantId, invite.owner_account_id, invite.bot_id, session.accountId, inviteId, now);
+      this.grantCache.set(grantId, { ownerAccountId: invite.owner_account_id, guestAccountId: session.accountId, botId: invite.bot_id });
       return { grant: publicGrant(this.findGrant(grantId)!), preview, existing: false };
     });
     if (result instanceof CoordinatorError) throw result;
@@ -222,16 +232,20 @@ export class ShareService {
 
   route(grantId: string, source: DeviceInfo, targetHostId: string): DeviceInfo | undefined {
     if (this.singleAccount || source.shareVersion !== 1) return;
-    const row = this.db.sqlite.prepare(`SELECT g.owner_account_id, g.guest_account_id, l.home_host_id
-      FROM bot_share_grants g JOIN bot_leases l ON l.account_id = g.owner_account_id AND l.bot_id = g.bot_id
-      WHERE g.grant_id = ? AND g.revoked_at IS NULL AND l.placement = 'active'`).get(grantId) as
-      { owner_account_id: string; guest_account_id: string; home_host_id: string } | undefined;
-    if (!row) return;
+    let grant = this.grantCache.get(grantId);
+    if (grant === undefined) {
+      const row = this.stmtGrantRoute.get(grantId) as { owner_account_id: string; guest_account_id: string; bot_id: string } | undefined;
+      grant = row ? { ownerAccountId: row.owner_account_id, guestAccountId: row.guest_account_id, botId: row.bot_id } : null;
+      this.grantCache.set(grantId, grant);
+    }
+    if (!grant) return;
+    const lease = this.leases.queryLease(grant.ownerAccountId, grant.botId);
+    if (!lease || lease.placement !== "active") return;
     let target: DeviceInfo | undefined;
-    if (source.accountId === row.guest_account_id && targetHostId === row.home_host_id) {
-      target = this.auth.getDevice(row.owner_account_id, targetHostId);
-    } else if (source.accountId === row.owner_account_id && source.hostId === row.home_host_id) {
-      target = this.auth.getDevice(row.guest_account_id, targetHostId);
+    if (source.accountId === grant.guestAccountId && targetHostId === lease.homeHostId) {
+      target = this.auth.getDevice(grant.ownerAccountId, targetHostId);
+    } else if (source.accountId === grant.ownerAccountId && source.hostId === lease.homeHostId) {
+      target = this.auth.getDevice(grant.guestAccountId, targetHostId);
     }
     return target?.shareVersion === 1 ? target : undefined;
   }
@@ -293,6 +307,7 @@ export class ShareService {
 
   private revokeRow(row: GrantRow, now: number, reason: ShareRevocation): ShareGrant {
     this.db.sqlite.prepare("UPDATE bot_share_grants SET revoked_at = ?, revoked_by = ? WHERE grant_id = ?").run(now, reason, row.grant_id);
+    this.grantCache.set(row.grant_id, null);
     return publicGrant({ ...row, revoked_at: now, revoked_by: reason });
   }
 }
