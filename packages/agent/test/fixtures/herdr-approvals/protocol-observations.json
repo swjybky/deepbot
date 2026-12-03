@@ -1,0 +1,45 @@
+{
+  "hcVersion": "0.1.23",
+  "isolatedSession": "deepbot-phase0-proto",
+  "sanitized": true,
+  "latencyMs": {
+    "samples": 30,
+    "hcGet": { "p50": 1.88, "p95": 2.06, "min": 1.23, "max": 2.30 },
+    "hcReadLines0": { "p50": 1.61, "p95": 1.72, "min": 1.04, "max": 2.01 },
+    "hcKeysQuiet": { "p50": 32.72, "p95": 33.00, "min": 31.84, "max": 33.27 },
+    "hcKeysAfterHumanInput": { "observedMs": 3010 }
+  },
+  "quietWindowKillTest": {
+    "humanKeySentViaAttach": "h",
+    "hcKeysDispatched": "z",
+    "sigkillSentAtMs": 804.3,
+    "queuedKeyStillDeliveredByCore": true,
+    "deliveryDelayAfterHumanKeyMs": 3001,
+    "conclusion": "Killing hc keys client with SIGKILL does NOT cancel the queued 3s quiet-window delivery inside herdr-core 0.1.23. Upstream atomic CAS (if_status / if_status_ms / if_turn) on terminal.keys is high priority."
+  },
+  "doubleBlockedTransitions": {
+    "directBlockedToBlockedWithoutWorking": {
+      "turnBefore": 1,
+      "turnAfter": 1,
+      "turnChanged": false,
+      "statusMsBefore": 1796266607658,
+      "statusMsAfter": 1796266607658,
+      "statusMsChanged": false,
+      "conclusion": "herdr-core 0.1.23 keeps both turn and status_ms unchanged on consecutive blocked->blocked reports without an intermediate working report; dialogFingerprint in blockKey is mandatory."
+    },
+    "realCliSequentialPromptsInSameUserTurn": {
+      "antigravity": {
+        "dialog1Turn": 2,
+        "dialog2Turn": 3,
+        "turnDelta": 1,
+        "statusMsDelta": 5001
+      },
+      "codex": {
+        "dialog1Turn": 4,
+        "dialog2Turn": 5,
+        "turnDelta": 1,
+        "statusMsDelta": 3497
+      }
+    }
+  }
+}

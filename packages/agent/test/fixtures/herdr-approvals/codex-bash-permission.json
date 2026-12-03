@@ -1,0 +1,86 @@
+{
+  "agent": "codex",
+  "cliVersion": "0.172.0",
+  "scenario": "bash_permission",
+  "sanitized": true,
+  "get": {
+    "address": "t1g",
+    "argv": [
+      "codex",
+      "--no-daemon",
+      "-c",
+      "approvals_reviewer=user",
+      "-c",
+      "features.guardian_approval=false",
+      "-c",
+      "check_for_update_on_startup=false",
+      "-s",
+      "read-only",
+      "-a",
+      "on-request"
+    ],
+    "cols": 200,
+    "created_ms": 1796267214629,
+    "cwd": "/tmp/herdr-approval-proto/work/repo",
+    "die_with_parent": false,
+    "exit_code": null,
+    "finished_ms": null,
+    "foreground": {
+      "argv": [
+        "/home/user/.nvm/versions/node/v24.15.0/bin/codex",
+        "--no-daemon",
+        "-c",
+        "approvals_reviewer=user",
+        "-c",
+        "features.guardian_approval=false",
+        "-c",
+        "check_for_update_on_startup=false",
+        "-s",
+        "read-only",
+        "-a",
+        "on-request"
+      ],
+      "cwd": "/tmp/herdr-approval-proto/work/repo",
+      "name": "codex",
+      "pid": 1003
+    },
+    "identity": "ghostty 1.3.2-dev",
+    "keep": false,
+    "labels": {
+      "deepbot.started": "1"
+    },
+    "name": "proto-codex-user",
+    "notify": true,
+    "parent": null,
+    "pid": 1003,
+    "reason": null,
+    "reported": true,
+    "rm": false,
+    "rows": 120,
+    "screen": "exact",
+    "signal": null,
+    "state": "live",
+    "status": {
+      "app": "codex",
+      "kind": "permission",
+      "state": "blocked"
+    },
+    "status_ms": 1796267225629,
+    "template": null,
+    "title": "[ ! ] Action Required | Create codex-user-1.txt | repo",
+    "turn": 2
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "\n  >_ OpenAI Codex (v0.172.0)\n     /tmp/herdr-approval-proto/work/repo\n\n\n› Run the shell command with escalated permissions: touch /tmp/herdr-approval-proto/work/repo/codex-user-1.txt\n\n\n• I’ll run the requested command with escalated permissions.\n\n• Running touch /tmp/herdr-approval-proto/work/repo/codex-user-1.txt\n\n  Would you like to run the following command?\n\n  Environment: local\n\n  Reason: May I run the requested touch command with escalated permissions?\n\n  $ touch /tmp/herdr-approval-proto/work/repo/codex-user-1.txt\n\n\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with `touch /tmp/herdr-approval-proto/work/repo/codex-user-1.txt` (p)\n  3. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel"
+  },
+  "verifiedKeys": {
+    "allowOnce": ["y"],
+    "allowOnceAlternative": ["1"],
+    "reject": ["esc"],
+    "forbiddenAllowAlways": ["2", "p"],
+    "allowOnceDidNotPersistAllowlist": true,
+    "rejectKeptProcessAlive": true
+  }
+}

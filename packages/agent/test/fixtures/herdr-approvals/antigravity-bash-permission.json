@@ -1,0 +1,68 @@
+{
+  "agent": "antigravity",
+  "cliVersion": "1.5.22",
+  "scenario": "bash_permission",
+  "sanitized": true,
+  "get": {
+    "address": "t1f",
+    "argv": [
+      "agy",
+      "--settings",
+      "{\"toolPermission\":\"request-review\"}"
+    ],
+    "cols": 200,
+    "created_ms": 1796267214605,
+    "cwd": "/tmp/herdr-approval-proto/work/repo",
+    "die_with_parent": false,
+    "exit_code": null,
+    "finished_ms": null,
+    "foreground": {
+      "argv": [
+        "/home/user/.local/lib/antigravity-cli/agy",
+        "--settings",
+        "{\"toolPermission\":\"request-review\"}"
+      ],
+      "cwd": "/tmp/herdr-approval-proto/work/repo",
+      "name": "agy",
+      "pid": 1001
+    },
+    "identity": "ghostty 1.3.2-dev",
+    "keep": false,
+    "labels": {
+      "deepbot.started": "1"
+    },
+    "name": "proto-agy-perm",
+    "notify": true,
+    "parent": null,
+    "pid": 1001,
+    "reason": null,
+    "reported": true,
+    "rm": false,
+    "rows": 120,
+    "screen": "exact",
+    "signal": null,
+    "state": "live",
+    "status": {
+      "app": "antigravity",
+      "kind": "permission",
+      "msg": "Approve Bash: touch probe-agy-perm1.txt",
+      "state": "blocked"
+    },
+    "status_ms": 1796267227104,
+    "template": null,
+    "title": "",
+    "turn": 1
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "\n      ▄▀▀▄        Antigravity CLI 1.5.22\n     ▀▀▀▀▀▀       user@example.com\n    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)\n   ▄▀▀    ▀▀▄     /tmp/herdr-approval-proto/work/repo\n  ▄▀▀      ▀▀▄\n\n────────────────────────────────────────────────────────────\n> Use run_command to run: touch probe-agy-perm1.txt\n\n● Ran (touch probe-agy-perm1.txt) (ctrl+o to expand)\n\nCommand\n────────────────────────────────────────────────────────────────────────────────────────────────────\n\nRequesting permission for:\n   touch probe-agy-perm1.txt\n\nRun this command?\n> 1. Yes, run command\n  2. Yes, and always allow in this conversation for commands that start with 'touch'\n  3. Yes, and always allow for commands that start with 'touch' (Persist to settings.json)\n  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel                                                                   Gemini 4 Neon · high"
+  },
+  "verifiedKeys": {
+    "allowOnce": ["1"],
+    "reject": ["esc"],
+    "forbiddenAllowAlways": ["2", "3"],
+    "allowOnceDidNotPersistAllowlist": true,
+    "rejectKeptProcessAlive": true
+  }
+}
