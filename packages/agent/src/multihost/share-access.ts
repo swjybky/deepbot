@@ -38,7 +38,19 @@ export function shareWorkBelongsToBot(work: Work, bot: Pick<Bot, "id" | "threadI
   return work.ownerBotId === bot.id && work.threadId === bot.threadId;
 }
 
+export function isExecutorPermissionAttention(
+  attention: Pick<Attention, "kind" | "assignmentId" | "remoteRequest">,
+): boolean {
+  return (
+    attention.kind === "approval" &&
+    (Boolean(attention.assignmentId) ||
+      attention.remoteRequest?.kind === "approval" ||
+      attention.remoteRequest?.kind === "external")
+  );
+}
+
 export function guestMayAnswer(principal: GuestPrincipal | undefined, attention: Attention): boolean {
+  if (isExecutorPermissionAttention(attention)) return false;
   return Boolean(principal?.active() && principal.botId === attention.botId && attention.threadId === `dm:${principal.botId}` &&
     attention.requestedBy === `acct:${principal.guestAccountId}` && (attention.kind === "decision" || attention.kind === "approval") &&
     !attention.rule && !attention.routineDeletion && attention.remoteRequest?.kind !== "external");

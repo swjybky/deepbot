@@ -113,8 +113,14 @@ async function workSendResult(
   const acked = userTriggered || Boolean(args.reply?.trim());
   return app.mutateState(async (l, tx) => {
     const w = l.data.works.find((w) => w.id === args.workId)!;
-    const sources = userTriggered ? l.activeSources?.[w.threadId] ?? [] : [];
+    const activeSources = l.activeSources?.[w.threadId] ?? [];
+    const sources = userTriggered ? activeSources : [];
     await requireCurrentReport(app, tx, l, w, reportId);
+    const hasGuestSource = activeSources.some((id) => {
+      const msg = l.data.messages.find((m) => m.id === id && m.threadId === w.threadId);
+      return msg?.author.kind === "person" && msg.author.id !== "me";
+    });
+    if (hasGuestSource) w.guestTouched = true;
     const reopenAssignmentId = `assignment:reopen:${api.taskId}`;
     const existingReopen = l.data.assignments.find((a) => a.id === reopenAssignmentId);
     if (existingReopen || w.state === "ended") {

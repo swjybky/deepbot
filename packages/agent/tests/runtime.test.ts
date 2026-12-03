@@ -24,6 +24,8 @@ import { startT3Fixture } from "../test/fixtures/t3-mcp.mjs";
 import { fakeHerdr } from "../test/fixtures/herdr-core.ts";
 import { HerdrConnector } from "../src/connectors/herdr.ts";
 import { resolveLaunch } from "../src/connectors/herdr-agents.ts";
+import { guestPrincipal, projectShareHistory } from "../src/multihost/share-access.ts";
+import { evaluateApprovalPolicy } from "../src/policy/approval-policy.ts";
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 async function eventually(check: () => unknown | Promise<unknown>, label: string, timeout = 7000) {
@@ -4685,6 +4687,311 @@ test("foreground status settles cleanly after work_start receipt without post-re
  } finally {
   heldWorker.resolve();
   heldFollowupThink.resolve();
+  await f.cleanup();
+ }
+});
+
+test("bot.approval-policy.set and bot.upsert persist policy, validate boundaries, reflect in activeApprovalContext, and enforce owner-only", async () => {
+ const connector = new FixtureConnector("fixture", "Fixture");
+ const f = await fixture({ connectors: [connector] });
+ try {
+  const work = await openWork(f.app, "policy-ctx-work", "fixture");
+  await eventually(() => connector.records.has(work.assignmentId!), "fixture assignment started");
+  const assignmentId = work.assignmentId!;
+
+  // Default policy is manual
+  const initialCtx = await f.app.activeApprovalContext(assignmentId);
+  assert.ok(initialCtx);
+  assert.equal(initialCtx.policy.mode, "manual");
+  assert.equal(initialCtx.requestedBy, "me");
+  assert.equal(initialCtx.guestTouched, undefined);
+
+  // Owner updates policy via bot.approval-policy.set -> immediate reflection in activeApprovalContext
+  await f.app.executeLocalCommand({
+   type: "bot.approval-policy.set",
+   requestId: "set-pol-1",
+   botId: "xiaocai",
+   policy: {
+    mode: "custom",
+    allowCategories: { readInspect: true, testLintBuild: true, workspaceEdit: false },
+    customAllowCommandPrefixes: ["just   check"],
+    maxAutoApprovalsPerWork: 15,
+   },
+  });
+  const customCtx = await f.app.activeApprovalContext(assignmentId);
+  assert.ok(customCtx);
+  assert.equal(customCtx.policy.mode, "custom");
+  assert.deepEqual(customCtx.policy.customAllowCommandPrefixes, ["just check"]);
+  assert.equal(customCtx.policy.maxAutoApprovalsPerWork, 15);
+  assert.equal(typeof customCtx.policy.updatedAt, "number");
+
+  // Invalid prefix or invalid mode rejected cleanly
+  await assert.rejects(
+   f.app.executeLocalCommand({
+    type: "bot.approval-policy.set",
+    requestId: "set-pol-bad-prefix",
+    botId: "xiaocai",
+    policy: { mode: "custom", customAllowCommandPrefixes: ["rm -rf"] },
+   }),
+   /禁止|自定义命令前缀无效/,
+  );
+  await assert.rejects(
+   f.app.executeLocalCommand({
+    type: "bot.approval-policy.set",
+    requestId: "set-pol-bad-max",
+    botId: "xiaocai",
+    policy: { mode: "low_risk_auto", maxAutoApprovalsPerWork: 999 },
+   }),
+   /单事项自动代批上限/,
+  );
+
+  // Guest cannot call bot.approval-policy.set -> 403 SHARE_OWNER_ONLY
+  const guest = guestPrincipal({
+   grantId: "grant-1",
+   ownerAccountId: "owner-1",
+   guestAccountId: "guest-1",
+   ownerName: "Owner",
+   guestName: "Guest",
+   botId: "xiaocai",
+   botName: "小菜",
+   scope: "chat",
+   createdAt: Date.now(),
+  }, () => true);
+  await assert.rejects(
+   f.app.executeLocalCommand(
+    { type: "bot.approval-policy.set", requestId: "guest-pol-1", botId: "xiaocai", policy: { mode: "low_risk_auto" } },
+    false,
+    guest,
+   ),
+   (err: unknown) => err instanceof Error && "code" in err && (err as { code?: string }).code === "SHARE_OWNER_ONLY",
+  );
+
+  // bot.upsert without approvalPolicy preserves existing policy
+  const currentBot = (await f.app.ledger()).data.bots.find(b => b.id === "xiaocai")!;
+  await f.app.executeLocalCommand({
+   type: "bot.upsert",
+   requestId: "upsert-keep-pol",
+   bot: { id: currentBot.id, name: currentBot.name, instructions: "updated" },
+  });
+  assert.equal((await f.app.activeApprovalContext(assignmentId))?.policy.mode, "custom");
+
+  // bot.upsert with approvalPolicy updates policy
+  await f.app.executeLocalCommand({
+   type: "bot.upsert",
+   requestId: "upsert-set-pol",
+   bot: { id: currentBot.id, name: currentBot.name, approvalPolicy: { mode: "low_risk_auto", allowHerdrAutoApprove: false } },
+  });
+  const afterUpsert = await f.app.activeApprovalContext(assignmentId);
+  assert.equal(afterUpsert?.policy.mode, "low_risk_auto");
+  assert.equal(afterUpsert?.policy.allowHerdrAutoApprove, false);
+
+  // bot.approval-policy.set with null resets to manual
+  await f.app.executeLocalCommand({
+   type: "bot.approval-policy.set",
+   requestId: "reset-pol-1",
+   botId: "xiaocai",
+   policy: null,
+  });
+  const resetBot = (await f.app.ledger()).data.bots.find(b => b.id === "xiaocai")!;
+  assert.equal(resetBot.approvalPolicy, undefined);
+  assert.equal((await f.app.activeApprovalContext(assignmentId))?.policy.mode, "manual");
+ } finally {
+  await f.cleanup();
+ }
+});
+
+test("runtime guest redlines G1 & G2: executor approvals stay owner-only and guest-originated or guest-touched works block auto-approval", async () => {
+ const connector = Object.assign(new FixtureConnector("herdr", "Herdr"), {
+  respondRequest: async (_ref: SessionRef, _reportId: string, input: { inputId: string; value: string }) => ({ value: input.value }),
+ });
+ let targetOwnerWorkId = "";
+ const f = await fixture({
+  connectors: [connector],
+  script: (messages) => {
+   const last = messages.filter(m => m.role !== "system").at(-1);
+   const prompt = content(messages.filter(m => m.role === "user").at(-1));
+   if (last?.role === "toolResult") return call("pass");
+   if (targetOwnerWorkId && prompt.includes("访客追问触发")) {
+    return call("work_send", { workId: targetOwnerWorkId, text: "访客追问：顺便检查一下" });
+   }
+   return call("pass");
+  },
+ });
+ try {
+  const guest = guestPrincipal({
+   grantId: "grant-g1",
+   ownerAccountId: "owner-1",
+   guestAccountId: "guest-1",
+   ownerName: "Owner",
+   guestName: "Guest",
+   botId: "xiaocai",
+   botName: "小菜",
+   scope: "chat",
+   createdAt: Date.now(),
+  }, () => true);
+
+  // Enable custom auto-approval on xiaocai
+  await f.app.executeLocalCommand({
+   type: "bot.approval-policy.set",
+   requestId: "enable-custom",
+   botId: "xiaocai",
+   policy: {
+    mode: "custom",
+    allowCategories: { readInspect: true, testLintBuild: true, workspaceEdit: true },
+    customAllowCommandPrefixes: ["just check"],
+   },
+  });
+
+  // 1. Guest-originated work: create work attributed to guest
+  const guestWork = await openWork(f.app, "guest-work", "herdr");
+  await eventually(() => connector.records.has(guestWork.assignmentId!), "guest work assignment started");
+  await f.app.mutateState(l => {
+   const w = l.data.works.find(item => item.id === guestWork.id)!;
+   w.requestedBy = "acct:guest-1";
+   w.requestedByName = "Guest";
+  });
+
+  // Executor raises a Herdr permission approval card
+  await f.app.acceptReport({
+   id: "herdr-perm-1",
+   assignmentId: guestWork.assignmentId!,
+   kind: "permission",
+   text: "Herdr · Claude Code 请求执行命令：git status",
+   action: { kind: "command", description: "执行命令", content: "git status" },
+   remoteRequest: {
+    kind: "approval",
+    options: ["批准", "拒绝"],
+    executor: { kind: "herdr", assignee: "herdr", label: "Herdr · Claude Code", terminal: "t1", agent: "claude" },
+    risk: { level: "low", category: "read_inspect", parseConfidence: "high", reasons: ["只读检查"], hardBlocked: true },
+    screenExcerpt: "SUPER_PRIVATE_SCREEN_EXCERPT",
+    singleShotOnly: true,
+   },
+   createdAt: Date.now(),
+  });
+
+  const ledgerAfterPerm = await f.app.ledger();
+  const permCard = ledgerAfterPerm.data.attentions.find(a => a.id === "report-attention:herdr-perm-1");
+  assert.ok(permCard);
+  // G1: openAttention must NOT attribute executor approval cards to guest
+  assert.equal(permCard.requestedBy, undefined);
+
+  // G1: projectShareHistory returns masked placeholder with zero leaked command/screenExcerpt
+  const projected = projectShareHistory(guest, ledgerAfterPerm.data.messages, ledgerAfterPerm.data.attentions);
+  assert.equal(projected.attentions.some(a => a.id === permCard.id), false);
+  assert.equal(projected.attentionPlaceholders.some(p => p.id === permCard.id), true);
+  assert.equal(JSON.stringify(projected).includes("SUPER_PRIVATE_SCREEN_EXCERPT"), false);
+  assert.equal(JSON.stringify(projected).includes("git status"), false);
+
+  // G1: Guest forging attention.reply is rejected with 403 SHARE_OWNER_ONLY
+  await assert.rejects(
+   f.app.executeLocalCommand(
+    { type: "attention.reply", requestId: "guest-forge-1", attentionId: permCard.id, value: "批准" },
+    false,
+    guest,
+   ),
+   (err: unknown) => err instanceof Error && "code" in err && (err as { code?: string }).code === "SHARE_OWNER_ONLY",
+  );
+
+  // G2: activeApprovalContext reflects requestedBy="acct:guest-1" -> evaluateApprovalPolicy blocks auto-approve
+  const guestCtx = await f.app.activeApprovalContext(guestWork.assignmentId!);
+  assert.ok(guestCtx);
+  assert.equal(guestCtx.requestedBy, "acct:guest-1");
+  const guestDecision = await evaluateApprovalPolicy(
+   {
+    executor: { kind: "herdr", assignee: "herdr", label: "Herdr · Claude Code" },
+    requestKind: "command",
+    parseConfidence: "high",
+    command: "git status",
+   },
+   guestCtx,
+  );
+  assert.equal(guestDecision.outcome, "require_human");
+  if (guestDecision.outcome === "require_human") assert.equal(guestDecision.reasonCode, "guest_originated");
+  assert.equal(guestDecision.risk.hardBlocked, true);
+
+  // 2. Owner-originated work touched by guest via work_send -> guestTouched=true blocks auto-approval
+  const ownerWork = await openWork(f.app, "owner-work", "herdr");
+  await eventually(() => connector.records.has(ownerWork.assignmentId!), "owner work assignment started");
+  const beforeTouchCtx = await f.app.activeApprovalContext(ownerWork.assignmentId!);
+  assert.ok(beforeTouchCtx);
+  const beforeTouchDecision = await evaluateApprovalPolicy(
+   {
+    executor: { kind: "herdr", assignee: "herdr", label: "Herdr · Claude Code" },
+    requestKind: "command",
+    parseConfidence: "high",
+    command: "git status",
+   },
+   beforeTouchCtx,
+  );
+  assert.equal(beforeTouchDecision.outcome, "auto_approve");
+
+  // Send a genuine guest message.send that causes foreground Bot to invoke work_send on the owner's work
+  targetOwnerWorkId = ownerWork.id;
+  await f.app.executeLocalCommand(
+   {
+    type: "message.send",
+    requestId: "req-guest-followup",
+    botId: "xiaocai",
+    threadId: "dm:xiaocai",
+    text: "访客追问触发：请顺便检查一下",
+   },
+   false,
+   guest,
+  );
+  await eventually(
+   async () => (await f.app.ledger()).data.works.find(w => w.id === ownerWork.id)?.guestTouched === true,
+   "guest message work_send marks owner work guestTouched",
+  );
+
+  const touchedWork = (await f.app.ledger()).data.works.find(w => w.id === ownerWork.id)!;
+  assert.equal(touchedWork.guestTouched, true);
+  const afterTouchCtx = await f.app.activeApprovalContext(ownerWork.assignmentId!);
+  assert.ok(afterTouchCtx);
+  assert.equal(afterTouchCtx.guestTouched, true);
+  const afterTouchDecision = await evaluateApprovalPolicy(
+   {
+    executor: { kind: "herdr", assignee: "herdr", label: "Herdr · Claude Code" },
+    requestKind: "command",
+    parseConfidence: "high",
+    command: "git status",
+   },
+   afterTouchCtx,
+  );
+  assert.equal(afterTouchDecision.outcome, "require_human");
+  if (afterTouchDecision.outcome === "require_human") assert.equal(afterTouchDecision.reasonCode, "guest_originated");
+  assert.equal(afterTouchDecision.risk.hardBlocked, true);
+
+  // 3. Executor label error formatting: Herdr external card uses executor.label, legacy T3 card keeps "T3 Code"
+  await f.app.acceptReport({
+   id: "herdr-ext-1",
+   assignmentId: ownerWork.assignmentId!,
+   kind: "permission",
+   text: "需要登录认证",
+   remoteRequest: {
+    kind: "external",
+    executor: { kind: "herdr", assignee: "herdr", label: "Herdr · Claude Code", terminal: "t2" },
+    reason: "请在 Herdr 完成登录",
+   },
+   createdAt: Date.now(),
+  });
+  await assert.rejects(
+   f.app.executeLocalCommand({ type: "attention.reply", requestId: "reply-ext-herdr", attentionId: "report-attention:herdr-ext-1", value: "批准" }),
+   /请打开 Herdr · Claude Code 处理此请求/,
+  );
+
+  await f.app.acceptReport({
+   id: "legacy-t3-ext-1",
+   assignmentId: ownerWork.assignmentId!,
+   kind: "permission",
+   text: "需要外部处理",
+   remoteRequest: { kind: "external" },
+   createdAt: Date.now(),
+  });
+  await assert.rejects(
+   f.app.executeLocalCommand({ type: "attention.reply", requestId: "reply-ext-t3", attentionId: "report-attention:legacy-t3-ext-1", value: "批准" }),
+   /请打开 T3 Code 处理此请求/,
+  );
+ } finally {
   await f.cleanup();
  }
 });

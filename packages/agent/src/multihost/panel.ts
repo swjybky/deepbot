@@ -157,7 +157,7 @@ function delta(old: Window | undefined, current: Window, version: string): Panel
   return result;
 }
 
-const shareableReport = (r: Report) => !r.remoteRequest && !r.action && !r.botApproved &&
+const shareableReport = (r: Report) => !r.remoteRequest && !r.action && !r.botApproved && !r.approvalAudit &&
   (r.kind === "ready" || r.kind === "artifact" || r.kind === "failed");
 
 function sharedWorkDetail(s: Snapshot, b: Bot, w: Work, reports: Report[], artifacts: Artifact[]): PanelResult {
@@ -218,6 +218,9 @@ async function item(bridge: PanelSource, s: Snapshot, b: Bot, q: PanelQuery, acc
     if (relaySection) sections.push(relaySection);
     if (fileRefs) files = artifacts.map(a => ({ artifactId: a.id, name: a.name, hasFile: !!a.path }));
     else sections.push(group("产物", artifacts.map(a => a.name)));
+  } else if (q.topic === "approvals") {
+    if (guest) throw ownerOnly();
+    return { version: "item", reset: true, sections: [] };
   } else if (q.topic === "routine") {
     // Privacy boundary: guests must never read private routine.prompt or detailed routine configuration.
     if (guest) throw ownerOnly();

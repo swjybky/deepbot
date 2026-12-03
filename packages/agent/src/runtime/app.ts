@@ -76,6 +76,7 @@ import {
 import { decodeHostMessage } from "../wire.ts";
 import { DEFAULT_BOT_MAX_CONCURRENT, DEFAULT_FOREGROUND_MAX_TURNS, defaultExecutor, isForegroundMaxTurns } from "../defaults.ts";
 import { allowedUrl, within } from "../policy/gate.ts";
+import { DEFAULT_BOT_APPROVAL_POLICY, normalizeBotApprovalPolicy, type ActiveApprovalContext } from "../policy/approval-policy.ts";
 import { messageLinkPath, openPreviewSource } from "./preview-source.ts";
 import { checkArtifactFile, hashArtifactFile, openArtifactFile, openLocalMessageFile, previewArtifactFile, type ArtifactFileContext, type SystemFileAction } from "./artifact-files.ts";
 import {
@@ -175,7 +176,7 @@ import {
   sha256Json,
 } from "../multihost/bundle.ts";
 import { MultiHostManager, type AppMultihostBridge, type MultiHostOptions } from "../multihost/manager.ts";
-import { assertGuestThread, guestCanReadAttachment, guestMayAnswer, messageVisibleToGuest, ownerOnly, personAuthor,
+import { assertGuestThread, guestCanReadAttachment, guestMayAnswer, isExecutorPermissionAttention, messageVisibleToGuest, ownerOnly, personAuthor,
   shareUnavailable, triggerRequester, type GuestPrincipal } from "../multihost/share-access.ts";
 import type { BotMigrationBundle, FreezeReceipt, CutoverReceipt, SerializedConversationEntry } from "../multihost/types.ts";
 
@@ -248,8 +249,12 @@ function answerSourceLabel(a: Attention): string {
   switch (a.answeredVia?.kind) {
     case "t3":
       return "T3 Code 界面";
+    case "herdr":
+      return "Herdr 终端";
     case "bot":
       return "Bot 代选";
+    case "bot_policy":
+      return "Bot 规则代批";
     case "card":
       return "提问卡片";
     case "chat":
@@ -969,6 +974,43 @@ export class DeepBotApp {
     if (assignments.some(a => a.id === assignmentId && a.state === "running") &&
         works.some(w => w.state === "open" && w.assignmentId === assignmentId)) return copy(settings.permissions);
     return undefined;
+  }
+  async activeApprovalContext(assignmentId: string): Promise<ActiveApprovalContext | undefined> {
+    const l = await this.ledgerSnapshot();
+    const assignment = l.data.assignments.find(a => a.id === assignmentId && a.state === "running");
+    if (!assignment) return undefined;
+    const work = l.data.works.find(w => w.id === assignment.workId && w.state === "open" && w.assignmentId === assignmentId);
+    if (!work) return undefined;
+    const bot = l.data.bots.find(b => b.id === work.ownerBotId);
+    if (!bot) return undefined;
+    let policy = { ...DEFAULT_BOT_APPROVAL_POLICY };
+    if (bot.approvalPolicy) {
+      try {
+        policy = normalizeBotApprovalPolicy(bot.approvalPolicy);
+      } catch {
+        // Corrupted persisted policy falls back to manual rather than weakening enforcement.
+        policy = { ...DEFAULT_BOT_APPROVAL_POLICY };
+      }
+    }
+    const autoApprovedCountInWork = work.botApprovals?.length ?? 0;
+    const cutoff = Date.now() - 10 * 60_000;
+    const autoApprovedCountRecent10m = l.data.works
+      .filter(w => w.ownerBotId === bot.id && w.updatedAt >= cutoff)
+      .reduce((sum, w) => sum + (w.botApprovals?.length ?? 0), 0);
+    return {
+      botId: bot.id,
+      workId: work.id,
+      cwd: assignment.brief.cwd || work.cwd,
+      workspace: bot.workspace,
+      allowedRoots: this.rootsOf(bot, l),
+      permissions: copy(l.data.settings.permissions),
+      policy,
+      requestedBy: work.requestedBy ?? "me",
+      ...(work.guestTouched ? { guestTouched: true } : {}),
+      t3RequireApproval: Boolean(work.t3RequireApproval),
+      autoApprovedCountInWork,
+      autoApprovedCountRecent10m,
+    };
   }
   async sessionConversation(id: string | undefined) {
     if (id) return this.harness.conversation(Number(id) as ConversationId, ctx);
@@ -2432,6 +2474,10 @@ export class DeepBotApp {
     } else if (cmd.type === "bot.skill.set") {
       if (guest) throw ownerOnly();
       if (cmd.enabled) await this.skills.refreshIfStale();
+    } else if (cmd.type === "bot.approval-policy.set") {
+      if (guest) throw ownerOnly();
+      if (!cmd.botId?.trim()) throw new Error("Bot 编号不能为空");
+      if (cmd.policy !== null) normalizeBotApprovalPolicy(cmd.policy);
     } else if (cmd.type === "bot.upsert" && cmd.bot?.id?.trim()) {
       const preSnap = await this.ledgerSnapshot();
       const oldPre = preSnap.data.bots.find((b) => b.id === cmd.bot.id);
@@ -2492,8 +2538,18 @@ export class DeepBotApp {
                   migratable: false,
                   ownershipStatus: "active" as const,
                 };
-          const { share: _shareProjection, agentConfig: rawAgentConfig, thinkingLevel: rawThinkingLevel, skillIds: rawSkillIds, ...editable } = cmd.bot;
+          const { share: _shareProjection, agentConfig: rawAgentConfig, thinkingLevel: rawThinkingLevel, skillIds: rawSkillIds, approvalPolicy: rawApprovalPolicy, ...editable } = cmd.bot;
           const b = this.defaultBot({ ...old, ...editable, ...ownershipFields }, l);
+          if (rawApprovalPolicy === null) {
+            delete b.approvalPolicy;
+          } else if (rawApprovalPolicy !== undefined) {
+            const normalizedPolicy = normalizeBotApprovalPolicy(rawApprovalPolicy);
+            b.approvalPolicy = { ...normalizedPolicy, updatedAt: Date.now() };
+          } else if (old?.approvalPolicy) {
+            b.approvalPolicy = copy(old.approvalPolicy);
+          } else {
+            delete b.approvalPolicy;
+          }
           if (rawSkillIds !== undefined) {
             const validSkills = [...new Set(rawSkillIds.map((id) => id.trim()).filter((id) => isValidSkillId(id)))];
             if (validSkills.length) b.skillIds = validSkills;
@@ -2882,6 +2938,20 @@ export class DeepBotApp {
           changed(l);
           break;
         }
+        case "bot.approval-policy.set": {
+          if (guest) throw ownerOnly();
+          const bot = l.data.bots.find((b) => b.id === cmd.botId);
+          if (!bot) throw new Error("Bot 不存在");
+          this.assertBotExecutable(bot);
+          if (cmd.policy === null) {
+            delete bot.approvalPolicy;
+          } else {
+            const normalizedPolicy = normalizeBotApprovalPolicy(cmd.policy);
+            bot.approvalPolicy = { ...normalizedPolicy, updatedAt: Date.now() };
+          }
+          changed(l);
+          break;
+        }
         default:
           throw new Error("未知的协议命令");
       }
@@ -3259,8 +3329,9 @@ export class DeepBotApp {
       let answers = source.type === "attention.reply" ? source.answers : undefined;
       const reportId = a.id.slice("report-attention:".length);
       const active = l.data.assignments.find(assignment => assignment.id === a.assignmentId && assignment.state === "running");
-      if (a.remoteRequest.kind === "external") throw new Error("请打开 T3 Code 处理此请求");
-      if (!active || !this.dispatchers.get(active.assignee)?.respondRequest) throw new Error("T3 Code 请求已失效");
+      const executorLabel = a.remoteRequest.executor?.label ?? "T3 Code";
+      if (a.remoteRequest.kind === "external") throw new Error(`请打开 ${executorLabel} 处理此请求`);
+      if (!active || !this.dispatchers.get(active.assignee)?.respondRequest) throw new Error(`${executorLabel} 请求已失效`);
       if (a.replyPending) throw new Error("答复正在提交");
       if (a.remoteRequest.kind === "question") {
         answers = validateT3Answers(a.remoteRequest.questions, answers);
@@ -3270,7 +3341,7 @@ export class DeepBotApp {
       } else {
         if (!approved && !/^(拒绝|不同意|取消|no)$/i.test(value.trim())) throw new Error("请选择批准或拒绝");
         value = approved ? "批准" : "拒绝";
-        if (!a.remoteRequest.options.includes(value as "批准" | "拒绝")) throw new Error("T3 Code 未提供该审批选项");
+        if (!a.remoteRequest.options.includes(value as "批准" | "拒绝")) throw new Error(`${executorLabel} 未提供该审批选项`);
       }
       a.replyPending = true;
       a.answeredVia = answeredVia;
@@ -3531,7 +3602,7 @@ export class DeepBotApp {
     const work = input.workId ? l.data.works.find(w => w.id === input.workId && w.threadId === input.threadId) : undefined;
     const requester = input.workId ? { requestedBy: work?.requestedBy ?? "me" as const, ...(work?.requestedByName ? { requestedByName: work.requestedByName } : {}) } :
       triggerRequester((l.activeSources?.[input.threadId] ?? []).map(id => l.data.messages.find(m => m.id === id && m.threadId === input.threadId)));
-    const attributed = (input.kind === "decision" || input.kind === "approval") && !input.rule && !input.routineDeletion && input.remoteRequest?.kind !== "external";
+    const attributed = !isExecutorPermissionAttention(input) && (input.kind === "decision" || input.kind === "approval") && !input.rule && !input.routineDeletion && input.remoteRequest?.kind !== "external";
     const a: Attention = { ...input, ...(attributed ? requester : {}), state: "open", createdAt: Date.now() };
     l.data.attentions.push(a);
     if (a.workId) {

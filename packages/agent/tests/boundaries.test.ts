@@ -9,11 +9,24 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { startConnectorProcess } from "../src/connectors/support.ts";
 import { defaultSettings } from "../src/defaults.ts";
+import { PanelHub } from "../src/multihost/panel.ts";
+import { guestMayAnswer, guestPrincipal, isExecutorPermissionAttention, isGuestCommand, projectShareHistory } from "../src/multihost/share-access.ts";
 import { pathInRoots } from "../src/policy/gate.ts";
+import type { Attention, Bot, Message, Report, Snapshot, Work } from "../src/protocol.ts";
 import { hashArtifactFile, openArtifactFile, openLocalMessageFile, previewArtifactFile } from "../src/runtime/artifact-files.ts";
 import { readHttpText, requestHttp } from "../src/runtime/http.ts";
 import { readJson, writePrivateJson } from "../src/runtime/private-json.ts";
 import { processStatus, staleProcessLock } from "../src/runtime/process-id.ts";
+import {
+  answeredVia,
+  approvalAuditRecord,
+  approvalExecutorMeta,
+  approvalRiskAssessment,
+  botApprovalPolicy,
+  decodeHostMessage,
+  panelQuery,
+  remoteRequest,
+} from "../src/wire.ts";
 
 test("connector environment only inherits baseline variables and explicitly configured values", async t => {
   const key = "DEEPBOT_TEST_PRIVATE_ENV";
@@ -398,4 +411,330 @@ test("HTTP requests preserve failure responses and enforce redirect, timeout and
   assert.equal(redirected, false);
   await assert.rejects(readHttpText(await requestHttp(base + "/large", {}), 12, "响应太大"), /响应太大/);
   await assert.rejects(requestHttp(base + "/stall", {}, 100), { name: "TimeoutError" });
+});
+
+test("wire guards validate executor approval protocol types, bot.approval-policy.set, RemoteRequest extensions, and AttentionAnswerSource branches", () => {
+  const executor = { kind: "herdr", assignee: "herdr", label: "Herdr · Claude Code", terminal: "t7", where: "main", agent: "claude" } as const;
+  const risk = { level: "low", category: "read_inspect", parseConfidence: "high", reasons: ["只读检查"], hardBlocked: false } as const;
+  const policy = {
+    mode: "custom",
+    allowCategories: { readInspect: true, testLintBuild: true, workspaceEdit: false },
+    customAllowCommandPrefixes: ["just check"],
+    allowHerdrAutoApprove: true,
+    llmAssistLowRisk: false,
+    maxAutoApprovalsPerWork: 20,
+    updatedAt: 1700000000000,
+  } as const;
+
+  assert.equal(approvalExecutorMeta(executor), true);
+  assert.equal(approvalExecutorMeta({ ...executor, kind: "invalid" }), false);
+
+  assert.equal(approvalRiskAssessment(risk), true);
+  assert.equal(approvalRiskAssessment({ ...risk, level: "extreme" }), false);
+  assert.equal(approvalRiskAssessment({ ...risk, parseConfidence: "medium" }), false);
+
+  assert.equal(botApprovalPolicy(policy), true);
+  assert.equal(botApprovalPolicy({ mode: "manual" }), true);
+  assert.equal(botApprovalPolicy({ mode: "yolo" }), false);
+  assert.equal(botApprovalPolicy({ mode: "custom", allowCategories: { readInspect: true } }), false);
+
+  assert.equal(
+    approvalAuditRecord({
+      id: "aud-1",
+      botId: "bot-1",
+      workId: "w-1",
+      assignmentId: "a-1",
+      reportId: "r-1",
+      executor,
+      action: { kind: "command", description: "执行命令", content: "git status" },
+      risk,
+      decision: "approve",
+      outcome: "approved",
+      actor: { kind: "bot_policy", ruleId: "builtin:read_inspect" },
+      deliveryMeta: { keys: ["1"], terminal: "t7" },
+      createdAt: 1700000000000,
+      settledAt: 1700000001000,
+    }),
+    true,
+  );
+  assert.equal(
+    approvalAuditRecord({
+      id: "aud-bad",
+      botId: "bot-1",
+      workId: "w-1",
+      assignmentId: "a-1",
+      reportId: "r-1",
+      executor,
+      action: { kind: "command", description: "执行命令" },
+      risk,
+      decision: "approve",
+      outcome: "bogus_outcome",
+      actor: { kind: "owner_card" },
+      createdAt: 1700000000000,
+    }),
+    false,
+  );
+
+  assert.equal(
+    remoteRequest({ kind: "approval", options: ["批准", "拒绝"], executor, risk, screenExcerpt: "Do you want to proceed?", singleShotOnly: true }),
+    true,
+  );
+  assert.equal(remoteRequest({ kind: "approval", options: ["批准", "拒绝"], singleShotOnly: false }), false);
+  assert.equal(remoteRequest({ kind: "external", executor, reason: "请在 Herdr 完成登录" }), true);
+  assert.equal(remoteRequest({ kind: "question", questions: [], executor }), true);
+
+  assert.equal(answeredVia({ kind: "bot_policy", ruleId: "builtin:read_inspect", riskLevel: "low" }), true);
+  assert.equal(answeredVia({ kind: "herdr" }), true);
+  assert.equal(answeredVia({ kind: "bot_policy", ruleId: "builtin:read_inspect", riskLevel: "bogus" }), false);
+
+  assert.equal(panelQuery({ watch: "watch-1234", topic: "approvals" }), true);
+
+  const setCmd = decodeHostMessage({ type: "bot.approval-policy.set", requestId: "req-1", botId: "b1", policy });
+  assert.equal(setCmd.type, "bot.approval-policy.set");
+  const resetCmd = decodeHostMessage({ type: "bot.approval-policy.set", requestId: "req-2", botId: "b1", policy: null });
+  assert.equal(resetCmd.type, "bot.approval-policy.set");
+  assert.throws(() => decodeHostMessage({ type: "bot.approval-policy.set", requestId: "req-3", botId: "b1", policy: { mode: "bad" } }));
+
+  const upsertCmd = decodeHostMessage({ type: "bot.upsert", requestId: "req-4", bot: { id: "b1", name: "Bot", approvalPolicy: policy } });
+  assert.equal(upsertCmd.type, "bot.upsert");
+  const upsertReset = decodeHostMessage({ type: "bot.upsert", requestId: "req-5", bot: { id: "b1", name: "Bot", approvalPolicy: null } });
+  assert.equal(upsertReset.type, "bot.upsert");
+
+  assert.equal(isGuestCommand({ type: "bot.approval-policy.set" }), false);
+});
+
+test("shared guest redlines G1 & G3: executor permission attentions are masked and panel approvals/audit/policy are owner-only", async () => {
+  const principal = guestPrincipal(
+    {
+      grantId: "g-1",
+      ownerAccountId: "owner-1",
+      guestAccountId: "guest-1",
+      ownerName: "Owner",
+      guestName: "Guest",
+      botId: "bot-1",
+      botName: "Bot One",
+      scope: "chat",
+      createdAt: 1000,
+    },
+    () => true,
+  );
+
+  const herdrApproval: Attention = {
+    id: "report-attention:herdr-1",
+    botId: "bot-1",
+    threadId: "dm:bot-1",
+    workId: "w-1",
+    assignmentId: "a-1",
+    kind: "approval",
+    question: "Herdr · Claude Code 请求执行命令：rm -rf /secret/path",
+    options: ["批准", "拒绝"],
+    state: "open",
+    action: { kind: "command", description: "执行命令", content: "cat ~/.ssh/id_rsa" },
+    remoteRequest: {
+      kind: "approval",
+      options: ["批准", "拒绝"],
+      executor: { kind: "herdr", assignee: "herdr", label: "Herdr · Claude Code", terminal: "t7", agent: "claude" },
+      risk: { level: "critical", category: "out_of_bounds", parseConfidence: "high", reasons: ["命中敏感目录"], hardBlocked: true },
+      screenExcerpt: "SECRET_TOKEN=xyz Do you want to proceed?",
+      singleShotOnly: true,
+    },
+    createdAt: 2000,
+    requestedBy: "acct:guest-1",
+    requestedByName: "Guest",
+  };
+
+  const t3Approval: Attention = {
+    id: "report-attention:t3-1",
+    botId: "bot-1",
+    threadId: "dm:bot-1",
+    workId: "w-1",
+    assignmentId: "a-1",
+    kind: "approval",
+    question: "T3 Code 请求修改文件 /home/owner/.env",
+    options: ["批准", "拒绝"],
+    state: "open",
+    remoteRequest: {
+      kind: "approval",
+      options: ["批准", "拒绝"],
+      executor: { kind: "t3", assignee: "t3code", label: "T3 Code" },
+    },
+    createdAt: 2001,
+    requestedBy: "acct:guest-1",
+  };
+
+  const normalDecision: Attention = {
+    id: "dec-1",
+    botId: "bot-1",
+    threadId: "dm:bot-1",
+    kind: "decision",
+    question: "请选择方案 A 或 B",
+    options: ["A", "B"],
+    state: "open",
+    createdAt: 2002,
+    requestedBy: "acct:guest-1",
+    requestedByName: "Guest",
+  };
+
+  assert.equal(isExecutorPermissionAttention(herdrApproval), true);
+  assert.equal(isExecutorPermissionAttention(t3Approval), true);
+  assert.equal(isExecutorPermissionAttention(normalDecision), false);
+
+  assert.equal(guestMayAnswer(principal, herdrApproval), false);
+  assert.equal(guestMayAnswer(principal, t3Approval), false);
+  assert.equal(guestMayAnswer(principal, normalDecision), true);
+
+  const messages: Message[] = [
+    {
+      id: "m-ask-herdr",
+      threadId: "dm:bot-1",
+      author: { kind: "bot", id: "bot-1" },
+      kind: "ask",
+      text: herdrApproval.question,
+      createdAt: 2000,
+      requestId: `ask:${herdrApproval.id}`,
+      attentionId: herdrApproval.id,
+    },
+    {
+      id: "m-ask-t3",
+      threadId: "dm:bot-1",
+      author: { kind: "bot", id: "bot-1" },
+      kind: "ask",
+      text: t3Approval.question,
+      createdAt: 2001,
+      requestId: `ask:${t3Approval.id}`,
+      attentionId: t3Approval.id,
+    },
+  ];
+
+  const projected = projectShareHistory(principal, messages, [herdrApproval, t3Approval, normalDecision]);
+  assert.deepEqual(projected.attentions.map(a => a.id), ["dec-1"]);
+  assert.deepEqual(projected.attentionPlaceholders.map(p => p.id), [herdrApproval.id, t3Approval.id]);
+  const serialized = JSON.stringify(projected);
+  assert.equal(serialized.includes("SECRET_TOKEN"), false);
+  assert.equal(serialized.includes("id_rsa"), false);
+  assert.equal(serialized.includes("screenExcerpt"), false);
+  assert.equal(serialized.includes("/home/owner/.env"), false);
+  assert.equal(serialized.includes("rm -rf"), false);
+
+  // Panel G3: topic="approvals" is owner-only, configuration hides approvalPolicy, work hides approvalAudit reports
+  const bot: Bot = {
+    id: "bot-1",
+    threadId: "dm:bot-1",
+    name: "Bot One",
+    shape: "flower",
+    color: "#F4B860",
+    instructions: "hi",
+    modelConfigId: "m1",
+    folders: [],
+    workspace: "/tmp/ws",
+    homeHostId: "host-1",
+    ownerEpoch: 1,
+    placement: "active",
+    ownershipStatus: "active",
+    approvalPolicy: {
+      mode: "custom",
+      customAllowCommandPrefixes: ["just check"],
+      allowCategories: { readInspect: true, testLintBuild: true, workspaceEdit: true },
+    },
+  };
+  const work: Work = {
+    id: "w-1",
+    ownerBotId: "bot-1",
+    threadId: "dm:bot-1",
+    title: "测试事项",
+    goal: "测试目标",
+    criteria: [],
+    scope: "/tmp/ws",
+    state: "open",
+    phase: "running",
+    revision: 1,
+    assignmentId: "a-1",
+    artifactIds: [],
+    progress: "进行中",
+    createdAt: 1000,
+    updatedAt: 2000,
+    reviewAttempts: 0,
+    sourceMessageIds: [],
+    cwd: "/tmp/ws",
+  };
+  const snapshot: Snapshot = {
+    modelConfigs: [{ id: "m1", name: "M1", provider: "p", model: "m", api: "openai-responses", baseUrl: "", apiKeyEnv: "", useCodexAuth: false, hasApiKey: true }],
+    defaultModelConfigId: "m1",
+    bots: [bot],
+    threads: [{ id: "dm:bot-1", kind: "dm", members: [{ kind: "person", id: "me" }, { kind: "bot", id: "bot-1" }], conversationId: "1" }],
+    messages: [],
+    works: [work],
+    assignments: [{ id: "a-1", workId: "w-1", assignee: "herdr", brief: {} as Snapshot["assignments"][number]["brief"], state: "running", attempt: 1, inputIds: [], createdAt: 1000 }],
+    attentions: [],
+    artifacts: [],
+    rules: [],
+    routines: [],
+    memories: [],
+    settings: defaultSettings(),
+    connectors: [],
+    sharedFolder: "/tmp/shared",
+    typing: {},
+    errors: {},
+  };
+  const reports: Report[] = [
+    {
+      id: "r-audit",
+      assignmentId: "a-1",
+      kind: "ready",
+      text: "PRIVATE_AUDIT_COMMAND git status",
+      approvalAudit: {
+        id: "aud-1",
+        botId: "bot-1",
+        workId: "w-1",
+        assignmentId: "a-1",
+        reportId: "r-audit",
+        executor: { kind: "herdr", assignee: "herdr", label: "Herdr" },
+        action: { kind: "command", description: "执行命令", content: "git status" },
+        risk: { level: "low", category: "read_inspect", parseConfidence: "high", reasons: [], hardBlocked: false },
+        decision: "approve",
+        outcome: "approved",
+        actor: { kind: "bot_policy", ruleId: "builtin:read_inspect" },
+        createdAt: 1500,
+      },
+      createdAt: 1500,
+    },
+  ];
+  const bridge = {
+    readPanelState: async () => snapshot,
+    readPanelReports: async () => reports,
+    readLocalState: async () => ({ snapshot, seq: 1, localBootstrapped: true, knownRemoteBotIds: [] }),
+    readLocalArtifactPreview: async () => { throw new Error("unused"); },
+  };
+  const hub = new PanelHub();
+
+  await assert.rejects(
+    hub.read(bridge, "guest-1", "host-1", "Host", "bot-1", 1, { watch: "watch-guest-1", topic: "approvals" }, {
+      kind: "guest",
+      active: () => true,
+      assertOwner: () => {},
+    }),
+    (err: unknown) => err instanceof Error && "code" in err && (err as { code?: string }).code === "SHARE_OWNER_ONLY",
+  );
+
+  const ownerApprovals = await hub.read(bridge, "owner-1", "host-1", "Host", "bot-1", 1, { watch: "watch-owner-1", topic: "approvals" }, {
+    kind: "account",
+    active: () => true,
+    fileRefs: true,
+  });
+  assert.deepEqual(ownerApprovals, { version: "item", reset: true, sections: [] });
+
+  const guestConfig = await hub.read(bridge, "guest-1", "host-1", "Host", "bot-1", 1, { watch: "watch-guest-2", topic: "configuration" }, {
+    kind: "guest",
+    active: () => true,
+    assertOwner: () => {},
+  });
+  assert.equal(JSON.stringify(guestConfig).includes("just check"), false);
+  assert.equal(JSON.stringify(guestConfig).includes("custom"), false);
+
+  const guestWork = await hub.read(bridge, "guest-1", "host-1", "Host", "bot-1", 1, { watch: "watch-guest-3", topic: "work", item: "w-1" }, {
+    kind: "guest",
+    active: () => true,
+    assertOwner: () => {},
+  });
+  assert.equal(JSON.stringify(guestWork).includes("PRIVATE_AUDIT_COMMAND"), false);
 });
