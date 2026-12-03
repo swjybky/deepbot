@@ -1,5 +1,5 @@
 import { computed, effect, signal, untracked, View, type JSX } from "nsh";
-import { AddTileCard, Button, FormField, SectionLabel, SelectField, TextField, TileCard, TileGrid } from "../../../components";
+import { AddTileCard, Button, configureSectionLayout, DirectionalPane, FormField, MOTION_MS, SectionLabel, SelectField, TextField, TileCard, TileGrid } from "../../../components";
 import { dismissFeedback, notify } from "../../../state/feedback";
 import { canSend, command, requestPending, requestStatus, runtime, type ConnectorStatus, type T3RuntimeMode } from "../../../state/runtime";
 import { modal } from "../../../state/ui";
@@ -45,6 +45,7 @@ function ExecutorTiles(props: { onEditRemote: (id: string) => void; deleteAction
   const pending = () => requestPending(request());
   const canSave = () => canSend() && !pending() && (!!credential().trim() || !!approvalCredential().trim() || mode() !== savedMode() || (local() && !!(port() || savedPort())));
   const closeEditor = () => {
+    configureSectionLayout();
     editing.set(false);
     port.set("");
     credential.set("");
@@ -101,7 +102,7 @@ function ExecutorTiles(props: { onEditRemote: (id: string) => void; deleteAction
         <Button size="sm" variant="primary" label={pending() ? "连接中" : "保存并连接"}
           disabled={!canSave()} onPress={save} testID="t3-token-save" />
       </> : <Button size="sm" label={pending() ? "连接中" : "配置连接"}
-        disabled={pending()} onPress={() => { mode.set(savedMode()); port.set(savedPort()); editing.set(true); }} testID="t3-configure" />}
+        disabled={pending()} onPress={() => { configureSectionLayout(); mode.set(savedMode()); port.set(savedPort()); editing.set(true); }} testID="t3-configure" />}
     >
       {editing() ? <View class="w-full min-w-0 gap-3" testID="t3-token-editor">
         <If when={local()}><FormField label="本机端口">
@@ -185,12 +186,14 @@ export function ExecutorPage(props: { deleteAction: ConnectorDeleteAction }) {
     if (modal() !== "settings") untracked(() => { self.set(false); remoteEditor.set(null); });
   });
 
-  return <If when={remoteEditor() !== null} else={<>
-    <ExecutorTiles onEditRemote={id => remoteEditor.set(id)} deleteAction={props.deleteAction} />
-    <SectionLabel title="执行偏好" />
-    <View class="flex-row"><SelfTile expanded={self()} onToggle={() => self.set(!self())} /></View>
-  </>}>
-    <RemoteT3Editor connector={runtime().connectors.find(connector => connector.id === remoteEditor())}
-      onClose={() => remoteEditor.set(null)} />
-  </If>;
+  return <DirectionalPane keyValue={remoteEditor() === null ? "grid" : `remote:${remoteEditor()}`} direction={remoteEditor() === null ? -1 : 1} distance={20} duration={MOTION_MS.desktop.tab} class="gap-2.5">
+    <If when={remoteEditor() !== null} else={<>
+      <ExecutorTiles onEditRemote={id => remoteEditor.set(id)} deleteAction={props.deleteAction} />
+      <SectionLabel title="执行偏好" />
+      <View class="flex-row"><SelfTile expanded={self()} onToggle={() => { configureSectionLayout(); self.set(!self()); }} /></View>
+    </>}>
+      <RemoteT3Editor connector={runtime().connectors.find(connector => connector.id === remoteEditor())}
+        onClose={() => remoteEditor.set(null)} />
+    </If>
+  </DirectionalPane>;
 }

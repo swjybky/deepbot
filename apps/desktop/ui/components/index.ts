@@ -32,3 +32,19 @@ export { ResizableColumns } from "./ResizableColumns";
 export { FloatingHeader } from "./FloatingHeader";
 export { ChoiceCard } from "./ChoiceCard";
 export { BotModelSelector, type BotModelSelectionPatch } from "./BotModelSelector";
+export {
+  computeFlip,
+  configureSectionLayout,
+  CONTINUOUS_CSS_EASE,
+  CONTINUOUS_EASE,
+  DirectionalPane,
+  measureRect,
+  MOTION_MS,
+  MOVE_EASE,
+  popoverAnchorStyle,
+  popoverEdgeStyle,
+  popoverOrigin,
+  StaggerRow,
+  type FlipDelta,
+  type ScreenRect,
+} from "./motion";

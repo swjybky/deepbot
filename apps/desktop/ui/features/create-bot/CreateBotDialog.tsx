@@ -1,6 +1,6 @@
 import { computed, Scroll, signal, token, View, type ViewProps } from "nsh";
 import type { BotAgentConfig, ExecutorSettings } from "../../../../../packages/agent/src/protocol";
-import { avatarHover, BotAvatar, BotModelSelector, Button, Modal, ModalBody, ModalFooter, ModalHeader, Pressable, SegmentedTabs, TextField } from "../../components";
+import { avatarHover, BotAvatar, BotModelSelector, Button, DirectionalPane, Modal, ModalBody, ModalFooter, ModalHeader, MOTION_MS, Pressable, SegmentedTabs, TextField } from "../../components";
 import { runtime } from "../../state/runtime";
 import { createBot } from "../../state/bots";
 import { dismissFeedback } from "../../state/feedback";
@@ -55,6 +55,7 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
         dismissFeedback("import-bot");
         tab.set(value);
       }} />} onClose={close} />
+      <DirectionalPane keyValue={tab()} direction={tab() === "import" ? 1 : -1} distance={18} duration={MOTION_MS.desktop.tab} class="min-h-0 flex-1">
       <If when={open() && tab() === "create"}>
       <Scroll class="min-h-0 flex-1">
       <ModalBody>
@@ -146,6 +147,7 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
       <If when={open() && tab() === "import"}>
         <ImportBot onClose={close} onImported={id => { close(); openBot(id); }} />
       </If>
+      </DirectionalPane>
       </View>
     </Modal>
   );

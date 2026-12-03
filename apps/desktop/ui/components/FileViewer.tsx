@@ -1,4 +1,4 @@
-import { cleanup, Clipboard, computed, effect, Image, keymap, nativeComponent, PanResponder, platform, Scroll, signal, Text, untracked, Video, View, type NativeComponentRef, type VideoRef } from "nsh";
+import { Animated, AnimatedValue, cleanup, Clipboard, computed, effect, Image, keymap, nativeComponent, PanResponder, platform, reduceMotion, Scroll, signal, Text, untracked, Video, View, type NativeComponentRef, type VideoRef } from "nsh";
 import { Slider, TextView } from "nsh/base";
 import { isAvailable as hasDesktopWindow, titleBar, Window } from "nsh/desktop";
 import type { PreviewState, PreviewUpdate, ViewedFile } from "../../../../packages/agent/src/protocol";
@@ -6,6 +6,7 @@ import { Button } from "./Button";
 import { IconButton } from "./IconButton";
 import { MarkdownImage, type MarkdownImageSource } from "./MarkdownImage";
 import { sanitizeMarkdownDocument } from "./markdown-image";
+import { CONTINUOUS_EASE, MOTION_MS } from "./motion";
 
 function TextBody(p: { file: ViewedFile; maxImageWidth: number; markdownImageSource?: MarkdownImageSource | undefined; raw: boolean; doc: ReturnType<typeof sanitizeMarkdownDocument> }) {
   return (
@@ -40,6 +41,7 @@ function TextFile(p: { file: ViewedFile; maxImageWidth: number; markdownImageSou
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
 function Picture(p: { file: ViewedFile; fill?: boolean | undefined }) {
   const z = signal(1), x = signal(0), y = signal(0), failed = signal(false);
+  const animZ = new AnimatedValue(1), animX = new AnimatedValue(0), animY = new AnimatedValue(0);
   const fullscreen = signal<"entering" | "active" | "exiting" | null>(null);
   const expanded = () => fullscreen() === "active" || fullscreen() === "exiting";
   // DeepBot uses hidden native chrome. NSH reports a zero-height title bar in system fullscreen.
@@ -85,17 +87,43 @@ function Picture(p: { file: ViewedFile; fill?: boolean | undefined }) {
   });
 
   let width = 1, height = 1, startX = 0, startY = 0, pinch = 1;
-  const pan = (a: number, b: number, scale = z()) => {
+  const clampPan = (a: number, b: number, scale = z()) => {
     const w = width * (scale - 1) / 2, h = height * (scale - 1) / 2;
-    x.set(w <= 0 ? 0 : clamp(a, -w, w)); y.set(h <= 0 ? 0 : clamp(b, -h, h));
+    return {
+      nx: w <= 0 ? 0 : clamp(a, -w, w),
+      ny: h <= 0 ? 0 : clamp(b, -h, h),
+    };
+  };
+  const pan = (a: number, b: number, scale = z(), animate = false) => {
+    const { nx, ny } = clampPan(a, b, scale);
+    x.set(nx); y.set(ny);
+    if (!animate || reduceMotion()) {
+      animX.set(nx); animY.set(ny);
+    } else {
+      void Animated.parallel([
+        Animated.timing(animX, { toValue: nx, duration: MOTION_MS.desktop.zoom, easing: CONTINUOUS_EASE }),
+        Animated.timing(animY, { toValue: ny, duration: MOTION_MS.desktop.zoom, easing: CONTINUOUS_EASE }),
+      ]).start();
+    }
   };
   const gesture = PanResponder.create({ onStartShouldSetPanResponder: () => z() > 1,
     onPanResponderGrant: () => { startX = x(); startY = y(); }, onPanResponderMove: (_, g) => pan(startX + g.dx, startY + g.dy) });
   const zoom = (n: number) => {
     const clamped = clamp(n, 1, 8);
     const next = clamped < 1.01 ? 1 : clamped;
+    const { nx, ny } = clampPan(x(), y(), next);
     z.set(next);
-    pan(x(), y(), next);
+    x.set(nx);
+    y.set(ny);
+    if (reduceMotion()) {
+      animZ.set(next); animX.set(nx); animY.set(ny);
+    } else {
+      void Animated.parallel([
+        Animated.timing(animZ, { toValue: next, duration: MOTION_MS.desktop.zoom, easing: CONTINUOUS_EASE }),
+        Animated.timing(animX, { toValue: nx, duration: MOTION_MS.desktop.zoom, easing: CONTINUOUS_EASE }),
+        Animated.timing(animY, { toValue: ny, duration: MOTION_MS.desktop.zoom, easing: CONTINUOUS_EASE }),
+      ]).start();
+    }
   };
   return <View class={expanded() ? "fixed inset-0 gap-3 bg-card pb-4" : p.fill ? "min-h-0 flex-1 gap-3" : "gap-3"}>
     <If when={!failed()} else={<View class={p.fill ? "min-h-0 flex-1 items-center justify-center" : ""}>
@@ -111,7 +139,7 @@ function Picture(p: { file: ViewedFile; fill?: boolean | undefined }) {
         {...gesture.panHandlers}
         onPinchStart={() => { pinch = z(); }} onPinchEnd={e => zoom(pinch * e.scale)}>
         <Image src={p.file.content} accessibilityLabel={p.file.meta.name} testID="library-preview-image" class="h-full w-full object-contain"
-          style={{ pointerEvents: "none", transform: [{ translateX: x() }, { translateY: y() }, { scale: z() }] }} onError={() => failed.set(true)} />
+          style={{ pointerEvents: "none", transform: [{ translateX: animX }, { translateY: animY }, { scale: animZ }] }} onError={() => failed.set(true)} />
       </View>
       <View class="shrink-0 flex-row flex-wrap items-center justify-center gap-2" testID="preview-image-controls">
         <IconButton icon="zoomOut" label="缩小" testID="preview-zoom-out" disabled={z() <= 1} onPress={() => zoom(z() / 1.5)} />

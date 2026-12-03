@@ -1,7 +1,8 @@
-import { computed, signal, Text, token, untracked, View, type JSX, type ViewRef } from "nsh";
+import { Animated, AnimatedValue, computed, effect, reduceMotion, signal, Text, token, untracked, View, windowSize, type JSX, type ViewRef } from "nsh";
 import { Dialog } from "nsh/base";
 import { FeedbackHost } from "./FeedbackHost";
 import { IconButton } from "./IconButton";
+import { computeFlip, CONTINUOUS_EASE, MOTION_MS, type ScreenRect } from "./motion";
 
 export interface ModalProps {
   open: boolean;
@@ -14,6 +15,8 @@ export interface ModalProps {
   /** A row of content (e.g. a sidebar beside a pane) instead of the default column. */
   row?: boolean;
   animation?: "fade" | "none";
+  /** Optional trigger card/thumbnail rect for continuous grow-from-source opening. */
+  sourceRect?: ScreenRect | null;
   feedbackWithinCard?: boolean;
   testID?: string;
   children?: JSX.Element;
@@ -30,6 +33,55 @@ export function Modal(props: ModalProps) {
   // Keep the form's mounted subtree when the sibling feedback layer changes.
   const content = untracked(() => props.children);
   const feedbackAnchor = signal<ViewRef | null>(null);
+  const tx = new AnimatedValue(0);
+  const ty = new AnimatedValue(0);
+  const scale = new AnimatedValue(1);
+  const innerOpacity = new AnimatedValue(1);
+
+  effect(() => {
+    const isOpen = open();
+    if (!isOpen) return;
+    if (reduceMotion()) {
+      tx.set(0);
+      ty.set(0);
+      scale.set(1);
+      innerOpacity.set(1);
+      return;
+    }
+    const source = untracked(() => props.sourceRect);
+    const win = untracked(windowSize);
+    const targetW = props.width;
+    const targetH = props.height ?? Math.min(560, win.height - 64);
+    if (source && source.width > 0 && source.height > 0) {
+      const target: ScreenRect = {
+        x: (win.width - targetW) / 2,
+        y: (win.height - targetH) / 2,
+        width: targetW,
+        height: targetH,
+      };
+      const flip = computeFlip(source, target);
+      const startScale = Math.max(0.55, Math.min(0.92, flip.uniformScale));
+      tx.set(flip.dx);
+      ty.set(flip.dy);
+      scale.set(startScale);
+      innerOpacity.set(0.35);
+    } else {
+      tx.set(0);
+      ty.set(10);
+      scale.set(0.96);
+      innerOpacity.set(1);
+    }
+    const duration = MOTION_MS.desktop.dialog;
+    const anim = Animated.parallel([
+      Animated.timing(tx, { toValue: 0, duration, easing: CONTINUOUS_EASE }),
+      Animated.timing(ty, { toValue: 0, duration, easing: CONTINUOUS_EASE }),
+      Animated.timing(scale, { toValue: 1, duration, easing: CONTINUOUS_EASE }),
+      Animated.timing(innerOpacity, { toValue: 1, duration: Math.round(duration * 0.6), delay: Math.round(duration * 0.25), easing: CONTINUOUS_EASE }),
+    ]);
+    void anim.start();
+    return () => { anim.stop(); };
+  });
+
   return (
     <Dialog
       open={open()}
@@ -38,9 +90,15 @@ export function Modal(props: ModalProps) {
       backdropStyle={{ backgroundColor: token("overlay") }}
       testID={props.testID}
       class={`m-auto overflow-hidden rounded-dialog bg-card shadow-dialog ${props.row ? "flex-row" : ""}`}
-      style={{ width: props.width, ...(props.height === undefined ? {} : { height: props.height }) }}
+      style={{
+        width: props.width,
+        ...(props.height === undefined ? {} : { height: props.height }),
+        transform: [{ translateX: tx }, { translateY: ty }, { scale }],
+      }}
     >
-      {content}
+      <View class={`${props.height === undefined ? "min-w-0" : "min-h-0 min-w-0 flex-1"} ${props.row ? "flex-row" : ""}`} style={{ opacity: innerOpacity }}>
+        {content}
+      </View>
       <If when={!!props.feedbackWithinCard}><View class="pointer-events-none absolute left-4 right-4 top-16 h-px" ref={view => feedbackAnchor.set(view)} /></If>
       <FeedbackHost anchor={feedbackAnchor()} width={props.width - 32} />
     </Dialog>

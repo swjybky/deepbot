@@ -1,5 +1,5 @@
 import { effect, signal, untracked, type JSX } from "nsh";
-import { AddTileCard, Button, TileCard, TileGrid } from "../../../components";
+import { AddTileCard, Button, DirectionalPane, MOTION_MS, TileCard, TileGrid } from "../../../components";
 import { runtime, type ConnectorStatus } from "../../../state/runtime";
 import { modal } from "../../../state/ui";
 import type { ConnectorDeleteAction } from "./connector-delete";
@@ -37,9 +37,11 @@ export function ToolSettings(props: { deleteAction: ConnectorDeleteAction }) {
     if (modal() !== "settings") untracked(() => editor.set(null));
   });
 
-  return <If when={editor() !== null} else={
-    <TileGrid items={[...tools(), { id: "" }]} renderItem={renderTool} testID="mcp-grid" />
-  }>
-    <McpEditor connector={tools().find(tool => tool.id === editor())} onClose={() => editor.set(null)} />
-  </If>;
+  return <DirectionalPane keyValue={editor() === null ? "grid" : `edit:${editor()}`} direction={editor() === null ? -1 : 1} distance={20} duration={MOTION_MS.desktop.tab} class="gap-2.5">
+    <If when={editor() !== null} else={
+      <TileGrid items={[...tools(), { id: "" }]} renderItem={renderTool} testID="mcp-grid" />
+    }>
+      <McpEditor connector={tools().find(tool => tool.id === editor())} onClose={() => editor.set(null)} />
+    </If>
+  </DirectionalPane>;
 }

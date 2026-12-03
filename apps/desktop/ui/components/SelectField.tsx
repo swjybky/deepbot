@@ -1,6 +1,7 @@
 import { Text, token, View } from "nsh";
 import { Select } from "nsh/base";
 import { Icon } from "./Icon";
+import { MOTION_MS, popoverAnchorStyle } from "./motion";
 
 export interface SelectOption {
   value: string;
@@ -41,7 +42,8 @@ export function SelectField(props: SelectFieldProps) {
       align="end"
       offset={4}
       popupClass="min-w-40 rounded-row border border-edge bg-popover p-1 shadow-popover"
-      itemClass="rounded-control px-2.5 py-1.5 text-label text-popover-foreground focus:bg-chip selected:font-semibold"
+      popupStyle={popoverAnchorStyle("bottom", "end", MOTION_MS.desktop.popover)}
+      itemClass="rounded-control px-2.5 py-1.5 text-label text-popover-foreground transition-colors duration-100 motion-reduce:transition-none focus:bg-chip selected:font-semibold"
       trigger={
         <View
           testID={props.testID}

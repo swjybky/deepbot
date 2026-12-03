@@ -1,4 +1,5 @@
 import { AnimatedValue, effect, reduceMotion, signal, View, type JSX } from "nsh";
+import { CONTINUOUS_EASE, MOTION_MS } from "./motion";
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(value, max));
 
@@ -24,7 +25,7 @@ export function ResizableColumns(props: {
     const open = props.trailingVisible;
     if (open) panelVisible.set(true);
     if (reduceMotion()) { hidden.set(target); panelVisible.set(open); }
-    else void hidden.timing(target, { duration: 280, easing: "easeInOut" }).then(({ finished }) => {
+    else void hidden.timing(target, { duration: MOTION_MS.desktop.panel, easing: CONTINUOUS_EASE }).then(({ finished }) => {
       if (finished) panelVisible.set(open);
     });
     return () => { void hidden.stop(); };

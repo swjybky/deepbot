@@ -1,7 +1,8 @@
 import { Scroll, signal, Text, token, View } from "nsh";
-import { Checkbox, Popover } from "nsh/base";
+import { Checkbox, Popover, type Placement } from "nsh/base";
 import { Button } from "./Button";
 import { Icon } from "./Icon";
+import { MOTION_MS, popoverAnchorStyle, popoverEdgeStyle } from "./motion";
 import { pressCursor } from "./Pressable";
 import { TextField } from "./TextField";
 
@@ -20,6 +21,7 @@ export function MultiSelectField(props: {
 }) {
   const open = signal(false);
   const search = signal("");
+  const placement = signal<Placement>("bottom");
   const label = (option: string) => props.optionLabel?.(option) ?? option;
   const filtered = () => {
     const query = search().trim().toLowerCase();
@@ -30,8 +32,12 @@ export function MultiSelectField(props: {
   };
   const title = () => props.value.length > 1 ? props.selectedLabel(props.value.length) : props.value[0] === undefined ? props.placeholder : label(props.value[0]);
   return <Popover open={!props.disabled && open()} onOpenChange={event => { if (!props.disabled) open.set(event.open); }}
+    onPosition={event => placement.set(event.placement)}
     onClose={() => search.set("")} align="start" offset={4}
     popupClass="w-80 gap-1 rounded-row border border-edge bg-popover p-1 shadow-popover"
+    popupStyle={popoverAnchorStyle(placement(), "start", MOTION_MS.desktop.popover)}
+    popupStartingStyle={popoverEdgeStyle(placement())}
+    popupEndingStyle={popoverEdgeStyle(placement())}
     trigger={
       <View class={`h-10 w-full flex-row items-center gap-1 rounded-control border border-edge bg-card pl-3 pr-2 ${props.disabled ? "" : "cursor-pointer hover:bg-secondary active:bg-chip"}`}
         accessibilityLabel={props.accessibilityLabel} testID={props.testID}>

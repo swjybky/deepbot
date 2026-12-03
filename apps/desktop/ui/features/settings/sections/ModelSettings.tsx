@@ -1,6 +1,6 @@
 import { AlertDialog } from "nsh/base";
 import { effect, signal, untracked, Text, View } from "nsh";
-import { Button, Card, DisclosureRow, EmptyState } from "../../../components";
+import { Button, Card, configureSectionLayout, DisclosureRow, EmptyState } from "../../../components";
 import { command, requestId, requestPending, requestStatus, runtime, type ModelConfig } from "../../../state/runtime";
 import { ModelEditor } from "../models/ModelEditor";
 import { apiOptions, providerName } from "../models/model-options";
@@ -14,8 +14,8 @@ export function ModelSettings() {
   const tests = signal<Record<string, string>>({});
   const groups = () => [...new Set(runtime().modelConfigs.map(c => c.provider))].map(provider => ({ provider, name: providerName(provider), models: runtime().modelConfigs.filter(c => c.provider === provider) }));
   const isOpen = (provider: string) => expanded().includes(provider);
-  const expand = (provider: string) => { if (!isOpen(provider)) expanded.set([...expanded(), provider]); };
-  const toggle = (provider: string) => expanded.set(isOpen(provider) ? expanded().filter(p => p !== provider) : [...expanded(), provider]);
+  const expand = (provider: string) => { if (!isOpen(provider)) { configureSectionLayout(); expanded.set([...expanded(), provider]); } };
+  const toggle = (provider: string) => { configureSectionLayout(); expanded.set(isOpen(provider) ? expanded().filter(p => p !== provider) : [...expanded(), provider]); };
   const mutate = (id: string, closeEditor = false, deleted = false) => { pending.set({ id, closeEditor, deleted }); };
   effect(() => {
     const operation = pending(); if (!operation) return;
@@ -27,6 +27,7 @@ export function ModelSettings() {
     });
   });
   const open = (original?: ModelConfig) => {
+    configureSectionLayout();
     if (original) expand(original.provider);
     editor.set({ id: original?.id ?? `model-${requestId()}`, ...(original ? { original } : {}) });
   };

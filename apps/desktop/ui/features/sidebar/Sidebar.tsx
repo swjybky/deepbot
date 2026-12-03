@@ -1,8 +1,8 @@
-import { Clipboard, computed, Scroll, signal, Text, token, View, type Point, type ViewRef, type GestureResponderEvent, type Accessor, type JSX } from "nsh";
+import { Animated, AnimatedValue, cleanup, Clipboard, computed, effect, reduceMotion, Scroll, signal, Text, token, View, type Point, type ViewRef, type GestureResponderEvent, type Accessor, type JSX } from "nsh";
 import { DragPreview, DragSource } from "../../components/DragSource";
 import { AlertDialog, Tooltip } from "nsh/base";
 import { Menu, titleBar } from "nsh/desktop";
-import { avatarHover, BotAvatar, Icon, IconButton, Pressable, UserAvatar } from "../../components";
+import { avatarHover, BotAvatar, computeFlip, configureSectionLayout, Icon, IconButton, measureRect, MOTION_MS, MOVE_EASE, Pressable, UserAvatar, type ScreenRect } from "../../components";
 import { ShareMarker } from "../../components/ShareMarker";
 import { bots, currentBotId, deleteBot, hiddenBots, lastLine, otherBots, pinnedBots, setBotHidden, setBotPinned, setBotSupervisor, supervisorOfBot, teams } from "../../state/bots";
 import { notify } from "../../state/feedback";
@@ -13,6 +13,77 @@ import { openBot, openBotConfigurationPanel, openModal, openShareBot, openSuperv
 import type { Bot } from "../../state/types";
 import { WorkOverview } from "./WorkOverview";
 
+const sidebarBotNodes = new Map<string, ViewRef>();
+const pendingBotFlips = new Map<string, ScreenRect>();
+
+async function captureSidebarFlips(ids?: readonly string[]) {
+  if (reduceMotion()) return;
+  const entries = ids
+    ? ids.map(id => [id, sidebarBotNodes.get(id)] as const).filter((pair): pair is readonly [string, ViewRef] => !!pair[1])
+    : [...sidebarBotNodes.entries()];
+  const measured = await Promise.all(entries.map(async ([id, ref]) => [id, await measureRect(ref)] as const));
+  for (const [id, rect] of measured) {
+    if (rect) pendingBotFlips.set(id, rect);
+  }
+}
+
+function FlipBotSlot(props: { botId: string; children: JSX.Element }) {
+  const tx = new AnimatedValue(0);
+  const ty = new AnimatedValue(0);
+  const scale = new AnimatedValue(1);
+  let nodeRef: ViewRef | undefined;
+  let frame = 0;
+
+  effect(() => {
+    const id = props.botId;
+    const origin = pendingBotFlips.get(id);
+    if (!origin) return;
+    pendingBotFlips.delete(id);
+    if (reduceMotion()) return;
+    let active = true;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      void measureRect(nodeRef).then((dest) => {
+        if (!active || !dest) return;
+        const flip = computeFlip(origin, dest);
+        if (Math.hypot(flip.dx, flip.dy) < 2 && Math.abs(flip.uniformScale - 1) < 0.02) return;
+        if (Math.abs(flip.dy) > 640 || Math.abs(flip.dx) > 400) return;
+        tx.set(flip.dx);
+        ty.set(flip.dy);
+        scale.set(Math.max(0.65, Math.min(1.35, flip.uniformScale)));
+        void Animated.parallel([
+          Animated.timing(tx, { toValue: 0, duration: MOTION_MS.desktop.panel, easing: MOVE_EASE }),
+          Animated.timing(ty, { toValue: 0, duration: MOTION_MS.desktop.panel, easing: MOVE_EASE }),
+          Animated.timing(scale, { toValue: 1, duration: MOTION_MS.desktop.panel, easing: MOVE_EASE }),
+        ]).start();
+      });
+    });
+    return () => {
+      active = false;
+      if (frame) cancelAnimationFrame(frame);
+      void tx.stop();
+      void ty.stop();
+      void scale.stop();
+    };
+  });
+
+  cleanup(() => {
+    if (nodeRef && sidebarBotNodes.get(props.botId) === nodeRef) sidebarBotNodes.delete(props.botId);
+  });
+
+  return (
+    <View
+      ref={(node) => {
+        nodeRef = node;
+        if (node) sidebarBotNodes.set(props.botId, node);
+      }}
+      style={{ transform: [{ translateX: tx }, { translateY: ty }, { scale }] }}
+    >
+      {props.children}
+    </View>
+  );
+}
+
 /** Left column: actions, pinned bots, the bot list, team groups, hidden bots and the account. Right-click a bot for its menu. */
 export function Sidebar() {
   const hiddenOpen = signal(false);
@@ -20,7 +91,10 @@ export function Sidebar() {
   const collapsedTeams = signal<Record<string, boolean>>({});
   const teamMode = () => sidebarMode() === "team";
   const isTeamCollapsed = (id: string) => !!collapsedTeams()[id];
-  const toggleTeamCollapsed = (id: string) => collapsedTeams.set({ ...collapsedTeams(), [id]: !collapsedTeams()[id] });
+  const toggleTeamCollapsed = (id: string) => {
+    configureSectionLayout(220);
+    collapsedTeams.set({ ...collapsedTeams(), [id]: !collapsedTeams()[id] });
+  };
   const visibleBotsById = computed(() => new Map(bots().map((b) => [b.id, b])));
   const groupedBotIds = computed(() => new Set(teams().flatMap((t) => t.memberBotIds)));
   const ungroupedBots = computed(() => [...pinnedBots(), ...otherBots()].filter((b) => !groupedBotIds().has(b.id)));
@@ -62,7 +136,23 @@ export function Sidebar() {
       drag.set({ bot: bot(), x: event.pageX - (boxes[0]?.pagePosition.x ?? 0), y: event.pageY - (boxes[0]?.pagePosition.y ?? 0) }); target.set(destination(event));
       void preparation.then(() => { if (drag()) target.set(destination(event)); });
     }}
-    onDrop={(event) => { void preparation.then(() => { const zone = destination(event); cancel(); if (zone && (zone === "pin") !== !!bot().pinned) setBotPinned(bot().id, zone === "pin"); }); }}
+    onDrop={(event) => {
+      void preparation.then(async () => {
+        const zone = destination(event);
+        const dropPreview = drag();
+        const rootBox = boxes[0];
+        if (zone && (zone === "pin") !== !!bot().pinned && dropPreview && !reduceMotion()) {
+          pendingBotFlips.set(bot().id, {
+            x: (rootBox?.pagePosition.x ?? 0) + dropPreview.x - 48,
+            y: (rootBox?.pagePosition.y ?? 0) + dropPreview.y - 32,
+            width: 96,
+            height: 92,
+          });
+        }
+        cancel();
+        if (zone && (zone === "pin") !== !!bot().pinned) setBotPinned(bot().id, zone === "pin");
+      });
+    }}
     onCancel={cancel}>{child}</DragSource>;
   return (
     <View ref={(node) => { root = node; }} class="min-w-0 flex-1 bg-sidebar">
@@ -77,7 +167,11 @@ export function Sidebar() {
               variant={teamMode() ? "solid" : "outline"}
               selected={teamMode()}
               label={teamMode() ? "切回常规列表" : "切换到团队模式"}
-              onPress={() => { cancel(); setSidebarMode(teamMode() ? "list" : "team"); }}
+              onPress={() => {
+                cancel();
+                const nextMode = teamMode() ? "list" : "team";
+                void captureSidebarFlips().then(() => setSidebarMode(nextMode));
+              }}
               testID="sidebar-team-mode"
             />
           </View>
@@ -92,7 +186,7 @@ export function Sidebar() {
           <If when={pinnedBots().length > 0 || !!drag()}>
             <View class="min-h-[92px] flex-row flex-wrap justify-center gap-1 px-2.5 pb-3.5 pt-1">
               <Each of={pinnedBots()} key={(b: Bot) => b.id}>
-                {(bot) => source(bot, <PinnedBot bot={bot()} dragging={drag()?.bot.id === bot().id} />)}
+                {(bot) => <FlipBotSlot botId={bot().id}>{source(bot, <PinnedBot bot={bot()} dragging={drag()?.bot.id === bot().id} />)}</FlipBotSlot>}
               </Each>
             </View>
           </If>
@@ -101,11 +195,11 @@ export function Sidebar() {
         <View ref={(node) => { list = node; }} testID="sidebar-list-zone" class={`min-h-[64px] flex-1 rounded-row ${target() === "list" && drag()?.bot.pinned ? "bg-sidebar-accent/60" : ""}`}>
         <Scroll class="flex-1" contentClass="gap-0.5 px-2.5 pb-2">
           <Each of={otherBots()} key={(b: Bot) => b.id}>
-            {(bot) => source(bot, <BotRow bot={bot()} dragging={drag()?.bot.id === bot().id} />)}
+            {(bot) => <FlipBotSlot botId={bot().id}>{source(bot, <BotRow bot={bot()} dragging={drag()?.bot.id === bot().id} />)}</FlipBotSlot>}
           </Each>
           <If when={hiddenBots().length > 0}>
             <Pressable
-              onPress={() => hiddenOpen.set(!hiddenOpen())}
+              onPress={() => { configureSectionLayout(220); hiddenOpen.set(!hiddenOpen()); }}
               selected={hiddenOpen()}
               accessibilityLabel={hiddenOpen() ? "收起已隐藏的 Bot" : "展开已隐藏的 Bot"}
               testID="sidebar-hidden-toggle"
@@ -178,7 +272,7 @@ export function Sidebar() {
                       <Text class="px-3 py-1 text-caption text-muted-foreground">暂无成员</Text>
                     </If>
                     <Each of={members()} key={(b: Bot) => b.id}>
-                      {(bot) => <BotRow bot={bot()} testID={`team-bot-${team().id}-${bot().id}`} />}
+                      {(bot) => <FlipBotSlot botId={bot().id}><BotRow bot={bot()} testID={`team-bot-${team().id}-${bot().id}`} /></FlipBotSlot>}
                     </Each>
                   </If>
                 </View>
@@ -187,7 +281,7 @@ export function Sidebar() {
             <If when={ungroupedBots().length > 0}>
               <View testID="team-ungrouped-group" class="mt-1 gap-0.5">
                 <Pressable
-                  onPress={() => ungroupedOpen.set(!ungroupedOpen())}
+                  onPress={() => { configureSectionLayout(220); ungroupedOpen.set(!ungroupedOpen()); }}
                   selected={ungroupedOpen()}
                   accessibilityLabel={ungroupedOpen() ? "收起未分组 Bot" : "展开未分组 Bot"}
                   testID="team-ungrouped-toggle"
@@ -199,14 +293,14 @@ export function Sidebar() {
                 </Pressable>
                 <If when={ungroupedOpen()}>
                   <Each of={ungroupedBots()} key={(b: Bot) => b.id}>
-                    {(bot) => <BotRow bot={bot()} testID={`team-ungrouped-bot-${bot().id}`} />}
+                    {(bot) => <FlipBotSlot botId={bot().id}><BotRow bot={bot()} testID={`team-ungrouped-bot-${bot().id}`} /></FlipBotSlot>}
                   </Each>
                 </If>
               </View>
             </If>
             <If when={ungroupedHiddenBots().length > 0}>
               <Pressable
-                onPress={() => hiddenOpen.set(!hiddenOpen())}
+                onPress={() => { configureSectionLayout(220); hiddenOpen.set(!hiddenOpen()); }}
                 selected={hiddenOpen()}
                 accessibilityLabel={hiddenOpen() ? "收起已隐藏的 Bot" : "展开已隐藏的 Bot"}
                 testID="sidebar-hidden-toggle"
@@ -262,7 +356,7 @@ function showBotMenu(bot: Bot, at: Point) {
     return;
   }
   const items: Parameters<typeof Menu.popup>[0] = [
-    { label: bot.pinned ? "取消置顶" : "置顶", onSelect: () => setBotPinned(bot.id, !bot.pinned) },
+    { label: bot.pinned ? "取消置顶" : "置顶", onSelect: () => { void captureSidebarFlips().then(() => setBotPinned(bot.id, !bot.pinned)); } },
     unread,
     { type: "separator" },
     { label: "重命名 Bot", onSelect: () => { renamingBotId.set(bot.id); openModal("renameBot"); } },

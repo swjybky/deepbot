@@ -2,6 +2,7 @@ import { platform } from "nsh";
 import { PREVIEW_OPEN_IN_SYSTEM, linkPath, parseMarkdownImageTarget, previewImageKey, previewLinkKey, type PreviewRef, type PreviewSource, type PreviewUpdate } from "../../../../packages/agent/src/protocol";
 import { errorMessage } from "../../../../packages/agent/src/wire-values";
 import type { MarkdownImageSource } from "../components/MarkdownImage";
+import type { ScreenRect } from "../components/motion";
 import { currentBot } from "./bots";
 import { notify } from "./feedback";
 import { runtime, revealMessageFile, openMessageFile, openExternal, viewFile, type MessageLinkAction } from "./runtime";
@@ -70,8 +71,8 @@ export function fileRef(source: PreviewSource, botId = currentBot().id): Preview
   const s = runtime(), b = s.bots.find(b => b.id === botId);
   return { source, botId, ownerHostId: b?.homeHostId || s.localHost?.hostId || "", ownerEpoch: b?.ownerEpoch ?? 0 };
 }
-export function showFile(name: string, source: PreviewSource) {
-  openLibraryPreview({ kind: "file", name, ref: fileRef(source) });
+export function showFile(name: string, source: PreviewSource, sourceRect?: ScreenRect | null) {
+  openLibraryPreview({ kind: "file", name, ref: fileRef(source) }, sourceRect);
 }
 
 export function viewDirectFile(ref: PreviewRef, update: PreviewUpdate, systemPath?: string) {

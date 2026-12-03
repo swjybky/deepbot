@@ -3,7 +3,7 @@ import { Button, Modal, ModalFooter, ModalHeader, TextField } from "../../compon
 import { FileViewer } from "../../components/FileViewer";
 import { fileRef, markdownImageSourceForParent, viewDirectFile } from "../../state/file-preview";
 import { command, openExternal, viewFile, type Artifact, type Memory } from "../../state/runtime";
-import { closeModal, libraryPreview, modal } from "../../state/ui";
+import { closeModal, libraryPreview, modal, modalSourceRect } from "../../state/ui";
 
 export function LibraryPreviewDialog() {
   const title = () => {
@@ -24,6 +24,7 @@ export function LibraryPreviewDialog() {
     onClose={closeModal}
     width={Math.min(760, windowSize().width - 32)}
     height={Math.min(libraryPreview()?.kind === "memory" ? 320 : 560, windowSize().height - 32)}
+    sourceRect={modalSourceRect()}
     testID="library-preview"
   >
     <ModalHeader title={title()} onClose={closeModal} />

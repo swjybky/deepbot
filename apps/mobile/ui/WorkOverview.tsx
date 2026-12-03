@@ -1,7 +1,8 @@
 import { safeArea, Scroll, signal, Text, token, View, windowSize, type JSX } from "nsh";
-import { Popover } from "nsh/base";
+import { Popover, type Placement } from "nsh/base";
 import { BotAvatar } from "../../desktop/ui/components/BotAvatar";
 import { Icon } from "../../desktop/ui/components/Icon";
+import { MOTION_MS, popoverAnchorStyle, popoverEdgeStyle, StaggerRow } from "../../desktop/ui/components/motion";
 import { Pressable } from "../../desktop/ui/components/Pressable";
 import { avatarShapes } from "../../desktop/ui/theme/avatar";
 import { chat, workOverview } from "./client";
@@ -12,15 +13,21 @@ const countCircle = "h-11 w-11 shrink-0 items-center justify-center gap-px round
 
 export function WorkOverview(p: { accountButton: JSX.Element; children: JSX.Element; createButton: JSX.Element }) {
   const open = signal(false);
+  const placement = signal<Placement>("bottom");
   const running = () => workOverview().available ? String(workOverview().runningTotal) : "–";
   const unseen = () => workOverview().available ? String(workOverview().unseenTotal) : "–";
   const maxListHeight = () => windowSize().height - safeArea().top - safeArea().bottom - 100;
   return <>
     <View class="shrink-0 flex-row items-center gap-2" testID="mobile-work-overview-trigger">
       {p.accountButton}
-      <Popover open={open()} onOpenChange={event => open.set(event.open)} placement="bottom" align="start" offset={6} margin={12}
+      <Popover open={open()} onOpenChange={event => open.set(event.open)} onPosition={event => placement.set(event.placement)} placement="bottom" align="start" offset={6} margin={12}
         popupClass="rounded-sheet border border-edge bg-popover p-2 shadow-popover"
-        popupStyle={{ width: Math.min(296, windowSize().width - safeArea().left - safeArea().right - 24) }}
+        popupStyle={[
+          popoverAnchorStyle(placement(), "start", MOTION_MS.mobile.popover),
+          { width: Math.min(296, windowSize().width - safeArea().left - safeArea().right - 24) },
+        ]}
+        popupStartingStyle={popoverEdgeStyle(placement())}
+        popupEndingStyle={popoverEdgeStyle(placement())}
         trigger={<View class={countCircle} role="button" testID="mobile-work-overview-running-total" accessibilityLabel={`进行中 ${running()} 件`}>
           <CountContents icon="activity" value={running()} active={workOverview().runningTotal > 0}/>
         </View>}>
@@ -70,22 +77,24 @@ function WorkSection(p: { kind: WorkList; rows: WorkOverviewRow[]; total: number
         <Text class="text-body text-muted-foreground">{p.emptyLabel}</Text>
       </View>
     </If>
-    <Each of={p.rows} key={row => workRowKey(row.bot)}>{row => {
+    <Each of={p.rows} key={row => workRowKey(row.bot)}>{(row, index) => {
       const bot = () => row().bot;
-      return <Pressable class="min-h-11 flex-row items-center gap-2.5 rounded-control px-2 py-1 active:bg-chip"
-        accessibilityLabel={`${bot().name}，${row().hostLabel}，${row().count} 件${row().unseen ? `，${row().unseen} 未看` : ""}`}
-        testID={`mobile-work-overview-${p.kind}-bot-${bot().id}`}
-        onPress={() => { p.close(); chat(bot(), p.kind); }}>
-        <BotAvatar shape={avatarShapes.find(shape => shape.id === bot().shape)?.id ?? "jelly"} color={bot().color} size={30}/>
-        <View class="min-w-0 flex-1">
-          <Text class="line-clamp-1 text-body text-popover-foreground">{bot().name}</Text>
-          <Text class="line-clamp-1 text-caption text-muted-foreground">{row().hostLabel}</Text>
-        </View>
-        <Text style={tabular} class="shrink-0 text-body font-semibold text-popover-foreground">{`${row().count} 件`}</Text>
-        <If when={row().unseen > 0}>
-          <Text style={tabular} class="shrink-0 rounded-full bg-chip px-2 py-0.5 text-caption font-medium text-foreground">{`${row().unseen} 未看`}</Text>
-        </If>
-      </Pressable>;
+      return <StaggerRow index={index()} baseDelay={90} stepMs={MOTION_MS.mobile.stagger}>
+        <Pressable class="min-h-11 flex-row items-center gap-2.5 rounded-control px-2 py-1 active:bg-chip"
+          accessibilityLabel={`${bot().name}，${row().hostLabel}，${row().count} 件${row().unseen ? `，${row().unseen} 未看` : ""}`}
+          testID={`mobile-work-overview-${p.kind}-bot-${bot().id}`}
+          onPress={() => { p.close(); chat(bot(), p.kind); }}>
+          <BotAvatar shape={avatarShapes.find(shape => shape.id === bot().shape)?.id ?? "jelly"} color={bot().color} size={30}/>
+          <View class="min-w-0 flex-1">
+            <Text class="line-clamp-1 text-body text-popover-foreground">{bot().name}</Text>
+            <Text class="line-clamp-1 text-caption text-muted-foreground">{row().hostLabel}</Text>
+          </View>
+          <Text style={tabular} class="shrink-0 text-body font-semibold text-popover-foreground">{`${row().count} 件`}</Text>
+          <If when={row().unseen > 0}>
+            <Text style={tabular} class="shrink-0 rounded-full bg-chip px-2 py-0.5 text-caption font-medium text-foreground">{`${row().unseen} 未看`}</Text>
+          </If>
+        </Pressable>
+      </StaggerRow>;
     }}</Each>
   </View>;
 }

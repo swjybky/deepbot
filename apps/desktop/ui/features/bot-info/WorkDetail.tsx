@@ -1,12 +1,12 @@
 import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
-import { ActionRow, ActivityCard, Button, ChoiceCard, EmptyState, FormField, Group, IconButton, ListRow, Modal, ModalHeader, SectionLabel, SelectField } from "../../components";
+import { ActionRow, ActivityCard, Button, ChoiceCard, DirectionalPane, EmptyState, FormField, Group, IconButton, ListRow, Modal, ModalHeader, MOTION_MS, SectionLabel, SelectField } from "../../components";
 import { T3ThreadButtons } from "../../components/T3ThreadButtons";
 import { currentWorks } from "../../state/bots";
 import { herdrWorkOpenState, openWorkHerdr } from "../../state/herdr-work";
 import { routineDisplay } from "../../state/routine-display";
 import { assigneeOptions, cancelWork, phaseLabels, queryT3Projects, reassignWork, requestPending, requestStatus, runtime, type Artifact, type Work } from "../../state/runtime";
 import { isT3Assignee, openWorkT3Session, workAssignment, workT3SessionOpening } from "../../state/t3-thread";
-import { closeModal, modal, openBotConfiguration, workDetailId } from "../../state/ui";
+import { closeModal, modal, modalSourceRect, openBotConfiguration, workDetailId } from "../../state/ui";
 import { ArtifactCard } from "./ArtifactCard";
 import { ArtifactPreview } from "./LibraryPreviewDialog";
 
@@ -17,7 +17,8 @@ export function WorkDetailDialog() {
     onClose={closeModal}
     width={Math.min(760, windowSize().width - 32)}
     height={Math.min(640, windowSize().height - 32)}
-    animation="none"
+    animation="fade"
+    sourceRect={modalSourceRect()}
     testID="work-detail-dialog"
   >
     <If when={selected()}>{(work) => <WorkDetail work={work()} />}</If>
@@ -96,6 +97,7 @@ function WorkDetail(props: { work: Work }) {
         ? <IconButton icon="stop" label="停止事项" onPress={() => cancelWork(props.work.id)} testID={`cancel-work-${props.work.id}`} />
         : null
     } />
+    <DirectionalPane keyValue={preview() ? `preview:${preview()!.id}` : "detail"} direction={preview() ? 1 : -1} distance={26} duration={MOTION_MS.desktop.layout} class="min-h-0 flex-1">
     <If when={preview()}>{(artifact) => <>
       <View class="items-start px-6 pt-3">
         <IconButton icon="arrowLeft" label="返回事项" onPress={() => preview.set(null)} testID="work-preview-back" />
@@ -198,5 +200,6 @@ function WorkDetail(props: { work: Work }) {
     <Each of={artifacts()} key={(a) => a.id}>{(artifact) => <ArtifactCard artifact={artifact()} onPreview={(item) => preview.set(item)} />}</Each>
     {artifacts().length === 0 ? <EmptyState text="还没有产物，完成后会出现在这里" /> : null}
     </Scroll> : null}
+    </DirectionalPane>
   </>;
 }

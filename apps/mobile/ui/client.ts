@@ -1,4 +1,5 @@
 import type { PreviewSource, PreviewRef, PreviewUpdate } from "../../../packages/agent/src/preview.ts";
+import type { ScreenRect } from "../../desktop/ui/components/motion";
 import { privateSink } from "./preview-store";
 import { createMarkdownImageLoader, inlineImageSink } from "./markdown-preview.ts";
 import { createChatImageStore, type CachedChatImage, type ChatImageState, type ImageDimensions } from "./chat-images.ts";
@@ -31,9 +32,19 @@ export const hint = signal<Hint>({ url: "", email: "" });
 export const bots = signal<BotItem[]>([]), selected = signal<BotItem | null>(null), messages = signal<Line[]>([]), attentions = signal<Attention[]>([]);
 export const homeBots = signal<(BotItem & { restored?: true })[]>([]);
 export const replyingAttention = signal<Record<string, boolean>>({});
-export const previewEntry = signal<{ name: string; ref: PreviewRef } | null>(null);
-export function showFile(name: string, source: PreviewSource) {
-  const b = selected(); if (b) previewEntry.set({ name, ref: { ownerHostId: b.hostId, botId: b.id, ownerEpoch: b.epoch, source } });
+export const chatSourceRect = signal<ScreenRect | null>(null);
+export const detailSourceRect = signal<ScreenRect | null>(null);
+export const previewEntry = signal<{ name: string; ref: PreviewRef; sourceRect?: ScreenRect | null; previewSrc?: string | undefined } | null>(null);
+export function showFile(name: string, source: PreviewSource, options?: { sourceRect?: ScreenRect | null; previewSrc?: string | undefined }) {
+  const b = selected();
+  if (b) {
+    previewEntry.set({
+      name,
+      ref: { ownerHostId: b.hostId, botId: b.id, ownerEpoch: b.epoch, source },
+      ...(options?.sourceRect !== undefined ? { sourceRect: options.sourceRect } : {}),
+      ...(options?.previewSrc !== undefined ? { previewSrc: options.previewSrc } : {}),
+    });
+  }
 }
 export function viewFile(ref: PreviewRef, update: PreviewUpdate, name?: string) {
   if (ref.source.kind === "chatImage") {

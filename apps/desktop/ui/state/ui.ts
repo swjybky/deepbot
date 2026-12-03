@@ -1,4 +1,5 @@
 import { signal, untracked } from "nsh";
+import type { ScreenRect } from "../components/motion";
 import { currentBot, currentBotId } from "./bots";
 import { preferences } from "./preferences";
 import { markRead } from "./unread";
@@ -29,6 +30,8 @@ export async function duringNativeModal<T>(show: () => Promise<T>) {
 }
 export const libraryPreview = signal<LibraryEntry | null>(null);
 export const workDetailId = signal<string | null>(null);
+export const modalSourceRect = signal<ScreenRect | null>(null);
+export const botPillOriginRect = signal<ScreenRect | null>(null);
 export const botConfiguration = signal<{ botId: string; section: BotConfigurationSection } | null>(null);
 export const supervisorMembersBotId = signal<string | null>(null);
 export const sidebarMode = signal<SidebarMode>("list");
@@ -67,12 +70,14 @@ export function openShareBot(id: string) {
   openModal("shareBot");
 }
 
-export function openLibraryPreview(entry: LibraryEntry) {
+export function openLibraryPreview(entry: LibraryEntry, sourceRect?: ScreenRect | null) {
+  modalSourceRect.set(sourceRect ?? null);
   libraryPreview.set(entry);
   openModal("libraryPreview");
 }
 
-export function openWorkDetail(id: string) {
+export function openWorkDetail(id: string, sourceRect?: ScreenRect | null) {
+  modalSourceRect.set(sourceRect ?? null);
   workDetailId.set(id);
   openModal("workDetail");
 }
@@ -106,6 +111,7 @@ export function openTeamManagement(target: TeamManagementTarget = {}) {
 
 export function closeModal() {
   modal.set(null);
+  modalSourceRect.set(null);
   libraryPreview.set(null);
   workDetailId.set(null);
   botConfiguration.set(null);

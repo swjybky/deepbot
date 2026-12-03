@@ -1,11 +1,12 @@
-import { cleanup, Clipboard, computed, effect, fontScale, host, Image, Keyboard, keyboardFrame, lifecycle, mount, Overlay, Picker, safeArea, Scroll, signal, Text, token, untracked, View, windowSize, type JSX, type ScrollRef, type ViewRef } from "nsh";
-import { Input, Popover, TextView, type TextViewImage } from "nsh/base";
+import { Animated, AnimatedValue, cleanup, Clipboard, computed, effect, fontScale, host, Image, Keyboard, keyboardFrame, lifecycle, mount, Overlay, PanResponder, Picker, reduceMotion, safeArea, Scroll, signal, Text, token, untracked, View, windowSize, type JSX, type ScrollRef, type ViewRef } from "nsh";
+import { Input, Popover, Tab, Tabs, TextView, type Placement, type TextViewImage } from "nsh/base";
 import { BackHandler } from "nsh/mobile";
 import { FileViewer } from "../desktop/ui/components/FileViewer";
 import { MarkdownImage } from "../desktop/ui/components/MarkdownImage";
 import { linkPath, previewLinkKey } from "../../packages/agent/src/preview";
 import { BotAvatar } from "../desktop/ui/components/BotAvatar";
 import { Icon } from "../desktop/ui/components/Icon";
+import { computeFlip, CONTINUOUS_EASE, DirectionalPane, measureRect, MOTION_MS, popoverAnchorStyle, popoverEdgeStyle, StaggerRow, type ScreenRect } from "../desktop/ui/components/motion";
 import { Pressable } from "../desktop/ui/components/Pressable";
 import { PulsingDots } from "../desktop/ui/components/PulsingDots";
 import { avatarShapes, botFill } from "../desktop/ui/theme/avatar";
@@ -53,22 +54,30 @@ function Circle(p: { icon: CircleIcon; label: string; press: () => void; disable
     <Icon name={p.icon} size={22} /></Pressable>;
 }
 function Back(p: { floating?: boolean }) { return <Circle icon="arrowLeft" label="返回" press={m.back} floating={p.floating} />; }
+const chatStageProgress = new AnimatedValue(0);
+const detailStageProgress = new AnimatedValue(0);
+
 function AttachmentPicker(p: { files?: () => void; images?: () => void; testID: string; disabled: boolean }) {
   const open = signal(false);
+  const placement = signal<Placement>("top");
   const choose = (pick: () => void) => { open.set(false); pick(); };
   return <Popover open={open() && !p.disabled} onOpenChange={event => open.set(event.open && !p.disabled)}
+    onPosition={event => placement.set(event.placement)}
     placement="top" align="end" offset={6} margin={12}
     trigger={<View class={`${round} ${p.disabled ? "opacity-50" : ""}`} role="button" accessibilityLabel="添加附件"
       accessibilityState={{ disabled: p.disabled }} testID={p.testID}><Icon name="plus" size={22}/></View>}
-    popupClass="w-[160px] gap-1 rounded-card border border-edge bg-popover p-2 shadow-popover">
-    <If when={!!p.files}><Pressable class="min-h-11 flex-row items-center gap-2 rounded-control px-3 active:bg-chip"
+    popupClass="w-[160px] gap-1 rounded-card border border-edge bg-popover p-2 shadow-popover"
+    popupStyle={popoverAnchorStyle(placement(), "end", MOTION_MS.mobile.popover)}
+    popupStartingStyle={popoverEdgeStyle(placement())}
+    popupEndingStyle={popoverEdgeStyle(placement())}>
+    <If when={!!p.files}><StaggerRow index={0} baseDelay={85} stepMs={MOTION_MS.mobile.stagger}><Pressable class="min-h-11 flex-row items-center gap-2 rounded-control px-3 active:bg-chip"
       accessibilityLabel="添加文件" testID="mobile-attachment-file" onPress={() => choose(p.files!)}>
       <Icon name="file" size={18}/><Text class="text-label text-foreground">添加文件</Text>
-    </Pressable></If>
-    <If when={!!p.images}><Pressable class="min-h-11 flex-row items-center gap-2 rounded-control px-3 active:bg-chip"
+    </Pressable></StaggerRow></If>
+    <If when={!!p.images}><StaggerRow index={1} baseDelay={85} stepMs={MOTION_MS.mobile.stagger}><Pressable class="min-h-11 flex-row items-center gap-2 rounded-control px-3 active:bg-chip"
       accessibilityLabel="添加图片" testID="mobile-attachment-image" onPress={() => choose(p.images!)}>
       <Icon name="image" size={18}/><Text class="text-label text-foreground">添加图片</Text>
-    </Pressable></If>
+    </Pressable></StaggerRow></If>
   </Popover>;
 }
 function ChatFileLabel(p: { name: string; remove?: () => void; disabled?: boolean }) {
@@ -91,14 +100,14 @@ function Action(p: { label: string; press: () => void; disabled?: boolean; tone?
     accessibilityLabel={p.label} disabled={p.disabled} onPress={p.press} testID={p.testID}>
     <Text class={`text-label font-semibold ${p.tone === "outline" ? "text-destructive" : p.disabled ? "text-muted-foreground" : outline ? "text-foreground" : "text-primary-foreground"}`}>{p.label}</Text></Pressable>;
 }
-/** A pill of two or three choices, the selected one raised: the detail tabs' look at a smaller size. */
+/** A pill of two or three choices, the selected one raised with a native sliding spring pill. */
 function Segment<T extends string>(p: { options: readonly { id: T; label: string }[]; value: T; set: (v: T) => void; testID: string; disabled?: boolean }) {
-  return <View class="flex-row rounded-full bg-muted p-1" testID={p.testID}>
-    <Each of={[...p.options]} key={o => o.id}>{o => <Pressable accessibilityLabel={o().label} selected={o().id === p.value} disabled={p.disabled}
+  return <Tabs class="flex-row rounded-full bg-muted p-1" indicatorClass="inset-y-1 rounded-full bg-card shadow-float" testID={p.testID}>
+    <Each of={[...p.options]} key={o => o.id}>{o => <Tab accessibilityLabel={o().label} selected={o().id === p.value} disabled={p.disabled}
       testID={`${p.testID}-${o().id}`} onPress={() => p.set(o().id)}
-      class={`h-9 min-w-0 flex-1 items-center justify-center rounded-full px-2 ${o().id === p.value ? "bg-card shadow-float" : ""}`}>
-      <Text class={`line-clamp-1 text-label ${o().id === p.value ? "font-semibold text-foreground" : "text-muted-foreground"}`}>{o().label}</Text></Pressable>}</Each>
-  </View>;
+      class="h-9 min-w-0 flex-1 items-center justify-center rounded-full px-2">
+      <Text class={`line-clamp-1 text-label ${o().id === p.value ? "font-semibold text-foreground" : "text-muted-foreground"}`}>{o().label}</Text></Tab>}</Each>
+  </Tabs>;
 }
 function Field(p: { value: string; set: (v: string) => void; label: string; max?: number; masked?: boolean; submit?: () => void }) {
   return <Input class="h-12 w-full rounded-field border border-input bg-card px-4 text-message text-foreground" value={p.value}
@@ -160,11 +169,22 @@ function summary(b: m.BotItem) {
   return plainSummary(b.summary) || (b.share ? `${b.share.ownerName} 分享` : "暂无消息");
 }
 const key = (b: m.BotItem) => b.hostId + "/" + b.id;
-function Home() {
+function Home(p: { obscured?: boolean }) {
   const pinned = computed(() => m.homeBots().filter(b => b.pinned).sort((a, b) => a.pinnedAt - b.pinnedAt));
   const others = computed(() => m.homeBots().filter(b => !b.pinned).sort((a, b) => b.time - a.time));
   const connecting = computed(m.homeConnecting);
-  return <View class="flex-1 bg-background">
+  const openBotFrom = (bot: m.BotItem, node: ViewRef | undefined) => {
+    void measureRect(node).then(rect => {
+      m.chatSourceRect.set(rect);
+      m.chat(bot);
+    });
+  };
+  const homeScale = chatStageProgress.interpolate({ inputRange: [0, 1], outputRange: [1, 0.96], extrapolate: "clamp" });
+  const homeDim = chatStageProgress.interpolate({ inputRange: [0, 1], outputRange: [0, 0.18], extrapolate: "clamp" });
+  return <View class="flex-1 bg-background"
+    importantForAccessibility={p.obscured ? "no-hide-descendants" : "auto"}
+    accessibilityElementsHidden={!!p.obscured}
+    style={{ pointerEvents: p.obscured ? "none" : "auto", ...(reduceMotion() ? {} : { transform: [{ scale: homeScale }] }) }}>
     <HeaderBar testID="mobile-home-header">
       <WorkOverview
         accountButton={<Pressable class={round} testID="mobile-account" accessibilityLabel="我的设置" onPress={() => m.page.set("account")}>
@@ -181,26 +201,37 @@ function Home() {
       <If when={pinned().length > 0}><View class="flex-row flex-wrap justify-center pb-[7.5px] pt-2" testID="mobile-pinned-bots">
         <Each of={pinned()} key={key}>{b => {
           const unread = computed(() => m.hasUnreadReply(b()));
-          return <Pressable class="w-[33.333%] items-center gap-1 rounded-card px-1.5 py-1 active:bg-chip"
-            testID={`mobile-pinned-bot-${b().id}`} accessibilityLabel={`打开 ${b().name}${unread() ? "，有未读消息" : ""}`} disabled={b().restored} onPress={() => m.chat(b())}>
-            <View class="relative">
-              <Avatar bot={b()} size={88}/>
-              <If when={unread()}><View class="absolute right-0 top-0 h-3.5 w-3.5 items-center justify-center rounded-full bg-background" style={{ pointerEvents: "none" }}>
-                <View class="h-2.5 w-2.5 rounded-full bg-primary"/>
-              </View></If>
-            </View>
-            <Text class="w-full line-clamp-1 text-center text-meta font-medium text-foreground">{b().name}</Text>
-          </Pressable>;
+          let itemRef: ViewRef | undefined;
+          return <View ref={n => { itemRef = n; }} class="w-[33.333%]">
+            <Pressable class="w-full items-center gap-1 rounded-card px-1.5 py-1 active:bg-chip"
+              testID={`mobile-pinned-bot-${b().id}`} accessibilityLabel={`打开 ${b().name}${unread() ? "，有未读消息" : ""}`} disabled={b().restored} onPress={() => openBotFrom(b(), itemRef)}>
+              <View class="relative">
+                <Avatar bot={b()} size={88}/>
+                <If when={unread()}><View class="absolute right-0 top-0 h-3.5 w-3.5 items-center justify-center rounded-full bg-background" style={{ pointerEvents: "none" }}>
+                  <View class="h-2.5 w-2.5 rounded-full bg-primary"/>
+                </View></If>
+              </View>
+              <Text class="w-full line-clamp-1 text-center text-meta font-medium text-foreground">{b().name}</Text>
+            </Pressable>
+          </View>;
         }}</Each></View></If>
-      <Each of={others()} key={key}>{b => <Pressable class="min-h-[84px] flex-row items-center gap-3.5 rounded-card px-1.5 py-3 active:bg-chip"
-        accessibilityLabel={`打开 ${b().name}`} disabled={b().restored} onPress={() => m.chat(b())}>
-        <Avatar bot={b()} size={56} /><View class="min-w-0 flex-1 gap-1"><View class="flex-row items-center gap-2">
-          <Text class="min-w-0 flex-1 line-clamp-1 text-subhead font-semibold text-foreground">{b().name}</Text>
-          <If when={!!b().summary}><Text class="shrink-0 text-meta text-muted-foreground">{time(b().time)}</Text></If>
-        </View><Text class={`line-clamp-1 text-message ${b().summary && !m.homeOwnerOffline(b()) ? "text-muted-foreground" : "text-faint-foreground"}`}>{summary(b())}</Text></View>
-      </Pressable>}</Each>
+      <Each of={others()} key={key}>{b => {
+        let rowRef: ViewRef | undefined;
+        return <View ref={n => { rowRef = n; }}>
+          <Pressable class="min-h-[84px] flex-row items-center gap-3.5 rounded-card px-1.5 py-3 active:bg-chip"
+            accessibilityLabel={`打开 ${b().name}`} disabled={b().restored} onPress={() => openBotFrom(b(), rowRef)}>
+            <Avatar bot={b()} size={56} /><View class="min-w-0 flex-1 gap-1"><View class="flex-row items-center gap-2">
+              <Text class="min-w-0 flex-1 line-clamp-1 text-subhead font-semibold text-foreground">{b().name}</Text>
+              <If when={!!b().summary}><Text class="shrink-0 text-meta text-muted-foreground">{time(b().time)}</Text></If>
+            </View><Text class={`line-clamp-1 text-message ${b().summary && !m.homeOwnerOffline(b()) ? "text-muted-foreground" : "text-faint-foreground"}`}>{summary(b())}</Text></View>
+          </Pressable>
+        </View>;
+      }}</Each>
       <If when={!connecting() && m.homeBots().length === 0 && m.session() !== null}><Text class="mt-12 text-center text-label text-muted-foreground">{m.hosts().some(h => h.available) ? "暂无 Bot" : "等待电脑上线或更新 DeepBot"}</Text></If>
     </Scroll>
+    <If when={p.obscured && !reduceMotion()}>
+      <View class="absolute inset-0 bg-black" style={{ pointerEvents: "none", opacity: homeDim }} />
+    </If>
   </View>;
 }
 function AccountPage() {
@@ -390,8 +421,12 @@ function Attachment(p: {
         ? "rounded-bubble rounded-br-[6px]"
         : "rounded-bubble rounded-bl-[6px]"
       : "rounded-control";
+  let thumbRef: ViewRef | undefined;
   const openPreview = () => {
-    m.showFile(p.image.name, { kind: "chatImage", messageId: p.messageId, imageId: p.image.id });
+    const uri = readyEntry()?.uri;
+    void measureRect(thumbRef).then(rect => {
+      m.showFile(p.image.name, { kind: "chatImage", messageId: p.messageId, imageId: p.image.id }, { sourceRect: rect, previewSrc: uri });
+    });
   };
   const retry = () => {
     loadedKey = "";
@@ -415,6 +450,7 @@ function Attachment(p: {
       <If when={readyEntry()}>
         {entry => (
           <View
+            ref={n => { thumbRef = n; }}
             role="button"
             accessible
             accessibilityLabel={`放大图片 ${p.image.name}`}
@@ -704,20 +740,38 @@ function Chat() {
   const menuPreviewHeight = signal(0);
   const menuCardHeight = signal(0);
   const menuForceTruncated = signal(false);
+  const menuProgress = new AnimatedValue(0);
   let menuOpening = 0;
+  let menuClosing = false;
   const menuOpen = computed(() => !!menuTarget());
   const activityOpen = signal(false);
   const toast = signal("");
   const toastOpen = computed(() => !!toast());
-  const closeMenu = () => {
-    ++menuOpening;
+  const clearMenuState = () => {
+    menuClosing = false;
     menuTarget.set(null);
     menuPreviewHeight.set(0);
     menuCardHeight.set(0);
     menuForceTruncated.set(false);
   };
+  const closeMenu = (immediate = false) => {
+    ++menuOpening;
+    if (!menuTarget()) return;
+    if (immediate || reduceMotion()) {
+      menuProgress.set(0);
+      clearMenuState();
+      return;
+    }
+    if (menuClosing) return;
+    menuClosing = true;
+    const seq = menuOpening;
+    void menuProgress.timing(0, { duration: 190, easing: CONTINUOUS_EASE }).then(({ finished }) => {
+      if (finished && seq === menuOpening) clearMenuState();
+    });
+  };
   const openMenu = async (line: m.Line, node: ViewRef | undefined, pressY: number) => {
     const seq = ++menuOpening;
+    menuClosing = false;
     const rect = await node?.measure().catch(() => null);
     if (seq !== menuOpening || m.page() !== "chat") return;
     menuAnchor.set(
@@ -728,7 +782,10 @@ function Chat() {
     menuPreviewHeight.set(0);
     menuCardHeight.set(0);
     menuForceTruncated.set(false);
+    menuProgress.set(0);
     menuTarget.set(line);
+    const dur = reduceMotion() ? MOTION_MS.mobile.reduced : MOTION_MS.mobile.menu;
+    void menuProgress.timing(1, { duration: dur, easing: CONTINUOUS_EASE });
   };
   const menuLayout = computed(() => {
     const target = menuTarget();
@@ -753,7 +810,7 @@ function Chat() {
     toastTimer = setTimeout(() => toast.set(""), 2000);
   };
   cleanup(() => clearTimeout(toastTimer));
-  effect(() => { if (m.page() !== "chat") closeMenu(); });
+  effect(() => { if (m.page() !== "chat") closeMenu(true); });
   BackHandler.on("press", () => {
     if (!menuTarget()) return false;
     closeMenu();
@@ -854,9 +911,93 @@ function Chat() {
       rememberScroll();
     } else placeScroll();
   };
-  return <View class="flex-1 bg-background" importantForAccessibility={m.page() === "detail" ? "no-hide-descendants" : "auto"}
-    accessibilityElementsHidden={m.page() === "detail"}>
+  let pillRef: ViewRef | undefined;
+  const sourceRect = untracked(m.chatSourceRect);
+  const win = untracked(windowSize);
+  const pillTarget: ScreenRect = {
+    x: Math.max(64, (win.width - 180) / 2),
+    y: safeTop() + 14,
+    width: 180,
+    height: 44,
+  };
+  const pillFlip = sourceRect ? computeFlip(sourceRect, pillTarget) : null;
+  const chatEnterX = chatStageProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [pillFlip ? 0 : Math.min(win.width, 360), 0],
+    extrapolate: "clamp",
+  });
+  const chatEnterY = chatStageProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [pillFlip ? Math.max(-120, Math.min(240, pillFlip.dy * 0.25)) : 0, 0],
+    extrapolate: "clamp",
+  });
+  const chatEnterScale = chatStageProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [pillFlip ? 0.94 : 1, 1],
+    extrapolate: "clamp",
+  });
+  const chatBodyOpacity = chatStageProgress.interpolate({
+    inputRange: [0.35, 1],
+    outputRange: [0, 1],
+    extrapolate: "clamp",
+  });
+  const pillStartScale = pillFlip ? Math.max(0.7, Math.min(1.45, pillFlip.uniformScale)) : 1;
+  const pillShiftX = chatStageProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [pillFlip ? pillFlip.dx : 0, 0],
+    extrapolate: "clamp",
+  });
+  const pillShiftY = chatStageProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [pillFlip ? pillFlip.dy : 0, 0],
+    extrapolate: "clamp",
+  });
+  const pillScale = chatStageProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [pillStartScale, 1],
+    extrapolate: "clamp",
+  });
+  const detailBackScale = detailStageProgress.interpolate({ inputRange: [0, 1], outputRange: [1, 0.94], extrapolate: "clamp" });
+  const detailBackDim = detailStageProgress.interpolate({ inputRange: [0, 1], outputRange: [0, 0.3], extrapolate: "clamp" });
+
+  effect(() => {
+    const dur = reduceMotion() ? MOTION_MS.mobile.reduced : MOTION_MS.mobile.screen;
+    chatStageProgress.set(0);
+    const anim = Animated.timing(chatStageProgress, { toValue: 1, duration: dur, easing: CONTINUOUS_EASE });
+    void anim.start();
+    return () => { anim.stop(); };
+  });
+  cleanup(() => { chatStageProgress.set(0); m.chatSourceRect.set(null); });
+
+  const edgeBack = PanResponder.create({
+    onMoveShouldSetPanResponder: (_, g) => !reduceMotion() && m.page() === "chat" && !menuOpen() && g.dx > 12 && Math.abs(g.dx) > Math.abs(g.dy) * 1.4,
+    onPanResponderMove: (_, g) => {
+      const width = Math.max(1, windowSize().width);
+      const next = Math.max(0, Math.min(1, 1 - Math.max(0, g.dx) / width));
+      chatStageProgress.set(next);
+    },
+    onPanResponderRelease: (_, g) => {
+      const width = Math.max(1, windowSize().width);
+      if (g.dx > width * 0.28 || g.vx > 0.65) {
+        void chatStageProgress.timing(0, { duration: 240, easing: CONTINUOUS_EASE }).then(({ finished }) => {
+          if (finished && m.page() === "chat") m.back();
+        });
+      } else {
+        void chatStageProgress.spring(1, { stiffness: 320, damping: 30, velocity: -g.vx });
+      }
+    },
+    onPanResponderTerminate: () => {
+      void chatStageProgress.spring(1, { stiffness: 320, damping: 30 });
+    },
+  });
+
+  return <View class="absolute inset-0 bg-background" importantForAccessibility={m.page() === "detail" ? "no-hide-descendants" : "auto"}
+    accessibilityElementsHidden={m.page() === "detail"}
+    style={reduceMotion()
+      ? { opacity: chatStageProgress }
+      : { transform: [{ translateX: chatEnterX }, { translateY: chatEnterY }, { scale: chatEnterScale }, { scale: detailBackScale }] }}>
     <View class="min-h-0 flex-1">
+      <View class="absolute inset-0" style={reduceMotion() ? undefined : { opacity: chatBodyOpacity }}>
       <Scroll class="absolute inset-0" contentStyle={{ paddingTop: topPad(), paddingBottom: footer, paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight() }}
         ref={n => { scroll = n; visibleResults.schedule(); }} keyboardDismissMode="on-drag"
         onLayout={e => { viewport = e.bounds.size.height; placeScroll(); visibleResults.schedule(); }}
@@ -889,16 +1030,21 @@ function Chat() {
         <If when={m.progress().typing}><ReplyProgress progress={m.progress()} color={bot().color}/></If>
         </View>
       </Scroll>
+      </View>
       <If when={safeTop() > 0}><View class="absolute left-0 right-0 top-0" style={{ height: safeTop(), pointerEvents: "none", backgroundColor: token("background") }}/></If>
       <View class="absolute left-0 right-0 h-[72px]" style={{ top: safeTop(), pointerEvents: "none", backgroundImage: fade() }}/>
       <View class="absolute h-[72px] flex-row items-center gap-2 px-3" style={{ top: safeTop(), left: safeLeft(), right: safeRight(), pointerEvents: "box-none" }} testID="mobile-chat-header">
         <Back floating/>
         <View class="min-w-0 flex-1 items-center" style={{ pointerEvents: "box-none" }}>
-          <Pressable class="h-11 max-w-full flex-row items-center gap-2 rounded-full border border-edge bg-card pl-1.5 pr-4 shadow-float active:bg-chip"
-            accessibilityLabel="Bot 配置" testID="mobile-chat-config" onPress={() => m.showDetails("configuration")}>
-            <Avatar bot={bot()} size={32}/><Text class="min-w-0 shrink line-clamp-1 text-title font-semibold text-foreground">{bot().name}</Text></Pressable></View>
+          <View ref={n => { pillRef = n; }} style={reduceMotion() ? undefined : { transform: [{ translateX: pillShiftX }, { translateY: pillShiftY }, { scale: pillScale }] }}>
+            <Pressable class="h-11 max-w-full flex-row items-center gap-2 rounded-full border border-edge bg-card pl-1.5 pr-4 shadow-float active:bg-chip"
+              accessibilityLabel="Bot 配置" testID="mobile-chat-config" onPress={() => { void measureRect(pillRef).then(rect => { m.detailSourceRect.set(rect); m.showDetails("configuration"); }); }}>
+              <Avatar bot={bot()} size={32}/><Text class="min-w-0 shrink line-clamp-1 text-title font-semibold text-foreground">{bot().name}</Text></Pressable>
+          </View>
+        </View>
         <ActivityMenu bot={bot()} open={activityOpen()} setOpen={value => activityOpen.set(value)}/>
       </View>
+      <View class="absolute bottom-0 left-0 top-0 w-6" style={{ pointerEvents: m.page() === "chat" ? "auto" : "none" }} {...edgeBack.panHandlers} />
       <If when={voicePanelVisible()}><View class="absolute bottom-3 left-3 right-3" style={{ pointerEvents: speech.holding() ? "none" : "box-none" }}>
         <If when={recognizing()} else={
           <View
@@ -1014,10 +1160,16 @@ function Chat() {
         </If>
       </View>
     </View>
-    <If when={menuOpen()}><Overlay class="inset-0" onPressOutside={closeMenu} onCancel={closeMenu}>
-      <View testID="mobile-message-menu-backdrop" class="absolute inset-0" style={{ backgroundColor: token("overlay") }} accessibilityLabel="关闭菜单" onPress={closeMenu} />
+    <If when={menuOpen()}><Overlay class="inset-0" onPressOutside={() => closeMenu()} onCancel={() => closeMenu()}>
+      <View testID="mobile-message-menu-backdrop" class="absolute inset-0" style={{ backgroundColor: token("overlay"), opacity: menuProgress }} accessibilityLabel="关闭菜单" onPress={() => closeMenu()} />
       <If when={menuLayout()}>{layout => {
         const target = () => menuTarget()!;
+        const anchorDy = () => menuAnchor().top - layout().top;
+        const previewY = menuProgress.interpolate({ inputRange: [0, 1], outputRange: [anchorDy(), 0], extrapolate: "clamp" });
+        const previewScale = menuProgress.interpolate({ inputRange: [0, 1], outputRange: [1, 1.02], extrapolate: "clamp" });
+        const menuOpacity = menuProgress.interpolate({ inputRange: [0.25, 1], outputRange: [0, 1], extrapolate: "clamp" });
+        const menuScale = menuProgress.interpolate({ inputRange: [0.15, 1], outputRange: [0.9, 1], extrapolate: "clamp" });
+        const menuShiftY = menuProgress.interpolate({ inputRange: [0.15, 1], outputRange: [-6, 0], extrapolate: "clamp" });
         return <View
           style={{
             position: "absolute",
@@ -1028,18 +1180,20 @@ function Chat() {
           }}
           class={`gap-2.5 ${target().mine ? "items-end" : "items-start"}`}
         >
-          <FloatingMessagePreview
-            msg={target()}
-            accent={bot().color}
-            maxBubbleHeight={layout().maxBubbleHeight}
-            maxLines={layout().maxLines}
-            truncated={layout().truncated}
-            previewText={layout().previewText}
-            onHeight={h => {
-              if (h > layout().maxBubbleHeight + 2 && !menuForceTruncated()) menuForceTruncated.set(true);
-              if (Math.abs(h - menuPreviewHeight()) > 1) menuPreviewHeight.set(h);
-            }}
-          />
+          <View style={reduceMotion() ? { opacity: menuProgress } : { transform: [{ translateY: previewY }, { scale: previewScale }] }}>
+            <FloatingMessagePreview
+              msg={target()}
+              accent={bot().color}
+              maxBubbleHeight={layout().maxBubbleHeight}
+              maxLines={layout().maxLines}
+              truncated={layout().truncated}
+              previewText={layout().previewText}
+              onHeight={h => {
+                if (h > layout().maxBubbleHeight + 2 && !menuForceTruncated()) menuForceTruncated.set(true);
+                if (Math.abs(h - menuPreviewHeight()) > 1) menuPreviewHeight.set(h);
+              }}
+            />
+          </View>
           <View
             testID="mobile-message-menu"
             onLayout={e => {
@@ -1047,27 +1201,38 @@ function Chat() {
               if (Math.abs(h - menuCardHeight()) > 1) menuCardHeight.set(h);
             }}
             class="w-[196px] max-w-full overflow-hidden rounded-sheet border border-edge bg-card shadow-popover"
+            style={reduceMotion()
+              ? { opacity: menuProgress }
+              : {
+                transformOrigin: target().mine ? "top right" : "top left",
+                opacity: menuOpacity,
+                transform: [{ translateY: menuShiftY }, { scale: menuScale }],
+              }}
             android={{ elevation: 12 }}
           >
-            <Pressable
-              testID="mobile-message-action-quote"
-              accessibilityLabel="引用"
-              class="min-h-[50px] flex-row items-center gap-3 px-4 active:bg-secondary"
-              onPress={quoteSelected}
-            >
-              <Icon name="reply" size={18} color={token("foreground")} />
-              <Text class="text-title font-medium text-foreground">引用</Text>
-            </Pressable>
+            <StaggerRow index={0} baseDelay={80} stepMs={MOTION_MS.mobile.stagger}>
+              <Pressable
+                testID="mobile-message-action-quote"
+                accessibilityLabel="引用"
+                class="min-h-[50px] flex-row items-center gap-3 px-4 active:bg-secondary"
+                onPress={quoteSelected}
+              >
+                <Icon name="reply" size={18} color={token("foreground")} />
+                <Text class="text-title font-medium text-foreground">引用</Text>
+              </Pressable>
+            </StaggerRow>
             <View class="mx-4 h-[1px] bg-divider" />
-            <Pressable
-              testID="mobile-message-action-copy"
-              accessibilityLabel="复制"
-              class="min-h-[50px] flex-row items-center gap-3 px-4 active:bg-secondary"
-              onPress={copySelected}
-            >
-              <Icon name="copy" size={18} color={token("foreground")} />
-              <Text class="text-title font-medium text-foreground">复制</Text>
-            </Pressable>
+            <StaggerRow index={1} baseDelay={80} stepMs={MOTION_MS.mobile.stagger}>
+              <Pressable
+                testID="mobile-message-action-copy"
+                accessibilityLabel="复制"
+                class="min-h-[50px] flex-row items-center gap-3 px-4 active:bg-secondary"
+                onPress={copySelected}
+              >
+                <Icon name="copy" size={18} color={token("foreground")} />
+                <Text class="text-title font-medium text-foreground">复制</Text>
+              </Pressable>
+            </StaggerRow>
           </View>
         </View>;
       }}</If>
@@ -1077,17 +1242,24 @@ function Chat() {
         <Text class="text-body font-medium text-foreground">{toast()}</Text>
       </View>
     </View></If>
+    <If when={m.page() === "detail" && !reduceMotion()}>
+      <View class="absolute inset-0 bg-black" style={{ pointerEvents: "none", opacity: detailBackDim }} />
+    </If>
   </View>;
 }
 /** Top-right running-work count trigger: opens current Bot's works and routines, read when opened and kept live while open. */
 function ActivityMenu(p: { bot: m.BotItem; open: boolean; setOpen: (value: boolean) => void }) {
   const scope = () => JSON.stringify([p.bot.hostId, p.bot.id, p.bot.epoch]);
+  const placement = signal<Placement>("bottom");
   let last = scope();
   effect(() => { const next = scope(); if (next !== last) { last = next; untracked(() => p.setOpen(false)); } });
   effect(() => { if (m.page() !== "chat") untracked(() => p.setOpen(false)); });
   const badge = computed(() => activityCountBadge(p.bot, m.connected() && m.canUseBot(p.bot)));
-  return <Popover open={p.open} onOpenChange={e => p.setOpen(e.open)} placement="bottom" align="end" offset={6} margin={12}
+  return <Popover open={p.open} onOpenChange={e => p.setOpen(e.open)} onPosition={e => placement.set(e.placement)} placement="bottom" align="end" offset={6} margin={12}
     popupClass="w-[300px] gap-1 rounded-sheet border border-edge bg-popover p-2 shadow-popover"
+    popupStyle={popoverAnchorStyle(placement(), "end", MOTION_MS.mobile.popover)}
+    popupStartingStyle={popoverEdgeStyle(placement())}
+    popupEndingStyle={popoverEdgeStyle(placement())}
     trigger={<View
       class={`${round} shadow-float`}
       accessibilityLabel={badge().accessibilityLabel}
@@ -1151,11 +1323,11 @@ function ActivityList(p: { bot: m.BotItem; done: () => void }) {
             <If when={works().length > 0}><Text class="text-caption text-muted-foreground">{`${works().length} 件`}</Text></If>
           </View>
           <If when={!works().length}><Text class="px-2 py-2.5 text-body text-muted-foreground">暂无进行中的事项</Text></If>
-          <Each of={works()} key={r => r.id}>{r => <Pressable class="min-h-11 flex-row items-center gap-2.5 rounded-control px-2 py-2 active:bg-chip"
+          <Each of={works()} key={r => r.id}>{(r, index) => <StaggerRow index={index()} baseDelay={90} stepMs={MOTION_MS.mobile.stagger}><Pressable class="min-h-11 flex-row items-center gap-2.5 rounded-control px-2 py-2 active:bg-chip"
             accessibilityLabel={r().title} testID={`mobile-activity-${r().id}`} onPress={() => { p.done(); m.showDetails("activity"); }}>
             <View class={`h-2 w-2 shrink-0 rounded-full ${r().state === "进行中" ? "bg-online" : "bg-offline"}`}/>
             <Text class="min-w-0 flex-1 line-clamp-2 text-label text-foreground">{r().title}</Text>
-            <Text class="shrink-0 text-caption text-muted-foreground">{r().state ?? ""}</Text></Pressable>}</Each>
+            <Text class="shrink-0 text-caption text-muted-foreground">{r().state ?? ""}</Text></Pressable></StaggerRow>}</Each>
         </View>
         <View class="mx-2 my-1 h-[1px] bg-divider" />
         <View class="gap-0.5" testID="mobile-activity-routines">
@@ -1164,7 +1336,7 @@ function ActivityList(p: { bot: m.BotItem; done: () => void }) {
             <If when={routines().length > 0}><Text class="text-caption text-muted-foreground">{`${routines().length}${moreRoutines() ? "+" : ""} 项`}</Text></If>
           </View>
           <If when={!routines().length}><Text class="px-2 py-2.5 text-body text-muted-foreground">暂无例行</Text></If>
-          <Each of={routines().map((raw, index) => ({ ...parseMobileRoutineRow(raw), raw, key: `${index}:${raw}`, index }))} key={r => r.key}>{r => <Pressable
+          <Each of={routines().map((raw, index) => ({ ...parseMobileRoutineRow(raw), raw, key: `${index}:${raw}`, index }))} key={r => r.key}>{(r, index) => <StaggerRow index={index()} baseDelay={115} stepMs={MOTION_MS.mobile.stagger}><Pressable
             class="min-h-11 flex-row items-center gap-2.5 rounded-control px-2 py-2 active:bg-chip"
             accessibilityLabel={r().raw} testID={`mobile-routine-${r().index}`} onPress={() => { p.done(); m.showDetails("activity"); }}>
             <Icon name={r().kind === "work_done" ? "link" : "clock"} size={16} color={token("muted-foreground")}/>
@@ -1172,7 +1344,7 @@ function ActivityList(p: { bot: m.BotItem; done: () => void }) {
               <Text class="line-clamp-1 text-label text-foreground">{r().title}</Text>
               <If when={!!r().subtitle}><Text class="line-clamp-1 text-caption text-muted-foreground">{r().subtitle}</Text></If>
             </View>
-          </Pressable>}</Each>
+          </Pressable></StaggerRow>}</Each>
           <If when={moreRoutines()}><Pressable class="min-h-11 flex-row items-center justify-center rounded-control active:bg-chip"
             accessibilityLabel="查看全部例行" testID="mobile-routines-all" onPress={() => { p.done(); m.showDetails("activity"); }}>
             <Text class="text-meta font-medium text-muted-foreground">查看全部例行</Text></Pressable></If>
@@ -1187,26 +1359,130 @@ const tabs: { key: PanelTab; label: string }[] = [{ key: "activity", label: "动
 function Detail() {
   const opened = m.selected()!;
   const bot = () => m.selected() ?? opened;
+  const tabDir = signal(1);
+  const selectTab = (next: PanelTab) => {
+    const prevIdx = tabs.findIndex(t => t.key === m.tab());
+    const nextIdx = tabs.findIndex(t => t.key === next);
+    if (nextIdx >= 0 && nextIdx !== prevIdx) tabDir.set(nextIdx > prevIdx ? 1 : -1);
+    m.setDetailTab(next);
+  };
   const readWork = (id: string) => {
     if (m.page() === "detail" && !m.previewEntry() && lifecycle() === "active") m.markWorkResultsSeen(bot(), new Set([id]));
   };
-  return <View class="absolute inset-0 bg-background">
-    <HeaderBar testID="mobile-detail-header"><Back/><View class="min-w-0 flex-1 flex-row items-center justify-center gap-2">
-      <Avatar bot={bot()} size={30}/><Text class="min-w-0 shrink line-clamp-1 text-nav font-semibold text-foreground">{bot().name}</Text></View><View class="w-11"/></HeaderBar>
-    <View class="shrink-0 pb-3 pt-1" style={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight() }}><View class="flex-row rounded-full bg-muted p-1">
-      <Each of={tabs} key={t => t.key}>{t => <Pressable accessibilityLabel={t().label} testID={`mobile-tab-${t().key}`} selected={t().key === m.tab()}
-        class={`h-10 flex-1 items-center justify-center rounded-full ${t().key === m.tab() ? "bg-card shadow-float" : ""}`} onPress={() => m.setDetailTab(t().key)}>
-        <Text class={`text-label ${t().key === m.tab() ? "font-semibold text-foreground" : "text-muted-foreground"}`}>{t().label}</Text></Pressable>}</Each></View></View>
+  const sourceRect = untracked(m.detailSourceRect);
+  const win = untracked(windowSize);
+  const fullTarget: ScreenRect = { x: 0, y: 0, width: win.width, height: win.height };
+  const sheetFlip = sourceRect ? computeFlip(sourceRect, fullTarget) : null;
+  const sheetTx = detailStageProgress.interpolate({ inputRange: [0, 1], outputRange: [sheetFlip ? sheetFlip.dx * 0.15 : 0, 0], extrapolate: "clamp" });
+  const sheetTy = detailStageProgress.interpolate({ inputRange: [0, 1], outputRange: [sheetFlip ? Math.max(-220, Math.min(220, sheetFlip.dy * 0.25)) : 80, 0], extrapolate: "clamp" });
+  const sheetScale = detailStageProgress.interpolate({ inputRange: [0, 1], outputRange: [0.82, 1], extrapolate: "clamp" });
+  const contentOpacity = detailStageProgress.interpolate({ inputRange: [0.45, 1], outputRange: [0, 1], extrapolate: "clamp" });
+
+  effect(() => {
+    const dur = reduceMotion() ? MOTION_MS.mobile.reduced : MOTION_MS.mobile.screen;
+    detailStageProgress.set(0);
+    const anim = Animated.timing(detailStageProgress, { toValue: 1, duration: dur, easing: CONTINUOUS_EASE });
+    void anim.start();
+    return () => { anim.stop(); };
+  });
+  cleanup(() => { detailStageProgress.set(0); m.detailSourceRect.set(null); });
+
+  const dismissDrag = PanResponder.create({
+    onMoveShouldSetPanResponder: (_, g) => !reduceMotion() && g.dy > 10 && Math.abs(g.dy) > Math.abs(g.dx) * 1.2,
+    onPanResponderMove: (_, g) => {
+      const next = Math.max(0, Math.min(1, 1 - Math.max(0, g.dy) / 340));
+      detailStageProgress.set(next);
+    },
+    onPanResponderRelease: (_, g) => {
+      if (g.dy > 96 || g.vy > 0.7) {
+        void detailStageProgress.timing(0, { duration: 240, easing: CONTINUOUS_EASE }).then(({ finished }) => {
+          if (finished && m.page() === "detail") m.back();
+        });
+      } else {
+        void detailStageProgress.spring(1, { stiffness: 320, damping: 30, velocity: -g.vy });
+      }
+    },
+    onPanResponderTerminate: () => {
+      void detailStageProgress.spring(1, { stiffness: 320, damping: 30 });
+    },
+  });
+
+  return <View class="absolute inset-0 overflow-hidden bg-background"
+    style={reduceMotion()
+      ? { opacity: detailStageProgress }
+      : { transform: [{ translateX: sheetTx }, { translateY: sheetTy }, { scale: sheetScale }] }}>
+    <View {...dismissDrag.panHandlers}>
+      <HeaderBar testID="mobile-detail-header"><Back/><View class="min-w-0 flex-1 flex-row items-center justify-center gap-2">
+        <Avatar bot={bot()} size={30}/><Text class="min-w-0 shrink line-clamp-1 text-nav font-semibold text-foreground">{bot().name}</Text></View><View class="w-11"/></HeaderBar>
+    </View>
+    <View class="shrink-0 pb-3 pt-1" style={[{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight() }, reduceMotion() ? undefined : { opacity: contentOpacity }]}>
+      <Tabs class="flex-row rounded-full bg-muted p-1" indicatorClass="inset-y-1 rounded-full bg-card shadow-float">
+        <Each of={tabs} key={t => t.key}>{t => <Tab accessibilityLabel={t().label} testID={`mobile-tab-${t().key}`} selected={t().key === m.tab()}
+          class="h-10 flex-1 items-center justify-center rounded-full" onPress={() => selectTab(t().key)}>
+          <Text class={`text-label ${t().key === m.tab() ? "font-semibold text-foreground" : "text-muted-foreground"}`}>{t().label}</Text></Tab>}</Each>
+      </Tabs>
+    </View>
     <Scroll class="flex-1" contentClass="gap-3" contentStyle={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight(), paddingBottom: safeBottom() + 24 }}>
-      <Notice/><If when={lifecycle() === "active"}><PeerPanel scope={JSON.stringify([m.session()?.credentials.hostId, bot().hostId, bot().id, bot().epoch])}
-        tab={m.tab()} online={m.connected() && m.canUseBot(bot())} reader={m.panelReader} registerBack={m.registerPanelBack}
-        workList={m.detailWorkList()} exitWorkList={() => m.setDetailTab("activity")} onWorkRead={bot().share ? readWork : undefined}
-        canInspectRoutine={m.canInspectRoutine(bot())}
-        openFile={(id, name) => m.showFile(name, { kind: "artifact", artifactId: id })}/></If>
+      <View style={reduceMotion() ? undefined : { opacity: contentOpacity }}>
+        <DirectionalPane keyValue={m.tab()} direction={tabDir()} distance={22} duration={MOTION_MS.mobile.tab} class="gap-3">
+          <Notice/><If when={lifecycle() === "active"}><PeerPanel scope={JSON.stringify([m.session()?.credentials.hostId, bot().hostId, bot().id, bot().epoch])}
+            tab={m.tab()} online={m.connected() && m.canUseBot(bot())} reader={m.panelReader} registerBack={m.registerPanelBack}
+            workList={m.detailWorkList()} exitWorkList={() => m.setDetailTab("activity")} onWorkRead={bot().share ? readWork : undefined}
+            canInspectRoutine={m.canInspectRoutine(bot())}
+            openFile={(id, name) => m.showFile(name, { kind: "artifact", artifactId: id })}/></If>
+        </DirectionalPane>
+      </View>
     </Scroll></View>;
 }
+function FilePreviewOverlay(p: { entry: NonNullable<ReturnType<typeof m.previewEntry>> }) {
+  const progress = new AnimatedValue(0);
+  const win = untracked(windowSize);
+  const target: ScreenRect = { x: 0, y: 0, width: win.width, height: win.height };
+  const flip = p.entry.sourceRect ? computeFlip(p.entry.sourceRect, target) : null;
+  const tx = progress.interpolate({ inputRange: [0, 1], outputRange: [flip ? flip.dx : 0, 0], extrapolate: "clamp" });
+  const ty = progress.interpolate({ inputRange: [0, 1], outputRange: [flip ? flip.dy : 40, 0], extrapolate: "clamp" });
+  const scale = progress.interpolate({ inputRange: [0, 1], outputRange: [flip ? Math.max(0.42, Math.min(0.88, flip.uniformScale)) : 0.94, 1], extrapolate: "clamp" });
+  const chromeOpacity = progress.interpolate({ inputRange: [0.45, 1], outputRange: [0, 1], extrapolate: "clamp" });
+  const dragDismiss = PanResponder.create({
+    onMoveShouldSetPanResponder: (_, g) => !reduceMotion() && g.dy > 12 && Math.abs(g.dy) > Math.abs(g.dx) * 1.2,
+    onPanResponderMove: (_, g) => {
+      const next = Math.max(0, Math.min(1, 1 - Math.max(0, g.dy) / 340));
+      progress.set(next);
+    },
+    onPanResponderRelease: (_, g) => {
+      if (g.dy > 96 || g.vy > 0.7) {
+        void progress.timing(0, { duration: 220, easing: CONTINUOUS_EASE }).then(({ finished }) => {
+          if (finished && m.previewEntry()) m.back();
+        });
+      } else {
+        void progress.spring(1, { stiffness: 320, damping: 30, velocity: -g.vy });
+      }
+    },
+    onPanResponderTerminate: () => {
+      void progress.spring(1, { stiffness: 320, damping: 30 });
+    },
+  });
+  effect(() => {
+    const dur = reduceMotion() ? MOTION_MS.mobile.reduced : MOTION_MS.mobile.sheet;
+    progress.set(0);
+    const anim = Animated.timing(progress, { toValue: 1, duration: dur, easing: CONTINUOUS_EASE });
+    void anim.start();
+    return () => { anim.stop(); };
+  });
+  return <View class="absolute inset-0 bg-background" testID="mobile-file-view" style={{ opacity: progress }}>
+    <View style={reduceMotion() ? undefined : { opacity: chromeOpacity }} {...dragDismiss.panHandlers}>
+      <HeaderBar><Back/><Text class="min-w-0 flex-1 px-3 text-center line-clamp-1 text-nav font-semibold text-foreground">{p.entry.name}</Text><View class="w-11"/></HeaderBar>
+    </View>
+    <View class="min-h-0 flex-1" style={reduceMotion() ? undefined : { transform: [{ translateX: tx }, { translateY: ty }, { scale }] }}>
+      <Scroll class="flex-1" contentStyle={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight(), paddingBottom: 24 + safeBottom() }}>
+        <FileViewer identity={JSON.stringify(p.entry.ref)} start={update => m.viewFile(p.entry.ref, update, p.entry.name)} markdownImageSource={m.markdownImageSourceForParent(p.entry.ref)} />
+      </Scroll>
+    </View>
+  </View>;
+}
 function App() {
-  const home = computed(() => m.page() === "home");
+  const home = computed(() => m.page() === "home" || m.page() === "chat" || m.page() === "detail");
+  const homeObscured = computed(() => m.page() === "chat" || m.page() === "detail");
   const conversation = computed(() => {
     const key = m.composer()?.key;
     return key && (m.page() === "chat" || m.page() === "detail") ? [key] : [];
@@ -1221,12 +1497,9 @@ function App() {
   return <View class="flex-1 bg-background" style={{ backgroundColor: token("background") }}>
     <View class="flex-1" style={{ pointerEvents: m.previewEntry() ? "none" : "auto" }}
       importantForAccessibility={m.previewEntry() ? "no-hide-descendants" : "auto"} accessibilityElementsHidden={!!m.previewEntry()}>
-    <If when={m.page() === "login"}><Login /></If><If when={home()}><Home /></If><If when={m.page() === "account"}><AccountPage /></If><If when={m.page() === "voice"}><VoicePage /></If>
+    <If when={m.page() === "login"}><Login /></If><If when={home()}><Home obscured={homeObscured()} /></If><If when={m.page() === "account"}><AccountPage /></If><If when={m.page() === "voice"}><VoicePage /></If>
     <If when={m.page() === "create"}><Create /></If><Each of={conversation()} key={key => key}>{() => <Chat />}</Each><If when={details()}><Detail /></If></View>
-    <If when={m.previewEntry()}>{entry => <View class="absolute inset-0 bg-background" testID="mobile-file-view">
-      <HeaderBar><Back/><Text class="min-w-0 flex-1 px-3 text-center line-clamp-1 text-nav font-semibold text-foreground">{entry().name}</Text><View class="w-11"/></HeaderBar>
-      <Scroll class="flex-1" contentStyle={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight(), paddingBottom: 24 + safeBottom() }}>
-        <FileViewer identity={JSON.stringify(entry().ref)} start={update => m.viewFile(entry().ref, update, entry().name)} markdownImageSource={m.markdownImageSourceForParent(entry().ref)} /></Scroll></View>}</If>
+    <If when={m.previewEntry()}>{entry => <FilePreviewOverlay entry={entry()} />}</If>
   </View>;
 }
 mount(App);

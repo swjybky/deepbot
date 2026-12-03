@@ -1,7 +1,7 @@
-import { computed, effect, Image, signal, Text, untracked, View } from "nsh";
+import { computed, effect, Image, signal, Text, untracked, View, type ViewRef } from "nsh";
 import type { ChatImage } from "../../../../../packages/agent/src/protocol";
 import { showFile } from "../../state/file-preview";
-import { Button, Pressable } from "../../components";
+import { Button, measureRect, Pressable } from "../../components";
 import { evictChatImage, getCachedChatImage, getPendingImagePreview, loadChatImage } from "../../state/chat-images";
 import { connected } from "../../state/runtime";
 
@@ -105,14 +105,15 @@ export function MessageImage(props: {
     showRetry();
   };
 
-  return <View class="h-48 w-full items-center justify-center overflow-hidden rounded-control bg-card">
+  let boxRef: ViewRef | undefined;
+  return <View ref={node => { boxRef = node; }} class="h-48 w-full items-center justify-center overflow-hidden rounded-control bg-card">
     {failed() ? <Button label="重试加载" variant="ghost" size="sm" disabled={!connected()} onPress={() => {
       forceDataFallback = false;
       evictChatImage(imageId());
       source.set("");
       attempt.set(attempt() + 1);
     }} /> : source() ? <Pressable class="h-full w-full" disabled={props.localOnly} accessibilityLabel={"预览已发送图片 " + props.image.name}
-      onPress={() => showFile(props.image.name, { kind: "chatImage", messageId: props.messageId, imageId: props.image.id })}><Image src={source()} class="h-full w-full object-contain"
+      onPress={() => { void measureRect(boxRef).then(rect => showFile(props.image.name, { kind: "chatImage", messageId: props.messageId, imageId: props.image.id }, rect)); }}><Image src={source()} class="h-full w-full object-contain"
       accessibilityLabel={props.image.name} testID={`chat-image-${props.messageId}`} onLoad={() => props.onSettled()} onError={handleImageError} /></Pressable>
       : <Text class="text-caption text-muted-foreground">{connected() ? "正在加载图片" : "等待连接后加载图片"}</Text>}
   </View>;

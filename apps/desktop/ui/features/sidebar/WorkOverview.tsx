@@ -1,6 +1,6 @@
 import { cleanup, computed, effect, keymap, Scroll, signal, Text, token, View, windowSize } from "nsh";
-import { Popover, Tooltip } from "nsh/base";
-import { BotAvatar, Icon, Pressable } from "../../components";
+import { Popover, Tooltip, type Placement } from "nsh/base";
+import { BotAvatar, Icon, MOTION_MS, popoverAnchorStyle, popoverEdgeStyle, Pressable, StaggerRow } from "../../components";
 import { useWorkOverview, type WorkOverviewRow } from "../../state/work-overview";
 import { modalCoversChat, openBot, type OverviewWorkList } from "../../state/ui";
 
@@ -54,6 +54,8 @@ function overviewListHeights({ availableHeight, runningRows, doneRows, showDone,
 
 export function WorkOverview() {
   const open = signal(false);
+  const openedByKey = signal(false);
+  const placement = signal<Placement>("bottom");
   const topInset = signal(fallbackTopInset);
   const overview = useWorkOverview();
   const running = () => overview().available ? String(overview().runningTotal) : "–";
@@ -71,7 +73,7 @@ export function WorkOverview() {
       open.set(false);
       return;
     }
-    cleanup(keymap.bind(shortcut, () => open.set(!open()), { when: "always" }));
+    cleanup(keymap.bind(shortcut, () => { openedByKey.set(true); open.set(!open()); }, { when: "always" }));
   });
   effect(() => {
     if (open()) cleanup(keymap.bind("escape", () => open.set(false), { when: "always" }));
@@ -84,9 +86,13 @@ export function WorkOverview() {
   const popover = (
     <Popover
       open={open()}
-      onOpenChange={({ open: next }) => open.set(next && !modalCoversChat())}
-      onPosition={({ placement, available }) => {
-        if (placement === "bottom" && available.height > 0) {
+      onOpenChange={({ open: next }) => {
+        if (next) openedByKey.set(false);
+        open.set(next && !modalCoversChat());
+      }}
+      onPosition={({ placement: side, available }) => {
+        placement.set(side);
+        if (side === "bottom" && available.height > 0) {
           const inset = windowSize().height - available.height;
           if (inset >= 0) topInset.set(inset);
         }
@@ -94,9 +100,10 @@ export function WorkOverview() {
       align="start"
       offset={8}
       margin={12}
-      popupClass="w-[296px] rounded-row border border-edge bg-popover p-2 shadow-popover transition-opacity duration-150 motion-reduce:transition-none"
-      popupStartingClass="opacity-0"
-      popupEndingClass="opacity-0"
+      popupClass="w-[296px] rounded-row border border-edge bg-popover p-2 shadow-popover"
+      popupStyle={popoverAnchorStyle(placement(), "start", openedByKey() ? MOTION_MS.desktop.popoverKey : MOTION_MS.desktop.popover)}
+      popupStartingStyle={popoverEdgeStyle(placement())}
+      popupEndingStyle={popoverEdgeStyle(placement())}
       trigger={
         <View testID="sidebar-work-overview" accessibilityLabel={label()} class="flex-row items-center gap-2">
           <CountCircle testID="work-overview-running-total" icon="activity" label={`进行中 ${running()} 件`}
@@ -168,30 +175,32 @@ function OverviewSection(props: {
       }>
         <Scroll testID={`work-overview-${props.kind}-scroll`} style={{ height: props.listHeight }}>
           <Each of={props.rows} key={bot => bot.id}>
-            {(bot) => (
-              <Pressable testID={`work-overview-${props.kind}-bot-${bot().id}`}
-                onPress={() => props.onSelect(bot().id, props.kind)}
-                class="h-11 flex-row items-center gap-2.5 rounded-control px-2 hover:bg-chip active:bg-nav-active">
-                <BotAvatar size={30} shape={bot().shape} color={bot().color} />
-                <View class="min-w-0 flex-1">
-                  <Text class="line-clamp-1 text-body text-popover-foreground">{bot().name}</Text>
-                  <If when={!!bot().hostLabel}>
-                    <Text class="line-clamp-1 text-caption text-muted-foreground">{bot().hostLabel}</Text>
-                  </If>
-                </View>
-                <View class="shrink-0 flex-row items-center">
-                  <View class="flex-row items-baseline gap-1">
-                    <Text class="text-heading font-semibold text-popover-foreground" style={tabular}>{String(bot().count)}</Text>
-                    <Text class="text-caption text-muted-foreground">件</Text>
+            {(bot, index) => (
+              <StaggerRow index={index()} baseDelay={75}>
+                <Pressable testID={`work-overview-${props.kind}-bot-${bot().id}`}
+                  onPress={() => props.onSelect(bot().id, props.kind)}
+                  class="h-11 flex-row items-center gap-2.5 rounded-control px-2 transition-colors duration-100 motion-reduce:transition-none hover:bg-chip active:bg-nav-active">
+                  <BotAvatar size={30} shape={bot().shape} color={bot().color} />
+                  <View class="min-w-0 flex-1">
+                    <Text class="line-clamp-1 text-body text-popover-foreground">{bot().name}</Text>
+                    <If when={!!bot().hostLabel}>
+                      <Text class="line-clamp-1 text-caption text-muted-foreground">{bot().hostLabel}</Text>
+                    </If>
                   </View>
-                  <If when={bot().unseen > 0}>
-                    <View testID={`work-overview-done-unseen-${bot().id}`} class="ml-2 h-5 flex-row items-center gap-0.5 rounded-full bg-chip px-[7px]">
-                      <Text style={tabular} class="text-caption font-medium text-foreground">{String(bot().unseen)}</Text>
-                      <Text class="text-caption text-muted-foreground">未看</Text>
+                  <View class="shrink-0 flex-row items-center">
+                    <View class="flex-row items-baseline gap-1">
+                      <Text class="text-heading font-semibold text-popover-foreground" style={tabular}>{String(bot().count)}</Text>
+                      <Text class="text-caption text-muted-foreground">件</Text>
                     </View>
-                  </If>
-                </View>
-              </Pressable>
+                    <If when={bot().unseen > 0}>
+                      <View testID={`work-overview-done-unseen-${bot().id}`} class="ml-2 h-5 flex-row items-center gap-0.5 rounded-full bg-chip px-[7px]">
+                        <Text style={tabular} class="text-caption font-medium text-foreground">{String(bot().unseen)}</Text>
+                        <Text class="text-caption text-muted-foreground">未看</Text>
+                      </View>
+                    </If>
+                  </View>
+                </Pressable>
+              </StaggerRow>
             )}
           </Each>
         </Scroll>
