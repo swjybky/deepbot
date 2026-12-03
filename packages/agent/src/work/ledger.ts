@@ -67,6 +67,42 @@ export const MessageArchivePageDoc = defineDocFamily<MessageArchivePage, null>({
   initial: () => ({ messages: [] }),
   checkpointWhen: () => true,
 });
+export type FrontStateSectionKey =
+  | "memories"
+  | "folders"
+  | "enabledSkills"
+  | "dispatchers"
+  | "toolConnectors"
+  | "rules"
+  | "teams"
+  | "collaborators"
+  | "recentEnded";
+
+export type FrontStateSlice = {
+  key: FrontStateSectionKey;
+  label: string;
+  /** Empty string when empty, so non-empty -> empty transitions emit an explicit clear delta. */
+  content: string;
+  hash: string;
+};
+
+export type FrontStateHashes = Partial<Record<FrontStateSectionKey, string>>;
+
+export type CliFrontSessionRecord = {
+  engine: "antigravity-cli";
+  sessionId: string;
+  model: string;
+  turnCount: number;
+  baseTokens?: number;
+  lastUsedTokens?: number;
+  estimatedChars?: number;
+  lastActiveAt?: number;
+  systemContractHash?: string;
+  stateHashes?: FrontStateHashes;
+  lastBoardEmpty?: boolean;
+  rotationPending?: boolean;
+};
+
 export type Ledger = {
   version: 2;
   seq: number;
@@ -94,7 +130,7 @@ export type Ledger = {
   /** Account-known remote/migrated member Bot IDs preserved across reboots. */
   knownRemoteBotIds?: string[];
   /** Persistent local CLI conversation bindings by threadId. */
-  cliSessions?: Record<string, { engine: "antigravity-cli"; sessionId: string; model: string; turnCount: number }>;
+  cliSessions?: Record<string, CliFrontSessionRecord>;
 };
 export const LedgerDoc = defineDoc<Ledger>({
   kind: "deepbot.ledger",

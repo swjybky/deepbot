@@ -9,7 +9,8 @@ import { MemoryStorage } from "@earendil-works/pi-durable";
 import type { AgentMessage } from "../src/protocol.ts";
 import { executeWorkSend } from "../src/bot/tools.ts";
 import { classifyAgyFailureKind, listAgyModels, parseAdvertisedAgyModels } from "../src/runtime/agy-cli.ts";
-import { AgyAcpSession, AgyModelBreaker, AgyRpcError } from "../src/runtime/agy-runtime.ts";
+import { AgyAcpSession, AgyModelBreaker, AgyRpcError, type AgyUsageUpdate } from "../src/runtime/agy-runtime.ts";
+import { BridgeMcpServer } from "../src/runtime/bridge-mcp.ts";
 import { DeepBotApp } from "../src/runtime/app.ts";
 import { createConfiguredModelRuntime } from "../src/runtime/model-config.ts";
 
@@ -90,7 +91,15 @@ async function openAgyTestApp(options: {
     app,
     modelSettings: configured.modelSettings,
     readMockState: () => JSON.parse(readFileSync(stateFile, "utf8")) as {
-      sessions: Record<string, { cwd: string; model: string; loads: number; prompts: number }>;
+      sessions: Record<string, {
+        cwd: string;
+        model: string;
+        loads: number;
+        resumes?: number;
+        prompts: number;
+        closed?: boolean;
+        systemPromptAppend?: string | null;
+      }>;
       calls: {
         pid?: number;
         sessionId: string;
@@ -99,12 +108,17 @@ async function openAgyTestApp(options: {
         agentsText: string;
         hasMcp: boolean;
         hasFrontContract?: boolean;
+        hasSystemPromptContract?: boolean;
+        systemPromptAppend?: string | null;
         hasRecentContext?: boolean;
         hasWorkerContract?: boolean;
+        promptLength?: number;
+        promptText?: string;
         promptSnippet: string;
       }[];
       spawns?: { mode: string; pid: number; at: number }[];
       setModelCalls?: { sessionId: string; modelId: string; at: number }[];
+      closedSessions?: string[];
       mock?: Record<string, unknown>;
     },
     patchMockState: (patch: Record<string, unknown>) => {
@@ -1640,5 +1654,257 @@ test("Phase 3: background worker dynamically syncs updated Bot model and host ca
     );
   } finally {
     await ctx.cleanup();
+  }
+});
+
+test("Front Context Phase 1: capability negotiation, systemPrompt.append, session/resume zero-replay + -32601 fallback, usage_update, and rotateSession", async () => {
+  // 1. Direct AgyAcpSession tests: capabilities, systemPrompt.append, usage_update, rotateSession + Bridge MCP, -32601 fallback
+  const ctx = await openAgyTestApp({
+    assignAntigravity: false,
+    extraEnv: { DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000" },
+  });
+  const bridgeMcp = new BridgeMcpServer();
+  try {
+    ctx.patchMockState({
+      modernCapabilities: true,
+      advertisedModels: [
+        { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+        { modelId: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
+      ],
+      currentModelId: "gemini-4-carbon-high",
+      usageSequence: [19500, 16200],
+    });
+    const env = {
+      ...process.env,
+      DEEPBOT_AGY_COMMAND: fixtureCli,
+      DEEPBOT_AGY_MOCK_STATE: ctx.stateFile,
+    };
+    const pingTags: string[] = [];
+    const bridge = await bridgeMcp.openSession({
+      tools: () => [
+        {
+          name: "probe_ping",
+          description: "Ping tool",
+          inputSchema: { type: "object", properties: { tag: { type: "string" } } },
+          execute: async (args) => {
+            const tag = typeof args.tag === "string" ? args.tag : "none";
+            pingTags.push(tag);
+            return { text: `PONG:${tag}` };
+          },
+        },
+      ],
+    });
+    const session = new AgyAcpSession(async () => true);
+
+    // 1a. Open modern session with _meta.antigravity.systemPrompt.append
+    const open1 = await session.ensureOpen({
+      env,
+      cwd: ctx.dataDir,
+      additionalDirectories: [],
+      mcpServer: bridge.mcpServer,
+      modelId: "gemini-4-carbon-high",
+      systemPromptAppend: "[DeepBot 对话层系统契约]\nCUSTOM_CONTRACT_V1",
+    });
+    assert.equal(open1.openMode, "created_fresh");
+    assert.equal(open1.generation, 1);
+    assert.equal(open1.systemPromptApplied, true);
+    assert.deepEqual(session.capabilities, {
+      supportsSystemPromptAppend: true,
+      supportsSessionResume: true,
+      supportsSessionClose: true,
+    });
+
+    const usages1: AgyUsageUpdate[] = [];
+    let reply1 = "";
+    await session.prompt([{ type: "text", text: "PING_MCP" }], {
+      onThought: () => {},
+      onToolUpdate: () => {},
+      onReplyChunk: chunk => { reply1 += chunk; },
+      onUsageUpdate: usage => { usages1.push(usage); },
+    });
+    assert.equal(reply1, `PONG:${open1.sessionId}`);
+    assert.deepEqual(usages1, [
+      { used: 0, size: 1048576 },
+      { used: 19500, size: 1048576 },
+    ]);
+
+    // 1b. rotateSession() on same live process: closes sid1, creates sid2 with systemPrompt.append, zero process respawn, Bridge MCP still works
+    const spawnsBeforeRotate = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    const rotated = await session.rotateSession({
+      cwd: ctx.dataDir,
+      additionalDirectories: [],
+      mcpServer: bridge.mcpServer,
+      modelId: "claude-sonnet-5-5-high",
+      systemPromptAppend: "[DeepBot 对话层系统契约]\nCUSTOM_CONTRACT_V2",
+    });
+    assert.equal(rotated.openMode, "created_fresh");
+    assert.equal(rotated.generation, open1.generation, "rotateSession keeps the same live process generation");
+    assert.notEqual(rotated.sessionId, open1.sessionId, "rotateSession allocates a fresh sessionId");
+    assert.equal(rotated.systemPromptApplied, true);
+    assert.equal(session.appliedModel, "claude-sonnet-5-5-high");
+
+    const stateAfterRotate = ctx.readMockState();
+    assert.equal(
+      (stateAfterRotate.spawns ?? []).filter(s => s.mode === "acp").length,
+      spawnsBeforeRotate,
+      "rotateSession spawns zero new ACP processes",
+    );
+    assert.ok(stateAfterRotate.closedSessions?.includes(open1.sessionId), "rotateSession closes previous session");
+    assert.equal(
+      stateAfterRotate.sessions[rotated.sessionId]?.systemPromptAppend,
+      "[DeepBot 对话层系统契约]\nCUSTOM_CONTRACT_V2",
+    );
+
+    const usages2: AgyUsageUpdate[] = [];
+    let reply2 = "";
+    await session.prompt([{ type: "text", text: "PING_MCP" }], {
+      onThought: () => {},
+      onToolUpdate: () => {},
+      onReplyChunk: chunk => { reply2 += chunk; },
+      onUsageUpdate: usage => { usages2.push(usage); },
+    });
+    assert.equal(reply2, `PONG:${rotated.sessionId}`, "Bridge MCP tool call succeeds on rotated session with same token");
+    assert.deepEqual(pingTags, [open1.sessionId, rotated.sessionId]);
+    assert.deepEqual(usages2.at(-1), { used: 16200, size: 1048576 });
+
+    // 1c. session/resume zero-replay recovery vs -32601 fallback to session/load
+    session.kill({ byHost: true });
+    const resumed = await session.ensureOpen({
+      env,
+      cwd: ctx.dataDir,
+      additionalDirectories: [],
+      mcpServer: bridge.mcpServer,
+      resumeSessionId: rotated.sessionId,
+      modelId: "claude-sonnet-5-5-high",
+    });
+    assert.equal(resumed.openMode, "resumed_persisted");
+    assert.equal(resumed.sessionId, rotated.sessionId);
+    const afterResume = ctx.readMockState();
+    assert.equal(afterResume.sessions[rotated.sessionId]?.resumes, 1, "used session/resume when supported");
+    assert.equal(afterResume.sessions[rotated.sessionId]?.loads, 0, "skipped session/load when session/resume succeeded");
+
+    // Simulate -32601 Method not found on session/resume -> transparently falls back to session/load
+    session.kill({ byHost: true });
+    ctx.patchMockState({ resumeNotSupported: true });
+    const fallbackLoaded = await session.ensureOpen({
+      env,
+      cwd: ctx.dataDir,
+      additionalDirectories: [],
+      mcpServer: bridge.mcpServer,
+      resumeSessionId: rotated.sessionId,
+      modelId: "claude-sonnet-5-5-high",
+    });
+    assert.equal(fallbackLoaded.openMode, "resumed_persisted");
+    assert.equal(fallbackLoaded.sessionId, rotated.sessionId);
+    assert.equal(ctx.readMockState().sessions[rotated.sessionId]?.loads, 1, "fell back to session/load on -32601");
+
+    // 1d. rotateSession failure atomically destroys the process
+    ctx.patchMockState({ failNextSessionNewOnce: "simulated rotate failure" });
+    await assert.rejects(
+      () =>
+        session.rotateSession({
+          cwd: ctx.dataDir,
+          additionalDirectories: [],
+          mcpServer: bridge.mcpServer,
+          modelId: "claude-sonnet-5-5-high",
+        }),
+      /simulated rotate failure/,
+    );
+    assert.equal(session.health, "closed");
+    assert.equal(session.isAlive(), false);
+    bridge.revoke();
+  } finally {
+    await bridgeMcp.close();
+    await ctx.cleanup();
+  }
+
+  // 2. End-to-end DeepBotApp foreground + warmFront + usage_update persistence + session/resume
+  const appCtx = await openAgyTestApp({
+    assignAntigravity: false,
+    extraEnv: { DEEPBOT_AGY_WARM_DEBOUNCE_MS: "40" },
+  });
+  try {
+    appCtx.patchMockState({
+      modernCapabilities: true,
+      usageSequence: [21000, 23400, 25100],
+    });
+    await appCtx.app.command({
+      type: "bot.upsert",
+      requestId: "p1-modern-assign",
+      bot: { id: "xiaocai", name: "小菜", agentConfig: { agentId: "antigravity", model: "gemini-4-carbon-high" } },
+    });
+    // Wait for warmFront to pre-open session with systemPrompt.append
+    await eventually(
+      async () => Boolean((await appCtx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId),
+      "warmFront pre-creates modern session",
+    );
+    const warmedSessionId = (await appCtx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId!;
+    assert.ok(
+      appCtx.readMockState().sessions[warmedSessionId]?.systemPromptAppend?.includes("[DeepBot 对话层系统契约]"),
+      "warmFront injects frontSystemContract via _meta.antigravity.systemPrompt.append",
+    );
+
+    // Turn 1 on warmed reused_live session: user prompt omits frontSystemContract; usage_update records baseTokens & lastUsedTokens
+    await appCtx.app.command({
+      type: "message.send",
+      requestId: "p1-modern-t1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第一句现代协议对话",
+    });
+    await eventually(
+      async () => (await appCtx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 1,
+      "turn 1 completes on warmed modern session",
+    );
+    const rec1 = (await appCtx.app.ledger()).cliSessions?.["dm:xiaocai"]!;
+    assert.equal(rec1.sessionId, warmedSessionId);
+    assert.equal(rec1.baseTokens, 21000, "turn 1 records positive usage_update as baseTokens (filtering used=0)");
+    assert.equal(rec1.lastUsedTokens, 21000);
+    assert.ok((rec1.estimatedChars ?? 0) > 0);
+    assert.ok(typeof rec1.lastActiveAt === "number" && rec1.lastActiveAt > 0);
+    assert.ok(rec1.systemContractHash);
+    const call1 = appCtx.readMockState().calls[0]!;
+    assert.equal(call1.hasSystemPromptContract, true, "contract delivered via systemPrompt.append");
+    assert.equal(call1.hasFrontContract, false, "user prompt does NOT duplicate system contract when supported");
+
+    // Turn 2 updates lastUsedTokens while keeping baseTokens fixed
+    await appCtx.app.command({
+      type: "message.send",
+      requestId: "p1-modern-t2",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第二句现代协议对话",
+    });
+    await eventually(
+      async () => (await appCtx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 2,
+      "turn 2 completes",
+    );
+    const rec2 = (await appCtx.app.ledger()).cliSessions?.["dm:xiaocai"]!;
+    assert.equal(rec2.baseTokens, 21000, "baseTokens stays anchored to turn 1 baseline");
+    assert.equal(rec2.lastUsedTokens, 23400, "lastUsedTokens reflects latest usage_update");
+
+    // Drop live process -> Turn 3 resumes via session/resume (0 loads, 1 resume) without re-injecting contract
+    appCtx.app.agyRuntime.dropBot("dm:xiaocai");
+    await appCtx.app.command({
+      type: "message.send",
+      requestId: "p1-modern-t3",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "重建后零回放恢复",
+    });
+    await eventually(
+      async () => (await appCtx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 3,
+      "turn 3 resumes via session/resume",
+    );
+    const rec3 = (await appCtx.app.ledger()).cliSessions?.["dm:xiaocai"]!;
+    assert.equal(rec3.sessionId, warmedSessionId);
+    assert.equal(rec3.baseTokens, 21000);
+    assert.equal(rec3.lastUsedTokens, 25100);
+    const mockAfter3 = appCtx.readMockState();
+    assert.equal(mockAfter3.sessions[warmedSessionId]?.resumes, 1, "foreground resumed via session/resume");
+    assert.equal(mockAfter3.sessions[warmedSessionId]?.loads, 0, "foreground skipped session/load");
+    assert.equal(mockAfter3.calls[2]?.hasFrontContract, false);
+  } finally {
+    await appCtx.cleanup();
   }
 });

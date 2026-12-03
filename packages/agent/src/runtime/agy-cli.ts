@@ -91,7 +91,7 @@ export function classifyAgyFailureKind(input: {
     return "auth_error";
   }
   if (
-    input.method === "session/load" &&
+    (input.method === "session/load" || input.method === "session/resume") &&
     (input.code === -32002 || /session not found|conversation\b.*\bnot found|unknown session/i.test(msg))
   ) {
     return "session_not_found";

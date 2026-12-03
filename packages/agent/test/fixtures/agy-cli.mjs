@@ -10,13 +10,14 @@ const stateFile = process.env.DEEPBOT_AGY_MOCK_STATE ?? "";
 
 function loadState() {
   if (!stateFile || !existsSync(stateFile)) {
-    return { sessions: {}, calls: [], spawns: [], setModelCalls: [] };
+    return { sessions: {}, calls: [], spawns: [], setModelCalls: [], closedSessions: [] };
   }
   const parsed = JSON.parse(readFileSync(stateFile, "utf8"));
   parsed.sessions ??= {};
   parsed.calls ??= [];
   parsed.spawns ??= [];
   parsed.setModelCalls ??= [];
+  parsed.closedSessions ??= [];
   return parsed;
 }
 
@@ -167,9 +168,22 @@ async function handleLine(line) {
       send({ id: msg.id, error: { code: -32001, message: "Authentication required: please login first" } });
       return;
     }
+    const caps = state.mock?.modernCapabilities
+      ? {
+          loadSession: true,
+          promptCapabilities: { image: true },
+          sessionCapabilities: { resume: {}, close: {}, load: {} },
+          _meta: { antigravity: { systemPrompt: { append: true } } },
+          ...(state.mock?.capabilities && typeof state.mock.capabilities === "object" ? state.mock.capabilities : {}),
+        }
+      : {
+          loadSession: true,
+          promptCapabilities: { image: true },
+          ...(state.mock?.capabilities && typeof state.mock.capabilities === "object" ? state.mock.capabilities : {}),
+        };
     answer(msg.id, {
       protocolVersion: 1,
-      agentCapabilities: { loadSession: true, promptCapabilities: { image: true } },
+      agentCapabilities: caps,
     });
     return;
   }
@@ -179,6 +193,19 @@ async function handleLine(line) {
     const delayMs = Number(state.mock?.sessionNewDelayMs ?? 0);
     if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
     const freshState = loadState();
+    if (freshState.mock?.failNextSessionNewOnce) {
+      const rule = freshState.mock.failNextSessionNewOnce;
+      freshState.mock.failNextSessionNewOnce = false;
+      saveState(freshState);
+      send({
+        id: msg.id,
+        error: {
+          code: typeof rule === "object" && rule?.code ? rule.code : -32000,
+          message: typeof rule === "string" ? rule : rule?.message ?? "session/new failed",
+        },
+      });
+      return;
+    }
     const sessionId = `agy-sess-${Object.keys(freshState.sessions).length + 1}`;
     const advertised = freshState.mock?.advertisedModels;
     const currentModelId = freshState.mock?.currentModelId ?? advertised?.[0]?.modelId;
@@ -186,9 +213,12 @@ async function handleLine(line) {
       cwd: msg.params.cwd,
       mcpServers: msg.params.mcpServers ?? [],
       additionalDirectories: msg.params.additionalDirectories ?? [],
+      systemPromptAppend: msg.params?._meta?.antigravity?.systemPrompt?.append ?? null,
       model: currentModelId ?? "default",
       loads: 0,
+      resumes: 0,
       prompts: 0,
+      closed: false,
     };
     saveState(freshState);
     answer(msg.id, {
@@ -208,6 +238,67 @@ async function handleLine(line) {
                 options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
               },
             ],
+          }
+        : {}),
+    });
+    return;
+  }
+
+  if (msg.method === "session/close") {
+    const state = loadState();
+    const sid = msg.params?.sessionId;
+    if (sid) {
+      state.closedSessions.push(sid);
+      if (state.sessions[sid]) state.sessions[sid].closed = true;
+      saveState(state);
+    }
+    answer(msg.id, {});
+    return;
+  }
+
+  if (msg.method === "session/resume") {
+    const state = loadState();
+    if (state.mock?.resumeNotSupported) {
+      send({ id: msg.id, error: { code: -32601, message: "Method not found: session/resume" } });
+      return;
+    }
+    if (state.mock?.failResumeOnce) {
+      const rule = state.mock.failResumeOnce;
+      state.mock.failResumeOnce = false;
+      saveState(state);
+      send({
+        id: msg.id,
+        error: {
+          code: typeof rule === "object" && rule?.code ? rule.code : -32002,
+          message:
+            typeof rule === "string"
+              ? rule
+              : typeof rule === "object" && rule?.message
+                ? rule.message
+                : `Session not found: ${msg.params.sessionId}`,
+        },
+      });
+      return;
+    }
+    const sess = state.sessions[msg.params.sessionId];
+    if (!sess) {
+      send({ id: msg.id, error: { code: -32002, message: `Session not found: ${msg.params.sessionId}` } });
+      return;
+    }
+    sess.resumes = (sess.resumes ?? 0) + 1;
+    sess.mcpServers = msg.params.mcpServers ?? sess.mcpServers;
+    sess.additionalDirectories = msg.params.additionalDirectories ?? sess.additionalDirectories;
+    const advertised = state.mock?.advertisedModels;
+    const currentModelId = state.mock?.currentModelId ?? advertised?.[0]?.modelId;
+    saveState(state);
+    answer(msg.id, {
+      sessionId: msg.params.sessionId,
+      ...(advertised
+        ? {
+            models: {
+              availableModels: advertised,
+              ...(currentModelId ? { currentModelId } : {}),
+            },
           }
         : {}),
     });
@@ -343,8 +434,12 @@ async function handleLine(line) {
         agentsText,
         hasMcp: Boolean(mcp),
         hasFrontContract: promptText.includes("[DeepBot 对话层系统契约]"),
+        hasSystemPromptContract: Boolean(sess.systemPromptAppend?.includes("[DeepBot 对话层系统契约]")),
+        systemPromptAppend: sess.systemPromptAppend ?? null,
         hasRecentContext: promptText.includes("近期对话背景"),
         hasWorkerContract: promptText.includes("[DeepBot 后台分身 self 系统契约]"),
+        promptLength: promptText.length,
+        promptText,
         promptSnippet: promptText.slice(0, 500),
       });
       saveState(state);
@@ -388,12 +483,49 @@ async function handleLine(line) {
       });
     }
 
+    const emitUsage = () => {
+      const latestState = loadState();
+      const seq = latestState.mock?.usageSequence;
+      if (Array.isArray(seq) && seq.length > 0) {
+        const nextUsed = seq.shift();
+        saveState(latestState);
+        // Mirror real agy 1.5.22: emit an initial used=0 frame before reporting positive token usage.
+        send({
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "usage_update", used: 0, size: 1048576 } },
+        });
+        if (typeof nextUsed === "number") {
+          send({
+            method: "session/update",
+            params: { sessionId, update: { sessionUpdate: "usage_update", used: nextUsed, size: 1048576 } },
+          });
+        }
+      }
+    };
+
     if (promptText.includes("Reply with OK only.")) {
+      emitUsage();
       send({
         method: "session/update",
         params: {
           sessionId,
           update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } },
+        },
+      });
+      answer(msg.id, { stopReason: "end_turn" });
+      return;
+    }
+
+    if (promptText.includes("PING_MCP") && mcp) {
+      await postMcp(mcp, "initialize", {});
+      await postMcp(mcp, "tools/list", {});
+      const pingRes = await postMcp(mcp, "tools/call", { name: "probe_ping", arguments: { tag: sessionId } });
+      emitUsage();
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: pingRes?.content?.[0]?.text ?? "NO_PING" } },
         },
       });
       answer(msg.id, { stopReason: "end_turn" });
@@ -601,6 +733,7 @@ async function handleLine(line) {
         answer(msg.id, { stopReason: "end_turn" });
         return;
       }
+      emitUsage();
       emitText(`反重力前台回复[${sess?.model ?? "default"}|人设:${agentsText || "空"}]`);
       answer(msg.id, { stopReason: "end_turn" });
       return;

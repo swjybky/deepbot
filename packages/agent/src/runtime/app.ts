@@ -6804,7 +6804,19 @@ export class DeepBotApp {
           .join("\n");
         return {
           ...(saved?.engine === "antigravity-cli"
-            ? { sessionId: saved.sessionId, model: saved.model, turnCount: saved.turnCount }
+            ? {
+                sessionId: saved.sessionId,
+                model: saved.model,
+                turnCount: saved.turnCount,
+                ...(saved.baseTokens !== undefined ? { baseTokens: saved.baseTokens } : {}),
+                ...(saved.lastUsedTokens !== undefined ? { lastUsedTokens: saved.lastUsedTokens } : {}),
+                ...(saved.estimatedChars !== undefined ? { estimatedChars: saved.estimatedChars } : {}),
+                ...(saved.lastActiveAt !== undefined ? { lastActiveAt: saved.lastActiveAt } : {}),
+                ...(saved.systemContractHash !== undefined ? { systemContractHash: saved.systemContractHash } : {}),
+                ...(saved.stateHashes !== undefined ? { stateHashes: copy(saved.stateHashes) } : {}),
+                ...(saved.lastBoardEmpty !== undefined ? { lastBoardEmpty: saved.lastBoardEmpty } : {}),
+                ...(saved.rotationPending !== undefined ? { rotationPending: saved.rotationPending } : {}),
+              }
             : {}),
           ...(recent ? { recentContext: recent } : {}),
         };
@@ -6812,21 +6824,25 @@ export class DeepBotApp {
       saveFrontSessionState: async (threadId, state) => {
         await this.mutateState((l) => {
           l.cliSessions ??= {};
-          const prev = l.cliSessions[threadId];
-          if (
-            prev?.engine === "antigravity-cli" &&
-            prev.sessionId === state.sessionId &&
-            prev.model === state.model &&
-            prev.turnCount === state.turnCount
-          ) {
-            return;
-          }
-          l.cliSessions[threadId] = {
-            engine: "antigravity-cli",
+          const next = {
+            engine: "antigravity-cli" as const,
             sessionId: state.sessionId,
             model: state.model,
             turnCount: state.turnCount,
+            ...(state.baseTokens !== undefined ? { baseTokens: state.baseTokens } : {}),
+            ...(state.lastUsedTokens !== undefined ? { lastUsedTokens: state.lastUsedTokens } : {}),
+            ...(state.estimatedChars !== undefined ? { estimatedChars: state.estimatedChars } : {}),
+            ...(state.lastActiveAt !== undefined ? { lastActiveAt: state.lastActiveAt } : {}),
+            ...(state.systemContractHash !== undefined ? { systemContractHash: state.systemContractHash } : {}),
+            ...(state.stateHashes !== undefined ? { stateHashes: copy(state.stateHashes) } : {}),
+            ...(state.lastBoardEmpty !== undefined ? { lastBoardEmpty: state.lastBoardEmpty } : {}),
+            ...(state.rotationPending !== undefined ? { rotationPending: state.rotationPending } : {}),
           };
+          const prev = l.cliSessions[threadId];
+          if (prev && JSON.stringify(prev) === JSON.stringify(next)) {
+            return;
+          }
+          l.cliSessions[threadId] = next;
         });
       },
       clearFrontSessionState: async (threadId) => {

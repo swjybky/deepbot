@@ -30,15 +30,27 @@ import {
 } from "./agy-cli.ts";
 import type { BridgeCallRecord, BridgeMcpServer, BridgeToolDefinition } from "./bridge-mcp.ts";
 import { isDispatchTool, isSilentControlTool } from "./chat-tools.ts";
+import { fingerprint } from "./fingerprint.ts";
+import type { CliFrontSessionRecord, FrontStateHashes } from "../work/ledger.ts";
 
 export { AgyRpcError, type AgyFailureKind };
 
 export type AgyOpenMode = "reused_live" | "resumed_persisted" | "created_fresh";
 export type AgySessionHealth = "idle_unspawned" | "opening" | "healthy" | "poisoned" | "closed";
+export type AgyProtocolCapabilities = {
+  supportsSystemPromptAppend: boolean;
+  supportsSessionResume: boolean;
+  supportsSessionClose: boolean;
+};
+export type AgyUsageUpdate = {
+  used: number;
+  size?: number;
+};
 export type AgyOpenResult = {
   sessionId: string;
   openMode: AgyOpenMode;
   generation: number;
+  systemPromptApplied: boolean;
   advertisedModels?: readonly string[];
   currentModel?: string;
 };
@@ -351,10 +363,18 @@ export interface AgyRuntimeHost {
     model?: string;
     turnCount?: number;
     recentContext?: string;
+    baseTokens?: number;
+    lastUsedTokens?: number;
+    estimatedChars?: number;
+    lastActiveAt?: number;
+    systemContractHash?: string;
+    stateHashes?: FrontStateHashes;
+    lastBoardEmpty?: boolean;
+    rotationPending?: boolean;
   }>;
   saveFrontSessionState(
     threadId: string,
-    state: { sessionId: string; model: string; turnCount: number },
+    state: Omit<CliFrontSessionRecord, "engine">,
   ): Promise<void>;
   clearFrontSessionState?: (threadId: string) => Promise<void>;
   resolveBotAntigravityModel?: (botId: string) => Promise<string | undefined>;
@@ -476,10 +496,37 @@ type PermissionChecker = (info: {
   locations: unknown;
 }) => Promise<boolean>;
 
+const DEFAULT_PROTOCOL_CAPABILITIES: AgyProtocolCapabilities = {
+  supportsSystemPromptAppend: false,
+  supportsSessionResume: false,
+  supportsSessionClose: false,
+};
+
+function parseAgyProtocolCapabilities(result: unknown): AgyProtocolCapabilities {
+  if (!isRecord(result) || !isRecord(result.agentCapabilities)) {
+    return { ...DEFAULT_PROTOCOL_CAPABILITIES };
+  }
+  const caps = result.agentCapabilities;
+  const sessionCaps = isRecord(caps.sessionCapabilities)
+    ? caps.sessionCapabilities
+    : isRecord(caps.session_capabilities)
+      ? caps.session_capabilities
+      : undefined;
+  const meta = isRecord(caps._meta) ? caps._meta : undefined;
+  const agyMeta = meta && isRecord(meta.antigravity) ? meta.antigravity : undefined;
+  const sysPromptMeta = agyMeta && isRecord(agyMeta.systemPrompt) ? agyMeta.systemPrompt : undefined;
+  return {
+    supportsSystemPromptAppend: sysPromptMeta?.append === true,
+    supportsSessionResume: Boolean(sessionCaps && isRecord(sessionCaps.resume)),
+    supportsSessionClose: Boolean(sessionCaps && isRecord(sessionCaps.close)),
+  };
+}
+
 type ActivePromptCallbacks = {
   onThought: () => void;
   onToolUpdate: (step: { id: string; name: string; state: ChatToolStep["state"]; rawArgs?: unknown }) => void;
   onReplyChunk: (chunk: string) => void;
+  onUsageUpdate?: (usage: AgyUsageUpdate) => void;
 };
 
 export class AgyAcpSession {
@@ -502,6 +549,8 @@ export class AgyAcpSession {
   private _spawnedAt = 0;
   private _closedByHost = false;
   private _catalogSuspect = false;
+  private _capabilities: AgyProtocolCapabilities = { ...DEFAULT_PROTOCOL_CAPABILITIES };
+  private _systemPromptApplied = false;
   private stderrTail = "";
   private advertisedModels: readonly string[] | undefined;
   private serverDefaultModelId: string | undefined;
@@ -534,6 +583,14 @@ export class AgyAcpSession {
     return this._catalogSuspect;
   }
 
+  get capabilities(): Readonly<AgyProtocolCapabilities> {
+    return this._capabilities;
+  }
+
+  get systemPromptApplied(): boolean {
+    return this._systemPromptApplied;
+  }
+
   processAgeMs(now = Date.now()): number {
     return this._spawnedAt > 0 ? Math.max(0, now - this._spawnedAt) : 0;
   }
@@ -563,6 +620,7 @@ export class AgyAcpSession {
       headers: { name: string; value: string }[];
     };
     resumeSessionId?: string;
+    systemPromptAppend?: string;
     modelId: string;
     onAdvertisedModels?: (models: readonly string[]) => void;
     onResumeFallback?: () => void;
@@ -614,29 +672,33 @@ export class AgyAcpSession {
       if (options.resumeSessionId) {
         this.loading = true;
         try {
-          const loaded = await this.request(
-            "session/load",
-            {
-              sessionId: options.resumeSessionId,
-              cwd: resolve(options.cwd),
-              mcpServers: [options.mcpServer],
-              additionalDirectories: options.additionalDirectories,
-            },
-            30_000,
-            targetModel,
-          );
+          const resumeParams = {
+            sessionId: options.resumeSessionId,
+            cwd: resolve(options.cwd),
+            mcpServers: [options.mcpServer],
+            additionalDirectories: options.additionalDirectories,
+          };
+          let loaded: unknown;
+          if (this._capabilities.supportsSessionResume) {
+            try {
+              loaded = await this.request("session/resume", resumeParams, 30_000, targetModel);
+            } catch (resumeErr) {
+              if (this.isFatalOpenError(resumeErr)) throw resumeErr;
+              if (resumeErr instanceof AgyRpcError && resumeErr.code === -32601) {
+                loaded = await this.request("session/load", resumeParams, 30_000, targetModel);
+              } else {
+                throw resumeErr;
+              }
+            }
+          } else {
+            loaded = await this.request("session/load", resumeParams, 30_000, targetModel);
+          }
           advertised = parseAdvertisedAgyModels(loaded);
           this.sessionId = options.resumeSessionId;
           openMode = "resumed_persisted";
         } catch (err) {
           this.sessionId = undefined;
-          if (
-            !this.isAlive() ||
-            (err instanceof AgyRpcError &&
-              (err.failureKind === "cancelled_by_host" ||
-                err.failureKind === "auth_error" ||
-                err.failureKind === "process_crashed"))
-          ) {
+          if (this.isFatalOpenError(err)) {
             throw err;
           }
           options.onResumeFallback?.();
@@ -646,12 +708,14 @@ export class AgyAcpSession {
       }
 
       if (!this.sessionId) {
+        const sysMeta = this.buildSystemPromptMeta(options.systemPromptAppend);
         const created = await this.request(
           "session/new",
           {
             cwd: resolve(options.cwd),
             mcpServers: [options.mcpServer],
             additionalDirectories: options.additionalDirectories,
+            ...sysMeta,
           },
           30_000,
           targetModel,
@@ -665,21 +729,11 @@ export class AgyAcpSession {
         }
         advertised = parseAdvertisedAgyModels(created);
         this.sessionId = created.sessionId;
+        this._systemPromptApplied = Boolean(sysMeta._meta);
         openMode = "created_fresh";
       }
 
-      if (advertised.models !== undefined) {
-        this.advertisedModels = advertised.models;
-        if (advertised.models.length === 0) {
-          this._catalogSuspect = true;
-        } else {
-          options.onAdvertisedModels?.(advertised.models);
-        }
-      }
-      if (advertised.currentModel) {
-        this.serverDefaultModelId = advertised.currentModel;
-      }
-
+      this.applyAdvertisedModels(advertised, options.onAdvertisedModels);
       this.assertModelAdvertised(targetModel, true);
 
       if (targetModel !== "default") {
@@ -700,6 +754,119 @@ export class AgyAcpSession {
       // Any opening step failure atomically tears down the half-initialized child process.
       this.kill({ byHost: this._closedByHost });
       throw error;
+    }
+  }
+
+  /**
+   * Rotates to a clean new session on the SAME warm `agy acp` process (~8–10 ms, zero process respawn).
+   * Atomically destroys the process on any RPC error so callers can fall back to standard self-healing.
+   */
+  async rotateSession(options: {
+    cwd: string;
+    additionalDirectories: string[];
+    mcpServer: {
+      type: "http";
+      name: string;
+      url: string;
+      headers: { name: string; value: string }[];
+    };
+    modelId: string;
+    systemPromptAppend?: string;
+    onAdvertisedModels?: (models: readonly string[]) => void;
+  }): Promise<AgyOpenResult> {
+    const targetModel = options.modelId.trim() || "default";
+    if (!this.isHealthy() || !this.sessionId) {
+      throw this.makeRpcError({
+        message: "反重力会话未就绪，无法热轮换",
+        method: "session/new",
+        modelId: targetModel,
+        processCrashed: true,
+      });
+    }
+
+    const prevSessionId = this.sessionId;
+    try {
+      if (this._capabilities.supportsSessionClose && prevSessionId) {
+        await this.request("session/close", { sessionId: prevSessionId }, 5_000, targetModel).catch(() => {});
+      }
+      const sysMeta = this.buildSystemPromptMeta(options.systemPromptAppend);
+      const created = await this.request(
+        "session/new",
+        {
+          cwd: resolve(options.cwd),
+          mcpServers: [options.mcpServer],
+          additionalDirectories: options.additionalDirectories,
+          ...sysMeta,
+        },
+        30_000,
+        targetModel,
+      );
+      if (!isRecord(created) || !string(created.sessionId)) {
+        throw this.makeRpcError({
+          message: "反重力 ACP 热轮换未返回有效的 sessionId",
+          method: "session/new",
+          modelId: targetModel,
+        });
+      }
+      const advertised = parseAdvertisedAgyModels(created);
+      this.sessionId = created.sessionId;
+      this._systemPromptApplied = Boolean(sysMeta._meta);
+      this.applyAdvertisedModels(advertised, options.onAdvertisedModels);
+      this.assertModelAdvertised(targetModel, false);
+
+      if (targetModel !== "default") {
+        await this.request(
+          "session/set_model",
+          { sessionId: this.sessionId, modelId: targetModel },
+          20_000,
+          targetModel,
+        );
+        this.appliedModel = targetModel;
+      } else {
+        this.appliedModel = "";
+      }
+
+      this._health = "healthy";
+      return this.buildOpenResult("created_fresh");
+    } catch (error) {
+      this.kill({ byHost: this._closedByHost });
+      throw error;
+    }
+  }
+
+  private isFatalOpenError(err: unknown): boolean {
+    return (
+      !this.isAlive() ||
+      (err instanceof AgyRpcError &&
+        (err.failureKind === "cancelled_by_host" ||
+          err.failureKind === "auth_error" ||
+          err.failureKind === "process_crashed"))
+    );
+  }
+
+  private buildSystemPromptMeta(
+    append?: string,
+  ): { _meta?: { antigravity: { systemPrompt: { append: string } } } } {
+    if (!this._capabilities.supportsSystemPromptAppend || !append || !append.trim()) {
+      return {};
+    }
+    return { _meta: { antigravity: { systemPrompt: { append } } } };
+  }
+
+  private applyAdvertisedModels(
+    advertised: AgyAdvertisedModels,
+    onAdvertisedModels?: (models: readonly string[]) => void,
+  ): void {
+    if (advertised.models !== undefined) {
+      this.advertisedModels = advertised.models;
+      if (advertised.models.length === 0) {
+        this._catalogSuspect = true;
+      } else {
+        onAdvertisedModels?.(advertised.models);
+      }
+    }
+    if (advertised.currentModel) {
+      this.serverDefaultModelId = advertised.currentModel;
     }
   }
 
@@ -751,6 +918,7 @@ export class AgyAcpSession {
       sessionId: this.sessionId!,
       openMode,
       generation: this._generation,
+      systemPromptApplied: this._systemPromptApplied,
       ...(this.advertisedModels ? { advertisedModels: this.advertisedModels } : {}),
       ...(this.serverDefaultModelId ? { currentModel: this.serverDefaultModelId } : {}),
     };
@@ -803,6 +971,8 @@ export class AgyAcpSession {
     this.advertisedModels = undefined;
     this.serverDefaultModelId = undefined;
     this._catalogSuspect = false;
+    this._capabilities = { ...DEFAULT_PROTOCOL_CAPABILITIES };
+    this._systemPromptApplied = false;
     const proc = this.child;
     this.child = undefined;
     for (const waiter of this.pending.values()) {
@@ -839,6 +1009,8 @@ export class AgyAcpSession {
     this.advertisedModels = undefined;
     this.serverDefaultModelId = undefined;
     this._catalogSuspect = false;
+    this._capabilities = { ...DEFAULT_PROTOCOL_CAPABILITIES };
+    this._systemPromptApplied = false;
     this.stderrTail = "";
     const outDec = new StringDecoder("utf8");
     const errDec = new StringDecoder("utf8");
@@ -890,7 +1062,8 @@ export class AgyAcpSession {
     child.once("error", err => onExit(err));
     child.once("close", () => onExit());
 
-    await this.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 25_000, modelId);
+    const initResult = await this.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 25_000, modelId);
+    this._capabilities = parseAgyProtocolCapabilities(initResult);
   }
 
   private sendRaw(payload: Record<string, unknown>): void {
@@ -983,6 +1156,13 @@ export class AgyAcpSession {
         if (isRecord(modelOpt) && isArray(modelOpt.options) && modelOpt.options.length === 0) {
           this._catalogSuspect = true;
         }
+        return;
+      }
+      if (kind === "usage_update" && number(update.used)) {
+        this.activeCallbacks?.onUsageUpdate?.({
+          used: update.used,
+          ...(number(update.size) ? { size: update.size } : {}),
+        });
         return;
       }
       if (kind === "agent_thought_chunk") {
@@ -1316,6 +1496,8 @@ export class AgyRuntime {
     sessionId?: string;
     appliedModel: string;
     spawnedAt: number;
+    capabilities: Readonly<AgyProtocolCapabilities>;
+    systemPromptApplied: boolean;
   } | undefined {
     const slot = this.frontSlots.get(threadId);
     if (!slot) return undefined;
@@ -1325,6 +1507,8 @@ export class AgyRuntime {
       ...(slot.acp.sessionId ? { sessionId: slot.acp.sessionId } : {}),
       appliedModel: slot.acp.appliedModel,
       spawnedAt: slot.acp.spawnedAt,
+      capabilities: { ...slot.acp.capabilities },
+      systemPromptApplied: slot.acp.systemPromptApplied,
     };
   }
 
@@ -1381,12 +1565,15 @@ export class AgyRuntime {
         try {
           const persisted = await this.host.getFrontSessionState(input.threadId);
           const canResume = persisted.model === input.modelId ? persisted.sessionId : undefined;
+          const systemContract = await this.host.frontSystemContract(input.botId);
+          const contractHash = fingerprint(systemContract);
           const opened = await slot.acp.ensureOpen({
             env: this.host.env(),
             cwd: input.workspace,
             additionalDirectories: input.additionalDirectories,
             mcpServer: slot.bridge.mcpServer,
             ...(canResume ? { resumeSessionId: canResume } : {}),
+            systemPromptAppend: systemContract,
             modelId: input.modelId,
             onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
             onResumeFallback: () => {
@@ -1397,11 +1584,28 @@ export class AgyRuntime {
             this.disposeFrontSlot(input.threadId, slot, true);
             return;
           }
-          await this.host.saveFrontSessionState(input.threadId, {
-            sessionId: opened.sessionId,
-            model: input.modelId,
-            turnCount: opened.openMode === "created_fresh" ? 0 : (persisted.turnCount ?? 0),
-          });
+          if (opened.openMode === "created_fresh") {
+            await this.host.saveFrontSessionState(input.threadId, {
+              sessionId: opened.sessionId,
+              model: input.modelId,
+              turnCount: 0,
+              ...(opened.systemPromptApplied ? { systemContractHash: contractHash } : {}),
+            });
+          } else {
+            await this.host.saveFrontSessionState(input.threadId, {
+              sessionId: opened.sessionId,
+              model: input.modelId,
+              turnCount: persisted.turnCount ?? 0,
+              ...(persisted.baseTokens !== undefined ? { baseTokens: persisted.baseTokens } : {}),
+              ...(persisted.lastUsedTokens !== undefined ? { lastUsedTokens: persisted.lastUsedTokens } : {}),
+              ...(persisted.estimatedChars !== undefined ? { estimatedChars: persisted.estimatedChars } : {}),
+              ...(persisted.lastActiveAt !== undefined ? { lastActiveAt: persisted.lastActiveAt } : {}),
+              ...(persisted.systemContractHash !== undefined ? { systemContractHash: persisted.systemContractHash } : {}),
+              ...(persisted.stateHashes !== undefined ? { stateHashes: persisted.stateHashes } : {}),
+              ...(persisted.lastBoardEmpty !== undefined ? { lastBoardEmpty: persisted.lastBoardEmpty } : {}),
+              ...(persisted.rotationPending !== undefined ? { rotationPending: persisted.rotationPending } : {}),
+            });
+          }
           if (this.closing || this.currentFrontEpoch(input.threadId) !== scheduledEpoch) {
             this.disposeFrontSlot(input.threadId, slot, true);
             return;
@@ -1623,12 +1827,15 @@ export class AgyRuntime {
           try {
             const persisted = await this.host.getFrontSessionState(input.threadId);
             const canResume = !forceFresh && persisted.model === input.modelId ? persisted.sessionId : undefined;
+            const systemContract = await this.host.frontSystemContract(input.botId);
+            const contractHash = fingerprint(systemContract);
             const opened = await slot.acp.ensureOpen({
               env: this.host.env(),
               cwd: input.workspace,
               additionalDirectories: input.additionalDirectories,
               mcpServer: slot.bridge.mcpServer,
               ...(canResume ? { resumeSessionId: canResume } : {}),
+              systemPromptAppend: systemContract,
               modelId: input.modelId,
               onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
               onResumeFallback: () => {
@@ -1637,10 +1844,18 @@ export class AgyRuntime {
               },
             });
             openedMode = opened.openMode;
-            const turnCount = opened.openMode === "created_fresh" ? 0 : (persisted.turnCount ?? 0);
+            const isFreshSession = opened.openMode === "created_fresh";
+            const turnCount = isFreshSession ? 0 : (persisted.turnCount ?? 0);
+            const contractAppliedViaSystemPrompt =
+              opened.systemPromptApplied ||
+              (opened.openMode === "resumed_persisted" &&
+                slot.acp.capabilities.supportsSystemPromptAppend &&
+                Boolean(persisted.systemContractHash));
             const preambleParts: string[] = [];
             if (turnCount === 0) {
-              preambleParts.push(await this.host.frontSystemContract(input.botId));
+              if (!contractAppliedViaSystemPrompt) {
+                preambleParts.push(systemContract);
+              }
               if (persisted.recentContext) {
                 preambleParts.push(`近期对话背景（切换引擎/恢复会话参考，无需重复回答旧消息）：\n${persisted.recentContext}`);
               }
@@ -1648,11 +1863,13 @@ export class AgyRuntime {
             preambleParts.push(`当前 Bot 状态：\n${input.dynamicState}`);
             preambleParts.push(input.turnText);
 
+            const promptText = preambleParts.join("\n\n");
             const promptParts: AgyPromptPart[] = [
-              { type: "text", text: preambleParts.join("\n\n") },
+              { type: "text", text: promptText },
               ...input.images.map(img => ({ type: "image" as const, data: img.data, mimeType: img.mimeType })),
             ];
 
+            let latestUsedTokens: number | undefined;
             await slot.acp.prompt(promptParts, {
               onThought: () => {
                 if (terminatedByTool || receiptDelivered) return;
@@ -1670,6 +1887,12 @@ export class AgyRuntime {
                     receiptDelivered = false;
                     publishLive("reply");
                   }
+                }
+              },
+              onUsageUpdate: usage => {
+                // agy 1.5.22 emits an initial used=0 frame before reporting positive token usage.
+                if (usage.used > 0) {
+                  latestUsedTokens = usage.used;
                 }
               },
             });
@@ -1710,10 +1933,23 @@ export class AgyRuntime {
             }
 
             if (!isHostCancelled()) {
+              const prevBaseTokens = isFreshSession ? undefined : persisted.baseTokens;
+              const nextBaseTokens = prevBaseTokens ?? latestUsedTokens;
+              const nextLastUsedTokens = latestUsedTokens ?? (isFreshSession ? undefined : persisted.lastUsedTokens);
+              const nextEstimatedChars =
+                (isFreshSession ? 0 : (persisted.estimatedChars ?? 0)) + promptText.length + finalSegmentText.length;
               await this.host.saveFrontSessionState(input.threadId, {
                 sessionId: opened.sessionId,
                 model: input.modelId,
                 turnCount: turnCount + 1,
+                ...(nextBaseTokens !== undefined ? { baseTokens: nextBaseTokens } : {}),
+                ...(nextLastUsedTokens !== undefined ? { lastUsedTokens: nextLastUsedTokens } : {}),
+                estimatedChars: nextEstimatedChars,
+                lastActiveAt: Date.now(),
+                systemContractHash: contractHash,
+                ...(!isFreshSession && persisted.stateHashes ? { stateHashes: persisted.stateHashes } : {}),
+                ...(!isFreshSession && persisted.lastBoardEmpty !== undefined ? { lastBoardEmpty: persisted.lastBoardEmpty } : {}),
+                ...(!isFreshSession && persisted.rotationPending !== undefined ? { rotationPending: persisted.rotationPending } : {}),
               });
             }
 
