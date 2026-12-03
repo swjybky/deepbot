@@ -115,6 +115,7 @@ export class AgyRpcError extends Error {
   readonly modelId: string;
   readonly sessionId?: string;
   readonly failureKind: AgyFailureKind;
+  readonly rejectedByAdvertisedCatalog: boolean;
 
   constructor(params: {
     message: string;
@@ -130,6 +131,7 @@ export class AgyRpcError extends Error {
     closedByHost?: boolean;
     timedOut?: boolean;
     processCrashed?: boolean;
+    rejectedByAdvertisedCatalog?: boolean;
   }) {
     super(params.message);
     this.name = "AgyRpcError";
@@ -141,6 +143,7 @@ export class AgyRpcError extends Error {
     this.processAgeMs = params.processAgeMs ?? 0;
     this.modelId = params.modelId ?? "";
     if (params.sessionId !== undefined) this.sessionId = params.sessionId;
+    this.rejectedByAdvertisedCatalog = Boolean(params.rejectedByAdvertisedCatalog);
     this.failureKind =
       params.failureKind ??
       classifyAgyFailureKind({

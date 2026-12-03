@@ -179,6 +179,7 @@ export class BridgeMcpServer {
         url: `${origin}/mcp`,
         headers: [{ name: "Authorization", value: `Bearer ${token}` }],
       },
+      peekCalls: (): readonly BridgeCallRecord[] => [...session.calls],
       drainCalls: (): BridgeCallRecord[] => {
         const snapshot = [...session.calls];
         session.calls.length = 0;

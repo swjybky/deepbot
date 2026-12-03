@@ -12,6 +12,7 @@ import {
   type ChatActivity,
   type ChatToolProgress,
   type ChatToolStep,
+  type LocalAgentId,
   type Message,
   type Report,
   type SessionRef,
@@ -19,6 +20,8 @@ import {
 import { errorMessage, isArray, isRecord, number, string } from "../wire-values.ts";
 import {
   AgyRpcError,
+  classifyAgyFailure,
+  classifyAgyFailureKind,
   parseAdvertisedAgyModels,
   resolveAgyCommand,
   spawnAgyProcess,
@@ -44,7 +47,259 @@ export type AgyRuntimeOptions = {
   warmDebounceMs?: number;
   frontIdleMs?: number;
   frontMaxProcessAgeMs?: number;
+  breakerWindowMs?: number;
+  breakerThreshold?: number;
+  breakerCooldownsMs?: readonly number[];
+  catalogRefreshMinIntervalMs?: number;
+  workerRecoveryBackoffMs?: number;
 };
+
+export type ModelBreakerState = "closed" | "open" | "half_open";
+
+export interface ModelBreakerEntry {
+  agentId: LocalAgentId;
+  modelId: string;
+  state: ModelBreakerState;
+  /** Timestamps (ms) of confirmed failures on fresh processes within the sliding window. */
+  confirmedFailures: number[];
+  consecutiveOpens: number;
+  openedAt?: number;
+  cooldownUntil?: number;
+  lastError?: string;
+  recoveredPoisonCount: number;
+}
+
+type InternalBreakerEntry = ModelBreakerEntry & {
+  halfOpenProbeInFlight: boolean;
+};
+
+const DEFAULT_BREAKER_WINDOW_MS = 5 * 60_000;
+const DEFAULT_BREAKER_THRESHOLD = 2;
+const DEFAULT_BREAKER_COOLDOWNS_MS = [60_000, 180_000, 300_000] as const;
+const DEFAULT_CATALOG_REFRESH_MIN_INTERVAL_MS = 30_000;
+const DEFAULT_WORKER_RECOVERY_BACKOFF_MS = 2_000;
+const MAX_WORKER_SIDE_EFFECT_RECOVERIES = 2;
+
+/**
+ * In-memory sliding-window circuit breaker keyed by `(agentId, modelId)`.
+ * Single-process poison recoveries never trip the breaker; only confirmed failures on a fresh
+ * process or explicit omission from a freshly advertised non-empty catalog count.
+ */
+export class AgyModelBreaker {
+  private readonly entries = new Map<string, InternalBreakerEntry>();
+  private readonly windowMs: number;
+  private readonly threshold: number;
+  private readonly cooldownsMs: readonly number[];
+
+  constructor(options?: {
+    windowMs?: number;
+    threshold?: number;
+    cooldownsMs?: readonly number[];
+  }) {
+    this.windowMs = options?.windowMs !== undefined && options.windowMs > 0
+      ? options.windowMs
+      : DEFAULT_BREAKER_WINDOW_MS;
+    this.threshold = options?.threshold !== undefined && options.threshold >= 1
+      ? Math.floor(options.threshold)
+      : DEFAULT_BREAKER_THRESHOLD;
+    this.cooldownsMs = options?.cooldownsMs && options.cooldownsMs.length > 0
+      ? options.cooldownsMs
+      : DEFAULT_BREAKER_COOLDOWNS_MS;
+  }
+
+  private static keyOf(agentId: LocalAgentId, modelId: string): string {
+    return `${agentId}:${modelId.trim() || "default"}`;
+  }
+
+  private getOrCreate(agentId: LocalAgentId, modelId: string): InternalBreakerEntry {
+    const normalizedModel = modelId.trim() || "default";
+    const key = AgyModelBreaker.keyOf(agentId, normalizedModel);
+    let entry = this.entries.get(key);
+    if (!entry) {
+      entry = {
+        agentId,
+        modelId: normalizedModel,
+        state: "closed",
+        confirmedFailures: [],
+        consecutiveOpens: 0,
+        recoveredPoisonCount: 0,
+        halfOpenProbeInFlight: false,
+      };
+      this.entries.set(key, entry);
+    }
+    return entry;
+  }
+
+  private prune(entry: InternalBreakerEntry, now: number): void {
+    const cutoff = now - this.windowMs;
+    if (entry.confirmedFailures.length > 0) {
+      entry.confirmedFailures = entry.confirmedFailures.filter(ts => ts >= cutoff);
+    }
+  }
+
+  isOpen(agentId: LocalAgentId, modelId: string, now = Date.now()): boolean {
+    const entry = this.entries.get(AgyModelBreaker.keyOf(agentId, modelId));
+    if (!entry) return false;
+    if (entry.state === "open") {
+      return entry.cooldownUntil === undefined || now < entry.cooldownUntil;
+    }
+    return entry.state === "half_open" && entry.halfOpenProbeInFlight;
+  }
+
+  beforeAttempt(
+    agentId: LocalAgentId,
+    modelId: string,
+    now = Date.now(),
+  ): { allowed: boolean; state: ModelBreakerState; cooldownRemainingMs?: number; lastError?: string } {
+    const key = AgyModelBreaker.keyOf(agentId, modelId);
+    const entry = this.entries.get(key);
+    if (!entry) return { allowed: true, state: "closed" };
+    this.prune(entry, now);
+
+    if (entry.state === "open") {
+      if (entry.cooldownUntil !== undefined && now >= entry.cooldownUntil) {
+        entry.state = "half_open";
+        entry.halfOpenProbeInFlight = true;
+        return { allowed: true, state: "half_open" };
+      }
+      return {
+        allowed: false,
+        state: "open",
+        ...(entry.cooldownUntil !== undefined ? { cooldownRemainingMs: Math.max(0, entry.cooldownUntil - now) } : {}),
+        ...(entry.lastError ? { lastError: entry.lastError } : {}),
+      };
+    }
+
+    if (entry.state === "half_open") {
+      if (entry.halfOpenProbeInFlight) {
+        return {
+          allowed: false,
+          state: "open",
+          ...(entry.lastError ? { lastError: entry.lastError } : {}),
+        };
+      }
+      entry.halfOpenProbeInFlight = true;
+      return { allowed: true, state: "half_open" };
+    }
+
+    return { allowed: true, state: "closed" };
+  }
+
+  releaseHalfOpenProbe(agentId: LocalAgentId, modelId: string): void {
+    const entry = this.entries.get(AgyModelBreaker.keyOf(agentId, modelId));
+    if (entry && entry.state === "half_open") {
+      entry.halfOpenProbeInFlight = false;
+    }
+  }
+
+  recordSuccess(agentId: LocalAgentId, modelId: string): boolean {
+    const entry = this.entries.get(AgyModelBreaker.keyOf(agentId, modelId));
+    if (!entry) return false;
+    const wasOpen = entry.state === "open";
+    entry.state = "closed";
+    entry.confirmedFailures = [];
+    entry.consecutiveOpens = 0;
+    entry.halfOpenProbeInFlight = false;
+    delete entry.openedAt;
+    delete entry.cooldownUntil;
+    delete entry.lastError;
+    return wasOpen;
+  }
+
+  recordPoisonRecovered(agentId: LocalAgentId, modelId: string): boolean {
+    const entry = this.getOrCreate(agentId, modelId);
+    const wasOpen = entry.state === "open";
+    entry.recoveredPoisonCount += 1;
+    entry.state = "closed";
+    entry.confirmedFailures = [];
+    entry.consecutiveOpens = 0;
+    entry.halfOpenProbeInFlight = false;
+    delete entry.openedAt;
+    delete entry.cooldownUntil;
+    delete entry.lastError;
+    return wasOpen;
+  }
+
+  recordConfirmedFailure(
+    agentId: LocalAgentId,
+    modelId: string,
+    options: { reason: string; immediateOpen?: boolean; now?: number },
+  ): { state: ModelBreakerState; tripped: boolean; unavailableChanged: boolean } {
+    const now = options.now ?? Date.now();
+    const entry = this.getOrCreate(agentId, modelId);
+    const wasOpen = entry.state === "open";
+    this.prune(entry, now);
+    entry.confirmedFailures.push(now);
+    entry.lastError = options.reason;
+
+    if (entry.state === "half_open") {
+      entry.halfOpenProbeInFlight = false;
+      entry.consecutiveOpens += 1;
+      const cooldown = this.cooldownsMs[Math.min(entry.consecutiveOpens - 1, this.cooldownsMs.length - 1)]!;
+      entry.state = "open";
+      entry.openedAt = now;
+      entry.cooldownUntil = now + cooldown;
+      return { state: "open", tripped: true, unavailableChanged: !wasOpen };
+    }
+
+    if (entry.state === "closed" && (options.immediateOpen || entry.confirmedFailures.length >= this.threshold)) {
+      entry.consecutiveOpens = Math.max(1, entry.consecutiveOpens + 1);
+      const cooldown = this.cooldownsMs[Math.min(entry.consecutiveOpens - 1, this.cooldownsMs.length - 1)]!;
+      entry.state = "open";
+      entry.openedAt = now;
+      entry.cooldownUntil = now + cooldown;
+      return { state: "open", tripped: true, unavailableChanged: !wasOpen };
+    }
+
+    return { state: entry.state, tripped: false, unavailableChanged: false };
+  }
+
+  onCatalogObserved(agentId: LocalAgentId, concreteModels: readonly string[]): boolean {
+    if (concreteModels.length === 0) return false;
+    const available = new Set(concreteModels);
+    let changed = false;
+    for (const entry of this.entries.values()) {
+      if (entry.agentId !== agentId || entry.modelId === "default") continue;
+      if (entry.state === "open" && available.has(entry.modelId)) {
+        entry.state = "half_open";
+        entry.halfOpenProbeInFlight = false;
+        delete entry.cooldownUntil;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  resetModel(agentId: LocalAgentId, modelId: string): boolean {
+    return this.recordSuccess(agentId, modelId);
+  }
+
+  unavailableModels(agentId: LocalAgentId): string[] {
+    const list: string[] = [];
+    for (const entry of this.entries.values()) {
+      if (entry.agentId === agentId && entry.modelId !== "default" && entry.state === "open") {
+        list.push(entry.modelId);
+      }
+    }
+    return list.sort();
+  }
+
+  entry(agentId: LocalAgentId, modelId: string): Readonly<ModelBreakerEntry> | undefined {
+    const found = this.entries.get(AgyModelBreaker.keyOf(agentId, modelId));
+    if (!found) return undefined;
+    return {
+      agentId: found.agentId,
+      modelId: found.modelId,
+      state: found.state,
+      confirmedFailures: [...found.confirmedFailures],
+      consecutiveOpens: found.consecutiveOpens,
+      ...(found.openedAt !== undefined ? { openedAt: found.openedAt } : {}),
+      ...(found.cooldownUntil !== undefined ? { cooldownUntil: found.cooldownUntil } : {}),
+      ...(found.lastError !== undefined ? { lastError: found.lastError } : {}),
+      recoveredPoisonCount: found.recoveredPoisonCount,
+    };
+  }
+}
 
 export type AgyPromptPart =
   | { type: "text"; text: string }
@@ -76,6 +331,8 @@ type AgyWorkerRecord = {
   toolLogs: AgyWorkerToolLog[];
   cancelled: boolean;
   turnCount: number;
+  modelRecoveryCount?: number;
+  lastRecoveredAt?: number;
 };
 
 export interface AgyRuntimeHost {
@@ -99,6 +356,10 @@ export interface AgyRuntimeHost {
     threadId: string,
     state: { sessionId: string; model: string; turnCount: number },
   ): Promise<void>;
+  clearFrontSessionState?: (threadId: string) => Promise<void>;
+  resolveBotAntigravityModel?: (botId: string) => Promise<string | undefined>;
+  requestCatalogRefresh?: (agentId: LocalAgentId) => void;
+  onUnavailableModelsChanged?: (agentId: LocalAgentId, unavailable: readonly string[]) => void;
   projectFrontLive(
     threadId: string,
     state: { typing: boolean; activity?: ChatActivity; tools?: ChatToolProgress; error?: string },
@@ -304,6 +565,7 @@ export class AgyAcpSession {
     resumeSessionId?: string;
     modelId: string;
     onAdvertisedModels?: (models: readonly string[]) => void;
+    onResumeFallback?: () => void;
   }): Promise<AgyOpenResult> {
     const targetModel = options.modelId.trim() || "default";
 
@@ -324,7 +586,7 @@ export class AgyAcpSession {
         }
         this.kill({ byHost: true });
       } else {
-        this.assertModelAdvertised(targetModel);
+        this.assertModelAdvertised(targetModel, false);
         if (targetModel !== "default" && this.appliedModel !== targetModel) {
           await this.request(
             "session/set_model",
@@ -377,6 +639,7 @@ export class AgyAcpSession {
           ) {
             throw err;
           }
+          options.onResumeFallback?.();
         } finally {
           this.loading = false;
         }
@@ -417,7 +680,7 @@ export class AgyAcpSession {
         this.serverDefaultModelId = advertised.currentModel;
       }
 
-      this.assertModelAdvertised(targetModel);
+      this.assertModelAdvertised(targetModel, true);
 
       if (targetModel !== "default") {
         await this.request(
@@ -452,6 +715,7 @@ export class AgyAcpSession {
     closedByHost?: boolean;
     timedOut?: boolean;
     processCrashed?: boolean;
+    rejectedByAdvertisedCatalog?: boolean;
   }): AgyRpcError {
     const sid = params.sessionId ?? this.sessionId;
     return new AgyRpcError({
@@ -464,7 +728,7 @@ export class AgyAcpSession {
     });
   }
 
-  private assertModelAdvertised(targetModel: string): void {
+  private assertModelAdvertised(targetModel: string, isFreshProcess: boolean): void {
     if (
       targetModel !== "default" &&
       this.advertisedModels &&
@@ -477,6 +741,7 @@ export class AgyAcpSession {
         code: -32602,
         modelId: targetModel,
         failureKind: "model_not_found",
+        rejectedByAdvertisedCatalog: isFreshProcess,
       });
     }
   }
@@ -817,7 +1082,6 @@ type WorkerSessionSlot = {
   acp: AgyAcpSession;
   bridge: Awaited<ReturnType<BridgeMcpServer["openSession"]>>;
   activeTaskId: string;
-  pumping: boolean;
 };
 
 export class AgyRuntime {
@@ -827,10 +1091,13 @@ export class AgyRuntime {
   private readonly workerSerial = new KeyedSerial();
   private readonly frontSlots = new Map<string, FrontSessionSlot>();
   private readonly workerSlots = new Map<string, WorkerSessionSlot>();
+  private readonly pumpingWorkers = new Set<string>();
   private readonly frontEpochs = new Map<string, number>();
   private readonly warmTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly activeRequestIds = new Map<string, string>();
   private readonly pendingFrontCounts = new Map<string, number>();
+  private readonly lastCatalogRefreshAt = new Map<LocalAgentId, number>();
+  private readonly breaker: AgyModelBreaker;
   private workerStore: DurableRecords<AgyWorkerRecord> | undefined;
   private nextLogEntryId = 1;
   private closing = false;
@@ -838,6 +1105,136 @@ export class AgyRuntime {
   constructor(host: AgyRuntimeHost, options: AgyRuntimeOptions = {}) {
     this.host = host;
     this.options = options;
+    const windowMs = this.resolveTimingMs(
+      options.breakerWindowMs,
+      "DEEPBOT_AGY_BREAKER_WINDOW_MS",
+      DEFAULT_BREAKER_WINDOW_MS,
+    );
+    const cooldownsMs = this.resolveCooldownsMs(options.breakerCooldownsMs);
+    this.breaker = new AgyModelBreaker({
+      windowMs,
+      ...(options.breakerThreshold !== undefined ? { threshold: options.breakerThreshold } : {}),
+      cooldownsMs,
+    });
+  }
+
+  private resolveCooldownsMs(explicit: readonly number[] | undefined): readonly number[] {
+    if (explicit && explicit.length > 0) return explicit;
+    const raw = this.host.env().DEEPBOT_AGY_BREAKER_COOLDOWN_MS;
+    if (raw && raw.trim()) {
+      const parsed = raw
+        .split(",")
+        .map(item => Number(item.trim()))
+        .filter(n => Number.isFinite(n) && n >= 0);
+      if (parsed.length > 0) return parsed;
+    }
+    return DEFAULT_BREAKER_COOLDOWNS_MS;
+  }
+
+  private catalogRefreshMinIntervalMs(): number {
+    return this.resolveTimingMs(
+      this.options.catalogRefreshMinIntervalMs,
+      "DEEPBOT_AGY_REFRESH_THROTTLE_MS",
+      DEFAULT_CATALOG_REFRESH_MIN_INTERVAL_MS,
+    );
+  }
+
+  private workerRecoveryBackoffMs(): number {
+    return this.resolveTimingMs(
+      this.options.workerRecoveryBackoffMs,
+      "DEEPBOT_AGY_WORKER_RECOVERY_BACKOFF_MS",
+      DEFAULT_WORKER_RECOVERY_BACKOFF_MS,
+    );
+  }
+
+  modelBreakerEntry(modelId: string, agentId: LocalAgentId = "antigravity"): Readonly<ModelBreakerEntry> | undefined {
+    return this.breaker.entry(agentId, modelId);
+  }
+
+  unavailableModels(agentId: LocalAgentId = "antigravity"): string[] {
+    return this.breaker.unavailableModels(agentId);
+  }
+
+  onCatalogRefreshed(agentId: LocalAgentId, concreteModels: readonly string[]): void {
+    if (this.breaker.onCatalogObserved(agentId, concreteModels)) {
+      this.syncUnavailableModels(agentId);
+    }
+  }
+
+  onModelTestSucceeded(agentId: LocalAgentId, modelId: string): void {
+    if (this.breaker.resetModel(agentId, modelId)) {
+      this.syncUnavailableModels(agentId);
+    }
+  }
+
+  private syncUnavailableModels(agentId: LocalAgentId = "antigravity"): void {
+    this.host.onUnavailableModelsChanged?.(agentId, this.breaker.unavailableModels(agentId));
+  }
+
+  private recordModelConfirmedFailure(modelId: string, reason: string, immediateOpen = false): void {
+    const recorded = this.breaker.recordConfirmedFailure("antigravity", modelId, {
+      reason,
+      immediateOpen,
+    });
+    if (recorded.unavailableChanged) this.syncUnavailableModels("antigravity");
+    this.triggerCatalogRefresh("antigravity");
+  }
+
+  private triggerCatalogRefresh(agentId: LocalAgentId = "antigravity"): void {
+    if (this.closing || !this.host.requestCatalogRefresh) return;
+    const now = Date.now();
+    const last = this.lastCatalogRefreshAt.get(agentId) ?? 0;
+    if (now - last < this.catalogRefreshMinIntervalMs()) return;
+    this.lastCatalogRefreshAt.set(agentId, now);
+    this.host.requestCatalogRefresh(agentId);
+  }
+
+  private logRecoveryEvent(event: {
+    scope: "front" | "worker";
+    threadOrAssignmentId: string;
+    modelId: string;
+    generation: number;
+    processAgeMs: number;
+    failureKind: AgyFailureKind;
+    hasSideEffects: boolean;
+    action:
+      | "recycle_and_retry_load"
+      | "recycle_and_retry_new"
+      | "quarantine_no_replay"
+      | "quarantine_and_continue_worker"
+      | "breaker_open"
+      | "silent_recycle_after_terminate";
+    outcome: "recovered" | "failed" | "aborted";
+  }): void {
+    try {
+      process.stderr.write(`${JSON.stringify({ event: "agy.recovery", ...event })}\n`);
+    } catch {
+      // Ignore stderr write failures.
+    }
+  }
+
+  private formatActionableModelError(modelId: string, error?: unknown): string {
+    if (error instanceof AgyRpcError) {
+      return classifyAgyFailure(error.message, {
+        method: error.method,
+        ...(error.code !== undefined ? { code: error.code } : {}),
+        modelId,
+      });
+    }
+    return classifyAgyFailure(`Unknown model ID: ${modelId}`, {
+      method: "session/set_model",
+      code: -32602,
+      modelId,
+    });
+  }
+
+  private async resolveWorkerModel(record: AgyWorkerRecord): Promise<string> {
+    const latest = await this.host.resolveBotAntigravityModel?.(record.brief.botId);
+    if (latest !== undefined && latest !== record.model) {
+      record.model = latest;
+      this.records.put(record);
+    }
+    return record.model;
   }
 
   private resolveTimingMs(explicit: number | undefined, envKey: string, fallback: number): number {
@@ -953,16 +1350,27 @@ export class AgyRuntime {
     modelId: string;
   }): void {
     if (this.closing) return;
+    if (this.breaker.isOpen("antigravity", input.modelId)) return;
     this.cancelWarmTimer(input.threadId);
     const scheduledEpoch = this.currentFrontEpoch(input.threadId);
     const debounceMs = this.warmDebounceMs();
     const timer = setTimeout(() => {
       this.warmTimers.delete(input.threadId);
-      if (this.closing || this.currentFrontEpoch(input.threadId) !== scheduledEpoch || this.hasActiveFrontTurn(input.threadId)) {
+      if (
+        this.closing ||
+        this.currentFrontEpoch(input.threadId) !== scheduledEpoch ||
+        this.hasActiveFrontTurn(input.threadId) ||
+        this.breaker.isOpen("antigravity", input.modelId)
+      ) {
         return;
       }
       void this.frontSerial.run(input.threadId, async () => {
-        if (this.closing || this.currentFrontEpoch(input.threadId) !== scheduledEpoch || this.hasActiveFrontTurn(input.threadId)) {
+        if (
+          this.closing ||
+          this.currentFrontEpoch(input.threadId) !== scheduledEpoch ||
+          this.hasActiveFrontTurn(input.threadId) ||
+          this.breaker.isOpen("antigravity", input.modelId)
+        ) {
           return;
         }
         const slot = await this.ensureFrontSlot(input);
@@ -981,6 +1389,9 @@ export class AgyRuntime {
             ...(canResume ? { resumeSessionId: canResume } : {}),
             modelId: input.modelId,
             onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+            onResumeFallback: () => {
+              void this.host.clearFrontSessionState?.(input.threadId).catch(() => {});
+            },
           });
           if (this.closing || this.currentFrontEpoch(input.threadId) !== scheduledEpoch) {
             this.disposeFrontSlot(input.threadId, slot, true);
@@ -1042,13 +1453,49 @@ export class AgyRuntime {
     let resolveSettled!: () => void;
     const settled = new Promise<void>(resolve => { resolveSettled = resolve; });
     void this.frontSerial.run(input.threadId, async () => {
-      if (this.closing || this.currentFrontEpoch(input.threadId) !== turnEpoch) {
+      const finishPendingCount = (): number => {
         const nextCount = (this.pendingFrontCounts.get(input.threadId) ?? 1) - 1;
         if (nextCount <= 0) this.pendingFrontCounts.delete(input.threadId);
         else this.pendingFrontCounts.set(input.threadId, nextCount);
+        return nextCount;
+      };
+      const isHostCancelled = () => this.closing || this.currentFrontEpoch(input.threadId) !== turnEpoch;
+
+      if (isHostCancelled()) {
+        finishPendingCount();
         resolveSettled();
         return;
       }
+
+      const breakerDecision = this.breaker.beforeAttempt("antigravity", input.modelId);
+      if (!breakerDecision.allowed) {
+        this.triggerCatalogRefresh("antigravity");
+        this.logRecoveryEvent({
+          scope: "front",
+          threadOrAssignmentId: input.threadId,
+          modelId: input.modelId,
+          generation: 0,
+          processAgeMs: 0,
+          failureKind: "model_not_found",
+          hasSideEffects: false,
+          action: "breaker_open",
+          outcome: "failed",
+        });
+        await this.host.commitFrontTurn(input.threadId, {
+          botId: input.botId,
+          requestId: input.requestId,
+          userMessageIds: input.userMessageIds,
+          finalText: "",
+          calls: [],
+          aborted: false,
+          error: this.formatActionableModelError(input.modelId),
+        });
+        const nextCount = finishPendingCount();
+        resolveSettled();
+        if (nextCount <= 0 && !this.closing) this.host.onFrontTurnIdle?.(input.threadId);
+        return;
+      }
+
       const existing = this.frontSlots.get(input.threadId);
       if (
         existing &&
@@ -1058,11 +1505,7 @@ export class AgyRuntime {
         // Soft idle rotation between turns: recycle aged process while preserving persisted cliSessions.
         this.disposeFrontSlot(input.threadId, existing, true);
       }
-      const slot = await this.ensureFrontSlot(input);
-      if (slot.idleTimer) {
-        clearTimeout(slot.idleTimer);
-        delete slot.idleTimer;
-      }
+
       const taskId = `agy-front-${randomUUID()}`;
       const turn = {
         taskId,
@@ -1071,13 +1514,13 @@ export class AgyRuntime {
         aborted: false,
         settled,
       };
-      slot.activeTurn = turn;
       this.activeRequestIds.set(input.conversationId, input.requestId);
 
       const stepList: { id: string; name: string; state: ChatToolStep["state"] }[] = [];
       let finalSegmentText = "";
       let terminatedByTool = false;
       let receiptDelivered = false;
+      let mcpCallStarted = false;
       let currentActivity: ChatActivity = "processing";
       let liveChain = Promise.resolve();
 
@@ -1107,8 +1550,8 @@ export class AgyRuntime {
           // Discard pre-tool narration so only independent post-tool text becomes a chat bubble.
           finalSegmentText = "";
         }
-        const existing = stepList.find(item => item.id === id);
-        if (existing) existing.state = state;
+        const existingStep = stepList.find(item => item.id === id);
+        if (existingStep) existingStep.state = state;
         else stepList.push({ id, name, state });
       };
 
@@ -1117,141 +1560,373 @@ export class AgyRuntime {
         publishLive(isDispatchTool(name) ? "dispatch" : "tool");
       };
 
-      slot.bridge.drainCalls();
-      slot.bridge.setHooks({
-        onStep: ev => {
-          if (isSilentControlTool(ev.name)) {
-            turn.hasToolCalls = true;
+      const bindSlot = (slot: FrontSessionSlot) => {
+        if (slot.idleTimer) {
+          clearTimeout(slot.idleTimer);
+          delete slot.idleTimer;
+        }
+        slot.activeTurn = turn;
+        slot.bridge.drainCalls();
+        slot.bridge.setHooks({
+          onStep: ev => {
+            mcpCallStarted = true;
+            if (isSilentControlTool(ev.name)) {
+              turn.hasToolCalls = true;
+              if (ev.terminate) {
+                terminatedByTool = true;
+                clearLive();
+              }
+              return;
+            }
+            if (ev.state === "running") {
+              receiptDelivered = false;
+              upsertStep(ev.callId, ev.name, "running");
+              return;
+            }
+            recordStep(ev.callId, ev.name, ev.state);
             if (ev.terminate) {
               terminatedByTool = true;
               clearLive();
+              return;
             }
-            return;
-          }
-          if (ev.state === "running") {
+            if (ev.state === "done" && ev.receipt === true) {
+              receiptDelivered = true;
+              if (!stepList.some(item => item.state === "running")) {
+                clearLive();
+              }
+              return;
+            }
             receiptDelivered = false;
-            upsertStep(ev.callId, ev.name, "running");
-            return;
-          }
-          recordStep(ev.callId, ev.name, ev.state);
-          if (ev.terminate) {
+            publishLive(isDispatchTool(ev.name) ? "dispatch" : "tool");
+          },
+          onTerminate: () => {
             terminatedByTool = true;
             clearLive();
-            return;
-          }
-          if (ev.state === "done" && ev.receipt === true) {
-            receiptDelivered = true;
-            if (!stepList.some(item => item.state === "running")) {
-              clearLive();
-            }
-            return;
-          }
-          receiptDelivered = false;
-          publishLive(isDispatchTool(ev.name) ? "dispatch" : "tool");
-        },
-        onTerminate: () => {
-          terminatedByTool = true;
-          clearLive();
-        },
-      });
+          },
+        });
+      };
+
+      let activeSlot: FrontSessionSlot | undefined;
+      let recoveryAttempts = 0;
+      let forceFresh = false;
+      let recoveryAction: "recycle_and_retry_load" | "recycle_and_retry_new" = "recycle_and_retry_load";
 
       try {
-        const persisted = await this.host.getFrontSessionState(input.threadId);
-        const canResume = persisted.model === input.modelId ? persisted.sessionId : undefined;
-        const opened = await slot.acp.ensureOpen({
-          env: this.host.env(),
-          cwd: input.workspace,
-          additionalDirectories: input.additionalDirectories,
-          mcpServer: slot.bridge.mcpServer,
-          ...(canResume ? { resumeSessionId: canResume } : {}),
-          modelId: input.modelId,
-          onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
-        });
-        const turnCount = opened.openMode === "created_fresh" ? 0 : (persisted.turnCount ?? 0);
-        const preambleParts: string[] = [];
-        if (turnCount === 0) {
-          preambleParts.push(await this.host.frontSystemContract(input.botId));
-          if (persisted.recentContext) {
-            preambleParts.push(`近期对话背景（切换引擎/恢复会话参考，无需重复回答旧消息）：\n${persisted.recentContext}`);
-          }
-        }
-        preambleParts.push(`当前 Bot 状态：\n${input.dynamicState}`);
-        preambleParts.push(input.turnText);
+        activeSlot = await this.ensureFrontSlot(input);
+        bindSlot(activeSlot);
 
-        const promptParts: AgyPromptPart[] = [
-          { type: "text", text: preambleParts.join("\n\n") },
-          ...input.images.map(img => ({ type: "image" as const, data: img.data, mimeType: img.mimeType })),
-        ];
-
-        await slot.acp.prompt(promptParts, {
-          onThought: () => {
-            if (terminatedByTool || receiptDelivered) return;
-            publishLive("thinking");
-          },
-          onToolUpdate: step => {
-            if (terminatedByTool || isSilentControlTool(step.name)) return;
-            if (step.state === "running") receiptDelivered = false;
-            upsertStep(step.id, step.name, step.state);
-          },
-          onReplyChunk: chunk => {
-            if (!terminatedByTool) {
-              finalSegmentText += chunk;
-              if (finalSegmentText.trim()) {
-                receiptDelivered = false;
-                publishLive("reply");
+        while (true) {
+          const slot = activeSlot;
+          const wasReusedLive = slot.acp.isHealthy();
+          let resumeFallbackTriggered = false;
+          let openedMode: AgyOpenMode | undefined;
+          try {
+            const persisted = await this.host.getFrontSessionState(input.threadId);
+            const canResume = !forceFresh && persisted.model === input.modelId ? persisted.sessionId : undefined;
+            const opened = await slot.acp.ensureOpen({
+              env: this.host.env(),
+              cwd: input.workspace,
+              additionalDirectories: input.additionalDirectories,
+              mcpServer: slot.bridge.mcpServer,
+              ...(canResume ? { resumeSessionId: canResume } : {}),
+              modelId: input.modelId,
+              onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+              onResumeFallback: () => {
+                resumeFallbackTriggered = true;
+                void this.host.clearFrontSessionState?.(input.threadId).catch(() => {});
+              },
+            });
+            openedMode = opened.openMode;
+            const turnCount = opened.openMode === "created_fresh" ? 0 : (persisted.turnCount ?? 0);
+            const preambleParts: string[] = [];
+            if (turnCount === 0) {
+              preambleParts.push(await this.host.frontSystemContract(input.botId));
+              if (persisted.recentContext) {
+                preambleParts.push(`近期对话背景（切换引擎/恢复会话参考，无需重复回答旧消息）：\n${persisted.recentContext}`);
               }
             }
-          },
-        });
+            preambleParts.push(`当前 Bot 状态：\n${input.dynamicState}`);
+            preambleParts.push(input.turnText);
 
-        if (!this.closing && this.currentFrontEpoch(input.threadId) === turnEpoch) {
-          await this.host.saveFrontSessionState(input.threadId, {
-            sessionId: opened.sessionId,
-            model: input.modelId,
-            turnCount: turnCount + 1,
-          });
-        }
+            const promptParts: AgyPromptPart[] = [
+              { type: "text", text: preambleParts.join("\n\n") },
+              ...input.images.map(img => ({ type: "image" as const, data: img.data, mimeType: img.mimeType })),
+            ];
 
-        await liveChain;
-        const calls = slot.bridge.drainCalls();
-        await this.host.commitFrontTurn(input.threadId, {
-          botId: input.botId,
-          requestId: input.requestId,
-          userMessageIds: input.userMessageIds,
-          finalText: terminatedByTool ? "" : finalSegmentText.trim(),
-          calls,
-          aborted: turn.aborted,
-        });
-      } catch (error) {
-        if (error instanceof AgyRpcError && error.failureKind === "cancelled_by_host") {
-          turn.aborted = true;
+            await slot.acp.prompt(promptParts, {
+              onThought: () => {
+                if (terminatedByTool || receiptDelivered) return;
+                publishLive("thinking");
+              },
+              onToolUpdate: step => {
+                if (terminatedByTool || isSilentControlTool(step.name)) return;
+                if (step.state === "running") receiptDelivered = false;
+                upsertStep(step.id, step.name, step.state);
+              },
+              onReplyChunk: chunk => {
+                if (!terminatedByTool) {
+                  finalSegmentText += chunk;
+                  if (finalSegmentText.trim()) {
+                    receiptDelivered = false;
+                    publishLive("reply");
+                  }
+                }
+              },
+            });
+
+            if (turn.aborted || isHostCancelled()) {
+              turn.aborted = true;
+              this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+              await liveChain;
+              const calls = slot.bridge.drainCalls();
+              await this.host.commitFrontTurn(input.threadId, {
+                botId: input.botId,
+                requestId: input.requestId,
+                userMessageIds: input.userMessageIds,
+                finalText: "",
+                calls,
+                aborted: true,
+              });
+              break;
+            }
+
+            if (recoveryAttempts > 0) {
+              const changed = this.breaker.recordPoisonRecovered("antigravity", input.modelId);
+              if (changed) this.syncUnavailableModels("antigravity");
+              this.logRecoveryEvent({
+                scope: "front",
+                threadOrAssignmentId: input.threadId,
+                modelId: input.modelId,
+                generation: opened.generation,
+                processAgeMs: slot.acp.processAgeMs(),
+                failureKind: "model_not_found",
+                hasSideEffects: false,
+                action: resumeFallbackTriggered || forceFresh ? "recycle_and_retry_new" : recoveryAction,
+                outcome: "recovered",
+              });
+            } else {
+              const changed = this.breaker.recordSuccess("antigravity", input.modelId);
+              if (changed) this.syncUnavailableModels("antigravity");
+            }
+
+            if (!isHostCancelled()) {
+              await this.host.saveFrontSessionState(input.threadId, {
+                sessionId: opened.sessionId,
+                model: input.modelId,
+                turnCount: turnCount + 1,
+              });
+            }
+
+            await liveChain;
+            const calls = slot.bridge.drainCalls();
+            await this.host.commitFrontTurn(input.threadId, {
+              botId: input.botId,
+              requestId: input.requestId,
+              userMessageIds: input.userMessageIds,
+              finalText: terminatedByTool ? "" : finalSegmentText.trim(),
+              calls,
+              aborted: turn.aborted,
+            });
+            break;
+          } catch (error) {
+            const rpcError = error instanceof AgyRpcError ? error : undefined;
+            const failureKind: AgyFailureKind =
+              turn.aborted || isHostCancelled()
+                ? "cancelled_by_host"
+                : (rpcError?.failureKind ?? classifyAgyFailureKind({ message: errorMessage(error) }));
+
+            if (failureKind === "cancelled_by_host") {
+              turn.aborted = true;
+              this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+              await liveChain;
+              const calls = slot.bridge.drainCalls();
+              await this.host.commitFrontTurn(input.threadId, {
+                botId: input.botId,
+                requestId: input.requestId,
+                userMessageIds: input.userMessageIds,
+                finalText: "",
+                calls,
+                aborted: true,
+              });
+              break;
+            }
+
+            const recoverable = failureKind === "model_not_found" || failureKind === "process_crashed";
+            if (!recoverable) {
+              this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+              await liveChain;
+              const calls = slot.bridge.drainCalls();
+              await this.host.commitFrontTurn(input.threadId, {
+                botId: input.botId,
+                requestId: input.requestId,
+                userMessageIds: input.userMessageIds,
+                finalText: "",
+                calls,
+                aborted: false,
+                error: failureKind === "auth_error"
+                  ? classifyAgyFailure(errorMessage(error), { modelId: input.modelId })
+                  : errorMessage(error),
+              });
+              break;
+            }
+
+            const hasSideEffects =
+              mcpCallStarted ||
+              slot.bridge.peekCalls().length > 0 ||
+              stepList.length > 0 ||
+              finalSegmentText.length > 0;
+            const errGen = rpcError?.generation ?? slot.acp.generation;
+            const errAge = rpcError?.processAgeMs ?? slot.acp.processAgeMs();
+
+            // Immediately poison & dispose the broken process so idleTimer never revives it.
+            slot.bridge.setHooks({});
+            const drainedCalls = slot.bridge.drainCalls();
+            slot.acp.markPoisoned();
+            this.disposeFrontSlot(input.threadId, slot, false);
+            activeSlot = undefined;
+
+            if (terminatedByTool) {
+              this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+              this.logRecoveryEvent({
+                scope: "front",
+                threadOrAssignmentId: input.threadId,
+                modelId: input.modelId,
+                generation: errGen,
+                processAgeMs: errAge,
+                failureKind,
+                hasSideEffects: true,
+                action: "silent_recycle_after_terminate",
+                outcome: "recovered",
+              });
+              await liveChain;
+              await this.host.commitFrontTurn(input.threadId, {
+                botId: input.botId,
+                requestId: input.requestId,
+                userMessageIds: input.userMessageIds,
+                finalText: "",
+                calls: drainedCalls,
+                aborted: false,
+              });
+              break;
+            }
+
+            if (hasSideEffects) {
+              // Never replay a prompt after external side effects (e.g. work_start) have already run.
+              this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+              this.logRecoveryEvent({
+                scope: "front",
+                threadOrAssignmentId: input.threadId,
+                modelId: input.modelId,
+                generation: errGen,
+                processAgeMs: errAge,
+                failureKind,
+                hasSideEffects: true,
+                action: "quarantine_no_replay",
+                outcome: "failed",
+              });
+              const honestNotice =
+                failureKind === "model_not_found"
+                  ? "反重力引擎模型缓存异常，本轮在已执行部分操作后中断；后台进程已自动重置，请核对刚才的动作结果并直接继续对话。"
+                  : "反重力进程在已执行部分操作后异常退出；后台进程已自动重置，请核对刚才的动作结果并直接继续对话。";
+              await liveChain;
+              await this.host.commitFrontTurn(input.threadId, {
+                botId: input.botId,
+                requestId: input.requestId,
+                userMessageIds: input.userMessageIds,
+                finalText: "",
+                calls: drainedCalls,
+                aborted: false,
+                error: honestNotice,
+              });
+              break;
+            }
+
+            // Zero-side-effect path: decide whether to rebuild once or confirm model unavailability.
+            const rejectedByCatalog = Boolean(rpcError?.rejectedByAdvertisedCatalog);
+            const shouldDropBadSession =
+              !forceFresh && openedMode === "resumed_persisted" && failureKind === "model_not_found";
+            const canRebuild =
+              !rejectedByCatalog &&
+              recoveryAttempts < 1 &&
+              (wasReusedLive || failureKind === "process_crashed" || shouldDropBadSession);
+
+            if (canRebuild && !isHostCancelled()) {
+              recoveryAttempts += 1;
+              if (shouldDropBadSession) {
+                forceFresh = true;
+                await this.host.clearFrontSessionState?.(input.threadId).catch(() => {});
+              }
+              recoveryAction = forceFresh ? "recycle_and_retry_new" : "recycle_and_retry_load";
+              publishLive("processing");
+              activeSlot = await this.ensureFrontSlot(input);
+              if (isHostCancelled()) {
+                this.disposeFrontSlot(input.threadId, activeSlot, true);
+                activeSlot = undefined;
+                turn.aborted = true;
+                this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+                await liveChain;
+                await this.host.commitFrontTurn(input.threadId, {
+                  botId: input.botId,
+                  requestId: input.requestId,
+                  userMessageIds: input.userMessageIds,
+                  finalText: "",
+                  calls: [],
+                  aborted: true,
+                });
+                break;
+              }
+              bindSlot(activeSlot);
+              continue;
+            }
+
+            // Rebuild exhausted or fresh process directly confirmed model_not_found.
+            if (failureKind === "model_not_found") {
+              this.recordModelConfirmedFailure(input.modelId, errorMessage(error), rejectedByCatalog);
+            } else {
+              this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+            }
+            this.logRecoveryEvent({
+              scope: "front",
+              threadOrAssignmentId: input.threadId,
+              modelId: input.modelId,
+              generation: errGen,
+              processAgeMs: errAge,
+              failureKind,
+              hasSideEffects: false,
+              action: this.breaker.isOpen("antigravity", input.modelId) ? "breaker_open" : recoveryAction,
+              outcome: "failed",
+            });
+            await liveChain;
+            await this.host.commitFrontTurn(input.threadId, {
+              botId: input.botId,
+              requestId: input.requestId,
+              userMessageIds: input.userMessageIds,
+              finalText: "",
+              calls: drainedCalls,
+              aborted: false,
+              error: failureKind === "model_not_found"
+                ? this.formatActionableModelError(input.modelId, error)
+                : errorMessage(error),
+            });
+            break;
+          }
         }
-        await liveChain;
-        const calls = slot.bridge.drainCalls();
-        await this.host.commitFrontTurn(input.threadId, {
-          botId: input.botId,
-          requestId: input.requestId,
-          userMessageIds: input.userMessageIds,
-          finalText: "",
-          calls,
-          aborted: turn.aborted,
-          ...(turn.aborted ? {} : { error: errorMessage(error) }),
-        });
       } finally {
         this.activeRequestIds.delete(input.conversationId);
-        slot.bridge.setHooks({});
-        if (slot.activeTurn === turn) delete slot.activeTurn;
-        const nextCount = (this.pendingFrontCounts.get(input.threadId) ?? 1) - 1;
-        if (nextCount <= 0) this.pendingFrontCounts.delete(input.threadId);
-        else this.pendingFrontCounts.set(input.threadId, nextCount);
+        const currentSlot = activeSlot ?? this.frontSlots.get(input.threadId);
+        if (currentSlot) {
+          currentSlot.bridge.setHooks({});
+          if (currentSlot.activeTurn === turn) delete currentSlot.activeTurn;
+        }
+        const nextCount = finishPendingCount();
         resolveSettled();
-        if (this.frontSlots.get(input.threadId) === slot) {
-          if (!slot.acp.isHealthy() || this.closing || this.currentFrontEpoch(input.threadId) !== turnEpoch) {
-            this.disposeFrontSlot(input.threadId, slot, this.closing || this.currentFrontEpoch(input.threadId) !== turnEpoch);
-          } else if (nextCount <= 0 && slot.acp.processAgeMs() >= this.frontMaxProcessAgeMs()) {
-            this.disposeFrontSlot(input.threadId, slot, true);
+        if (currentSlot && this.frontSlots.get(input.threadId) === currentSlot) {
+          if (!currentSlot.acp.isHealthy() || isHostCancelled()) {
+            this.disposeFrontSlot(input.threadId, currentSlot, isHostCancelled());
+          } else if (nextCount <= 0 && currentSlot.acp.processAgeMs() >= this.frontMaxProcessAgeMs()) {
+            this.disposeFrontSlot(input.threadId, currentSlot, true);
           } else {
-            this.scheduleFrontIdle(slot);
+            this.scheduleFrontIdle(currentSlot);
           }
         }
         if (nextCount <= 0 && !this.closing) this.host.onFrontTurnIdle?.(input.threadId);
@@ -1335,12 +2010,14 @@ export class AgyRuntime {
     return this.workerSerial.run(input.assignmentId, async () => {
       let record = this.records.get(input.assignmentId);
       if (record?.ref) {
+        await this.resolveWorkerModel(record);
         return record.ref;
       }
+      const latestModel = input.modelId;
       record ??= {
         assignmentId: input.assignmentId,
         brief: input.brief,
-        model: input.modelId,
+        model: latestModel,
         inputs: [],
         reports: [],
         toolLogs: [],
@@ -1348,26 +2025,92 @@ export class AgyRuntime {
         turnCount: 0,
       };
       this.records.put(record);
-      const preliminaryId = input.reuseSessionId ?? `pending-${randomUUID()}`;
-      const slot = await this.ensureWorkerSlot(input.assignmentId, `agy:${preliminaryId}`);
+
+      const breakerDecision = this.breaker.beforeAttempt("antigravity", latestModel);
+      if (!breakerDecision.allowed) {
+        this.triggerCatalogRefresh("antigravity");
+        this.logRecoveryEvent({
+          scope: "worker",
+          threadOrAssignmentId: input.assignmentId,
+          modelId: latestModel,
+          generation: 0,
+          processAgeMs: 0,
+          failureKind: "model_not_found",
+          hasSideEffects: false,
+          action: "breaker_open",
+          outcome: "failed",
+        });
+        throw new AgyRpcError({
+          message: this.formatActionableModelError(latestModel),
+          method: "session/set_model",
+          code: -32602,
+          modelId: latestModel,
+          failureKind: "model_not_found",
+        });
+      }
+
+      const openOnce = async (reuseSessionId?: string): Promise<{ slot: WorkerSessionSlot; opened: AgyOpenResult }> => {
+        const preliminaryId = reuseSessionId ?? `pending-${randomUUID()}`;
+        const slot = await this.ensureWorkerSlot(input.assignmentId, `agy:${preliminaryId}`);
+        try {
+          const opened = await slot.acp.ensureOpen({
+            env: this.host.env(),
+            cwd: input.brief.cwd,
+            additionalDirectories: input.extraDirectories,
+            mcpServer: slot.bridge.mcpServer,
+            ...(reuseSessionId ? { resumeSessionId: reuseSessionId } : {}),
+            modelId: latestModel,
+            onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+          });
+          return { slot, opened };
+        } catch (error) {
+          this.disposeWorkerSlot(input.assignmentId, slot, false);
+          throw error;
+        }
+      };
+
+      let slot: WorkerSessionSlot;
       let opened: AgyOpenResult;
       try {
-        opened = await slot.acp.ensureOpen({
-          env: this.host.env(),
-          cwd: input.brief.cwd,
-          additionalDirectories: input.extraDirectories,
-          mcpServer: slot.bridge.mcpServer,
-          ...(input.reuseSessionId ? { resumeSessionId: input.reuseSessionId } : {}),
-          modelId: input.modelId,
-          onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
-        });
+        ({ slot, opened } = await openOnce(input.reuseSessionId));
       } catch (error) {
-        this.disposeWorkerSlot(input.assignmentId, slot, false);
-        throw error;
+        const rpcError = error instanceof AgyRpcError ? error : undefined;
+        const failureKind: AgyFailureKind =
+          rpcError?.failureKind ?? classifyAgyFailureKind({ message: errorMessage(error) });
+        if (failureKind === "cancelled_by_host") {
+          this.breaker.releaseHalfOpenProbe("antigravity", latestModel);
+          throw error;
+        }
+        if (failureKind === "model_not_found" && input.reuseSessionId && !rpcError?.rejectedByAdvertisedCatalog) {
+          try {
+            ({ slot, opened } = await openOnce(undefined));
+          } catch (retryError) {
+            const retryRpc = retryError instanceof AgyRpcError ? retryError : undefined;
+            const retryKind = retryRpc?.failureKind ?? classifyAgyFailureKind({ message: errorMessage(retryError) });
+            if (retryKind === "model_not_found") {
+              this.recordModelConfirmedFailure(latestModel, errorMessage(retryError), Boolean(retryRpc?.rejectedByAdvertisedCatalog));
+            } else {
+              this.breaker.releaseHalfOpenProbe("antigravity", latestModel);
+            }
+            throw retryError;
+          }
+        } else {
+          if (failureKind === "model_not_found") {
+            this.recordModelConfirmedFailure(latestModel, errorMessage(error), Boolean(rpcError?.rejectedByAdvertisedCatalog));
+          } else {
+            this.breaker.releaseHalfOpenProbe("antigravity", latestModel);
+          }
+          throw error;
+        }
+      }
+
+      if (this.breaker.recordSuccess("antigravity", latestModel)) {
+        this.syncUnavailableModels("antigravity");
       }
       const conversationId = `agy:${opened.sessionId}`;
       slot.conversationId = conversationId;
       record = this.records.get(input.assignmentId)!;
+      record.model = latestModel;
       record.sessionId = opened.sessionId;
       record.turnCount = opened.openMode === "created_fresh" ? 0 : Math.max(1, record.turnCount);
       record.ref = {
@@ -1385,6 +2128,7 @@ export class AgyRuntime {
       const record = this.records.get(ref.id);
       if (!record || !record.ref) throw new Error("后台执行会话不存在");
       if (record.cancelled) throw new Error("派工已停止");
+      await this.resolveWorkerModel(record);
       if (record.inputs.some(item => item.inputId === input.inputId)) return;
       record.inputs.push({ inputId: input.inputId, text: input.text, state: "queued", output: "" });
       this.records.put(record);
@@ -1410,6 +2154,7 @@ export class AgyRuntime {
     return this.workerSerial.run(ref.id, async () => {
       const record = this.records.get(ref.id);
       if (!record?.sessionId || record.cancelled) return "lost";
+      await this.resolveWorkerModel(record);
       const interrupted = record.inputs.find(item => item.state === "running");
       if (interrupted) {
         interrupted.state = "done";
@@ -1497,7 +2242,6 @@ export class AgyRuntime {
       acp,
       bridge,
       activeTaskId: `agy-worker-${randomUUID()}`,
-      pumping: false,
     };
     slotRef = slot;
     this.workerSlots.set(assignmentId, slot);
@@ -1505,13 +2249,10 @@ export class AgyRuntime {
   }
 
   private pumpWorker(assignmentId: string): void {
-    if (this.closing) return;
+    if (this.closing || this.pumpingWorkers.has(assignmentId)) return;
+    this.pumpingWorkers.add(assignmentId);
     void (async () => {
-      const initialRecord = this.records.get(assignmentId);
-      if (!initialRecord?.sessionId || initialRecord.cancelled) return;
-      const slot = await this.ensureWorkerSlot(assignmentId, `agy:${initialRecord.sessionId}`);
-      if (slot.pumping) return;
-      slot.pumping = true;
+      let failedFatal = false;
       try {
         while (!this.closing) {
           let record = this.records.get(assignmentId);
@@ -1521,12 +2262,6 @@ export class AgyRuntime {
           nextInput.state = "running";
           nextInput.output = "";
           this.records.put(record);
-
-          slot.activeTaskId = `agy-worker-${randomUUID()}`;
-          slot.bridge.drainCalls();
-          let terminatedForWait = false;
-          let finalSegmentText = "";
-          let roundIndex = record.turnCount + 1;
 
           const recordToolLog = (tool: string, text: string, isError: boolean) => {
             const cur = this.records.get(assignmentId);
@@ -1539,138 +2274,383 @@ export class AgyRuntime {
             this.records.put(cur);
           };
 
-          slot.bridge.setHooks({
-            onStep: ev => {
-              if (ev.state === "running") {
-                finalSegmentText = "";
-                if (!["report_progress", "report_question", "pass_wait"].includes(ev.name)) {
-                  void this.host.syncWorkerProgress(assignmentId, `第 ${roundIndex} 轮 · 正在执行 ${ev.name}`);
-                }
-              }
-            },
-            onTerminate: () => {
-              terminatedForWait = true;
-            },
-          });
+          let zeroSideEffectAttempt = 0;
+          let forceFresh = false;
+          let continueOuter = false;
 
-          try {
-            const wctx = await this.host.workingContext(slot.conversationId).catch(() => undefined);
-            const extraDirs = wctx ? [...new Set([...wctx.roots, this.host.tmpFolder()])] : [this.host.tmpFolder()];
-            const opened = await slot.acp.ensureOpen({
-              env: this.host.env(),
-              cwd: record.brief.cwd,
-              additionalDirectories: extraDirs,
-              mcpServer: slot.bridge.mcpServer,
-              resumeSessionId: record.sessionId,
-              modelId: record.model,
-              onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
-            });
-            record = this.records.get(assignmentId)!;
-            record.sessionId = opened.sessionId;
-            slot.conversationId = `agy:${opened.sessionId}`;
-            if (record.ref) record.ref.conversationId = slot.conversationId;
-            if (opened.openMode === "created_fresh") record.turnCount = 0;
-            this.records.put(record);
-
-            const promptBlocks: string[] = [];
-            if (record.turnCount === 0) {
-              promptBlocks.push(this.host.workerSystemContract(record.brief));
+          while (!this.closing) {
+            record = this.records.get(assignmentId);
+            if (!record || record.cancelled || !record.sessionId) {
+              failedFatal = true;
+              break;
             }
-            promptBlocks.push(nextInput.text);
-
-            await slot.acp.prompt(
-              [{ type: "text", text: promptBlocks.join("\n\n") }],
-              {
-                onThought: () => {
-                  void this.host.syncWorkerProgress(assignmentId, `第 ${roundIndex} 轮 · 正在思考与整理下一步`);
-                },
-                onToolUpdate: step => {
-                  if (step.state === "running") {
-                    finalSegmentText = "";
-                    void this.host.syncWorkerProgress(assignmentId, `第 ${roundIndex} 轮 · 正在执行 ${step.name}`);
-                  } else {
-                    roundIndex += 1;
-                    recordToolLog(
-                      step.name,
-                      step.rawArgs !== undefined ? JSON.stringify(step.rawArgs) : step.state,
-                      step.state === "failed",
-                    );
-                  }
-                },
-                onReplyChunk: chunk => {
-                  if (!terminatedForWait) finalSegmentText += chunk;
-                },
-              },
-            );
-
-            const mcpCalls = slot.bridge.drainCalls();
-            for (const call of mcpCalls) {
-              recordToolLog(call.name, call.outputText, call.isError);
-            }
-
-            record = this.records.get(assignmentId)!;
-            const savedInput = record.inputs.find(item => item.inputId === nextInput.inputId);
-            if (savedInput) {
-              savedInput.state = "done";
-              savedInput.output = finalSegmentText.trim();
-            }
-            record.turnCount += 1;
-            this.records.put(record);
-            if (record.cancelled) break;
-
-            const waiting = terminatedForWait || await this.host.isWorkerWaiting(assignmentId, record.brief.workId);
-            if (waiting) continue;
-
-            const text = finalSegmentText.trim();
-            if (!text) {
+            const activeModel = await this.resolveWorkerModel(record);
+            const breakerDecision = this.breaker.beforeAttempt("antigravity", activeModel);
+            if (!breakerDecision.allowed) {
+              this.triggerCatalogRefresh("antigravity");
+              this.logRecoveryEvent({
+                scope: "worker",
+                threadOrAssignmentId: assignmentId,
+                modelId: activeModel,
+                generation: 0,
+                processAgeMs: 0,
+                failureKind: "model_not_found",
+                hasSideEffects: false,
+                action: "breaker_open",
+                outcome: "failed",
+              });
+              const savedInput = record.inputs.find(item => item.inputId === nextInput.inputId);
+              if (savedInput) savedInput.state = "done";
               this.records.report(
                 record,
                 {
-                  kind: "blocked",
-                  text: "后台执行本轮结束但未提交结果，需要负责人检查并继续派工",
+                  kind: "failed",
+                  text: `后台执行未完成：${this.formatActionableModelError(activeModel)}`,
                 },
-                `blocked:${nextInput.inputId}`,
+                `failed:${nextInput.inputId}`,
               );
-              continue;
+              failedFatal = true;
+              break;
             }
-            const evidence = await this.host.workerArtifacts(record.brief.workId);
-            this.records.report(
-              record,
-              {
-                kind: "ready",
-                text,
-                ...(evidence?.length ? { evidence } : {}),
+
+            const slot = await this.ensureWorkerSlot(assignmentId, `agy:${record.sessionId}`);
+            const wasReusedLive = slot.acp.isHealthy();
+            slot.activeTaskId = `agy-worker-${randomUUID()}`;
+            slot.bridge.drainCalls();
+            let terminatedForWait = false;
+            let finalSegmentText = "";
+            let workerToolStepCount = 0;
+            let mcpCallCount = 0;
+            let roundIndex = record.turnCount + 1;
+            let openedMode: AgyOpenMode | undefined;
+
+            slot.bridge.setHooks({
+              onStep: ev => {
+                mcpCallCount += 1;
+                if (ev.state === "running") {
+                  finalSegmentText = "";
+                  if (!["report_progress", "report_question", "pass_wait"].includes(ev.name)) {
+                    void this.host.syncWorkerProgress(assignmentId, `第 ${roundIndex} 轮 · 正在执行 ${ev.name}`);
+                  }
+                }
               },
-              `ready:${nextInput.inputId}`,
-            );
-          } catch (error) {
-            const mcpCalls = slot.bridge.drainCalls();
-            for (const call of mcpCalls) {
-              recordToolLog(call.name, call.outputText, call.isError);
+              onTerminate: () => {
+                terminatedForWait = true;
+              },
+            });
+
+            try {
+              const wctx = await this.host.workingContext(slot.conversationId).catch(() => undefined);
+              const extraDirs = wctx ? [...new Set([...wctx.roots, this.host.tmpFolder()])] : [this.host.tmpFolder()];
+              const opened = await slot.acp.ensureOpen({
+                env: this.host.env(),
+                cwd: record.brief.cwd,
+                additionalDirectories: extraDirs,
+                mcpServer: slot.bridge.mcpServer,
+                ...(!forceFresh && record.sessionId ? { resumeSessionId: record.sessionId } : {}),
+                modelId: activeModel,
+                onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+              });
+              openedMode = opened.openMode;
+              record = this.records.get(assignmentId)!;
+              record.sessionId = opened.sessionId;
+              slot.conversationId = `agy:${opened.sessionId}`;
+              if (record.ref) record.ref.conversationId = slot.conversationId;
+              if (opened.openMode === "created_fresh") record.turnCount = 0;
+              this.records.put(record);
+
+              const promptBlocks: string[] = [];
+              if (record.turnCount === 0) {
+                promptBlocks.push(this.host.workerSystemContract(record.brief));
+              }
+              promptBlocks.push(nextInput.text);
+
+              await slot.acp.prompt(
+                [{ type: "text", text: promptBlocks.join("\n\n") }],
+                {
+                  onThought: () => {
+                    void this.host.syncWorkerProgress(assignmentId, `第 ${roundIndex} 轮 · 正在思考与整理下一步`);
+                  },
+                  onToolUpdate: step => {
+                    workerToolStepCount += 1;
+                    if (step.state === "running") {
+                      finalSegmentText = "";
+                      void this.host.syncWorkerProgress(assignmentId, `第 ${roundIndex} 轮 · 正在执行 ${step.name}`);
+                    } else {
+                      roundIndex += 1;
+                      recordToolLog(
+                        step.name,
+                        step.rawArgs !== undefined ? JSON.stringify(step.rawArgs) : step.state,
+                        step.state === "failed",
+                      );
+                    }
+                  },
+                  onReplyChunk: chunk => {
+                    if (!terminatedForWait) finalSegmentText += chunk;
+                  },
+                },
+              );
+
+              const mcpCalls = slot.bridge.drainCalls();
+              for (const call of mcpCalls) {
+                recordToolLog(call.name, call.outputText, call.isError);
+              }
+
+              record = this.records.get(assignmentId)!;
+              if (record.cancelled || this.closing) {
+                this.breaker.releaseHalfOpenProbe("antigravity", activeModel);
+                failedFatal = true;
+                break;
+              }
+
+              if (zeroSideEffectAttempt > 0) {
+                if (this.breaker.recordPoisonRecovered("antigravity", activeModel)) {
+                  this.syncUnavailableModels("antigravity");
+                }
+                this.logRecoveryEvent({
+                  scope: "worker",
+                  threadOrAssignmentId: assignmentId,
+                  modelId: activeModel,
+                  generation: opened.generation,
+                  processAgeMs: slot.acp.processAgeMs(),
+                  failureKind: "model_not_found",
+                  hasSideEffects: false,
+                  action: opened.openMode === "created_fresh" ? "recycle_and_retry_new" : "recycle_and_retry_load",
+                  outcome: "recovered",
+                });
+              } else if (this.breaker.recordSuccess("antigravity", activeModel)) {
+                this.syncUnavailableModels("antigravity");
+              }
+
+              const savedInput = record.inputs.find(item => item.inputId === nextInput.inputId);
+              if (savedInput) {
+                savedInput.state = "done";
+                savedInput.output = finalSegmentText.trim();
+              }
+              record.turnCount += 1;
+              this.records.put(record);
+
+              const waiting = terminatedForWait || await this.host.isWorkerWaiting(assignmentId, record.brief.workId);
+              if (waiting) {
+                continueOuter = true;
+                break;
+              }
+
+              const text = finalSegmentText.trim();
+              if (!text) {
+                this.records.report(
+                  record,
+                  {
+                    kind: "blocked",
+                    text: "后台执行本轮结束但未提交结果，需要负责人检查并继续派工",
+                  },
+                  `blocked:${nextInput.inputId}`,
+                );
+                continueOuter = true;
+                break;
+              }
+              const evidence = await this.host.workerArtifacts(record.brief.workId);
+              this.records.report(
+                record,
+                {
+                  kind: "ready",
+                  text,
+                  ...(evidence?.length ? { evidence } : {}),
+                },
+                `ready:${nextInput.inputId}`,
+              );
+              continueOuter = true;
+              break;
+            } catch (error) {
+              const mcpCalls = slot.bridge.drainCalls();
+              for (const call of mcpCalls) {
+                recordToolLog(call.name, call.outputText, call.isError);
+              }
+              record = this.records.get(assignmentId);
+              const rpcError = error instanceof AgyRpcError ? error : undefined;
+              const failureKind: AgyFailureKind =
+                !record || record.cancelled || this.closing
+                  ? "cancelled_by_host"
+                  : (rpcError?.failureKind ?? classifyAgyFailureKind({ message: errorMessage(error) }));
+
+              if (failureKind === "cancelled_by_host") {
+                this.breaker.releaseHalfOpenProbe("antigravity", activeModel);
+                failedFatal = true;
+                break;
+              }
+
+              const hasSideEffects =
+                workerToolStepCount > 0 ||
+                mcpCallCount > 0 ||
+                mcpCalls.length > 0 ||
+                finalSegmentText.length > 0;
+              const recoverable = failureKind === "model_not_found" || failureKind === "process_crashed";
+              const errGen = rpcError?.generation ?? slot.acp.generation;
+              const errAge = rpcError?.processAgeMs ?? slot.acp.processAgeMs();
+
+              if (recoverable) {
+                slot.acp.markPoisoned();
+                this.disposeWorkerSlot(assignmentId, slot, false);
+
+                if (!hasSideEffects) {
+                  const rejectedByCatalog = Boolean(rpcError?.rejectedByAdvertisedCatalog);
+                  const shouldDropBadSession =
+                    !forceFresh && openedMode === "resumed_persisted" && failureKind === "model_not_found";
+                  const canRetryZero =
+                    !rejectedByCatalog &&
+                    zeroSideEffectAttempt < 1 &&
+                    (wasReusedLive || failureKind === "process_crashed" || shouldDropBadSession);
+                  if (canRetryZero) {
+                    zeroSideEffectAttempt += 1;
+                    if (shouldDropBadSession) forceFresh = true;
+                    await this.host.syncWorkerProgress(assignmentId, "反重力模型缓存异常，正在重建进程重试…");
+                    continue;
+                  }
+                  if (failureKind === "model_not_found") {
+                    this.recordModelConfirmedFailure(activeModel, errorMessage(error), rejectedByCatalog);
+                  } else {
+                    this.breaker.releaseHalfOpenProbe("antigravity", activeModel);
+                  }
+                  this.logRecoveryEvent({
+                    scope: "worker",
+                    threadOrAssignmentId: assignmentId,
+                    modelId: activeModel,
+                    generation: errGen,
+                    processAgeMs: errAge,
+                    failureKind,
+                    hasSideEffects: false,
+                    action: this.breaker.isOpen("antigravity", activeModel) ? "breaker_open" : "recycle_and_retry_load",
+                    outcome: "failed",
+                  });
+                  const savedInput = record!.inputs.find(item => item.inputId === nextInput.inputId);
+                  if (savedInput) savedInput.state = "done";
+                  this.records.report(
+                    record!,
+                    {
+                      kind: "failed",
+                      text: `后台执行未完成：${failureKind === "model_not_found" ? this.formatActionableModelError(activeModel, error) : errorMessage(error)}`,
+                    },
+                    `failed:${nextInput.inputId}`,
+                  );
+                  failedFatal = true;
+                  break;
+                }
+
+                // Mid-turn failure AFTER external side effects: never replay original input.
+                const usedRecoveries = record!.modelRecoveryCount ?? 0;
+                const breakerOpen = this.breaker.isOpen("antigravity", activeModel);
+                if (!breakerOpen && usedRecoveries < MAX_WORKER_SIDE_EFFECT_RECOVERIES) {
+                  this.breaker.releaseHalfOpenProbe("antigravity", activeModel);
+                  const nextCount = usedRecoveries + 1;
+                  const savedIndex = record!.inputs.findIndex(item => item.inputId === nextInput.inputId);
+                  if (savedIndex >= 0) record!.inputs[savedIndex]!.state = "done";
+                  record!.modelRecoveryCount = nextCount;
+                  record!.lastRecoveredAt = Date.now();
+                  const recoveryId = `model-recover:${nextInput.inputId}:${nextCount}`;
+                  if (!record!.inputs.some(item => item.inputId === recoveryId)) {
+                    const recoveryInput: AgyWorkerInput = {
+                      inputId: recoveryId,
+                      text: "后台反重力进程因模型缓存失效已自动重建，上一轮在运行中途中断。未知副作用命令不会自动重放；请先检查当前目录和文件现场，不要重复已完成的操作，再继续完成未完的派工目标。",
+                      state: "queued",
+                      output: "",
+                    };
+                    if (savedIndex >= 0) record!.inputs.splice(savedIndex + 1, 0, recoveryInput);
+                    else record!.inputs.push(recoveryInput);
+                  }
+                  this.records.put(record!);
+                  recordToolLog(
+                    "agy_recovery",
+                    `反重力进程在执行中途遭遇 ${failureKind}，已销毁旧进程并排队核对现场续跑（第 ${nextCount}/${MAX_WORKER_SIDE_EFFECT_RECOVERIES} 次）`,
+                    true,
+                  );
+                  await this.host.syncWorkerProgress(assignmentId, "反重力进程模型缓存失效，已自动重建进程核对现场继续");
+                  this.logRecoveryEvent({
+                    scope: "worker",
+                    threadOrAssignmentId: assignmentId,
+                    modelId: activeModel,
+                    generation: errGen,
+                    processAgeMs: errAge,
+                    failureKind,
+                    hasSideEffects: true,
+                    action: "quarantine_and_continue_worker",
+                    outcome: "recovered",
+                  });
+                  if (nextCount >= 2) {
+                    const backoffMs = this.workerRecoveryBackoffMs();
+                    if (backoffMs > 0) {
+                      await new Promise<void>(resolve => setTimeout(resolve, backoffMs));
+                    }
+                  }
+                  continueOuter = true;
+                  break;
+                }
+
+                // Side-effect recovery budget exhausted or breaker open.
+                if (failureKind === "model_not_found") {
+                  this.recordModelConfirmedFailure(activeModel, errorMessage(error));
+                } else {
+                  this.breaker.releaseHalfOpenProbe("antigravity", activeModel);
+                }
+                this.logRecoveryEvent({
+                  scope: "worker",
+                  threadOrAssignmentId: assignmentId,
+                  modelId: activeModel,
+                  generation: errGen,
+                  processAgeMs: errAge,
+                  failureKind,
+                  hasSideEffects: true,
+                  action: "quarantine_no_replay",
+                  outcome: "failed",
+                });
+                const savedInput = record!.inputs.find(item => item.inputId === nextInput.inputId);
+                if (savedInput) savedInput.state = "done";
+                this.records.report(
+                  record!,
+                  {
+                    kind: "failed",
+                    text: `后台执行未完成：反重力进程多次因模型缓存异常中断（已达续跑上限），请检查现场后重试或切换模型`,
+                  },
+                  `failed:${nextInput.inputId}`,
+                );
+                failedFatal = true;
+                break;
+              }
+
+              // Non-recoverable failure (e.g. auth_error, rpc_timeout, unknown).
+              this.breaker.releaseHalfOpenProbe("antigravity", activeModel);
+              if (!slot.acp.isHealthy()) {
+                this.disposeWorkerSlot(assignmentId, slot, false);
+              }
+              const savedInput = record!.inputs.find(item => item.inputId === nextInput.inputId);
+              if (savedInput) savedInput.state = "done";
+              this.records.report(
+                record!,
+                {
+                  kind: "failed",
+                  text: `后台执行未完成：${failureKind === "auth_error" ? classifyAgyFailure(errorMessage(error), { modelId: activeModel }) : errorMessage(error)}`,
+                },
+                `failed:${nextInput.inputId}`,
+              );
+              failedFatal = true;
+              break;
+            } finally {
+              slot.bridge.setHooks({});
             }
-            record = this.records.get(assignmentId);
-            if (!record || record.cancelled || this.closing) break;
-            const savedInput = record.inputs.find(item => item.inputId === nextInput.inputId);
-            if (savedInput) savedInput.state = "done";
-            this.records.report(
-              record,
-              {
-                kind: "failed",
-                text: `后台执行未完成：${errorMessage(error)}`,
-              },
-              `failed:${nextInput.inputId}`,
-            );
-            break;
-          } finally {
-            slot.bridge.setHooks({});
           }
+
+          if (failedFatal || !continueOuter) break;
         }
       } finally {
-        slot.pumping = false;
+        this.pumpingWorkers.delete(assignmentId);
         const latest = this.records.get(assignmentId);
-        if (!latest || latest.cancelled || !slot.acp.isHealthy() || !latest.inputs.some(item => item.state === "queued")) {
-          // Release idle or unhealthy worker process; sessionId stays persisted for reopen/reattach via session/load.
-          this.disposeWorkerSlot(assignmentId, slot, !latest || latest.cancelled);
+        const currentSlot = this.workerSlots.get(assignmentId);
+        const hasQueued = Boolean(latest?.inputs.some(item => item.state === "queued"));
+        if (currentSlot && (failedFatal || !latest || latest.cancelled || !currentSlot.acp.isHealthy() || !hasQueued)) {
+          // Always tear down idle, unhealthy, or failed worker slots so poisoned processes never leak.
+          this.disposeWorkerSlot(assignmentId, currentSlot, !latest || latest.cancelled);
+        }
+        if (!failedFatal && !this.closing && latest && !latest.cancelled && hasQueued) {
+          this.pumpWorker(assignmentId);
         }
       }
     })();

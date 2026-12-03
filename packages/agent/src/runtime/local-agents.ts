@@ -146,6 +146,23 @@ export class LocalAgentRegistry {
     return this.applyHealthyCatalog(agentId, current, ["default", ...concrete], concrete);
   }
 
+  /** Synchronizes circuit-breaker unavailable concrete model IDs for UI hinting. */
+  setUnavailableModels(agentId: LocalAgentId, unavailable: readonly string[]): boolean {
+    if (this.cache.size === 0) this.detect();
+    const current = this.cache.get(agentId);
+    if (!current || !current.supported || !current.installed) return false;
+    const normalized = [...new Set(unavailable.map(id => id.trim()).filter(id => id && id !== "default"))].sort();
+    const prev = current.unavailableModels ?? [];
+    if (normalized.length === prev.length && normalized.every((id, idx) => prev[idx] === id)) {
+      return false;
+    }
+    const next: LocalAgentStatus = { ...current };
+    if (normalized.length > 0) next.unavailableModels = normalized;
+    else delete next.unavailableModels;
+    this.cache.set(agentId, next);
+    return true;
+  }
+
   /** Re-detect local CLI binaries and fetch available model catalogs for installed supported agents. */
   async refresh(
     agentId?: LocalAgentId,

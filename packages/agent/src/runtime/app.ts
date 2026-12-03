@@ -2303,6 +2303,11 @@ export class DeepBotApp {
           try {
             if (cmd.type === "agent.refresh") {
               const res = await this.localAgents.refresh(cmd.agentId, signal);
+              const refreshedAgy = res.statuses.find(a => a.id === "antigravity");
+              if (refreshedAgy && !refreshedAgy.catalogDegraded) {
+                const concrete = refreshedAgy.models.filter(id => id !== "default");
+                if (concrete.length > 0) this.agyRuntime.onCatalogRefreshed("antigravity", concrete);
+              }
               return {
                 type: "local-agent.result",
                 requestId: cmd.requestId,
@@ -2313,6 +2318,11 @@ export class DeepBotApp {
               };
             }
             const res = await this.localAgents.test(cmd.agentId, cmd.model, signal);
+            if (res.ok && cmd.agentId === "antigravity") {
+              this.agyRuntime.onModelTestSucceeded("antigravity", cmd.model?.trim() || "default");
+              const concrete = (res.models ?? []).filter(id => id !== "default");
+              if (concrete.length > 0) this.agyRuntime.onCatalogRefreshed("antigravity", concrete);
+            }
             return {
               type: "local-agent.result",
               requestId: cmd.requestId,
@@ -2568,9 +2578,20 @@ export class DeepBotApp {
           } else if (rawAgentConfig !== undefined) {
             if (!LOCAL_AGENT_IDS.includes(rawAgentConfig.agentId)) throw new Error("本机智能体无效");
             if (rawAgentConfig.agentId !== "antigravity") throw new Error("该本机智能体即将支持，暂不可选");
+            const nextModel = rawAgentConfig.model?.trim() || "default";
+            const modelChanged =
+              old?.agentConfig?.agentId !== rawAgentConfig.agentId ||
+              (old?.agentConfig?.model?.trim() || "default") !== nextModel;
+            if (modelChanged && nextModel !== "default") {
+              const status = this.localAgents.statuses().find(a => a.id === rawAgentConfig.agentId);
+              const hasConcreteCatalog = Boolean(status?.models.some(id => id !== "default"));
+              if (status && hasConcreteCatalog && !status.catalogDegraded && !status.models.includes(nextModel)) {
+                throw new Error(`所选模型（${nextModel}）不在当前可用模型列表中，请先刷新模型列表后重试`);
+              }
+            }
             b.agentConfig = {
               agentId: rawAgentConfig.agentId,
-              model: rawAgentConfig.model?.trim() || "default",
+              model: nextModel,
             };
           } else if (old?.agentConfig) {
             b.agentConfig = copy(old.agentConfig);
@@ -6808,6 +6829,42 @@ export class DeepBotApp {
           };
         });
       },
+      clearFrontSessionState: async (threadId) => {
+        await this.mutateState((l) => {
+          if (l.cliSessions && threadId in l.cliSessions) {
+            delete l.cliSessions[threadId];
+          }
+        });
+      },
+      resolveBotAntigravityModel: async (botId) => {
+        const l = await this.ledgerSnapshot();
+        const bot = l.data.bots.find(item => item.id === botId);
+        return bot ? this.antigravityModelForBot(bot) : undefined;
+      },
+      requestCatalogRefresh: (agentId) => {
+        if (this.closing) return;
+        void this.localAgents
+          .refresh(agentId, this.connectorShutdown.signal)
+          .then(async (res) => {
+            if (this.closing) return;
+            const refreshed = res.statuses.find(a => a.id === agentId);
+            if (refreshed && !refreshed.catalogDegraded) {
+              const concrete = refreshed.models.filter(id => id !== "default");
+              if (concrete.length > 0) this.agyRuntime.onCatalogRefreshed(agentId, concrete);
+            }
+            const latest = await this.ledgerSnapshot();
+            if (!this.closing) this.publish(latest);
+          })
+          .catch(() => {});
+      },
+      onUnavailableModelsChanged: (agentId, unavailable) => {
+        const changedStatus = this.localAgents.setUnavailableModels(agentId, unavailable);
+        if (changedStatus && !this.closing) {
+          void this.ledgerSnapshot().then(latest => {
+            if (!this.closing) this.publish(latest);
+          }).catch(() => {});
+        }
+      },
       projectFrontLive: async (threadId, state) => {
         let deltaCandidateSeq: number | undefined;
         let commit:
@@ -7025,7 +7082,13 @@ export class DeepBotApp {
         }
       },
       onAdvertisedModels: (models) => {
-        this.localAgents.observeLiveCatalog("antigravity", models);
+        const changedStatus = this.localAgents.observeLiveCatalog("antigravity", models);
+        this.agyRuntime.onCatalogRefreshed("antigravity", models);
+        if (changedStatus && !this.closing) {
+          void this.ledgerSnapshot().then(latest => {
+            if (!this.closing) this.publish(latest);
+          }).catch(() => {});
+        }
       },
       onFrontTurnIdle: () => {
         if (!this.closing) this.wakePump();

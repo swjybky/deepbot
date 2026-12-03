@@ -9,7 +9,7 @@ import { MemoryStorage } from "@earendil-works/pi-durable";
 import type { AgentMessage } from "../src/protocol.ts";
 import { executeWorkSend } from "../src/bot/tools.ts";
 import { classifyAgyFailureKind, listAgyModels, parseAdvertisedAgyModels } from "../src/runtime/agy-cli.ts";
-import { AgyAcpSession, AgyRpcError } from "../src/runtime/agy-runtime.ts";
+import { AgyAcpSession, AgyModelBreaker, AgyRpcError } from "../src/runtime/agy-runtime.ts";
 import { DeepBotApp } from "../src/runtime/app.ts";
 import { createConfiguredModelRuntime } from "../src/runtime/model-config.ts";
 
@@ -92,6 +92,7 @@ async function openAgyTestApp(options: {
     readMockState: () => JSON.parse(readFileSync(stateFile, "utf8")) as {
       sessions: Record<string, { cwd: string; model: string; loads: number; prompts: number }>;
       calls: {
+        pid?: number;
         sessionId: string;
         cwd: string;
         model: string;
@@ -1049,6 +1050,594 @@ test("Phase 2: foreground soft idle rotation recycles aged process between turns
     assert.equal(mock.calls.at(-1)?.sessionId, sessionId, "rotated process resumes the same persisted sessionId");
     assert.equal(mock.calls.at(-1)?.hasFrontContract, false, "rotated turn does not re-inject system contract");
     assert.ok((mock.sessions[sessionId]?.loads ?? 0) >= 1, "rotated process resumed via session/load");
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("Phase 3: AgyModelBreaker sliding window, poison recovery exemption, exponential cooldown, half-open probe, and catalog/test reset", () => {
+  const breaker = new AgyModelBreaker({
+    windowMs: 5 * 60_000,
+    threshold: 2,
+    cooldownsMs: [60_000, 180_000, 300_000],
+  });
+
+  // Single-process poison recovery never counts as confirmed failure
+  breaker.recordPoisonRecovered("antigravity", "gemini-4-neon-medium");
+  const afterPoison = breaker.entry("antigravity", "gemini-4-neon-medium")!;
+  assert.equal(afterPoison.state, "closed");
+  assert.equal(afterPoison.confirmedFailures.length, 0);
+  assert.equal(afterPoison.recoveredPoisonCount, 1);
+  assert.deepEqual(breaker.unavailableModels("antigravity"), []);
+
+  // Confirmed failure #1 stays closed; #2 within window trips open with 60s cooldown
+  const t0 = 1_000_000;
+  const f1 = breaker.recordConfirmedFailure("antigravity", "gemini-4-neon-medium", {
+    reason: "unknown model key",
+    now: t0,
+  });
+  assert.equal(f1.state, "closed");
+  assert.equal(f1.tripped, false);
+  const f2 = breaker.recordConfirmedFailure("antigravity", "gemini-4-neon-medium", {
+    reason: "unknown model key",
+    now: t0 + 10_000,
+  });
+  assert.equal(f2.state, "open");
+  assert.equal(f2.tripped, true);
+  assert.equal(f2.unavailableChanged, true);
+  assert.deepEqual(breaker.unavailableModels("antigravity"), ["gemini-4-neon-medium"]);
+  assert.equal(breaker.beforeAttempt("antigravity", "gemini-4-neon-medium", t0 + 30_000).allowed, false);
+
+  // Cooldown expires -> half_open allows single probe, blocks concurrent second probe
+  const probe1 = breaker.beforeAttempt("antigravity", "gemini-4-neon-medium", t0 + 70_000);
+  assert.equal(probe1.allowed, true);
+  assert.equal(probe1.state, "half_open");
+  assert.equal(breaker.beforeAttempt("antigravity", "gemini-4-neon-medium", t0 + 70_001).allowed, false);
+
+  // Host cancellation during half-open releases probe without tripping open
+  breaker.releaseHalfOpenProbe("antigravity", "gemini-4-neon-medium");
+  const probe2 = breaker.beforeAttempt("antigravity", "gemini-4-neon-medium", t0 + 70_002);
+  assert.equal(probe2.allowed, true);
+  assert.equal(probe2.state, "half_open");
+
+  // Half-open failure re-opens with exponential backoff (180s)
+  const f3 = breaker.recordConfirmedFailure("antigravity", "gemini-4-neon-medium", {
+    reason: "still unavailable",
+    now: t0 + 71_000,
+  });
+  assert.equal(f3.state, "open");
+  assert.equal(breaker.entry("antigravity", "gemini-4-neon-medium")?.cooldownUntil, t0 + 71_000 + 180_000);
+
+  // Catalog refresh seeing model again moves open -> half_open and clears unavailableModels
+  assert.equal(breaker.onCatalogObserved("antigravity", ["gemini-4-neon-medium", "claude-opus-5-5-high"]), true);
+  assert.equal(breaker.entry("antigravity", "gemini-4-neon-medium")?.state, "half_open");
+  assert.deepEqual(breaker.unavailableModels("antigravity"), []);
+
+  // Immediate open on fresh advertised catalog miss, then resetModel (agent.test success) closes it
+  const imm = breaker.recordConfirmedFailure("antigravity", "retired-model-x", {
+    reason: "Unknown model ID: retired-model-x",
+    immediateOpen: true,
+    now: t0 + 80_000,
+  });
+  assert.equal(imm.state, "open");
+  assert.deepEqual(breaker.unavailableModels("antigravity"), ["retired-model-x"]);
+  assert.equal(breaker.resetModel("antigravity", "retired-model-x"), true);
+  assert.equal(breaker.entry("antigravity", "retired-model-x")?.state, "closed");
+  assert.deepEqual(breaker.unavailableModels("antigravity"), []);
+});
+
+test("Phase 3: foreground zero-side-effect poison auto-recovers via session/load and falls back to session/new when load fails", async () => {
+  const ctx = await openAgyTestApp({
+    extraEnv: { DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000" },
+  });
+  try {
+    // Turn 1: establish healthy live process and persisted sessionId
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3-zero-1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "建立长驻会话",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 1,
+      "turn 1 completes",
+    );
+    const sessionId1 = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId!;
+    const pid1 = ctx.readMockState().calls.at(-1)?.pid!;
+    assert.ok(sessionId1 && pid1);
+
+    // 1. Poison old PID with zero-side-effect executor failure -> auto-recycle + session/load succeeds seamlessly
+    ctx.patchMockState({
+      failPromptForPid: {
+        [String(pid1)]: "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+      },
+    });
+    const spawnsBefore1 = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3-zero-2",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "零副作用缓存毒化后应无感自愈",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 2,
+      "turn 2 auto-recovers from old process poison",
+    );
+    const ledgerAfter2 = await ctx.app.ledger();
+    assert.equal(ledgerAfter2.data.errors["dm:xiaocai"], undefined, "seamless recovery leaves no error banner");
+    assert.equal(ledgerAfter2.cliSessions?.["dm:xiaocai"]?.sessionId, sessionId1, "session/load preserves sessionId");
+    const mockAfter2 = ctx.readMockState();
+    assert.equal(
+      (mockAfter2.spawns ?? []).filter(s => s.mode === "acp").length,
+      spawnsBefore1 + 1,
+      "exactly 1 fresh ACP process spawned for recovery",
+    );
+    assert.ok((mockAfter2.sessions[sessionId1]?.loads ?? 0) >= 1, "rebuilt process loaded persisted session");
+    const breakerEntry = ctx.app.agyRuntime.modelBreakerEntry("gemini-4-carbon-high");
+    assert.equal(breakerEntry?.state, "closed");
+    assert.equal(breakerEntry?.confirmedFailures.length ?? 0, 0, "recovered poison never counts as confirmed failure");
+    assert.equal(breakerEntry?.recoveredPoisonCount, 1);
+
+    // 2. Poison PID2 AND fail session/load once -> clears old cliSessions and falls back to session/new + recentContext
+    const pid2 = mockAfter2.calls.at(-1)?.pid!;
+    assert.ok(pid2 && pid2 !== pid1);
+    ctx.patchMockState({
+      failPromptForPid: {
+        [String(pid2)]: "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+      },
+      failLoadOnce: {
+        code: -32002,
+        message: "unknown model key MODEL_PLACEHOLDER_M533: model not found",
+      },
+    });
+    const msgCountBefore3 = ledgerAfter2.data.messages.length;
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3-zero-3",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "旧会话损坏时回退新会话并带近期背景",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).data.messages.slice(msgCountBefore3).some(m => m.author.kind === "bot"),
+      "turn 3 falls back to session/new and succeeds",
+    );
+    const ledgerAfter3 = await ctx.app.ledger();
+    const sessionId2 = ledgerAfter3.cliSessions?.["dm:xiaocai"]?.sessionId!;
+    assert.ok(sessionId2 && sessionId2 !== sessionId1, "corrupted persisted session replaced with fresh sessionId");
+    assert.equal(ledgerAfter3.cliSessions?.["dm:xiaocai"]?.turnCount, 1);
+    assert.equal(ledgerAfter3.data.errors["dm:xiaocai"], undefined);
+    const lastCall3 = ctx.readMockState().calls.at(-1)!;
+    assert.equal(lastCall3.sessionId, sessionId2);
+    assert.equal(lastCall3.hasFrontContract, true, "fallback session/new injects system contract");
+    assert.equal(lastCall3.hasRecentContext, true, "fallback session/new injects recentContext");
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("Phase 3: foreground mid-turn poison after side effects never replays prompt, destroys poisoned process, and silently recycles after pass", async () => {
+  const ctx = await openAgyTestApp({
+    extraEnv: { DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000" },
+  });
+  try {
+    // 1. Reproduce 18:46:30: work_start runs, then session/prompt fails with unknown model key
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3-se-1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "POISON_AFTER_WORK_START 发起一次带副作用的事项",
+    });
+    await eventually(
+      async () => Boolean((await ctx.app.ledger()).data.errors["dm:xiaocai"]),
+      "mid-turn poison surfaces honest partial-execution error",
+    );
+    const ledgerAfterSe = await ctx.app.ledger();
+    assert.equal(
+      ledgerAfterSe.data.works.filter(w => w.title === "半途毒化验证事项").length,
+      1,
+      "work_start must NOT be replayed into a duplicate work",
+    );
+    assert.match(ledgerAfterSe.data.errors["dm:xiaocai"]!, /已执行部分操作后中断/);
+    assert.equal(ctx.app.agyRuntime.frontSlotCount(), 0, "poisoned foreground process is immediately disposed");
+
+    // 2. Next user turn automatically spawns a fresh healthy process and clears error banner
+    const msgCountBeforeNext = ledgerAfterSe.data.messages.length;
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3-se-2",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "继续正常对话",
+    });
+    await eventually(
+      async () =>
+        (await ctx.app.ledger()).data.messages.slice(msgCountBeforeNext).some(m => m.author.kind === "bot") &&
+        (await ctx.app.ledger()).data.errors["dm:xiaocai"] === undefined,
+      "next turn recovers with fresh process and clears error banner",
+    );
+
+    // 3. Poison after pass (terminatedByTool === true) silently recycles process with no error banner
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3-se-pass",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "POISON_AFTER_PASS 静默收尾后毒化",
+    });
+    await eventually(
+      async () =>
+        (await ctx.app.ledger()).data.works.some(w => w.title === "pass后毒化事项") &&
+        !ctx.app.agyRuntime.hasActiveFrontTurn("dm:xiaocai"),
+      "turn after pass finishes cleanly",
+    );
+    const ledgerAfterPass = await ctx.app.ledger();
+    assert.equal(ledgerAfterPass.data.errors["dm:xiaocai"], undefined, "terminatedByTool poison writes no error banner");
+    assert.equal(ctx.app.agyRuntime.frontSlotCount(), 0, "poisoned slot disposed even after pass");
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("Phase 3: retired model caps rebuilds, trips circuit breaker to 0-spawn fast-fail, refreshes catalog, and enforces bot.upsert boundary", async () => {
+  const ctx = await openAgyTestApp({
+    extraEnv: {
+      DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000",
+      DEEPBOT_AGY_REFRESH_THROTTLE_MS: "0",
+      DEEPBOT_AGY_BREAKER_COOLDOWN_MS: "60000",
+    },
+  });
+  try {
+    // Establish a live process first so Round 1 starts on reused_live
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3-brk-seed",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "先建立长驻进程",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 1,
+      "seed turn completes",
+    );
+
+    // Retire gemini-4-carbon-high: both old & new processes fail prompt, and `agy models` no longer lists it
+    ctx.patchMockState({
+      failAllPrompts: "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+      modelsList: ["claude-sonnet-5-5-high", "claude-opus-5-5-high"],
+    });
+
+    // Round 1 (on live process): strictly 1 rebuild spawn -> stops, records confirmedFailure #1, refreshes catalog
+    const spawnsBeforeR1 = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3-brk-r1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第一轮撞下线模型",
+    });
+    await eventually(
+      async () => Boolean((await ctx.app.ledger()).data.errors["dm:xiaocai"]) && !ctx.app.agyRuntime.hasActiveFrontTurn("dm:xiaocai"),
+      "round 1 fails with actionable error",
+    );
+    const spawnsAfterR1 = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    assert.equal(spawnsAfterR1, spawnsBeforeR1 + 1, "round 1 performs strictly 1 rebuild spawn and stops");
+    assert.match((await ctx.app.ledger()).data.errors["dm:xiaocai"]!, /当前不可用或已下线/);
+    assert.equal(ctx.app.agyRuntime.modelBreakerEntry("gemini-4-carbon-high")?.state, "closed");
+    assert.equal(ctx.app.agyRuntime.modelBreakerEntry("gemini-4-carbon-high")?.confirmedFailures.length, 1);
+
+    // Round 2 (fresh process): fails -> confirmedFailure #2 -> breaker OPENS and marks unavailableModels
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3-brk-r2",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第二轮触发熔断",
+    });
+    await eventually(
+      () => ctx.app.agyRuntime.modelBreakerEntry("gemini-4-carbon-high")?.state === "open" &&
+        !ctx.app.agyRuntime.hasActiveFrontTurn("dm:xiaocai"),
+      "round 2 trips circuit breaker open",
+    );
+    await eventually(
+      () => {
+        const agy = ctx.app.localAgents.statuses().find(a => a.id === "antigravity");
+        return Boolean(agy?.unavailableModels?.includes("gemini-4-carbon-high")) &&
+          Boolean(agy?.models.includes("claude-sonnet-5-5-high")) &&
+          !agy?.models.includes("gemini-4-carbon-high");
+      },
+      "breaker syncs unavailableModels and catalog refresh updates localAgents",
+    );
+
+    // Round 3: breaker is OPEN -> 0 new ACP spawns, fast-fails immediately
+    const spawnsBeforeR3 = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3-brk-r3",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第三轮熔断快速失败",
+    });
+    await eventually(
+      () => !ctx.app.agyRuntime.hasActiveFrontTurn("dm:xiaocai"),
+      "round 3 settles immediately",
+    );
+    await sleep(80);
+    const spawnsAfterR3 = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    assert.equal(spawnsAfterR3, spawnsBeforeR3, "open circuit breaker spawns 0 ACP processes");
+
+    // bot.upsert boundary: editing unrelated Bot fields while keeping retired model succeeds
+    await ctx.app.command({
+      type: "bot.upsert",
+      requestId: "p3-upsert-keep",
+      bot: { id: "xiaocai", name: "小菜", instructions: "保留旧模型改人设应放行" },
+    });
+    // Explicitly switching to an unlisted model while catalog is healthy is rejected
+    await assert.rejects(
+      () =>
+        ctx.app.command({
+          type: "bot.upsert",
+          requestId: "p3-upsert-bad",
+          bot: { id: "xiaocai", name: "小菜", agentConfig: { agentId: "antigravity", model: "totally-bogus-model" } },
+        }),
+      /不在当前可用模型列表中/,
+    );
+
+    // agent.test succeeding resets the breaker back to closed
+    ctx.patchMockState({ failAllPrompts: false, modelsList: ["gemini-4-carbon-high", "claude-sonnet-5-5-high"] });
+    await ctx.app.command({
+      type: "agent.test",
+      requestId: "p3-test-reset",
+      agentId: "antigravity",
+      model: "gemini-4-carbon-high",
+    });
+    await eventually(
+      () => ctx.events.some(ev => ev.type === "local-agent.result" && ev.requestId === "p3-test-reset"),
+      "agent.test completes",
+    );
+    assert.equal(ctx.app.agyRuntime.modelBreakerEntry("gemini-4-carbon-high")?.state, "closed");
+    assert.deepEqual(ctx.app.agyRuntime.unavailableModels("antigravity"), []);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("Phase 3: background worker zero-side-effect retry, mid-turn idempotent recovery continuation, and 2-recovery budget cap with zero leaked slots", async () => {
+  const ctx = await openAgyTestApp({
+    extraEnv: {
+      DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000",
+      DEEPBOT_AGY_WORKER_RECOVERY_BACKOFF_MS: "20",
+    },
+  });
+  try {
+    // 1. Worker zero-side-effect poison on live process -> rebuilds fresh process, retries input, and increments recoveredPoisonCount
+    ctx.patchMockState({
+      failNextPromptOnce: "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+    });
+    const spawnsBeforeZero = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    await ctx.app.createWork(
+      "xiaocai",
+      {
+        reply: "开始零副作用自愈验证",
+        title: "Worker零副作用自愈",
+        goal: "WORKER_FOLLOWUP_FINISH 零副作用重试继续",
+        criteria: ["完成"],
+        assignee: "self",
+      },
+      "p3-w-zero",
+    );
+    await eventually(
+      async () => (await ctx.app.ledger()).reports.some(r => r.kind === "ready" && r.text.includes("多轮后台分身已完成")),
+      "worker recovers from zero-side-effect poison and delivers ready",
+    );
+    const spawnsAfterZero = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    assert.ok(spawnsAfterZero >= spawnsBeforeZero + 2, "worker spawned initial process then rebuilt fresh process on zero-side-effect poison");
+    assert.equal(
+      ctx.app.agyRuntime.modelBreakerEntry("gemini-4-carbon-high")?.recoveredPoisonCount,
+      1,
+      "worker zero-side-effect recovery recorded as poison recovery (not confirmed failure)",
+    );
+    assert.equal(ctx.app.agyRuntime.modelBreakerEntry("gemini-4-carbon-high")?.confirmedFailures.length ?? 0, 0);
+
+    // 2. Worker mid-turn poison AFTER writing partial.txt -> does NOT replay original input; continues via idempotent recovery prompt
+    ctx.patchMockState({ failPromptForPid: {} });
+    await ctx.app.createWork(
+      "xiaocai",
+      {
+        reply: "开始半途毒化续跑验证",
+        title: "Worker半途毒化续跑",
+        goal: "WORKER_MID_POISON_RECOVER",
+        criteria: ["生成 report.txt"],
+        assignee: "self",
+      },
+      "p3-w-mid",
+    );
+    await eventually(
+      async () => {
+        const l = await ctx.app.ledger();
+        return l.reports.some(r => r.kind === "ready" && r.text.includes("核对现场后续跑完成（partial=true）"));
+      },
+      "worker recovers mid-turn via idempotent continuation prompt",
+    );
+    const midWork = (await ctx.app.ledger()).data.works.find(w => w.title === "Worker半途毒化续跑")!;
+    assert.equal(
+      readFileSync(join(midWork.cwd, "partial.txt"), "utf8"),
+      "STEP1\n",
+      "original input was NOT replayed (STEP1 written exactly once)",
+    );
+    assert.equal(readFileSync(join(midWork.cwd, "report.txt"), "utf8"), "RECOVERED_FROM_PARTIAL=true\n");
+    const midAsg = (await ctx.app.ledger()).data.assignments.find(a => a.workId === midWork.id)!;
+    const logs = ctx.app.agyRuntime.workerExecutionLog(midAsg.id);
+    assert.ok(logs.some(l => l.tool === "agy_recovery"), "recovery event recorded in worker execution log");
+
+    // 3. Budget exhaustion (>2 mid-turn recoveries) -> cleanly fails with 0 leaked worker slots
+    ctx.patchMockState({ failWorkerRecoveryAlways: true });
+    await ctx.app.createWork(
+      "xiaocai",
+      {
+        reply: "开始预算耗尽验证",
+        title: "Worker预算耗尽",
+        goal: "WORKER_MID_POISON_ALWAYS",
+        criteria: ["完成"],
+        assignee: "self",
+      },
+      "p3-w-cap",
+    );
+    await eventually(
+      async () =>
+        (await ctx.app.ledger()).reports.some(
+          r => r.kind === "failed" && r.text.includes("已达续跑上限"),
+        ),
+      "worker fails cleanly once 2-recovery budget is exhausted",
+    );
+    await eventually(
+      () => ctx.app.agyRuntime.workerSlotCount() === 0,
+      "all worker slots cleaned up after fatal failure (no process leak)",
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("Phase 3: background worker dynamically syncs updated Bot model and host cancellations are exempt from retries and breaker", async () => {
+  const ctx = await openAgyTestApp({
+    extraEnv: { DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000" },
+  });
+  try {
+    // 1. Worker starts on gemini-4-carbon-high, enters waiting -> user switches Bot to claude-opus-5-5-high -> follow-up runs on new model
+    await ctx.app.createWork(
+      "xiaocai",
+      {
+        reply: "开始动态模型同步验证",
+        title: "Worker动态模型同步",
+        goal: "WORKER_WAIT_AND_CONTINUE",
+        criteria: ["完成"],
+        assignee: "self",
+      },
+      "p3-sync-1",
+    );
+    let syncWorkId = "";
+    await eventually(async () => {
+      const w = (await ctx.app.ledger()).data.works.find(item => item.title === "Worker动态模型同步");
+      if (w?.phase === "waiting") {
+        syncWorkId = w.id;
+        return true;
+      }
+      return false;
+    }, "worker enters waiting on old model");
+
+    await ctx.app.command({
+      type: "bot.upsert",
+      requestId: "p3-switch-opus",
+      bot: { id: "xiaocai", name: "小菜", agentConfig: { agentId: "antigravity", model: "claude-opus-5-5-high" } },
+    });
+    const botConv = await ctx.app.frontConversation("xiaocai");
+    await executeWorkSend(
+      ctx.app,
+      { workId: syncWorkId, text: "WORKER_FOLLOWUP_FINISH 用新模型继续" },
+      { conversationId: botConv.id, taskId: "p3-sync-send" },
+    );
+    await eventually(
+      async () =>
+        (await ctx.app.ledger()).reports.some(
+          r => r.kind === "ready" && r.text.includes("多轮后台分身已完成（model=claude-opus-5-5-high）"),
+        ),
+      "waiting worker dynamically adopts Bot's updated claude-opus-5-5-high model",
+    );
+
+    // 2. Host cancellation exemption: interruptFrontAnswer + dropBot during SLOW_STREAM -> 0 retries, 0 breaker failures, no error banner
+    const spawnsBeforeCancel = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3-cancel-front-1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "SLOW_STREAM 将被用户打断",
+    });
+    await eventually(
+      () => ctx.app.agyRuntime.hasActiveFrontTurn("dm:xiaocai") && ctx.app.agyRuntime.frontSlotCount() === 1,
+      "slow foreground turn active",
+    );
+    await sleep(60);
+    const interrupted = await ctx.app.agyRuntime.interruptFrontAnswer("dm:xiaocai");
+    assert.equal(interrupted, true);
+    assert.equal((await ctx.app.ledger()).data.errors["dm:xiaocai"], undefined, "interrupt writes no error");
+    assert.equal(
+      ctx.app.agyRuntime.modelBreakerEntry("claude-opus-5-5-high")?.confirmedFailures.length ?? 0,
+      0,
+      "interrupt never counts toward breaker",
+    );
+
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p3-cancel-front-2",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "SLOW_STREAM 将被 dropBot 中止",
+    });
+    await eventually(
+      () => ctx.app.agyRuntime.hasActiveFrontTurn("dm:xiaocai"),
+      "second slow turn active",
+    );
+    await sleep(60);
+    ctx.app.agyRuntime.dropBot("dm:xiaocai");
+    await sleep(100);
+    assert.equal(ctx.app.agyRuntime.frontSlotCount(), 0);
+    assert.equal((await ctx.app.ledger()).data.errors["dm:xiaocai"], undefined, "dropBot writes no error");
+    assert.equal(
+      ctx.app.agyRuntime.modelBreakerEntry("claude-opus-5-5-high")?.confirmedFailures.length ?? 0,
+      0,
+      "dropBot never counts toward breaker",
+    );
+    const spawnsAfterFrontCancel = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    assert.ok(spawnsAfterFrontCancel <= spawnsBeforeCancel + 1, "host cancellation triggers zero retries");
+
+    // 3. Host cancelWorker during HANG_WORKER -> 0 retries, 0 breaker failures, 0 leaked slots
+    await ctx.app.createWork(
+      "xiaocai",
+      {
+        reply: "开始待取消任务",
+        title: "宿主取消豁免任务",
+        goal: "HANG_WORKER",
+        criteria: ["完成"],
+        assignee: "self",
+      },
+      "p3-cancel-w",
+    );
+    let cancelWorkId = "";
+    await eventually(async () => {
+      const w = (await ctx.app.ledger()).data.works.find(item => item.title === "宿主取消豁免任务");
+      if (w?.progress.includes("正在执行长耗时分析")) {
+        cancelWorkId = w.id;
+        return true;
+      }
+      return false;
+    }, "hang worker active");
+    const spawnsBeforeWCancel = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    await ctx.app.command({
+      type: "work.cancel",
+      requestId: "p3-cancel-w-cmd",
+      workId: cancelWorkId,
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).data.works.find(w => w.id === cancelWorkId)?.outcome === "cancelled",
+      "work cancelled cleanly",
+    );
+    await sleep(80);
+    assert.equal(ctx.app.agyRuntime.workerSlotCount(), 0);
+    assert.equal(
+      (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length,
+      spawnsBeforeWCancel,
+      "cancelWorker triggers zero retry spawns",
+    );
+    assert.equal(
+      ctx.app.agyRuntime.modelBreakerEntry("claude-opus-5-5-high")?.confirmedFailures.length ?? 0,
+      0,
+      "cancelWorker never counts toward breaker",
+    );
   } finally {
     await ctx.cleanup();
   }

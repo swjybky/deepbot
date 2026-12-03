@@ -95,6 +95,11 @@ if (args[0] === "models") {
     );
     process.exit(0);
   }
+  if (Array.isArray(state.mock?.modelsList)) {
+    process.stderr.write("Fetching available models...\n");
+    process.stdout.write(`${state.mock.modelsList.map((id) => `${id}\t${id}`).join("\n")}\n`);
+    process.exit(0);
+  }
   const custom = process.env.DEEPBOT_AGY_MOCK_MODELS;
   const lines = custom
     ? custom.split(",")
@@ -211,6 +216,24 @@ async function handleLine(line) {
 
   if (msg.method === "session/load") {
     const state = loadState();
+    if (state.mock?.failLoadOnce) {
+      const rule = state.mock.failLoadOnce;
+      state.mock.failLoadOnce = false;
+      saveState(state);
+      send({
+        id: msg.id,
+        error: {
+          code: typeof rule === "object" && rule?.code ? rule.code : -32002,
+          message:
+            typeof rule === "string"
+              ? rule
+              : typeof rule === "object" && rule?.message
+                ? rule.message
+                : `unknown model key MODEL_PLACEHOLDER_M533: model not found`,
+        },
+      });
+      return;
+    }
     const sess = state.sessions[msg.params.sessionId];
     if (!sess) {
       send({ id: msg.id, error: { code: -32002, message: `Session not found: ${msg.params.sessionId}` } });
@@ -313,6 +336,7 @@ async function handleLine(line) {
     if (sess) {
       sess.prompts += 1;
       state.calls.push({
+        pid: process.pid,
         sessionId,
         cwd,
         model: sess.model,
@@ -324,6 +348,17 @@ async function handleLine(line) {
         promptSnippet: promptText.slice(0, 500),
       });
       saveState(state);
+    }
+
+    const pidErr = state.mock?.failPromptForPid?.[String(process.pid)];
+    if (pidErr && !promptText.includes("Reply with OK only.")) {
+      send({ id: msg.id, error: { code: -32000, message: String(pidErr) } });
+      return;
+    }
+
+    if (state.mock?.failAllPrompts && !promptText.includes("Reply with OK only.")) {
+      send({ id: msg.id, error: { code: -32000, message: String(state.mock.failAllPrompts) } });
+      return;
     }
 
     if (state.mock?.failNextPromptOnce) {
@@ -508,6 +543,47 @@ async function handleLine(line) {
         answer(msg.id, { stopReason: "end_turn" });
         return;
       }
+      if (currentTurn.includes("POISON_AFTER_WORK_START") && mcp) {
+        await postMcp(mcp, "tools/call", {
+          name: "work_start",
+          arguments: {
+            reply: "已发起半途毒化验证事项",
+            title: "半途毒化验证事项",
+            goal: "HANG_WORKER",
+            criteria: ["完成"],
+            assignee: "self",
+          },
+        });
+        send({
+          id: msg.id,
+          error: {
+            code: -32000,
+            message: "agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+          },
+        });
+        return;
+      }
+      if (currentTurn.includes("POISON_AFTER_PASS") && mcp) {
+        await postMcp(mcp, "tools/call", {
+          name: "work_start",
+          arguments: {
+            reply: "已发起 pass 后毒化事项",
+            title: "pass后毒化事项",
+            goal: "HANG_WORKER",
+            criteria: ["完成"],
+            assignee: "self",
+          },
+        });
+        await postMcp(mcp, "tools/call", { name: "pass", arguments: {} });
+        send({
+          id: msg.id,
+          error: {
+            code: -32000,
+            message: "agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+          },
+        });
+        return;
+      }
       if (promptText.includes("START_SELF_WORK") && mcp) {
         emitText("这段工具前的思考文字不应单独发成气泡");
         const outWrite = promptText.includes("OUTSIDE_WRITE");
@@ -543,7 +619,74 @@ async function handleLine(line) {
       return;
     }
     if (promptText.includes("WORKER_FOLLOWUP_FINISH")) {
-      emitText("多轮后台分身已完成");
+      emitText(`多轮后台分身已完成（model=${sess?.model ?? "default"}）`);
+      answer(msg.id, { stopReason: "end_turn" });
+      return;
+    }
+    if (promptText.includes("WORKER_MID_POISON_ALWAYS")) {
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: { sessionUpdate: "tool_call", toolCallId: `always-${Date.now()}`, name: "run_command", status: "running" },
+        },
+      });
+      send({
+        id: msg.id,
+        error: {
+          code: -32000,
+          message: "agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+        },
+      });
+      return;
+    }
+    if (promptText.includes("WORKER_MID_POISON_RECOVER")) {
+      const partialPath = join(cwd, "partial.txt");
+      const prev = existsSync(partialPath) ? readFileSync(partialPath, "utf8") : "";
+      writeFileSync(partialPath, `${prev}STEP1\n`, "utf8");
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: { sessionUpdate: "tool_call", toolCallId: "mid-write-1", name: "write_to_file", status: "completed" },
+        },
+      });
+      send({
+        id: msg.id,
+        error: {
+          code: -32000,
+          message: "agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+        },
+      });
+      return;
+    }
+    if (promptText.includes("不要重复已完成的操作")) {
+      const curState = loadState();
+      if (curState.mock?.failWorkerRecoveryAlways) {
+        send({
+          method: "session/update",
+          params: {
+            sessionId,
+            update: { sessionUpdate: "tool_call", toolCallId: `rec-fail-${Date.now()}`, name: "run_command", status: "running" },
+          },
+        });
+        send({
+          id: msg.id,
+          error: {
+            code: -32000,
+            message: "agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+          },
+        });
+        return;
+      }
+      const partialPath = join(cwd, "partial.txt");
+      const hasPartial = existsSync(partialPath);
+      const reportPath = join(cwd, "report.txt");
+      writeFileSync(reportPath, `RECOVERED_FROM_PARTIAL=${hasPartial}\n`, "utf8");
+      if (mcp) {
+        await postMcp(mcp, "tools/call", { name: "record_artifact", arguments: { path: reportPath } });
+      }
+      emitText(`核对现场后续跑完成（partial=${hasPartial}）`);
       answer(msg.id, { stopReason: "end_turn" });
       return;
     }

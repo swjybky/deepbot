@@ -87,7 +87,7 @@ export class SelfWorker implements DispatchPort {
           .filter((x) => x.workId === current.workId && x.id !== input.assignmentId)
           .at(-1)
       : undefined;
-    const agyModel = this.app.antigravityModelForBrief(input.brief);
+    const agyModel = this.app.antigravityModelForBot(bot) ?? this.app.antigravityModelForBrief(input.brief);
     if (agyModel !== undefined) {
       const reuseAgySessionId =
         prev?.assignee === "self" && prev.sessionRef?.conversationId?.startsWith("agy:")
