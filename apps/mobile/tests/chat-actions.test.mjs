@@ -94,6 +94,13 @@ test("mobile message quote and copy helpers normalize previews, handle pure imag
   // Copy preserves exact message body including markdown and newlines.
   assert.equal(copyableText(botLine), "**你好**\n第二行\t内容");
   assert.equal(copyableText(userLine), "我的原始问题");
+
+  // Map-backed lookup matches array lookup identically.
+  const lineMap = new Map([botLine, userLine].map(line => [line.id, line]));
+  assert.equal(
+    resolveReplySummary({ id: "r4", mine: true, kind: "text", text: "ok", time: 203, replyTo: "m-user" }, lineMap),
+    "我的原始问题",
+  );
 });
 
 test("Android DeviceRelay forwards quotes for both Bot and user messages and syncs replyTo/replyText via delta and history", async () => {

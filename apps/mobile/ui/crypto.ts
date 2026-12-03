@@ -6,7 +6,30 @@ import { challengeMessage, type AuthChallengeTranscript } from "../../../package
 export type Session = { credentials: AccountCredentials; identity: HostIdentity };
 export type RelayPeer = ShareDeviceKey & Pick<DeviceDirectoryEntry, "accountId" | "online"> & { grantId?: string };
 const utf8 = new TextEncoder();
+const textDecoder = new TextDecoder();
 const b64 = (bytes: ArrayBuffer | Uint8Array) => base64(new Uint8Array(bytes));
+const KEY_CACHE_LIMIT = 64;
+const importedKeyCache = new Map<string, Promise<webcrypto.CryptoKey>>();
+
+function cachedImportKey(
+  cacheKey: string,
+  format: "spki" | "pkcs8",
+  rawBase64: string,
+  algorithm: "Ed25519" | { name: "X25519" },
+  usages: ("sign" | "verify" | "deriveBits")[],
+): Promise<webcrypto.CryptoKey> {
+  const hit = importedKeyCache.get(cacheKey);
+  if (hit) return hit;
+  const promise = crypto.subtle.importKey(format, bin(rawBase64), algorithm, false, usages).catch((err) => {
+    importedKeyCache.delete(cacheKey);
+    throw err;
+  });
+  if (importedKeyCache.size >= KEY_CACHE_LIMIT) {
+    importedKeyCache.delete(importedKeyCache.keys().next().value!);
+  }
+  importedKeyCache.set(cacheKey, promise);
+  return promise;
+}
 function join(...parts: Uint8Array[]) {
   const bytes = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
   let offset = 0;
@@ -27,16 +50,19 @@ export async function deviceIdentity(label: string): Promise<HostIdentity> {
     pubKeyFingerprint: fingerprint, createdAt: Date.now() };
 }
 export async function signChallenge(identity: HostIdentity, challenge: AuthChallengeTranscript) {
-  const key = await crypto.subtle.importKey("pkcs8", bin(identity.signPrivKey), "Ed25519", false, ["sign"]);
+  const key = await cachedImportKey(`ed-priv:${identity.signPrivKey}`, "pkcs8", identity.signPrivKey, "Ed25519", ["sign"]);
   return b64(await crypto.subtle.sign("Ed25519", key, utf8.encode(challengeMessage(challenge))));
 }
-async function aes(h: EnvelopeHeader, privateKey: webcrypto.CryptoKey, pub: Uint8Array) {
-  const key = await crypto.subtle.importKey("spki", pub, { name: "X25519" }, false, []);
-  const shared = await crypto.subtle.deriveBits({ name: "X25519", public: key }, privateKey, 256);
+async function aesWithKey(h: EnvelopeHeader, privateKey: webcrypto.CryptoKey, publicKey: webcrypto.CryptoKey) {
+  const shared = await crypto.subtle.deriveBits({ name: "X25519", public: publicKey }, privateKey, 256);
   const ikm = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveBits"]);
   const raw = await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: utf8.encode(h.envelopeId),
     info: envelopeKeyInfo(h.purpose) }, ikm, 256);
   return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+async function aes(h: EnvelopeHeader, privateKey: webcrypto.CryptoKey, pub: Uint8Array) {
+  const key = await crypto.subtle.importKey("spki", pub, { name: "X25519" }, false, []);
+  return aesWithKey(h, privateKey, key);
 }
 let seq = 0;
 export async function seal(session: Session, peer: RelayPeer, packet: ControlPacket): Promise<EncryptedEnvelope> {
@@ -45,13 +71,14 @@ export async function seal(session: Session, peer: RelayPeer, packet: ControlPac
   const eph = await keyPair("X25519");
   const pub = new Uint8Array(await crypto.subtle.exportKey("spki", eph.publicKey));
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await aes(h, eph.privateKey, bin(peer.boxPubKey));
+  const peerBoxKey = await cachedImportKey(`x-pub:${peer.boxPubKey}`, "spki", peer.boxPubKey, { name: "X25519" }, []);
+  const key = await aesWithKey(h, eph.privateKey, peerBoxKey);
   const aad = envelopeAad(h);
   const encrypted = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, key, utf8.encode(JSON.stringify(packet))));
   const ciphertext = encrypted.slice(0, -16), tag = encrypted.slice(-16);
   const digest = await hash(join(aad, pub, iv, tag, await hash(ciphertext)));
-  const sign = await crypto.subtle.importKey("pkcs8", bin(session.identity.signPrivKey), "Ed25519", false, ["sign"]);
-  return { ...h, ephPubKey: b64(pub), iv: b64(iv), tag: b64(tag), ciphertext: b64(ciphertext), sig: b64(await crypto.subtle.sign("Ed25519", sign, digest)) };
+  const signKey = await cachedImportKey(`ed-priv:${session.identity.signPrivKey}`, "pkcs8", session.identity.signPrivKey, "Ed25519", ["sign"]);
+  return { ...h, ephPubKey: b64(pub), iv: b64(iv), tag: b64(tag), ciphertext: b64(ciphertext), sig: b64(await crypto.subtle.sign("Ed25519", signKey, digest)) };
 }
 export function matchesPeer(peer: RelayPeer, h: Pick<EnvelopeHeader, "accountId" | "fromHostId" | "grantId">): boolean {
   return h.accountId === peer.accountId && h.fromHostId === peer.hostId && h.grantId === peer.grantId;
@@ -62,7 +89,7 @@ export async function open(session: Session, peer: RelayPeer, h: EncryptedEnvelo
     h.toHostId !== session.identity.hostId || !h.purpose?.startsWith("ctrl:")) throw new Error("中继信封身份不匹配");
   guard.assertFresh(h.fromHostId, h.envelopeId, h.sentAt);
   const bytes = await decrypt(session, peer, h, bin(h.ciphertext));
-  const result: ControlPacket = JSON.parse(new TextDecoder().decode(bytes));
+  const result: ControlPacket = JSON.parse(textDecoder.decode(bytes));
   guard.record(h.fromHostId, h.envelopeId);
   if (h.purpose !== "ctrl:" + result.kind) throw new Error("中继信封类型不匹配");
   return result;
@@ -72,11 +99,11 @@ async function decrypt(session: Session, peer: RelayPeer, h: EnvelopeHeader & Pi
   const pub = bin(h.ephPubKey), iv = bin(h.iv), tag = bin(h.tag);
   const aad = envelopeAad(h);
   const digest = await hash(join(aad, pub, iv, tag, await hash(ciphertext)));
-  const sign = await crypto.subtle.importKey("spki", bin(peer.signPubKey), "Ed25519", false, ["verify"]);
-  if (!await crypto.subtle.verify("Ed25519", sign, bin(h.sig), digest)) throw new Error("无法核验电脑签名");
-  const key = await crypto.subtle.importKey("pkcs8", bin(session.identity.boxPrivKey), { name: "X25519" }, false, ["deriveBits"]);
+  const signKey = await cachedImportKey(`ed-pub:${peer.signPubKey}`, "spki", peer.signPubKey, "Ed25519", ["verify"]);
+  if (!await crypto.subtle.verify("Ed25519", signKey, bin(h.sig), digest)) throw new Error("无法核验电脑签名");
+  const boxPrivKey = await cachedImportKey(`x-priv:${session.identity.boxPrivKey}`, "pkcs8", session.identity.boxPrivKey, { name: "X25519" }, ["deriveBits"]);
   return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad },
-    await aes(h, key, pub), join(ciphertext, tag)));
+    await aes(h, boxPrivKey, pub), join(ciphertext, tag)));
 }
 
 export async function sha256Hex(bytes: Uint8Array) {

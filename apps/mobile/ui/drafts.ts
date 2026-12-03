@@ -6,6 +6,13 @@ import { clearDraft, readDraft, writeDraft } from "./storage.ts";
 
 export type DraftContent = { text: string; images?: DraftImage[]; files?: DraftFile[]; reply?: ReplyDraft | null };
 
+const TEXT_DEBOUNCE_MS = 350;
+const activeDrafts = new Set<ChatDraft>();
+
+export function flushActiveDrafts(): Promise<void> {
+  return Promise.all([...activeDrafts].map(d => d.flush())).then(() => {});
+}
+
 /** A picker or a delayed receipt keeps the draft it started with, even after navigation. */
 export class ChatDraft {
   readonly text = signal("");
@@ -15,11 +22,17 @@ export class ChatDraft {
   readonly ready = signal(false);
   readonly importing = signal(false);
   private edits = Promise.resolve();
+  private textTimer: ReturnType<typeof setTimeout> | undefined;
+  private pendingText: string | undefined;
   private opening?: Promise<void>;
   private discarded = false;
   readonly key: string;
   private readonly report: (error: unknown) => void;
-  constructor(key: string, report: (error: unknown) => void) { this.key = key; this.report = report; }
+  constructor(key: string, report: (error: unknown) => void) {
+    this.key = key;
+    this.report = report;
+    activeDrafts.add(this);
+  }
 
   open(pending?: DraftContent) {
     if (this.ready()) return Promise.resolve();
@@ -41,7 +54,27 @@ export class ChatDraft {
   setText(value: string) {
     if (!this.ready() || this.text() === value) return;
     this.text.set(value);
-    this.edits = writeDraft(this.key, "text", value).catch(this.report);
+    this.pendingText = value;
+    if (this.textTimer !== undefined) clearTimeout(this.textTimer);
+    this.textTimer = setTimeout(() => {
+      this.textTimer = undefined;
+      if (this.discarded || this.pendingText === undefined) return;
+      const next = this.pendingText;
+      this.pendingText = undefined;
+      this.edits = writeDraft(this.key, "text", next).catch(this.report);
+    }, TEXT_DEBOUNCE_MS);
+  }
+  flush(): Promise<void> {
+    if (this.textTimer !== undefined) {
+      clearTimeout(this.textTimer);
+      this.textTimer = undefined;
+    }
+    if (!this.discarded && this.pendingText !== undefined) {
+      const next = this.pendingText;
+      this.pendingText = undefined;
+      this.edits = writeDraft(this.key, "text", next).catch(this.report);
+    }
+    return this.edits;
   }
   setReply(reply: ReplyDraft | null) {
     if (!this.ready()) return;
@@ -91,6 +124,11 @@ export class ChatDraft {
     });
   }
   async save(value: DraftContent) {
+    if (this.textTimer !== undefined) {
+      clearTimeout(this.textTimer);
+      this.textTimer = undefined;
+    }
+    this.pendingText = undefined;
     await this.edits;
     if (this.discarded) return;
     await Promise.all([
@@ -102,6 +140,12 @@ export class ChatDraft {
   }
   discard() {
     this.discarded = true;
+    activeDrafts.delete(this);
+    if (this.textTimer !== undefined) {
+      clearTimeout(this.textTimer);
+      this.textTimer = undefined;
+    }
+    this.pendingText = undefined;
     batch(() => { this.ready.set(false); this.text.set(""); this.images.set([]); this.files.set([]); this.reply.set(null); });
     return clearDraft(this.key);
   }

@@ -37,32 +37,54 @@ export function mergeAttentions(current: readonly Attention[], next: readonly At
   return [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
 }
 
+let prevTimelineById = new Map<string, MobileTimelineItem>();
+
 export function buildMobileTimeline(
   lines: readonly Line[],
   attentions: readonly Attention[],
+  previous?: readonly MobileTimelineItem[],
 ): MobileTimelineItem[] {
+  const reuse = previous ? new Map(previous.map(item => [item.id, item])) : prevTimelineById;
   const byId = new Map(attentions.map((a) => [a.id, a]));
   const placed = new Set<string>();
   const items: MobileTimelineItem[] = [];
+  const nextById = new Map<string, MobileTimelineItem>();
   for (const entry of lines) {
     if (entry.kind === "ask" && entry.attentionId) {
       const attention = byId.get(entry.attentionId);
       if (attention) {
         if (!placed.has(attention.id)) {
           placed.add(attention.id);
-          items.push({ id: `attention:${attention.id}`, time: entry.time, attention });
+          const id = `attention:${attention.id}`;
+          const old = reuse.get(id);
+          const item = old && old.time === entry.time && old.attention === attention && old.line === undefined
+            ? old : { id, time: entry.time, attention };
+          items.push(item);
+          nextById.set(id, item);
         }
         continue;
       }
     }
-    items.push({ id: `message:${entry.id}`, time: entry.time, line: entry });
+    const id = `message:${entry.id}`;
+    const old = reuse.get(id);
+    const item = old && old.time === entry.time && old.line === entry && old.attention === undefined
+      ? old : { id, time: entry.time, line: entry };
+    items.push(item);
+    nextById.set(id, item);
   }
   for (const attention of attentions) {
     if (placed.has(attention.id) || attention.state !== "open") continue;
     placed.add(attention.id);
-    items.push({ id: `attention:${attention.id}`, time: attention.createdAt, attention });
+    const id = `attention:${attention.id}`;
+    const old = reuse.get(id);
+    const item = old && old.time === attention.createdAt && old.attention === attention && old.line === undefined
+      ? old : { id, time: attention.createdAt, attention };
+    items.push(item);
+    nextById.set(id, item);
   }
-  return items.sort((a, b) => a.time - b.time);
+  items.sort((a, b) => a.time - b.time);
+  if (!previous) prevTimelineById = nextById;
+  return items;
 }
 
 export function disambiguatedOptions(question: RemoteQuestion): DisambiguatedOption[] {

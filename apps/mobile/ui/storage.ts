@@ -34,7 +34,23 @@ const save = (key: string, value: unknown) => host.call("vault.write", JSON.stri
 export const scope = (origin: string, accountId: string) => JSON.stringify([origin, accountId]);
 const identityKey = (hint: Hint) => JSON.stringify([hint.url, hint.email.trim().toLowerCase()]);
 let writes = Promise.resolve();
+const pendingKeyedWrites = new Map<string, { value: unknown; promise?: Promise<void> }>();
 const queueWrite = (write: () => Promise<void>) => (writes = writes.catch(() => {}).then(write));
+function queueKeyedWrite(key: string, value: unknown): Promise<void> {
+  const existing = pendingKeyedWrites.get(key);
+  if (existing) {
+    existing.value = value;
+    return existing.promise!;
+  }
+  const entry: { value: unknown; promise?: Promise<void> } = { value };
+  pendingKeyedWrites.set(key, entry);
+  entry.promise = queueWrite(async () => {
+    const latest = entry.value;
+    pendingKeyedWrites.delete(key);
+    await save(key, latest);
+  });
+  return entry.promise;
+}
 
 export async function readHomeDirectory(s: string) {
   await writes.catch(() => {});
@@ -43,7 +59,7 @@ export async function readHomeDirectory(s: string) {
 }
 
 export function saveHomeDirectory(s: string, bots: HomePreview[]) {
-  return queueWrite(async () => { await save("home", bots.length ? { scope: s, bots } : null); });
+  return queueKeyedWrite("home", bots.length ? { scope: s, bots } : null);
 }
 
 const workSeenShape = recordOf(shape({ hostId: string, seen: arrayOf(string) }, { leasedBotId: string }));
@@ -54,7 +70,7 @@ export async function readWorkSeen(s: string): Promise<WorkSeen> {
 }
 
 export function saveWorkSeen(s: string, value: WorkSeen) {
-  return queueWrite(async () => { await save("work.seen:" + s, value); });
+  return queueKeyedWrite("work.seen:" + s, value);
 }
 
 export async function readDraft(key: string) {
@@ -70,7 +86,7 @@ export async function readDraft(key: string) {
 
 export function writeDraft(key: string, part: "text" | "images" | "files" | "reply", value: string | DraftImage[] | DraftFile[] | ReplyDraft | null) {
   const empty = value === null || (typeof value === "string" && !value.length) || (Array.isArray(value) && !value.length);
-  return queueWrite(async () => { await save("draft." + part + ":" + key, empty ? null : value); });
+  return queueKeyedWrite("draft." + part + ":" + key, empty ? null : value);
 }
 
 export async function clearDraft(key: string) {

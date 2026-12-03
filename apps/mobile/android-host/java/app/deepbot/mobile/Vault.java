@@ -14,15 +14,21 @@ import javax.crypto.spec.GCMParameterSpec;
 final class Vault {
     private static final String ALIAS = "deepbot.mobile.v1";
     private final Context context;
+    private SecretKey cachedKey;
     Vault(Context context) { this.context = context; }
     private SecretKey key() throws Exception {
+        if (cachedKey != null) return cachedKey;
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
-        if (store.containsAlias(ALIAS)) return (SecretKey) store.getKey(ALIAS, null);
+        if (store.containsAlias(ALIAS)) {
+            cachedKey = (SecretKey) store.getKey(ALIAS, null);
+            return cachedKey;
+        }
         KeyGenerator generator = KeyGenerator.getInstance("AES", "AndroidKeyStore");
         generator.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256).build());
-        return generator.generateKey();
+        cachedKey = generator.generateKey();
+        return cachedKey;
     }
     private AtomicFile file(String name) {
         boolean workSeen = name.startsWith("work.seen:");

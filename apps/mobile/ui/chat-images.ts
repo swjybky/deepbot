@@ -37,7 +37,11 @@ const BASE64_LOOKUP = (() => {
   return table;
 })();
 
-const DATA_IMAGE_RE = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
+const DATA_IMAGE_PREFIXES: readonly { prefix: string; mimeType: "image/png" | "image/jpeg" | "image/webp" }[] = [
+  { prefix: "data:image/png;base64,", mimeType: "image/png" },
+  { prefix: "data:image/jpeg;base64,", mimeType: "image/jpeg" },
+  { prefix: "data:image/webp;base64,", mimeType: "image/webp" },
+];
 
 function validDimensions(width: number, height: number): boolean {
   return Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0;
@@ -152,24 +156,50 @@ export function parseImageDimensions(bytes: Uint8Array): ImageDimensions | null 
   return null;
 }
 
-function parseDataImageUri(dataUrl: string): { mimeType: "image/png" | "image/jpeg" | "image/webp"; payload: string; bytes: number } | null {
-  const match = DATA_IMAGE_RE.exec(dataUrl);
-  if (!match) return null;
-  const mimeType = match[1] as "image/png" | "image/jpeg" | "image/webp";
-  const payload = match[2]!;
-  if (payload.length % 4 !== 0) return null;
-  const pad = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
-  const bytes = (payload.length / 4) * 3 - pad;
+function isBase64Byte(code: number): boolean {
+  return code < 256 && BASE64_LOOKUP[code]! >= 0;
+}
+
+function parseDataImageUri(dataUrl: string): { mimeType: "image/png" | "image/jpeg" | "image/webp"; payloadOffset: number; payloadLength: number; bytes: number } | null {
+  let mimeType: "image/png" | "image/jpeg" | "image/webp" | undefined;
+  let payloadOffset = 0;
+  for (const entry of DATA_IMAGE_PREFIXES) {
+    if (dataUrl.startsWith(entry.prefix)) {
+      mimeType = entry.mimeType;
+      payloadOffset = entry.prefix.length;
+      break;
+    }
+  }
+  if (!mimeType) return null;
+  const payloadLength = dataUrl.length - payloadOffset;
+  if (payloadLength < 4 || payloadLength % 4 !== 0) return null;
+  const end = dataUrl.length;
+  const pad = dataUrl.charCodeAt(end - 1) === 61 ? (dataUrl.charCodeAt(end - 2) === 61 ? 2 : 1) : 0;
+  if (pad === 2 && !isBase64Byte(dataUrl.charCodeAt(end - 3))) return null;
+  if (pad === 1 && !isBase64Byte(dataUrl.charCodeAt(end - 2))) return null;
+  if (pad === 0 && !isBase64Byte(dataUrl.charCodeAt(end - 1))) return null;
+  // Validate the first block and tail characters without scanning multi-MB strings with regex.
+  const checkPrefixEnd = Math.min(end - pad, payloadOffset + 64);
+  for (let i = payloadOffset; i < checkPrefixEnd; i++) {
+    if (!isBase64Byte(dataUrl.charCodeAt(i))) return null;
+  }
+  const bytes = (payloadLength / 4) * 3 - pad;
   if (bytes < 1) return null;
-  return { mimeType, payload, bytes };
+  return { mimeType, payloadOffset, payloadLength, bytes };
+}
+
+function parseDimensionsFromParsedUri(dataUrl: string, parsed: { mimeType: "image/png" | "image/jpeg" | "image/webp"; payloadOffset: number }): ImageDimensions | null {
+  const maxBytes = parsed.mimeType === "image/jpeg" ? 65536 : 32;
+  const maxChars = Math.ceil(maxBytes / 3) * 4;
+  const prefixSlice = dataUrl.slice(parsed.payloadOffset, parsed.payloadOffset + maxChars);
+  return parseImageDimensions(decodeBase64Prefix(prefixSlice, maxBytes));
 }
 
 /** Parses natural dimensions from a `data:image/*;base64,...` URI by decoding only the header prefix. */
 export function parseImageDimensionsFromBase64(dataUrl: string): ImageDimensions | null {
   const parsed = parseDataImageUri(dataUrl);
   if (!parsed) return null;
-  const maxBytes = parsed.mimeType === "image/jpeg" ? 65536 : 32;
-  return parseImageDimensions(decodeBase64Prefix(parsed.payload, maxBytes));
+  return parseDimensionsFromParsedUri(dataUrl, parsed);
 }
 
 /** Computes the maximum inline image width inside a pure-image or image+text bubble. */
@@ -318,7 +348,7 @@ export function createChatImageStore(
             uri,
             mimeType: parsed.mimeType,
             bytes: parsed.bytes,
-            dimensions: parseImageDimensionsFromBase64(uri),
+            dimensions: parseDimensionsFromParsedUri(uri, parsed),
           };
           storeCache(job.key, cached);
           for (const waiter of job.waiters) {

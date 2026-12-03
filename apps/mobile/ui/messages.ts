@@ -40,12 +40,24 @@ export function createReplyDraft(line: Line): ReplyDraft {
   };
 }
 
-export function resolveReplySummary(line: Line, allLines: readonly Line[]): string | undefined {
+const lineIndexCache = new WeakMap<readonly Line[], Map<string, Line>>();
+
+function getLineIndex(allLines: readonly Line[]): Map<string, Line> {
+  let index = lineIndexCache.get(allLines);
+  if (!index) {
+    index = new Map();
+    for (const line of allLines) index.set(line.id, line);
+    lineIndexCache.set(allLines, index);
+  }
+  return index;
+}
+
+export function resolveReplySummary(line: Line, allLines: readonly Line[] | ReadonlyMap<string, Line>): string | undefined {
   if (line.replyText !== undefined) {
     return singleLine(line.replyText) || undefined;
   }
   if (line.replyTo) {
-    const target = allLines.find((m) => m.id === line.replyTo);
+    const target = allLines instanceof Map ? allLines.get(line.replyTo) : getLineIndex(allLines as readonly Line[]).get(line.replyTo);
     if (target) return quotePreview(target) || undefined;
   }
   return undefined;

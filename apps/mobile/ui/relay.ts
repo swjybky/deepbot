@@ -209,6 +209,16 @@ export class DeviceRelay {
         if (!current() || typeof e.data !== "string") return;
         lastSeen = Date.now();
         const raw = e.data;
+        // Bypass the serialized decrypt queue for lightweight heartbeat/probe pongs.
+        if (raw.length < 128 && raw.includes('"type":"pong"')) {
+          try {
+            const frame = JSON.parse(raw);
+            if (frame?.type === "pong") {
+              if (this.pendingProbe?.ts === frame.ts) this.pendingProbe?.finish(true);
+              return;
+            }
+          } catch {}
+        }
         // Decrypt in arrival order so chunks and pushed chat events keep their wire order.
         incoming = incoming.then(async () => { if (current()) await this.receive(raw, current); }).catch(() => {});
       };
