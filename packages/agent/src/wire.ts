@@ -1,5 +1,5 @@
 import type {
-  AccountPersonId, AccountState, Action, AgentMessage, ApprovalAuditActor, ApprovalAuditOutcome, ApprovalAuditRecord, ApprovalExecutorMeta, ApprovalRiskAssessment, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotApprovalPolicy, BotCollaborationMeta, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
+  AccountPersonId, AccountState, Action, AgentMessage, ApprovalAuditActor, ApprovalAuditOutcome, ApprovalAuditRecord, ApprovalExecutorMeta, ApprovalRiskAssessment, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotApprovalPolicy, BotCollaborationMeta, BotPreview, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
   EventPayload, ExecutorSettings, FilePreview, HostInfo, HostMessage, HostedMessageImage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
   Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
@@ -119,6 +119,7 @@ export const doneWorkCount: Guard<number> = (v): v is number => number(v) && Num
 const doneWorkRefs = arrayOf(shape({ id: string, at: number }));
 export const recentDoneWorkIds: Guard<DoneWorkRef[]> = (v): v is DoneWorkRef[] =>
   Array.isArray(v) && v.length <= RECENT_DONE_WORK_LIMIT && doneWorkRefs(v);
+export const botPreview: Guard<BotPreview> = shape({ text: string, time: number });
 const botExtras = {
   agentConfig: botAgentConfig,
   thinkingLevel,
@@ -127,6 +128,7 @@ const botExtras = {
   hidden: boolean,
   createdAt: number,
   lastReplyAt: number,
+  preview: botPreview,
   maxConcurrent: number,
   supervisor: boolean,
   memberBotIds: strings,

@@ -1209,8 +1209,11 @@ export class MultiHostManager {
           const prevById = new Map(previous.bots.map(b => [b.id, b]));
           view.bots = view.bots.map(b => {
             const old = prevById.get(b.id);
-            return old && old.ownerEpoch === b.ownerEpoch && old.lastReplyAt !== undefined && old.lastReplyAt > (b.lastReplyAt ?? 0)
-              ? { ...b, lastReplyAt: old.lastReplyAt }
+            if (!old || old.ownerEpoch !== b.ownerEpoch) return b;
+            const keepReply = old.lastReplyAt !== undefined && old.lastReplyAt > (b.lastReplyAt ?? 0);
+            const keepPreview = old.preview && (!b.preview ? !proof : old.preview.time > b.preview.time);
+            return keepReply || keepPreview
+              ? { ...b, ...(keepReply ? { lastReplyAt: old.lastReplyAt } : {}), ...(keepPreview ? { preview: old.preview } : {}) }
               : b;
           });
         }
@@ -1273,13 +1276,13 @@ export class MultiHostManager {
       const sync = packet.kind === "directory.sync.req" && packet.syncVersion === PEER_SYNC_VERSION;
       const relay = this.relay, session = this.credentials;
       if (sync && !this.authorizedSyncPeer(fromHostId, session)) return;
-      const peerView = await this.buildLocalPeerView();
+      const { view: peerView, messages } = await this.readLocalPeerView();
       if (sync && (relay !== this.relay || !this.authorizedSyncPeer(fromHostId, session))) return;
       if (sync) this.syncViewers.add(fromHostId); else this.syncViewers.delete(fromHostId);
       const peerHasPanel = packet.panelVersion === 1 || packet.panelVersion === 2;
       if (peerHasPanel || sync) this.panelPeers.add(fromHostId);
       if (packet.panelVersion === 2) this.panelV2Peers.add(fromHostId);
-      this.sendPeerDirectory(fromHostId, peerView, packet.requestId, peerHasPanel || sync, true, sync ? packet.known?.signature : undefined);
+      this.sendPeerDirectory(fromHostId, peerView, packet.requestId, peerHasPanel || sync, true, sync ? packet.known?.signature : undefined, undefined, messages);
       return;
     }
 
@@ -1357,7 +1360,7 @@ export class MultiHostManager {
     const relay = this.relay;
     const reqId = `sync:${randomUUID()}`;
     const signature = this.peerDirectoryProofs.get(hostId);
-    const request = this.sendRpc(hostId, reqId, { kind: "directory.sync.req", requestId: reqId, directoryVersion: 2, panelVersion: 2, previewVersion: 1, routineVersion: 2,
+    const request = this.sendRpc(hostId, reqId, { kind: "directory.sync.req", requestId: reqId, directoryVersion: 2, panelVersion: 2, previewVersion: 1, previews: true, routineVersion: 2,
       syncVersion: PEER_SYNC_VERSION, ...(signature ? { known: { signature } } : {}) }, 8_000)
       .then(() => this.peerViews.get(hostId)).catch(error => {
         if (relay === this.relay && relay.controlConnected && relay.getDevice(hostId)?.online) relay.requestDirectorySync();
@@ -1369,10 +1372,22 @@ export class MultiHostManager {
     }
   }
 
-  async buildLocalPeerView(): Promise<PeerBotView> {
-    if (this.prevLocalSnapshot) return this.projectLocalPeerView(this.prevLocalSnapshot, this.prevLocalSnapshotSeq);
+  private async readLocalPeerView(): Promise<{ view: PeerBotView; messages: Message[] }> {
+    if (this.prevLocalSnapshot) {
+      return {
+        view: this.projectLocalPeerView(this.prevLocalSnapshot, this.prevLocalSnapshotSeq),
+        messages: this.prevLocalSnapshot.messages,
+      };
+    }
     const { snapshot, seq } = await this.bridge.readLocalState();
-    return this.projectLocalPeerView(snapshot, seq);
+    return {
+      view: this.projectLocalPeerView(snapshot, seq),
+      messages: snapshot.messages,
+    };
+  }
+
+  async buildLocalPeerView(): Promise<PeerBotView> {
+    return (await this.readLocalPeerView()).view;
   }
 
   private projectLocalPeerView(snapshot: Snapshot, seq: number): PeerBotView {
@@ -1522,6 +1537,7 @@ export class MultiHostManager {
     requested = false,
     known?: string,
     precomputed?: Map<boolean, { packet: ReturnType<typeof compactDirectory>; signature: string }>,
+    messages?: Message[],
   ) {
     if (!compact) {
       const panelVer = this.panelV2Peers.has(host) ? 2 : 1;
@@ -1537,7 +1553,7 @@ export class MultiHostManager {
       packet = { ...cached.packet, requestId };
       signature = previews || sync ? cached.signature : undefined;
     } else {
-      packet = compactDirectory(view, requestId, previews ? this.prevLocalSnapshot?.messages : undefined);
+      packet = compactDirectory(view, requestId, previews ? (messages ?? this.prevLocalSnapshot?.messages) : undefined);
       signature = previews || sync ? createHash("sha256").update(JSON.stringify([packet.label, packet.bots])).digest("hex") : undefined;
       if (precomputed && signature !== undefined) precomputed.set(previews, { packet, signature });
     }

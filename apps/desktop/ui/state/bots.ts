@@ -190,6 +190,9 @@ const routinesByBot = computed(() => {
   return map;
 });
 const emptyTasks: Bot["tasks"] = [];
+function samePreview(a?: Bot["preview"], b?: Bot["preview"]): boolean {
+  return a === b || Boolean(a && b && a.text === b.text && a.time === b.time);
+}
 function sameBot(a: Bot, b: Bot): boolean {
   return (
     a.id === b.id &&
@@ -201,6 +204,7 @@ function sameBot(a: Bot, b: Bot): boolean {
     a.hidden === b.hidden &&
     a.createdAt === b.createdAt &&
     a.lastReplyAt === b.lastReplyAt &&
+    samePreview(a.preview, b.preview) &&
     a.supervisor === b.supervisor &&
     sameStrings(a.memberBotIds, b.memberBotIds) &&
     a.threadId === b.threadId &&
@@ -339,7 +343,10 @@ const currentAttentions = computed(() => {
 export function lastLine(bot: Bot) {
   const list = bot.threadId ? rtMessagesByThread().get(bot.threadId) : undefined;
   const last = list?.length ? list[list.length - 1] : undefined;
-  return last ? last.text || last.files?.[0]?.name || (last.images?.length ? "图片" : "") : "打个招呼，或交代一件事";
+  if (last && (!bot.preview || bot.preview.time <= last.createdAt)) {
+    return last.text || last.files?.[0]?.name || (last.images?.length ? "图片" : "");
+  }
+  return bot.preview?.text || "打个招呼，或交代一件事";
 }
 
 export function botDutySummary(bot: { instructions?: string }): string | undefined {

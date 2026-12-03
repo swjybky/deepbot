@@ -1,5 +1,5 @@
 import { RECENT_DONE_WORK_LIMIT, type Attention, type Bot, type DoneWorkRef, type Message, type Snapshot } from "../protocol.ts";
-import { doneWorkCount, recentDoneWorkIds } from "../wire.ts";
+import { botPreview, doneWorkCount, recentDoneWorkIds } from "../wire.ts";
 import type { ControlPacket, DirectoryEntry, PeerBotView } from "./types.ts";
 
 // The prefix includes the authenticated host. Ledger IDs stay untouched on the owner.
@@ -20,6 +20,10 @@ export function doneSummary(b: Pick<Bot, "doneWorkCount" | "recentDoneWorkIds">)
     new Set(recent.map(work => work.id)).size === recent.length ? { doneWorkCount: count, recentDoneWorkIds: recent } : {};
 }
 
+export function previewSummary(b: Pick<Bot, "preview">): Pick<Bot, "preview"> {
+  return botPreview(b.preview) ? { preview: { text: b.preview.text.slice(0, 160), time: b.preview.time } } : {};
+}
+
 export function directoryBot(b: Bot): Bot {
   return {
     id: b.id, threadId: b.threadId, name: b.name, color: b.color, shape: b.shape,
@@ -29,6 +33,7 @@ export function directoryBot(b: Bot): Bot {
     ...(b.pinned !== undefined ? { pinned: b.pinned } : {}),
     ...(b.pinnedAt !== undefined ? { pinnedAt: b.pinnedAt } : {}),
     ...(b.lastReplyAt !== undefined ? { lastReplyAt: b.lastReplyAt } : {}),
+    ...previewSummary(b),
     ...(b.supervisor !== undefined ? { supervisor: b.supervisor } : {}),
     ...(b.homeHostId !== undefined ? { homeHostId: b.homeHostId } : {}),
     ...(b.ownerEpoch !== undefined ? { ownerEpoch: b.ownerEpoch } : {}),

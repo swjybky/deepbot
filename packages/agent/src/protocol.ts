@@ -17,6 +17,7 @@ export type BotOwnershipStatus = typeof BOT_OWNERSHIP_STATUSES[number];
 
 export const RECENT_DONE_WORK_LIMIT = 50;
 export type DoneWorkRef = { id: string; at: number };
+export type BotPreview = { text: string; time: number };
 
 export type AccountPersonId = `acct:${string}`;
 export type PersonId = "me" | AccountPersonId;
@@ -179,6 +180,8 @@ export type Bot = {
   createdAt?: number;
   /** When this Bot last posted in its own thread. Only the owning host sets it; history reads and directory refreshes never change it. */
   lastReplyAt?: number;
+  /** Remote directory-only summary of the latest thread message; omitted for local Bots. */
+  preview?: BotPreview;
   supervisor?: boolean;
   memberBotIds?: string[];
   instructions: string;

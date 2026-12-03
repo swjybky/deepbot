@@ -1,5 +1,5 @@
 import type { AvatarShapeId } from "../theme/avatar";
-import type { Bot as ProtocolBot, BotOwnershipStatus, ChatFile, ChatImage } from "../../../../packages/agent/src/protocol";
+import type { Bot as ProtocolBot, BotOwnershipStatus, BotPreview, ChatFile, ChatImage } from "../../../../packages/agent/src/protocol";
 
 export interface Bot {
   id: string;
@@ -13,6 +13,7 @@ export interface Bot {
   createdAt?: number;
   /** Set by the owning host when the Bot posts; drives the unpinned sidebar order. */
   lastReplyAt?: number;
+  preview?: Readonly<BotPreview>;
   supervisor?: boolean;
   memberBotIds?: readonly string[];
   threadId?: string;
