@@ -41,14 +41,69 @@ export function requestsSilence(text: string, quote: string) {
     clauses.some(clause => clause.includes(part) && !forbidsQuiet.test(clause)));
 }
 
-function toolFailure(entry: EntryRecord, name: string) {
+export class TurnReceiptAccumulator {
+  readonly summaries = new Set<string>();
+  readonly errors = new Set<string>();
+  delivered = false;
+  explicitReply = false;
+  lastLookup = "";
+  quietRequest = "";
+
+  reset(clearResults = true) {
+    if (clearResults) {
+      this.summaries.clear();
+      this.errors.clear();
+    }
+    this.delivered = false;
+    this.explicitReply = false;
+    this.lastLookup = "";
+    this.quietRequest = "";
+  }
+
+  recordToolResult(input: {
+    name: string;
+    isError: boolean;
+    errorDetail?: string | undefined;
+    receipt?: string | true | undefined;
+    quietRequest?: string | undefined;
+  }) {
+    if (input.isError) {
+      const detail = Object.hasOwn(actions, input.name) && input.errorDetail
+        ? input.errorDetail.split("\n", 1)[0]?.trim().slice(0, 240)
+        : undefined;
+      this.errors.add(`${actions[input.name] ?? lookups[input.name] ?? "工具调用"}失败${detail ? `：${detail}` : "，未能确认结果。"}`);
+    } else if (input.name === "pass") {
+      if (input.quietRequest) this.quietRequest = input.quietRequest;
+    } else if (input.receipt === true) {
+      this.delivered = true;
+      if (input.name === "say" || input.name === "react" || input.name === "ask") {
+        this.explicitReply = true;
+        this.summaries.clear();
+        this.errors.clear();
+      }
+    } else if (typeof input.receipt === "string") {
+      if (!this.explicitReply) this.summaries.add(input.receipt);
+    } else {
+      this.lastLookup = lookups[input.name] ?? "本次操作";
+    }
+  }
+
+  needsFallback(): boolean {
+    return !this.delivered || this.summaries.size > 0 || this.errors.size > 0;
+  }
+
+  fallbackText(): string {
+    return [...this.summaries, ...this.errors].join("\n") ||
+      (this.lastLookup ? `${this.lastLookup}没有生成可向你确认的结果。` : "这次请求没有生成可向你确认的结果。");
+  }
+}
+
+function toolFailureDetail(entry: EntryRecord): string | undefined {
   const data = entry.data;
   const cause = isRecord(data) && Array.isArray(data.diagnostics)
     ? data.diagnostics.filter(diagnostic).find(d => d.severity === "error")
     : undefined;
-  // External tools and schema diagnostics can contain arbitrary remote output or raw arguments.
-  const detail = Object.hasOwn(actions, name) && cause?.code === "tool_error" ? cause.message.split("\n", 1)[0]?.trim().slice(0, 240) : undefined;
-  return `${actions[name] ?? lookups[name] ?? "工具调用"}失败${detail ? `：${detail}` : "，未能确认结果。"}`;
+  return cause?.code === "tool_error" ? cause.message : undefined;
 }
 
 // A run can resume after an upgrade with tool results committed by the previous sidecar.
@@ -80,13 +135,8 @@ async function previousReceipt(app: DeepBotApp, entry: EntryRecord, name: string
 export async function finishTurnReceipt(app: DeepBotApp, run: RunSummary, api: HookApi, context: Context) {
   // projectForeground publishes an independent final text. Text accompanying tool calls stays private.
   if (run.reason === "answer" && finalChatText(await api.entry(run.answer, context))) return;
-  const summaries = new Set<string>();
-  const errors = new Set<string>();
+  const acc = new TurnReceiptAccumulator();
   let userMessages: string[] | undefined;
-  let delivered = false;
-  let explicitReplyThisRound = false;
-  let lastLookup = "";
-  let quietRequest = "";
   let cursor: Cursor | undefined;
   do {
     const page = await api.entries({ minEntryId: run.first, maxEntryId: run.last, order: "ascending" }, 32, cursor, context);
@@ -96,52 +146,36 @@ export async function finishTurnReceipt(app: DeepBotApp, run: RunSummary, api: H
         // Pre-upgrade input entries already carry the message IDs for direct chat.
         userMessages = batchData(data) && (data.messageIds.length || data.requestId?.startsWith("attention:"))
           ? data.messageIds : undefined;
-        if (!userMessages) {
-          summaries.clear();
-          errors.clear();
-        }
-        delivered = false;
-        explicitReplyThisRound = false;
-        lastLookup = "";
-        quietRequest = "";
+        acc.reset(!userMessages);
         continue;
       }
-      if (entry.kind === "pi.assistant") explicitReplyThisRound = false;
+      if (entry.kind === "pi.assistant") acc.explicitReply = false;
       const result = entry.model?.[0];
       if (!userMessages || entry.kind !== "pi.tool-result" || result?.role !== "toolResult") continue;
       const name = result.toolName;
       const frontTool = app.front.tools?.some(tool => tool.name === name);
       const details = frontTool && isRecord(result.details) ? result.details : undefined;
-      const receipt = details?.chatReceipt ?? (!result.isError && frontTool && Object.hasOwn(actions, name)
+      const rawReceipt = details?.chatReceipt ?? (!result.isError && frontTool && Object.hasOwn(actions, name)
         ? await previousReceipt(app, entry, name) : undefined);
-      if (result.isError) {
-        errors.add(toolFailure(entry, name));
-      } else if (name === "pass") {
-        if (typeof details?.quietRequest === "string") quietRequest = details.quietRequest;
-      } else if (receipt === true) {
-        delivered = true;
-        if (name === "say" || name === "react" || name === "ask") {
-          explicitReplyThisRound = true;
-          summaries.clear();
-          errors.clear();
-        }
-      } else if (typeof receipt === "string") {
-        if (!explicitReplyThisRound) summaries.add(receipt);
-      } else {
-        lastLookup = lookups[name] ?? "本次操作";
-      }
+      const receipt = rawReceipt === true || typeof rawReceipt === "string" ? rawReceipt : undefined;
+      acc.recordToolResult({
+        name,
+        isError: Boolean(result.isError),
+        errorDetail: result.isError ? toolFailureDetail(entry) : undefined,
+        receipt,
+        quietRequest: typeof details?.quietRequest === "string" ? details.quietRequest : undefined,
+      });
     }
     cursor = page.next;
   } while (cursor);
-  if (!userMessages || (delivered && !summaries.size && !errors.size)) return;
+  if (!userMessages || !acc.needsFallback()) return;
   const bot = await app.botForConversation(String(api.conversationId));
   const lastSource = userMessages.at(-1);
   if (lastSource) {
     const source = await app.findMessage(lastSource, bot.threadId);
-    if (source?.author.kind === "person" && requestsSilence(source.text, quietRequest)) return;
+    if (source?.author.kind === "person" && requestsSilence(source.text, acc.quietRequest)) return;
   }
-  const text = [...summaries, ...errors].join("\n") ||
-    (lastLookup ? `${lastLookup}没有生成可向你确认的结果。` : "这次请求没有生成可向你确认的结果。");
+  const text = acc.fallbackText();
   const requestId = `turn-receipt:${api.conversationId}:${run.answer}`;
   const hostedImages = await app.prepareOutboundHostedImages({
     botId: bot.id,

@@ -1,0 +1,1192 @@
+import { createHash } from "node:crypto";
+import { basename, resolve } from "node:path";
+import type { ConversationId, EntryId, Tx } from "@earendil-works/pi-durable";
+import { isRecord } from "../wire-values.ts";
+import type {
+  AgentMessage,
+  Artifact,
+  Assignment,
+  Bot,
+  Brief,
+  BriefArtifact,
+  BriefDispatch,
+  HostMessage,
+  Message,
+  Report,
+  RouteRule,
+  T3ModelOption,
+  T3ModelSelection,
+  Work,
+} from "../protocol.ts";
+import { allowedUrl } from "../policy/gate.ts";
+import {
+  checkArtifactFile,
+  hashArtifactFile,
+  openArtifactFile,
+  previewArtifactFile,
+  type ArtifactFileContext,
+} from "./artifact-files.ts";
+import {
+  addMessage,
+  changed,
+  clearThreadActivity,
+  copy,
+  fingerprint,
+  queueInput,
+  reportInputText,
+  touchWork,
+  type Ledger,
+} from "../work/ledger.ts";
+import { advanceReport, type ReportFeed } from "../work/board-store.ts";
+import { isT3ReadyPlaceholderText } from "../connectors/port.ts";
+import { T3CodeConnector } from "../connectors/t3code.ts";
+import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
+import { herdrAgentStatuses, resolveHerdrSelection } from "../connectors/herdr-agents.ts";
+import { ctx, textOf } from "./conversation-values.ts";
+import { triggerRequester } from "../multihost/share-access.ts";
+import type { DeepBotApp } from "./app.ts";
+
+export function namedAssignee(l: Ledger, texts: string[]): string | undefined {
+  return mentionedAssignees(l, texts).named;
+}
+
+export function mentionedAssignees(l: Ledger, texts: string[]): { named?: string; refused: string[] } {
+  const verb = "(?:用|交给|派给|换成?|使用)\\s*";
+  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const acp = l.data.connectors.filter((c) => c.transport === "acp" && c.dispatch);
+  const remote = l.data.connectors.filter(c => c.remoteT3).toSorted((a, b) => b.name.length - a.name.length);
+  const remoteNames = remote.map(c => escape(c.name)).join("|");
+  const remoteMention = remoteNames ? new RegExp(`(${verb})(${remoteNames})`, "gi") : undefined;
+  const names: [string, RegExp][] = [
+    // First, so "在 Herdr 里开 Codex" names Herdr rather than Codex ACP.
+    ...(l.data.connectors.some(c => c.herdr && c.dispatch) ? [["herdr", /(?:(?:用|交给|派给|换成?|使用|在|到|去)\s*)Herde?r(?![a-z])/i] as [string, RegExp]] : []),
+    ...remote.map((c): [string, RegExp] => [c.id, new RegExp(`${verb}${c.id}(?![\\w-])`, "i")]),
+    ["t3code", new RegExp(`${verb}(?:T3\\s*Code|T3(?!-remote-))`, "i")],
+    ...acp.map((c): [string, RegExp] => [c.id, new RegExp(`${verb}(?:${escape(c.name)}|${escape(c.id.slice(4))})`, "i")]),
+    ["acp:hermes", new RegExp(`${verb}Hermes`, "i")],
+    ["acp", new RegExp(`${verb}(?:Codex\\s*ACP|ACP)`, "i")],
+    ["self", /你自己(?:来|做|干)|自己干|后台分身|内部执行者/],
+  ];
+  const latest = texts
+    .slice()
+    .reverse()
+    .map(text => remoteMention ? text.replace(remoteMention, (_, prefix: string, name: string) =>
+      prefix + remote.find(c => c.name.toLowerCase() === name.toLowerCase())!.id) : text)
+    .find((text) => names.some(([, pattern]) => pattern.test(text)));
+  if (!latest) return { refused: [] };
+  const negation = "(?<!(?:不要|不用|不必|无需|别|勿|不)[使让]?\\s*)";
+  const positive = (pattern: RegExp) =>
+    new RegExp(`${negation}(?:${pattern.source})`, pattern.flags).test(latest);
+  const resolveAcp = (id: string) =>
+    id !== "acp" ? id : (acp.find((c) => c.available)?.id ?? acp[0]?.id ?? "acp:hermes");
+  const found = names.find(([, pattern]) => positive(pattern))?.[0];
+  const refused = names
+    .filter(([, pattern]) => pattern.test(latest) && !positive(pattern))
+    .map(([id]) => resolveAcp(id));
+  return { ...(found ? { named: resolveAcp(found) } : {}), refused };
+}
+
+export function routeWork(
+  app: DeepBotApp,
+  l: Ledger,
+  bot: Bot,
+  goal: string,
+  cwd: string,
+  requested?: string,
+  sources: string[] = [],
+  resolvedSources?: ReadonlyMap<string, Message>,
+  herdrAgent?: string,
+  skipRecentChatFallback = false,
+) {
+  const baseMessages = skipRecentChatFallback && !sources.length
+    ? []
+    : sources.length && resolvedSources
+      ? sources.map((id) => resolvedSources.get(id)).filter((m): m is Message => !!m)
+      : l.data.messages.filter((m) => m.threadId === bot.threadId && (!sources.length || sources.includes(m.id)));
+  const sourceMessages = baseMessages
+    .filter((m) => m.threadId === bot.threadId && m.author.kind === "person")
+    .slice(-6);
+  const matchText = `${goal}\n${sourceMessages.map((m) => m.text).join("\n")}`;
+  const texts = sourceMessages.map((m) => m.text);
+  const mentioned = mentionedAssignees(l, texts);
+  const { refused } = mentioned;
+  let named = mentioned.named;
+  // "使用codex" names Codex ACP and Herdr's codex agent alike. The Bot chose Herdr's; only "ACP" spelled out names the ACP.
+  if (named?.startsWith("acp:") && requested === "herdr" && herdrAgent?.trim()) {
+    const latest = texts.findLast((text) => namedAssignee(l, [text]) === named);
+    if (latest && !/ACP/i.test(latest) && herdrAgentNamed(app, [latest], herdrAgent.trim())) named = "herdr";
+  }
+  // Use the stored order so newer rules take precedence over older matching rules.
+  const rule = l.data.rules.findLast(
+    (r) =>
+      r.botId === bot.id &&
+      r.enabled &&
+      r.confirmed &&
+      // A rule for an executor that is gone no longer routes anything.
+      app.dispatchers.has(r.assignee) &&
+      (!r.match.directory ||
+        cwd === resolve(r.match.directory) ||
+        cwd.startsWith(resolve(r.match.directory) + "/")) &&
+      (!r.match.keywords?.length ||
+        r.match.keywords.some((k) =>
+          k.trim() === "*" || matchText.toLowerCase().includes(k.toLowerCase()),
+        )) &&
+      (!r.match.category ||
+        matchText.toLowerCase().includes(r.match.category.toLowerCase()) ||
+        (r.match.category === "code" &&
+          /代码|仓库|开发|修复|README|test|code/i.test(matchText))),
+  );
+  const assignee = named ?? rule?.assignee ?? requested ?? "self";
+  // T3 manages its own permissions, so nothing else stops work the user just said not to send there.
+  if (refused.includes(assignee))
+    throw new Error(`用户说了不要交给 ${assigneeName(l, assignee)}，请换一个派活对象或先问用户`);
+  requireDispatcher(app, l, assignee);
+  const reason = named ? "named" as const : rule ? "rule" as const : requested ? "requested" as const : "default" as const;
+  const ownerTexts = sourceMessages.at(-1)?.author.id === "me"
+    ? sourceMessages.filter(m => m.author.id === "me").map(m => m.text)
+    : [];
+  return { assignee, askFirst: !named && !!rule?.askFirst, reason, ...(rule ? { rule } : {}), texts, ownerTexts };
+}
+
+export function herdrAgents(app: DeepBotApp) {
+  const herdr = app.dispatchers.get("herdr");
+  if (!(herdr instanceof HerdrDispatch)) return [];
+  try { return herdrAgentStatuses(herdr.config()); }
+  catch { return []; }
+}
+
+export function herdrAgentNamed(app: DeepBotApp, texts: string[], expectedId?: string): string | undefined {
+  const agents = herdrAgents(app);
+  const expected = expectedId?.toLowerCase();
+  const candidates = expectedId ? [agents.find(agent => agent.id.toLowerCase() === expected || agent.name.toLowerCase() === expected)
+    ?? { id: expectedId, name: expectedId }] : agents;
+  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const negation = "(?<!(?:不要|不用|不必|无需|别|勿|不)[使让]?\\s*)";
+  const action = "(?:使用|用|交给|派给|换成?|让|开|启动|试试?|use\\b|launch\\b)";
+  const herdr = "Herde?r(?![\\w.-])";
+  const prefix = `(?:${action}\\s*(?:${herdr}\\s*(?:里的?|中的?|的)?\\s*(?:${action}\\s*)?)?|${herdr}\\s+${action}\\s*)`;
+  const patterns = candidates.map((agent): [string, RegExp] => [agent.id, new RegExp(
+    `${negation}${prefix}[\\x60\\x2a“‘"']*(?:${[agent.name, agent.id].map(escape).join("|")})(?![\\w.-])`, "i")]);
+  for (const text of texts.toReversed()) {
+    const hit = patterns.find(([, pattern]) => pattern.test(text));
+    if (hit) return hit[0];
+  }
+  return undefined;
+}
+
+export function requireDispatcher(app: DeepBotApp, l: Ledger, assignee: string) {
+  if (assignee === "self") return;
+  const status = l.data.connectors.find((c) => c.id === assignee);
+  if (!status) throw new Error(`没有名为 ${assignee} 的连接器`);
+  if (!status.dispatch || !app.dispatchers.has(assignee))
+    throw new Error(`${status.name} 只提供工具，不能派活`);
+  if (!status.available) throw new Error(status.reason ?? `${status.name} 当前不可用`);
+}
+
+export async function t3Projects(app: DeepBotApp, assignee: string) {
+  const connector = app.dispatchers.get(assignee);
+  if (!(connector instanceof T3CodeConnector)) throw new Error("请选择一个 T3 Code 执行器");
+  return connector.projects(AbortSignal.any([app.connectorShutdown.signal, AbortSignal.timeout(10_000)]));
+}
+
+function t3Project(app: DeepBotApp, assignee: string, projectId: string) {
+  if (!(app.dispatchers.get(assignee) instanceof T3CodeConnector) || !projectId.trim())
+    throw new Error("请指定此 T3 Code 执行器上的有效项目");
+  return { assignee, id: projectId.trim() };
+}
+
+function t3Model(app: DeepBotApp, assignee: string, selection: T3ModelSelection) {
+  if (!(app.dispatchers.get(assignee) instanceof T3CodeConnector))
+    throw new Error("只有 T3 Code 执行器支持指定派活模型");
+  const instanceId = selection.instanceId.trim();
+  const model = selection.model.trim();
+  if (!instanceId || !model)
+    throw new Error("t3ModelSelection 需要有效的 instanceId 和 model");
+  const seen = new Set<string>();
+  const options: T3ModelOption[] = [];
+  for (const entry of selection.options ?? []) {
+    const id = entry.id.trim();
+    if (!id || (typeof entry.value !== "string" && typeof entry.value !== "boolean") || seen.has(id))
+      throw new Error("t3ModelSelection.options 包含无效或重复的选项");
+    seen.add(id);
+    options.push({ id, value: entry.value });
+  }
+  return { assignee, selection: { instanceId, model, ...(options.length ? { options } : {}) } };
+}
+
+export function resolveHerdrLaunch(
+  app: DeepBotApp,
+  route: { rule?: RouteRule; texts: string[]; ownerTexts: string[] },
+  agent?: string,
+  model?: string,
+) {
+  const rule = route.rule?.assignee === "herdr" ? route.rule : undefined;
+  const chosenAgent = agent?.trim() || herdrAgentNamed(app, route.texts) || rule?.herdrAgent;
+  const ruleModel = rule?.herdrModel && (rule.herdrAgent ? chosenAgent === rule.herdrAgent : !chosenAgent) ? rule.herdrModel : undefined;
+  const chosenModel = model?.trim() || ruleModel;
+  if (!chosenAgent && !chosenModel) return undefined;
+  return herdrLaunch(app, "herdr", chosenAgent, chosenModel, route.ownerTexts, rule?.herdrAgent);
+}
+
+export function herdrLaunch(
+  app: DeepBotApp,
+  assignee: string,
+  agent?: string,
+  model?: string,
+  ownerTexts?: string[],
+  ruleAgent?: string,
+) {
+  const connector = app.dispatchers.get(assignee);
+  if (!(connector instanceof HerdrDispatch)) throw new Error("herdrAgent 和 herdrModel 只对 Herdr 生效，派活对象须为 herdr");
+  const launch = resolveHerdrSelection(connector.config(), agent, model, true);
+  if (agent && launch.unlisted && ownerTexts && launch.profile.id !== ruleAgent && !herdrAgentNamed(app, ownerTexts, launch.profile.id))
+    throw new Error(`请使用 Herdr 公布的智能体，或由用户明确点名要尝试的 ${launch.profile.id}`);
+  return { assignee, ...(agent?.trim() ? { agent: launch.profile.id } : {}), ...(model?.trim() && launch.model ? { model: launch.model } : {}) };
+}
+
+export function assigneeName(l: Ledger, assignee: string) {
+  return assignee === "self" ? "Bot 自己" : (l.data.connectors.find((c) => c.id === assignee)?.name ?? assignee);
+}
+
+export async function createWork(
+  app: DeepBotApp,
+  botId: string,
+  input: {
+    title: string;
+    goal: string;
+    criteria: string[];
+    scope?: string;
+    assignee?: string;
+    t3RequireApproval?: boolean;
+    t3ProjectId?: string;
+    t3ModelSelection?: T3ModelSelection;
+    herdrAgent?: string;
+    herdrModel?: string;
+    folder?: string;
+    parentWorkId?: string;
+    sourceMessageIds?: string[];
+    skipFallbackSources?: boolean;
+    context?: string;
+    reply?: string;
+  },
+  key: string,
+) {
+  const requestedSources = input.sourceMessageIds?.filter((id) => id.trim()) ?? [];
+  const preSnapshot = await app.ledgerSnapshot();
+  const preBot = preSnapshot.data.bots.find((b) => b.id === botId);
+  if (preBot) app.assertBotExecutable(preBot);
+  const archivedSourceMap = new Map<string, Message>();
+  if (preBot) {
+    for (const id of [...requestedSources, ...(preSnapshot.activeSources?.[preBot.threadId] ?? [])]) {
+      if (preSnapshot.data.messages.some(m => m.id === id)) continue;
+      const hit = await app.findMessage(id, preBot.threadId);
+      if (hit) archivedSourceMap.set(hit.id, hit);
+    }
+  }
+  const ackHostedImages = input.reply?.trim()
+    ? await app.prepareOutboundHostedImages({
+        botId,
+        text: input.reply.trim(),
+        ...(input.parentWorkId ? { workId: input.parentWorkId } : {}),
+        userMessageIds: requestedSources,
+      })
+    : undefined;
+  return app.mutateState(async (l, tx) => {
+    const id = `work:${key}`;
+    const old = l.data.works.find((w) => w.id === id);
+    if (old) return old;
+    const bot = l.data.bots.find((b) => b.id === botId);
+    if (!bot) throw new Error("Bot 不存在");
+    app.assertBotExecutable(bot);
+    if (
+      !input.goal.trim() ||
+      !input.criteria.length ||
+      input.criteria.some((c) => !c.trim())
+    )
+      throw new Error("派工必须有目标和验收标准");
+    const parent = input.parentWorkId
+      ? l.data.works.find((w) => w.id === input.parentWorkId && w.ownerBotId === botId)
+      : undefined;
+    if (input.parentWorkId && (!parent || parent.parentWorkId))
+      throw new Error("只允许一层子事项且由同一个 Bot 负责");
+    const cwd = input.folder?.trim()
+      ? await app.allowedFolder(bot, l, input.folder.trim())
+      : (parent?.cwd ?? bot.workspace);
+    const active = l.activeSources?.[bot.threadId] ?? [];
+    const mergedSources = [...new Set([...requestedSources, ...active])];
+    const fallbackSources = input.skipFallbackSources
+      ? []
+      : l.data.messages
+          .filter((m) => m.threadId === bot.threadId && m.author.kind === "person")
+          .slice(-1)
+          .map((m) => m.id);
+    const rawSourceIds = mergedSources.length ? mergedSources : fallbackSources;
+    const resolvedSources = new Map<string, Message>();
+    for (const m of l.data.messages) {
+      if (m.threadId === bot.threadId) resolvedSources.set(m.id, m);
+    }
+    for (const [mid, m] of archivedSourceMap) {
+      if (m.threadId === bot.threadId && !resolvedSources.has(mid)) resolvedSources.set(mid, m);
+    }
+    if (
+      rawSourceIds.some((id) => {
+        const m = resolvedSources.get(id);
+        return !m || (m.author.kind !== "person" && m.author.kind !== "bot");
+      })
+    )
+      throw new Error("来源消息必须属于当前 Bot 的单聊");
+    const sourceMessageIds = [...new Set(rawSourceIds)].filter((id) => resolvedSources.has(id));
+    const context = input.context?.trim() || undefined;
+    const herdrRequested = !!(input.herdrAgent?.trim() || input.herdrModel?.trim());
+    const route = routeWork(
+      app,
+      l,
+      bot,
+      input.goal,
+      cwd,
+      // Herdr options alone say where the work goes.
+      input.assignee ?? (herdrRequested ? "herdr" : undefined),
+      sourceMessageIds,
+      resolvedSources,
+      input.herdrAgent,
+      Boolean(input.skipFallbackSources && !sourceMessageIds.length),
+    );
+    if (input.t3ProjectId !== undefined && route.assignee !== input.assignee)
+      throw new Error("实际派活对象与项目所属执行器不同，请重新确认派活对象及项目");
+    if (input.t3ModelSelection !== undefined && input.assignee !== undefined && route.assignee !== input.assignee)
+      throw new Error("实际派活对象与指定 T3 模型所属执行器不同，请重新确认派活对象");
+    if (herdrRequested && route.assignee !== "herdr") {
+      const why = route.reason === "named" ? "用户原话点名了它" : route.reason === "rule" ? `规矩「${route.rule!.name}」` : "你指定了它";
+      throw new Error(`本次事项实际派给 ${assigneeName(l, route.assignee)}（${why}），herdrAgent 和 herdrModel 只对 Herdr 生效。用户要用 Herdr 时，请告诉用户这个冲突并先问清楚，不要改用 herdr_agent_start 代替事项`);
+    }
+    const launch = route.assignee === "herdr" ? resolveHerdrLaunch(app, route, input.herdrAgent, input.herdrModel) : undefined;
+    const w: Work = {
+      id,
+      ownerBotId: bot.id,
+      threadId: bot.threadId,
+      title: input.title.trim() || input.goal.trim().slice(0, 40),
+      goal: input.goal,
+      criteria: input.criteria,
+      scope: input.scope ?? cwd,
+      cwd,
+      state: "open",
+      phase: "queued",
+      revision: 1,
+      artifactIds: [],
+      progress: "等待派工",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      reviewAttempts: 0,
+      sourceMessageIds,
+      ...(requestedSources.length || active.length ? { attachmentMessageIds: requestedSources.length ? [...new Set(requestedSources)] : [...active] } : {}),
+      ...(parent ? { requestedBy: parent.requestedBy ?? "me", ...(parent.requestedByName ? { requestedByName: parent.requestedByName } : {}) } :
+        triggerRequester(active.map(id => resolvedSources.get(id)))),
+      ...(input.t3RequireApproval ? { t3RequireApproval: true } : {}),
+      ...(input.t3ProjectId !== undefined ? { t3Project: t3Project(app, route.assignee, input.t3ProjectId) } : {}),
+      ...(input.t3ModelSelection !== undefined ? { t3Model: t3Model(app, route.assignee, input.t3ModelSelection) } : {}),
+      ...(launch ? { herdrLaunch: launch } : {}),
+      ...(context ? { context } : {}),
+      ...(input.parentWorkId ? { parentWorkId: input.parentWorkId } : {}),
+    };
+    l.data.works.push(w);
+    addMessage(l, {
+      threadId: bot.threadId,
+      author: { kind: "bot", id: bot.id },
+      kind: "text",
+      text: input.reply?.trim() || `已发起事项「${w.title}」，完成后告诉你`,
+      workId: w.id,
+      requestId: `work-ack:${w.id}`,
+      ...(ackHostedImages ? { hostedImages: ackHostedImages } : {}),
+    });
+    clearThreadActivity(l, bot.threadId);
+    if (route.askFirst)
+      app.openAttention(l, {
+        id: `dispatch:${w.id}`,
+        botId: bot.id,
+        threadId: bot.threadId,
+        workId: w.id,
+        kind: "decision",
+        question: `按规矩将「${w.title}」交给 ${assigneeName(l, route.assignee)}？`,
+        options: [route.assignee, "取消"],
+      });
+    else await assignWork(app, l, tx, w, route.assignee, `${key}:assignment`, { kind: "new" });
+    changed(l);
+    return copy(w);
+  });
+}
+
+function collectPreviousArtifacts(
+  l: Readonly<Ledger>,
+  work: Readonly<Work>,
+  previousAssignments: readonly Assignment[],
+  options?: { latestOnly?: boolean },
+): BriefArtifact[] {
+  const realArtifacts = l.data.artifacts.filter(
+    (a) =>
+      a.workId === work.id &&
+      !a.fromReport &&
+      !(!a.path && typeof a.text === "string" && isT3ReadyPlaceholderText(a.text.trim())),
+  );
+  if (!realArtifacts.length) return [];
+
+  const orderedAssignmentIds: string[] = [];
+  if (work.assignmentId) orderedAssignmentIds.push(work.assignmentId);
+  for (let i = previousAssignments.length - 1; i >= 0; i--) {
+    const id = previousAssignments[i]!.id;
+    if (!orderedAssignmentIds.includes(id)) orderedAssignmentIds.push(id);
+  }
+
+  let selected: Artifact[] = [];
+  for (const aid of orderedAssignmentIds) {
+    const matched = realArtifacts.filter((a) => a.assignmentId === aid);
+    if (matched.length) {
+      selected = matched;
+      break;
+    }
+  }
+  if (!selected.length && realArtifacts.every((a) => a.assignmentId === undefined)) {
+    selected = realArtifacts;
+  }
+  if (!selected.length) return [];
+
+  const sorted = selected
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => (a.item.createdAt - b.item.createdAt) || (a.index - b.index))
+    .map((entry) => entry.item);
+
+  const seen = new Map<string, BriefArtifact>();
+  for (const item of sorted) {
+    const path = item.path?.trim();
+    const url = item.url?.trim();
+    const text = item.text?.trim();
+    let key: string;
+    let briefArtifact: BriefArtifact;
+    if (path) {
+      key = `p:${path}`;
+      briefArtifact = { name: item.name, path };
+    } else if (url) {
+      key = `u:${url}`;
+      briefArtifact = { name: item.name, url };
+    } else if (text) {
+      key = `t:${text}`;
+      briefArtifact = { name: item.name, text };
+    } else {
+      continue;
+    }
+    if (seen.has(key)) seen.delete(key);
+    seen.set(key, briefArtifact);
+  }
+  const result = [...seen.values()];
+  return options?.latestOnly ? result.slice(-1) : result;
+}
+
+export async function assignWork(
+  app: DeepBotApp,
+  l: Ledger,
+  tx: Tx,
+  w: Work,
+  assignee: string,
+  key: string,
+  options?: { kind: "new" } | { kind: "reopen"; goal: string } | { kind: "handoff" },
+) {
+  const bot = l.data.bots.find((b) => b.id === w.ownerBotId)!;
+  const old = l.data.assignments.filter((a) => a.workId === w.id);
+  const id = `assignment:${key}`;
+  if (l.data.assignments.some((a) => a.id === id)) return;
+  if (!app.dispatchers.has(assignee)) throw new Error("派活对象已移除，请重新选择");
+  const lastBrief = old.at(-1)?.brief;
+  const reopenGoal = options?.kind === "reopen"
+    ? options.goal.trim()
+    : options?.kind === "handoff" && lastBrief?.dispatch?.kind === "reopen"
+      ? (lastBrief.dispatch.goal.trim() || w.goal)
+      : undefined;
+  const explicitScope = w.scope.trim() && w.scope.trim() !== w.cwd.trim() ? w.scope.trim() : undefined;
+  const explicitContext = w.context?.trim() || undefined;
+  const artifacts = options?.kind === "reopen" || options?.kind === "handoff"
+    ? collectPreviousArtifacts(l, w, old, { latestOnly: reopenGoal !== undefined })
+    : [];
+  const dispatch: BriefDispatch = reopenGoal !== undefined
+    ? {
+        kind: "reopen",
+        goal: reopenGoal,
+        ...(artifacts.length ? { artifacts } : {}),
+      }
+    : options?.kind === "handoff"
+      ? {
+          kind: "handoff",
+          ...(explicitScope ? { scope: explicitScope } : {}),
+          ...(explicitContext ? { context: explicitContext } : {}),
+          ...(artifacts.length ? { artifacts } : {}),
+        }
+      : {
+          kind: "new",
+          ...(explicitScope ? { scope: explicitScope } : {}),
+          ...(explicitContext ? { context: explicitContext } : {}),
+        };
+  const brief: Brief = {
+    workId: w.id,
+    botId: bot.id,
+    botName: bot.name,
+    threadId: bot.threadId,
+    goal: reopenGoal ?? w.goal,
+    criteria: reopenGoal !== undefined ? [] : w.criteria,
+    scope: reopenGoal !== undefined ? "" : (explicitScope ?? ""),
+    cwd: w.cwd,
+    instructions: "",
+    modelConfigId: bot.modelConfigId,
+    ...(bot.agentConfig ? { agentConfig: copy(bot.agentConfig) } : {}),
+    ...(bot.thinkingLevel !== undefined ? { thinkingLevel: bot.thinkingLevel } : {}),
+    model: app.resolveModel(bot, l).modelId,
+    provider: l.data.modelConfigs.find(c => c.id === bot.modelConfigId)!.provider,
+    permissions: copy(l.data.settings.permissions),
+    ...(w.t3RequireApproval ? { t3RequireApproval: true } : {}),
+    ...(w.t3Project?.assignee === assignee ? { t3ProjectId: w.t3Project.id } : {}),
+    ...(w.t3Model?.assignee === assignee ? { t3ModelSelection: copy(w.t3Model.selection) } : {}),
+    ...(w.herdrLaunch?.assignee === assignee && w.herdrLaunch.agent ? { herdrAgent: w.herdrLaunch.agent } : {}),
+    ...(w.herdrLaunch?.assignee === assignee && w.herdrLaunch.model ? { herdrModel: w.herdrLaunch.model } : {}),
+    connectedFolders: copy(l.data.settings.connectedFolders),
+    context: reopenGoal !== undefined ? "" : (explicitContext ?? ""),
+    dispatch,
+  };
+  const taskId = await tx.createTask(
+    app.assignmentTask,
+    { assignmentId: id },
+    {
+      conversationId: app.root.id,
+      ownership: { kind: "conversation" },
+      background: true,
+    },
+  );
+  l.data.assignments.push({
+    id,
+    workId: w.id,
+    assignee,
+    brief,
+    state: "pending",
+    attempt: old.length + 1,
+    taskId: String(taskId),
+    inputIds: [],
+    createdAt: Date.now(),
+  });
+  w.assignmentId = id;
+  w.phase = "queued";
+  w.state = "open";
+  delete w.outcome;
+  touchWork(l, w.id);
+}
+
+export function pendingCancellation(l: Ledger, workId: string, except?: string) {
+  return l.effects.some(e => e.kind === "cancel" && e.assignmentId !== except &&
+    l.data.assignments.some(a => a.id === e.assignmentId && a.workId === workId));
+}
+
+export async function queueAssignmentCancellation(app: DeepBotApp, tx: Tx, l: Ledger, a: Assignment, id: string, reason: string) {
+  a.state = "ended";
+  a.outcome = "cancelled";
+  if (a.assignee === "self") l.effects = l.effects.filter(e => e.assignmentId !== a.id || e.kind === "cancel");
+  for (let i = l.inbox.length - 1; i >= 0; i--) {
+    const itemId = l.inbox[i]!.id;
+    if (itemId.startsWith("report:") && (await reportOwner(app, tx, l, itemId.slice(7))) === a.id) l.inbox.splice(i, 1);
+  }
+  const pending = l.effects.find(e => e.assignmentId === a.id && e.kind === "cancel");
+  if (pending) return pending;
+  const effect = { id, kind: "cancel" as const, assignmentId: a.id, text: reason };
+  l.effects.push(effect);
+  return effect;
+}
+
+export async function cancelWork(app: DeepBotApp, l: Ledger, tx: Tx, workId: string) {
+  const w = l.data.works.find((w) => w.id === workId);
+  if (!w) throw new Error("事项不存在");
+  if (w.state === "ended") return;
+  w.state = "ended";
+  w.outcome = "cancelled";
+  w.phase = "cancelled";
+  w.progress = "已取消";
+  for (const a of l.data.assignments.filter(
+    (a) => a.workId === w.id && a.state !== "ended",
+  )) {
+    const effect = await queueAssignmentCancellation(app, tx, l, a, `cancel:${a.id}`, "用户取消事项");
+    if (a.assignee === "self") {
+      w.progress = "正在停止后台执行…";
+      await app.scheduleEffect(tx, effect);
+    } else if (!app.capabilitiesOf(a.assignee)?.cancel)
+      w.progress = "已放弃，等对方收尾；请到对方的界面停止";
+    else if (a.sessionRef && l.data.connectors.some(c => c.id === a.assignee && c.remoteT3))
+      w.progress = "等待远端 T3 Code 确认停止";
+  }
+  for (const a of l.data.attentions.filter(
+    (a) => a.workId === w.id && a.state === "open",
+  )) {
+    a.state = "resolved";
+    a.value = "事项已取消";
+    delete a.replyPending;
+  }
+  for (const child of l.data.works.filter(
+    (c) => c.parentWorkId === w.id && c.state === "open",
+  ))
+    await cancelWork(app, l, tx, child.id);
+  touchWork(l, w.id);
+  app.settleWorkTriggeredRoutines(l, w);
+}
+
+export async function reassignWork(
+  app: DeepBotApp,
+  l: Ledger,
+  tx: Tx,
+  workId: string,
+  assignee: string,
+  key: string,
+  t3ProjectId?: string,
+) {
+  if (l.data.assignments.some((a) => a.id === `assignment:${key}`)) return;
+  const w = l.data.works.find((w) => w.id === workId);
+  if (!w) throw new Error("事项不存在");
+  requireDispatcher(app, l, assignee);
+  if (t3ProjectId !== undefined) w.t3Project = t3Project(app, assignee, t3ProjectId);
+  for (const a of l.data.assignments.filter(
+    (a) => a.workId === w.id && a.state !== "ended",
+  )) {
+    if (!app.capabilitiesOf(a.assignee)?.cancel)
+      addMessage(l, {
+        threadId: w.threadId,
+        author: { kind: "bot", id: w.ownerBotId },
+        kind: "notice",
+        text: `${assigneeName(l, a.assignee)} 不能远程停止，请到它那边停止原来的工作。新的派工会等它结束后再启动`,
+        workId: w.id,
+        requestId: `reassign-warning:${a.id}`,
+      });
+    const effect = await queueAssignmentCancellation(app, tx, l, a, `reassign-cancel:${a.id}`, "事项改派");
+    if (a.assignee === "self") await app.scheduleEffect(tx, effect);
+  }
+  for (const a of l.data.attentions.filter(
+    (a) => a.workId === w.id && a.state === "open",
+  )) {
+    a.state = "resolved";
+    a.value = "事项已改派";
+    delete a.replyPending;
+  }
+  await assignWork(app, l, tx, w, assignee, key, { kind: "handoff" });
+  w.progress = `已改派给 ${assigneeName(l, assignee)}，保留交接记录和产物`;
+  touchWork(l, w.id);
+}
+
+export async function recoverAssignment(app: DeepBotApp, assignmentId: string) {
+  await app.mutateState(async (l, tx) => {
+    const a = l.data.assignments.find((a) => a.id === assignmentId)!;
+    if (a.state === "ended") return;
+    a.state = "ended";
+    a.outcome = "interrupted";
+    const w = l.data.works.find((w) => w.id === a.workId)!;
+    if (a.attempt >= 3) {
+      w.state = "ended";
+      w.outcome = "failed";
+      w.phase = "failed";
+      w.progress = "派活对象连续失联，已停止自动重派";
+      touchWork(l, w.id);
+      app.settleWorkTriggeredRoutines(l, w);
+      return;
+    }
+    await assignWork(app, l, tx, w, a.assignee, `recover:${a.id}`, { kind: "handoff" });
+    w.progress = "执行会话已丢失，带交接记录恢复";
+    touchWork(l, w.id);
+  });
+}
+
+export function artifactContext(app: DeepBotApp, l: Readonly<Ledger>, w: Work, cwd = w.cwd): ArtifactFileContext {
+  const bot = l.data.bots.find(b => b.id === w.ownerBotId);
+  if (!bot) throw new Error("产物所属 Bot 不存在");
+  return { cwd, roots: app.rootsOf(bot, l), settings: copy(l.data.settings) };
+}
+
+export async function artifactCommand(
+  app: DeepBotApp,
+  cmd: Extract<HostMessage, { type: "artifact.preview" | "artifact.open" }>,
+  emit = (event: AgentMessage) => app.emitAgentEvent(event),
+) {
+  const l = await app.ledgerSnapshot();
+  const artifact = l.data.artifacts.find(item => item.id === cmd.artifactId);
+  const work = artifact && l.data.works.find(item => item.id === artifact.workId);
+  if (!artifact?.path || !work) throw new Error("找不到可读取的文件产物");
+  const context = artifactContext(app, l, work);
+  if (cmd.type === "artifact.preview") {
+    const file = await previewArtifactFile(context, artifact.path);
+    emit({ type: "artifact.previewed", requestId: cmd.requestId, file, seq: l.seq });
+  } else {
+    const path = artifact.path;
+    await openFile(app, cmd.requestId, fingerprint([cmd.type, artifact.id]), () => openArtifactFile(context, path, app.options.openArtifact));
+  }
+  emit({ type: "ack", requestId: cmd.requestId, seq: l.seq });
+}
+
+export async function openFile(app: DeepBotApp, requestId: string, key: string, open: () => Promise<void>) {
+  let request = app.fileOpens.get(requestId);
+  if (request && request.key !== key) throw new Error("requestId 已被其他内容使用");
+  if (!request) {
+    request = { key, opened: open() };
+    app.fileOpens.set(requestId, request);
+  }
+  try {
+    await request.opened;
+  } catch (error) {
+    if (app.fileOpens.get(requestId) === request) app.fileOpens.delete(requestId);
+    throw error;
+  }
+  if (app.fileOpens.size > 128) {
+    const first = app.fileOpens.keys().next();
+    if (!first.done) app.fileOpens.delete(first.value);
+  }
+}
+
+async function registerReportArtifacts(app: DeepBotApp, l: Ledger, work: Work, cwd: string, report: Report): Promise<Report> {
+  if (!report.evidence?.length) return report;
+  const evidence: NonNullable<Report["evidence"]> = [];
+  const context = artifactContext(app, l, work, cwd);
+  let rejected = false;
+  for (const item of report.evidence) {
+    const safe: NonNullable<Report["evidence"]>[number] = {};
+    if (item.path) {
+      try {
+        safe.path = await checkArtifactFile(context, item.path);
+        if (item.hash) safe.hash = item.hash;
+      } catch { rejected = true; }
+    }
+    if (item.url) {
+      try { allowedUrl(item.url); safe.url = item.url; }
+      catch { rejected = true; }
+    }
+    if (item.text) safe.text = item.text;
+    if (!safe.path && !safe.url && !safe.text) continue;
+    evidence.push(safe);
+    const id = `artifact:${work.id}:${fingerprint(safe.path ? { path: safe.path, hash: safe.hash ?? report.id } : safe).slice(0, 24)}`;
+    if (l.data.artifacts.some(item => item.id === id)) continue;
+    const fromReport =
+      report.kind === "ready" &&
+      !safe.path &&
+      ((safe.text !== undefined && isT3ReadyPlaceholderText(safe.text.trim())) ||
+        (!safe.url && safe.text?.trim() === report.text.trim()));
+    l.data.artifacts.push({
+      id,
+      workId: work.id,
+      assignmentId: report.assignmentId,
+      ...(fromReport ? { fromReport: true } : {}),
+      name: safe.path ? basename(safe.path) : safe.url ?? "执行产物",
+      ...safe,
+      createdAt: Date.now(),
+    });
+    work.artifactIds.push(id);
+  }
+  return { ...report, evidence, text: rejected ? `${report.text}\n有产物超出允许范围或已无法读取，未登记该文件或链接` : report.text };
+}
+
+export async function reportOwner(app: DeepBotApp, tx: Tx, ledger: Ledger, id: string) {
+  return app.board ? app.board.owner(tx, id) : ledger.reports.find(r => r.id === id)?.assignmentId;
+}
+
+export async function detailReports(app: DeepBotApp, owners: string[]) {
+  if (app.board) return app.root.commit(async tx => copy(await app.board!.recent(tx, owners, 25, true)), ctx);
+  return (await app.ledgerSnapshot()).reports.filter(r => owners.includes(r.assignmentId) && r.kind !== "progress").slice(-25);
+}
+
+export async function hasReport(app: DeepBotApp, id: string, owner: string) {
+  if (app.board) return app.board.hasReport(app.harness, ctx, id, owner);
+  return (await app.ledgerSnapshot()).reports.some(r => r.id === id && r.assignmentId === owner);
+}
+
+export async function syncWorkerProgress(app: DeepBotApp, assignmentId: string, status: string) {
+  if (app.board) return app.root.commit(tx => app.board!.syncLive(tx, assignmentId, status), ctx);
+  const change = (l: Ledger) => {
+    const assignment = l.data.assignments.find(a => a.id === assignmentId);
+    const work = l.data.works.find(w => w.id === assignment?.workId);
+    if (assignment?.state !== "running" || work?.state !== "open" || work.phase !== "running" || work.assignmentId !== assignmentId) return;
+    const manual = l.reports.findLast(r => r.assignmentId === assignmentId && r.kind === "progress");
+    const progress = manual?.text ? `${manual.text}\n${status}` : status;
+    return work.progress === progress ? undefined : { work, progress };
+  };
+  if (!change(await app.ledgerSnapshot())) return;
+  await app.updateLedger(l => {
+    const update = change(l);
+    if (update) { update.work.progress = update.progress; touchWork(l, update.work.id); }
+  });
+}
+
+export async function acceptReport(app: DeepBotApp, incoming: Report, feed?: ReportFeed): Promise<string | undefined> {
+  if (typeof incoming?.id !== "string" || !incoming.id || typeof incoming.assignmentId !== "string" || !incoming.assignmentId || typeof incoming.text !== "string" ||
+      !Number.isFinite(incoming.createdAt) || !["progress", "ready", "failed", "permission", "question", "artifact", "blocked"].includes(incoming.kind))
+    throw new Error("汇报字段无效");
+  const sourceKey = feed && app.dispatchers.get(feed.ref.assignee) instanceof T3CodeConnector ? createHash("sha256").update(incoming.id).digest("hex") : undefined;
+  const apply = async (l: Ledger, tx: Tx) => {
+    let report = incoming;
+    const a = l.data.assignments.find((a) => a.id === report.assignmentId);
+    if (!a) {
+      if (feed) throw new Error("汇报所属派工不存在");
+      return;
+    }
+    const positionOf = async (id: string) => {
+      if (app.board) return app.board.reportPosition(tx, id, a.id);
+      const i = l.reports.findIndex(r => r.id === id);
+      if (i < 0) return undefined;
+      if (l.reports[i]!.assignmentId !== a.id) throw new Error("汇报 ID 属于其他派工");
+      return i;
+    };
+    if (!await advanceReport(report, a, feed, positionOf)) return a.cursor;
+    const w = l.data.works.find((w) => w.id === a.workId)!;
+    // Late reports from cancelled/reassigned runs are retained for audit, never accepted as current work.
+    if (a.state === "ended" || w.assignmentId !== a.id || w.state === "ended") {
+      if (app.board) await app.board.append(tx, report, sourceKey); else l.reports.push(copy(report));
+      return a.cursor;
+    }
+    const remote = report.remoteRequest && app.dispatchers.get(a.assignee)?.respondRequest;
+    if (!remote && (report.kind === "progress" || report.kind === "artifact" || report.kind === "ready")) {
+      report = await registerReportArtifacts(app, l, w, a.brief.cwd, report);
+    }
+    if (app.board) await app.board.append(tx, report, sourceKey); else l.reports.push(copy(report));
+    w.progress = report.text;
+    if (report.botApproved) w.botApprovals = [...(w.botApprovals ?? []), report.text].slice(-20);
+    for (const request of report.resolvedRequests ?? []) {
+      const fromSelfReply = report.id === `${a.id}:reply:${request.reportId}`;
+      app.resolveRemoteAttention(l, a.id, request.reportId, request.value, fromSelfReply ? undefined : { kind: "t3" });
+    }
+    for (const id of report.invalidatedPermissionIds ?? []) {
+      const attention = l.data.attentions.find(
+        (q) =>
+          q.id === `report-attention:${id}` &&
+          q.assignmentId === a.id &&
+          q.state === "open",
+      );
+      if (attention) {
+        attention.state = "resolved";
+        attention.value = "派活对象已重启，原请求失效，请以新的审批卡为准";
+      }
+      for (let i = l.effects.length - 1; i >= 0; i--)
+        if (l.effects[i]!.reportId === id && l.effects[i]!.assignmentId === a.id) l.effects.splice(i, 1);
+    }
+    if (
+      (report.invalidatedPermissionIds?.length || (report.kind === "progress" && w.state === "open" && w.phase === "waiting")) &&
+      !l.data.attentions.some(
+        (q) => (q.assignmentId === a.id || q.workId === w.id) && q.state === "open",
+      )
+    )
+      w.phase = "running";
+    if (report.remoteRequest && app.dispatchers.get(a.assignee)?.respondRequest) {
+      const request = report.remoteRequest;
+      app.openAttention(l, {
+        id: `report-attention:${report.id}`, botId: w.ownerBotId, threadId: w.threadId, workId: w.id, assignmentId: a.id,
+        kind: request.kind === "question" ? "decision" : request.kind,
+        question: report.text, options: request.kind === "approval" ? request.options : [], remoteRequest: request,
+        ...(report.action ? { action: report.action } : {}), ...(report.externalUrl ? { externalUrl: report.externalUrl } : {}),
+      });
+    } else if (report.kind === "permission") {
+      if (report.action)
+        app.openAttention(l, {
+          id: `report-attention:${report.id}`,
+          botId: w.ownerBotId,
+          threadId: w.threadId,
+          workId: w.id,
+          assignmentId: a.id,
+          kind: "approval",
+          question: report.text,
+          options: ["批准", "拒绝"],
+          action: report.action,
+          ...(report.externalUrl ? { externalUrl: report.externalUrl } : {}),
+        });
+      else
+        app.openAttention(l, {
+          id: `report-attention:${report.id}`,
+          botId: w.ownerBotId,
+          threadId: w.threadId,
+          workId: w.id,
+          assignmentId: a.id,
+          kind: "external",
+          question: report.text,
+          options: ["已在对方那边确认"],
+          ...(report.externalUrl ? { externalUrl: report.externalUrl } : {}),
+        });
+    } else if (report.kind === "question" && report.externalUrl)
+      app.openAttention(l, {
+        id: `report-attention:${report.id}`,
+        botId: w.ownerBotId,
+        threadId: w.threadId,
+        workId: w.id,
+        assignmentId: a.id,
+        kind: "external",
+        question: report.text,
+        options: ["已在对方那边确认"],
+        externalUrl: report.externalUrl,
+      });
+    else if (report.kind !== "progress" && report.kind !== "artifact") {
+      if (report.kind === "ready" || report.kind === "failed")
+        for (const attention of l.data.attentions.filter(
+          (q) =>
+            q.assignmentId === a.id &&
+            q.kind === "external" &&
+            q.state === "open",
+        )) {
+          attention.state = "resolved";
+          attention.value = "对方已结束等待";
+        }
+      if (report.kind === "ready") w.phase = "review";
+      if (report.kind === "question" || report.kind === "blocked")
+        w.phase = "waiting";
+      if (report.kind === "failed") {
+        a.state = "ended";
+        a.outcome = "failed";
+        w.phase = "failed";
+        w.state = "ended";
+        w.outcome = "failed";
+      }
+      queueInput(l, {
+        id: `report:${report.id}`,
+        threadId: w.threadId,
+        text: app.board ? "" : reportInputText(w.id, report),
+        ...(app.board ? { reportText: { reportId: report.id, workId: w.id } } : {}),
+        messageIds: [],
+        due: Date.now(),
+      });
+    }
+    touchWork(l, w.id);
+    if (w.state === "ended") app.settleWorkTriggeredRoutines(l, w);
+    if (report.kind === "permission" || report.remoteRequest || (report.kind === "question" && report.externalUrl))
+      await app.archiveOverflowForThread(tx, l, w.threadId);
+    return a.cursor;
+  };
+  const simple = incoming.kind === "progress" && !incoming.remoteRequest && !incoming.botApproved &&
+    !incoming.evidence?.length && !incoming.invalidatedPermissionIds?.length && !incoming.resolvedRequests?.length;
+  const board = app.board;
+  const cursor = board ? await app.root.commit(tx => simple ? board.progress(tx, incoming, feed, sourceKey) : board.edit(tx, false, apply, incoming), ctx) : await app.updateLedger(apply);
+  if (board) {
+    if (simple) board.invalidateCache();
+    else board.commitCache();
+  }
+  if (incoming.kind === "failed") void app.cleanTmpIfIdle().catch(() => {});
+  return cursor;
+}
+
+export async function addArtifact(
+  app: DeepBotApp,
+  assignmentId: string,
+  input: { path?: string; url?: string; text?: string },
+  key: string,
+) {
+  const l = await app.ledgerSnapshot();
+  const a = l.data.assignments.find((a) => a.id === assignmentId);
+  if (!a) throw new Error("派工不存在");
+  const work = l.data.works.find(w => w.id === a.workId);
+  if (!work || work.state !== "open" || work.assignmentId !== a.id || a.state === "ended") throw new Error("派工已结束");
+  const ev: NonNullable<Report["evidence"]>[number] = {};
+  if (input.path) {
+    Object.assign(ev, await hashArtifactFile(artifactContext(app, l, work, a.brief.cwd), input.path));
+  }
+  if (input.url) {
+    allowedUrl(input.url);
+    ev.url = input.url;
+  }
+  if (input.text?.trim()) ev.text = input.text;
+  if (!Object.keys(ev).length) throw new Error("需要文件、链接或文字产物");
+  await acceptReport(app, {
+    id: `artifact-report:${key}`,
+    assignmentId,
+    kind: "artifact",
+    text: "已登记产物",
+    evidence: [ev],
+    createdAt: Date.now(),
+  });
+  return ev;
+}
+
+export async function executionLog(app: DeepBotApp, workId: string, before?: number) {
+  const l = await app.ledgerSnapshot();
+  const seenConversations = new Set<string>();
+  const assignments = [...l.data.assignments]
+    .reverse()
+    .filter((a) => {
+      const cid = a.sessionRef?.conversationId;
+      if (a.workId !== workId || a.assignee !== "self" || !cid || seenConversations.has(cid))
+        return false;
+      seenConversations.add(cid);
+      return true;
+    });
+  const logs: {
+    assignmentId: string;
+    entryId: number;
+    tool: string;
+    kind: string;
+    details: unknown;
+  }[] = [];
+  for (const a of assignments) {
+    if (a.sessionRef?.conversationId?.startsWith("agy:")) {
+      logs.push(...app.agyRuntime.workerExecutionLog(a.id, before));
+      continue;
+    }
+    const c = await app.harness.conversation(
+      Number(a.sessionRef!.conversationId) as ConversationId,
+      ctx,
+    );
+    if (!c) continue;
+    const page = await c.entries(
+      {
+        order: "descending",
+        ...(before ? { maxEntryId: (before - 1) as EntryId } : {}),
+      },
+      40,
+      undefined,
+      ctx,
+    );
+    for (const entry of page.items) {
+      const m = entry.model?.[0];
+      if (m?.role === "toolResult")
+        logs.push({
+          assignmentId: a.id,
+          entryId: Number(entry.id),
+          tool: m.toolName,
+          kind: "result",
+          details: {
+            text: textOf(m.content).slice(0, 8000),
+            isError: m.isError,
+            timestamp: m.timestamp,
+          },
+        });
+      if (m?.role === "assistant")
+        for (const call of m.content)
+          if (call.type === "toolCall")
+            logs.push({
+              assignmentId: a.id,
+              entryId: Number(entry.id),
+              tool: call.name,
+              kind: "call",
+              details: JSON.stringify(call.arguments).slice(0, 8000),
+            });
+    }
+  }
+  logs.sort((a, b) => b.entryId - a.entryId);
+  const items = logs.slice(0, 12);
+  return {
+    items: items.reverse(),
+    before: items.length ? Math.min(...items.map((i) => i.entryId)) : null,
+  };
+}
+
+export async function reviewWork(
+  app: DeepBotApp,
+  workId: string,
+  accepted: boolean,
+  checks: string[],
+  text: string,
+  key: string,
+) {
+  const l = await app.ledgerSnapshot();
+  const previous = l.requests[`review:${key}`];
+  if (previous) return accepted || previous === "delivered" ||
+    l.data.messages.some(m => m.requestId === `review-failed:${key}`);
+  const w = l.data.works.find((w) => w.id === workId);
+  if (!w || w.state !== "open" || w.phase !== "review")
+    throw new Error("事项尚未提交验收");
+  const verifiedHashes = new Map<string, string>();
+  if (accepted) {
+    if (checks.length < w.criteria.length || checks.some((x) => !x.trim()))
+      throw new Error("必须逐条给出验收证据");
+    if (!text.trim())
+      throw new Error("验收通过时必须写给用户的交付答复 reply");
+    if (
+      l.data.works.some(
+        (c) => c.parentWorkId === w.id && c.outcome !== "done",
+      )
+    )
+      throw new Error("子事项尚未完成验收");
+    const ready = app.board && w.assignmentId ? await app.root.commit(async tx => {
+      const report = await app.board!.ready(tx, w.assignmentId!);
+      return report && copy(report);
+    }, ctx) : l.reports
+      .filter((r) => r.assignmentId === w.assignmentId && r.kind === "ready")
+      .at(-1);
+    if (!ready?.text.trim()) throw new Error("派活对象没有提交结果");
+    for (const artifact of new Map(
+      l.data.artifacts
+        .filter((a) => a.workId === w.id && a.path)
+        .map((a) => [a.path, a]),
+    ).values()) {
+      if (!artifact.path) continue;
+      const { hash } = await hashArtifactFile(artifactContext(app, l, w), artifact.path);
+      if (artifact.hash && hash !== artifact.hash)
+        throw new Error(`产物已变更，需要重新提交：${artifact.path}`);
+      verifiedHashes.set(artifact.id, hash);
+    }
+  }
+  const expectedAssignment = w.assignmentId,
+    expectedRevision = w.revision;
+  const deliveryText = accepted ? text.trim() : `${w.title} 在两次返工后仍未通过验收：${text}`;
+  const deliveryHostedImages = await app.prepareOutboundHostedImages({
+    botId: w.ownerBotId,
+    text: deliveryText,
+    workId: w.id,
+  });
+  const delivered = await app.mutateState((l) => {
+    const w = l.data.works.find((w) => w.id === workId)!;
+    if (
+      w.state !== "open" ||
+      w.phase !== "review" ||
+      w.assignmentId !== expectedAssignment ||
+      w.revision !== expectedRevision
+    )
+      throw new Error("事项状态已变化，请重新验收");
+    const a = l.data.assignments.find((a) => a.id === w.assignmentId)!;
+    if (accepted) {
+      for (const artifact of l.data.artifacts) {
+        const hash = verifiedHashes.get(artifact.id);
+        if (hash) artifact.hash = hash;
+      }
+      a.state = "ended";
+      a.outcome = "completed";
+      w.state = "ended";
+      w.outcome = "done";
+      w.phase = "done";
+      w.progress = checks.join("；");
+      addMessage(l, {
+        threadId: w.threadId,
+        author: { kind: "bot", id: w.ownerBotId },
+        kind: "result",
+        text: text.trim(),
+        workId: w.id,
+        workTitle: w.title,
+        requestId: `delivery:${key}`,
+        ...(deliveryHostedImages ? { hostedImages: deliveryHostedImages } : {}),
+      });
+    } else {
+      w.reviewAttempts++;
+      if (w.reviewAttempts > 2) {
+        a.state = "ended";
+        a.outcome = "failed";
+        w.state = "ended";
+        w.outcome = "failed";
+        w.phase = "failed";
+        w.progress = `验收未通过：${text}`;
+        addMessage(l, {
+          threadId: w.threadId,
+          author: { kind: "bot", id: w.ownerBotId },
+          kind: "notice",
+          text: `${w.title} 在两次返工后仍未通过验收：${text}`,
+          workId: w.id,
+          requestId: `review-failed:${key}`,
+          ...(deliveryHostedImages ? { hostedImages: deliveryHostedImages } : {}),
+        });
+      } else {
+        w.phase = "running";
+        w.progress = `返工 ${w.reviewAttempts}/2：${text}`;
+        l.effects.push({
+          id: `review:${key}`,
+          kind: "send",
+          assignmentId: a.id,
+          text: `负责人验收未通过：${text}。按标准修复并重新提交真实证据。`,
+        });
+      }
+    }
+    const delivered = accepted || w.outcome === "failed";
+    if (delivered) clearThreadActivity(l, w.threadId);
+    l.requests[`review:${key}`] = delivered ? "delivered" : "done";
+    touchWork(l, w.id);
+    if (w.state === "ended") app.settleWorkTriggeredRoutines(l, w);
+    return delivered;
+  });
+  void app.cleanTmpIfIdle().catch(() => {});
+  return delivered;
+}
