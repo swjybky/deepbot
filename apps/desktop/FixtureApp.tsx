@@ -218,6 +218,44 @@ if (host.params.singleModel) snapshot = { ...snapshot, modelConfigs: snapshot.mo
 if (typeof host.params.modelInUse === "boolean" && host.params.modelInUse) snapshot = { ...snapshot, assignments: snapshot.assignments.map(a => ({ ...a, brief: { ...a.brief, modelConfigId: "second" } })) };
 if (Array.isArray(host.params.skills)) snapshot = { ...snapshot, skills: host.params.skills as SkillEntry[] };
 if (typeof host.params.skillsFolder === "string") snapshot = { ...snapshot, skillsFolder: host.params.skillsFolder };
+if (typeof host.params.unavailableAgentModel === "string") {
+ const badModel = host.params.unavailableAgentModel;
+ snapshot = {
+  ...snapshot,
+  bots: snapshot.bots.map((b) =>
+   b.id === "xiaocai" ? { ...b, agentConfig: { agentId: "antigravity", model: badModel } } : b,
+  ),
+  localAgents: (snapshot.localAgents ?? []).map((a) =>
+   a.id === "antigravity"
+    ? {
+       ...a,
+       modelsUpdatedAt: Date.now(),
+       unavailableModels: host.params.markUnavailableInBreaker ? [badModel] : [],
+       ...(host.params.degradedAgentCatalog
+        ? { catalogDegraded: true, reason: "本次刷新未获取到具体模型，暂时沿用上次可用列表" }
+        : {}),
+      }
+    : a,
+  ),
+ };
+} else if (host.params.degradedAgentCatalog) {
+ snapshot = {
+  ...snapshot,
+  bots: snapshot.bots.map((b) =>
+   b.id === "xiaocai" ? { ...b, agentConfig: { agentId: "antigravity", model: "gemini-4-neon-high" } } : b,
+  ),
+  localAgents: (snapshot.localAgents ?? []).map((a) =>
+   a.id === "antigravity"
+    ? {
+       ...a,
+       modelsUpdatedAt: Date.now(),
+       catalogDegraded: true,
+       reason: "本次刷新未获取到具体模型，暂时沿用上次可用列表",
+      }
+    : a,
+  ),
+ };
+}
 if (isRecord(host.params.botSkillIds)) {
  const map = host.params.botSkillIds;
  snapshot = {
@@ -521,6 +559,20 @@ setAgentTransport({
   }
   if (command.type === "agent.refresh" || command.type === "agent.test") {
    const agentId = command.agentId ?? "antigravity";
+   if (command.type === "agent.refresh" && host.params.restoreAgentOnRefresh) {
+    const restoredModel = typeof host.params.unavailableAgentModel === "string" ? host.params.unavailableAgentModel : undefined;
+    snapshot = {
+     ...snapshot,
+     localAgents: (snapshot.localAgents ?? []).map((a) => {
+      if (a.id !== agentId) return a;
+      const models = restoredModel && !a.models.includes(restoredModel) ? [...a.models, restoredModel] : [...a.models];
+      const next = { ...a, models, modelsUpdatedAt: Date.now(), catalogDegraded: false };
+      delete next.reason;
+      delete next.unavailableModels;
+      return next;
+     }),
+    };
+   }
    const target = (snapshot.localAgents ?? []).find((a) => a.id === agentId);
    push({ type: "snapshot", snapshot });
    push({
@@ -528,7 +580,7 @@ setAgentTransport({
     requestId: command.requestId,
     agentId,
     ok: true,
-    message: command.type === "agent.test" ? "已连接到本机反重力（default）" : "已加载反重力 6 个模型",
+    message: command.type === "agent.test" ? "已连接到本机反重力（default）" : `已加载反重力 ${(target?.models.filter((m) => m !== "default").length ?? 0)} 个模型`,
     ...(target?.models ? { models: target.models } : {}),
    });
    push({ type: "ack", requestId: command.requestId });
@@ -603,12 +655,14 @@ setAgentTransport({
   }
   if (command.type === "bot.upsert") {
    const old = snapshot.bots.find((b) => b.id === command.bot.id);
-   const { agentConfig: rawAgentConfig, thinkingLevel: rawThinkingLevel, ...restBot } = command.bot;
+   const { agentConfig: rawAgentConfig, thinkingLevel: rawThinkingLevel, approvalPolicy: rawApprovalPolicy, ...restBot } = command.bot;
    const next: Snapshot["bots"][number] = { ...bot, pinned: false, createdAt: Date.now(), ...old, ...restBot, threadId: `dm:${command.bot.id}` };
    if (rawAgentConfig === null) delete next.agentConfig;
    else if (rawAgentConfig !== undefined) next.agentConfig = rawAgentConfig;
    if (rawThinkingLevel === null) delete next.thinkingLevel;
    else if (rawThinkingLevel !== undefined) next.thinkingLevel = rawThinkingLevel;
+   if (rawApprovalPolicy === null) delete next.approvalPolicy;
+   else if (rawApprovalPolicy !== undefined) next.approvalPolicy = rawApprovalPolicy;
    try {
     applyBotSupervisor(next, command.bot, snapshot.bots);
    } catch (error) {

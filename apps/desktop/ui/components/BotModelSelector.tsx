@@ -1,5 +1,6 @@
-import { effect, untracked } from "nsh";
+import { effect, Text, untracked, View } from "nsh";
 import type { BotAgentConfig, ExecutorSettings, LocalAgentId, LocalAgentStatus, ModelConfig, ReadonlyDeep } from "../../../../packages/agent/src/protocol";
+import { Button } from "./Button";
 import { FormField } from "./FormField";
 import { Group, ListRow } from "./List";
 import { SelectField, type SelectOption } from "./SelectField";
@@ -99,6 +100,27 @@ function preferredLevel(levels: readonly AgentThinkingLevel[], current?: AgentTh
   return levels[0];
 }
 
+export function isAgentModelUnavailable(
+  agent: ReadonlyDeep<LocalAgentStatus> | undefined,
+  modelId: string | undefined,
+): boolean {
+  const trimmed = modelId?.trim() ?? "";
+  if (!trimmed || trimmed === "default" || !agent) return false;
+  if (agent.unavailableModels?.includes(trimmed)) return true;
+  const hasConcreteCatalog = agent.models.some((id) => id !== "default");
+  if (hasConcreteCatalog && !agent.models.includes(trimmed)) return true;
+  return false;
+}
+
+function isFamilyFullyUnavailable(
+  agent: ReadonlyDeep<LocalAgentStatus> | undefined,
+  family: AgentModelFamily,
+): boolean {
+  if (!agent || family.id === "default") return false;
+  if (family.levels.length === 0) return isAgentModelUnavailable(agent, family.id);
+  return family.levels.every((lvl) => isAgentModelUnavailable(agent, `${family.id}-${lvl}`));
+}
+
 export interface BotModelSelectionPatch {
   modelConfigId?: string;
   agentConfig?: BotAgentConfig | null;
@@ -122,7 +144,9 @@ export function BotModelSelector(props: {
   thinkingLevel?: ThinkingLevel | undefined;
   showDefaultModelTag?: boolean;
   modelAccessibilityLabel?: string;
+  refreshing?: boolean;
   onAutoRefresh?: (agentId: LocalAgentId) => void;
+  onManualRefresh?: (agentId: LocalAgentId) => void;
   onChange: (patch: BotModelSelectionPatch) => void;
 }) {
   const supportedAgents = () => props.localAgents.filter((a) => a.supported);
@@ -163,10 +187,31 @@ export function BotModelSelector(props: {
   const parsedCurrentAgentModel = () => parseAgentModelId(props.agentConfig?.model ?? "default");
   const currentAgentFamily = () =>
     agentFamilies().find((f) => f.id === parsedCurrentAgentModel().familyId) ?? agentFamilies()[0];
+  const currentModelUnavailable = () =>
+    Boolean(activeAgentId()) && isAgentModelUnavailable(activeAgent(), props.agentConfig?.model);
+  const catalogDegraded = () => Boolean(activeAgentId() && activeAgent()?.catalogDegraded);
+  const canRefreshCatalog = () => Boolean(activeAgentId() && (props.onManualRefresh || props.onAutoRefresh));
+
+  const triggerManualRefresh = () => {
+    const id = activeAgentId();
+    if (!id) return;
+    if (props.onManualRefresh) props.onManualRefresh(id);
+    else props.onAutoRefresh?.(id);
+  };
 
   const modelOptions = (): SelectOption[] => {
     if (activeAgentId()) {
-      return agentFamilies().map((f) => ({ value: f.id, title: f.title }));
+      const agent = activeAgent();
+      const selectedFamilyId = parsedCurrentAgentModel().familyId;
+      const currentBad = currentModelUnavailable();
+      return agentFamilies().map((f) => {
+        const unavailable =
+          (currentBad && f.id === selectedFamilyId) || isFamilyFullyUnavailable(agent, f);
+        return {
+          value: f.id,
+          title: unavailable ? `${f.title}（当前不可用）` : f.title,
+        };
+      });
     }
     return props.modelConfigs.map((c) => ({
       value: c.id,
@@ -178,8 +223,16 @@ export function BotModelSelector(props: {
 
   const thinkingOptions = (): SelectOption[] => {
     if (activeAgentId()) {
+      const agent = activeAgent();
+      const familyId = currentAgentFamily()?.id ?? "default";
       const levels = currentAgentFamily()?.levels ?? [];
-      return levels.map((lvl) => ({ value: lvl, title: THINKING_TITLE[lvl] }));
+      return levels.map((lvl) => {
+        const unavailable = familyId !== "default" && isAgentModelUnavailable(agent, `${familyId}-${lvl}`);
+        return {
+          value: lvl,
+          title: unavailable ? `${THINKING_TITLE[lvl]}（当前不可用）` : THINKING_TITLE[lvl],
+        };
+      });
     }
     return CUSTOM_THINKING_OPTIONS;
   };
@@ -238,6 +291,36 @@ export function BotModelSelector(props: {
     props.onChange({ agentConfig: { agentId, model: `${familyId}-${next}` } });
   };
 
+  const renderRefreshButton = () => (
+    <If when={canRefreshCatalog() && (currentModelUnavailable() || catalogDegraded())}>
+      <Button
+        size="sm"
+        variant="ghost"
+        label={props.refreshing ? "刷新中" : "刷新模型"}
+        disabled={props.refreshing}
+        onPress={triggerManualRefresh}
+        testID={`${props.testIdPrefix}-model-refresh`}
+      />
+    </If>
+  );
+
+  const renderStatusText = () => (
+    <If when={currentModelUnavailable() || catalogDegraded()}>
+      <If
+        when={currentModelUnavailable()}
+        else={
+          <Text class="text-caption text-muted-foreground" testID={`${props.testIdPrefix}-catalog-degraded`}>
+            {activeAgent()?.reason ?? "模型列表刷新异常，暂时沿用上次可用列表"}
+          </Text>
+        }
+      >
+        <Text class="text-caption text-destructive" testID={`${props.testIdPrefix}-model-warning`}>
+          当前模型不可用或已下线，请刷新或切换其他模型
+        </Text>
+      </If>
+    </If>
+  );
+
   if (props.layout === "group") {
     return (
       <Group>
@@ -265,6 +348,17 @@ export function BotModelSelector(props: {
             />
           }
         />
+        <If when={currentModelUnavailable() || catalogDegraded()}>
+          <View
+            class="w-full min-w-0 gap-1 px-[18px] pb-2 pt-0.5"
+            testID={currentModelUnavailable() ? `${props.testIdPrefix}-model-warning-row` : `${props.testIdPrefix}-catalog-degraded-row`}
+          >
+            {renderStatusText()}
+            <If when={canRefreshCatalog()}>
+              <View class="flex-row justify-end">{renderRefreshButton()}</View>
+            </If>
+          </View>
+        </If>
         <If when={showThinking()}>
           <ListRow
             title="思考等级"
@@ -295,7 +389,13 @@ export function BotModelSelector(props: {
           testID={`${props.testIdPrefix}-engine`}
         />
       </FormField>
-      <FormField label={activeAgentId() ? `${activeAgent()?.name ?? "智能体"}模型` : "自定义模型"}>
+      <View class="w-full min-w-0 gap-1.5">
+        <View class="flex-row items-center justify-between gap-2">
+          <Text class="text-caption text-muted-foreground">
+            {activeAgentId() ? `${activeAgent()?.name ?? "智能体"}模型` : "自定义模型"}
+          </Text>
+          {renderRefreshButton()}
+        </View>
         <SelectField
           form
           accessibilityLabel={props.modelAccessibilityLabel ?? "Bot 模型配置"}
@@ -304,7 +404,8 @@ export function BotModelSelector(props: {
           onChange={onModelChange}
           testID={`${props.testIdPrefix}-model`}
         />
-      </FormField>
+        {renderStatusText()}
+      </View>
       <If when={showThinking()}>
         <FormField label="思考等级">
           <SelectField

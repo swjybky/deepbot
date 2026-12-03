@@ -7,6 +7,7 @@ import { sendCommand, startAgent, subscribeAgent, openArtifactFile, openMessageF
 import { reconcileHistorySnapshot } from "./history";
 import { clearPendingThreadSends, failPendingSend, failSendingOnDisconnect, reconcilePendingSends } from "./pending-sends";
 import { clearThreadImages } from "./chat-images";
+import { recordLocalAgentRefreshResult, syncLocalAgentsFromSnapshot } from "./local-agents";
 export { viewFile, openMessageFile, readPeerPanel, readArtifactPreview, readMessageHistory, readMessageImage, requestId, forgetCommand } from "../services/agent";
 export { requestShare, ShareRequestError } from "../services/agent";
 export type { RemoteAnswers, T3RuntimeMode } from "../../../../packages/agent/src/protocol";
@@ -93,6 +94,7 @@ function receiveAgentEvent(event: AgentMessage) {
       : { status: "failed", message: event.message });
   }
   if (event.type === "local-agent.result") {
+    recordLocalAgentRefreshResult(event.agentId, event.ok);
     notify(event.ok ? "success" : "error", event.message, event.requestId);
     finishRequest(event.requestId, event.ok
       ? { status: "succeeded", result: { ok: event.ok, message: event.message, ...(event.models ? { models: event.models } : {}) } }
@@ -144,6 +146,7 @@ function receiveAgentEvent(event: AgentMessage) {
       if (error && error !== previous.errors[threadId]) notify("error", error, `thread-error:${threadId}`);
     }
     snapshot.set(event.snapshot);
+    syncLocalAgentsFromSnapshot(event.snapshot.localAgents);
     reconcileHistorySnapshot(previous, event.snapshot, reconnectedOnNextSnapshot);
     reconcilePendingSends(event.snapshot.messages);
     reconnectedOnNextSnapshot = false;

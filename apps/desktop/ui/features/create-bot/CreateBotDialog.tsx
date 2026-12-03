@@ -4,7 +4,7 @@ import { avatarHover, BotAvatar, BotModelSelector, Button, Modal, ModalBody, Mod
 import { runtime } from "../../state/runtime";
 import { createBot } from "../../state/bots";
 import { dismissFeedback } from "../../state/feedback";
-import { ensureLocalAgentModelsLoaded } from "../../state/local-agents";
+import { ensureLocalAgentModelsLoaded, localAgentRefreshing, refreshLocalAgentModels } from "../../state/local-agents";
 import { closeModal, modal, openBot } from "../../state/ui";
 import { avatarShapes, botColors, type AvatarShapeId } from "../../theme/avatar";
 import { ImportBot } from "./ImportBot";
@@ -125,7 +125,9 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
           thinkingLevel={thinkingLevel()}
           showDefaultModelTag
           modelAccessibilityLabel="新 Bot 模型配置"
+          refreshing={localAgentRefreshing(agentConfig()?.agentId)}
           onAutoRefresh={ensureLocalAgentModelsLoaded}
+          onManualRefresh={refreshLocalAgentModels}
           onChange={(patch) => {
             if (patch.modelConfigId !== undefined) modelConfigId.set(patch.modelConfigId);
             if (patch.agentConfig === null) agentConfig.set(undefined);

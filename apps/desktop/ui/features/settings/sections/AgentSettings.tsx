@@ -13,6 +13,9 @@ function agentStatusBadge(agent?: LocalAgentStatus): { online: boolean; label: s
 function modelCatalogSummary(agent: LocalAgentStatus): string {
   if (!agent.installed) return "安装后自动加载";
   const concrete = agent.models.filter((id) => id !== "default").length;
+  if (agent.catalogDegraded) {
+    return concrete > 0 ? `已加载 ${concrete} 个模型（沿用缓存）` : "模型列表刷新异常";
+  }
   return concrete > 0 ? `已加载 ${concrete} 个模型` : "跟随本机默认";
 }
 
@@ -49,6 +52,9 @@ export function AgentSettings() {
         ...(item.supported
           ? [
               { label: "模型列表", value: modelCatalogSummary(item), testID: `local-agent-models-${item.id}` },
+              ...(item.unavailableModels?.length
+                ? [{ label: "当前不可用", value: item.unavailableModels.join("、"), testID: `local-agent-unavailable-${item.id}` }]
+                : []),
               { label: "支持能力", value: "原生支持文件、图片与工具" },
             ]
           : [{ label: "接入进度", value: "下一阶段支持" }]),

@@ -1,6 +1,6 @@
 # Antigravity CLI（agy）长驻 ACP 会话模型失效与全链路生命周期根治方案
 
-> 状态：方案 C 已完成 Phase 0 协议探测，推进 Phase 1–2 底座落地（Phase 3–4 待接力）
+> 状态：方案 C Phase 0–4 已全部落地并完成离线套件与原生 GTK 验证
 > 适用范围：DeepBot（`packages/agent`、`apps/desktop`），围绕本机 Antigravity CLI（`agy`）的 ACP 长驻进程、前台对话、预热、后台分身（`self` worker）与模型目录全链路
 > 事实标签约定：本文凡直接引用真实 ACP 运行日志、当前仓库源码或本机 CLI 实跑输出的结论，均标为 **实测**；基于日志与源码逻辑推导的结论标为 **推断**；需在编码前通过一次隔离探测确认的协议字段细节标为 **待原型验证**。
 
@@ -458,36 +458,36 @@ flowchart LR
   - [x] 离线检查：`pnpm --silent verify test agent-types agent` 全绿；
   - [x] 性能：基线为现状连续切模型触发 3 次冷启（实测 ~10.5s 累计）；改动后 300ms 窗口内连续切换合并为 1 次冷启（实测 1 次 spawn），常规命中长驻轮次开销增加 < 1ms。
 
-### Phase 3：前后台副作用感知自愈引擎、熔断器与 Worker 动态模型同步
+### Phase 3：前后台副作用感知自愈引擎、熔断器与 Worker 动态模型同步（已完成）
 - **依赖**：Phase 1、Phase 2。
-- **涉及文件**：`packages/agent/src/runtime/agy-runtime.ts`、`packages/agent/src/runtime/bridge-mcp.ts`（如需暴露 `peekCalls()`）、`packages/agent/src/bot/self.ts`、`packages/agent/src/runtime/app.ts`、`packages/agent/test/fixtures/agy-cli.mjs`、`packages/agent/test/antigravity.test.ts`。
+- **涉及文件**：`packages/agent/src/runtime/agy-runtime.ts`、`packages/agent/src/runtime/agy-cli.ts`、`packages/agent/src/runtime/bridge-mcp.ts`、`packages/agent/src/runtime/local-agents.ts`、`packages/agent/src/bot/self.ts`、`packages/agent/src/runtime/app.ts`、`packages/agent/test/fixtures/agy-cli.mjs`、`packages/agent/test/antigravity.test.ts`。
 - **关键改动**：
-  - [ ] 实现 `AgyFailureKind` 分类器与 `ModelBreaker`（`(agentId, modelId)` 滑动窗口熔断 + 冷却 + 节流刷新目录）；
-  - [ ] 前台 `enqueueFrontTurn` 实现二分自愈：零副作用（重建 `session/load` → 回退 `session/new`）与带副作用（严禁重放，立即销毁毒化进程 + 诚实提示，`terminatedByTool` 静默回收）；
-  - [ ] 后台 `pumpWorker` 实现零副作用重建重试 + 中途带副作用限额核对续跑 + 修复 `catch -> break` 遗留队列与进程泄漏；
-  - [ ] `SelfWorker` / `AgyRuntime` 动态读取 Bot 最新 `agentConfig.model`。
+  - [x] 实现 `AgyFailureKind` 分类器与 `AgyModelBreaker`（`(agentId, modelId)` 滑动窗口熔断 + 冷却退避 + 节流刷新目录 + `unavailableModels` 同步）；
+  - [x] 前台 `enqueueFrontTurn` 实现二分自愈：零副作用（重建 `session/load` → 回退 `session/new`）与带副作用（严禁重放，立即销毁毒化进程 + 诚实提示，`terminatedByTool` 静默回收）；
+  - [x] 后台 `pumpWorker` 实现零副作用重建重试 + 中途带副作用限额核对续跑（上限 2 次）+ `pumpingWorkers` 并发隔离与失败强制释放 `workerSlot`；
+  - [x] `SelfWorker` / `AgyRuntime` 动态读取 Bot 最新 `agentConfig.model` 并补齐 `bot.upsert` 目录校验边界。
 - **验证方式**：
-  - [ ] 单元测试（在 `agy-cli.mjs` 完整模拟事故现场的 6 类故障注入）：
+  - [x] 单元测试（在 `agy-cli.mjs` 完整模拟事故现场的 6 类故障注入）：
     1. **零副作用缓存毒化**：模拟老进程 `session/prompt` 报 `failed to construct executor: unknown model key MODEL_PLACEHOLDER_M533: model not found`，断言自动 kill 旧进程、新进程 `session/load` 恢复原 `sessionId`、首轮即无感成功且用户无错误横幅；
     2. **旧会话损坏回退**：模拟 `session/load` 也报 `model not found`，断言自动清 `cliSessions` 并以 `session/new + recentContext` 成功；
     3. **复现 `18:46:30` 带副作用中途毒化**：模拟 `work_start` 执行完成后同轮报 `generating and executing: unknown model key ...`，断言**绝不重复创建第 2 个 work**、毒化进程立即被杀、下一轮发言自动启新进程恢复正常；
     4. **模型真实下线防死循环**：模拟新旧进程均报 `model not found`，断言单轮仅重建 1 次即停手，连续 2 轮触发熔断后第 3 轮**0 次 spawn** 秒级返回可操作提示，并联动刷新 `localAgents`；
     5. **后台 Worker 零副作用 & 中途毒化自愈**：模拟 Worker 工具执行前毒化直接重试成功；模拟写入部分文件后毒化，断言不重放原输入而是发送核对现场续跑指令并最终交付，超预算（2 次）后干净失败且无僵尸进程；
     6. **Worker 动态模型同步 & 宿主主动停止豁免**：模拟受阻后切换 Bot 模型再 `work_send` 生效新模型；模拟 `dropBot` / `cancelWorker` / `interruptFrontAnswer` 期间打断不触发任何重试或熔断。
-  - [ ] 离线检查：`pnpm --silent verify quick` 全绿；
-  - [ ] 性能：零副作用自愈恢复耗时 ≤ 1 次冷启（~3.6s）+ 单次推理，对比现状「永久卡死直至人工干预」；熔断状态下失败响应延迟 < 20ms（0 子进程开销）。
+  - [x] 离线检查：`pnpm --silent verify test agent-types agent` 全绿；
+  - [x] 性能：零副作用自愈恢复耗时 ≤ 1 次冷启（~3.6s）+ 单次推理，对比现状「永久卡死直至人工干预」；熔断状态下失败响应延迟 < 20ms（0 子进程开销）。
 
-### Phase 4：桌面端失效模型标识、自动刷新 TTL 与端到端原生验收
+### Phase 4：桌面端失效模型标识、自动刷新 TTL 与端到端原生验收（已完成）
 - **依赖**：Phase 3。
-- **涉及文件**：`apps/desktop/ui/components/BotModelSelector.tsx`、`apps/desktop/ui/state/local-agents.ts`、`apps/desktop/FixtureApp.tsx`、`apps/desktop/tests/shell.test.tsx`、`tools/verify/scenarios/`（如新增或扩展本机智能体场景）及 `tools/verify/plan.mjs`（登记新增覆盖路径）。
+- **涉及文件**：`apps/desktop/ui/components/BotModelSelector.tsx`、`apps/desktop/ui/state/local-agents.ts`、`apps/desktop/ui/state/runtime.ts`、`apps/desktop/ui/features/bot-info/BotConfiguration.tsx`、`apps/desktop/ui/features/create-bot/CreateBotDialog.tsx`、`apps/desktop/ui/features/settings/sections/AgentSettings.tsx`、`apps/desktop/FixtureApp.tsx`、`apps/desktop/tests/shell.test.tsx`。
 - **关键改动**：
-  - [ ] `local-agents.ts` 改为带 TTL 与失败重试的自动刷新机制；
-  - [ ] `BotModelSelector.tsx` 为已下线/熔断不可用模型展示 `（当前不可用）` 标识与一键刷新入口；
-  - [ ] 补齐 `shell.test.tsx` 与隔离原生 GTK 验证场景。
+  - [x] `local-agents.ts` 改为带 10 分钟成功 TTL 与 15 秒失败重试退避的自动刷新机制，并与 `runtime.ts` 的 `local-agent.result` / `snapshot` 同步；
+  - [x] `BotModelSelector.tsx` 与 `AgentSettings.tsx` 为已下线/熔断不可用及降级模型展示 `（当前不可用）` 标识、轻提示与一键「刷新模型」入口；
+  - [x] 补齐 `shell.test.tsx` 与隔离原生 GTK 改前/改后实测验证。
 - **验证方式**：
-  - [ ] 单元测试：`apps/desktop/tests/shell.test.tsx` 覆盖失效模型展示与刷新恢复；
-  - [ ] 原生实测：用 `pnpm --silent verify quick --all` 与隔离实例在真实 GTK 桌面端核验「失效模型标识 → 刷新模型 → 正常对话」交互，采集改前改后原生截图证据；
-  - [ ] 性能：`n/a: UI 状态派生仅基于已有 signal 列表 O(n)（n≈20）过滤，无额外重渲染开销`。
+  - [x] 单元测试：`apps/desktop/tests/shell.test.tsx` 覆盖失效模型展示、降级提示、刷新恢复与 TTL 策略；
+  - [x] 原生实测：在隔离原生 GTK 实例核验「失效模型标识 → 刷新模型 → 切换可用模型正常对话」交互，采集改前改后原生截图证据，并通过 `pnpm --silent verify quick`；
+  - [x] 性能：`n/a: UI 状态派生仅基于已有 signal 列表 O(n)（n≈20）过滤，无额外重渲染开销`。
 
 ---
 

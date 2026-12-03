@@ -4,7 +4,7 @@ import type { BotAgentConfig, ExecutorSettings } from "../../../../../packages/a
 import { ActionRow, AutoField, BotAvatar, BotModelSelector, Button, IconButton, Group, ListRow, Modal, ModalHeader, Pressable, SectionLabel, Switch, TextField } from "../../components";
 import { botDutySummary, currentRuntimeBot, shapeOf } from "../../state/bots";
 import { notify } from "../../state/feedback";
-import { ensureLocalAgentModelsLoaded } from "../../state/local-agents";
+import { ensureLocalAgentModelsLoaded, localAgentRefreshing, refreshLocalAgentModels } from "../../state/local-agents";
 import { command, runtime, type RuntimeBot } from "../../state/runtime";
 import { botConfiguration, closeModal, modal, openBotConfiguration, openModal, openSupervisorMembers, settingsSection } from "../../state/ui";
 import { RuleConfiguration } from "./RuleConfiguration";
@@ -69,7 +69,9 @@ export function BotConfiguration() {
         agentConfig={bot().agentConfig}
         thinkingLevel={bot().thinkingLevel}
         modelAccessibilityLabel="Bot 模型配置"
+        refreshing={localAgentRefreshing(bot().agentConfig?.agentId)}
         onAutoRefresh={ensureLocalAgentModelsLoaded}
+        onManualRefresh={refreshLocalAgentModels}
         onChange={(patch) => update(patch)}
       />
       <AutoField identity={bot().id} label="事项并发上限" value={String(bot().maxConcurrent ?? DEFAULT_BOT_MAX_CONCURRENT)} allowEmpty validate={validateConcurrency} onCommit={(value) => update({ maxConcurrent: Number(value) })} testID="bot-config-max-concurrent" />

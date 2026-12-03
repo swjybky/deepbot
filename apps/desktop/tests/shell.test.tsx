@@ -1,4 +1,10 @@
 import { expect, open, test } from "nsh/test";
+import { isAgentModelUnavailable } from "../ui/components/BotModelSelector";
+import {
+  LOCAL_AGENT_REFRESH_FAILURE_RETRY_MS,
+  LOCAL_AGENT_REFRESH_SUCCESS_TTL_MS,
+  shouldAutoRefreshLocalAgent,
+} from "../ui/state/local-agents";
 const desktop = { width: 1280, height: 800, platform: "linux" } as const;
 const commands = (app: { storage(): Record<string, string> }): Record<string, unknown>[] => JSON.parse(app.storage().commands ?? "[]");
 
@@ -643,6 +649,105 @@ test("local agents live in dedicated 智能体 settings and Bot selector separat
  expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({
   bot: { id: "xiaocai", agentConfig: { agentId: "antigravity", model: "claude-opus-5-5-medium" } },
  });
+});
+
+test("unavailable local agent models show explicit warning and refresh action without overwriting selection", async () => {
+ const app = await open("../FixtureApp.tsx", {
+  ...desktop,
+  host: {
+   params: {
+    unavailableAgentModel: "retired-model-x-high",
+    markUnavailableInBreaker: true,
+    restoreAgentOnRefresh: true,
+   },
+  },
+ });
+ await app.waitFor("id:bot-pill");
+ await app.press("id:bot-pill");
+ await app.waitFor("id:bot-info");
+ await app.press("text:配置");
+ await app.waitFor("id:bot-config-model-warning");
+
+ // Explicitly labels unavailable model without mutating the Bot's stored selection
+ expect(app.shows("text:Retired Model X（当前不可用）")).toBe(true);
+ expect(app.shows("id:bot-config-model-refresh")).toBe(true);
+ expect(commands(app).some((c) => c.type === "bot.upsert")).toBe(false);
+
+ // Settings -> 智能体 also surfaces unavailableModels summary
+ await app.press("id:sidebar-account");
+ await app.press("id:settings-agents");
+ await app.waitFor("id:local-agent-unavailable-antigravity");
+ expect(app.shows("text:retired-model-x-high")).toBe(true);
+ await app.press("label:关闭设置");
+
+ // Clicking inline 刷新模型 sends agent.refresh and clears warning once restored
+ await app.press("id:bot-config-model-refresh");
+ expect(commands(app).some((c) => c.type === "agent.refresh" && c.agentId === "antigravity")).toBe(true);
+ await app.waitFor("text:Retired Model X");
+ expect(app.shows("id:bot-config-model-warning")).toBe(false);
+
+ // Catalog degraded state shows degraded notice and cache-fallback summary
+ const degraded = await open("../FixtureApp.tsx", {
+  ...desktop,
+  host: { params: { degradedAgentCatalog: true } },
+ });
+ await degraded.waitFor("id:bot-pill");
+ await degraded.press("id:bot-pill");
+ await degraded.press("text:配置");
+ await degraded.waitFor("id:bot-config-catalog-degraded");
+ expect(degraded.shows("id:bot-config-model-warning")).toBe(false);
+ expect(degraded.shows("id:bot-config-model-refresh")).toBe(true);
+ await degraded.press("id:sidebar-account");
+ await degraded.press("id:settings-agents");
+ await degraded.waitFor("id:local-agent-antigravity");
+ expect(degraded.shows("text:已加载 6 个模型（沿用缓存）")).toBe(true);
+});
+
+test("local agent auto-refresh policy honors failure retry backoff, success TTL, degraded retry, and model availability checks", () => {
+ const now = 1_000_000;
+ const baseAgent = {
+  id: "antigravity" as const,
+  name: "反重力",
+  command: "agy",
+  description: "",
+  supported: true,
+  installed: true,
+  models: ["default", "gemini-4-neon-high"],
+  modelsUpdatedAt: now,
+ };
+
+ // Fresh concrete catalog within 10-minute TTL does not auto-refresh
+ expect(shouldAutoRefreshLocalAgent(baseAgent, { at: now, ok: true, pending: false }, now + 5_000)).toBe(false);
+ // Past 10-minute success TTL triggers silent refresh
+ expect(
+  shouldAutoRefreshLocalAgent(baseAgent, { at: now, ok: true, pending: false }, now + LOCAL_AGENT_REFRESH_SUCCESS_TTL_MS),
+ ).toBe(true);
+ // Failed refresh waits 15s backoff, then retries automatically
+ const emptyAgent = { ...baseAgent, models: ["default"] };
+ expect(
+  shouldAutoRefreshLocalAgent(emptyAgent, { at: now, ok: false, pending: false }, now + LOCAL_AGENT_REFRESH_FAILURE_RETRY_MS - 1),
+ ).toBe(false);
+ expect(
+  shouldAutoRefreshLocalAgent(emptyAgent, { at: now, ok: false, pending: false }, now + LOCAL_AGENT_REFRESH_FAILURE_RETRY_MS),
+ ).toBe(true);
+ // In-flight request is deduplicated
+ expect(shouldAutoRefreshLocalAgent(emptyAgent, { at: now, ok: false, pending: true }, now + 5_000)).toBe(false);
+ // Degraded catalog retries after failure backoff
+ expect(
+  shouldAutoRefreshLocalAgent(
+   { ...baseAgent, catalogDegraded: true },
+   { at: now, ok: false, pending: false },
+   now + LOCAL_AGENT_REFRESH_FAILURE_RETRY_MS,
+  ),
+ ).toBe(true);
+
+ // Availability checks: default is always available; missing or breaker-listed concrete models are unavailable
+ expect(isAgentModelUnavailable(baseAgent, "default")).toBe(false);
+ expect(isAgentModelUnavailable(baseAgent, "gemini-4-neon-high")).toBe(false);
+ expect(isAgentModelUnavailable(baseAgent, "retired-model-x-high")).toBe(true);
+ expect(isAgentModelUnavailable({ ...baseAgent, unavailableModels: ["gemini-4-neon-high"] }, "gemini-4-neon-high")).toBe(true);
+ expect(isAgentModelUnavailable(emptyAgent, "retired-model-x-high")).toBe(false);
+ expect(isAgentModelUnavailable({ ...emptyAgent, unavailableModels: ["retired-model-x-high"] }, "retired-model-x-high")).toBe(true);
 });
 
 test("model deletion explains default and Bot protections with switching instructions", async () => {
