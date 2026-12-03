@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import type { AgentMessage } from "../src/protocol.ts";
 import { executeWorkSend } from "../src/bot/tools.ts";
+import { classifyAgyFailureKind, listAgyModels, parseAdvertisedAgyModels } from "../src/runtime/agy-cli.ts";
+import { AgyAcpSession, AgyRpcError } from "../src/runtime/agy-runtime.ts";
 import { DeepBotApp } from "../src/runtime/app.ts";
 import { createConfiguredModelRuntime } from "../src/runtime/model-config.ts";
 
@@ -89,7 +91,28 @@ async function openAgyTestApp(options: {
     modelSettings: configured.modelSettings,
     readMockState: () => JSON.parse(readFileSync(stateFile, "utf8")) as {
       sessions: Record<string, { cwd: string; model: string; loads: number; prompts: number }>;
-      calls: { sessionId: string; cwd: string; model: string; agentsText: string; hasMcp: boolean; promptSnippet: string }[];
+      calls: {
+        sessionId: string;
+        cwd: string;
+        model: string;
+        agentsText: string;
+        hasMcp: boolean;
+        hasFrontContract?: boolean;
+        hasRecentContext?: boolean;
+        hasWorkerContract?: boolean;
+        promptSnippet: string;
+      }[];
+      spawns?: { mode: string; pid: number; at: number }[];
+      setModelCalls?: { sessionId: string; modelId: string; at: number }[];
+      mock?: Record<string, unknown>;
+    },
+    patchMockState: (patch: Record<string, unknown>) => {
+      const cur = existsSync(stateFile)
+        ? (JSON.parse(readFileSync(stateFile, "utf8")) as Record<string, unknown>)
+        : { sessions: {}, calls: [], spawns: [], setModelCalls: [] };
+      const prevMock = (cur.mock && typeof cur.mock === "object" ? cur.mock : {}) as Record<string, unknown>;
+      cur.mock = { ...prevMock, ...patch };
+      writeFileSync(stateFile, JSON.stringify(cur, null, 2), "utf8");
     },
     cleanup: async () => {
       await app.close();
@@ -550,5 +573,483 @@ test("antigravity foreground injects enabled skills, reads via Bridge MCP skill_
   } finally {
     await ctx.cleanup();
     await rm(srcRoot, { recursive: true, force: true });
+  }
+});
+
+test("Phase 1: last-known-good catalog protection, ANSI/spinner cleanup, and RPC error pass-through over stderr noise", async () => {
+  // 1. Unit check for Phase 0 empirical error classification & advertised model parsing
+  assert.equal(
+    classifyAgyFailureKind({ method: "session/set_model", code: -32602, message: "Unknown model ID: retired-x" }),
+    "model_not_found",
+  );
+  assert.equal(
+    classifyAgyFailureKind({ method: "session/prompt", message: "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M533: model not found" }),
+    "model_not_found",
+  );
+  assert.equal(
+    classifyAgyFailureKind({ method: "session/load", code: -32002, message: "Session not found: 0000" }),
+    "session_not_found",
+  );
+  assert.equal(
+    classifyAgyFailureKind({ method: "session/prompt", message: "aborted", closedByHost: true }),
+    "cancelled_by_host",
+  );
+  assert.deepEqual(
+    parseAdvertisedAgyModels({
+      models: {
+        currentModelId: "gemini-4-neon-high",
+        availableModels: [
+          { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+          { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+        ],
+      },
+      configOptions: [{ id: "model", options: [{ value: "gemini-4-neon" }] }],
+    }),
+    { models: ["gemini-4-neon-high", "gemini-4-neon-medium"], currentModel: "gemini-4-neon-high" },
+  );
+  assert.deepEqual(parseAdvertisedAgyModels({ sessionId: "plain" }), {});
+
+  const ctx = await openAgyTestApp({ assignAntigravity: false });
+  try {
+    // 2. ANSI + spinner output cleaned accurately by listAgyModels
+    ctx.patchMockState({ ansiModels: true });
+    const cleaned = await listAgyModels({
+      ...process.env,
+      DEEPBOT_AGY_COMMAND: fixtureCli,
+      DEEPBOT_AGY_MOCK_STATE: ctx.stateFile,
+    });
+    assert.deepEqual(cleaned, ["default", "gemini-4-neon-high", "gemini-4-neon-medium"]);
+    ctx.patchMockState({ ansiModels: false });
+
+    // 3. Initial refresh populates catalog and timestamps
+    await ctx.app.command({ type: "agent.refresh", requestId: "p1-refresh-ok", agentId: "antigravity" });
+    await eventually(
+      () => ctx.events.some(ev => ev.type === "local-agent.result" && ev.requestId === "p1-refresh-ok"),
+      "initial refresh completes",
+    );
+    const agyAfterOk = ctx.app.localAgents.statuses().find(a => a.id === "antigravity")!;
+    assert.deepEqual(agyAfterOk.models, [
+      "default",
+      "gemini-4-carbon-high",
+      "claude-sonnet-5-5-high",
+      "claude-opus-5-5-high",
+    ]);
+    assert.equal(agyAfterOk.catalogDegraded, false);
+    assert.ok(typeof agyAfterOk.modelsUpdatedAt === "number" && agyAfterOk.modelsUpdatedAt > 0);
+
+    // 4. Transient empty catalog refresh must NOT overwrite last-known-good models
+    ctx.patchMockState({ emptyModelsOnce: true });
+    await ctx.app.command({ type: "agent.refresh", requestId: "p1-refresh-empty", agentId: "antigravity" });
+    await eventually(
+      () => ctx.events.some(ev => ev.type === "local-agent.result" && ev.requestId === "p1-refresh-empty"),
+      "degraded refresh emits result",
+    );
+    const emptyEv = ctx.events.find(ev => ev.type === "local-agent.result" && ev.requestId === "p1-refresh-empty");
+    assert.ok(emptyEv && emptyEv.type === "local-agent.result" && !emptyEv.ok);
+    assert.match(emptyEv.message, /暂时沿用上次可用列表/);
+    const agyDegraded = ctx.app.localAgents.statuses().find(a => a.id === "antigravity")!;
+    assert.deepEqual(agyDegraded.models, agyAfterOk.models, "last-known-good catalog preserved");
+    assert.equal(agyDegraded.catalogDegraded, true);
+
+    // 5. Subsequent healthy refresh clears catalogDegraded
+    await ctx.app.command({ type: "agent.refresh", requestId: "p1-refresh-recover", agentId: "antigravity" });
+    await eventually(
+      () => ctx.events.some(ev => ev.type === "local-agent.result" && ev.requestId === "p1-refresh-recover"),
+      "recovery refresh completes",
+    );
+    const agyRecovered = ctx.app.localAgents.statuses().find(a => a.id === "antigravity")!;
+    assert.equal(agyRecovered.catalogDegraded, false);
+    assert.equal(agyRecovered.reason, undefined);
+
+    // 6. testAgyConnection surfaces structured RPC model error even when stderr contains startup noise
+    ctx.patchMockState({
+      stderrStartupNoise: true,
+      rejectSetModel: {
+        modelId: "retired-model-x",
+        code: -32602,
+        message: "Unknown model ID: retired-model-x",
+      },
+    });
+    await ctx.app.command({
+      type: "agent.test",
+      requestId: "p1-test-rpc-error",
+      agentId: "antigravity",
+      model: "retired-model-x",
+    });
+    await eventually(
+      () => ctx.events.some(ev => ev.type === "local-agent.result" && ev.requestId === "p1-test-rpc-error"),
+      "agent.test emits model_not_found result",
+    );
+    const errEv = ctx.events.find(ev => ev.type === "local-agent.result" && ev.requestId === "p1-test-rpc-error");
+    assert.ok(errEv && errEv.type === "local-agent.result" && !errEv.ok);
+    assert.match(errEv.message, /retired-model-x/);
+    assert.match(errEv.message, /当前不可用或已下线/);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("Phase 2: openMode eliminates repeated system contract injection in foreground and multi-input worker turns", async () => {
+  const ctx = await openAgyTestApp({
+    extraEnv: { DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000" },
+  });
+  try {
+    // Turn 1 (created_fresh): injects frontSystemContract, turnCount -> 1
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-front-1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第一轮对话",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 1,
+      "turn 1 persisted with turnCount=1",
+    );
+    const sessionId = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId;
+    assert.ok(sessionId);
+
+    // Turn 2 (reused_live): must NOT re-inject frontSystemContract, turnCount -> 2, same process
+    const acpSpawnsAfterTurn1 = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-front-2",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第二轮对话",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 2,
+      "turn 2 persisted with turnCount=2",
+    );
+    const mockAfter2 = ctx.readMockState();
+    assert.equal(mockAfter2.calls[0]?.hasFrontContract, true, "turn 1 injects foreground system contract");
+    assert.equal(mockAfter2.calls[1]?.hasFrontContract, false, "turn 2 reused_live skips repeated contract injection");
+    assert.equal(mockAfter2.calls[1]?.hasRecentContext, false, "turn 2 reused_live skips recentContext");
+    assert.equal(
+      (mockAfter2.spawns ?? []).filter(s => s.mode === "acp").length,
+      acpSpawnsAfterTurn1,
+      "turn 2 reuses live ACP process",
+    );
+
+    // Turn 3 after dropBot (resumed_persisted via session/load): still preserves turnCount=3 without re-injecting contract
+    ctx.app.agyRuntime.dropBot("dm:xiaocai");
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-front-3",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第三轮对话",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 3,
+      "turn 3 persisted with turnCount=3 after session/load",
+    );
+    const mockAfter3 = ctx.readMockState();
+    assert.equal(mockAfter3.calls[2]?.sessionId, sessionId, "session/load resumes persisted sessionId");
+    assert.equal(mockAfter3.calls[2]?.hasFrontContract, false, "resumed_persisted skips repeated contract injection");
+    assert.equal(mockAfter3.sessions[sessionId]?.loads, 1, "session/load called once on resume");
+
+    // Background worker multi-input: turn 2 on same live worker process does NOT re-inject workerSystemContract
+    await ctx.app.createWork(
+      "xiaocai",
+      {
+        reply: "开始多轮分身测试",
+        title: "多轮分身测试",
+        goal: "WORKER_WAIT_AND_CONTINUE",
+        criteria: ["完成"],
+        assignee: "self",
+      },
+      "p2-worker-multi",
+    );
+    let multiWorkId = "";
+    await eventually(async () => {
+      const l = (await ctx.app.ledger()).data;
+      const w = l.works.find(item => item.title === "多轮分身测试");
+      if (w && w.phase === "waiting") {
+        multiWorkId = w.id;
+        return true;
+      }
+      return false;
+    }, "worker enters waiting state on first input");
+
+    const botConv = await ctx.app.frontConversation("xiaocai");
+    await executeWorkSend(
+      ctx.app,
+      { workId: multiWorkId, text: "WORKER_FOLLOWUP_FINISH 选 JSON 格式继续" },
+      { conversationId: botConv.id, taskId: "p2-worker-followup" },
+    );
+    await eventually(
+      async () => (await ctx.app.ledger()).reports.some(r => r.text.includes("多轮后台分身已完成")),
+      "worker finishes on second input",
+    );
+    const workerCalls = ctx.readMockState().calls.filter(c => c.sessionId !== sessionId);
+    assert.equal(workerCalls.length, 2, "worker received two prompts");
+    assert.equal(workerCalls[0]?.hasWorkerContract, true, "worker input 1 injects workerSystemContract");
+    assert.equal(workerCalls[1]?.hasWorkerContract, false, "worker input 2 reused_live skips repeated workerSystemContract");
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("Phase 2: AgyAcpSession state machine, advertisedModels backfill/pre-check, default switchback, and config_option_update", async () => {
+  const ctx = await openAgyTestApp({
+    assignAntigravity: false,
+    extraEnv: { DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000" },
+  });
+  try {
+    ctx.patchMockState({
+      advertisedModels: [
+        { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+        { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+      ],
+      currentModelId: "gemini-4-neon-high",
+      emitEmptyModelConfigUpdate: true,
+    });
+
+    const env = {
+      ...process.env,
+      DEEPBOT_AGY_COMMAND: fixtureCli,
+      DEEPBOT_AGY_MOCK_STATE: ctx.stateFile,
+    };
+    const observed: string[][] = [];
+    const session = new AgyAcpSession(async () => false);
+    assert.equal(session.health, "idle_unspawned");
+
+    // 1. Open with concrete advertised model -> healthy, backfills live catalog
+    const open1 = await session.ensureOpen({
+      env,
+      cwd: ctx.dataDir,
+      additionalDirectories: [],
+      mcpServer: { type: "http", name: "deepbot", url: "http://127.0.0.1:1/mcp", headers: [] },
+      modelId: "gemini-4-neon-medium",
+      onAdvertisedModels: models => {
+        observed.push([...models]);
+        ctx.app.localAgents.observeLiveCatalog("antigravity", models);
+      },
+    });
+    assert.equal(open1.openMode, "created_fresh");
+    assert.equal(open1.generation, 1);
+    assert.equal(session.health, "healthy");
+    assert.deepEqual(observed, [["gemini-4-neon-high", "gemini-4-neon-medium"]]);
+    assert.deepEqual(
+      ctx.app.localAgents.statuses().find(a => a.id === "antigravity")?.models,
+      ["default", "gemini-4-neon-high", "gemini-4-neon-medium"],
+    );
+
+    // 2. Switching back to "default" on live session uses serverDefaultModelId, never sends "default" to set_model
+    const open2 = await session.ensureOpen({
+      env,
+      cwd: ctx.dataDir,
+      additionalDirectories: [],
+      mcpServer: { type: "http", name: "deepbot", url: "http://127.0.0.1:1/mcp", headers: [] },
+      modelId: "default",
+    });
+    assert.equal(open2.openMode, "reused_live");
+    assert.equal(open2.generation, 1);
+    assert.equal(session.appliedModel, "");
+    const setModelIds = (ctx.readMockState().setModelCalls ?? []).map(c => c.modelId);
+    assert.deepEqual(setModelIds, ["gemini-4-neon-medium", "gemini-4-neon-high"]);
+
+    // 3. Empty model config_option_update marks catalogSuspect
+    await session.prompt([{ type: "text", text: "Reply with OK only." }], {
+      onThought: () => {},
+      onToolUpdate: () => {},
+      onReplyChunk: () => {},
+    });
+    assert.equal(session.catalogSuspect, true);
+
+    // 4. Requesting unadvertised model on fresh session fails pre-check and atomically closes half-open process
+    session.kill({ byHost: true });
+    assert.equal(session.health, "closed");
+    const setCallsBefore = (ctx.readMockState().setModelCalls ?? []).length;
+    await assert.rejects(
+      () =>
+        session.ensureOpen({
+          env,
+          cwd: ctx.dataDir,
+          additionalDirectories: [],
+          mcpServer: { type: "http", name: "deepbot", url: "http://127.0.0.1:1/mcp", headers: [] },
+          modelId: "nonexistent-model-z",
+        }),
+      (err: unknown) =>
+        err instanceof AgyRpcError &&
+        err.failureKind === "model_not_found" &&
+        err.code === -32602 &&
+        err.method === "session/set_model",
+    );
+    assert.equal(session.health, "closed", "failed ensureOpen atomically closes session");
+    assert.equal(session.isAlive(), false, "no live child process leaked");
+    assert.equal(
+      (ctx.readMockState().setModelCalls ?? []).length,
+      setCallsBefore,
+      "pre-check rejects unadvertised model before calling session/set_model",
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("Phase 2: warmFront debounce, frontEpochs race guard, and atomic slot cleanup on warmup/worker open failures", async () => {
+  const ctx = await openAgyTestApp({
+    assignAntigravity: false,
+    extraEnv: { DEEPBOT_AGY_WARM_DEBOUNCE_MS: "120" },
+  });
+  try {
+    // 1. Three rapid model switches within debounce window coalesce into a single warmup spawn
+    for (const [idx, model] of ["gemini-4-carbon-high", "claude-sonnet-5-5-high", "claude-opus-5-5-high"].entries()) {
+      await ctx.app.command({
+        type: "bot.upsert",
+        requestId: `rapid-model-${idx}`,
+        bot: { id: "xiaocai", name: "小菜", agentConfig: { agentId: "antigravity", model } },
+      });
+      await sleep(25);
+    }
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.model === "claude-opus-5-5-high",
+      "debounced warmup opens only the final selected model",
+    );
+    await sleep(100);
+    const acpSpawns = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp");
+    assert.equal(acpSpawns.length, 1, `expected 1 coalesced warmup spawn, got ${acpSpawns.length}`);
+
+    // 2. dropBot mid-flight during warmFront prevents stale cliSessions overwrite and cleans up slot
+    ctx.app.agyRuntime.dropBot("dm:xiaocai");
+    ctx.patchMockState({ setModelDelayMs: 180 });
+    const bot = (await ctx.app.ledger()).data.bots.find(b => b.id === "xiaocai")!;
+    const thread = (await ctx.app.ledger()).data.threads.find(t => t.id === bot.threadId)!;
+    ctx.app.agyRuntime.warmFront({
+      botId: bot.id,
+      threadId: bot.threadId,
+      conversationId: thread.conversationId,
+      workspace: bot.workspace,
+      additionalDirectories: [],
+      modelId: "claude-sonnet-5-5-high",
+    });
+    await sleep(170); // past 120ms debounce, inside 180ms setModelDelayMs
+    ctx.app.agyRuntime.dropBot(bot.threadId);
+    await sleep(250);
+    assert.equal(ctx.app.agyRuntime.frontSlotCount(), 0, "dropped in-flight warmup leaves zero front slots");
+    assert.equal(
+      (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.model,
+      "claude-opus-5-5-high",
+      "stale warmup must not overwrite cliSessions after dropBot",
+    );
+
+    // 3. warmFront failing in session/set_model cleans up half-initialized slot completely
+    ctx.patchMockState({
+      setModelDelayMs: 0,
+      rejectSetModel: { modelId: "bad-warm-model", code: -32602, message: "Unknown model ID: bad-warm-model" },
+    });
+    const spawnsBeforeBadWarm = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+    ctx.app.agyRuntime.warmFront({
+      botId: bot.id,
+      threadId: bot.threadId,
+      conversationId: thread.conversationId,
+      workspace: bot.workspace,
+      additionalDirectories: [],
+      modelId: "bad-warm-model",
+    });
+    await eventually(
+      () => (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length > spawnsBeforeBadWarm,
+      "bad warmup spawned attempt",
+    );
+    await eventually(
+      () => ctx.app.agyRuntime.frontSlotCount() === 0,
+      "failed warmup cleans up frontSlot without leaking",
+    );
+
+    // 4. startWorker failing in session/set_model cleans up workerSlot atomically
+    await assert.rejects(
+      () =>
+        ctx.app.agyRuntime.startWorker({
+          assignmentId: "asg-fail-open",
+          modelId: "bad-warm-model",
+          extraDirectories: [],
+          brief: {
+            workId: "w-fail-open",
+            botId: bot.id,
+            botName: bot.name,
+            threadId: bot.threadId,
+            goal: "test",
+            criteria: [],
+            scope: "",
+            cwd: bot.workspace,
+            instructions: "",
+            model: "bad-warm-model",
+            provider: "antigravity",
+            permissions: { files: true, browser: false, confirmPublish: true, deleteFiles: false },
+            connectedFolders: [],
+            context: "",
+          },
+        }),
+      (err: unknown) => err instanceof AgyRpcError && err.failureKind === "model_not_found",
+    );
+    assert.equal(ctx.app.agyRuntime.workerSlotCount(), 0, "failed startWorker cleans up workerSlot");
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("Phase 2: foreground soft idle rotation recycles aged process between turns and successful turn clears stale error banner", async () => {
+  const ctx = await openAgyTestApp({
+    extraEnv: {
+      DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000",
+      DEEPBOT_AGY_FRONT_MAX_AGE_MS: "120",
+    },
+  });
+  try {
+    // 1. Turn 1 fails -> sets l.data.errors["dm:xiaocai"]
+    ctx.patchMockState({ failNextPromptOnce: "simulated transient prompt error" });
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-err-1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "触发一次临时错误",
+    });
+    await eventually(
+      async () => Boolean((await ctx.app.ledger()).data.errors["dm:xiaocai"]),
+      "failed turn records thread error banner",
+    );
+
+    // 2. Turn 2 succeeds -> automatically clears l.data.errors["dm:xiaocai"]
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-ok-2",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "恢复正常对话",
+    });
+    await eventually(
+      async () =>
+        (await ctx.app.ledger()).data.errors["dm:xiaocai"] === undefined &&
+        (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 1,
+      "successful turn clears stale thread error banner",
+    );
+    const sessionId = (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.sessionId!;
+    const spawnsBeforeRotate = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
+
+    // 3. Wait past FRONT_MAX_PROCESS_AGE_MS -> next turn rotates to a fresh process while preserving sessionId
+    await sleep(160);
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-rotate-3",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "超软寿命后的下一轮对话",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 2,
+      "turn after soft idle rotation succeeds",
+    );
+    const mock = ctx.readMockState();
+    const spawnsAfterRotate = (mock.spawns ?? []).filter(s => s.mode === "acp").length;
+    assert.ok(spawnsAfterRotate > spawnsBeforeRotate, "aged process was rotated to a fresh ACP process");
+    assert.equal(mock.calls.at(-1)?.sessionId, sessionId, "rotated process resumes the same persisted sessionId");
+    assert.equal(mock.calls.at(-1)?.hasFrontContract, false, "rotated turn does not re-inject system contract");
+    assert.ok((mock.sessions[sessionId]?.loads ?? 0) >= 1, "rotated process resumed via session/load");
+  } finally {
+    await ctx.cleanup();
   }
 });

@@ -10,9 +10,21 @@ const stateFile = process.env.DEEPBOT_AGY_MOCK_STATE ?? "";
 
 function loadState() {
   if (!stateFile || !existsSync(stateFile)) {
-    return { sessions: {}, calls: [] };
+    return { sessions: {}, calls: [], spawns: [], setModelCalls: [] };
   }
-  return JSON.parse(readFileSync(stateFile, "utf8"));
+  const parsed = JSON.parse(readFileSync(stateFile, "utf8"));
+  parsed.sessions ??= {};
+  parsed.calls ??= [];
+  parsed.spawns ??= [];
+  parsed.setModelCalls ??= [];
+  return parsed;
+}
+
+function recordSpawn(mode) {
+  if (!stateFile) return;
+  const state = loadState();
+  state.spawns.push({ mode, pid: process.pid, at: Date.now() });
+  saveState(state);
 }
 
 function saveState(state) {
@@ -62,9 +74,26 @@ function postMcp(mcpServer, method, params) {
 }
 
 if (args[0] === "models") {
+  recordSpawn("models");
   if (authStatus === "unauthenticated") {
     process.stderr.write("Error: not logged in. Run agy to authenticate.\n");
     process.exit(1);
+  }
+  const state = loadState();
+  if (state.mock?.emptyModelsOnce) {
+    state.mock.emptyModelsOnce = false;
+    saveState(state);
+    process.stderr.write("Fetching available models...\n");
+    process.stdout.write("Fetching available models...\n");
+    process.exit(0);
+  }
+  if (state.mock?.ansiModels) {
+    process.stderr.write("Fetching available models...\n");
+    process.stdout.write(
+      "\x1b[33m⠋ Loading...\r\x1b[32mgemini-4-neon-high\x1b[0m\tGemini 4 Neon (High)\n" +
+      "\x1b[36mgemini-4-neon-medium\x1b[0m   Gemini 4 Neon (Medium)\n",
+    );
+    process.exit(0);
   }
   const custom = process.env.DEEPBOT_AGY_MOCK_MODELS;
   const lines = custom
@@ -83,6 +112,8 @@ if (args[0] !== "acp") {
   process.stderr.write(`Unsupported subcommand: ${args[0] ?? ""}\n`);
   process.exit(1);
 }
+
+recordSpawn("acp");
 
 const send = (obj) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...obj })}\n`);
 const answer = (id, result) => send({ id, result });
@@ -123,6 +154,10 @@ async function handleLine(line) {
   }
 
   if (msg.method === "initialize") {
+    const state = loadState();
+    if (state.mock?.stderrStartupNoise) {
+      process.stderr.write("INFO startup keyring ok\nWARN telemetry skipped\n");
+    }
     if (authStatus === "unauthenticated") {
       send({ id: msg.id, error: { code: -32001, message: "Authentication required: please login first" } });
       return;
@@ -136,17 +171,41 @@ async function handleLine(line) {
 
   if (msg.method === "session/new") {
     const state = loadState();
-    const sessionId = `agy-sess-${Object.keys(state.sessions).length + 1}`;
-    state.sessions[sessionId] = {
+    const delayMs = Number(state.mock?.sessionNewDelayMs ?? 0);
+    if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+    const freshState = loadState();
+    const sessionId = `agy-sess-${Object.keys(freshState.sessions).length + 1}`;
+    const advertised = freshState.mock?.advertisedModels;
+    const currentModelId = freshState.mock?.currentModelId ?? advertised?.[0]?.modelId;
+    freshState.sessions[sessionId] = {
       cwd: msg.params.cwd,
       mcpServers: msg.params.mcpServers ?? [],
       additionalDirectories: msg.params.additionalDirectories ?? [],
-      model: "default",
+      model: currentModelId ?? "default",
       loads: 0,
       prompts: 0,
     };
-    saveState(state);
-    answer(msg.id, { sessionId });
+    saveState(freshState);
+    answer(msg.id, {
+      sessionId,
+      ...(advertised
+        ? {
+            models: {
+              availableModels: advertised,
+              ...(currentModelId ? { currentModelId } : {}),
+            },
+            configOptions: [
+              {
+                id: "model",
+                category: "model",
+                type: "select",
+                currentValue: "gemini-4-neon",
+                options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+              },
+            ],
+          }
+        : {}),
+    });
     return;
   }
 
@@ -154,12 +213,14 @@ async function handleLine(line) {
     const state = loadState();
     const sess = state.sessions[msg.params.sessionId];
     if (!sess) {
-      send({ id: msg.id, error: { code: -32002, message: "session not found" } });
+      send({ id: msg.id, error: { code: -32002, message: `Session not found: ${msg.params.sessionId}` } });
       return;
     }
     sess.loads += 1;
     sess.mcpServers = msg.params.mcpServers ?? sess.mcpServers;
     sess.additionalDirectories = msg.params.additionalDirectories ?? sess.additionalDirectories;
+    const advertised = state.mock?.advertisedModels;
+    const currentModelId = state.mock?.currentModelId ?? advertised?.[0]?.modelId;
     saveState(state);
     send({
       method: "session/update",
@@ -171,17 +232,58 @@ async function handleLine(line) {
         },
       },
     });
-    answer(msg.id, {});
+    answer(msg.id, {
+      sessionId: msg.params.sessionId,
+      ...(advertised
+        ? {
+            models: {
+              availableModels: advertised,
+              ...(currentModelId ? { currentModelId } : {}),
+            },
+          }
+        : {}),
+    });
     return;
   }
 
   if (msg.method === "session/set_model") {
     const state = loadState();
-    const sess = state.sessions[msg.params.sessionId];
+    const delayMs = Number(state.mock?.setModelDelayMs ?? 0);
+    if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+    const freshState = loadState();
+    freshState.setModelCalls.push({
+      sessionId: msg.params.sessionId,
+      modelId: msg.params.modelId,
+      at: Date.now(),
+    });
+    const rejectRule = freshState.mock?.rejectSetModel;
+    if (
+      rejectRule &&
+      (rejectRule.modelId === "*" || rejectRule.modelId === msg.params.modelId)
+    ) {
+      saveState(freshState);
+      send({
+        id: msg.id,
+        error: {
+          code: rejectRule.code ?? -32602,
+          message: rejectRule.message ?? `Unknown model ID: ${msg.params.modelId}`,
+        },
+      });
+      return;
+    }
+    if (msg.params.modelId === "default") {
+      saveState(freshState);
+      send({
+        id: msg.id,
+        error: { code: -32602, message: "Unknown model ID: default" },
+      });
+      return;
+    }
+    const sess = freshState.sessions[msg.params.sessionId];
     if (sess) {
       sess.model = msg.params.modelId;
-      saveState(state);
     }
+    saveState(freshState);
     answer(msg.id, {});
     return;
   }
@@ -216,9 +318,39 @@ async function handleLine(line) {
         model: sess.model,
         agentsText,
         hasMcp: Boolean(mcp),
+        hasFrontContract: promptText.includes("[DeepBot 对话层系统契约]"),
+        hasRecentContext: promptText.includes("近期对话背景"),
+        hasWorkerContract: promptText.includes("[DeepBot 后台分身 self 系统契约]"),
         promptSnippet: promptText.slice(0, 500),
       });
       saveState(state);
+    }
+
+    if (state.mock?.failNextPromptOnce) {
+      const errMsg = typeof state.mock.failNextPromptOnce === "string"
+        ? state.mock.failNextPromptOnce
+        : "agent executor error: transient failure";
+      state.mock.failNextPromptOnce = false;
+      saveState(state);
+      send({ id: msg.id, error: { code: -32000, message: errMsg } });
+      return;
+    }
+
+    if (state.mock?.emitEmptyModelConfigUpdate) {
+      state.mock.emitEmptyModelConfigUpdate = false;
+      saveState(state);
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [
+              { id: "model", category: "model", type: "select", currentValue: "", options: [] },
+            ],
+          },
+        },
+      });
     }
 
     if (promptText.includes("Reply with OK only.")) {
@@ -399,6 +531,22 @@ async function handleLine(line) {
     }
 
     // Worker ("self") prompts
+    if (promptText.includes("WORKER_WAIT_AND_CONTINUE")) {
+      if (mcp) {
+        await postMcp(mcp, "tools/call", {
+          name: "report_question",
+          arguments: { question: "需要确认输出格式？", options: ["JSON", "TXT"] },
+        });
+        await postMcp(mcp, "tools/call", { name: "pass_wait", arguments: {} });
+      }
+      answer(msg.id, { stopReason: "end_turn" });
+      return;
+    }
+    if (promptText.includes("WORKER_FOLLOWUP_FINISH")) {
+      emitText("多轮后台分身已完成");
+      answer(msg.id, { stopReason: "end_turn" });
+      return;
+    }
     if (promptText.includes("HANG_WORKER")) {
       activePrompt = { id: msg.id, sessionId, cancelled: false, timer: null };
       if (mcp) {

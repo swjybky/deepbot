@@ -6959,8 +6959,13 @@ export class DeepBotApp {
                   touched = true;
                 }
               }
-              if (outcome.error && l.data.errors[threadId] !== outcome.error) {
-                l.data.errors[threadId] = outcome.error;
+              if (outcome.error) {
+                if (l.data.errors[threadId] !== outcome.error) {
+                  l.data.errors[threadId] = outcome.error;
+                  touched = true;
+                }
+              } else if (l.data.errors[threadId] !== undefined) {
+                delete l.data.errors[threadId];
                 touched = true;
               }
             }
@@ -7018,6 +7023,9 @@ export class DeepBotApp {
           this.emitAgentEvent({ ...commit.delta, seq: commit.seq });
           if (commit.hasMoreInbox) this.wakePump();
         }
+      },
+      onAdvertisedModels: (models) => {
+        this.localAgents.observeLiveCatalog("antigravity", models);
       },
       onFrontTurnIdle: () => {
         if (!this.closing) this.wakePump();

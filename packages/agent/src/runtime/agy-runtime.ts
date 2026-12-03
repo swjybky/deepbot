@@ -17,9 +17,34 @@ import {
   type SessionRef,
 } from "../protocol.ts";
 import { errorMessage, isArray, isRecord, number, string } from "../wire-values.ts";
-import { resolveAgyCommand, spawnAgyProcess } from "./agy-cli.ts";
+import {
+  AgyRpcError,
+  parseAdvertisedAgyModels,
+  resolveAgyCommand,
+  spawnAgyProcess,
+  type AgyAdvertisedModels,
+  type AgyFailureKind,
+} from "./agy-cli.ts";
 import type { BridgeCallRecord, BridgeMcpServer, BridgeToolDefinition } from "./bridge-mcp.ts";
 import { isDispatchTool, isSilentControlTool } from "./chat-tools.ts";
+
+export { AgyRpcError, type AgyFailureKind };
+
+export type AgyOpenMode = "reused_live" | "resumed_persisted" | "created_fresh";
+export type AgySessionHealth = "idle_unspawned" | "opening" | "healthy" | "poisoned" | "closed";
+export type AgyOpenResult = {
+  sessionId: string;
+  openMode: AgyOpenMode;
+  generation: number;
+  advertisedModels?: readonly string[];
+  currentModel?: string;
+};
+
+export type AgyRuntimeOptions = {
+  warmDebounceMs?: number;
+  frontIdleMs?: number;
+  frontMaxProcessAgeMs?: number;
+};
 
 export type AgyPromptPart =
   | { type: "text"; text: string }
@@ -91,12 +116,15 @@ export interface AgyRuntimeHost {
     },
   ): Promise<void>;
   onFrontTurnIdle?: (threadId: string) => void;
+  onAdvertisedModels?: (models: readonly string[]) => void;
   syncWorkerProgress(assignmentId: string, progress: string): Promise<void>;
   isWorkerWaiting(assignmentId: string, workId: string): Promise<boolean>;
   workerArtifacts(workId: string): Promise<Report["evidence"]>;
 }
 
 const FRONT_IDLE_MS = 15 * 60_000;
+const FRONT_MAX_PROCESS_AGE_MS = 30 * 60_000;
+const FRONT_WARM_DEBOUNCE_MS = 300;
 const READ_ONLY_TOOLS = new Set([
   "view_file",
   "read_file",
@@ -193,17 +221,29 @@ type ActivePromptCallbacks = {
   onReplyChunk: (chunk: string) => void;
 };
 
-class AgyAcpSession {
+export class AgyAcpSession {
   private child: ChildProcessWithoutNullStreams | undefined;
   private nextRpcId = 1;
   private readonly pending = new Map<
     number,
-    { resolve: (value: unknown) => void; reject: (err: Error) => void; timer?: ReturnType<typeof setTimeout> }
+    {
+      method: string;
+      modelId: string;
+      resolve: (value: unknown) => void;
+      reject: (err: Error) => void;
+      timer?: ReturnType<typeof setTimeout>;
+    }
   >();
   private readonly cachedToolCalls = new Map<string, { name: string; rawInput: unknown; locations: unknown }>();
   private loading = false;
-  private dead = true;
+  private _health: AgySessionHealth = "idle_unspawned";
+  private _generation = 0;
+  private _spawnedAt = 0;
+  private _closedByHost = false;
+  private _catalogSuspect = false;
   private stderrTail = "";
+  private advertisedModels: readonly string[] | undefined;
+  private serverDefaultModelId: string | undefined;
   sessionId: string | undefined;
   appliedModel = "";
   activeCallbacks: ActivePromptCallbacks | undefined;
@@ -213,8 +253,42 @@ class AgyAcpSession {
     this.checkPermission = checkPermission;
   }
 
+  get health(): AgySessionHealth {
+    return this._health;
+  }
+
+  get generation(): number {
+    return this._generation;
+  }
+
+  get spawnedAt(): number {
+    return this._spawnedAt;
+  }
+
+  get closedByHost(): boolean {
+    return this._closedByHost;
+  }
+
+  get catalogSuspect(): boolean {
+    return this._catalogSuspect;
+  }
+
+  processAgeMs(now = Date.now()): number {
+    return this._spawnedAt > 0 ? Math.max(0, now - this._spawnedAt) : 0;
+  }
+
   isAlive(): boolean {
-    return !this.dead && this.child !== undefined;
+    return (this._health === "opening" || this._health === "healthy") && this.child !== undefined;
+  }
+
+  isHealthy(): boolean {
+    return this._health === "healthy" && this.child !== undefined && this.sessionId !== undefined;
+  }
+
+  markPoisoned(): void {
+    if (this._health !== "closed") {
+      this._health = "poisoned";
+    }
   }
 
   async ensureOpen(options: {
@@ -229,16 +303,56 @@ class AgyAcpSession {
     };
     resumeSessionId?: string;
     modelId: string;
-  }): Promise<{ sessionId: string; resumed: boolean }> {
-    if (!this.isAlive()) {
-      await this.spawnProcess(options.env, options.cwd);
+    onAdvertisedModels?: (models: readonly string[]) => void;
+  }): Promise<AgyOpenResult> {
+    const targetModel = options.modelId.trim() || "default";
+
+    if (this.isHealthy() && this.sessionId) {
+      if (targetModel === "default" && this.appliedModel !== "") {
+        // agy 1.5.22 rejects "default" in session/set_model (-32602); switch to the advertised default or respawn.
+        if (this.serverDefaultModelId) {
+          if (this.appliedModel !== this.serverDefaultModelId) {
+            await this.request(
+              "session/set_model",
+              { sessionId: this.sessionId, modelId: this.serverDefaultModelId },
+              20_000,
+              this.serverDefaultModelId,
+            );
+          }
+          this.appliedModel = "";
+          return this.buildOpenResult("reused_live");
+        }
+        this.kill({ byHost: true });
+      } else {
+        this.assertModelAdvertised(targetModel);
+        if (targetModel !== "default" && this.appliedModel !== targetModel) {
+          await this.request(
+            "session/set_model",
+            { sessionId: this.sessionId, modelId: targetModel },
+            20_000,
+            targetModel,
+          );
+          this.appliedModel = targetModel;
+        }
+        return this.buildOpenResult("reused_live");
+      }
     }
-    let resumed = false;
-    if (!this.sessionId) {
+
+    if (this.child) {
+      this.kill({ byHost: false });
+    }
+    this._health = "opening";
+    this._closedByHost = false;
+
+    try {
+      await this.spawnProcess(options.env, options.cwd, targetModel);
+      let openMode: AgyOpenMode = "created_fresh";
+      let advertised: AgyAdvertisedModels = {};
+
       if (options.resumeSessionId) {
         this.loading = true;
         try {
-          await this.request(
+          const loaded = await this.request(
             "session/load",
             {
               sessionId: options.resumeSessionId,
@@ -247,15 +361,27 @@ class AgyAcpSession {
               additionalDirectories: options.additionalDirectories,
             },
             30_000,
+            targetModel,
           );
+          advertised = parseAdvertisedAgyModels(loaded);
           this.sessionId = options.resumeSessionId;
-          resumed = true;
-        } catch {
+          openMode = "resumed_persisted";
+        } catch (err) {
           this.sessionId = undefined;
+          if (
+            !this.isAlive() ||
+            (err instanceof AgyRpcError &&
+              (err.failureKind === "cancelled_by_host" ||
+                err.failureKind === "auth_error" ||
+                err.failureKind === "process_crashed"))
+          ) {
+            throw err;
+          }
         } finally {
           this.loading = false;
         }
       }
+
       if (!this.sessionId) {
         const created = await this.request(
           "session/new",
@@ -265,24 +391,114 @@ class AgyAcpSession {
             additionalDirectories: options.additionalDirectories,
           },
           30_000,
+          targetModel,
         );
         if (!isRecord(created) || !string(created.sessionId)) {
-          throw new Error("反重力 ACP 未返回有效的 sessionId");
+          throw this.makeRpcError({
+            message: "反重力 ACP 未返回有效的 sessionId",
+            method: "session/new",
+            modelId: targetModel,
+          });
         }
+        advertised = parseAdvertisedAgyModels(created);
         this.sessionId = created.sessionId;
-        resumed = false;
+        openMode = "created_fresh";
       }
+
+      if (advertised.models !== undefined) {
+        this.advertisedModels = advertised.models;
+        if (advertised.models.length === 0) {
+          this._catalogSuspect = true;
+        } else {
+          options.onAdvertisedModels?.(advertised.models);
+        }
+      }
+      if (advertised.currentModel) {
+        this.serverDefaultModelId = advertised.currentModel;
+      }
+
+      this.assertModelAdvertised(targetModel);
+
+      if (targetModel !== "default") {
+        await this.request(
+          "session/set_model",
+          { sessionId: this.sessionId, modelId: targetModel },
+          20_000,
+          targetModel,
+        );
+        this.appliedModel = targetModel;
+      } else {
+        this.appliedModel = "";
+      }
+
+      this._health = "healthy";
+      return this.buildOpenResult(openMode);
+    } catch (error) {
+      // Any opening step failure atomically tears down the half-initialized child process.
+      this.kill({ byHost: this._closedByHost });
+      throw error;
     }
-    const targetModel = options.modelId.trim();
-    if (targetModel && targetModel !== "default" && this.appliedModel !== targetModel) {
-      await this.request("session/set_model", { sessionId: this.sessionId, modelId: targetModel }, 20_000);
-      this.appliedModel = targetModel;
+  }
+
+  private makeRpcError(params: {
+    message: string;
+    method: string;
+    code?: number;
+    data?: unknown;
+    modelId?: string;
+    sessionId?: string;
+    processAgeMs?: number;
+    failureKind?: AgyFailureKind;
+    closedByHost?: boolean;
+    timedOut?: boolean;
+    processCrashed?: boolean;
+  }): AgyRpcError {
+    const sid = params.sessionId ?? this.sessionId;
+    return new AgyRpcError({
+      ...params,
+      stderrTail: this.stderrTail,
+      generation: this._generation,
+      processAgeMs: params.processAgeMs ?? this.processAgeMs(),
+      modelId: params.modelId ?? (this.appliedModel || "default"),
+      ...(sid ? { sessionId: sid } : {}),
+    });
+  }
+
+  private assertModelAdvertised(targetModel: string): void {
+    if (
+      targetModel !== "default" &&
+      this.advertisedModels &&
+      this.advertisedModels.length > 0 &&
+      !this.advertisedModels.includes(targetModel)
+    ) {
+      throw this.makeRpcError({
+        message: `Unknown model ID: ${targetModel}`,
+        method: "session/set_model",
+        code: -32602,
+        modelId: targetModel,
+        failureKind: "model_not_found",
+      });
     }
-    return { sessionId: this.sessionId, resumed };
+  }
+
+  private buildOpenResult(openMode: AgyOpenMode): AgyOpenResult {
+    return {
+      sessionId: this.sessionId!,
+      openMode,
+      generation: this._generation,
+      ...(this.advertisedModels ? { advertisedModels: this.advertisedModels } : {}),
+      ...(this.serverDefaultModelId ? { currentModel: this.serverDefaultModelId } : {}),
+    };
   }
 
   async prompt(parts: AgyPromptPart[], callbacks: ActivePromptCallbacks): Promise<{ stopReason?: string }> {
-    if (!this.sessionId || !this.isAlive()) throw new Error("反重力会话尚未就绪");
+    if (!this.isHealthy() || !this.sessionId) {
+      throw this.makeRpcError({
+        message: "反重力会话尚未就绪",
+        method: "session/prompt",
+        processCrashed: true,
+      });
+    }
     this.activeCallbacks = callbacks;
     this.cachedToolCalls.clear();
     try {
@@ -290,6 +506,7 @@ class AgyAcpSession {
         "session/prompt",
         { sessionId: this.sessionId, prompt: parts },
         0,
+        this.appliedModel || "default",
       );
       return {
         ...(isRecord(result) && string(result.stopReason) ? { stopReason: result.stopReason } : {}),
@@ -302,7 +519,7 @@ class AgyAcpSession {
   }
 
   cancelTurn(): void {
-    if (!this.child || this.dead || !this.sessionId) return;
+    if (!this.child || !this.isAlive() || !this.sessionId) return;
     this.sendRaw({
       jsonrpc: "2.0",
       method: "session/cancel",
@@ -310,15 +527,32 @@ class AgyAcpSession {
     });
   }
 
-  kill(): void {
-    this.dead = true;
+  kill(options?: { byHost?: boolean; message?: string }): void {
+    const byHost = options?.byHost ?? true;
+    this._closedByHost = byHost;
+    this._health = "closed";
+    const sessionId = this.sessionId;
+    const processAgeMs = this.processAgeMs();
     this.sessionId = undefined;
     this.appliedModel = "";
+    this.advertisedModels = undefined;
+    this.serverDefaultModelId = undefined;
+    this._catalogSuspect = false;
     const proc = this.child;
     this.child = undefined;
     for (const waiter of this.pending.values()) {
       if (waiter.timer) clearTimeout(waiter.timer);
-      waiter.reject(new Error("反重力会话已关闭"));
+      waiter.reject(
+        this.makeRpcError({
+          message: options?.message ?? "反重力会话已关闭",
+          method: waiter.method,
+          processAgeMs,
+          modelId: waiter.modelId,
+          ...(sessionId ? { sessionId } : {}),
+          closedByHost: byHost,
+          processCrashed: !byHost,
+        }),
+      );
     }
     this.pending.clear();
     if (proc && !proc.killed) {
@@ -326,21 +560,53 @@ class AgyAcpSession {
     }
   }
 
-  private async spawnProcess(env: NodeJS.ProcessEnv, cwd: string): Promise<void> {
+  private async spawnProcess(env: NodeJS.ProcessEnv, cwd: string, modelId: string): Promise<void> {
     const command = resolveAgyCommand(env);
     const child = spawnAgyProcess(command, ["acp", "--include-default-customizations=false"], {
       cwd,
       env,
     });
     this.child = child;
-    this.dead = false;
+    this._generation += 1;
+    this._spawnedAt = Date.now();
     this.sessionId = undefined;
     this.appliedModel = "";
+    this.advertisedModels = undefined;
+    this.serverDefaultModelId = undefined;
+    this._catalogSuspect = false;
     this.stderrTail = "";
     const outDec = new StringDecoder("utf8");
     const errDec = new StringDecoder("utf8");
     let buffer = "";
 
+    const onExit = (reason?: Error) => {
+      if (this.child !== child) return;
+      this.child = undefined;
+      const byHost = this._closedByHost;
+      const sessionId = this.sessionId;
+      const processAgeMs = this.processAgeMs();
+      this._health = "closed";
+      this.sessionId = undefined;
+      this.appliedModel = "";
+      const detail = reason ? errorMessage(reason) : this.stderrTail.trim().split("\n").at(-1) || "反重力进程已退出";
+      for (const waiter of this.pending.values()) {
+        if (waiter.timer) clearTimeout(waiter.timer);
+        waiter.reject(
+          this.makeRpcError({
+            message: detail,
+            method: waiter.method,
+            processAgeMs,
+            modelId: waiter.modelId,
+            ...(sessionId ? { sessionId } : {}),
+            closedByHost: byHost,
+            processCrashed: !byHost,
+          }),
+        );
+      }
+      this.pending.clear();
+    };
+
+    child.stdin.on("error", err => onExit(err));
     child.stderr.on("data", (chunk: Buffer) => {
       this.stderrTail = (this.stderrTail + errDec.write(chunk)).slice(-16_000);
     });
@@ -356,39 +622,56 @@ class AgyAcpSession {
         void this.onFrame(parsed);
       }
     });
-    const onExit = (reason?: Error) => {
-      if (this.child !== child) return;
-      this.dead = true;
-      this.child = undefined;
-      const detail = reason ? errorMessage(reason) : this.stderrTail.trim().split("\n").at(-1) || "反重力进程已退出";
-      for (const waiter of this.pending.values()) {
-        if (waiter.timer) clearTimeout(waiter.timer);
-        waiter.reject(new Error(detail));
-      }
-      this.pending.clear();
-    };
     child.once("error", err => onExit(err));
     child.once("close", () => onExit());
 
-    await this.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 25_000);
+    await this.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 25_000, modelId);
   }
 
   private sendRaw(payload: Record<string, unknown>): void {
-    if (!this.child || this.dead) return;
-    this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+    if (!this.child || !this.isAlive() || this.child.stdin.destroyed) return;
+    try {
+      this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+    } catch {
+      // Stdin error listener transitions the session cleanly.
+    }
   }
 
-  private request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
-    if (!this.child || this.dead) return Promise.reject(new Error("反重力进程未运行"));
+  private request(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    modelId = this.appliedModel || "default",
+  ): Promise<unknown> {
+    if (!this.child || !this.isAlive()) {
+      return Promise.reject(
+        this.makeRpcError({
+          message: "反重力进程未运行",
+          method,
+          modelId,
+          closedByHost: this._closedByHost,
+          processCrashed: !this._closedByHost,
+        }),
+      );
+    }
     const id = this.nextRpcId++;
     return new Promise<unknown>((resolvePromise, rejectPromise) => {
       const timer = timeoutMs > 0
         ? setTimeout(() => {
             this.pending.delete(id);
-            rejectPromise(new Error(`反重力 ${method} 请求超时`));
+            rejectPromise(
+              this.makeRpcError({
+                message: `反重力 ${method} 请求超时`,
+                method,
+                modelId,
+                timedOut: true,
+              }),
+            );
           }, timeoutMs)
         : undefined;
       this.pending.set(id, {
+        method,
+        modelId,
         resolve: resolvePromise,
         reject: rejectPromise,
         ...(timer ? { timer } : {}),
@@ -405,7 +688,17 @@ class AgyAcpSession {
       this.pending.delete(raw.id);
       if (waiter.timer) clearTimeout(waiter.timer);
       if (isRecord(raw.error)) {
-        waiter.reject(new Error(string(raw.error.message) ? raw.error.message : "反重力 ACP 错误"));
+        const code = number(raw.error.code) ? raw.error.code : undefined;
+        const message = string(raw.error.message) ? raw.error.message : "反重力 ACP 错误";
+        waiter.reject(
+          this.makeRpcError({
+            message,
+            method: waiter.method,
+            ...(code !== undefined ? { code } : {}),
+            ...(raw.error.data !== undefined ? { data: raw.error.data } : {}),
+            modelId: waiter.modelId,
+          }),
+        );
       } else {
         waiter.resolve(raw.result);
       }
@@ -418,6 +711,15 @@ class AgyAcpSession {
       const update = isRecord(params.update) ? params.update : undefined;
       if (!update || !string(update.sessionUpdate)) return;
       const kind = update.sessionUpdate;
+      if (kind === "config_option_update" && isArray(update.configOptions)) {
+        const modelOpt = update.configOptions.find(
+          opt => isRecord(opt) && (opt.id === "model" || opt.category === "model"),
+        );
+        if (isRecord(modelOpt) && isArray(modelOpt.options) && modelOpt.options.length === 0) {
+          this._catalogSuspect = true;
+        }
+        return;
+      }
       if (kind === "agent_thought_chunk") {
         this.activeCallbacks?.onThought();
         return;
@@ -520,18 +822,113 @@ type WorkerSessionSlot = {
 
 export class AgyRuntime {
   private readonly host: AgyRuntimeHost;
+  private readonly options: AgyRuntimeOptions;
   private readonly frontSerial = new KeyedSerial();
   private readonly workerSerial = new KeyedSerial();
   private readonly frontSlots = new Map<string, FrontSessionSlot>();
   private readonly workerSlots = new Map<string, WorkerSessionSlot>();
+  private readonly frontEpochs = new Map<string, number>();
+  private readonly warmTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly activeRequestIds = new Map<string, string>();
   private readonly pendingFrontCounts = new Map<string, number>();
   private workerStore: DurableRecords<AgyWorkerRecord> | undefined;
   private nextLogEntryId = 1;
   private closing = false;
 
-  constructor(host: AgyRuntimeHost) {
+  constructor(host: AgyRuntimeHost, options: AgyRuntimeOptions = {}) {
     this.host = host;
+    this.options = options;
+  }
+
+  private resolveTimingMs(explicit: number | undefined, envKey: string, fallback: number): number {
+    if (explicit !== undefined && Number.isFinite(explicit) && explicit >= 0) return explicit;
+    const raw = this.host.env()[envKey];
+    if (raw !== undefined && raw.trim() !== "") {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+    return fallback;
+  }
+
+  private frontIdleMs(): number {
+    return this.resolveTimingMs(this.options.frontIdleMs, "DEEPBOT_AGY_FRONT_IDLE_MS", FRONT_IDLE_MS);
+  }
+
+  private frontMaxProcessAgeMs(): number {
+    return this.resolveTimingMs(
+      this.options.frontMaxProcessAgeMs,
+      "DEEPBOT_AGY_FRONT_MAX_AGE_MS",
+      FRONT_MAX_PROCESS_AGE_MS,
+    );
+  }
+
+  private warmDebounceMs(): number {
+    return this.resolveTimingMs(this.options.warmDebounceMs, "DEEPBOT_AGY_WARM_DEBOUNCE_MS", FRONT_WARM_DEBOUNCE_MS);
+  }
+
+  private currentFrontEpoch(threadId: string): number {
+    return this.frontEpochs.get(threadId) ?? 0;
+  }
+
+  private cancelWarmTimer(threadId: string): void {
+    const timer = this.warmTimers.get(threadId);
+    if (timer) {
+      clearTimeout(timer);
+      this.warmTimers.delete(threadId);
+    }
+  }
+
+  private bumpFrontEpoch(threadId: string): number {
+    this.cancelWarmTimer(threadId);
+    const next = this.currentFrontEpoch(threadId) + 1;
+    this.frontEpochs.set(threadId, next);
+    return next;
+  }
+
+  private disposeFrontSlot(threadId: string, slot: FrontSessionSlot, byHost = true): void {
+    if (slot.idleTimer) {
+      clearTimeout(slot.idleTimer);
+      delete slot.idleTimer;
+    }
+    slot.acp.kill({ byHost });
+    slot.bridge.revoke();
+    if (this.frontSlots.get(threadId) === slot) {
+      this.frontSlots.delete(threadId);
+    }
+  }
+
+  private disposeWorkerSlot(assignmentId: string, slot: WorkerSessionSlot, byHost = true): void {
+    slot.acp.kill({ byHost });
+    slot.bridge.revoke();
+    if (this.workerSlots.get(assignmentId) === slot) {
+      this.workerSlots.delete(assignmentId);
+    }
+  }
+
+  frontSlotCount(): number {
+    return this.frontSlots.size;
+  }
+
+  workerSlotCount(): number {
+    return this.workerSlots.size;
+  }
+
+  frontSlotSnapshot(threadId: string): {
+    health: AgySessionHealth;
+    generation: number;
+    sessionId?: string;
+    appliedModel: string;
+    spawnedAt: number;
+  } | undefined {
+    const slot = this.frontSlots.get(threadId);
+    if (!slot) return undefined;
+    return {
+      health: slot.acp.health,
+      generation: slot.acp.generation,
+      ...(slot.acp.sessionId ? { sessionId: slot.acp.sessionId } : {}),
+      appliedModel: slot.acp.appliedModel,
+      spawnedAt: slot.acp.spawnedAt,
+    };
   }
 
   private get records(): DurableRecords<AgyWorkerRecord> {
@@ -556,28 +953,60 @@ export class AgyRuntime {
     modelId: string;
   }): void {
     if (this.closing) return;
-    void this.frontSerial.run(input.threadId, async () => {
-      if (this.closing) return;
-      const slot = await this.ensureFrontSlot(input);
-      const persisted = await this.host.getFrontSessionState(input.threadId);
-      const canResume = persisted.model === input.modelId ? persisted.sessionId : undefined;
-      const opened = await slot.acp.ensureOpen({
-        env: this.host.env(),
-        cwd: input.workspace,
-        additionalDirectories: input.additionalDirectories,
-        mcpServer: slot.bridge.mcpServer,
-        ...(canResume ? { resumeSessionId: canResume } : {}),
-        modelId: input.modelId,
+    this.cancelWarmTimer(input.threadId);
+    const scheduledEpoch = this.currentFrontEpoch(input.threadId);
+    const debounceMs = this.warmDebounceMs();
+    const timer = setTimeout(() => {
+      this.warmTimers.delete(input.threadId);
+      if (this.closing || this.currentFrontEpoch(input.threadId) !== scheduledEpoch || this.hasActiveFrontTurn(input.threadId)) {
+        return;
+      }
+      void this.frontSerial.run(input.threadId, async () => {
+        if (this.closing || this.currentFrontEpoch(input.threadId) !== scheduledEpoch || this.hasActiveFrontTurn(input.threadId)) {
+          return;
+        }
+        const slot = await this.ensureFrontSlot(input);
+        if (this.closing || this.currentFrontEpoch(input.threadId) !== scheduledEpoch || this.hasActiveFrontTurn(input.threadId)) {
+          if (!slot.acp.isHealthy()) this.disposeFrontSlot(input.threadId, slot, true);
+          return;
+        }
+        try {
+          const persisted = await this.host.getFrontSessionState(input.threadId);
+          const canResume = persisted.model === input.modelId ? persisted.sessionId : undefined;
+          const opened = await slot.acp.ensureOpen({
+            env: this.host.env(),
+            cwd: input.workspace,
+            additionalDirectories: input.additionalDirectories,
+            mcpServer: slot.bridge.mcpServer,
+            ...(canResume ? { resumeSessionId: canResume } : {}),
+            modelId: input.modelId,
+            onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+          });
+          if (this.closing || this.currentFrontEpoch(input.threadId) !== scheduledEpoch) {
+            this.disposeFrontSlot(input.threadId, slot, true);
+            return;
+          }
+          await this.host.saveFrontSessionState(input.threadId, {
+            sessionId: opened.sessionId,
+            model: input.modelId,
+            turnCount: opened.openMode === "created_fresh" ? 0 : (persisted.turnCount ?? 0),
+          });
+          if (this.closing || this.currentFrontEpoch(input.threadId) !== scheduledEpoch) {
+            this.disposeFrontSlot(input.threadId, slot, true);
+            return;
+          }
+          this.scheduleFrontIdle(slot);
+        } catch {
+          // Warmup is best-effort, but half-initialized slots must never linger.
+          if (!slot.acp.isHealthy() || this.currentFrontEpoch(input.threadId) !== scheduledEpoch || this.closing) {
+            this.disposeFrontSlot(input.threadId, slot, false);
+          }
+        }
+      }).catch(() => {
+        // Warmup is best-effort; actual turn dispatch surfaces real errors to the user.
       });
-      await this.host.saveFrontSessionState(input.threadId, {
-        sessionId: opened.sessionId,
-        model: input.modelId,
-        turnCount: opened.resumed ? (persisted.turnCount ?? 1) : 0,
-      });
-      this.scheduleFrontIdle(slot);
-    }).catch(() => {
-      // Warmup is best-effort; actual turn dispatch surfaces real errors to the user.
-    });
+    }, debounceMs);
+    this.warmTimers.set(input.threadId, timer);
   }
 
   /** Interrupt an active batch answer before any tool calls have executed, matching Pi Durable semantics. */
@@ -607,16 +1036,27 @@ export class AgyRuntime {
     images: { data: string; mimeType: string }[];
   }): void {
     if (this.closing) return;
+    this.cancelWarmTimer(input.threadId);
+    const turnEpoch = this.currentFrontEpoch(input.threadId);
     this.pendingFrontCounts.set(input.threadId, (this.pendingFrontCounts.get(input.threadId) ?? 0) + 1);
     let resolveSettled!: () => void;
     const settled = new Promise<void>(resolve => { resolveSettled = resolve; });
     void this.frontSerial.run(input.threadId, async () => {
-      if (this.closing) {
+      if (this.closing || this.currentFrontEpoch(input.threadId) !== turnEpoch) {
         const nextCount = (this.pendingFrontCounts.get(input.threadId) ?? 1) - 1;
         if (nextCount <= 0) this.pendingFrontCounts.delete(input.threadId);
         else this.pendingFrontCounts.set(input.threadId, nextCount);
         resolveSettled();
         return;
+      }
+      const existing = this.frontSlots.get(input.threadId);
+      if (
+        existing &&
+        existing.acp.isHealthy() &&
+        existing.acp.processAgeMs() >= this.frontMaxProcessAgeMs()
+      ) {
+        // Soft idle rotation between turns: recycle aged process while preserving persisted cliSessions.
+        this.disposeFrontSlot(input.threadId, existing, true);
       }
       const slot = await this.ensureFrontSlot(input);
       if (slot.idleTimer) {
@@ -725,12 +1165,13 @@ export class AgyRuntime {
           mcpServer: slot.bridge.mcpServer,
           ...(canResume ? { resumeSessionId: canResume } : {}),
           modelId: input.modelId,
+          onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
         });
-        const turnCount = opened.resumed ? (persisted.turnCount ?? 0) : 0;
+        const turnCount = opened.openMode === "created_fresh" ? 0 : (persisted.turnCount ?? 0);
         const preambleParts: string[] = [];
         if (turnCount === 0) {
           preambleParts.push(await this.host.frontSystemContract(input.botId));
-          if (!opened.resumed && persisted.recentContext) {
+          if (persisted.recentContext) {
             preambleParts.push(`近期对话背景（切换引擎/恢复会话参考，无需重复回答旧消息）：\n${persisted.recentContext}`);
           }
         }
@@ -763,11 +1204,13 @@ export class AgyRuntime {
           },
         });
 
-        await this.host.saveFrontSessionState(input.threadId, {
-          sessionId: opened.sessionId,
-          model: input.modelId,
-          turnCount: turnCount + 1,
-        });
+        if (!this.closing && this.currentFrontEpoch(input.threadId) === turnEpoch) {
+          await this.host.saveFrontSessionState(input.threadId, {
+            sessionId: opened.sessionId,
+            model: input.modelId,
+            turnCount: turnCount + 1,
+          });
+        }
 
         await liveChain;
         const calls = slot.bridge.drainCalls();
@@ -780,6 +1223,9 @@ export class AgyRuntime {
           aborted: turn.aborted,
         });
       } catch (error) {
+        if (error instanceof AgyRpcError && error.failureKind === "cancelled_by_host") {
+          turn.aborted = true;
+        }
         await liveChain;
         const calls = slot.bridge.drainCalls();
         await this.host.commitFrontTurn(input.threadId, {
@@ -799,31 +1245,35 @@ export class AgyRuntime {
         if (nextCount <= 0) this.pendingFrontCounts.delete(input.threadId);
         else this.pendingFrontCounts.set(input.threadId, nextCount);
         resolveSettled();
-        this.scheduleFrontIdle(slot);
+        if (this.frontSlots.get(input.threadId) === slot) {
+          if (!slot.acp.isHealthy() || this.closing || this.currentFrontEpoch(input.threadId) !== turnEpoch) {
+            this.disposeFrontSlot(input.threadId, slot, this.closing || this.currentFrontEpoch(input.threadId) !== turnEpoch);
+          } else if (nextCount <= 0 && slot.acp.processAgeMs() >= this.frontMaxProcessAgeMs()) {
+            this.disposeFrontSlot(input.threadId, slot, true);
+          } else {
+            this.scheduleFrontIdle(slot);
+          }
+        }
         if (nextCount <= 0 && !this.closing) this.host.onFrontTurnIdle?.(input.threadId);
       }
     });
   }
 
   dropBot(threadId: string): void {
+    this.bumpFrontEpoch(threadId);
     this.pendingFrontCounts.delete(threadId);
     const slot = this.frontSlots.get(threadId);
     if (!slot) return;
-    if (slot.idleTimer) clearTimeout(slot.idleTimer);
-    slot.acp.kill();
-    slot.bridge.revoke();
-    this.frontSlots.delete(threadId);
+    this.disposeFrontSlot(threadId, slot, true);
   }
 
   private scheduleFrontIdle(slot: FrontSessionSlot): void {
     if (slot.idleTimer) clearTimeout(slot.idleTimer);
-    if (this.closing) return;
+    if (this.closing || !slot.acp.isHealthy() || this.frontSlots.get(slot.threadId) !== slot) return;
     slot.idleTimer = setTimeout(() => {
       if (slot.activeTurn) return;
-      slot.acp.kill();
-      slot.bridge.revoke();
-      this.frontSlots.delete(slot.threadId);
-    }, FRONT_IDLE_MS);
+      this.disposeFrontSlot(slot.threadId, slot, true);
+    }, this.frontIdleMs());
   }
 
   private async ensureFrontSlot(input: {
@@ -900,19 +1350,26 @@ export class AgyRuntime {
       this.records.put(record);
       const preliminaryId = input.reuseSessionId ?? `pending-${randomUUID()}`;
       const slot = await this.ensureWorkerSlot(input.assignmentId, `agy:${preliminaryId}`);
-      const opened = await slot.acp.ensureOpen({
-        env: this.host.env(),
-        cwd: input.brief.cwd,
-        additionalDirectories: input.extraDirectories,
-        mcpServer: slot.bridge.mcpServer,
-        ...(input.reuseSessionId ? { resumeSessionId: input.reuseSessionId } : {}),
-        modelId: input.modelId,
-      });
+      let opened: AgyOpenResult;
+      try {
+        opened = await slot.acp.ensureOpen({
+          env: this.host.env(),
+          cwd: input.brief.cwd,
+          additionalDirectories: input.extraDirectories,
+          mcpServer: slot.bridge.mcpServer,
+          ...(input.reuseSessionId ? { resumeSessionId: input.reuseSessionId } : {}),
+          modelId: input.modelId,
+          onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+        });
+      } catch (error) {
+        this.disposeWorkerSlot(input.assignmentId, slot, false);
+        throw error;
+      }
       const conversationId = `agy:${opened.sessionId}`;
       slot.conversationId = conversationId;
       record = this.records.get(input.assignmentId)!;
       record.sessionId = opened.sessionId;
-      record.turnCount = opened.resumed ? Math.max(1, record.turnCount) : 0;
+      record.turnCount = opened.openMode === "created_fresh" ? 0 : Math.max(1, record.turnCount);
       record.ref = {
         assignee: "self",
         id: input.assignmentId,
@@ -944,9 +1401,7 @@ export class AgyRuntime {
       const slot = this.workerSlots.get(ref.id);
       if (slot) {
         slot.acp.cancelTurn();
-        slot.acp.kill();
-        slot.bridge.revoke();
-        this.workerSlots.delete(ref.id);
+        this.disposeWorkerSlot(ref.id, slot, true);
       }
     });
   }
@@ -1108,12 +1563,13 @@ export class AgyRuntime {
               mcpServer: slot.bridge.mcpServer,
               resumeSessionId: record.sessionId,
               modelId: record.model,
+              onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
             });
             record = this.records.get(assignmentId)!;
             record.sessionId = opened.sessionId;
             slot.conversationId = `agy:${opened.sessionId}`;
             if (record.ref) record.ref.conversationId = slot.conversationId;
-            if (!opened.resumed) record.turnCount = 0;
+            if (opened.openMode === "created_fresh") record.turnCount = 0;
             this.records.put(record);
 
             const promptBlocks: string[] = [];
@@ -1212,11 +1668,9 @@ export class AgyRuntime {
       } finally {
         slot.pumping = false;
         const latest = this.records.get(assignmentId);
-        if (!latest || latest.cancelled || !latest.inputs.some(item => item.state === "queued")) {
-          // Release idle worker process; sessionId stays persisted for reopen/reattach via session/load.
-          slot.acp.kill();
-          slot.bridge.revoke();
-          this.workerSlots.delete(assignmentId);
+        if (!latest || latest.cancelled || !slot.acp.isHealthy() || !latest.inputs.some(item => item.state === "queued")) {
+          // Release idle or unhealthy worker process; sessionId stays persisted for reopen/reattach via session/load.
+          this.disposeWorkerSlot(assignmentId, slot, !latest || latest.cancelled);
         }
       }
     })();
@@ -1224,15 +1678,16 @@ export class AgyRuntime {
 
   close(): void {
     this.closing = true;
-    for (const slot of this.frontSlots.values()) {
-      if (slot.idleTimer) clearTimeout(slot.idleTimer);
-      slot.acp.kill();
-      slot.bridge.revoke();
+    for (const timer of this.warmTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.warmTimers.clear();
+    for (const [threadId, slot] of [...this.frontSlots.entries()]) {
+      this.disposeFrontSlot(threadId, slot, true);
     }
     this.frontSlots.clear();
-    for (const slot of this.workerSlots.values()) {
-      slot.acp.kill();
-      slot.bridge.revoke();
+    for (const [assignmentId, slot] of [...this.workerSlots.entries()]) {
+      this.disposeWorkerSlot(assignmentId, slot, true);
     }
     this.workerSlots.clear();
     this.activeRequestIds.clear();
