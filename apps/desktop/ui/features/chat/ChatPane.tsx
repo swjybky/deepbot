@@ -13,6 +13,7 @@ import { ShareMarker } from "../../components/ShareMarker";
 import { sharedBotLabel } from "../../state/sharing";
 import { Composer } from "./Composer";
 import { MessageBubble } from "./MessageBubble";
+import { createChatScrollController, type ChatScrollDecision } from "./chat-scroll";
 import { watchVisibleResults } from "./visible-results";
 
 /** Middle column: the bot pill (opens the info panel), the conversation and the composer. */
@@ -81,16 +82,19 @@ export function ChatPane() {
   // While the info panel is closed, the window's own controls sit over this pane's top right corner.
   let scroll: ScrollRef | undefined;
   const visibleResults = watchVisibleResults(() => scroll);
-  let followBottom = true;
+  const scrollState = createChatScrollController();
   const showJumpToBottom = signal(false);
   let lastBotId = "";
   let lastBotWasGuest = false;
   let previousUnsharedBotId = "";
   let lastThreadId = "";
-  let scrollGeometry = "";
-  let lastScrollY = 0;
   let lastContentHeight = 0;
   let prependAnchor: { threadId: string; prevScrollY: number; prevHeight: number; firstId?: string | undefined } | null = null;
+  const applyScrollDecision = (decision: ChatScrollDecision, threadId = lastThreadId) => {
+    showJumpToBottom.set(decision.showJumpToBottom);
+    if (threadId) setThreadScrolledUp(threadId, !decision.followBottom);
+    if (decision.scrollToEnd) scroll?.scrollToEnd({ animated: false });
+  };
   effect(() => {
     const bot = currentBot();
     if (bot.id !== lastBotId || (bot.threadId ?? "") !== lastThreadId) {
@@ -108,24 +112,20 @@ export function ChatPane() {
       lastBotWasGuest = bot.share?.role === "guest";
       if (!lastBotWasGuest && bot.id === currentBotId()) previousUnsharedBotId = bot.id;
       lastThreadId = bot.threadId ?? "";
-      setThreadScrolledUp(lastThreadId, false);
-      followBottom = true;
-      showJumpToBottom.set(false);
-      scroll?.scrollToEnd({ animated: false });
-      scrollGeometry = "";
-      lastScrollY = 0;
+      lastContentHeight = 0;
       prependAnchor = null;
+      applyScrollDecision(scrollState.onThreadChange(), lastThreadId);
     }
   });
   const requestLoadMore = () => {
     const threadId = currentBot().threadId;
     if (!threadId) return;
     if (remoteThread() && history().error?.request === "recent") { void loadRecentRemoteHistory(threadId); return; }
-    followBottom = false;
+    scrollState.onLoadMoreStart();
     setThreadScrolledUp(threadId, true);
     prependAnchor = {
       threadId,
-      prevScrollY: lastScrollY,
+      prevScrollY: scrollState.lastOffsetY(),
       prevHeight: lastContentHeight,
       firstId: currentMessages()[0]?.id,
     };
@@ -153,42 +153,34 @@ export function ChatPane() {
       const targetY = Math.max(0, prependAnchor.prevScrollY + delta);
       prependAnchor = null;
       lastContentHeight = nextHeight;
-      lastScrollY = targetY;
+      scrollState.onPrependScroll(targetY);
       scroll?.scrollTo({ y: targetY, animated: false });
       return;
     }
     lastContentHeight = nextHeight;
-    if (followBottom) scroll?.scrollToEnd({ animated: false });
+    if (scrollState.onContentLayout(nextHeight)) scroll?.scrollToEnd({ animated: false });
   };
   const jumpToBottom = () => {
     prependAnchor = null;
-    followBottom = true;
-    setThreadScrolledUp(lastThreadId, false);
-    scroll?.scrollToEnd({ animated: false });
+    applyScrollDecision(scrollState.onJumpToBottom(), lastThreadId);
   };
   const shareInset = () => (infoPanelOpen() ? 16 : titleBar().right + 16);
   return (
     <View class="min-w-0 flex-1 bg-background">
       <View class="min-h-0 flex-1">
         <Scroll ref={(node) => { scroll = node; visibleResults.schedule(); }} testID="chat-scroll" onLayout={event => {
-          viewportHeight.set(event.bounds.size.height);
+          const nextHeight = event.bounds.size.height;
+          viewportHeight.set(nextHeight);
+          if (scrollState.onViewportLayout(nextHeight)) scroll?.scrollToEnd({ animated: false });
           visibleResults.schedule();
-        }} onScroll={(e) => {
+        }} onScrollDragStart={() => scrollState.onDragStart()} onScrollEnd={() => scrollState.onScrollEnd()} onScroll={(e) => {
           visibleResults.schedule();
-          lastScrollY = e.offset.y;
-          const geometry = `${e.size.width}:${e.size.height}:${e.contentSize.height}`;
-          const atBottom = e.contentSize.height - e.size.height - Math.max(0, e.offset.y) <= 1;
-          if (geometry !== scrollGeometry) {
-            scrollGeometry = geometry;
-            // Reflow is not a user scroll away from the bottom.
-            if (followBottom && !atBottom) {
-              scroll?.scrollToEnd({ animated: false });
-              return;
-            }
-          }
-          showJumpToBottom.set(!atBottom);
-          followBottom = atBottom;
-          if (lastThreadId) setThreadScrolledUp(lastThreadId, !followBottom);
+          applyScrollDecision(scrollState.onScroll({
+            offsetY: e.offset.y,
+            viewportWidth: e.size.width,
+            viewportHeight: e.size.height,
+            contentHeight: e.contentSize.height,
+          }));
         }} class="flex-1" contentClass="px-6 pb-4 pt-[76px]">
           <View onLayout={handleContentLayout}
             class={`w-full min-w-0 gap-2.5 self-center ${sharedThread() ? "max-w-[760px]" : "max-w-[960px]"}`}
