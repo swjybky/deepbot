@@ -450,6 +450,9 @@ export class SkillRegistry {
   readonly root: string;
   private cache: SkillEntry[] = [];
   private snapshotDigest = "";
+  private lastScannedAt = 0;
+  private lastRootMtimeMs = -1;
+  private dirty = true;
   private watcher: FSWatcher | undefined;
   private debounceTimer: ReturnType<typeof setTimeout> | undefined;
   private onChange: (() => void) | undefined;
@@ -486,10 +489,14 @@ export class SkillRegistry {
   }
 
   async scan(): Promise<SkillEntry[]> {
-    const dirents = await readdir(this.root, { withFileTypes: true }).catch(() => undefined);
+    const rootInfo = await stat(this.root).catch(() => undefined);
+    const dirents = rootInfo ? await readdir(this.root, { withFileTypes: true }).catch(() => undefined) : undefined;
     if (!dirents) {
       this.cache = [];
       this.snapshotDigest = "[]";
+      this.lastScannedAt = Date.now();
+      this.lastRootMtimeMs = -1;
+      this.dirty = false;
       return [];
     }
     dirents.sort((a, b) => a.name.localeCompare(b.name));
@@ -519,10 +526,20 @@ export class SkillRegistry {
     }
     this.cache = entries;
     this.snapshotDigest = JSON.stringify(entries);
+    this.lastScannedAt = Date.now();
+    this.lastRootMtimeMs = rootInfo!.mtimeMs;
+    this.dirty = false;
     return this.entries();
   }
 
-  async refreshIfStale(): Promise<SkillEntry[]> {
+  async refreshIfStale(ttlMs = 30_000): Promise<SkillEntry[]> {
+    if (!this.dirty && this.lastScannedAt > 0) {
+      const rootInfo = await stat(this.root).catch(() => undefined);
+      const currentMtime = rootInfo ? rootInfo.mtimeMs : -1;
+      if (currentMtime === this.lastRootMtimeMs && (this.watcher || Date.now() - this.lastScannedAt < ttlMs)) {
+        return this.entries();
+      }
+    }
     return this.scan();
   }
 
@@ -530,6 +547,7 @@ export class SkillRegistry {
     this.close();
     this.onChange = onChange;
     const schedule = () => {
+      this.dirty = true;
       if (this.debounceTimer) clearTimeout(this.debounceTimer);
       this.debounceTimer = setTimeout(() => {
         this.debounceTimer = undefined;

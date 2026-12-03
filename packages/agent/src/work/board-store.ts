@@ -48,7 +48,29 @@ const AuditRecord = member("report", (): Payload & { ordinal?: number; owner?: s
 const Block = member("report-block", () => ({ bytes: "" }));
 const digest = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 const pageKey = (owner: string, i: number) => `${digest(owner)}/${Math.floor(i / 32)}`;
-const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
+function same(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  const arrA = Array.isArray(a);
+  if (arrA !== Array.isArray(b)) return false;
+  if (arrA) {
+    const x = a as unknown[], y = b as unknown[];
+    if (x.length !== y.length) return false;
+    for (let i = 0; i < x.length; i++) if (!same(x[i], y[i])) return false;
+    return true;
+  }
+  const x = a as Record<string, unknown>, y = b as Record<string, unknown>;
+  const keysX = Object.keys(x);
+  let countX = 0;
+  for (const k of keysX) {
+    if (x[k] === undefined) continue;
+    countX++;
+    if (!same(x[k], y[k])) return false;
+  }
+  let countY = 0;
+  for (const k of Object.keys(y)) if (y[k] !== undefined) countY++;
+  return countX === countY;
+}
 
 // Change only fields owned by this document. A periodic base can contain at most this member.
 function replaceFields<T extends object>(target: T, next: Partial<T>) {
@@ -72,9 +94,103 @@ export async function advanceReport(report: Report, a: Pick<Assignment, "taskId"
   }
   return previous === undefined;
 }
+function clonePlain<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(clonePlain) as T;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    const v = (value as Record<string, unknown>)[key];
+    if (v !== undefined) out[key] = clonePlain(v);
+  }
+  return out as T;
+}
+
 export class BoardStore {
   readonly root: ConversationId;
+  private cached: { seq: number; ledger: Ledger } | undefined;
+  private pendingCache: { seq: number; ledger: Ledger } | undefined;
+  private cacheDirty = false;
   constructor(root: ConversationId) { this.root = root; }
+  invalidateCache() {
+    this.cached = undefined;
+    this.pendingCache = undefined;
+    this.cacheDirty = false;
+  }
+  commitCache() {
+    if (this.pendingCache) {
+      this.cached = this.pendingCache;
+      this.pendingCache = undefined;
+      this.cacheDirty = false;
+    } else if (this.cacheDirty) {
+      this.cached = undefined;
+      this.cacheDirty = false;
+    }
+  }
+  onCommit(changes: readonly { type: string; record?: { kind?: string } }[]) {
+    let touchesBoard = false;
+    for (const c of changes) {
+      if (c.type !== "document") continue;
+      const kind = c.record?.kind;
+      if (!kind) continue;
+      if (
+        kind === CoreDoc.definition.kind ||
+        kind === VisibleDoc.definition.kind ||
+        kind.startsWith("deepbot.board.workflow-") ||
+        kind.startsWith("deepbot.board.work-") ||
+        kind.startsWith("deepbot.board.assignment-") ||
+        kind.startsWith("deepbot.board.request-")
+      ) {
+        touchesBoard = true;
+        break;
+      }
+    }
+    if (!touchesBoard) return;
+    if (this.pendingCache) {
+      this.cached = this.pendingCache;
+      this.pendingCache = undefined;
+      this.cacheDirty = false;
+    } else {
+      this.cached = undefined;
+      this.cacheDirty = false;
+    }
+  }
+  async snapshotCached(reader: DocumentReader, ctx: Context): Promise<Ledger | undefined> {
+    const visible = await reader.snapshot(VisibleDoc, this.root, ctx);
+    const seq = visible?.seq ?? 0;
+    if (this.cached && !this.cacheDirty && this.cached.seq === seq) return this.cached.ledger;
+    const loaded = await this.readState(reader, ctx);
+    if (loaded && loaded.seq === seq) this.cached = { seq, ledger: loaded };
+    return loaded;
+  }
+  async updateThreadRunState<T>(
+    tx: Tx,
+    action: (l: Ledger) => { result: T; touched: boolean },
+  ): Promise<T | undefined> {
+    const visible = await tx.doc(VisibleDoc, this.root);
+    if (!this.cached || this.cacheDirty || this.cached.seq !== visible.seq) return undefined;
+    const base = this.cached.ledger;
+    const nextData = {
+      ...base.data,
+      typing: { ...base.data.typing },
+      ...(base.data.chatActivity ? { chatActivity: { ...base.data.chatActivity } } : {}),
+      ...(base.data.chatTools ? { chatTools: { ...base.data.chatTools } } : {}),
+    };
+    const nextLedger: Ledger = { ...base, data: nextData };
+    const { result, touched } = action(nextLedger);
+    if (!touched) return result;
+    const core = await tx.doc(CoreDoc, this.root);
+    core.data = {
+      ...core.data,
+      typing: nextLedger.data.typing,
+      ...(nextLedger.data.chatActivity ? { chatActivity: nextLedger.data.chatActivity } : {}),
+      ...(nextLedger.data.chatTools ? { chatTools: nextLedger.data.chatTools } : {}),
+    };
+    if (!nextLedger.data.chatActivity) delete core.data.chatActivity;
+    if (!nextLedger.data.chatTools) delete core.data.chatTools;
+    await this.publish(tx, nextLedger.seq);
+    this.pendingCache = { seq: nextLedger.seq, ledger: nextLedger };
+    return result;
+  }
   private doc<T extends JsonObject>(tx: Tx, token: ReturnType<typeof member<T>>, key: string) {
     return tx.doc(token, this.root, key, null);
   }
@@ -227,6 +343,8 @@ export class BoardStore {
     const visible = await tx.doc(VisibleDoc, this.root);
     const seq = visible.seq + 1;
     await this.publish(tx, seq, workId);
+    this.cacheDirty = true;
+    this.pendingCache = undefined;
     this.pendingWorks.set(seq, copy(await this.work(tx, workId, progress)));
   }
   async append(tx: Tx, report: Report, sourceKey?: string) {
@@ -321,42 +439,60 @@ export class BoardStore {
       const key = row?.source ? `source/${row.source}` : address;
       return this.decodePayload(data, key, async i => (await read(Block, `${key}/${i}`))!.bytes);
     };
-    const works: Work[] = [], assignments: Assignment[] = [];
-    for (const id of await ids("works")) {
-      const body = await read(WorkBody, id), head = await read(WorkState, id);
-      if (body && head) {
+    const [workIds, assignmentIds, requestIds, visibleDoc, ...markerLists] = await Promise.all([
+      ids("works"),
+      ids("assignments"),
+      ids("requests"),
+      reader.snapshot(VisibleDoc, this.root, ctx),
+      ...markerNames.map(name => ids(name)),
+    ]);
+    const [worksRaw, assignmentsRaw, requestsRaw] = await Promise.all([
+      Promise.all(workIds.map(async id => {
+        const [body, head, artifactIds, sourceMessageIds] = await Promise.all([
+          read(WorkBody, id),
+          read(WorkState, id),
+          ids(`artifacts/${id}`),
+          ids(`sources/${id}`),
+        ]);
+        if (!body || !head) return undefined;
         const { progressKey, liveStatus, ...state } = head;
         if (progressKey) {
           const manual = (await loadReport(progressKey)).text;
           state.progress = liveStatus ? [manual, liveStatus].filter(Boolean).join("\n") : manual;
         }
-        works.push({ ...body, ...state, artifactIds: await ids(`artifacts/${id}`), sourceMessageIds: await ids(`sources/${id}`) } as Work);
-      }
-    }
-    for (const id of await ids("assignments")) {
-      const body = await read(AssignmentBody, id), head = await read(AssignmentState, id);
-      if (body && head) assignments.push({ ...body, ...head, inputIds: await ids(`inputs/${id}`) } as Assignment);
-    }
-    const requests: [string, string][] = [];
-    for (const id of await ids("requests")) {
-      const value = await read(RequestValue, digest(id));
-      if (value?.response === undefined) throw new Error(`请求回执缺失 ${id}`);
-      requests.push([id, value.response]);
-    }
-    const ledger = { ...core, requests: Object.fromEntries(requests), data: { ...core.data, works, assignments }, seq: (await reader.snapshot(VisibleDoc, this.root, ctx))?.seq ?? 0 };
-    for (const name of markerNames) ledger[name] = await ids(name);
-    for (const name of workflowCollections) {
-      if (!(name in core) && !(name in core.data)) continue;
-      const count = (await read(WorkflowCount, name))?.count ?? 0, rows = [];
-      for (let i = 0; i < count; i += 32) {
-        const page = await read(WorkflowPage, `${name}/${i / 32}`);
-        for (const id of page?.ids ?? []) {
-          const row = await read(WorkflowItem, `${name}/${digest(id)}`);
-          if (row?.value) rows.push(await this.expandInput(row.value, id => loadReport(digest(id))));
-        }
-      }
+        return { ...body, ...state, artifactIds, sourceMessageIds } as Work;
+      })),
+      Promise.all(assignmentIds.map(async id => {
+        const [body, head, inputIds] = await Promise.all([
+          read(AssignmentBody, id),
+          read(AssignmentState, id),
+          ids(`inputs/${id}`),
+        ]);
+        return body && head ? { ...body, ...head, inputIds } as Assignment : undefined;
+      })),
+      Promise.all(requestIds.map(async id => {
+        const value = await read(RequestValue, digest(id));
+        if (value?.response === undefined) throw new Error(`请求回执缺失 ${id}`);
+        return [id, value.response] as [string, string];
+      })),
+    ]);
+    const works = worksRaw.filter((w): w is Work => w !== undefined);
+    const assignments = assignmentsRaw.filter((a): a is Assignment => a !== undefined);
+    const ledger = { ...core, requests: Object.fromEntries(requestsRaw), data: { ...core.data, works, assignments }, seq: visibleDoc?.seq ?? 0 };
+    markerNames.forEach((name, idx) => { ledger[name] = markerLists[idx]!; });
+    await Promise.all(workflowCollections.map(async name => {
+      if (!(name in core) && !(name in core.data)) return;
+      const count = (await read(WorkflowCount, name))?.count ?? 0;
+      const pageCount = Math.ceil(count / 32);
+      const pages = await Promise.all(Array.from({ length: pageCount }, (_, idx) => read(WorkflowPage, `${name}/${idx}`)));
+      const itemIds = pages.flatMap(page => page?.ids ?? []);
+      const loaded = await Promise.all(itemIds.map(async id => {
+        const row = await read(WorkflowItem, `${name}/${digest(id)}`);
+        return row?.value ? this.expandInput(row.value, rid => loadReport(digest(rid))) : undefined;
+      }));
+      const rows = loaded.filter((r): r is WorkflowRow => r !== undefined);
       Object.assign(name in ledger ? ledger : ledger.data, { [name]: rows });
-    }
+    }));
     if (ledger.data.teams === undefined) ledger.data.teams = [];
     return ledger;
   }
@@ -501,10 +637,32 @@ export class BoardStore {
     await this.publish(tx, seq);
   }
   async edit<T>(tx: Tx, history: boolean, action: (ledger: Ledger, tx: Tx) => Promise<T> | T, report?: Report) {
-    const before = await this.view(tx, history);
-    const ledger = copy(before);
-    const result = await action(ledger, tx);
-    await this.save(tx, ledger, before, history, report);
-    return result;
+    const visibleSeq = (await tx.doc(VisibleDoc, this.root)).seq;
+    const fromCache = !history && this.cached && !this.cacheDirty && this.cached.seq === visibleSeq;
+    const before = fromCache ? this.cached!.ledger : clonePlain(await this.view(tx, history));
+    const ledger = structuredClone(before);
+    try {
+      const result = await action(ledger, tx);
+      if (!history && same(ledger, before)) {
+        if (!fromCache) {
+          this.pendingCache = { seq: visibleSeq, ledger: before };
+        }
+        return result;
+      }
+      await this.save(tx, ledger, before, history, report);
+      if (ledger.inbox.some(row => row.reportText)) {
+        ledger.inbox = await Promise.all(
+          ledger.inbox.map(row => this.expandInput(row, async id => (await this.readRecord(tx, digest(id))).report) as Promise<Ledger["inbox"][number]>),
+        );
+      }
+      this.pendingCache = {
+        seq: ledger.seq,
+        ledger: history ? { ...ledger, reports: [] } : ledger,
+      };
+      return result;
+    } catch (error) {
+      this.pendingCache = undefined;
+      throw error;
+    }
   }
 }

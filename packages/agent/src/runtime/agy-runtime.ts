@@ -2270,8 +2270,15 @@ export class AgyRuntime {
       let mcpCallStarted = false;
       let currentActivity: ChatActivity = "processing";
       let liveChain = Promise.resolve();
+      let lastLiveKey = "";
+
+      const liveStateKey = (state: { typing: boolean; activity?: ChatActivity; tools?: ChatToolProgress }) =>
+        `${state.typing ? 1 : 0}|${state.activity ?? ""}|${state.tools ? `${state.tools.earlier ?? 0}:${state.tools.steps.map(s => `${s.name}:${s.state}`).join(",")}` : ""}`;
 
       const queueLive = (state: { typing: boolean; activity?: ChatActivity; tools?: ChatToolProgress }) => {
+        const key = liveStateKey(state);
+        if (key === lastLiveKey) return;
+        lastLiveKey = key;
         liveChain = liveChain
           .then(() => this.host.projectFrontLive(input.threadId, state))
           .catch(() => {});
@@ -3320,17 +3327,23 @@ export class AgyRuntime {
               }
               promptBlocks.push(nextInput.text);
 
+              let lastWorkerStatus = "";
+              const reportWorkerStatus = (status: string) => {
+                if (status === lastWorkerStatus) return;
+                lastWorkerStatus = status;
+                void this.host.syncWorkerProgress(assignmentId, status);
+              };
               await slot.acp.prompt(
                 [{ type: "text", text: promptBlocks.join("\n\n") }],
                 {
                   onThought: () => {
-                    void this.host.syncWorkerProgress(assignmentId, `第 ${roundIndex} 轮 · 正在思考与整理下一步`);
+                    reportWorkerStatus(`第 ${roundIndex} 轮 · 正在思考与整理下一步`);
                   },
                   onToolUpdate: step => {
                     workerToolStepCount += 1;
                     if (step.state === "running") {
                       finalSegmentText = "";
-                      void this.host.syncWorkerProgress(assignmentId, `第 ${roundIndex} 轮 · 正在执行 ${step.name}`);
+                      reportWorkerStatus(`第 ${roundIndex} 轮 · 正在执行 ${step.name}`);
                     } else {
                       roundIndex += 1;
                       recordToolLog(

@@ -994,15 +994,18 @@ export class DeepBotApp {
     this.pumpEnabled = this.options.pumpMode !== "durable";
     this.pumpWatch = this.harness.observeCommits({
       advance: ({ changes }) => {
-        if (this.board) for (const c of changes) {
-          if (c.type !== "document" || c.kind !== "change" || c.record.kind !== VisibleDoc.definition.kind) continue;
-          const { seq, previous, workId } = c.value;
-          if (typeof seq !== "number") continue;
-          const work = this.board.pendingWorks.get(seq);
-          this.board.pendingWorks.delete(seq);
-          if (work && work.id === workId && previous === this.lastPublishedSeq) {
-            this.lastPublishedSeq = seq;
-            this.emitAgentEvent({ type: "work.updated", work, seq });
+        if (this.board) {
+          this.board.onCommit(changes as readonly { type: string; record?: { kind?: string } }[]);
+          for (const c of changes) {
+            if (c.type !== "document" || c.kind !== "change" || c.record.kind !== VisibleDoc.definition.kind) continue;
+            const { seq, previous, workId } = c.value;
+            if (typeof seq !== "number") continue;
+            const work = this.board.pendingWorks.get(seq);
+            this.board.pendingWorks.delete(seq);
+            if (work && work.id === workId && previous === this.lastPublishedSeq) {
+              this.lastPublishedSeq = seq;
+              this.emitAgentEvent({ type: "work.updated", work, seq });
+            }
           }
         }
         if (changes.some(c => c.type === "entry" || (c.type === "document" &&
@@ -1030,7 +1033,11 @@ export class DeepBotApp {
     return (await tx.doc(LedgerDoc, this.root.id)) as Ledger;
   }
   async ledgerSnapshot(): Promise<Readonly<Ledger>> {
-    if (this.board) return this.root.commit(async tx => copy(await this.board!.view(tx, false)), ctx);
+    if (this.board) {
+      const cached = await this.board.snapshotCached(this.harness, ctx);
+      if (cached) return cached;
+      return this.root.commit(async tx => copy(await this.board!.view(tx, false)), ctx);
+    }
     return (await this.harness.snapshot(LedgerDoc, this.root.id, ctx))!;
   }
   async ledger(): Promise<Ledger> {
@@ -1038,7 +1045,7 @@ export class DeepBotApp {
     return copy(await this.ledgerSnapshot());
   }
   async readLedger(read: DocumentReader, context: Context) {
-    if (this.board) return this.board.readState(read, context);
+    if (this.board) return this.board.snapshotCached(read, context);
     if (this.root) return read.snapshot(LedgerDoc, this.root.id, context);
     return undefined;
   }
@@ -1581,7 +1588,9 @@ export class DeepBotApp {
     });
   }
   async updateLedger<T>(fn: (l: Ledger, tx: Tx) => T | Promise<T>): Promise<T> {
-    return this.root.commit(tx => this.editLedger(tx, fn), ctx);
+    const result = await this.root.commit(tx => this.editLedger(tx, fn), ctx);
+    this.board?.commitCache();
+    return result;
   }
   private async editLedger<T>(tx: Tx, fn: (l: Ledger, tx: Tx) => T | Promise<T>, history = false): Promise<T> {
     if (this.board) return this.board.edit(tx, history, fn);
@@ -1591,11 +1600,15 @@ export class DeepBotApp {
     return this.mutateState(fn, true);
   }
   async mutateState<T>(fn: (l: Ledger, tx: Tx) => T | Promise<T>, history = false): Promise<T> {
-    if (this.board) return this.root.commit(tx => this.board!.edit(tx, history, async (l, tx) => {
-      const result = await fn(l, tx);
-      await this.archiveOverflowMessages(tx, l);
+    if (this.board) {
+      const result = await this.root.commit(tx => this.board!.edit(tx, history, async (l, tx) => {
+        const out = await fn(l, tx);
+        await this.archiveOverflowMessages(tx, l);
+        return out;
+      }), ctx);
+      this.board.commitCache();
       return result;
-    }), ctx);
+    }
     return this.root.commit(async (tx) => {
       // Chord clones values on insertion. Edit one ordinary object graph, then publish it
       // atomically so references to newly inserted work/assignment records remain coherent.
@@ -2170,7 +2183,7 @@ export class DeepBotApp {
   }
   private async emitProjectQuery(event: Extract<EventPayload, { type: "connector.t3.project-list" | "error" }>) {
     if (this.closing) return;
-    const seq = (await this.ledgerSnapshot()).seq;
+    const seq = await this.sequence();
     this.emitAgentEvent({ ...event, seq });
     if (event.type === "connector.t3.project-list")
       this.emitAgentEvent({ type: "ack", requestId: event.requestId, seq });
@@ -2369,6 +2382,7 @@ export class DeepBotApp {
         if (coveredByDelta) deltaCandidateSeq = draft.seq;
         return { kind: "delta" as const, seq: draft.seq, coveredByDelta, delta };
       }, false), ctx);
+      this.board?.commitCache();
     } catch (error) {
       if (deltaCandidateSeq !== undefined) this.deltaSeqs.delete(deltaCandidateSeq);
       throw error;
@@ -2432,7 +2446,7 @@ export class DeepBotApp {
     }
     if (cmd.type === "artifact.preview" || cmd.type === "artifact.open") {
       await this.artifactCommand(cmd, emit);
-      const seq = (await this.ledgerSnapshot()).seq;
+      const seq = await this.sequence();
       return { seq, events: captured };
     }
     if (cmd.type === "work.open-herdr") {
@@ -2465,7 +2479,7 @@ export class DeepBotApp {
         projects => this.emitProjectQuery({ type: "connector.t3.project-list", requestId: cmd.requestId, projects }),
         error => this.emitProjectQuery({ type: "error", requestId: cmd.requestId, message: errorMessage(error) }),
       ).catch(() => { /* The ledger may already be closed during shutdown. */ });
-      return { seq: (await this.ledgerSnapshot()).seq, events: captured };
+      return { seq: await this.sequence(), events: captured };
     }
     if (cmd.type === "message.open-file" || cmd.type === "message.reveal-file") {
       if (guest) throw ownerOnly();
@@ -2501,7 +2515,7 @@ export class DeepBotApp {
               throw new Error("无法读取消息图片");
             },
           );
-      const seq = (await this.ledgerSnapshot()).seq;
+      const seq = await this.sequence();
       emit({
         type: "message.image.loaded", requestId: cmd.requestId, seq,
         file: { kind: "image", image: loaded },
@@ -2532,11 +2546,11 @@ export class DeepBotApp {
       // Network operations must leave the JSON-lines reader free for chat and other commands.
       void query.result.then(async (event) => {
         if (this.closing) return;
-        const seq = (await this.ledgerSnapshot()).seq;
+        const seq = await this.sequence();
         this.emitAgentEvent({ ...event, seq });
         this.emitAgentEvent({ type: "ack", requestId: cmd.requestId, seq });
       }).catch(() => { /* The ledger may already be closed during shutdown. */ });
-      return { seq: (await this.ledgerSnapshot()).seq, events: captured };
+      return { seq: await this.sequence(), events: captured };
     }
     if (cmd.type === "agent.refresh" || cmd.type === "agent.test") {
       const digest = fingerprint(cmd);
@@ -2599,7 +2613,7 @@ export class DeepBotApp {
         this.emitAgentEvent({ ...event, seq: latest.seq });
         this.emitAgentEvent({ type: "ack", requestId: cmd.requestId, seq: latest.seq });
       }).catch(() => { /* The ledger may already be closed during shutdown. */ });
-      return { seq: (await this.ledgerSnapshot()).seq, events: captured };
+      return { seq: await this.sequence(), events: captured };
     }
     const digest = fingerprint(cmd);
     if (this.modelQueries.has(cmd.requestId)) throw new Error("requestId 已被其他内容使用");
@@ -2653,7 +2667,6 @@ export class DeepBotApp {
             l.requests[cmd.requestId] = digest;
             changed(l);
           });
-          await this.skills.scan();
           const latest = await this.ledgerSnapshot();
           this.publish(latest);
           return latest.seq;
@@ -2690,7 +2703,6 @@ export class DeepBotApp {
         for (const threadId of droppedThreads) {
           this.agyRuntime.dropBot(threadId);
         }
-        await this.skills.scan();
         const latest = await this.ledgerSnapshot();
         this.publish(latest);
         return latest.seq;
@@ -2700,7 +2712,7 @@ export class DeepBotApp {
     }
     if (isChatSend(cmd)) {
       await this.sendMessageCommand(cmd, digest, emit, guest);
-      const seq = (await this.ledgerSnapshot()).seq;
+      const seq = await this.sequence();
       return { seq, events: captured };
     }
     if (cmd.type === "connector.t3.configure" || cmd.type === "connector.t3.save" || cmd.type === "connector.t3.connect" ||
@@ -2720,9 +2732,9 @@ export class DeepBotApp {
         } catch (error) {
           result = { type: "error", requestId: cmd.requestId, message: errorMessage(error, "无法更新连接配置") };
         }
-        if (!this.closing) this.emitAgentEvent({ ...result, seq: (await this.ledgerSnapshot()).seq });
+        if (!this.closing) this.emitAgentEvent({ ...result, seq: await this.sequence() });
       }).catch(() => { /* The ledger may already be closed during shutdown. */ });
-      return { seq: (await this.ledgerSnapshot()).seq, events: captured };
+      return { seq: await this.sequence(), events: captured };
     }
     let preNewBotLease: { migratable: boolean; ownerEpoch: number; homeHostId: string; placement: BotPlacement; ownershipStatus: BotOwnershipStatus } | undefined;
     if (cmd.type === "skill.access.update") {
@@ -4805,6 +4817,10 @@ export class DeepBotApp {
       !incoming.evidence?.length && !incoming.invalidatedPermissionIds?.length && !incoming.resolvedRequests?.length;
     const board = this.board;
     const cursor = board ? await this.root.commit(tx => simple ? board.progress(tx, incoming, feed, sourceKey) : board.edit(tx, false, apply, incoming), ctx) : await this.updateLedger(apply);
+    if (board) {
+      if (simple) board.invalidateCache();
+      else board.commitCache();
+    }
     if (incoming.kind === "failed") void this.cleanTmpIfIdle().catch(() => {});
     return cursor;
   }
@@ -5657,7 +5673,7 @@ export class DeepBotApp {
         }
         return true;
       });
-      if (applied && "error" in result) this.emitAgentEvent({ type: "error", requestId: effect.id, message: result.error, seq: (await this.ledgerSnapshot()).seq });
+      if (applied && "error" in result) this.emitAgentEvent({ type: "error", requestId: effect.id, message: result.error, seq: await this.sequence() });
       return true;
     }
     if (effect.kind === "cancel") {
@@ -6012,7 +6028,7 @@ export class DeepBotApp {
         if (event.type === "snapshot") this.wakePump();
         this.options.emit?.(event);
       },
-      readLocalSeq: async () => (await this.ledgerSnapshot()).seq,
+      readLocalSeq: async () => this.sequence(),
       hasLocalBot: async (botId) => (await this.ledgerSnapshot()).data.bots.some((b) => b.id === botId),
       hasLocalMessage: async (messageId) => (await this.ledgerSnapshot()).data.messages.some((m) => m.id === messageId),
       findLocalBot: async (botId) => {
@@ -6925,32 +6941,34 @@ export class DeepBotApp {
     return brief.agentConfig?.agentId === "antigravity" ? (brief.agentConfig.model?.trim() || "default") : undefined;
   }
   private async reconcileAllBotsAgentsOnBoot(): Promise<void> {
+    const snap = await this.ledgerSnapshot();
+    const updates = new Map<string, string>();
+    for (const b of snap.data.bots) {
+      if (!this.isBotExecutableQuiet(b) || !this.isAntigravityBot(b)) continue;
+      const nextInstructions = this.agentsFiles.reconcile(b.workspace, b.instructions, true);
+      if (nextInstructions !== b.instructions) updates.set(b.id, nextInstructions);
+    }
+    if (!updates.size) return;
     await this.mutateState((l) => {
       let dirty = false;
       for (const b of l.data.bots) {
-        if (!this.isBotExecutableQuiet(b) || !this.isAntigravityBot(b)) continue;
-        const nextInstructions = this.agentsFiles.reconcile(
-          b.workspace,
-          b.instructions,
-          true,
-        );
-        if (nextInstructions !== b.instructions) {
-          b.instructions = nextInstructions;
-          dirty = true;
-        }
+        const nextInstructions = updates.get(b.id);
+        if (nextInstructions === undefined || nextInstructions === b.instructions) continue;
+        b.instructions = nextInstructions;
+        dirty = true;
       }
       if (dirty) changed(l);
     });
   }
   private async reconcileBotAgentsBeforeTurn(botId: string): Promise<void> {
+    const snap = await this.ledgerSnapshot();
+    const current = snap.data.bots.find(item => item.id === botId);
+    if (!current || !this.isBotExecutableQuiet(current) || !this.isAntigravityBot(current)) return;
+    const nextInstructions = this.agentsFiles.reconcile(current.workspace, current.instructions, true);
+    if (nextInstructions === current.instructions) return;
     await this.mutateState((l) => {
       const b = l.data.bots.find(item => item.id === botId);
       if (!b || !this.isBotExecutableQuiet(b) || !this.isAntigravityBot(b)) return;
-      const nextInstructions = this.agentsFiles.reconcile(
-        b.workspace,
-        b.instructions,
-        true,
-      );
       if (nextInstructions !== b.instructions) {
         b.instructions = nextInstructions;
         changed(l);
@@ -7201,41 +7219,42 @@ export class DeepBotApp {
               delta: Extract<EventPayload, { type: "thread.delta" }>;
             }
           | undefined;
-        try {
-          commit = await this.updateLedger((l) => {
-            const seqBefore = l.seq;
-            const bot = l.data.bots.find(item => item.threadId === threadId);
-            const hasMoreInbox = Boolean(
-              !state.typing && bot && this.isBotExecutableQuiet(bot) && l.inbox.some(i => i.threadId === threadId),
-            );
-            const targetTyping = state.typing || hasMoreInbox;
-            const targetActivity = state.typing ? state.activity : (hasMoreInbox ? "processing" : undefined);
-            const targetTools = state.typing ? state.tools : undefined;
-            let touched = false;
-            if (Boolean(l.data.typing[threadId]) !== targetTyping) {
-              l.data.typing[threadId] = targetTyping;
-              touched = true;
-            }
-            l.data.chatActivity ??= {};
-            if (l.data.chatActivity[threadId] !== targetActivity) {
-              if (targetActivity) l.data.chatActivity[threadId] = targetActivity;
-              else delete l.data.chatActivity[threadId];
-              touched = true;
-            }
-            if (!sameTools(l.data.chatTools?.[threadId], targetTools)) {
-              const toolsByThread = (l.data.chatTools ??= {});
-              if (targetTools) toolsByThread[threadId] = copy(targetTools);
-              else delete toolsByThread[threadId];
-              touched = true;
-            }
-            if (!touched) return undefined;
-            changed(l);
-            const coveredByDelta = this.recordDeltaCommit(seqBefore, l.seq);
-            if (coveredByDelta) deltaCandidateSeq = l.seq;
-            const nextAct = l.data.chatActivity[threadId];
-            const nextTools = l.data.chatTools?.[threadId];
-            const nextErr = l.data.errors[threadId];
-            return {
+        const applyLive = (l: Ledger) => {
+          const seqBefore = l.seq;
+          const bot = l.data.bots.find(item => item.threadId === threadId);
+          const hasMoreInbox = Boolean(
+            !state.typing && bot && this.isBotExecutableQuiet(bot) && l.inbox.some(i => i.threadId === threadId),
+          );
+          const targetTyping = state.typing || hasMoreInbox;
+          const targetActivity = state.typing ? state.activity : (hasMoreInbox ? "processing" : undefined);
+          const targetTools = state.typing ? state.tools : undefined;
+          let touched = false;
+          if (Boolean(l.data.typing[threadId]) !== targetTyping) {
+            l.data.typing[threadId] = targetTyping;
+            touched = true;
+          }
+          l.data.chatActivity ??= {};
+          if (l.data.chatActivity[threadId] !== targetActivity) {
+            if (targetActivity) l.data.chatActivity[threadId] = targetActivity;
+            else delete l.data.chatActivity[threadId];
+            touched = true;
+          }
+          if (!sameTools(l.data.chatTools?.[threadId], targetTools)) {
+            const toolsByThread = (l.data.chatTools ??= {});
+            if (targetTools) toolsByThread[threadId] = copy(targetTools);
+            else delete toolsByThread[threadId];
+            touched = true;
+          }
+          if (!touched) return { result: undefined, touched: false };
+          changed(l);
+          const coveredByDelta = this.recordDeltaCommit(seqBefore, l.seq);
+          if (coveredByDelta) deltaCandidateSeq = l.seq;
+          const nextAct = l.data.chatActivity[threadId];
+          const nextTools = l.data.chatTools?.[threadId];
+          const nextErr = l.data.errors[threadId];
+          return {
+            touched: true,
+            result: {
               seq: l.seq,
               coveredByDelta,
               delta: {
@@ -7247,8 +7266,24 @@ export class DeepBotApp {
                 ...(nextTools ? { chatTools: copy(nextTools) } : {}),
                 ...(nextErr ? { error: nextErr } : {}),
               },
-            };
-          });
+            },
+          };
+        };
+        try {
+          if (this.board) {
+            let narrowHit = false;
+            commit = await this.root.commit(async (tx) => {
+              const fast = await this.board!.updateThreadRunState(tx, (l) => {
+                narrowHit = true;
+                return applyLive(l);
+              });
+              if (narrowHit) return fast;
+              return this.board!.edit(tx, false, (l) => applyLive(l).result);
+            }, ctx);
+            this.board.commitCache();
+          } else {
+            commit = await this.updateLedger((l) => applyLive(l).result);
+          }
         } catch (error) {
           if (deltaCandidateSeq !== undefined) this.deltaSeqs.delete(deltaCandidateSeq);
           throw error;

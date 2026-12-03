@@ -1093,15 +1093,24 @@ export function buildFrontToolSet(app: DeepBotApp) {
                     ...(m.workId ? { workId: m.workId } : {}),
                     ...(m.replyTo ? { replyTo: m.replyTo } : {}),
                   }));
+          const artifactsByWork = new Map<string, typeof l.data.artifacts>();
+          if (scope !== "messages") {
+            for (const a of l.data.artifacts) {
+              let list = artifactsByWork.get(a.workId);
+              if (!list) {
+                list = [];
+                artifactsByWork.set(a.workId, list);
+              }
+              list.push(a);
+            }
+          }
           const works =
             scope === "messages"
               ? undefined
               : l.data.works
                   .filter((w) => {
                     if (w.ownerBotId !== b.id) return false;
-                    const artifacts = l.data.artifacts.filter(
-                      (a) => a.workId === w.id,
-                    );
+                    const artifacts = artifactsByWork.get(w.id) ?? [];
                     const haystack = [
                       w.title,
                       w.goal,
@@ -1125,13 +1134,11 @@ export function buildFrontToolSet(app: DeepBotApp) {
                     outcome: w.outcome ?? w.phase,
                     folder: w.cwd,
                     updatedAt: new Date(w.updatedAt).toISOString(),
-                    artifacts: l.data.artifacts
-                      .filter((a) => a.workId === w.id)
-                      .map((a) => ({
-                        name: a.name,
-                        ...(a.path ? { path: a.path } : {}),
-                        ...(a.url ? { url: a.url } : {}),
-                      })),
+                    artifacts: (artifactsByWork.get(w.id) ?? []).map((a) => ({
+                      name: a.name,
+                      ...(a.path ? { path: a.path } : {}),
+                      ...(a.url ? { url: a.url } : {}),
+                    })),
                   }));
           return out({
             ...(messages ? { messages } : {}),
