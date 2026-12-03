@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -28,10 +28,13 @@ function recordSpawn(mode) {
   saveState(state);
 }
 
+let saveSeq = 0;
 function saveState(state) {
   if (!stateFile) return;
   mkdirSync(dirname(stateFile), { recursive: true });
-  writeFileSync(stateFile, JSON.stringify(state, null, 2), "utf8");
+  const tmpPath = `${stateFile}.${process.pid}.${++saveSeq}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(state, null, 2), "utf8");
+  renameSync(tmpPath, stateFile);
 }
 
 function postMcp(mcpServer, method, params) {
@@ -548,7 +551,8 @@ async function handleLine(line) {
     }
 
     if (!isWorker) {
-      if (promptText.includes("SLOW_STREAM")) {
+      const currentTurn = promptText.split("本批事件：").at(-1) ?? promptText;
+      if (currentTurn.includes("SLOW_STREAM")) {
         const entry = { id: msg.id, sessionId, cancelled: false, timer: null };
         activePrompt = entry;
         entry.timer = setTimeout(() => {
@@ -559,8 +563,8 @@ async function handleLine(line) {
         }, 400);
         return;
       }
-      if (promptText.includes("派活结构化汇报") && promptText.includes('"kind":"ready"')) {
-        const match = promptText.match(/"workId":"([^"]+)"/);
+      if (currentTurn.includes("派活结构化汇报") && currentTurn.includes('"kind":"ready"')) {
+        const match = currentTurn.match(/"workId":"([^"]+)"/);
         const workId = match?.[1] ?? "";
         if (mcp && workId) {
           const detail = await postMcp(mcp, "tools/call", { name: "work_detail", arguments: { workId } });
@@ -585,7 +589,7 @@ async function handleLine(line) {
         answer(msg.id, { stopReason: "end_turn" });
         return;
       }
-      if (promptText.includes("TRY_FRONT_WRITE")) {
+      if (currentTurn.includes("TRY_FRONT_WRITE")) {
         const allowed = await askPermission(sessionId, {
           toolCallId: "front-write-1",
           name: "write_to_file",
@@ -595,8 +599,8 @@ async function handleLine(line) {
         answer(msg.id, { stopReason: "end_turn" });
         return;
       }
-      if (promptText.includes("REMEMBER_PREF") && mcp) {
-        const msgIdMatch = promptText.match(/"messageId":"([^"]+)"/);
+      if (currentTurn.includes("REMEMBER_PREF") && mcp) {
+        const msgIdMatch = currentTurn.match(/"messageId":"([^"]+)"/);
         const sourceId = msgIdMatch?.[1] ?? "";
         await postMcp(mcp, "tools/call", {
           name: "memory_set",
@@ -606,7 +610,7 @@ async function handleLine(line) {
         answer(msg.id, { stopReason: "end_turn" });
         return;
       }
-      if (promptText.includes("START_WORK_AND_PASS_QUIET") && mcp) {
+      if (currentTurn.includes("START_WORK_AND_PASS_QUIET") && mcp) {
         send({
           method: "session/update",
           params: {
@@ -655,11 +659,17 @@ async function handleLine(line) {
         answer(msg.id, { stopReason: "end_turn" });
         return;
       }
-      const currentTurn = promptText.split("本批事件：").at(-1) ?? promptText;
       if (currentTurn.includes("USE_SKILL:") && mcp) {
         const match = currentTurn.match(/USE_SKILL:([a-zA-Z0-9._-]+)/);
         const skillId = match?.[1] ?? "";
-        const dynamicBlock = (promptText.split("当前 Bot 状态：").at(-1) ?? "").split("本批事件：")[0] ?? "";
+        const stateHeader = promptText.includes("[Bot 状态基线]")
+          ? "[Bot 状态基线]"
+          : promptText.includes("[Bot 状态更新]")
+            ? "[Bot 状态更新]"
+            : "当前 Bot 状态：";
+        const dynamicBlock = promptText.includes(stateHeader)
+          ? (promptText.split(stateHeader).at(-1) ?? "").split("当前时间：")[0] ?? ""
+          : "";
         const hasInState = dynamicBlock.includes(`"id":"${skillId}"`);
         let readText = "";
         let isErr = false;
@@ -716,9 +726,9 @@ async function handleLine(line) {
         });
         return;
       }
-      if (promptText.includes("START_SELF_WORK") && mcp) {
+      if (currentTurn.includes("START_SELF_WORK") && mcp) {
         emitText("这段工具前的思考文字不应单独发成气泡");
-        const outWrite = promptText.includes("OUTSIDE_WRITE");
+        const outWrite = currentTurn.includes("OUTSIDE_WRITE");
         await postMcp(mcp, "tools/call", {
           name: "work_start",
           arguments: {

@@ -14,7 +14,17 @@ import { obj, str, arr, bool, num, opt, map, union } from "@earendil-works/pi-sc
 import { allowedPath } from "../policy/gate.ts";
 import type { DeepBotApp } from "../runtime/app.ts";
 import { textOf } from "../runtime/conversation-values.ts";
-import { addMessage, clearThreadActivity, copy, isCurrentAssignment, touchWork, type Ledger } from "../work/ledger.ts";
+import {
+  addMessage,
+  clearThreadActivity,
+  copy,
+  fingerprint,
+  isCurrentAssignment,
+  touchWork,
+  type FrontStateSectionKey,
+  type FrontStateSlice,
+  type Ledger,
+} from "../work/ledger.ts";
 import type { Bot, RouteRule, Routine, Work } from "../protocol.ts";
 import { defineSharedTool, type BridgeToolFactory } from "../runtime/bridge-mcp.ts";
 import { finishTurnReceipt, receiptOutput } from "./turn-receipt.ts";
@@ -203,6 +213,122 @@ async function workSendResult(
 }
 export async function executeWorkSend(...args: Parameters<typeof workSendResult>): Promise<string> {
   return textOf((await workSendResult(...args)).output);
+}
+
+function makeFrontStateSlice(key: FrontStateSectionKey, label: string, content: string): FrontStateSlice {
+  return { key, label, content, hash: fingerprint(content) };
+}
+
+/**
+ * Lossless slimmed state slices for `agy` foreground fingerprint-delta injection.
+ * Empty slices carry `content: ""` so non-empty -> empty transitions emit an explicit clear delta.
+ */
+export function buildFrontStateSlices(
+  app: DeepBotApp,
+  l: Readonly<Ledger>,
+  b: Readonly<Bot>,
+  threadId = b.threadId,
+): FrontStateSlice[] {
+  const memories = l.data.memories
+    .filter((m) => m.botId === b.id)
+    .map(({ id, text }) => ({ id, text }));
+  const readySkills = new Map(
+    app.skills
+      .entries()
+      .filter((s) => s.health === "ready")
+      .map((s) => [s.id, s]),
+  );
+  const enabledSkills = (b.skillIds ?? [])
+    .map((id) => readySkills.get(id))
+    .filter((s): s is NonNullable<typeof s> => Boolean(s))
+    .map(({ id, name, description }) => ({ id, name, description }));
+  const dispatchers = [
+    { id: "self", name: "Bot 自己的后台分身", available: true },
+    ...l.data.connectors
+      .filter((c) => c.dispatch)
+      .map((c) => ({
+        id: c.id,
+        name: c.name,
+        available: c.available,
+        ...(c.reason ? { reason: c.reason } : {}),
+        ...(c.remoteT3 ? { remoteT3: true } : {}),
+        ...(c.herdr
+          ? {
+              herdrAgents: app
+                .herdrAgents()
+                .filter((agent) => agent.installed)
+                .map(({ id, name, models, defaultModel }) => ({
+                  id,
+                  name,
+                  ...(defaultModel ? { defaultModel } : {}),
+                  models,
+                })),
+            }
+          : {}),
+      })),
+  ];
+  const toolConnectors = l.data.connectors
+    .filter((c) => c.tools !== undefined && mcpAllowed(c, b.id))
+    .map((c) => ({ id: c.id, name: c.name, tools: c.tools }));
+  const rules = l.data.rules
+    .filter((r) => r.botId === b.id && r.enabled && r.confirmed)
+    .map(({ id, name, match, assignee, herdrAgent, herdrModel, askFirst }) => ({
+      id,
+      name,
+      match,
+      assignee,
+      ...(herdrAgent ? { herdrAgent } : {}),
+      ...(herdrModel ? { herdrModel } : {}),
+      askFirst,
+    }));
+  const myTeams = teamsOfBot(l.data.teams, b.id).map((t) => ({
+    id: t.id,
+    name: t.name,
+    memberBotIds: t.memberBotIds,
+  }));
+  const collaborators = listBotCollaborators(l.data.bots, l.data.teams, b.id).map((c) => ({
+    id: c.id,
+    name: c.name,
+    relation: c.relation,
+    teamIds: c.teams.map((t) => t.id),
+    teamNames: c.teams.map((t) => t.name),
+    ...(c.duty ? { duty: c.duty } : {}),
+  }));
+  const recentEnded = l.data.works
+    .filter((w) => w.threadId === threadId && w.state === "ended")
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, 3)
+    .map((w) => ({
+      id: w.id,
+      title: w.title,
+      outcome: w.outcome ?? w.phase,
+      folder: w.cwd,
+      updatedAt: new Date(w.updatedAt).toISOString(),
+    }));
+
+  return [
+    makeFrontStateSlice("memories", "essential 记忆", memories.length ? JSON.stringify(memories) : ""),
+    makeFrontStateSlice("folders", "关联文件夹", b.folders.length ? JSON.stringify(b.folders) : ""),
+    makeFrontStateSlice(
+      "enabledSkills",
+      "已启用技能（仅可通过 skill_read 读取完整说明与附属资源）",
+      enabledSkills.length ? JSON.stringify(enabledSkills) : "",
+    ),
+    makeFrontStateSlice("dispatchers", "派活对象", JSON.stringify(dispatchers)),
+    makeFrontStateSlice(
+      "toolConnectors",
+      "工具连接器（connector_list / connector_call 可调）",
+      toolConnectors.length ? JSON.stringify(toolConnectors) : "",
+    ),
+    makeFrontStateSlice("rules", "已确认规矩", rules.length ? JSON.stringify(rules) : ""),
+    makeFrontStateSlice("teams", "所属团队", myTeams.length ? JSON.stringify(myTeams) : ""),
+    makeFrontStateSlice(
+      "collaborators",
+      "可协作 Bot（可通过 bot_message 发消息）",
+      collaborators.length ? JSON.stringify(collaborators) : "",
+    ),
+    makeFrontStateSlice("recentEnded", "近期已结束事项", recentEnded.length ? JSON.stringify(recentEnded) : ""),
+  ];
 }
 
 export function renderFrontDynamicState(app: DeepBotApp, l: Readonly<Ledger>, b: Readonly<Bot>): string {

@@ -31,9 +31,51 @@ import {
 import type { BridgeCallRecord, BridgeMcpServer, BridgeToolDefinition } from "./bridge-mcp.ts";
 import { isDispatchTool, isSilentControlTool } from "./chat-tools.ts";
 import { fingerprint } from "./fingerprint.ts";
-import type { CliFrontSessionRecord, FrontStateHashes } from "../work/ledger.ts";
+import type { CliFrontSessionRecord, FrontStateHashes, FrontStateSlice } from "../work/ledger.ts";
 
 export { AgyRpcError, type AgyFailureKind };
+
+const EMPTY_SLICE_HASH = fingerprint("");
+
+/**
+ * Renders either the baseline non-empty dynamic state slices or an incremental fingerprint diff.
+ * Non-empty -> empty transitions emit an explicit `（已清空）` marker so the model drops stale facts.
+ */
+export function renderFrontStateDelta(
+  slices: readonly FrontStateSlice[],
+  prevHashes: FrontStateHashes | undefined,
+  isBaseline: boolean,
+): { block: string | undefined; nextHashes: FrontStateHashes } {
+  const nextHashes: FrontStateHashes = {};
+  for (const slice of slices) {
+    nextHashes[slice.key] = slice.hash;
+  }
+
+  if (isBaseline || !prevHashes) {
+    const lines = slices
+      .filter(slice => slice.content !== "")
+      .map(slice => `- ${slice.label}：${slice.content}`);
+    return {
+      block: lines.length ? `[Bot 状态基线]\n${lines.join("\n")}` : undefined,
+      nextHashes,
+    };
+  }
+
+  const changedLines: string[] = [];
+  for (const slice of slices) {
+    const prevHash = prevHashes[slice.key];
+    if (prevHash === slice.hash) continue;
+    if (slice.content !== "") {
+      changedLines.push(`- ${slice.label}：${slice.content}`);
+    } else if (prevHash !== undefined && prevHash !== EMPTY_SLICE_HASH) {
+      changedLines.push(`- ${slice.label}：（已清空）`);
+    }
+  }
+  return {
+    block: changedLines.length ? `[Bot 状态更新]\n${changedLines.join("\n")}` : undefined,
+    nextHashes,
+  };
+}
 
 export type AgyOpenMode = "reused_live" | "resumed_persisted" | "created_fresh";
 export type AgySessionHealth = "idle_unspawned" | "opening" | "healthy" | "poisoned" | "closed";
@@ -356,7 +398,7 @@ export interface AgyRuntimeHost {
   findMessage(messageId: string, threadId: string): Promise<Message | undefined>;
   frontToolsFor(conversationId: string, getTaskId: () => string): BridgeToolDefinition[];
   workerToolsFor(conversationId: string, getTaskId: () => string): BridgeToolDefinition[];
-  frontSystemContract(botId: string): Promise<string>;
+  frontSystemContract(botId: string): Promise<{ text: string; hash: string }>;
   workerSystemContract(brief: Brief): string;
   getFrontSessionState(threadId: string): Promise<{
     sessionId?: string;
@@ -1566,14 +1608,13 @@ export class AgyRuntime {
           const persisted = await this.host.getFrontSessionState(input.threadId);
           const canResume = persisted.model === input.modelId ? persisted.sessionId : undefined;
           const systemContract = await this.host.frontSystemContract(input.botId);
-          const contractHash = fingerprint(systemContract);
           const opened = await slot.acp.ensureOpen({
             env: this.host.env(),
             cwd: input.workspace,
             additionalDirectories: input.additionalDirectories,
             mcpServer: slot.bridge.mcpServer,
             ...(canResume ? { resumeSessionId: canResume } : {}),
-            systemPromptAppend: systemContract,
+            systemPromptAppend: systemContract.text,
             modelId: input.modelId,
             onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
             onResumeFallback: () => {
@@ -1589,7 +1630,7 @@ export class AgyRuntime {
               sessionId: opened.sessionId,
               model: input.modelId,
               turnCount: 0,
-              ...(opened.systemPromptApplied ? { systemContractHash: contractHash } : {}),
+              ...(opened.systemPromptApplied ? { systemContractHash: systemContract.hash } : {}),
             });
           } else {
             await this.host.saveFrontSessionState(input.threadId, {
@@ -1646,8 +1687,10 @@ export class AgyRuntime {
     modelId: string;
     requestId: string;
     userMessageIds: string[];
-    dynamicState: string;
+    stateSlices: FrontStateSlice[];
     turnText: string;
+    boardJson?: string;
+    openAttentionsJson?: string;
     images: { data: string; mimeType: string }[];
   }): void {
     if (this.closing) return;
@@ -1828,14 +1871,13 @@ export class AgyRuntime {
             const persisted = await this.host.getFrontSessionState(input.threadId);
             const canResume = !forceFresh && persisted.model === input.modelId ? persisted.sessionId : undefined;
             const systemContract = await this.host.frontSystemContract(input.botId);
-            const contractHash = fingerprint(systemContract);
             const opened = await slot.acp.ensureOpen({
               env: this.host.env(),
               cwd: input.workspace,
               additionalDirectories: input.additionalDirectories,
               mcpServer: slot.bridge.mcpServer,
               ...(canResume ? { resumeSessionId: canResume } : {}),
-              systemPromptAppend: systemContract,
+              systemPromptAppend: systemContract.text,
               modelId: input.modelId,
               onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
               onResumeFallback: () => {
@@ -1854,14 +1896,33 @@ export class AgyRuntime {
             const preambleParts: string[] = [];
             if (turnCount === 0) {
               if (!contractAppliedViaSystemPrompt) {
-                preambleParts.push(systemContract);
+                preambleParts.push(systemContract.text);
               }
               if (persisted.recentContext) {
                 preambleParts.push(`近期对话背景（切换引擎/恢复会话参考，无需重复回答旧消息）：\n${persisted.recentContext}`);
               }
             }
-            preambleParts.push(`当前 Bot 状态：\n${input.dynamicState}`);
-            preambleParts.push(input.turnText);
+            const isStateBaseline = isFreshSession || turnCount === 0 || !persisted.stateHashes;
+            const stateDelta = renderFrontStateDelta(
+              input.stateSlices,
+              isStateBaseline ? undefined : persisted.stateHashes,
+              isStateBaseline,
+            );
+            if (stateDelta.block) {
+              preambleParts.push(stateDelta.block);
+            }
+            const isBoardEmpty = !input.boardJson;
+            const prevBoardEmpty = isFreshSession || turnCount === 0 ? undefined : persisted.lastBoardEmpty;
+            const tailLines: string[] = [];
+            if (input.boardJson) {
+              tailLines.push(`当前事项看板：${input.boardJson}`);
+            } else if (prevBoardEmpty === false) {
+              tailLines.push("当前事项看板：无进行中事项");
+            }
+            if (input.openAttentionsJson) {
+              tailLines.push(`待答复提问：${input.openAttentionsJson}`);
+            }
+            preambleParts.push(tailLines.length ? `${input.turnText}\n\n${tailLines.join("\n")}` : input.turnText);
 
             const promptText = preambleParts.join("\n\n");
             const promptParts: AgyPromptPart[] = [
@@ -1946,9 +2007,9 @@ export class AgyRuntime {
                 ...(nextLastUsedTokens !== undefined ? { lastUsedTokens: nextLastUsedTokens } : {}),
                 estimatedChars: nextEstimatedChars,
                 lastActiveAt: Date.now(),
-                systemContractHash: contractHash,
-                ...(!isFreshSession && persisted.stateHashes ? { stateHashes: persisted.stateHashes } : {}),
-                ...(!isFreshSession && persisted.lastBoardEmpty !== undefined ? { lastBoardEmpty: persisted.lastBoardEmpty } : {}),
+                systemContractHash: systemContract.hash,
+                stateHashes: stateDelta.nextHashes,
+                lastBoardEmpty: isBoardEmpty,
                 ...(!isFreshSession && persisted.rotationPending !== undefined ? { rotationPending: persisted.rotationPending } : {}),
               });
             }

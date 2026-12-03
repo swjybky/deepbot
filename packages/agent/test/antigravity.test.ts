@@ -7,9 +7,15 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import type { AgentMessage } from "../src/protocol.ts";
-import { executeWorkSend } from "../src/bot/tools.ts";
+import { buildFrontStateSlices, executeWorkSend, renderFrontDynamicState } from "../src/bot/tools.ts";
 import { classifyAgyFailureKind, listAgyModels, parseAdvertisedAgyModels } from "../src/runtime/agy-cli.ts";
-import { AgyAcpSession, AgyModelBreaker, AgyRpcError, type AgyUsageUpdate } from "../src/runtime/agy-runtime.ts";
+import {
+  AgyAcpSession,
+  AgyModelBreaker,
+  AgyRpcError,
+  renderFrontStateDelta,
+  type AgyUsageUpdate,
+} from "../src/runtime/agy-runtime.ts";
 import { BridgeMcpServer } from "../src/runtime/bridge-mcp.ts";
 import { DeepBotApp } from "../src/runtime/app.ts";
 import { createConfiguredModelRuntime } from "../src/runtime/model-config.ts";
@@ -1572,10 +1578,9 @@ test("Phase 3: background worker dynamically syncs updated Bot model and host ca
       text: "SLOW_STREAM 将被用户打断",
     });
     await eventually(
-      () => ctx.app.agyRuntime.hasActiveFrontTurn("dm:xiaocai") && ctx.app.agyRuntime.frontSlotCount() === 1,
+      () => ctx.readMockState().calls.some(c => (c.promptText?.split("本批事件：").at(-1) ?? "").includes("SLOW_STREAM 将被用户打断")),
       "slow foreground turn active",
     );
-    await sleep(60);
     const interrupted = await ctx.app.agyRuntime.interruptFrontAnswer("dm:xiaocai");
     assert.equal(interrupted, true);
     assert.equal((await ctx.app.ledger()).data.errors["dm:xiaocai"], undefined, "interrupt writes no error");
@@ -1593,10 +1598,9 @@ test("Phase 3: background worker dynamically syncs updated Bot model and host ca
       text: "SLOW_STREAM 将被 dropBot 中止",
     });
     await eventually(
-      () => ctx.app.agyRuntime.hasActiveFrontTurn("dm:xiaocai"),
+      () => ctx.readMockState().calls.some(c => (c.promptText?.split("本批事件：").at(-1) ?? "").includes("SLOW_STREAM 将被 dropBot 中止")),
       "second slow turn active",
     );
-    await sleep(60);
     ctx.app.agyRuntime.dropBot("dm:xiaocai");
     await sleep(100);
     assert.equal(ctx.app.agyRuntime.frontSlotCount(), 0);
@@ -1906,5 +1910,355 @@ test("Front Context Phase 1: capability negotiation, systemPrompt.append, sessio
     assert.equal(mockAfter3.calls[2]?.hasFrontContract, false);
   } finally {
     await appCtx.cleanup();
+  }
+});
+
+test("Front Context Phase 2: lossless state slice slimming, transactional fingerprint delta, board/recentEnded dedup, interrupt rollback, legacy cliSessions compatibility, and >=80% 10-turn reduction", async () => {
+  const ctx = await openAgyTestApp({
+    extraEnv: { DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000" },
+  });
+  try {
+    ctx.patchMockState({ modernCapabilities: true });
+
+    // Seed confirmed rule + 5 ended works so we verify lossless slimming & recentEnded cap=3
+    await ctx.app.mutateState(l => {
+      l.data.rules.push({
+        id: "rule-1",
+        botId: "xiaocai",
+        name: "代码改交 self",
+        match: { keywords: ["重构"] },
+        assignee: "self",
+        askFirst: false,
+        enabled: true,
+        confirmed: true,
+        sourceMessageId: "msg-src-1",
+      });
+      for (let i = 1; i <= 5; i += 1) {
+        l.data.works.push({
+          id: `ended-w-${i}`,
+          ownerBotId: "xiaocai",
+          threadId: "dm:xiaocai",
+          title: `历史事项 ${i}`,
+          goal: `goal ${i}`,
+          criteria: ["ok"],
+          scope: "",
+          cwd: "/tmp/work",
+          state: "ended",
+          phase: "done",
+          outcome: "done",
+          progress: "完成",
+          artifactIds: [],
+          reviewAttempts: 0,
+          sourceMessageIds: [],
+          revision: 1,
+          createdAt: 1000 * i,
+          updatedAt: 1000 * i,
+        });
+      }
+    });
+
+    // 1. Direct slice slimming & agy system contract check
+    const ledger0 = await ctx.app.ledger();
+    const bot0 = ledger0.data.bots.find(b => b.id === "xiaocai")!;
+    const slices0 = buildFrontStateSlices(ctx.app, ledger0, bot0, "dm:xiaocai");
+    const rulesSlice0 = slices0.find(s => s.key === "rules")!;
+    assert.ok(rulesSlice0.content.includes('"name":"代码改交 self"'));
+    assert.ok(!rulesSlice0.content.includes('"confirmed":true'), "rules slice omits always-true confirmed field");
+    assert.ok(!rulesSlice0.content.includes('"enabled":true'), "rules slice omits always-true enabled field");
+    assert.ok(!rulesSlice0.content.includes("sourceMessageId"), "rules slice omits sourceMessageId");
+    const endedSlice0 = slices0.find(s => s.key === "recentEnded")!;
+    const parsedEnded0 = JSON.parse(endedSlice0.content) as { id: string }[];
+    assert.deepEqual(
+      parsedEnded0.map(w => w.id),
+      ["ended-w-5", "ended-w-4", "ended-w-3"],
+      "recentEnded capped at 3 newest ended works",
+    );
+    const deltaEmptyUnchanged = renderFrontStateDelta(slices0, renderFrontStateDelta(slices0, undefined, true).nextHashes, false);
+    assert.equal(deltaEmptyUnchanged.block, undefined, "unchanged slices produce 0-byte delta");
+
+    // 2. Turn 1: baseline emitted with non-empty slices only; contract has no Pi-only codemode; empty board omitted
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-s-1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第一轮基线",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 1,
+      "turn 1 completes",
+    );
+    const call1 = ctx.readMockState().calls.at(-1)!;
+    assert.ok(call1.systemPromptAppend && !call1.systemPromptAppend.includes("codemode"), "agy frontSystemContract removes Pi-only codemode");
+    assert.ok(call1.promptText?.includes("[Bot 状态基线]"), "turn 1 emits baseline block");
+    assert.ok(call1.promptText?.includes("已确认规矩"), "non-empty rules included in baseline");
+    assert.ok(call1.promptText?.includes("近期已结束事项"), "non-empty recentEnded included in baseline");
+    assert.ok(!call1.promptText?.includes("essential 记忆"), "empty memories omitted from baseline");
+    assert.ok(!call1.promptText?.includes("当前事项看板"), "empty board omitted on baseline");
+
+    // 3. Turn 2 & Turn 3: unchanged state -> 0 bytes of dynamic state & 0 bytes of board/recentEnded
+    for (const n of [2, 3]) {
+      await ctx.app.command({
+        type: "message.send",
+        requestId: `p2-s-${n}`,
+        botId: "xiaocai",
+        threadId: "dm:xiaocai",
+        text: `第${n}轮纯闲聊`,
+      });
+      await eventually(
+        async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === n,
+        `turn ${n} completes`,
+      );
+      const callN = ctx.readMockState().calls.at(-1)!;
+      assert.ok(!callN.promptText?.includes("[Bot 状态基线]"), `turn ${n} omits baseline`);
+      assert.ok(!callN.promptText?.includes("[Bot 状态更新]"), `turn ${n} emits 0-byte state delta`);
+      assert.ok(!callN.promptText?.includes("当前事项看板"), `turn ${n} omits unchanged empty board`);
+      assert.ok(!callN.promptText?.includes("近期已结束事项"), `turn ${n} omits unchanged recentEnded`);
+    }
+
+    // 4. Turn 4 calls memory_set -> Turn 5 sends ONLY slimmed memories slice under [Bot 状态更新]
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-s-4",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "REMEMBER_PREF 记住我喜欢深色终端",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 4,
+      "turn 4 memory_set completes",
+    );
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-s-5",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第五轮确认增量记忆",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 5,
+      "turn 5 completes",
+    );
+    const call5 = ctx.readMockState().calls.at(-1)!;
+    assert.ok(call5.promptText?.includes("[Bot 状态更新]"), "turn 5 emits incremental state update");
+    assert.ok(call5.promptText?.includes("essential 记忆"), "turn 5 includes changed memories slice");
+    assert.ok(call5.promptText?.includes("用户偏好深色终端"), "turn 5 carries memory text");
+    assert.ok(!call5.promptText?.includes("sourceMessageIds"), "memories slice strips sourceMessageIds");
+    assert.ok(!call5.promptText?.includes("派活对象"), "turn 5 omits unchanged dispatchers slice");
+    assert.ok(!call5.promptText?.includes("已确认规矩"), "turn 5 omits unchanged rules slice");
+
+    // 5. Removing all confirmed rules emits explicit （已清空） marker
+    await ctx.app.mutateState(l => {
+      l.data.rules = [];
+    });
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-s-6",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第六轮规矩清空",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 6,
+      "turn 6 completes",
+    );
+    const call6 = ctx.readMockState().calls.at(-1)!;
+    assert.ok(call6.promptText?.includes("- 已确认规矩：（已清空）"), "clearing rules emits explicit empty transition");
+
+    // 6. Board non-empty -> empty transition emits explicit notice once, then omits on next turn
+    await ctx.app.mutateState(l => {
+      l.data.works.push({
+        id: "open-w-1",
+        ownerBotId: "xiaocai",
+        threadId: "dm:xiaocai",
+        title: "进行中测试事项",
+        goal: "g",
+        criteria: ["c"],
+        scope: "",
+        cwd: "/tmp/work",
+        state: "open",
+        phase: "running",
+        progress: "处理中",
+        artifactIds: [],
+        reviewAttempts: 0,
+        sourceMessageIds: [],
+        revision: 1,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+    });
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-s-7",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第七轮有进行中事项",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 7,
+      "turn 7 completes",
+    );
+    assert.ok(ctx.readMockState().calls.at(-1)?.promptText?.includes("当前事项看板：["), "non-empty board included");
+    assert.equal((await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.lastBoardEmpty, false);
+
+    // End the open work -> Turn 8 emits "当前事项看板：无进行中事项" + updated recentEnded; Turn 9 omits both
+    await ctx.app.mutateState(l => {
+      const w = l.data.works.find(item => item.id === "open-w-1")!;
+      w.state = "ended";
+      w.phase = "done";
+      w.outcome = "done";
+      w.updatedAt = Date.now() + 10_000;
+    });
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-s-8",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第八轮事项刚结束",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 8,
+      "turn 8 completes",
+    );
+    const call8 = ctx.readMockState().calls.at(-1)!;
+    assert.ok(call8.promptText?.includes("当前事项看板：无进行中事项"), "board non-empty -> empty emits clear notice");
+    assert.ok(call8.promptText?.includes("open-w-1"), "recentEnded delta includes newly ended work");
+
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-s-9",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第九轮继续闲聊",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 9,
+      "turn 9 completes",
+    );
+    const call9 = ctx.readMockState().calls.at(-1)!;
+    assert.ok(!call9.promptText?.includes("当前事项看板"), "subsequent empty board omitted");
+    assert.ok(!call9.promptText?.includes("[Bot 状态更新]"), "subsequent unchanged recentEnded omitted");
+
+    // 7. Transactional rollback on interruptFrontAnswer: uncommitted folder delta is re-sent on next turn
+    await ctx.app.mutateState(l => {
+      const b = l.data.bots.find(item => item.id === "xiaocai")!;
+      b.folders.push("/tmp/project-alpha");
+    });
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-s-interrupt",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "SLOW_STREAM 将被打断的变更轮",
+    });
+    await eventually(
+      () => ctx.readMockState().calls.some(c => c.promptText?.includes("SLOW_STREAM 将被打断的变更轮")),
+      "slow turn entered session/prompt",
+    );
+    const didInterrupt = await ctx.app.agyRuntime.interruptFrontAnswer("dm:xiaocai");
+    assert.equal(didInterrupt, true, "slow turn interrupted cleanly");
+    assert.equal(
+      (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount,
+      9,
+      "interrupted turn does not advance turnCount or commit stateHashes",
+    );
+
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-s-10",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第十轮重发未提交的文件夹变更",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 10,
+      "turn 10 completes after interrupt",
+    );
+    const call10 = ctx.readMockState().calls.at(-1)!;
+    assert.ok(
+      call10.promptText?.includes("[Bot 状态更新]") && call10.promptText?.includes("/tmp/project-alpha"),
+      "uncommitted folder delta is re-sent after interrupted turn",
+    );
+
+    // 8. Legacy cliSessions without stateHashes seamlessly seeds baseline once, then resumes 0-byte delta
+    await ctx.app.mutateState(l => {
+      const cur = l.cliSessions?.["dm:xiaocai"];
+      if (cur) {
+        l.cliSessions!["dm:xiaocai"] = {
+          engine: "antigravity-cli",
+          sessionId: cur.sessionId,
+          model: cur.model,
+          turnCount: cur.turnCount,
+        };
+      }
+    });
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-s-legacy-1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "老账本首轮兼容",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 11,
+      "legacy record turn 11 completes",
+    );
+    assert.ok(ctx.readMockState().calls.at(-1)?.promptText?.includes("[Bot 状态基线]"), "legacy cliSessions missing stateHashes emits baseline once");
+    assert.ok((await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.stateHashes, "legacy cliSessions backfills stateHashes");
+
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "p2-s-legacy-2",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "老账本次轮零增量",
+    });
+    await eventually(
+      async () => (await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount === 12,
+      "legacy record turn 12 completes",
+    );
+    assert.ok(!ctx.readMockState().calls.at(-1)?.promptText?.includes("[Bot 状态"), "turn after legacy backfill emits 0-byte delta");
+
+    // 9. Quantitative 10-turn dynamic-state byte reduction benchmark (>= 80% required by Phase 2 gate)
+    const benchLedger = await ctx.app.ledger();
+    const benchBot = benchLedger.data.bots.find(b => b.id === "xiaocai")!;
+    const legacyDynamicPerTurn =
+      renderFrontDynamicState(ctx.app, benchLedger, benchBot).length +
+      JSON.stringify(
+        benchLedger.data.works
+          .filter(w => w.threadId === "dm:xiaocai" && w.state === "ended")
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .slice(0, 5),
+      ).length;
+    const legacy10TurnsChars = legacyDynamicPerTurn * 10;
+
+    let optimized10TurnsChars = 0;
+    let prevHashes = undefined as ReturnType<typeof renderFrontStateDelta>["nextHashes"] | undefined;
+    for (let turn = 1; turn <= 10; turn += 1) {
+      const currentLedger =
+        turn === 5
+          ? {
+              ...benchLedger,
+              data: {
+                ...benchLedger.data,
+                memories: [
+                  ...benchLedger.data.memories,
+                  { id: "mem-bench-extra", botId: "xiaocai", text: "新增一条偏好记忆", sourceMessageIds: ["m1"], revision: 1 },
+                ],
+              },
+            }
+          : benchLedger;
+      const slices = buildFrontStateSlices(ctx.app, currentLedger, benchBot, "dm:xiaocai");
+      const delta = renderFrontStateDelta(slices, prevHashes, turn === 1);
+      optimized10TurnsChars += delta.block?.length ?? 0;
+      prevHashes = delta.nextHashes;
+    }
+    const reductionRatio = 1 - optimized10TurnsChars / legacy10TurnsChars;
+    assert.ok(
+      reductionRatio >= 0.8,
+      `expected >= 80% dynamic state reduction across 10 turns, got ${(reductionRatio * 100).toFixed(1)}% (legacy=${legacy10TurnsChars}, optimized=${optimized10TurnsChars})`,
+    );
+  } finally {
+    await ctx.cleanup();
   }
 });
