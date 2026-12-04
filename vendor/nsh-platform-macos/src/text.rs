@@ -2490,6 +2490,38 @@ mod tests {
             assert!(top + chip <= lines[2].y.0 + 0.5, "{chip}");
         }
     }
+
+    /// A tall baseline-aligned attachment (such as an inline Markdown image) in text with a fixed
+    /// `lineHeight` grows its line only above the baseline, matching Linux Pango and CSS rather
+    /// than mirroring the extra ascent into empty descent space below the attachment.
+    #[test]
+    fn baseline_attachments_under_fixed_line_height_do_not_mirror_descent() {
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(15.0),
+            line_height: Points(24.0),
+            ..ResolvedTextStyle::default()
+        };
+        let mut t = AttributedText::default();
+        t.push("Header\n", style);
+        let mut alignments = nsh_core::AttachmentAlignments::default();
+        alignments.push(
+            &mut t,
+            Size::new(Points(400.0), Points(300.0)),
+            VerticalAlign::Baseline,
+            style,
+        );
+        t.push("\nFooter", style);
+        let prepared = engine.prepare_aligned(&t, &alignments);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let lines = engine.lines(&layout);
+        assert_eq!(lines.len(), 3);
+        let top = engine.attachments(&layout)[0].expect("shown").y.0;
+        let below = lines[2].y.0 - (top + 300.0);
+        assert!(lines[1].height.0 >= 300.0 && lines[1].height.0 < 325.0, "{:?}", lines[1].height);
+        assert!(below >= 0.0 && below < 20.0, "excess gap below baseline attachment: {below}");
+    }
 }
 
 #[cfg(test)]

@@ -376,6 +376,66 @@ test("fitMarkdownImageBox and normalizeImageBlocks keep aspect ratio and stack c
   expect(unchanged.changed).toBe(false);
 });
 
+test("prepareMarkdown and normalizeImageBlocks split standalone image lines out of mixed paragraphs into block image columns", () => {
+  const mixed = prepareMarkdown("对比截图如下：\n![图一](screenshots/a.png)\n![图二](screenshots/b.png)");
+  expect(mixed.markdown).toBeNull();
+  expect(mixed.document?.blocks).toEqual([
+    { type: "paragraph", content: [{ type: "text", text: "对比截图如下：" }] },
+    {
+      type: "paragraph",
+      content: [
+        { type: "image", src: "screenshots/a.png", alt: "图一" },
+        { type: "image", src: "screenshots/b.png", alt: "图二" },
+      ],
+    },
+  ]);
+
+  const alternating = prepareMarkdown("改前：\n![改前](screenshots/before.png)\n改后：\n![改后](screenshots/after.png)\n结论第一行\n结论第二行");
+  expect(alternating.markdown).toBeNull();
+  expect(alternating.document?.blocks).toEqual([
+    { type: "paragraph", content: [{ type: "text", text: "改前：" }] },
+    { type: "paragraph", content: [{ type: "image", src: "screenshots/before.png", alt: "改前" }] },
+    { type: "paragraph", content: [{ type: "text", text: "改后：" }] },
+    { type: "paragraph", content: [{ type: "image", src: "screenshots/after.png", alt: "改后" }] },
+    {
+      type: "paragraph",
+      content: [
+        { type: "text", text: "结论第一行" },
+        { type: "break" },
+        { type: "text", text: "结论第二行" },
+      ],
+    },
+  ]);
+
+  const nested = prepareMarkdown("- 改前：\n  ![改前](screenshots/before.png)\n\n> 说明：\n> [![链接图](screenshots/link.png)](https://example.com)");
+  expect(nested.markdown).toBeNull();
+  expect(nested.document?.blocks[0]).toMatchObject({
+    type: "list",
+    items: [
+      {
+        children: [
+          { type: "paragraph", content: [{ type: "text", text: "改前：" }] },
+          { type: "paragraph", content: [{ type: "image", src: "screenshots/before.png", alt: "改前" }] },
+        ],
+      },
+    ],
+  });
+  expect(nested.document?.blocks[1]).toMatchObject({
+    type: "blockquote",
+    children: [
+      { type: "paragraph", content: [{ type: "text", text: "说明：" }] },
+      {
+        type: "paragraph",
+        content: [{ type: "link", url: "https://example.com", content: [{ type: "image", src: "screenshots/link.png", alt: "链接图" }] }],
+      },
+    ],
+  });
+
+  const sameLineInline = prepareMarkdown("看图 ![图标](screenshots/icon.png) 继续说明");
+  expect(sameLineInline.document).toBeNull();
+  expect(sameLineInline.markdown).toBe("看图 ![图标](screenshots/icon.png) 继续说明");
+});
+
 test("renders chat inline Markdown images via preview.resolve, keeps them stable across snapshots, and isolates failures with retry", async () => {
   const okPath = "/tmp/deepbot-project/screenshots/two-platform-before-after.png";
   const retryPath = "/tmp/deepbot-project/screenshots/retry-once.png";
