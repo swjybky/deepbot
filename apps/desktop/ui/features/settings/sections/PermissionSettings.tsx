@@ -1,6 +1,6 @@
 import { Text } from "nsh";
 import { Group, ListRow, SectionLabel, Switch } from "../../../components";
-import { permissionList, setPermission } from "../../../state/preferences";
+import { herdrApprovalPermission, permissionList, setPermission } from "../../../state/preferences";
 
 import { runtime } from "../../../state/runtime";
 
@@ -16,7 +16,7 @@ export function PermissionSettings() {
             trailing={
               <Switch
                 label={perm.label}
-                checked={runtime().settings.permissions[perm.id]}
+                checked={Boolean(runtime().settings.permissions[perm.id])}
                 onChange={(on) => setPermission(perm.id, on)}
               />
             }
@@ -24,6 +24,21 @@ export function PermissionSettings() {
         ))}
       </Group>
       <Text class="text-caption text-muted-foreground">Bot 的后台分身直接在本机运行命令，这些开关对它只写进派工要求，不由代码拦截</Text>
+      <SectionLabel title="Herdr 权限审批" />
+      <Group>
+        <ListRow
+          title={herdrApprovalPermission.label}
+          description={herdrApprovalPermission.description}
+          trailing={
+            <Switch
+              label={herdrApprovalPermission.label}
+              checked={Boolean(runtime().settings.permissions.herdrBotApproval)}
+              onChange={(on) => setPermission("herdrBotApproval", on)}
+            />
+          }
+        />
+      </Group>
+      <Text class="text-caption text-muted-foreground">默认关闭，全部由你本人审批；仅对 Herdr 派工生效，不影响其他执行器</Text>
     </>
   );
 }

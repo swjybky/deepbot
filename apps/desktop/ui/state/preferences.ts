@@ -20,6 +20,12 @@ export const permissionList: { id: PermissionId; label: string; description: str
   { id: "deleteFiles", label: "允许删除文件", description: "默认关闭，删除无法撤销" },
 ];
 
+export const herdrApprovalPermission: { id: "herdrBotApproval"; label: string; description: string } = {
+  id: "herdrBotApproval",
+  label: "允许 Bot 自主代审 Herdr 权限",
+  description: "开启后，Herdr 发起权限审批时由负责事项的 Bot 结合上下文自主决定同意、选择选项或拒绝；拿不准时仍转交你处理",
+};
+
 const defaults: Preferences = {
   autoOpenInfo: false,
   hiddenPeerDevices: [],

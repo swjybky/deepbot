@@ -6,12 +6,12 @@
 - 执行器：内置执行器的配置，以及 T3 Code 执行器。
 - 工具：MCP 工具的添加与管理。
 - 连接：账号登录、设备列表、公共关联文件夹。
-- 权限：文件、浏览器、发布前确认、删除文件四个开关。
+- 权限：文件、浏览器、发布前确认、删除文件四个开关，以及 Herdr 权限审批的「允许 Bot 自主代审 Herdr 权限」开关（默认关闭）。
 
 ## Sub-features
 
 - `settings-general-turns` 在「通用」修改「前台最大轮数」并保存。
-- `settings-permissions-toggle` 在「权限」切换开关，例如「允许删除文件」。
+- `settings-permissions-toggle` 在「权限」切换开关，例如「允许删除文件」与「允许 Bot 自主代审 Herdr 权限」（均默认关闭）。
 - `settings-agents-list` 「智能体」列出本机检测到的 CLI 智能体。
 - `settings-executors-self` 「执行器」显示内置执行器（`id:connector-self`）。
 - `settings-tools-editor` 「工具」里「添加」打开 MCP 编辑器，可以填写后取消。
@@ -30,10 +30,11 @@ Preconditions:
 
 - `env doctor --run <run>` 全部通过。
 
-- **权限与通用。** 运行 `pnpm --silent verify ui run settings-permissions --run <run>`。在「权限」按 `label:允许删除文件`（`permissions-before.png` / `permissions-after.png`）；在「通用」把 `id:settings-foreground-max-turns` 改成 `7` 并提交（`general-after.png`）。
+- **权限与通用。** 运行 `pnpm --silent verify ui run settings-permissions --run <run>`。在「权限」依次按 `label:允许删除文件` 与 `label:允许 Bot 自主代审 Herdr 权限`（`permissions-before.png` / `permissions-after.png`）；在「通用」把 `id:settings-foreground-max-turns` 改成 `7` 并提交（`general-after.png`）。
 - **各分区与 MCP 编辑器、公共文件夹。** 运行 `pnpm --silent verify ui run settings-pages --run <run>`。依次截图「智能体」（`agents.png`）、「执行器」（`executors.png`）、「工具」（`tools.png`）。在「工具」里按 `id:mcp-add` 打开 `id:mcp-editor`，填名称后按 `id:mcp-cancel` 关闭（`mcp-editor.png`）。在「连接」里把实例数据目录添加为公共关联文件夹（`computer.png`）。
-- **持久化。** 运行 `pnpm --silent verify api snapshot --run <run> --pick settings`，核对三项：
+- **持久化。** 运行 `pnpm --silent verify api snapshot --run <run> --pick settings`，核对四项：
   - `permissions.deleteFiles` 为 `true`（默认是 `false`）。
+  - `permissions.herdrBotApproval` 为 `true`（默认是 `false`）。
   - `foregroundMaxTurns` 为 `7`。
   - `connectedFolders` 包含实例的数据目录。
 - **MCP 保存、账号登录。** 无法覆盖：
@@ -46,7 +47,7 @@ Preconditions:
 
 - 「打开对话时展开 Bot 信息」开关只存在界面本地，不进快照，不能拿快照当它的证据。要证明它，只能重新启动界面后观察信息面板是否自动展开。
 - 「前台最大轮数」是 `AutoField`，用 `submit` 提交；超出范围的值会被恢复。
-- 权限开关没有 testID，用标题文字的无障碍标签定位：「读取和保存本地文件」「使用浏览器」「发布或发送前先问我」「允许删除文件」。前三个默认开，第四个默认关。
+- 权限开关没有 testID，用标题文字的无障碍标签定位：「读取和保存本地文件」「使用浏览器」「发布或发送前先问我」「允许删除文件」「允许 Bot 自主代审 Herdr 权限」。前三个默认开，后两个默认关。
 - 「智能体」显示的是本机真实安装的 CLI（`agy`、`claude`、`codex`），所以截图内容因机器而异；「刷新」和「测试」会调用真实的 CLI 和网络，不在隔离范围内。
 - 「执行器」里的 T3 Code 需要真实的 T3 服务，日志里会反复出现「请在「我的设置 → 执行器 → T3 Code」填写本机端口」，这是正常的。
 - 左侧导航只能在原生 GTK 上按，无头引擎会报 `no pressable view`。

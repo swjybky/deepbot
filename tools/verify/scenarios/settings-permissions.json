@@ -1,6 +1,6 @@
 {
   "feature": "settings",
-  "description": "在「权限」打开「允许删除文件」，在「通用」把前台最大轮数改成 7",
+  "description": "在「权限」打开「允许删除文件」与「允许 Bot 自主代审 Herdr 权限」，在「通用」把前台最大轮数改成 7",
   "steps": [
     {
       "wait": "id:sidebar-account"
@@ -18,10 +18,19 @@
       "wait": "label:允许删除文件"
     },
     {
+      "wait": "label:允许 Bot 自主代审 Herdr 权限"
+    },
+    {
       "screenshot": "permissions-before"
     },
     {
       "press": "label:允许删除文件"
+    },
+    {
+      "pause": 300
+    },
+    {
+      "press": "label:允许 Bot 自主代审 Herdr 权限"
     },
     {
       "pause": 500
