@@ -17,6 +17,8 @@ test("library renders authorized file content, images and links from the whole r
  await app.press("id:artifact-file-artifact");
  await app.waitFor("id:library-preview >> text:/已核对三份交付材料/");
  expect(app.shows("id:library-preview-text")).toBe(true);
+ expect(app.shows("id:preview-image-prev")).toBe(false);
+ expect(app.shows("id:preview-image-next")).toBe(false);
  await app.wait(300);
  try { await app.screenshot("output/library-file-preview.png"); } catch (error) {
   if (!String(error).includes("a screenshot needs a real platform")) throw error;
@@ -30,6 +32,8 @@ test("library renders authorized file content, images and links from the whole r
  expect(app.shows("id:preview-image-stage")).toBe(true);
  expect(app.shows("id:library-preview-image")).toBe(true);
  expect(app.shows("id:preview-image-controls")).toBe(true);
+ expect(app.shows("id:preview-image-prev")).toBe(false);
+ expect(app.shows("id:preview-image-next")).toBe(false);
  expect(app.shows("id:preview-zoom-out")).toBe(true);
  expect(app.shows("id:preview-zoom-in")).toBe(true);
  expect(app.shows("id:preview-zoom-reset")).toBe(true);
@@ -189,4 +193,180 @@ test("MarkdownImage omits dead retry button when source is missing and keeps ret
  await app.press("id:md-with-source >> id:markdown-image-retry");
  await app.waitFor("id:md-with-source >> label:重试图片");
  expect(app.shows("id:md-with-source >> id:markdown-image-error")).toBe(false);
+});
+
+test("conversation image viewer navigates across chat and Markdown images, resets zoom, and respects bounds", async () => {
+ const pngA = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+A8AAwUBAO+ip1sAAAAASUVORK5CYII=";
+ const pngB = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC";
+ const mdCompare = "shots/compare-a.png";
+ const mdNoAlt = "shots/no-alt.png";
+ const [keyCompare, keyNoAlt] = await Promise.all([previewImageKey(mdCompare), previewImageKey(mdNoAlt)]);
+ const messages = [
+  {
+   id: "msg-u1",
+   threadId: "dm:xiaocai",
+   author: { kind: "person", id: "me" },
+   kind: "text",
+   text: "先发两张设计稿",
+   createdAt: 10,
+   requestId: "req-u1",
+   images: [
+    { id: "img-1", name: "设计稿-1.png", mimeType: "image/png" },
+    { id: "img-2", name: "设计稿-2.png", mimeType: "image/png" },
+   ],
+  },
+  {
+   id: "msg-a1",
+   threadId: "dm:xiaocai",
+   author: { kind: "bot", id: "xiaocai" },
+   kind: "text",
+   text: [
+    "对比结果：",
+    `![对比图A](${mdCompare})`,
+    "![网页配图](https://example.com/chart.png)",
+    `![对比图A重复](${mdCompare})`,
+    `![](${mdNoAlt})`,
+   ].join("\n\n"),
+   createdAt: 20,
+   requestId: "req-a1",
+  },
+  {
+   id: "msg-a2",
+   threadId: "dm:xiaocai",
+   author: { kind: "bot", id: "xiaocai" },
+   kind: "text",
+   text: "这是终稿与 [说明文档.txt](/tmp/deepbot-project/notes.txt)",
+   createdAt: 30,
+   requestId: "req-a2",
+   images: [{ id: "img-3", name: "终稿.png", mimeType: "image/png" }],
+  },
+ ];
+
+ const app = await open("../FixtureApp.tsx", {
+  width: 1280,
+  height: 800,
+  platform: "linux",
+  host: {
+   params: {
+    previewText: "这是非图片文件正文",
+    messages,
+    chatImages: {
+     "img-1": { content: pngA, name: "设计稿-1.png" },
+     "img-2": { content: pngB, name: "设计稿-2.png" },
+     "img-3": { content: pngA, name: "终稿.png" },
+    },
+    inlineImages: {
+     [keyCompare]: { content: pngA, name: "compare-a.png" },
+     [keyNoAlt]: { content: pngB, name: "no-alt.png" },
+    },
+   },
+  },
+ });
+
+ await app.waitFor("label:预览已发送图片 设计稿-1.png");
+ await app.waitFor("label:预览已发送图片 设计稿-2.png");
+ await app.waitFor("label:预览已发送图片 终稿.png");
+ await app.waitFor("id:message-markdown-msg-a1 >> label:对比图A");
+ await app.waitFor("id:message-markdown-msg-a1 >> label:no-alt.png");
+
+ await app.press("label:预览已发送图片 设计稿-1.png");
+ await app.waitFor("id:library-preview");
+ await app.waitFor("id:library-preview-image");
+ expect(app.shows("id:library-preview >> text:设计稿-1.png")).toBe(true);
+ expect(app.shows("id:preview-image-position")).toBe(true);
+ expect(app.shows("id:preview-image-controls >> text:1 / 5")).toBe(true);
+ expect(app.enabled("id:preview-image-prev")).toBe(false);
+ expect(app.enabled("id:preview-image-next")).toBe(true);
+
+ await app.press("id:preview-image-next");
+ await app.waitFor("id:library-preview >> text:设计稿-2.png");
+ expect(app.shows("id:library-preview")).toBe(true);
+ expect(app.shows("id:preview-image-controls >> text:2 / 5")).toBe(true);
+ expect(app.enabled("id:preview-image-prev")).toBe(true);
+ expect(app.enabled("id:preview-image-next")).toBe(true);
+
+ await app.press("id:preview-zoom-in");
+ expect(app.shows("id:preview-image-controls >> text:150%")).toBe(true);
+ await app.press("id:preview-image-next");
+ await app.waitFor("id:library-preview >> text:对比图A");
+ expect(app.shows("id:preview-image-controls >> text:3 / 5")).toBe(true);
+ expect(app.shows("id:preview-image-controls >> text:100%")).toBe(true);
+ expect(app.enabled("id:preview-zoom-out")).toBe(false);
+ expect(app.enabled("id:preview-zoom-reset")).toBe(false);
+
+ await app.keyboard.press("right");
+ await app.waitFor("id:library-preview >> text:no-alt.png");
+ expect(app.shows("id:preview-image-controls >> text:4 / 5")).toBe(true);
+
+ await app.keyboard.press("right");
+ await app.waitFor("id:library-preview >> text:终稿.png");
+ expect(app.shows("id:preview-image-controls >> text:5 / 5")).toBe(true);
+ expect(app.enabled("id:preview-image-prev")).toBe(true);
+ expect(app.enabled("id:preview-image-next")).toBe(false);
+
+ await app.keyboard.press("right");
+ expect(app.shows("id:library-preview >> text:终稿.png")).toBe(true);
+ expect(app.shows("id:preview-image-controls >> text:5 / 5")).toBe(true);
+
+ await app.press("id:preview-image-prev");
+ await app.waitFor("id:library-preview >> text:no-alt.png");
+ expect(app.shows("id:preview-image-controls >> text:4 / 5")).toBe(true);
+
+ await app.keyboard.press("left");
+ await app.waitFor("id:library-preview >> text:对比图A");
+ expect(app.shows("id:preview-image-controls >> text:3 / 5")).toBe(true);
+
+ await app.press("id:library-preview >> label:关闭");
+ await app.waitFor("id:library-preview", { state: "gone" });
+
+ await app.press("id:message-markdown-msg-a2 >> text:说明文档.txt");
+ await app.waitFor("id:library-preview >> text:这是非图片文件正文");
+ expect(app.shows("id:preview-image-prev")).toBe(false);
+ expect(app.shows("id:preview-image-next")).toBe(false);
+ await app.press("id:library-preview >> label:关闭");
+ await app.waitFor("id:library-preview", { state: "gone" });
+});
+
+test("single-image conversation disables both previous and next navigation buttons", async () => {
+ const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+A8AAwUBAO+ip1sAAAAASUVORK5CYII=";
+ const app = await open("../FixtureApp.tsx", {
+  width: 1280,
+  height: 800,
+  platform: "linux",
+  host: {
+   params: {
+    messages: [
+     {
+      id: "msg-solo",
+      threadId: "dm:xiaocai",
+      author: { kind: "person", id: "me" },
+      kind: "text",
+      text: "单张图",
+      createdAt: 10,
+      requestId: "req-solo",
+      images: [{ id: "img-solo", name: "solo.png", mimeType: "image/png" }],
+     },
+    ],
+    chatImages: {
+     "img-solo": { content: png, name: "solo.png" },
+    },
+   },
+  },
+ });
+
+ await app.waitFor("label:预览已发送图片 solo.png");
+ await app.press("label:预览已发送图片 solo.png");
+ await app.waitFor("id:library-preview");
+ await app.waitFor("id:library-preview-image");
+ expect(app.shows("id:library-preview >> text:solo.png")).toBe(true);
+ expect(app.shows("id:preview-image-controls >> text:1 / 1")).toBe(true);
+ expect(app.enabled("id:preview-image-prev")).toBe(false);
+ expect(app.enabled("id:preview-image-next")).toBe(false);
+
+ await app.keyboard.press("left");
+ await app.keyboard.press("right");
+ expect(app.shows("id:preview-image-controls >> text:1 / 1")).toBe(true);
+
+ await app.press("id:library-preview >> label:关闭");
+ await app.waitFor("id:library-preview", { state: "gone" });
 });

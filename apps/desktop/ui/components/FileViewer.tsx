@@ -38,10 +38,38 @@ function TextFile(p: { file: ViewedFile; maxImageWidth: number; markdownImageSou
       : <TextBody file={p.file} maxImageWidth={p.maxImageWidth} markdownImageSource={p.markdownImageSource} raw={raw()} doc={doc} />}
   </View>;
 }
+export interface FileViewerNavigation {
+  index: number;
+  total: number;
+  canPrev: boolean;
+  canNext: boolean;
+  onPrev: () => void;
+  onNext: () => void;
+}
+
+function NavigationControls(p: { navigation: FileViewerNavigation }) {
+  return <>
+    <IconButton icon="chevronLeft" label="上一张" testID="preview-image-prev" disabled={!p.navigation.canPrev} onPress={p.navigation.onPrev} />
+    <Text class="px-1 text-label text-muted-foreground" testID="preview-image-position">{`${p.navigation.index + 1} / ${p.navigation.total}`}</Text>
+    <IconButton icon="chevronRight" label="下一张" testID="preview-image-next" disabled={!p.navigation.canNext} onPress={p.navigation.onNext} />
+  </>;
+}
+
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
-function Picture(p: { file: ViewedFile; fill?: boolean | undefined }) {
+function Picture(p: { file: ViewedFile; identity: string; fill?: boolean | undefined; navigation?: FileViewerNavigation | undefined }) {
   const z = signal(1), x = signal(0), y = signal(0), failed = signal(false);
   const animZ = new AnimatedValue(1), animX = new AnimatedValue(0), animY = new AnimatedValue(0);
+  let lastIdentity = untracked(() => p.identity);
+  effect(() => {
+    const identity = p.identity;
+    if (identity === lastIdentity) return;
+    lastIdentity = identity;
+    untracked(() => {
+      z.set(1); x.set(0); y.set(0);
+      animZ.set(1); animX.set(0); animY.set(0);
+      failed.set(false);
+    });
+  });
   const fullscreen = signal<"entering" | "active" | "exiting" | null>(null);
   const expanded = () => fullscreen() === "active" || fullscreen() === "exiting";
   // DeepBot uses hidden native chrome. NSH reports a zero-height title bar in system fullscreen.
@@ -126,7 +154,7 @@ function Picture(p: { file: ViewedFile; fill?: boolean | undefined }) {
     }
   };
   return <View class={expanded() ? "fixed inset-0 gap-3 bg-card pb-4" : p.fill ? "min-h-0 flex-1 gap-3" : "gap-3"}>
-    <If when={!failed()} else={<View class={p.fill ? "min-h-0 flex-1 items-center justify-center" : ""}>
+    <If when={!failed()} else={<View class={expanded() || p.fill ? "min-h-0 flex-1 items-center justify-center" : ""}>
       <Text class="text-body text-destructive">无法解码此图片</Text>
     </View>}>
       <View class={`${expanded() || p.fill ? "min-h-0 flex-1" : "h-72"} ${expanded() ? "" : "rounded-control"} w-full items-center justify-center overflow-hidden bg-secondary`}
@@ -141,13 +169,21 @@ function Picture(p: { file: ViewedFile; fill?: boolean | undefined }) {
         <Image src={p.file.content} accessibilityLabel={p.file.meta.name} testID="library-preview-image" class="h-full w-full object-contain"
           style={{ pointerEvents: "none", transform: [{ translateX: animX }, { translateY: animY }, { scale: animZ }] }} onError={() => failed.set(true)} />
       </View>
+    </If>
+    <If when={!failed() || Boolean(p.navigation)}>
       <View class="shrink-0 flex-row flex-wrap items-center justify-center gap-2" testID="preview-image-controls">
-        <IconButton icon="zoomOut" label="缩小" testID="preview-zoom-out" disabled={z() <= 1} onPress={() => zoom(z() / 1.5)} />
-        <IconButton icon="zoomIn" label="放大" testID="preview-zoom-in" disabled={z() >= 8} onPress={() => zoom(z() * 1.5)} />
-        {hasDesktopWindow ? <IconButton icon={fullscreen() ? "exitFullscreen" : "fullscreen"} label={fullscreen() ? "退出全屏" : "全屏"}
-          testID="preview-fullscreen" disabled={fullscreen() === "exiting"} onPress={toggleFullscreen} /> : null}
-        <IconButton icon="rotateCcw" label="复位" testID="preview-zoom-reset" disabled={z() <= 1 && x() === 0 && y() === 0} onPress={() => zoom(1)} />
-        <Text class="ml-1 text-label text-muted-foreground" testID="preview-zoom-value">{Math.round(z() * 100) + "%" + (p.file.meta.scaled ? " · 显示副本已缩小" : "")}</Text>
+        <If when={p.navigation}>{nav => <>
+          <NavigationControls navigation={nav()} />
+          <If when={!failed()}><View class="mx-1 h-4 w-px bg-divider" /></If>
+        </>}</If>
+        <If when={!failed()}>
+          <IconButton icon="zoomOut" label="缩小" testID="preview-zoom-out" disabled={z() <= 1} onPress={() => zoom(z() / 1.5)} />
+          <IconButton icon="zoomIn" label="放大" testID="preview-zoom-in" disabled={z() >= 8} onPress={() => zoom(z() * 1.5)} />
+          {hasDesktopWindow ? <IconButton icon={fullscreen() ? "exitFullscreen" : "fullscreen"} label={fullscreen() ? "退出全屏" : "全屏"}
+            testID="preview-fullscreen" disabled={fullscreen() === "exiting"} onPress={toggleFullscreen} /> : null}
+          <IconButton icon="rotateCcw" label="复位" testID="preview-zoom-reset" disabled={z() <= 1 && x() === 0 && y() === 0} onPress={() => zoom(1)} />
+          <Text class="ml-1 text-label text-muted-foreground" testID="preview-zoom-value">{Math.round(z() * 100) + "%" + (p.file.meta.scaled ? " · 显示副本已缩小" : "")}</Text>
+        </If>
       </View>
     </If>
   </View>;
@@ -193,12 +229,26 @@ function Movie(p: { file: ViewedFile; fill?: boolean | undefined }) {
   </If>;
 }
 /** Shared rendering only. Its caller owns navigation; its read lease ends on unmount or identity change. */
-export function FileViewer(p: { identity: string; start(update: PreviewUpdate): () => void; markdownImageSource: MarkdownImageSource | undefined; fill?: boolean | undefined }) {
+export function FileViewer(p: { identity: string; start(update: PreviewUpdate): () => void; markdownImageSource: MarkdownImageSource | undefined; fill?: boolean | undefined; navigation?: FileViewerNavigation | undefined }) {
   const state = signal<PreviewState>({ status: "loading" }), attempt = signal(0), viewerWidth = signal(0);
+  const hasNavigation = computed(() => Boolean(p.navigation));
   effect(() => {
     p.identity; attempt(); let active = true;
     const stop = untracked(() => { state.set({ status: "loading" }); return p.start(next => { if (active) state.set(next); }); });
     return () => { active = false; stop(); };
+  });
+  effect(() => {
+    if (!hasNavigation()) return;
+    cleanup(keymap.bind({
+      left: () => {
+        const nav = untracked(() => p.navigation);
+        if (nav?.canPrev) nav.onPrev();
+      },
+      right: () => {
+        const nav = untracked(() => p.navigation);
+        if (nav?.canNext) nav.onNext();
+      },
+    }, { when: "notEditing" }));
   });
   const file = computed(() => { const s = state(); return s.status === "ready" ? s.file : null; });
   const failure = () => { const s = state(); return s.status === "error" ? s.message : ""; };
@@ -219,6 +269,11 @@ export function FileViewer(p: { identity: string; start(update: PreviewUpdate): 
         <View class="items-start"><Button size="sm" label="重试" onPress={() => attempt.set(attempt() + 1)}/></View>
       </View>
     </If>
-    <If when={file()}>{f => f().meta.kind === "text" ? <TextFile file={f()} maxImageWidth={maxImageWidth()} markdownImageSource={p.markdownImageSource} fill={p.fill}/> : f().meta.kind === "image" ? <Picture file={f()} fill={p.fill}/> : <Movie file={f()} fill={p.fill}/>}</If>
+    <If when={file()}>{f => f().meta.kind === "text" ? <TextFile file={f()} maxImageWidth={maxImageWidth()} markdownImageSource={p.markdownImageSource} fill={p.fill}/> : f().meta.kind === "image" ? <Picture file={f()} identity={p.identity} fill={p.fill} navigation={p.navigation}/> : <Movie file={f()} fill={p.fill}/>}</If>
+    <If when={state().status !== "ready" ? p.navigation : undefined}>
+      {nav => <View class="shrink-0 flex-row flex-wrap items-center justify-center gap-2" testID="preview-image-controls">
+        <NavigationControls navigation={nav()} />
+      </View>}
+    </If>
   </View>;
 }

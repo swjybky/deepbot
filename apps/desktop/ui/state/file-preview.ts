@@ -1,23 +1,182 @@
 import { platform } from "nsh";
-import { PREVIEW_OPEN_IN_SYSTEM, linkPath, parseMarkdownImageTarget, previewImageKey, previewLinkKey, type PreviewRef, type PreviewSource, type PreviewUpdate } from "../../../../packages/agent/src/protocol";
+import { TextView, type TextViewBlock, type TextViewInline } from "nsh/base";
+import { PREVIEW_OPEN_IN_SYSTEM, linkPath, parseMarkdownImageTarget, previewImageKey, previewLinkKey, type ChatImage, type PreviewRef, type PreviewSource, type PreviewUpdate } from "../../../../packages/agent/src/protocol";
 import { createMarkdownImageLoader } from "../../../../packages/agent/src/shared/inline-image-loader";
 import { errorMessage } from "../../../../packages/agent/src/wire-values";
 import type { MarkdownImageSource } from "../components/MarkdownImage";
+import { keepLineBreaks } from "../components/markdown-table";
 import type { ScreenRect } from "../components/motion";
-import { currentBot } from "./bots";
+import { currentBot, currentMessages } from "./bots";
 import { notify } from "./feedback";
 import { runtime, revealMessageFile, openMessageFile, openExternal, viewFile, type MessageLinkAction } from "./runtime";
-import { closeModal, openLibraryPreview } from "./ui";
+import type { ChatMessage } from "./types";
+import { closeModal, openLibraryPreview, type PreviewGallery, type PreviewGalleryItem } from "./ui";
 
 const inlineImages = createMarkdownImageLoader(viewFile, 4);
 export const enqueueInlineImage = inlineImages.enqueue;
+let previewOpenSeq = 0;
 
 export function fileRef(source: PreviewSource, botId = currentBot().id): PreviewRef {
   const s = runtime(), b = s.bots.find(b => b.id === botId);
   return { source, botId, ownerHostId: b?.homeHostId || s.localHost?.hostId || "", ownerEpoch: b?.ownerEpoch ?? 0 };
 }
 export function showFile(name: string, source: PreviewSource, sourceRect?: ScreenRect | null) {
+  ++previewOpenSeq;
   openLibraryPreview({ kind: "file", name, ref: fileRef(source) }, sourceRect);
+}
+
+export type ExtractedMarkdownFileImage = {
+  src: string;
+  alt: string;
+  path: string;
+};
+
+/** Extracts local/file-target Markdown images in rendered document order. */
+export function extractMarkdownFileImages(markdown: string): ExtractedMarkdownFileImage[] {
+  if (!markdown.includes("![")) return [];
+  let doc;
+  try {
+    doc = TextView.parse(keepLineBreaks(markdown));
+  } catch {
+    return [];
+  }
+  const images: ExtractedMarkdownFileImage[] = [];
+
+  const visitInlines = (inlines: readonly TextViewInline[]) => {
+    for (const inline of inlines) {
+      switch (inline.type) {
+        case "image": {
+          const target = parseMarkdownImageTarget(inline.src);
+          if (target.kind === "file") images.push({ src: inline.src, alt: inline.alt ?? "", path: target.path });
+          break;
+        }
+        case "strong":
+        case "emphasis":
+        case "strikethrough":
+        case "underline":
+        case "superscript":
+        case "subscript":
+        case "small":
+        case "highlight":
+        case "link":
+          visitInlines(inline.content);
+          break;
+        case "custom":
+          if (inline.content) visitInlines(inline.content);
+          if (inline.children) visitBlocks(inline.children);
+          break;
+        default:
+          break;
+      }
+    }
+  };
+
+  const visitBlocks = (blocks: readonly TextViewBlock[]) => {
+    for (const block of blocks) {
+      switch (block.type) {
+        case "paragraph":
+        case "heading":
+          visitInlines(block.content);
+          break;
+        case "blockquote":
+          visitBlocks(block.children);
+          break;
+        case "list":
+          for (const item of block.items) visitBlocks(item.children);
+          break;
+        case "table":
+          for (const cell of block.head) visitInlines(cell.content);
+          if (block.rows) {
+            for (const row of block.rows) {
+              for (const cell of row) visitInlines(cell.content);
+            }
+          }
+          break;
+        case "details":
+          visitInlines(block.summary);
+          visitBlocks(block.children);
+          break;
+        case "custom":
+          if (block.content) visitInlines(block.content);
+          if (block.children) visitBlocks(block.children);
+          break;
+        default:
+          break;
+      }
+    }
+  };
+
+  visitBlocks(doc.blocks);
+  if (doc.footnotes) {
+    for (const note of doc.footnotes) visitBlocks(note.children);
+  }
+  return images;
+}
+
+/** Collects previewable images in chronological message order for gallery navigation. */
+export async function collectConversationImages(messages: readonly ChatMessage[], botId: string): Promise<PreviewGalleryItem[]> {
+  const items: PreviewGalleryItem[] = [];
+  for (const message of messages) {
+    if (message.images?.length) {
+      for (const img of message.images) {
+        items.push({
+          ref: fileRef({ kind: "chatImage", messageId: message.id, imageId: img.id }, botId),
+          name: img.name || "图片",
+        });
+      }
+    }
+    if (message.role === "assistant" && message.text.includes("![")) {
+      const mdImages = extractMarkdownFileImages(message.text);
+      if (!mdImages.length) continue;
+      const keys = await Promise.all(mdImages.map(img => previewImageKey(img.src).catch(() => "")));
+      const seenKeys = new Set<string>();
+      for (let i = 0; i < mdImages.length; i++) {
+        const img = mdImages[i]!;
+        const imageKey = keys[i];
+        if (!imageKey || seenKeys.has(imageKey)) continue;
+        seenKeys.add(imageKey);
+        items.push({
+          ref: fileRef({ kind: "messageImage", messageId: message.id, imageKey }, botId),
+          name: img.alt.trim() || img.path.split(/[/\\]/).pop() || "图片",
+        });
+      }
+    }
+  }
+  return items;
+}
+
+function previewItemKey(source: PreviewSource): string {
+  if (source.kind === "chatImage") return `chatImage:${source.messageId}:${source.imageId}`;
+  if (source.kind === "messageImage") return `messageImage:${source.messageId}:${source.imageKey}`;
+  return "";
+}
+
+async function openConversationImageGallery(
+  botId: string,
+  openSeq: number,
+  messages: readonly ChatMessage[],
+  fallbackRef: PreviewRef,
+  fallbackName: string,
+  sourceRect?: ScreenRect | null,
+) {
+  const items = await collectConversationImages(messages, botId);
+  if (openSeq !== previewOpenSeq || currentBot().id !== botId) return;
+  const targetKey = previewItemKey(fallbackRef.source);
+  const matchedIndex = targetKey ? items.findIndex(item => previewItemKey(item.ref.source) === targetKey) : -1;
+  const gallery: PreviewGallery = matchedIndex >= 0
+    ? { items, index: matchedIndex }
+    : { items: [{ ref: fallbackRef, name: fallbackName }], index: 0 };
+  const current = gallery.items[gallery.index]!;
+  openLibraryPreview({ kind: "file", name: current.name, ref: current.ref, gallery }, sourceRect);
+}
+
+export async function openChatImagePreview(messageId: string, image: ChatImage, sourceRect?: ScreenRect | null): Promise<void> {
+  const botId = currentBot().id;
+  const messages = currentMessages();
+  const openSeq = ++previewOpenSeq;
+  const fallbackName = image.name || "图片";
+  const fallbackRef = fileRef({ kind: "chatImage", messageId, imageId: image.id }, botId);
+  await openConversationImageGallery(botId, openSeq, messages, fallbackRef, fallbackName, sourceRect);
 }
 
 export function viewDirectFile(ref: PreviewRef, update: PreviewUpdate, systemPath?: string) {
@@ -58,14 +217,16 @@ export async function openMessageImagePreview(messageId: string, href: string, a
   const target = parseMarkdownImageTarget(href);
   if (target.kind !== "file") return;
   const botId = currentBot().id;
+  const messages = currentMessages();
+  const openSeq = ++previewOpenSeq;
   try {
     const imageKey = await previewImageKey(href);
-    if (!imageKey) return;
-    if (currentBot().id === botId) {
-      showFile(alt?.trim() || target.path.split(/[/\\]/).pop() || "图片", { kind: "messageImage", messageId, imageKey });
-    }
+    if (!imageKey || openSeq !== previewOpenSeq || currentBot().id !== botId) return;
+    const fallbackName = alt?.trim() || target.path.split(/[/\\]/).pop() || "图片";
+    const fallbackRef = fileRef({ kind: "messageImage", messageId, imageKey }, botId);
+    await openConversationImageGallery(botId, openSeq, messages, fallbackRef, fallbackName);
   } catch {
-    notify("error", "无法识别此图片引用");
+    if (openSeq === previewOpenSeq) notify("error", "无法识别此图片引用");
   }
 }
 export async function openMessageLink(messageId: string, href: string, action: MessageLinkAction = "open") {
@@ -73,9 +234,12 @@ export async function openMessageLink(messageId: string, href: string, action: M
   if (!path) { if (action === "open" && /^https?:\/\//i.test(href)) await openExternal(href); return; }
   if (action === "reveal") { await revealMessageFile(messageId, path); return; }
   const botId = currentBot().id;
+  const openSeq = ++previewOpenSeq;
   try {
     const source = { kind: "messageLink" as const, messageId, linkKey: await previewLinkKey(href) };
-    if (currentBot().id === botId)
+    if (openSeq === previewOpenSeq && currentBot().id === botId)
       openLibraryPreview({ kind: "file", name: path.split(/[/\\]/).pop() || "文件", ref: fileRef(source, botId), systemPath: path });
-  } catch { notify("error", "无法识别此文件引用"); }
+  } catch {
+    if (openSeq === previewOpenSeq) notify("error", "无法识别此文件引用");
+  }
 }

@@ -1,6 +1,6 @@
 import { computed, effect, Image, signal, Text, untracked, View, type ViewRef } from "nsh";
 import type { ChatImage } from "../../../../../packages/agent/src/protocol";
-import { showFile } from "../../state/file-preview";
+import { openChatImagePreview } from "../../state/file-preview";
 import { Button, measureRect, Pressable } from "../../components";
 import { evictChatImage, getCachedChatImage, getPendingImagePreview, loadChatImage } from "../../state/chat-images";
 import { connected } from "../../state/runtime";
@@ -113,7 +113,7 @@ export function MessageImage(props: {
       source.set("");
       attempt.set(attempt() + 1);
     }} /> : source() ? <Pressable class="h-full w-full" disabled={props.localOnly} accessibilityLabel={"预览已发送图片 " + props.image.name}
-      onPress={() => { void measureRect(boxRef).then(rect => showFile(props.image.name, { kind: "chatImage", messageId: props.messageId, imageId: props.image.id }, rect)); }}><Image src={source()} class="h-full w-full object-contain"
+      onPress={() => { void measureRect(boxRef).then(rect => openChatImagePreview(props.messageId, props.image, rect)); }}><Image src={source()} class="h-full w-full object-contain"
       accessibilityLabel={props.image.name} testID={`chat-image-${props.messageId}`} onLoad={() => props.onSettled()} onError={handleImageError} /></Pressable>
       : <Text class="text-caption text-muted-foreground">{connected() ? "正在加载图片" : "等待连接后加载图片"}</Text>}
   </View>;

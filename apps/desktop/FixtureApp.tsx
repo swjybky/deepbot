@@ -214,6 +214,14 @@ if (typeof host.params.previewVideo === "string") snapshot = { ...snapshot, arti
  ...snapshot.artifacts,
  { id: "video-artifact", workId: "w1", name: "演示.mp4", path: "/tmp/deepbot-project/演示.mp4", createdAt: 4 },
 ] };
+if (Array.isArray(host.params.messages)) {
+ snapshot = {
+  ...snapshot,
+  attentions: [],
+  typing: {},
+  messages: host.params.messages as Snapshot["messages"],
+ };
+}
 if (host.params.singleModel) snapshot = { ...snapshot, modelConfigs: snapshot.modelConfigs.slice(0, 1) };
 if (typeof host.params.modelInUse === "boolean" && host.params.modelInUse) snapshot = { ...snapshot, assignments: snapshot.assignments.map(a => ({ ...a, brief: { ...a.brief, modelConfigId: "second" } })) };
 if (Array.isArray(host.params.skills)) snapshot = { ...snapshot, skills: host.params.skills as SkillEntry[] };
@@ -502,6 +510,23 @@ setAgentTransport({
     push({ type: "error", requestId: command.requestId, message: "读取图片失败" });
     return;
    }
+   const chatImages = isRecord(host.params.chatImages) ? host.params.chatImages : undefined;
+   const chatOverride = chatImages?.[command.imageId];
+   if (chatOverride !== undefined) {
+    if (chatOverride === null || (isRecord(chatOverride) && typeof chatOverride.error === "string")) {
+     push({ type: "error", requestId: command.requestId, message: isRecord(chatOverride) && typeof chatOverride.error === "string" ? chatOverride.error : "找不到图片" });
+     return;
+    }
+    const image = typeof chatOverride === "string"
+     ? chatOverride
+     : isRecord(chatOverride) && typeof chatOverride.content === "string"
+      ? chatOverride.content
+      : typeof host.params.previewImage === "string"
+       ? host.params.previewImage
+       : fixturePngDataUrl;
+    push({ type: "message.image.loaded", requestId: command.requestId, file: { kind: "image", image } });
+    return;
+   }
    if (host.params.longHistory || host.params.imageFixture || command.imageId.startsWith("img-uploaded-")) {
     push({ type: "message.image.loaded", requestId: command.requestId, file: { kind: "image", image: fixturePngDataUrl } });
     return;
@@ -515,6 +540,34 @@ setAgentTransport({
    const image = source.kind === "chatImage" || source.kind === "messageImage" || source.kind === "markdownImage" || (source.kind === "artifact" && source.artifactId === "image-artifact");
    const video = source.kind === "artifact" && source.artifactId === "video-artifact";
    const inlineImages = isRecord(host.params.inlineImages) ? host.params.inlineImages : undefined;
+   if (source.kind === "chatImage") {
+    const chatImages = isRecord(host.params.chatImages) ? host.params.chatImages : undefined;
+    const override = chatImages?.[source.imageId];
+    if (override === null || (isRecord(override) && typeof override.error === "string")) {
+     push({ type: "error", requestId: command.requestId, message: isRecord(override) && typeof override.error === "string" ? override.error : "找不到图片" });
+     return;
+    }
+    const archived = Array.from(archivedByThread.values()).flat();
+    const msgImage = [...archived, ...snapshot.messages]
+     .find(m => m.id === source.messageId)
+     ?.images?.find(item => item.id === source.imageId);
+    const content = typeof override === "string"
+     ? override
+     : isRecord(override) && typeof override.content === "string"
+      ? override.content
+      : typeof host.params.previewImage === "string"
+       ? host.params.previewImage
+       : host.params.imageFixture || host.params.longHistory || source.imageId.startsWith("img-uploaded-") || msgImage
+        ? fixturePngDataUrl
+        : undefined;
+    if (typeof content !== "string") {
+     push({ type: "error", requestId: command.requestId, message: "找不到文件" });
+     return;
+    }
+    const name = isRecord(override) && typeof override.name === "string" ? override.name : msgImage?.name || "图片.png";
+    push({ type: "preview.ready", requestId: command.requestId, file: { content, meta: { kind: "image", mime: "image/png", name, originalBytes: content.length, bytes: content.length, truncated: false, version: "fixture" } } });
+    return;
+   }
    if (source.kind === "messageImage" || source.kind === "markdownImage") {
     const override = inlineImages?.[source.imageKey];
     if (isRecord(override) && override.failOnce && !failedInlineOnce.has(source.imageKey)) {
@@ -526,7 +579,13 @@ setAgentTransport({
      push({ type: "error", requestId: command.requestId, message: isRecord(override) && typeof override.error === "string" ? override.error : "找不到图片" });
      return;
     }
-    const content = typeof override === "string" ? override : typeof host.params.previewImage === "string" ? host.params.previewImage : fixturePngDataUrl;
+    const content = typeof override === "string"
+     ? override
+     : isRecord(override) && typeof override.content === "string"
+      ? override.content
+      : typeof host.params.previewImage === "string"
+       ? host.params.previewImage
+       : fixturePngDataUrl;
     const name = isRecord(override) && typeof override.name === "string" ? override.name : "inline.png";
     push({ type: "preview.ready", requestId: command.requestId, file: { content, meta: { kind: "image", mime: "image/png", name, originalBytes: content.length, bytes: content.length, truncated: false, version: "fixture" } } });
     return;

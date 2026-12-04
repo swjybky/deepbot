@@ -1,9 +1,9 @@
 import { Scroll, signal, Text, View, windowSize } from "nsh";
 import { Button, Modal, ModalFooter, ModalHeader, TextField } from "../../components";
-import { FileViewer } from "../../components/FileViewer";
+import { FileViewer, type FileViewerNavigation } from "../../components/FileViewer";
 import { fileRef, markdownImageSourceForParent, viewDirectFile } from "../../state/file-preview";
 import { command, openExternal, viewFile, type Artifact, type Memory } from "../../state/runtime";
-import { closeModal, libraryPreview, modal, modalSourceRect } from "../../state/ui";
+import { closeModal, libraryPreview, modal, modalSourceRect, stepLibraryPreviewGallery } from "../../state/ui";
 
 export function LibraryPreviewDialog() {
   const title = () => {
@@ -29,8 +29,22 @@ export function LibraryPreviewDialog() {
   >
     <ModalHeader title={title()} onClose={closeModal} />
     <If when={artifact()}>{(item) => <ArtifactPreview artifact={item()} />}</If>
-    <If when={direct()}>{item => <View class="min-h-0 flex-1 px-6 py-5" testID="library-preview-content">
-      <FileViewer fill identity={JSON.stringify(item().ref)} start={update => viewDirectFile(item().ref, update, item().systemPath)} markdownImageSource={markdownImageSourceForParent(item().ref)} /></View>}</If>
+    <If when={direct()}>{item => {
+      const navigation = (): FileViewerNavigation | undefined => {
+        const gallery = item().gallery;
+        if (!gallery) return undefined;
+        return {
+          index: gallery.index,
+          total: gallery.items.length,
+          canPrev: gallery.index > 0,
+          canNext: gallery.index < gallery.items.length - 1,
+          onPrev: () => stepLibraryPreviewGallery(-1),
+          onNext: () => stepLibraryPreviewGallery(1),
+        };
+      };
+      return <View class="min-h-0 flex-1 px-6 py-5" testID="library-preview-content">
+        <FileViewer fill identity={JSON.stringify(item().ref)} start={update => viewDirectFile(item().ref, update, item().systemPath)} markdownImageSource={markdownImageSourceForParent(item().ref)} navigation={navigation()} /></View>;
+    }}</If>
     <If when={memory()}>{(item) => <MemoryPreview memory={item()} />}</If>
   </Modal>;
 }

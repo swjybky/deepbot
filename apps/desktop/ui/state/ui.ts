@@ -9,7 +9,18 @@ export type ModalName = "settings" | "createBot" | "renameBot" | "libraryPreview
 export type SidebarMode = "list" | "team";
 export type TeamManagementTarget = { teamId?: string; focusBotId?: string; mode?: "create" | "edit" };
 export type BotConfigurationSection = "rules" | "routines";
-type LibraryEntry = { kind: "file"; ref: import("../../../../packages/agent/src/protocol").PreviewRef; name: string; systemPath?: string } | { kind: "artifact"; item: Artifact } | { kind: "memory"; item: Memory };
+export type PreviewGalleryItem = {
+  ref: import("../../../../packages/agent/src/protocol").PreviewRef;
+  name: string;
+};
+export type PreviewGallery = {
+  items: readonly PreviewGalleryItem[];
+  index: number;
+};
+type LibraryEntry =
+  | { kind: "file"; ref: import("../../../../packages/agent/src/protocol").PreviewRef; name: string; systemPath?: string; gallery?: PreviewGallery }
+  | { kind: "artifact"; item: Artifact }
+  | { kind: "memory"; item: Memory };
 export type SettingsSection = "general" | "models" | "agents" | "executors" | "tools" | "skills" | "computer" | "permissions";
 export type InfoTab = "activity" | "library" | "configuration";
 export type OverviewWorkList = "running" | "done";
@@ -74,6 +85,23 @@ export function openLibraryPreview(entry: LibraryEntry, sourceRect?: ScreenRect 
   modalSourceRect.set(sourceRect ?? null);
   libraryPreview.set(entry);
   openModal("libraryPreview");
+}
+
+export function stepLibraryPreviewGallery(delta: -1 | 1) {
+  const entry = untracked(libraryPreview);
+  if (entry?.kind !== "file" || !entry.gallery) return;
+  const nextIndex = entry.gallery.index + delta;
+  if (nextIndex < 0 || nextIndex >= entry.gallery.items.length) return;
+  const next = entry.gallery.items[nextIndex]!;
+  libraryPreview.set({
+    ...entry,
+    name: next.name,
+    ref: next.ref,
+    gallery: {
+      ...entry.gallery,
+      index: nextIndex,
+    },
+  });
 }
 
 export function openWorkDetail(id: string, sourceRect?: ScreenRect | null) {
