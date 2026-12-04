@@ -1,6 +1,6 @@
 import { batch, computed, signal, openUrl } from "nsh";
 import { dismissFeedback, notify } from "./feedback";
-import { CHAT_RECENT_WINDOW, REMOTE_HISTORY_PAGE_SIZE, type AgentMessage, type ChatActivity, type Command, type Snapshot, type WorkPhase, type ModelResult, type RemoteAnswers, type ReadonlyDeep, type RemoteQuestion as ProtocolQuestion, type T3Project } from "../../../../packages/agent/src/protocol";
+import { CHAT_RECENT_WINDOW, REMOTE_HISTORY_PAGE_SIZE, linkPath, type AgentMessage, type ChatActivity, type Command, type Snapshot, type WorkPhase, type ModelResult, type RemoteAnswers, type ReadonlyDeep, type RemoteQuestion as ProtocolQuestion, type T3Project } from "../../../../packages/agent/src/protocol";
 import { emptySnapshot } from "../../../../packages/agent/src/defaults";
 import { errorMessage, guestViewerMayAnswer } from "../../../../packages/agent/src/wire-values";
 import { sendCommand, startAgent, subscribeAgent, openArtifactFile, openMessageFile, forgetThreadCommands, requestId } from "../services/agent";
@@ -344,7 +344,7 @@ export async function openArtifact(artifactId: string) {
 export type MessageLinkAction = "open" | "reveal";
 
 export function isMessageFileLink(url: string): boolean {
-  return /^(?:\/(?!\/)|[a-z]:[/\\]|\\\\)/i.test(url);
+  return linkPath(url).length > 0;
 }
 
 export async function revealMessageFile(messageId: string, path: string) {

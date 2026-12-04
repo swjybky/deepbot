@@ -510,12 +510,25 @@ export type ViewedFile = { meta: PreviewMeta; content: string };
 export const PREVIEW_OPEN_IN_SYSTEM = "PREVIEW_OPEN_IN_SYSTEM";
 export type PreviewState = { status: "loading"; received?: number; total?: number } | { status: "ready"; file: ViewedFile } | { status: "error"; message: string; code?: string };
 export type PreviewUpdate = (state: PreviewState) => void;
-export const isFileHref = (href: string) => /^(?:\/(?!\/)|[a-z]:[/\\])/i.test(href);
+const isBareFileHref = (href: string) => /^(?:\/(?!\/)|[a-z]:[/\\])/i.test(href);
 export function linkPath(href: string) {
-  if (!isFileHref(href)) return "";
+  if (/^file:\/\/(?:localhost)?\//i.test(href)) {
+    let url: URL;
+    try { url = new URL(href); } catch { return ""; }
+    if (url.protocol !== "file:" || url.username || url.password || (url.hostname && url.hostname.toLowerCase() !== "localhost")) return "";
+    let path: string;
+    try { path = decodeURIComponent(url.pathname); } catch { return ""; }
+    path = path.replace(/(?::[0-9]+){1,2}$/, "");
+    if (/^\/[a-z]:[/\\]/i.test(path)) path = path.slice(1);
+    return isBareFileHref(path) && !path.includes("\0") ? path : "";
+  }
+  if (!isBareFileHref(href)) return "";
   const raw = href.replace(/(?::[0-9]+){1,2}$/, "");
-  try { return decodeURIComponent(raw); } catch { return raw; }
+  let path: string;
+  try { path = decodeURIComponent(raw); } catch { path = raw; }
+  return path.includes("\0") ? "" : path;
 }
+export const isFileHref = (href: string) => linkPath(href).length > 0;
 export async function previewLinkKey(href: string) {
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(linkPath(href)));
   return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");

@@ -21,7 +21,7 @@ export function messageLinkPath(text: string, key: string) {
   function links(tokens: Token[], depth: number) {
     if (depth > 48) return;
     for (const t of tokens) {
-      if (t.type === "link" && t.raw.startsWith("[")) {
+      if (t.type === "link" && (t.raw.startsWith("[") || t.raw.startsWith("<"))) {
         const candidate = linkPath(t.href); if (candidate && digest(candidate) === key) path = candidate;
       } else if (t.type === "table") {
         for (const cell of [...t.header, ...t.rows.flat()]) links(cell.tokens, depth + 1);

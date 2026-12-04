@@ -238,7 +238,7 @@ export async function openMessageLink(messageId: string, href: string, action: M
   try {
     const source = { kind: "messageLink" as const, messageId, linkKey: await previewLinkKey(href) };
     if (openSeq === previewOpenSeq && currentBot().id === botId)
-      openLibraryPreview({ kind: "file", name: path.split(/[/\\]/).pop() || "文件", ref: fileRef(source, botId), systemPath: path });
+      openLibraryPreview({ kind: "file", name: path.replace(/[/\\]+$/, "").split(/[/\\]/).pop() || "文件", ref: fileRef(source, botId), systemPath: path });
   } catch {
     if (openSeq === previewOpenSeq) notify("error", "无法识别此文件引用");
   }
