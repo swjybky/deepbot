@@ -1,6 +1,19 @@
 import type { Brief, BriefArtifact, ConnectorStatus, DispatchCapabilities, RemoteAnswers, Report, SessionRef } from "../protocol.ts";
 import { isArray, isRecord } from "../wire-values.ts";
 
+export type HerdrPermissionDecision = "approve" | "reject" | "select";
+export type HerdrPermissionInput = {
+  decision: HerdrPermissionDecision;
+  option?: string;
+  options?: string[];
+  keys?: string[];
+  text?: string;
+  reason: string;
+};
+export type HerdrPermissionResponse =
+  | { ok: true; status: "submitted"; terminal: string; actionSummary: string; screenAfter?: string }
+  | { ok: false; status: "not_blocked" | "unsupported" | "ended" | "failed"; error: string };
+
 /**
  * Who can take dispatched work: the Bot's own background worker ("self"), or a dispatch connector
  * (the built-in T3 over MCP, user ACP agents). `events` is a finite batch; persist its last report id as the next cursor.
@@ -19,6 +32,7 @@ export interface DispatchPort {
   isSettled?(session: SessionRef): Promise<boolean>;
   respondPermission?(session: SessionRef, reportId: string, approved: boolean): Promise<void>;
   respondRequest?(session: SessionRef, reportId: string, input: { inputId: string; value: string; answers?: RemoteAnswers }): Promise<{ value: string; resolvedBy?: "self" | "t3" } | { error: string }>;
+  respondHerdrPermission?(session: SessionRef, input: HerdrPermissionInput): Promise<HerdrPermissionResponse>;
 }
 
 /** A tool a connector offers to code mode scripts. */

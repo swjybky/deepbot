@@ -157,7 +157,7 @@ function delta(old: Window | undefined, current: Window, version: string): Panel
   return result;
 }
 
-const shareableReport = (r: Report) => !r.remoteRequest && !r.action && !r.botApproved && !r.approvalAudit &&
+const shareableReport = (r: Report) => !r.remoteRequest && !r.action && !r.botApproved && !r.approvalAudit && !r.herdrPermission &&
   (r.kind === "ready" || r.kind === "artifact" || r.kind === "failed");
 
 function sharedWorkDetail(s: Snapshot, b: Bot, w: Work, reports: Report[], artifacts: Artifact[]): PanelResult {

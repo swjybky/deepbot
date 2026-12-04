@@ -141,6 +141,8 @@ import {
   answerAttentionAsBot,
   openAttention,
   resolveRemoteAttention,
+  respondHerdrPermissionAsBot,
+  type RespondHerdrPermissionArgs,
 } from "./app-attentions.ts";
 import {
   namedAssignee,
@@ -1150,6 +1152,13 @@ export class DeepBotApp {
     taskId: string,
   ) {
     return answerAttentionAsBot(this, botId, args, taskId);
+  }
+  respondHerdrPermissionAsBot(
+    botId: string,
+    args: RespondHerdrPermissionArgs,
+    taskId: string,
+  ) {
+    return respondHerdrPermissionAsBot(this, botId, args, taskId);
   }
   openAttention(
     l: Ledger,

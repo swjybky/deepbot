@@ -737,4 +737,70 @@ test("shared guest redlines G1 & G3: executor permission attentions are masked a
     assertOwner: () => {},
   });
   assert.equal(JSON.stringify(guestWork).includes("PRIVATE_AUDIT_COMMAND"), false);
+
+  // Panel G3: herdrPermission reports are also hidden from shared guests
+  const herdrPermReports: Report[] = [
+    ...reports,
+    {
+      id: "r-herdr-perm",
+      assignmentId: "a-1",
+      kind: "ready",
+      text: "PRIVATE_HERDR_PERMISSION_PROMPT",
+      herdrPermission: { terminal: "t9", agent: "claude", where: "deepbot / 任务" },
+      createdAt: 1600,
+    },
+  ];
+  const herdrBridge = { ...bridge, readPanelReports: async () => herdrPermReports };
+  const guestWorkWithHerdrPerm = await hub.read(herdrBridge, "guest-1", "host-1", "Host", "bot-1", 1, { watch: "watch-guest-4", topic: "work", item: "w-1" }, {
+    kind: "guest",
+    active: () => true,
+    assertOwner: () => {},
+  });
+  assert.equal(JSON.stringify(guestWorkWithHerdrPerm).includes("PRIVATE_HERDR_PERMISSION_PROMPT"), false);
+});
+
+test("Permissions.herdrBotApproval wire boundary accepts legacy 4-field and boolean values, rejects non-boolean", () => {
+  const legacy4 = decodeHostMessage({
+    type: "settings.update",
+    requestId: "perm-legacy-4",
+    settings: {
+      permissions: { files: true, browser: true, confirmPublish: true, deleteFiles: false },
+    },
+  });
+  assert.equal(legacy4.type, "settings.update");
+  assert.equal(legacy4.settings.permissions?.herdrBotApproval, undefined);
+
+  const enabled = decodeHostMessage({
+    type: "settings.update",
+    requestId: "perm-herdr-true",
+    settings: {
+      permissions: { files: true, browser: true, confirmPublish: true, deleteFiles: false, herdrBotApproval: true },
+    },
+  });
+  assert.equal(enabled.type, "settings.update");
+  assert.equal(enabled.settings.permissions?.herdrBotApproval, true);
+
+  const disabled = decodeHostMessage({
+    type: "settings.update",
+    requestId: "perm-herdr-false",
+    settings: {
+      permissions: { files: true, browser: true, confirmPublish: true, deleteFiles: false, herdrBotApproval: false },
+    },
+  });
+  assert.equal(disabled.type, "settings.update");
+  assert.equal(disabled.settings.permissions?.herdrBotApproval, false);
+
+  for (const bad of ["true", 1, null, {}]) {
+    assert.throws(
+      () =>
+        decodeHostMessage({
+          type: "settings.update",
+          requestId: "perm-herdr-bad",
+          settings: {
+            permissions: { files: true, browser: true, confirmPublish: true, deleteFiles: false, herdrBotApproval: bad },
+          },
+        }),
+      /无效/,
+    );
+  }
 });

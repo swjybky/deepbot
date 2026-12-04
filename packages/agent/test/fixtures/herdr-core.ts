@@ -2,12 +2,13 @@ import type { HerdrRun } from "../../src/connectors/herdr.ts";
 
 // A stand-in herdr-core: terminals with hc's state, status, turn and labels. `app` is the agent hc detects (null: none),
 // `foreground` the process in front: a terminal whose agent quit is back at its shell.
-type FakeTerminal = { state: string; status: string; kind?: string; turn: number; labels: Record<string, string>; exit?: number; reason?: string; screen: string;
+type FakeTerminal = { state: string; status: string; kind?: string; message?: string; turn: number; labels: Record<string, string>; exit?: number; reason?: string; screen: string;
   app: string | null; foreground: string };
 export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}) {
   const terminals = new Map<string, FakeTerminal>();
   const calls: string[][] = [];
-  const sent: { terminal: string; text: string }[] = [];
+  const sent: { terminal: string; text: string; force?: boolean }[] = [];
+  const keysSent: { terminal: string; keys: string[] }[] = [];
   let next = 9;
   const create = () => {
     const address = `t${next++}`;
@@ -36,17 +37,40 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}) {
       }
       case "wait": return ok({ ended: false, reason: "status" });
       case "send": {
-        const terminal = terminals.get(args[3]!);
+        const sep = args.indexOf("--");
+        const address = sep >= 0 ? args[sep + 1]! : args[3]!;
+        const text = sep >= 0 ? args[sep + 2]! : args[4]!;
+        const force = args.slice(1, sep >= 0 ? sep : undefined).includes("--force");
+        const terminal = terminals.get(address);
         if (!terminal) return missing;
-        if (terminal.status === "blocked") return { code: 9, stdout: "", stderr: JSON.stringify({ error: { kind: "blocked", message: "blocked" } }) };
-        sent.push({ terminal: args[3]!, text: args[4]! });
+        if (terminal.status === "blocked" && !force) return { code: 9, stdout: "", stderr: JSON.stringify({ error: { kind: "blocked", message: "blocked" } }) };
+        sent.push({ terminal: address, text, ...(force ? { force: true } : {}) });
+        if (force && terminal.status === "blocked") {
+          terminal.status = "working";
+          delete terminal.kind;
+          delete terminal.message;
+        }
         return ok({ turn: terminal.turn, started: false, status: terminal.status });
+      }
+      case "keys": {
+        const sep = args.indexOf("--");
+        const address = sep >= 0 ? args[sep + 1]! : args[3]!;
+        const keys = sep >= 0 ? args.slice(sep + 2) : args.slice(4);
+        const terminal = terminals.get(address);
+        if (!terminal) return missing;
+        keysSent.push({ terminal: address, keys });
+        if (terminal.status === "blocked") {
+          terminal.status = "working";
+          delete terminal.kind;
+          delete terminal.message;
+        }
+        return ok({ sent: true, keys });
       }
       case "get": {
         const terminal = terminals.get(target);
         if (!terminal) return missing;
         return ok({ address: target, state: terminal.state, turn: terminal.turn, exit_code: terminal.exit ?? null, labels: terminal.labels, reason: terminal.reason,
-          status: terminal.app ? { state: terminal.status, app: terminal.app, ...(terminal.kind ? { kind: terminal.kind } : {}) } : null,
+          status: terminal.app ? { state: terminal.status, app: terminal.app, ...(terminal.kind ? { kind: terminal.kind } : {}), ...(terminal.message ? { msg: terminal.message } : {}) } : null,
           foreground: { name: terminal.foreground, argv: [terminal.foreground] } });
       }
       case "read": return terminals.has(target) ? ok(`\n\n${terminals.get(target)!.screen}   \n\n[hc] only its screen: it is working\n`) : missing;
@@ -68,5 +92,5 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}) {
       default: return ok({});
     }
   };
-  return { terminals, calls, sent, run };
+  return { terminals, calls, sent, keysSent, run };
 }

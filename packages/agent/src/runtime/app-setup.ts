@@ -131,6 +131,7 @@ export function migrateLedger(l: Ledger, workspaceOf: (botId: string) => string)
     delete x.executorId;
   };
   data.settings.executor ??= defaultExecutor();
+  data.settings.permissions.herdrBotApproval ??= false;
   if (!l.foregroundTurnDefaultUpgraded) {
     // Old ledgers stored the same 8 for the default and an explicit choice.
     if (data.settings.foregroundMaxTurns === 8 || data.settings.foregroundMaxTurns == null)

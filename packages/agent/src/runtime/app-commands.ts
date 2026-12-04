@@ -1111,7 +1111,12 @@ export async function executeLocalCommand(
             if (typeof s.permissions[k] !== "boolean")
               throw new Error("权限开关无效");
           }
-          l.data.settings.permissions = copy(s.permissions);
+          if (s.permissions.herdrBotApproval !== undefined && typeof s.permissions.herdrBotApproval !== "boolean")
+            throw new Error("权限开关无效");
+          l.data.settings.permissions = {
+            ...copy(s.permissions),
+            herdrBotApproval: s.permissions.herdrBotApproval ?? l.data.settings.permissions.herdrBotApproval ?? false,
+          };
         }
         if (s.executor) {
           const e = s.executor;

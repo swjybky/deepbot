@@ -48,7 +48,10 @@ const t3ModelSelection: Guard<T3ModelSelection> = shape(
   { instanceId: string, model: string },
   { options: arrayOf(t3ModelOption) },
 );
-const permissions: Guard<Permissions> = shape({ files: boolean, browser: boolean, confirmPublish: boolean, deleteFiles: boolean });
+const permissions: Guard<Permissions> = shape(
+  { files: boolean, browser: boolean, confirmPublish: boolean, deleteFiles: boolean },
+  { herdrBotApproval: boolean },
+);
 const thinkingLevel = oneOf("off", "minimal", "low", "medium", "high", "xhigh", "max");
 const localAgentId = oneOf(...LOCAL_AGENT_IDS);
 const botAgentConfig: Guard<BotAgentConfig> = shape({ agentId: localAgentId }, { model: string });

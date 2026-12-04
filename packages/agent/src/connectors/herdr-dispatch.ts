@@ -1,5 +1,5 @@
 import type { Brief, DispatchCapabilities, Report, SessionRef } from "../protocol.ts";
-import type { DispatchPort } from "./port.ts";
+import type { DispatchPort, HerdrPermissionInput, HerdrPermissionResponse } from "./port.ts";
 import { briefText } from "./port.ts";
 import { DurableRecords, KeyedSerial } from "./support.ts";
 import type { HerdrConnector } from "./herdr.ts";
@@ -26,10 +26,99 @@ type HerdrRecord = {
   deliveredTurn: number;
   sawWorking: boolean;
   readyRound?: number;
+  activeBlockKey?: string;
+  blockedCount?: number;
   inputs: string[];
   cancelled: boolean;
   ended: boolean;
 };
+
+const HERDR_KEY_PATTERN = /^[a-z0-9+_-]{1,16}$/i;
+const SINGLE_CHAR_OPTION_PATTERN = /^[0-9a-zA-Z]$/;
+const MAX_HERDR_KEYS = 20;
+const MAX_HERDR_TEXT = 2000;
+
+export type HerdrPermissionCommand =
+  | { kind: "keys"; keys: string[]; actionSummary: string }
+  | { kind: "send"; text: string; actionSummary: string };
+
+function validateHerdrKey(raw: string): string {
+  const key = raw.trim();
+  if (!key || key.startsWith("-") || !HERDR_KEY_PATTERN.test(key)) {
+    throw new Error(`无效的 Herdr 按键名称：${raw}`);
+  }
+  return key;
+}
+
+function optionCommand(rawOption: string): HerdrPermissionCommand {
+  const option = rawOption.trim();
+  if (SINGLE_CHAR_OPTION_PATTERN.test(option)) {
+    return { kind: "keys", keys: [option], actionSummary: `按键 ${option}` };
+  }
+  if (option.length > MAX_HERDR_TEXT) {
+    throw new Error(`Herdr 发送文本长度不能超过 ${MAX_HERDR_TEXT} 字符`);
+  }
+  return {
+    kind: "send",
+    text: option,
+    actionSummary: `输入「${option.slice(0, 40)}${option.length > 40 ? "…" : ""}」`,
+  };
+}
+
+export function resolveHerdrPermissionCommand(input: HerdrPermissionInput): HerdrPermissionCommand {
+  if (input.keys !== undefined) {
+    if (input.keys.length > MAX_HERDR_KEYS) {
+      throw new Error(`Herdr 按键数量不能超过 ${MAX_HERDR_KEYS} 个`);
+    }
+    if (input.keys.length > 0) {
+      const keys = input.keys.map(validateHerdrKey);
+      return { kind: "keys", keys, actionSummary: `按键 ${keys.join(" ")}` };
+    }
+  }
+  if (input.text !== undefined) {
+    if (input.text.length > MAX_HERDR_TEXT) {
+      throw new Error(`Herdr 发送文本长度不能超过 ${MAX_HERDR_TEXT} 字符`);
+    }
+    if (input.text.trim().length > 0) {
+      const preview = input.text.trim();
+      return {
+        kind: "send",
+        text: input.text,
+        actionSummary: `输入「${preview.slice(0, 40)}${preview.length > 40 ? "…" : ""}」`,
+      };
+    }
+  }
+  if (input.decision === "select") {
+    const options = (input.options ?? []).map((item) => item.trim()).filter(Boolean);
+    if (options.length > 0) {
+      if (options.length === 1 && SINGLE_CHAR_OPTION_PATTERN.test(options[0]!)) {
+        return { kind: "keys", keys: [options[0]!], actionSummary: `按键 ${options[0]!}` };
+      }
+      const joined = options.join(",");
+      if (joined.length > MAX_HERDR_TEXT) {
+        throw new Error(`Herdr 发送文本长度不能超过 ${MAX_HERDR_TEXT} 字符`);
+      }
+      return {
+        kind: "send",
+        text: joined,
+        actionSummary: `多选「${joined.slice(0, 40)}${joined.length > 40 ? "…" : ""}」`,
+      };
+    }
+    if (input.option?.trim()) {
+      return optionCommand(input.option);
+    }
+    throw new Error("decision 为 select 时必须提供 option、options、keys 或 text 之一");
+  }
+  if (input.decision === "approve") {
+    if (input.option?.trim()) return optionCommand(input.option);
+    return { kind: "keys", keys: ["enter"], actionSummary: "按键 enter" };
+  }
+  if (input.decision === "reject") {
+    if (input.option?.trim()) return optionCommand(input.option);
+    return { kind: "keys", keys: ["esc"], actionSummary: "按键 esc" };
+  }
+  throw new Error(`不支持的 Herdr 权限决定：${String(input.decision)}`);
+}
 
 /** Polls run every 750 ms; hc is asked at most this often per assignment. */
 const OBSERVE_MS = 2_500;
@@ -162,6 +251,7 @@ export class HerdrDispatch implements DispatchPort {
     current.round += 1;
     current.sawWorking = isRecord(sent) && sent.started === true;
     current.deliveredTurn = isRecord(sent) && typeof sent.turn === "number" ? sent.turn : current.deliveredTurn;
+    delete current.activeBlockKey;
     this.records.put(current);
   }
 
@@ -208,6 +298,70 @@ export class HerdrDispatch implements DispatchPort {
     return !observed || observed.state !== "live" || !!observed.shell || observed.status !== "working";
   }
 
+  async respondHerdrPermission(session: SessionRef, input: HerdrPermissionInput): Promise<HerdrPermissionResponse> {
+    const command = resolveHerdrPermissionCommand(input);
+    return this.serial.run(session.id, async () => {
+      const record = this.records.get(session.id);
+      if (!record?.terminal || record.cancelled || record.ended) {
+        return { ok: false, status: "ended", error: "Herdr 派工不存在或已结束，无法处理权限请求" };
+      }
+      const config = this.connector.config();
+      let observed: Observed;
+      try {
+        observed = await this.observe(config, record.terminal);
+      } catch (error) {
+        if (/not_found|no terminal|不存在/i.test(errorMessage(error))) {
+          return { ok: false, status: "ended", error: `Herdr 终端 ${record.terminal} 已不存在或已关闭` };
+        }
+        return { ok: false, status: "failed", error: errorMessage(error) };
+      }
+      if ((observed.state && observed.state !== "live") || observed.shell) {
+        return {
+          ok: false,
+          status: "ended",
+          error: observed.shell
+            ? `Herdr 终端（${record.terminal}）前台已回到 ${observed.shell}，绝不向 shell 发送按键`
+            : `Herdr 终端（${record.terminal}）已结束，无法处理权限请求`,
+        };
+      }
+      if (observed.status !== "blocked") {
+        return {
+          ok: false,
+          status: "not_blocked",
+          error: "Herdr 终端当前未处于等待权限审批状态（可能已被用户处理或已继续执行）",
+        };
+      }
+      if (observed.kind === "auth") {
+        return {
+          ok: false,
+          status: "unsupported",
+          error: "登录认证请求不能由 Bot 代审，请转交用户到 Herdr 完成",
+        };
+      }
+      const argv = command.kind === "keys"
+        ? ["keys", "--json", "--", record.terminal, ...command.keys]
+        : ["send", "--force", "--json", "--", record.terminal, command.text];
+      const result = await this.connector.runHc(config, argv, 30_000);
+      if (result.code !== 0) {
+        return { ok: false, status: "failed", error: hcError(result) };
+      }
+      const current = this.records.get(record.assignmentId);
+      if (current && current.activeBlockKey !== undefined) {
+        delete current.activeBlockKey;
+        this.records.put(current);
+      }
+      this.observedAt.delete(session.id);
+      const screenAfter = await this.screen(config, record.terminal, 20).catch(() => "");
+      return {
+        ok: true,
+        status: "submitted",
+        terminal: record.terminal,
+        actionSummary: command.actionSummary,
+        ...(screenAfter ? { screenAfter } : {}),
+      };
+    });
+  }
+
   async *events(session: SessionRef, cursor?: string): AsyncIterable<Report> {
     const now = Date.now();
     if (now - (this.observedAt.get(session.id) ?? 0) >= this.observeMs) {
@@ -235,6 +389,7 @@ export class HerdrDispatch implements DispatchPort {
     const where = observed.where ?? record.where ?? record.terminal;
     if (observed.state && observed.state !== "live") {
       record.ended = true;
+      delete record.activeBlockKey;
       this.records.put(record);
       const screen = await this.screen(config, record.terminal, 40);
       if (record.readyRound === record.round && (observed.exitCode ?? 0) === 0)
@@ -246,6 +401,7 @@ export class HerdrDispatch implements DispatchPort {
     // The agent quit but the tab lives on at its shell: hc still says "live", so this is the only sign it is gone.
     if (observed.shell) {
       record.ended = true;
+      delete record.activeBlockKey;
       this.records.put(record);
       const screen = await this.screen(config, record.terminal, 40);
       if (record.readyRound === record.round)
@@ -253,6 +409,10 @@ export class HerdrDispatch implements DispatchPort {
       else
         this.records.report(record, { kind: "failed", text: `${record.agent} 已退出，终端回到了 ${observed.shell}（${where}），这一轮没有完成，需要重新派工。\n\n${screen}` }, "exited");
       return;
+    }
+    if (observed.status !== "blocked" && record.activeBlockKey !== undefined) {
+      delete record.activeBlockKey;
+      this.records.put(record);
     }
     const answered = observed.turn > record.deliveredTurn || record.sawWorking;
     if (observed.status === "working") {
@@ -268,12 +428,30 @@ export class HerdrDispatch implements DispatchPort {
         if (screen) this.records.report(record, { kind: "progress", text: screen }, `screen:${record.round}:${Math.floor(Date.now() / SCREEN_MS)}`);
       }
     } else if (observed.status === "blocked") {
-      const screen = await this.screen(config, record.terminal, 20);
-      const why = observed.kind === "permission" ? "请求权限" : observed.kind === "question" ? "在提问" : observed.kind === "auth" ? "需要登录" : "需要人处理";
+      if (!record.activeBlockKey) {
+        const nextCount = (record.blockedCount ?? 0) + 1;
+        record.blockedCount = nextCount;
+        const baseKey = `blocked:${record.round}:${observed.turn}:${observed.kind ?? ""}`;
+        record.activeBlockKey = nextCount === 1 ? baseKey : `${baseKey}:${nextCount}`;
+        this.records.put(record);
+      }
+      const isPermission = observed.kind === "permission";
+      const screen = await this.screen(config, record.terminal, isPermission ? 36 : 20);
+      const why = isPermission ? "请求权限" : observed.kind === "question" ? "在提问" : observed.kind === "auth" ? "需要登录" : "需要人处理";
       this.records.report(record, {
         kind: "blocked",
         text: `${record.agent} ${why}，请到 Herdr 的「${where}」处理，处理后会继续。${observed.message ? `\n${observed.message}` : ""}\n\n${screen}`,
-      }, `blocked:${record.round}:${observed.turn}:${observed.kind ?? ""}`);
+        ...(isPermission
+          ? {
+              herdrPermission: {
+                terminal: record.terminal,
+                agent: record.agent,
+                ...(where ? { where } : {}),
+                ...(observed.message ? { message: observed.message } : {}),
+              },
+            }
+          : {}),
+      }, record.activeBlockKey);
     } else if (observed.status === "error") {
       const screen = await this.screen(config, record.terminal, 30);
       this.records.report(record, { kind: "blocked", text: `${record.agent} 报告了错误（${where}）。${observed.message ?? ""}\n\n${screen}` }, `error:${record.round}:${observed.turn}`);

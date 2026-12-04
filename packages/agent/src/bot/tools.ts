@@ -321,6 +321,7 @@ export function buildFrontStateSlices(
       updatedAt: new Date(w.updatedAt).toISOString(),
     }));
 
+  const herdrApprovalStatus = l.data.settings.permissions.herdrBotApproval === true ? "已开启" : "已关闭";
   return [
     makeFrontStateSlice("memories", "essential 记忆", memories.length ? JSON.stringify(memories) : ""),
     makeFrontStateSlice("folders", "关联文件夹", b.folders.length ? JSON.stringify(b.folders) : ""),
@@ -342,6 +343,7 @@ export function buildFrontStateSlices(
       "可协作 Bot（可通过 bot_message 发消息）",
       collaborators.length ? JSON.stringify(collaborators) : "",
     ),
+    makeFrontStateSlice("herdrApproval", "Herdr 权限代审", herdrApprovalStatus),
     makeFrontStateSlice("recentEnded", "近期已结束事项", recentEnded.length ? JSON.stringify(recentEnded) : ""),
   ];
 }
@@ -397,6 +399,7 @@ export function renderFrontDynamicState(app: DeepBotApp, l: Readonly<Ledger>, b:
         (r) => r.botId === b.id && r.enabled && r.confirmed,
       ),
     )}`,
+    `Herdr 权限代审：${l.data.settings.permissions.herdrBotApproval === true ? "已开启" : "已关闭"}`,
     ...(myTeams.length ? [`所属团队：${JSON.stringify(myTeams)}`] : []),
     ...(collaborators.length ? [`可协作 Bot（可通过 bot_message 发消息）：${JSON.stringify(collaborators)}`] : []),
   ].join("\n");
@@ -780,6 +783,55 @@ export function buildFrontToolSet(app: DeepBotApp) {
             return receiptOutput(result, true);
           }
           return receiptOutput(result, result.message);
+        },
+      }),
+      defineTool({
+        name: "herdr_permission_respond",
+        description:
+          "处理运行中 Herdr 事项的权限审批或选项提示。仅在系统动态状态中「Herdr 权限代审」为「已开启」且属于主人自己的事项时，才可自主执行 approve（同意）/ reject（拒绝）/ select（单选或多选选项）；高风险或拿不准时调用 decision=\"escalate\" 转交用户到 Herdr 或审批卡片处理（不向 Herdr 发送任何按键）。支持 option（单选）、options（多选数组）、keys（原生按键序列，如 [\"space\",\"down\",\"space\",\"enter\"]）、text（文本输入，走 hc send --force）及 answers（结构化提问卡答案）。reason 必填，用于记录审计理由。",
+        parameters: obj({
+          workId: str({ description: "目标 Herdr 事项 ID" }),
+          decision: str({ description: '处理决定："approve"（同意）、"reject"（拒绝）、"select"（选择选项）或 "escalate"（拿不准时转交用户处理）' }),
+          reason: str({ description: "必填：本次代审或转交用户的简明理由（写入审计记录）" }),
+          attentionId: opt(str({ description: "可选：处理结构化 Herdr 审批/提问卡片时指定对应的 attentionId" })),
+          option: opt(str({ description: "可选：单个选项编号、按键字符或选项值/标签（如 \"1\"、\"y\"、\"批准\"）" })),
+          options: opt(arr(str(), { description: "可选：多选选项列表（如 [\"1\", \"3\"] 或选项 value/label 数组）" })),
+          keys: opt(arr(str(), { description: "可选：发送到 Herdr 终端的按键序列（1..20 个，如 [\"space\", \"down\", \"space\", \"enter\"]）" })),
+          text: opt(str({ description: "可选：发送到 Herdr 终端的文本内容（走 hc send --force，不超过 2000 字符）" })),
+          answers: opt(map(arr(str()), { description: "可选：回答结构化 Herdr 提问卡时按问题 ID 传入的答案映射 { [questionId]: [value, ...] }" })),
+          message: opt(str({ description: "可选：仅 decision=\"escalate\" 时附带给用户的补充说明" })),
+        }),
+        replay: "safe",
+        execute: async (args, api) => {
+          const b = await ownerManagementBot(app, api);
+          if (
+            args.decision !== "approve" &&
+            args.decision !== "reject" &&
+            args.decision !== "select" &&
+            args.decision !== "escalate"
+          ) {
+            throw new Error('decision 仅支持 "approve"、"reject"、"select" 或 "escalate"');
+          }
+          const result = await app.respondHerdrPermissionAsBot(
+            b.id,
+            {
+              workId: args.workId,
+              decision: args.decision,
+              reason: args.reason,
+              ...(args.attentionId !== undefined ? { attentionId: args.attentionId } : {}),
+              ...(args.option !== undefined ? { option: args.option } : {}),
+              ...(args.options !== undefined ? { options: args.options } : {}),
+              ...(args.keys !== undefined ? { keys: args.keys } : {}),
+              ...(args.text !== undefined ? { text: args.text } : {}),
+              ...(args.answers !== undefined ? { answers: args.answers } : {}),
+              ...(args.message !== undefined ? { message: args.message } : {}),
+            },
+            String(api.taskId),
+          );
+          if (result.status === "escalated") {
+            return receiptOutput(result, true);
+          }
+          return receiptOutput(result, result.summary);
         },
       }),
       defineTool({

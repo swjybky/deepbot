@@ -6,6 +6,7 @@ import type {
   HostedMessageImage,
   Message,
   RemoteAnswers,
+  RemoteQuestion,
 } from "../protocol.ts";
 import {
   actionKey,
@@ -488,6 +489,361 @@ export async function answerAttentionAsBot(
       value: chosenValue,
       message: "已提交答复并向用户发出确认回执，请直接调用 pass",
     };
+  });
+}
+
+export type RespondHerdrPermissionArgs = {
+  workId: string;
+  decision: "approve" | "reject" | "select" | "escalate";
+  reason: string;
+  attentionId?: string;
+  option?: string;
+  options?: string[];
+  keys?: string[];
+  text?: string;
+  answers?: RemoteAnswers;
+  message?: string;
+};
+
+export type RespondHerdrPermissionResult =
+  | {
+      status: "escalated";
+      workId: string;
+      summary: string;
+      deliveredToChat: true;
+    }
+  | {
+      status: "submitted";
+      workId: string;
+      decision: "approve" | "reject" | "select";
+      actionSummary: string;
+      summary: string;
+      screenAfter?: string;
+    };
+
+function resolveHerdrQuestionAnswers(
+  questions: RemoteQuestion[],
+  args: Pick<RespondHerdrPermissionArgs, "answers" | "option" | "options" | "text">,
+): RemoteAnswers {
+  if (args.answers !== undefined) {
+    return validateT3Answers(questions, args.answers);
+  }
+  if (questions.length !== 1) {
+    throw new Error("多题 Herdr 提问卡必须通过 answers 按问题 ID 提交答复");
+  }
+  const rawOptions = (args.options ?? []).map((item) => item.trim()).filter(Boolean);
+  const rawSelections = rawOptions.length > 0
+    ? rawOptions
+    : args.option?.trim()
+      ? [args.option.trim()]
+      : args.text?.trim()
+        ? [args.text.trim()]
+        : [];
+  if (!rawSelections.length) {
+    throw new Error("回答 Herdr 提问卡必须提供 answers、options 或 option");
+  }
+  const question = questions[0]!;
+  const mapped = rawSelections.map((selected) => {
+    const byValue = question.options.find((opt) => opt.value === selected);
+    if (byValue) return byValue.value;
+    const byLabel = question.options.find((opt) => opt.label === selected);
+    if (byLabel) return byLabel.value;
+    return selected;
+  });
+  return validateT3Answers(questions, { [question.id]: mapped });
+}
+
+function resolveHerdrApprovalValue(
+  options: ("批准" | "拒绝")[],
+  args: Pick<RespondHerdrPermissionArgs, "decision" | "option" | "options">,
+): "批准" | "拒绝" {
+  let chosen: "批准" | "拒绝" | undefined;
+  if (args.decision === "approve") {
+    chosen = "批准";
+  } else if (args.decision === "reject") {
+    chosen = "拒绝";
+  } else if (args.decision === "select") {
+    const raw = args.option?.trim() || (args.options ?? []).map((item) => item.trim()).find(Boolean) || "";
+    if (/^(批准|同意|确认|允许|approve|yes)$/i.test(raw)) chosen = "批准";
+    else if (/^(拒绝|不同意|取消|reject|no)$/i.test(raw)) chosen = "拒绝";
+    else if (raw === "批准" || raw === "拒绝") chosen = raw;
+  }
+  if (!chosen || !options.includes(chosen)) {
+    throw new Error("Herdr 审批卡仅支持批准或拒绝");
+  }
+  return chosen;
+}
+
+function parseCachedHerdrPermResult(
+  raw: string,
+  args: Pick<RespondHerdrPermissionArgs, "workId" | "decision" | "reason">,
+): RespondHerdrPermissionResult {
+  try {
+    const parsed = JSON.parse(raw) as RespondHerdrPermissionResult;
+    if (parsed && typeof parsed === "object" && (parsed.status === "submitted" || parsed.status === "escalated")) {
+      return parsed;
+    }
+  } catch {
+  }
+  if (args.decision === "escalate") {
+    return {
+      status: "escalated",
+      workId: args.workId,
+      summary: `已转交用户处理 Herdr 权限：${args.reason.trim()}`,
+      deliveredToChat: true,
+    };
+  }
+  return {
+    status: "submitted",
+    workId: args.workId,
+    decision: args.decision,
+    actionSummary: "已提交",
+    summary: `Bot 代审 Herdr 权限：${args.reason.trim()}`,
+  };
+}
+
+function recordHerdrBotApproval(l: Ledger, workId: string, assignmentId: string, summary: string) {
+  const work = l.data.works.find((w) => w.id === workId);
+  if (!work) return;
+  work.botApprovals = [...(work.botApprovals ?? []), summary].slice(-20);
+  work.progress = summary;
+  if (
+    work.state === "open" &&
+    !l.data.attentions.some(
+      (item) => (item.assignmentId === assignmentId || item.workId === work.id) && item.state === "open",
+    )
+  ) {
+    work.phase = "running";
+  }
+  touchWork(l, work.id);
+}
+
+export async function respondHerdrPermissionAsBot(
+  app: DeepBotApp,
+  botId: string,
+  args: RespondHerdrPermissionArgs,
+  taskId: string,
+): Promise<RespondHerdrPermissionResult> {
+  const reason = args.reason?.trim() ?? "";
+  if (!reason) throw new Error("必须填写处理原因 reason");
+  if (
+    args.decision !== "approve" &&
+    args.decision !== "reject" &&
+    args.decision !== "select" &&
+    args.decision !== "escalate"
+  ) {
+    throw new Error('decision 仅支持 "approve"、"reject"、"select" 或 "escalate"');
+  }
+  const taskKey = `herdr-perm:${taskId}`;
+  const pre = await app.ledgerSnapshot();
+  const preBot = pre.data.bots.find((b) => b.id === botId);
+  if (!preBot) throw new Error("Bot 不存在");
+  app.assertBotExecutable(preBot);
+  for (const id of pre.activeSources?.[preBot.threadId] ?? []) {
+    const msg = pre.data.messages.find((m) => m.id === id && m.threadId === preBot.threadId)
+      ?? await app.findMessage(id, preBot.threadId);
+    if (msg?.author.kind === "person" && msg.author.id !== "me") {
+      throw ownerOnly();
+    }
+  }
+  if (pre.requests[taskKey]) {
+    return parseCachedHerdrPermResult(pre.requests[taskKey]!, args);
+  }
+  const preWork = pre.data.works.find((w) => w.id === args.workId && w.ownerBotId === preBot.id);
+  if (!preWork || preWork.state !== "open") {
+    throw new Error("事项不存在、不属于当前 Bot 或已结束");
+  }
+  const preAssignment = pre.data.assignments.find(
+    (a) => a.id === preWork.assignmentId && a.workId === preWork.id && a.state === "running",
+  );
+  if (!preAssignment) {
+    throw new Error("事项当前没有运行中的活动派工");
+  }
+  const isHerdrConnector = (l: Readonly<Ledger>, assignee: string) =>
+    assignee === "herdr" || l.data.connectors.some((c) => c.id === assignee && Boolean(c.herdr));
+  if (!isHerdrConnector(pre, preAssignment.assignee)) {
+    throw new Error("仅支持处理 Herdr 事项的权限审批");
+  }
+  if (args.decision !== "escalate") {
+    if (pre.data.settings.permissions.herdrBotApproval !== true) {
+      throw new Error("「允许 Bot 自主代审 Herdr 权限」开关已关闭，Herdr 权限审批必须由用户本人处理");
+    }
+    if ((preWork.requestedBy && preWork.requestedBy !== "me") || preWork.guestTouched === true) {
+      throw new Error("该事项涉及共享访客，不能由 Bot 自主代审 Herdr 权限，请转交主人本人处理");
+    }
+  }
+
+  if (args.decision === "escalate") {
+    return app.mutateState((l) => {
+      const bot = l.data.bots.find((b) => b.id === botId);
+      if (!bot) throw new Error("Bot 不存在");
+      app.assertBotExecutable(bot);
+      if (l.requests[taskKey]) return parseCachedHerdrPermResult(l.requests[taskKey]!, args);
+      const work = l.data.works.find((w) => w.id === args.workId && w.ownerBotId === bot.id);
+      if (!work || work.state !== "open") throw new Error("事项不存在、不属于当前 Bot 或已结束");
+      const assignment = l.data.assignments.find(
+        (a) => a.id === work.assignmentId && a.workId === work.id && a.state === "running",
+      );
+      if (!assignment) throw new Error("事项当前没有运行中的活动派工");
+      if (!isHerdrConnector(l, assignment.assignee)) throw new Error("仅支持处理 Herdr 事项的权限审批");
+
+      work.phase = "waiting";
+      work.progress = `等待你处理 Herdr 权限：${reason}`;
+      touchWork(l, work.id);
+
+      const hasOpenCard = l.data.attentions.some(
+        (a) =>
+          a.workId === work.id &&
+          a.assignmentId === assignment.id &&
+          a.state === "open" &&
+          a.remoteRequest &&
+          a.remoteRequest.kind !== "external",
+      );
+      const whereHint = hasOpenCard ? "对应的审批卡片或 Herdr 窗口" : "Herdr 窗口";
+      const extra = args.message?.trim();
+      const summary = extra
+        ? `「${work.title}」的 Herdr 权限请求需要你处理（原因：${reason}）。${extra} 请到${whereHint}处理。`
+        : `「${work.title}」的 Herdr 权限请求需要你处理（原因：${reason}），请到${whereHint}处理。`;
+
+      addMessage(l, {
+        threadId: work.threadId,
+        author: { kind: "bot", id: bot.id },
+        kind: "text",
+        text: summary,
+        workId: work.id,
+        workTitle: work.title,
+        requestId: `herdr-perm-escalate:${taskId}`,
+      });
+      clearThreadActivity(l, work.threadId);
+      const result: RespondHerdrPermissionResult = {
+        status: "escalated",
+        workId: work.id,
+        summary,
+        deliveredToChat: true,
+      };
+      l.requests[taskKey] = JSON.stringify(result);
+      changed(l);
+      return result;
+    });
+  }
+
+  const dispatcher = app.dispatchers.get(preAssignment.assignee);
+  if (!dispatcher) throw new Error("Herdr 执行器当前不可用");
+  if (!preAssignment.sessionRef) throw new Error("Herdr 派工缺少会话引用");
+
+  const openRemoteCards = pre.data.attentions.filter(
+    (item) =>
+      item.workId === preWork.id &&
+      item.assignmentId === preAssignment.id &&
+      item.state === "open" &&
+      item.remoteRequest &&
+      item.remoteRequest.kind !== "external",
+  );
+  let targetAttention: Attention | undefined;
+  if (args.attentionId?.trim()) {
+    const requestedId = args.attentionId.trim();
+    const found = pre.data.attentions.find(
+      (item) => item.id === requestedId && item.workId === preWork.id && item.botId === preBot.id,
+    );
+    if (!found) throw new Error(`未找到对应的 Herdr 审批/提问卡片：${requestedId}`);
+    if (found.state !== "open") throw new Error("该 Herdr 审批/提问卡片已处理");
+    if (found.assignmentId !== preAssignment.id) throw new Error("该卡片不属于当前运行中的派工");
+    if (!found.remoteRequest || found.remoteRequest.kind === "external") {
+      throw new Error("该外部请求不能由 Bot 代审，请转交用户处理");
+    }
+    targetAttention = found;
+  } else if (openRemoteCards.length === 1) {
+    targetAttention = openRemoteCards[0];
+  } else if (openRemoteCards.length > 1) {
+    throw new Error("当前事项存在多张未决的 Herdr 审批/提问卡片，请指定 attentionId");
+  }
+
+  if (targetAttention?.remoteRequest && dispatcher.respondRequest) {
+    if (targetAttention.replyPending) throw new Error("该卡片答复正在提交中");
+    const reportId = targetAttention.id.startsWith("report-attention:")
+      ? targetAttention.id.slice("report-attention:".length)
+      : targetAttention.id;
+    let displayValue: string;
+    let answers: RemoteAnswers | undefined;
+    if (targetAttention.remoteRequest.kind === "question") {
+      answers = resolveHerdrQuestionAnswers(targetAttention.remoteRequest.questions, args);
+      displayValue = targetAttention.remoteRequest.questions
+        .flatMap((question) =>
+          answers![question.id]!.map(
+            (answer) => question.options.find((option) => option.value === answer)?.label ?? answer,
+          ),
+        )
+        .join(" / ") || "已提交答复";
+    } else if (targetAttention.remoteRequest.kind === "approval") {
+      displayValue = resolveHerdrApprovalValue(targetAttention.remoteRequest.options, args);
+    } else {
+      throw new Error("该外部请求不能由 Bot 代审，请转交用户处理");
+    }
+    const res = await dispatcher.respondRequest(preAssignment.sessionRef, reportId, {
+      inputId: `bot-herdr-perm:${taskId}`,
+      value: displayValue,
+      ...(answers ? { answers } : {}),
+    });
+    if ("error" in res) {
+      throw new Error(res.error);
+    }
+    const auditText = targetAttention.remoteRequest.kind === "question"
+      ? `Bot 代审 Herdr 提问（${res.value}）：${reason}`
+      : `Bot 代审 Herdr 权限（${res.value}）：${reason}`;
+    return app.mutateState((l) => {
+      if (l.requests[taskKey]) return parseCachedHerdrPermResult(l.requests[taskKey]!, args);
+      const card = l.data.attentions.find((item) => item.id === targetAttention!.id);
+      if (card && card.state === "open") {
+        card.state = "resolved";
+        card.value = res.value;
+        card.answeredVia = { kind: "bot", messageIds: [] };
+        delete card.replyPending;
+      }
+      recordHerdrBotApproval(l, preWork.id, preAssignment.id, auditText);
+      const result: RespondHerdrPermissionResult = {
+        status: "submitted",
+        workId: preWork.id,
+        decision: args.decision as "approve" | "reject" | "select",
+        actionSummary: res.value,
+        summary: auditText,
+      };
+      l.requests[taskKey] = JSON.stringify(result);
+      changed(l);
+      return result;
+    });
+  }
+
+  if (!dispatcher.respondHerdrPermission) {
+    throw new Error("当前 Herdr 执行器不支持终端权限代审");
+  }
+  const decision = args.decision;
+  const res = await dispatcher.respondHerdrPermission(preAssignment.sessionRef, {
+    decision,
+    ...(args.option !== undefined ? { option: args.option } : {}),
+    ...(args.options !== undefined ? { options: args.options } : {}),
+    ...(args.keys !== undefined ? { keys: args.keys } : {}),
+    ...(args.text !== undefined ? { text: args.text } : {}),
+    reason,
+  });
+  if (!res.ok) {
+    throw new Error(res.error);
+  }
+  const decisionLabel = decision === "approve" ? "同意" : decision === "reject" ? "拒绝" : "选择选项";
+  const summary = `Bot 代审 Herdr 权限（${decisionLabel} · ${res.actionSummary}）：${reason}`;
+  return app.mutateState((l) => {
+    if (l.requests[taskKey]) return parseCachedHerdrPermResult(l.requests[taskKey]!, args);
+    recordHerdrBotApproval(l, preWork.id, preAssignment.id, summary);
+    const result: RespondHerdrPermissionResult = {
+      status: "submitted",
+      workId: preWork.id,
+      decision,
+      actionSummary: res.actionSummary,
+      summary,
+      ...(res.screenAfter ? { screenAfter: res.screenAfter } : {}),
+    };
+    l.requests[taskKey] = JSON.stringify(result);
+    changed(l);
+    return result;
   });
 }
 

@@ -553,17 +553,35 @@ export async function runTick(app: DeepBotApp) {
             folder: w.cwd,
             updatedAt: new Date(w.updatedAt).toISOString(),
           }));
+        const herdrBotApprovalEnabled = l.data.settings.permissions.herdrBotApproval === true;
+        const hasGuestSource = resolvedMessages.some(
+          (m) => m?.author.kind === "person" && m.author.id !== "me",
+        );
         const openAttentions = l.data.attentions
           .filter((a) => a.threadId === thread.id && a.state === "open" && resolvedMessages.every(m =>
             m?.author.kind !== "person" || m.author.id === "me" || guestMayAnswer(app.multihost.principalForGuestMessage(m), a)))
           .map((a) => {
             const kind = a.remoteRequest?.kind ?? a.kind;
             const canBotAnswer = a.kind === "decision" && (!a.remoteRequest || a.remoteRequest.kind === "question");
+            const work = a.workId ? l.data.works.find((w) => w.id === a.workId) : undefined;
+            const assignment = a.assignmentId ? l.data.assignments.find((x) => x.id === a.assignmentId) : undefined;
+            const isHerdrCard = Boolean(
+              a.remoteRequest &&
+              (a.remoteRequest.kind === "approval" || a.remoteRequest.kind === "question") &&
+              (a.remoteRequest.executor?.kind === "herdr" ||
+                assignment?.assignee === "herdr" ||
+                (assignment && l.data.connectors.some((c) => c.id === assignment.assignee && Boolean(c.herdr)))),
+            );
+            const isGuestWork = Boolean(
+              (work?.requestedBy && work.requestedBy !== "me") || work?.guestTouched === true,
+            );
+            const canBotApproveHerdr = herdrBotApprovalEnabled && isHerdrCard && !isGuestWork && !hasGuestSource;
             return {
               attentionId: a.id,
               ...(a.workId ? { workId: a.workId } : {}),
               kind,
               canBotAnswer,
+              ...(canBotApproveHerdr ? { canBotApproveHerdr: true } : {}),
               question: Array.from(a.question).slice(0, 300).join(""),
               ...(a.remoteRequest?.kind === "question"
                 ? {

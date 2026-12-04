@@ -16,7 +16,7 @@ export const defaultExecutor = (): ExecutorSettings => ({
 });
 
 export const defaultSettings = (): Settings => ({
-  permissions: { files: true, browser: true, confirmPublish: true, deleteFiles: false },
+  permissions: { files: true, browser: true, confirmPublish: true, deleteFiles: false, herdrBotApproval: false },
   executor: defaultExecutor(),
   connectedFolders: [],
   debounceMs: 1200,

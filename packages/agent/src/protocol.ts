@@ -588,6 +588,12 @@ export type PanelResult = { version: string; reset?: boolean; rows?: PanelRow[];
 export type FilePreview =
   | { kind: "text"; text: string; truncated: boolean }
   | { kind: "image"; image: string };
+export type HerdrPermissionMeta = {
+  terminal: string;
+  agent: string;
+  where?: string;
+  message?: string;
+};
 export type Report = {
   id: string;
   assignmentId: string;
@@ -604,6 +610,7 @@ export type Report = {
   action?: Action;
   externalUrl?: string;
   remoteRequest?: RemoteRequest;
+  herdrPermission?: HerdrPermissionMeta;
   botApproved?: boolean;
   approvalAudit?: ApprovalAuditRecord;
   resolvedRequests?: { reportId: string; value: string }[];
@@ -721,6 +728,8 @@ export type Permissions = {
   browser: boolean;
   confirmPublish: boolean;
   deleteFiles: boolean;
+  /** 允许负责事项的 Bot 自主代审 Herdr 权限（默认关闭）。 */
+  herdrBotApproval?: boolean;
 };
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 /** How the Bot's own background worker (self) runs; T3 / ACP manage their own models. */

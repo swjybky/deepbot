@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HerdrConnector, type HerdrRun } from "../src/connectors/herdr.ts";
 import { DEFAULT_HERDR_AGENTS, readHerdrConfig, type HerdrConfig } from "../src/connectors/herdr-agents.ts";
-import type { HerdrDispatch } from "../src/connectors/herdr-dispatch.ts";
+import { resolveHerdrPermissionCommand, type HerdrDispatch } from "../src/connectors/herdr-dispatch.ts";
 import { fakeHerdr } from "./fixtures/herdr-core.ts";
 import type { Brief, Report, SessionRef } from "../src/protocol.ts";
 
@@ -557,4 +557,196 @@ test("herdr openTerminal reports clear errors for bad address, missing binary, l
     },
   });
   await assert.rejects(locateFail.openTerminal("t9"), /已打开 Herdr，但无法定位终端 t9：window busy/);
+});
+
+test("resolveHerdrPermissionCommand maps approve, reject, select, options, keys, text and rejects bad input", () => {
+  assert.deepEqual(resolveHerdrPermissionCommand({ decision: "approve", reason: "ok" }), {
+    kind: "keys",
+    keys: ["enter"],
+    actionSummary: "按键 enter",
+  });
+  assert.deepEqual(resolveHerdrPermissionCommand({ decision: "approve", option: "y", reason: "ok" }), {
+    kind: "keys",
+    keys: ["y"],
+    actionSummary: "按键 y",
+  });
+  assert.deepEqual(resolveHerdrPermissionCommand({ decision: "reject", reason: "no" }), {
+    kind: "keys",
+    keys: ["esc"],
+    actionSummary: "按键 esc",
+  });
+  assert.deepEqual(resolveHerdrPermissionCommand({ decision: "reject", option: "no", reason: "no" }), {
+    kind: "send",
+    text: "no",
+    actionSummary: "输入「no」",
+  });
+  assert.deepEqual(resolveHerdrPermissionCommand({ decision: "select", option: "2", reason: "pick 2" }), {
+    kind: "keys",
+    keys: ["2"],
+    actionSummary: "按键 2",
+  });
+  assert.deepEqual(resolveHerdrPermissionCommand({ decision: "select", options: ["1", "3"], reason: "multi" }), {
+    kind: "send",
+    text: "1,3",
+    actionSummary: "多选「1,3」",
+  });
+  assert.deepEqual(resolveHerdrPermissionCommand({ decision: "select", options: ["2"], reason: "single-in-array" }), {
+    kind: "keys",
+    keys: ["2"],
+    actionSummary: "按键 2",
+  });
+  assert.deepEqual(
+    resolveHerdrPermissionCommand({ decision: "select", keys: ["space", "down", "space", "enter"], reason: "tui" }),
+    { kind: "keys", keys: ["space", "down", "space", "enter"], actionSummary: "按键 space down space enter" },
+  );
+  assert.deepEqual(
+    resolveHerdrPermissionCommand({ decision: "select", text: "yes, proceed", reason: "text" }),
+    { kind: "send", text: "yes, proceed", actionSummary: "输入「yes, proceed」" },
+  );
+
+  assert.throws(
+    () => resolveHerdrPermissionCommand({ decision: "select", reason: "missing" }),
+    /必须提供 option、options、keys 或 text/,
+  );
+  assert.throws(
+    () => resolveHerdrPermissionCommand({ decision: "approve", keys: ["-f"], reason: "flag injection" }),
+    /无效的 Herdr 按键名称/,
+  );
+  assert.throws(
+    () => resolveHerdrPermissionCommand({ decision: "approve", keys: ["enter", ""], reason: "empty key" }),
+    /无效的 Herdr 按键名称/,
+  );
+  assert.throws(
+    () => resolveHerdrPermissionCommand({ decision: "approve", keys: Array(21).fill("down"), reason: "too many" }),
+    /按键数量不能超过 20/,
+  );
+});
+
+test("herdr dispatch respondHerdrPermission handles approve/reject/select/keys/text, safety guards, and repeated blocked prompts", async () => {
+  const fakeCore = fakeHerdr();
+  const dataDir = mkdtempSync(join(tmpdir(), "deepbot-herdr-perm-"));
+  const port = new HerdrConnector({ dataDir, config, run: fakeCore.run, observeMs: 0 }).dispatch;
+  const session = await port.start({ assignmentId: "a-perm", brief: brief() });
+  const terminal = fakeCore.terminals.get("t9")!;
+
+  // 1st permission prompt in round=1, turn=0 -> herdrPermission metadata + 36 lines read
+  terminal.status = "blocked";
+  terminal.kind = "permission";
+  terminal.message = "Allow bash command?";
+  terminal.screen = "Allow `npm test`? [1] Allow once [2] Always [3] Deny";
+  let reports = await collect(port, session);
+  const firstBlocked = reports.find(r => r.kind === "blocked")!;
+  assert.ok(firstBlocked);
+  assert.equal(firstBlocked.id, "a-perm:blocked:1:0:permission");
+  assert.deepEqual(firstBlocked.herdrPermission, {
+    terminal: "t9",
+    agent: "claude",
+    where: "deepbot / 任务",
+    message: "Allow bash command?",
+  });
+  const readCall = fakeCore.calls.findLast(args => args[0] === "read")!;
+  assert.deepEqual(readCall, ["read", "--lines", "36", "--", "t9"]);
+  let cursor = reports.at(-1)!.id;
+
+  // Approve (default enter)
+  const approveRes = await port.respondHerdrPermission(session, { decision: "approve", reason: "运行单元测试安全" });
+  assert.equal(approveRes.ok, true);
+  if (approveRes.ok) {
+    assert.equal(approveRes.status, "submitted");
+    assert.equal(approveRes.terminal, "t9");
+    assert.equal(approveRes.actionSummary, "按键 enter");
+  }
+  assert.deepEqual(fakeCore.keysSent.at(-1), { terminal: "t9", keys: ["enter"] });
+  assert.deepEqual(fakeCore.calls.findLast(args => args[0] === "keys"), ["keys", "--json", "--", "t9", "enter"]);
+
+  // Guard: when terminal is no longer blocked (working), refuse to send keys
+  const notBlockedRes = await port.respondHerdrPermission(session, { decision: "approve", reason: "重复点击" });
+  assert.equal(notBlockedRes.ok, false);
+  if (!notBlockedRes.ok) {
+    assert.equal(notBlockedRes.status, "not_blocked");
+    assert.match(notBlockedRes.error, /未处于等待权限审批状态/);
+  }
+  assert.equal(fakeCore.keysSent.length, 1);
+
+  // 2nd permission prompt in SAME round=1, turn=0 -> must NOT be swallowed by dedup!
+  terminal.status = "blocked";
+  terminal.kind = "permission";
+  terminal.message = "Select tools to enable";
+  terminal.screen = "[ ] 1. lint\n[ ] 2. format\n[ ] 3. test";
+  reports = await collect(port, session, cursor);
+  const secondBlocked = reports.find(r => r.kind === "blocked")!;
+  assert.ok(secondBlocked, "second blocked prompt in same round/turn must be reported");
+  assert.equal(secondBlocked.id, "a-perm:blocked:1:0:permission:2");
+  assert.deepEqual(secondBlocked.herdrPermission, {
+    terminal: "t9",
+    agent: "claude",
+    where: "deepbot / 任务",
+    message: "Select tools to enable",
+  });
+  cursor = reports.at(-1)!.id;
+
+  // Reject (default esc)
+  const rejectRes = await port.respondHerdrPermission(session, { decision: "reject", reason: "跳过高风险操作" });
+  assert.equal(rejectRes.ok, true);
+  assert.deepEqual(fakeCore.keysSent.at(-1), { terminal: "t9", keys: ["esc"] });
+
+  // 3rd blocked prompt -> multi-select via options (hc send --force)
+  terminal.status = "blocked";
+  terminal.kind = "permission";
+  const multiRes = await port.respondHerdrPermission(session, { decision: "select", options: ["1", "3"], reason: "选 lint 和 test" });
+  assert.equal(multiRes.ok, true);
+  assert.deepEqual(fakeCore.sent.at(-1), { terminal: "t9", text: "1,3", force: true });
+  assert.deepEqual(fakeCore.calls.findLast(args => args[0] === "send"), ["send", "--force", "--json", "--", "t9", "1,3"]);
+
+  // 4th blocked prompt -> keys sequence
+  terminal.status = "blocked";
+  terminal.kind = "permission";
+  const keysRes = await port.respondHerdrPermission(session, {
+    decision: "select",
+    keys: ["space", "down", "space", "enter"],
+    reason: "TUI 多选框",
+  });
+  assert.equal(keysRes.ok, true);
+  assert.deepEqual(fakeCore.keysSent.at(-1), { terminal: "t9", keys: ["space", "down", "space", "enter"] });
+
+  // 5th blocked prompt -> text input via hc send --force
+  terminal.status = "blocked";
+  terminal.kind = "permission";
+  const textRes = await port.respondHerdrPermission(session, { decision: "select", text: "allow-once", reason: "文本确认" });
+  assert.equal(textRes.ok, true);
+  assert.deepEqual(fakeCore.sent.at(-1), { terminal: "t9", text: "allow-once", force: true });
+
+  // Guard: auth prompt is unsupported
+  terminal.status = "blocked";
+  terminal.kind = "auth";
+  const keysBeforeAuth = fakeCore.keysSent.length;
+  const authRes = await port.respondHerdrPermission(session, { decision: "approve", reason: "尝试登录" });
+  assert.equal(authRes.ok, false);
+  if (!authRes.ok) {
+    assert.equal(authRes.status, "unsupported");
+    assert.match(authRes.error, /登录认证/);
+  }
+  assert.equal(fakeCore.keysSent.length, keysBeforeAuth);
+
+  // Guard: invalid key rejected before calling hc
+  const callsBeforeBadKey = fakeCore.calls.length;
+  await assert.rejects(
+    port.respondHerdrPermission(session, { decision: "approve", keys: ["-f"], reason: "bad" }),
+    /无效的 Herdr 按键名称/,
+  );
+  assert.equal(fakeCore.calls.length, callsBeforeBadKey);
+
+  // Guard: foreground back to shell -> never send keys to shell
+  terminal.status = "blocked";
+  terminal.kind = "permission";
+  terminal.app = null;
+  terminal.foreground = "bash";
+  const keysBeforeShell = fakeCore.keysSent.length;
+  const shellRes = await port.respondHerdrPermission(session, { decision: "approve", reason: "已退回 shell" });
+  assert.equal(shellRes.ok, false);
+  if (!shellRes.ok) {
+    assert.equal(shellRes.status, "ended");
+    assert.match(shellRes.error, /bash/);
+  }
+  assert.equal(fakeCore.keysSent.length, keysBeforeShell);
 });
