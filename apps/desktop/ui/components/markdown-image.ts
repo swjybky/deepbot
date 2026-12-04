@@ -86,29 +86,95 @@ function stripImageSeparators(inlines: TextViewInline[]): TextViewInline[] {
   return out;
 }
 
+function isEmptyLine(inlines: TextViewInline[]): boolean {
+  return inlines.every((inline) => inline.type === "text" && inline.text.trim() === "");
+}
+
+function splitParagraphByBreaks(inlines: TextViewInline[]): TextViewInline[][] {
+  const lines: TextViewInline[][] = [[]];
+  for (const inline of inlines) {
+    if (inline.type === "break") {
+      lines.push([]);
+    } else {
+      lines[lines.length - 1]!.push(inline);
+    }
+  }
+  return lines;
+}
+
+function normalizeParagraph(block: Extract<TextViewBlock, { type: "paragraph" }>): { blocks: TextViewBlock[]; changed: boolean } {
+  if (isImageOnlyContent(block.content)) {
+    const stripped = stripImageSeparators(block.content);
+    if (stripped.length !== block.content.length) {
+      return { blocks: [{ ...block, content: stripped }], changed: true };
+    }
+    return { blocks: [block], changed: false };
+  }
+  if (!block.content.some((inline) => inline.type === "break")) {
+    return { blocks: [block], changed: false };
+  }
+  const lines = splitParagraphByBreaks(block.content);
+  if (!lines.some((line) => isImageOnlyContent(line))) {
+    return { blocks: [block], changed: false };
+  }
+  const out: TextViewBlock[] = [];
+  let textLines: TextViewInline[][] = [];
+  let imageInlines: TextViewInline[] = [];
+
+  const flushText = () => {
+    while (textLines.length > 0 && isEmptyLine(textLines[0]!)) textLines.shift();
+    while (textLines.length > 0 && isEmptyLine(textLines[textLines.length - 1]!)) textLines.pop();
+    if (textLines.length === 0) return;
+    const content: TextViewInline[] = [];
+    for (let i = 0; i < textLines.length; i++) {
+      if (i > 0) content.push({ type: "break" });
+      content.push(...textLines[i]!);
+    }
+    out.push({ type: "paragraph", content });
+    textLines = [];
+  };
+
+  const flushImages = () => {
+    if (imageInlines.length === 0) return;
+    out.push({ type: "paragraph", content: imageInlines });
+    imageInlines = [];
+  };
+
+  for (const line of lines) {
+    if (isImageOnlyContent(line)) {
+      flushText();
+      imageInlines.push(...stripImageSeparators(line));
+    } else if (imageInlines.length > 0 && isEmptyLine(line)) {
+      continue;
+    } else {
+      flushImages();
+      textLines.push(line);
+    }
+  }
+  flushText();
+  flushImages();
+  return out.length > 0 ? { blocks: out, changed: true } : { blocks: [block], changed: false };
+}
+
 /**
- * Strips whitespace-only text and soft-break nodes inside image-only paragraphs so consecutive
- * image lines render as full block columns instead of shrinking to inline line-height icons.
+ * Normalizes image-only paragraphs and splits standalone image lines out of mixed paragraphs so
+ * Markdown images render as block columns instead of inline text attachments.
  */
 export function normalizeImageBlocks(blocks: TextViewBlock[]): { blocks: TextViewBlock[]; changed: boolean } {
   let changed = false;
-  const nextBlocks = blocks.map((block): TextViewBlock => {
+  const nextBlocks: TextViewBlock[] = [];
+  for (const block of blocks) {
     if (block.type === "paragraph") {
-      if (!isImageOnlyContent(block.content)) return block;
-      const stripped = stripImageSeparators(block.content);
-      if (stripped.length !== block.content.length) {
-        changed = true;
-        return { ...block, content: stripped };
-      }
-      return block;
+      const normalized = normalizeParagraph(block);
+      if (normalized.changed) changed = true;
+      nextBlocks.push(...normalized.blocks);
+      continue;
     }
-    if (block.type === "blockquote") {
+    if (block.type === "blockquote" || block.type === "details") {
       const inner = normalizeImageBlocks(block.children);
-      if (inner.changed) {
-        changed = true;
-        return { ...block, children: inner.blocks };
-      }
-      return block;
+      if (inner.changed) changed = true;
+      nextBlocks.push(inner.changed ? { ...block, children: inner.blocks } : block);
+      continue;
     }
     if (block.type === "list") {
       let listChanged = false;
@@ -118,29 +184,18 @@ export function normalizeImageBlocks(blocks: TextViewBlock[]): { blocks: TextVie
         listChanged = true;
         return { ...item, children: inner.blocks };
       });
-      if (listChanged) {
-        changed = true;
-        return { ...block, items };
-      }
-      return block;
-    }
-    if (block.type === "details") {
-      const inner = normalizeImageBlocks(block.children);
-      if (inner.changed) {
-        changed = true;
-        return { ...block, children: inner.blocks };
-      }
-      return block;
+      if (listChanged) changed = true;
+      nextBlocks.push(listChanged ? { ...block, items } : block);
+      continue;
     }
     if (block.type === "custom" && block.children?.length) {
       const inner = normalizeImageBlocks(block.children);
-      if (inner.changed) {
-        changed = true;
-        return { ...block, children: inner.blocks };
-      }
+      if (inner.changed) changed = true;
+      nextBlocks.push(inner.changed ? { ...block, children: inner.blocks } : block);
+      continue;
     }
-    return block;
-  });
+    nextBlocks.push(block);
+  }
   return { blocks: nextBlocks, changed };
 }
 

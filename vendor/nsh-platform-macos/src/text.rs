@@ -413,21 +413,22 @@ impl CoreTextEngine {
         let top = a.ascent(font, align).0 as CGFloat;
         let (up, down) = a.extent(font, align);
         let (up, down) = (up.0 as CGFloat, down.0 as CGFloat);
-        // A fixed `lineHeight`: CoreText centers a line's own extent in
-        // it, so a placeholder reaching past the font on one side only
-        // would move its line's baseline (lines unevenly spaced). Its
-        // delegate reserves the font's half-leading box instead (the CSS
-        // strut), and where the attachment reaches past that box, as much
-        // again on the other side: the line grows only when it must,
-        // evenly, its text where other lines' is.
+        // A fixed `lineHeight`: reserve at least the font's half-leading box (the CSS strut) so
+        // CoreText keeps the baseline aligned when an attachment fits inside `lineHeight`. Only
+        // middle-aligned chips grow evenly above and below the baseline; one-sided alignments
+        // (baseline, text-top, text-bottom) grow only on the side the attachment extends past the
+        // strut, matching Linux Pango and CSS instead of mirroring empty space below tall images.
         let line_height = line_height(text);
         if line_height <= 0.0 {
             return (top, up, down);
         }
         let half = (line_height - (ascent + descent + leading)) / 2.0;
         let (strut_up, strut_down) = (ascent + half, descent + half);
-        let grow = (up - strut_up).max(down - strut_down).max(0.0);
-        (top, strut_up + grow, strut_down + grow)
+        if align == nsh_core::VerticalAlign::Middle {
+            let grow = (up - strut_up).max(down - strut_down).max(0.0);
+            return (top, strut_up + grow, strut_down + grow);
+        }
+        (top, up.max(strut_up), down.max(strut_down))
     }
 
     /// The height a line holding the tallest attachment needs: its extent
@@ -2519,8 +2520,15 @@ mod tests {
         assert_eq!(lines.len(), 3);
         let top = engine.attachments(&layout)[0].expect("shown").y.0;
         let below = lines[2].y.0 - (top + 300.0);
-        assert!(lines[1].height.0 >= 300.0 && lines[1].height.0 < 325.0, "{:?}", lines[1].height);
-        assert!(below >= 0.0 && below < 20.0, "excess gap below baseline attachment: {below}");
+        assert!(
+            lines[1].height.0 >= 300.0 && lines[1].height.0 < 325.0,
+            "{:?}",
+            lines[1].height
+        );
+        assert!(
+            below >= 0.0 && below < 20.0,
+            "excess gap below baseline attachment: {below}"
+        );
     }
 }
 
