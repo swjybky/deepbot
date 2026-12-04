@@ -1138,12 +1138,17 @@ test("local open and reveal verify archived chat links and dispatch once per req
    permissions: { ...permissions, files: false }, connectedFolders: [],
   } });
   await f.app.mutate(l => {
+   const fileUrl = `file://${encodeURI(outsideFile)}#L12-L20`;
+   const dirUrl = `file://${encodeURI(outside)}`;
    const message: Message = { id: "historical-link", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" },
     kind: "text", text: [
      `[报告](${encodeURI(outsideFile)}:12:3)`, `[目录](<${outside}>)`, `[副本](<${symlinkPath}>)`,
+     `[文件URL](${fileUrl})`, `<${dirUrl}>`,
      `[缺失](<${missing}>)`, `[不可读](<${denied}>)`, `\`[代码里的路径](<${unlinked}>)\``,
     ].join("\n\n"), createdAt: 1, requestId: "history" };
-   l.data.messages.push(message, { ...message, id: "person-link", author: { kind: "person", id: "me" } });
+   const fileUrlOnly: Message = { id: "file-url-link", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" },
+    kind: "text", text: `[文件URL](${fileUrl}) 与 <${dirUrl}>`, createdAt: 1, requestId: "file-url-only" };
+   l.data.messages.push(message, fileUrlOnly, { ...message, id: "person-link", author: { kind: "person", id: "me" } });
    for (let i = 0; i < CHAT_RECENT_WINDOW; i++)
     l.data.messages.push({ ...message, id: `later-link-${i}`, text: "后续消息", createdAt: i + 2 });
   });
@@ -1157,6 +1162,8 @@ test("local open and reveal verify archived chat links and dispatch once per req
   await f.app.command({ ...reveal, path: outside, requestId: "reveal-dir" });
   await f.app.command({ ...open, path: outside, requestId: "open-dir" });
   await f.app.command({ ...reveal, path: symlinkPath, requestId: "reveal-symlink" });
+  await f.app.command({ ...reveal, messageId: "file-url-link", path: outsideFile, requestId: "reveal-file-url" });
+  await f.app.command({ ...reveal, messageId: "file-url-link", path: outside, requestId: "reveal-dir-url" });
   await assert.rejects(f.app.command({ ...open, path: missing }), /requestId 已被其他内容使用/);
   await assert.rejects(f.app.command({ ...open, path: missing, requestId: "missing-link" }), /找不到文件/);
   await assert.rejects(f.app.command({ ...open, path: "relative.md", requestId: "relative-link" }), /绝对路径/);
@@ -1168,7 +1175,7 @@ test("local open and reveal verify archived chat links and dispatch once per req
   }
   await assert.rejects(f.app.command({ ...reveal, path: missing, requestId: "missing-reveal" }), /找不到文件/);
   const file = await realpath(outsideFile), directory = await realpath(outside);
-  assert.deepEqual(opened, [[file, "open"], [file, "show-item"], [directory, "open-directory"], [directory, "open-directory"], [file, "show-item"]]);
+  assert.deepEqual(opened, [[file, "open"], [file, "show-item"], [directory, "open-directory"], [directory, "open-directory"], [file, "show-item"], [file, "show-item"], [directory, "open-directory"]]);
  } finally {
   await f.cleanup();
   await rm(outside, { recursive: true, force: true });

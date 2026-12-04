@@ -334,6 +334,8 @@ for (const [platform, label] of [["linux", "在文件管理器中显示"], ["mac
     const app = await open("../FixtureApp.tsx", { ...desktop, platform });
     await app.waitFor("id:message-m1");
     const text = [
+      "段落链接：[本地目录](file:///tmp/交付%20目录) 与 [带行号文件](file://localhost/tmp/交付%20笔记.md#L10-L20) 与 <file:///tmp/auto-dir> 与 [远程文件](file://other-host/share/secret.txt)",
+      "",
       "| 交付物 | 位置 | 参考资料 |", "| --- | --- | --- |",
       "| 查看[报告](/tmp/交付%20报告.md:12:2) | 查看[目录](</tmp/交付 文件夹>) | 查看[网页](https://example.invalid/report:12#p) |",
     ].join("\n");
@@ -341,15 +343,21 @@ for (const [platform, label] of [["linux", "在文件管理器中显示"], ["mac
       { id: "link-menu", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" }, kind: "text", text, createdAt: 2, requestId: "menu" },
     ] });
     const link = (name: string) => `id:message-markdown-link-menu >> text:${name}`;
-    for (const name of ["报告", "目录"]) {
+    for (const name of ["本地目录", "带行号文件", "file:///tmp/auto-dir", "报告", "目录"]) {
       await app.rightClick(link(name));
       expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址", label]);
       await app.chooseMenuItem(label);
     }
     const commands = JSON.parse(app.storage().commands ?? "[]") as { type: string; messageId?: string; path?: string }[];
     expect(commands.filter(c => c.type === "message.reveal-file").map(c => [c.messageId, c.path])).toEqual([
-      ["link-menu", "/tmp/交付 报告.md"], ["link-menu", "/tmp/交付 文件夹"],
+      ["link-menu", "/tmp/交付 目录"],
+      ["link-menu", "/tmp/交付 笔记.md"],
+      ["link-menu", "/tmp/auto-dir"],
+      ["link-menu", "/tmp/交付 报告.md"],
+      ["link-menu", "/tmp/交付 文件夹"],
     ]);
+    await app.rightClick(link("远程文件"));
+    expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址"]);
     await app.rightClick(link("网页"));
     expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址"]);
     await app.chooseMenuItem("打开链接");

@@ -13,13 +13,22 @@ import { PreviewCache } from "../src/runtime/preview-cache.ts";
 import { checkPreviewMp4 } from "../src/runtime/preview-mp4.ts";
 import { messageLinkPath, markdownImagePath, openPreviewSource } from "../src/runtime/preview-source.ts";
 import { PREVIEW_LIMIT, SystemPreviewRequired, parseMarkdownImageTarget, previewImageKey, type PreviewMeta, type PreviewRef } from "../src/preview.ts";
-import { CHAT_RECENT_WINDOW, previewLinkKey } from "../src/protocol.ts";
+import { CHAT_RECENT_WINDOW, isFileHref, linkPath, previewLinkKey } from "../src/protocol.ts";
 
-test("only actual Markdown links authorize a message preview, including table cells", async()=>{
+test("only actual Markdown links authorize a message preview, including table cells and local file:// links", async()=>{
   const path="/工作/报告 copy.md", ref=await previewLinkKey(path);
   assert.equal(messageLinkPath("| 文件 | 正文 |\n|---|---|\n| [文件](</工作/报告 copy.md:12:3>) | 说明 |",ref),path);
   assert.equal(messageLinkPath("[副本](/工作/报告%20copy.md)",ref),path);
-  for (const text of [path, "`[不是链接](<"+path+">)`", "```md\n[x](<"+path+">)\n```","    [x](<"+path+">)", "![图](<"+path+">)", "<!-- [x](<"+path+">) -->"]) {
+  assert.equal(messageLinkPath("[file 链接](file:///%E5%B7%A5%E4%BD%9C/%E6%8A%A5%E5%91%8A%20copy.md#L10-L20)",ref),path);
+  assert.equal(messageLinkPath("[localhost 链接](file://localhost/%E5%B7%A5%E4%BD%9C/%E6%8A%A5%E5%91%8A%20copy.md:12:3)",ref),path);
+  assert.equal(messageLinkPath("<file:///%E5%B7%A5%E4%BD%9C/%E6%8A%A5%E5%91%8A%20copy.md>",ref),path);
+  assert.equal(linkPath("file:///C:/Users/alice/report.md:8:2"), "C:/Users/alice/report.md");
+  assert.equal(linkPath("file:///Users/alice/dir/"), "/Users/alice/dir/");
+  for (const bad of ["file://", "file://localhost", "file://other-host/share/a.md", "file://user:pass@localhost/tmp/a.md", "file:////tmp/a.md", "file:///tmp/%E0%A4%A", "file:///tmp/a%00b"]) {
+    assert.equal(linkPath(bad), "");
+    assert.equal(isFileHref(bad), false);
+  }
+  for (const text of [path, "`[不是链接](<"+path+">)`", "```md\n[x](<"+path+">)\n```","    [x](<"+path+">)", "![图](<"+path+">)", "<!-- [x](<"+path+">) -->", "[远程](file://other-host/%E5%B7%A5%E4%BD%9C/%E6%8A%A5%E5%91%8A%20copy.md)"]) {
     assert.throws(()=>messageLinkPath(text,ref),/找不到/);
   }
 });
