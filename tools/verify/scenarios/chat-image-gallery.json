@@ -1,0 +1,265 @@
+{
+  "feature": "chat",
+  "order": 13,
+  "description": "在独立新对话中验证图片查看器底部左右切换图标：单图时左右均禁用（1 / 1），发送三张图片后在查看器内原地切换上一张/下一张并校验首尾禁用边界与关闭逻辑",
+  "steps": [
+    {
+      "wait": "id:sidebar-account"
+    },
+    {
+      "press": "id:sidebar-account"
+    },
+    {
+      "wait": "id:settings"
+    },
+    {
+      "press": "id:settings-models"
+    },
+    {
+      "press": "id:model-group-openai"
+    },
+    {
+      "press": "id:model-edit-default"
+    },
+    {
+      "wait": "id:model-editor"
+    },
+    {
+      "select": [
+        "id:model-input-mode",
+        "text:文本和图片"
+      ]
+    },
+    {
+      "press": "id:model-save"
+    },
+    {
+      "gone": "id:model-editor"
+    },
+    {
+      "press": "label:关闭设置"
+    },
+    {
+      "gone": "id:settings"
+    },
+    {
+      "press": "id:sidebar-create"
+    },
+    {
+      "wait": "id:create-bot-name"
+    },
+    {
+      "type": [
+        "id:create-bot-name",
+        "图库{{token}}"
+      ]
+    },
+    {
+      "press": "id:create-bot-submit"
+    },
+    {
+      "gone": "id:create-bot-name"
+    },
+    {
+      "wait": "id:bot-pill >> text:图库{{token}}"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "图一 {{token}}"
+      ]
+    },
+    {
+      "paste": [
+        "id:composer-input",
+        {
+          "files": [
+            "{{repo}}/apps/desktop/tests/fixtures/paste-sample.png"
+          ]
+        }
+      ]
+    },
+    {
+      "wait": "id:composer-images"
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "gone": "id:composer-images"
+    },
+    {
+      "waitText": "VERIFY_REPLY 图一 {{token}}"
+    },
+    {
+      "wait": "label:预览已发送图片 paste-sample.png"
+    },
+    {
+      "press": "label:预览已发送图片 paste-sample.png"
+    },
+    {
+      "wait": "id:library-preview-image"
+    },
+    {
+      "wait": "id:library-preview >> text:paste-sample.png"
+    },
+    {
+      "wait": "id:preview-image-controls >> text:1 / 1"
+    },
+    {
+      "disabled": "id:preview-image-prev"
+    },
+    {
+      "disabled": "id:preview-image-next"
+    },
+    {
+      "screenshot": "viewer-single"
+    },
+    {
+      "press": "id:library-preview >> label:关闭"
+    },
+    {
+      "gone": "id:library-preview"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "图二 {{token}}"
+      ]
+    },
+    {
+      "paste": [
+        "id:composer-input",
+        {
+          "files": [
+            "{{repo}}/apps/desktop/tests/fixtures/paste-sample.jpg"
+          ]
+        }
+      ]
+    },
+    {
+      "wait": "id:composer-images"
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "gone": "id:composer-images"
+    },
+    {
+      "waitText": "VERIFY_REPLY 图二 {{token}}"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "图三 {{token}}"
+      ]
+    },
+    {
+      "paste": [
+        "id:composer-input",
+        {
+          "files": [
+            "{{repo}}/apps/desktop/tests/fixtures/paste-sample.webp"
+          ]
+        }
+      ]
+    },
+    {
+      "wait": "id:composer-images"
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "gone": "id:composer-images"
+    },
+    {
+      "waitText": "VERIFY_REPLY 图三 {{token}}"
+    },
+    {
+      "wait": "label:预览已发送图片 paste-sample.png"
+    },
+    {
+      "press": "label:预览已发送图片 paste-sample.png"
+    },
+    {
+      "wait": "id:library-preview-image"
+    },
+    {
+      "wait": "id:library-preview >> text:paste-sample.png"
+    },
+    {
+      "wait": "id:preview-image-controls >> text:1 / 3"
+    },
+    {
+      "disabled": "id:preview-image-prev"
+    },
+    {
+      "enabled": "id:preview-image-next"
+    },
+    {
+      "screenshot": "viewer-first"
+    },
+    {
+      "press": "id:preview-image-next"
+    },
+    {
+      "wait": "id:library-preview >> text:paste-sample.jpg"
+    },
+    {
+      "wait": "id:library-preview-image"
+    },
+    {
+      "wait": "id:preview-image-controls >> text:2 / 3"
+    },
+    {
+      "enabled": "id:preview-image-prev"
+    },
+    {
+      "enabled": "id:preview-image-next"
+    },
+    {
+      "screenshot": "viewer-middle"
+    },
+    {
+      "press": "id:preview-image-next"
+    },
+    {
+      "wait": "id:library-preview >> text:paste-sample.webp"
+    },
+    {
+      "wait": "id:library-preview-image"
+    },
+    {
+      "wait": "id:preview-image-controls >> text:3 / 3"
+    },
+    {
+      "enabled": "id:preview-image-prev"
+    },
+    {
+      "disabled": "id:preview-image-next"
+    },
+    {
+      "screenshot": "viewer-last"
+    },
+    {
+      "press": "id:preview-image-prev"
+    },
+    {
+      "wait": "id:library-preview >> text:paste-sample.jpg"
+    },
+    {
+      "wait": "id:library-preview-image"
+    },
+    {
+      "wait": "id:preview-image-controls >> text:2 / 3"
+    },
+    {
+      "press": "id:library-preview >> label:关闭"
+    },
+    {
+      "gone": "id:library-preview"
+    }
+  ]
+}

@@ -17,7 +17,7 @@
 - 场景里可用的占位符：`{{token}}`（每次驱动一个新值）、`{{data}}`（实例数据目录）、`{{modelUrl}}`（假模型地址）、`{{repo}}`（仓库根目录，用来引用样例文件）。
 - 一次跑完所有场景用 `pnpm --silent verify ui suite --run <run>`，结果写在证据目录的 `suite-<时间>.json`。只跑部分用 `--feature a,b`，`--jobs n` 分到 n 个实例并行。日常只跑改动相关的场景用 `pnpm --silent verify quick`，选法见 [../SKILL.md](../SKILL.md)「日常快速验证」。
 - 新增功能时，除了加场景和功能文件，还要把它的源码路径登记进 `tools/verify/plan.mjs` 的 `COVERAGE`，`quick` 才会在改到它时选中这些场景。
-- 场景按 `order` 排序。并行时每个实例从基线状态开始，所以下面的顺序只约束同一实例里的场景。顺序依赖：`chat-attachments`（10/11）要在 `chat-image`（12）之前，因为后者会把默认模型改成「文本和图片」；`chat-image` 要在事项场景（60）之前，因为待验收的事项会锁住模型配置。单独跑某个场景时也要遵守这个顺序。
+- 场景按 `order` 排序。并行时每个实例从基线状态开始，所以下面的顺序只约束同一实例里的场景。顺序依赖：`chat-attachments`（10/11）要在 `chat-image`（12）与 `chat-image-gallery`（13）之前，因为后两者会把默认模型改成「文本和图片」；`chat-image` 和 `chat-image-gallery` 要在事项场景（60）之前，因为待验收的事项会锁住模型配置。单独跑某个场景时也要遵守这个顺序。
 - 界面操作走 `pnpm --silent verify ui run <场景> --run <run>` 或 `ui steps`；协议读写走 `api snapshot`、`api call`。
 - 修改类旅程完成后不用恢复数据，实例用完就 `env stop`。证据不会被删。
 
@@ -59,7 +59,7 @@
 
 | 场景 | 功能文件 |
 | --- | --- |
-| `chat-send`、`chat-attachments`、`chat-image` | chat.md |
+| `chat-send`、`chat-attachments`、`chat-image`、`chat-image-gallery` | chat.md |
 | `create-bot`、`create-bot-import` | create-bot.md |
 | `bot-configuration`、`bot-rules`、`bot-routines`、`routine-work-relay`、`bot-folders` | bot-configuration.md |
 | `work-start`、`work-overview`、`work-review`、`work-cancel` | work.md |

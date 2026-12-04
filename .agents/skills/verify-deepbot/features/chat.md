@@ -11,6 +11,7 @@
 - `chat-model-input` 后台把用户原话交给模型。
 - `chat-attach-file` 粘贴文件作为附件发送，气泡里显示文件行。
 - `chat-attach-image` 粘贴图片作为附件发送。前提是模型的输入能力为「文本和图片」，否则发送失败。
+- `chat-image-gallery` 点击对话中的图片打开查看器后，通过底部左右图标在当前对话的多张图片之间切换上一张/下一张，单图与首尾边界禁用对应按钮。
 - `chat-send-failed` 附件发送失败的气泡显示错误、「重试」和「移除」，按「移除」后气泡消失。
 - `chat-quote` 鼠标悬停在消息上，点「回复」引用它，输入框上方出现「回复：…」，发出的消息带引用。
 - `chat-copy` 鼠标悬停在 Bot 回复上，点「更多 → 复制」（未写成场景）。
@@ -22,6 +23,7 @@
 - 在输入框里按回车。
 - 输入框左侧的「+」（`id:composer-add-attachment`）弹出菜单「添加图片」/「添加文件」，打开系统选择器。
 - 往输入框粘贴文件或图片。
+- 点击对话气泡中的图片打开图片查看器，底部控制栏左侧有「上一张」（`id:preview-image-prev`）、位置计数（`id:preview-image-position`）和「下一张」（`id:preview-image-next`）。
 - 鼠标悬停在消息气泡上，出现「回复」（`label:回复`），Bot 回复上还有「更多」。
 
 ## Driving it with verify CLI
@@ -38,6 +40,7 @@ Preconditions:
   - 粘贴 `paste-sample.png` 后发送。气泡显示「无法识别当前 Bot 模型的图片能力…」以及「重试」「移除」（`image-failed.png`）；按「移除」后这条气泡消失。
   - 悬停在附件消息上点「回复」，输入框上方出现「回复：附件 <token>」，再发 `引用 <token>`，Bot 回复它（`quoting.png`、`quoted-sent.png`）。
 - **图片附件。** 运行 `pnpm --silent verify ui run chat-image --run <run>`。在「我的设置 → 模型」里把默认模型的输入能力改成「文本和图片」，回到聊天粘贴图片发送，Bot 回复 `VERIFY_REPLY 图片 <token>`（`input-mode.png`、`image-sent.png`）。这个场景会修改默认模型。
+- **图片查看器左右切换。** 运行 `pnpm --silent verify ui run chat-image-gallery --run <run>`。在新建的独立对话中先发单张图片并打开查看器，验证底部为 `1 / 1` 且上一张/下一张均禁用（`viewer-single.png`）；再补发两张图片，打开首张图片验证 `1 / 3` 首边界禁用上一张（`viewer-first.png`），依次点下一张切换到 `2 / 3`（`viewer-middle.png`）与 `3 / 3` 尾边界禁用下一张（`viewer-last.png`），再点上一张返回并正常关闭弹窗。这个场景也会将默认模型输入能力设为「文本和图片」，须排在 `chat-attachments` 之后、事项场景之前。
 - **回车发送（只能在无头引擎上证明）。** 运行 `printf '%s\n' 'await app.waitFor("id:composer-input", { timeout: 20000 });' 'await app.type("id:composer-input", "回车 T1");' 'await app.submit("id:composer-input");' 'await app.waitUntil(() => app.texts().some(t => t.includes("VERIFY_REPLY 回车 T1")), { timeout: 20000 });' | pnpm --silent verify ui steps --run <run> --name chat-enter --headless`（每次把 `T1` 换成新值）。返回 `ok: true`。
 - **模型收到原话。** 运行 `pnpm --silent verify model requests --run <run> --tail 3`。最新一条的 `lastUser` 包含 `"text":"你好 <token>"`，`reply.content` 是 `VERIFY_REPLY 你好 <token>`。
 - **持久化。** 运行 `pnpm --silent verify api snapshot --run <run> --pick messages`。核对这几条：

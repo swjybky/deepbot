@@ -124,7 +124,7 @@ export const COVERAGE = {
   'apps/desktop/ui/features/bot-info/BotInfoPanel.tsx': ['bot-configuration', 'work', 'library'],
   'apps/desktop/ui/features/bot-info/WorkDetail.tsx': ['work', 'bot-configuration'],
   'apps/desktop/ui/features/bot-info/ArtifactCard.tsx': ['work'],
-  'apps/desktop/ui/features/bot-info/LibraryPreviewDialog.tsx': ['library'],
+  'apps/desktop/ui/features/bot-info/LibraryPreviewDialog.tsx': ['library', 'chat'],
   'apps/desktop/ui/state/routine-display.ts': ['bot-configuration', 'work'],
   'apps/desktop/ui/features/settings/': ['settings'],
   'apps/desktop/ui/features/settings/models/': ['model-settings'],
