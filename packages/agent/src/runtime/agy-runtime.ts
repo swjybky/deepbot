@@ -1,9 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
-import { join } from "node:path";
 import { KeyedSerial } from "../connectors/support.ts";
-import { pathInRoots, within, type WorkingContext } from "../policy/gate.ts";
-import { CHAT_FILE_FOLDER, isChatFilePath } from "./chat-files.ts";
+import { type WorkingContext } from "../policy/gate.ts";
 import {
   type Brief,
   type ChatActivity,
@@ -58,9 +55,7 @@ import {
 } from "./agy-breaker.ts";
 import {
   AgyAcpSession,
-  extractCandidatePaths,
   isDeepBotMcpTool,
-  READ_ONLY_TOOLS,
   summarizeSteps,
   WEB_READ_TOOLS,
   type AgyOpenMode,
@@ -1416,26 +1411,17 @@ export class AgyRuntime {
           () => slotRef?.activeTurn?.taskId ?? `agy-front-${randomUUID()}`,
         ),
     });
-    const acp = new AgyAcpSession(async ({ name, rawInput, locations }) => {
-      if (isDeepBotMcpTool(name, rawInput)) return true;
-      const wctx = await this.host.workingContext(input.conversationId);
-      if (WEB_READ_TOOLS.has(name)) return wctx.settings.permissions.browser;
-      if (READ_ONLY_TOOLS.has(name)) {
-        const paths = extractCandidatePaths(rawInput, locations);
-        const dataDir = realpathSync(this.host.dataDir);
-        const uploads = join(realpathSync(wctx.cwd), CHAT_FILE_FOLDER);
-        // Recursive content search must not include the upload directory.
-        if (name === "grep_search" && !paths.length) paths.push(wctx.cwd);
-        const roots = [wctx.cwd, ...wctx.roots];
-        for (const candidate of paths) {
-          const path = await pathInRoots(candidate, wctx.cwd, roots);
-          if (isChatFilePath(dataDir, path) || name === "grep_search" && within(path, uploads) && existsSync(uploads)) return false;
-        }
-        return true;
-      }
-      // Foreground never runs arbitrary shell commands or mutates files directly; long tasks use work_start(self).
-      return false;
-    });
+    const acp = new AgyAcpSession(
+      async ({ name, rawInput }) => {
+        if (isDeepBotMcpTool(name, rawInput)) return true;
+        const wctx = await this.host.workingContext(input.conversationId);
+        if (WEB_READ_TOOLS.has(name)) return wctx.settings.permissions.browser;
+        // Foreground only uses DeepBot MCP tools (and browser web search when enabled);
+        // native file/shell/subagent tools are blocked here and by the PreToolUse hook.
+        return false;
+      },
+      { role: "front" },
+    );
     const slot: FrontSessionSlot = {
       threadId: input.threadId,
       botId: input.botId,

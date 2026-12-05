@@ -335,23 +335,26 @@ export class AgyWorkerRunner {
           () => slotRef?.activeTaskId ?? `agy-worker-${randomUUID()}`,
         ),
     });
-    const acp = new AgyAcpSession(async ({ name, rawInput, locations }) => {
-      if (isDeepBotMcpTool(name, rawInput)) return true;
-      const cid = slotRef?.conversationId ?? conversationId;
-      const wctx = await this.runtime.host.workingContext(cid);
-      if (WEB_READ_TOOLS.has(name)) return wctx.settings.permissions.browser;
-      if (WRITE_FILE_TOOLS.has(name)) {
-        const paths = extractCandidatePaths(rawInput, locations);
-        if (!paths.length) return false;
-        const allowedCtx = { ...wctx, roots: [...wctx.roots, this.runtime.host.tmpFolder()] };
-        for (const candidate of paths) {
-          await allowedPath(allowedCtx, candidate);
+    const acp = new AgyAcpSession(
+      async ({ name, rawInput, locations }) => {
+        if (isDeepBotMcpTool(name, rawInput)) return true;
+        const cid = slotRef?.conversationId ?? conversationId;
+        const wctx = await this.runtime.host.workingContext(cid);
+        if (WEB_READ_TOOLS.has(name)) return wctx.settings.permissions.browser;
+        if (WRITE_FILE_TOOLS.has(name)) {
+          const paths = extractCandidatePaths(rawInput, locations);
+          if (!paths.length) return false;
+          const allowedCtx = { ...wctx, roots: [...wctx.roots, this.runtime.host.tmpFolder()] };
+          for (const candidate of paths) {
+            await allowedPath(allowedCtx, candidate);
+          }
+          return true;
         }
-        return true;
-      }
-      if (WORKER_SAFE_BUILTIN_TOOLS.has(name)) return true;
-      return false;
-    });
+        if (WORKER_SAFE_BUILTIN_TOOLS.has(name)) return true;
+        return false;
+      },
+      { role: "worker" },
+    );
     const slot: WorkerSessionSlot = {
       assignmentId,
       conversationId,

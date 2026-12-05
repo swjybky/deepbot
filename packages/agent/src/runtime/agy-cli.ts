@@ -13,6 +13,7 @@ const ENV_KEYS = [
   "http_proxy", "https_proxy", "all_proxy", "no_proxy",
   "SystemRoot", "ComSpec", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
   "DEEPBOT_AGY_MOCK_STATE", "DEEPBOT_AGY_MOCK_AUTH", "DEEPBOT_AGY_MOCK_MODELS",
+  "DEEPBOT_AGY_ROLE",
 ];
 
 export function buildAgyEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {

@@ -667,6 +667,33 @@ async function handleLine(line) {
         answer(msg.id, { stopReason: "end_turn" });
         return;
       }
+      if (currentTurn.includes("TRY_FRONT_NATIVE_TOOLS")) {
+        const readAllowed = await askPermission(sessionId, {
+          toolCallId: "front-read-1",
+          name: "read_file",
+          rawInput: { Path: join(cwd, "AGENTS.md") },
+        });
+        const cmdAllowed = await askPermission(sessionId, {
+          toolCallId: "front-cmd-1",
+          name: "run_command",
+          rawInput: { CommandLine: "ls -la" },
+        });
+        const mcpAllowed = await askPermission(sessionId, {
+          toolCallId: "front-mcp-1",
+          name: "mcp_deepbot_read_file",
+          rawInput: { path: join(cwd, "AGENTS.md") },
+        });
+        const webAllowed = await askPermission(sessionId, {
+          toolCallId: "front-web-1",
+          name: "search_web",
+          rawInput: { query: "deepbot" },
+        });
+        emitText(
+          `role=${process.env.DEEPBOT_AGY_ROLE ?? ""} read=${readAllowed} cmd=${cmdAllowed} mcp=${mcpAllowed} web=${webAllowed}`,
+        );
+        answer(msg.id, { stopReason: "end_turn" });
+        return;
+      }
       if (currentTurn.includes("REMEMBER_PREF") && mcp) {
         const msgIdMatch = currentTurn.match(/"messageId":"([^"]+)"/);
         const sourceId = msgIdMatch?.[1] ?? "";

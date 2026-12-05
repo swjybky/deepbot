@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,6 +10,11 @@ import { MemoryStorage } from "@earendil-works/pi-durable";
 import type { AgentMessage } from "../src/protocol.ts";
 import { buildFrontStateSlices, executeWorkSend, renderFrontDynamicState } from "../src/bot/tools.ts";
 import { classifyAgyFailureKind, listAgyModels, parseAdvertisedAgyModels } from "../src/runtime/agy-cli.ts";
+import {
+  FRONT_FORBIDDEN_BUILTIN_TOOLS,
+  FRONT_GUARD_HOOK_NAME,
+  ensureFrontGuardHook,
+} from "../src/runtime/agy-acp-session.ts";
 import {
   AgyAcpSession,
   AgyModelBreaker,
@@ -3270,6 +3276,75 @@ test("Front Context Phase 4 (30-turn stress benchmark): continuous 30-turn foreg
     }
   } finally {
     rotCapture.restore();
+    await ctx.cleanup();
+  }
+});
+
+test("ensureFrontGuardHook installs role-scoped PreToolUse guard idempotently and preserves user hooks", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "deepbot-front-guard-"));
+  try {
+    const agentsDir = join(dir, ".agents");
+    mkdirSync(agentsDir, { recursive: true });
+    const hooksPath = join(agentsDir, "hooks.json");
+    writeFileSync(
+      hooksPath,
+      JSON.stringify({ "user-custom-hook": { Stop: [{ hooks: [{ type: "command", command: "true" }] }] } }, null, 2),
+      "utf8",
+    );
+
+    assert.equal(ensureFrontGuardHook(dir), true);
+    assert.equal(ensureFrontGuardHook(dir), false, "second call should be a no-op");
+
+    const parsed = JSON.parse(readFileSync(hooksPath, "utf8")) as Record<string, any>;
+    assert.ok(parsed["user-custom-hook"], "unrelated user hook preserved");
+    const guard = parsed[FRONT_GUARD_HOOK_NAME];
+    assert.ok(guard?.PreToolUse?.[0], "deepbot-front-guard PreToolUse hook written");
+    const matcher = new RegExp(guard.PreToolUse[0].matcher);
+    for (const tool of FRONT_FORBIDDEN_BUILTIN_TOOLS) {
+      assert.equal(matcher.test(tool), true, `matcher must match forbidden builtin ${tool}`);
+    }
+    assert.equal(matcher.test("mcp_deepbot_read_file"), false, "must not match DeepBot MCP tools");
+    assert.equal(matcher.test("search_web"), false, "must not match search_web");
+
+    const cmd: string = guard.PreToolUse[0].hooks[0].command;
+    const frontOut = execSync(cmd, { encoding: "utf8", env: { ...process.env, DEEPBOT_AGY_ROLE: "front" } }).trim();
+    assert.equal(JSON.parse(frontOut).decision, "deny");
+
+    const workerOut = execSync(cmd, { encoding: "utf8", env: { ...process.env, DEEPBOT_AGY_ROLE: "worker" } }).trim();
+    assert.equal(workerOut, "", "worker role must not be denied");
+
+    // Corrupted hooks.json must not be overwritten destructively
+    writeFileSync(hooksPath, "{not-valid-json", "utf8");
+    assert.equal(ensureFrontGuardHook(dir), false);
+    assert.equal(readFileSync(hooksPath, "utf8"), "{not-valid-json");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("foreground AGY session injects DEEPBOT_AGY_ROLE=front, writes guard hook, and rejects native read/run tools", async () => {
+  const ctx = await openAgyTestApp();
+  try {
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "req-front-guard-check",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "TRY_FRONT_NATIVE_TOOLS",
+    });
+    await eventually(async () => {
+      const l = await ctx.app.ledger();
+      return l.data.messages.some(m => m.author.kind === "bot" && m.text.includes("role=front"));
+    }, "foreground native tool gate response");
+    const l = await ctx.app.ledger();
+    const reply = l.data.messages.findLast(m => m.author.kind === "bot")?.text ?? "";
+    assert.equal(reply, "role=front read=false cmd=false mcp=true web=true");
+    const bot = l.data.bots.find(b => b.id === "xiaocai")!;
+    const hooksPath = join(bot.workspace, ".agents", "hooks.json");
+    assert.equal(existsSync(hooksPath), true, "workspace .agents/hooks.json created for front session");
+    const hooks = JSON.parse(readFileSync(hooksPath, "utf8")) as Record<string, unknown>;
+    assert.ok(hooks[FRONT_GUARD_HOOK_NAME], "deepbot-front-guard installed in bot workspace");
+  } finally {
     await ctx.cleanup();
   }
 });

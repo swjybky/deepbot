@@ -1,6 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { CHAT_TOOL_STEP_LIMIT, type ChatToolProgress, type ChatToolStep } from "../protocol.ts";
 import { errorMessage, isArray, isRecord, number, string } from "../wire-values.ts";
@@ -128,6 +129,91 @@ export function summarizeSteps(steps: readonly { id: string; name: string; state
   };
 }
 
+export type AgySessionRole = "front" | "worker";
+
+export const FRONT_GUARD_HOOK_NAME = "deepbot-front-guard";
+
+export const FRONT_FORBIDDEN_BUILTIN_TOOLS = [
+  "run_command",
+  "command_status",
+  "send_command_input",
+  "manage_task",
+  "write_file",
+  "write_to_file",
+  "edit_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "sed_file",
+  "notebook_edit",
+  "apply_patch",
+  "write",
+  "edit",
+  "read_file",
+  "view_file",
+  "list_dir",
+  "find_by_name",
+  "grep_search",
+  "invoke_subagent",
+  "define_subagent",
+  "manage_subagents",
+  "run_workflow",
+  "swarm",
+] as const;
+
+const FRONT_GUARD_DENY_REASON =
+  "前台对话层禁止直接调用该原生工具；读/列文件请用 deepbot MCP 的 read_file/list_files，耗时排查、执行命令或修改代码请调用 work_start 派给后台。";
+
+export function buildFrontGuardHookCommand(nodeCommand = process.execPath): string {
+  const denyPayload = JSON.stringify({ decision: "deny", reason: FRONT_GUARD_DENY_REASON });
+  const script = `if(process.env.DEEPBOT_AGY_ROLE==="front"){process.stdout.write(${JSON.stringify(denyPayload + "\n")})}`;
+  return `${JSON.stringify(nodeCommand)} -e ${JSON.stringify(script)}`;
+}
+
+/**
+ * Installs or refreshes the role-scoped `PreToolUse` hook in `<workspaceDir>/.agents/hooks.json`.
+ * Only fires when `DEEPBOT_AGY_ROLE=front` is injected by foreground ACP sessions, leaving background
+ * `worker` sessions sharing the same workspace unaffected. Preserves unrelated user hooks.
+ */
+export function ensureFrontGuardHook(workspaceDir: string, nodeCommand = process.execPath): boolean {
+  const agentsDir = join(workspaceDir, ".agents");
+  const hooksPath = join(agentsDir, "hooks.json");
+  let existing: Record<string, unknown> = {};
+  let rawExisting: string | undefined;
+  if (existsSync(hooksPath)) {
+    rawExisting = readFileSync(hooksPath, "utf8");
+    try {
+      const parsed = JSON.parse(rawExisting);
+      if (!isRecord(parsed)) return false;
+      existing = parsed;
+    } catch {
+      return false;
+    }
+  }
+  const matcher = `^(${FRONT_FORBIDDEN_BUILTIN_TOOLS.join("|")})$`;
+  const next = {
+    ...existing,
+    [FRONT_GUARD_HOOK_NAME]: {
+      PreToolUse: [
+        {
+          matcher,
+          hooks: [
+            {
+              type: "command",
+              command: buildFrontGuardHookCommand(nodeCommand),
+              timeout: 5,
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const serialized = `${JSON.stringify(next, null, 2)}\n`;
+  if (rawExisting === serialized) return false;
+  mkdirSync(agentsDir, { recursive: true });
+  writeFileSync(hooksPath, serialized, "utf8");
+  return true;
+}
+
 export type PermissionChecker = (info: {
   name: string;
   rawInput: unknown;
@@ -204,9 +290,11 @@ export class AgyAcpSession {
   appliedModel = "";
   activeCallbacks: ActivePromptCallbacks | undefined;
   private readonly checkPermission: PermissionChecker;
+  private readonly role: AgySessionRole | undefined;
 
-  constructor(checkPermission: PermissionChecker) {
+  constructor(checkPermission: PermissionChecker, options?: { role?: AgySessionRole }) {
     this.checkPermission = checkPermission;
+    this.role = options?.role;
   }
 
   get health(): AgySessionHealth {
@@ -637,10 +725,18 @@ export class AgyAcpSession {
   }
 
   private async spawnProcess(env: NodeJS.ProcessEnv, cwd: string, modelId: string): Promise<void> {
+    if (this.role === "front") {
+      try {
+        ensureFrontGuardHook(cwd);
+      } catch {
+        // Best-effort: fallback permission gate still protects foreground sessions if workspace is read-only.
+      }
+    }
     const command = resolveAgyCommand(env);
+    const spawnEnv: NodeJS.ProcessEnv = this.role ? { ...env, DEEPBOT_AGY_ROLE: this.role } : env;
     const child = spawnAgyProcess(command, ["acp", "--include-default-customizations=false"], {
       cwd,
-      env,
+      env: spawnEnv,
     });
     this.child = child;
     this._generation += 1;
