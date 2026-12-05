@@ -266,29 +266,45 @@ export class HerdrConnector implements Connector {
   private async closeAgent(config: HerdrConfig, terminal: string) {
     const lookup = await this.runHc(config, ["get", "--json", "--", terminal], 15_000);
     if (lookup.code !== 0) {
-      if (hcFailure(lookup)?.kind === "not_found") return { terminal, outcome: "skipped", reason: "not_found" };
+      if (lookup.code === 3 || hcFailure(lookup)?.kind === "not_found") return { terminal, outcome: "skipped", reason: "not_found" };
       return { terminal, outcome: "skipped", reason: "lookup_failed", detail: hcError(lookup) };
     }
     const current = parseJson(lookup.stdout);
     if (!isRecord(current)) return { terminal, outcome: "skipped", reason: "unknown_state" };
     // A name can be reused. Require the actual address, which is stable for this terminal on its core.
     if (current.address !== terminal) return { terminal, outcome: "skipped", reason: "address_mismatch" };
-    const reason = closeStatus(current);
-    if (reason !== "eligible") return { terminal, outcome: "skipped", reason };
+    const status = closeStatus(current);
+    const policy = CLOSE_POLICY[status];
+    if (!policy.closable) return { terminal, outcome: "skipped", reason: status };
     if (!config.controlExisting && !startedByDeepBot(current))
       return { terminal, outcome: "skipped", reason: "not_authorized" };
 
-    // Core checks that the terminal is still finished under the same lock as removal.
-    // A live "done" terminal needs a conditional close in core. An unconditional kill can race with a new turn.
+    // herdr-core's terminal.kill does not accept a state precondition yet, so live non-running terminals
+    // (live_done / idle) rely on the fresh get above, then kill (which also closes the app tab/pane) and rm.
+    if (policy.strategy === "kill_then_rm") {
+      const killed = await this.runHc(config, ["kill", "--json", "--", terminal], 30_000);
+      if (killed.code !== 0) {
+        const killKind = hcFailure(killed)?.kind;
+        if (killed.code === 3 || killKind === "not_found") return { terminal, outcome: "skipped", reason: "not_found" };
+        if (killed.code !== 11 && killKind !== "finished") {
+          return { terminal, outcome: "unconfirmed", reason: "kill_failed", detail: hcError(killed) };
+        }
+      }
+    }
+
     const removed = await this.runHc(config, ["rm", "--json", "--", terminal], 15_000);
     if (removed.code === 0) {
       const receipt = parseJson(removed.stdout);
-      if (isRecord(receipt) && receipt.removed === terminal) return { terminal, outcome: "closed" };
+      if (isRecord(receipt) && receipt.removed === terminal) return { terminal, outcome: "closed", closeStatus: status };
       return { terminal, outcome: "unconfirmed", reason: "invalid_receipt" };
     }
     const kind = hcFailure(removed)?.kind;
-    if (kind === "not_found") return { terminal, outcome: "skipped", reason: "not_found" };
-    if (kind === "live") return { terminal, outcome: "skipped", reason: "state_changed" };
+    if (removed.code === 3 || kind === "not_found") return { terminal, outcome: "skipped", reason: "not_found" };
+    if (kind === "live") {
+      return policy.strategy === "kill_then_rm"
+        ? { terminal, outcome: "unconfirmed", reason: "still_live", detail: hcError(removed) }
+        : { terminal, outcome: "skipped", reason: "state_changed" };
+    }
     return { terminal, outcome: "unconfirmed", reason: "remove_failed", detail: hcError(removed) };
   }
 
@@ -391,13 +407,64 @@ function terminalStatus(value: Record<string, unknown>) {
   return typeof status === "string" ? status : null;
 }
 
-/** A live agent reporting done has finished a turn. Only a normal exit confirms the terminal itself has ended. */
-function closeStatus(value: Record<string, unknown>) {
-  const status = terminalStatus(value);
-  if (status === "working" || status === "blocked" || status === "idle" || status === "error") return status;
-  if (value.state === "live" && status === "done") return "live_done";
-  if (value.state !== "finished" || (value.status != null && status !== "done")) return "unknown_state";
-  return value.reason === "exited" && value.exit_code === 0 ? "eligible" : "not_completed";
+export type HerdrCloseStatus =
+  | "eligible"
+  | "not_completed"
+  | "live_done"
+  | "idle"
+  | "working"
+  | "blocked"
+  | "error"
+  | "unknown_state";
+
+type ClosePolicy =
+  | { closable: false; strategy: "skip" }
+  | { closable: true; strategy: "rm" | "kill_then_rm" };
+
+const CLOSE_POLICY: Record<HerdrCloseStatus, ClosePolicy> = {
+  eligible: { closable: true, strategy: "rm" },
+  not_completed: { closable: true, strategy: "rm" },
+  live_done: { closable: true, strategy: "kill_then_rm" },
+  idle: { closable: true, strategy: "kill_then_rm" },
+  working: { closable: false, strategy: "skip" },
+  blocked: { closable: false, strategy: "skip" },
+  error: { closable: false, strategy: "skip" },
+  unknown_state: { closable: false, strategy: "skip" },
+};
+
+function normalizeAgentStatus(status: string | null): string | null {
+  return status === "running" ? "working" : status;
+}
+
+function recordStatuses(value: Record<string, unknown>): string[] {
+  if (!isRecord(value.records)) return [];
+  const out: string[] = [];
+  for (const entry of Object.values(value.records)) {
+    if (isRecord(entry) && typeof entry.state === "string") {
+      const normalized = normalizeAgentStatus(entry.state);
+      if (normalized) out.push(normalized);
+    }
+  }
+  return out;
+}
+
+/** Classify whether a terminal is idle/ended enough to clean up, while protecting working, blocked, error and unknown states. */
+export function closeStatus(value: Record<string, unknown>): HerdrCloseStatus {
+  const status = normalizeAgentStatus(terminalStatus(value));
+  const subStatuses = value.state === "live" ? recordStatuses(value) : [];
+  if (status === "blocked" || subStatuses.includes("blocked")) return "blocked";
+  if (status === "working" || subStatuses.includes("working")) return "working";
+  if (status === "error" || subStatuses.includes("error")) return "error";
+  if (value.state === "live") {
+    if (status === "done") return "live_done";
+    if (status === "idle") return "idle";
+    return "unknown_state";
+  }
+  if (value.state === "finished") {
+    if (value.status != null && status !== "done") return "unknown_state";
+    return value.reason === "exited" && value.exit_code === 0 ? "eligible" : "not_completed";
+  }
+  return "unknown_state";
 }
 
 /** The parts of a terminal record a Bot needs to follow an agent. */
@@ -406,6 +473,7 @@ function slimTerminal(value: unknown, includeCloseStatus = false) {
   const labels = isRecord(value.labels) ? value.labels : {};
   const foreground = isRecord(value.foreground) ? value.foreground : {};
   const status = isRecord(value.status) ? value.status : {};
+  const close = includeCloseStatus ? closeStatus(value) : undefined;
   return {
     // `hc get` nests status and labels; `hc ls` flattens them into `status`, `agent` and `where`.
     terminal: value.address, name: value.name ?? null, state: value.state,
@@ -414,7 +482,7 @@ function slimTerminal(value: unknown, includeCloseStatus = false) {
     where: labels.where ?? value.where ?? null, cwd: foreground.cwd ?? value.cwd ?? null,
     exitCode: value.exit_code ?? null,
     // The shortened hc list rows omit labels. Cleanup checks ownership with a fresh get.
-    ...(includeCloseStatus ? { closeStatus: closeStatus(value) } : { startedByDeepBot: startedByDeepBot(value) }),
+    ...(close ? { closeStatus: close, closable: CLOSE_POLICY[close].closable } : { startedByDeepBot: startedByDeepBot(value) }),
   };
 }
 function requireText(value: unknown, field: string, max: number) {
@@ -439,7 +507,7 @@ function boundedInt(value: unknown, fallback: number, min: number, max: number) 
 
 const TOOLS: ConnectorTool[] = [
   { name: "herdr_overview", description: "列出可启动的 Herdr 智能体、窗口里的空间、标签页和终端，以及 Herdr Core 里的终端地址和状态。清理时传 includeFinished: true。", inputSchema: object({
-    includeFinished: { type: "boolean", description: "同时列出已退出的终端。closeStatus 为 eligible 表示已正常退出，可用地址逐个尝试关闭，权限以关闭回执为准。live_done 表示该轮完成但进程仍在线，需 Herdr Core 支持条件关闭。" },
+    includeFinished: { type: "boolean", description: "同时列出已退出的终端，并附带 closeStatus 与 closable。closable 为 true（closeStatus 为 eligible、not_completed、live_done、idle）表示当前不在执行，可用地址逐个调用 herdr_agent_close 清理，权限以关闭回执为准；working、blocked、error、unknown_state 会被严格保护跳过。" },
   }) },
   { name: "herdr_space_new", description: "在 Herdr 桌面端新建一个空间。默认不切换用户当前看到的空间。", inputSchema: object({
     name: text("空间名称"), folder: text("空间内终端的起始目录（绝对路径）"), machine: text("hc machine ls 中的机器名，省略为本机"), focus: { type: "boolean", description: "是否立刻切换过去，默认 false" },
@@ -454,7 +522,7 @@ const TOOLS: ConnectorTool[] = [
   { name: "herdr_agent_send", description: "给 DeepBot 启动的智能体发一条消息（粘贴并回车）。智能体处于 blocked 时不会发送，需要用户在 Herdr 里处理。", inputSchema: object({ terminal: text("终端地址"), text: text("要发送的内容") }, ["terminal", "text"]) },
   { name: "herdr_agent_wait", description: "等待智能体停止工作或终端结束，超时后返回当前状态（不代表失败，可再次等待）。派给 Herdr 的事项由后台跟踪，不要用它在前台反复等待。", inputSchema: object({ terminal: text("终端地址"), timeoutSeconds: { type: "integer", description: "最长等待秒数，默认 120，最多 600" } }, ["terminal"]) },
   { name: "herdr_agent_interrupt", description: "中断 DeepBot 启动的智能体当前这一轮（不结束进程）。", inputSchema: object({ terminal: text("终端地址") }, ["terminal"]) },
-  { name: "herdr_agent_close", description: "用户明确要求清理时，按地址移除一个已正常退出的 Herdr 终端及其终端历史。Herdr Core 在移除时重查终端是否已结束。outcome 为 closed 才计为已关闭，skipped 表示保留或已不存在，unconfirmed 表示关闭结果无法确认。", inputSchema: object({
+  { name: "herdr_agent_close", description: "用户明确要求清理不在执行的 Herdr 终端/标签页时，按地址关闭并移除单个终端（自动关闭其桌面标签页/窗格并清除历史）。支持 eligible（正常退出）、not_completed（非正常退出）、live_done（已完成仍在线）和 idle（在线空闲）；关闭前会实时重查状态，严格保护 working（运行中）、blocked（等待审批/提问/登录交互）、error 和 unknown_state 不被误删。在线终端先核验再 kill 后 rm（herdr-core 暂不支持带状态条件的原子 kill）。outcome 为 closed 才计为已关闭，skipped 表示保留或已不存在，unconfirmed 表示关闭结果无法确认。", inputSchema: object({
     terminal: text("herdr_overview 返回的确切终端地址，例如 t7 或 office/t7"),
   }, ["terminal"]) },
 ];

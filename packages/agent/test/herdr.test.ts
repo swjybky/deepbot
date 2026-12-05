@@ -78,7 +78,7 @@ test("herdr space close leaves confirmation to the Herdr window", async () => {
   await assert.rejects(connector.callTool("herdr_space_close", { space: "../x" }), /空间 ID|space/);
 });
 
-test("Herdr cleanup lists finished terminals and removes only an authorized, normally exited address", async () => {
+test("Herdr cleanup closes eligible, not_completed, live_done, and idle terminals while strictly protecting running, blocked, error, unknown, and unauthorized ones", async () => {
   const core = fakeHerdr();
   const connector = new HerdrConnector({ dataDir: "/nonexistent", config, run: core.run });
   const owned = { turn: 1, labels: { "deepbot.started": "1" }, screen: "", foreground: "claude" };
@@ -88,60 +88,150 @@ test("Herdr cleanup lists finished terminals and removes only an authorized, nor
   core.terminals.set("t3", { ...finished, exit: 1 });
   core.terminals.set("t4", { ...finished, reason: "killed" });
   core.terminals.set("t5", { ...owned, state: "live", status: "", app: null });
-  const protectedStates = ["working", "blocked", "idle", "error", "done"];
-  for (const [i, status] of protectedStates.entries())
-    core.terminals.set(`t${i + 6}`, { ...owned, state: "live", status, app: "claude" });
+  core.terminals.set("t6", { ...owned, state: "live", status: "working", app: "claude" });
+  core.terminals.set("t7", { ...owned, state: "live", status: "blocked", kind: "permission", app: "claude" });
+  core.terminals.set("t8", { ...owned, state: "live", status: "idle", app: "claude" });
+  core.terminals.set("t9", { ...owned, state: "live", status: "error", app: "claude" });
+  core.terminals.set("t10", { ...owned, state: "live", status: "done", app: "claude" });
+  core.terminals.set("t11", { ...owned, state: "live", status: "running", app: "claude" });
+  core.terminals.set("t12", { ...owned, state: "live", status: "blocked", kind: "question", app: "claude" });
+  core.terminals.set("t13", { ...owned, state: "live", status: "blocked", kind: "auth", app: "claude" });
+  core.terminals.set("t14", { ...owned, state: "live", status: "done", app: "claude", labels: {} });
+  core.terminals.set("t15", { ...owned, state: "live", status: "idle", app: "opencode", records: { sub1: { state: "blocked", kind: "permission" } } });
+  core.terminals.set("t16", { ...owned, state: "live", status: "done", app: "opencode", records: { sub1: { state: "working" } } });
 
-  type Overview = { terminals: { terminal: string; closeStatus?: string; startedByDeepBot?: boolean }[] };
+  type Overview = { terminals: { terminal: string; closeStatus?: string; closable?: boolean; startedByDeepBot?: boolean }[] };
   const live = await connector.callTool("herdr_overview", {}) as Overview;
-  assert.deepEqual(live.terminals.map(t => t.terminal), ["t5", "t6", "t7", "t8", "t9", "t10"]);
-  assert.ok(live.terminals.every(t => t.closeStatus === undefined));
+  assert.deepEqual(live.terminals.map(t => t.terminal), ["t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t15", "t16"]);
+  assert.ok(live.terminals.every(t => t.closeStatus === undefined && t.closable === undefined));
   const all = await connector.callTool("herdr_overview", { includeFinished: true }) as Overview;
-  assert.deepEqual(all.terminals.map(t => t.closeStatus),
-    ["eligible", "eligible", "not_completed", "not_completed", "unknown_state", "working", "blocked", "idle", "error", "live_done"]);
+  assert.deepEqual(
+    all.terminals.map(t => [t.terminal, t.closeStatus, t.closable]),
+    [
+      ["t1", "eligible", true],
+      ["t2", "eligible", true],
+      ["t3", "not_completed", true],
+      ["t4", "not_completed", true],
+      ["t5", "unknown_state", false],
+      ["t6", "working", false],
+      ["t7", "blocked", false],
+      ["t8", "idle", true],
+      ["t9", "error", false],
+      ["t10", "live_done", true],
+      ["t11", "working", false],
+      ["t12", "blocked", false],
+      ["t13", "blocked", false],
+      ["t14", "live_done", true],
+      ["t15", "idle", true],
+      ["t16", "live_done", true],
+    ],
+  );
   assert.ok(all.terminals.every(t => t.startedByDeepBot === undefined));
 
   const close = (terminal: string) => connector.callTool("herdr_agent_close", { terminal });
   for (const [terminal, reason] of Object.entries({
-    t2: "not_authorized", t3: "not_completed", t4: "not_completed", t5: "unknown_state",
-    t6: "working", t7: "blocked", t8: "idle", t9: "error", t10: "live_done",
+    t2: "not_authorized",
+    t5: "unknown_state",
+    t6: "working",
+    t7: "blocked",
+    t9: "error",
+    t11: "working",
+    t12: "blocked",
+    t13: "blocked",
+    t14: "not_authorized",
+    t15: "blocked",
+    t16: "working",
   })) assert.deepEqual(await close(terminal), { terminal, outcome: "skipped", reason });
   await assert.rejects(close("--help"), /终端地址/);
 
+  // Finished terminals (eligible + not_completed) are removed via hc rm without hc kill.
   assert.deepEqual(await Promise.all([close("t1"), close("t1")]), [
-    { terminal: "t1", outcome: "closed" },
+    { terminal: "t1", outcome: "closed", closeStatus: "eligible" },
     { terminal: "t1", outcome: "skipped", reason: "not_found" },
   ]);
-  assert.deepEqual(core.calls.filter(([command]) => command === "rm" || command === "kill" || command === "interrupt"), [["rm", "--json", "--", "t1"]]);
-  assert.equal(core.terminals.size, 9);
+  assert.deepEqual(await close("t3"), { terminal: "t3", outcome: "closed", closeStatus: "not_completed" });
+  assert.deepEqual(await close("t4"), { terminal: "t4", outcome: "closed", closeStatus: "not_completed" });
 
+  // Live non-running terminals (idle + live_done) are closed via hc kill followed by hc rm.
+  assert.deepEqual(await close("t8"), { terminal: "t8", outcome: "closed", closeStatus: "idle" });
+  assert.deepEqual(await Promise.all([close("t10"), close("t10")]), [
+    { terminal: "t10", outcome: "closed", closeStatus: "live_done" },
+    { terminal: "t10", outcome: "skipped", reason: "not_found" },
+  ]);
+
+  assert.deepEqual(
+    core.calls.filter(([command]) => command === "rm" || command === "kill" || command === "interrupt"),
+    [
+      ["rm", "--json", "--", "t1"],
+      ["rm", "--json", "--", "t3"],
+      ["rm", "--json", "--", "t4"],
+      ["kill", "--json", "--", "t8"],
+      ["rm", "--json", "--", "t8"],
+      ["kill", "--json", "--", "t10"],
+      ["rm", "--json", "--", "t10"],
+    ],
+  );
+  assert.deepEqual([...core.terminals.keys()], ["t2", "t5", "t6", "t7", "t9", "t11", "t12", "t13", "t14", "t15", "t16"]);
+
+  // With controlExisting enabled, non-DeepBot finished and live_done terminals can also be closed.
   const optedIn = new HerdrConnector({ dataDir: "/nonexistent", config: { ...config, controlExisting: true }, run: core.run });
-  assert.deepEqual(await optedIn.callTool("herdr_agent_close", { terminal: "t2" }), { terminal: "t2", outcome: "closed" });
+  assert.deepEqual(await optedIn.callTool("herdr_agent_close", { terminal: "t2" }), { terminal: "t2", outcome: "closed", closeStatus: "eligible" });
+  assert.deepEqual(await optedIn.callTool("herdr_agent_close", { terminal: "t14" }), { terminal: "t14", outcome: "closed", closeStatus: "live_done" });
+  assert.deepEqual(await optedIn.callTool("herdr_agent_close", { terminal: "t6" }), { terminal: "t6", outcome: "skipped", reason: "working" });
+  assert.deepEqual(await optedIn.callTool("herdr_agent_close", { terminal: "t7" }), { terminal: "t7", outcome: "skipped", reason: "blocked" });
 });
 
-test("Herdr cleanup rechecks stale candidates and requires a matching removal receipt", async () => {
+test("Herdr cleanup rechecks stale candidates, handles live kill edge cases, and requires a matching removal receipt", async () => {
   const core = fakeHerdr();
   const finished = { state: "finished", status: "", turn: 1, app: null, foreground: "", screen: "",
     labels: { "deepbot.started": "1" }, exit: 0, reason: "exited" };
+  const liveDone = { state: "live", status: "done", turn: 1, app: "claude", foreground: "claude", screen: "",
+    labels: { "deepbot.started": "1" } };
   for (const terminal of ["t1", "t2", "t3"]) core.terminals.set(terminal, { ...finished });
+  core.terminals.set("t4", { ...liveDone });
+  core.terminals.set("t5", { ...liveDone });
+  core.terminals.set("t6", { ...liveDone });
+  core.terminals.set("t7", { ...liveDone });
   const run: HerdrRun = async (bin, args, timeout) => {
     const address = args.at(-1)!;
     if (args[0] === "rm" && address === "t2") core.terminals.get("t2")!.state = "live";
     if (args[0] === "rm" && address === "t3") return { code: 0, stdout: '{"removed":"other/t3"}', stderr: "" };
     if (args[0] === "get" && address === "name") return core.run(bin, ["get", "--json", "--", "t3"], timeout);
+    if (args[0] === "kill" && address === "t4") {
+      return { code: 1, stdout: "", stderr: JSON.stringify({ error: { kind: "unavailable", message: "holder busy" } }) };
+    }
+    if (args[0] === "kill" && address === "t5") {
+      core.terminals.get("t5")!.state = "finished";
+      return { code: 11, stdout: "", stderr: JSON.stringify({ error: { kind: "finished", message: "already finished" } }) };
+    }
+    if (args[0] === "kill" && address === "t6") {
+      core.terminals.delete("t6");
+      return { code: 3, stdout: "", stderr: JSON.stringify({ error: { kind: "not_found", message: "no terminal t6" } }) };
+    }
+    if (args[0] === "kill" && address === "t7") {
+      return { code: 0, stdout: JSON.stringify({ address: "t7", state: "live" }), stderr: "" };
+    }
     return core.run(bin, args, timeout);
   };
   const connector = new HerdrConnector({ dataDir: "/nonexistent", config, run });
-  const overview = await connector.callTool("herdr_overview", { includeFinished: true }) as { terminals: { terminal: string; closeStatus: string }[] };
-  assert.ok(overview.terminals.every(terminal => terminal.closeStatus === "eligible"));
+  const overview = await connector.callTool("herdr_overview", { includeFinished: true }) as { terminals: { terminal: string; closeStatus: string; closable: boolean }[] };
+  assert.ok(overview.terminals.every(terminal => terminal.closable));
   Object.assign(core.terminals.get("t1")!, { state: "live", app: "claude", status: "working" });
   const close = (terminal: string) => connector.callTool("herdr_agent_close", { terminal });
   assert.deepEqual(await close("t1"), { terminal: "t1", outcome: "skipped", reason: "working" });
   assert.deepEqual(await close("t2"), { terminal: "t2", outcome: "skipped", reason: "state_changed" });
   assert.deepEqual(await close("t3"), { terminal: "t3", outcome: "unconfirmed", reason: "invalid_receipt" });
   assert.deepEqual(await close("name"), { terminal: "name", outcome: "skipped", reason: "address_mismatch" });
-  assert.deepEqual(core.calls.filter(args => args[0] === "rm"), [["rm", "--json", "--", "t2"]]);
-  assert.equal(core.terminals.size, 3);
+  assert.deepEqual(await close("t4"), { terminal: "t4", outcome: "unconfirmed", reason: "kill_failed", detail: "herdr-core：holder busy" });
+  assert.deepEqual(await close("t5"), { terminal: "t5", outcome: "closed", closeStatus: "live_done" });
+  assert.deepEqual(await close("t6"), { terminal: "t6", outcome: "skipped", reason: "not_found" });
+  assert.deepEqual(await close("t7"), { terminal: "t7", outcome: "unconfirmed", reason: "still_live", detail: "herdr-core：still running" });
+  assert.deepEqual(core.calls.filter(args => args[0] === "rm"), [
+    ["rm", "--json", "--", "t2"],
+    ["rm", "--json", "--", "t5"],
+    ["rm", "--json", "--", "t7"],
+  ]);
+  assert.deepEqual([...core.terminals.keys()], ["t1", "t2", "t3", "t4", "t7"]);
 });
 
 test("herdr config has compatibility defaults before the menu publishes and validates connectors.json", (t) => {

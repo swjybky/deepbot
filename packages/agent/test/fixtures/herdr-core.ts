@@ -3,7 +3,7 @@ import type { HerdrRun } from "../../src/connectors/herdr.ts";
 // A stand-in herdr-core: terminals with hc's state, status, turn and labels. `app` is the agent hc detects (null: none),
 // `foreground` the process in front: a terminal whose agent quit is back at its shell.
 type FakeTerminal = { state: string; status: string; kind?: string; message?: string; turn: number; labels: Record<string, string>; exit?: number; reason?: string; screen: string;
-  app: string | null; foreground: string };
+  app: string | null; foreground: string; records?: Record<string, { state: string; kind?: string; app?: string }> };
 export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}) {
   const terminals = new Map<string, FakeTerminal>();
   const calls: string[][] = [];
@@ -71,6 +71,7 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}) {
         if (!terminal) return missing;
         return ok({ address: target, state: terminal.state, turn: terminal.turn, exit_code: terminal.exit ?? null, labels: terminal.labels, reason: terminal.reason,
           status: terminal.app ? { state: terminal.status, app: terminal.app, ...(terminal.kind ? { kind: terminal.kind } : {}), ...(terminal.message ? { msg: terminal.message } : {}) } : null,
+          ...(terminal.records ? { records: terminal.records } : {}),
           foreground: { name: terminal.foreground, argv: [terminal.foreground] } });
       }
       case "read": return terminals.has(target) ? ok(`\n\n${terminals.get(target)!.screen}   \n\n[hc] only its screen: it is working\n`) : missing;
@@ -87,7 +88,10 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}) {
         const terminal = terminals.get(target);
         if (!terminal) return missing;
         terminal.state = "finished";
-        return ok({});
+        terminal.reason = "killed";
+        terminal.status = "";
+        terminal.app = null;
+        return ok({ address: target, state: terminal.state, reason: terminal.reason });
       }
       default: return ok({});
     }

@@ -4306,14 +4306,18 @@ test("Herdr cleanup replies with the results of individual closes in the current
  const owned = { turn: 1, screen: "", foreground: "", labels: { "deepbot.started": "1" } };
  core.terminals.set("t1", { ...owned, state: "finished", status: "", app: null, reason: "exited", exit: 0 });
  core.terminals.set("t2", { ...owned, state: "finished", status: "", app: null, reason: "exited", exit: 0, labels: {} });
- core.terminals.set("t3", { ...owned, state: "live", status: "blocked", app: "claude" });
+ core.terminals.set("t3", { ...owned, state: "live", status: "blocked", kind: "permission", app: "claude" });
+ core.terminals.set("t4", { ...owned, state: "finished", status: "", app: null, reason: "exited", exit: 1 });
+ core.terminals.set("t5", { ...owned, state: "live", status: "done", app: "claude" });
+ core.terminals.set("t6", { ...owned, state: "live", status: "idle", app: "claude" });
+ core.terminals.set("t7", { ...owned, state: "live", status: "working", app: "claude" });
  const herdr = new HerdrConnector({ dataDir: "/nonexistent",
   config: { agents: [], controlExisting: false, hc: process.execPath, app: process.execPath }, run: core.run });
  const code = `
    const { terminals } = await tools.mcp__herdr__herdr_overview({ includeFinished: true });
    const counts = { closed: 0, skipped: 0, unconfirmed: 0 };
    for (const terminal of terminals) {
-     if (terminal.closeStatus !== "eligible") { counts.skipped++; continue; }
+     if (!terminal.closable) { counts.skipped++; continue; }
      const result = await tools.mcp__herdr__herdr_agent_close({ terminal: terminal.terminal });
      counts[result.outcome]++;
    }
@@ -4326,9 +4330,9 @@ test("Herdr cleanup replies with the results of individual closes in the current
  try {
   await send(f.app, "herdr-cleanup", "清理没在跑的 Herdr 终端");
   await eventually(async () => (await f.app.ledger()).data.messages.some(message =>
-   message.author.kind === "bot" && message.threadId === "dm:xiaocai" && message.text.includes("已关闭 1 个，跳过 2 个。")),
+   message.author.kind === "bot" && message.threadId === "dm:xiaocai" && message.text.includes("已关闭 4 个，跳过 3 个。")),
   "Herdr cleanup reply in the same chat");
-  assert.deepEqual([...core.terminals.keys()], ["t2", "t3"]);
+  assert.deepEqual([...core.terminals.keys()], ["t2", "t3", "t7"]);
   assert.equal((await f.app.ledger()).data.works.length, 0);
  } finally {
   await f.cleanup();
