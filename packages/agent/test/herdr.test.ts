@@ -750,3 +750,170 @@ test("herdr dispatch respondHerdrPermission handles approve/reject/select/keys/t
   }
   assert.equal(fakeCore.keysSent.length, keysBeforeShell);
 });
+
+const unsettledSendError = (terminal: string) => ({
+  code: 5,
+  stdout: "",
+  stderr: JSON.stringify({
+    error: {
+      kind: "unavailable",
+      message: `${terminal} is still starting: its output has not settled`,
+      hint: `nothing was typed; check hc read ${terminal}, then retry`,
+    },
+  }),
+});
+
+test("herdr dispatch retries hc send when startup output is still settling, then delivers once", async () => {
+  const fakeCore = fakeHerdr();
+  let sendAttempts = 0;
+  const run: HerdrRun = async (command, args, timeoutMs) => {
+    if (args[0] === "send") {
+      sendAttempts += 1;
+      if (sendAttempts <= 2) return unsettledSendError("t9");
+    }
+    return fakeCore.run(command, args, timeoutMs);
+  };
+  const dataDir = mkdtempSync(join(tmpdir(), "deepbot-herdr-settle-"));
+  const port = new HerdrConnector({ dataDir, config, run, observeMs: 0, bootMs: 2_000 }).dispatch;
+  const session = await port.start({ assignmentId: "a-settle", brief: brief({ herdrAgent: "claude" }) });
+  assert.deepEqual(session, { assignee: "herdr", id: "a-settle", conversationId: "t9" });
+  assert.equal(sendAttempts, 3);
+  assert.equal(fakeCore.sent.length, 1);
+  assert.match(fakeCore.sent[0]!.text, /目标：修好 x\.rs 的测试/);
+  // Replayed start remains idempotent after retry recovery.
+  assert.deepEqual(await port.start({ assignmentId: "a-settle", brief: brief({ herdrAgent: "claude" }) }), session);
+  assert.equal(fakeCore.sent.length, 1);
+});
+
+test("herdr dispatch waits through shell handoff and booting working state before delivering the brief", async () => {
+  const fakeCore = fakeHerdr(true, { app: null, foreground: "bash", status: "idle" });
+  let sendObservedStatus: string | undefined;
+  let sendObservedForeground: string | undefined;
+  const run: HerdrRun = async (command, args, timeoutMs) => {
+    if (args[0] === "send") {
+      const terminal = fakeCore.terminals.get("t9");
+      sendObservedStatus = terminal?.status;
+      sendObservedForeground = terminal?.foreground;
+    }
+    return fakeCore.run(command, args, timeoutMs);
+  };
+  const dataDir = mkdtempSync(join(tmpdir(), "deepbot-herdr-boot-working-"));
+  const port = new HerdrConnector({ dataDir, config, run, observeMs: 0, bootMs: 2_000 }).dispatch;
+  const starting = port.start({ assignmentId: "a-boot", brief: brief() });
+  setTimeout(() => {
+    const terminal = fakeCore.terminals.get("t9");
+    if (terminal) Object.assign(terminal, { app: "codex", foreground: "codex", status: "working" });
+  }, 40);
+  setTimeout(() => {
+    const terminal = fakeCore.terminals.get("t9");
+    if (terminal) Object.assign(terminal, { status: "idle" });
+  }, 120);
+  const session = await starting;
+  assert.equal(session.conversationId, "t9");
+  assert.equal(sendObservedForeground, "codex");
+  assert.equal(sendObservedStatus, "idle");
+  assert.equal(fakeCore.sent.length, 1);
+});
+
+test("herdr dispatch times out cleanly when startup output never settles or agent stays working", async () => {
+  const unsettledCore = fakeHerdr(true, { app: "codex", foreground: "codex", status: "idle", screen: "loading mcp servers..." });
+  let unsettledAttempts = 0;
+  const unsettledPort = new HerdrConnector({
+    dataDir: mkdtempSync(join(tmpdir(), "deepbot-herdr-unsettled-timeout-")),
+    config,
+    run: async (command, args, timeoutMs) => {
+      if (args[0] === "send") {
+        unsettledAttempts += 1;
+        return unsettledSendError("t9");
+      }
+      return unsettledCore.run(command, args, timeoutMs);
+    },
+    observeMs: 0,
+    bootMs: 120,
+  }).dispatch;
+  await assert.rejects(
+    unsettledPort.start({ assignmentId: "a-stuck-output", brief: brief() }),
+    /终端输出尚未稳定（任务内容未写入）[\s\S]*loading mcp servers/,
+  );
+  assert.ok(unsettledAttempts >= 2, `expected retries before timeout, got ${unsettledAttempts}`);
+  assert.equal(unsettledCore.sent.length, 0);
+
+  const workingCore = fakeHerdr(true, { app: "codex", foreground: "codex", status: "working", screen: "initializing codex..." });
+  const workingPort = new HerdrConnector({
+    dataDir: mkdtempSync(join(tmpdir(), "deepbot-herdr-working-timeout-")),
+    config,
+    run: workingCore.run,
+    observeMs: 0,
+    bootMs: 120,
+  }).dispatch;
+  await assert.rejects(
+    workingPort.start({ assignmentId: "a-stuck-working", brief: brief() }),
+    /启动超时[\s\S]*working[\s\S]*initializing codex/,
+  );
+  assert.equal(workingCore.sent.length, 0);
+});
+
+test("herdr dispatch aborts startup send retries immediately on shell fallback, blocked prompt, or unrelated errors", async () => {
+  // 1. Agent crashes back to shell after first unsettled send -> must never send into shell.
+  const shellCore = fakeHerdr();
+  let shellSendCalls = 0;
+  const shellPort = new HerdrConnector({
+    dataDir: mkdtempSync(join(tmpdir(), "deepbot-herdr-retry-shell-")),
+    config,
+    run: async (command, args, timeoutMs) => {
+      if (args[0] === "send") {
+        shellSendCalls += 1;
+        Object.assign(shellCore.terminals.get("t9")!, { app: null, foreground: "bash" });
+        return unsettledSendError("t9");
+      }
+      return shellCore.run(command, args, timeoutMs);
+    },
+    observeMs: 0,
+    bootMs: 2_000,
+  }).dispatch;
+  await assert.rejects(shellPort.start({ assignmentId: "a-shell", brief: brief() }), /回到了 bash/);
+  assert.equal(shellSendCalls, 1);
+
+  // 2. Agent becomes blocked (e.g. folder trust/auth dialog) after first unsettled send -> fail fast.
+  const blockedCore = fakeHerdr();
+  let blockedSendCalls = 0;
+  const blockedPort = new HerdrConnector({
+    dataDir: mkdtempSync(join(tmpdir(), "deepbot-herdr-retry-blocked-")),
+    config,
+    run: async (command, args, timeoutMs) => {
+      if (args[0] === "send") {
+        blockedSendCalls += 1;
+        Object.assign(blockedCore.terminals.get("t9")!, { status: "blocked", kind: "permission" });
+        return unsettledSendError("t9");
+      }
+      return blockedCore.run(command, args, timeoutMs);
+    },
+    observeMs: 0,
+    bootMs: 2_000,
+  }).dispatch;
+  await assert.rejects(blockedPort.start({ assignmentId: "a-blocked", brief: brief() }), /正在等你在 Herdr 里处理/);
+  assert.equal(blockedSendCalls, 1);
+
+  // 3. Unrelated unavailable error (e.g. core restarting) -> do not treat as unsettled startup output.
+  const otherCore = fakeHerdr();
+  let otherSendCalls = 0;
+  const otherPort = new HerdrConnector({
+    dataDir: mkdtempSync(join(tmpdir(), "deepbot-herdr-retry-other-")),
+    config,
+    run: async (command, args, timeoutMs) => {
+      if (args[0] === "send") {
+        otherSendCalls += 1;
+        return {
+          code: 5,
+          stdout: "",
+          stderr: JSON.stringify({ error: { kind: "unavailable", message: "the core is restarting" } }),
+        };
+      }
+      return otherCore.run(command, args, timeoutMs);
+    },
+    observeMs: 0,
+    bootMs: 2_000,
+  }).dispatch;
+  await assert.rejects(otherPort.start({ assignmentId: "a-other", brief: brief() }), /the core is restarting/);
+  assert.equal(otherSendCalls, 1);
+});
