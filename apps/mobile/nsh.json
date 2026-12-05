@@ -1,8 +1,8 @@
 {
   "name": "DeepBot",
   "id": "app.deepbot.mobile",
-  "version": "1.3.12",
-  "build": 16,
+  "version": "1.3.13",
+  "build": 17,
   "appearance": "light",
   "capabilities": {
     "picker": true,
