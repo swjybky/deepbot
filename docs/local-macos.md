@@ -45,3 +45,5 @@ python3 scripts/release/package-local-macos.py dist/local-macos-nsh/DeepBot.app 
 ```
 
 重签只用于本地组装后的 App。Linux 的 `rcodesign` 使用空配置并排除 `Contents/MacOS/node`，macOS 使用 `codesign --sign -`。本地打包无需 Apple Developer ID、证书私钥、签名密码、GitHub token 或 Apple 公证凭据。
+
+产物归档并核验完成后，运行 `node scripts/release/prune-dist.mjs` 清理 `dist/local-macos-agent`、`dist/local-macos-nsh`、`dist/local-macos-dmg` 等临时目录和过期版本残留（会保留 `dist/macos-tools`）。

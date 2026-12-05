@@ -16,7 +16,7 @@ DeepBot 是个人 bot 应用。桌面端 `apps/desktop` 是 NSH 原生 TSX，跑
 - 依赖用 pnpm 装（`pnpm install`），Node ≥ 24，Rust 版本由 `rust-toolchain.toml` 固定，`nsh` 要在 `PATH` 里（通常是 `~/.local/bin`）。
 - 本机运行用 `./start.sh` 或 `pnpm dev`。这会用用户真实的 `~/.deepbot` 数据目录，所以只在用户要求时运行。自测一律用隔离实例，见「浏览器操作」。
 - 改协议或持久化格式时，写清旧数据怎么迁移、断线重连后应该怎样。
-- 打包和发布按 [docs/release.md](docs/release.md)，macOS 本地打包按 [docs/local-macos.md](docs/local-macos.md)。
+- 打包和发布按 [docs/release.md](docs/release.md)，macOS 本地打包按 [docs/local-macos.md](docs/local-macos.md)。本地打包核验完成后运行 `node scripts/release/prune-dist.mjs` 清理中间目录和旧版 `dist/` 残留。
 
 ## 验证
 
@@ -42,7 +42,7 @@ pnpm --silent verify test [套件]...              # 只跑离线套件（全部
 - 套件按文件拆成任务并行跑，测试多的文件再按测试拆开。拆开的任务要在输出里证明每个测试都跑到了，否则判失败。
 - `quick` 按路径选套件：`packages/agent` 跑 `agent-types agent`，改协议两端都跑，`apps/desktop` 跑 `desktop`，`apps/mobile` 跑 `mobile`，`tools/verify` 跑 `verify`，文档不跑。场景按 `tools/verify/plan.mjs` 的 `COVERAGE` 选，共享代码选全部场景。
 - `quick` 输出的 `uncovered` 是没有现成场景覆盖的改动。要用 `ui steps` 或新场景截图证明，再把路径登记进 `COVERAGE`。
-- 提交或发布前跑一次 `quick --all`。
+- 日常单模块小改动或快速档位提交前跑 `quick`；跨模块改动、彻底档位、大重构或发布前跑一次 `quick --all`。
 - 测试通过不等于功能可用。用户看得见的改动要有原生界面截图，见「浏览器操作」。
 
 ## 浏览器操作

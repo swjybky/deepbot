@@ -22,7 +22,7 @@ worktree 谨慎使用。只有当几个子智能体要同时改同一批文件�
 - 遇到能靠跑一下来判断的分歧 → 按 `playbooks/prototype.md` 做原型，不要问。
 - 写代码 → 先说出数据形状。跨函数边界 → 先定接口和数据形状再写实现。可并行的独立部分 → 并行派子智能体。需要比方案 → 2 到 3 个子智能体各出一版再比较。设计有争议 → 派设计者专门挑刺。
 - 写文字，包括你的回复 → 遵守「回复写法」。文档和提交信息同样适用。
-- 提交前 → 跑 `/simplify` 清理冗余，删掉不解释「为什么」的注释。
+- 提交前 → 做一次冗余与注释自检（Claude Code 跑 `/simplify`；Antigravity、Codex、Pi 审 `git diff`，清理冗余包装与不解释「为什么」的注释）。
 - 改了界面或接口 → 在真实界面或真实接口上验证。浏览器和验收工具用仓库 `AGENTS.md`「浏览器操作」里指定的，命令级检查见「验证」。
 - 交付样式或功能上看得见的变化 → 最终回复里附上实际截图，直接显示在对话中。截图用仓库 `AGENTS.md`「浏览器操作」里指定的浏览器拍，改前改后都要有。
 - 报出一个测量得到的数字 → 先按 **Explain the Number** 查清它。
@@ -122,4 +122,4 @@ worktree 谨慎使用。只有当几个子智能体要同时改同一批文件�
 
 按任务类型打开 `playbooks/<名称>.md`，名称用 kebab case。先把步骤抄进任务列表再执行。大型或跨模块的工作走 Multi-phase plan。没有匹配的 playbook 时，先派设计者拆解。
 
-Investigation、Bug fix、Feature、Refactoring、Prototype、Multi-phase plan、Session pickup、Pause safely、Authoring a skill。
+Investigation、Bug fix、Feature、Refactoring、Prototype、Multi-phase plan、Session pickup、Pause safely、Release packaging、Authoring a skill。
