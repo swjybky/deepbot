@@ -46,6 +46,18 @@ import { ctx, textOf } from "./conversation-values.ts";
 import { triggerRequester } from "../multihost/share-access.ts";
 import type { DeepBotApp } from "./app.ts";
 
+export function stripNonDirectiveQuotes(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`\n]+`/g, " ")
+    .replace(/^\s*>.*$/gm, " ")
+    .replace(/^(?:重新派单|派单|派活|执行|启动)[^\n]*?(?:受阻|失败|超时|报错)[^\n]*$/gm, " ")
+    .replace(/(?:你看|请问|是否)[^\n。！？!?]*?(?:还是|或者)[^\n。！？!?]*?[？?]/g, " ")
+    .replace(/[「『“"]([^」』”"\n]+)[」』”"]/g, (full, inner: string) =>
+      /(?:报错|失败|超时|受阻|错误|异常|派给|交给|改派|error|failed|timeout)/i.test(inner) ? " " : full,
+    );
+}
+
 export function namedAssignee(l: Ledger, texts: string[]): string | undefined {
   return mentionedAssignees(l, texts).named;
 }
@@ -70,6 +82,7 @@ export function mentionedAssignees(l: Ledger, texts: string[]): { named?: string
   const latest = texts
     .slice()
     .reverse()
+    .map(stripNonDirectiveQuotes)
     .map(text => remoteMention ? text.replace(remoteMention, (_, prefix: string, name: string) =>
       prefix + remote.find(c => c.name.toLowerCase() === name.toLowerCase())!.id) : text)
     .find((text) => names.some(([, pattern]) => pattern.test(text)));

@@ -4423,6 +4423,32 @@ test("Herdr dispatch keeps the Bot's chosen agent and model when the user names 
   const claude = await source("claude", "用 Claude Code 修一下测试");
   const inferred = await f.app.createWork("xiaocai", { title: "推断", goal: "推断", criteria: ["x"], sourceMessageIds: [claude] }, "inferred");
   assert.deepEqual(inferred.herdrLaunch, { assignee: "herdr", agent: "claude" });
+
+  // Quoted/pasted error reports and multi-option prompts do not hijack default Herdr routing.
+  const ledgerNow = await f.app.ledger();
+  const pastedIncident =
+    "重新派单给 Codex 再次受阻了：Herdr 在等待 Codex 启动就绪时超时，报错终端输出尚未稳定（任务内容未写入），事项当前已标记为失败。\n" +
+    "你看是让我再重试派一次给 Codex，还是改派给 T3 Code / Antigravity / 后台分身来继续优化？  产生这个问题，优化下";
+  assert.deepEqual(f.app.mentionedAssignees(ledgerNow, [pastedIncident]), { refused: [] });
+  assert.deepEqual(
+    f.app.mentionedAssignees(ledgerNow, ["报错「无法派给 T3 Code」，排查一下这个 bug"]),
+    { refused: [] },
+  );
+  assert.deepEqual(
+    f.app.mentionedAssignees(ledgerNow, ["> 改派给 T3 Code 失败\n```\n派给 T3 Code\n```\n排查一下"]),
+    { refused: [] },
+  );
+  assert.deepEqual(
+    f.app.mentionedAssignees(ledgerNow, ["报错「派给 T3 Code 失败」，这次你用 Herdr 帮我修"]),
+    { named: "herdr", refused: [] },
+  );
+  const pastedMsg = await source("pasted-error", pastedIncident);
+  const pastedWork = await f.app.createWork(
+    "xiaocai",
+    { title: "优化超时", goal: "优化超时", criteria: ["测试通过"], assignee: "herdr", herdrAgent: "codex", sourceMessageIds: [pastedMsg] },
+    "pasted-error",
+  );
+  assert.equal(await assigneeOf(pastedWork.id), "herdr");
  } finally {
   await f.cleanup();
   await rm(herdrDir, { recursive: true, force: true });
