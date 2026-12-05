@@ -362,6 +362,17 @@ function hcFailure(result: HerdrOutput) {
   const parsed = parseJson(result.stderr);
   return isRecord(parsed) && isRecord(parsed.error) ? parsed.error : undefined;
 }
+/** Whether herdr-core refused `hc send` without typing because startup output has not settled yet. */
+export function isHcUnsettledStartupError(result: HerdrOutput): boolean {
+  if (result.code === 0) return false;
+  const failure = hcFailure(result);
+  if (failure) {
+    if (failure.kind !== undefined && failure.kind !== "unavailable") return false;
+    return typeof failure.message === "string"
+      && /is still starting:\s*its output has not settled|output has not settled/i.test(failure.message);
+  }
+  return /is still starting:\s*its output has not settled/i.test(result.stderr);
+}
 export function hcError(result: HerdrOutput) {
   const failure = hcFailure(result);
   if (failure) {

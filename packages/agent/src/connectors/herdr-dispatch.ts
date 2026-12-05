@@ -3,7 +3,7 @@ import type { DispatchPort, HerdrPermissionInput, HerdrPermissionResponse } from
 import { briefText } from "./port.ts";
 import { DurableRecords, KeyedSerial } from "./support.ts";
 import type { HerdrConnector } from "./herdr.ts";
-import { ADDRESS, DEEPBOT_LABEL, hcError, parseJson, shellInForeground } from "./herdr.ts";
+import { ADDRESS, DEEPBOT_LABEL, hcError, isHcUnsettledStartupError, parseJson, shellInForeground } from "./herdr.ts";
 import { findAgentCommand, resolveLaunch, type HerdrConfig } from "./herdr-agents.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { errorMessage, isRecord } from "../wire-values.ts";
@@ -126,8 +126,12 @@ const OBSERVE_MS = 2_500;
 const SCREEN_MS = 90_000;
 const READY_LINES = 80;
 const MAX_REPORT = 6_000;
-/** How long a new agent may take to appear in its tab (Herdr types its command into a shell first). */
+/** How long a new agent may take to appear and become ready in its tab (Herdr types its command into a shell first). */
 const BOOT_MS = 60_000;
+/** Extra retry budget when herdr-core refuses `hc send` without typing because startup output has not settled yet. */
+const SETTLE_RETRY_MS = 30_000;
+/** Brief post-shell wait when an initial `hc wait` returned before the agent replaced the tab's shell. */
+const POST_SHELL_WAIT_MS = 5_000;
 
 /** `shell`: the terminal is back at this shell with no agent in front, so anything sent would run as commands. */
 type Observed = { state?: string; status?: string; agent?: string; kind?: string; message?: string; turn: number; exitCode?: number | null; where?: string; shell?: string };
@@ -182,10 +186,8 @@ export class HerdrDispatch implements DispatchPort {
       const terminal = record.terminal ?? await this.launch(config, record, launch.argv, `${input.brief.botName} · ${label}`.slice(0, 64), preferWindow);
       record = { ...this.records.get(input.assignmentId)!, terminal };
       this.records.put(record);
-      // Wait for the agent to boot before the first send; a send to a booting agent can be dropped.
-      const ready = await this.connector.runHc(config, ["wait", "--timeout", "60", "--json", "--", terminal], 75_000);
-      if (ready.code !== 0 && ready.code !== 124) throw new Error(hcError(ready));
-      await this.agentUp(config, terminal, launch.name, launch.unlisted);
+      // Wait for the agent to boot and leave any initial shell or working state before the first send.
+      await this.waitForReady(config, terminal, launch.name, launch.unlisted);
       await this.deliver(config, record, `start:${input.assignmentId}`, briefText(input.assignmentId, input.brief), launch.unlisted);
       record = this.records.get(input.assignmentId)!;
       const observed = await this.observe(config, terminal).catch(() => undefined);
@@ -218,33 +220,124 @@ export class HerdrDispatch implements DispatchPort {
     return terminal;
   }
 
-  /** Until the agent is in front of its tab. One that quit (an update, a crash) leaves a shell, which must not get the task. */
-  private async agentUp(config: HerdrConfig, terminal: string, name: string, requireAgent: boolean) {
+  private pollDelay(remainingMs: number): number {
+    return Math.max(1, Math.min(remainingMs, Math.min(1_000, Math.max(20, this.observeMs))));
+  }
+
+  private retryDelay(attempt: number, remainingMs: number): number {
+    const base = this.observeMs > 0 ? Math.min(1_000, Math.max(20, 400 * attempt)) : 20;
+    return Math.max(1, Math.min(remainingMs, base));
+  }
+
+  private async waitHc(config: HerdrConfig, terminal: string, budgetMs: number) {
+    if (budgetMs <= 0) return;
+    const seconds = Math.max(1, Math.ceil(budgetMs / 1_000));
+    const ready = await this.connector.runHc(
+      config,
+      ["wait", "--timeout", String(seconds), "--json", "--", terminal],
+      (seconds + 15) * 1_000,
+    );
+    if (ready.code !== 0 && ready.code !== 124) throw new Error(hcError(ready));
+  }
+
+  private async failWithScreen(config: HerdrConfig, terminal: string, message: string): Promise<never> {
+    const screen = await this.screen(config, terminal, 12);
+    throw new Error(`${message}${screen ? `\n\n${screen}` : ""}`);
+  }
+
+  private async waitWhileWorking(config: HerdrConfig, terminal: string, deadline: number, pauseMs: number) {
+    const beforeWait = Date.now();
+    await this.waitHc(config, terminal, deadline - beforeWait);
+    if (Date.now() - beforeWait < 50 && Date.now() < deadline) {
+      await delay(Math.max(1, Math.min(deadline - Date.now(), pauseMs)));
+    }
+  }
+
+  /** Wait until the agent is in front of its tab and no longer in a startup `working` state. */
+  private async waitForReady(config: HerdrConfig, terminal: string, name: string, requireAgent: boolean) {
     const deadline = Date.now() + this.bootMs;
+    await this.waitHc(config, terminal, this.bootMs);
+
+    let sawShell = false;
+    let waitedAfterShell = false;
     for (;;) {
       const observed = await this.observe(config, terminal);
-      const exited = observed.state && observed.state !== "live";
-      if (!exited && !observed.shell && (!requireAgent || observed.agent)) return;
-      if (exited || Date.now() >= deadline) {
-        const reason = exited
-          ? `在 ${terminal} 里启动后就退出了${observed.exitCode != null ? `（退出码 ${observed.exitCode}）` : ""}`
-          : `没有在 ${terminal} 里运行（${observed.shell ? `前台是 ${observed.shell}` : "Herdr 未识别到智能体"}）`;
-        const screen = await this.screen(config, terminal, 12);
-        throw new Error(`${name} ${reason}，任务没有发出。${screen ? `\n\n${screen}` : ""}`);
+      if (observed.state && observed.state !== "live") {
+        await this.failWithScreen(
+          config,
+          terminal,
+          `${name} 在 ${terminal} 里启动后就退出了${observed.exitCode != null ? `（退出码 ${observed.exitCode}）` : ""}，任务没有发出。`,
+        );
       }
-      await delay(Math.min(1_000, Math.max(20, this.observeMs)));
+      if (observed.shell) {
+        sawShell = true;
+        if (Date.now() >= deadline) {
+          await this.failWithScreen(config, terminal, `${name} 没有在 ${terminal} 里运行（前台是 ${observed.shell}），任务没有发出。`);
+        }
+        await delay(this.pollDelay(deadline - Date.now()));
+        continue;
+      }
+      if (requireAgent && !observed.agent) {
+        if (Date.now() >= deadline) {
+          await this.failWithScreen(config, terminal, `${name} 没有在 ${terminal} 里运行（Herdr 未识别到智能体），任务没有发出。`);
+        }
+        await delay(this.pollDelay(deadline - Date.now()));
+        continue;
+      }
+      // If initial `hc wait` returned while the tab was still at its shell and the agent has not reported yet,
+      // wait briefly after handoff so OSC 7501 agents (like Codex) can report ready before we send.
+      if (sawShell && !observed.status && !waitedAfterShell && Date.now() < deadline) {
+        waitedAfterShell = true;
+        await this.waitHc(config, terminal, Math.min(POST_SHELL_WAIT_MS, deadline - Date.now()));
+        continue;
+      }
+      if (observed.status === "working") {
+        if (Date.now() >= deadline) {
+          await this.failWithScreen(config, terminal, `${name} 在 ${terminal} 里启动超时（仍处于 working 状态），任务没有发出。`);
+        }
+        await this.waitWhileWorking(config, terminal, deadline, this.pollDelay(deadline - Date.now()));
+        continue;
+      }
+      return;
     }
   }
 
   /** Paste one input and remember the turn it went in at. Never into a shell: each line would run as a command. */
   private async deliver(config: HerdrConfig, record: HerdrRecord, inputId: string, text: string, requireAgent = false) {
     if (record.inputs.includes(inputId)) return;
-    const { shell, agent } = await this.observe(config, record.terminal!);
-    if (shell) throw new Error(`Herdr 里的智能体（${record.terminal}）已退出，终端回到了 ${shell}，内容没有发出，需要重新派工`);
-    if (requireAgent && !agent) throw new Error(`Herdr 未在 ${record.terminal} 识别到智能体，任务没有发出`);
-    const result = await this.connector.runHc(config, ["send", "--json", "--", record.terminal!, text], 90_000);
-    if (result.code === 9) throw new Error(`${record.terminal} 正在等你在 Herdr 里处理（权限或提问），处理后再发`);
-    if (result.code !== 0) throw new Error(hcError(result));
+    const terminal = record.terminal!;
+    const settleDeadline = Date.now() + Math.min(this.bootMs, SETTLE_RETRY_MS);
+    const unsettledTimeoutMessage = `Herdr 终端（${terminal}）启动超时：终端输出尚未稳定（任务内容未写入）。`;
+    let attempt = 0;
+    let result: { code: number; stdout: string; stderr: string };
+    for (;;) {
+      if (this.records.get(record.assignmentId)?.cancelled) throw new Error("Herdr 派工已取消");
+      const observed = await this.observe(config, terminal);
+      if (observed.state && observed.state !== "live") {
+        await this.failWithScreen(
+          config,
+          terminal,
+          `Herdr 里的智能体（${terminal}）已退出${observed.exitCode != null ? `（退出码 ${observed.exitCode}）` : ""}，内容没有发出，需要重新派工。`,
+        );
+      }
+      if (observed.shell) throw new Error(`Herdr 里的智能体（${terminal}）已退出，终端回到了 ${observed.shell}，内容没有发出，需要重新派工`);
+      if (requireAgent && !observed.agent) throw new Error(`Herdr 未在 ${terminal} 识别到智能体，任务没有发出`);
+      if (observed.status === "blocked") throw new Error(`${terminal} 正在等你在 Herdr 里处理（权限或提问），处理后再发`);
+      if (attempt > 0 && observed.status === "working") {
+        const remaining = settleDeadline - Date.now();
+        if (remaining <= 0) await this.failWithScreen(config, terminal, unsettledTimeoutMessage);
+        await this.waitWhileWorking(config, terminal, settleDeadline, this.retryDelay(attempt, remaining));
+        continue;
+      }
+      result = await this.connector.runHc(config, ["send", "--json", "--", terminal, text], 90_000);
+      if (result.code === 9) throw new Error(`${terminal} 正在等你在 Herdr 里处理（权限或提问），处理后再发`);
+      if (result.code === 0) break;
+      if (!isHcUnsettledStartupError(result)) throw new Error(hcError(result));
+      attempt += 1;
+      const remaining = settleDeadline - Date.now();
+      if (remaining <= 0) await this.failWithScreen(config, terminal, unsettledTimeoutMessage);
+      await delay(this.retryDelay(attempt, remaining));
+    }
     const sent = parseJson(result.stdout);
     const current = this.records.get(record.assignmentId)!;
     current.inputs.push(inputId);
