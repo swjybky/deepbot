@@ -1,0 +1,127 @@
+{
+  "feature": "chat",
+  "order": 14,
+  "description": "工作区内文本/JSON 文件、压缩包与文件夹 file:// 超链接在聊天气泡中正常预览（显示格式标签与下载按钮）且右键菜单包含「下载到本地」",
+  "steps": [
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_start {\"reply\":\"准备文件 {{token}}\",\"title\":\"准备文件{{token}}\",\"goal\":\"VERIFY_TOOL bash {\\\"command\\\":\\\"mkdir -p bundle-{{token}} && echo '{\\\\\\\"ok\\\\\\\":true,\\\\\\\"token\\\\\\\":\\\\\\\"{{token}}\\\\\\\"}' > config-{{token}}.json && echo 'hello {{token}}' > note-{{token}}.txt && echo 'inside {{token}}' > bundle-{{token}}/item.txt && echo UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA== | base64 -d > pkg-{{token}}.zip\\\"}\",\"criteria\":[\"文件就绪\"],\"assignee\":\"self\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:准备文件 {{token}}"
+    },
+    {
+      "waitText": "VERIFY_REPLY VERIFY_DONE bash"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_review {\"workId\":\"$WORK_ID(准备文件{{token}})\",\"accepted\":true,\"checks\":[\"文件就绪\"],\"reply\":\"已就绪 {{token}}\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:已就绪 {{token}}"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL say {\"text\":\"文件下载 {{token}}：\\n\\n- JSON 文件：[配置JSON-{{token}}](file://{{data}}/bots/xiaocai/workspace/config-{{token}}.json)\\n- 文本文件：[说明TXT-{{token}}](file://{{data}}/bots/xiaocai/workspace/note-{{token}}.txt)\\n- 压缩包：[压缩包-{{token}}](file://{{data}}/bots/xiaocai/workspace/pkg-{{token}}.zip)\\n- 文件夹：[交付目录-{{token}}](file://{{data}}/bots/xiaocai/workspace/bundle-{{token}})\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "waitText": "VERIFY_DONE say"
+    },
+    {
+      "wait": "text:配置JSON-{{token}}"
+    },
+    {
+      "screenshot": "links-rendered"
+    },
+    {
+      "press": "text:配置JSON-{{token}}"
+    },
+    {
+      "wait": "id:library-preview-text"
+    },
+    {
+      "wait": "id:library-preview-text >> text:JSON"
+    },
+    {
+      "waitText": "\"token\":\"{{token}}\""
+    },
+    {
+      "wait": "id:preview-download"
+    },
+    {
+      "screenshot": "preview-json"
+    },
+    {
+      "press": "id:library-preview >> label:关闭"
+    },
+    {
+      "gone": "id:library-preview"
+    },
+    {
+      "press": "text:说明TXT-{{token}}"
+    },
+    {
+      "wait": "id:library-preview-text"
+    },
+    {
+      "wait": "id:library-preview-text >> text:纯文本"
+    },
+    {
+      "waitText": "hello {{token}}"
+    },
+    {
+      "wait": "id:preview-download"
+    },
+    {
+      "screenshot": "preview-text"
+    },
+    {
+      "press": "id:library-preview >> label:关闭"
+    },
+    {
+      "gone": "id:library-preview"
+    },
+    {
+      "rightClick": "text:压缩包-{{token}}"
+    },
+    {
+      "raw": "const zipMenu = app.menu()?.map(i => i.label) ?? []; for (const need of [\"打开链接\", \"复制链接地址\", \"在文件管理器中显示\", \"下载到本地\"]) if (!zipMenu.includes(need)) throw new Error(\"压缩包右键菜单缺少 \" + need + \": \" + JSON.stringify(zipMenu));"
+    },
+    {
+      "screenshot": "menu-zip"
+    },
+    {
+      "raw": "await app.closeMenu();"
+    },
+    {
+      "rightClick": "text:交付目录-{{token}}"
+    },
+    {
+      "raw": "const folderMenu = app.menu()?.map(i => i.label) ?? []; for (const need of [\"打开链接\", \"复制链接地址\", \"在文件管理器中显示\", \"下载到本地\"]) if (!folderMenu.includes(need)) throw new Error(\"目录右键菜单缺少 \" + need + \": \" + JSON.stringify(folderMenu));"
+    },
+    {
+      "screenshot": "menu-folder"
+    },
+    {
+      "raw": "await app.closeMenu();"
+    }
+  ]
+}

@@ -32,8 +32,11 @@ export function markdownLinks(open: (url: string, action?: MessageLinkAction) =>
         { label: "打开链接", onSelect: () => open(url) },
         { label: "复制链接地址", onSelect: () => void copyAddress(url) },
       ];
-      const revealLabel = platform.select({ linux: "在文件管理器中显示", macos: "在访达中显示" });
-      if (revealLabel && isMessageFileLink(url)) items.push({ label: revealLabel, onSelect: () => open(url, "reveal") });
+      if (isMessageFileLink(url)) {
+        const revealLabel = platform.select({ linux: "在文件管理器中显示", macos: "在访达中显示" });
+        if (revealLabel) items.push({ label: revealLabel, onSelect: () => open(url, "reveal") });
+        items.push({ label: "下载到本地", onSelect: () => open(url, "download") });
+      }
       void Menu.popup(items, pagePosition);
     }
   }

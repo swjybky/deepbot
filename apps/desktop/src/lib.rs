@@ -34,6 +34,14 @@ impl FolderPicker {
     pub async fn pick(title: Option<String>) -> Result<Option<String>, String> {
         folder_picker::pick(title).await
     }
+
+    /// Select a local destination path for saving a file and return its UTF-8 path, or `None` when cancelled.
+    pub async fn save_file(
+        title: Option<String>,
+        default_name: Option<String>,
+    ) -> Result<Option<String>, String> {
+        folder_picker::save_file(title, default_name).await
+    }
 }
 
 /// Native file selection and paste for ordinary chat attachments.

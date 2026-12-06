@@ -1,6 +1,5 @@
 import { platform } from "nsh";
-import type { PreviewRef, PreviewUpdate } from "../../../../packages/agent/src/protocol";
-import type { AgentMessage, Command, FilePreview, PanelQuery, PanelResult, HostMessage, Message, ReadonlyDeep } from "../../../../packages/agent/src/protocol";
+import type { AgentMessage, Command, FileInspectResult, FilePreview, HostMessage, Message, PanelQuery, PanelResult, PreviewRef, PreviewUpdate, ReadonlyDeep } from "../../../../packages/agent/src/protocol";
 import { isAgentMessage } from "../../../../packages/agent/src/wire";
 import { errorMessage, isRecord } from "../../../../packages/agent/src/wire-values";
 
@@ -58,10 +57,19 @@ const pending = new Map<string, { line: string; threadId?: string; attentionId?:
 type ShareResponse = Extract<AgentMessage, { type: `share.${string}` }>;
 type ShareCommand = Extract<Command, { type: `share.${string}` }>;
 type AgentError = Extract<AgentMessage, { type: "error" }>;
-type PendingResponse = ShareResponse | Extract<AgentMessage, { type: "ack" | "error" | "message.image.loaded" | "message.history.loaded" | "panel.result" }>;
-type PendingCommand = ShareCommand | Extract<Command, { type: "artifact.open" | "message.image" | "message.open-file" | "message.reveal-file" | "message.history" | "panel.query" | "work.open-herdr" }>;
+type PendingResponse = ShareResponse | Extract<AgentMessage, { type: "ack" | "error" | "message.image.loaded" | "message.history.loaded" | "panel.result" | "file.inspected" }>;
+type PendingCommand = ShareCommand | Extract<Command, { type: "artifact.open" | "message.image" | "message.open-file" | "message.reveal-file" | "message.history" | "panel.query" | "work.open-herdr" | "file.inspect" }>;
+export type DownloadedFile = Pick<Extract<AgentMessage, { type: "file.downloaded" }>, "path" | "name" | "bytes" | "entryType">;
 const pendingRequests = new Map<string, { receive: (event: PendingResponse) => void; fail: (reason: string) => void }>();
 const previewReaders = new Map<string, PreviewUpdate>();
+const activeDownloads = new Map<string, {
+  onProgress?: (received: number, total: number) => void;
+  resolve: (res: DownloadedFile) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+  resetTimer: () => void;
+}>();
+const cancelledDownloads = new Set<string>();
 export function viewFile(ref: PreviewRef, update: PreviewUpdate, options?: { delivery?: "file" | "data" }) {
   const id = requestId();
   const delivery = options?.delivery ?? (preferFileImages ? "file" : "data");
@@ -123,6 +131,11 @@ function disconnect(reason: string) {
   initialSyncInFlight = false;
   for (const request of pendingRequests.values()) request.fail(reason);
   for (const update of previewReaders.values()) update({ status: "error", message: reason });
+  for (const [id, entry] of [...activeDownloads.entries()]) {
+    clearTimeout(entry.timer);
+    activeDownloads.delete(id);
+    entry.reject(new Error(reason));
+  }
   connection(false, reason);
 }
 
@@ -191,6 +204,37 @@ export async function startAgent() {
           else update?.({ status: "error", message: event.message, ...(event.type === "error" && event.code ? { code: event.code } : {}) });
           continue;
         }
+        if (
+          event.type === "file.download.progress" ||
+          event.type === "file.downloaded" ||
+          (event.type === "error" && event.requestId && (activeDownloads.has(event.requestId) || cancelledDownloads.has(event.requestId)))
+        ) {
+          const id = event.requestId;
+          const entry = id ? activeDownloads.get(id) : undefined;
+          if (entry && id) {
+            sequence = Math.max(sequence, event.seq);
+            if (event.type === "file.download.progress") {
+              entry.resetTimer();
+              entry.onProgress?.(event.received, event.total);
+            } else {
+              clearTimeout(entry.timer);
+              activeDownloads.delete(id);
+              if (event.type === "file.downloaded") {
+                entry.resolve({
+                  path: event.path,
+                  name: event.name,
+                  bytes: event.bytes,
+                  entryType: event.entryType,
+                });
+              } else {
+                entry.reject(new Error(event.message));
+              }
+            }
+          } else if (id && cancelledDownloads.has(id) && (event.type === "file.downloaded" || event.type === "error")) {
+            cancelledDownloads.delete(id);
+          }
+          continue;
+        }
         if (event.type === "ready") {
           connection(true, "");
           synchronize(!initialSyncInFlight);
@@ -202,6 +246,7 @@ export async function startAgent() {
         if (
           event.type === "message.image.loaded" ||
           event.type === "message.history.loaded" || event.type === "panel.result" ||
+          event.type === "file.inspected" ||
           event.type === "share.created" || event.type === "share.inspected" || event.type === "share.redeemed" ||
           event.type === "share.revoked" || event.type === "share.listed" ||
           event.type === "ack" ||
@@ -251,8 +296,10 @@ function requestCommand(command: PendingCommand, shareResponse?: ShareResponse["
       ? "未收到共享操作结果，请重试"
       : command.type === "work.open-herdr"
         ? "打开 Herdr 超时，请重试"
-        : "后台没有返回文件结果，请重试";
-    const timeoutMs = command.type === "work.open-herdr" ? 20000 : 15000;
+        : command.type === "file.inspect"
+          ? "获取文件信息超时，请重试"
+          : "后台没有返回文件结果，请重试";
+    const timeoutMs = command.type === "work.open-herdr" || command.type === "file.inspect" ? 20000 : 15000;
     const timer = setTimeout(() => fail(timeoutMessage), timeoutMs);
     const finish = () => { clearTimeout(timer); pendingRequests.delete(id); };
     const fail = (reason: string) => { finish(); reject(new Error(reason)); };
@@ -267,7 +314,7 @@ function requestCommand(command: PendingCommand, shareResponse?: ShareResponse["
         if (shareResponse && event.type !== shareResponse) return;
         if (
           event.type === "ack" &&
-          (command.type === "message.image" || command.type === "message.history" || command.type === "panel.query")
+          (command.type === "message.image" || command.type === "message.history" || command.type === "panel.query" || command.type === "file.inspect")
         ) {
           return;
         }
@@ -335,4 +382,81 @@ export async function readPeerPanel(botId: string, query: PanelQuery): Promise<P
   const event = await requestCommand({ type: "panel.query", botId, query });
   if (event.type !== "panel.result") throw new Error("电脑没有返回页面内容");
   return event.panel;
+}
+
+export async function inspectFile(ref: PreviewRef): Promise<FileInspectResult> {
+  const event = await requestCommand({ type: "file.inspect", ref });
+  if (event.type !== "file.inspected") throw new Error("后台没有返回文件信息");
+  return event.info;
+}
+
+const DOWNLOAD_TIMEOUT_MS = 305_000;
+
+export function downloadFile(
+  ref: PreviewRef,
+  destinationPath: string,
+  onProgress?: (received: number, total: number) => void,
+): { promise: Promise<DownloadedFile>; cancel: () => void } {
+  const id = requestId();
+  let settled = false;
+  let cancelFn = () => {};
+
+  const promise = new Promise<DownloadedFile>((resolve, reject) => {
+    const startTimer = () => setTimeout(() => {
+      const entry = activeDownloads.get(id);
+      if (!entry) return;
+      activeDownloads.delete(id);
+      settled = true;
+      cancelledDownloads.add(id);
+      setTimeout(() => cancelledDownloads.delete(id), 30_000);
+      try { transport.send(JSON.stringify({ type: "file.download.cancel", requestId: requestId(), downloadId: id })); } catch { /* disconnected */ }
+      reject(new Error("文件下载超时，请重试"));
+    }, DOWNLOAD_TIMEOUT_MS);
+
+    const entry = {
+      ...(onProgress ? { onProgress } : {}),
+      resolve: (res: DownloadedFile) => {
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      },
+      reject: (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      },
+      timer: startTimer(),
+      resetTimer: () => {
+        clearTimeout(entry.timer);
+        entry.timer = startTimer();
+      },
+    };
+    activeDownloads.set(id, entry);
+
+    cancelFn = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(entry.timer);
+      activeDownloads.delete(id);
+      cancelledDownloads.add(id);
+      setTimeout(() => cancelledDownloads.delete(id), 30_000);
+      try {
+        transport.send(JSON.stringify({ type: "file.download.cancel", requestId: requestId(), downloadId: id }));
+      } catch {
+        /* disconnected */
+      }
+      reject(new Error("下载已取消"));
+    };
+
+    try {
+      transport.send(JSON.stringify({ type: "file.download", requestId: id, ref, destinationPath }));
+    } catch (error) {
+      clearTimeout(entry.timer);
+      activeDownloads.delete(id);
+      settled = true;
+      reject(new Error(errorMessage(error)));
+    }
+  });
+
+  return { promise, cancel: cancelFn };
 }

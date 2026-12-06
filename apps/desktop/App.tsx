@@ -21,6 +21,9 @@ if (isAvailable) {
 setPreferFileImages(platform.os !== "web");
 setAgentTransport(Agent);
 setChatFileSource(ChatFiles);
-setFolderPickerSource({ pick: (title) => FolderPicker.pick(title ?? null) });
+setFolderPickerSource({
+  pick: (title) => FolderPicker.pick(title ?? null),
+  saveFile: (title, defaultName) => FolderPicker.saveFile(title ?? null, defaultName ?? null),
+});
 setT3DesktopOpener(platform.os === "linux" ? DesktopLinks.openT3Thread : async url => (await openUrl(url)).opened);
 mount(AppShell);

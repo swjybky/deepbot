@@ -345,7 +345,7 @@ for (const [platform, label] of [["linux", "在文件管理器中显示"], ["mac
     const link = (name: string) => `id:message-markdown-link-menu >> text:${name}`;
     for (const name of ["本地目录", "带行号文件", "file:///tmp/auto-dir", "报告", "目录"]) {
       await app.rightClick(link(name));
-      expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址", label]);
+      expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址", label, "下载到本地"]);
       await app.chooseMenuItem(label);
     }
     const commands = JSON.parse(app.storage().commands ?? "[]") as { type: string; messageId?: string; path?: string }[];
@@ -507,4 +507,317 @@ test("renders chat inline Markdown images via preview.resolve, keeps them stable
   await app.waitFor("id:library-preview-image");
   await app.press("id:library-preview >> label:关闭");
   await app.waitFor("id:library-preview", { state: "gone" });
+});
+
+test("right-click download supports local and remote file/folder links on desktop platforms including Mac-to-Linux", async () => {
+  const localZip = "/tmp/deepbot-project/archive.zip";
+  const localDir = "/tmp/deepbot-project/dist";
+  const remoteFile = "/srv/builds/release-notes.zip";
+  const remoteDir = "/srv/builds/dist";
+  const [localZipKey, localDirKey, remoteFileKey, remoteDirKey] = await Promise.all([
+    previewLinkKey(localZip),
+    previewLinkKey(localDir),
+    previewLinkKey(remoteFile),
+    previewLinkKey(remoteDir),
+  ]);
+
+  const app = await open("../FixtureApp.tsx", {
+    ...desktop,
+    platform: "macos",
+    host: {
+      params: {
+        multiMachine: true,
+        pickedSaveFile: { auto: true },
+        fileInspects: {
+          [localZipKey]: {
+            name: "archive.zip",
+            downloadName: "archive.zip",
+            entryType: "file",
+            mime: "application/zip",
+            bytes: 2048,
+            downloadable: true,
+          },
+          [localDirKey]: {
+            name: "dist",
+            downloadName: "dist.zip",
+            entryType: "directory",
+            mime: "application/zip",
+            bytes: 4096,
+            fileCount: 3,
+            downloadable: true,
+          },
+          [remoteFileKey]: {
+            name: "release-notes.zip",
+            downloadName: "release-notes.zip",
+            entryType: "file",
+            mime: "application/zip",
+            bytes: 1024,
+            downloadable: true,
+          },
+          [remoteDirKey]: {
+            name: "dist",
+            downloadName: "dist.zip",
+            entryType: "directory",
+            mime: "application/zip",
+            bytes: 8192,
+            fileCount: 5,
+            downloadable: true,
+          },
+        },
+        fileDownloads: {
+          default: { progress: true },
+        },
+      },
+    },
+  });
+  await app.waitFor("id:message-m1");
+
+  // Local Bot: file + folder download via context menu.
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:xiaocai",
+    typing: false,
+    messages: [{
+      id: "dl-local",
+      threadId: "dm:xiaocai",
+      author: { kind: "bot", id: "xiaocai" },
+      kind: "text",
+      text: `本地产物：[归档包](file://${localZip}) 与 [构建目录](file://${localDir})`,
+      createdAt: 100,
+      requestId: "req-dl-local",
+    }],
+  });
+  await app.waitFor("id:message-markdown-dl-local >> text:归档包");
+  await app.rightClick("id:message-markdown-dl-local >> text:归档包");
+  expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址", "在访达中显示", "下载到本地"]);
+  await app.chooseMenuItem("下载到本地");
+  await app.waitFor("id:feedback-success >> text:/已保存到 \\/tmp\\/saved\\/archive\\.zip/");
+
+  await app.rightClick("id:message-markdown-dl-local >> text:构建目录");
+  await app.chooseMenuItem("下载到本地");
+  await app.waitFor("id:feedback-success >> text:/已保存到 \\/tmp\\/saved\\/dist\\.zip/");
+
+  // Remote Linux Bot viewed from macOS: file + folder download via context menu.
+  await app.press("id:sidebar-column >> text:远端助手 B");
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:remote-b",
+    typing: false,
+    messages: [{
+      id: "dl-remote",
+      threadId: "dm:remote-b",
+      author: { kind: "bot", id: "remote-b" },
+      kind: "text",
+      text: `远端 Linux 交付：[发布包](file://${remoteFile}) 与 [远端目录](file://${remoteDir})`,
+      createdAt: 101,
+      requestId: "req-dl-remote",
+    }],
+  });
+  await app.waitFor("id:message-markdown-dl-remote >> text:发布包");
+  await app.rightClick("id:message-markdown-dl-remote >> text:发布包");
+  expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址", "在访达中显示", "下载到本地"]);
+  await app.chooseMenuItem("下载到本地");
+  await app.waitFor("id:feedback-success >> text:/已保存到 \\/tmp\\/saved\\/release-notes\\.zip/");
+
+  await app.rightClick("id:message-markdown-dl-remote >> text:远端目录");
+  await app.chooseMenuItem("下载到本地");
+  await app.waitFor("id:feedback-success >> text:/已保存到 \\/tmp\\/saved\\/dist\\.zip/");
+
+  const saveCalls = JSON.parse(app.storage().saveFileCalls ?? "[]") as { title?: string; defaultName?: string }[];
+  expect(saveCalls).toEqual([
+    { title: "下载到本地", defaultName: "archive.zip" },
+    { title: "保存文件夹压缩包", defaultName: "dist.zip" },
+    { title: "下载到本地", defaultName: "release-notes.zip" },
+    { title: "保存文件夹压缩包", defaultName: "dist.zip" },
+  ]);
+
+  const commands = JSON.parse(app.storage().commands ?? "[]") as {
+    type: string;
+    ref?: PreviewRef;
+    destinationPath?: string;
+  }[];
+  expect(commands.filter(c => c.type === "file.inspect").map(c => ({
+    botId: c.ref?.botId,
+    ownerHostId: c.ref?.ownerHostId,
+    ownerEpoch: c.ref?.ownerEpoch,
+    source: c.ref?.source,
+  }))).toEqual([
+    { botId: "xiaocai", ownerHostId: "host-local", ownerEpoch: 0, source: { kind: "messageLink", messageId: "dl-local", linkKey: localZipKey } },
+    { botId: "xiaocai", ownerHostId: "host-local", ownerEpoch: 0, source: { kind: "messageLink", messageId: "dl-local", linkKey: localDirKey } },
+    { botId: "remote-b", ownerHostId: "host-b", ownerEpoch: 2, source: { kind: "messageLink", messageId: "dl-remote", linkKey: remoteFileKey } },
+    { botId: "remote-b", ownerHostId: "host-b", ownerEpoch: 2, source: { kind: "messageLink", messageId: "dl-remote", linkKey: remoteDirKey } },
+  ]);
+  expect(commands.filter(c => c.type === "file.download").map(c => ({
+    botId: c.ref?.botId,
+    ownerHostId: c.ref?.ownerHostId,
+    destinationPath: c.destinationPath,
+  }))).toEqual([
+    { botId: "xiaocai", ownerHostId: "host-local", destinationPath: "/tmp/saved/archive.zip" },
+    { botId: "xiaocai", ownerHostId: "host-local", destinationPath: "/tmp/saved/dist.zip" },
+    { botId: "remote-b", ownerHostId: "host-b", destinationPath: "/tmp/saved/release-notes.zip" },
+    { botId: "remote-b", ownerHostId: "host-b", destinationPath: "/tmp/saved/dist.zip" },
+  ]);
+});
+
+test("cancelling save dialog skips file.download and blocked or denied inspects do not open save dialog", async () => {
+  const cancelPath = "/tmp/deepbot-project/cancel-me.zip";
+  const blockedDir = "/tmp/deepbot-project/huge-dir";
+  const deniedFile = "/etc/passwd";
+  const [cancelKey, blockedKey, deniedKey] = await Promise.all([
+    previewLinkKey(cancelPath),
+    previewLinkKey(blockedDir),
+    previewLinkKey(deniedFile),
+  ]);
+
+  const app = await open("../FixtureApp.tsx", {
+    ...desktop,
+    platform: "windows",
+    host: {
+      params: {
+        pickedSaveFile: null,
+        fileInspects: {
+          [cancelKey]: {
+            name: "cancel-me.zip",
+            downloadName: "cancel-me.zip",
+            entryType: "file",
+            mime: "application/zip",
+            bytes: 512,
+            downloadable: true,
+          },
+          [blockedKey]: {
+            name: "huge-dir",
+            downloadName: "huge-dir.zip",
+            entryType: "directory",
+            mime: "application/zip",
+            bytes: 200_000_000,
+            fileCount: 2500,
+            downloadable: false,
+            downloadBlockedReason: "目录文件数超过 2000 个上限，暂不支持打包下载",
+          },
+          [deniedKey]: {
+            error: "路径不在允许的目录内",
+          },
+        },
+      },
+    },
+  });
+  await app.waitFor("id:message-m1");
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:xiaocai",
+    typing: false,
+    messages: [{
+      id: "dl-guards",
+      threadId: "dm:xiaocai",
+      author: { kind: "bot", id: "xiaocai" },
+      kind: "text",
+      text: `[可取消](file://${cancelPath}) · [超限目录](file://${blockedDir}) · [越权路径](file://${deniedFile})`,
+      createdAt: 100,
+      requestId: "req-dl-guards",
+    }],
+  });
+
+  // Windows omits revealLabel while still offering 下载到本地.
+  await app.waitFor("id:message-markdown-dl-guards >> text:可取消");
+  await app.rightClick("id:message-markdown-dl-guards >> text:可取消");
+  expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址", "下载到本地"]);
+  await app.chooseMenuItem("下载到本地");
+  await app.waitUntil(() => (JSON.parse(app.storage().saveFileCalls ?? "[]") as unknown[]).length === 1);
+  expect(app.shows("id:feedback-error")).toBe(false);
+
+  // Blocked inspect does not open save dialog and displays blocked reason.
+  await app.rightClick("id:message-markdown-dl-guards >> text:超限目录");
+  await app.chooseMenuItem("下载到本地");
+  await app.waitFor("id:feedback-error >> text:/目录文件数超过 2000 个上限/");
+
+  // Allowlist rejection error does not open save dialog and displays error.
+  await app.rightClick("id:message-markdown-dl-guards >> text:越权路径");
+  await app.chooseMenuItem("下载到本地");
+  await app.waitFor("id:feedback-error >> text:/路径不在允许的目录内/");
+
+  const saveCalls = JSON.parse(app.storage().saveFileCalls ?? "[]") as unknown[];
+  expect(saveCalls).toHaveLength(1);
+  const commands = JSON.parse(app.storage().commands ?? "[]") as { type: string }[];
+  expect(commands.filter(c => c.type === "file.inspect")).toHaveLength(3);
+  expect(commands.some(c => c.type === "file.download")).toBe(false);
+});
+
+test("remote unpreviewable file or folder shows download button in FileViewer error view and downloads on press", async () => {
+  const remoteApk = "/srv/releases/app-release.apk";
+  const remoteFolder = "/srv/releases/bundle";
+  const [apkKey, folderKey] = await Promise.all([previewLinkKey(remoteApk), previewLinkKey(remoteFolder)]);
+
+  const app = await open("../FixtureApp.tsx", {
+    ...desktop,
+    platform: "macos",
+    host: {
+      params: {
+        multiMachine: true,
+        pickedSaveFile: "/tmp/saved/app-release.apk",
+        previewFiles: {
+          [apkKey]: { error: "不支持此文件格式" },
+          [folderKey]: { error: "只能读取普通文件" },
+        },
+        fileInspects: {
+          [apkKey]: {
+            name: "app-release.apk",
+            downloadName: "app-release.apk",
+            entryType: "file",
+            mime: "application/vnd.android.package-archive",
+            bytes: 4096,
+            downloadable: true,
+          },
+          [folderKey]: {
+            name: "bundle",
+            downloadName: "bundle.zip",
+            entryType: "directory",
+            mime: "application/zip",
+            bytes: 8192,
+            fileCount: 4,
+            downloadable: true,
+          },
+        },
+      },
+    },
+  });
+  await app.waitFor("id:sidebar-column >> text:远端助手 B");
+  await app.press("id:sidebar-column >> text:远端助手 B");
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:remote-b",
+    typing: false,
+    messages: [{
+      id: "remote-err-links",
+      threadId: "dm:remote-b",
+      author: { kind: "bot", id: "remote-b" },
+      kind: "text",
+      text: `安装包 [app-release.apk](file://${remoteApk}) 与目录 [bundle](file://${remoteFolder})`,
+      createdAt: 102,
+      requestId: "req-remote-err",
+    }],
+  });
+
+  await app.waitFor("id:message-markdown-remote-err-links >> text:app-release.apk");
+  await app.press("id:message-markdown-remote-err-links >> text:app-release.apk");
+  await app.waitFor("id:preview-error >> text:不支持此文件格式");
+  await app.waitFor("id:preview-error >> id:preview-download");
+  await app.press("id:preview-error >> id:preview-download");
+  await app.waitFor("id:feedback-success >> text:/已保存到 \\/tmp\\/saved\\/app-release\\.apk/");
+  await app.press("id:library-preview >> label:关闭");
+  await app.waitFor("id:library-preview", { state: "gone" });
+
+  await app.host.send("set-picked-save-file", "/tmp/saved/bundle.zip");
+  await app.press("id:message-markdown-remote-err-links >> text:bundle");
+  await app.waitFor("id:preview-error >> text:只能读取普通文件");
+  await app.waitFor("id:preview-error >> id:preview-download");
+  await app.press("id:preview-error >> id:preview-download");
+  await app.waitFor("id:feedback-success >> text:/已保存到 \\/tmp\\/saved\\/bundle\\.zip/");
+  await app.press("id:library-preview >> label:关闭");
+  await app.waitFor("id:library-preview", { state: "gone" });
+
+  const commands = JSON.parse(app.storage().commands ?? "[]") as { type: string; destinationPath?: string }[];
+  expect(commands.filter(c => c.type === "file.download").map(c => c.destinationPath)).toEqual([
+    "/tmp/saved/app-release.apk",
+    "/tmp/saved/bundle.zip",
+  ]);
 });

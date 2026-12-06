@@ -1,7 +1,7 @@
 import { Scroll, signal, Text, View, windowSize } from "nsh";
 import { Button, Modal, ModalFooter, ModalHeader, TextField } from "../../components";
 import { FileViewer, type FileViewerNavigation } from "../../components/FileViewer";
-import { fileRef, markdownImageSourceForParent, viewDirectFile } from "../../state/file-preview";
+import { downloadPreviewRef, fileRef, markdownImageSourceForParent, viewDirectFile } from "../../state/file-preview";
 import { command, openExternal, viewFile, type Artifact, type Memory } from "../../state/runtime";
 import { closeModal, libraryPreview, modal, modalSourceRect, stepLibraryPreviewGallery } from "../../state/ui";
 
@@ -42,8 +42,20 @@ export function LibraryPreviewDialog() {
           onNext: () => stepLibraryPreviewGallery(1),
         };
       };
+      const canDownload = () => {
+        const kind = item().ref.source.kind;
+        return kind === "messageLink" || kind === "artifact";
+      };
       return <View class="min-h-0 flex-1 px-6 py-5" testID="library-preview-content">
-        <FileViewer fill identity={JSON.stringify(item().ref)} start={update => viewDirectFile(item().ref, update, item().systemPath)} markdownImageSource={markdownImageSourceForParent(item().ref)} navigation={navigation()} /></View>;
+        <FileViewer
+          fill
+          identity={JSON.stringify(item().ref)}
+          start={update => viewDirectFile(item().ref, update, item().systemPath)}
+          markdownImageSource={markdownImageSourceForParent(item().ref)}
+          navigation={navigation()}
+          onDownload={canDownload() ? () => { void downloadPreviewRef(item().ref); } : undefined}
+        />
+      </View>;
     }}</If>
     <If when={memory()}>{(item) => <MemoryPreview memory={item()} />}</If>
   </Modal>;
@@ -58,18 +70,19 @@ export function ArtifactPreview(props: { artifact: Artifact }) {
     {props.artifact.path ? <Text class="text-caption text-muted-foreground">{props.artifact.path}</Text> : null}
     {props.artifact.hash ? <Text class="text-caption text-muted-foreground">SHA-256 {props.artifact.hash}</Text> : null}
   </View> : null);
+  const onDownload = () => (props.artifact.path ? () => { void downloadPreviewRef(artifactRef()); } : undefined);
   return <>
     <If when={standaloneViewer()} else={<Scroll class="min-h-0 flex-1" contentClass="gap-4 px-6 py-5" testID="library-preview-content">
       {hasSummary() ? <PreviewText text={props.artifact.text!} testID="library-preview-summary" /> : null}
       {hasViewer() ? <FileViewer identity={props.artifact.id}
-        start={update => viewFile(artifactRef(), update)} markdownImageSource={markdownImageSourceForParent(artifactRef())} /> : null}
+        start={update => viewFile(artifactRef(), update)} markdownImageSource={markdownImageSourceForParent(artifactRef())} onDownload={onDownload()} /> : null}
       {props.artifact.url ? <PreviewText text={props.artifact.url} testID="library-preview-url" /> : null}
       {metaFooter()}
       {!props.artifact.path && props.artifact.text === undefined && !props.artifact.url ? <Text class="text-body text-muted-foreground">暂无内容</Text> : null}
     </Scroll>}>
       <View class="min-h-0 flex-1 gap-3 px-6 py-5" testID="library-preview-content">
         <FileViewer fill identity={props.artifact.id}
-          start={update => viewFile(artifactRef(), update)} markdownImageSource={markdownImageSourceForParent(artifactRef())} />
+          start={update => viewFile(artifactRef(), update)} markdownImageSource={markdownImageSourceForParent(artifactRef())} onDownload={onDownload()} />
         {metaFooter()}
       </View>
     </If>

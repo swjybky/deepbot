@@ -366,7 +366,117 @@ test("single-image conversation disables both previous and next navigation butto
  await app.keyboard.press("left");
  await app.keyboard.press("right");
  expect(app.shows("id:preview-image-controls >> text:1 / 1")).toBe(true);
+ expect(app.shows("id:preview-download")).toBe(false);
 
  await app.press("id:library-preview >> label:关闭");
  await app.waitFor("id:library-preview", { state: "gone" });
+});
+
+test("FileViewer displays format labels for JSON, code, plain text, and truncated previews and downloads via preview-download", async () => {
+ const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+A8AAwUBAO+ip1sAAAAASUVORK5CYII=";
+ const app = await open("../FixtureApp.tsx", {
+  width: 1280,
+  height: 800,
+  platform: "linux",
+  host: {
+   params: {
+    panelActions: true,
+    infoTab: "library",
+    pickedSaveFile: { auto: true },
+    artifacts: [
+     { id: "art-json", workId: "w1", name: "package.json", path: "/tmp/deepbot-project/package.json", createdAt: 1 },
+     { id: "art-code", workId: "w1", name: "App.tsx", path: "/tmp/deepbot-project/App.tsx", createdAt: 2 },
+     { id: "art-txt", workId: "w1", name: "notes.txt", path: "/tmp/deepbot-project/notes.txt", createdAt: 3 },
+     { id: "art-json-trunc", workId: "w1", name: "big.json", path: "/tmp/deepbot-project/big.json", createdAt: 4 },
+     { id: "art-img", workId: "w1", name: "shot.png", path: "/tmp/deepbot-project/shot.png", createdAt: 5 },
+     { id: "art-vid", workId: "w1", name: "clip.mp4", path: "/tmp/deepbot-project/clip.mp4", createdAt: 6 },
+     { id: "art-err", workId: "w1", name: "bundle.zip", path: "/tmp/deepbot-project/bundle.zip", createdAt: 7 },
+    ],
+    previewFiles: {
+     "art-json": { kind: "text", name: "package.json", mime: "text/plain", content: "{\"name\":\"deepbot\"}" },
+     "art-code": { kind: "text", name: "App.tsx", mime: "text/plain", content: "export const ok = true;\n" },
+     "art-txt": { kind: "text", name: "notes.txt", mime: "text/plain", content: "plain line\n" },
+     "art-json-trunc": { kind: "text", name: "big.json", mime: "text/plain", content: "{\"items\":[1,2", truncated: true },
+     "art-img": { kind: "image", name: "shot.png", mime: "image/png", content: png },
+     "art-vid": { kind: "video", name: "clip.mp4", mime: "video/mp4", content: "file:///tmp/deepbot-project/clip.mp4" },
+     "art-err": { error: "不支持此文件格式" },
+    },
+    fileInspects: {
+     "art-json": { name: "package.json", downloadName: "package.json", entryType: "file", previewKind: "text", textFormat: "json", mime: "text/plain", bytes: 18, downloadable: true },
+     "art-img": { name: "shot.png", downloadName: "shot.png", entryType: "file", previewKind: "image", mime: "image/png", bytes: 68, downloadable: true },
+     "art-vid": { name: "clip.mp4", downloadName: "clip.mp4", entryType: "file", previewKind: "video", mime: "video/mp4", bytes: 1024, downloadable: true },
+     "art-err": { name: "bundle.zip", downloadName: "bundle.zip", entryType: "file", mime: "application/zip", bytes: 2048, downloadable: true },
+    },
+   },
+  },
+ });
+
+ // JSON artifact shows "JSON" label and preview-download triggers download.
+ await app.waitFor("id:artifact-art-json");
+ await app.press("id:artifact-art-json");
+ await app.waitFor("id:library-preview-text");
+ expect(app.shows("id:preview-text-format")).toBe(true);
+ expect(app.shows("id:library-preview-text >> text:JSON")).toBe(true);
+ expect(app.shows("id:preview-download")).toBe(true);
+ await app.press("id:preview-download");
+ await app.waitFor("id:feedback-success >> text:/已保存到 \\/tmp\\/saved\\/package\\.json/");
+ await app.press("id:library-preview >> label:关闭");
+ await app.waitFor("id:library-preview", { state: "gone" });
+
+ // Code artifact shows "代码".
+ await app.press("id:artifact-art-code");
+ await app.waitFor("id:library-preview-text");
+ expect(app.shows("id:library-preview-text >> text:代码")).toBe(true);
+ expect(app.shows("id:preview-download")).toBe(true);
+ await app.press("id:library-preview >> label:关闭");
+ await app.waitFor("id:library-preview", { state: "gone" });
+
+ // Plain text artifact shows "纯文本".
+ await app.press("id:artifact-art-txt");
+ await app.waitFor("id:library-preview-text");
+ expect(app.shows("id:library-preview-text >> text:纯文本")).toBe(true);
+ await app.press("id:library-preview >> label:关闭");
+ await app.waitFor("id:library-preview", { state: "gone" });
+
+ // Truncated JSON artifact shows "JSON · 仅显示文件开头，非全文".
+ await app.press("id:artifact-art-json-trunc");
+ await app.waitFor("id:library-preview-text");
+ expect(app.shows("id:library-preview-text >> text:JSON · 仅显示文件开头，非全文")).toBe(true);
+ await app.press("id:library-preview >> label:关闭");
+ await app.waitFor("id:library-preview", { state: "gone" });
+
+ // Image artifact shows preview-download in image view and triggers download.
+ await app.press("id:artifact-art-img");
+ await app.waitFor("id:library-preview-image");
+ expect(app.shows("id:preview-image-actions >> id:preview-download")).toBe(true);
+ await app.press("id:preview-download");
+ await app.waitFor("id:feedback-success >> text:/已保存到 \\/tmp\\/saved\\/shot\\.png/");
+ await app.press("id:library-preview >> label:关闭");
+ await app.waitFor("id:library-preview", { state: "gone" });
+
+ // Video artifact shows preview-download in video view and triggers download.
+ await app.press("id:artifact-art-vid");
+ await app.waitFor("id:library-preview-video");
+ expect(app.shows("id:preview-video-actions >> id:preview-download")).toBe(true);
+ await app.press("id:preview-download");
+ await app.waitFor("id:feedback-success >> text:/已保存到 \\/tmp\\/saved\\/clip\\.mp4/");
+ await app.press("id:library-preview >> label:关闭");
+ await app.waitFor("id:library-preview", { state: "gone" });
+
+ // Unpreviewable artifact shows preview-download in error view and triggers download.
+ await app.press("id:artifact-art-err");
+ await app.waitFor("id:preview-error >> text:不支持此文件格式");
+ expect(app.shows("id:preview-error >> id:preview-download")).toBe(true);
+ await app.press("id:preview-error >> id:preview-download");
+ await app.waitFor("id:feedback-success >> text:/已保存到 \\/tmp\\/saved\\/bundle\\.zip/");
+ await app.press("id:library-preview >> label:关闭");
+ await app.waitFor("id:library-preview", { state: "gone" });
+
+ const commands = JSON.parse(app.storage().commands ?? "[]") as { type: string; destinationPath?: string }[];
+ expect(commands.filter(c => c.type === "file.download").map(c => c.destinationPath)).toEqual([
+  "/tmp/saved/package.json",
+  "/tmp/saved/shot.png",
+  "/tmp/saved/clip.mp4",
+  "/tmp/saved/bundle.zip",
+ ]);
 });

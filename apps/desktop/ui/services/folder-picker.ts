@@ -2,6 +2,7 @@ import { duringNativeModal } from "../state/ui";
 
 export interface FolderPickerSource {
   pick(title?: string): Promise<string | null>;
+  saveFile?(title?: string, defaultName?: string): Promise<string | null>;
 }
 
 let nativeFolderPicker: FolderPickerSource | undefined;
@@ -17,6 +18,17 @@ export async function pickFolder(title?: string): Promise<string | null> {
   picking = true;
   try {
     return await duringNativeModal(() => nativeFolderPicker!.pick(title));
+  } finally {
+    picking = false;
+  }
+}
+
+export async function pickSaveFile(title?: string, defaultName?: string): Promise<string | null> {
+  if (!nativeFolderPicker?.saveFile) throw new Error("请在 DeepBot 原生窗口中选择保存位置");
+  if (picking) return null;
+  picking = true;
+  try {
+    return await duringNativeModal(() => nativeFolderPicker!.saveFile!(title, defaultName));
   } finally {
     picking = false;
   }

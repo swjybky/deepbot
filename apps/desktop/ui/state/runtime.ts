@@ -8,7 +8,7 @@ import { reconcileHistorySnapshot } from "./history";
 import { clearPendingThreadSends, failPendingSend, failSendingOnDisconnect, reconcilePendingSends } from "./pending-sends";
 import { clearThreadImages } from "./chat-images";
 import { recordLocalAgentRefreshResult, syncLocalAgentsFromSnapshot } from "./local-agents";
-export { viewFile, openMessageFile, readPeerPanel, readMessageHistory, readMessageImage, requestId, forgetCommand } from "../services/agent";
+export { viewFile, inspectFile, downloadFile, openMessageFile, readPeerPanel, readMessageHistory, readMessageImage, requestId, forgetCommand, type DownloadedFile } from "../services/agent";
 export { requestShare, ShareRequestError } from "../services/agent";
 export type { RemoteAnswers, T3RuntimeMode } from "../../../../packages/agent/src/protocol";
 
@@ -341,7 +341,7 @@ export async function openArtifact(artifactId: string) {
   catch (error) { notify("error", `无法打开文件：${errorMessage(error)}`); }
 }
 
-export type MessageLinkAction = "open" | "reveal";
+export type MessageLinkAction = "open" | "reveal" | "download";
 
 export function isMessageFileLink(url: string): boolean {
   return linkPath(url).length > 0;

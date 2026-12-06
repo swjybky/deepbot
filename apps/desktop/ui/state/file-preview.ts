@@ -1,14 +1,15 @@
 import { platform } from "nsh";
 import { TextView, type TextViewBlock, type TextViewInline } from "nsh/base";
-import { PREVIEW_OPEN_IN_SYSTEM, linkPath, parseMarkdownImageTarget, previewImageKey, previewLinkKey, type ChatImage, type PreviewRef, type PreviewSource, type PreviewUpdate } from "../../../../packages/agent/src/protocol";
+import { PREVIEW_OPEN_IN_SYSTEM, linkPath, parseMarkdownImageTarget, previewImageKey, previewLinkKey, type ChatImage, type FileInspectResult, type PreviewRef, type PreviewSource, type PreviewUpdate } from "../../../../packages/agent/src/protocol";
 import { createMarkdownImageLoader } from "../../../../packages/agent/src/shared/inline-image-loader";
 import { errorMessage } from "../../../../packages/agent/src/wire-values";
 import type { MarkdownImageSource } from "../components/MarkdownImage";
 import { keepLineBreaks } from "../components/markdown-table";
 import type { ScreenRect } from "../components/motion";
+import { pickSaveFile } from "../services/folder-picker";
 import { currentBot, currentMessages } from "./bots";
 import { notify } from "./feedback";
-import { runtime, revealMessageFile, openMessageFile, openExternal, viewFile, type MessageLinkAction } from "./runtime";
+import { runtime, revealMessageFile, openMessageFile, openExternal, viewFile, inspectFile, downloadFile, type MessageLinkAction } from "./runtime";
 import type { ChatMessage } from "./types";
 import { closeModal, openLibraryPreview, type PreviewGallery, type PreviewGalleryItem } from "./ui";
 
@@ -229,10 +230,69 @@ export async function openMessageImagePreview(messageId: string, href: string, a
     if (openSeq === previewOpenSeq) notify("error", "无法识别此图片引用");
   }
 }
+export async function downloadPreviewRef(ref: PreviewRef): Promise<void> {
+  let info: FileInspectResult;
+  try {
+    info = await inspectFile(ref);
+  } catch (error) {
+    notify("error", errorMessage(error));
+    return;
+  }
+  if (!info.downloadable) {
+    notify("error", info.downloadBlockedReason || "暂不支持下载该文件");
+    return;
+  }
+  let destPath: string | null;
+  try {
+    destPath = await pickSaveFile(
+      info.entryType === "directory" ? "保存文件夹压缩包" : "下载到本地",
+      info.downloadName,
+    );
+  } catch (error) {
+    notify("error", `选择保存位置失败：${errorMessage(error)}`);
+    return;
+  }
+  if (!destPath) return;
+
+  const toastId = `download-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  notify(
+    "info",
+    info.entryType === "directory"
+      ? `正在打包并下载 ${info.downloadName}…`
+      : `正在下载 ${info.downloadName}…`,
+    toastId,
+  );
+  try {
+    const { promise } = downloadFile(ref, destPath);
+    const result = await promise;
+    notify("success", `已保存到 ${result.path}`, toastId);
+  } catch (error) {
+    notify("error", `下载失败：${errorMessage(error)}`, toastId);
+  }
+}
+
+export async function downloadMessageLink(messageId: string, href: string): Promise<void> {
+  const path = linkPath(href);
+  if (!path) {
+    notify("error", "无法识别此文件引用");
+    return;
+  }
+  const botId = currentBot().id;
+  let linkKey: string;
+  try {
+    linkKey = await previewLinkKey(href);
+  } catch {
+    notify("error", "无法识别此文件引用");
+    return;
+  }
+  await downloadPreviewRef(fileRef({ kind: "messageLink", messageId, linkKey }, botId));
+}
+
 export async function openMessageLink(messageId: string, href: string, action: MessageLinkAction = "open") {
   const path = linkPath(href);
   if (!path) { if (action === "open" && /^https?:\/\//i.test(href)) await openExternal(href); return; }
   if (action === "reveal") { await revealMessageFile(messageId, path); return; }
+  if (action === "download") { await downloadMessageLink(messageId, href); return; }
   const botId = currentBot().id;
   const openSeq = ++previewOpenSeq;
   try {

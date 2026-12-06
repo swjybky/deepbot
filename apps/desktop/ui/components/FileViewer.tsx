@@ -1,7 +1,7 @@
 import { Animated, AnimatedValue, cleanup, Clipboard, computed, effect, Image, keymap, nativeComponent, PanResponder, platform, reduceMotion, Scroll, signal, Text, untracked, Video, View, type NativeComponentRef, type VideoRef } from "nsh";
 import { Slider, TextView } from "nsh/base";
 import { isAvailable as hasDesktopWindow, titleBar, Window } from "nsh/desktop";
-import type { PreviewState, PreviewUpdate, ViewedFile } from "../../../../packages/agent/src/protocol";
+import { classifyTextFormat, type FileTextFormat, type PreviewState, type PreviewUpdate, type ViewedFile } from "../../../../packages/agent/src/protocol";
 import { Button } from "./Button";
 import { IconButton } from "./IconButton";
 import { MarkdownImage, type MarkdownImageSource } from "./MarkdownImage";
@@ -19,18 +19,38 @@ function TextBody(p: { file: ViewedFile; maxImageWidth: number; markdownImageSou
   );
 }
 
-function TextFile(p: { file: ViewedFile; maxImageWidth: number; markdownImageSource?: MarkdownImageSource | undefined; fill?: boolean | undefined }) {
+const TEXT_FORMAT_LABELS: Record<FileTextFormat, string> = {
+  markdown: "Markdown",
+  json: "JSON",
+  code: "代码",
+  text: "纯文本",
+};
+
+function TextFile(p: {
+  file: ViewedFile;
+  maxImageWidth: number;
+  markdownImageSource?: MarkdownImageSource | undefined;
+  fill?: boolean | undefined;
+  onDownload?: (() => void) | undefined;
+}) {
   const md = p.file.meta.mime === "text/markdown" && !p.file.meta.truncated;
   const doc = md ? sanitizeMarkdownDocument(p.file.content, { html: false }) : null;
   const raw = signal(!doc), copied = signal("");
+  const format: FileTextFormat = p.file.meta.mime === "text/markdown" ? "markdown" : classifyTextFormat(p.file.meta.name);
+  const formatLabel = p.file.meta.truncated
+    ? `${TEXT_FORMAT_LABELS[format]} · 仅显示文件开头，非全文`
+    : md && !doc
+      ? "Markdown · 结构复杂，已显示原文"
+      : TEXT_FORMAT_LABELS[format];
   return <View class={p.fill ? "min-h-0 flex-1 gap-3" : "gap-3"} testID="library-preview-text">
     <View class="shrink-0 flex-row flex-wrap items-center justify-between gap-2">
-      <Text class="text-label font-semibold text-muted-foreground">{p.file.meta.truncated ? "文本 · 仅显示文件开头，非全文" : md ? (doc ? "Markdown" : "Markdown · 结构复杂，已显示原文") : "纯文本"}</Text>
-      <View class="flex-row gap-2">
+      <Text class="text-label font-semibold text-muted-foreground" testID="preview-text-format">{formatLabel}</Text>
+      <View class="flex-row flex-wrap gap-2">
         {doc ? <Button size="sm" label={raw() ? "查看排版" : "查看原文"} testID="preview-toggle-raw" onPress={() => raw.set(!raw())}/> : null}
         <Button size="sm" label={copied() || "复制原文"} testID="preview-copy" onPress={() => {
           void Clipboard.writeText(p.file.content).then(() => copied.set("已复制"), () => copied.set("请选中文本复制"));
         }}/>
+        <If when={!!p.onDownload}><Button size="sm" label="下载到本地" testID="preview-download" onPress={() => p.onDownload?.()} /></If>
       </View>
     </View>
     {p.fill
@@ -56,7 +76,13 @@ function NavigationControls(p: { navigation: FileViewerNavigation }) {
 }
 
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
-function Picture(p: { file: ViewedFile; identity: string; fill?: boolean | undefined; navigation?: FileViewerNavigation | undefined }) {
+function Picture(p: {
+  file: ViewedFile;
+  identity: string;
+  fill?: boolean | undefined;
+  navigation?: FileViewerNavigation | undefined;
+  onDownload?: (() => void) | undefined;
+}) {
   const z = signal(1), x = signal(0), y = signal(0), failed = signal(false);
   const animZ = new AnimatedValue(1), animX = new AnimatedValue(0), animY = new AnimatedValue(0);
   let lastIdentity = untracked(() => p.identity);
@@ -154,6 +180,11 @@ function Picture(p: { file: ViewedFile; identity: string; fill?: boolean | undef
     }
   };
   return <View class={expanded() ? "fixed inset-0 gap-3 bg-card pb-4" : p.fill ? "min-h-0 flex-1 gap-3" : "gap-3"}>
+    <If when={!!p.onDownload}>
+      <View class={expanded() ? "shrink-0 flex-row items-center justify-end gap-2 px-4 pt-4" : "shrink-0 flex-row items-center justify-end gap-2"} testID="preview-image-actions">
+        <Button size="sm" label="下载到本地" testID="preview-download" onPress={() => p.onDownload?.()} />
+      </View>
+    </If>
     <If when={!failed()} else={<View class={expanded() || p.fill ? "min-h-0 flex-1 items-center justify-center" : ""}>
       <Text class="text-body text-destructive">无法解码此图片</Text>
     </View>}>
@@ -192,7 +223,7 @@ const PrivateVideo = nativeComponent<{ handle: string; paused: boolean }, {
   loaded: { duration: number }; tick: { currentTime: number }; ended: {}; failed: {};
 }>("DeepBotPreviewVideo", { props: ["handle","paused"], events: ["loaded","tick","ended","failed"] });
 const time = (n: number) => Math.floor(n / 60) + ":" + String(Math.floor(n % 60)).padStart(2, "0");
-function Movie(p: { file: ViewedFile; fill?: boolean | undefined }) {
+function Movie(p: { file: ViewedFile; fill?: boolean | undefined; onDownload?: (() => void) | undefined }) {
   const paused = signal(true), duration = signal(0), position = signal(0), drag = signal<number | null>(null), error = signal("");
   let desktop: VideoRef | undefined, phone: NativeComponentRef | undefined;
   const seek = (n: number) => { desktop?.seek(n); phone?.command("seek", n); position.set(n); };
@@ -200,36 +231,50 @@ function Movie(p: { file: ViewedFile; fill?: boolean | undefined }) {
   const tick = (e: { currentTime: number }) => { if (drag() === null && Number.isFinite(e.currentTime)) position.set(e.currentTime); };
   const end = () => { paused.set(true); position.set(duration()); };
   const fail = () => { paused.set(true); error.set("当前设备无法解码此视频"); };
-  return <If when={!error()} else={<View class={p.fill ? "min-h-0 flex-1 items-center justify-center" : ""}>
-    <Text class="text-body text-destructive">{error()}</Text>
-  </View>}>
-    <View class={p.fill ? "min-h-0 flex-1 gap-3" : "gap-3"}>
-      <View class={`${p.fill ? "min-h-0 flex-1" : "h-64"} w-full items-center justify-center overflow-hidden rounded-control bg-primary`}
-        testID="preview-video-stage">
-        {platform.os === "android" ?
-          <PrivateVideo ref={n => { phone = n; }} handle={p.file.content} paused={paused()} class="h-full w-full bg-primary"
-            onLoaded={loaded} onTick={tick} onEnded={end} onFailed={fail} /> :
-          <Video ref={n => { desktop = n; }} src={p.file.content} controls={false} paused={paused()} class="h-full w-full object-contain bg-primary" testID="library-preview-video"
-            onLoad={loaded} onError={fail} onProgress={tick} onEnd={end} progressUpdateInterval={250}/>}
+  return <View class={p.fill ? "min-h-0 flex-1 gap-3" : "gap-3"}>
+    <If when={!!p.onDownload}>
+      <View class="shrink-0 flex-row items-center justify-end gap-2" testID="preview-video-actions">
+        <Button size="sm" label="下载到本地" testID="preview-download" onPress={() => p.onDownload?.()} />
       </View>
-      <View class="shrink-0 flex-row items-center gap-3" testID="preview-video-controls">
-        <IconButton icon={paused() ? "play" : "pause"} label={paused() ? "播放" : "暂停"} testID="preview-play" disabled={!duration()} onPress={() => {
-          if (paused() && position() >= duration()) seek(0); paused.set(!paused());
-        }}/>
-        <View class="min-w-0 flex-1">
-          <Slider accessibilityLabel="播放进度" testID="preview-seek" value={drag() ?? position()} min={0} max={duration()} step={0}
-            disabled={!duration()} trackClass="h-8 cursor-pointer justify-center px-2" indicatorClass="h-1.5 rounded-full bg-track"
-            rangeClass="h-full rounded-full bg-primary" thumbClass="h-4 w-4 rounded-full border border-edge bg-card"
-            onChange={e => { if (typeof e.value === "number") drag.set(e.value); }}
-            onChangeEnd={e => { if (typeof e.value === "number") seek(e.value); drag.set(null); }}/>
+    </If>
+    <If when={!error()} else={<View class={p.fill ? "min-h-0 flex-1 items-center justify-center" : ""}>
+      <Text class="text-body text-destructive">{error()}</Text>
+    </View>}>
+      <View class={p.fill ? "min-h-0 flex-1 gap-3" : "gap-3"}>
+        <View class={`${p.fill ? "min-h-0 flex-1" : "h-64"} w-full items-center justify-center overflow-hidden rounded-control bg-primary`}
+          testID="preview-video-stage">
+          {platform.os === "android" ?
+            <PrivateVideo ref={n => { phone = n; }} handle={p.file.content} paused={paused()} class="h-full w-full bg-primary"
+              onLoaded={loaded} onTick={tick} onEnded={end} onFailed={fail} /> :
+            <Video ref={n => { desktop = n; }} src={p.file.content} controls={false} paused={paused()} class="h-full w-full object-contain bg-primary" testID="library-preview-video"
+              onLoad={loaded} onError={fail} onProgress={tick} onEnd={end} progressUpdateInterval={250}/>}
         </View>
-        <Text class="shrink-0 text-label text-muted-foreground" testID="preview-time">{time(drag() ?? position()) + " / " + time(duration())}</Text>
+        <View class="shrink-0 flex-row items-center gap-3" testID="preview-video-controls">
+          <IconButton icon={paused() ? "play" : "pause"} label={paused() ? "播放" : "暂停"} testID="preview-play" disabled={!duration()} onPress={() => {
+            if (paused() && position() >= duration()) seek(0); paused.set(!paused());
+          }}/>
+          <View class="min-w-0 flex-1">
+            <Slider accessibilityLabel="播放进度" testID="preview-seek" value={drag() ?? position()} min={0} max={duration()} step={0}
+              disabled={!duration()} trackClass="h-8 cursor-pointer justify-center px-2" indicatorClass="h-1.5 rounded-full bg-track"
+              rangeClass="h-full rounded-full bg-primary" thumbClass="h-4 w-4 rounded-full border border-edge bg-card"
+              onChange={e => { if (typeof e.value === "number") drag.set(e.value); }}
+              onChangeEnd={e => { if (typeof e.value === "number") seek(e.value); drag.set(null); }}/>
+          </View>
+          <Text class="shrink-0 text-label text-muted-foreground" testID="preview-time">{time(drag() ?? position()) + " / " + time(duration())}</Text>
+        </View>
       </View>
-    </View>
-  </If>;
+    </If>
+  </View>;
 }
 /** Shared rendering only. Its caller owns navigation; its read lease ends on unmount or identity change. */
-export function FileViewer(p: { identity: string; start(update: PreviewUpdate): () => void; markdownImageSource: MarkdownImageSource | undefined; fill?: boolean | undefined; navigation?: FileViewerNavigation | undefined }) {
+export function FileViewer(p: {
+  identity: string;
+  start(update: PreviewUpdate): () => void;
+  markdownImageSource: MarkdownImageSource | undefined;
+  fill?: boolean | undefined;
+  navigation?: FileViewerNavigation | undefined;
+  onDownload?: (() => void) | undefined;
+}) {
   const state = signal<PreviewState>({ status: "loading" }), attempt = signal(0), viewerWidth = signal(0);
   const hasNavigation = computed(() => Boolean(p.navigation));
   effect(() => {
@@ -264,12 +309,15 @@ export function FileViewer(p: { identity: string; start(update: PreviewUpdate): 
       </View>
     </If>
     <If when={!!failure()}>
-      <View class={p.fill ? "min-h-0 flex-1 items-center justify-center gap-3" : "gap-3"}>
+      <View class={p.fill ? "min-h-0 flex-1 items-center justify-center gap-3" : "gap-3"} testID="preview-error">
         <Text class="text-body text-destructive">{failure()}</Text>
-        <View class="items-start"><Button size="sm" label="重试" onPress={() => attempt.set(attempt() + 1)}/></View>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Button size="sm" label="重试" onPress={() => attempt.set(attempt() + 1)}/>
+          <If when={!!p.onDownload}><Button size="sm" label="下载到本地" testID="preview-download" onPress={() => p.onDownload?.()} /></If>
+        </View>
       </View>
     </If>
-    <If when={file()}>{f => f().meta.kind === "text" ? <TextFile file={f()} maxImageWidth={maxImageWidth()} markdownImageSource={p.markdownImageSource} fill={p.fill}/> : f().meta.kind === "image" ? <Picture file={f()} identity={p.identity} fill={p.fill} navigation={p.navigation}/> : <Movie file={f()} fill={p.fill}/>}</If>
+    <If when={file()}>{f => f().meta.kind === "text" ? <TextFile file={f()} maxImageWidth={maxImageWidth()} markdownImageSource={p.markdownImageSource} fill={p.fill} onDownload={p.onDownload}/> : f().meta.kind === "image" ? <Picture file={f()} identity={p.identity} fill={p.fill} navigation={p.navigation} onDownload={p.onDownload}/> : <Movie file={f()} fill={p.fill} onDownload={p.onDownload}/>}</If>
     <If when={state().status !== "ready" ? p.navigation : undefined}>
       {nav => <View class="shrink-0 flex-row flex-wrap items-center justify-center gap-2" testID="preview-image-controls">
         <NavigationControls navigation={nav()} />

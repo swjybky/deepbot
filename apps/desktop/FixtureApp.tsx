@@ -9,7 +9,7 @@ import { setChatFileSource } from "./ui/services/chat-file-picker";
 import { setFolderPickerSource } from "./ui/services/folder-picker";
 import { setImageSizeReader } from "./ui/state/chat-images";
 import { setT3DesktopOpener } from "./ui/state/t3-thread";
-import type { EventPayload, HostMessage, ModelConfig, SkillEntry, Snapshot } from "../../packages/agent/src/protocol";
+import { classifyTextFormat, sanitizeDownloadName, type EventPayload, type FileInspectResult, type HostMessage, type ModelConfig, type SkillEntry, type Snapshot } from "../../packages/agent/src/protocol";
 import { defaultSettings, emptySnapshot } from "../../packages/agent/src/defaults";
 import { decodeHostMessage } from "../../packages/agent/src/wire";
 import { isRecord } from "../../packages/agent/src/wire-values";
@@ -218,6 +218,12 @@ if (typeof host.params.previewVideo === "string") snapshot = { ...snapshot, arti
  ...snapshot.artifacts,
  { id: "video-artifact", workId: "w1", name: "演示.mp4", path: "/tmp/deepbot-project/演示.mp4", createdAt: 4 },
 ] };
+if (Array.isArray(host.params.artifacts)) {
+ snapshot = {
+  ...snapshot,
+  artifacts: host.params.artifacts as Snapshot["artifacts"],
+ };
+}
 if (Array.isArray(host.params.messages)) {
  snapshot = {
   ...snapshot,
@@ -299,12 +305,27 @@ if (host.params.guestBot) {
 }
 let pickedFolderResult: unknown = host.params.pickedFolder;
 host.on("set-picked-folder", (value) => { pickedFolderResult = value; });
+let pickedSaveFileResult: unknown = host.params.pickedSaveFile;
+host.on("set-picked-save-file", (value) => { pickedSaveFileResult = value; });
+const saveFileCalls: { title?: string; defaultName?: string }[] = [];
 setFolderPickerSource({
  pick: async () => {
   if (isRecord(pickedFolderResult) && typeof pickedFolderResult.error === "string") {
    throw new Error(pickedFolderResult.error);
   }
   return typeof pickedFolderResult === "string" ? pickedFolderResult : null;
+ },
+ saveFile: async (title, defaultName) => {
+  saveFileCalls.push({ ...(title !== undefined ? { title } : {}), ...(defaultName !== undefined ? { defaultName } : {}) });
+  void Storage.setItem("saveFileCalls", JSON.stringify(saveFileCalls));
+  if (isRecord(pickedSaveFileResult) && typeof pickedSaveFileResult.error === "string") {
+   throw new Error(pickedSaveFileResult.error);
+  }
+  if (typeof pickedSaveFileResult === "string") return pickedSaveFileResult;
+  if (isRecord(pickedSaveFileResult) && pickedSaveFileResult.auto === true) {
+   return `/tmp/saved/${defaultName || "download"}`;
+  }
+  return null;
  },
 });
 const fixturePngDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC";
@@ -388,6 +409,7 @@ let delayImageSendsMs = 0;
 let failImageSendCount = 0;
 let herdrOpenFail: boolean | string = host.params.herdrOpenFail === true || typeof host.params.herdrOpenFail === "string" ? host.params.herdrOpenFail : false;
 const failedInlineOnce = new Set<string>();
+const pendingFixtureDownloads = new Map<string, ReturnType<typeof setTimeout>>();
 host.on("info-panel", (open) => setInfoPanel(Boolean(open)));
 host.on("fail-model", () => { failModel = true; });
 host.on("fail-history-next", () => { failHistory = true; });
@@ -594,6 +616,42 @@ setAgentTransport({
     push({ type: "preview.ready", requestId: command.requestId, file: { content, meta: { kind: "image", mime: "image/png", name, originalBytes: content.length, bytes: content.length, truncated: false, version: "fixture" } } });
     return;
    }
+   const previewFiles = isRecord(host.params.previewFiles) ? host.params.previewFiles : undefined;
+   const previewKey = source.kind === "artifact" ? source.artifactId : source.kind === "messageLink" ? source.linkKey : "";
+   const customPreview = previewKey ? previewFiles?.[previewKey] : undefined;
+   if (isRecord(customPreview)) {
+    if (typeof customPreview.error === "string") {
+     push({
+      type: "error",
+      requestId: command.requestId,
+      message: customPreview.error,
+      ...(typeof customPreview.code === "string" ? { code: customPreview.code } : {}),
+     });
+     return;
+    }
+    const content = typeof customPreview.content === "string" ? customPreview.content : "";
+    const kind = customPreview.kind === "image" || customPreview.kind === "video" || customPreview.kind === "text" ? customPreview.kind : "text";
+    const name = typeof customPreview.name === "string" ? customPreview.name : "资料汇总.md";
+    const mime = typeof customPreview.mime === "string" ? customPreview.mime : kind === "image" ? "image/png" : kind === "video" ? "video/mp4" : "text/plain";
+    const truncated = customPreview.truncated === true;
+    push({
+     type: "preview.ready",
+     requestId: command.requestId,
+     file: {
+      content,
+      meta: {
+       kind,
+       mime,
+       name,
+       originalBytes: typeof customPreview.originalBytes === "number" ? customPreview.originalBytes : content.length,
+       bytes: content.length,
+       truncated,
+       version: "fixture",
+      },
+     },
+    });
+    return;
+   }
    const artifact = source.kind === "artifact" ? snapshot.artifacts.find(a => a.id === source.artifactId) : undefined;
    const value = image ? host.params.previewImage : video ? host.params.previewVideo : artifact && !artifact.path ? artifact.text : host.params.previewText;
    if (typeof value !== "string") push({ type: "error", requestId: command.requestId, message: "找不到文件" });
@@ -602,6 +660,106 @@ setAgentTransport({
     mime: image ? "image/png" : video ? "video/mp4" : "text/markdown",
     name: image ? "封面.png" : video ? "演示.mp4" : "资料汇总.md",
     originalBytes: value.length, bytes: value.length, truncated: false, version: "fixture" } } });
+   return;
+  }
+  if (command.type === "file.inspect") {
+   const source = command.ref.source;
+   if (source.kind !== "messageLink" && source.kind !== "artifact") {
+    push({ type: "error", requestId: command.requestId, message: "不支持识别此文件来源" });
+    return;
+   }
+   const fileInspects = isRecord(host.params.fileInspects) ? host.params.fileInspects : undefined;
+   const key = source.kind === "artifact" ? source.artifactId : source.linkKey;
+   const override = fileInspects?.[key] ?? fileInspects?.default;
+   if (isRecord(override) && typeof override.error === "string") {
+    push({ type: "error", requestId: command.requestId, message: override.error });
+    return;
+   }
+   if (isRecord(override)) {
+    push({ type: "file.inspected", requestId: command.requestId, info: override as unknown as FileInspectResult });
+    return;
+   }
+   const artifact = source.kind === "artifact" ? snapshot.artifacts.find(a => a.id === source.artifactId) : undefined;
+   const name = artifact?.name || "download.txt";
+   push({
+    type: "file.inspected",
+    requestId: command.requestId,
+    info: {
+     name,
+     downloadName: sanitizeDownloadName(name, "download"),
+     entryType: "file",
+     previewKind: "text",
+     textFormat: classifyTextFormat(name),
+     mime: "text/plain",
+     bytes: 42,
+     downloadable: true,
+    },
+   });
+   return;
+  }
+  if (command.type === "file.download") {
+   const source = command.ref.source;
+   if (source.kind !== "messageLink" && source.kind !== "artifact") {
+    push({ type: "error", requestId: command.requestId, message: "不支持下载此文件来源" });
+    return;
+   }
+   const fileDownloads = isRecord(host.params.fileDownloads) ? host.params.fileDownloads : undefined;
+   const fileInspects = isRecord(host.params.fileInspects) ? host.params.fileInspects : undefined;
+   const key = source.kind === "artifact" ? source.artifactId : source.linkKey;
+   const dlOverride = fileDownloads?.[key] ?? fileDownloads?.default;
+   const inspectOverride = fileInspects?.[key] ?? fileInspects?.default;
+   const finishDownload = () => {
+    pendingFixtureDownloads.delete(command.requestId);
+    if (isRecord(dlOverride) && typeof dlOverride.error === "string") {
+     push({ type: "error", requestId: command.requestId, message: dlOverride.error });
+     return;
+    }
+    const entryType = isRecord(dlOverride) && (dlOverride.entryType === "directory" || dlOverride.entryType === "file")
+     ? dlOverride.entryType
+     : isRecord(inspectOverride) && (inspectOverride.entryType === "directory" || inspectOverride.entryType === "file")
+      ? inspectOverride.entryType
+      : "file";
+    const name = isRecord(dlOverride) && typeof dlOverride.name === "string"
+     ? dlOverride.name
+     : isRecord(inspectOverride) && typeof inspectOverride.downloadName === "string"
+      ? inspectOverride.downloadName
+      : "download.txt";
+    const bytes = isRecord(dlOverride) && typeof dlOverride.bytes === "number"
+     ? dlOverride.bytes
+     : isRecord(inspectOverride) && typeof inspectOverride.bytes === "number"
+      ? inspectOverride.bytes
+      : 42;
+    if (isRecord(dlOverride) && dlOverride.progress) {
+     push({ type: "file.download.progress", requestId: command.requestId, received: Math.max(1, Math.floor(bytes / 2)), total: bytes });
+    }
+    push({
+     type: "file.downloaded",
+     requestId: command.requestId,
+     path: command.destinationPath,
+     name,
+     bytes,
+     entryType,
+    });
+   };
+   const delayMs = isRecord(dlOverride) && typeof dlOverride.delayMs === "number" ? dlOverride.delayMs : 0;
+   if (delayMs > 0) {
+    const timer = setTimeout(finishDownload, delayMs);
+    pendingFixtureDownloads.set(command.requestId, timer);
+   } else {
+    finishDownload();
+   }
+   return;
+  }
+  if (command.type === "file.download.cancel") {
+   const timer = pendingFixtureDownloads.get(command.downloadId);
+   if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingFixtureDownloads.delete(command.downloadId);
+   }
+   push({ type: "ack", requestId: command.requestId });
+   if (timer !== undefined) {
+    push({ type: "error", requestId: command.downloadId, message: "下载已取消" });
+   }
    return;
   }
   if (command.type === "artifact.preview") {
