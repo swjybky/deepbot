@@ -1127,8 +1127,8 @@ test("herdr dispatch auto-confirms startup folder trust only for the dispatched 
     foreground: "agy",
     status: "blocked",
     kind: "permission",
-    message: agyTrust.get.status?.msg,
-    cwd: agyTrust.get.cwd,
+    ...(agyTrust.get.status?.msg ? { message: agyTrust.get.status.msg } : {}),
+    ...(agyTrust.get.cwd ? { cwd: agyTrust.get.cwd } : {}),
     screen: agyTrust.read.text,
   });
   const agyRun: HerdrRun = async (command, args, timeoutMs) => {
@@ -1293,7 +1293,7 @@ test("herdr dispatch preserves strict approval boundaries for high-risk permissi
         foreground: "agy",
         status: "blocked",
         kind: "permission",
-        message: agyBash.get.status?.msg,
+        ...(agyBash.get.status?.msg ? { message: agyBash.get.status.msg } : {}),
         screen: agyBash.read.text,
       },
       briefExtra: { cwd: agyBash.get.cwd! },
@@ -1327,7 +1327,7 @@ test("herdr dispatch preserves strict approval boundaries for high-risk permissi
         foreground: "opencode",
         status: "blocked",
         kind: "permission",
-        message: opencodeBash.get.status?.msg,
+        ...(opencodeBash.get.status?.msg ? { message: opencodeBash.get.status.msg } : {}),
         screen: opencodeBash.read.text,
       },
       briefExtra: { cwd: opencodeBash.get.cwd! },

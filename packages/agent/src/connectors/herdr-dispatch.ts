@@ -5,6 +5,7 @@ import { DurableRecords, KeyedSerial } from "./support.ts";
 import type { HerdrConnector } from "./herdr.ts";
 import { ADDRESS, DEEPBOT_LABEL, hcError, hcFailure, isHcUnsettledStartupError, parseJson, shellInForeground } from "./herdr.ts";
 import { findAgentCommand, herdrAgentStatuses, readHerdrMachineConfig, remoteHerdrId, resolveLaunch, type HerdrConfig, type HerdrMachineConfig, type HerdrPathContext } from "./herdr-agents.ts";
+import { classifyHerdrStartupScreen, type HerdrStartupClassifyOptions } from "./herdr-startup.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { errorMessage, isRecord } from "../wire-values.ts";
 
@@ -135,6 +136,12 @@ const BOOT_MS = 60_000;
 const SETTLE_RETRY_MS = 30_000;
 /** Brief post-shell wait when an initial `hc wait` returned before the agent replaced the tab's shell. */
 const POST_SHELL_WAIT_MS = 5_000;
+/** Max automatic startup keypress actions (e.g. target-folder trust or dismissible welcome banner) per dispatch start. */
+const MAX_STARTUP_ACTIONS = 3;
+/** Grace window before force-sending over a startup ready banner still falsely flagged as blocked. */
+const READY_BANNER_GRACE_MS = 1_200;
+/** Max wait for the screen/status to advance after sending a startup confirmation/dismiss key. */
+const STARTUP_TRANSITION_MS = 2_500;
 
 type ObserveFailureKind = "not_found" | "needs_login" | "disconnected" | "timeout" | "other";
 class HerdrObserveError extends Error {
@@ -238,9 +245,15 @@ export class HerdrDispatch implements DispatchPort {
       const terminal = record.terminal ?? await this.launch(config, record, launch.argv, `${input.brief.botName} · ${label}`.slice(0, 64), preferWindow);
       record = { ...this.records.get(input.assignmentId)!, terminal };
       this.records.put(record);
-      // Wait for the agent to boot and leave any initial shell or working state before the first send.
-      await this.waitForReady(config, terminal, launch.name, launch.unlisted);
-      await this.deliver(config, record, `start:${input.assignmentId}`, briefText(input.assignmentId, input.brief), launch.unlisted);
+      // Wait for the agent to boot, resolve safe startup prompts (e.g. target folder trust or welcome banner),
+      // and leave any initial shell or working state before the first send.
+      const readiness = await this.waitForReady(config, terminal, launch.name, launch.unlisted, record);
+      await this.deliver(config, record, `start:${input.assignmentId}`, briefText(input.assignmentId, input.brief), {
+        requireAgent: launch.unlisted,
+        startup: true,
+        startupActionsUsed: readiness.startupActionsUsed,
+        ...(readiness.lastActionFingerprint ? { lastActionFingerprint: readiness.lastActionFingerprint } : {}),
+      });
       record = this.records.get(input.assignmentId)!;
       const observed = await this.observe(config, terminal).catch(() => undefined);
       const remoteCwd = remote ? (observed?.cwd || input.brief.cwd || undefined) : undefined;
@@ -356,13 +369,79 @@ export class HerdrDispatch implements DispatchPort {
     }
   }
 
-  /** Wait until the agent is in front of its tab and no longer in a startup `working` state. */
-  private async waitForReady(config: HerdrConfig, terminal: string, name: string, requireAgent: boolean) {
+  private startupClassifyOptions(record: HerdrRecord, allowFolderTrust = true): HerdrStartupClassifyOptions {
+    const homeDir = this.connector.pathContext?.homeDir;
+    return {
+      allowFolderTrust: allowFolderTrust && !this.machine && record.brief.permissions.files !== false,
+      ...(homeDir ? { homeDir } : {}),
+    };
+  }
+
+  private blockedError(terminal: string, reason: string, screen?: string): Error {
+    const detail = reason.trim() || "权限或提问";
+    return new Error(`${terminal} 正在等你在 Herdr 里处理（${detail}），处理后再发${screen ? `\n\n${screen}` : ""}`);
+  }
+
+  private startupWindowMs(capMs: number, divisor: number): number {
+    return Math.min(capMs, Math.max(80, Math.floor(this.bootMs / divisor)));
+  }
+
+  private async advanceStartupPrompt(
+    config: HerdrConfig,
+    terminal: string,
+    classification: { kind: "folder_trust" | "dismissible_banner"; keys: string[]; reason: string },
+    visibleScreen: string,
+    state: { actionsUsed: number; lastActionFingerprint?: string; lastActionAt: number },
+    deadline: number,
+    transitionGraceMs: number,
+  ): Promise<void> {
+    const fingerprint = `${classification.kind}:${visibleScreen}`;
+    if (fingerprint === state.lastActionFingerprint) {
+      const elapsed = Date.now() - state.lastActionAt;
+      const remaining = deadline - Date.now();
+      if (elapsed < transitionGraceMs && remaining > 0) {
+        await delay(this.pollDelay(Math.min(remaining, transitionGraceMs - elapsed)));
+        return;
+      }
+      throw this.blockedError(terminal, classification.reason, visibleScreen);
+    }
+    if (state.actionsUsed >= MAX_STARTUP_ACTIONS) {
+      throw this.blockedError(terminal, classification.reason, visibleScreen);
+    }
+    const result = await this.connector.runHc(config, ["keys", "--json", "--", terminal, ...classification.keys], 30_000);
+    if (result.code !== 0) {
+      throw new Error(hcError(result));
+    }
+    state.actionsUsed += 1;
+    state.lastActionFingerprint = fingerprint;
+    state.lastActionAt = Date.now();
+    const remaining = deadline - Date.now();
+    if (remaining > 0) {
+      await delay(this.pollDelay(remaining));
+    }
+  }
+
+  /** Wait until the agent is in front of its tab and no longer in a startup `working` or auto-resolvable startup state. */
+  private async waitForReady(
+    config: HerdrConfig,
+    terminal: string,
+    name: string,
+    requireAgent: boolean,
+    record: HerdrRecord,
+  ): Promise<{ startupActionsUsed: number; lastActionFingerprint?: string }> {
     const deadline = Date.now() + this.bootMs;
     await this.waitHc(config, terminal, this.bootMs);
 
     let sawShell = false;
     let waitedAfterShell = false;
+    const startupState: { actionsUsed: number; lastActionFingerprint?: string; lastActionAt: number } = {
+      actionsUsed: 0,
+      lastActionAt: 0,
+    };
+    let readyBannerSince: number | undefined;
+    const readyBannerGraceMs = this.startupWindowMs(READY_BANNER_GRACE_MS, 5);
+    const transitionGraceMs = this.startupWindowMs(STARTUP_TRANSITION_MS, 4);
+
     for (;;) {
       const observed = await this.observe(config, terminal);
       if (observed.state && observed.state !== "live") {
@@ -374,6 +453,7 @@ export class HerdrDispatch implements DispatchPort {
       }
       if (observed.shell) {
         sawShell = true;
+        readyBannerSince = undefined;
         if (Date.now() >= deadline) {
           await this.failWithScreen(config, terminal, `${name} 没有在 ${terminal} 里运行（前台是 ${observed.shell}），任务没有发出。`);
         }
@@ -381,6 +461,7 @@ export class HerdrDispatch implements DispatchPort {
         continue;
       }
       if (requireAgent && !observed.agent) {
+        readyBannerSince = undefined;
         if (Date.now() >= deadline) {
           await this.failWithScreen(config, terminal, `${name} 没有在 ${terminal} 里运行（Herdr 未识别到智能体），任务没有发出。`);
         }
@@ -395,22 +476,75 @@ export class HerdrDispatch implements DispatchPort {
         continue;
       }
       if (observed.status === "working") {
+        readyBannerSince = undefined;
         if (Date.now() >= deadline) {
           await this.failWithScreen(config, terminal, `${name} 在 ${terminal} 里启动超时（仍处于 working 状态），任务没有发出。`);
         }
         await this.waitWhileWorking(config, terminal, deadline, this.pollDelay(deadline - Date.now()));
         continue;
       }
-      return;
+      if (observed.turn === 0 && (observed.status === "blocked" || !observed.status)) {
+        const visibleScreen = await this.screen(config, terminal, 0);
+        const classification = classifyHerdrStartupScreen(
+          observed,
+          visibleScreen,
+          record.brief.cwd,
+          this.startupClassifyOptions(record),
+        );
+        if (classification.kind === "folder_trust" || classification.kind === "dismissible_banner") {
+          readyBannerSince = undefined;
+          await this.advanceStartupPrompt(config, terminal, classification, visibleScreen, startupState, deadline, transitionGraceMs);
+          continue;
+        }
+        if (observed.status === "blocked" && classification.kind === "ready_banner") {
+          const now = Date.now();
+          readyBannerSince ??= now;
+          const graceRemaining = readyBannerGraceMs - (now - readyBannerSince);
+          if (graceRemaining > 0 && now < deadline) {
+            await delay(this.pollDelay(Math.min(deadline - now, graceRemaining)));
+            continue;
+          }
+          return {
+            startupActionsUsed: startupState.actionsUsed,
+            ...(startupState.lastActionFingerprint ? { lastActionFingerprint: startupState.lastActionFingerprint } : {}),
+          };
+        }
+        if (
+          !observed.status &&
+          classification.kind === "manual_blocked" &&
+          (classification.category === "auth" ||
+            classification.category === "terms" ||
+            classification.category === "untrusted_path")
+        ) {
+          throw this.blockedError(terminal, classification.reason, visibleScreen);
+        }
+      }
+      return {
+        startupActionsUsed: startupState.actionsUsed,
+        ...(startupState.lastActionFingerprint ? { lastActionFingerprint: startupState.lastActionFingerprint } : {}),
+      };
     }
   }
 
   /** Paste one input and remember the turn it went in at. Never into a shell: each line would run as a command. */
-  private async deliver(config: HerdrConfig, record: HerdrRecord, inputId: string, text: string, requireAgent = false) {
+  private async deliver(
+    config: HerdrConfig,
+    record: HerdrRecord,
+    inputId: string,
+    text: string,
+    options: { requireAgent?: boolean; startup?: boolean; startupActionsUsed?: number; lastActionFingerprint?: string } = {},
+  ) {
     if (record.inputs.includes(inputId)) return;
+    const { requireAgent = false, startup = false } = options;
     const terminal = record.terminal!;
     const settleDeadline = Date.now() + Math.min(this.bootMs, SETTLE_RETRY_MS);
     const unsettledTimeoutMessage = `Herdr 终端（${terminal}）启动超时：终端输出尚未稳定（任务内容未写入）。`;
+    const transitionGraceMs = this.startupWindowMs(STARTUP_TRANSITION_MS, 4);
+    const startupState: { actionsUsed: number; lastActionFingerprint?: string; lastActionAt: number } = {
+      actionsUsed: options.startupActionsUsed ?? 0,
+      ...(options.lastActionFingerprint ? { lastActionFingerprint: options.lastActionFingerprint } : {}),
+      lastActionAt: 0,
+    };
     let attempt = 0;
     let result: { code: number; stdout: string; stderr: string };
     for (;;) {
@@ -425,15 +559,74 @@ export class HerdrDispatch implements DispatchPort {
       }
       if (observed.shell) throw new Error(`Herdr 里的智能体（${terminal}）已退出，终端回到了 ${observed.shell}，内容没有发出，需要重新派工`);
       if (requireAgent && !observed.agent) throw new Error(`Herdr 未在 ${terminal} 识别到智能体，任务没有发出`);
-      if (observed.status === "blocked") throw new Error(`${terminal} 正在等你在 Herdr 里处理（权限或提问），处理后再发`);
+
+      let forceStartupSend = false;
+      if (observed.status === "blocked") {
+        if (!startup || observed.turn !== 0) {
+          throw this.blockedError(terminal, "权限或提问");
+        }
+        const visibleScreen = await this.screen(config, terminal, 0);
+        const classification = classifyHerdrStartupScreen(
+          observed,
+          visibleScreen,
+          record.brief.cwd,
+          this.startupClassifyOptions(record),
+        );
+        if (classification.kind === "folder_trust" || classification.kind === "dismissible_banner") {
+          await this.advanceStartupPrompt(config, terminal, classification, visibleScreen, startupState, settleDeadline, transitionGraceMs);
+          continue;
+        }
+        if (classification.kind === "ready_banner") {
+          forceStartupSend = true;
+        } else {
+          throw this.blockedError(terminal, classification.reason, visibleScreen);
+        }
+      }
+
       if (attempt > 0 && observed.status === "working") {
         const remaining = settleDeadline - Date.now();
         if (remaining <= 0) await this.failWithScreen(config, terminal, unsettledTimeoutMessage);
         await this.waitWhileWorking(config, terminal, settleDeadline, this.retryDelay(attempt, remaining));
         continue;
       }
-      result = await this.connector.runHc(config, ["send", "--json", "--", terminal, text], 90_000);
-      if (result.code === 9) throw new Error(`${terminal} 正在等你在 Herdr 里处理（权限或提问），处理后再发`);
+      const sendArgs = forceStartupSend
+        ? ["send", "--force", "--json", "--", terminal, text]
+        : ["send", "--json", "--", terminal, text];
+      result = await this.connector.runHc(config, sendArgs, 90_000);
+      if (result.code === 9) {
+        if (startup && !forceStartupSend) {
+          const afterBlocked = await this.observe(config, terminal);
+          if (afterBlocked.state && afterBlocked.state !== "live") {
+            await this.failWithScreen(
+              config,
+              terminal,
+              `Herdr 里的智能体（${terminal}）已退出${afterBlocked.exitCode != null ? `（退出码 ${afterBlocked.exitCode}）` : ""}，内容没有发出，需要重新派工。`,
+            );
+          }
+          if (afterBlocked.shell) {
+            throw new Error(`Herdr 里的智能体（${terminal}）已退出，终端回到了 ${afterBlocked.shell}，内容没有发出，需要重新派工`);
+          }
+          if (afterBlocked.turn === 0) {
+            const visibleScreen = await this.screen(config, terminal, 0);
+            const classification = classifyHerdrStartupScreen(
+              afterBlocked,
+              visibleScreen,
+              record.brief.cwd,
+              this.startupClassifyOptions(record),
+            );
+            if (
+              classification.kind === "ready_banner" ||
+              classification.kind === "folder_trust" ||
+              classification.kind === "dismissible_banner"
+            ) {
+              const remaining = settleDeadline - Date.now();
+              if (remaining > 0) continue;
+            }
+            throw this.blockedError(terminal, classification.kind === "manual_blocked" ? classification.reason : "权限或提问", visibleScreen);
+          }
+        }
+        throw this.blockedError(terminal, "权限或提问");
+      }
       if (result.code === 0) break;
       if (!isHcUnsettledStartupError(result)) throw new Error(hcError(result));
       attempt += 1;
@@ -677,6 +870,23 @@ export class HerdrDispatch implements DispatchPort {
         if (screen) this.records.report(record, { kind: "progress", text: screen }, `screen:${record.round}:${Math.floor(Date.now() / SCREEN_MS)}`);
       }
     } else if (observed.status === "blocked") {
+      if (
+        record.round <= 1 &&
+        !record.sawWorking &&
+        observed.turn === 0 &&
+        observed.turn === record.deliveredTurn
+      ) {
+        const visibleScreen = await this.screen(config, record.terminal, 0);
+        const classification = classifyHerdrStartupScreen(
+          observed,
+          visibleScreen,
+          record.brief.cwd,
+          this.startupClassifyOptions(record, false),
+        );
+        if (classification.kind === "ready_banner") {
+          return;
+        }
+      }
       if (!record.activeBlockKey) {
         const nextCount = (record.blockedCount ?? 0) + 1;
         record.blockedCount = nextCount;
@@ -769,13 +979,14 @@ export class HerdrDispatch implements DispatchPort {
     };
   }
 
-  /** The screen's last lines, trimmed for a report. A failed read is not worth failing the report over. */
+  /** The screen's last lines, trimmed for a report. Pass 0 to return all visible screen lines. */
   private async screen(config: HerdrConfig, terminal: string, lines: number): Promise<string> {
     const result = await this.connector.runHc(config, ["read", "--lines", String(lines), "--", terminal], 20_000);
     if (result.code !== 0) return "";
     // hc appends its own notes ("[hc] only its screen: …"); full-screen apps pad with blank rows.
-    const text = result.stdout.split("\n").map(line => line.trimEnd())
-      .filter(line => line && !line.startsWith("[hc] ")).slice(-lines).join("\n");
+    const filtered = result.stdout.split("\n").map(line => line.trimEnd())
+      .filter(line => line && !line.startsWith("[hc] "));
+    const text = (lines > 0 ? filtered.slice(-lines) : filtered).join("\n");
     return text.length > MAX_REPORT ? `…${text.slice(-MAX_REPORT)}` : text;
   }
 
