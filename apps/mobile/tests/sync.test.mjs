@@ -725,3 +725,31 @@ test("open chat self-heals when directory preview advances past loaded messages 
   assert.deepEqual(m.messages().map(msg => msg.text), ["第一条", "漏推的新消息"]);
   await m.logout();
 });
+
+test("warmChat starts history before chat() adopts it, preserves buffered deltas, and skips adopting superseded prefetch", async () => {
+  const relay = await setup();
+  // Warm an uncached bot with no prior preview (simulating HomeScreen press before measureRect).
+  m.warmChat(findBot("alpha"));
+  const warmed = request(relay);
+  assert.equal(warmed?.command?.threadId, "dm:alpha");
+  delta(relay, warmed, 4, 1, [line("dm:alpha", "m2", "预热期间到达的实时消息", 200)], { lastReplyAt: 200 });
+  m.chat(findBot("alpha"));
+  assert.equal(request(relay), warmed, "chat() adopts the warmChat request");
+  resolve(warmed, [line("dm:alpha", "m1", "首条消息", 100)], { seq: 3 });
+  await flush();
+  assert.deepEqual(m.messages().map(msg => msg.text), ["首条消息", "预热期间到达的实时消息"]);
+  m.back();
+
+  // If a newer directory preview arrives while an older prefetch is still in flight, chat() must not adopt the stale prefetch.
+  list(relay, [{ ...bot("beta"), preview: { text: "旧预览", time: 100 }, lastReplyAt: 100 }], 5);
+  const olderPrefetch = request(relay);
+  assert.equal(olderPrefetch?.command?.threadId, "dm:beta");
+  list(relay, [{ ...bot("beta"), preview: { text: "更新预览", time: 200 }, lastReplyAt: 200 }], 6);
+  m.chat(findBot("beta"));
+  const freshReq = request(relay);
+  assert.notEqual(freshReq, olderPrefetch, "chat() must issue a fresh history request when preview superseded in-flight prefetch");
+  resolve(freshReq, [line("dm:beta", "b1", "更新预览", 200)], { seq: 6 });
+  await flush();
+  assert.deepEqual(m.messages().map(msg => msg.text), ["更新预览"]);
+  await m.logout();
+});

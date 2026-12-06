@@ -25,6 +25,12 @@ export function HomeScreen(p: { obscured?: boolean }) {
   const others = computed(() => m.homeBots().filter(b => !b.pinned).sort((a, b) => b.time - a.time));
   const connecting = computed(m.homeConnecting);
   const openBotFrom = (bot: m.BotItem, node: ViewRef | undefined) => {
+    m.warmChat(bot);
+    if (reduceMotion()) {
+      m.chatSourceRect.set(null);
+      m.chat(bot);
+      return;
+    }
     void measureRect(node).then(rect => {
       m.chatSourceRect.set(rect);
       m.chat(bot);

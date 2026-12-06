@@ -15,7 +15,7 @@ import { projectMessage } from "./messages.ts";
 import { signChallenge, type Session } from "./crypto.ts";
 import { DeviceRelay, coordinatorPost, type ReceivedShare } from "./relay.ts";
 import { ChatDraft, flushActiveDrafts, type DraftContent } from "./drafts.ts";
-import { ThreadCache, type CachedThread, type ScrollAnchor } from "./thread-cache.ts";
+import { ThreadCache, type CachedThread, type ScrollAnchor, type ThreadPreviewStamp } from "./thread-cache.ts";
 import { BACKGROUND_GRACE_MS } from "./sync-config.ts";
 import { applyDelta, applyHistory, idleProgress, type ReplyProgress } from "./reply-progress.ts";
 import { clearDraft, clearPendingForHost, identityFor, pendingFor, readHomeDirectory, readWorkSeen, restore, saveCredentials, saveHint, saveHomeDirectory, saveWorkSeen, scope, storePending, type Hint, type HomePreview, type Mutation, type Outbox } from "./storage";
@@ -225,7 +225,41 @@ const requested = new Map<string, { requestId: string; waiting: boolean }>();
 let savedHomeDirectory = "";
 let leases = new Map<string, BotLeaseInfo>();
 type ThreadDelta = Extract<EventPayload, { type: "thread.delta" }>;
-let watch: { id: string; ordinal: number; seq: number; windowSeq?: number; newer: { seq: number; event: ThreadDelta }[] } | undefined;
+type ThreadWatch = { id: string; ordinal: number; seq: number; windowSeq?: number; newer: { seq: number; event: ThreadDelta }[] };
+type ThreadPrefetch = {
+  key: string;
+  hostId: string;
+  threadId: string;
+  epoch: number;
+  isShare: boolean;
+  digest?: string;
+  preview: ThreadPreviewStamp;
+  stream: ThreadWatch;
+  promise: Promise<ControlPacket>;
+  adopted: boolean;
+  gapped: boolean;
+};
+const PREFETCH_BOT_LIMIT = 4;
+let watch: ThreadWatch | undefined;
+const prefetches = new Map<string, ThreadPrefetch>();
+const failedPrefetches = new Map<string, string>();
+
+function previewStamp(bot: Pick<BotItem, "summary" | "time" | "lastReplyAt">): ThreadPreviewStamp {
+  return { summary: bot.summary, time: bot.time, lastReplyAt: bot.lastReplyAt ?? 0 };
+}
+function hasPreviewContent(stamp: ThreadPreviewStamp): boolean {
+  return stamp.summary.length > 0 || stamp.lastReplyAt > 0;
+}
+function previewMatches(a: ThreadPreviewStamp | undefined, b: ThreadPreviewStamp): boolean {
+  return !!a && a.summary === b.summary && a.time === b.time && a.lastReplyAt === b.lastReplyAt;
+}
+function previewKey(stamp: ThreadPreviewStamp): string {
+  return JSON.stringify([stamp.summary, stamp.time, stamp.lastReplyAt]);
+}
+function createThread(key: string): CachedThread {
+  const draft: ChatDraft = new ChatDraft(key, e => { if (composer() === draft) alert.set(reason(e)); });
+  return { draft, messages: [], attentions: [], cursor: "", olderLoaded: false, loaded: false };
+}
 
 function chatImageScope(bot: Pick<BotItem, "hostId" | "id">): string {
   const c = session()?.credentials;
@@ -281,6 +315,7 @@ export function back() {
   if (["chat", "create", "account"].includes(page())) {
     leaveChat();
     batch(() => { selected.set(null); composer.set(null); attentions.set([]); replyingAttention.set({}); page.set("home"); });
+    schedulePrefetchAll();
     return true;
   }
   return false;
@@ -308,7 +343,10 @@ export function setActive(value: boolean) {
   const token = viewToken, stream = watch;
   void link.probe().then(alive => {
     if (alive && active && activation === wake && relay === link && token === viewToken && watch === stream &&
-      (!stream || stream.windowSeq !== undefined)) void history();
+      (!stream || stream.windowSeq !== undefined)) {
+      if (selected()) void history();
+      else schedulePrefetchAll();
+    }
   });
 }
 export function networkChanged() {
@@ -363,6 +401,7 @@ async function attach(account: Session) {
       const pcs = peers.filter(d => d.platform !== "android");
       const online = new Set(pcs.filter(d => d.online).map(d => d.hostId));
       for (const id of requested.keys()) if (!online.has(id) && !sharedHosts().has(id)) requested.delete(id);
+      for (const id of prefetches.keys()) if (!online.has(id) && !sharedHosts().has(id)) prefetches.delete(id);
       for (const id of directories.keys()) {
         if (sharedHosts().has(id)) continue;
         if (!pcs.some(d => d.hostId === id)) directories.delete(id);
@@ -387,7 +426,7 @@ async function attach(account: Session) {
     packet(host, packet) { if (session() === account) receive(host, packet); },
     disconnected() {
       if (session() !== account) return;
-      requested.clear(); watch = undefined;
+      requested.clear(); prefetches.clear(); failedPrefetches.clear(); watch = undefined;
       for (const d of directories.values()) d.seq = -1;
       batch(() => {
         connected.set(false); shareDirectoryReady.set(false); progress.set(idleProgress); loadingOlder.set(false);
@@ -413,7 +452,7 @@ export async function logout() {
 }
 function resetAccount(feedback: string) {
   clearTimeout(backgroundTimer);
-  ++viewToken; relay?.stop(); relay = undefined; watch = undefined; requested.clear(); directories.clear(); leases.clear();
+  ++viewToken; relay?.stop(); relay = undefined; watch = undefined; requested.clear(); prefetches.clear(); failedPrefetches.clear(); directories.clear(); leases.clear();
   chatImages.clear(); threadCache.clear(); readReplyTimes.clear(); openThread = undefined;
   batch(() => {
     sharedHosts.set(new Map());
@@ -438,6 +477,7 @@ function forgetSharedBot(hostId: string) {
   const bot = directories.get(hostId)?.bots[0], item = pending();
   directories.delete(hostId);
   requested.delete(hostId);
+  prefetches.delete(hostId);
   const keys = new Set<string>();
   if (bot) {
     keys.add(threadKey(c, bot));
@@ -450,6 +490,7 @@ function forgetSharedBot(hostId: string) {
   }
   for (const key of keys) {
     readReplyTimes.delete(key);
+    failedPrefetches.delete(key);
     const draft = openThread?.draft.key === key ? openThread.draft : threadCache.take(key)?.draft;
     void (draft ? draft.discard() : clearDraft(key)).catch(() => {});
   }
@@ -474,6 +515,7 @@ function updateShareDirectory(received: ReceivedShare[]) {
     }
     if (!home.online) {
       requested.delete(id);
+      prefetches.delete(id);
       directories.get(id)!.seq = -1;
     }
     next.set(id, { hostId: id, label: card.hostLabel, entry, online: home.online, canCreate: false,
@@ -556,6 +598,13 @@ function updateBots() {
       keys.add(key);
       rowByKey.set(key, bot);
       rowBySeenKey.set(seenKey(bot), bot);
+      const stamp = previewStamp(bot);
+      const cached = threadCache.peek(key);
+      if (cached && !previewMatches(cached.syncedPreview, stamp) && (cached.syncedPreview !== undefined || hasPreviewContent(stamp))) {
+        cached.stale = true;
+        cached.windowDigest = undefined;
+        failedPrefetches.delete(key);
+      }
       if (bot.readAt !== undefined && !bot.share) {
         if (key === viewing) syncReadReply(c, bot, bot.lastReplyAt ?? 0, false);
       } else if (!readReplyTimes.has(key) || key === viewing) {
@@ -597,6 +646,7 @@ function updateBots() {
     if (seenChanged) pendingSeenWorks.set(nextPendingSeen);
 
     threadCache.retainKeys(keys);
+    for (const key of failedPrefetches.keys()) if (!keys.has(key)) failedPrefetches.delete(key);
     if (connected()) setWorkSeen(c, syncWorkSeen(workSeen(), rows, owner, ({ hostId, leasedBotId }) => {
       const host = owner(hostId);
       if (hostId.startsWith("share:")) return !shareDirectoryReady() || !!host;
@@ -652,7 +702,173 @@ function receiveSharedBot(id: string, packet: Extract<ControlPacket, { kind: "sh
     ...(packet.panelVersion ? { panelVersion: packet.panelVersion } : {}),
   });
   batch(() => { sharedHosts.set(next); updateBots(); });
-  if (!watch && selected()?.hostId === id) void history();
+  syncHostAfterDirectory(id, packet.seq);
+}
+
+function syncHostAfterDirectory(host: string, seq: number) {
+  const current = selected();
+  if (current?.hostId === host) {
+    if (!watch) { void history(); return; }
+    if (watch.windowSeq !== undefined && openThread && seq > watch.seq) {
+      const stamp = previewStamp(current);
+      const latestLoadedTime = messages().at(-1)?.time ?? 0;
+      if (hasPreviewContent(stamp) && !previewMatches(openThread.syncedPreview, stamp) &&
+        (stamp.time > latestLoadedTime || stamp.lastReplyAt > latestLoadedTime)) {
+        openThread.stale = true;
+        openThread.windowDigest = undefined;
+        void history();
+      }
+    }
+    return;
+  }
+  schedulePrefetch(host);
+}
+
+function schedulePrefetchAll() {
+  if (!active || !connected() || !session() || !relay) return;
+  const hostIds = new Set(bots().map(b => b.hostId));
+  for (const hostId of hostIds) schedulePrefetch(hostId);
+}
+
+function pickPrefetchCandidate(hostId: string): BotItem | undefined {
+  const c = session()?.credentials;
+  if (!c) return undefined;
+  const hostBots = bots().filter(b => b.hostId === hostId && canUseBot(b));
+  const recentTop = new Set(
+    hostBots.filter(b => hasPreviewContent(previewStamp(b)))
+      .sort((a, b) => Math.max(b.time, b.lastReplyAt ?? 0) - Math.max(a.time, a.lastReplyAt ?? 0))
+      .slice(0, PREFETCH_BOT_LIMIT)
+      .map(b => b.id),
+  );
+  let best: { bot: BotItem; tier: number; sortTime: number } | undefined;
+  for (const bot of hostBots) {
+    const stamp = previewStamp(bot);
+    if (!hasPreviewContent(stamp)) continue;
+    const key = threadKey(c, bot);
+    if (failedPrefetches.get(key) === previewKey(stamp)) continue;
+    const cached = threadCache.peek(key);
+    if (cached?.loaded && !cached.stale && previewMatches(cached.syncedPreview, stamp)) continue;
+    const tier = cached?.stale ? 0 : hasUnreadReply(bot) ? 1 : recentTop.has(bot.id) ? 2 : -1;
+    if (tier < 0) continue;
+    const sortTime = Math.max(bot.time, bot.lastReplyAt ?? 0);
+    if (!best || tier < best.tier || (tier === best.tier && sortTime > best.sortTime)) {
+      best = { bot, tier, sortTime };
+    }
+  }
+  return best?.bot;
+}
+
+function schedulePrefetch(hostId: string) {
+  if (!active || !connected() || !session() || !relay || selected()?.hostId === hostId || prefetches.has(hostId) || !owner(hostId)?.available) return;
+  const next = pickPrefetchCandidate(hostId);
+  if (next) startPrefetch(next);
+}
+
+function startPrefetch(bot: BotItem) {
+  const account = session(), link = relay;
+  if (!account || !link || !canUseBot(bot) || selected()?.hostId === bot.hostId || prefetches.has(bot.hostId)) return;
+  const c = account.credentials, key = threadKey(c, bot), stamp = previewStamp(bot);
+  const cached = threadCache.peek(key);
+  const digest = !cached?.stale && directories.get(bot.hostId)?.signature ? cached?.windowDigest : undefined;
+  const stream: ThreadWatch = { id: uid(), ordinal: 0, seq: -1, newer: [] };
+  const promise = link.request(bot.hostId, {
+    kind: "command.fwd",
+    requestId: uid(),
+    expectedEpoch: bot.epoch,
+    command: {
+      type: "message.history",
+      requestId: stream.id,
+      threadId: bot.threadId,
+      limit: 10,
+      ...(digest ? { known: { digest } } : {}),
+    },
+  });
+  const prefetch: ThreadPrefetch = {
+    key,
+    hostId: bot.hostId,
+    threadId: bot.threadId,
+    epoch: bot.epoch,
+    isShare: Boolean(bot.share),
+    ...(digest ? { digest } : {}),
+    preview: stamp,
+    stream,
+    promise,
+    adopted: false,
+    gapped: false,
+  };
+  prefetches.set(bot.hostId, prefetch);
+  const failPrefetch = () => {
+    failedPrefetches.set(prefetch.key, previewKey(prefetch.preview));
+    schedulePrefetch(prefetch.hostId);
+  };
+  void promise.then(result => {
+    if (prefetches.get(prefetch.hostId) === prefetch) prefetches.delete(prefetch.hostId);
+    if (prefetch.adopted || session() !== account || relay !== link) return;
+    const currentBot = bots().find(b => threadKey(c, b) === prefetch.key);
+    if (!currentBot || openThread?.draft.key === prefetch.key) return;
+    if (result.kind !== "command.res" || !result.ok || result.event?.type !== "message.history.loaded") {
+      failPrefetch();
+      return;
+    }
+    const event = result.event;
+    if (event.threadId !== prefetch.threadId || event.requestId !== prefetch.stream.id ||
+      (event.mode !== "unchanged" && event.messages.some(m => m.threadId !== prefetch.threadId))) {
+      failPrefetch();
+      return;
+    }
+    let thread = threadCache.take(prefetch.key);
+    if (!thread) thread = createThread(prefetch.key);
+    if (event.mode === "unchanged" && (!digest || !thread.loaded || event.windowDigest !== digest)) {
+      thread.windowDigest = undefined;
+      thread.stale = true;
+      threadCache.retain(thread);
+      failPrefetch();
+      return;
+    }
+    if (event.mode !== "unchanged") {
+      const merged = mergeHistoryPage(event, thread, false, prefetch.isShare, thread.messages, thread.attentions);
+      thread.messages = merged.messages;
+      thread.attentions = merged.attentions;
+      thread.olderLoaded = merged.olderLoaded;
+      if (!merged.keptOlder) thread.cursor = merged.cursor;
+      thread.windowDigest = event.mode === "window" && isSyncDigest(event.windowDigest) ? event.windowDigest : undefined;
+    }
+    for (const delta of prefetch.stream.newer) {
+      if (delta.seq <= result.seq) continue;
+      thread.windowDigest = undefined;
+      const lines = projectLines(delta.event.messages.filter(m => m.threadId === prefetch.threadId), prefetch.isShare);
+      if (lines.length) thread.messages = merge(thread.messages, lines);
+      if (delta.event.attentions?.length) thread.attentions = mergeAttentions(thread.attentions, delta.event.attentions);
+    }
+    prefetch.stream.newer = [];
+    thread.loaded = true;
+    const latestPreview = previewStamp(currentBot);
+    const latestLineTime = thread.messages.at(-1)?.time ?? 0;
+    const caughtUp = !prefetch.gapped && (previewMatches(prefetch.preview, latestPreview) ||
+      (latestPreview.time > 0 && latestLineTime >= latestPreview.time && latestPreview.lastReplyAt <= latestLineTime));
+    thread.syncedPreview = caughtUp ? latestPreview : prefetch.preview;
+    thread.stale = !caughtUp;
+    if (!caughtUp) thread.windowDigest = undefined;
+    failedPrefetches.delete(prefetch.key);
+    threadCache.retain(thread);
+    if (selected()?.hostId !== prefetch.hostId) {
+      void link.send(prefetch.hostId, { kind: "thread.unwatch", threadId: prefetch.threadId }).catch(() => {});
+      schedulePrefetch(prefetch.hostId);
+    }
+  }, () => {
+    if (prefetches.get(prefetch.hostId) === prefetch) prefetches.delete(prefetch.hostId);
+    if (prefetch.adopted || session() !== account || relay !== link) return;
+    failPrefetch();
+  });
+}
+
+export function warmChat(bot: BotItem) {
+  const c = session()?.credentials;
+  if (!c || !active || !connected() || !canUseBot(bot) || selected()?.hostId === bot.hostId || prefetches.has(bot.hostId)) return;
+  const key = threadKey(c, bot), stamp = previewStamp(bot);
+  const cached = threadCache.peek(key);
+  if (cached?.loaded && !cached.stale && previewMatches(cached.syncedPreview, stamp)) return;
+  startPrefetch(bot);
 }
 
 function receive(host: string, packet: ControlPacket) {
@@ -668,7 +884,7 @@ function receive(host: string, packet: ControlPacket) {
       hosts.set(hosts().map(h => h.hostId === host ? { ...h, available: true } : h));
       updateBots();
     });
-    if (!watch && selected()?.hostId === host) void history();
+    syncHostAfterDirectory(host, packet.seq);
     return;
   }
   if (packet.kind === "directory.page" || packet.kind === "snapshot.sync.res" && packet.directoryVersion === 2) {
@@ -708,11 +924,22 @@ function receive(host: string, packet: ControlPacket) {
       } : h));
       updateBots();
     });
-    if (!watch && selected()?.hostId === host) void history();
+    syncHostAfterDirectory(host, seq);
     return;
   }
   if (packet.kind !== "event.push" || packet.fromHostId !== host || packet.event.type !== "thread.delta") return;
   const bot = selected(), stream = packet.stream;
+  const prefetch = prefetches.get(host);
+  if (prefetch && stream?.requestId === prefetch.stream.id && prefetch.threadId === packet.event.threadId) {
+    if (stream.ordinal <= prefetch.stream.ordinal) return;
+    if (stream.ordinal === prefetch.stream.ordinal + 1 && (stream.ownerEpoch ?? 0) === prefetch.epoch) {
+      prefetch.stream.ordinal = stream.ordinal;
+      prefetch.stream.newer.push({ seq: packet.seq, event: packet.event });
+    } else {
+      prefetch.gapped = true;
+    }
+    return;
+  }
   if (!bot || bot.hostId !== host || bot.threadId !== packet.event.threadId || !watch || stream?.requestId !== watch.id) return;
   if (stream.ordinal <= watch.ordinal) return;
   if (stream.ordinal !== watch.ordinal + 1 || (stream.ownerEpoch ?? 0) !== bot.epoch) {
@@ -728,8 +955,8 @@ function receive(host: string, packet: ControlPacket) {
     batch(() => applyThreadDelta(bot.threadId, packet.seq, event));
   }
 }
-function projectLines(entries: Message[]) {
-  const guestAccountId = selected()?.share ? session()?.credentials.accountId : undefined;
+function projectLines(entries: Message[], isShare = Boolean(selected()?.share)) {
+  const guestAccountId = isShare ? session()?.credentials.accountId : undefined;
   return entries.map(message => projectMessage(message, guestAccountId));
 }
 function applyThreadDelta(threadId: string, seq: number, event: ThreadDelta) {
@@ -753,22 +980,27 @@ export async function loadImage(messageId: string, image: ChatImage) {
 function merge(current: Line[], next: Line[]) {
   return [...new Map([...current, ...next].map(m => [m.id, m])).values()].sort((a, b) => a.time - b.time);
 }
-export async function history(older = false) {
+export async function history(older = false, adopted?: ThreadPrefetch) {
   const bot = selected(), link = relay, thread = openThread;
   if (!bot || !link || !thread || !canUseBot(bot) || (older && (!cursor() || loadingOlder()))) return;
-  const token = viewToken, id = uid();
+  const token = viewToken;
+  const id = !older && adopted ? adopted.stream.id : uid();
   if (older) loadingOlder.set(true);
   else {
-    watch = { id, ordinal: 0, seq: -1, newer: [] };
+    watch = adopted ? adopted.stream : { id, ordinal: 0, seq: -1, newer: [] };
     loadingOlder.set(false);
     firstScreen.set(thread.loaded ? "cached" : "loading");
   }
   const stream = watch;
-  const digest = !older && directories.get(bot.hostId)?.signature ? thread.windowDigest : undefined;
+  const digest = !older && adopted
+    ? adopted.digest
+    : !older && !thread.stale && directories.get(bot.hostId)?.signature ? thread.windowDigest : undefined;
   try {
-    const result = await link.request(bot.hostId, { kind: "command.fwd", requestId: uid(), expectedEpoch: bot.epoch,
-      command: { type: "message.history", requestId: id, threadId: bot.threadId, limit: 10,
-        ...(older ? { beforeMessageId: cursor() } : digest ? { known: { digest } } : {}) } });
+    const result = !older && adopted
+      ? await adopted.promise
+      : await link.request(bot.hostId, { kind: "command.fwd", requestId: uid(), expectedEpoch: bot.epoch,
+        command: { type: "message.history", requestId: id, threadId: bot.threadId, limit: 10,
+          ...(older ? { beforeMessageId: cursor() } : digest ? { known: { digest } } : {}) } });
     if (token !== viewToken || watch !== stream) return;
     if (result.kind !== "command.res" || !result.ok || result.event?.type !== "message.history.loaded") throw new Error(result.kind === "command.res" && result.error || "电脑未返回会话");
     const event = result.event;
@@ -793,6 +1025,9 @@ export async function history(older = false) {
           applyThreadDelta(bot.threadId, delta.seq, delta.event);
         }
         stream.newer = [];
+        const latestBot = bots().find(b => b.hostId === bot.hostId && b.id === bot.id && b.epoch === bot.epoch && b.threadId === bot.threadId) ?? bot;
+        thread.syncedPreview = previewStamp(latestBot);
+        thread.stale = false;
         thread.loaded = true;
         firstScreen.set("ready");
       }
@@ -805,8 +1040,32 @@ export async function history(older = false) {
     if (older && token === viewToken && watch === stream) loadingOlder.set(false);
   }
 }
+function mergeHistoryPage(
+  event: Extract<EventPayload, { type: "message.history.loaded" }>,
+  thread: CachedThread,
+  older: boolean,
+  isShare: boolean,
+  existing: Line[],
+  existingAttentions: Attention[],
+) {
+  const pageLines = projectLines(event.messages, isShare), pageAttentions = event.attentions ?? [];
+  // A matching first id proves which cached rows precede the authoritative window; a rolled-back suffix is dropped.
+  const boundary = !older && thread.olderLoaded ? existing.findIndex(m => m.id === pageLines[0]?.id) : -1;
+  const prefix = boundary > 0 ? existing.slice(0, boundary) : [];
+  const keptOlder = prefix.length > 0;
+  const nextMessages = older ? merge(pageLines, existing) : keptOlder ? merge(prefix, pageLines) : pageLines;
+  const olderAttentionIds = new Set(prefix.map(m => m.attentionId));
+  const nextAttentions = older ? mergeAttentions(existingAttentions, pageAttentions)
+    : keptOlder ? mergeAttentions(existingAttentions.filter(a => olderAttentionIds.has(a.id)), pageAttentions) : pageAttentions;
+  return {
+    messages: nextMessages,
+    attentions: nextAttentions,
+    olderLoaded: older || keptOlder,
+    keptOlder,
+    cursor: event.hasMore ? event.nextCursor || "" : "",
+  };
+}
 function applyHistoryPage(event: Extract<EventPayload, { type: "message.history.loaded" }>, thread: CachedThread, older: boolean) {
-  const pageLines = projectLines(event.messages), pageAttentions = event.attentions ?? [], existing = messages();
   // An opened history window can show a reply before the home directory publishes it.
   if (visibleThreadKey() === thread.draft.key) {
     let latestBotAt = 0;
@@ -819,16 +1078,11 @@ function applyHistoryPage(event: Extract<EventPayload, { type: "message.history.
       else markRepliesRead(thread.draft.key, latestBotAt);
     }
   }
-  // A matching first id proves which cached rows precede the authoritative window; a rolled-back suffix is dropped.
-  const boundary = !older && thread.olderLoaded ? existing.findIndex(m => m.id === pageLines[0]?.id) : -1;
-  const prefix = boundary > 0 ? existing.slice(0, boundary) : [];
-  const keptOlder = prefix.length > 0;
-  messages.set(older ? merge(pageLines, existing) : keptOlder ? merge(prefix, pageLines) : pageLines);
-  const olderAttentionIds = new Set(prefix.map(m => m.attentionId));
-  attentions.set(older ? mergeAttentions(attentions(), pageAttentions)
-    : keptOlder ? mergeAttentions(attentions().filter(a => olderAttentionIds.has(a.id)), pageAttentions) : pageAttentions);
-  thread.olderLoaded = older || keptOlder;
-  if (!keptOlder) cursor.set(event.hasMore ? event.nextCursor || "" : "");
+  const merged = mergeHistoryPage(event, thread, older, Boolean(selected()?.share), messages(), attentions());
+  messages.set(merged.messages);
+  attentions.set(merged.attentions);
+  thread.olderLoaded = merged.olderLoaded;
+  if (!merged.keptOlder) cursor.set(merged.cursor);
 }
 function pendingDraftContent(call?: Extract<Mutation, { method: "send" }>): DraftContent | undefined {
   if (!call) return undefined;
@@ -847,25 +1101,31 @@ function pendingDraftContent(call?: Extract<Mutation, { method: "send" }>): Draf
 }
 export function chat(bot: BotItem, workList?: WorkList) {
   const c = session()?.credentials;
-  if (!c || !bots().some(row => row.hostId === bot.hostId && row.id === bot.id && row.epoch === bot.epoch && row.threadId === bot.threadId)) return;
+  const current = c ? bots().find(row => row.hostId === bot.hostId && row.id === bot.id && row.epoch === bot.epoch && row.threadId === bot.threadId) : undefined;
+  if (!c || !current) return;
   leaveChat();
-  const key = threadKey(c, bot);
-  syncReadReply(c, bot, bot.lastReplyAt ?? 0, true);
-  let thread = threadCache.take(key);
-  if (!thread) {
-    const draft: ChatDraft = new ChatDraft(key, e => { if (composer() === draft) alert.set(reason(e)); });
-    thread = { draft, messages: [], attentions: [], cursor: "", olderLoaded: false, loaded: false };
+  const key = threadKey(c, current);
+  const stamp = previewStamp(current);
+  let adopted: ThreadPrefetch | undefined;
+  const inflight = prefetches.get(current.hostId);
+  if (inflight && !inflight.gapped && inflight.key === key && previewMatches(inflight.preview, stamp)) {
+    inflight.adopted = true;
+    prefetches.delete(current.hostId);
+    adopted = inflight;
   }
+  let thread = threadCache.take(key);
+  if (!thread) thread = createThread(key);
   openThread = thread;
   batch(() => {
-    detailWorkList.set(bot.share ? workList : undefined);
+    detailWorkList.set(current.share ? workList : undefined);
     if (detailWorkList()) tab.set("activity");
-    selected.set(bot); composer.set(thread.draft); messages.set(thread.messages); attentions.set(thread.attentions); cursor.set(thread.cursor);
+    selected.set(current); composer.set(thread.draft); messages.set(thread.messages); attentions.set(thread.attentions); cursor.set(thread.cursor);
     replyingAttention.set({}); threadError.set(""); alert.set("");
     firstScreen.set(thread.loaded ? "cached" : "loading"); page.set(detailWorkList() ? "detail" : "chat");
   });
-  void thread.draft.open(pendingDraftContent(pendingSend(bot)?.call));
-  void history();
+  void thread.draft.open(pendingDraftContent(pendingSend(current)?.call));
+  void history(false, adopted);
+  syncReadReply(c, current, current.lastReplyAt ?? 0, true);
 }
 export function pendingSend(bot: BotItem) {
   const item = pending();

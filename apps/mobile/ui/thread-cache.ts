@@ -3,6 +3,7 @@ import type { Line } from "./attentions.ts";
 import type { ChatDraft } from "./drafts.ts";
 
 export type ScrollAnchor = { firstId?: string; offset: number; follow: boolean };
+export type ThreadPreviewStamp = { summary: string; time: number; lastReplyAt: number };
 export type CachedThread = {
   draft: ChatDraft;
   messages: Line[];
@@ -12,11 +13,18 @@ export type CachedThread = {
   loaded: boolean;
   windowDigest?: string;
   scroll?: ScrollAnchor;
+  syncedPreview?: ThreadPreviewStamp;
+  stale?: boolean;
 };
 
 /** Entries are retained only in this process, and age from the last time the chat was left. */
 export class ThreadCache {
   private readonly entries = new Map<string, { thread: CachedThread; expires: number }>();
+
+  peek(key: string): CachedThread | undefined {
+    this.expire();
+    return this.entries.get(key)?.thread;
+  }
 
   take(key: string): CachedThread | undefined {
     this.expire();
