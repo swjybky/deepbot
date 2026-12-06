@@ -63,3 +63,32 @@ test("MainActivity, PreviewFiles, and VoiceRecorder guard host and lifecycle cal
   assert.match(voice, /void cancel\(\)[\s\S]*?waiting\s*=\s*null[\s\S]*?pending\.reject\("idle"\)[\s\S]*?halt\(\)/);
   assert.match(voice, /void onDestroy\(\)\s*\{\s*destroyed\s*=\s*true;\s*cancel\(\);/);
 });
+
+test("DownloadFiles dispatches all IO via MainActivity.background(), avoids onPause cleanup, and matches host capability allowlists", () => {
+  const main = readFileSync(join(javaDir, "MainActivity.java"), "utf8");
+  const downloads = readFileSync(join(javaDir, "DownloadFiles.java"), "utf8");
+  const nshConfig = JSON.parse(readFileSync(join(mobileDir, "nsh.json"), "utf8"));
+  const hostCaps = new Set(nshConfig.capabilities?.host ?? []);
+
+  for (const op of ["download.begin", "download.append", "download.finish", "download.release"]) {
+    assert.ok(hostCaps.has(op), `nsh.json missing host capability: ${op}`);
+    assert.ok(main.includes(`\\"${op}\\"`), `MainActivity.setGrantedCapabilities missing: ${op}`);
+    assert.ok(downloads.includes(`"${op}"`), `DownloadFiles missing handler: ${op}`);
+  }
+
+  assert.match(main, /downloads\s*=\s*new\s+DownloadFiles\(this,\s*getNoBackupFilesDir\(\)\)/);
+  assert.match(main, /downloads\.bind\(view,\s*this::background\)/);
+  assert.match(main, /requestCode == DownloadFiles\.REQUEST && downloads != null[\s\S]*?downloads\.onActivityResult\(/);
+  assert.match(main, /protected void onDestroy\(\)[\s\S]*?downloads\.destroy\(\)/);
+  const onPauseMatch = /protected void onPause\(\)[^}]*\}/.exec(main)?.[0] ?? "";
+  assert.ok(onPauseMatch, "MainActivity.onPause must exist");
+  assert.doesNotMatch(onPauseMatch, /downloads/);
+
+  assert.match(downloads, /void bind\(NshView view,\s*BiConsumer<NshHostReply,\s*Runnable> io\)/);
+  assert.match(downloads, /io\.accept\(reply,/);
+  assert.match(downloads, /dispatcher\.accept\(pending\.reply,/);
+  assert.doesNotMatch(downloads, /\.execute\(/);
+  assert.match(downloads, /ACTION_CREATE_DOCUMENT/);
+  assert.match(downloads, /MediaStore\.Downloads\.EXTERNAL_CONTENT_URI/);
+  assert.match(downloads, /void destroy\(\)/);
+});

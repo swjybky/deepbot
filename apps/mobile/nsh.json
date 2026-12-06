@@ -7,7 +7,7 @@
   "capabilities": {
     "picker": true,
     "clipboard": true,
-    "host": ["vault.read", "vault.write", "image.fit", "composer.pasteText", "composer.pickFiles", "preview.begin", "preview.append", "preview.finish", "preview.release", "voice.start", "voice.stop", "voice.cancel", "voice.settings"],
+    "host": ["vault.read", "vault.write", "image.fit", "composer.pasteText", "composer.pickFiles", "preview.begin", "preview.append", "preview.finish", "preview.release", "download.begin", "download.append", "download.finish", "download.release", "voice.start", "voice.stop", "voice.cancel", "voice.settings"],
     "network": { "http": [
       { "host": "*", "schemes": ["https"], "methods": ["POST"], "paths": ["/api/v1/auth/challenge", "/api/v1/auth/login", "/api/v1/auth/register", "/api/v1/auth/logout", "/api/v1/ws-ticket"] },
       { "host": "*", "schemes": ["https"], "methods": ["GET"], "paths": ["/ws/v1/control", "/ws/v1/bulk"] },

@@ -21,6 +21,10 @@ export function markdownBubbleImageMaxWidth(listWidth: number): number {
   return Math.min(360, Math.max(160, bubbleMax - 32));
 }
 
+export function fileLinkDisplayName(path: string): string {
+  return path.replace(/[/\\]+$/, "").split(/[/\\]/).pop() || "文件";
+}
+
 export async function resolveMessageImagePreview(
   messageId: string,
   href: string,

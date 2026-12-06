@@ -2,7 +2,7 @@ import { CONTROL_FRAME_BYTES, ControlChunks, ReplayGuard, chunkAttachmentPacket,
 import { isLoopbackHost, relayEndpoint, type CoordinatorPost } from "../../../packages/agent/src/multihost/device-session.ts";
 import type { BotLeaseInfo, ControlPacket, DeviceDirectoryEntry, RelayShareDirectory } from "../../../packages/agent/src/multihost/types.ts";
 import { isAttachmentSend, type ShareGrant } from "../../../packages/agent/src/protocol.ts";
-import type { PreviewRef, PreviewUpdate } from "../../../packages/agent/src/preview.ts";
+import { validFileInspectResult, type FileInspectResult, type PreviewRef, type PreviewUpdate, type ViewedFile } from "../../../packages/agent/src/preview.ts";
 import { PreviewReceiver, type PreviewSinkFactory } from "../../../packages/agent/src/multihost/preview-receiver.ts";
 import { ImageRelay } from "./image-relay.ts";
 import { open, seal, type RelayPeer, type Session } from "./crypto.ts";
@@ -296,7 +296,8 @@ export class DeviceRelay {
     }
     this.handlers.packet(id, packet);
     if (packet.kind !== "directory.page" && packet.kind !== "share.directory.res" && packet.kind !== "directory.unchanged" &&
-      packet.kind !== "snapshot.sync.res" && packet.kind !== "command.res" && packet.kind !== "panel.res") return;
+      packet.kind !== "snapshot.sync.res" && packet.kind !== "command.res" && packet.kind !== "panel.res" &&
+      packet.kind !== "preview.inspect.res") return;
     const waiter = this.waiters.get(packet.requestId);
     if (waiter && waiter.peer === id) {
       clearTimeout(waiter.timer);
@@ -331,6 +332,62 @@ export class DeviceRelay {
     });
     this.outbound = result.catch(() => {});
     return result;
+  }
+  async inspectFile(ref: PreviewRef): Promise<FileInspectResult> {
+    const ws = this.socket, peer = this.peer(ref.ownerHostId);
+    if (!ws || ws.readyState !== WebSocket.OPEN || !peer?.online) throw new Error("归属电脑离线");
+    const share = this.shares.get(ref.ownerHostId);
+    const wireRef = share ? { ...ref, ownerHostId: share.hostId } : ref;
+    const res = await this.request(ref.ownerHostId, { kind: "preview.inspect.req", requestId: crypto.randomUUID(), ref: wireRef });
+    if (res.kind !== "preview.inspect.res") {
+      throw new Error(res.kind === "command.res" && res.error ? res.error : "归属电脑未返回文件信息");
+    }
+    if (res.error) throw new Error(res.error);
+    if (!validFileInspectResult(res.info)) throw new Error("归属电脑返回了无效的文件信息");
+    return res.info;
+  }
+  downloadFile(
+    ref: PreviewRef,
+    sink: PreviewSinkFactory,
+    onProgress: (received: number, total: number) => void,
+  ): { promise: Promise<ViewedFile>; cancel: () => void } {
+    const ws = this.socket, peer = this.peer(ref.ownerHostId);
+    if (!ws || ws.readyState !== WebSocket.OPEN || !peer?.online) {
+      return { promise: Promise.reject(new Error("归属电脑离线")), cancel: () => {} };
+    }
+    let stopped = false;
+    const reader = new PreviewReceiver(ref.ownerHostId, crypto.randomUUID(), {
+      oneShot: true,
+      sink,
+      progress: (received, total) => {
+        if (!stopped) onProgress(received, total);
+      },
+      invalidated: () => {
+        this.images.previews.delete(reader.id);
+      },
+      send: async (targetPeer, p) => {
+        if (p.kind === "preview.req") {
+          await this.images.ensureLane();
+          if (reader.closed) return;
+        }
+        await this.send(targetPeer, p);
+      },
+    });
+    this.images.previews.set(reader.id, reader);
+    const share = this.shares.get(ref.ownerHostId);
+    const wireRef: PreviewRef = { ...(share ? { ...ref, ownerHostId: share.hostId } : ref), mode: "download" };
+    const promise = reader.start(wireRef).finally(() => {
+      this.images.previews.delete(reader.id);
+    });
+    return {
+      promise,
+      cancel: () => {
+        if (stopped || reader.isReady) return;
+        stopped = true;
+        this.images.previews.delete(reader.id);
+        reader.close("已取消下载");
+      },
+    };
   }
   viewFile(ref: PreviewRef, sink: PreviewSinkFactory, update: PreviewUpdate) {
     const inline = ref.source.kind === "markdownImage" || ref.source.kind === "messageImage";

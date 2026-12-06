@@ -189,7 +189,7 @@ export function ChatScreen() {
   const speech = voice.createVoiceInput({
     draft: () => m.page() === "chat" && !locked() ? edit() : null,
     onScreen: () => m.page() === "chat" || m.page() === "detail" ? m.composer() : null,
-    canSend: () => m.page() === "chat" && !m.previewEntry() && lifecycle() === "active" && canSendNow(),
+    canSend: () => m.page() === "chat" && !m.previewEntry() && !m.fileLinkDialog() && lifecycle() === "active" && canSendNow(),
     send: sendDraft,
     filled: () => voiceMode.set(false),
     error: message => m.alert.set(message),
@@ -211,13 +211,13 @@ export function ChatScreen() {
   const holdLabel = () => speech.cancelling() ? "松开取消录音" : speech.holding() ? "正在录音" : "按住说话";
   // Pause direct delivery when a preview covers the chat or Android loses focus during recognition.
   effect(() => {
-    if (m.page() !== "chat" || m.previewEntry() || (lifecycle() !== "active" && recognizing())) untracked(() => speech.leave());
+    if (m.page() !== "chat" || m.previewEntry() || m.fileLinkDialog() || (lifecycle() !== "active" && recognizing())) untracked(() => speech.leave());
   });
   const clock = () => { const s = Math.floor(speech.elapsed() / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
   const timeline = computed(() => buildMobileTimeline(m.messages(), m.attentions()));
   const visibleResults = watchWorkResults({
     bot, scroll: () => scroll, headerHeight: topPad,
-    visible: () => lifecycle() === "active" && m.page() === "chat" && !m.previewEntry() && !menuOpen() && !activityOpen() && !voicePanelVisible(),
+    visible: () => lifecycle() === "active" && m.page() === "chat" && !m.previewEntry() && !m.fileLinkDialog() && !menuOpen() && !activityOpen() && !voicePanelVisible(),
   });
   const listWidth = signal(0);
   const draftKey = m.composer()!.key;

@@ -10,7 +10,7 @@ import { botFill } from "../../../desktop/ui/theme/avatar";
 import { fitChatImageBox, INLINE_IMAGE_MAX_HEIGHT, inlineImageMaxWidth, type ChatImageState, type ImageDimensions } from "../chat-images";
 import * as m from "../client";
 import { prepareMobileMarkdown } from "../markdown-document";
-import { markdownBubbleImageMaxWidth, resolveMessageImagePreview } from "../markdown-preview";
+import { fileLinkDisplayName, markdownBubbleImageMaxWidth, resolveMessageImagePreview } from "../markdown-preview";
 import { hasBlockMarkdown } from "../text";
 import { ChatFileLabel } from "./shared";
 
@@ -306,12 +306,18 @@ export function MobileMessageBubble(props: {
           }).catch(() => m.alert.set("无法识别此图片引用"));
         }}
         onLinkPress={e => {
-          const path = linkPath(e.url), messageId = props.msg.id, bot = m.selected(); if (!path || !bot) return;
-          void previewLinkKey(e.url).then(linkKey => { if (m.selected()?.id === bot.id && m.selected()?.hostId === bot.hostId && m.page() === "chat")
-            m.showFile(path.split(/[/\\]/).pop() || "文件", { kind: "messageLink", messageId, linkKey }); }).catch(() => m.alert.set("无法识别文件链接"));
+          const path = linkPath(e.url), messageId = props.msg.id, bot = m.selected();
+          if (!path || !bot) return;
+          const linkName = fileLinkDisplayName(path);
+          void previewLinkKey(e.url).then(linkKey => {
+            if (m.selected()?.id === bot.id && m.selected()?.hostId === bot.hostId && m.page() === "chat") {
+              m.openMessageFileLink(linkName, messageId, linkKey);
+            }
+          }).catch(() => m.alert.set("无法识别文件链接"));
         }}
         classes={{ root: "text-message font-medium text-foreground",
-          paragraph: "text-message font-medium text-foreground", strong: "font-semibold", heading: "text-nav font-semibold text-foreground" }} />}>
+          paragraph: "text-message font-medium text-foreground", strong: "font-semibold", heading: "text-nav font-semibold text-foreground",
+          link: "text-message font-medium text-foreground underline" }} />}>
         <Text class={`text-message font-medium ${isMine() ? "text-white" : "text-foreground"}`}>{props.msg.text}</Text></If></View></If>
     </View>
   </View>;
@@ -353,7 +359,8 @@ export function FloatingMessagePreview(props: {
     </View></If>
     <If when={hasText()}><If when={isTruncated()} else={
       <If when={isPerson()} else={<TextView markdown={props.msg.text} links="report" classes={{ root: "text-message font-medium text-foreground",
-        paragraph: "text-message font-medium text-foreground", strong: "font-semibold", heading: "text-nav font-semibold text-foreground" }} />}>
+        paragraph: "text-message font-medium text-foreground", strong: "font-semibold", heading: "text-nav font-semibold text-foreground",
+        link: "text-message font-medium text-foreground underline" }} />}>
         <Text class={`text-message font-medium ${isMine() ? "text-white" : "text-foreground"}`}>{props.msg.text}</Text>
       </If>
     }>

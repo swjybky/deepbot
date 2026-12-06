@@ -1,6 +1,6 @@
-import type { PreviewSource, PreviewRef, PreviewUpdate } from "../../../packages/agent/src/preview.ts";
+import type { FileInspectResult, PreviewSource, PreviewRef, PreviewUpdate } from "../../../packages/agent/src/preview.ts";
 import type { ScreenRect } from "../../desktop/ui/components/motion";
-import { privateSink } from "./preview-store";
+import { downloadSink, privateSink } from "./preview-store";
 import { createMarkdownImageLoader, inlineImageSink } from "./markdown-preview.ts";
 import { createChatImageStore, type CachedChatImage, type ChatImageState, type ImageDimensions } from "./chat-images.ts";
 import { batch, computed, signal } from "nsh";
@@ -22,7 +22,7 @@ import { clearDraft, clearPendingForHost, identityFor, pendingFor, readHomeDirec
 import { markWorkSeen, seenKey, summarizeWork, syncWorkSeen, unseenWorkIds, workCounts, type WorkList, type WorkSeen } from "./work-overview.ts";
 
 export type BotItem = DirectoryEntry & { hostId: string; epoch: number; summary: string; time: number; pinnedAt: number; share?: ShareGrant };
-type HostAccess = Pick<DeviceDirectoryEntry, "hostId" | "label" | "online"> & { available: boolean; canCreate: boolean; panel: boolean; panelVersion?: 1 | 2; preview?: boolean };
+type HostAccess = Pick<DeviceDirectoryEntry, "hostId" | "label" | "online"> & { available: boolean; canCreate: boolean; panel: boolean; panelVersion?: 1 | 2; preview?: boolean; fileTransfer?: boolean };
 type Peer = DeviceDirectoryEntry & HostAccess;
 type SharedHost = HostAccess & { entry: ReceivedShare };
 export type { Line };
@@ -35,8 +35,19 @@ export const homeBots = signal<(BotItem & { restored?: true })[]>([]);
 export const replyingAttention = signal<Record<string, boolean>>({});
 export const chatSourceRect = signal<ScreenRect | null>(null);
 export const detailSourceRect = signal<ScreenRect | null>(null);
-export const previewEntry = signal<{ name: string; ref: PreviewRef; sourceRect?: ScreenRect | null; previewSrc?: string | undefined } | null>(null);
-export function showFile(name: string, source: PreviewSource, options?: { sourceRect?: ScreenRect | null; previewSrc?: string | undefined }) {
+export type PreviewEntry = {
+  name: string;
+  ref: PreviewRef;
+  sourceRect?: ScreenRect | null;
+  previewSrc?: string | undefined;
+  inspect?: FileInspectResult | undefined;
+};
+export const previewEntry = signal<PreviewEntry | null>(null);
+export function showFile(
+  name: string,
+  source: PreviewSource,
+  options?: { sourceRect?: ScreenRect | null; previewSrc?: string | undefined; inspect?: FileInspectResult | undefined },
+) {
   const b = selected();
   if (b) {
     previewEntry.set({
@@ -44,8 +55,125 @@ export function showFile(name: string, source: PreviewSource, options?: { source
       ref: { ownerHostId: b.hostId, botId: b.id, ownerEpoch: b.epoch, source },
       ...(options?.sourceRect !== undefined ? { sourceRect: options.sourceRect } : {}),
       ...(options?.previewSrc !== undefined ? { previewSrc: options.previewSrc } : {}),
+      ...(options?.inspect !== undefined ? { inspect: options.inspect } : {}),
     });
   }
+}
+export type FileLinkDialogState =
+  | { phase: "inspecting"; name: string; ref: PreviewRef }
+  | { phase: "ready"; name: string; ref: PreviewRef; info: FileInspectResult }
+  | { phase: "downloading"; name: string; ref: PreviewRef; info: FileInspectResult; received: number; total: number }
+  | { phase: "done"; name: string; ref: PreviewRef; info: FileInspectResult; savedPath: string }
+  | { phase: "error"; name: string; ref: PreviewRef; info?: FileInspectResult; message: string };
+export const fileLinkDialog = signal<FileLinkDialogState | null>(null);
+let fileLinkSeq = 0;
+let activeFileDownloadCancel: (() => void) | undefined;
+function stopActiveFileDownload() {
+  const cancel = activeFileDownloadCancel;
+  activeFileDownloadCancel = undefined;
+  cancel?.();
+}
+export function closeFileLinkDialog() {
+  ++fileLinkSeq;
+  stopActiveFileDownload();
+  fileLinkDialog.set(null);
+}
+export function cancelFileLinkDownload() {
+  closeFileLinkDialog();
+}
+export function openMessageFileLink(name: string, messageId: string, linkKey: string) {
+  const bot = selected(), link = relay, h = bot ? owner(bot.hostId) : undefined;
+  if (!bot) return;
+  if (!link || !h?.available || !canUseBot(bot)) {
+    alert.set("归属电脑离线");
+    return;
+  }
+  const source: PreviewSource = { kind: "messageLink", messageId, linkKey };
+  if (!h.fileTransfer) {
+    showFile(name, source);
+    return;
+  }
+  stopActiveFileDownload();
+  const seq = ++fileLinkSeq;
+  const ref: PreviewRef = { ownerHostId: bot.hostId, botId: bot.id, ownerEpoch: bot.epoch, source };
+  fileLinkDialog.set({ phase: "inspecting", name, ref });
+  void link.inspectFile(ref).then(
+    info => {
+      if (seq !== fileLinkSeq || fileLinkDialog()?.phase !== "inspecting") return;
+      const current = selected();
+      if (!current || current.hostId !== bot.hostId || current.id !== bot.id || current.epoch !== bot.epoch) {
+        fileLinkDialog.set(null);
+        return;
+      }
+      if (info.entryType === "file" && info.previewKind) {
+        fileLinkDialog.set(null);
+        showFile(info.name, ref.source, { inspect: info });
+        return;
+      }
+      fileLinkDialog.set({ phase: "ready", name: info.name, ref, info });
+    },
+    e => {
+      if (seq !== fileLinkSeq || fileLinkDialog()?.phase !== "inspecting") return;
+      fileLinkDialog.set({ phase: "error", name, ref, message: reason(e) });
+    },
+  );
+}
+export function startFileLinkDownload() {
+  const dlg = fileLinkDialog();
+  const info = dlg && (dlg.phase === "ready" || dlg.phase === "error") ? dlg.info : undefined;
+  if (!dlg || !info || !info.downloadable) return;
+  const link = relay, h = owner(dlg.ref.ownerHostId);
+  if (!link || !h?.available) {
+    fileLinkDialog.set({ phase: "error", name: dlg.name, ref: dlg.ref, info, message: "归属电脑离线" });
+    return;
+  }
+  if (!h.fileTransfer) {
+    fileLinkDialog.set({ phase: "error", name: dlg.name, ref: dlg.ref, info, message: "请更新归属电脑以支持文件下载" });
+    return;
+  }
+  stopActiveFileDownload();
+  const seq = ++fileLinkSeq;
+  fileLinkDialog.set({ phase: "downloading", name: dlg.name, ref: dlg.ref, info, received: 0, total: info.bytes });
+  const { promise, cancel } = link.downloadFile(dlg.ref, downloadSink, (received, metaTotal) => {
+    if (seq !== fileLinkSeq) return;
+    const cur = fileLinkDialog();
+    if (cur?.phase !== "downloading") return;
+    fileLinkDialog.set({
+      ...cur,
+      received,
+      total: metaTotal > 0 ? metaTotal : cur.total,
+    });
+  });
+  activeFileDownloadCancel = cancel;
+  void promise.then(
+    viewed => {
+      if (activeFileDownloadCancel === cancel) activeFileDownloadCancel = undefined;
+      if (seq !== fileLinkSeq) return;
+      fileLinkDialog.set({ phase: "done", name: dlg.name, ref: dlg.ref, info, savedPath: viewed.content });
+    },
+    e => {
+      if (activeFileDownloadCancel === cancel) activeFileDownloadCancel = undefined;
+      if (seq !== fileLinkSeq) return;
+      const cur = fileLinkDialog();
+      if (!cur || cur.phase !== "downloading") return;
+      fileLinkDialog.set({ phase: "error", name: dlg.name, ref: dlg.ref, info, message: reason(e) });
+    },
+  );
+}
+export function downloadCurrentPreview() {
+  const entry = previewEntry();
+  if (!entry || !entry.inspect?.downloadable) return;
+  const h = owner(entry.ref.ownerHostId);
+  if (!relay || !h?.available) {
+    fileLinkDialog.set({ phase: "error", name: entry.name, ref: entry.ref, info: entry.inspect, message: "归属电脑离线" });
+    return;
+  }
+  if (!h.fileTransfer) {
+    fileLinkDialog.set({ phase: "error", name: entry.name, ref: entry.ref, info: entry.inspect, message: "请更新归属电脑以支持文件下载" });
+    return;
+  }
+  fileLinkDialog.set({ phase: "ready", name: entry.inspect.name, ref: entry.ref, info: entry.inspect });
+  startFileLinkDownload();
 }
 export function viewFile(ref: PreviewRef, update: PreviewUpdate, name?: string) {
   if (ref.source.kind === "chatImage") {
@@ -304,11 +432,13 @@ function leaveChat() {
     threadCache.retain(thread);
   }
   openThread = undefined;
+  closeFileLinkDialog();
   unwatch(); ++viewToken; loadingOlder.set(false);
 }
 
 export function back() {
   alert.set("");
+  if (fileLinkDialog()) { closeFileLinkDialog(); return true; }
   if (previewEntry()) { previewEntry.set(null); return true; }
   if (page() === "detail") { if (panelBack?.()) return true; detailWorkList.set(undefined); page.set("chat"); return true; }
   if (page() === "voice") { page.set("account"); return true; }
@@ -408,7 +538,18 @@ async function attach(account: Session) {
         else if (!online.has(id)) directories.get(id)!.seq = -1;
       }
       batch(() => {
-        hosts.set(pcs.map(d => ({ ...d, available: d.online && !!owner(d.hostId)?.available, canCreate: !!owner(d.hostId)?.canCreate, preview: !!owner(d.hostId)?.preview, panel: !!owner(d.hostId)?.panel })));
+        hosts.set(pcs.map(d => {
+          const prev = owner(d.hostId);
+          return {
+            ...d,
+            available: d.online && !!prev?.available,
+            canCreate: !!prev?.canCreate,
+            preview: !!prev?.preview,
+            fileTransfer: !!prev?.fileTransfer,
+            panel: !!prev?.panel,
+            ...(prev?.panelVersion ? { panelVersion: prev.panelVersion } : {}),
+          };
+        }));
         connected.set(true);
         updateBots();
       });
@@ -452,6 +593,7 @@ export async function logout() {
 }
 function resetAccount(feedback: string) {
   clearTimeout(backgroundTimer);
+  closeFileLinkDialog();
   ++viewToken; relay?.stop(); relay = undefined; watch = undefined; requested.clear(); prefetches.clear(); failedPrefetches.clear(); directories.clear(); leases.clear();
   chatImages.clear(); threadCache.clear(); readReplyTimes.clear(); openThread = undefined;
   batch(() => {
@@ -519,7 +661,9 @@ function updateShareDirectory(received: ReceivedShare[]) {
       directories.get(id)!.seq = -1;
     }
     next.set(id, { hostId: id, label: card.hostLabel, entry, online: home.online, canCreate: false,
-      available: home.online && sameHome && !!old?.available, panel: sameHome && !!old?.panel, preview: sameHome && !!old?.preview });
+      available: home.online && sameHome && !!old?.available, panel: sameHome && !!old?.panel,
+      ...(sameHome && old?.panelVersion ? { panelVersion: old.panelVersion } : {}),
+      preview: sameHome && !!old?.preview, fileTransfer: sameHome && !!old?.fileTransfer });
   }
   for (const id of previous.keys()) if (!next.has(id)) forgetSharedBot(id);
   if (item?.hostId.startsWith("share:") && !previous.has(item.hostId) && !next.has(item.hostId)) forgetSharedBot(item.hostId);
@@ -658,6 +802,8 @@ function updateBots() {
   updateHomeDirectory(rows, c);
   const opened = previewEntry();
   if (opened && !rows.some(b => b.id === opened.ref.botId && b.hostId === opened.ref.ownerHostId && b.epoch === opened.ref.ownerEpoch)) previewEntry.set(null);
+  const dlg = fileLinkDialog();
+  if (dlg && !rows.some(b => b.id === dlg.ref.botId && b.hostId === dlg.ref.ownerHostId && b.epoch === dlg.ref.ownerEpoch)) closeFileLinkDialog();
   const old = selected();
   if (!old) return;
   const current = rows.find(b => b.hostId === old.hostId && b.id === old.id);
@@ -698,6 +844,7 @@ function receiveSharedBot(id: string, packet: Extract<ControlPacket, { kind: "sh
     ...current,
     available: true,
     preview: packet.previewVersion === 1,
+    fileTransfer: packet.fileTransferVersion === 1,
     panel: hasPanel,
     ...(packet.panelVersion ? { panelVersion: packet.panelVersion } : {}),
   });
@@ -881,7 +1028,7 @@ function receive(host: string, packet: ControlPacket) {
     if (attempt) attempt.waiting = false;
     cached.seq = packet.seq;
     batch(() => {
-      hosts.set(hosts().map(h => h.hostId === host ? { ...h, available: true } : h));
+      hosts.set(hosts().map(h => h.hostId === host ? { ...h, available: true, fileTransfer: packet.fileTransferVersion === 1 } : h));
       updateBots();
     });
     syncHostAfterDirectory(host, packet.seq);
@@ -914,6 +1061,7 @@ function receive(host: string, packet: ControlPacket) {
         ...h,
         available: h.online,
         preview: packet.previewVersion === 1,
+        fileTransfer: packet.fileTransferVersion === 1,
         canCreate: packet.kind === "directory.page" && packet.canCreate === true,
         panel: packet.kind === "directory.page" || packet.panelVersion === 1 || packet.panelVersion === 2,
         ...(packet.panelVersion === 2

@@ -33,6 +33,7 @@ public final class MainActivity extends Activity {
     private EditText composerEditor;
     private final ViewTreeObserver.OnGlobalLayoutListener composerLayout = this::syncComposerLineHeight;
     private PreviewFiles previews;
+    private DownloadFiles downloads;
     private VoiceRecorder voice;
     private ChatFilePicker chatFilePicker;
     private ConnectivityManager connectivity;
@@ -52,9 +53,11 @@ public final class MainActivity extends Activity {
         view.requestApplyInsets();
         view.setStorageDirectory(getNoBackupFilesDir());
         view.setParams(Collections.singletonMap("legacyPaste", Build.VERSION.SDK_INT < 31));
-        view.setGrantedCapabilities("{\"picker\":true,\"clipboard\":true,\"host\":[\"vault.read\",\"vault.write\",\"image.fit\",\"composer.pasteText\",\"composer.pickFiles\",\"preview.begin\",\"preview.append\",\"preview.finish\",\"preview.release\",\"voice.start\",\"voice.stop\",\"voice.cancel\",\"voice.settings\"],\"network\":{\"hosts\":[\"*\"]}}");
+        view.setGrantedCapabilities("{\"picker\":true,\"clipboard\":true,\"host\":[\"vault.read\",\"vault.write\",\"image.fit\",\"composer.pasteText\",\"composer.pickFiles\",\"preview.begin\",\"preview.append\",\"preview.finish\",\"preview.release\",\"download.begin\",\"download.append\",\"download.finish\",\"download.release\",\"voice.start\",\"voice.stop\",\"voice.cancel\",\"voice.settings\"],\"network\":{\"hosts\":[\"*\"]}}");
         previews = new PreviewFiles(getNoBackupFilesDir());
         previews.bind(this, view, this::background);
+        downloads = new DownloadFiles(this, getNoBackupFilesDir());
+        downloads.bind(view, this::background);
         voice = new VoiceRecorder(this, view);
         voice.bind();
         chatFilePicker = new ChatFilePicker(this);
@@ -171,6 +174,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == ChatFilePicker.REQUEST && chatFilePicker != null) chatFilePicker.result(resultCode, data, this::background);
+        else if (requestCode == DownloadFiles.REQUEST && downloads != null) downloads.onActivityResult(resultCode, data);
         else super.onActivityResult(requestCode, resultCode, data);
     }
 
@@ -184,6 +188,7 @@ public final class MainActivity extends Activity {
         }
         if (voice != null) voice.onDestroy();
         if (chatFilePicker != null) chatFilePicker.destroy();
+        if (downloads != null) downloads.destroy();
         if (previews != null) previews.foreground(false);
         if (view != null) {
             view.getViewTreeObserver().removeOnGlobalLayoutListener(composerLayout);

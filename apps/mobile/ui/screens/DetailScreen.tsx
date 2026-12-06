@@ -1,11 +1,14 @@
-import { Animated, AnimatedValue, cleanup, effect, lifecycle, PanResponder, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import { Animated, AnimatedValue, cleanup, effect, lifecycle, PanResponder, reduceMotion, Scroll, signal, Text, token, untracked, View, windowSize } from "nsh";
 import { Tab, Tabs } from "nsh/base";
+import type { FileInspectResult } from "../../../../packages/agent/src/preview";
 import type { PanelTab } from "../../../../packages/agent/src/protocol";
 import { FileViewer } from "../../../desktop/ui/components/FileViewer";
+import { Icon } from "../../../desktop/ui/components/Icon";
 import { computeFlip, CONTINUOUS_EASE, DirectionalPane, type ScreenRect } from "../../../desktop/ui/components/motion";
 import { PeerPanel } from "../../../desktop/ui/components/PeerPanel";
+import { Pressable } from "../../../desktop/ui/components/Pressable";
 import * as m from "../client";
-import { Avatar, Back, detailStageProgress, HeaderBar, MOBILE_MOTION_MS, Notice, safeBottom, safeLeft, safeRight } from "./shared";
+import { Action, Avatar, Back, detailStageProgress, HeaderBar, MOBILE_MOTION_MS, Notice, round, safeBottom, safeLeft, safeRight, safeTop } from "./shared";
 
 const tabs: { key: PanelTab; label: string }[] = [
   { key: "activity", label: "动态" },
@@ -24,7 +27,7 @@ export function DetailScreen() {
     m.setDetailTab(next);
   };
   const readWork = (id: string) => {
-    if (m.page() === "detail" && !m.previewEntry() && lifecycle() === "active") m.markWorkResultsSeen(bot(), new Set([id]));
+    if (m.page() === "detail" && !m.previewEntry() && !m.fileLinkDialog() && lifecycle() === "active") m.markWorkResultsSeen(bot(), new Set([id]));
   };
   const sourceRect = untracked(m.detailSourceRect);
   const win = untracked(windowSize);
@@ -127,9 +130,23 @@ export function FilePreviewOverlay(p: { entry: NonNullable<ReturnType<typeof m.p
     void anim.start();
     return () => { anim.stop(); };
   });
+  const canDownload = () => Boolean(p.entry.inspect?.downloadable && m.owner(p.entry.ref.ownerHostId)?.fileTransfer);
   return <View class="absolute inset-0 bg-background" testID="mobile-file-view" style={{ opacity: progress }}>
     <View style={reduceMotion() ? undefined : { opacity: chromeOpacity }} {...dragDismiss.panHandlers}>
-      <HeaderBar><Back/><Text class="min-w-0 flex-1 px-3 text-center line-clamp-1 text-nav font-semibold text-foreground">{p.entry.name}</Text><View class="w-11"/></HeaderBar>
+      <HeaderBar>
+        <Back/>
+        <Text class="min-w-0 flex-1 px-3 text-center line-clamp-1 text-nav font-semibold text-foreground">{p.entry.name}</Text>
+        <If when={canDownload()} else={<View class="w-11"/>}>
+          <Pressable
+            class={round}
+            accessibilityLabel="下载到本地"
+            testID="mobile-preview-download"
+            onPress={() => { m.downloadCurrentPreview(); }}
+          >
+            <Icon name="download" size={20} />
+          </Pressable>
+        </If>
+      </HeaderBar>
     </View>
     <View class="min-h-0 flex-1" style={reduceMotion() ? undefined : { transform: [{ translateX: tx }, { translateY: ty }, { scale }] }}>
       <Scroll class="flex-1" contentStyle={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight(), paddingBottom: 24 + safeBottom() }}>
@@ -137,4 +154,187 @@ export function FilePreviewOverlay(p: { entry: NonNullable<ReturnType<typeof m.p
       </Scroll>
     </View>
   </View>;
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) {
+    const kb = bytes / 1024;
+    return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+  }
+  if (bytes < 1024 * 1024 * 1024) {
+    const mb = bytes / (1024 * 1024);
+    return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
+  }
+  const gb = bytes / (1024 * 1024 * 1024);
+  return `${gb < 10 ? gb.toFixed(1) : Math.round(gb)} GB`;
+}
+
+export function FileLinkDownloadModal(p: {
+  state: m.FileLinkDialogState;
+  onConfirm?: () => void;
+  onCancel?: () => void;
+  onClose?: () => void;
+}) {
+  const onConfirm = () => (p.onConfirm ?? m.startFileLinkDownload)();
+  const onCancel = () => (p.onCancel ?? m.cancelFileLinkDownload)();
+  const onClose = () => (p.onClose ?? m.closeFileLinkDialog)();
+  const phase = () => p.state.phase;
+  const readyInfo = () => (p.state.phase === "ready" ? p.state.info : null);
+  const downloadingState = () => (p.state.phase === "downloading" ? p.state : null);
+  const doneState = () => (p.state.phase === "done" ? p.state : null);
+  const errorState = () => (p.state.phase === "error" ? p.state : null);
+  const title = () => {
+    const s = p.state;
+    if ((s.phase === "downloading" || s.phase === "done") && s.info.entryType === "directory") {
+      return s.info.downloadName;
+    }
+    return s.name;
+  };
+  const readySummary = (info: FileInspectResult) => {
+    if (info.entryType === "directory") {
+      const count = info.fileCount ?? 0;
+      return count === 0
+        ? `空文件夹 · 将打包为 ${info.downloadName}`
+        : `文件夹 · 共 ${count} 个文件，约 ${formatFileSize(info.bytes)} · 将打包为 ${info.downloadName}`;
+    }
+    return `文件 · ${formatFileSize(info.bytes)} · 暂不支持直接预览，可下载到本地`;
+  };
+  const onBackdropPress = () => {
+    if (phase() !== "downloading") onClose();
+  };
+
+  return (
+    <View
+      class="absolute inset-0 items-center justify-center"
+      style={{
+        paddingTop: safeTop() + 16,
+        paddingBottom: safeBottom() + 16,
+        paddingLeft: 20 + safeLeft(),
+        paddingRight: 20 + safeRight(),
+      }}
+    >
+      <View
+        testID="mobile-file-link-backdrop"
+        class="absolute inset-0"
+        style={{ backgroundColor: token("overlay") }}
+        accessibilityLabel="关闭弹窗"
+        onPress={onBackdropPress}
+      />
+      <View
+        testID="mobile-file-link-dialog"
+        class="w-full max-w-[360px] gap-4 rounded-sheet border border-edge bg-card p-5 shadow-popover"
+        android={{ elevation: 12 }}
+      >
+        <View class="flex-row items-start gap-3">
+          <View class="h-10 w-10 shrink-0 items-center justify-center rounded-control border border-edge bg-secondary">
+            <Icon name={phase() === "done" ? "check" : "download"} size={20} color={token(phase() === "done" ? "feedback-success" : "foreground")} />
+          </View>
+          <View class="min-w-0 flex-1 gap-1">
+            <Text role="header" class="line-clamp-2 text-title font-semibold text-foreground" testID="mobile-file-link-title">
+              {title()}
+            </Text>
+            <If when={phase() === "inspecting"}>
+              <Text class="text-body text-muted-foreground">正在读取文件信息…</Text>
+            </If>
+            <If when={readyInfo()}>
+              {info => <Text class="text-body text-muted-foreground" testID="mobile-file-link-summary">{readySummary(info())}</Text>}
+            </If>
+          </View>
+        </View>
+
+        <If when={phase() === "inspecting"}>
+          <View class="pt-1">
+            <Action label="取消" tone="neutral" testID="mobile-file-link-cancel" press={onClose} />
+          </View>
+        </If>
+
+        <If when={readyInfo()}>
+          {info => (
+            <View class="gap-3">
+              <If when={!info().downloadable}>
+                <View class="rounded-control border border-feedback-error bg-feedback-error-bg px-3 py-2.5" testID="mobile-file-link-blocked">
+                  <Text class="text-body text-feedback-error">{info().downloadBlockedReason || "当前文件暂不支持下载"}</Text>
+                </View>
+              </If>
+              <If when={info().downloadable} else={
+                <Action label="关闭" tone="neutral" testID="mobile-file-link-close" press={onClose} />
+              }>
+                <View class="gap-2">
+                  <Action
+                    label={info().entryType === "directory" ? "打包并下载 (.zip)" : "下载到本地"}
+                    testID="mobile-file-download-confirm"
+                    press={onConfirm}
+                  />
+                  <Action label="取消" tone="neutral" testID="mobile-file-link-cancel" press={onClose} />
+                </View>
+              </If>
+            </View>
+          )}
+        </If>
+
+        <If when={downloadingState()}>
+          {dl => {
+            const pct = () => dl().total > 0 ? Math.min(100, Math.max(0, Math.floor((dl().received * 100) / dl().total))) : 0;
+            const statusText = () => dl().info.entryType === "directory" && dl().received === 0
+              ? "正在打包并准备下载…"
+              : "正在下载到本地…";
+            return (
+              <View class="gap-3">
+                <View class="gap-2">
+                  <Text class="text-body text-muted-foreground">{statusText()}</Text>
+                  <View class="h-2 w-full overflow-hidden rounded-full bg-track" role="progressbar" testID="mobile-file-download-progress">
+                    <View class="h-full bg-primary" style={{ width: `${pct()}%` }} />
+                  </View>
+                  <View class="flex-row items-center justify-between gap-2">
+                    <Text class="text-meta font-semibold text-foreground" style={{ fontVariant: "tabular-nums" }} testID="mobile-file-download-pct">
+                      {`${pct()}%`}
+                    </Text>
+                    <Text class="text-meta text-muted-foreground" style={{ fontVariant: "tabular-nums" }} testID="mobile-file-download-bytes">
+                      {`${formatFileSize(dl().received)} / ${formatFileSize(dl().total)}`}
+                    </Text>
+                  </View>
+                </View>
+                <Action label="取消下载" tone="neutral" testID="mobile-file-download-cancel" press={onCancel} />
+              </View>
+            );
+          }}
+        </If>
+
+        <If when={doneState()}>
+          {done => (
+            <View class="gap-3">
+              <View class="gap-1 rounded-control border border-edge bg-secondary px-3 py-2.5">
+                <Text class="text-body font-semibold text-feedback-success">已保存到本地</Text>
+                <Text class="text-meta text-muted-foreground" testID="mobile-file-download-path">{done().savedPath}</Text>
+              </View>
+              <Action label="完成" testID="mobile-file-download-done" press={onClose} />
+            </View>
+          )}
+        </If>
+
+        <If when={errorState()}>
+          {err => (
+            <View class="gap-3">
+              <View class="rounded-control border border-feedback-error bg-feedback-error-bg px-3 py-2.5" testID="mobile-file-link-error">
+                <Text class="text-body text-feedback-error">{err().message}</Text>
+              </View>
+              <View class="gap-2">
+                <If when={Boolean(err().info?.downloadable)}>
+                  <Action label="重试" testID="mobile-file-download-retry" press={onConfirm} />
+                </If>
+                <Action
+                  label="关闭"
+                  tone="neutral"
+                  testID="mobile-file-link-close"
+                  press={onClose}
+                />
+              </View>
+            </View>
+          )}
+        </If>
+      </View>
+    </View>
+  );
 }

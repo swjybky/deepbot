@@ -15,16 +15,20 @@ const fixture = {
       return get;
     },
     host: { call: async (op, arg) => {
+      if (op.startsWith("download.") && fixture.downloadHostCall) return fixture.downloadHostCall(op, arg);
       if (op === "vault.read") return vault.get(arg);
       assert.equal(op, "vault.write");
       const { key, value } = JSON.parse(arg);
       vault.set(key, value);
     } },
   },
+  downloadHostCall: null,
   relay: class {
     static latest;
     requests = [];
     sent = [];
+    inspects = [];
+    downloads = [];
     stops = 0;
     probes = 0;
     resets = 0;
@@ -36,6 +40,23 @@ const fixture = {
     send(host, packet) { this.sent.push({ host, ...packet }); return Promise.resolve(); }
     request(host, packet) {
       return new Promise(resolve => this.requests.push({ host, ...packet, resolve }));
+    }
+    inspectFile(ref) {
+      return new Promise((resolve, reject) => this.inspects.push({ ref, resolve, reject }));
+    }
+    downloadFile(ref, sink, onProgress) {
+      let resolve, reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      const entry = { ref, sink, onProgress, resolve, reject, cancelled: false };
+      this.downloads.push(entry);
+      return {
+        promise,
+        cancel: () => {
+          if (entry.cancelled) return;
+          entry.cancelled = true;
+          reject(new Error("已取消下载"));
+        },
+      };
     }
   },
 };
@@ -751,5 +772,162 @@ test("warmChat starts history before chat() adopts it, preserves buffered deltas
   resolve(freshReq, [line("dm:beta", "b1", "更新预览", 200)], { seq: 6 });
   await flush();
   assert.deepEqual(m.messages().map(msg => msg.text), ["更新预览"]);
+  await m.logout();
+});
+
+test("fileTransferVersion capability syncs across directory.page, directory.unchanged, share.directory.res, and snapshot.sync.res, and openMessageFileLink routes preview vs download modal cleanly", async () => {
+  const sig = "f".repeat(64);
+  const relay = await setup();
+  // Legacy host without fileTransferVersion falls back to showFile().
+  list(relay, [bot("alpha")], 2, { previewVersion: 1, syncVersion: 1, signature: sig });
+  assert.equal(m.owner(hostId)?.preview, true);
+  assert.equal(m.owner(hostId)?.fileTransfer, false);
+
+  m.chat(findBot("alpha"));
+  resolve(request(relay), []);
+  await flush();
+  m.openMessageFileLink("legacy.md", "m1", "k1");
+  assert.equal(m.fileLinkDialog(), null);
+  assert.equal(m.previewEntry()?.name, "legacy.md");
+  assert.equal(m.back(), true);
+  assert.equal(m.previewEntry(), null);
+
+  // directory.unchanged carrying fileTransferVersion: 1 upgrades capability without wiping cached directory.
+  const syncReq = relay.requests.at(-1);
+  relay.handlers.packet(hostId, {
+    kind: "directory.unchanged",
+    requestId: syncReq?.requestId ?? "",
+    seq: 2,
+    syncVersion: 1,
+    signature: sig,
+    fileTransferVersion: 1,
+  });
+  assert.equal(m.owner(hostId)?.fileTransfer, true);
+
+  // Inspecting a previewable file closes dialog and opens FilePreviewOverlay with inspect metadata.
+  m.openMessageFileLink("notes.md", "m1", "k-md");
+  assert.equal(m.fileLinkDialog()?.phase, "inspecting");
+  const mdInfo = {
+    name: "notes.md",
+    downloadName: "notes.md",
+    entryType: "file",
+    previewKind: "text",
+    textFormat: "markdown",
+    mime: "text/markdown",
+    bytes: 42,
+    downloadable: true,
+  };
+  relay.inspects.at(-1).resolve(mdInfo);
+  await flush();
+  assert.equal(m.fileLinkDialog(), null);
+  assert.equal(m.previewEntry()?.name, "notes.md");
+  assert.deepEqual(m.previewEntry()?.inspect, mdInfo);
+
+  // downloadCurrentPreview triggers downloadSink -> host.call("download.*") while keeping previewEntry open, and back() closes dialog first.
+  const hostOps = [];
+  fixture.downloadHostCall = async (op, arg) => {
+    hostOps.push([op, arg]);
+    if (op === "download.begin") return "dl-1";
+    if (op === "download.finish") return JSON.stringify({ savedPath: "Download/DeepBot/notes.md" });
+    return true;
+  };
+  m.downloadCurrentPreview();
+  assert.equal(m.fileLinkDialog()?.phase, "downloading");
+  const dl1 = relay.downloads.at(-1);
+  const sink1 = await dl1.sink({
+    kind: "file",
+    name: "notes.md",
+    mime: "text/markdown",
+    bytes: 5,
+    originalBytes: 5,
+    truncated: false,
+    version: "v1",
+  });
+  const payload = new TextEncoder().encode("hello");
+  const sha = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", payload)), b => b.toString(16).padStart(2, "0")).join("");
+  await sink1.append(payload);
+  dl1.onProgress(5, 5);
+  const savedPath = await sink1.finish(sha);
+  assert.equal(savedPath, "Download/DeepBot/notes.md");
+  dl1.resolve({ meta: { kind: "file", name: "notes.md", mime: "text/markdown", bytes: 5, originalBytes: 5, truncated: false, version: "v1" }, content: savedPath });
+  await flush();
+  assert.equal(m.fileLinkDialog()?.phase, "done");
+  assert.equal(m.fileLinkDialog()?.savedPath, "Download/DeepBot/notes.md");
+  assert.ok(m.previewEntry(), "previewEntry stays open behind completed download dialog");
+  assert.deepEqual(hostOps.map(([op]) => op), ["download.begin", "download.append", "download.finish"]);
+
+  // back() closes fileLinkDialog first, then second back() closes previewEntry.
+  assert.equal(m.back(), true);
+  assert.equal(m.fileLinkDialog(), null);
+  assert.ok(m.previewEntry());
+  assert.equal(m.back(), true);
+  assert.equal(m.previewEntry(), null);
+
+  // Stale inspect response after closeFileLinkDialog() is ignored.
+  m.openMessageFileLink("stale.zip", "m1", "k-stale");
+  const staleInspect = relay.inspects.at(-1);
+  m.closeFileLinkDialog();
+  staleInspect.resolve({
+    name: "stale.zip", downloadName: "stale.zip", entryType: "file", mime: "application/zip", bytes: 10, downloadable: true,
+  });
+  await flush();
+  assert.equal(m.fileLinkDialog(), null);
+
+  // Inspecting a directory transitions to ready, then downloading & back() cancels download cleanly.
+  m.openMessageFileLink("release-dir", "m1", "k-dir");
+  relay.inspects.at(-1).resolve({
+    name: "release-dir",
+    downloadName: "release-dir.zip",
+    entryType: "directory",
+    mime: "application/zip",
+    bytes: 2048,
+    fileCount: 3,
+    downloadable: true,
+  });
+  await flush();
+  assert.equal(m.fileLinkDialog()?.phase, "ready");
+  m.startFileLinkDownload();
+  assert.equal(m.fileLinkDialog()?.phase, "downloading");
+  const dirDl = relay.downloads.at(-1);
+  assert.equal(m.back(), true);
+  assert.equal(dirDl.cancelled, true);
+  assert.equal(m.fileLinkDialog(), null);
+
+  // Offline owner alert on link click.
+  relay.handlers.directory([{ ...pc, online: false }], []);
+  m.openMessageFileLink("offline.zip", "m1", "k-off");
+  assert.equal(m.alert(), "归属电脑离线");
+  assert.equal(m.fileLinkDialog(), null);
+
+  // snapshot.sync.res & share.directory.res propagate fileTransferVersion === 1.
+  relay.handlers.directory([pc], []);
+  relay.handlers.packet(hostId, {
+    kind: "snapshot.sync.res",
+    requestId: relay.requests.at(-1)?.requestId ?? "",
+    directoryVersion: 2,
+    previewVersion: 1,
+    fileTransferVersion: 1,
+    snapshot: { hostId, hostLabel: "PC", seq: 10, bots: [bot("alpha")], threads: [], messages: [], works: [], assignments: [], attentions: [], artifacts: [], rules: [], routines: [], memories: [], typing: {}, errors: {} },
+  });
+  assert.equal(m.owner(hostId)?.fileTransfer, true);
+
+  const share = {
+    grant: { grantId: "share-ft", guestAccountId: credentials.accountId, ownerName: "林夏", botId: "alpha", createdAt: 10 },
+    card: { botId: "alpha", name: "共享 Alpha", hostLabel: "林夏的电脑" },
+    home: { hostId: "owner-pc", ownerEpoch: 5, online: true },
+  };
+  const sharePeer = "share:" + share.grant.grantId;
+  relay.handlers.shares([share]);
+  relay.handlers.packet(sharePeer, {
+    kind: "share.directory.res",
+    seq: 1,
+    previewVersion: 1,
+    panelVersion: 1,
+    fileTransferVersion: 1,
+    bot: { ...bot("alpha", 5), color: "#123456", shape: "circle", name: "共享 Alpha", runningWorkCount: 0, ...completions() },
+  });
+  assert.equal(m.owner(sharePeer)?.fileTransfer, true);
+
+  fixture.downloadHostCall = null;
   await m.logout();
 });
