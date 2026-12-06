@@ -578,3 +578,150 @@ test("epoch change, credential replacement, and revocation discard view and draf
   assert.equal(m.firstScreen(), "loading");
   await m.logout();
 });
+
+test("home preview update prefetches updated thread while on home so opening chat shows latest message immediately without clearing unread early", async () => {
+  const relay = await setup(), signature = "e".repeat(64), digest1 = "1".repeat(64), digest2 = "2".repeat(64);
+  const alpha = (text, time, extra = {}) => ({
+    ...bot("alpha"),
+    preview: { text, time },
+    lastReplyAt: time,
+    readAt: 100,
+    ...extra,
+  });
+  list(relay, [alpha("旧消息", 100, { readAt: 100 })], 2, { syncVersion: 1, signature });
+  m.chat(findBot("alpha"));
+  const initialReq = request(relay);
+  resolve(initialReq, [line("dm:alpha", "m1", "旧消息", 100)], { seq: 2, mode: "window", windowDigest: digest1 });
+  await flush();
+  m.back();
+
+  // New reply arrives while on Home: preview updates immediately.
+  list(relay, [alpha("最新回复内容", 200, { readAt: 100 })], 3, { syncVersion: 1, signature: "f".repeat(64) });
+  assert.equal(m.homeBots().find(b => b.id === "alpha")?.summary, "最新回复内容");
+  assert.equal(m.hasUnreadReply(findBot("alpha")), true);
+
+  // Background prefetch fetches the latest window without marking unread as read.
+  const prefetch = request(relay);
+  assert.notEqual(prefetch, initialReq, "preview advance must trigger a fresh background prefetch");
+  assert.equal(prefetch?.command?.threadId, "dm:alpha");
+  assert.equal(prefetch?.command?.known, undefined, "stale windowDigest must not be sent after preview advanced");
+  resolve(prefetch, [
+    line("dm:alpha", "m1", "旧消息", 100),
+    line("dm:alpha", "m2", "最新回复内容", 200),
+  ], { seq: 3, mode: "window", windowDigest: digest2 });
+  await flush();
+  assert.equal(m.hasUnreadReply(findBot("alpha")), true, "background prefetch must not clear unread before user opens chat");
+  assert.deepEqual(relay.sent.at(-1), { host: hostId, kind: "thread.unwatch", threadId: "dm:alpha" });
+
+  // Tapping into chat immediately renders the latest message consistent with home preview.
+  m.chat(findBot("alpha"));
+  assert.deepEqual(m.messages().map(msg => msg.text), ["旧消息", "最新回复内容"]);
+  assert.equal(m.hasUnreadReply(findBot("alpha")), false);
+
+  // Re-entering still establishes live watch (using fresh digest) and receives subsequent deltas.
+  const liveReq = request(relay);
+  assert.deepEqual(liveReq.command.known, { digest: digest2 });
+  liveReq.resolve({
+    kind: "command.res", ok: true, seq: 3,
+    event: { type: "message.history.loaded", requestId: liveReq.command.requestId, threadId: "dm:alpha", mode: "unchanged", windowDigest: digest2 },
+  });
+  await flush();
+  delta(relay, liveReq, 4, 1, [line("dm:alpha", "m3", "后续实时消息", 300)], { lastReplyAt: 300 });
+  assert.deepEqual(m.messages().map(msg => msg.text), ["旧消息", "最新回复内容", "后续实时消息"]);
+  await m.logout();
+});
+
+test("fast tap adopts in-flight prefetch without duplicate history request and prioritizes history before bot.read", async () => {
+  const relay = await setup(), signature = "a".repeat(64);
+  list(relay, [{
+    ...bot("alpha"),
+    preview: { text: "刚到达的新消息", time: 150 },
+    lastReplyAt: 150,
+    readAt: 100,
+  }], 2, { syncVersion: 1, signature });
+
+  const prefetch = request(relay);
+  assert.equal(prefetch?.command?.threadId, "dm:alpha");
+  const historyCountBeforeTap = relay.requests.filter(p => p.command?.type === "message.history").length;
+
+  // User taps immediately before prefetch finishes.
+  m.chat(findBot("alpha"));
+  const historyCountAfterTap = relay.requests.filter(p => p.command?.type === "message.history").length;
+  assert.equal(historyCountAfterTap, historyCountBeforeTap, "chat() should adopt matching in-flight prefetch");
+  const historyIdx = relay.requests.indexOf(prefetch);
+  const readIdx = relay.requests.findIndex(p => p.command?.type === "bot.read");
+  assert.ok(readIdx > historyIdx, "message.history must be queued ahead of bot.read");
+
+  resolve(prefetch, [line("dm:alpha", "m1", "刚到达的新消息", 150)], { seq: 2, mode: "window", windowDigest: "3".repeat(64) });
+  await flush();
+  assert.equal(m.firstScreen(), "ready");
+  assert.deepEqual(m.messages().map(msg => msg.text), ["刚到达的新消息"]);
+  await m.logout();
+});
+
+test("background preview update while viewing another bot does not hijack active watch, then prefetches on return to home", async () => {
+  const relay = await setup(), signature = "b".repeat(64), digestA = "4".repeat(64);
+  list(relay, [
+    { ...bot("alpha"), preview: { text: "alpha旧", time: 100 }, lastReplyAt: 100, readAt: 100 },
+    { ...bot("beta"), preview: { text: "beta旧", time: 90 }, lastReplyAt: 90, readAt: 90 },
+  ], 2, { syncVersion: 1, signature });
+  const initialAlpha = request(relay);
+  assert.equal(initialAlpha?.command?.threadId, "dm:alpha");
+  resolve(initialAlpha, [line("dm:alpha", "a1", "alpha旧", 100)], { seq: 2, mode: "window", windowDigest: digestA });
+  await flush();
+
+  // User opens beta and stays in beta.
+  m.chat(findBot("beta"));
+  const betaReq = request(relay);
+  resolve(betaReq, [line("dm:beta", "b1", "beta旧", 90)], { seq: 2 });
+  await flush();
+  const countWhileInBeta = relay.requests.filter(p => p.command?.type === "message.history").length;
+
+  // Alpha gets a new message while user is inside beta.
+  list(relay, [
+    { ...bot("alpha"), preview: { text: "alpha新消息", time: 300 }, lastReplyAt: 300, readAt: 100 },
+    { ...bot("beta"), preview: { text: "beta旧", time: 90 }, lastReplyAt: 90, readAt: 90 },
+  ], 3, { syncVersion: 1, signature: "c".repeat(64) });
+  assert.equal(
+    relay.requests.filter(p => p.command?.type === "message.history").length,
+    countWhileInBeta,
+    "must not prefetch alpha while watching beta on the same host",
+  );
+
+  // Returning to home immediately starts prefetching stale alpha without stale digest.
+  m.back();
+  const alphaPrefetch = request(relay);
+  assert.equal(alphaPrefetch?.command?.threadId, "dm:alpha");
+  assert.equal(alphaPrefetch?.command?.known, undefined);
+  resolve(alphaPrefetch, [
+    line("dm:alpha", "a1", "alpha旧", 100),
+    line("dm:alpha", "a2", "alpha新消息", 300),
+  ], { seq: 3, mode: "window", windowDigest: "5".repeat(64) });
+  await flush();
+
+  // Tapping alpha shows the latest message immediately.
+  m.chat(findBot("alpha"));
+  assert.deepEqual(m.messages().map(msg => msg.text), ["alpha旧", "alpha新消息"]);
+  await m.logout();
+});
+
+test("open chat self-heals when directory preview advances past loaded messages after a missed delta", async () => {
+  const relay = await setup();
+  list(relay, [{ ...bot("alpha"), preview: { text: "第一条", time: 100 }, lastReplyAt: 100 }], 2);
+  m.chat(findBot("alpha"));
+  const first = request(relay);
+  resolve(first, [line("dm:alpha", "m1", "第一条", 100)], { seq: 2 });
+  await flush();
+
+  // Directory advances to a newer message at seq 4 without a corresponding thread.delta.
+  list(relay, [{ ...bot("alpha"), preview: { text: "漏推的新消息", time: 250 }, lastReplyAt: 250 }], 4);
+  const resync = request(relay);
+  assert.notEqual(resync, first, "open chat should trigger history resync when directory preview is newer");
+  resolve(resync, [
+    line("dm:alpha", "m1", "第一条", 100),
+    line("dm:alpha", "m2", "漏推的新消息", 250),
+  ], { seq: 4 });
+  await flush();
+  assert.deepEqual(m.messages().map(msg => msg.text), ["第一条", "漏推的新消息"]);
+  await m.logout();
+});
