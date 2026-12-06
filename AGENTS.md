@@ -11,7 +11,7 @@ DeepBot 是个人 bot 应用。桌面端 `apps/desktop` 是 NSH 原生 TSX，跑
 ## 开发方式
 
 - 主分支是 `main`。直接在 `main` 上改，验证后提交，不建分支，不开 PR。
-- 源码只在主工作树改。不开 worktree，不复制仓库。同仓写代码事项默认排队串行，不并发改同一主工作树。
+- 源码只在主工作树改。不开 worktree，不复制仓库。同仓写代码按功能模块边界区分，涉及同一功能模块或共享文件（如协议、公共代码）的事项排队串行，互不重叠的独立功能模块允许并行，各方守好各自范围并只提交各自改动。
 - 提交信息沿用仓库历史，用 conventional commits 前缀，例如 `feat: …`、`fix: …`、`docs(release): …`。
 - 依赖用 pnpm 装（`pnpm install`），Node ≥ 24，Rust 版本由 `rust-toolchain.toml` 固定，`nsh` 要在 `PATH` 里（通常是 `~/.local/bin`）。
 - 本机运行用 `./start.sh` 或 `pnpm dev`。这会用用户真实的 `~/.deepbot` 数据目录，所以只在用户要求时运行。自测一律用隔离实例，见「浏览器操作」。
