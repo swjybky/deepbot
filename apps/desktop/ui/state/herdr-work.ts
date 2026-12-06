@@ -24,7 +24,7 @@ function workAssignment(work: Work): Assignment | undefined {
 
 export function isHerdrAssignee(assignee: string | undefined): boolean {
   if (!assignee) return false;
-  if (assignee === "herdr") return true;
+  if (assignee === "herdr" || assignee.startsWith("herdr:")) return true;
   const connector = runtime().connectors.find(connector => connector.id === assignee);
   return connector?.herdr !== undefined;
 }

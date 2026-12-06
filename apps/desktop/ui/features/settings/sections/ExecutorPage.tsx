@@ -29,7 +29,8 @@ function SelfTile(props: { expanded: boolean; onToggle: () => void }) {
 function ExecutorTiles(props: { onEditRemote: (id: string) => void; deleteAction: ConnectorDeleteAction }) {
   const connectors = () => runtime().connectors;
   const t3 = () => connectors().find(connector => connector.id === "t3code");
-  const herdr = () => connectors().find(connector => connector.herdr);
+  const localHerdr = () => connectors().find(connector => connector.herdr && !connector.herdr.machine);
+  const remoteHerdrs = () => connectors().filter(connector => Boolean(connector.herdr?.machine));
   const remotes = () => connectors().filter(connector => connector.remoteT3);
   const acps = () => connectors().filter(connector => connector.transport === "acp" && connector.id !== "acp:codex");
   const editing = signal(false);
@@ -85,7 +86,8 @@ function ExecutorTiles(props: { onEditRemote: (id: string) => void; deleteAction
   };
   const items = () => [
     ...(t3() ? [{ id: "t3code", wide: editing() }] : []),
-    ...(herdr() ? [{ id: "herdr" }] : []),
+    ...(localHerdr() ? [{ id: localHerdr()!.id }] : []),
+    ...remoteHerdrs().map(connector => ({ id: connector.id })),
     ...remotes().map(connector => ({ id: connector.id })),
     ...acps().map(connector => ({ id: connector.id })),
     { id: "" },
@@ -128,10 +130,13 @@ function ExecutorTiles(props: { onEditRemote: (id: string) => void; deleteAction
   const renderItem = (id: string) => {
     if (!id) return <AddTileCard title="添加执行器" subtitle="远端 T3 Code" accessibilityLabel="添加执行器" testID="executor-add" onPress={() => props.onEditRemote("")} />;
     if (id === "t3code") return renderT3();
-    if (id === "herdr") return <If when={herdr()}>{connector => <HerdrTile connector={connector()} />}</If>;
     return <If when={connectors().find(entry => entry.id === id)}>{connector =>
-      <If when={connector().remoteT3} else={<AcpTile connector={connector()} deleteAction={props.deleteAction(connector)} />}>
-        <RemoteT3Tile connector={connector()} onManage={() => props.onEditRemote(id)} deleteAction={props.deleteAction(connector)} />
+      <If when={connector().herdr} else={
+        <If when={connector().remoteT3} else={<AcpTile connector={connector()} deleteAction={props.deleteAction(connector)} />}>
+          <RemoteT3Tile connector={connector()} onManage={() => props.onEditRemote(id)} deleteAction={props.deleteAction(connector)} />
+        </If>
+      }>
+        <HerdrTile connector={connector()} />
       </If>
     }</If>;
   };
@@ -155,16 +160,75 @@ function RemoteT3Tile(props: { connector: ConnectorStatus; onManage: () => void;
   />;
 }
 
+function herdrMachineStatus(connector: ConnectorStatus): { online: boolean; label: string } {
+  const state = connector.herdr?.machineState;
+  if (state === "connected" && connector.available) return { online: true, label: "可派活" };
+  if (state === "needs_login") return { online: false, label: "需登录" };
+  if (state === "connecting") return { online: false, label: "连接中" };
+  if (state === "unreachable") return { online: false, label: "不可达" };
+  return { online: connector.available, label: connector.available ? "可派活" : "未连接" };
+}
+
 function HerdrTile(props: { connector: ConnectorStatus }) {
-  const agents = () => props.connector.herdr?.agents ?? [];
+  const herdr = () => props.connector.herdr;
+  const machine = () => herdr()?.machine;
+  const agents = () => herdr()?.agents ?? [];
   const installed = () => agents().filter(agent => agent.installed);
-  return <TileCard icon="terminal" title={props.connector.name} subtitle="终端智能体执行器"
-    status={{ online: props.connector.available, label: props.connector.available ? "可派活" : "未连接" }}
+  const refreshRequest = signal("");
+  const refreshing = () => requestPending(refreshRequest());
+  const refresh = () => {
+    if (!canSend() || refreshing()) return;
+    if (requestStatus(refreshRequest())?.status === "failed") dismissFeedback(refreshRequest());
+    refreshRequest.set(command({ type: "connector.herdr.refresh" }));
+  };
+  effect(() => {
+    const id = refreshRequest();
+    if (requestStatus(id)?.status === "succeeded") untracked(() => {
+      refreshRequest.set("");
+      notify("success", "已刷新 Herdr 远端机器状态", id);
+    });
+  });
+
+  const subtitle = () => {
+    const target = machine();
+    if (!target) return "终端智能体执行器";
+    const host = herdr()?.machineHost;
+    return host ? `远端 Herdr · ${host}` : `远端 Herdr · ${target}`;
+  };
+  const info = () => {
+    const target = machine();
+    if (!target) {
+      return [
+        { label: "可启动", value: installed().length ? installed().map(agent => agent.name).join("、") : "未检测到智能体", testID: "herdr-agents" },
+        { label: "操作已有终端", value: herdr()?.controlExisting ? "允许" : "仅 DeepBot 启动的", testID: "herdr-control" },
+      ];
+    }
+    const defaultFolder = herdr()?.defaultFolder;
+    return [
+      {
+        label: "可用智能体",
+        value: installed().length ? installed().map(agent => agent.name).join("、") : "未探测到（可按名尝试）",
+        testID: `herdr-agents-${target}`,
+      },
+      { label: "权限审批", value: "人工审批（标注机器名）", testID: `herdr-approval-${target}` },
+      ...(defaultFolder ? [{ label: "默认目录", value: defaultFolder, testID: `herdr-folder-${target}` }] : []),
+    ];
+  };
+  const actions = () => {
+    const target = machine();
+    if (!target) {
+      return <Button size="sm" label={refreshing() ? "刷新中" : "刷新机器"} disabled={!canSend() || refreshing()} onPress={refresh} testID="herdr-refresh" />;
+    }
+    if (!props.connector.available) {
+      return <Button size="sm" label={refreshing() ? "刷新中" : "重新检测"} disabled={!canSend() || refreshing()} onPress={refresh} testID={`herdr-refresh-${target}`} />;
+    }
+    return undefined;
+  };
+  return <TileCard icon="terminal" title={props.connector.name} subtitle={subtitle()}
+    status={machine() ? herdrMachineStatus(props.connector) : { online: props.connector.available, label: props.connector.available ? "可派活" : "未连接" }}
     description={props.connector.reason}
-    info={[
-      { label: "可启动", value: installed().length ? installed().map(agent => agent.name).join("、") : "未检测到智能体", testID: "herdr-agents" },
-      { label: "操作已有终端", value: props.connector.herdr?.controlExisting ? "允许" : "仅 DeepBot 启动的", testID: "herdr-control" },
-    ]}
+    info={info()}
+    actions={actions()}
     testID={`connector-${props.connector.id}`}
   />;
 }

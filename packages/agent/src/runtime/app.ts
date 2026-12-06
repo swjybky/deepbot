@@ -88,6 +88,9 @@ import { MCP_TOOL_PREFIX, createConnectorTools, type ConnectorTools } from "../c
 import { T3BoardRecords } from "../connectors/t3-records.ts";
 import { T3CodeConnector } from "../connectors/t3code.ts";
 import { remoteT3Connector } from "../connectors/t3-remote.ts";
+import { HerdrConnector, RemoteHerdrConnector } from "../connectors/herdr.ts";
+import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
+import { parseHerdrMachine } from "../connectors/herdr-agents.ts";
 import { buildWorkingToolSet, type WorkingContext } from "./working-tools.ts";
 import { AgyRuntime, type AgyRuntimeHost } from "./agy-runtime.ts";
 import { BotAgentsFileSync } from "./bot-agents-file.ts";
@@ -438,7 +441,33 @@ export class DeepBotApp {
       this.dispatchers.set(dispatcher.id, dispatcher);
     const stored = (await this.ledgerSnapshot()) ?? (await this.updateLedger(l => copy(l)));
     const [statuses, mcp] = await Promise.all([
-      warmInteractiveShellPath().then(() => Promise.all(this.connectors.map((c) => c.status()))),
+      warmInteractiveShellPath().then(async () => {
+        const localHerdr = this.connectors.find((c): c is HerdrConnector => c instanceof HerdrConnector);
+        if (localHerdr) {
+          const discovered = await localHerdr.remoteConnectors(true).catch(() => [] as RemoteHerdrConnector[]);
+          const activeRemoteMachines = new Set(
+            stored.data.assignments
+              .filter(a => a.state !== "ended")
+              .map(a => parseHerdrMachine(a.assignee))
+              .filter((m): m is string => Boolean(m)),
+          );
+          const remoteList = [...discovered];
+          const seenIds = new Set(remoteList.map(c => c.id));
+          for (const machine of activeRemoteMachines) {
+            const proxy = localHerdr.ensureRemoteConnector(machine);
+            if (!seenIds.has(proxy.id)) {
+              proxy.updateView(undefined);
+              remoteList.push(proxy);
+              seenIds.add(proxy.id);
+            }
+          }
+          for (const remote of remoteList) {
+            if (!this.connectors.some(c => c.id === remote.id)) this.connectors.push(remote);
+            this.dispatchers.set(remote.dispatch.id, remote.dispatch);
+          }
+        }
+        return Promise.all(this.connectors.map((c) => c.status()));
+      }),
       this.mcp.load(stored, this.options.mcp ?? []),
     ]);
     this.installConnectorTools();
@@ -834,6 +863,8 @@ export class DeepBotApp {
   }
   /** @internal */ async dispatchFilePaths(work: Work, dispatcher: DispatchPort, sources?: readonly string[]) {
     if (!sources?.length) return [];
+    // Phase 1 remote Herdr does not implement cross-machine attachment transfer; never leak local paths remotely.
+    if (dispatcher instanceof HerdrDispatch && dispatcher.machine) return [];
     const files = new Map<string, ChatFile>();
     for (const id of new Set(sources)) {
       const message = await this.findMessage(id, work.threadId);
@@ -1195,11 +1226,59 @@ export class DeepBotApp {
   ) {
     return routeWork(this, l, bot, goal, cwd, requested, sources, resolvedSources, herdrAgent, skipRecentChatFallback);
   }
-  herdrAgents() {
-    return herdrAgents(this);
+  /** Rediscover remote Herdr machines from local herdr-core and sync connector statuses without dropping active assignments. */
+  async refreshHerdrMachines() {
+    const localHerdr = this.connectors.find((c): c is HerdrConnector => c instanceof HerdrConnector);
+    if (!localHerdr) return;
+    const discovered = await localHerdr.remoteConnectors(true);
+    const snap = await this.ledgerSnapshot();
+    const activeMachines = new Set(
+      snap.data.assignments
+        .filter(a => a.state !== "ended")
+        .map(a => parseHerdrMachine(a.assignee))
+        .filter((m): m is string => Boolean(m)),
+    );
+    const nextRemotes: RemoteHerdrConnector[] = [...discovered];
+    const seen = new Set(nextRemotes.map(c => c.id));
+    for (const machine of activeMachines) {
+      const proxy = localHerdr.ensureRemoteConnector(machine);
+      if (!seen.has(proxy.id)) {
+        proxy.updateView(undefined);
+        nextRemotes.push(proxy);
+        seen.add(proxy.id);
+      }
+    }
+    const previousRemotes = this.connectors.filter((c): c is RemoteHerdrConnector => c instanceof RemoteHerdrConnector);
+    for (const prev of previousRemotes) {
+      if (!seen.has(prev.id)) this.dispatchers.delete(prev.id);
+    }
+    for (const remote of nextRemotes) {
+      this.dispatchers.set(remote.dispatch.id, remote.dispatch);
+    }
+    const nonRemoteHerdr = this.connectors.filter(c => !(c instanceof RemoteHerdrConnector));
+    const localIndex = nonRemoteHerdr.indexOf(localHerdr);
+    this.connectors = localIndex >= 0
+      ? [...nonRemoteHerdr.slice(0, localIndex + 1), ...nextRemotes, ...nonRemoteHerdr.slice(localIndex + 1)]
+      : [...nonRemoteHerdr, ...nextRemotes];
+    const [localStatus, ...remoteStatuses] = await Promise.all([
+      localHerdr.status(),
+      ...nextRemotes.map(c => c.status()),
+    ]);
+    await this.mutateState((l) => {
+      const others = l.data.connectors.filter(c => c.id !== localHerdr.id && !c.herdr?.machine);
+      const insertAt = l.data.connectors.findIndex(c => c.id === localHerdr.id);
+      const next = insertAt >= 0
+        ? [...others.slice(0, insertAt), localStatus, ...remoteStatuses, ...others.slice(insertAt)]
+        : [...others, localStatus, ...remoteStatuses];
+      l.data.connectors = next;
+      changed(l);
+    });
   }
-  herdrAgentNamed(texts: string[], expectedId?: string) {
-    return herdrAgentNamed(this, texts, expectedId);
+  herdrAgents(assignee = "herdr") {
+    return herdrAgents(this, assignee);
+  }
+  herdrAgentNamed(texts: string[], expectedId?: string, assignee?: string) {
+    return herdrAgentNamed(this, texts, expectedId, assignee);
   }
   requireDispatcher(l: Ledger, assignee: string) {
     requireDispatcher(this, l, assignee);

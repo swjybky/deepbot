@@ -98,6 +98,7 @@ export type ApprovalExecutorMeta = {
   kind: ApprovalExecutorKind;
   assignee: string;
   label: string;
+  machine?: string;
   terminal?: string;
   where?: string;
   agent?: string;
@@ -591,6 +592,7 @@ export type FilePreview =
 export type HerdrPermissionMeta = {
   terminal: string;
   agent: string;
+  machine?: string;
   where?: string;
   message?: string;
 };
@@ -765,6 +767,21 @@ export type T3ModelOption = { id: string; value: string | boolean };
 export type T3ModelSelection = { instanceId: string; model: string; options?: T3ModelOption[] };
 export type T3Project = { id: string; workspaceRoot: string; title?: string; defaultModelSelection?: T3ModelSelection };
 export type McpAccess = { botIds: string[]; allowNewBots: boolean };
+export const HERDR_MACHINE_STATES = ["connecting", "connected", "needs_login", "unreachable"] as const;
+export type HerdrMachineState = typeof HERDR_MACHINE_STATES[number];
+export type HerdrConnectorDetails = {
+  controlExisting: boolean;
+  desktopAvailable?: boolean;
+  agents: { id: string; name: string; models: string[]; defaultModel?: string; installed: boolean }[];
+  /** Present for remote Herdr machine executors (`herdr:<machine>`). Absent for the local Herdr executor. */
+  machine?: string;
+  machineId?: string;
+  machineState?: HerdrMachineState;
+  machineHost?: string;
+  machineWhy?: string;
+  keepsRunningAfterLogout?: boolean;
+  defaultFolder?: string;
+};
 /** Executors are shared. Ordinary MCP tools require a per-Bot grant. */
 export type ConnectorStatus = {
   id: string;
@@ -783,8 +800,8 @@ export type ConnectorStatus = {
   t3?: { localPort?: string; runtimeMode: T3RuntimeMode; grantedMode?: T3RuntimeMode; approvalAvailable: boolean; approvalReason?: string; desktopLocal?: boolean };
   remoteT3?: { url: string; enabled: boolean; hasApprovalCredential: boolean };
   mcp?: McpAccess & { kind: "http" | "stdio"; enabled: boolean; hasCredential: boolean };
-  /** The built-in Herdr connector: the agents Bots may start, and whether each is installed. */
-  herdr?: { controlExisting: boolean; desktopAvailable?: boolean; agents: { id: string; name: string; models: string[]; defaultModel?: string; installed: boolean }[] };
+  /** The built-in local Herdr connector or a remote Herdr machine projected from herdr-core. */
+  herdr?: HerdrConnectorDetails;
 };
 /** One agent a Bot may start in Herdr: `command args… [modelFlag model]`, as configured in connectors.json. */
 export type HerdrAgentProfile = { id: string; name?: string; command: string; args?: string[]; modelFlag?: string; models?: string[]; defaultModel?: string };
@@ -916,6 +933,7 @@ export type Command =
   | { type: "connector.t3.save"; connectorId?: string; name: string; url?: string; token?: string; approvalCredential?: string; runtimeMode: T3RuntimeMode }
   | { type: "connector.t3.connect"; connectorId: string; enabled: boolean }
   | { type: "connector.t3.projects"; connectorId: string }
+  | { type: "connector.herdr.refresh" }
   | { type: "connector.mcp.save"; connectorId?: string; name: string; url?: string; token?: string; access: McpAccess }
   | { type: "connector.mcp.connect"; connectorId: string; enabled: boolean }
   | { type: "connector.delete"; connectorId: string; kind: "mcp" | "executor" }

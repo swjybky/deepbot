@@ -67,6 +67,7 @@ export type ApprovalPolicyDecision =
         | "guest_originated"
         | "global_permission_restricted"
         | "work_forced_manual"
+        | "remote_herdr_forced_manual"
         | "policy_manual"
         | "herdr_auto_approve_disabled"
         | "circuit_breaker_tripped"
@@ -1064,6 +1065,19 @@ export async function evaluateApprovalPolicy(
     reasons: [],
     hardBlocked: false,
   };
+
+  // Phase 1 remote Herdr boundary: always require manual approval, never apply local path/command whitelists.
+  const remoteHerdrMachine =
+    proposal.executor.kind === "herdr"
+      ? (proposal.executor.machine ?? (proposal.executor.assignee.startsWith("herdr:") ? proposal.executor.assignee.slice(6) : undefined))
+      : undefined;
+  if (remoteHerdrMachine) {
+    risk.level = "high";
+    risk.category = "unknown";
+    risk.hardBlocked = true;
+    risk.reasons.push(`远端 Herdr 执行器（${remoteHerdrMachine}）首期强制人工审批，不适用本机自动代审白名单`);
+    return { outcome: "require_human", reasonCode: "remote_herdr_forced_manual", risk };
+  }
 
   let homeDirsCache: string[] | undefined;
   const getHomeDirs = async () => {

@@ -2,11 +2,26 @@ import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import type { ConnectorStatus, HerdrAgentProfile } from "../protocol.ts";
-import { arrayOf, boolean, isRecord, shape, string } from "../wire-values.ts";
+import { arrayOf, boolean, isRecord, recordOf, shape, string } from "../wire-values.ts";
 import { interactiveShellPath } from "./support.ts";
 
-type HerdrProfile = HerdrAgentProfile & { installed?: boolean };
-export type HerdrConfig = { agents: HerdrProfile[]; defaultAgent?: string; controlExisting: boolean; hc: string; app: string };
+export type HerdrProfile = HerdrAgentProfile & { installed?: boolean };
+export type HerdrMachineConfig = {
+  enabled?: boolean;
+  alias?: string;
+  defaultFolder?: string;
+  allowedFolders?: string[];
+  agents?: HerdrProfile[];
+  defaultAgent?: string;
+};
+export type HerdrConfig = {
+  agents: HerdrProfile[];
+  defaultAgent?: string;
+  controlExisting: boolean;
+  hc: string;
+  app: string;
+  machines?: Record<string, HerdrMachineConfig>;
+};
 
 /** Compatibility defaults for Core-only setups and Herdr apps that have yet to publish their launch menu. */
 export const DEFAULT_HERDR_AGENTS: HerdrAgentProfile[] = [
@@ -18,24 +33,107 @@ export const DEFAULT_HERDR_AGENTS: HerdrAgentProfile[] = [
 
 const strings = arrayOf(string);
 const profileShape = shape({ id: string, command: string }, { name: string, args: strings, modelFlag: string, models: strings, defaultModel: string });
-const configShape = shape({}, { agents: arrayOf(profileShape), defaultAgent: string, controlExisting: boolean, hc: string, app: string });
+const machineConfigShape = shape({}, {
+  enabled: boolean,
+  alias: string,
+  defaultFolder: string,
+  allowedFolders: strings,
+  agents: arrayOf(profileShape),
+  defaultAgent: string,
+});
+const configShape = shape({}, {
+  agents: arrayOf(profileShape),
+  defaultAgent: string,
+  controlExisting: boolean,
+  hc: string,
+  app: string,
+  machines: recordOf(machineConfigShape),
+});
 export const HERDR_AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/;
+export const HERDR_MACHINE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9_.:/@[\]-]{0,127}$/;
 const menuAgent = shape({ key: string, name: string, run: strings, installed: boolean });
+const REMOTE_CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+const WINDOWS_DRIVE_PATH = /^[A-Za-z]:[/\\]/;
 
-function herdrAppHome() {
-  return process.env.HERDR_APP_HOME || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "herdr-app");
+export function remoteHerdrId(machine: string): string {
+  return `herdr:${machine}`;
+}
+
+export function parseHerdrMachine(id: string | undefined): string | undefined {
+  if (!id || !id.startsWith("herdr:")) return undefined;
+  const machine = id.slice(6);
+  return HERDR_MACHINE_NAME.test(machine) ? machine : undefined;
+}
+
+function normalizeRemotePath(folder: string): string {
+  const trimmed = folder.trim();
+  if (trimmed === "/" || trimmed === "~") return trimmed;
+  if (WINDOWS_DRIVE_PATH.test(trimmed)) {
+    const normalized = trimmed.replace(/\//g, "\\");
+    return /^[A-Za-z]:\\+$/.test(normalized) ? `${normalized.slice(0, 2)}\\` : normalized.replace(/\\+$/, "");
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
+function remoteWithin(root: string, target: string): boolean {
+  const normRoot = normalizeRemotePath(root);
+  const normTarget = normalizeRemotePath(target);
+  if (WINDOWS_DRIVE_PATH.test(normRoot) || WINDOWS_DRIVE_PATH.test(normTarget)) {
+    const a = normRoot.toLowerCase();
+    const b = normTarget.toLowerCase();
+    if (a === b) return true;
+    const prefix = a.endsWith("\\") ? a : `${a}\\`;
+    return b.startsWith(prefix);
+  }
+  if (normRoot === normTarget) return true;
+  const prefix = normRoot === "/" ? "/" : `${normRoot}/`;
+  return normTarget.startsWith(prefix);
+}
+
+/**
+ * Syntax-only validation for remote Herdr folders: never touches local filesystem (`realpath`/`stat`).
+ * Accepts POSIX absolute paths (`/…`), remote home (`~` or `~/…`), or Windows drive paths (`C:\…`).
+ */
+export function validateRemoteFolder(folder: string, allowedFolders?: readonly string[]): string {
+  const raw = folder.trim();
+  if (!raw) throw new Error("远端工作目录不能为空");
+  if (REMOTE_CONTROL_CHARS.test(raw)) throw new Error("远端工作目录包含无效控制字符");
+  const isPosix = raw.startsWith("/");
+  const isHome = raw === "~" || raw.startsWith("~/");
+  const isWindows = WINDOWS_DRIVE_PATH.test(raw);
+  if (!isPosix && !isHome && !isWindows) {
+    throw new Error(`远端工作目录必须使用绝对路径或 ~ 开头：${raw}`);
+  }
+  const segments = raw.split(/[/\\]/);
+  if (segments.some(seg => seg === "..")) {
+    throw new Error(`远端工作目录不允许包含上级跳转（..）：${raw}`);
+  }
+  const normalized = normalizeRemotePath(raw);
+  if (allowedFolders?.length) {
+    const permitted = allowedFolders.some(root => remoteWithin(root, normalized));
+    if (!permitted) {
+      throw new Error(`远端目录「${normalized}」不在该机器允许的目录范围内`);
+    }
+  }
+  return normalized;
+}
+
+function herdrAppHome(context?: HerdrPathContext) {
+  const env = context?.env ?? process.env;
+  const home = context?.homeDir ?? env.HOME ?? homedir();
+  return env.HERDR_APP_HOME || join(env.XDG_CONFIG_HOME || join(home, ".config"), "herdr-app");
 }
 
 /** The stock new-menu mod persists knownAgents() by machine. The empty key is this machine. */
-function readMenuAgents(): HerdrProfile[] | undefined {
+export function readMenuAgents(machine = "", context?: HerdrPathContext): HerdrProfile[] | undefined {
   let shared: unknown;
-  try { shared = JSON.parse(readFileSync(join(herdrAppHome(), "shared.json"), "utf8")); }
+  try { shared = JSON.parse(readFileSync(join(herdrAppHome(context), "shared.json"), "utf8")); }
   catch { return undefined; }
   const machines = isRecord(shared) ? shared["new-menu.agents"] : undefined;
-  const local = isRecord(machines) ? machines[""] : undefined;
-  if (!Array.isArray(local)) return undefined;
-  return local.filter(menuAgent).flatMap(({ key, name, run, installed }) => {
+  const entries = isRecord(machines) ? machines[machine] : undefined;
+  if (!Array.isArray(entries)) return undefined;
+  return entries.filter(menuAgent).flatMap(({ key, name, run, installed }) => {
     const [command, ...args] = run;
     if (!key.trim() || !command?.trim()) return [];
     // Keep Herdr's argv. Codex's update prompt can consume the first Enter and quit before delivery.
@@ -47,23 +145,76 @@ function readMenuAgents(): HerdrProfile[] | undefined {
   });
 }
 
-export function readHerdrConfig(dataDir: string): HerdrConfig {
+function validateProfiles(agents: HerdrAgentProfile[] | undefined, scope: string): { list: HerdrProfile[] | undefined; ids: Set<string> } {
+  const configured = agents?.map(agent => ({ ...agent, name: agent.name || agent.id }));
+  const ids = new Set<string>();
+  for (const agent of configured ?? []) {
+    if (!HERDR_AGENT_ID.test(agent.id) || ids.has(agent.id)) throw new Error(`${scope} 智能体 ID 无效或重复：${agent.id}`);
+    ids.add(agent.id);
+  }
+  return { list: configured, ids };
+}
+
+export function readHerdrConfig(dataDir: string, context?: HerdrPathContext): HerdrConfig {
   let raw: unknown;
   try { raw = JSON.parse(readFileSync(join(dataDir, "connectors.json"), "utf8")); }
   catch { raw = {}; }
   const entry = isRecord(raw) ? raw.herdr : undefined;
   if (entry !== undefined && !configShape(entry)) throw new Error("connectors.json 的 herdr 设置无效");
-  const configured = entry?.agents?.map(agent => ({ ...agent, name: agent.name || agent.id }));
-  const ids = new Set<string>();
-  for (const agent of configured ?? []) {
-    if (!HERDR_AGENT_ID.test(agent.id) || ids.has(agent.id)) throw new Error(`herdr 智能体 ID 无效或重复：${agent.id}`);
-    ids.add(agent.id);
-  }
+  const { list: configured, ids } = validateProfiles(entry?.agents, "herdr");
   if (entry?.defaultAgent !== undefined && !HERDR_AGENT_ID.test(entry.defaultAgent))
     throw new Error(`herdr 默认智能体 ID 无效：${entry.defaultAgent}`);
-  const menu = readMenuAgents();
+  let machines: Record<string, HerdrMachineConfig> | undefined;
+  if (entry?.machines) {
+    machines = {};
+    for (const [machineName, cfg] of Object.entries(entry.machines)) {
+      if (!HERDR_MACHINE_NAME.test(machineName)) throw new Error(`herdr 远端机器名无效：${machineName}`);
+      const { list: machineAgents } = validateProfiles(cfg.agents, `herdr.machines.${machineName}`);
+      if (cfg.defaultAgent !== undefined && !HERDR_AGENT_ID.test(cfg.defaultAgent)) {
+        throw new Error(`herdr.machines.${machineName} 默认智能体 ID 无效：${cfg.defaultAgent}`);
+      }
+      const allowedFolders = cfg.allowedFolders?.map(folder => validateRemoteFolder(folder));
+      const defaultFolder = cfg.defaultFolder !== undefined ? validateRemoteFolder(cfg.defaultFolder, allowedFolders) : undefined;
+      machines[machineName] = {
+        ...(cfg.enabled !== undefined ? { enabled: cfg.enabled } : {}),
+        ...(cfg.alias?.trim() ? { alias: cfg.alias.trim() } : {}),
+        ...(defaultFolder !== undefined ? { defaultFolder } : {}),
+        ...(allowedFolders?.length ? { allowedFolders } : {}),
+        ...(machineAgents ? { agents: machineAgents } : {}),
+        ...(cfg.defaultAgent ? { defaultAgent: cfg.defaultAgent } : {}),
+      };
+    }
+  }
+  const menu = readMenuAgents("", context);
   const agents = menu ? [...(configured ?? []), ...menu.filter(agent => !ids.has(agent.id))] : configured ?? DEFAULT_HERDR_AGENTS;
-  return { agents, ...(entry?.defaultAgent ? { defaultAgent: entry.defaultAgent } : {}), controlExisting: entry?.controlExisting ?? false, hc: entry?.hc ?? "hc", app: entry?.app ?? "herdr-app" };
+  return {
+    agents,
+    ...(entry?.defaultAgent ? { defaultAgent: entry.defaultAgent } : {}),
+    controlExisting: entry?.controlExisting ?? false,
+    hc: entry?.hc ?? "hc",
+    app: entry?.app ?? "herdr-app",
+    ...(machines ? { machines } : {}),
+  };
+}
+
+/** Build the effective HerdrConfig for a specific remote machine, never probing local PATH. */
+export function readHerdrMachineConfig(base: HerdrConfig, machine: string, context?: HerdrPathContext): HerdrConfig {
+  const cfg = base.machines?.[machine];
+  const configured = cfg?.agents?.map(agent => ({ ...agent, name: agent.name || agent.id, installed: agent.installed ?? true }));
+  const ids = new Set((configured ?? []).map(agent => agent.id));
+  const menu = readMenuAgents(machine, context);
+  const agents: HerdrProfile[] = menu
+    ? [...(configured ?? []), ...menu.filter(agent => !ids.has(agent.id))]
+    : configured?.length
+      ? configured
+      : DEFAULT_HERDR_AGENTS.map(agent => ({ ...agent, installed: false }));
+  return {
+    agents,
+    ...(cfg?.defaultAgent ? { defaultAgent: cfg.defaultAgent } : {}),
+    controlExisting: base.controlExisting,
+    hc: base.hc,
+    app: base.app,
+  };
 }
 
 export type HerdrBinaryKind = "hc" | "app" | "agent";
@@ -195,15 +346,16 @@ export function findAgentCommand(command: string, context?: HerdrPathContext): s
   return resolveHerdrBinary(command, "agent", context);
 }
 
-function installed(agent: HerdrProfile, context?: HerdrPathContext): boolean {
+function installed(agent: HerdrProfile, context?: HerdrPathContext, remote = false): boolean {
+  if (remote) return agent.installed === true;
   return agent.installed ?? !!findAgentCommand(agent.command, context);
 }
 
-export function herdrAgentStatuses(config: HerdrConfig, context?: HerdrPathContext): NonNullable<ConnectorStatus["herdr"]>["agents"] {
+export function herdrAgentStatuses(config: HerdrConfig, context?: HerdrPathContext, remote = false): NonNullable<ConnectorStatus["herdr"]>["agents"] {
   return config.agents.map(agent => ({
     id: agent.id, name: agent.name ?? agent.id, models: agent.models ?? [],
     ...(agent.defaultModel ? { defaultModel: agent.defaultModel } : {}),
-    installed: installed(agent, context),
+    installed: installed(agent, context, remote),
   }));
 }
 
@@ -214,10 +366,19 @@ export function findHerdrAgent(config: HerdrConfig, id: string) {
 }
 
 /** Validate the selection without gating named dispatches on installation. */
-export function resolveHerdrSelection(config: HerdrConfig, agentId?: string, requestedModel?: string, tryNamed = false, context?: HerdrPathContext) {
+export function resolveHerdrSelection(
+  config: HerdrConfig,
+  agentId?: string,
+  requestedModel?: string,
+  tryNamed = false,
+  context?: HerdrPathContext,
+  remote = false,
+) {
   const id = agentId?.trim() || config.defaultAgent;
-  const known = id ? findHerdrAgent(config, id) : config.agents.find(agent => installed(agent, context));
-  if (!known && !id) throw new Error("本机没有可启动的 Herdr 智能体");
+  const known = id
+    ? findHerdrAgent(config, id)
+    : config.agents.find(agent => installed(agent, context, remote)) ?? (remote ? config.agents[0] : undefined);
+  if (!known && !id) throw new Error(remote ? "远端机器没有可启动的 Herdr 智能体" : "本机没有可启动的 Herdr 智能体");
   if (id && !known) {
     if (!HERDR_AGENT_ID.test(id)) throw new Error(`Herdr 智能体 ID 无效：${id}`);
     if (!tryNamed) throw new Error(`没有名为 ${id} 的 Herdr 智能体，可用：${config.agents.map(agent => agent.id).join("、")}`);
@@ -230,9 +391,21 @@ export function resolveHerdrSelection(config: HerdrConfig, agentId?: string, req
   return { profile, name, model, unlisted: !known };
 }
 
-export function resolveLaunch(config: HerdrConfig, agentId?: string, requestedModel?: string, tryNamed = false, context?: HerdrPathContext) {
-  const launch = resolveHerdrSelection(config, agentId, requestedModel, tryNamed, context);
+export function resolveLaunch(
+  config: HerdrConfig,
+  agentId?: string,
+  requestedModel?: string,
+  tryNamed = false,
+  context?: HerdrPathContext,
+  remote = false,
+) {
+  const launch = resolveHerdrSelection(config, agentId, requestedModel, tryNamed, context, remote);
   const { profile, model } = launch;
+  if (remote) {
+    // Never resolve remote commands against the local PATH: let the remote host's login shell / PATH resolve them.
+    const argv: [string, ...string[]] = [profile.command, ...(profile.args ?? []), ...(model && profile.modelFlag ? [profile.modelFlag, model] : [])];
+    return { ...launch, argv };
+  }
   const command = profile.installed ? profile.command : findAgentCommand(profile.command, context);
   if (!command && !tryNamed)
     throw new Error(`本机未安装 ${launch.name}（在 DeepBot 和终端的 PATH 里都找不到 ${profile.command}）`);

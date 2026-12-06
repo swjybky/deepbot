@@ -4,7 +4,7 @@ import type {
   Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
 import {
-  APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS,
+  APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS,
 } from "./protocol.ts";
 import { arrayOf, boolean, hasKey, isRecord, nullable, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
 
@@ -70,7 +70,7 @@ const approvalRiskLevel = oneOf(...APPROVAL_RISK_LEVELS);
 const approvalCategory = oneOf(...APPROVAL_CATEGORIES);
 export const approvalExecutorMeta: Guard<ApprovalExecutorMeta> = shape(
   { kind: approvalExecutorKind, assignee: string, label: string },
-  { terminal: string, where: string, agent: string },
+  { machine: string, terminal: string, where: string, agent: string },
 );
 export const approvalRiskAssessment: Guard<ApprovalRiskAssessment> = shape({
   level: approvalRiskLevel,
@@ -314,7 +314,16 @@ const connector: Guard<ConnectorStatus> = shape({
   mcp: shape({ ...mcpAccessFields, kind: oneOf("http", "stdio"), enabled: boolean, hasCredential: boolean }),
   herdr: shape({ controlExisting: boolean,
     agents: arrayOf(shape({ id: string, name: string, models: strings, installed: boolean }, { defaultModel: string })) },
-  { desktopAvailable: boolean }),
+  {
+    desktopAvailable: boolean,
+    machine: string,
+    machineId: string,
+    machineState: oneOf(...HERDR_MACHINE_STATES),
+    machineHost: string,
+    machineWhy: string,
+    keepsRunningAfterLogout: boolean,
+    defaultFolder: string,
+  }),
 });
 const chatActivity = oneOf(...CHAT_ACTIVITIES);
 const chatTools = shape({ steps: arrayOf(shape({ name: string, state: oneOf(...CHAT_TOOL_STATES) })) }, { earlier: number });
@@ -408,6 +417,7 @@ const commandFields = {
   "connector.t3.save": shape({ name: string, runtimeMode: mode }, { connectorId: string, url: string, token: string, approvalCredential: string }),
   "connector.t3.connect": shape({ connectorId: string, enabled: boolean }),
   "connector.t3.projects": shape({ connectorId: string }),
+  "connector.herdr.refresh": shape({}),
   "connector.mcp.save": shape({ name: string, access: shape(mcpAccessFields) }, { connectorId: string, url: string, token: string }),
   "connector.mcp.connect": shape({ connectorId: string, enabled: boolean }),
   "connector.delete": shape({ connectorId: string, kind: oneOf("mcp", "executor") }),

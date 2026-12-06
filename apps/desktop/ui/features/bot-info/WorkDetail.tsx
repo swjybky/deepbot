@@ -89,6 +89,13 @@ function WorkDetail(props: { work: Work }) {
     if (state.kind === "unbound" || state.kind === "unavailable") return { error: false, text: state.reason };
     return null;
   });
+  const workDirectory = () => {
+    const remoteCwd = assignment()?.sessionRef?.remoteCwd?.trim();
+    if (remoteCwd) return remoteCwd;
+    if (props.work.cwd.trim()) return props.work.cwd;
+    const connector = runtime().connectors.find(c => c.id === assignment()?.assignee);
+    return connector?.herdr?.machine ? `远端机器 ${connector.herdr.machine} 默认目录` : props.work.cwd;
+  };
   const showStop = computed(() => !preview() && props.work.state !== "ended");
   const summary = () => [props.work.goal, "", "验收标准", ...props.work.criteria.map((c) => `· ${c}`)].join("\n");
   return <>
@@ -169,7 +176,7 @@ function WorkDetail(props: { work: Work }) {
           <Button size="sm" label="取消改派" disabled={requestPending(reassignment())} onPress={() => target.set("")} />
         </View>
       </View> : null}
-      <ListRow title="目录" description={assignment()?.sessionRef?.remoteCwd ?? props.work.cwd} />
+      <ListRow title="目录" description={workDirectory()} />
     </Group>
     <ActivityCard title="进度" status="" detail={props.work.progress || "等待派工"} testID={`work-progress-${props.work.id}`} />
     <Each of={externalRequests()} key={request => request.id}>{request => {

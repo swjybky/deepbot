@@ -3,8 +3,8 @@ import type { DispatchPort, HerdrPermissionInput, HerdrPermissionResponse } from
 import { briefText } from "./port.ts";
 import { DurableRecords, KeyedSerial } from "./support.ts";
 import type { HerdrConnector } from "./herdr.ts";
-import { ADDRESS, DEEPBOT_LABEL, hcError, isHcUnsettledStartupError, parseJson, shellInForeground } from "./herdr.ts";
-import { findAgentCommand, resolveLaunch, type HerdrConfig } from "./herdr-agents.ts";
+import { ADDRESS, DEEPBOT_LABEL, hcError, hcFailure, isHcUnsettledStartupError, parseJson, shellInForeground } from "./herdr.ts";
+import { findAgentCommand, herdrAgentStatuses, readHerdrMachineConfig, remoteHerdrId, resolveLaunch, type HerdrConfig, type HerdrMachineConfig, type HerdrPathContext } from "./herdr-agents.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { errorMessage, isRecord } from "../wire-values.ts";
 
@@ -27,6 +27,7 @@ type HerdrRecord = {
   sawWorking: boolean;
   readyRound?: number;
   activeBlockKey?: string;
+  activeDisconnectKey?: string;
   blockedCount?: number;
   inputs: string[];
   cancelled: boolean;
@@ -122,6 +123,8 @@ export function resolveHerdrPermissionCommand(input: HerdrPermissionInput): Herd
 
 /** Polls run every 750 ms; hc is asked at most this often per assignment. */
 const OBSERVE_MS = 2_500;
+/** Slightly wider polling cadence for remote machines to reduce SSH/federation traffic. */
+const REMOTE_OBSERVE_MS = 3_500;
 /** While an agent works, its screen tail is posted as progress at most this often. */
 const SCREEN_MS = 90_000;
 const READY_LINES = 80;
@@ -133,12 +136,21 @@ const SETTLE_RETRY_MS = 30_000;
 /** Brief post-shell wait when an initial `hc wait` returned before the agent replaced the tab's shell. */
 const POST_SHELL_WAIT_MS = 5_000;
 
+type ObserveFailureKind = "not_found" | "needs_login" | "disconnected" | "timeout" | "other";
+class HerdrObserveError extends Error {
+  readonly kind: ObserveFailureKind;
+  constructor(kind: ObserveFailureKind, message: string) {
+    super(message);
+    this.kind = kind;
+  }
+}
+
 /** `shell`: the terminal is back at this shell with no agent in front, so anything sent would run as commands. */
-type Observed = { state?: string; status?: string; agent?: string; kind?: string; message?: string; turn: number; exitCode?: number | null; where?: string; shell?: string };
+type Observed = { state?: string; status?: string; agent?: string; kind?: string; message?: string; turn: number; exitCode?: number | null; where?: string; cwd?: string; shell?: string };
 
 export class HerdrDispatch implements DispatchPort {
-  readonly id = "herdr";
-  readonly name = "Herdr";
+  readonly id: string;
+  readonly machine: string | undefined;
   private readonly connector: HerdrConnector;
   private readonly dataDir: string;
   private store: DurableRecords<HerdrRecord> | undefined;
@@ -147,13 +159,35 @@ export class HerdrDispatch implements DispatchPort {
   private readonly screenAt = new Map<string, number>();
   private readonly observeMs: number;
   private readonly bootMs: number;
-  constructor(connector: HerdrConnector, dataDir: string, observeMs = OBSERVE_MS, bootMs = BOOT_MS) {
+  constructor(connector: HerdrConnector, dataDir: string, observeMs?: number, bootMs = BOOT_MS, machine?: string) {
     this.connector = connector;
     this.dataDir = dataDir;
-    this.observeMs = observeMs;
+    this.machine = machine;
+    this.id = machine ? remoteHerdrId(machine) : "herdr";
+    this.observeMs = observeMs ?? (machine ? REMOTE_OBSERVE_MS : OBSERVE_MS);
     this.bootMs = bootMs;
   }
-  config(): HerdrConfig { return this.connector.config(); }
+  get name(): string {
+    return this.machine ? this.connector.machineDisplayName(this.machine) : "Herdr";
+  }
+  config(): HerdrConfig {
+    const base = this.connector.config();
+    return this.machine ? readHerdrMachineConfig(base, this.machine, this.connector.pathContext) : base;
+  }
+  get pathContext(): HerdrPathContext | undefined {
+    return this.connector.pathContext;
+  }
+  machineConfig(): HerdrMachineConfig | undefined {
+    if (!this.machine) return undefined;
+    try { return this.connector.config().machines?.[this.machine]; }
+    catch { return undefined; }
+  }
+  agentStatuses() {
+    return herdrAgentStatuses(this.config(), this.connector.pathContext, Boolean(this.machine));
+  }
+  private machineTag(): string {
+    return this.machine ? `[${this.machine}] ` : "";
+  }
   /** Created on first dispatch, so the tool-only connector never touches the data directory. */
   private get records() { return this.store ??= new DurableRecords<HerdrRecord>(this.dataDir, this.id); }
 
@@ -161,28 +195,46 @@ export class HerdrDispatch implements DispatchPort {
     return { steer: true, cancel: true, reattach: true, permissionRelay: false, stream: false };
   }
   async available(): Promise<{ available: boolean; reason?: string }> {
-    let config: HerdrConfig;
-    try { config = this.connector.config(); }
+    let base: HerdrConfig;
+    try { base = this.connector.config(); }
     catch (error) { return { available: false, reason: errorMessage(error) }; }
-    const hcBin = this.connector.resolveHc(config);
-    if (!hcBin) return { available: false, reason: `未找到 ${config.hc}，请先安装 Herdr` };
+    const hcBin = this.connector.resolveHc(base);
+    if (!hcBin) return { available: false, reason: `未找到 ${base.hc}，请先安装 Herdr` };
     const server = await this.connector.run(hcBin, ["server", "status", "--json"], 10_000);
-    return server.code === 0 ? { available: true } : { available: false, reason: `herdr-core 不可用：${hcError(server)}` };
+    if (server.code !== 0) return { available: false, reason: `herdr-core 不可用：${hcError(server)}` };
+    if (!this.machine) return { available: true };
+    if (base.machines?.[this.machine]?.enabled === false) {
+      return { available: false, reason: `已在配置中禁用远端机器 ${this.machine}` };
+    }
+    const views = await this.connector.listMachines(true);
+    const view = views.find(item => item.name === this.machine);
+    if (!view) return { available: false, reason: `未在 herdr-core 中找到远端机器 ${this.machine}` };
+    if (view.state === "needs_login") {
+      return { available: false, reason: `远端机器 ${this.machine} 需要重新登录认证，请执行 hc machine login ${this.machine}` };
+    }
+    if (view.state === "connecting") {
+      return { available: false, reason: `远端机器 ${this.machine} 正在连接中${view.why ? `（${view.why}）` : ""}` };
+    }
+    if (view.state !== "connected") {
+      return { available: false, reason: `远端机器 ${this.machine} 当前不可达${view.why ? `（${view.why}）` : ""}` };
+    }
+    return { available: true };
   }
 
   async start(input: { assignmentId: string; brief: Brief }): Promise<SessionRef> {
     return this.serial.run(input.assignmentId, async () => {
       const existing = this.records.get(input.assignmentId);
       if (existing?.ref) return existing.ref;
-      const config = this.connector.config();
-      const launch = resolveLaunch(config, input.brief.herdrAgent, input.brief.herdrModel, true, this.connector.pathContext);
+      const config = this.config();
+      const remote = Boolean(this.machine);
+      const launch = resolveLaunch(config, input.brief.herdrAgent, input.brief.herdrModel, true, this.connector.pathContext, remote);
       let record: HerdrRecord = existing ?? {
         assignmentId: input.assignmentId, brief: input.brief, reports: [], agent: launch.profile.id,
         ...(launch.model ? { model: launch.model } : {}), round: 0, deliveredTurn: 0, sawWorking: false, inputs: [], cancelled: false, ended: false,
       };
       this.records.put(record);
       const label = `${launch.name}${launch.model ? ` · ${launch.model}` : ""}`;
-      const preferWindow = !launch.unlisted && launch.profile.installed !== false;
+      const preferWindow = !launch.unlisted && (remote || launch.profile.installed !== false);
       const terminal = record.terminal ?? await this.launch(config, record, launch.argv, `${input.brief.botName} · ${label}`.slice(0, 64), preferWindow);
       record = { ...this.records.get(input.assignmentId)!, terminal };
       this.records.put(record);
@@ -191,33 +243,84 @@ export class HerdrDispatch implements DispatchPort {
       await this.deliver(config, record, `start:${input.assignmentId}`, briefText(input.assignmentId, input.brief), launch.unlisted);
       record = this.records.get(input.assignmentId)!;
       const observed = await this.observe(config, terminal).catch(() => undefined);
-      record.ref = { assignee: this.id, id: input.assignmentId, conversationId: terminal };
+      const remoteCwd = remote ? (observed?.cwd || input.brief.cwd || undefined) : undefined;
+      record.ref = {
+        assignee: this.id,
+        id: input.assignmentId,
+        conversationId: terminal,
+        ...(remoteCwd ? { remoteCwd } : {}),
+      };
       if (observed?.where) record.where = observed.where;
       this.records.put(record);
-      this.records.report(record, { kind: "progress", text: `已在 Herdr 启动 ${label}（${terminal}${record.where ? `，${record.where}` : ""}）` }, "started");
+      const targetLabel = this.machine ? `远端 Herdr（${this.machine}）` : "Herdr";
+      this.records.report(record, { kind: "progress", text: `已在 ${targetLabel} 启动 ${label}（${terminal}${record.where ? `，${record.where}` : ""}）` }, "started");
       return record.ref;
     });
   }
 
   /** Unlisted and uninstalled selections go to Core directly, so it can return the actual spawn error. */
   private async launch(config: HerdrConfig, record: HerdrRecord, argv: [string, ...string[]], name: string, preferWindow: boolean): Promise<string> {
-    const cwd = record.brief.cwd;
+    const cwd = record.brief.cwd.trim();
     const appBin = preferWindow ? this.connector.resolveApp(config) : undefined;
     const window = !!appBin && (await this.connector.run(appBin, ["status"], 10_000)).code === 0;
     let terminal: string | undefined;
     if (window) {
-      const created = await this.connector.app(config, "tab.new", { name, argv, folder: cwd, focus: false });
-      terminal = isRecord(created) && typeof created.terminal === "string" ? created.terminal : undefined;
+      if (this.machine) {
+        const spaceId = await this.findRemoteSpace(appBin!, this.machine);
+        const created = spaceId
+          ? await this.connector.app(config, "tab.new", {
+              space: spaceId,
+              name,
+              argv,
+              ...(cwd ? { folder: cwd } : {}),
+              focus: false,
+            })
+          : await this.connector.app(config, "space.new", {
+              name: `DeepBot · ${this.machine}`,
+              machine: this.machine,
+              tab: name,
+              argv,
+              ...(cwd ? { folder: cwd } : {}),
+              focus: false,
+            });
+        terminal = isRecord(created) && typeof created.terminal === "string" ? created.terminal : undefined;
+      } else {
+        const created = await this.connector.app(config, "tab.new", { name, argv, folder: cwd, focus: false });
+        terminal = isRecord(created) && typeof created.terminal === "string" ? created.terminal : undefined;
+      }
     } else {
       // Not tied to DeepBot's lifetime: the agent keeps running if the sidecar restarts, and reattaches.
       const [program, ...args] = argv;
-      const started = parseJson(await this.connector.hc(config,
-        ["run", "--bg", "--json", "--no-parent", "--outlive-parent", "--cwd", cwd, "--label", `${DEEPBOT_LABEL}=1`, "--", findAgentCommand(program, this.connector.pathContext) ?? program, ...args], 30_000));
+      const runArgs = this.machine
+        ? [
+            "run", "--bg", "--json", "--on", this.machine, "--no-parent", "--outlive-parent",
+            ...(cwd ? ["--cwd", cwd] : []),
+            "--label", `${DEEPBOT_LABEL}=1`, "--", program, ...args,
+          ]
+        : [
+            "run", "--bg", "--json", "--no-parent", "--outlive-parent",
+            "--cwd", cwd, "--label", `${DEEPBOT_LABEL}=1`, "--",
+            findAgentCommand(program, this.connector.pathContext) ?? program, ...args,
+          ];
+      const started = parseJson(await this.connector.hc(config, runArgs, 30_000));
       terminal = isRecord(started) && typeof started.address === "string" ? started.address : undefined;
     }
     if (!terminal || !ADDRESS.test(terminal)) throw new Error("Herdr 没有返回新终端的地址");
     if (window) await this.connector.hc(config, ["label", "--", terminal, `${DEEPBOT_LABEL}=1`], 10_000).catch(() => undefined);
     return terminal;
+  }
+
+  private async findRemoteSpace(appBin: string, machine: string): Promise<string | undefined> {
+    const listed = await this.connector.run(appBin, ["ls"], 10_000);
+    if (listed.code !== 0) return undefined;
+    const parsed = parseJson(listed.stdout);
+    const spaces = isRecord(parsed) && Array.isArray(parsed.spaces) ? parsed.spaces : [];
+    const matching = spaces.filter(
+      (space): space is Record<string, unknown> & { id: string } =>
+        isRecord(space) && typeof space.id === "string" && space.id.length > 0 && space.machine === machine,
+    );
+    const preferred = matching.find(space => space.name === `DeepBot · ${machine}`) ?? matching[0];
+    return preferred?.id;
   }
 
   private pollDelay(remainingMs: number): number {
@@ -392,6 +495,13 @@ export class HerdrDispatch implements DispatchPort {
   }
 
   async respondHerdrPermission(session: SessionRef, input: HerdrPermissionInput): Promise<HerdrPermissionResponse> {
+    if (this.machine) {
+      return {
+        ok: false,
+        status: "unsupported",
+        error: `远端 Herdr（${this.machine}）首期强制人工审批，不支持 Bot 代审，请由用户本人处理`,
+      };
+    }
     const command = resolveHerdrPermissionCommand(input);
     return this.serial.run(session.id, async () => {
       const record = this.records.get(session.id);
@@ -469,15 +579,61 @@ export class HerdrDispatch implements DispatchPort {
   private async track(session: SessionRef) {
     const record = this.records.get(session.id);
     if (!record?.terminal || record.cancelled || record.ended) return;
-    const config = this.connector.config();
+    const config = this.config();
+    const tag = this.machineTag();
     let observed: Observed;
     try { observed = await this.observe(config, record.terminal); }
     catch (error) {
-      if (!/not_found|no terminal|不存在/i.test(errorMessage(error))) throw error;
-      record.ended = true;
+      const isNotFound = error instanceof HerdrObserveError
+        ? error.kind === "not_found"
+        : /not_found|no terminal|不存在/i.test(errorMessage(error));
+      if (isNotFound) {
+        record.ended = true;
+        delete record.activeDisconnectKey;
+        this.records.put(record);
+        this.records.report(record, { kind: "failed", text: `${tag}Herdr 里的终端 ${record.terminal} 已不存在（标签页可能被关闭），需要重新派工` }, "gone");
+        return;
+      }
+      if (this.machine) {
+        const failureKind = error instanceof HerdrObserveError ? error.kind : "other";
+        const machineView = (await this.connector.listMachines(true).catch(() => [])).find(item => item.name === this.machine);
+        const state = machineView?.state && machineView.state !== "connected"
+          ? machineView.state
+          : failureKind === "needs_login"
+            ? "needs_login"
+            : failureKind === "disconnected" || failureKind === "timeout"
+              ? "unreachable"
+              : undefined;
+        if (state) {
+          const disconnectKey = `disconnect:${record.round}:${state}`;
+          if (record.activeDisconnectKey !== disconnectKey) {
+            record.activeDisconnectKey = disconnectKey;
+            this.records.put(record);
+          }
+          const detail = machineView?.why || errorMessage(error);
+          const text = state === "needs_login"
+            ? `[${this.machine}] 远端机器需要重新登录认证，请执行 hc machine login ${this.machine}，认证完成后将自动恢复跟踪（终端 ${record.terminal}）。`
+            : state === "connecting"
+              ? `[${this.machine}] 远端机器正在重连，恢复后将继续跟踪（终端 ${record.terminal}）。`
+              : `[${this.machine}] 远端机器暂时不可达（${detail}），原终端 ${record.terminal} 仍保留，重连后将自动恢复跟踪。`;
+          this.records.report(record, { kind: "blocked", text }, disconnectKey);
+          return;
+        }
+      }
+      throw error;
+    }
+    if (record.activeDisconnectKey) {
+      delete record.activeDisconnectKey;
       this.records.put(record);
-      this.records.report(record, { kind: "failed", text: `Herdr 里的终端 ${record.terminal} 已不存在（标签页可能被关闭），需要重新派工` }, "gone");
-      return;
+      this.records.report(
+        record,
+        { kind: "progress", text: `${tag}远端机器已恢复连接，继续跟踪终端 ${record.terminal}` },
+        `reconnected:${record.round}:${observed.turn}`,
+      );
+    }
+    if (this.machine && observed.cwd && record.ref && !record.ref.remoteCwd) {
+      record.ref = { ...record.ref, remoteCwd: observed.cwd };
+      this.records.put(record);
     }
     const where = observed.where ?? record.where ?? record.terminal;
     if (observed.state && observed.state !== "live") {
@@ -486,9 +642,9 @@ export class HerdrDispatch implements DispatchPort {
       this.records.put(record);
       const screen = await this.screen(config, record.terminal, 40);
       if (record.readyRound === record.round && (observed.exitCode ?? 0) === 0)
-        this.records.report(record, { kind: "progress", text: `智能体已退出（${where}）` }, "exited");
+        this.records.report(record, { kind: "progress", text: `${tag}智能体已退出（${where}）` }, "exited");
       else
-        this.records.report(record, { kind: "failed", text: `智能体已退出${observed.exitCode != null ? `（退出码 ${observed.exitCode}）` : ""}，没有完成这一轮。\n\n${screen}` }, "exited");
+        this.records.report(record, { kind: "failed", text: `${tag}智能体已退出${observed.exitCode != null ? `（退出码 ${observed.exitCode}）` : ""}，没有完成这一轮。\n\n${screen}` }, "exited");
       return;
     }
     // The agent quit but the tab lives on at its shell: hc still says "live", so this is the only sign it is gone.
@@ -498,9 +654,9 @@ export class HerdrDispatch implements DispatchPort {
       this.records.put(record);
       const screen = await this.screen(config, record.terminal, 40);
       if (record.readyRound === record.round)
-        this.records.report(record, { kind: "progress", text: `智能体已退出（${where}）` }, "exited");
+        this.records.report(record, { kind: "progress", text: `${tag}智能体已退出（${where}）` }, "exited");
       else
-        this.records.report(record, { kind: "failed", text: `${record.agent} 已退出，终端回到了 ${observed.shell}（${where}），这一轮没有完成，需要重新派工。\n\n${screen}` }, "exited");
+        this.records.report(record, { kind: "failed", text: `${tag}${record.agent} 已退出，终端回到了 ${observed.shell}（${where}），这一轮没有完成，需要重新派工。\n\n${screen}` }, "exited");
       return;
     }
     if (observed.status !== "blocked" && record.activeBlockKey !== undefined) {
@@ -513,7 +669,7 @@ export class HerdrDispatch implements DispatchPort {
         record.sawWorking = true;
         this.records.put(record);
       }
-      this.records.report(record, { kind: "progress", text: `${record.agent} 正在工作（${where}）` }, `working:${record.round}`);
+      this.records.report(record, { kind: "progress", text: `${tag}${record.agent} 正在工作（${where}）` }, `working:${record.round}`);
       const last = this.screenAt.get(session.id) ?? 0;
       if (Date.now() - last >= SCREEN_MS) {
         this.screenAt.set(session.id, Date.now());
@@ -531,14 +687,16 @@ export class HerdrDispatch implements DispatchPort {
       const isPermission = observed.kind === "permission";
       const screen = await this.screen(config, record.terminal, isPermission ? 36 : 20);
       const why = isPermission ? "请求权限" : observed.kind === "question" ? "在提问" : observed.kind === "auth" ? "需要登录" : "需要人处理";
+      const manualHint = this.machine && isPermission ? "（远端机器首期需人工审批）" : "";
       this.records.report(record, {
         kind: "blocked",
-        text: `${record.agent} ${why}，请到 Herdr 的「${where}」处理，处理后会继续。${observed.message ? `\n${observed.message}` : ""}\n\n${screen}`,
+        text: `${tag}${record.agent} ${why}${manualHint}，请到 Herdr 的「${where}」处理，处理后会继续。${observed.message ? `\n${observed.message}` : ""}\n\n${screen}`,
         ...(isPermission
           ? {
               herdrPermission: {
                 terminal: record.terminal,
                 agent: record.agent,
+                ...(this.machine ? { machine: this.machine } : {}),
                 ...(where ? { where } : {}),
                 ...(observed.message ? { message: observed.message } : {}),
               },
@@ -547,7 +705,7 @@ export class HerdrDispatch implements DispatchPort {
       }, record.activeBlockKey);
     } else if (observed.status === "error") {
       const screen = await this.screen(config, record.terminal, 30);
-      this.records.report(record, { kind: "blocked", text: `${record.agent} 报告了错误（${where}）。${observed.message ?? ""}\n\n${screen}` }, `error:${record.round}:${observed.turn}`);
+      this.records.report(record, { kind: "blocked", text: `${tag}${record.agent} 报告了错误（${where}）。${observed.message ?? ""}\n\n${screen}` }, `error:${record.round}:${observed.turn}`);
     } else if ((observed.status === "done" || observed.status === "idle") && answered && record.readyRound !== record.round) {
       const screen = await this.screen(config, record.terminal, READY_LINES);
       record.readyRound = record.round;
@@ -555,7 +713,7 @@ export class HerdrDispatch implements DispatchPort {
       this.records.put(record);
       this.records.report(record, {
         kind: "ready",
-        text: `${record.agent} 完成了这一轮（${where}）。以下是终端最后的输出，完整过程可在 Herdr 里查看：\n\n${screen}`,
+        text: `${tag}${record.agent} 完成了这一轮（${where}）。以下是终端最后的输出，完整过程可在 Herdr 里查看：\n\n${screen}`,
         evidence: [{ text: screen }],
       }, `ready:${record.round}`);
     }
@@ -563,11 +721,40 @@ export class HerdrDispatch implements DispatchPort {
 
   private async observe(config: HerdrConfig, terminal: string): Promise<Observed> {
     const result = await this.connector.runHc(config, ["get", "--json", "--", terminal], 15_000);
-    if (result.code !== 0) throw new Error(`${result.code === 3 ? "not_found " : ""}${hcError(result)}`);
+    if (result.code !== 0) {
+      const failure = hcFailure(result);
+      const detail = hcError(result);
+      const rawKind = typeof failure?.kind === "string" ? failure.kind.toLowerCase() : "";
+      if (result.code === 3 || rawKind === "not_found") {
+        throw new HerdrObserveError("not_found", `not_found ${detail}`);
+      }
+      if (result.code === 124 || /timeout|timed out|超时/i.test(detail)) {
+        throw new HerdrObserveError("timeout", detail);
+      }
+      if (rawKind === "needs_login" || rawKind === "auth" || /needs_login|login|authentication/i.test(detail)) {
+        throw new HerdrObserveError("needs_login", detail);
+      }
+      if (
+        rawKind === "unreachable" ||
+        rawKind === "disconnected" ||
+        rawKind === "unavailable" ||
+        rawKind === "connecting" ||
+        /unreachable|disconnect|offline|ssh|transport|connection refused|broken pipe/i.test(detail)
+      ) {
+        throw new HerdrObserveError("disconnected", detail);
+      }
+      throw new HerdrObserveError("other", detail);
+    }
     const value = parseJson(result.stdout);
     if (!isRecord(value)) throw new Error("herdr-core 返回的终端信息无效");
     const status = isRecord(value.status) ? value.status : {};
     const labels = isRecord(value.labels) ? value.labels : {};
+    const foreground = isRecord(value.foreground) ? value.foreground : {};
+    const cwd = typeof foreground.cwd === "string" && foreground.cwd.trim()
+      ? foreground.cwd.trim()
+      : typeof value.cwd === "string" && value.cwd.trim()
+        ? value.cwd.trim()
+        : undefined;
     return {
       ...(typeof value.state === "string" ? { state: value.state } : {}),
       ...(typeof status.state === "string" ? { status: status.state } : {}),
@@ -577,6 +764,7 @@ export class HerdrDispatch implements DispatchPort {
       turn: typeof value.turn === "number" ? value.turn : 0,
       exitCode: typeof value.exit_code === "number" ? value.exit_code : null,
       ...(typeof labels.where === "string" ? { where: labels.where } : {}),
+      ...(cwd ? { cwd } : {}),
       ...(shellInForeground(value) ? { shell: shellInForeground(value)! } : {}),
     };
   }

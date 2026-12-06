@@ -1,16 +1,39 @@
 import { spawn } from "node:child_process";
-import type { ConnectorStatus } from "../protocol.ts";
+import { HERDR_MACHINE_STATES, type ConnectorStatus, type HerdrMachineState } from "../protocol.ts";
 import type { Connector, ConnectorTool } from "./port.ts";
 import { HerdrDispatch } from "./herdr-dispatch.ts";
-import { herdrAgentStatuses, herdrProcessPath, readHerdrConfig, resolveHerdrBinary, resolveLaunch, type HerdrConfig, type HerdrPathContext } from "./herdr-agents.ts";
+import {
+  HERDR_MACHINE_NAME,
+  herdrAgentStatuses,
+  herdrProcessPath,
+  readHerdrConfig,
+  readHerdrMachineConfig,
+  remoteHerdrId,
+  resolveHerdrBinary,
+  resolveLaunch,
+  type HerdrConfig,
+  type HerdrPathContext,
+} from "./herdr-agents.ts";
 import { baseEnvironment, KeyedSerial, startConnectorProcess } from "./support.ts";
 import { errorMessage, isRecord } from "../wire-values.ts";
 
 type HerdrOutput = { code: number; stdout: string; stderr: string };
 export type HerdrRun = (bin: string, args: string[], timeoutMs: number) => Promise<HerdrOutput>;
 
-/** Beyond the base process variables, only what hc and herdr-app need to reach the person's core and window. */
-const HERDR_VARIABLES = ["SHELL", "XDG_RUNTIME_DIR", "HC_SESSION", "HC_SOCKET", "HERDR_APP_HOME", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"];
+export type HerdrMachineView = {
+  id: string;
+  name: string;
+  host?: string;
+  state: HerdrMachineState;
+  why?: string;
+  keepsRunningAfterLogout?: boolean;
+};
+
+const MACHINE_LIST_TTL_MS = 4_000;
+const MACHINE_STATES = new Set<string>(HERDR_MACHINE_STATES);
+
+/** Beyond the base process variables, only what hc and herdr-app need to reach the person's core, SSH agent and window. */
+const HERDR_VARIABLES = ["SHELL", "XDG_RUNTIME_DIR", "HC_SESSION", "HC_SOCKET", "HERDR_APP_HOME", "SSH_AUTH_SOCK", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"];
 const MAX_OUTPUT = 8_000_000;
 
 function herdrEnvironment(bin: string, extra?: Record<string, string>, context?: HerdrPathContext): Record<string, string> {
@@ -99,6 +122,8 @@ export class HerdrConnector implements Connector {
   private readonly options: HerdrOptions;
   private readonly closing = new KeyedSerial();
   private readonly opening = new KeyedSerial();
+  private readonly remotePool = new Map<string, RemoteHerdrConnector>();
+  private machineCache: { at: number; views: HerdrMachineView[] } | undefined;
   readonly pathContext: HerdrPathContext | undefined;
   readonly run: HerdrRun;
   constructor(options: HerdrOptions) {
@@ -107,11 +132,72 @@ export class HerdrConnector implements Connector {
     this.run = options.run ?? createHerdrRun(options.pathContext);
     this.dispatch = new HerdrDispatch(this, options.dataDir, options.observeMs, options.bootMs);
   }
-  config(): HerdrConfig { return this.options.config ?? readHerdrConfig(this.options.dataDir); }
+  config(): HerdrConfig { return this.options.config ?? readHerdrConfig(this.options.dataDir, this.pathContext); }
   resolveHc(config: HerdrConfig): string | undefined { return resolveHerdrBinary(config.hc, "hc", this.pathContext); }
   resolveApp(config: HerdrConfig): string | undefined { return resolveHerdrBinary(config.app, "app", this.pathContext); }
   runHc(config: HerdrConfig, args: string[], timeoutMs: number): Promise<HerdrOutput> {
     return this.run(this.resolveHc(config) ?? config.hc, args, timeoutMs);
+  }
+  machineDisplayName(machine: string): string {
+    try {
+      const alias = this.config().machines?.[machine]?.alias?.trim();
+      if (alias) return alias;
+    } catch { /* ignore invalid config here */ }
+    return `Herdr · ${machine}`;
+  }
+
+  /**
+   * Read connected remote machines from a running local herdr-core.
+   * Checks `hc server status --json` first so we never cold-start an unstarted herdr-core.
+   */
+  async listMachines(forceRefresh = false): Promise<HerdrMachineView[]> {
+    const now = Date.now();
+    if (!forceRefresh && this.machineCache && now - this.machineCache.at < MACHINE_LIST_TTL_MS) {
+      return this.machineCache.views;
+    }
+    let config: HerdrConfig;
+    try { config = this.config(); }
+    catch { return []; }
+    const hcBin = this.resolveHc(config);
+    if (!hcBin) return [];
+    const server = await this.run(hcBin, ["server", "status", "--json"], 5_000);
+    if (server.code !== 0) {
+      this.machineCache = { at: now, views: [] };
+      return [];
+    }
+    const listed = await this.run(hcBin, ["machine", "ls", "--json"], 10_000);
+    if (listed.code !== 0) {
+      this.machineCache = { at: now, views: [] };
+      return [];
+    }
+    const views = parseMachineViews(parseJson(listed.stdout));
+    this.machineCache = { at: now, views };
+    return views;
+  }
+
+  getCachedMachine(machine: string): HerdrMachineView | undefined {
+    return this.machineCache?.views.find(view => view.name === machine);
+  }
+
+  ensureRemoteConnector(machine: string): RemoteHerdrConnector {
+    let existing = this.remotePool.get(machine);
+    if (!existing) {
+      existing = new RemoteHerdrConnector(this, machine, this.options.dataDir, this.options.observeMs, this.options.bootMs);
+      this.remotePool.set(machine, existing);
+    }
+    return existing;
+  }
+
+  /** Project every remote machine reported by herdr-core as an independent executor (`herdr:<machine>`). */
+  async remoteConnectors(forceRefresh = false): Promise<RemoteHerdrConnector[]> {
+    const views = await this.listMachines(forceRefresh);
+    const result: RemoteHerdrConnector[] = [];
+    for (const view of views) {
+      const existing = this.ensureRemoteConnector(view.name);
+      existing.updateView(view);
+      result.push(existing);
+    }
+    return result;
   }
 
   /** Read once at startup, so it spawns nothing: starting hc could start a core. Tool calls report live state. */
@@ -254,8 +340,10 @@ export class HerdrConnector implements Connector {
     const listed = appBin ? await this.run(appBin, ["ls"], 10_000) : { code: 1, stdout: "", stderr: "" };
     const window = listed.code === 0 ? parseJson(listed.stdout) : undefined;
     const terminals = await this.hcJson(config, includeFinished ? ["ls", "--all", "--json"] : ["ls", "--json"]);
+    const machines = await this.listMachines(false).catch(() => []);
     return {
       agents,
+      ...(machines.length ? { machines } : {}),
       window: window ?? { unavailable: "Herdr 桌面端未打开" },
       terminals: isRecord(terminals) && Array.isArray(terminals.terminals)
         ? terminals.terminals.map(terminal => slimTerminal(terminal, includeFinished))
@@ -355,6 +443,150 @@ export class HerdrConnector implements Connector {
   }
 }
 
+/**
+ * Lightweight executor proxy projecting one remote machine from local `herdr-core` as `herdr:<machine>`.
+ * Shares the parent HerdrConnector's local `hc` / `herdr-app` bridge while isolating its dispatch records and status.
+ */
+export class RemoteHerdrConnector implements Connector {
+  readonly id: string;
+  readonly machine: string;
+  readonly dispatch: HerdrDispatch;
+  private readonly parent: HerdrConnector;
+  private view: HerdrMachineView | undefined;
+
+  constructor(parent: HerdrConnector, machine: string, dataDir: string, observeMs?: number, bootMs?: number) {
+    this.parent = parent;
+    this.machine = machine;
+    this.id = remoteHerdrId(machine);
+    this.dispatch = new HerdrDispatch(parent, dataDir, observeMs, bootMs, machine);
+  }
+
+  get name(): string {
+    return this.parent.machineDisplayName(this.machine);
+  }
+
+  updateView(view: HerdrMachineView | undefined) {
+    this.view = view;
+  }
+
+  async status(): Promise<ConnectorStatus> {
+    const base = {
+      id: this.id,
+      name: this.name,
+      transport: "mcp" as const,
+      builtin: true,
+      description: `经本机 herdr-core 联邦连接到远端机器 ${this.machine}`,
+    };
+    let config: HerdrConfig;
+    try { config = this.parent.config(); }
+    catch (error) { return { ...base, available: false, reason: errorMessage(error) }; }
+    const hcBin = this.parent.resolveHc(config);
+    const desktopAvailable = !!this.parent.resolveApp(config);
+    const machineCfg = config.machines?.[this.machine];
+    const machineHerdrConfig = readHerdrMachineConfig(config, this.machine, this.parent.pathContext);
+    const agents = herdrAgentStatuses(machineHerdrConfig, this.parent.pathContext, true);
+    const view = this.view ?? this.parent.getCachedMachine(this.machine);
+    const state = view?.state;
+    const herdr: NonNullable<ConnectorStatus["herdr"]> = {
+      controlExisting: config.controlExisting,
+      desktopAvailable,
+      agents,
+      machine: this.machine,
+      ...(view?.id ? { machineId: view.id } : {}),
+      ...(state ? { machineState: state } : {}),
+      ...(view?.host ? { machineHost: view.host } : {}),
+      ...(view?.why ? { machineWhy: view.why } : {}),
+      ...(view?.keepsRunningAfterLogout !== undefined ? { keepsRunningAfterLogout: view.keepsRunningAfterLogout } : {}),
+      ...(machineCfg?.defaultFolder ? { defaultFolder: machineCfg.defaultFolder } : {}),
+    };
+    const dispatch = this.dispatch.capabilities();
+    if (!hcBin) {
+      return { ...base, available: false, reason: `未找到 ${config.hc}，请先安装 Herdr`, dispatch, herdr };
+    }
+    if (machineCfg?.enabled === false) {
+      return { ...base, available: false, reason: `已在配置中禁用远端机器 ${this.machine}`, dispatch, herdr };
+    }
+    if (!view) {
+      return { ...base, available: false, reason: `未在 herdr-core 中找到远端机器 ${this.machine}`, dispatch, herdr };
+    }
+    if (view.state === "needs_login") {
+      return {
+        ...base,
+        available: false,
+        reason: `远端机器 ${this.machine} 需要重新登录认证，请在 Herdr 桌面端或终端执行 hc machine login ${this.machine}`,
+        dispatch,
+        herdr,
+      };
+    }
+    if (view.state === "connecting") {
+      return {
+        ...base,
+        available: false,
+        reason: `正在连接远端机器 ${this.machine}${view.why ? `（${view.why}）` : ""}`,
+        dispatch,
+        herdr,
+      };
+    }
+    if (view.state !== "connected") {
+      return {
+        ...base,
+        available: false,
+        reason: `远端机器 ${this.machine} 当前不可达${view.why ? `（${view.why}）` : ""}`,
+        dispatch,
+        herdr,
+      };
+    }
+    const hint = view.keepsRunningAfterLogout === false
+      ? `提示：远端机器 ${this.machine} 未开启常驻（linger），退出登录后后台终端可能被系统终止`
+      : !desktopAvailable
+        ? `未找到 ${config.app}，只能在远端后台运行智能体`
+        : undefined;
+    return { ...base, available: true, ...(hint ? { reason: hint } : {}), dispatch, herdr };
+  }
+}
+
+function parseMachineViews(raw: unknown): HerdrMachineView[] {
+  const list = Array.isArray(raw) ? raw : isRecord(raw) && Array.isArray(raw.machines) ? raw.machines : [];
+  const out: HerdrMachineView[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    if (!isRecord(item)) continue;
+    if (item.local === true) continue;
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    if (!name || !HERDR_MACHINE_NAME.test(name) || seen.has(name)) continue;
+    seen.add(name);
+    const id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : name;
+    const rawState = typeof item.state === "string" ? item.state.trim() : "";
+    const state: HerdrMachineState = MACHINE_STATES.has(rawState) ? (rawState as HerdrMachineState) : "unreachable";
+    const host = typeof item.host === "string" && item.host.trim()
+      ? item.host.trim()
+      : typeof item.target === "string" && item.target.trim()
+        ? item.target.trim()
+        : typeof item.ssh_host === "string" && item.ssh_host.trim()
+          ? item.ssh_host.trim()
+          : undefined;
+    const why = typeof item.why === "string" && item.why.trim()
+      ? item.why.trim()
+      : typeof item.reason === "string" && item.reason.trim()
+        ? item.reason.trim()
+        : undefined;
+    const keepsRunningAfterLogout = typeof item.keeps_running_after_logout === "boolean"
+      ? item.keeps_running_after_logout
+      : typeof item.keepsRunningAfterLogout === "boolean"
+        ? item.keepsRunningAfterLogout
+        : undefined;
+    out.push({
+      id,
+      name,
+      state,
+      ...(host ? { host } : {}),
+      ...(why ? { why } : {}),
+      ...(keepsRunningAfterLogout !== undefined ? { keepsRunningAfterLogout } : {}),
+    });
+  }
+  return out;
+}
+
 const SHELLS = new Set(["bash", "zsh", "sh", "dash", "fish", "nu", "ksh", "tcsh", "csh", "pwsh"]);
 /**
  * The shell a terminal is at when no agent runs in it, e.g. "bash"; undefined while an agent (or anything else) is in
@@ -374,7 +606,7 @@ export function shellInForeground(value: unknown): string | undefined {
 export function parseJson(value: string): unknown {
   try { return JSON.parse(value); } catch { return undefined; }
 }
-function hcFailure(result: HerdrOutput) {
+export function hcFailure(result: HerdrOutput) {
   const parsed = parseJson(result.stderr);
   return isRecord(parsed) && isRecord(parsed.error) ? parsed.error : undefined;
 }

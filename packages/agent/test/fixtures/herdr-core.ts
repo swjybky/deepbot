@@ -2,17 +2,61 @@ import type { HerdrRun } from "../../src/connectors/herdr.ts";
 
 // A stand-in herdr-core: terminals with hc's state, status, turn and labels. `app` is the agent hc detects (null: none),
 // `foreground` the process in front: a terminal whose agent quit is back at its shell.
-type FakeTerminal = { state: string; status: string; kind?: string; message?: string; turn: number; labels: Record<string, string>; exit?: number; reason?: string; screen: string;
-  app: string | null; foreground: string; records?: Record<string, { state: string; kind?: string; app?: string }> };
-export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}) {
+type FakeTerminal = {
+  state: string;
+  status: string;
+  kind?: string;
+  message?: string;
+  turn: number;
+  labels: Record<string, string>;
+  exit?: number;
+  reason?: string;
+  screen: string;
+  app: string | null;
+  foreground: string;
+  cwd?: string;
+  records?: Record<string, { state: string; kind?: string; app?: string }>;
+};
+export type FakeHerdrMachine = {
+  id?: string;
+  name: string;
+  host?: string;
+  state: "connecting" | "connected" | "needs_login" | "unreachable";
+  why?: string;
+  keeps_running_after_logout?: boolean;
+};
+export type FakeHerdrSpace = { id: string; name: string; machine?: string };
+export type FakeHerdrOptions = {
+  serverRunning?: boolean;
+  machines?: FakeHerdrMachine[];
+  spaces?: FakeHerdrSpace[];
+  remoteCwd?: string;
+};
+export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}, options: FakeHerdrOptions = {}) {
   const terminals = new Map<string, FakeTerminal>();
   const calls: string[][] = [];
   const sent: { terminal: string; text: string; force?: boolean }[] = [];
   const keysSent: { terminal: string; keys: string[] }[] = [];
+  const machines: FakeHerdrMachine[] = [...(options.machines ?? [])];
+  const spaces: FakeHerdrSpace[] = [...(options.spaces ?? [])];
+  const failGet = new Map<string, { code: number; kind?: string; message: string }>();
+  const state = { serverRunning: options.serverRunning ?? true, window };
   let next = 9;
-  const create = () => {
-    const address = `t${next++}`;
-    terminals.set(address, { state: "live", status: "idle", turn: 0, labels: { where: "deepbot / 任务" }, screen: "booting", app: "claude", foreground: "claude", ...initial });
+  let nextSpace = 1;
+  const create = (machine?: string, cwd?: string) => {
+    const address = machine ? `${machine}/t${next++}` : `t${next++}`;
+    const defaultCwd = cwd ?? (machine ? (options.remoteCwd ?? "/home/ubuntu") : undefined);
+    terminals.set(address, {
+      state: "live",
+      status: "idle",
+      turn: 0,
+      labels: { where: machine ? `DeepBot · ${machine} / 任务` : "deepbot / 任务" },
+      screen: "booting",
+      app: "claude",
+      foreground: "claude",
+      ...(defaultCwd ? { cwd: defaultCwd } : {}),
+      ...initial,
+    });
     return address;
   };
   const run: HerdrRun = async (_bin, args) => {
@@ -21,18 +65,66 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}) {
     const target = args.at(-1)!;
     const missing = { code: 3, stdout: "", stderr: JSON.stringify({ error: { kind: "not_found", message: `no terminal ${target}` } }) };
     switch (args[0]) {
-      case "status": return window ? ok({}) : { code: 1, stdout: "", stderr: "no window" };
-      case "server": return ok({ version: "0.1.22" });
+      case "status": return state.window ? ok({}) : { code: 1, stdout: "", stderr: "no window" };
+      case "server": return state.serverRunning ? ok({ version: "0.1.22" }) : { code: 1, stdout: "", stderr: JSON.stringify({ error: { kind: "unavailable", message: "herdr-core is not running" } }) };
+      case "machine":
+        if (args[1] === "ls") {
+          return ok({
+            machines: machines.map(m => ({
+              id: m.id ?? `m-${m.name}`,
+              name: m.name,
+              ...(m.host ? { host: m.host } : {}),
+              state: m.state,
+              ...(m.why ? { why: m.why } : {}),
+              ...(m.keeps_running_after_logout !== undefined ? { keeps_running_after_logout: m.keeps_running_after_logout } : {}),
+            })),
+          });
+        }
+        return ok({});
       case "ls": return args.includes("--json")
-        ? ok({ terminals: [...terminals].filter(([, terminal]) => args.includes("--all") || terminal.state === "live")
-          .map(([address, terminal]) => ({ address, state: terminal.state, status: terminal.app ? terminal.status : undefined,
-            agent: terminal.app, exit_code: terminal.exit, reason: terminal.reason })) })
-        : ok({ spaces: [] });
-      case "do": return args[1] === "tab.new" ? ok({ pane: "p1", terminal: create() }) : ok({});
-      case "run": return ok({ address: create() });
+        ? ok({
+            terminals: [...terminals].filter(([, terminal]) => args.includes("--all") || terminal.state === "live")
+              .map(([address, terminal]) => ({
+                address,
+                state: terminal.state,
+                status: terminal.app ? terminal.status : undefined,
+                agent: terminal.app,
+                exit_code: terminal.exit,
+                reason: terminal.reason,
+                ...(terminal.cwd ? { cwd: terminal.cwd } : {}),
+              })),
+          })
+        : ok({ spaces });
+      case "do": {
+        let payload: Record<string, unknown> = {};
+        try { payload = JSON.parse(args[2] ?? "{}") as Record<string, unknown>; } catch { /* ignore */ }
+        if (args[1] === "space.new") {
+          const machine = typeof payload.machine === "string" ? payload.machine : undefined;
+          const folder = typeof payload.folder === "string" ? payload.folder : undefined;
+          const spaceId = `s${nextSpace++}`;
+          spaces.push({ id: spaceId, name: typeof payload.name === "string" ? payload.name : spaceId, ...(machine ? { machine } : {}) });
+          return ok({ space: spaceId, pane: "p1", terminal: create(machine, folder) });
+        }
+        if (args[1] === "tab.new") {
+          const spaceId = typeof payload.space === "string" ? payload.space : undefined;
+          const space = spaceId ? spaces.find(s => s.id === spaceId) : undefined;
+          const folder = typeof payload.folder === "string" ? payload.folder : undefined;
+          return ok({ pane: "p1", terminal: create(space?.machine, folder) });
+        }
+        return ok({});
+      }
+      case "run": {
+        const onIdx = args.indexOf("--on");
+        const machine = onIdx >= 0 ? args[onIdx + 1] : undefined;
+        const cwdIdx = args.indexOf("--cwd");
+        const cwd = cwdIdx >= 0 ? args[cwdIdx + 1] : undefined;
+        return ok({ address: create(machine, cwd) });
+      }
       case "label": {
         const terminal = terminals.get(args[2]!);
-        for (const pair of args.slice(3)) { const [key, value] = pair.split("="); terminal!.labels[key!] = value!; }
+        if (terminal) {
+          for (const pair of args.slice(3)) { const [key, value] = pair.split("="); terminal.labels[key!] = value!; }
+        }
         return ok({});
       }
       case "wait": return ok({ ended: false, reason: "status" });
@@ -67,12 +159,32 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}) {
         return ok({ sent: true, keys });
       }
       case "get": {
+        const forcedFailure = failGet.get(target);
+        if (forcedFailure) {
+          return {
+            code: forcedFailure.code,
+            stdout: "",
+            stderr: JSON.stringify({
+              error: {
+                ...(forcedFailure.kind ? { kind: forcedFailure.kind } : {}),
+                message: forcedFailure.message,
+              },
+            }),
+          };
+        }
         const terminal = terminals.get(target);
         if (!terminal) return missing;
-        return ok({ address: target, state: terminal.state, turn: terminal.turn, exit_code: terminal.exit ?? null, labels: terminal.labels, reason: terminal.reason,
+        return ok({
+          address: target,
+          state: terminal.state,
+          turn: terminal.turn,
+          exit_code: terminal.exit ?? null,
+          labels: terminal.labels,
+          reason: terminal.reason,
           status: terminal.app ? { state: terminal.status, app: terminal.app, ...(terminal.kind ? { kind: terminal.kind } : {}), ...(terminal.message ? { msg: terminal.message } : {}) } : null,
           ...(terminal.records ? { records: terminal.records } : {}),
-          foreground: { name: terminal.foreground, argv: [terminal.foreground] } });
+          foreground: { name: terminal.foreground, argv: [terminal.foreground], ...(terminal.cwd ? { cwd: terminal.cwd } : {}) },
+        });
       }
       case "read": return terminals.has(target) ? ok(`\n\n${terminals.get(target)!.screen}   \n\n[hc] only its screen: it is working\n`) : missing;
       case "interrupt": return ok({ interrupted: true });
@@ -96,5 +208,5 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}) {
       default: return ok({});
     }
   };
-  return { terminals, calls, sent, keysSent, run };
+  return { terminals, calls, sent, keysSent, machines, spaces, failGet, state, run };
 }

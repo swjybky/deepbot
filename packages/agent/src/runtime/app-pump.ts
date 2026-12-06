@@ -572,10 +572,16 @@ export async function runTick(app: DeepBotApp) {
                 assignment?.assignee === "herdr" ||
                 (assignment && l.data.connectors.some((c) => c.id === assignment.assignee && Boolean(c.herdr)))),
             );
+            const isRemoteHerdrCard = Boolean(
+              a.remoteRequest?.executor?.machine ||
+              (assignment &&
+                (assignment.assignee.startsWith("herdr:") ||
+                  l.data.connectors.some((c) => c.id === assignment.assignee && Boolean(c.herdr?.machine)))),
+            );
             const isGuestWork = Boolean(
               (work?.requestedBy && work.requestedBy !== "me") || work?.guestTouched === true,
             );
-            const canBotApproveHerdr = herdrBotApprovalEnabled && isHerdrCard && !isGuestWork && !hasGuestSource;
+            const canBotApproveHerdr = herdrBotApprovalEnabled && isHerdrCard && !isRemoteHerdrCard && !isGuestWork && !hasGuestSource;
             return {
               attentionId: a.id,
               ...(a.workId ? { workId: a.workId } : {}),

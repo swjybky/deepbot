@@ -147,44 +147,48 @@ if (host.params.t3WorkSession === true || typeof host.params.t3WorkSession === "
  };
 }
 if (host.params.herdrWorkSession === true || typeof host.params.herdrWorkSession === "string") {
+ const remoteMachine = typeof host.params.herdrRemoteMachine === "string" ? host.params.herdrRemoteMachine : undefined;
+ const assignee = remoteMachine ? `herdr:${remoteMachine}` : "herdr";
  const terminal = typeof host.params.herdrTerminal === "string"
   ? host.params.herdrTerminal
   : typeof host.params.herdrWorkSession === "string"
    ? host.params.herdrWorkSession
-   : "t9";
+   : remoteMachine ? `${remoteMachine}/t3` : "t9";
  const phase = host.params.herdrWorkPhase === "queued" || host.params.herdrWorkPhase === "done" ? host.params.herdrWorkPhase : "running";
  const workState = phase === "done" ? "ended" : "open";
  const assignmentState = phase === "queued" ? "pending" : phase === "done" ? "ended" : "running";
  const unavailable = host.params.herdrUnavailable === true || typeof host.params.herdrUnavailable === "string";
  const desktopAvailable = !host.params.herdrDesktopUnavailable;
- const sessionAssignee = typeof host.params.herdrSessionAssignee === "string" ? host.params.herdrSessionAssignee : "herdr";
- const sessionRef = { id: "a1", assignee: sessionAssignee, conversationId: terminal };
+ const sessionAssignee = typeof host.params.herdrSessionAssignee === "string" ? host.params.herdrSessionAssignee : assignee;
+ const remoteCwd = typeof host.params.herdrRemoteCwd === "string" ? host.params.herdrRemoteCwd : undefined;
+ const sessionRef = { id: "a1", assignee: sessionAssignee, conversationId: terminal, ...(remoteCwd ? { remoteCwd } : {}) };
  const herdrConnector: Snapshot["connectors"][number] = {
-  id: "herdr",
-  name: "Herdr",
+  id: assignee,
+  name: remoteMachine ? `Herdr · ${remoteMachine}` : "Herdr",
   transport: "mcp",
   builtin: true,
-  description: "在 Herdr 桌面端管理空间并启动智能体",
+  description: remoteMachine ? `经本机 herdr-core 联邦连接到远端机器 ${remoteMachine}` : "在 Herdr 桌面端管理空间并启动智能体",
   available: !unavailable,
   ...(unavailable
    ? { reason: typeof host.params.herdrUnavailable === "string" ? host.params.herdrUnavailable : "未找到 hc，请先安装 Herdr" }
-   : { tools: 10 }),
+   : remoteMachine ? {} : { tools: 10 }),
   dispatch: { steer: true, cancel: true, reattach: true, permissionRelay: false, stream: true },
   herdr: {
    controlExisting: false,
    desktopAvailable,
    agents: [{ id: "claude", name: "Claude Code", models: ["opus"], installed: true }],
+   ...(remoteMachine ? { machine: remoteMachine, machineState: unavailable ? "unreachable" as const : "connected" as const, machineHost: `${remoteMachine}.example.internal` } : {}),
   },
  };
  snapshot = {
   ...snapshot,
   typing: {},
   attentions: [],
-  connectors: [...snapshot.connectors.filter(connector => connector.id !== "herdr"), herdrConnector],
-  works: snapshot.works.map(w => w.id === "w1" ? { ...w, phase, state: workState, ...(phase === "done" ? { outcome: "done" as const } : {}) } : w),
+  connectors: [...snapshot.connectors.filter(connector => connector.id !== assignee), herdrConnector],
+  works: snapshot.works.map(w => w.id === "w1" ? { ...w, ...(remoteMachine ? { cwd: remoteCwd ?? "" } : {}), phase, state: workState, ...(phase === "done" ? { outcome: "done" as const } : {}) } : w),
   assignments: snapshot.assignments.map(assignment => ({
    ...assignment,
-   assignee: "herdr",
+   assignee,
    state: assignmentState,
    ...(!host.params.herdrUnbound ? { sessionRef } : {}),
   })),
@@ -436,7 +440,7 @@ setAgentTransport({
  send(line) {
   const command = decodeHostMessage(JSON.parse(line)); commands.push(command); void Storage.setItem("commands", JSON.stringify(commands));
   if (command.type === "sync" && host.params.manualSync) return;
-  if (command.type === "message.open-file" || command.type === "message.reveal-file" || command.type === "message.history.close") {
+  if (command.type === "message.open-file" || command.type === "message.reveal-file" || command.type === "message.history.close" || command.type === "connector.herdr.refresh") {
    push({ type: "ack", requestId: command.requestId });
    return;
   }
@@ -1059,6 +1063,51 @@ if (host.params.executorPage) {
  snapshot = { ...snapshot, connectors: [
   ...snapshot.connectors,
   { id: "herdr", name: "Herdr", transport: "mcp", builtin: true, available: false, description: "", herdr: { controlExisting: false, agents: [] } },
+  ...(host.params.herdrRemoteConnectors ? [
+   {
+    id: "herdr:vps",
+    name: "Herdr · vps",
+    transport: "mcp" as const,
+    builtin: true,
+    available: true,
+    description: "经本机 herdr-core 联邦连接到远端机器 vps",
+    dispatch: { steer: true, cancel: true, reattach: true, permissionRelay: false, stream: false },
+    herdr: {
+     controlExisting: false,
+     desktopAvailable: true,
+     machine: "vps",
+     machineId: "m-vps",
+     machineState: "connected" as const,
+     machineHost: "ubuntu@10.0.0.12",
+     defaultFolder: "/srv/app",
+     agents: [
+      { id: "claude", name: "Claude Code", models: ["opus", "sonnet"], installed: true },
+      { id: "codex", name: "Codex", models: [], installed: true },
+     ],
+    },
+   },
+   {
+    id: "herdr:gpu",
+    name: "Herdr · gpu",
+    transport: "mcp" as const,
+    builtin: true,
+    available: false,
+    reason: "远端机器 gpu 需要重新登录认证，请在 Herdr 桌面端或终端执行 hc machine login gpu",
+    description: "经本机 herdr-core 联邦连接到远端机器 gpu",
+    dispatch: { steer: true, cancel: true, reattach: true, permissionRelay: false, stream: false },
+    herdr: {
+     controlExisting: false,
+     desktopAvailable: true,
+     machine: "gpu",
+     machineId: "m-gpu",
+     machineState: "needs_login" as const,
+     machineHost: "ml@10.0.0.99",
+     agents: [
+      { id: "claude", name: "Claude Code", models: ["opus"], installed: false },
+     ],
+    },
+   },
+  ] : []),
   { id: "acp:codex", name: "Codex ACP", transport: "acp", builtin: true, available: true, description: "" },
   ...(host.params.customAcpConnector ? [{ id: "acp:hermes", name: "Hermes", transport: "acp" as const, builtin: false, removable: true, available: true, description: "" }] : []),
  ] };

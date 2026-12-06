@@ -133,3 +133,20 @@ test("work detail keeps assignee menu and open-Herdr button usable across backgr
  expect(app.shows("text:测试办公机")).toBe(true);
  expect(app.enabled(inDetail + openHerdr)).toBe(true);
 });
+
+test("work detail opens bound remote Herdr terminal and shows remoteCwd", async () => {
+ const app = await workFixture({
+  herdrWorkSession: true,
+  herdrRemoteMachine: "vps",
+  herdrTerminal: "vps/t3",
+  herdrRemoteCwd: "/srv/app",
+ });
+ await app.waitFor(inDetail + openHerdr);
+ expect(app.shows(inDetail + "text:Herdr · vps · 终端 vps/t3")).toBe(true);
+ expect(app.shows(inDetail + "text:/\\/srv\\/app/")).toBe(true);
+ expect(app.enabled(inDetail + openHerdr)).toBe(true);
+
+ await app.press(inDetail + openHerdr);
+ await app.waitUntil(() => commands(app).some(c => c.type === "work.open-herdr"));
+ expect(commands(app).filter(c => c.type === "work.open-herdr")).toMatchObject([{ type: "work.open-herdr", workId: "w1" }]);
+});

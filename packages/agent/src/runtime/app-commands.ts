@@ -59,6 +59,7 @@ import { updateMcpBotAccess } from "../connectors/managed-mcp.ts";
 import { createConnectorTools } from "../connectors/mcp-tools.ts";
 import { T3CodeConnector } from "../connectors/t3code.ts";
 import { HerdrConnector } from "../connectors/herdr.ts";
+import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
 import { remoteT3Candidate, remoteT3Connector, type RemoteT3Command } from "../connectors/t3-remote.ts";
 import { isValidSkillId } from "./skills.ts";
 import { ctx } from "./conversation-values.ts";
@@ -511,7 +512,12 @@ export async function executeLocalCommand(
     const assignment = work.assignmentId
       ? l.data.assignments.find(item => item.id === work.assignmentId && item.workId === work.id)
       : undefined;
-    if (assignment?.assignee !== "herdr") throw new Error("当前派工未使用 Herdr 执行器");
+    const isHerdr = assignment
+      ? assignment.assignee === "herdr" ||
+        app.dispatchers.get(assignment.assignee) instanceof HerdrDispatch ||
+        l.data.connectors.some(c => c.id === assignment.assignee && Boolean(c.herdr))
+      : false;
+    if (!assignment || !isHerdr) throw new Error("当前派工未使用 Herdr 执行器");
     const terminal = assignment.sessionRef?.conversationId;
     if (!terminal) {
       throw new Error(assignment.state === "pending" ? "派工仍在排队，尚未绑定 Herdr 终端" : "尚未绑定 Herdr 终端");
@@ -765,7 +771,9 @@ export async function executeLocalCommand(
     return { seq, events: captured };
   }
   if (cmd.type === "connector.t3.configure" || cmd.type === "connector.t3.save" || cmd.type === "connector.t3.connect" ||
+      cmd.type === "connector.herdr.refresh" ||
       cmd.type === "connector.mcp.save" || cmd.type === "connector.mcp.connect" || cmd.type === "connector.delete") {
+    if (guest && cmd.type === "connector.herdr.refresh") throw ownerOnly();
     // Serialize credential changes while the host continues to handle chat and other commands.
     app.connectorUpdate = app.connectorUpdate.then(async () => {
       if (app.closing) return;
@@ -776,6 +784,7 @@ export async function executeLocalCommand(
         if (cmd.type === "connector.delete") await deleteConnector(app, cmd, digest);
         else if (cmd.type === "connector.t3.configure") await configureT3Token(app, cmd, digest);
         else if (cmd.type === "connector.t3.save" || cmd.type === "connector.t3.connect") await configureRemoteT3(app, cmd, digest);
+        else if (cmd.type === "connector.herdr.refresh") await app.refreshHerdrMachines();
         else await app.mcp.configure(cmd, digest);
         result = { type: "ack", requestId: cmd.requestId };
       } catch (error) {
@@ -1383,8 +1392,9 @@ export function validateRule(app: DeepBotApp, l: Ledger, r: RouteRule) {
     throw new Error("规矩需要名称、匹配条件和派活对象");
   if (r.match.keywords?.some((k) => typeof k !== "string" || !k.trim()))
     throw new Error("关键词不能为空");
-  // Herdr options belong to Herdr: switching a rule to another executor drops them, as reassigning a work does.
-  if (r.assignee !== "herdr") { delete r.herdrAgent; delete r.herdrModel; }
+  // Herdr options belong to Herdr (local or remote machine): switching a rule to another executor drops them.
+  const isHerdrTarget = r.assignee === "herdr" || app.dispatchers.get(r.assignee) instanceof HerdrDispatch;
+  if (!isHerdrTarget) { delete r.herdrAgent; delete r.herdrModel; }
   if (r.herdrAgent !== undefined || r.herdrModel !== undefined) {
     const launch = app.herdrLaunch(r.assignee, r.herdrAgent, r.herdrModel);
     if (launch.agent) r.herdrAgent = launch.agent; else delete r.herdrAgent;

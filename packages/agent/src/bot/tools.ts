@@ -268,17 +268,28 @@ export function buildFrontStateSlices(
         ...(c.reason ? { reason: c.reason } : {}),
         ...(c.remoteT3 ? { remoteT3: true } : {}),
         ...(c.herdr
-          ? {
-              herdrAgents: app
-                .herdrAgents()
-                .filter((agent) => agent.installed)
-                .map(({ id, name, models, defaultModel }) => ({
+          ? (() => {
+              const all = app.herdrAgents(c.id);
+              const confirmed = all.filter((agent) => agent.installed);
+              const list = confirmed.length || !c.herdr.machine ? confirmed : all;
+              return {
+                ...(c.herdr.machine
+                  ? {
+                      remoteHerdr: true,
+                      machine: c.herdr.machine,
+                      ...(c.herdr.machineState ? { machineState: c.herdr.machineState } : {}),
+                      ...(c.herdr.defaultFolder ? { defaultFolder: c.herdr.defaultFolder } : {}),
+                    }
+                  : {}),
+                herdrAgents: list.map(({ id, name, models, defaultModel, installed }) => ({
                   id,
                   name,
                   ...(defaultModel ? { defaultModel } : {}),
                   models,
+                  ...(c.herdr?.machine && !installed ? { unconfirmed: true } : {}),
                 })),
-            }
+              };
+            })()
           : {}),
       })),
   ];
@@ -386,7 +397,30 @@ export function renderFrontDynamicState(app: DeepBotApp, l: Readonly<Ledger>, b:
           available: c.available,
           reason: c.reason,
           ...(c.remoteT3 ? { remoteT3: true } : {}),
-          ...(c.herdr ? { herdrAgents: app.herdrAgents().filter(agent => agent.installed).map(({ id, name, models, defaultModel }) => ({ id, name, models, ...(defaultModel ? { defaultModel } : {}) })) } : {}),
+          ...(c.herdr
+            ? (() => {
+                const all = app.herdrAgents(c.id);
+                const confirmed = all.filter(agent => agent.installed);
+                const list = confirmed.length || !c.herdr.machine ? confirmed : all;
+                return {
+                  ...(c.herdr.machine
+                    ? {
+                        remoteHerdr: true,
+                        machine: c.herdr.machine,
+                        ...(c.herdr.machineState ? { machineState: c.herdr.machineState } : {}),
+                        ...(c.herdr.defaultFolder ? { defaultFolder: c.herdr.defaultFolder } : {}),
+                      }
+                    : {}),
+                  herdrAgents: list.map(({ id, name, models, defaultModel, installed }) => ({
+                    id,
+                    name,
+                    models,
+                    ...(defaultModel ? { defaultModel } : {}),
+                    ...(c.herdr?.machine && !installed ? { unconfirmed: true } : {}),
+                  })),
+                };
+              })()
+            : {}),
         })),
     ])}`,
     `工具连接器（codemode / connector_call 可调）：${JSON.stringify(
@@ -500,8 +534,8 @@ export function buildFrontToolSet(app: DeepBotApp) {
             ),
           ),
           t3RequireApproval: opt(bool({ description: "仅在用户明确要求此事项的 T3 操作都由本人审批时设为 true" })),
-          herdrAgent: opt(str({ description: "交给 Herdr 时启动的智能体 ID。用派活对象的 herdrAgents 查 ID。用户明确点名的 ID 即使未列出也照填，由 Herdr 尝试启动并回报结果。填了 herdrAgent 或 herdrModel 可省略 assignee" })),
-          herdrModel: opt(str({ description: "交给 Herdr 时智能体使用的模型，用户指定模型时照原样填写（如 gpt-6.2-sol）；省略用规矩或智能体的默认模型。派给 Herdr 后 DeepBot 在后台跟踪终端、完成时取回结果，事项显示在动态里，你不需要另开跟进事项或在前台等待" })),
+          herdrAgent: opt(str({ description: "交给 Herdr（本机 herdr 或远端 herdr:<machine>）时启动的智能体 ID。用对应派活对象的 herdrAgents 查 ID。用户明确点名的 ID 即使未列出也照填，由 Herdr 尝试启动并回报结果。填了 herdrAgent 或 herdrModel 且未指定远端机器时可省略 assignee" })),
+          herdrModel: opt(str({ description: "交给 Herdr（本机或远端）时智能体使用的模型，用户指定模型时照原样填写（如 gpt-6.2-sol）；省略用规矩或智能体的默认模型。派给 Herdr 后 DeepBot 在后台跟踪终端、完成时取回结果，事项显示在动态里，你不需要另开跟进事项或在前台等待" })),
           folder: opt(str()),
           parentWorkId: opt(str()),
           sourceMessageIds: opt(arr(str())),
@@ -788,7 +822,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
       defineTool({
         name: "herdr_permission_respond",
         description:
-          "处理运行中 Herdr 事项的权限审批或选项提示。仅在系统动态状态中「Herdr 权限代审」为「已开启」且属于主人自己的事项时，才可自主执行 approve（同意）/ reject（拒绝）/ select（单选或多选选项）；高风险或拿不准时调用 decision=\"escalate\" 转交用户到 Herdr 或审批卡片处理（不向 Herdr 发送任何按键）。支持 option（单选）、options（多选数组）、keys（原生按键序列，如 [\"space\",\"down\",\"space\",\"enter\"]）、text（文本输入，走 hc send --force）及 answers（结构化提问卡答案）。reason 必填，用于记录审计理由。",
+          "处理运行中 Herdr 事项的权限审批或选项提示。仅对本机 Herdr（assignee 为 herdr）且系统动态状态中「Herdr 权限代审」为「已开启」且属于主人自己的事项，才可自主执行 approve（同意）/ reject（拒绝）/ select（单选或多选选项）；远端 Herdr（herdr:<machine>）首期强制人工审批，禁止代审；高风险或拿不准时调用 decision=\"escalate\" 转交用户到 Herdr 或审批卡片处理（不向 Herdr 发送任何按键）。支持 option（单选）、options（多选数组）、keys（原生按键序列，如 [\"space\",\"down\",\"space\",\"enter\"]）、text（文本输入，走 hc send --force）及 answers（结构化提问卡答案）。reason 必填，用于记录审计理由。",
         parameters: obj({
           workId: str({ description: "目标 Herdr 事项 ID" }),
           decision: str({ description: '处理决定："approve"（同意）、"reject"（拒绝）、"select"（选择选项）或 "escalate"（拿不准时转交用户处理）' }),
@@ -836,13 +870,13 @@ export function buildFrontToolSet(app: DeepBotApp) {
       }),
       defineTool({
         name: "route_propose",
-        description: "将用户提出的以后规矩复述为可确认卡片，用户确认后才生效。keywords 填 [\"*\"] 表示所有事项。用户说以后默认用 Herdr 的某个智能体或模型时，assignee 为 herdr 并填 herdrAgent、herdrModel，之后匹配的事项默认用它们启动",
+        description: "将用户提出的以后规矩复述为可确认卡片，用户确认后才生效。keywords 填 [\"*\"] 表示所有事项。用户说以后默认用 Herdr（本机 herdr 或远端 herdr:<machine>）的某个智能体或模型时，填对应 assignee 并填 herdrAgent、herdrModel，之后匹配的事项默认用它们启动",
         parameters: obj({
           name: str(),
           keywords: arr(str()),
           assignee: str(),
-          herdrAgent: opt(str({ description: "assignee 为 herdr 时默认启动的智能体 ID，优先取派活对象的 herdrAgents。用户明确点名的 ID 可照填" })),
-          herdrModel: opt(str({ description: "assignee 为 herdr 时默认模型，仅在用户指定时填写" })),
+          herdrAgent: opt(str({ description: "assignee 为 herdr 或 herdr:<machine> 时默认启动的智能体 ID，优先取对应派活对象的 herdrAgents。用户明确点名的 ID 可照填" })),
+          herdrModel: opt(str({ description: "assignee 为 herdr 或 herdr:<machine> 时默认模型，仅在用户指定时填写" })),
           askFirst: bool(),
           directory: opt(str()),
           category: opt(str()),

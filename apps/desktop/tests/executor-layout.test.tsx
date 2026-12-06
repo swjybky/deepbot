@@ -152,3 +152,29 @@ test("work detail renders self two-line live progress summary", async () => {
  await app.wait(300);
  await shot(app, "/tmp/deepbot-work-live-progress.png");
 });
+
+test("executor page renders remote Herdr machine cards with status, agents, and refresh", async () => {
+ const app = await open("../FixtureApp.tsx", {
+  width: 1280, height: 800, platform: "linux", host: { params: { executorPage: true, herdrRemoteConnectors: true } },
+ });
+ await app.waitFor("id:connector-herdr");
+ await app.waitFor("id:connector-herdr:vps");
+ await app.waitFor("id:connector-herdr:gpu");
+ expect(app.shows("id:connector-herdr:vps >> text:Herdr · vps")).toBe(true);
+ expect(app.shows("id:connector-herdr:vps >> text:远端 Herdr · ubuntu@10.0.0.12")).toBe(true);
+ expect(app.shows("id:connector-herdr:vps >> text:可派活")).toBe(true);
+ expect(app.shows("id:connector-herdr:vps >> text:Claude Code、Codex")).toBe(true);
+ expect(app.shows("id:connector-herdr:vps >> text:人工审批（标注机器名）")).toBe(true);
+ expect(app.shows("id:connector-herdr:vps >> text:/\\/srv\\/app/")).toBe(true);
+
+ expect(app.shows("id:connector-herdr:gpu >> text:Herdr · gpu")).toBe(true);
+ expect(app.shows("id:connector-herdr:gpu >> text:需登录")).toBe(true);
+ expect(app.shows("id:connector-herdr:gpu >> text:/hc machine login gpu/")).toBe(true);
+ expect(app.shows("id:connector-herdr:gpu >> text:未探测到（可按名尝试）")).toBe(true);
+ expect(app.shows("id:herdr-refresh-gpu")).toBe(true);
+
+ await app.press("id:herdr-refresh");
+ await app.waitFor("id:feedback-success >> text:/已刷新 Herdr 远端机器状态/");
+ const refreshes = JSON.parse(app.storage().commands ?? "[]").filter((c: { type: string }) => c.type === "connector.herdr.refresh");
+ expect(refreshes).toHaveLength(1);
+});

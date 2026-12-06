@@ -18,6 +18,8 @@ import {
   type Ledger,
 } from "../work/ledger.ts";
 import { validateT3Answers } from "../connectors/t3-questions.ts";
+import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
+import { parseHerdrMachine } from "../connectors/herdr-agents.ts";
 import {
   guestMayAnswer,
   isExecutorPermissionAttention,
@@ -660,11 +662,22 @@ export async function respondHerdrPermissionAsBot(
     throw new Error("事项当前没有运行中的活动派工");
   }
   const isHerdrConnector = (l: Readonly<Ledger>, assignee: string) =>
-    assignee === "herdr" || l.data.connectors.some((c) => c.id === assignee && Boolean(c.herdr));
+    assignee === "herdr" ||
+    app.dispatchers.get(assignee) instanceof HerdrDispatch ||
+    l.data.connectors.some((c) => c.id === assignee && Boolean(c.herdr));
+  const remoteMachineOf = (l: Readonly<Ledger>, assignee: string): string | undefined => {
+    const dispatcher = app.dispatchers.get(assignee);
+    if (dispatcher instanceof HerdrDispatch && dispatcher.machine) return dispatcher.machine;
+    return l.data.connectors.find((c) => c.id === assignee)?.herdr?.machine ?? parseHerdrMachine(assignee);
+  };
   if (!isHerdrConnector(pre, preAssignment.assignee)) {
     throw new Error("仅支持处理 Herdr 事项的权限审批");
   }
+  const preRemoteMachine = remoteMachineOf(pre, preAssignment.assignee);
   if (args.decision !== "escalate") {
+    if (preRemoteMachine) {
+      throw new Error(`远端 Herdr（${preRemoteMachine}）首期强制人工审批，不能由 Bot 自主代审，请转交用户本人处理`);
+    }
     if (pre.data.settings.permissions.herdrBotApproval !== true) {
       throw new Error("「允许 Bot 自主代审 Herdr 权限」开关已关闭，Herdr 权限审批必须由用户本人处理");
     }
@@ -686,9 +699,11 @@ export async function respondHerdrPermissionAsBot(
       );
       if (!assignment) throw new Error("事项当前没有运行中的活动派工");
       if (!isHerdrConnector(l, assignment.assignee)) throw new Error("仅支持处理 Herdr 事项的权限审批");
+      const machine = remoteMachineOf(l, assignment.assignee);
+      const machinePrefix = machine ? `[${machine}] ` : "";
 
       work.phase = "waiting";
-      work.progress = `等待你处理 Herdr 权限：${reason}`;
+      work.progress = `${machinePrefix}等待你处理 Herdr 权限：${reason}`;
       touchWork(l, work.id);
 
       const hasOpenCard = l.data.attentions.some(
@@ -702,8 +717,8 @@ export async function respondHerdrPermissionAsBot(
       const whereHint = hasOpenCard ? "对应的审批卡片或 Herdr 窗口" : "Herdr 窗口";
       const extra = args.message?.trim();
       const summary = extra
-        ? `「${work.title}」的 Herdr 权限请求需要你处理（原因：${reason}）。${extra} 请到${whereHint}处理。`
-        : `「${work.title}」的 Herdr 权限请求需要你处理（原因：${reason}），请到${whereHint}处理。`;
+        ? `${machinePrefix}「${work.title}」的 Herdr 权限请求需要你处理（原因：${reason}）。${extra} 请到${whereHint}处理。`
+        : `${machinePrefix}「${work.title}」的 Herdr 权限请求需要你处理（原因：${reason}），请到${whereHint}处理。`;
 
       addMessage(l, {
         threadId: work.threadId,
