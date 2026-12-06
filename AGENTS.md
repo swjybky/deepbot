@@ -11,12 +11,12 @@ DeepBot 是个人 bot 应用。桌面端 `apps/desktop` 是 NSH 原生 TSX，跑
 ## 开发方式
 
 - 主分支是 `main`。直接在 `main` 上改，验证后提交，不建分支，不开 PR。
-- 源码只在主工作树改。不开 worktree，不复制仓库。并行事项改同一文件时按顺序做。
+- 源码只在主工作树改。不开 worktree，不复制仓库。同仓写代码事项默认排队串行，不并发改同一主工作树。
 - 提交信息沿用仓库历史，用 conventional commits 前缀，例如 `feat: …`、`fix: …`、`docs(release): …`。
 - 依赖用 pnpm 装（`pnpm install`），Node ≥ 24，Rust 版本由 `rust-toolchain.toml` 固定，`nsh` 要在 `PATH` 里（通常是 `~/.local/bin`）。
 - 本机运行用 `./start.sh` 或 `pnpm dev`。这会用用户真实的 `~/.deepbot` 数据目录，所以只在用户要求时运行。自测一律用隔离实例，见「浏览器操作」。
 - 改协议或持久化格式时，写清旧数据怎么迁移、断线重连后应该怎样。
-- 打包和发布按 [docs/release.md](docs/release.md)，macOS 本地打包按 [docs/local-macos.md](docs/local-macos.md)。本地打包核验完成后运行 `node scripts/release/prune-dist.mjs` 清理中间目录和旧版 `dist/` 残留。
+- 打包和发布按 [docs/release.md](docs/release.md)、[docs/local-macos.md](docs/local-macos.md) 与 [release-packaging](.agents/skills/ccs-mode/playbooks/release-packaging.md)。多端打包同时更新本机 Linux 时，先完成全部平台打包与校验，最后一步再安装重启本机。核验完成后运行 `node scripts/release/prune-dist.mjs` 清理中间目录和旧版 `dist/` 残留。
 
 ## 验证
 
@@ -42,8 +42,8 @@ pnpm --silent verify test [套件]...              # 只跑离线套件（全部
 - 套件按文件拆成任务并行跑，测试多的文件再按测试拆开。拆开的任务要在输出里证明每个测试都跑到了，否则判失败。
 - `quick` 按路径选套件：`packages/agent` 跑 `agent-types agent`，改协议两端都跑，`apps/desktop` 跑 `desktop`，`apps/mobile` 跑 `mobile`，`tools/verify` 跑 `verify`，文档不跑。场景按 `tools/verify/plan.mjs` 的 `COVERAGE` 选，共享代码选全部场景。
 - `quick` 输出的 `uncovered` 是没有现成场景覆盖的改动。要用 `ui steps` 或新场景截图证明，再把路径登记进 `COVERAGE`。
-- 日常单模块小改动或快速档位提交前跑 `quick`；跨模块改动、彻底档位、大重构或发布前跑一次 `quick --all`。
-- 测试通过不等于功能可用。用户看得见的改动要有原生界面截图，见「浏览器操作」。
+- 验证档位边界：快速档位或日常单模块改动（含标准档位单模块）提交前跑 `quick`；改技能自动触发 `verify` 套件，纯文档不跑。跨模块改动、改协议、彻底档位、大重构或发布打包前跑一次 `quick --all`。
+- 测试通过不等于功能可用。任何档位下，用户看得见的界面改动都要附原生 GTK 改前与改后两张截图，并用 Markdown 图片直接展示；文件与产物路径统一用 `[文件名](file:///abs/path)`，见「浏览器操作」。
 
 ## 浏览器操作
 
@@ -56,6 +56,7 @@ pnpm --silent verify ui run <场景> --run <run>          # 原生 GTK，带截�
 pnpm --silent verify ui suite --run <run> [--jobs 4]    # 跑全部场景，--jobs 分到多个实例并行
 pnpm --silent verify api snapshot --run <run> --pick bots   # 读持久化结果做旁证
 pnpm --silent verify env stop --run <run>               # 用完必须停，证据保留
+pnpm --silent verify env prune --dry-run                # 清理过期验证证据前先预览，去掉 --dry-run 执行
 ```
 
 - 隔离实例有自己的数据目录、HOME、无头 gnome-shell 和假模型，读不到用户的 `~/.deepbot`、Codex 登录或配置。界面不会出现在用户桌面上。
@@ -69,4 +70,4 @@ pnpm --silent verify env stop --run <run>               # 用完必须停，证�
 
 - 不读、不改、不删用户真实的 `~/.deepbot`、`~/.codex/auth.json` 和 `connectors.json` 里的凭据。测试数据用 verify 实例或显式的 `DEEPBOT_DATA_DIR`。
 - API Key、配对码、MCP 密钥不写进代码、测试、提交、日志或回复。`.env` 和 `.env.*` 已被 `.gitignore` 忽略。
-- 推送、打 tag、触发发布、删除用户数据之前先问。
+- 推送、打 tag、触发发布、删除用户数据、重启运行中的本机应用之前先问；涉及语音错字、歧义或隐含指令时必须复述并等用户明确确认。

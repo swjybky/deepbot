@@ -14,7 +14,7 @@ description: "驱动 DeepBot 桌面端（NSH 原生 GTK 界面 + Node Agent side
 ```bash
 pnpm --silent verify quick                      # 改了什么验什么：相关离线套件 + 相关原生场景，同时跑
 pnpm --silent verify quick --scenario my-new    # 追加场景（例如刚写的新场景）
-pnpm --silent verify quick --all                # 全量回归，提交或发布前跑一次
+pnpm --silent verify quick --all                # 全量回归，跨模块、改协议、彻底档位、大重构或发布打包前跑一次
 ```
 
 - **改了什么。** 对比上次全绿时的文件内容哈希（存在 `/var/tmp/deepbot-verify-<uid>/quick-baseline.json`）。没有记录时对比 `HEAD`，`--since <ref>` 指定对比的提交。失败不更新基线，所以没修好的部分下次还会被选中。
