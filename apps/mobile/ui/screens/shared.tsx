@@ -2,7 +2,7 @@ import { AnimatedValue, computed, keyboardFrame, safeArea, signal, Text, token, 
 import { Input, Popover, Tab, Tabs, type Placement } from "nsh/base";
 import { BotAvatar } from "../../../desktop/ui/components/BotAvatar";
 import { Icon } from "../../../desktop/ui/components/Icon";
-import { MOTION_MS, popoverAnchorStyle, popoverEdgeStyle, StaggerRow } from "../../../desktop/ui/components/motion";
+import { popoverAnchorStyle, popoverEdgeStyle, StaggerRow } from "../../../desktop/ui/components/motion";
 import { Pressable } from "../../../desktop/ui/components/Pressable";
 import { PulsingDots } from "../../../desktop/ui/components/PulsingDots";
 import { avatarShapes, botFill } from "../../../desktop/ui/theme/avatar";
@@ -18,6 +18,16 @@ export const safeLeft = () => safeArea().left;
 export const safeRight = () => safeArea().right;
 export const bottomInset = () => Math.max(safeArea().bottom, keyboardFrame().height);
 
+export const MOBILE_MOTION_MS = {
+  screen: 240,
+  sheet: 220,
+  popover: 180,
+  menu: 180,
+  tab: 200,
+  close: 180,
+  stagger: 16,
+  reduced: 120,
+} as const;
 export const chatStageProgress = new AnimatedValue(0);
 export const detailStageProgress = new AnimatedValue(0);
 
@@ -52,14 +62,14 @@ export function AttachmentPicker(p: { files?: () => void; images?: () => void; t
     trigger={<View class={`${round} ${p.disabled ? "opacity-50" : ""}`} role="button" accessibilityLabel="添加附件"
       accessibilityState={{ disabled: p.disabled }} testID={p.testID}><Icon name="plus" size={22}/></View>}
     popupClass="w-[160px] gap-1 rounded-card border border-edge bg-popover p-2 shadow-popover"
-    popupStyle={popoverAnchorStyle(placement(), "end", MOTION_MS.mobile.popover)}
+    popupStyle={popoverAnchorStyle(placement(), "end", MOBILE_MOTION_MS.popover)}
     popupStartingStyle={popoverEdgeStyle(placement())}
     popupEndingStyle={popoverEdgeStyle(placement())}>
-    <If when={!!p.files}><StaggerRow index={0} baseDelay={85} stepMs={MOTION_MS.mobile.stagger}><Pressable class="min-h-11 flex-row items-center gap-2 rounded-control px-3 active:bg-chip"
+    <If when={!!p.files}><StaggerRow index={0} baseDelay={24} stepMs={MOBILE_MOTION_MS.stagger}><Pressable class="min-h-11 flex-row items-center gap-2 rounded-control px-3 active:bg-chip"
       accessibilityLabel="添加文件" testID="mobile-attachment-file" onPress={() => choose(p.files!)}>
       <Icon name="file" size={18}/><Text class="text-label text-foreground">添加文件</Text>
     </Pressable></StaggerRow></If>
-    <If when={!!p.images}><StaggerRow index={1} baseDelay={85} stepMs={MOTION_MS.mobile.stagger}><Pressable class="min-h-11 flex-row items-center gap-2 rounded-control px-3 active:bg-chip"
+    <If when={!!p.images}><StaggerRow index={1} baseDelay={24} stepMs={MOBILE_MOTION_MS.stagger}><Pressable class="min-h-11 flex-row items-center gap-2 rounded-control px-3 active:bg-chip"
       accessibilityLabel="添加图片" testID="mobile-attachment-image" onPress={() => choose(p.images!)}>
       <Icon name="image" size={18}/><Text class="text-label text-foreground">添加图片</Text>
     </Pressable></StaggerRow></If>

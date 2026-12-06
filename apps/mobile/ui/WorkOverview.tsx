@@ -2,10 +2,11 @@ import { safeArea, Scroll, signal, Text, token, View, windowSize, type JSX } fro
 import { Popover, type Placement } from "nsh/base";
 import { BotAvatar } from "../../desktop/ui/components/BotAvatar";
 import { Icon } from "../../desktop/ui/components/Icon";
-import { MOTION_MS, popoverAnchorStyle, popoverEdgeStyle, StaggerRow } from "../../desktop/ui/components/motion";
+import { popoverAnchorStyle, popoverEdgeStyle, StaggerRow } from "../../desktop/ui/components/motion";
 import { Pressable } from "../../desktop/ui/components/Pressable";
 import { avatarShapes } from "../../desktop/ui/theme/avatar";
 import { chat, workOverview } from "./client";
+import { MOBILE_MOTION_MS } from "./screens/shared";
 import { workRowKey, type WorkList, type WorkOverviewRow } from "./work-overview";
 
 const tabular = { fontVariant: "tabular-nums" } as const;
@@ -23,7 +24,7 @@ export function WorkOverview(p: { accountButton: JSX.Element; children: JSX.Elem
       <Popover open={open()} onOpenChange={event => open.set(event.open)} onPosition={event => placement.set(event.placement)} placement="bottom" align="start" offset={6} margin={12}
         popupClass="rounded-sheet border border-edge bg-popover p-2 shadow-popover"
         popupStyle={[
-          popoverAnchorStyle(placement(), "start", MOTION_MS.mobile.popover),
+          popoverAnchorStyle(placement(), "start", MOBILE_MOTION_MS.popover),
           { width: Math.min(296, windowSize().width - safeArea().left - safeArea().right - 24) },
         ]}
         popupStartingStyle={popoverEdgeStyle(placement())}
@@ -79,7 +80,7 @@ function WorkSection(p: { kind: WorkList; rows: WorkOverviewRow[]; total: number
     </If>
     <Each of={p.rows} key={row => workRowKey(row.bot)}>{(row, index) => {
       const bot = () => row().bot;
-      return <StaggerRow index={index()} baseDelay={90} stepMs={MOTION_MS.mobile.stagger}>
+      return <StaggerRow index={index()} baseDelay={24} stepMs={MOBILE_MOTION_MS.stagger}>
         <Pressable class="min-h-11 flex-row items-center gap-2.5 rounded-control px-2 py-1 active:bg-chip"
           accessibilityLabel={`${bot().name}，${row().hostLabel}，${row().count} 件${row().unseen ? `，${row().unseen} 未看` : ""}`}
           testID={`mobile-work-overview-${p.kind}-bot-${bot().id}`}

@@ -205,7 +205,6 @@ export function MobileMessageBubble(props: {
   selected?: boolean;
   onLongPress: (line: m.Line, node: ViewRef | undefined, pressY: number) => void;
   resultRef: (node: ViewRef) => void;
-  onGeometryChange: () => void;
 }) {
   let bubbleRef: ViewRef | undefined;
   const isMine = computed(() => props.msg.mine);
@@ -229,6 +228,7 @@ export function MobileMessageBubble(props: {
   });
   const markdownImageMaxWidth = computed(() => markdownBubbleImageMaxWidth(props.listWidth));
   const markdownText = computed(() => (isPerson() ? "" : props.msg.text));
+  const blockMarkdown = computed(() => !isPerson() && hasBlockMarkdown(props.msg.text));
   const preparedMarkdown = computed(() => (markdownText() ? prepareMobileMarkdown(markdownText()) : null));
   const readyMarkdownImages = new Set<string>();
   effect(() => {
@@ -240,7 +240,7 @@ export function MobileMessageBubble(props: {
       return `max-w-[85%] gap-1.5 ${isMine() ? "self-end items-end" : "self-start items-start"}`;
     }
     const padding = hasImages() ? "p-2" : "px-4 py-2.5";
-    return `max-w-[85%] gap-2 rounded-bubble ${padding} ${isMine() ? "self-end rounded-br-[6px]" : `self-start rounded-bl-[6px] bg-muted ${!isPerson() && hasBlockMarkdown(props.msg.text) ? "w-[85%]" : ""}`}`;
+    return `max-w-[85%] gap-2 rounded-bubble ${padding} ${isMine() ? "self-end rounded-br-[6px]" : `self-start rounded-bl-[6px] bg-muted ${blockMarkdown() ? "w-[85%]" : ""}`}`;
   };
   const bubbleStyle = () => ({
     ...(!imageOnly() && isMine() ? { backgroundColor: botFill(props.accent) } : {}),
@@ -253,7 +253,6 @@ export function MobileMessageBubble(props: {
     </View></If>
     <View
       ref={n => { bubbleRef = n; if (props.msg.kind === "result") props.resultRef(n); }}
-      onLayout={props.onGeometryChange}
       testID={`mobile-message-${props.msg.id}`}
       onLongPress={e => props.onLongPress(props.msg, bubbleRef, e.pagePosition.y)}
       class={bubbleClass()}

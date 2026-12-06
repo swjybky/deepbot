@@ -3,7 +3,7 @@ import { Input } from "nsh/base";
 import { BackHandler } from "nsh/mobile";
 import { CHAT_FILE_LIMIT, CHAT_IMAGE_LIMIT } from "../../../../packages/agent/src/protocol";
 import { Icon } from "../../../desktop/ui/components/Icon";
-import { computeFlip, CONTINUOUS_EASE, measureRect, MOTION_MS, StaggerRow, type ScreenRect } from "../../../desktop/ui/components/motion";
+import { computeFlip, CONTINUOUS_EASE, measureRect, StaggerRow, type ScreenRect } from "../../../desktop/ui/components/motion";
 import { Pressable } from "../../../desktop/ui/components/Pressable";
 import { PulsingDots } from "../../../desktop/ui/components/PulsingDots";
 import { botFill } from "../../../desktop/ui/theme/avatar";
@@ -18,7 +18,7 @@ import { VOICE_MAX_MS } from "../voice-config";
 import { watchWorkResults } from "../work-results";
 import { ActivityMenu } from "./ActivityMenu";
 import { FloatingMessagePreview, MobileMessageBubble } from "./MessageBubble";
-import { AttachmentPicker, Avatar, Back, bottomInset, ChatFileLabel, chatStageProgress, Circle, detailStageProgress, Notice, safeLeft, safeRight, safeTop, SendButton, small } from "./shared";
+import { AttachmentPicker, Avatar, Back, bottomInset, ChatFileLabel, chatStageProgress, Circle, detailStageProgress, MOBILE_MOTION_MS, Notice, safeLeft, safeRight, safeTop, SendButton, small } from "./shared";
 
 const legacyPaste = (host.params as { legacyPaste?: boolean }).legacyPaste === true;
 const voiceBars = Array.from({ length: 24 }, (_, i) => i);
@@ -129,7 +129,7 @@ export function ChatScreen() {
     menuForceTruncated.set(false);
     menuProgress.set(0);
     menuTargetId.set(line.id);
-    const dur = reduceMotion() ? MOTION_MS.mobile.reduced : MOTION_MS.mobile.menu;
+    const dur = reduceMotion() ? MOBILE_MOTION_MS.reduced : MOBILE_MOTION_MS.menu;
     void menuProgress.timing(1, { duration: dur, easing: CONTINUOUS_EASE });
   };
   const menuLayout = computed(() => {
@@ -282,7 +282,7 @@ export function ChatScreen() {
     extrapolate: "clamp",
   });
   const chatBodyOpacity = chatStageProgress.interpolate({
-    inputRange: [0.35, 1],
+    inputRange: [0.05, 0.7],
     outputRange: [0, 1],
     extrapolate: "clamp",
   });
@@ -306,7 +306,7 @@ export function ChatScreen() {
   const detailBackDim = detailStageProgress.interpolate({ inputRange: [0, 1], outputRange: [0, 0.3], extrapolate: "clamp" });
 
   effect(() => {
-    const dur = reduceMotion() ? MOTION_MS.mobile.reduced : MOTION_MS.mobile.screen;
+    const dur = reduceMotion() ? MOBILE_MOTION_MS.reduced : MOBILE_MOTION_MS.screen;
     chatStageProgress.set(0);
     const anim = Animated.timing(chatStageProgress, { toValue: 1, duration: dur, easing: CONTINUOUS_EASE });
     void anim.start();
@@ -324,7 +324,7 @@ export function ChatScreen() {
     onPanResponderRelease: (_, g) => {
       const width = Math.max(1, windowSize().width);
       if (g.dx > width * 0.28 || g.vx > 0.65) {
-        void chatStageProgress.timing(0, { duration: 240, easing: CONTINUOUS_EASE }).then(({ finished }) => {
+        void chatStageProgress.timing(0, { duration: MOBILE_MOTION_MS.close, easing: CONTINUOUS_EASE }).then(({ finished }) => {
           if (finished && m.page() === "chat") m.back();
         });
       } else {
@@ -369,7 +369,7 @@ export function ChatScreen() {
             const ref = visibleResults.register(() => msg().id);
             return <MobileMessageBubble msg={msg()} bot={bot()} online={writable()} listWidth={listWidth()} accent={bot().color}
               replySummary={resolveReplySummary(msg(), messagesById())} selected={menuTargetId() === msg().id}
-              resultRef={ref} onGeometryChange={visibleResults.schedule} onLongPress={(line, node, pressY) => { void openMenu(line, node, pressY); }}/>;
+              resultRef={ref} onLongPress={(line, node, pressY) => { void openMenu(line, node, pressY); }}/>;
           }}</If>
         </>}</Each>
         <If when={m.progress().typing}><ReplyProgress progress={m.progress()} color={bot().color}/></If>
@@ -383,7 +383,10 @@ export function ChatScreen() {
         <View class="min-w-0 flex-1 items-center" style={{ pointerEvents: "box-none" }}>
           <View ref={n => { pillRef = n; }} style={reduceMotion() ? undefined : { transform: [{ translateX: pillShiftX }, { translateY: pillShiftY }, { scale: pillScale }] }}>
             <Pressable class="h-11 max-w-full flex-row items-center gap-2 rounded-full border border-edge bg-card pl-1.5 pr-4 shadow-float active:bg-chip"
-              accessibilityLabel="Bot 配置" testID="mobile-chat-config" onPress={() => { void measureRect(pillRef).then(rect => { m.detailSourceRect.set(rect); m.showDetails("configuration"); }); }}>
+              accessibilityLabel="Bot 配置" testID="mobile-chat-config" onPress={() => {
+                if (reduceMotion()) { m.detailSourceRect.set(null); m.showDetails("configuration"); return; }
+                void measureRect(pillRef).then(rect => { m.detailSourceRect.set(rect); m.showDetails("configuration"); });
+              }}>
               <Avatar bot={bot()} size={32}/><Text class="min-w-0 shrink line-clamp-1 text-title font-semibold text-foreground">{bot().name}</Text></Pressable>
           </View>
         </View>
@@ -555,7 +558,7 @@ export function ChatScreen() {
               }}
             android={{ elevation: 12 }}
           >
-            <StaggerRow index={0} baseDelay={80} stepMs={MOTION_MS.mobile.stagger}>
+            <StaggerRow index={0} baseDelay={24} stepMs={MOBILE_MOTION_MS.stagger}>
               <Pressable
                 testID="mobile-message-action-quote"
                 accessibilityLabel="引用"
@@ -567,7 +570,7 @@ export function ChatScreen() {
               </Pressable>
             </StaggerRow>
             <View class="mx-4 h-[1px] bg-divider" />
-            <StaggerRow index={1} baseDelay={80} stepMs={MOTION_MS.mobile.stagger}>
+            <StaggerRow index={1} baseDelay={24} stepMs={MOBILE_MOTION_MS.stagger}>
               <Pressable
                 testID="mobile-message-action-copy"
                 accessibilityLabel="复制"

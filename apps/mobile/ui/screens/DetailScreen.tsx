@@ -2,10 +2,10 @@ import { Animated, AnimatedValue, cleanup, effect, lifecycle, PanResponder, redu
 import { Tab, Tabs } from "nsh/base";
 import type { PanelTab } from "../../../../packages/agent/src/protocol";
 import { FileViewer } from "../../../desktop/ui/components/FileViewer";
-import { computeFlip, CONTINUOUS_EASE, DirectionalPane, MOTION_MS, type ScreenRect } from "../../../desktop/ui/components/motion";
+import { computeFlip, CONTINUOUS_EASE, DirectionalPane, type ScreenRect } from "../../../desktop/ui/components/motion";
 import { PeerPanel } from "../../../desktop/ui/components/PeerPanel";
 import * as m from "../client";
-import { Avatar, Back, detailStageProgress, HeaderBar, Notice, safeBottom, safeLeft, safeRight } from "./shared";
+import { Avatar, Back, detailStageProgress, HeaderBar, MOBILE_MOTION_MS, Notice, safeBottom, safeLeft, safeRight } from "./shared";
 
 const tabs: { key: PanelTab; label: string }[] = [
   { key: "activity", label: "动态" },
@@ -33,10 +33,10 @@ export function DetailScreen() {
   const sheetTx = detailStageProgress.interpolate({ inputRange: [0, 1], outputRange: [sheetFlip ? sheetFlip.dx * 0.15 : 0, 0], extrapolate: "clamp" });
   const sheetTy = detailStageProgress.interpolate({ inputRange: [0, 1], outputRange: [sheetFlip ? Math.max(-220, Math.min(220, sheetFlip.dy * 0.25)) : 80, 0], extrapolate: "clamp" });
   const sheetScale = detailStageProgress.interpolate({ inputRange: [0, 1], outputRange: [0.82, 1], extrapolate: "clamp" });
-  const contentOpacity = detailStageProgress.interpolate({ inputRange: [0.45, 1], outputRange: [0, 1], extrapolate: "clamp" });
+  const contentOpacity = detailStageProgress.interpolate({ inputRange: [0.1, 0.75], outputRange: [0, 1], extrapolate: "clamp" });
 
   effect(() => {
-    const dur = reduceMotion() ? MOTION_MS.mobile.reduced : MOTION_MS.mobile.screen;
+    const dur = reduceMotion() ? MOBILE_MOTION_MS.reduced : MOBILE_MOTION_MS.screen;
     detailStageProgress.set(0);
     const anim = Animated.timing(detailStageProgress, { toValue: 1, duration: dur, easing: CONTINUOUS_EASE });
     void anim.start();
@@ -52,7 +52,7 @@ export function DetailScreen() {
     },
     onPanResponderRelease: (_, g) => {
       if (g.dy > 96 || g.vy > 0.7) {
-        void detailStageProgress.timing(0, { duration: 240, easing: CONTINUOUS_EASE }).then(({ finished }) => {
+        void detailStageProgress.timing(0, { duration: MOBILE_MOTION_MS.close, easing: CONTINUOUS_EASE }).then(({ finished }) => {
           if (finished && m.page() === "detail") m.back();
         });
       } else {
@@ -81,7 +81,7 @@ export function DetailScreen() {
     </View>
     <Scroll class="flex-1" contentClass="gap-3" contentStyle={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight(), paddingBottom: safeBottom() + 24 }}>
       <View style={reduceMotion() ? undefined : { opacity: contentOpacity }}>
-        <DirectionalPane keyValue={m.tab()} direction={tabDir()} distance={22} duration={MOTION_MS.mobile.tab} class="gap-3">
+        <DirectionalPane keyValue={m.tab()} direction={tabDir()} distance={22} duration={MOBILE_MOTION_MS.tab} class="gap-3">
           <Notice/><If when={lifecycle() === "active"}><PeerPanel scope={JSON.stringify([m.session()?.credentials.hostId, bot().hostId, bot().id, bot().epoch])}
             tab={m.tab()} online={m.connected() && m.canUseBot(bot())} reader={m.panelReader} registerBack={m.registerPanelBack}
             workList={m.detailWorkList()} exitWorkList={() => m.setDetailTab("activity")} onWorkRead={bot().share ? readWork : undefined}
@@ -100,7 +100,7 @@ export function FilePreviewOverlay(p: { entry: NonNullable<ReturnType<typeof m.p
   const tx = progress.interpolate({ inputRange: [0, 1], outputRange: [flip ? flip.dx : 0, 0], extrapolate: "clamp" });
   const ty = progress.interpolate({ inputRange: [0, 1], outputRange: [flip ? flip.dy : 40, 0], extrapolate: "clamp" });
   const scale = progress.interpolate({ inputRange: [0, 1], outputRange: [flip ? Math.max(0.42, Math.min(0.88, flip.uniformScale)) : 0.94, 1], extrapolate: "clamp" });
-  const chromeOpacity = progress.interpolate({ inputRange: [0.45, 1], outputRange: [0, 1], extrapolate: "clamp" });
+  const chromeOpacity = progress.interpolate({ inputRange: [0.1, 0.75], outputRange: [0, 1], extrapolate: "clamp" });
   const dragDismiss = PanResponder.create({
     onMoveShouldSetPanResponder: (_, g) => !reduceMotion() && g.dy > 12 && Math.abs(g.dy) > Math.abs(g.dx) * 1.2,
     onPanResponderMove: (_, g) => {
@@ -109,7 +109,7 @@ export function FilePreviewOverlay(p: { entry: NonNullable<ReturnType<typeof m.p
     },
     onPanResponderRelease: (_, g) => {
       if (g.dy > 96 || g.vy > 0.7) {
-        void progress.timing(0, { duration: 220, easing: CONTINUOUS_EASE }).then(({ finished }) => {
+        void progress.timing(0, { duration: MOBILE_MOTION_MS.close, easing: CONTINUOUS_EASE }).then(({ finished }) => {
           if (finished && m.previewEntry()) m.back();
         });
       } else {
@@ -121,7 +121,7 @@ export function FilePreviewOverlay(p: { entry: NonNullable<ReturnType<typeof m.p
     },
   });
   effect(() => {
-    const dur = reduceMotion() ? MOTION_MS.mobile.reduced : MOTION_MS.mobile.sheet;
+    const dur = reduceMotion() ? MOBILE_MOTION_MS.reduced : MOBILE_MOTION_MS.sheet;
     progress.set(0);
     const anim = Animated.timing(progress, { toValue: 1, duration: dur, easing: CONTINUOUS_EASE });
     void anim.start();

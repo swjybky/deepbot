@@ -1,11 +1,11 @@
 import { cleanup, computed, effect, Scroll, signal, Text, token, untracked, View } from "nsh";
 import { Popover, type Placement } from "nsh/base";
 import { Icon } from "../../../desktop/ui/components/Icon";
-import { MOTION_MS, popoverAnchorStyle, popoverEdgeStyle, StaggerRow } from "../../../desktop/ui/components/motion";
+import { popoverAnchorStyle, popoverEdgeStyle, StaggerRow } from "../../../desktop/ui/components/motion";
 import { Pressable } from "../../../desktop/ui/components/Pressable";
 import { activeWorkRows, activityCountBadge, applyActivityPanelResult, emptyActivityMenuState, parseMobileRoutineRow, type ActivityMenuState } from "../activity-menu";
 import * as m from "../client";
-import { round } from "./shared";
+import { MOBILE_MOTION_MS, round } from "./shared";
 
 /** Top-right running-work count trigger: opens current Bot's works and routines, read when opened and kept live while open. */
 export function ActivityMenu(p: { bot: m.BotItem; open: boolean; setOpen: (value: boolean) => void }) {
@@ -17,7 +17,7 @@ export function ActivityMenu(p: { bot: m.BotItem; open: boolean; setOpen: (value
   const badge = computed(() => activityCountBadge(p.bot, m.connected() && m.canUseBot(p.bot)));
   return <Popover open={p.open} onOpenChange={e => p.setOpen(e.open)} onPosition={e => placement.set(e.placement)} placement="bottom" align="end" offset={6} margin={12}
     popupClass="w-[300px] gap-1 rounded-sheet border border-edge bg-popover p-2 shadow-popover"
-    popupStyle={popoverAnchorStyle(placement(), "end", MOTION_MS.mobile.popover)}
+    popupStyle={popoverAnchorStyle(placement(), "end", MOBILE_MOTION_MS.popover)}
     popupStartingStyle={popoverEdgeStyle(placement())}
     popupEndingStyle={popoverEdgeStyle(placement())}
     trigger={<View
@@ -72,6 +72,7 @@ function ActivityList(p: { bot: m.BotItem; done: () => void }) {
   cleanup(() => { ++generation; clearTimeout(timer); leave?.(); });
   const works = () => activeWorkRows(state());
   const routines = () => state().routines;
+  const routineRows = computed(() => routines().map((raw, index) => ({ ...parseMobileRoutineRow(raw), raw, key: `${index}:${raw}`, index })));
   const moreRoutines = () => state().moreRoutines;
   return <View class="gap-1" testID="mobile-activity-list">
     <If when={loading()}><Text class="px-2 py-3 text-body text-muted-foreground">正在读取…</Text></If>
@@ -84,7 +85,7 @@ function ActivityList(p: { bot: m.BotItem; done: () => void }) {
             <If when={works().length > 0}><Text class="text-caption text-muted-foreground">{`${works().length} 件`}</Text></If>
           </View>
           <If when={!works().length}><Text class="px-2 py-2.5 text-body text-muted-foreground">暂无进行中的事项</Text></If>
-          <Each of={works()} key={r => r.id}>{(r, index) => <StaggerRow index={index()} baseDelay={90} stepMs={MOTION_MS.mobile.stagger}><Pressable class="min-h-11 flex-row items-center gap-2.5 rounded-control px-2 py-2 active:bg-chip"
+          <Each of={works()} key={r => r.id}>{(r, index) => <StaggerRow index={index()} baseDelay={24} stepMs={MOBILE_MOTION_MS.stagger}><Pressable class="min-h-11 flex-row items-center gap-2.5 rounded-control px-2 py-2 active:bg-chip"
             accessibilityLabel={r().title} testID={`mobile-activity-${r().id}`} onPress={() => { p.done(); m.showDetails("activity"); }}>
             <View class={`h-2 w-2 shrink-0 rounded-full ${r().state === "进行中" ? "bg-online" : "bg-offline"}`}/>
             <Text class="min-w-0 flex-1 line-clamp-2 text-label text-foreground">{r().title}</Text>
@@ -97,7 +98,7 @@ function ActivityList(p: { bot: m.BotItem; done: () => void }) {
             <If when={routines().length > 0}><Text class="text-caption text-muted-foreground">{`${routines().length}${moreRoutines() ? "+" : ""} 项`}</Text></If>
           </View>
           <If when={!routines().length}><Text class="px-2 py-2.5 text-body text-muted-foreground">暂无例行</Text></If>
-          <Each of={routines().map((raw, index) => ({ ...parseMobileRoutineRow(raw), raw, key: `${index}:${raw}`, index }))} key={r => r.key}>{(r, index) => <StaggerRow index={index()} baseDelay={115} stepMs={MOTION_MS.mobile.stagger}><Pressable
+          <Each of={routineRows()} key={r => r.key}>{(r, index) => <StaggerRow index={index()} baseDelay={32} stepMs={MOBILE_MOTION_MS.stagger}><Pressable
             class="min-h-11 flex-row items-center gap-2.5 rounded-control px-2 py-2 active:bg-chip"
             accessibilityLabel={r().raw} testID={`mobile-routine-${r().index}`} onPress={() => { p.done(); m.showDetails("activity"); }}>
             <Icon name={r().kind === "work_done" ? "link" : "clock"} size={16} color={token("muted-foreground")}/>
