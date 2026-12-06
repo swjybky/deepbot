@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
 import {
   PEER_SYNC_VERSION, REMOTE_HISTORY_PAGE_SIZE, REMOTE_THREAD_CACHE_LIMIT, REMOTE_THREAD_CACHE_TTL_MS, isAttachmentSend, isChatSend, isSyncDigest,
   type AgentMessage,
@@ -9,6 +10,7 @@ import {
   type ChatFile,
   type ChatFileUpload,
   type EventPayload,
+  type FileInspectResult,
   type FilePreview,
   type HostInfo,
   type HostMessage,
@@ -23,7 +25,7 @@ import { HostIdentityStore, validateCoordinatorUrl } from "./identity.ts";
 import { signAuthChallenge } from "./crypto.ts";
 import { loginDevice } from "./device-session.ts";
 import { compactDirectory, expandDirectory, directoryBot, emptyDirectory, ownerId, peerAttention, peerId, peerMessage, receiveDirectory, runningCounts, doneCounts, isDoneWork } from "./peer-directory.ts";
-import type { PreviewPacket, PreviewRef } from "../preview.ts";
+import { sanitizeDownloadName, type PreviewPacket, type PreviewRef } from "../preview.ts";
 import type { PreviewReader } from "../runtime/preview-source.ts";
 import { FilePreviews } from "./file-previews.ts";
 import { PanelHub } from "./panel.ts";
@@ -107,6 +109,7 @@ export type AppMultihostBridge = {
   readLocalPeerHistory?: (threadId: string, beforeMessageId: string | undefined, limit: number,
     authorize: (bot: Bot | undefined, seq: number) => void, guest?: GuestPrincipal) => Promise<ThreadHistoryRead>;
   openPreview: (ref: PreviewRef, active: () => boolean, options?: { local?: boolean; guest?: GuestPrincipal }) => Promise<PreviewReader>;
+  inspectPreview: (ref: PreviewRef, active: () => boolean, options?: { local?: boolean; guest?: GuestPrincipal }) => Promise<FileInspectResult>;
   readLocalArtifactPreview: (artifactId: string) => Promise<{ file: FilePreview; seq: number }>;
   readLocalMessageImage: (
     messageId: string,
@@ -226,6 +229,7 @@ export class MultiHostManager {
       online: host => this.isConnected && this.relay?.isPeerOnline(host) === true,
       visible: ref => this.peerViews.get(ref.ownerHostId)?.bots.some(b => b.id === ref.botId && !b.hidden && (b.ownerEpoch ?? 0) === ref.ownerEpoch && this.isVisiblePeerBot(b, ref.ownerHostId)) ?? false,
       open: (ref, active, local) => bridge.openPreview(ref, active, { local }),
+      inspect: (ref, active, local) => bridge.inspectPreview(ref, active, { local }),
     });
     this.credentials = this.store.readAccount();
     this.migrations = new MigrationCoordinator({
@@ -625,18 +629,48 @@ export class MultiHostManager {
 
   async handleMultiHostCommand(cmd: HostMessage): Promise<void> {
     if (isShareCommand(cmd)) return this.shares.handleShareCommand(cmd);
-    if (cmd.type === "preview.resolve" || cmd.type === "preview.release") {
+    if (cmd.type === "preview.resolve" || cmd.type === "preview.release" ||
+        cmd.type === "file.inspect" || cmd.type === "file.download" || cmd.type === "file.download.cancel") {
       const stamp = () => ({ seq: this.currentSeq(this.lastLocalSeq), requestId: cmd.requestId });
+      const assertShareSource = (ref: PreviewRef) => {
+        if (ref.ownerHostId.startsWith("share:") && !this.shares.receivedShares.has(ref.ownerHostId)) throw shareUnavailable();
+        if (this.shares.receivedShares.has(ref.ownerHostId) && !sharedPreviewMessageId(ref.source)) throw ownerOnly();
+      };
       if (cmd.type === "preview.release") {
         this.filePreviews.release(cmd.readId); this.bridge.emitRaw({ type: "ack", ...stamp() });
-      } else {
-        if (cmd.ref.ownerHostId.startsWith("share:") && !this.shares.receivedShares.has(cmd.ref.ownerHostId)) throw shareUnavailable();
-        if (this.shares.receivedShares.has(cmd.ref.ownerHostId) && !sharedPreviewMessageId(cmd.ref.source)) throw ownerOnly();
+      } else if (cmd.type === "preview.resolve") {
+        assertShareSource(cmd.ref);
         const file = await this.filePreviews.resolve(cmd.requestId, cmd.ref,
           (received, total) => this.bridge.emitRaw({ type: "preview.progress", ...stamp(), received, total }),
           message => this.bridge.emitRaw({ type: "preview.invalidated", ...stamp(), message }),
           cmd.delivery);
         this.bridge.emitRaw({ type: "preview.ready", ...stamp(), file });
+      } else if (cmd.type === "file.inspect") {
+        assertShareSource(cmd.ref);
+        const info = await this.filePreviews.inspect(cmd.ref);
+        this.bridge.emitRaw({ type: "file.inspected", ...stamp(), info });
+      } else if (cmd.type === "file.download") {
+        if (!cmd.destinationPath || cmd.destinationPath.includes("\0") || !isAbsolute(cmd.destinationPath)) {
+          throw new Error("保存路径无效");
+        }
+        assertShareSource(cmd.ref);
+        const file = await this.filePreviews.download(
+          cmd.requestId,
+          cmd.ref,
+          cmd.destinationPath,
+          (received, total) => this.bridge.emitRaw({ type: "file.download.progress", ...stamp(), received, total }),
+        );
+        this.bridge.emitRaw({
+          type: "file.downloaded",
+          ...stamp(),
+          path: file.content,
+          name: sanitizeDownloadName(file.meta.name, "download"),
+          bytes: file.meta.bytes,
+          entryType: file.meta.kind === "archive" ? "directory" : "file",
+        });
+      } else {
+        this.filePreviews.cancelDownload(cmd.downloadId);
+        this.bridge.emitRaw({ type: "ack", ...stamp() });
       }
       return;
     }
@@ -1158,6 +1192,8 @@ export class MultiHostManager {
       if (packet.panelVersion === 2) this.panelV2Peers.add(fromHostId);
       if (packet.routineVersion === 2) this.routineV2Peers.add(fromHostId);
       this.filePreviews.capable.add(fromHostId);
+      if (packet.fileTransferVersion === 1) this.filePreviews.downloadCapable.add(fromHostId);
+      else this.filePreviews.downloadCapable.delete(fromHostId);
       this.resumePeerThread(fromHostId, view);
       this.emitMergedSnapshotNow();
       clearTimeout(pending.timer);
@@ -1169,6 +1205,7 @@ export class MultiHostManager {
     if (packet.kind === "directory.page") {
       packet = { kind: "snapshot.sync.res", requestId: packet.requestId, directoryVersion: 2, panelVersion: packet.panelVersion ?? 1,
         ...(packet.previewVersion === 1 ? { previewVersion: 1 } : {}),
+        ...(packet.fileTransferVersion === 1 ? { fileTransferVersion: 1 } : {}),
         ...(packet.routineVersion === 2 ? { routineVersion: 2 } : {}),
         snapshot: expandDirectory(fromHostId, packet.label, packet.seq, packet.bots) };
     }
@@ -1196,6 +1233,7 @@ export class MultiHostManager {
         }
         const localLegacy = new Set(local.bots.filter(b => !b.migratable).flatMap(b => [b.id, b.threadId]));
         if (packet.previewVersion === 1) this.filePreviews.capable.add(fromHostId); else this.filePreviews.capable.delete(fromHostId);
+        if (packet.fileTransferVersion === 1) this.filePreviews.downloadCapable.add(fromHostId); else this.filePreviews.downloadCapable.delete(fromHostId);
         if (packet.panelVersion === 1 || packet.panelVersion === 2) this.panelPeers.add(fromHostId);
         else this.panelPeers.delete(fromHostId);
         if (packet.panelVersion === 2) this.panelV2Peers.add(fromHostId);
@@ -1550,7 +1588,7 @@ export class MultiHostManager {
   ) {
     if (!compact) {
       const panelVer = this.panelV2Peers.has(host) ? 2 : 1;
-      this.relay?.sendControlPacket(host, { kind: "snapshot.sync.res", requestId, snapshot: view, directoryVersion: 2, panelVersion: panelVer, previewVersion: 1, routineVersion: 2 }, requestId);
+      this.relay?.sendControlPacket(host, { kind: "snapshot.sync.res", requestId, snapshot: view, directoryVersion: 2, panelVersion: panelVer, previewVersion: 1, routineVersion: 2, fileTransferVersion: 1 }, requestId);
       return;
     }
     const previews = this.previewPeers.has(host);
@@ -1569,7 +1607,7 @@ export class MultiHostManager {
     if (!requested && previews && this.previewPeers.get(host) === signature) return;
     if (sync && signature) {
       this.relay?.sendControlPacket(host, known === signature ? {
-        kind: "directory.unchanged", requestId, seq: packet.seq, syncVersion: PEER_SYNC_VERSION, signature, panelVersion: 2, routineVersion: 2,
+        kind: "directory.unchanged", requestId, seq: packet.seq, syncVersion: PEER_SYNC_VERSION, signature, panelVersion: 2, routineVersion: 2, fileTransferVersion: 1,
       } : { ...packet, syncVersion: PEER_SYNC_VERSION, signature }, requestId);
     } else this.relay?.sendControlPacket(host, packet, requestId);
     if (previews && signature !== undefined) this.previewPeers.set(host, signature);

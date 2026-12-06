@@ -216,6 +216,8 @@ export class ShareCoordinator {
     else this.host.panelPeers.delete(peer);
     if (packet.panelVersion === 2) this.host.panelV2Peers.add(peer);
     else this.host.panelV2Peers.delete(peer);
+    if (packet.fileTransferVersion === 1) this.host.filePreviews.downloadCapable.add(peer);
+    else this.host.filePreviews.downloadCapable.delete(peer);
     this.host.emitMergedSnapshotNow();
   }
 
@@ -394,7 +396,7 @@ export class ShareCoordinator {
         if (!principal.active() || relay !== this.host.relay()) return;
         const bot = this.sharedDirectoryBot(snapshot, principal.botId, epoch);
         if (bot) {
-          send({ kind: "share.directory.res", requestId: packet.requestId, seq, previewVersion: 1, shareVersion: 1, panelVersion: 1, bot }, packet.requestId);
+          send({ kind: "share.directory.res", requestId: packet.requestId, seq, previewVersion: 1, shareVersion: 1, panelVersion: 1, fileTransferVersion: 1, bot }, packet.requestId);
           this.host.directorySignatures.set(peer, JSON.stringify(bot));
           if (packet.panelVersion === 1 || packet.panelVersion === 2) this.host.panelPeers.add(peer);
           else this.host.panelPeers.delete(peer);
@@ -436,14 +438,19 @@ export class ShareCoordinator {
       case "preview.ping":
       case "preview.credit":
       case "preview.cancel":
-        if (packet.kind === "preview.req" && (!previewRef(packet.ref) || packet.ref.botId !== principal.botId ||
+      case "preview.inspect.req":
+        if ((packet.kind === "preview.req" || packet.kind === "preview.inspect.req") &&
+            (!previewRef(packet.ref) || packet.ref.botId !== principal.botId ||
             packet.ref.ownerEpoch !== epoch || !sharedPreviewMessageId(packet.ref.source))) {
-          send({ kind: "preview.error", requestId: packet.requestId, message: ownerOnly().message });
+          send(packet.kind === "preview.inspect.req"
+            ? { kind: "preview.inspect.res", requestId: packet.requestId, error: ownerOnly().message }
+            : { kind: "preview.error", requestId: packet.requestId, message: ownerOnly().message });
           return;
         }
         this.host.filePreviews.receive(peer, packet, {
           authorized: principal.active,
           open: (ref, active) => this.host.bridge.openPreview(ref, active, { guest: principal }),
+          inspect: (ref, active) => this.host.bridge.inspectPreview(ref, active, { guest: principal }),
         });
         return;
       default:
@@ -502,7 +509,7 @@ export class ShareCoordinator {
         if (signature === this.host.directorySignatures.get(peer)) continue;
         relay.sendControlPacket(peer, {
           kind: "share.directory.res", requestId: `share-dir-push:${randomUUID()}`,
-          seq: prev.seq, previewVersion: 1, shareVersion: 1, panelVersion: 1, bot,
+          seq: prev.seq, previewVersion: 1, shareVersion: 1, panelVersion: 1, fileTransferVersion: 1, bot,
         });
         this.host.directorySignatures.set(peer, signature);
       } catch {

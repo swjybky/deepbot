@@ -41,7 +41,8 @@ export function isPreviewReply(packet: ControlPacket): boolean {
     packet.kind === "preview.meta" ||
     packet.kind === "preview.done" ||
     packet.kind === "preview.lease" ||
-    packet.kind === "preview.error"
+    packet.kind === "preview.error" ||
+    packet.kind === "preview.inspect.res"
   );
 }
 

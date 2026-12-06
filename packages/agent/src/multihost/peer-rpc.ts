@@ -79,7 +79,10 @@ export class PeerRpcCoordinator {
     | { location: "remote"; targetHostId: string; expectedEpoch?: number }
   > {
     if (isShareCommand(cmd)) return { location: "multihost" };
-    if (cmd.type === "preview.resolve" || cmd.type === "preview.release") return { location: "multihost" };
+    if (cmd.type === "preview.resolve" || cmd.type === "preview.release" ||
+        cmd.type === "file.inspect" || cmd.type === "file.download" || cmd.type === "file.download.cancel") {
+      return { location: "multihost" };
+    }
     if (cmd.type === "panel.query" || cmd.type === "message.history.close") return { location: "multihost" };
     if (
       cmd.type === "account.login" ||
@@ -453,6 +456,15 @@ export class PeerRpcCoordinator {
       this.host.relay()?.sendControlPacket(
         fromHostId,
         { kind: "command.res", requestId: packet.requestId, ok: false, seq: 0, error: "远端主机不支持直接打开本机 Herdr 终端" },
+        packet.requestId,
+      );
+      return;
+    }
+    if (cmd.type === "preview.resolve" || cmd.type === "preview.release" ||
+        cmd.type === "file.inspect" || cmd.type === "file.download" || cmd.type === "file.download.cancel") {
+      this.host.relay()?.sendControlPacket(
+        fromHostId,
+        { kind: "command.res", requestId: packet.requestId, ok: false, seq: 0, error: "远端主机不支持直接转发此文件通道命令" },
         packet.requestId,
       );
       return;

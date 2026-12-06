@@ -7,8 +7,10 @@ export interface PreviewSink {
   release(): Promise<void>;
 }
 export type PreviewSinkFactory = (meta: PreviewMeta) => Promise<PreviewSink>;
-type Hooks = { send(peer: string, p: PreviewPacket): void | Promise<void>; sink: PreviewSinkFactory;
-  progress(bytes: number, total: number): void; invalidated(message: string): void; oneShot?: boolean; localFileLink?: boolean };
+type Hooks = {
+  send(peer: string, p: PreviewPacket): void | Promise<void>; sink: PreviewSinkFactory;
+  progress(bytes: number, total: number): void; invalidated(message: string): void; oneShot?: boolean; localFileLink?: boolean;
+};
 
 /** One read lease/stream per opening. The random request ID is also the authenticated bulk stream ID. */
 export class PreviewReceiver {
@@ -16,6 +18,7 @@ export class PreviewReceiver {
   readonly peer: string;
   private hooks: Hooks;
   private videoProfile: PreviewRef["videoProfile"];
+  private downloadMode = false;
   private meta?: PreviewMeta;
   private sink?: PreviewSink;
   private queued = 0;
@@ -31,14 +34,18 @@ export class PreviewReceiver {
   closed = false;
   constructor(peer: string, id: string, hooks: Hooks) { this.peer = peer; this.id = id; this.hooks = hooks; }
   get isReady() { return this.ready; }
+  private isOneShot() { return Boolean(this.hooks.oneShot || this.downloadMode); }
 
   start(ref: PreviewRef): Promise<ViewedFile> {
     this.videoProfile = ref.videoProfile;
+    this.downloadMode = ref.mode === "download";
     return new Promise((resolve, reject) => {
       this.resolve = resolve; this.reject = reject;
       this.timer = setInterval(() => {
-        if (Date.now() - this.last > 15000 || (!this.ready && Date.now() - this.started > 180000)) this.close("文件读取超时，请重试");
-        else if (this.ready && !this.hooks.oneShot) this.send({ kind: "preview.ping", requestId: this.id });
+        const idleLimit = this.downloadMode && !this.meta ? 60_000 : 15_000;
+        const totalLimit = this.downloadMode ? 300_000 : 180_000;
+        if (Date.now() - this.last > idleLimit || (!this.ready && Date.now() - this.started > totalLimit)) this.close("文件读取超时，请重试");
+        else if (this.ready && !this.isOneShot()) this.send({ kind: "preview.ping", requestId: this.id });
       }, 3000);
       this.send({ kind: "preview.req", requestId: this.id, ref });
     });
@@ -57,7 +64,9 @@ export class PreviewReceiver {
       }
       if (p.kind === "preview.lease" && this.ready) { this.last = Date.now(); return; }
       if (p.kind === "preview.meta") {
-        if (this.meta || !validMeta(p.meta) || (p.meta.mime === "video/webm" && this.videoProfile !== "linux"))
+        const isDownloadKind = p.meta.kind === "file" || p.meta.kind === "archive";
+        if (this.meta || !validMeta(p.meta) || (this.downloadMode ? !isDownloadKind : isDownloadKind) ||
+          (p.meta.mime === "video/webm" && this.videoProfile !== "linux"))
           throw new Error("文件元数据无效");
         this.meta = p.meta; this.last = Date.now();
         const sink = await this.hooks.sink(p.meta);
@@ -75,7 +84,7 @@ export class PreviewReceiver {
         const content = await committing;
         if (this.closed) return;
         this.ready = true;
-        if (this.hooks.oneShot) clearInterval(this.timer);
+        if (this.isOneShot()) clearInterval(this.timer);
         this.last = Date.now(); this.resolve({ meta, content });
       }
     } catch (e) { this.rejectRead(e); }
@@ -84,7 +93,7 @@ export class PreviewReceiver {
     if (this.closed || stream !== this.id || peer !== this.peer) return;
     const { meta, sink } = this;
     if (!meta || !sink || this.finishing || total !== previewChunks(meta) || index !== this.queued || index >= total ||
-        this.queued - this.written >= PREVIEW_WINDOW || bytes.length !== Math.min(PREVIEW_CHUNK, meta.bytes - index * PREVIEW_CHUNK)) {
+      this.queued - this.written >= PREVIEW_WINDOW || bytes.length !== Math.min(PREVIEW_CHUNK, meta.bytes - index * PREVIEW_CHUNK)) {
       this.close("文件分块顺序或长度无效"); return;
     }
     ++this.queued;
@@ -100,9 +109,9 @@ export class PreviewReceiver {
   close(reason: string | Error = "预览已关闭") {
     if (this.closed) return;
     this.closed = true; clearInterval(this.timer);
-    if (!this.ready || !this.hooks.oneShot) this.send({ kind: "preview.cancel", requestId: this.id });
+    if (!this.ready || !this.isOneShot()) this.send({ kind: "preview.cancel", requestId: this.id });
     if (this.ready) {
-      if (!this.hooks.oneShot) this.hooks.invalidated(typeof reason === "string" ? reason : reason.message);
+      if (!this.isOneShot()) this.hooks.invalidated(typeof reason === "string" ? reason : reason.message);
     } else {
       this.reject?.(typeof reason === "string" ? new Error(reason) : reason);
     }

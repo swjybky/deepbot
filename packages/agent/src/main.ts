@@ -90,6 +90,7 @@ async function main() {
     process.once("SIGINT", stop);
     const readLaneTypes = new Set([
       "preview.resolve", "panel.query",
+      "file.inspect", "file.download",
       "message.image",
       "message.history",
       "artifact.preview",
@@ -155,9 +156,9 @@ async function main() {
         });
         continue;
       }
-      const isRelease = isRecord(raw) && raw.type === "preview.release";
+      const isImmediate = isRecord(raw) && (raw.type === "preview.release" || raw.type === "file.download.cancel");
       const isRead = isRecord(raw) && typeof raw.type === "string" && readLaneTypes.has(raw.type);
-      const task = isRelease
+      const task = isImmediate
         ? runCommand(raw)
         : isRead
           ? (async () => {

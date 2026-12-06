@@ -504,8 +504,70 @@ export type PreviewSource =
   | { kind: "messageImage"; messageId: string; imageKey: string }
   | { kind: "markdownImage"; parent: PreviewParentSource; imageKey: string };
 /** The viewer may opt into Linux formats. An omitted profile keeps the portable MP4 subset. */
-export type PreviewRef = { ownerHostId: string; botId: string; ownerEpoch: number; source: PreviewSource; videoProfile?: "linux" };
-export type PreviewMeta = { kind: "video" | "image" | "text"; name: string; mime: string; bytes: number; originalBytes: number; truncated: boolean; scaled?: boolean; version: string };
+export type PreviewRef = { ownerHostId: string; botId: string; ownerEpoch: number; source: PreviewSource; videoProfile?: "linux"; mode?: "preview" | "download" };
+export type PreviewMeta = { kind: "video" | "image" | "text" | "file" | "archive"; name: string; mime: string; bytes: number; originalBytes: number; truncated: boolean; scaled?: boolean; version: string };
+export type FileTextFormat = "markdown" | "json" | "code" | "text";
+export type FileInspectResult = {
+  name: string;
+  downloadName: string;
+  entryType: "file" | "directory";
+  previewKind?: "image" | "video" | "text";
+  textFormat?: FileTextFormat;
+  mime: string;
+  bytes: number;
+  fileCount?: number;
+  downloadable: boolean;
+  downloadBlockedReason?: string;
+};
+const MARKDOWN_EXTS = new Set([".md", ".markdown", ".mdx"]);
+const JSON_EXTS = new Set([".json", ".jsonc", ".jsonl"]);
+const CODE_EXTS = new Set([
+  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+  ".py", ".rs", ".go", ".java", ".kt", ".swift",
+  ".c", ".cc", ".cpp", ".h", ".hpp", ".cs",
+  ".rb", ".php", ".sh", ".bash", ".zsh", ".ps1",
+  ".sql", ".html", ".htm", ".css", ".scss", ".less",
+  ".xml", ".svg", ".yaml", ".yml", ".toml", ".ini", ".conf", ".cfg",
+  ".gradle", ".cmake", ".lua", ".r", ".scala", ".dart", ".vue", ".svelte",
+  ".graphql", ".proto", ".tf", ".hcl", ".nix", ".zig",
+]);
+export function classifyTextFormat(name: string): FileTextFormat {
+  const base = (name.split(/[/\\]/).pop() ?? name).trim().toLowerCase();
+  if (base === "dockerfile" || base === "makefile") return "code";
+  const dot = base.lastIndexOf(".");
+  const ext = dot >= 0 ? base.slice(dot) : "";
+  if (MARKDOWN_EXTS.has(ext)) return "markdown";
+  if (JSON_EXTS.has(ext)) return "json";
+  if (CODE_EXTS.has(ext)) return "code";
+  return "text";
+}
+function cleanDownloadNameCore(raw: string): string {
+  return raw
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, "")
+    .trim()
+    .replace(/^[/\\]+|[/\\]+$/g, "")
+    .replace(/[/\\<>:"|?*]+/g, "_")
+    .replace(/[. ]+$/, "")
+    .replace(/\.\.+/g, "_")
+    .replace(/[. ]+$/, "")
+    .trim();
+}
+export function sanitizeDownloadName(name: string, fallback = "download"): string {
+  const safeFallback = cleanDownloadNameCore(fallback) || "download";
+  const cleaned = cleanDownloadNameCore(name);
+  if (!cleaned || cleaned === "." || cleaned === ".." || /^[._]+$/.test(cleaned)) {
+    return safeFallback.slice(0, 200);
+  }
+  const portable = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(cleaned) ? `_${cleaned}` : cleaned;
+  if (portable.length <= 200) return portable;
+  const dot = portable.lastIndexOf(".");
+  if (dot > 0 && portable.length - dot <= 32) {
+    const ext = portable.slice(dot);
+    const stem = portable.slice(0, 200 - ext.length).replace(/[. ]+$/, "");
+    return (stem || "file") + ext;
+  }
+  return portable.slice(0, 200).replace(/[. ]+$/, "") || safeFallback.slice(0, 200);
+}
 /** Only a verified receiver constructs these sources (local file URL, data URI or opaque Android handle). */
 export type ViewedFile = { meta: PreviewMeta; content: string };
 export const PREVIEW_OPEN_IN_SYSTEM = "PREVIEW_OPEN_IN_SYSTEM";
@@ -900,6 +962,9 @@ export type Command =
   | { type: "work.open-herdr"; workId: string }
   | { type: "preview.resolve"; ref: PreviewRef; delivery?: "file" | "data" }
   | { type: "preview.release"; readId: string }
+  | { type: "file.inspect"; ref: PreviewRef }
+  | { type: "file.download"; ref: PreviewRef; destinationPath: string }
+  | { type: "file.download.cancel"; downloadId: string }
   | { type: "artifact.preview"; artifactId: string }
   | { type: "artifact.open"; artifactId: string }
   | {
@@ -965,6 +1030,9 @@ export type EventPayload =
   | { type: "preview.progress"; requestId: string; received: number; total: number }
   | { type: "preview.ready"; requestId: string; file: ViewedFile }
   | { type: "preview.invalidated"; requestId: string; message: string }
+  | { type: "file.inspected"; requestId: string; info: FileInspectResult }
+  | { type: "file.download.progress"; requestId: string; received: number; total: number }
+  | { type: "file.downloaded"; requestId: string; path: string; name: string; bytes: number; entryType: "file" | "directory" }
   | { type: "artifact.previewed"; requestId: string; file: FilePreview }
   | { type: "message.image.loaded"; requestId: string; file: Extract<FilePreview, { kind: "image" }> }
   | { type: "panel.result"; requestId: string; panel: PanelResult }

@@ -1,11 +1,12 @@
 import type {
   AccountPersonId, AccountState, Action, AgentMessage, ApprovalAuditActor, ApprovalAuditOutcome, ApprovalAuditRecord, ApprovalExecutorMeta, ApprovalRiskAssessment, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotApprovalPolicy, BotCollaborationMeta, BotPreview, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
-  EventPayload, ExecutorSettings, FilePreview, HostInfo, HostMessage, HostedMessageImage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
+  EventPayload, ExecutorSettings, FileInspectResult, FilePreview, HostInfo, HostMessage, HostedMessageImage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
   Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
 import {
   APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS,
 } from "./protocol.ts";
+import { validFileInspectResult } from "./preview.ts";
 import { arrayOf, boolean, hasKey, isRecord, nullable, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
 
 const strings = arrayOf(string);
@@ -36,9 +37,10 @@ const msgImgRef = shape({ kind: oneOf("messageImage"), messageId: string, imageK
 const mdImgRef = shape({ kind: oneOf("markdownImage"), parent: parentRef, imageKey: string });
 export const previewRef = shape({ ownerHostId: string, botId: string, ownerEpoch: number,
   source: (v): v is import("./protocol.ts").PreviewSource => parentRef(v) || imgRef(v) || msgImgRef(v) || mdImgRef(v) },
-  { videoProfile: oneOf("linux") });
-const viewedFile = shape({ content: string, meta: shape({ kind: oneOf("image", "video", "text"), name: string, mime: string,
+  { videoProfile: oneOf("linux"), mode: oneOf("preview", "download") });
+const viewedFile = shape({ content: string, meta: shape({ kind: oneOf("image", "video", "text", "file", "archive"), name: string, mime: string,
   originalBytes: number, bytes: number, version: string, truncated: boolean }, { scaled: boolean }) });
+export const fileInspectResult: Guard<FileInspectResult> = validFileInspectResult;
 const mode = oneOf("approval-required", "auto-accept-edits", "auto", "full-access");
 const t3ModelOption: Guard<T3ModelOption> = shape({
   id: string,
@@ -379,6 +381,9 @@ const commandFields = {
   "work.open-herdr": shape({ workId: string }),
   "preview.resolve": shape({ ref: previewRef }, { delivery: oneOf("file", "data") }),
   "preview.release": shape({ readId: string }),
+  "file.inspect": shape({ ref: previewRef }),
+  "file.download": shape({ ref: previewRef, destinationPath: string }),
+  "file.download.cancel": shape({ downloadId: string }),
   "artifact.preview": shape({ artifactId: string }),
   "artifact.open": shape({ artifactId: string }),
   "bot.upsert": shape({
@@ -451,6 +456,9 @@ const eventFields = {
   "preview.ready": shape({ requestId: string, file: viewedFile }),
   "preview.progress": shape({ requestId: string, received: number, total: number }),
   "preview.invalidated": shape({ requestId: string, message: string }),
+  "file.inspected": shape({ requestId: string, info: fileInspectResult }),
+  "file.download.progress": shape({ requestId: string, received: number, total: number }),
+  "file.downloaded": shape({ requestId: string, path: string, name: string, bytes: number, entryType: oneOf("file", "directory") }),
   "artifact.previewed": shape({ requestId: string, file }),
   "message.image.loaded": shape({ requestId: string, file: imagePreview }),
   "panel.result": shape({ requestId: string, panel: panelResult }),

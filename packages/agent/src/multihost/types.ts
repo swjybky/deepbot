@@ -268,15 +268,15 @@ type PeerResponseEvent = Exclude<EventPayload, { type: "message.history.loaded" 
   (Extract<EventPayload, { type: "message.history.loaded" }> & { mode?: "window"; windowDigest?: string; error?: string });
 
 export type ControlPacket = import("../preview.ts").PreviewPacket
-  | { kind: "share.directory.res"; requestId: string; seq: number; bot: DirectoryEntry; previewVersion: 1; shareVersion: 1; panelVersion?: 1 | 2; routineVersion?: 2 }
-  | { kind: "directory.page"; requestId: string; seq: number; label: string; bots: DirectoryEntry[]; canCreate?: true; previewVersion?: 1; panelVersion?: 1 | 2; syncVersion?: 1; signature?: string; routineVersion?: 2 }
-  | { kind: "directory.unchanged"; requestId: string; seq: number; syncVersion: 1; signature: string; panelVersion?: 1 | 2; routineVersion?: 2 }
+  | { kind: "share.directory.res"; requestId: string; seq: number; bot: DirectoryEntry; previewVersion: 1; shareVersion: 1; panelVersion?: 1 | 2; routineVersion?: 2; fileTransferVersion?: 1 }
+  | { kind: "directory.page"; requestId: string; seq: number; label: string; bots: DirectoryEntry[]; canCreate?: true; previewVersion?: 1; panelVersion?: 1 | 2; syncVersion?: 1; signature?: string; routineVersion?: 2; fileTransferVersion?: 1 }
+  | { kind: "directory.unchanged"; requestId: string; seq: number; syncVersion: 1; signature: string; panelVersion?: 1 | 2; routineVersion?: 2; fileTransferVersion?: 1 }
   | { kind: "panel.req"; requestId: string; botId: string; epoch: number; query: PanelQuery; previewVersion?: 1 }
   | { kind: "panel.res"; requestId: string; result?: PanelResult; error?: string }
   | { kind: "thread.unwatch"; threadId: string }
   | { kind: "control.chunk"; streamId: string; index: number; count: number; data: string }
   | { kind: "snapshot.sync.req" | "directory.sync.req"; requestId: string; sinceSeq?: number; directoryVersion?: 2; panelVersion?: 1 | 2; previewVersion?: 1; previews?: boolean; syncVersion?: 1; known?: { signature: string }; routineVersion?: 2 }
-  | { kind: "snapshot.sync.res"; requestId: string; snapshot: PeerBotView; directoryVersion?: 2; panelVersion?: 1 | 2; previewVersion?: 1; routineVersion?: 2 }
+  | { kind: "snapshot.sync.res"; requestId: string; snapshot: PeerBotView; directoryVersion?: 2; panelVersion?: 1 | 2; previewVersion?: 1; routineVersion?: 2; fileTransferVersion?: 1 }
   | { kind: "event.push"; fromHostId: string; seq: number; event: EventPayload; stream?: { requestId: string; ordinal: number; ownerEpoch?: number } }
   | { kind: "command.fwd"; requestId: string; expectedEpoch?: number; command: HostMessage | { type: "bot.create"; requestId: string; name: string } }
   | { kind: "command.res"; requestId: string; ok: boolean; seq: number; botId?: string; event?: PeerResponseEvent; error?: string; code?: string }

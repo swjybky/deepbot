@@ -330,6 +330,7 @@ test("bot.migrate PRECHECK rejects migrating a Bot with routines to a peer lacki
       executeLocalCommand: async () => ({ seq: 1, events: [] }),
       readLocalThreadHistory: async () => ({ messages: [], hasMore: false, seq: 1 }),
       openPreview: async () => { throw new Error("unused"); },
+      inspectPreview: async () => { throw new Error("unused"); },
       readLocalArtifactPreview: async () => { throw new Error("unused"); },
       readLocalMessageImage: async () => { throw new Error("unused"); },
       countBotInFlight: async () => 0,

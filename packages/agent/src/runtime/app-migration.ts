@@ -11,13 +11,13 @@ import {
   type EntryId,
   type Tx,
 } from "@earendil-works/pi-durable";
-import type { Assignment, Bot, Message } from "../protocol.ts";
+import type { Assignment, Bot, Message, PreviewRef } from "../protocol.ts";
 import { changed, copy, MessageArchivePageDoc, messageArchiveKey } from "../work/ledger.ts";
 import { normalizeRoutine, normalizeRoutines } from "../work/routine.ts";
 import { replaceBotInTeams } from "../bot/team.ts";
 import { updateMcpBotAccess } from "../connectors/managed-mcp.ts";
 import { chatImagePath } from "./chat-images.ts";
-import { openPreviewSource } from "./preview-source.ts";
+import { inspectPreviewSource, openPreviewSource } from "./preview-source.ts";
 import { previewArtifactFile } from "./artifact-files.ts";
 import { ctx } from "./conversation-values.ts";
 import {
@@ -32,7 +32,7 @@ import {
   sha256Json,
 } from "../multihost/bundle.ts";
 import type { AppMultihostBridge } from "../multihost/manager.ts";
-import { guestCanReadAttachment, ownerOnly } from "../multihost/share-access.ts";
+import { guestCanReadAttachment, ownerOnly, type GuestPrincipal } from "../multihost/share-access.ts";
 import type {
   BotMigrationBundle,
   CutoverReceipt,
@@ -70,6 +70,31 @@ function rewriteAssignmentWorkspace(
     next.sessionRef.conversationId = workerConvMap.get(next.sessionRef.conversationId) ?? next.sessionRef.conversationId;
   }
   return next;
+}
+
+function previewInputs(
+  app: DeepBotApp,
+  ref: PreviewRef,
+  active: () => boolean,
+  options?: { local?: boolean; guest?: GuestPrincipal },
+) {
+  return {
+    ref,
+    active,
+    local: options?.local === true && !options.guest,
+    guest: Boolean(options?.guest),
+    hostId: app.multihost.hostId,
+    dataDir: app.options.dataDir,
+    images: app.imageProcessor,
+    ledger: () => app.ledgerSnapshot(),
+    message: async (id: string, thread: string) => {
+      const message = await app.findMessage(id, thread);
+      if (message && options?.guest && !guestCanReadAttachment(options.guest, message, (await app.ledgerSnapshot()).data.attentions)) return undefined;
+      return message;
+    },
+    roots: (bot: Bot, l: Awaited<ReturnType<DeepBotApp["ledgerSnapshot"]>>) => app.rootsOf(bot, l),
+    assertOwner: (bot: Bot) => app.multihost.assertBotExecutable(bot),
+  };
 }
 
 export function createMultihostBridge(app: DeepBotApp): AppMultihostBridge {
@@ -173,23 +198,8 @@ export function createMultihostBridge(app: DeepBotApp): AppMultihostBridge {
       app.readThreadHistory(threadId, beforeMessageId, limit),
     readLocalPeerHistory: (threadId, beforeMessageId, limit, authorize, guest) =>
       app.readPeerThreadHistory(threadId, beforeMessageId, limit, authorize, guest),
-    openPreview: (ref, active, options) => openPreviewSource({
-      ref,
-      active,
-      local: options?.local === true && !options.guest,
-      guest: Boolean(options?.guest),
-      hostId: app.multihost.hostId,
-      dataDir: app.options.dataDir,
-      images: app.imageProcessor,
-      ledger: () => app.ledgerSnapshot(),
-      message: async (id, thread) => {
-        const message = await app.findMessage(id, thread);
-        if (message && options?.guest && !guestCanReadAttachment(options.guest, message, (await app.ledgerSnapshot()).data.attentions)) return undefined;
-        return message;
-      },
-      roots: (bot, l) => app.rootsOf(bot, l),
-      assertOwner: bot => app.multihost.assertBotExecutable(bot),
-    }),
+    openPreview: (ref, active, options) => openPreviewSource(previewInputs(app, ref, active, options)),
+    inspectPreview: (ref, active, options) => inspectPreviewSource(previewInputs(app, ref, active, options)),
     readLocalArtifactPreview: async (artifactId) => {
       const l = await app.ledgerSnapshot();
       const artifact = l.data.artifacts.find((item) => item.id === artifactId);

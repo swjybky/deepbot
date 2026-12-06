@@ -67,7 +67,7 @@ export function emptyDirectory(hostId: string, hostLabel: string, seq: number, b
 export function compactDirectory(view: PeerBotView, requestId: string, messages?: Message[]): Extract<ControlPacket, { kind: "directory.page" }> {
   const previews = new Map<string, Message>();
   for (const m of messages ?? []) previews.set(m.threadId, m);
-  return { kind: "directory.page", requestId, canCreate: true, previewVersion: 1, panelVersion: 2, routineVersion: 2, seq: view.seq, label: view.hostLabel,
+  return { kind: "directory.page", requestId, canCreate: true, previewVersion: 1, panelVersion: 2, routineVersion: 2, fileTransferVersion: 1, seq: view.seq, label: view.hostLabel,
     bots: view.bots.map(b => {
       const { id, threadId, name, color, shape, createdAt, pinned, pinnedAt, lastReplyAt, supervisor, ownerEpoch, migratable, runningWorkCount, hidden } = b;
       return {

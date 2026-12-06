@@ -485,6 +485,7 @@ test("MultiHostManager routes message.send without full-ledger reads, forwards s
     executeLocalCommand: async () => ({ seq: 7, events: [] }),
     readLocalThreadHistory: async () => ({ messages: [], hasMore: false, seq: 7 }),
     openPreview: async () => { throw new Error("not used"); },
+    inspectPreview: async () => { throw new Error("not used"); },
     readLocalArtifactPreview: async () => {
       throw new Error("unused");
     },
