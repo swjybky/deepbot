@@ -13,6 +13,12 @@ export const PREVIEW_LIMIT = {
   archive: ARCHIVE_MAX_BYTES,
 };
 export class SystemPreviewRequired extends Error {}
+export class PreviewReleasedError extends Error {
+  constructor(message = "预览已关闭") {
+    super(message);
+    this.name = "PreviewReleasedError";
+  }
+}
 import type { FileInspectResult, PREVIEW_OPEN_IN_SYSTEM, PreviewMeta, PreviewRef } from "./protocol.ts";
 export type { FileInspectResult, FileTextFormat, PreviewMeta, PreviewUpdate, PreviewState, PreviewRef, PreviewParentSource, PreviewSource, ViewedFile, MarkdownImageTarget } from "./protocol.ts";
 export { PREVIEW_OPEN_IN_SYSTEM, classifyTextFormat, sanitizeDownloadName, linkPath, previewLinkKey, parseMarkdownImageTarget, previewImageKey } from "./protocol.ts";

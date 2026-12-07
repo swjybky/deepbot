@@ -70,20 +70,53 @@ const activeDownloads = new Map<string, {
   resetTimer: () => void;
 }>();
 const cancelledDownloads = new Set<string>();
+const PREVIEW_CANCEL_TTL_MS = 30_000;
+const cancelledPreviews = new Map<string, ReturnType<typeof setTimeout>>();
+
+function markPreviewCancelled(id: string) {
+  const existing = cancelledPreviews.get(id);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    if (cancelledPreviews.get(id) === timer) cancelledPreviews.delete(id);
+  }, PREVIEW_CANCEL_TTL_MS);
+  cancelledPreviews.set(id, timer);
+}
+
+function clearCancelledPreview(id: string) {
+  const timer = cancelledPreviews.get(id);
+  if (!timer) return;
+  clearTimeout(timer);
+  cancelledPreviews.delete(id);
+}
+
 export function viewFile(ref: PreviewRef, update: PreviewUpdate, options?: { delivery?: "file" | "data" }) {
   const id = requestId();
   const delivery = options?.delivery ?? (preferFileImages ? "file" : "data");
   const requestRef: PreviewRef = platform.os === "linux" && delivery === "file" &&
     (ref.source.kind === "artifact" || ref.source.kind === "messageLink") ? { ...ref, videoProfile: "linux" } : ref;
+  let disposed = false;
   const timeout = setTimeout(() => {
+    if (disposed) return;
+    disposed = true;
     previewReaders.delete(id);
+    markPreviewCancelled(id);
+    try { transport.send(JSON.stringify({ type: "preview.release", requestId: requestId(), readId: id })); } catch { /* disconnected */ }
     update({ status: "error", message: "后台尚未响应文件预览，请更新或重试" });
   }, 185000);
   previewReaders.set(id, state => { if (state.status !== "loading") clearTimeout(timeout); update(state); });
   try { transport.send(JSON.stringify({ type: "preview.resolve", requestId: id, ref: requestRef, delivery })); }
-  catch (e) { update({ status: "error", message: errorMessage(e) }); }
+  catch (e) {
+    disposed = true;
+    clearTimeout(timeout);
+    previewReaders.delete(id);
+    update({ status: "error", message: errorMessage(e) });
+  }
   return () => {
-    clearTimeout(timeout); previewReaders.delete(id);
+    if (disposed) return;
+    disposed = true;
+    clearTimeout(timeout);
+    previewReaders.delete(id);
+    markPreviewCancelled(id);
     try { transport.send(JSON.stringify({ type: "preview.release", requestId: requestId(), readId: id })); } catch { /* disconnected */ }
   };
 }
@@ -131,6 +164,8 @@ function disconnect(reason: string) {
   initialSyncInFlight = false;
   for (const request of pendingRequests.values()) request.fail(reason);
   for (const update of previewReaders.values()) update({ status: "error", message: reason });
+  for (const timer of cancelledPreviews.values()) clearTimeout(timer);
+  cancelledPreviews.clear();
   for (const [id, entry] of [...activeDownloads.entries()]) {
     clearTimeout(entry.timer);
     activeDownloads.delete(id);
@@ -197,11 +232,16 @@ export async function startAgent() {
         let event = parsed[i]!;
         if (event.type === "snapshot" && i < lastSnapshotIdx) continue;
         if (event.type === "preview.progress" || event.type === "preview.ready" || event.type === "preview.invalidated" ||
-            event.type === "error" && event.requestId && previewReaders.has(event.requestId)) {
-          const update = previewReaders.get(event.requestId!);
-          if (event.type === "preview.progress") update?.({ status: "loading", received: event.received, total: event.total });
-          else if (event.type === "preview.ready") update?.({ status: "ready", file: event.file });
-          else update?.({ status: "error", message: event.message, ...(event.type === "error" && event.code ? { code: event.code } : {}) });
+            (event.type === "error" && event.requestId && (previewReaders.has(event.requestId) || cancelledPreviews.has(event.requestId)))) {
+          const id = event.requestId;
+          const update = id ? previewReaders.get(id) : undefined;
+          if (update) {
+            if (event.type === "preview.progress") update({ status: "loading", received: event.received, total: event.total });
+            else if (event.type === "preview.ready") update({ status: "ready", file: event.file });
+            else update({ status: "error", message: event.message, ...(event.type === "error" && event.code ? { code: event.code } : {}) });
+          } else if (id && cancelledPreviews.has(id) && event.type !== "preview.progress") {
+            clearCancelledPreview(id);
+          }
           continue;
         }
         if (

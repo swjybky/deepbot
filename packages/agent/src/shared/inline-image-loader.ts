@@ -26,6 +26,7 @@ export function createMarkdownImageLoader(
 ) {
   const queue: InlineImageJob[] = [];
   let active = 0;
+  let drainScheduled = false;
 
   function drain() {
     while (active < maxConcurrent && queue.length > 0) {
@@ -36,6 +37,15 @@ export function createMarkdownImageLoader(
     }
   }
 
+  function scheduleDrain() {
+    if (drainScheduled) return;
+    drainScheduled = true;
+    void Promise.resolve().then(() => {
+      drainScheduled = false;
+      drain();
+    });
+  }
+
   function enqueue(
     ref: PreviewRef,
     update: PreviewUpdate,
@@ -43,17 +53,18 @@ export function createMarkdownImageLoader(
   ): () => void {
     let finished = false;
     let stopView: (() => void) | undefined;
-    const releaseSlot = () => {
+    const releaseSlot = (deferDrain = false) => {
       if (finished) return;
       finished = true;
       active = Math.max(0, active - 1);
-      drain();
+      if (deferDrain) scheduleDrain();
+      else drain();
     };
     const job: InlineImageJob = {
       cancelled: false,
       start: () => {
         if (job.cancelled) {
-          releaseSlot();
+          releaseSlot(true);
           return;
         }
         let startedStop: (() => void) | undefined;
@@ -71,7 +82,7 @@ export function createMarkdownImageLoader(
           return;
         }
         if (job.cancelled) {
-          releaseSlot();
+          releaseSlot(true);
           startedStop();
           return;
         }
@@ -88,7 +99,7 @@ export function createMarkdownImageLoader(
         queue.splice(idx, 1);
         return;
       }
-      releaseSlot();
+      releaseSlot(true);
       stopView?.();
     };
   }

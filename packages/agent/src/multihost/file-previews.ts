@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
-import { validFileInspectResult, type FileInspectResult, type PreviewPacket, type PreviewParentSource, type PreviewRef, type PreviewSource, type ViewedFile } from "../preview.ts";
+import { PreviewReleasedError, validFileInspectResult, type FileInspectResult, type PreviewPacket, type PreviewParentSource, type PreviewRef, type PreviewSource, type ViewedFile } from "../preview.ts";
 import { PreviewCache } from "../runtime/preview-cache.ts";
 import type { PreviewReader } from "../runtime/preview-source.ts";
 import { PreviewOwner } from "./preview-owner.ts";
@@ -25,6 +25,8 @@ type GuestPreview = {
 const MAX_INLINE_RECEIVERS = 64;
 const MAX_DOWNLOAD_RECEIVERS = 8;
 const INSPECT_TIMEOUT_MS = 18_000;
+const PRE_RELEASED_TTL_MS = 30_000;
+const MAX_PRE_RELEASED = 512;
 
 function isInlineSource(source: PreviewSource): boolean {
   return source.kind === "messageImage" || source.kind === "markdownImage";
@@ -52,8 +54,34 @@ export class FilePreviews {
   private downloadReceivers = new Map<string, { receiver: PreviewReceiver; ui: string; peer: string }>();
   private downloadByUi = new Map<string, string>();
   private pendingInspects = new Map<string, { peer: string; resolve: (info: FileInspectResult) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  private preReleased = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(h: Hooks) { this.h = h; this.cache = new PreviewCache(h.dataDir); }
+
+  private rememberPreReleased(ui: string) {
+    const existing = this.preReleased.get(ui);
+    if (existing) clearTimeout(existing);
+    else if (this.preReleased.size >= MAX_PRE_RELEASED) {
+      const oldest = this.preReleased.entries().next().value;
+      if (oldest) {
+        clearTimeout(oldest[1]);
+        this.preReleased.delete(oldest[0]);
+      }
+    }
+    const timer = setTimeout(() => {
+      if (this.preReleased.get(ui) === timer) this.preReleased.delete(ui);
+    }, PRE_RELEASED_TTL_MS);
+    timer.unref?.();
+    this.preReleased.set(ui, timer);
+  }
+
+  consumePreReleased(ui: string): boolean {
+    const timer = this.preReleased.get(ui);
+    if (!timer) return false;
+    clearTimeout(timer);
+    this.preReleased.delete(ui);
+    return true;
+  }
 
   clear() {
     this.viewer?.receiver.close("预览连接已结束"); delete this.viewer;
@@ -66,6 +94,8 @@ export class FilePreviews {
       this.pendingInspects.delete(id);
       pending.reject(new Error("预览连接已结束"));
     }
+    for (const timer of this.preReleased.values()) clearTimeout(timer);
+    this.preReleased.clear();
     this.owner.clear(); this.capable.clear(); this.downloadCapable.clear();
   }
 
@@ -77,7 +107,12 @@ export class FilePreviews {
       this.viewer.receiver.close("共享查看授权已结束");
       delete this.viewer;
     }
-    for (const entry of [...this.inlineReceivers.values()]) if (entry.peer === peer) this.release(entry.ui);
+    for (const [streamId, entry] of [...this.inlineReceivers.entries()]) {
+      if (entry.peer !== peer) continue;
+      this.inlineReceivers.delete(streamId);
+      if (this.inlineByUi.get(entry.ui) === streamId) this.inlineByUi.delete(entry.ui);
+      entry.receiver.close("共享查看授权已结束");
+    }
     for (const [streamId, entry] of [...this.downloadReceivers.entries()]) {
       if (entry.peer !== peer) continue;
       this.downloadReceivers.delete(streamId);
@@ -92,14 +127,28 @@ export class FilePreviews {
     }
   }
 
-  release(ui: string) {
-    if (this.viewer?.ui === ui) { this.viewer.receiver.close(); delete this.viewer; }
+  private releaseActive(ui: string): boolean {
+    let released = false;
+    if (this.viewer?.ui === ui) {
+      this.viewer.receiver.close(new PreviewReleasedError());
+      delete this.viewer;
+      released = true;
+    }
     const streamId = this.inlineByUi.get(ui);
     if (streamId) {
       this.inlineByUi.delete(ui);
       const entry = this.inlineReceivers.get(streamId);
-      if (entry) { this.inlineReceivers.delete(streamId); entry.receiver.close(); }
+      if (entry) {
+        this.inlineReceivers.delete(streamId);
+        entry.receiver.close(new PreviewReleasedError());
+        released = true;
+      }
     }
+    return released;
+  }
+
+  release(ui: string) {
+    if (!this.releaseActive(ui)) this.rememberPreReleased(ui);
   }
 
   cancelDownload(ui: string) {
@@ -270,12 +319,13 @@ export class FilePreviews {
   }
 
   async resolve(ui: string, input: PreviewRef, progress: (bytes: number, total: number) => void, invalidated: (message: string) => void, delivery: "file" | "data" = "file") {
+    if (this.consumePreReleased(ui)) throw new PreviewReleasedError();
     if (input.mode === "download") throw new Error("预览模式不支持下载参数");
     const { peer, local, relay, shareHostId, ref } = this.prepareRef(input, false);
     if (shareHostId) delivery = "data";
     const inline = isInlineSource(input.source);
     if (inline) {
-      this.release(ui);
+      this.releaseActive(ui);
       while (this.inlineReceivers.size >= MAX_INLINE_RECEIVERS) {
         let victim: [string, { receiver: PreviewReceiver; ui: string; peer: string }] | undefined;
         for (const entry of this.inlineReceivers.entries()) {
@@ -288,7 +338,7 @@ export class FilePreviews {
         victim[1].receiver.close();
       }
     } else {
-      this.viewer?.receiver.close();
+      this.viewer?.receiver.close(new PreviewReleasedError());
     }
     let lastProgress = 0;
     const id = randomUUID();

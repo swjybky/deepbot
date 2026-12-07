@@ -25,7 +25,7 @@ import { HostIdentityStore, validateCoordinatorUrl } from "./identity.ts";
 import { signAuthChallenge } from "./crypto.ts";
 import { loginDevice } from "./device-session.ts";
 import { compactDirectory, expandDirectory, directoryBot, emptyDirectory, ownerId, peerAttention, peerId, peerMessage, receiveDirectory, runningCounts, doneCounts, isDoneWork } from "./peer-directory.ts";
-import { sanitizeDownloadName, type PreviewPacket, type PreviewRef } from "../preview.ts";
+import { PreviewReleasedError, sanitizeDownloadName, type PreviewPacket, type PreviewRef } from "../preview.ts";
 import type { PreviewReader } from "../runtime/preview-source.ts";
 import { FilePreviews } from "./file-previews.ts";
 import { PanelHub } from "./panel.ts";
@@ -639,12 +639,18 @@ export class MultiHostManager {
       if (cmd.type === "preview.release") {
         this.filePreviews.release(cmd.readId); this.bridge.emitRaw({ type: "ack", ...stamp() });
       } else if (cmd.type === "preview.resolve") {
+        if (this.filePreviews.consumePreReleased(cmd.requestId)) return;
         assertShareSource(cmd.ref);
-        const file = await this.filePreviews.resolve(cmd.requestId, cmd.ref,
-          (received, total) => this.bridge.emitRaw({ type: "preview.progress", ...stamp(), received, total }),
-          message => this.bridge.emitRaw({ type: "preview.invalidated", ...stamp(), message }),
-          cmd.delivery);
-        this.bridge.emitRaw({ type: "preview.ready", ...stamp(), file });
+        try {
+          const file = await this.filePreviews.resolve(cmd.requestId, cmd.ref,
+            (received, total) => this.bridge.emitRaw({ type: "preview.progress", ...stamp(), received, total }),
+            message => this.bridge.emitRaw({ type: "preview.invalidated", ...stamp(), message }),
+            cmd.delivery);
+          this.bridge.emitRaw({ type: "preview.ready", ...stamp(), file });
+        } catch (error) {
+          if (error instanceof PreviewReleasedError) return;
+          throw error;
+        }
       } else if (cmd.type === "file.inspect") {
         assertShareSource(cmd.ref);
         const info = await this.filePreviews.inspect(cmd.ref);
