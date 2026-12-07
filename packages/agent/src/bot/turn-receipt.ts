@@ -45,6 +45,7 @@ export function requestsSilence(text: string, quote: string) {
 export class TurnReceiptAccumulator {
   readonly summaries = new Set<string>();
   readonly errors = new Set<string>();
+  private readonly errorsByTool = new Map<string, Set<string>>();
   delivered = false;
   explicitReply = false;
   lastLookup = "";
@@ -54,11 +55,28 @@ export class TurnReceiptAccumulator {
     if (clearResults) {
       this.summaries.clear();
       this.errors.clear();
+      this.errorsByTool.clear();
     }
     this.delivered = false;
     this.explicitReply = false;
     this.lastLookup = "";
     this.quietRequest = "";
+  }
+
+  private clearToolErrors(name: string) {
+    const toolErrors = this.errorsByTool.get(name);
+    if (!toolErrors) return;
+    this.errorsByTool.delete(name);
+    for (const message of toolErrors) {
+      let stillReferenced = false;
+      for (const other of this.errorsByTool.values()) {
+        if (other.has(message)) {
+          stillReferenced = true;
+          break;
+        }
+      }
+      if (!stillReferenced) this.errors.delete(message);
+    }
   }
 
   recordToolResult(input: {
@@ -72,20 +90,32 @@ export class TurnReceiptAccumulator {
       const detail = Object.hasOwn(actions, input.name) && input.errorDetail
         ? input.errorDetail.split("\n", 1)[0]?.trim().slice(0, 240)
         : undefined;
-      this.errors.add(`${actions[input.name] ?? lookups[input.name] ?? "工具调用"}失败${detail ? `：${detail}` : "，未能确认结果。"}`);
+      const message = `${actions[input.name] ?? lookups[input.name] ?? "工具调用"}失败${detail ? `：${detail}` : "，未能确认结果。"}`;
+      this.errors.add(message);
+      let list = this.errorsByTool.get(input.name);
+      if (!list) {
+        list = new Set<string>();
+        this.errorsByTool.set(input.name, list);
+      }
+      list.add(message);
     } else if (input.name === "pass") {
       if (input.quietRequest) this.quietRequest = input.quietRequest;
-    } else if (input.receipt === true) {
-      this.delivered = true;
-      if (input.name === "say" || input.name === "react" || input.name === "ask") {
-        this.explicitReply = true;
-        this.summaries.clear();
-        this.errors.clear();
-      }
-    } else if (typeof input.receipt === "string") {
-      if (!this.explicitReply) this.summaries.add(input.receipt);
     } else {
-      this.lastLookup = lookups[input.name] ?? "本次操作";
+      // A same-turn retry that succeeds supersedes earlier failure receipts from the same tool.
+      this.clearToolErrors(input.name);
+      if (input.receipt === true) {
+        this.delivered = true;
+        if (input.name === "say" || input.name === "react" || input.name === "ask") {
+          this.explicitReply = true;
+          this.summaries.clear();
+          this.errors.clear();
+          this.errorsByTool.clear();
+        }
+      } else if (typeof input.receipt === "string") {
+        if (!this.explicitReply) this.summaries.add(input.receipt);
+      } else {
+        this.lastLookup = lookups[input.name] ?? "本次操作";
+      }
     }
   }
 

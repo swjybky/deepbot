@@ -76,7 +76,7 @@ function normalizeRemotePath(folder: string): string {
   return trimmed.replace(/\/+$/, "");
 }
 
-function remoteWithin(root: string, target: string): boolean {
+export function remoteWithin(root: string, target: string): boolean {
   const normRoot = normalizeRemotePath(root);
   const normTarget = normalizeRemotePath(target);
   if (WINDOWS_DRIVE_PATH.test(normRoot) || WINDOWS_DRIVE_PATH.test(normTarget)) {
@@ -197,6 +197,27 @@ export function readHerdrConfig(dataDir: string, context?: HerdrPathContext): He
   };
 }
 
+function portableBaseAgents(base: HerdrConfig): HerdrProfile[] {
+  const out: HerdrProfile[] = [];
+  const seen = new Set<string>();
+  const push = (profile: HerdrProfile) => {
+    const key = profile.id.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ ...profile, installed: false });
+  };
+  for (const agent of base.agents) {
+    if (!hasPathSeparator(agent.command)) {
+      push(agent);
+    } else {
+      const fallback = DEFAULT_HERDR_AGENTS.find(item => item.id.toLowerCase() === agent.id.toLowerCase());
+      if (fallback) push(fallback);
+    }
+  }
+  for (const agent of DEFAULT_HERDR_AGENTS) push(agent);
+  return out;
+}
+
 /** Build the effective HerdrConfig for a specific remote machine, never probing local PATH. */
 export function readHerdrMachineConfig(base: HerdrConfig, machine: string, context?: HerdrPathContext): HerdrConfig {
   const cfg = base.machines?.[machine];
@@ -207,10 +228,12 @@ export function readHerdrMachineConfig(base: HerdrConfig, machine: string, conte
     ? [...(configured ?? []), ...menu.filter(agent => !ids.has(agent.id))]
     : configured?.length
       ? configured
-      : DEFAULT_HERDR_AGENTS.map(agent => ({ ...agent, installed: false }));
+      : portableBaseAgents(base);
+  const defaultAgent = cfg?.defaultAgent
+    ?? (base.defaultAgent && agents.some(agent => agent.id.toLowerCase() === base.defaultAgent!.toLowerCase()) ? base.defaultAgent : undefined);
   return {
     agents,
-    ...(cfg?.defaultAgent ? { defaultAgent: cfg.defaultAgent } : {}),
+    ...(defaultAgent ? { defaultAgent } : {}),
     controlExisting: base.controlExisting,
     hc: base.hc,
     app: base.app,
@@ -365,6 +388,15 @@ export function findHerdrAgent(config: HerdrConfig, id: string) {
     ?? config.agents.find(agent => agent.name?.toLowerCase() === requested);
 }
 
+function findPortableFallback(fallbackProfiles: readonly HerdrProfile[] | undefined, id: string): HerdrProfile | undefined {
+  if (!fallbackProfiles?.length) return undefined;
+  const requested = id.toLowerCase();
+  const match = fallbackProfiles.find(agent => agent.id.toLowerCase() === requested)
+    ?? fallbackProfiles.find(agent => agent.name?.toLowerCase() === requested);
+  if (!match || hasPathSeparator(match.command)) return undefined;
+  return { ...match, installed: false };
+}
+
 /** Validate the selection without gating named dispatches on installation. */
 export function resolveHerdrSelection(
   config: HerdrConfig,
@@ -373,6 +405,7 @@ export function resolveHerdrSelection(
   tryNamed = false,
   context?: HerdrPathContext,
   remote = false,
+  fallbackProfiles?: readonly HerdrProfile[],
 ) {
   const id = agentId?.trim() || config.defaultAgent;
   const known = id
@@ -383,7 +416,8 @@ export function resolveHerdrSelection(
     if (!HERDR_AGENT_ID.test(id)) throw new Error(`Herdr 智能体 ID 无效：${id}`);
     if (!tryNamed) throw new Error(`没有名为 ${id} 的 Herdr 智能体，可用：${config.agents.map(agent => agent.id).join("、")}`);
   }
-  const profile: HerdrProfile = known ?? { id: id!, command: id!, modelFlag: "--model" };
+  const portableFallback = !known && id && remote ? findPortableFallback(fallbackProfiles, id) : undefined;
+  const profile: HerdrProfile = known ?? portableFallback ?? { id: id!, command: id!, modelFlag: "--model" };
   const name = profile.name ?? profile.id;
   const model = requestedModel?.trim() || profile.defaultModel;
   if (model !== undefined && !MODEL.test(model)) throw new Error(`模型名无效：${model}`);
@@ -398,8 +432,9 @@ export function resolveLaunch(
   tryNamed = false,
   context?: HerdrPathContext,
   remote = false,
+  fallbackProfiles?: readonly HerdrProfile[],
 ) {
-  const launch = resolveHerdrSelection(config, agentId, requestedModel, tryNamed, context, remote);
+  const launch = resolveHerdrSelection(config, agentId, requestedModel, tryNamed, context, remote, fallbackProfiles);
   const { profile, model } = launch;
   if (remote) {
     // Never resolve remote commands against the local PATH: let the remote host's login shell / PATH resolve them.

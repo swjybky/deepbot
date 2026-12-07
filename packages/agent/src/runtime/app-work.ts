@@ -41,7 +41,7 @@ import { advanceReport, type ReportFeed } from "../work/board-store.ts";
 import { isT3ReadyPlaceholderText } from "../connectors/port.ts";
 import { T3CodeConnector } from "../connectors/t3code.ts";
 import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
-import { parseHerdrMachine, resolveHerdrSelection, validateRemoteFolder } from "../connectors/herdr-agents.ts";
+import { parseHerdrMachine, remoteWithin, resolveHerdrSelection, validateRemoteFolder } from "../connectors/herdr-agents.ts";
 import { ctx, textOf } from "./conversation-values.ts";
 import { triggerRequester } from "../multihost/share-access.ts";
 import type { DeepBotApp } from "./app.ts";
@@ -81,7 +81,7 @@ const EXPLICIT_LOCAL_HERDR =
 
 export function mentionedAssignees(l: Ledger, texts: string[]): { named?: string; refused: string[] } {
   const verb = "(?:用|交给|派给|换成?|使用)\\s*";
-  const locVerb = "(?:用|交给|派给|换成?|使用|在|到|去)\\s*";
+  const locVerb = "(?:用|交给|派给|派到|发到|切到|换成?|使用|在|到|去)\\s*";
   const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const acp = l.data.connectors.filter((c) => c.transport === "acp" && c.dispatch);
   const remote = l.data.connectors.filter(c => c.remoteT3).toSorted((a, b) => b.name.length - a.name.length);
@@ -108,7 +108,7 @@ export function mentionedAssignees(l: Ledger, texts: string[]): { named?: string
       return [
         c.id,
         new RegExp(
-          `(?:${locVerb})?(?:${escape(c.id)}(?![\\w.-])|${display}(?![\\w.-])|${target}(?:\\s*(?:上|里|的|机器|主机|服务器)?\\s*(?:的)?\\s*Herde?r(?![a-z])|\\s+(?:上|里)?\\s*(?:用|跑|执行)?\\s*Herde?r(?![a-z]))|Herde?r\\s*(?:里的?|上的?|中的?|·|\\s|在|到|去|派给|派到|交给)\\s*${target}(?![\\w.-]))`,
+          `(?:${locVerb})?(?:${escape(c.id)}(?![\\w.-])|${display}(?![\\w.-])|${target}(?:\\s*(?:上|里|的|机器|主机|服务器)?\\s*(?:的)?\\s*Herde?r(?![a-z])|\\s+(?:上|里)?\\s*(?:用|跑|执行)?\\s*Herde?r(?![a-z]))|Herde?r\\s*(?:里的?|上的?|中的?|·|\\s|在|到|去|派给|派到|交给)\\s*${target}(?![\\w.-]))|${locVerb}(?:远端(?:机器|主机|服务器)?\\s*)?${target}(?![\\w.-])`,
           "i",
         ),
       ];
@@ -186,7 +186,7 @@ export function routeWork(
     }
   }
   // Use the stored order so newer rules take precedence over older matching rules.
-  const rule = l.data.rules.findLast(
+  const matchingRules = l.data.rules.filter(
     (r) => {
       if (
         r.botId !== bot.id ||
@@ -198,9 +198,8 @@ export function routeWork(
       if (r.match.directory) {
         if (!cwd) return false;
         const ruleIsRemote = Boolean(remoteHerdrMachine(app, l, r.assignee));
-        const normRuleDir = r.match.directory.replace(/\/+$/, "");
         const dirMatched = ruleIsRemote
-          ? cwd === normRuleDir || cwd.startsWith(`${normRuleDir}/`)
+          ? remoteWithin(r.match.directory, cwd)
           : cwd === resolve(r.match.directory) || cwd.startsWith(resolve(r.match.directory) + "/");
         if (!dirMatched) return false;
       }
@@ -221,16 +220,18 @@ export function routeWork(
       return true;
     },
   );
+  // A local Herdr rule (e.g. catch-all "*" -> "herdr") must not pull an explicit remote Herdr request back to local.
+  let rule = matchingRules.at(-1);
+  if (!named && requested && parseHerdrMachine(requested) && rule?.assignee === "herdr") {
+    rule = matchingRules.findLast(r => r.assignee === requested);
+  }
   const assignee = named ?? rule?.assignee ?? requested ?? "self";
   // T3 manages its own permissions, so nothing else stops work the user just said not to send there.
   if (refused.includes(assignee))
     throw new Error(`用户说了不要交给 ${assigneeName(l, assignee)}，请换一个派活对象或先问用户`);
   requireDispatcher(app, l, assignee);
   const reason = named ? "named" as const : rule ? "rule" as const : requested ? "requested" as const : "default" as const;
-  const ownerTexts = sourceMessages.at(-1)?.author.id === "me"
-    ? sourceMessages.filter(m => m.author.id === "me").map(m => m.text)
-    : [];
-  return { assignee, askFirst: !named && !!rule?.askFirst, reason, ...(rule ? { rule } : {}), texts, ownerTexts };
+  return { assignee, askFirst: !named && !!rule?.askFirst, reason, ...(rule ? { rule } : {}), texts };
 }
 
 export function herdrAgents(app: DeepBotApp, assignee = "herdr") {
@@ -241,24 +242,43 @@ export function herdrAgents(app: DeepBotApp, assignee = "herdr") {
 }
 
 export function herdrAgentNamed(app: DeepBotApp, texts: string[], expectedId?: string, assignee?: string): string | undefined {
-  const agents = assignee
-    ? herdrAgents(app, assignee)
-    : [...app.dispatchers.values()]
-        .filter((d): d is HerdrDispatch => d instanceof HerdrDispatch)
-        .flatMap(d => {
-          try { return d.agentStatuses(); }
-          catch { return []; }
-        });
+  const ownAgents = assignee ? herdrAgents(app, assignee) : [];
+  const allAgents = [...app.dispatchers.values()]
+    .filter((d): d is HerdrDispatch => d instanceof HerdrDispatch)
+    .flatMap(d => {
+      try { return d.agentStatuses(); }
+      catch { return []; }
+    });
+  const agents = assignee ? ownAgents : allAgents;
   const expected = expectedId?.toLowerCase();
-  const candidates = expectedId ? [agents.find(agent => agent.id.toLowerCase() === expected || agent.name.toLowerCase() === expected)
-    ?? { id: expectedId, name: expectedId }] : agents;
+  const matchedExpected = expectedId
+    ? agents.find(agent => agent.id.toLowerCase() === expected || agent.name.toLowerCase() === expected)
+      ?? allAgents.find(agent => agent.id.toLowerCase() === expected || agent.name.toLowerCase() === expected)
+      ?? { id: expectedId, name: expectedId }
+    : undefined;
+  const candidates = matchedExpected ? [matchedExpected] : agents;
   const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const negation = "(?<!(?:不要|不用|不必|无需|别|勿|不)[使让]?\\s*)";
-  const action = "(?:使用|用|交给|派给|换成?|让|开|启动|试试?|use\\b|launch\\b)";
+  const action = "(?:使用|改用|用|交给|派给|派到|换成?|切换(?:为|成|到)?|选(?:择|用)?|指定|让|开(?:启)?|起(?:一个)?|启动|运行|跑|调用|走|试试?|use\\b|launch\\b|run\\b|start\\b)";
   const herdr = "Herde?r(?![\\w.-])";
-  const prefix = `(?:${action}\\s*(?:${herdr}\\s*(?:里的?|中的?|的)?\\s*(?:${action}\\s*)?)?|${herdr}\\s+${action}\\s*)`;
+  const machineTokens = new Set<string>();
+  for (const dispatcher of app.dispatchers.values()) {
+    if (dispatcher instanceof HerdrDispatch && dispatcher.machine) {
+      machineTokens.add(dispatcher.machine);
+      const host = dispatcher.machineHost()?.trim();
+      if (host) machineTokens.add(host);
+      const alias = dispatcher.machineConfig()?.alias?.trim();
+      if (alias) machineTokens.add(alias);
+    }
+  }
+  const machineAlt = machineTokens.size ? `(?:${[...machineTokens].map(escape).join("|")})` : "";
+  const herdrQualifier = `${herdr}(?:\\s*[:·(（]\\s*[A-Za-z0-9._-]+\\s*[)）]?${machineAlt ? `|\\s+${machineAlt}` : ""})?\\s*(?:上|里|中)?\\s*(?:里的?|中的?|上的?|的)?\\s*`;
+  const targetQualifier = machineAlt
+    ? `(?:${herdrQualifier}|(?:远端(?:机器|主机|服务器)?\\s*)?${machineAlt}\\s*(?:上|里|机器|主机|服务器)?\\s*(?:里的?|中的?|上的?|的)\\s*)`
+    : herdrQualifier;
+  const prefix = `(?:${action}\\s*(?:${targetQualifier}(?:${action}\\s*)?)?|${herdrQualifier}${action}\\s*)`;
   const patterns = candidates.map((agent): [string, RegExp] => [agent.id, new RegExp(
-    `${negation}${prefix}[\\x60\\x2a“‘"']*(?:${[agent.name, agent.id].map(escape).join("|")})(?![\\w.-])`, "i")]);
+    `${negation}${prefix}[\\x60\\x2a“‘"']*(?:${[...new Set([agent.name, agent.id])].map(escape).join("|")})(?![\\w.-])`, "i")]);
   for (const text of texts.toReversed()) {
     const hit = patterns.find(([, pattern]) => pattern.test(text));
     if (hit) return hit[0];
@@ -308,7 +328,7 @@ function t3Model(app: DeepBotApp, assignee: string, selection: T3ModelSelection)
 
 export function resolveHerdrLaunch(
   app: DeepBotApp,
-  route: { assignee: string; rule?: RouteRule; texts: string[]; ownerTexts: string[] },
+  route: { assignee: string; rule?: RouteRule; texts: string[] },
   agent?: string,
   model?: string,
 ) {
@@ -317,7 +337,7 @@ export function resolveHerdrLaunch(
   const ruleModel = rule?.herdrModel && (rule.herdrAgent ? chosenAgent === rule.herdrAgent : !chosenAgent) ? rule.herdrModel : undefined;
   const chosenModel = model?.trim() || ruleModel;
   if (!chosenAgent && !chosenModel) return undefined;
-  return herdrLaunch(app, route.assignee, chosenAgent, chosenModel, route.ownerTexts, rule?.herdrAgent);
+  return herdrLaunch(app, route.assignee, chosenAgent, chosenModel, route.texts, rule?.herdrAgent);
 }
 
 export function herdrLaunch(
@@ -325,14 +345,31 @@ export function herdrLaunch(
   assignee: string,
   agent?: string,
   model?: string,
-  ownerTexts?: string[],
+  personTexts?: string[],
   ruleAgent?: string,
 ) {
   const connector = app.dispatchers.get(assignee);
   if (!(connector instanceof HerdrDispatch)) throw new Error("herdrAgent 和 herdrModel 只对 Herdr 生效，派活对象须为 Herdr 执行器");
-  const launch = resolveHerdrSelection(connector.config(), agent, model, true, connector.pathContext, Boolean(connector.machine));
-  if (agent && launch.unlisted && ownerTexts && launch.profile.id !== ruleAgent && !herdrAgentNamed(app, ownerTexts, launch.profile.id, assignee))
+  const localHerdr = connector.machine ? app.dispatchers.get("herdr") : undefined;
+  const fallbackProfiles = localHerdr instanceof HerdrDispatch ? localHerdr.config().agents : undefined;
+  const launch = resolveHerdrSelection(
+    connector.config(),
+    agent,
+    model,
+    true,
+    connector.pathContext,
+    Boolean(connector.machine),
+    fallbackProfiles,
+  );
+  if (
+    agent &&
+    launch.unlisted &&
+    personTexts &&
+    launch.profile.id.toLowerCase() !== ruleAgent?.toLowerCase() &&
+    !herdrAgentNamed(app, personTexts, launch.profile.id, assignee)
+  ) {
     throw new Error(`请使用 Herdr 公布的智能体，或由用户明确点名要尝试的 ${launch.profile.id}`);
+  }
   return { assignee, ...(agent?.trim() ? { agent: launch.profile.id } : {}), ...(model?.trim() && launch.model ? { model: launch.model } : {}) };
 }
 
@@ -432,9 +469,17 @@ export async function createWork(
     const isExplicitPath = rawFolder
       ? rawFolder.startsWith("/") || rawFolder === "~" || rawFolder.startsWith("~/") || /^[A-Za-z]:[/\\]/.test(rawFolder)
       : false;
+    const requestedRemote = input.assignee ? remoteHerdrMachine(app, l, input.assignee) : undefined;
+    const requestedDispatcher = requestedRemote ? app.dispatchers.get(input.assignee!) : undefined;
+    const requestedMachineCfg = requestedDispatcher instanceof HerdrDispatch ? requestedDispatcher.machineConfig() : undefined;
+    const parentSameRequestedRemote = requestedRemote && parent?.assignmentId
+      ? l.data.assignments.find(a => a.id === parent.assignmentId)?.assignee === input.assignee
+      : false;
     const probeCwd = rawFolder
       ? (isExplicitPath ? rawFolder : resolve(bot.workspace, rawFolder))
-      : (parent?.cwd ?? bot.workspace);
+      : requestedRemote
+        ? (parent && parentSameRequestedRemote ? parent.cwd : (requestedMachineCfg?.defaultFolder ?? ""))
+        : (parent?.cwd ?? bot.workspace);
     let route = routeWork(
       app,
       l,
@@ -780,12 +825,36 @@ export async function reassignWork(
   assignee: string,
   key: string,
   t3ProjectId?: string,
+  herdrOptions?: { herdrAgent?: string; herdrModel?: string },
 ) {
   if (l.data.assignments.some((a) => a.id === `assignment:${key}`)) return;
   const w = l.data.works.find((w) => w.id === workId);
   if (!w) throw new Error("事项不存在");
   requireDispatcher(app, l, assignee);
+  const explicitHerdrAgent = herdrOptions?.herdrAgent?.trim() || undefined;
+  const explicitHerdrModel = herdrOptions?.herdrModel?.trim() || undefined;
+  const targetIsHerdr = isHerdrAssignee(app, l, assignee);
+  if ((explicitHerdrAgent || explicitHerdrModel) && !targetIsHerdr) {
+    throw new Error("herdrAgent 和 herdrModel 只对 Herdr 生效，派活对象须为 Herdr 执行器");
+  }
   if (t3ProjectId !== undefined) w.t3Project = t3Project(app, assignee, t3ProjectId);
+  const previousAssignment = w.assignmentId ? l.data.assignments.find(a => a.id === w.assignmentId) : undefined;
+  let nextHerdrLaunch: Work["herdrLaunch"] | null | undefined;
+  if (targetIsHerdr) {
+    const previousAgent = w.herdrLaunch?.agent ?? previousAssignment?.brief.herdrAgent;
+    const previousModel = w.herdrLaunch?.model ?? previousAssignment?.brief.herdrModel;
+    const nextAgent = explicitHerdrAgent ?? previousAgent;
+    const sameAgent = !explicitHerdrAgent || !previousAgent || explicitHerdrAgent.toLowerCase() === previousAgent.toLowerCase();
+    const nextModel = explicitHerdrModel ?? (sameAgent ? previousModel : undefined);
+    if (nextAgent || nextModel) {
+      const personTexts = explicitHerdrAgent && explicitHerdrAgent.toLowerCase() !== previousAgent?.toLowerCase()
+        ? l.data.messages.filter(m => m.threadId === w.threadId && m.author.kind === "person").slice(-6).map(m => m.text)
+        : undefined;
+      nextHerdrLaunch = herdrLaunch(app, assignee, nextAgent, nextModel, personTexts, previousAgent);
+    } else if (w.herdrLaunch) {
+      nextHerdrLaunch = null;
+    }
+  }
   for (const a of l.data.assignments.filter(
     (a) => a.workId === w.id && a.state !== "ended",
   )) {
@@ -808,16 +877,25 @@ export async function reassignWork(
     a.value = "事项已改派";
     delete a.replyPending;
   }
-  const previousAssignment = w.assignmentId ? l.data.assignments.find(a => a.id === w.assignmentId) : undefined;
+  if (nextHerdrLaunch === null) {
+    delete w.herdrLaunch;
+  } else if (nextHerdrLaunch) {
+    w.herdrLaunch = nextHerdrLaunch;
+  }
   const fromRemote = previousAssignment ? remoteHerdrMachine(app, l, previousAssignment.assignee) : undefined;
   const toRemote = remoteHerdrMachine(app, l, assignee);
+  const previousCwd = w.cwd;
   if (toRemote && fromRemote !== toRemote) {
     const dispatcher = app.dispatchers.get(assignee);
     const machineCfg = dispatcher instanceof HerdrDispatch ? dispatcher.machineConfig() : undefined;
     w.cwd = machineCfg?.defaultFolder ?? "";
+    if (w.scope === previousCwd) w.scope = w.cwd || `远端机器 ${toRemote} 默认目录`;
   } else if (!toRemote && fromRemote) {
     const bot = l.data.bots.find(b => b.id === w.ownerBotId);
-    if (bot) w.cwd = bot.workspace;
+    if (bot) {
+      w.cwd = bot.workspace;
+      if (w.scope === previousCwd || w.scope === `远端机器 ${fromRemote} 默认目录`) w.scope = w.cwd;
+    }
   }
   await assignWork(app, l, tx, w, assignee, key, { kind: "handoff" });
   w.progress = `已改派给 ${assigneeName(l, assignee)}，保留交接记录和产物`;

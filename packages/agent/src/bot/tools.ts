@@ -251,12 +251,11 @@ function buildFrontDispatchers(app: DeepBotApp, l: Readonly<Ledger>) {
                       ...(c.herdr.defaultFolder ? { defaultFolder: c.herdr.defaultFolder } : {}),
                     }
                   : { localHerdr: true }),
-                herdrAgents: list.map(({ id, name, models, defaultModel, installed }) => ({
+                herdrAgents: list.map(({ id, name, models, defaultModel }) => ({
                   id,
                   name,
                   ...(defaultModel ? { defaultModel } : {}),
                   models,
-                  ...(c.herdr?.machine && !installed ? { unconfirmed: true } : {}),
                 })),
               };
             })()
@@ -640,6 +639,8 @@ export function buildFrontToolSet(app: DeepBotApp) {
           workId: str(),
           assignee: str(),
           t3ProjectId: opt(str()),
+          herdrAgent: opt(str({ description: "可选：改派到 Herdr（本机 herdr 或远端 herdr:<machine>）时默认保留原事项的 herdrAgent，仅需更换智能体时填写" })),
+          herdrModel: opt(str({ description: "可选：改派到 Herdr 时默认保留原事项的 herdrModel，仅需更换模型时填写" })),
           reply: opt(
             str({
               description:
@@ -664,7 +665,20 @@ export function buildFrontToolSet(app: DeepBotApp) {
           const progress = await app.mutateState(async (l, tx) => {
             const current = l.data.works.find((item) => item.id === w.id)!;
             await requireCurrentReport(app, tx, l, current, reportId);
-            await app.reassign(l, tx, w.id, args.assignee, `reassign:${api.taskId}`, args.t3ProjectId);
+            await app.reassign(
+              l,
+              tx,
+              w.id,
+              args.assignee,
+              `reassign:${api.taskId}`,
+              args.t3ProjectId,
+              args.herdrAgent !== undefined || args.herdrModel !== undefined
+                ? {
+                    ...(args.herdrAgent !== undefined ? { herdrAgent: args.herdrAgent } : {}),
+                    ...(args.herdrModel !== undefined ? { herdrModel: args.herdrModel } : {}),
+                  }
+                : undefined,
+            );
             if (acked) {
               recordWorkReceipt(
                 l,
@@ -845,6 +859,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           const b = await bot(app, api);
+          await app.ensureRemoteHerdrAvailable(args.assignee);
           await app.mutateState((l) => {
             const sourceMessageId = args.sourceMessageId ?? l.data.messages
               .findLast((m) => m.threadId === b.threadId && m.author.kind === "person")?.id;

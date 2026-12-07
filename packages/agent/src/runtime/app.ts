@@ -1328,8 +1328,8 @@ export class DeepBotApp {
   t3Projects(assignee: string) {
     return t3Projects(this, assignee);
   }
-  /** @internal */ herdrLaunch(assignee: string, agent?: string, model?: string, ownerTexts?: string[], ruleAgent?: string) {
-    return herdrLaunch(this, assignee, agent, model, ownerTexts, ruleAgent);
+  /** @internal */ herdrLaunch(assignee: string, agent?: string, model?: string, personTexts?: string[], ruleAgent?: string) {
+    return herdrLaunch(this, assignee, agent, model, personTexts, ruleAgent);
   }
   createWork(botId: string, input: Parameters<typeof createWork>[2], key: string) {
     return createWork(this, botId, input, key);
@@ -1356,8 +1356,16 @@ export class DeepBotApp {
   cancelWork(l: Ledger, tx: Tx, workId: string) {
     return cancelWork(this, l, tx, workId);
   }
-  reassign(l: Ledger, tx: Tx, workId: string, assignee: string, key: string, t3ProjectId?: string) {
-    return reassignWork(this, l, tx, workId, assignee, key, t3ProjectId);
+  reassign(
+    l: Ledger,
+    tx: Tx,
+    workId: string,
+    assignee: string,
+    key: string,
+    t3ProjectId?: string,
+    herdrOptions?: { herdrAgent?: string; herdrModel?: string },
+  ) {
+    return reassignWork(this, l, tx, workId, assignee, key, t3ProjectId, herdrOptions);
   }
   recoverAssignment(assignmentId: string) {
     return recoverAssignment(this, assignmentId);

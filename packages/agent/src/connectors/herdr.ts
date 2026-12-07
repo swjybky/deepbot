@@ -513,6 +513,7 @@ export class HerdrConnector implements Connector {
       Boolean(machine),
       this.pathContext,
       Boolean(machine),
+      machine ? config.agents : undefined,
     );
     const tabName = typeof args.name === "string" && args.name.trim()
       ? args.name.trim().slice(0, 64)

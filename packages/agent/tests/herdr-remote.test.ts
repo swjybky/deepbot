@@ -1491,6 +1491,31 @@ test("work_reassign between local and remote Herdr preserves herdrAgent and herd
     assert.deepEqual(workL.herdrLaunch, { assignee: "herdr", agent: "antigravity", model: "gemini-pro" });
     assert.equal(assignL.brief.herdrAgent, "antigravity");
     assert.equal(assignL.brief.herdrModel, "gemini-pro");
+
+    // 4) Explicitly switching herdrAgent during reassign drops the previous agent's model unless overridden,
+    //    and rejects unrequested unlisted agents or non-Herdr targets with herdrAgent.
+    await app.mutateState(async (l, tx) => {
+      await app.reassign(l, tx, work.id, `herdr:${remoteA}`, "r-switch-agent", undefined, { herdrAgent: "claude" });
+    });
+    const afterSwitch = await app.ledgerSnapshot();
+    const workSwitched = afterSwitch.data.works.find(w => w.id === work.id)!;
+    const assignSwitched = afterSwitch.data.assignments.find(a => a.id === workSwitched.assignmentId)!;
+    assert.deepEqual(workSwitched.herdrLaunch, { assignee: `herdr:${remoteA}`, agent: "claude" });
+    assert.equal(assignSwitched.brief.herdrAgent, "claude");
+    assert.equal(assignSwitched.brief.herdrModel, undefined);
+
+    await assert.rejects(
+      app.mutateState(async (l, tx) => {
+        await app.reassign(l, tx, work.id, `herdr:${remoteA}`, "r-bad-unlisted", undefined, { herdrAgent: "never-mentioned-cli" });
+      }),
+      /用户明确点名/,
+    );
+    await assert.rejects(
+      app.mutateState(async (l, tx) => {
+        await app.reassign(l, tx, work.id, "self", "r-bad-self", undefined, { herdrAgent: "claude" });
+      }),
+      /只对 Herdr 生效/,
+    );
   } finally {
     await app.close();
     await rm(dir, { recursive: true, force: true });

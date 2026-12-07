@@ -215,6 +215,9 @@ export class HerdrDispatch implements DispatchPort {
     try { return this.connector.config().machines?.[this.machine]; }
     catch { return undefined; }
   }
+  machineHost(): string | undefined {
+    return this.machine ? this.connector.getCachedMachine(this.machine)?.host : undefined;
+  }
   agentStatuses() {
     return herdrAgentStatuses(this.config(), this.connector.pathContext, Boolean(this.machine));
   }
@@ -260,7 +263,8 @@ export class HerdrDispatch implements DispatchPort {
       if (existing?.ref) return existing.ref;
       const config = this.config();
       const remote = Boolean(this.machine);
-      const launch = resolveLaunch(config, input.brief.herdrAgent, input.brief.herdrModel, true, this.connector.pathContext, remote);
+      const fallbackProfiles = remote ? this.connector.config().agents : undefined;
+      const launch = resolveLaunch(config, input.brief.herdrAgent, input.brief.herdrModel, true, this.connector.pathContext, remote, fallbackProfiles);
       let record: HerdrRecord = existing ?? {
         assignmentId: input.assignmentId, brief: input.brief, reports: [], agent: launch.profile.id,
         ...(launch.model ? { model: launch.model } : {}), round: 0, deliveredTurn: 0, sawWorking: false, inputs: [], cancelled: false, ended: false,
