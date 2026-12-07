@@ -84,7 +84,7 @@ export function MessageBubble(props: {
     </View></If>
     <View class={`${mine() ? "max-w-full flex-row-reverse" : "max-w-[85%] flex-row"} items-center gap-2`} onMouseEnter={() => hovered.set(true)} onMouseLeave={() => hovered.set(false)}>
       <View class={`min-w-0 max-w-[640px] shrink gap-2 rounded-[18px] px-[15px] py-2.5 ${mine() ? "" : participant() ? "border border-edge bg-card" : "bg-muted"}`} style={mine() ? { backgroundColor: botFill(accentColor()) } : undefined} testID={`message-content-${props.message.id}`} ref={(node) => props.contentRef?.(node)} onLayout={props.onGeometryChange}>
-        <If when={hasWorkTitle()}><Text class="min-w-0 max-w-[320px] line-clamp-1 text-caption font-semibold text-muted-foreground" testID={`message-work-title-${props.message.id}`}>{`事项 · ${workTitle()}`}</Text></If>
+        <If when={hasWorkTitle()}><Text class="min-w-0 max-w-[440px] line-clamp-1 text-body font-semibold" style={{ color: botFill(accentColor()) }} testID={`message-work-title-${props.message.id}`}>{`事项 · ${workTitle()}`}</Text></If>
         <If when={images().length}><View class="w-[360px] max-w-full min-w-0 gap-2">
           <Each of={images()} key="index">
             {(image, index) => <MessageImage messageId={props.message.id} image={image()}
