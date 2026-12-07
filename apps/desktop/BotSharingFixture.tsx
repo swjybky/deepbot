@@ -27,7 +27,16 @@ const sharedCard: Attention = {
   kind: "approval", state: "open", question: "确认我发起的事项", options: ["批准", "拒绝"],
   createdAt: 2, viewerMayAnswer: true, requestedBy: "acct:guest", requestedByName: "周屿",
 };
-const foreignCard: Attention = { ...sharedCard, id: peerPrefix + "foreign", requestedBy: "acct:other", question: "其他人的私有问题" };
+const ownerRuleCard: Attention = {
+  id: peerPrefix + "owner-rule", threadId: guest.threadId, botId: guest.id,
+  kind: "rule", state: "open", question: "确认新规矩：代码任务交给后端", options: ["确认", "取消"],
+  createdAt: 2.5, viewerMayAnswer: true, requestedBy: "me", requestedByName: "林夏",
+};
+const foreignCard: Attention = {
+  id: peerPrefix + "foreign", threadId: guest.threadId, botId: guest.id,
+  kind: "approval", state: "open", question: "其他人的私有问题", options: ["批准", "拒绝"],
+  createdAt: 2, requestedBy: "acct:other", requestedByName: "其他人",
+};
 const waiting: NonNullable<Snapshot["attentionPlaceholders"]>[number] = { id: peerPrefix + "waiting", kind: "approval", state: "open", requestedByName: "林夏" };
 const guestMessages: Snapshot["messages"] = [
   personMessage("other-person", { kind: "person", id: "me", name: "林夏" }, guest, "分享前的消息"),
@@ -51,7 +60,7 @@ const panels: Partial<Record<PanelTopic, Omit<PanelResult, "version">>> = {
 const fixtureSnapshot: Snapshot = {
   ...emptySnapshot(), localHost, bots: [owner, remote, ...(host.params.importOnly ? [] : [guest])],
   messages: [...localMessages, ...(host.params.importOnly ? [] : guestMessages)],
-  attentions: host.params.importOnly ? [] : [sharedCard, foreignCard],
+  attentions: host.params.importOnly ? [] : [sharedCard, ownerRuleCard, foreignCard],
   attentionPlaceholders: [waiting, { ...waiting, id: peerPrefix + "confirmed", state: "resolved", resolution: "confirmed" },
     { ...waiting, id: peerPrefix + "rejected", state: "resolved", resolution: "rejected" }],
   hosts: [{ ...localHost, self: true, online: true, transport: "local", botCount: 1, lastSeenAt: 0, ...(host.params.oldHost ? {} : { shareVersion: 1 }) }],

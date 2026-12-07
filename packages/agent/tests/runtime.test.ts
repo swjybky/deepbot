@@ -4802,6 +4802,22 @@ test("bot.approval-policy.set and bot.upsert persist policy, validate boundaries
    ),
    (err: unknown) => err instanceof Error && "code" in err && (err as { code?: string }).code === "SHARE_OWNER_ONLY",
   );
+  await assert.rejects(
+   f.app.executeLocalCommand(
+    { type: "bot.delete", requestId: "guest-del-1", botId: "xiaocai" },
+    false,
+    guest,
+   ),
+   (err: unknown) => err instanceof Error && "code" in err && (err as { code?: string }).code === "SHARE_OWNER_ONLY",
+  );
+  await assert.rejects(
+   f.app.executeLocalCommand(
+    { type: "bot.upsert", requestId: "guest-upsert-1", bot: { id: "xiaocai", name: "被篡改" } },
+    false,
+    guest,
+   ),
+   (err: unknown) => err instanceof Error && "code" in err && (err as { code?: string }).code === "SHARE_OWNER_ONLY",
+  );
 
   // bot.upsert without approvalPolicy preserves existing policy
   const currentBot = (await f.app.ledger()).data.bots.find(b => b.id === "xiaocai")!;
@@ -4837,24 +4853,73 @@ test("bot.approval-policy.set and bot.upsert persist policy, validate boundaries
  }
 });
 
-test("runtime guest redlines G1 & G2: executor approvals stay owner-only and guest-originated or guest-touched works block auto-approval", async () => {
+test("shared collaborator business actions, executor approvals, and approvalPolicy work normally while external/other-bot/revoked stay protected", async () => {
  const connector = Object.assign(new FixtureConnector("herdr", "Herdr"), {
   respondRequest: async (_ref: SessionRef, _reportId: string, input: { inputId: string; value: string }) => ({ value: input.value }),
  });
  let targetOwnerWorkId = "";
+ let targetFolderPath = "";
+ const toolErrors: string[] = [];
+ let listedRoutinesText = "";
  const f = await fixture({
   connectors: [connector],
   script: (messages) => {
    const last = messages.filter(m => m.role !== "system").at(-1);
    const prompt = content(messages.filter(m => m.role === "user").at(-1));
-   if (last?.role === "toolResult") return call("pass");
+   if (last?.role === "toolResult") {
+    if (last.isError) toolErrors.push(content(last));
+    if (last.toolName === "routine_list") listedRoutinesText = content(last);
+    return call("pass");
+   }
+   const msgId = prompt.match(/"messageId":"([^"]+)"/)?.[1];
+   if (prompt.includes("协作者保存记忆")) {
+    return call("memory_set", { id: "guest-mem-1", text: "协作者记住的规范", sourceMessageIds: msgId ? [msgId] : [] });
+   }
+   if (prompt.includes("协作者删除记忆")) {
+    return call("memory_forget", { id: "guest-mem-1" });
+   }
+   if (prompt.includes("协作者关联文件夹")) {
+    return call("folder_remember", { path: targetFolderPath });
+   }
+   if (prompt.includes("协作者解除文件夹")) {
+    return call("folder_forget", { path: targetFolderPath });
+   }
+   if (prompt.includes("协作者提出规矩")) {
+    return call("route_propose", { name: "协作者规矩", keywords: ["构建"], assignee: "herdr", askFirst: false });
+   }
+   if (prompt.includes("协作者新增例行")) {
+    return call("routine_set", {
+     id: "guest-routine-1",
+     name: "协作者每日巡检",
+     prompt: "检查构建状态",
+     enabled: false,
+     nextRunAt: String(Date.now() + 3600_000),
+    });
+   }
+   if (prompt.includes("协作者查看例行")) {
+    return call("routine_list", {});
+   }
+   if (prompt.includes("协作者删除例行")) {
+    return call("routine_delete", { routineId: "guest-routine-1" });
+   }
    if (targetOwnerWorkId && prompt.includes("访客追问触发")) {
     return call("work_send", { workId: targetOwnerWorkId, text: "访客追问：顺便检查一下" });
+   }
+   if (targetOwnerWorkId && prompt.includes("协作者改派事项")) {
+    return call("work_reassign", { workId: targetOwnerWorkId, assignee: "self" });
+   }
+   if (targetOwnerWorkId && prompt.includes("协作者取消事项")) {
+    return call("work_cancel", { workId: targetOwnerWorkId });
    }
    return call("pass");
   },
  });
  try {
+  targetFolderPath = join(f.dataDir, "shared-collab-folder");
+  await mkdir(targetFolderPath, { recursive: true });
+  const canonicalFolder = await realpath(targetFolderPath);
+
+  let shareActive = true;
   const guest = guestPrincipal({
    grantId: "grant-g1",
    ownerAccountId: "owner-1",
@@ -4865,7 +4930,14 @@ test("runtime guest redlines G1 & G2: executor approvals stay owner-only and gue
    botName: "小菜",
    scope: "chat",
    createdAt: Date.now(),
-  }, () => true);
+  }, () => shareActive);
+
+  // Create a second bot to verify cross-bot isolation
+  await f.app.executeLocalCommand({
+   type: "bot.upsert",
+   requestId: "create-private-bot",
+   bot: { id: "private-bot", name: "私有 Bot" },
+  });
 
   // Enable custom auto-approval on xiaocai
   await f.app.executeLocalCommand({
@@ -4879,7 +4951,68 @@ test("runtime guest redlines G1 & G2: executor approvals stay owner-only and gue
    },
   });
 
-  // 1. Guest-originated work: create work attributed to guest
+  const sendAsGuest = (requestId: string, text: string) =>
+   f.app.executeLocalCommand(
+    { type: "message.send", requestId, botId: "xiaocai", threadId: "dm:xiaocai", text },
+    false,
+    guest,
+   );
+
+  // 1. Collaborator foreground business tools: memory_set, memory_forget, folder_remember, folder_forget, route_propose, routine_set/list/delete
+  await sendAsGuest("req-mem-set", "协作者保存记忆");
+  await eventually(async () => (await f.app.ledger()).data.memories.some(m => m.id === "guest-mem-1"), "guest memory_set saved");
+
+  await sendAsGuest("req-mem-del", "协作者删除记忆");
+  await eventually(async () => !(await f.app.ledger()).data.memories.some(m => m.id === "guest-mem-1"), "guest memory_forget deleted");
+
+  await sendAsGuest("req-folder-add", "协作者关联文件夹");
+  await eventually(
+   async () => (await f.app.ledger()).data.bots.find(b => b.id === "xiaocai")?.folders.includes(canonicalFolder),
+   "guest folder_remember added",
+  );
+
+  await sendAsGuest("req-folder-del", "协作者解除文件夹");
+  await eventually(
+   async () => !(await f.app.ledger()).data.bots.find(b => b.id === "xiaocai")?.folders.includes(canonicalFolder),
+   "guest folder_forget removed",
+  );
+
+  await sendAsGuest("req-route-propose", "协作者提出规矩");
+  await eventually(
+   async () => (await f.app.ledger()).data.attentions.some(a => a.kind === "rule" && a.state === "open"),
+   "guest route_propose opened rule card",
+  );
+  const ruleCard = (await f.app.ledger()).data.attentions.find(a => a.kind === "rule" && a.state === "open")!;
+  await f.app.executeLocalCommand(
+   { type: "attention.reply", requestId: "guest-confirm-rule", attentionId: ruleCard.id, value: "确认" },
+   false,
+   guest,
+  );
+  assert.ok((await f.app.ledger()).data.rules.some(r => r.name === "协作者规矩" && r.confirmed && r.enabled));
+
+  await sendAsGuest("req-routine-set", "协作者新增例行");
+  await eventually(
+   async () => (await f.app.ledger()).data.routines.some(r => r.id === "guest-routine-1"),
+   "guest routine_set created",
+  );
+
+  await sendAsGuest("req-routine-list", "协作者查看例行");
+  await eventually(() => listedRoutinesText.includes("guest-routine-1"), "guest routine_list returned routine");
+
+  await sendAsGuest("req-routine-del", "协作者删除例行");
+  await eventually(
+   async () => (await f.app.ledger()).data.attentions.some(a => a.routineDeletion?.id === "guest-routine-1" && a.state === "open"),
+   "guest routine_delete opened confirmation card",
+  );
+  const routineDelCard = (await f.app.ledger()).data.attentions.find(a => a.routineDeletion?.id === "guest-routine-1" && a.state === "open")!;
+  await f.app.executeLocalCommand(
+   { type: "attention.reply", requestId: "guest-confirm-routine-del", attentionId: routineDelCard.id, value: "删除" },
+   false,
+   guest,
+  );
+  assert.equal((await f.app.ledger()).data.routines.some(r => r.id === "guest-routine-1"), false);
+
+  // 2. Guest-originated work: executor approval card attributed, projected, and answerable by guest
   const guestWork = await openWork(f.app, "guest-work", "herdr");
   await eventually(() => connector.records.has(guestWork.assignmentId!), "guest work assignment started");
   await f.app.mutateState(l => {
@@ -4888,7 +5021,6 @@ test("runtime guest redlines G1 & G2: executor approvals stay owner-only and gue
    w.requestedByName = "Guest";
   });
 
-  // Executor raises a Herdr permission approval card
   await f.app.acceptReport({
    id: "herdr-perm-1",
    assignmentId: guestWork.assignmentId!,
@@ -4899,8 +5031,7 @@ test("runtime guest redlines G1 & G2: executor approvals stay owner-only and gue
     kind: "approval",
     options: ["批准", "拒绝"],
     executor: { kind: "herdr", assignee: "herdr", label: "Herdr · Claude Code", terminal: "t1", agent: "claude" },
-    risk: { level: "low", category: "read_inspect", parseConfidence: "high", reasons: ["只读检查"], hardBlocked: true },
-    screenExcerpt: "SUPER_PRIVATE_SCREEN_EXCERPT",
+    risk: { level: "low", category: "read_inspect", parseConfidence: "high", reasons: ["只读检查"], hardBlocked: false },
     singleShotOnly: true,
    },
    createdAt: Date.now(),
@@ -4909,27 +5040,38 @@ test("runtime guest redlines G1 & G2: executor approvals stay owner-only and gue
   const ledgerAfterPerm = await f.app.ledger();
   const permCard = ledgerAfterPerm.data.attentions.find(a => a.id === "report-attention:herdr-perm-1");
   assert.ok(permCard);
-  // G1: openAttention must NOT attribute executor approval cards to guest
-  assert.equal(permCard.requestedBy, undefined);
+  assert.equal(permCard.requestedBy, "acct:guest-1");
 
-  // G1: projectShareHistory returns masked placeholder with zero leaked command/screenExcerpt
   const projected = projectShareHistory(guest, ledgerAfterPerm.data.messages, ledgerAfterPerm.data.attentions);
-  assert.equal(projected.attentions.some(a => a.id === permCard.id), false);
-  assert.equal(projected.attentionPlaceholders.some(p => p.id === permCard.id), true);
-  assert.equal(JSON.stringify(projected).includes("SUPER_PRIVATE_SCREEN_EXCERPT"), false);
-  assert.equal(JSON.stringify(projected).includes("git status"), false);
+  const projectedPerm = projected.attentions.find(a => a.id === permCard.id);
+  assert.ok(projectedPerm && projectedPerm.viewerMayAnswer === true);
 
-  // G1: Guest forging attention.reply is rejected with 403 SHARE_OWNER_ONLY
-  await assert.rejects(
-   f.app.executeLocalCommand(
-    { type: "attention.reply", requestId: "guest-forge-1", attentionId: permCard.id, value: "批准" },
-    false,
-    guest,
-   ),
-   (err: unknown) => err instanceof Error && "code" in err && (err as { code?: string }).code === "SHARE_OWNER_ONLY",
+  // Guest can reply to executor remoteRequest approval card without SHARE_OWNER_ONLY (full relay delivery is verified in bot-sharing-e2e)
+  await f.app.executeLocalCommand(
+   { type: "attention.reply", requestId: "guest-approve-perm-1", attentionId: permCard.id, value: "批准" },
+   false,
+   guest,
   );
+  // Guest can also approve a local executor approval card and immediately record approval + answeredVia
+  await f.app.acceptReport({
+   id: "local-perm-1",
+   assignmentId: guestWork.assignmentId!,
+   kind: "permission",
+   text: "本地执行器请求运行测试",
+   action: { kind: "command", description: "运行测试", content: "pnpm test" },
+   createdAt: Date.now(),
+  });
+  await f.app.executeLocalCommand(
+   { type: "attention.reply", requestId: "guest-approve-local-perm", attentionId: "report-attention:local-perm-1", value: "批准" },
+   false,
+   guest,
+  );
+  const resolvedLocalPerm = (await f.app.ledger()).data.attentions.find(a => a.id === "report-attention:local-perm-1");
+  assert.equal(resolvedLocalPerm?.state, "resolved");
+  assert.equal(resolvedLocalPerm?.value, "批准");
+  assert.deepEqual(resolvedLocalPerm?.answeredVia, { kind: "person", id: "acct:guest-1" });
 
-  // G2: activeApprovalContext reflects requestedBy="acct:guest-1" -> evaluateApprovalPolicy blocks auto-approve
+  // approvalPolicy evaluates guest-originated work normally according to Bot policy (while keeping hard blocks)
   const guestCtx = await f.app.activeApprovalContext(guestWork.assignmentId!);
   assert.ok(guestCtx);
   assert.equal(guestCtx.requestedBy, "acct:guest-1");
@@ -4942,46 +5084,28 @@ test("runtime guest redlines G1 & G2: executor approvals stay owner-only and gue
    },
    guestCtx,
   );
-  assert.equal(guestDecision.outcome, "require_human");
-  if (guestDecision.outcome === "require_human") assert.equal(guestDecision.reasonCode, "guest_originated");
-  assert.equal(guestDecision.risk.hardBlocked, true);
-
-  // 2. Owner-originated work touched by guest via work_send -> guestTouched=true blocks auto-approval
-  const ownerWork = await openWork(f.app, "owner-work", "herdr");
-  await eventually(() => connector.records.has(ownerWork.assignmentId!), "owner work assignment started");
-  const beforeTouchCtx = await f.app.activeApprovalContext(ownerWork.assignmentId!);
-  assert.ok(beforeTouchCtx);
-  const beforeTouchDecision = await evaluateApprovalPolicy(
+  assert.equal(guestDecision.outcome, "auto_approve");
+  const guestDangerous = await evaluateApprovalPolicy(
    {
     executor: { kind: "herdr", assignee: "herdr", label: "Herdr · Claude Code" },
     requestKind: "command",
     parseConfidence: "high",
-    command: "git status",
+    command: "rm -rf /tmp/danger",
    },
-   beforeTouchCtx,
+   guestCtx,
   );
-  assert.equal(beforeTouchDecision.outcome, "auto_approve");
+  assert.equal(guestDangerous.outcome, "require_human");
+  assert.equal(guestDangerous.risk.hardBlocked, true);
 
-  // Send a genuine guest message.send that causes foreground Bot to invoke work_send on the owner's work
+  // 3. Owner-originated work touched by guest via work_send, then reassigned & cancelled by guest
+  const ownerWork = await openWork(f.app, "owner-work", "herdr");
+  await eventually(() => connector.records.has(ownerWork.assignmentId!), "owner work assignment started");
   targetOwnerWorkId = ownerWork.id;
-  await f.app.executeLocalCommand(
-   {
-    type: "message.send",
-    requestId: "req-guest-followup",
-    botId: "xiaocai",
-    threadId: "dm:xiaocai",
-    text: "访客追问触发：请顺便检查一下",
-   },
-   false,
-   guest,
-  );
+  await sendAsGuest("req-guest-followup", "访客追问触发：请顺便检查一下");
   await eventually(
    async () => (await f.app.ledger()).data.works.find(w => w.id === ownerWork.id)?.guestTouched === true,
    "guest message work_send marks owner work guestTouched",
   );
-
-  const touchedWork = (await f.app.ledger()).data.works.find(w => w.id === ownerWork.id)!;
-  assert.equal(touchedWork.guestTouched, true);
   const afterTouchCtx = await f.app.activeApprovalContext(ownerWork.assignmentId!);
   assert.ok(afterTouchCtx);
   assert.equal(afterTouchCtx.guestTouched, true);
@@ -4994,11 +5118,9 @@ test("runtime guest redlines G1 & G2: executor approvals stay owner-only and gue
    },
    afterTouchCtx,
   );
-  assert.equal(afterTouchDecision.outcome, "require_human");
-  if (afterTouchDecision.outcome === "require_human") assert.equal(afterTouchDecision.reasonCode, "guest_originated");
-  assert.equal(afterTouchDecision.risk.hardBlocked, true);
+  assert.equal(afterTouchDecision.outcome, "auto_approve");
 
-  // 3. Executor label error formatting: Herdr external card uses executor.label, legacy T3 card keeps "T3 Code"
+  // 4. External cards, other-bot cards, and revoked shares remain strictly rejected
   await f.app.acceptReport({
    id: "herdr-ext-1",
    assignmentId: ownerWork.assignmentId!,
@@ -5011,6 +5133,14 @@ test("runtime guest redlines G1 & G2: executor approvals stay owner-only and gue
    },
    createdAt: Date.now(),
   });
+  await assert.rejects(
+   f.app.executeLocalCommand(
+    { type: "attention.reply", requestId: "guest-ext-reject", attentionId: "report-attention:herdr-ext-1", value: "批准" },
+    false,
+    guest,
+   ),
+   (err: unknown) => err instanceof Error && "code" in err && (err as { code?: string }).code === "SHARE_OWNER_ONLY",
+  );
   await assert.rejects(
    f.app.executeLocalCommand({ type: "attention.reply", requestId: "reply-ext-herdr", attentionId: "report-attention:herdr-ext-1", value: "批准" }),
    /请打开 Herdr · Claude Code 处理此请求/,
@@ -5027,6 +5157,64 @@ test("runtime guest redlines G1 & G2: executor approvals stay owner-only and gue
   await assert.rejects(
    f.app.executeLocalCommand({ type: "attention.reply", requestId: "reply-ext-t3", attentionId: "report-attention:legacy-t3-ext-1", value: "批准" }),
    /请打开 T3 Code 处理此请求/,
+  );
+
+  await f.app.mutateState(l => {
+   f.app.openAttention(l, {
+    id: "private-bot-card",
+    botId: "private-bot",
+    threadId: "dm:private-bot",
+    kind: "decision",
+    question: "私有 Bot 提问",
+    options: ["是", "否"],
+   });
+  });
+  await assert.rejects(
+   f.app.executeLocalCommand(
+    { type: "attention.reply", requestId: "guest-cross-bot", attentionId: "private-bot-card", value: "是" },
+    false,
+    guest,
+   ),
+   (err: unknown) => err instanceof Error && "code" in err && (err as { code?: string }).code === "SHARE_OWNER_ONLY",
+  );
+
+  // Guest work_reassign & work_cancel succeed
+  await sendAsGuest("req-work-reassign", "协作者改派事项");
+  await eventually(
+   async () => {
+    const l = await f.app.ledger();
+    const w = l.data.works.find(item => item.id === ownerWork.id);
+    const a = l.data.assignments.find(item => item.id === w?.assignmentId);
+    return a?.assignee === "self";
+   },
+   "guest work_reassign switched assignee to self",
+  );
+  await sendAsGuest("req-work-cancel", "协作者取消事项");
+  await eventually(
+   async () => (await f.app.ledger()).data.works.find(item => item.id === ownerWork.id)?.outcome === "cancelled",
+   "guest work_cancel cancelled work",
+  );
+  assert.deepEqual(toolErrors, []);
+
+  // Revoked guest is immediately blocked
+  await f.app.mutateState(l => {
+   f.app.openAttention(l, {
+    id: "post-revoke-card",
+    botId: "xiaocai",
+    threadId: "dm:xiaocai",
+    kind: "decision",
+    question: "撤销后不可答复",
+    options: ["好"],
+   });
+  });
+  shareActive = false;
+  await assert.rejects(
+   f.app.executeLocalCommand(
+    { type: "attention.reply", requestId: "revoked-reply", attentionId: "post-revoke-card", value: "好" },
+    false,
+    guest,
+   ),
+   (err: unknown) => err instanceof Error && "code" in err && (err as { code?: string }).code === "SHARE_UNAVAILABLE",
   );
  } finally {
   await f.cleanup();

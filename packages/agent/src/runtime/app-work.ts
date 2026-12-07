@@ -1039,13 +1039,11 @@ export async function acceptReport(app: DeepBotApp, incoming: Report, feed?: Rep
         a.assignee === "herdr" ||
         l.data.connectors.some((c) => c.id === a.assignee && Boolean(c.herdr));
       const isRemoteHerdrRequest = Boolean(request.executor?.machine || isRemoteHerdr);
-      const isOwnerWork = !w.guestTouched && (!w.requestedBy || w.requestedBy === "me");
       if (
         l.data.settings.permissions.herdrBotApproval === true &&
         isHerdrRequest &&
         !isRemoteHerdrRequest &&
-        request.kind !== "external" &&
-        isOwnerWork
+        request.kind !== "external"
       ) {
         queueInput(l, {
           id: `herdr-approval:${report.id}`,

@@ -555,16 +555,12 @@ export async function runTick(app: DeepBotApp) {
             updatedAt: new Date(w.updatedAt).toISOString(),
           }));
         const herdrBotApprovalEnabled = l.data.settings.permissions.herdrBotApproval === true;
-        const hasGuestSource = resolvedMessages.some(
-          (m) => m?.author.kind === "person" && m.author.id !== "me",
-        );
         const openAttentions = l.data.attentions
           .filter((a) => a.threadId === thread.id && a.state === "open" && resolvedMessages.every(m =>
             m?.author.kind !== "person" || m.author.id === "me" || guestMayAnswer(app.multihost.principalForGuestMessage(m), a)))
           .map((a) => {
             const kind = a.remoteRequest?.kind ?? a.kind;
             const canBotAnswer = a.kind === "decision" && (!a.remoteRequest || a.remoteRequest.kind === "question");
-            const work = a.workId ? l.data.works.find((w) => w.id === a.workId) : undefined;
             const assignment = a.assignmentId ? l.data.assignments.find((x) => x.id === a.assignmentId) : undefined;
             const isHerdrCard = Boolean(
               a.remoteRequest &&
@@ -579,10 +575,7 @@ export async function runTick(app: DeepBotApp) {
                 (assignment.assignee.startsWith("herdr:") ||
                   l.data.connectors.some((c) => c.id === assignment.assignee && Boolean(c.herdr?.machine)))),
             );
-            const isGuestWork = Boolean(
-              (work?.requestedBy && work.requestedBy !== "me") || work?.guestTouched === true,
-            );
-            const canBotApproveHerdr = herdrBotApprovalEnabled && isHerdrCard && !isRemoteHerdrCard && !isGuestWork && !hasGuestSource;
+            const canBotApproveHerdr = herdrBotApprovalEnabled && isHerdrCard && !isRemoteHerdrCard;
             return {
               attentionId: a.id,
               ...(a.workId ? { workId: a.workId } : {}),

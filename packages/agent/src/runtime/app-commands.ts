@@ -268,7 +268,7 @@ async function sendMessageCommand(
   const preReply = cmd.replyTo ? await app.findMessage(cmd.replyTo, cmd.threadId) : undefined;
   if (cmd.replyTo && !preReply) throw new Error("引用的消息不存在");
   if (guest && preReply && !guestCanReadAttachment(guest, preReply, pre.data.attentions)) throw ownerOnly();
-  const preWorkId = guest ? undefined : cmd.workId ?? preReply?.workId;
+  const preWorkId = cmd.workId ?? preReply?.workId;
   if (preWorkId && !pre.data.works.some((w) => w.id === preWorkId && w.threadId === cmd.threadId)) {
     throw new Error("事项不属于当前会话");
   }
@@ -310,7 +310,7 @@ async function sendMessageCommand(
         : undefined;
       if (cmd.replyTo && !reply) throw new Error("引用的消息不存在");
       if (guest && reply && !guestCanReadAttachment(guest, reply, draft.data.attentions)) throw ownerOnly();
-      const workId = guest ? undefined : cmd.workId ?? reply?.workId;
+      const workId = cmd.workId ?? reply?.workId;
       if (workId && !draft.data.works.some((w) => w.id === workId && w.threadId === cmd.threadId)) {
         throw new Error("事项不属于当前会话");
       }
@@ -333,7 +333,7 @@ async function sendMessageCommand(
       );
       const opens = allOpens.filter((a) => a.remoteRequest?.kind !== "question");
       // Only unambiguous explicit approval words consume an approval; ordinary chat never does.
-      const attention = reply?.attentionId && (!guest || allOpens.length === 1)
+      const attention = reply?.attentionId
         ? opens.find((a) => a.id === reply.attentionId)
         : allOpens.length === 1 && opens.length === 1
           ? opens[0]
@@ -341,7 +341,7 @@ async function sendMessageCommand(
       const messageText = cmd.text.trim();
       const explicit = /^(同意|批准|确认|拒绝|不同意|取消|yes|no)$/i.test(messageText);
       const answer = !savedImages && !files && attention && !attention.routineDeletion &&
-        (explicit || attention.kind === "decision" && (!guest || attention.options.includes(messageText) || reply?.attentionId === attention.id))
+        (explicit || attention.kind === "decision")
         ? attention
         : undefined;
       const messageWorkId = workId ?? answer?.workId;
@@ -807,20 +807,23 @@ export async function executeLocalCommand(
     if (guest) throw ownerOnly();
     if (!cmd.botId?.trim()) throw new Error("Bot 编号不能为空");
     if (cmd.policy !== null) normalizeBotApprovalPolicy(cmd.policy);
-  } else if (cmd.type === "bot.upsert" && cmd.bot?.id?.trim()) {
-    const preSnap = await app.ledgerSnapshot();
-    const oldPre = preSnap.data.bots.find((b) => b.id === cmd.bot.id);
-    app.multihost.assertBotIdCanUpsert(cmd.bot.id, oldPre, cmd.bot.migratable);
-    if (oldPre) app.assertBotExecutable(oldPre);
-    if (!oldPre && cmd.bot.skillIds === undefined && preSnap.data.settings.defaultSkillIds?.length) {
-      await app.skills.refreshIfStale();
-    }
-    if (!oldPre && !preSnap.requests[cmd.requestId]) {
-      if (cmd.bot.migratable === true && (!app.multihost.isLoggedIn || !app.multihost.isConnected)) {
-        throw new Error("创建可迁移 Bot 需要先登录并连接协调服务");
+  } else if (cmd.type === "bot.upsert") {
+    if (guest) throw ownerOnly();
+    if (cmd.bot?.id?.trim()) {
+      const preSnap = await app.ledgerSnapshot();
+      const oldPre = preSnap.data.bots.find((b) => b.id === cmd.bot.id);
+      app.multihost.assertBotIdCanUpsert(cmd.bot.id, oldPre, cmd.bot.migratable);
+      if (oldPre) app.assertBotExecutable(oldPre);
+      if (!oldPre && cmd.bot.skillIds === undefined && preSnap.data.settings.defaultSkillIds?.length) {
+        await app.skills.refreshIfStale();
       }
-      if (cmd.bot.migratable !== false && app.multihost.isLoggedIn && app.multihost.isConnected) {
-        preNewBotLease = await app.multihost.ensureNewBotLeaseOnCoordinator(cmd.bot.id);
+      if (!oldPre && !preSnap.requests[cmd.requestId]) {
+        if (cmd.bot.migratable === true && (!app.multihost.isLoggedIn || !app.multihost.isConnected)) {
+          throw new Error("创建可迁移 Bot 需要先登录并连接协调服务");
+        }
+        if (cmd.bot.migratable !== false && app.multihost.isLoggedIn && app.multihost.isConnected) {
+          preNewBotLease = await app.multihost.ensureNewBotLeaseOnCoordinator(cmd.bot.id);
+        }
       }
     }
   }
@@ -833,6 +836,7 @@ export async function executeLocalCommand(
     }
     switch (cmd.type) {
       case "bot.upsert": {
+        if (guest) throw ownerOnly();
         if (
           !cmd.bot ||
           typeof cmd.bot.id !== "string" ||
@@ -986,6 +990,7 @@ export async function executeLocalCommand(
         break;
       }
       case "bot.delete": {
+        if (guest) throw ownerOnly();
         const bot = l.data.bots.find((b) => b.id === cmd.botId);
         if (!bot) throw new Error("Bot 不存在");
         app.assertBotExecutable(bot);

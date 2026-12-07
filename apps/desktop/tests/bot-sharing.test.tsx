@@ -5,6 +5,7 @@ const input = "id:import-bot-link";
 const submit = "id:import-bot-submit";
 const guestRow = "id:bot-peer/share%3Afixture/test";
 const sharedCard = "id:attention-peer/share%3Afixture/own";
+const ownerRuleCard = "id:attention-peer/share%3Afixture/owner-rule";
 const failures = [
   ["SHARE_LINK_INVALID", "这个链接已失效或已被使用，请让对方重新分享"],
   ["SHARE_INVITE_INVALID", "这个链接已失效或已被使用，请让对方重新分享"],
@@ -177,6 +178,10 @@ test("guest card scope blocks unwanted attention.reply even when called directly
   await app.waitFor(guestRow);
   await app.press(guestRow);
   await app.waitFor(`${sharedCard}-note`);
+  expect(app.shows(`${sharedCard} >> text:你发起的事项 · 你和林夏都可以确认`)).toBe(true);
+  await app.waitFor(`${ownerRuleCard}-note`);
+  expect(app.shows(`${ownerRuleCard} >> text:你和林夏都可以确认`)).toBe(true);
+  expect(app.shows(`${ownerRuleCard} >> text:你发起的事项`)).toBe(false);
   expect(app.shows("text:等待林夏确认")).toBe(true);
   expect(app.shows("text:林夏已确认")).toBe(true);
   expect(app.shows("text:已拒绝")).toBe(true);
@@ -188,6 +193,8 @@ test("guest card scope blocks unwanted attention.reply even when called directly
   await app.waitFor(`${sharedCard}-source`);
   expect(app.shows("text:由 周屿 批准 · 周屿发起的事项")).toBe(true);
   expect(sent(app, "attention.reply")).toHaveLength(1);
+  await app.press(`${ownerRuleCard}-option-确认`);
+  await app.waitUntil(() => sent(app, "attention.reply").length === 2);
   await app.host.send("delta");
   await app.waitFor("text:等待林夏确认", { state: "gone" });
   expect(app.count("text:林夏已确认")).toBe(2);

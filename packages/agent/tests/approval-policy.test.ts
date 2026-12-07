@@ -421,7 +421,7 @@ test("approval policy hard-blocks symlink escapes, dangling links, sensitive pat
   }
 });
 
-test("approval policy enforces Layer 0 gates: guest redline, fullAccessOverride, low confidence, global permissions, Herdr toggle, and circuit breakers", async () => {
+test("approval policy evaluates guest-originated/guest-touched works normally while enforcing Layer 0 gates: fullAccessOverride, low confidence, global permissions, Herdr toggle, and circuit breakers", async () => {
   const f = await makeFixture();
   try {
     const safeCmd: UnifiedPermissionProposal = {
@@ -431,24 +431,24 @@ test("approval policy enforces Layer 0 gates: guest redline, fullAccessOverride,
       command: "git status",
     };
 
-    // 1. Guest requestedBy
+    // 1. Guest requestedBy follows Bot's approval policy normally
     const guestReq = await evaluateApprovalPolicy(
       safeCmd,
       f.makeCtx({ requestedBy: "acct:guest-1", policy: { mode: "custom", allowCategories: { readInspect: true, testLintBuild: true, workspaceEdit: true } } }),
     );
-    assert.equal(guestReq.outcome, "require_human");
-    if (guestReq.outcome === "require_human") assert.equal(guestReq.reasonCode, "guest_originated");
-    assert.equal(guestReq.risk.hardBlocked, true);
+    assert.equal(guestReq.outcome, "auto_approve");
+    if (guestReq.outcome === "auto_approve") assert.equal(guestReq.ruleId, "builtin:read_inspect");
+    assert.equal(guestReq.risk.hardBlocked, false);
     assert.equal(guestReq.risk.category, "read_inspect");
 
-    // 2. Owner work with guestTouched=true
+    // 2. Owner work with guestTouched=true follows Bot's approval policy normally
     const guestTouched = await evaluateApprovalPolicy(
       safeCmd,
       f.makeCtx({ requestedBy: "me", guestTouched: true, policy: { mode: "low_risk_auto" } }),
     );
-    assert.equal(guestTouched.outcome, "require_human");
-    if (guestTouched.outcome === "require_human") assert.equal(guestTouched.reasonCode, "guest_originated");
-    assert.equal(guestTouched.risk.hardBlocked, true);
+    assert.equal(guestTouched.outcome, "auto_approve");
+    if (guestTouched.outcome === "auto_approve") assert.equal(guestTouched.ruleId, "builtin:read_inspect");
+    assert.equal(guestTouched.risk.hardBlocked, false);
 
     // 3. fullAccessOverride
     const fullAccess = await evaluateApprovalPolicy(

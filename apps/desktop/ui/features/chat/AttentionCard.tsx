@@ -27,7 +27,13 @@ export function AttentionCard(props: { attention: Attention }) {
     <Button label="打开对方页面" size="sm" onPress={() => { void openExternal(props.attention.externalUrl!); }} />
   }><T3ThreadButtons attention={props.attention} /></If> : null;
   const testID = () => `attention-${props.attention.id}`;
-  const note = () => guest() ? `你发起的事项 · 你和${guest()?.ownerName}都可以确认` : undefined;
+  const note = () => {
+    const share = guest();
+    if (!share) return undefined;
+    return props.attention.requestedBy === `acct:${runtime().account?.accountId}`
+      ? `你发起的事项 · 你和${share.ownerName}都可以确认`
+      : `你和${share.ownerName}都可以确认`;
+  };
   const answerNote = () => {
     const botNote = attentionSourceNote(props.attention);
     if (botNote) return botNote;

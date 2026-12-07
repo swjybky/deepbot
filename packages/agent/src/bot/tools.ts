@@ -31,19 +31,10 @@ import { finishTurnReceipt, receiptOutput } from "./turn-receipt.ts";
 import { toolOutput as out } from "./tool-output.ts";
 import { errorMessage } from "../wire-values.ts";
 import { mcpAllowed } from "../connectors/managed-mcp.ts";
-import { ownerOnly } from "../multihost/share-access.ts";
 import { listBotCollaborators, teamsOfBot } from "./team.ts";
 import { isWorkDoneTrigger } from "../work/routine.ts";
 const bot = (app: DeepBotApp, api: { conversationId: string | number }) =>
   app.botForConversation(String(api.conversationId));
-async function ownerManagementBot(app: DeepBotApp, api: { conversationId: string | number }) {
-  const current = await bot(app, api);
-  const state = await app.ledgerSnapshot();
-  const sources = await Promise.all((state.activeSources?.[current.threadId] ?? []).map(id =>
-    state.data.messages.find(message => message.id === id) ?? app.findMessage(id, current.threadId)));
-  if (sources.some(message => message?.author.kind === "person" && message.author.id !== "me")) throw ownerOnly();
-  return current;
-}
 async function ownWork(app: DeepBotApp, api: { conversationId: string | number }, id: string) {
   const b = await bot(app, api);
   const l = await app.ledgerSnapshot();
@@ -593,7 +584,6 @@ export function buildFrontToolSet(app: DeepBotApp) {
         }),
         replay: "safe",
         execute: async (args, api) => {
-          await ownerManagementBot(app, api);
           const preWork = await ownWork(app, api, args.workId);
           const { reportId, userTriggered } = await runTrigger(app, api);
           const ackRequestId = `work-cancel-ack:${api.taskId}`;
@@ -659,7 +649,6 @@ export function buildFrontToolSet(app: DeepBotApp) {
         }),
         replay: "safe",
         execute: async (args, api) => {
-          await ownerManagementBot(app, api);
           const w = await ownWork(app, api, args.workId);
           await app.ensureRemoteHerdrAvailable(args.assignee);
           const { reportId, userTriggered } = await runTrigger(app, api);
@@ -793,7 +782,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
       defineTool({
         name: "herdr_permission_respond",
         description:
-          "处理运行中 Herdr 事项的权限审批或选项提示。仅对本机 Herdr（assignee 为 herdr）且系统动态状态中「Herdr 权限代审」为「已开启」且属于主人自己的事项，才可自主执行 approve（同意）/ reject（拒绝）/ select（单选或多选选项）；远端 Herdr（herdr:<machine>）首期强制人工审批，禁止代审；高风险或拿不准时调用 decision=\"escalate\" 转交用户到 Herdr 或审批卡片处理（不向 Herdr 发送任何按键）。支持 option（单选）、options（多选数组）、keys（原生按键序列，如 [\"space\",\"down\",\"space\",\"enter\"]）、text（文本输入，走 hc send --force）及 answers（结构化提问卡答案）。reason 必填，用于记录审计理由。",
+          "处理运行中 Herdr 事项的权限审批或选项提示。仅对本机 Herdr（assignee 为 herdr）且系统动态状态中「Herdr 权限代审」为「已开启」的事项，才可自主执行 approve（同意）/ reject（拒绝）/ select（单选或多选选项）；远端 Herdr（herdr:<machine>）首期强制人工审批，禁止代审；高风险或拿不准时调用 decision=\"escalate\" 转交用户到 Herdr 或审批卡片处理（不向 Herdr 发送任何按键）。支持 option（单选）、options（多选数组）、keys（原生按键序列，如 [\"space\",\"down\",\"space\",\"enter\"]）、text（文本输入，走 hc send --force）及 answers（结构化提问卡答案）。reason 必填，用于记录审计理由。",
         parameters: obj({
           workId: str({ description: "目标 Herdr 事项 ID" }),
           decision: str({ description: '处理决定："approve"（同意）、"reject"（拒绝）、"select"（选择选项）或 "escalate"（拿不准时转交用户处理）' }),
@@ -808,7 +797,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
         }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await ownerManagementBot(app, api);
+          const b = await bot(app, api);
           if (
             args.decision !== "approve" &&
             args.decision !== "reject" &&
@@ -855,7 +844,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
         }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await ownerManagementBot(app, api);
+          const b = await bot(app, api);
           await app.mutateState((l) => {
             const sourceMessageId = args.sourceMessageId ?? l.data.messages
               .findLast((m) => m.threadId === b.threadId && m.author.kind === "person")?.id;
@@ -901,7 +890,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
         parameters: obj({ path: str() }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await ownerManagementBot(app, api);
+          const b = await bot(app, api);
           const status = `已关联文件夹：${await app.setFolder(b.id, args.path, true)}`;
           return receiptOutput(status, status);
         },
@@ -912,7 +901,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
         parameters: obj({ path: str() }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await ownerManagementBot(app, api);
+          const b = await bot(app, api);
           const status = `已解除文件夹关联：${await app.setFolder(b.id, args.path, false)}`;
           return receiptOutput(status, status);
         },
@@ -928,7 +917,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
         }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await ownerManagementBot(app, api);
+          const b = await bot(app, api);
           if (!args.sourceMessageIds.length) {
             throw new Error("记忆必须引用当前会话的真实用户消息");
           }
@@ -955,7 +944,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
         parameters: obj({ id: str() }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await ownerManagementBot(app, api);
+          const b = await bot(app, api);
           await app.mutateState(l => app.forgetMemory(l, args.id, b.id));
           return receiptOutput("记忆已删除", "已删除这条记忆。");
         },
@@ -965,7 +954,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
         description: "列出当前 Bot 自己的例行（含 ID、名称、任务、触发方式、关联上游事项实时状态与结算状态），据此按条定位；同名且无法确定时先问用户",
         parameters: obj({}),
         execute: async (_args, api) => {
-          const b = await ownerManagementBot(app, api);
+          const b = await bot(app, api);
           const l = await app.ledgerSnapshot();
           const worksById = new Map(l.data.works.filter(w => w.ownerBotId === b.id).map(w => [w.id, w]));
           return out(
@@ -997,7 +986,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           if (!(await runTrigger(app, api)).userMessageBatch) throw new Error("只能响应用户消息请求删除例行");
-          const b = await ownerManagementBot(app, api);
+          const b = await bot(app, api);
           await app.mutateState(l => {
             const idempotencyKey = `routine-delete:${api.taskId}`;
             if (l.data.attentions.some(a => a.id === idempotencyKey)) return;
@@ -1044,7 +1033,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
         }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await ownerManagementBot(app, api);
+          const b = await bot(app, api);
           const inferredType = args.triggerType ?? (args.workId !== undefined ? "work_done" : "schedule");
           if (inferredType !== "schedule" && inferredType !== "work_done") {
             throw new Error('triggerType 仅支持 "schedule" 或 "work_done"');
@@ -1222,7 +1211,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
         }),
         replay: "safe",
         execute: async (args, api) => {
-          const b = await ownerManagementBot(app, api);
+          const b = await bot(app, api);
           const result = await app.deliverBotMessage({
             senderBotId: b.id,
             targetBotId: args.targetBotId,

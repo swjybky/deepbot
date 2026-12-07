@@ -64,7 +64,6 @@ export type ApprovalPolicyDecision =
   | {
       outcome: "require_human";
       reasonCode:
-        | "guest_originated"
         | "global_permission_restricted"
         | "work_forced_manual"
         | "remote_herdr_forced_manual"
@@ -1354,14 +1353,6 @@ export async function evaluateApprovalPolicy(
     if (!risk.reasons.includes("权限弹窗解析置信度低，强制人工审批")) {
       risk.reasons.push("权限弹窗解析置信度低，强制人工审批");
     }
-  }
-
-  if (ctx.requestedBy !== "me" || ctx.guestTouched === true) {
-    risk.hardBlocked = true;
-    if (!risk.reasons.includes("共享访客触发或参与的事项禁止自动代批")) {
-      risk.reasons.push("共享访客触发或参与的事项禁止自动代批");
-    }
-    return { outcome: "require_human", reasonCode: "guest_originated", risk };
   }
 
   const isFileRequest = proposal.requestKind === "file-change" || proposal.requestKind === "file-read";

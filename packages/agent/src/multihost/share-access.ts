@@ -49,11 +49,19 @@ export function isExecutorPermissionAttention(
   );
 }
 
+export function isShareAnswerableAttention(
+  attention: Pick<Attention, "kind" | "remoteRequest">,
+): boolean {
+  return attention.kind !== "external" && attention.remoteRequest?.kind !== "external";
+}
+
 export function guestMayAnswer(principal: GuestPrincipal | undefined, attention: Attention): boolean {
-  if (isExecutorPermissionAttention(attention)) return false;
-  return Boolean(principal?.active() && principal.botId === attention.botId && attention.threadId === `dm:${principal.botId}` &&
-    attention.requestedBy === `acct:${principal.guestAccountId}` && (attention.kind === "decision" || attention.kind === "approval") &&
-    !attention.rule && !attention.routineDeletion && attention.remoteRequest?.kind !== "external");
+  return Boolean(
+    principal?.active() &&
+    principal.botId === attention.botId &&
+    attention.threadId === `dm:${principal.botId}` &&
+    isShareAnswerableAttention(attention),
+  );
 }
 
 export function triggerRequester(messages: readonly (Message | undefined)[]): { requestedBy: PersonId; requestedByName?: string } {

@@ -727,12 +727,50 @@ test("when herdrBotApproval is on, structured Herdr remoteRequest approval and m
   }
 });
 
-test("guest redline and cross-executor isolation block Bot auto-approval even when herdrBotApproval is on", async () => {
+test("guest-originated and guest-touched local Herdr works allow Bot auto-approval when herdrBotApproval is on, while cross-executor and remote Herdr remain blocked", async () => {
   const structured = new StructuredHerdrConnector();
+  const remoteHerdr: Connector & DispatchPort = {
+    id: "herdr:macmini",
+    name: "Herdr (macmini)",
+    get dispatch() { return this; },
+    capabilities: () => ({ steer: true, cancel: true, reattach: true, permissionRelay: true, stream: false }),
+    available: async () => ({ available: true }),
+    status: async () => ({
+      id: "herdr:macmini",
+      name: "Herdr (macmini)",
+      transport: "mcp",
+      builtin: false,
+      description: "Remote Herdr mock",
+      available: true,
+      dispatch: { steer: true, cancel: true, reattach: true, permissionRelay: true, stream: false },
+      herdr: { controlExisting: false, desktopAvailable: false, machine: "macmini", agents: [{ id: "claude", name: "Claude Code", models: ["opus"], installed: true }] },
+    }),
+    start: async ({ assignmentId }) => ({ assignee: "herdr:macmini", id: assignmentId, conversationId: "macmini:t1" }),
+    send: async () => {},
+    cancel: async () => {},
+    reattach: async () => "alive",
+    events: async function* () {},
+  };
   const other = new OtherConnector();
   const f = await openFixture({
-    connectors: [structured, other],
-    script: () => call("pass"),
+    connectors: [structured, remoteHerdr, other],
+    script: (messages) => {
+      const last = messages.filter((m) => m.role !== "system").at(-1);
+      if (last?.role === "toolResult") return call("pass");
+      const prompt = content(messages.filter((m) => m.role === "user").at(-1));
+      if (prompt.includes("Herdr 权限/提问审批卡片需要你自主评审") && prompt.includes("guest-herdr-card")) {
+        const workId = prompt.match(/"workId":"([^"]+)"/)![1]!;
+        const attentionId = prompt.match(/"attentionId":"([^"]+)"/)![1]!;
+        assert.ok(prompt.includes('"canBotApproveHerdr":true'));
+        return call("herdr_permission_respond", {
+          workId,
+          attentionId,
+          decision: "approve",
+          reason: "协作者发起的本机 Herdr 事项允许代审",
+        });
+      }
+      return call("pass");
+    },
   });
   try {
     const basePerms = (await f.app.ledger()).data.settings.permissions;
@@ -742,7 +780,7 @@ test("guest redline and cross-executor isolation block Bot auto-approval even wh
       settings: { permissions: { ...basePerms, herdrBotApproval: true } },
     });
 
-    // 1. Guest-requested Herdr work
+    // 1. Guest-requested local Herdr work wakes Bot and resolves card via herdr_permission_respond
     const guestWork = await f.app.createWork(
       "xiaocai",
       { title: "访客事项", goal: "访客任务", criteria: ["完成"], assignee: "herdr" },
@@ -758,7 +796,6 @@ test("guest redline and cross-executor isolation block Bot auto-approval even wh
       w.requestedByName = "访客甲";
     });
     const guestAssignment = (await f.app.ledger()).data.assignments.find((x) => x.workId === guestWork.id)!;
-    const reqBefore = f.mock.requests.length;
     await f.app.acceptReport({
       id: "guest-herdr-card",
       assignmentId: guestAssignment.id,
@@ -771,20 +808,14 @@ test("guest redline and cross-executor isolation block Bot auto-approval even wh
       },
       createdAt: Date.now(),
     });
-    await sleep(100);
-    assert.equal(f.mock.requests.length, reqBefore, "guest work must not wake Bot for auto-approval");
-    await assert.rejects(
-      f.app.respondHerdrPermissionAsBot(
-        "xiaocai",
-        { workId: guestWork.id, decision: "approve", reason: "尝试代审访客事项" },
-        "task-guest-req",
-      ),
-      /涉及共享访客/,
-    );
-    assert.equal(structured.requestReplies.length, 0);
-    assert.equal(structured.terminalReplies.length, 0);
+    await eventually(async () => {
+      const card = (await f.app.ledger()).data.attentions.find((a) => a.id === "report-attention:guest-herdr-card");
+      return card?.state === "resolved";
+    }, "guest Herdr work card auto-approved by Bot");
+    assert.equal(structured.requestReplies.length, 1);
+    assert.equal(structured.requestReplies[0]!.value, "批准");
 
-    // 2. Owner work with guestTouched = true
+    // 2. Owner work with guestTouched = true is also allowed for local Herdr Bot approval
     const touchedWork = await f.app.createWork(
       "xiaocai",
       { title: "访客触碰事项", goal: "主人发起但访客补充过", criteria: ["完成"], assignee: "herdr" },
@@ -798,17 +829,34 @@ test("guest redline and cross-executor isolation block Bot auto-approval even wh
       const w = l.data.works.find((x) => x.id === touchedWork.id)!;
       w.guestTouched = true;
     });
+    const touchedRes = await f.app.respondHerdrPermissionAsBot(
+      "xiaocai",
+      { workId: touchedWork.id, decision: "approve", reason: "代审协作者补充过的本机 Herdr 事项" },
+      "task-guest-touched",
+    );
+    assert.equal(touchedRes.status, "submitted");
+    assert.equal(structured.terminalReplies.length, 1);
+
+    // 3. Remote Herdr remains strictly blocked from Bot auto-approval
+    const remoteWork = await f.app.createWork(
+      "xiaocai",
+      { title: "远端 Herdr 事项", goal: "远端任务", criteria: ["完成"], assignee: "herdr:macmini" },
+      "remote-herdr-1",
+    );
+    await eventually(async () => {
+      const a = (await f.app.ledger()).data.assignments.find((x) => x.workId === remoteWork.id);
+      return a?.state === "running" && Boolean(a.sessionRef);
+    }, "remote herdr assignment running");
     await assert.rejects(
       f.app.respondHerdrPermissionAsBot(
         "xiaocai",
-        { workId: touchedWork.id, decision: "approve", reason: "尝试代审 guestTouched 事项" },
-        "task-guest-touched",
+        { workId: remoteWork.id, decision: "approve", reason: "尝试代审远端 Herdr" },
+        "task-remote-herdr",
       ),
-      /涉及共享访客/,
+      /远端 Herdr/,
     );
-    assert.equal(structured.terminalReplies.length, 0);
 
-    // 3. Non-Herdr executor (other-exec)
+    // 4. Non-Herdr executor (other-exec)
     const otherWork = await f.app.createWork(
       "xiaocai",
       { title: "非 Herdr 事项", goal: "其他执行器", criteria: ["完成"], assignee: "other-exec" },
@@ -827,7 +875,7 @@ test("guest redline and cross-executor isolation block Bot auto-approval even wh
       /仅支持处理 Herdr 事项的权限审批/,
     );
 
-    // 4. Self executor
+    // 5. Self executor
     const selfWork = await f.app.createWork(
       "xiaocai",
       { title: "Self 事项", goal: "自己跑", criteria: ["完成"], assignee: "self" },

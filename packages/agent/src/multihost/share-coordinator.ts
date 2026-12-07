@@ -469,7 +469,6 @@ export class ShareCoordinator {
     }
     if (isChatSend(cmd)) {
       assertGuestThread(principal, cmd.botId, cmd.threadId);
-      if (cmd.workId !== undefined) throw ownerOnly();
     }
     const found = await this.host.bridge.findLocalBot?.(principal.botId);
     this.host.assertLocalTarget(found?.bot, epoch, `dm:${principal.botId}`);

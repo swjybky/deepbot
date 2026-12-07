@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -17,7 +17,7 @@ import { createDeterministicTestModels } from "../../agent/test/multihost-models
 
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const ownerOnly = { code: "SHARE_OWNER_ONLY" }, unavailable = { code: "SHARE_UNAVAILABLE" };
-const bot = "share-e2e", thread = `dm:${bot}`, ownerSecret = "OWNER_CARD_PRIVATE_PAYLOAD";
+const bot = "share-e2e", thread = `dm:${bot}`, ownerSecret = "OWNER_CARD_PRIVATE_PAYLOAD", externalSecret = "OWNER_EXTERNAL_PRIVATE_PAYLOAD";
 
 async function findEventually<T>(label: string, read: () => T | undefined | Promise<T | undefined>): Promise<T> {
   for (let at = Date.now(); Date.now() - at < 8000; await delay(20)) {
@@ -72,12 +72,19 @@ test("Bot sharing request attribution treats legacy and mixed inputs as the owne
   const card = { ...attention("legacy", "approval"), state: "open", createdAt: 1 } as const;
   const principal = { kind: "guest", active: () => true, botId: bot, grantId: "demo", guestAccountId: "demo",
     guestName: "周屿", ownerName: "林夏" } as const;
-  assert.equal(guestMayAnswer(principal, card), false);
+  assert.equal(guestMayAnswer(principal, card), true);
   const guestCard: Attention = { ...card, requestedBy: "acct:demo" };
   assert.equal(guestMayAnswer(principal, guestCard), true);
-  for (const extra of [{ botId: "other" }, { threadId: "dm:other" }, { kind: "rule" }, { kind: "external" },
-    { remoteRequest: { kind: "external" } }, { routineDeletion: { id: "routine", name: "测试", prompt: "测试" } },
+  for (const extra of [
+    { kind: "decision" },
+    { kind: "rule" },
+    { kind: "approval", assignmentId: "a-1", remoteRequest: { kind: "approval", options: ["批准", "拒绝"] } },
+    { routineDeletion: { id: "routine", name: "测试", prompt: "测试" } },
     { rule: { id: "rule", botId: bot, name: "测试", match: {}, assignee: "self", askFirst: false, enabled: false, confirmed: false } },
+    { requestedBy: "me" },
+  ] satisfies Partial<Attention>[]) assert.equal(guestMayAnswer(principal, { ...guestCard, ...extra }), true);
+  for (const extra of [{ botId: "other" }, { threadId: "dm:other" }, { kind: "external" },
+    { remoteRequest: { kind: "external" } },
   ] satisfies Partial<Attention>[]) assert.equal(guestMayAnswer(principal, { ...guestCard, ...extra }), false);
   assert.equal(guestMayAnswer({ ...principal, active: () => false }, guestCard), false);
 });
@@ -94,12 +101,37 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
   const password = "sharing-e2e-fixture-only";
   for (const name of ["linxia", "zhouyu"]) coordinator.auth.provisionAccount(`${name}@example.test`, password);
   const dispatcher = new ApprovalDispatcher();
+  const collabFolder = join(root, "collab-project");
+  mkdirSync(collabFolder, { recursive: true });
+  const canonicalCollabFolder = realpathSync(collabFolder);
+  let targetWorkIdForCollab = "";
   const ownerModels = createDeterministicTestModels("owner-host", { script: ({ prompt, toolResults }) => {
     if (prompt.includes("派活结构化汇报")) return [{ type: "toolCall", id: "share-pass", name: "pass", arguments: {} }];
+    const msgId = prompt.match(/"messageId":"([^"]+)"/)?.[1];
+    if (!toolResults && prompt.includes("协作者保存共享记忆")) return [{ type: "toolCall", id: "share-mem-set", name: "memory_set",
+      arguments: { id: "guest-shared-memory", text: "周屿新增的团队记忆", sourceMessageIds: msgId ? [msgId] : [] } }];
+    if (!toolResults && prompt.includes("协作者删除共享记忆")) return [{ type: "toolCall", id: "share-mem-forget", name: "memory_forget",
+      arguments: { id: "guest-shared-memory" } }];
+    if (!toolResults && prompt.includes("协作者关联工作文件夹")) return [{ type: "toolCall", id: "share-folder-add", name: "folder_remember",
+      arguments: { path: collabFolder } }];
+    if (!toolResults && prompt.includes("协作者解除工作文件夹")) return [{ type: "toolCall", id: "share-folder-del", name: "folder_forget",
+      arguments: { path: collabFolder } }];
+    if (!toolResults && prompt.includes("协作者提出共享规矩")) return [{ type: "toolCall", id: "share-route-propose", name: "route_propose",
+      arguments: { name: "协作者共享规矩", keywords: ["排期"], assignee: dispatcher.id, askFirst: false } }];
+    if (!toolResults && prompt.includes("协作者新增共享例行")) return [{ type: "toolCall", id: "share-routine-set", name: "routine_set",
+      arguments: { id: "guest-e2e-routine", name: "协作者例行", prompt: "巡检排期", enabled: false, nextRunAt: String(Date.now() + 3600_000) } }];
+    if (!toolResults && prompt.includes("协作者查看共享例行")) return [{ type: "toolCall", id: "share-routine-list", name: "routine_list",
+      arguments: {} }];
+    if (!toolResults && prompt.includes("协作者删除共享例行")) return [{ type: "toolCall", id: "share-routine-del", name: "routine_delete",
+      arguments: { routineId: "guest-e2e-routine" } }];
     if (!toolResults && prompt.includes("开始共享审批演练")) return [{ type: "toolCall", id: "share-dispatch", name: "work_start",
       arguments: { title: "共享排期演练", goal: "等待审批后继续演练", criteria: ["收到批准"], assignee: dispatcher.id, reply: "已发起排期演练" } }];
-    if (!toolResults && prompt.includes("尝试修改所有者记忆")) return [{ type: "toolCall", id: "share-denied-memory", name: "memory_forget",
-      arguments: { id: "owner-memory" } }];
+    if (!toolResults && targetWorkIdForCollab && prompt.includes("协作者补充演练事项")) return [{ type: "toolCall", id: "share-work-send", name: "work_send",
+      arguments: { workId: targetWorkIdForCollab, text: "协作者补充：请附排期摘要" } }];
+    if (!toolResults && targetWorkIdForCollab && prompt.includes("协作者改派演练事项")) return [{ type: "toolCall", id: "share-work-reassign", name: "work_reassign",
+      arguments: { workId: targetWorkIdForCollab, assignee: "self" } }];
+    if (!toolResults && targetWorkIdForCollab && prompt.includes("协作者取消演练事项")) return [{ type: "toolCall", id: "share-work-cancel", name: "work_cancel",
+      arguments: { workId: targetWorkIdForCollab } }];
     return undefined;
   } });
   const open = async (name: string, role: "owner" | "guest") => {
@@ -142,10 +174,10 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
     for (let n = 0; n < 45; n++) addMessage(l, { threadId: thread, author: { kind: "system", id: "notice" }, kind: "notice", text: "OWNER_NOTICE_PRIVATE", requestId: `notice-${n}` });
     addMessage(l, { threadId: "dm:private", author: { kind: "person", id: "me" }, kind: "text", text: "other", images: oldImage.images!, requestId: "private-image" });
     owner.app.openAttention(l, attention("owner-approval", "approval", { action: { kind: "command", description: ownerSecret } }));
-    owner.app.openAttention(l, attention("owner-question", "decision"));
+    owner.app.openAttention(l, attention("owner-question", "decision", { question: "所有者发起的普通提问", options: ["方案一", "方案二"] }));
     owner.app.openAttention(l, attention("owner-rule", "rule"));
     owner.app.openAttention(l, attention("owner-routine", "approval", { routineDeletion: { id: "routine", name: ownerSecret, prompt: ownerSecret } }));
-    owner.app.openAttention(l, attention("owner-external", "decision", { remoteRequest: { kind: "external" } }));
+    owner.app.openAttention(l, attention("owner-external", "decision", { question: externalSecret, options: [externalSecret], remoteRequest: { kind: "external" } }));
     owner.app.openAttention(l, attention("other-bot", "approval", { botId: "private", threadId: "dm:private" }));
     owner.app.openAttention(l, attention("other-thread", "approval", { threadId: "dm:private" }));
     changed(l);
@@ -199,7 +231,7 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
     const reply = await tx({ kind, requestId: "denied" } as ControlPacket);
     assert.ok(reply.kind === "command.res" && !reply.ok && reply.code === "SHARE_OWNER_ONLY", kind);
   }
-  for (const attentionId of ["owner-approval", "owner-question", "owner-rule", "owner-routine", "owner-external", "other-bot", "other-thread"]) {
+  for (const attentionId of ["owner-external", "other-bot", "other-thread"]) {
     const reply = await forwarded("attention.reply", { attentionId, value: "批准" });
     assert.ok(reply.kind === "command.res" && !reply.ok && reply.code === "SHARE_OWNER_ONLY", attentionId);
   }
@@ -302,7 +334,7 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
   assert.ok(firstSharedWindow.kind === "command.res" && firstSharedWindow.event?.type === "message.history.loaded" && firstSharedWindow.event.mode === "window");
   const digest = firstSharedWindow.event.windowDigest;
   await owner.app.mutateState(l => {
-    l.data.attentions.find(a => a.id === "owner-approval")!.question += " 私有内容更新";
+    l.data.attentions.find(a => a.id === "owner-external")!.question += " 私有内容更新";
     changed(l);
   });
   const sameSharedWindow = await forwarded("message.history", { threadId: thread, known: { digest } });
@@ -322,10 +354,11 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
   assert.equal(image.text, "分享前的历史图片");
   assert.deepEqual(image.author, { kind: "person", id: "me", name: "linxia" });
   assert.equal(history.messages.some(m => m.kind === "notice"), false);
-  assert.equal(JSON.stringify(history).includes(ownerSecret), false);
-  const hidden = history.attentionPlaceholders?.find(p => p.id.endsWith("/owner-approval"));
+  assert.equal(JSON.stringify(history).includes(externalSecret), false);
+  const hidden = history.attentionPlaceholders?.find(p => p.id.endsWith("/owner-external"));
   assert.ok(hidden && hidden.state === "open" && hidden.requestedByName === "linxia");
   assert.deepEqual(Object.keys(hidden).sort(), ["id", "kind", "requestedByName", "state"]);
+  assert.ok(history.attentions?.some(a => a.id.endsWith("/owner-question") && a.viewerMayAnswer === true));
   await assert.rejects(guest.app.command({ type: "attention.reply", requestId: "viewer-refuses", attentionId: hidden.id, value: "批准" }), ownerOnly);
   await guest.app.command({ type: "message.image", requestId: "read-image", messageId: image.id, imageId: image.images![0]!.id, delivery: "file" });
   const downloaded = guest.events.find(e => e.type === "message.image.loaded" && e.requestId === "read-image");
@@ -351,25 +384,78 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
       ref: { ownerHostId: peer, ownerEpoch: guestBot.ownerEpoch, botId, source } }), /路径不在/);
 
   const send = (requestId: string, text: string) => guest.app.command({ type: "message.send", requestId, botId, threadId: guestThread, text });
-  await send("guest-agree", "同意");
-  const acceptedChat = await findEventually("normal guest message", async () => (await ownerLedger()).data.messages.find(m => m.text === "同意" && m.author.kind === "person"));
-  assert.deepEqual(acceptedChat.author, { kind: "person", id: guestAuthor, name: "zhouyu" });
-  assert.equal((await ownerLedger()).data.attentions.find(a => a.id === "owner-approval")?.state, "open");
-  await findEventually("reply with guest speaker prefix", async () => (await ownerLedger()).data.messages.find(m => m.author.kind === "bot" && m.text.includes("[zhouyu] 同意")));
-  await assert.rejects(owner.app.answerAttentionAsBot(bot, { attentionId: "owner-question", answers: ownerSecret,
-    sourceMessageIds: [acceptedChat.id] }, "refuse-guest-bind"), ownerOnly);
-  await send("guest-no-memory-management", "尝试修改所有者记忆");
-  await findEventually("forwarded chat cannot invoke owner memory management", () => ownerModels.requests.flat().find(m =>
-    m.role === "toolResult" && m.toolName === "memory_forget" && JSON.stringify(m.content).includes("此操作仅限所有者")));
-  assert.ok((await ownerLedger()).data.memories.some(m => m.id === "owner-memory"));
+  // Settle initial pre-share open cards via owner, keeping owner-question and adding owner-question-bot so we test both card reply and question_answer
+  await owner.app.mutateState(l => {
+    for (const id of ["owner-approval", "owner-rule", "owner-routine"]) {
+      const card = l.data.attentions.find(a => a.id === id);
+      if (card) { card.state = "resolved"; card.value = "已忽略"; }
+    }
+    owner.app.openAttention(l, attention("owner-question-bot", "decision", { question: "所有者发起的代答提问", options: ["方案二", "方案三"] }));
+    changed(l);
+  });
 
+  // Collaborator sends a chat message while 2 decision cards are open (so it stays in chat), answers owner-question via card, then answers owner-question-bot via question_answer
+  await send("guest-chat-choice", "我选方案二，先走这个");
+  const acceptedChat = await findEventually("normal guest message", async () => (await ownerLedger()).data.messages.find(m => m.text === "我选方案二，先走这个" && m.author.kind === "person"));
+  assert.deepEqual(acceptedChat.author, { kind: "person", id: guestAuthor, name: "zhouyu" });
+  const ownerQCard = history.attentions?.find(a => a.id.endsWith("/owner-question"))!;
+  await guest.app.command({ type: "attention.reply", requestId: "guest-card-owner-q", attentionId: ownerQCard.id, value: "方案一" });
+  assert.deepEqual((await ownerLedger()).data.attentions.find(a => a.id === "owner-question")?.answeredVia, { kind: "person", id: guestAuthor });
+  const ownerQuestionRes = await owner.app.answerAttentionAsBot(bot, { attentionId: "owner-question-bot", answers: "方案二",
+    sourceMessageIds: [acceptedChat.id] }, "guest-answers-owner-question");
+  assert.equal(ownerQuestionRes.status, "resolved_local");
+  assert.deepEqual((await ownerLedger()).data.attentions.find(a => a.id === "owner-question-bot")?.answeredVia, {
+    kind: "person", id: guestAuthor, messageIds: [acceptedChat.id],
+  });
+
+  // Collaborator memory_set & memory_forget
+  await send("guest-memory-set", "协作者保存共享记忆");
+  await findEventually("collaborator memory_set persisted", async () =>
+    (await ownerLedger()).data.memories.find(m => m.id === "guest-shared-memory" && m.text === "周屿新增的团队记忆"));
+  await send("guest-memory-forget", "协作者删除共享记忆");
+  await findEventually("collaborator memory_forget deleted", async () =>
+    !(await ownerLedger()).data.memories.some(m => m.id === "guest-shared-memory") ? true : undefined);
+
+  // Collaborator folder_remember & folder_forget
+  await send("guest-folder-remember", "协作者关联工作文件夹");
+  await findEventually("collaborator folder_remember added", async () =>
+    (await ownerLedger()).data.bots.find(b => b.id === bot)?.folders.includes(canonicalCollabFolder) ? true : undefined);
+  await send("guest-folder-forget", "协作者解除工作文件夹");
+  await findEventually("collaborator folder_forget removed", async () =>
+    !(await ownerLedger()).data.bots.find(b => b.id === bot)?.folders.includes(canonicalCollabFolder) ? true : undefined);
+
+  // Collaborator route_propose & confirming rule card
+  await send("guest-route-propose", "协作者提出共享规矩");
+  const guestRuleCard = await findEventually("collaborator rule card projected", () =>
+    guest.events.flatMap(e => e.type === "thread.delta" ? e.attentions ?? [] : []).find(a => a.kind === "rule" && a.question.includes("协作者共享规矩")));
+  assert.equal(guestRuleCard.viewerMayAnswer, true);
+  await guest.app.command({ type: "attention.reply", requestId: "guest-confirm-rule", attentionId: guestRuleCard.id, value: "确认" });
+  await findEventually("collaborator confirmed rule enabled", async () =>
+    (await ownerLedger()).data.rules.find(r => r.name === "协作者共享规矩" && r.confirmed && r.enabled));
+
+  // Collaborator routine_set, routine_list, routine_delete & confirming deletion card
+  await send("guest-routine-set", "协作者新增共享例行");
+  await findEventually("collaborator routine_set persisted", async () =>
+    (await ownerLedger()).data.routines.find(r => r.id === "guest-e2e-routine"));
+  await send("guest-routine-list", "协作者查看共享例行");
+  await findEventually("collaborator routine_list returned routine", () =>
+    ownerModels.requests.flat().find(m => m.role === "toolResult" && m.toolName === "routine_list" && JSON.stringify(m.content).includes("guest-e2e-routine")));
+  await send("guest-routine-delete", "协作者删除共享例行");
+  const guestRoutineDelCard = await findEventually("collaborator routine delete card projected", () =>
+    guest.events.flatMap(e => e.type === "thread.delta" ? e.attentions ?? [] : []).find(a => a.routineDeletion?.id === "guest-e2e-routine"));
+  assert.equal(guestRoutineDelCard.viewerMayAnswer, true);
+  await guest.app.command({ type: "attention.reply", requestId: "guest-confirm-routine-del", attentionId: guestRoutineDelCard.id, value: "删除" });
+  await findEventually("collaborator routine deleted", async () =>
+    !(await ownerLedger()).data.routines.some(r => r.id === "guest-e2e-routine") ? true : undefined);
+
+  // Collaborator work_start + approval card + work_send + work_reassign + work_cancel
   await send("guest-work", "开始共享审批演练");
   const work = await findEventually("work from guest source", async () => (await ownerLedger()).data.works.find(w => w.title === "共享排期演练"));
   assert.equal(work.requestedBy, guestAuthor);
   const card = await findEventually("guest's full approval on view", () => guest.events.findLast(e => e.type === "thread.delta" &&
-    e.attentions?.some(a => a.kind === "approval" && a.requestedBy === guestAuthor)));
+    e.attentions?.some(a => a.kind === "approval" && a.requestedBy === guestAuthor && a.remoteRequest?.kind === "approval")));
   assert.equal(card.type, "thread.delta");
-  const own = card.attentions?.find(a => a.kind === "approval" && a.requestedBy === guestAuthor)!;
+  const own = card.attentions?.find(a => a.kind === "approval" && a.requestedBy === guestAuthor && a.remoteRequest?.kind === "approval")!;
   assert.equal(own.viewerMayAnswer, true);
   assert.equal(own.requestedByName, "zhouyu");
   assert.deepEqual(own.remoteRequest, { kind: "approval", options: ["批准", "拒绝"] });
@@ -378,6 +464,26 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
   const settled = await findEventually("guest approval recorded", async () => (await ownerLedger()).data.attentions.find(a => a.id.startsWith("report-attention:permission-") && a.state === "resolved"));
   assert.deepEqual(settled.answeredVia, { kind: "person", id: guestAuthor });
   assert.equal((await ownerLedger()).data.works.find(w => w.id === work.id)?.phase, "running");
+
+  targetWorkIdForCollab = work.id;
+  await send("guest-work-send", "协作者补充演练事项");
+  await findEventually("collaborator work_send queued/delivered", async () =>
+    (await ownerLedger()).data.works.find(w => w.id === work.id && w.guestTouched === true));
+  await send("guest-work-reassign", "协作者改派演练事项");
+  await findEventually("collaborator work_reassign switched to self", async () => {
+    const l = await ownerLedger();
+    const w = l.data.works.find(item => item.id === work.id);
+    const a = l.data.assignments.find(item => item.id === w?.assignmentId);
+    return a?.assignee === "self" ? true : undefined;
+  });
+  await send("guest-work-cancel", "协作者取消演练事项");
+  await findEventually("collaborator work_cancel cancelled work", async () =>
+    (await ownerLedger()).data.works.find(w => w.id === work.id && w.outcome === "cancelled"));
+
+  // Ensure none of the collaborator business tools hit "此操作仅限所有者"
+  const ownerOnlyToolErrors = ownerModels.requests.flat().filter(m =>
+    m.role === "toolResult" && m.isError && JSON.stringify(m.content).includes("此操作仅限所有者"));
+  assert.deepEqual(ownerOnlyToolErrors, []);
 
   const child = await owner.app.createWork(bot, { title: "子事项", goal: "承接审批演练", criteria: ["继承归属"], parentWorkId: work.id,
     assignee: dispatcher.id }, "child");

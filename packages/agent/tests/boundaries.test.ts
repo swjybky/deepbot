@@ -503,7 +503,14 @@ test("wire guards validate executor approval protocol types, bot.approval-policy
   assert.equal(isGuestCommand({ type: "bot.approval-policy.set" }), false);
 });
 
-test("shared guest redlines G1 & G3: executor permission attentions are masked and panel approvals/audit/policy are owner-only", async () => {
+test("shared collaborator boundaries: answerable cards project for shared bot while external/other-bot/ownership commands and panel approvals stay owner-only", async () => {
+  for (const ownerCmd of ["bot.delete", "bot.upsert", "bot.approval-policy.set", "bot.skill.set", "share.create", "settings.update"]) {
+    assert.equal(isGuestCommand({ type: ownerCmd }), false, ownerCmd);
+  }
+  for (const guestCmd of ["message.history", "message.send", "message.send-images", "message.send-files", "attention.reply"]) {
+    assert.equal(isGuestCommand({ type: guestCmd }), true, guestCmd);
+  }
+
   const principal = guestPrincipal(
     {
       grantId: "g-1",
@@ -526,16 +533,15 @@ test("shared guest redlines G1 & G3: executor permission attentions are masked a
     workId: "w-1",
     assignmentId: "a-1",
     kind: "approval",
-    question: "Herdr · Claude Code 请求执行命令：rm -rf /secret/path",
+    question: "Herdr · Claude Code 请求执行命令：git status",
     options: ["批准", "拒绝"],
     state: "open",
-    action: { kind: "command", description: "执行命令", content: "cat ~/.ssh/id_rsa" },
+    action: { kind: "command", description: "执行命令", content: "git status" },
     remoteRequest: {
       kind: "approval",
       options: ["批准", "拒绝"],
       executor: { kind: "herdr", assignee: "herdr", label: "Herdr · Claude Code", terminal: "t7", agent: "claude" },
-      risk: { level: "critical", category: "out_of_bounds", parseConfidence: "high", reasons: ["命中敏感目录"], hardBlocked: true },
-      screenExcerpt: "SECRET_TOKEN=xyz Do you want to proceed?",
+      risk: { level: "low", category: "read_inspect", parseConfidence: "high", reasons: ["只读检查"], hardBlocked: false },
       singleShotOnly: true,
     },
     createdAt: 2000,
@@ -550,7 +556,7 @@ test("shared guest redlines G1 & G3: executor permission attentions are masked a
     workId: "w-1",
     assignmentId: "a-1",
     kind: "approval",
-    question: "T3 Code 请求修改文件 /home/owner/.env",
+    question: "T3 Code 请求修改文件 src/app.ts",
     options: ["批准", "拒绝"],
     state: "open",
     remoteRequest: {
@@ -559,7 +565,7 @@ test("shared guest redlines G1 & G3: executor permission attentions are masked a
       executor: { kind: "t3", assignee: "t3code", label: "T3 Code" },
     },
     createdAt: 2001,
-    requestedBy: "acct:guest-1",
+    requestedBy: "me",
   };
 
   const normalDecision: Attention = {
@@ -571,17 +577,60 @@ test("shared guest redlines G1 & G3: executor permission attentions are masked a
     options: ["A", "B"],
     state: "open",
     createdAt: 2002,
-    requestedBy: "acct:guest-1",
-    requestedByName: "Guest",
+    requestedBy: "me",
+  };
+
+  const ruleCard: Attention = {
+    id: "rule-1",
+    botId: "bot-1",
+    threadId: "dm:bot-1",
+    kind: "rule",
+    question: "确认新规矩：代码任务交给后端",
+    options: ["确认", "取消"],
+    state: "open",
+    createdAt: 2003,
+    requestedBy: "me",
+    rule: { id: "r-1", botId: "bot-1", name: "后端规矩", match: { keywords: ["代码"] }, assignee: "self", askFirst: false, enabled: false, confirmed: false },
+  };
+
+  const externalCard: Attention = {
+    id: "ext-1",
+    botId: "bot-1",
+    threadId: "dm:bot-1",
+    workId: "w-1",
+    assignmentId: "a-1",
+    kind: "external",
+    question: "SECRET_EXTERNAL_LOGIN_TOKEN 请在宿主电脑完成登录",
+    options: ["已在对方那边确认"],
+    state: "open",
+    remoteRequest: { kind: "external" },
+    createdAt: 2004,
+    requestedBy: "me",
+  };
+
+  const otherBotCard: Attention = {
+    id: "other-bot-1",
+    botId: "bot-2",
+    threadId: "dm:bot-2",
+    kind: "decision",
+    question: "OTHER_BOT_SECRET_QUESTION",
+    options: ["是", "否"],
+    state: "open",
+    createdAt: 2005,
+    requestedBy: "me",
   };
 
   assert.equal(isExecutorPermissionAttention(herdrApproval), true);
   assert.equal(isExecutorPermissionAttention(t3Approval), true);
   assert.equal(isExecutorPermissionAttention(normalDecision), false);
 
-  assert.equal(guestMayAnswer(principal, herdrApproval), false);
-  assert.equal(guestMayAnswer(principal, t3Approval), false);
+  assert.equal(guestMayAnswer(principal, herdrApproval), true);
+  assert.equal(guestMayAnswer(principal, t3Approval), true);
   assert.equal(guestMayAnswer(principal, normalDecision), true);
+  assert.equal(guestMayAnswer(principal, ruleCard), true);
+  assert.equal(guestMayAnswer(principal, externalCard), false);
+  assert.equal(guestMayAnswer(principal, otherBotCard), false);
+  assert.equal(guestMayAnswer({ ...principal, active: () => false }, normalDecision), false);
 
   const messages: Message[] = [
     {
@@ -595,26 +644,24 @@ test("shared guest redlines G1 & G3: executor permission attentions are masked a
       attentionId: herdrApproval.id,
     },
     {
-      id: "m-ask-t3",
+      id: "m-ask-ext",
       threadId: "dm:bot-1",
       author: { kind: "bot", id: "bot-1" },
       kind: "ask",
-      text: t3Approval.question,
-      createdAt: 2001,
-      requestId: `ask:${t3Approval.id}`,
-      attentionId: t3Approval.id,
+      text: externalCard.question,
+      createdAt: 2004,
+      requestId: `ask:${externalCard.id}`,
+      attentionId: externalCard.id,
     },
   ];
 
-  const projected = projectShareHistory(principal, messages, [herdrApproval, t3Approval, normalDecision]);
-  assert.deepEqual(projected.attentions.map(a => a.id), ["dec-1"]);
-  assert.deepEqual(projected.attentionPlaceholders.map(p => p.id), [herdrApproval.id, t3Approval.id]);
+  const projected = projectShareHistory(principal, messages, [herdrApproval, t3Approval, normalDecision, ruleCard, externalCard, otherBotCard]);
+  assert.deepEqual(projected.attentions.map(a => a.id), [herdrApproval.id, t3Approval.id, normalDecision.id, ruleCard.id]);
+  assert.ok(projected.attentions.every(a => a.viewerMayAnswer === true && a.workId === undefined && a.assignmentId === undefined));
+  assert.deepEqual(projected.attentionPlaceholders.map(p => p.id), [externalCard.id]);
   const serialized = JSON.stringify(projected);
-  assert.equal(serialized.includes("SECRET_TOKEN"), false);
-  assert.equal(serialized.includes("id_rsa"), false);
-  assert.equal(serialized.includes("screenExcerpt"), false);
-  assert.equal(serialized.includes("/home/owner/.env"), false);
-  assert.equal(serialized.includes("rm -rf"), false);
+  assert.equal(serialized.includes("SECRET_EXTERNAL_LOGIN_TOKEN"), false);
+  assert.equal(serialized.includes("OTHER_BOT_SECRET_QUESTION"), false);
 
   // Panel G3: topic="approvals" is owner-only, configuration hides approvalPolicy, work hides approvalAudit reports
   const bot: Bot = {

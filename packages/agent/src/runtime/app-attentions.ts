@@ -22,7 +22,7 @@ import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
 import { parseHerdrMachine } from "../connectors/herdr-agents.ts";
 import {
   guestMayAnswer,
-  isExecutorPermissionAttention,
+  isShareAnswerableAttention,
   ownerOnly,
   personAuthor,
   shareUnavailable,
@@ -641,13 +641,6 @@ export async function respondHerdrPermissionAsBot(
   const preBot = pre.data.bots.find((b) => b.id === botId);
   if (!preBot) throw new Error("Bot 不存在");
   app.assertBotExecutable(preBot);
-  for (const id of pre.activeSources?.[preBot.threadId] ?? []) {
-    const msg = pre.data.messages.find((m) => m.id === id && m.threadId === preBot.threadId)
-      ?? await app.findMessage(id, preBot.threadId);
-    if (msg?.author.kind === "person" && msg.author.id !== "me") {
-      throw ownerOnly();
-    }
-  }
   if (pre.requests[taskKey]) {
     return parseCachedHerdrPermResult(pre.requests[taskKey]!, args);
   }
@@ -680,9 +673,6 @@ export async function respondHerdrPermissionAsBot(
     }
     if (pre.data.settings.permissions.herdrBotApproval !== true) {
       throw new Error("「允许 Bot 自主代审 Herdr 权限」开关已关闭，Herdr 权限审批必须由用户本人处理");
-    }
-    if ((preWork.requestedBy && preWork.requestedBy !== "me") || preWork.guestTouched === true) {
-      throw new Error("该事项涉及共享访客，不能由 Bot 自主代审 Herdr 权限，请转交主人本人处理");
     }
   }
 
@@ -872,7 +862,7 @@ export function openAttention(
   const work = input.workId ? l.data.works.find(w => w.id === input.workId && w.threadId === input.threadId) : undefined;
   const requester = input.workId ? { requestedBy: work?.requestedBy ?? "me" as const, ...(work?.requestedByName ? { requestedByName: work.requestedByName } : {}) } :
     triggerRequester((l.activeSources?.[input.threadId] ?? []).map(id => l.data.messages.find(m => m.id === id && m.threadId === input.threadId)));
-  const attributed = !isExecutorPermissionAttention(input) && (input.kind === "decision" || input.kind === "approval") && !input.rule && !input.routineDeletion && input.remoteRequest?.kind !== "external";
+  const attributed = isShareAnswerableAttention(input);
   const a: Attention = { ...input, ...(attributed ? requester : {}), state: "open", createdAt: Date.now() };
   l.data.attentions.push(a);
   if (a.workId) {

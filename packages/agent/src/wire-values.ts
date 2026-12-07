@@ -13,11 +13,11 @@ export const hasKey = <T extends object>(object: T, key: PropertyKey): key is ke
 export const errorMessage = (error: unknown, fallback?: string): string =>
   error instanceof Error ? error.message : fallback ?? String(error);
 
-export function guestViewerOwnsAttention(accountId: string | undefined, attention: Pick<Attention, "viewerMayAnswer" | "requestedBy"> | undefined): boolean {
-  return Boolean(accountId && attention?.viewerMayAnswer === true && attention.requestedBy === `acct:${accountId}`);
+export function guestViewerOwnsAttention(accountId: string | undefined, attention: Pick<Attention, "viewerMayAnswer"> | undefined): boolean {
+  return Boolean(accountId && attention?.viewerMayAnswer === true);
 }
 
-export function guestViewerMayAnswer(accountId: string | undefined, attention: Pick<Attention, "viewerMayAnswer" | "requestedBy" | "state" | "replyPending"> | undefined): boolean {
+export function guestViewerMayAnswer(accountId: string | undefined, attention: Pick<Attention, "viewerMayAnswer" | "state" | "replyPending"> | undefined): boolean {
   return attention?.state === "open" && !attention.replyPending && guestViewerOwnsAttention(accountId, attention);
 }
 
