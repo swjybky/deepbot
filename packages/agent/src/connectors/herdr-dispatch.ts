@@ -5,9 +5,16 @@ import { DurableRecords, KeyedSerial } from "./support.ts";
 import type { HerdrConnector } from "./herdr.ts";
 import { ADDRESS, DEEPBOT_LABEL, hcError, hcFailure, isHcUnsettledStartupError, parseJson, selectWindowSpace, shellInForeground } from "./herdr.ts";
 import { findAgentCommand, herdrAgentStatuses, readHerdrMachineConfig, remoteHerdrId, resolveLaunch, type HerdrConfig, type HerdrMachineConfig, type HerdrPathContext } from "./herdr-agents.ts";
-import { classifyHerdrStartupScreen, type HerdrStartupClassifyOptions } from "./herdr-startup.ts";
+import { classifyHerdrStartupScreen, type HerdrStartupClassifyOptions, type HerdrStartupScreenClassification } from "./herdr-startup.ts";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { errorMessage, isRecord } from "../wire-values.ts";
+
+type PendingStartupInput = {
+  inputId: string;
+  text: string;
+  requireAgent: boolean;
+};
 
 /**
  * What DeepBot remembers about one dispatched Herdr agent. `deliveredTurn` is hc's turn when the latest input went in;
@@ -30,6 +37,7 @@ type HerdrRecord = {
   activeBlockKey?: string;
   activeDisconnectKey?: string;
   blockedCount?: number;
+  pendingStartupInput?: PendingStartupInput;
   inputs: string[];
   cancelled: boolean;
   ended: boolean;
@@ -141,7 +149,25 @@ const MAX_STARTUP_ACTIONS = 3;
 /** Grace window before force-sending over a startup ready banner still falsely flagged as blocked. */
 const READY_BANNER_GRACE_MS = 1_200;
 /** Max wait for the screen/status to advance after sending a startup confirmation/dismiss key. */
-const STARTUP_TRANSITION_MS = 2_500;
+const STARTUP_TRANSITION_MS = 6_000;
+/** Max brief rechecks when `hc send` returns exit code 9 before `hc get` status has synced to `blocked`. */
+const MAX_CODE9_UNSYNCED_RECHECKS = 2;
+
+type StartupBlockedCategory = Extract<HerdrStartupScreenClassification, { kind: "manual_blocked" }>["category"];
+
+class HerdrStartupBlocked extends Error {
+  readonly category: StartupBlockedCategory;
+  readonly reason: string;
+  readonly screen?: string;
+  constructor(category: StartupBlockedCategory, reason: string, screen?: string) {
+    super(reason);
+    this.category = category;
+    this.reason = reason;
+    if (screen !== undefined) this.screen = screen;
+  }
+}
+
+class HerdrUnsettledStartupTimeout extends Error {}
 
 type ObserveFailureKind = "not_found" | "needs_login" | "disconnected" | "timeout" | "other";
 class HerdrObserveError extends Error {
@@ -247,13 +273,26 @@ export class HerdrDispatch implements DispatchPort {
       this.records.put(record);
       // Wait for the agent to boot, resolve safe startup prompts (e.g. target folder trust or welcome banner),
       // and leave any initial shell or working state before the first send.
-      const readiness = await this.waitForReady(config, terminal, launch.name, launch.unlisted, record);
-      await this.deliver(config, record, `start:${input.assignmentId}`, briefText(input.assignmentId, input.brief), {
-        requireAgent: launch.unlisted,
-        startup: true,
-        startupActionsUsed: readiness.startupActionsUsed,
-        ...(readiness.lastActionFingerprint ? { lastActionFingerprint: readiness.lastActionFingerprint } : {}),
-      });
+      const startupInputId = `start:${input.assignmentId}`;
+      const startupText = briefText(input.assignmentId, input.brief);
+      const requireAgent = launch.unlisted;
+      let startupBlocked: HerdrStartupBlocked | undefined;
+      try {
+        const readiness = await this.waitForReady(config, terminal, launch.name, requireAgent, record);
+        await this.deliver(config, record, startupInputId, startupText, {
+          requireAgent,
+          startup: true,
+          startupActionsUsed: readiness.startupActionsUsed,
+          ...(readiness.lastActionFingerprint ? { lastActionFingerprint: readiness.lastActionFingerprint } : {}),
+          ...(readiness.lastActionAt ? { lastActionAt: readiness.lastActionAt } : {}),
+        });
+      } catch (error) {
+        if (error instanceof HerdrStartupBlocked) {
+          startupBlocked = error;
+        } else {
+          throw error;
+        }
+      }
       record = this.records.get(input.assignmentId)!;
       const observed = await this.observe(config, terminal).catch(() => undefined);
       const remoteCwd = remote ? (observed?.cwd || input.brief.cwd || undefined) : undefined;
@@ -264,9 +303,19 @@ export class HerdrDispatch implements DispatchPort {
         ...(remoteCwd ? { remoteCwd } : {}),
       };
       if (observed?.where) record.where = observed.where;
+      if (startupBlocked && !record.inputs.includes(startupInputId)) {
+        record.pendingStartupInput = {
+          inputId: startupInputId,
+          text: startupText,
+          requireAgent,
+        };
+      }
       this.records.put(record);
       const targetLabel = this.machine ? `远端 Herdr（${this.machine}）` : "Herdr";
-      this.records.report(record, { kind: "progress", text: `已在 ${targetLabel} 启动 ${label}（${terminal}${record.where ? `，${record.where}` : ""}）` }, "started");
+      const startedText = startupBlocked
+        ? `已在 ${targetLabel} 启动 ${label}（${terminal}${record.where ? `，${record.where}` : ""}），正在等待处理启动弹窗（${startupBlocked.reason}），处理后将自动发送任务指令`
+        : `已在 ${targetLabel} 启动 ${label}（${terminal}${record.where ? `，${record.where}` : ""}）`;
+      this.records.report(record, { kind: "progress", text: startedText }, "started");
       return record.ref;
     });
   }
@@ -354,9 +403,14 @@ export class HerdrDispatch implements DispatchPort {
     if (ready.code !== 0 && ready.code !== 124) throw new Error(hcError(ready));
   }
 
-  private async failWithScreen(config: HerdrConfig, terminal: string, message: string): Promise<never> {
+  private async failWithScreen(
+    config: HerdrConfig,
+    terminal: string,
+    message: string,
+    ErrorCtor: new (msg: string) => Error = Error,
+  ): Promise<never> {
     const screen = await this.screen(config, terminal, 12);
-    throw new Error(`${message}${screen ? `\n\n${screen}` : ""}`);
+    throw new ErrorCtor(`${message}${screen ? `\n\n${screen}` : ""}`);
   }
 
   private async waitWhileWorking(config: HerdrConfig, terminal: string, deadline: number, pauseMs: number) {
@@ -369,9 +423,18 @@ export class HerdrDispatch implements DispatchPort {
 
   private startupClassifyOptions(record: HerdrRecord, allowFolderTrust = true): HerdrStartupClassifyOptions {
     const homeDir = this.connector.pathContext?.homeDir;
+    const allowedSafeRoots: string[] = [];
+    if (this.dataDir) {
+      const safeBotId = record.brief.botId?.trim().replace(/[^a-zA-Z0-9_-]/g, "_");
+      if (safeBotId) {
+        allowedSafeRoots.push(join(this.dataDir, "bots", safeBotId, "workspace"));
+      }
+      allowedSafeRoots.push(join(this.dataDir, "shared"));
+    }
     return {
       allowFolderTrust: allowFolderTrust && !this.machine && record.brief.permissions.files !== false,
       ...(homeDir ? { homeDir } : {}),
+      ...(allowedSafeRoots.length ? { allowedSafeRoots } : {}),
     };
   }
 
@@ -393,6 +456,7 @@ export class HerdrDispatch implements DispatchPort {
     deadline: number,
     transitionGraceMs: number,
   ): Promise<void> {
+    const category: StartupBlockedCategory = classification.kind === "folder_trust" ? "permission" : "unknown";
     const fingerprint = `${classification.kind}:${visibleScreen}`;
     if (fingerprint === state.lastActionFingerprint) {
       const elapsed = Date.now() - state.lastActionAt;
@@ -401,10 +465,10 @@ export class HerdrDispatch implements DispatchPort {
         await delay(this.pollDelay(Math.min(remaining, transitionGraceMs - elapsed)));
         return;
       }
-      throw this.blockedError(terminal, classification.reason, visibleScreen);
+      throw new HerdrStartupBlocked(category, classification.reason, visibleScreen);
     }
     if (state.actionsUsed >= MAX_STARTUP_ACTIONS) {
-      throw this.blockedError(terminal, classification.reason, visibleScreen);
+      throw new HerdrStartupBlocked(category, classification.reason, visibleScreen);
     }
     const result = await this.connector.runHc(config, ["keys", "--json", "--", terminal, ...classification.keys], 30_000);
     if (result.code !== 0) {
@@ -426,7 +490,7 @@ export class HerdrDispatch implements DispatchPort {
     name: string,
     requireAgent: boolean,
     record: HerdrRecord,
-  ): Promise<{ startupActionsUsed: number; lastActionFingerprint?: string }> {
+  ): Promise<{ startupActionsUsed: number; lastActionFingerprint?: string; lastActionAt?: number }> {
     const deadline = Date.now() + this.bootMs;
     await this.waitHc(config, terminal, this.bootMs);
 
@@ -439,6 +503,11 @@ export class HerdrDispatch implements DispatchPort {
     let readyBannerSince: number | undefined;
     const readyBannerGraceMs = this.startupWindowMs(READY_BANNER_GRACE_MS, 5);
     const transitionGraceMs = this.startupWindowMs(STARTUP_TRANSITION_MS, 4);
+    const readinessResult = () => ({
+      startupActionsUsed: startupState.actionsUsed,
+      ...(startupState.lastActionFingerprint ? { lastActionFingerprint: startupState.lastActionFingerprint } : {}),
+      ...(startupState.lastActionAt > 0 ? { lastActionAt: startupState.lastActionAt } : {}),
+    });
 
     for (;;) {
       const observed = await this.observe(config, terminal);
@@ -502,10 +571,10 @@ export class HerdrDispatch implements DispatchPort {
             await delay(this.pollDelay(Math.min(deadline - now, graceRemaining)));
             continue;
           }
-          return {
-            startupActionsUsed: startupState.actionsUsed,
-            ...(startupState.lastActionFingerprint ? { lastActionFingerprint: startupState.lastActionFingerprint } : {}),
-          };
+          return readinessResult();
+        }
+        if (observed.status === "blocked" && classification.kind === "manual_blocked") {
+          throw new HerdrStartupBlocked(classification.category, classification.reason, visibleScreen);
         }
         if (
           !observed.status &&
@@ -514,13 +583,10 @@ export class HerdrDispatch implements DispatchPort {
             classification.category === "terms" ||
             classification.category === "untrusted_path")
         ) {
-          throw this.blockedError(terminal, classification.reason, visibleScreen);
+          throw new HerdrStartupBlocked(classification.category, classification.reason, visibleScreen);
         }
       }
-      return {
-        startupActionsUsed: startupState.actionsUsed,
-        ...(startupState.lastActionFingerprint ? { lastActionFingerprint: startupState.lastActionFingerprint } : {}),
-      };
+      return readinessResult();
     }
   }
 
@@ -530,9 +596,18 @@ export class HerdrDispatch implements DispatchPort {
     record: HerdrRecord,
     inputId: string,
     text: string,
-    options: { requireAgent?: boolean; startup?: boolean; startupActionsUsed?: number; lastActionFingerprint?: string } = {},
+    options: { requireAgent?: boolean; startup?: boolean; startupActionsUsed?: number; lastActionFingerprint?: string; lastActionAt?: number } = {},
   ) {
-    if (record.inputs.includes(inputId)) return;
+    if (record.inputs.includes(inputId)) {
+      if (record.pendingStartupInput?.inputId === inputId) {
+        const current = this.records.get(record.assignmentId);
+        if (current?.pendingStartupInput?.inputId === inputId) {
+          delete current.pendingStartupInput;
+          this.records.put(current);
+        }
+      }
+      return;
+    }
     const { requireAgent = false, startup = false } = options;
     const terminal = record.terminal!;
     const settleDeadline = Date.now() + Math.min(this.bootMs, SETTLE_RETRY_MS);
@@ -541,9 +616,11 @@ export class HerdrDispatch implements DispatchPort {
     const startupState: { actionsUsed: number; lastActionFingerprint?: string; lastActionAt: number } = {
       actionsUsed: options.startupActionsUsed ?? 0,
       ...(options.lastActionFingerprint ? { lastActionFingerprint: options.lastActionFingerprint } : {}),
-      lastActionAt: 0,
+      lastActionAt: options.lastActionAt ?? 0,
     };
     let attempt = 0;
+    let forceNextStartupSend = false;
+    let code9UnsyncedRechecks = 0;
     let result: { code: number; stdout: string; stderr: string };
     for (;;) {
       if (this.records.get(record.assignmentId)?.cancelled) throw new Error("Herdr 派工已取消");
@@ -558,10 +635,14 @@ export class HerdrDispatch implements DispatchPort {
       if (observed.shell) throw new Error(`Herdr 里的智能体（${terminal}）已退出，终端回到了 ${observed.shell}，内容没有发出，需要重新派工`);
       if (requireAgent && !observed.agent) throw new Error(`Herdr 未在 ${terminal} 识别到智能体，任务没有发出`);
 
-      let forceStartupSend = false;
+      let forceStartupSend = forceNextStartupSend;
+      forceNextStartupSend = false;
       if (observed.status === "blocked") {
-        if (!startup || observed.turn !== 0) {
+        if (!startup) {
           throw this.blockedError(terminal, "权限或提问");
+        }
+        if (observed.turn !== 0) {
+          throw new HerdrStartupBlocked("unknown", "权限或提问");
         }
         const visibleScreen = await this.screen(config, terminal, 0);
         const classification = classifyHerdrStartupScreen(
@@ -577,14 +658,14 @@ export class HerdrDispatch implements DispatchPort {
         if (classification.kind === "ready_banner") {
           forceStartupSend = true;
         } else {
-          throw this.blockedError(terminal, classification.reason, visibleScreen);
+          throw new HerdrStartupBlocked(classification.category, classification.reason, visibleScreen);
         }
       }
 
-      if (attempt > 0 && observed.status === "working") {
+      if ((attempt > 0 || startup) && observed.status === "working") {
         const remaining = settleDeadline - Date.now();
-        if (remaining <= 0) await this.failWithScreen(config, terminal, unsettledTimeoutMessage);
-        await this.waitWhileWorking(config, terminal, settleDeadline, this.retryDelay(attempt, remaining));
+        if (remaining <= 0) await this.failWithScreen(config, terminal, unsettledTimeoutMessage, HerdrUnsettledStartupTimeout);
+        await this.waitWhileWorking(config, terminal, settleDeadline, this.retryDelay(Math.max(1, attempt), remaining));
         continue;
       }
       const sendArgs = forceStartupSend
@@ -604,6 +685,14 @@ export class HerdrDispatch implements DispatchPort {
           if (afterBlocked.shell) {
             throw new Error(`Herdr 里的智能体（${terminal}）已退出，终端回到了 ${afterBlocked.shell}，内容没有发出，需要重新派工`);
           }
+          if (afterBlocked.status === "working") {
+            const remaining = settleDeadline - Date.now();
+            if (remaining > 0) {
+              await this.waitWhileWorking(config, terminal, settleDeadline, this.pollDelay(remaining));
+              continue;
+            }
+            await this.failWithScreen(config, terminal, unsettledTimeoutMessage, HerdrUnsettledStartupTimeout);
+          }
           if (afterBlocked.turn === 0) {
             const visibleScreen = await this.screen(config, terminal, 0);
             const classification = classifyHerdrStartupScreen(
@@ -612,16 +701,41 @@ export class HerdrDispatch implements DispatchPort {
               record.brief.cwd,
               this.startupClassifyOptions(record),
             );
+            if (classification.kind === "folder_trust" || classification.kind === "dismissible_banner") {
+              // Handle directly even if `hc get` status has not synced to "blocked" yet.
+              await this.advanceStartupPrompt(config, terminal, classification, visibleScreen, startupState, settleDeadline, transitionGraceMs);
+              continue;
+            }
+            if (classification.kind === "ready_banner") {
+              const remaining = settleDeadline - Date.now();
+              if (remaining > 0) {
+                forceNextStartupSend = true;
+                continue;
+              }
+            }
             if (
-              classification.kind === "ready_banner" ||
-              classification.kind === "folder_trust" ||
-              classification.kind === "dismissible_banner"
+              classification.kind === "manual_blocked" &&
+              afterBlocked.status !== "blocked" &&
+              classification.category === "unknown" &&
+              code9UnsyncedRechecks < MAX_CODE9_UNSYNCED_RECHECKS
             ) {
               const remaining = settleDeadline - Date.now();
-              if (remaining > 0) continue;
+              if (remaining > 0) {
+                code9UnsyncedRechecks += 1;
+                await delay(this.pollDelay(remaining));
+                continue;
+              }
             }
-            throw this.blockedError(terminal, classification.kind === "manual_blocked" ? classification.reason : "权限或提问", visibleScreen);
+            throw new HerdrStartupBlocked(
+              classification.kind === "manual_blocked" ? classification.category : "unknown",
+              classification.kind === "manual_blocked" ? classification.reason : "权限或提问",
+              visibleScreen,
+            );
           }
+          throw new HerdrStartupBlocked("unknown", "权限或提问");
+        }
+        if (startup) {
+          throw new HerdrStartupBlocked("unknown", "权限或提问");
         }
         throw this.blockedError(terminal, "权限或提问");
       }
@@ -629,7 +743,7 @@ export class HerdrDispatch implements DispatchPort {
       if (!isHcUnsettledStartupError(result)) throw new Error(hcError(result));
       attempt += 1;
       const remaining = settleDeadline - Date.now();
-      if (remaining <= 0) await this.failWithScreen(config, terminal, unsettledTimeoutMessage);
+      if (remaining <= 0) await this.failWithScreen(config, terminal, unsettledTimeoutMessage, HerdrUnsettledStartupTimeout);
       await delay(this.retryDelay(attempt, remaining));
     }
     const sent = parseJson(result.stdout);
@@ -639,6 +753,9 @@ export class HerdrDispatch implements DispatchPort {
     current.sawWorking = isRecord(sent) && sent.started === true;
     current.deliveredTurn = isRecord(sent) && typeof sent.turn === "number" ? sent.turn : current.deliveredTurn;
     delete current.activeBlockKey;
+    if (current.pendingStartupInput?.inputId === inputId) {
+      delete current.pendingStartupInput;
+    }
     this.records.put(current);
   }
 
@@ -647,6 +764,14 @@ export class HerdrDispatch implements DispatchPort {
       const record = this.require(session);
       if (record.cancelled) throw new Error("Herdr 派工已取消");
       if (record.ended) throw new Error(`Herdr 里的智能体（${record.terminal}）已退出，需要重新派工`);
+      if (record.pendingStartupInput) {
+        if (record.inputs.includes(record.pendingStartupInput.inputId)) {
+          delete record.pendingStartupInput;
+          this.records.put(record);
+        } else {
+          throw this.blockedError(record.terminal!, "启动弹窗待处理，首条任务指令尚未发出");
+        }
+      }
       await this.deliver(this.connector.config(), record, input.inputId, input.text);
     });
   }
@@ -668,6 +793,10 @@ export class HerdrDispatch implements DispatchPort {
           throw new Error(hcError(killed));
         }
       }
+      if (record.pendingStartupInput !== undefined) {
+        delete record.pendingStartupInput;
+        this.records.put(record);
+      }
       this.records.report(record, { kind: "progress", text: `已停止：${reason}` }, "cancelled");
     });
   }
@@ -682,7 +811,9 @@ export class HerdrDispatch implements DispatchPort {
     const record = this.records.get(session.id);
     if (!record?.terminal || record.ended || record.cancelled) return true;
     const observed = await this.observe(this.connector.config(), record.terminal).catch(() => undefined);
-    return !observed || observed.state !== "live" || !!observed.shell || observed.status !== "working";
+    if (!observed || observed.state !== "live" || !!observed.shell) return true;
+    if (record.pendingStartupInput) return false;
+    return observed.status !== "working";
   }
 
   async respondHerdrPermission(session: SessionRef, input: HerdrPermissionInput): Promise<HerdrPermissionResponse> {
@@ -781,6 +912,7 @@ export class HerdrDispatch implements DispatchPort {
       if (isNotFound) {
         record.ended = true;
         delete record.activeDisconnectKey;
+        delete record.pendingStartupInput;
         this.records.put(record);
         this.records.report(record, { kind: "failed", text: `${tag}Herdr 里的终端 ${record.terminal} 已不存在（标签页可能被关闭），需要重新派工` }, "gone");
         return;
@@ -830,6 +962,7 @@ export class HerdrDispatch implements DispatchPort {
     if (observed.state && observed.state !== "live") {
       record.ended = true;
       delete record.activeBlockKey;
+      delete record.pendingStartupInput;
       this.records.put(record);
       const screen = await this.screen(config, record.terminal, 40);
       if (record.readyRound === record.round && (observed.exitCode ?? 0) === 0)
@@ -842,6 +975,7 @@ export class HerdrDispatch implements DispatchPort {
     if (observed.shell) {
       record.ended = true;
       delete record.activeBlockKey;
+      delete record.pendingStartupInput;
       this.records.put(record);
       const screen = await this.screen(config, record.terminal, 40);
       if (record.readyRound === record.round)
@@ -849,6 +983,118 @@ export class HerdrDispatch implements DispatchPort {
       else
         this.records.report(record, { kind: "failed", text: `${tag}${record.agent} 已退出，终端回到了 ${observed.shell}（${where}），这一轮没有完成，需要重新派工。\n\n${screen}` }, "exited");
       return;
+    }
+    if (record.pendingStartupInput) {
+      const pending = record.pendingStartupInput;
+      if (record.inputs.includes(pending.inputId)) {
+        delete record.pendingStartupInput;
+        this.records.put(record);
+      } else {
+        if (observed.status === "blocked") {
+          let readyBanner = false;
+          if (observed.turn === 0) {
+            const visibleScreen = await this.screen(config, record.terminal, 0);
+            const classification = classifyHerdrStartupScreen(
+              observed,
+              visibleScreen,
+              record.brief.cwd,
+              this.startupClassifyOptions(record, false),
+            );
+            readyBanner = classification.kind === "ready_banner";
+          }
+          if (!readyBanner) {
+            await this.reportBlocked(config, record, observed, where);
+            return;
+          }
+        } else if (observed.status === "working") {
+          if (record.activeBlockKey !== undefined) {
+            delete record.activeBlockKey;
+            this.records.put(record);
+          }
+          this.records.report(
+            record,
+            { kind: "progress", text: `${tag}${record.agent} 正在继续启动（${where}），就绪后将自动发送任务指令` },
+            "startup-resuming",
+          );
+          return;
+        } else if (observed.status === "error") {
+          const screen = await this.screen(config, record.terminal, 30);
+          this.records.report(
+            record,
+            { kind: "blocked", text: `${tag}${record.agent} 报告了错误（${where}）。${observed.message ?? ""}\n\n${screen}` },
+            `error:${record.round}:${observed.turn}`,
+          );
+          return;
+        } else if (pending.requireAgent && !observed.agent) {
+          return;
+        } else if (!observed.status && observed.turn === 0) {
+          const visibleScreen = await this.screen(config, record.terminal, 0);
+          const classification = classifyHerdrStartupScreen(
+            observed,
+            visibleScreen,
+            record.brief.cwd,
+            this.startupClassifyOptions(record, false),
+          );
+          if (
+            classification.kind === "manual_blocked" &&
+            (classification.category === "auth" ||
+              classification.category === "terms" ||
+              classification.category === "untrusted_path")
+          ) {
+            await this.reportBlocked(config, record, observed, where, classification.reason, visibleScreen);
+            return;
+          }
+        }
+        if (record.activeBlockKey !== undefined) {
+          delete record.activeBlockKey;
+          this.records.put(record);
+        }
+        try {
+          await this.deliver(config, record, pending.inputId, pending.text, {
+            requireAgent: pending.requireAgent,
+            startup: true,
+          });
+        } catch (error) {
+          if (error instanceof HerdrStartupBlocked) {
+            const after = await this.observe(config, record.terminal).catch(() => observed);
+            await this.reportBlocked(config, this.records.get(session.id) ?? record, after, where, error.reason, error.screen);
+            return;
+          }
+          const latest = this.records.get(session.id);
+          if (!latest || latest.cancelled || latest.ended) return;
+          const after = await this.observe(config, record.terminal).catch(() => undefined);
+          if (!after || (after.state && after.state !== "live") || after.shell) {
+            latest.ended = true;
+            delete latest.activeBlockKey;
+            delete latest.pendingStartupInput;
+            this.records.put(latest);
+            const screen = after ? await this.screen(config, record.terminal, 40) : "";
+            const message = errorMessage(error);
+            this.records.report(
+              latest,
+              { kind: "failed", text: `${tag}${message}${screen && !message.includes(screen) ? `\n\n${screen}` : ""}` },
+              "exited",
+            );
+            return;
+          }
+          if (error instanceof HerdrUnsettledStartupTimeout) {
+            latest.ended = true;
+            delete latest.activeBlockKey;
+            delete latest.pendingStartupInput;
+            this.records.put(latest);
+            this.records.report(latest, { kind: "failed", text: `${tag}${errorMessage(error)}` }, "startup-timeout");
+            return;
+          }
+          throw error;
+        }
+        const delivered = this.records.get(session.id)!;
+        this.records.report(
+          delivered,
+          { kind: "progress", text: `${tag}启动受阻已解除，已自动发送任务指令（${where}）` },
+          `startup-delivered:${pending.inputId}`,
+        );
+        return;
+      }
     }
     if (observed.status !== "blocked" && record.activeBlockKey !== undefined) {
       delete record.activeBlockKey;
@@ -885,32 +1131,7 @@ export class HerdrDispatch implements DispatchPort {
           return;
         }
       }
-      if (!record.activeBlockKey) {
-        const nextCount = (record.blockedCount ?? 0) + 1;
-        record.blockedCount = nextCount;
-        const baseKey = `blocked:${record.round}:${observed.turn}:${observed.kind ?? ""}`;
-        record.activeBlockKey = nextCount === 1 ? baseKey : `${baseKey}:${nextCount}`;
-        this.records.put(record);
-      }
-      const isPermission = observed.kind === "permission";
-      const screen = await this.screen(config, record.terminal, isPermission ? 36 : 20);
-      const why = isPermission ? "请求权限" : observed.kind === "question" ? "在提问" : observed.kind === "auth" ? "需要登录" : "需要人处理";
-      const manualHint = this.machine && isPermission ? "（远端机器首期需人工审批）" : "";
-      this.records.report(record, {
-        kind: "blocked",
-        text: `${tag}${record.agent} ${why}${manualHint}，请到 Herdr 的「${where}」处理，处理后会继续。${observed.message ? `\n${observed.message}` : ""}\n\n${screen}`,
-        ...(isPermission
-          ? {
-              herdrPermission: {
-                terminal: record.terminal,
-                agent: record.agent,
-                ...(this.machine ? { machine: this.machine } : {}),
-                ...(where ? { where } : {}),
-                ...(observed.message ? { message: observed.message } : {}),
-              },
-            }
-          : {}),
-      }, record.activeBlockKey);
+      await this.reportBlocked(config, record, observed, where);
     } else if (observed.status === "error") {
       const screen = await this.screen(config, record.terminal, 30);
       this.records.report(record, { kind: "blocked", text: `${tag}${record.agent} 报告了错误（${where}）。${observed.message ?? ""}\n\n${screen}` }, `error:${record.round}:${observed.turn}`);
@@ -925,6 +1146,50 @@ export class HerdrDispatch implements DispatchPort {
         evidence: [{ text: screen }],
       }, `ready:${record.round}`);
     }
+  }
+
+  private async reportBlocked(
+    config: HerdrConfig,
+    record: HerdrRecord,
+    observed: Observed,
+    where: string,
+    overrideReason?: string,
+    overrideScreen?: string,
+  ) {
+    const tag = this.machineTag();
+    if (!record.activeBlockKey) {
+      const nextCount = (record.blockedCount ?? 0) + 1;
+      record.blockedCount = nextCount;
+      const baseKey = `blocked:${record.round}:${observed.turn}:${observed.kind ?? ""}`;
+      record.activeBlockKey = nextCount === 1 ? baseKey : `${baseKey}:${nextCount}`;
+      this.records.put(record);
+    }
+    const isPermission = observed.status === "blocked" && observed.kind === "permission";
+    const screen = overrideScreen ?? await this.screen(config, record.terminal!, isPermission ? 36 : 20);
+    const why = isPermission
+      ? "请求权限"
+      : observed.kind === "question"
+        ? "在提问"
+        : observed.kind === "auth"
+          ? "需要登录"
+          : overrideReason || "需要人处理";
+    const manualHint = this.machine && isPermission ? "（远端机器首期需人工审批）" : "";
+    const detail = observed.message || (overrideReason && overrideReason !== why ? overrideReason : undefined);
+    this.records.report(record, {
+      kind: "blocked",
+      text: `${tag}${record.agent} ${why}${manualHint}，请到 Herdr 的「${where}」处理，处理后会继续。${detail ? `\n${detail}` : ""}\n\n${screen}`,
+      ...(isPermission
+        ? {
+            herdrPermission: {
+              terminal: record.terminal!,
+              agent: record.agent,
+              ...(this.machine ? { machine: this.machine } : {}),
+              ...(where ? { where } : {}),
+              ...(observed.message ? { message: observed.message } : {}),
+            },
+          }
+        : {}),
+    }, record.activeBlockKey);
   }
 
   private async observe(config: HerdrConfig, terminal: string): Promise<Observed> {

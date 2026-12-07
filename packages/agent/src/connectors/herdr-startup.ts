@@ -14,6 +14,7 @@ export type HerdrStartupObservation = {
 export type HerdrStartupClassifyOptions = {
   allowFolderTrust: boolean;
   homeDir?: string;
+  allowedSafeRoots?: readonly string[];
   resolveRealPath?: (path: string) => string | undefined;
 };
 
@@ -64,9 +65,9 @@ const TERMS_SCREEN_RE =
   /terms\s+of\s+(?:service|use)|privacy\s+policy|terms\s*&\s*data\s+use|\bi\s+agree\s+to\b|accept\s+(?:the\s+)?terms|license\s+agreement|collect\s+and\s+use\s+my\b/i;
 
 const FOLDER_TRUST_MESSAGE_RE =
-  /trust\s+(?:this\s+)?(?:folder|directory|workspace|project)|信任此(?:文件夹|目录|工作区|项目)/i;
+  /trust\s+(?:this\s+)?(?:folder|directory|workspace|project)|信任(?:此|该|当前)?(?:文件夹|目录|工作区|项目)/i;
 const FOLDER_TRUST_SCREEN_RE =
-  /do\s+you\s+trust\s+(?:the\s+(?:contents|files)\s+of\s+)?this\s+(?:project|folder|directory|workspace)|is\s+this\s+a\s+project\s+you\s+created\s+or\s+one\s+you\s+trust|trust\s+this\s+(?:folder|directory|workspace|project)\s*\?|信任此(?:文件夹|目录|工作区|项目)/i;
+  /do\s+you\s+trust\s+(?:the\s+(?:contents|files)\s+of\s+)?this\s+(?:project|folder|directory|workspace)|is\s+this\s+a\s+project\s+you\s+created\s+or\s+one\s+you\s+trust|trust\s+(?:this\s+)?(?:folder|directory|workspace|project)\s*\?|信任(?:此|该|当前)?(?:文件夹|目录|工作区|项目)/i;
 
 const TOOL_PERMISSION_MESSAGE_RE =
   /^(?:approve|allow|confirm)\b|permission\s+needs\s+input|\b(?:bash|command|tool|edit|write|delete|exec|plan)\b/i;
@@ -74,9 +75,9 @@ const TOOL_PERMISSION_SCREEN_RE =
   /requesting\s+permission\s+for:|run\s+this\s+command\?|would\s+you\s+like\s+to\s+run|permission\s+required|\ballow\s+once\b|\balways\s+allow\b|\bapprove\s+(?:bash|command|tool|edit|write|plan)\b|\ballow\s+(?:edit|write|run|command|bash|delete|tool)\b|\bbash\s+command\b|\byes,\s*run\s+command\b|\byes,\s*and\s+(?:always\s+allow|don'?t\s+ask\s+again)\b|\bno,\s*cancel\b|\bsudo\b|\brm\s+-[a-z]*[rf]/i;
 
 const TRUST_YES_OPTION_RE =
-  /^(?:yes,?\s*(?:i\s+)?trust\s+this\s+(?:folder|directory|workspace|project)|trust\s+this\s+(?:folder|directory|workspace|project)|yes,?\s*proceed|信任此(?:文件夹|目录|工作区|项目)|是[，,]?\s*信任(?:此(?:文件夹|目录|工作区|项目))?)(?:\s*\([a-z0-9]\))?$/i;
+  /^(?:yes,?\s*(?:i\s+)?trust(?:\s+(?:this|the)\s+(?:folder|directory|workspace|project|contents|authors))?(?:\s+and\s+(?:continue|proceed))?|trust\s+(?:this\s+)?(?:folder|directory|workspace|project)(?:\s+and\s+(?:continue|proceed))?|trust\s*(?:and|&)\s*(?:continue|proceed)|yes,?\s*(?:proceed|continue)|信任(?:此|该|当前)?(?:文件夹|目录|工作区|项目)(?:并继续)?|是[，,]?\s*(?:我)?信任(?:(?:此|该|当前)?(?:文件夹|目录|工作区|项目))?|是[，,]?\s*继续)(?:\s*\((?:[a-z0-9]|yes|enter|return|default|recommended|推荐)\))?$/i;
 const TRUST_NO_OPTION_RE =
-  /^(?:no,?\s*(?:exit|cancel|quit|don'?t\s+trust|do\s+not\s+trust)|don'?t\s+trust|do\s+not\s+trust|exit|cancel|不信任|否|退出)(?:\s*\([a-z0-9]\))?$/i;
+  /^(?:no,?\s*(?:exit|cancel|quit|reject|don'?t\s+trust|do\s+not\s+trust)|don'?t\s+trust|do\s+not\s+trust|exit|cancel|quit|reject|不信任|否|退出|取消|拒绝)(?:\s*\((?:[a-z0-9]|no|esc|escape)\))?$/i;
 
 const WELCOME_GUIDE_SCREEN_RE =
   /welcome\s+to\b|what'?s\s+new\b|release\s+notes\b|\bchangelog\b|getting\s+started\b|tips?\s+for\s+getting\s+started|quick\s+start\b|choose\s+your\s+(?:color\s+scheme|theme)|select\s+(?:a\s+)?theme|update\s+available|new\s+version\s+available|欢迎使用|更新日志|新功能|新手引导/i;
@@ -141,7 +142,32 @@ function isWithinNormalized(root: string, target: string): boolean {
   return target.startsWith(prefix);
 }
 
-export function isSafeAutoTrustPath(targetCwd: string, homeDir = homedir()): boolean {
+function normalizeAllowedDeepbotRoots(
+  deepbotRoot: string,
+  homeDir: string,
+  allowedSafeRoots: readonly string[],
+): string[] {
+  const roots: string[] = [];
+  for (const candidate of allowedSafeRoots) {
+    const raw = candidate.trim();
+    if (!raw) continue;
+    const isPosix = raw.startsWith("/") || raw === "~" || raw.startsWith("~/");
+    const isWindows = WINDOWS_DRIVE_RE.test(raw);
+    if (!isPosix && !isWindows) continue;
+    if (raw.split(/[/\\]/).some((seg) => seg === "..")) continue;
+    const norm = normalizePathForCompare(raw, homeDir);
+    // Never exempt the ~/.deepbot root itself; only strict managed descendants (bot workspace / shared) qualify.
+    if (!norm || norm === deepbotRoot || !isWithinNormalized(deepbotRoot, norm)) continue;
+    roots.push(norm);
+  }
+  return roots;
+}
+
+export function isSafeAutoTrustPath(
+  targetCwd: string,
+  homeDir = homedir(),
+  allowedSafeRoots: readonly string[] = [],
+): boolean {
   const raw = targetCwd.trim();
   if (!raw) return false;
   const isPosix = raw.startsWith("/") || raw === "~" || raw.startsWith("~/");
@@ -162,7 +188,15 @@ export function isSafeAutoTrustPath(targetCwd: string, homeDir = homedir()): boo
   if (normHome) {
     for (const sub of SENSITIVE_HOME_SUBDIRS) {
       const sensitiveRoot = normalizePathForCompare(join(normHome, sub), normHome);
-      if (isWithinNormalized(sensitiveRoot, normTarget)) return false;
+      if (isWithinNormalized(sensitiveRoot, normTarget)) {
+        if (sub === ".deepbot") {
+          const exemptRoots = normalizeAllowedDeepbotRoots(sensitiveRoot, normHome, allowedSafeRoots);
+          if (exemptRoots.some((root) => isWithinNormalized(root, normTarget))) {
+            continue;
+          }
+        }
+        return false;
+      }
     }
   }
   return true;
@@ -209,32 +243,97 @@ function pathsMatch(
   return false;
 }
 
-function looksLikePathToken(text: string): boolean {
-  return /^(?:\/[^\s]+|~\/[^\s]+|[A-Za-z]:[/\\][^\s]+)$/.test(text);
+const DIALOG_PATH_FORBIDDEN_CHARS_RE = /[│┃║╭╰┌└╮╯┐┘↑↓❯›▶●·\x00-\x1f]/;
+const INLINE_PATH_LABEL_RE =
+  /^(?:accessing\s+workspace|workspace|folder|directory|project|工作区|文件夹|目录|项目)\s*[:：]\s*(\S.*)$/i;
+const CONTINUATION_PROSE_START_RE =
+  /^(?:do\s+you|is\s+this|quick\s+safety|security\s+guide|antigravity|claude|codex|kimi|opencode|project-level|press|hit|enter|esc|return|navigate|confirm|cancel|select|choose|note|warning|tip)\b/i;
+
+function stripPathEdgePunctuation(value: string): string {
+  return value.trim().replace(/^[`"'(\[]+|[`"')\].,;:]+$/g, "");
+}
+
+function isDialogControlText(text: string): boolean {
+  return (
+    FOLDER_TRUST_SCREEN_RE.test(text) ||
+    MODAL_INTERACTION_RE.test(text) ||
+    TRUST_YES_OPTION_RE.test(text) ||
+    TRUST_NO_OPTION_RE.test(text) ||
+    AUTH_SCREEN_RE.test(text) ||
+    TERMS_SCREEN_RE.test(text) ||
+    TOOL_PERMISSION_SCREEN_RE.test(text)
+  );
+}
+
+function looksLikeDialogPath(raw: string): boolean {
+  const text = stripPathEdgePunctuation(raw);
+  if (!text || text.length < 2) return false;
+  if (DIALOG_PATH_FORBIDDEN_CHARS_RE.test(text)) return false;
+  if (/[?？。]$/.test(text)) return false;
+  if (isDialogControlText(text)) return false;
+  const isPosix = text.startsWith("/");
+  const isTilde = text.startsWith("~/");
+  const isWindows = WINDOWS_DRIVE_RE.test(text);
+  if (!isPosix && !isTilde && !isWindows) return false;
+  if (/\s/.test(text) && isPosix && !/^\/[^/]+\/.+/.test(text)) {
+    return false;
+  }
+  return true;
+}
+
+function looksLikePathContinuation(line: string): boolean {
+  const text = line.trim();
+  if (!text || text.length > 200) return false;
+  if (looksLikeDialogPath(text)) return false;
+  if (CURSOR_PREFIX_RE.test(text) || NUMBERED_OPTION_RE.test(text)) return false;
+  if (DIALOG_PATH_FORBIDDEN_CHARS_RE.test(text)) return false;
+  if (/[?？。:：!！]$/.test(text)) return false;
+  if (CONTINUATION_PROSE_START_RE.test(text)) return false;
+  if (isDialogControlText(text) || WELCOME_GUIDE_SCREEN_RE.test(text)) return false;
+  if (!/^[\p{L}\p{N}_./\\@+~()[\] -]+$/u.test(text)) return false;
+  const spaces = (text.match(/ /g) ?? []).length;
+  if (spaces > 2 && !text.includes("/") && !text.includes("\\")) return false;
+  return true;
 }
 
 export function extractDialogPaths(screen: string): string[] {
   const lines = screen.split("\n").map(stripBoxChrome).filter(Boolean);
   const found: string[] = [];
   const pushUnique = (value: string) => {
-    const cleaned = value.trim().replace(/^[`"'(\[]+|[`"')\].,;:]+$/g, "");
+    const cleaned = stripPathEdgePunctuation(value);
     if (cleaned && !found.includes(cleaned)) found.push(cleaned);
+  };
+  const collectWrapped = (startLine: string, startIndex: number) => {
+    const base = stripPathEdgePunctuation(startLine);
+    pushUnique(base);
+    let spaceVariants = [base];
+    for (let j = startIndex + 1; j < lines.length && j <= startIndex + 4; j++) {
+      const next = lines[j]!;
+      if (!looksLikePathContinuation(next)) break;
+      const nextVariants: string[] = [];
+      for (const variant of spaceVariants) {
+        const joined = `${variant}${next}`;
+        pushUnique(joined);
+        nextVariants.push(joined);
+        if (!variant.endsWith("/") && !variant.endsWith("\\") && !next.startsWith("/") && !next.startsWith("\\")) {
+          const spaced = `${variant} ${next}`;
+          pushUnique(spaced);
+          nextVariants.push(spaced);
+        }
+      }
+      spaceVariants = nextVariants.slice(0, 8);
+    }
   };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    const inlineWorkspace = /^(?:accessing\s+workspace|workspace|folder|directory|project)\s*:\s*(\S.+)$/i.exec(line);
-    if (inlineWorkspace?.[1] && looksLikePathToken(inlineWorkspace[1].trim())) {
-      pushUnique(inlineWorkspace[1].trim());
+    const inlineWorkspace = INLINE_PATH_LABEL_RE.exec(line);
+    if (inlineWorkspace?.[1] && looksLikeDialogPath(inlineWorkspace[1])) {
+      collectWrapped(inlineWorkspace[1], i);
       continue;
     }
-    if (looksLikePathToken(line)) {
-      pushUnique(line);
-      // Long paths in narrow terminals can wrap onto the next line without whitespace.
-      const next = lines[i + 1];
-      if (next && !/\s/.test(next) && /^[A-Za-z0-9_./\\-]+$/.test(next) && !looksLikePathToken(next)) {
-        pushUnique(`${line}${next}`);
-      }
+    if (looksLikeDialogPath(line)) {
+      collectWrapped(line, i);
     }
   }
   return found;
@@ -386,8 +485,22 @@ export function classifyHerdrStartupScreen(
     if (!options.allowFolderTrust) {
       return { kind: "manual_blocked", category: "permission", reason: "目录信任确认需人工处理" };
     }
-    if (!isSafeAutoTrustPath(targetCwd, homeDir)) {
+    const allowedSafeRoots = options.allowedSafeRoots ?? [];
+    if (!isSafeAutoTrustPath(targetCwd, homeDir, allowedSafeRoots)) {
       return { kind: "manual_blocked", category: "untrusted_path", reason: "目录信任确认（目标路径不在安全自动确认范围内）" };
+    }
+    const normTarget = normalizePathForCompare(targetCwd, homeDir);
+    const realTarget = normTarget ? resolveRealPath(normTarget) : undefined;
+    if (realTarget) {
+      const realHome = resolveRealPath(homeDir) ?? homeDir;
+      const effectiveRoots = allowedSafeRoots.flatMap((root) => {
+        const normRoot = normalizePathForCompare(root, homeDir);
+        const realRoot = normRoot ? resolveRealPath(normRoot) : undefined;
+        return realRoot && realRoot !== root ? [root, realRoot] : [root];
+      });
+      if (!isSafeAutoTrustPath(realTarget, realHome, effectiveRoots)) {
+        return { kind: "manual_blocked", category: "untrusted_path", reason: "目录信任确认（目标路径不在安全自动确认范围内）" };
+      }
     }
     const dialogPaths = extractDialogPaths(screen);
     let matchedPath: string | undefined;

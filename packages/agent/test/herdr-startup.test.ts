@@ -5,12 +5,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { HerdrConnector, type HerdrRun } from "../src/connectors/herdr.ts";
 import type { HerdrConfig } from "../src/connectors/herdr-agents.ts";
+import { DurableRecords } from "../src/connectors/support.ts";
 import {
   classifyHerdrStartupScreen,
   extractDialogPaths,
   isSafeAutoTrustPath,
 } from "../src/connectors/herdr-startup.ts";
-import type { Brief } from "../src/protocol.ts";
+import type { Brief, Report } from "../src/protocol.ts";
 import { fakeHerdr } from "./fixtures/herdr-core.ts";
 
 const bin = process.execPath;
@@ -57,6 +58,7 @@ test("isSafeAutoTrustPath allows normal workspaces and rejects root, home, trave
     "/sys/kernel",
     "/home/tester/.deepbot",
     "/home/tester/.deepbot/data",
+    "/home/tester/.deepbot/connectors.json",
     "/home/tester/.ssh",
     "~/.codex",
     "~/.gemini/antigravity",
@@ -64,6 +66,131 @@ test("isSafeAutoTrustPath allows normal workspaces and rejects root, home, trave
     "/tmp/workspace/../etc",
   ]) {
     assert.equal(isSafeAutoTrustPath(unsafe, home), false, `expected unsafe: ${unsafe}`);
+  }
+
+  // Managed roots exempt ONLY the specified bot workspace and shared dir under ~/.deepbot.
+  const allowedRoots = [
+    "/home/tester/.deepbot/bots/b1/workspace",
+    "/home/tester/.deepbot/shared",
+  ];
+  for (const allowed of [
+    "/home/tester/.deepbot/bots/b1/workspace",
+    "/home/tester/.deepbot/bots/b1/workspace/repo",
+    "~/.deepbot/bots/b1/workspace/nested",
+    "/home/tester/.deepbot/shared",
+    "/home/tester/.deepbot/shared/project",
+  ]) {
+    assert.equal(isSafeAutoTrustPath(allowed, home, allowedRoots), true, `expected allowed: ${allowed}`);
+  }
+  for (const stillUnsafe of [
+    "/home/tester/.deepbot",
+    "/home/tester/.deepbot/connectors.json",
+    "/home/tester/.deepbot/bots",
+    "/home/tester/.deepbot/bots/b2/workspace",
+    "/home/tester/.deepbot/bots/b1/workspace-evil",
+    "/home/tester/.deepbot/bots/b1/workspace/../../connectors.json",
+    "/home/tester/.ssh",
+    "/etc",
+  ]) {
+    assert.equal(isSafeAutoTrustPath(stillUnsafe, home, allowedRoots), false, `expected still unsafe: ${stillUnsafe}`);
+  }
+  // Never allow ~/.deepbot root itself, ~/.ssh, or /etc to be exempted via allowedSafeRoots.
+  assert.equal(
+    isSafeAutoTrustPath("/home/tester/.deepbot/connectors.json", home, ["/home/tester/.deepbot"]),
+    false,
+  );
+  assert.equal(isSafeAutoTrustPath("/home/tester/.ssh/id_rsa", home, ["/home/tester/.ssh"]), false);
+  assert.equal(isSafeAutoTrustPath("/etc/hosts", home, ["/etc"]), false);
+});
+
+test("extractDialogPaths and classifyHerdrStartupScreen support spaces, CJK names, multi-line wrapping, and trust option variants", () => {
+  const home = "/home/tester";
+  const cjkSpaceTarget = "/home/tester/工作区/我的 项目/深智仓库";
+  const multiWrapScreen = [
+    "工作区：",
+    "/home/tester/工作区/",
+    "我的",
+    "项目/深智仓库",
+    "是否信任该目录？",
+    "> 是，信任此工作区 (Recommended)",
+    "  不信任",
+  ].join("\n");
+  assert.ok(extractDialogPaths(multiWrapScreen).includes(cjkSpaceTarget));
+  const cjkRes = classifyHerdrStartupScreen(
+    { status: "blocked", kind: "permission", message: "信任该目录", turn: 0 },
+    multiWrapScreen,
+    cjkSpaceTarget,
+    { allowFolderTrust: true, homeDir: home, resolveRealPath: () => undefined },
+  );
+  assert.equal(cjkRes.kind, "folder_trust");
+  if (cjkRes.kind === "folder_trust") {
+    assert.deepEqual(cjkRes.keys, ["enter"]);
+  }
+
+  // Inline path with spaces and common English trust option variants.
+  const spaceTarget = "/Users/alice/My Projects/deepbot app";
+  for (const yesOption of [
+    "Yes, trust this folder",
+    "Yes, continue",
+    "Trust folder",
+    "Trust and continue",
+    "Trust this directory (Enter)",
+  ]) {
+    const screen = [
+      `Accessing workspace: ${spaceTarget}`,
+      "Do you trust this folder?",
+      "❯ No, exit",
+      `  ${yesOption}`,
+    ].join("\n");
+    const res = classifyHerdrStartupScreen(
+      { status: "blocked", kind: "permission", message: "Trust this folder?", turn: 0 },
+      screen,
+      spaceTarget,
+      { allowFolderTrust: true, homeDir: "/Users/alice", resolveRealPath: () => undefined },
+    );
+    assert.equal(res.kind, "folder_trust", `expected folder_trust for option: ${yesOption}`);
+    if (res.kind === "folder_trust") {
+      assert.deepEqual(res.keys, ["down", "enter"]);
+    }
+  }
+
+  // Must NOT match "Trust parent folder" or follow symlinks escaping to ~/.deepbot/connectors.json.
+  const parentTrustScreen = [
+    `Accessing workspace: ${spaceTarget}`,
+    "Do you trust this folder?",
+    "> Trust parent folder",
+    "  Don't trust",
+  ].join("\n");
+  assert.equal(
+    classifyHerdrStartupScreen(
+      { status: "blocked", kind: "permission", message: "Trust this folder?", turn: 0 },
+      parentTrustScreen,
+      spaceTarget,
+      { allowFolderTrust: true, homeDir: "/Users/alice", resolveRealPath: () => undefined },
+    ).kind,
+    "manual_blocked",
+  );
+
+  const symlinkEscapeRes = classifyHerdrStartupScreen(
+    { status: "blocked", kind: "permission", message: "Trust this folder?", turn: 0 },
+    [
+      "Accessing workspace:",
+      "/home/tester/.deepbot/bots/b1/workspace/escape",
+      "Do you trust the contents of this project?",
+      "> Yes, I trust this folder",
+      "  No, exit",
+    ].join("\n"),
+    "/home/tester/.deepbot/bots/b1/workspace/escape",
+    {
+      allowFolderTrust: true,
+      homeDir: home,
+      allowedSafeRoots: ["/home/tester/.deepbot/bots/b1/workspace"],
+      resolveRealPath: (p) => (p.endsWith("/escape") ? "/home/tester/.deepbot/connectors.json" : p),
+    },
+  );
+  assert.equal(symlinkEscapeRes.kind, "manual_blocked");
+  if (symlinkEscapeRes.kind === "manual_blocked") {
+    assert.equal(symlinkEscapeRes.category, "untrusted_path");
   }
 });
 
@@ -250,11 +377,15 @@ test("herdr dispatch handles race into exit code 9 on startup trust, stops stuck
     return stuckCore.run(command, args, timeoutMs);
   };
   const stuckPort = new HerdrConnector({ dataDir: join(dir, "stuck"), config: baseConfig, run: stuckRun, observeMs: 0, bootMs: 300 }).dispatch;
-  await assert.rejects(stuckPort.start({ assignmentId: "a-stuck", brief: brief() }), /正在等你在 Herdr 里处理/);
+  const stuckRef = await stuckPort.start({ assignmentId: "a-stuck", brief: brief() });
+  assert.equal(stuckRef.conversationId, "t9");
   assert.equal(stuckCore.keysSent.length, 1, "must not spam keys on an unchanged trust dialog");
   assert.equal(stuckCore.sent.length, 0);
+  const stuckReports = await collectReports(stuckPort, stuckRef);
+  assert.equal(stuckReports.find((r) => r.kind === "blocked")?.herdrPermission?.terminal, "t9");
+  assert.equal(stuckCore.keysSent.length, 1, "track() must not resend keys on a stuck trust dialog");
 
-  // 3. Multi-step onboarding: color scheme -> Terms of Service -> MUST stop at Terms of Service without accepting.
+  // 3. Multi-step onboarding: color scheme -> Terms of Service -> MUST stop at Terms of Service without accepting and suspend into waiting.
   const tosCore = fakeHerdr(true, {
     app: "antigravity",
     foreground: "agy",
@@ -289,9 +420,13 @@ test("herdr dispatch handles race into exit code 9 on startup trust, stops stuck
     return tosCore.run(command, args, timeoutMs);
   };
   const tosPort = new HerdrConnector({ dataDir: join(dir, "tos"), config: baseConfig, run: tosRun, observeMs: 0, bootMs: 500 }).dispatch;
-  await assert.rejects(tosPort.start({ assignmentId: "a-tos", brief: brief() }), /服务条款或隐私协议确认/);
+  const tosRef = await tosPort.start({ assignmentId: "a-tos", brief: brief() });
+  assert.equal(tosRef.conversationId, "t9");
   assert.equal(tosCore.keysSent.length, 1, "may only advance theme step and must stop at ToS");
   assert.equal(tosCore.sent.length, 0);
+  const tosReports = await collectReports(tosPort, tosRef);
+  assert.match(tosReports.find((r) => r.kind === "progress")?.text ?? "", /服务条款或隐私协议确认/);
+  assert.ok(tosReports.some((r) => r.kind === "blocked"));
 });
 
 test("remote Herdr keeps folder trust manual while still avoiding false-positive ready banner blocks", async (t) => {
@@ -327,12 +462,26 @@ test("remote Herdr keeps folder trust manual while still avoiding false-positive
   }, { machines: [{ name: "vps", host: "ubuntu@vps", state: "connected" }] });
   const trustConnector = new HerdrConnector({ dataDir: join(dir, "r-trust"), config: remoteConfig, run: trustCore.run, observeMs: 0, bootMs: 400 });
   const [remoteTrust] = await trustConnector.remoteConnectors(true);
-  await assert.rejects(
-    remoteTrust!.dispatch.start({ assignmentId: "a-remote-trust", brief: brief({ cwd: "/srv/app", herdrAgent: "antigravity" }) }),
-    /正在等你在 Herdr 里处理/,
-  );
+  const remoteTrustRef = await remoteTrust!.dispatch.start({
+    assignmentId: "a-remote-trust",
+    brief: brief({ cwd: "/srv/app", herdrAgent: "antigravity" }),
+  });
+  assert.equal(remoteTrustRef.conversationId, "vps/t9");
   assert.equal(trustCore.keysSent.length, 0);
   assert.equal(trustCore.sent.length, 0);
+  const remoteReports = await collectReports(remoteTrust!.dispatch, remoteTrustRef);
+  const remoteBlocked = remoteReports.find((r) => r.kind === "blocked");
+  assert.ok(remoteBlocked);
+  assert.equal(remoteBlocked.herdrPermission?.machine, "vps");
+  assert.equal(trustCore.keysSent.length, 0);
+  // Once user manually confirms on the remote machine, track() delivers the initial brief cleanly.
+  const remoteTerm = trustCore.terminals.get("vps/t9")!;
+  remoteTerm.status = "idle";
+  delete remoteTerm.kind;
+  delete remoteTerm.message;
+  remoteTerm.screen = "Antigravity CLI 1.5.25\n>\n? for shortcuts";
+  await collectReports(remoteTrust!.dispatch, remoteTrustRef, remoteReports.at(-1)?.id);
+  assert.equal(trustCore.sent.length, 1);
 
   // 2. Remote harmless ready banner misreported as blocked -> still dispatches cleanly without failing.
   const bannerCore = fakeHerdr(false, {
@@ -561,4 +710,206 @@ test("herdr dispatch suspends startup manual blocks into waiting state and deliv
   term.screen = "全部完成";
   const finalReports = await collectReports(restartedAgain, ref, cursor);
   assert.ok(finalReports.some((r) => r.kind === "ready"));
+});
+
+test("deliver retains waitForReady lastActionAt during slow trust transition and avoids premature failure", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-herdr-last-action-at-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const trustScreen = [
+    "Accessing workspace:",
+    "/tmp/workspace/app",
+    "Do you trust the contents of this project?",
+    "> Yes, I trust this folder",
+    "  No, exit",
+  ].join("\n");
+  const core = fakeHerdr(true, {
+    app: "antigravity",
+    foreground: "agy",
+    status: "blocked",
+    kind: "permission",
+    message: "Trust this folder?",
+    cwd: "/tmp/workspace/app",
+    screen: trustScreen,
+  });
+  let getsAfterKeys = 0;
+  const run: HerdrRun = async (command, args, timeoutMs) => {
+    if (args[0] === "keys") {
+      core.keysSent.push({ terminal: "t9", keys: args.slice(args.indexOf("--") + 2) });
+      // Leave screen unchanged while transitioning; first get flaps to idle so waitForReady returns,
+      // then deliver() sees the same blocked screen once before the transition finishes.
+      core.terminals.get("t9")!.status = "idle";
+      return { code: 0, stdout: JSON.stringify({ sent: true }), stderr: "" };
+    }
+    if (args[0] === "get" && core.keysSent.length > 0) {
+      getsAfterKeys += 1;
+      const term = core.terminals.get("t9")!;
+      if (getsAfterKeys === 1) {
+        term.status = "idle";
+      } else if (getsAfterKeys === 2) {
+        term.status = "blocked";
+        term.kind = "permission";
+        term.message = "Trust this folder?";
+        term.screen = trustScreen;
+      } else {
+        term.status = "idle";
+        delete term.kind;
+        delete term.message;
+        term.screen = "Antigravity CLI 1.5.25\n>\n? for shortcuts";
+      }
+    }
+    return core.run(command, args, timeoutMs);
+  };
+  const port = new HerdrConnector({ dataDir: dir, config: baseConfig, run, observeMs: 0, bootMs: 1_200 }).dispatch;
+  const ref = await port.start({ assignmentId: "a-transition", brief: brief() });
+  assert.equal(ref.conversationId, "t9");
+  assert.equal(core.keysSent.length, 1, "must wait within transition grace without spamming keys or suspending");
+  assert.equal(core.sent.length, 1);
+});
+
+test("herdr startup waiting supports Bot permission approval, cancel, premature exit, and legacy/duplicate record compatibility", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-herdr-startup-lifecycle-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Bot approval (respondHerdrPermission) unblocks startup popup -> next poll delivers initial brief.
+  const approvalCore = fakeHerdr(true, {
+    app: "antigravity",
+    foreground: "agy",
+    status: "blocked",
+    kind: "permission",
+    message: "Trust this folder?",
+    cwd: "/etc",
+    screen: "Accessing workspace:\n/etc\nDo you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit",
+  });
+  const approvalRun: HerdrRun = async (command, args, timeoutMs) => {
+    const res = await approvalCore.run(command, args, timeoutMs);
+    if (args[0] === "keys") {
+      const term = approvalCore.terminals.get("t9")!;
+      term.status = "idle";
+      delete term.kind;
+      delete term.message;
+      term.screen = "Antigravity CLI 1.5.25\n>\n? for shortcuts";
+    }
+    return res;
+  };
+  const approvalPort = new HerdrConnector({ dataDir: join(dir, "bot-approve"), config: baseConfig, run: approvalRun, observeMs: 0, bootMs: 500 }).dispatch;
+  const approvalRef = await approvalPort.start({ assignmentId: "a-bot-approve", brief: brief({ cwd: "/etc" }) });
+  const initialReports = await collectReports(approvalPort, approvalRef);
+  assert.equal(initialReports.find((r) => r.kind === "blocked")?.herdrPermission?.terminal, "t9");
+  assert.equal(await approvalPort.isSettled(approvalRef), false);
+  await assert.rejects(approvalPort.send(approvalRef, { inputId: "s-early", text: "补充" }), /首条任务指令尚未发出/);
+  const responded = await approvalPort.respondHerdrPermission(approvalRef, { decision: "approve", reason: "主人授权" });
+  assert.equal(responded.ok, true);
+  await collectReports(approvalPort, approvalRef, initialReports.at(-1)?.id);
+  assert.equal(approvalCore.sent.length, 1);
+
+  // 2. Cancel while waiting on startup popup clears pendingStartupInput and never delivers brief.
+  const cancelCore = fakeHerdr(true, {
+    app: "antigravity",
+    foreground: "agy",
+    status: "blocked",
+    kind: "permission",
+    message: "Trust this folder?",
+    cwd: "/etc",
+    screen: "Accessing workspace:\n/etc\nDo you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit",
+  });
+  const cancelPort = new HerdrConnector({ dataDir: join(dir, "cancel"), config: baseConfig, run: cancelCore.run, observeMs: 0, bootMs: 500 }).dispatch;
+  const cancelRef = await cancelPort.start({ assignmentId: "a-cancel", brief: brief({ cwd: "/etc" }) });
+  await cancelPort.cancel(cancelRef, "用户取消");
+  cancelCore.terminals.get("t9")!.status = "idle";
+  await collectReports(cancelPort, cancelRef);
+  assert.equal(cancelCore.sent.length, 0);
+
+  // 3. Premature exit (e.g. user selects "No, exit" -> exitCode 0) fails cleanly without sending brief.
+  const exitCore = fakeHerdr(true, {
+    app: "antigravity",
+    foreground: "agy",
+    status: "blocked",
+    kind: "permission",
+    message: "Trust this folder?",
+    cwd: "/etc",
+    screen: "Accessing workspace:\n/etc\nDo you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit",
+  });
+  const exitPort = new HerdrConnector({ dataDir: join(dir, "exit"), config: baseConfig, run: exitCore.run, observeMs: 0, bootMs: 500 }).dispatch;
+  const exitRef = await exitPort.start({ assignmentId: "a-exit", brief: brief({ cwd: "/etc" }) });
+  const exitTerm = exitCore.terminals.get("t9")!;
+  exitTerm.state = "finished";
+  exitTerm.exit = 0;
+  const exitReports = await collectReports(exitPort, exitRef);
+  assert.ok(exitReports.some((r) => r.kind === "failed"));
+  assert.equal(exitCore.sent.length, 0);
+
+  // 4. Legacy persisted record (without pendingStartupInput) + record with already-sent inputId in inputs.
+  const legacyDir = join(dir, "legacy");
+  const legacyCore = fakeHerdr(true, {
+    app: "antigravity",
+    foreground: "agy",
+    status: "done",
+    turn: 1,
+    screen: "历史任务已完成",
+  });
+  legacyCore.terminals.set("t9", {
+    state: "live",
+    status: "done",
+    turn: 1,
+    labels: { where: "deepbot / 旧任务" },
+    screen: "历史任务已完成",
+    app: "antigravity",
+    foreground: "agy",
+  });
+  const store = new DurableRecords<{
+    assignmentId: string;
+    brief: Brief;
+    reports: Report[];
+    ref?: { assignee: string; id: string; conversationId: string };
+    agent: string;
+    terminal?: string;
+    round: number;
+    deliveredTurn: number;
+    sawWorking: boolean;
+    pendingStartupInput?: { inputId: string; text: string; requireAgent: boolean };
+    inputs: string[];
+    cancelled: boolean;
+    ended: boolean;
+  }>(legacyDir, "herdr");
+  const legacyRef = { assignee: "herdr", id: "a-legacy", conversationId: "t9" };
+  store.put({
+    assignmentId: "a-legacy",
+    brief: brief(),
+    reports: [],
+    ref: legacyRef,
+    agent: "antigravity",
+    terminal: "t9",
+    round: 1,
+    deliveredTurn: 0,
+    sawWorking: true,
+    inputs: ["start:a-legacy"],
+    cancelled: false,
+    ended: false,
+  });
+  const dupRef = { assignee: "herdr", id: "a-dup", conversationId: "t9" };
+  store.put({
+    assignmentId: "a-dup",
+    brief: brief(),
+    reports: [],
+    ref: dupRef,
+    agent: "antigravity",
+    terminal: "t9",
+    round: 1,
+    deliveredTurn: 0,
+    sawWorking: false,
+    pendingStartupInput: { inputId: "start:a-dup", text: "不应重复发送", requireAgent: false },
+    inputs: ["start:a-dup"],
+    cancelled: false,
+    ended: false,
+  });
+  const legacyPort = new HerdrConnector({ dataDir: legacyDir, config: baseConfig, run: legacyCore.run, observeMs: 0, bootMs: 500 }).dispatch;
+  assert.equal(await legacyPort.reattach(legacyRef), "alive");
+  const legacyReports = await collectReports(legacyPort, legacyRef);
+  assert.ok(legacyReports.some((r) => r.kind === "ready"));
+  assert.equal(legacyCore.sent.length, 0);
+
+  await collectReports(legacyPort, dupRef);
+  assert.equal(legacyCore.sent.length, 0, "must deduplicate pendingStartupInput when inputId is already in record.inputs");
+  assert.equal(store.get("a-dup")?.pendingStartupInput, undefined);
 });

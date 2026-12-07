@@ -964,7 +964,7 @@ test("herdr dispatch aborts startup send retries immediately on shell fallback, 
   await assert.rejects(shellPort.start({ assignmentId: "a-shell", brief: brief() }), /回到了 bash/);
   assert.equal(shellSendCalls, 1);
 
-  // 2. Agent becomes blocked (e.g. folder trust/auth dialog) after first unsettled send -> fail fast.
+  // 2. Agent becomes blocked (e.g. folder trust/auth dialog) after first unsettled send -> stop retrying and suspend to waiting.
   const blockedCore = fakeHerdr();
   let blockedSendCalls = 0;
   const blockedPort = new HerdrConnector({
@@ -981,8 +981,12 @@ test("herdr dispatch aborts startup send retries immediately on shell fallback, 
     observeMs: 0,
     bootMs: 2_000,
   }).dispatch;
-  await assert.rejects(blockedPort.start({ assignmentId: "a-blocked", brief: brief() }), /正在等你在 Herdr 里处理/);
+  const blockedSession = await blockedPort.start({ assignmentId: "a-blocked", brief: brief() });
+  assert.equal(blockedSession.conversationId, "t9");
   assert.equal(blockedSendCalls, 1);
+  assert.equal(blockedCore.sent.length, 0);
+  const blockedReports = await collect(blockedPort, blockedSession);
+  assert.equal(blockedReports.find((r) => r.kind === "blocked")?.herdrPermission?.terminal, "t9");
 
   // 3. Unrelated unavailable error (e.g. core restarting) -> do not treat as unsettled startup output.
   const otherCore = fakeHerdr();
@@ -1389,13 +1393,14 @@ test("herdr dispatch preserves strict approval boundaries for high-risk permissi
       observeMs: 0,
       bootMs: 500,
     }).dispatch;
-    await assert.rejects(
-      port.start({ assignmentId: `a-${item.name}`, brief: brief(item.briefExtra) }),
-      /正在等你在 Herdr 里处理/,
-      `${item.name} must remain blocked for human review`,
-    );
+    const session = await port.start({ assignmentId: `a-${item.name}`, brief: brief(item.briefExtra) });
+    assert.equal(session.conversationId, "t9", `${item.name} must preserve live terminal in waiting state`);
     assert.equal(fakeCore.keysSent.length, 0, `${item.name} must never send keys`);
     assert.equal(fakeCore.sent.length, 0, `${item.name} must never send brief`);
+    const guardReports = await collect(port, session);
+    assert.ok(guardReports.some((r) => r.kind === "blocked"), `${item.name} must emit blocked report for review`);
+    assert.equal(fakeCore.keysSent.length, 0, `${item.name} must never send keys on poll`);
+    assert.equal(fakeCore.sent.length, 0, `${item.name} must never send brief while blocked`);
   }
 
   // Follow-up send() must NEVER auto-confirm folder trust or force-send over a blocked state.
