@@ -8,6 +8,7 @@ import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
 import { DeepBotApp } from "../src/runtime/app.ts";
 import { createDeterministicTestModels } from "../test/multihost-models.ts";
 import { seedPreview } from "../test/preview-fixture.ts";
+import { FilePreviews } from "../src/multihost/file-previews.ts";
 import { PreviewReceiver } from "../src/multihost/preview-receiver.ts";
 import { PreviewCache } from "../src/runtime/preview-cache.ts";
 import { checkPreviewMp4 } from "../src/runtime/preview-mp4.ts";
@@ -466,4 +467,113 @@ test("local chat links and inline images use OS read access while remote and art
   await assert.rejects(openSource({
     kind: "markdownImage", parent: await linkSource(outsideMd), imageKey: await previewImageKey("outside.png"),
   }, true), /路径不在/);
+});
+
+test("preview.release suppresses active-cancel errors, blocks overtaken preview.resolve, and revoke keeps authorization error", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "preview-release-semantics-"));
+  const env = { DEEPBOT_HOST_GUARD_DIR: join(dir, "guard") };
+  const events: import("../src/protocol.ts").AgentMessage[] = [];
+  const app = await DeepBotApp.open({
+    dataDir: dir,
+    provider: "test",
+    modelId: "test-model",
+    models: createDeterministicTestModels("local").models,
+    hostGuardEnv: env,
+    multihost: { env },
+    emit: (event) => { events.push(event); },
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const f = await seedPreview(app);
+  const ref: PreviewRef = {
+    ownerHostId: app.multihost.hostId,
+    botId: f.bot.id,
+    ownerEpoch: f.bot.ownerEpoch ?? 0,
+    source: { kind: "artifact", artifactId: f.artifacts[0]!.id },
+  };
+
+  // 1. Overtaken preview.release arrives before queued preview.resolve: must not reject or emit preview.ready.
+  const overtakenId = randomUUID();
+  await app.command({ type: "preview.release", requestId: randomUUID(), readId: overtakenId });
+  await app.command({ type: "preview.resolve", requestId: overtakenId, ref });
+  assert.equal(events.some((e) => e.type === "preview.ready" && e.requestId === overtakenId), false);
+  assert.equal(events.some((e) => e.type === "error" && e.requestId === overtakenId), false);
+
+  // 2. Active preview.release cancels an in-flight FilePreviews.resolve without surfacing a protocol error.
+  let openCount = 0;
+  const previews = new FilePreviews({
+    host: "local-host",
+    dataDir: join(dir, "fp"),
+    relay: () => undefined,
+    online: () => true,
+    visible: () => true,
+    open: async () => {
+      openCount++;
+      return new Promise(() => {});
+    },
+    inspect: async () => {
+      throw new Error("unused");
+    },
+  });
+  t.after(() => previews.clear());
+
+  const localRef: PreviewRef = {
+    ownerHostId: "local-host",
+    botId: "bot-1",
+    ownerEpoch: 0,
+    source: { kind: "messageImage", messageId: "m-1", imageKey: "a".repeat(64) },
+  };
+
+  // 2a. Pre-released ui skips open() entirely (no orphan read).
+  previews.release("overtaken-ui");
+  await assert.rejects(previews.resolve("overtaken-ui", localRef, () => {}, () => {}), /预览已关闭/);
+  assert.equal(openCount, 0);
+
+  // 2b. In-flight preview.resolve via app.command settles cleanly when preview.release cancels it mid-flight.
+  const origOpen = app.multihost["filePreviews"]["h"].open;
+  let releaseGate!: () => void;
+  const entered = new Promise<void>((resolve) => { releaseGate = resolve; });
+  app.multihost["filePreviews"]["h"].open = async () => {
+    releaseGate();
+    return new Promise(() => {});
+  };
+  try {
+    const activeId = randomUUID();
+    const resolveTask = app.command({ type: "preview.resolve", requestId: activeId, ref });
+    await entered;
+    await app.command({ type: "preview.release", requestId: randomUUID(), readId: activeId });
+    await resolveTask;
+    assert.equal(events.some((e) => e.type === "preview.ready" && e.requestId === activeId), false);
+    assert.equal(events.some((e) => e.type === "error" && e.requestId === activeId), false);
+  } finally {
+    app.multihost["filePreviews"]["h"].open = origOpen;
+  }
+
+  // 3. revoke(peer) rejects in-flight inline preview with authorization message rather than release message.
+  const remotePreviews = new FilePreviews({
+    host: "viewer-host",
+    dataDir: join(dir, "fp-remote"),
+    relay: () => ({
+      shareHostId: () => undefined,
+      ensureBulkConnected: async () => {},
+      sendControlPacket: () => {},
+    } as unknown as import("../src/multihost/relay-client.ts").RelayClient),
+    online: () => true,
+    visible: () => true,
+    open: async () => new Promise(() => {}),
+    inspect: async () => { throw new Error("unused"); },
+  });
+  remotePreviews.capable.add("owner-host");
+  t.after(() => remotePreviews.clear());
+  const remoteInlineRef: PreviewRef = {
+    ownerHostId: "owner-host",
+    botId: "bot-1",
+    ownerEpoch: 0,
+    source: { kind: "messageImage", messageId: "m-2", imageKey: "b".repeat(64) },
+  };
+  const revokedTask = remotePreviews.resolve("remote-inline-ui", remoteInlineRef, () => {}, () => {});
+  remotePreviews.revoke("owner-host");
+  await assert.rejects(revokedTask, /共享查看授权已结束/);
 });

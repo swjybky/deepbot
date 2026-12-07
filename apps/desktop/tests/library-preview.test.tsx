@@ -480,3 +480,36 @@ test("FileViewer displays format labels for JSON, code, plain text, and truncate
   "/tmp/saved/bundle.zip",
  ]);
 });
+
+test("closing a preview while inline and primary preview.resolve are in flight does not show a global error toast", async () => {
+ const keyPending = await previewImageKey("screenshots/pending.png");
+ const app = await open("../FixtureApp.tsx", {
+  width: 1120,
+  height: 760,
+  platform: "linux",
+  host: {
+   params: {
+    panelActions: true,
+    infoTab: "library",
+    previewText: "# 加载中文档\n\n![慢图](screenshots/pending.png)\n",
+    inlineImages: {
+     [keyPending]: { pending: true },
+    },
+   },
+  },
+ });
+
+ await app.waitFor("id:artifact-file-artifact");
+ await app.press("id:artifact-file-artifact");
+ await app.waitFor("id:library-preview-text");
+ await app.waitFor("id:preview-markdown");
+
+ // Closing the preview sends preview.release for the in-flight inline image; fixture emits error "预览已关闭".
+ await app.press("id:library-preview >> label:关闭");
+ await app.waitFor("id:library-preview", { state: "gone" });
+ await new Promise((r) => setTimeout(r, 50));
+
+ const commands = JSON.parse(app.storage().commands ?? "[]") as { type: string }[];
+ expect(commands.some((c) => c.type === "preview.release")).toBe(true);
+ expect(app.shows("id:feedback-error")).toBe(false);
+});

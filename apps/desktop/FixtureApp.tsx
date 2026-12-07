@@ -409,6 +409,7 @@ let delayImageSendsMs = 0;
 let failImageSendCount = 0;
 let herdrOpenFail: boolean | string = host.params.herdrOpenFail === true || typeof host.params.herdrOpenFail === "string" ? host.params.herdrOpenFail : false;
 const failedInlineOnce = new Set<string>();
+const pendingFixturePreviews = new Set<string>();
 const pendingFixtureDownloads = new Map<string, ReturnType<typeof setTimeout>>();
 host.on("info-panel", (open) => setInfoPanel(Boolean(open)));
 host.on("fail-model", () => { failModel = true; });
@@ -560,7 +561,13 @@ setAgentTransport({
    push({ type: "error", requestId: command.requestId, message: "找不到图片" });
    return;
   }
-  if (command.type === "preview.release") { push({ type: "ack", requestId: command.requestId }); return; }
+  if (command.type === "preview.release") {
+   if (pendingFixturePreviews.delete(command.readId)) {
+    push({ type: "error", requestId: command.readId, message: "预览已关闭" });
+   }
+   push({ type: "ack", requestId: command.requestId });
+   return;
+  }
   if (command.type === "preview.resolve") {
    const source = command.ref.source;
    const image = source.kind === "chatImage" || source.kind === "messageImage" || source.kind === "markdownImage" || (source.kind === "artifact" && source.artifactId === "image-artifact");
@@ -596,6 +603,10 @@ setAgentTransport({
    }
    if (source.kind === "messageImage" || source.kind === "markdownImage") {
     const override = inlineImages?.[source.imageKey];
+    if (isRecord(override) && override.pending === true) {
+     pendingFixturePreviews.add(command.requestId);
+     return;
+    }
     if (isRecord(override) && override.failOnce && !failedInlineOnce.has(source.imageKey)) {
      failedInlineOnce.add(source.imageKey);
      push({ type: "error", requestId: command.requestId, message: typeof override.error === "string" ? override.error : "读取图片失败" });
@@ -620,6 +631,10 @@ setAgentTransport({
    const previewKey = source.kind === "artifact" ? source.artifactId : source.kind === "messageLink" ? source.linkKey : "";
    const customPreview = previewKey ? previewFiles?.[previewKey] : undefined;
    if (isRecord(customPreview)) {
+    if (customPreview.pending === true) {
+     pendingFixturePreviews.add(command.requestId);
+     return;
+    }
     if (typeof customPreview.error === "string") {
      push({
       type: "error",
