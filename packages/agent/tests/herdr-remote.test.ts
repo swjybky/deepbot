@@ -1146,3 +1146,440 @@ test("foreground Bot turn automatically refreshes remote Herdr machines into dyn
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("remote Herdr dispatch with arbitrary agent never falls back to local herdr, supports shared collaborator naming, and aligns fallback/rule behavior", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "deepbot-herdr-remote-parity-"));
+  const herdrAppHome = join(dir, "herdr-app");
+  await mkdir(herdrAppHome, { recursive: true });
+  // Local menu announces antigravity (run: ["agy"]); remote 100.112.60.86 has NO per-machine menu entry yet,
+  // while remote 100.112.60.87 has a partial menu without antigravity.
+  await writeFile(
+    join(herdrAppHome, "shared.json"),
+    JSON.stringify({
+      "new-menu.agents": {
+        "": [
+          { key: "claude", name: "Claude Code", run: ["claude"], installed: true },
+          { key: "antigravity", name: "Antigravity", run: ["agy"], installed: true },
+        ],
+        "100.112.60.87": [
+          { key: "claude", name: "Claude Code", run: ["claude"], installed: true },
+        ],
+      },
+    }),
+  );
+
+  const remoteA = "100.112.60.86";
+  const remoteB = "100.112.60.87";
+  const core = fakeHerdr(
+    true,
+    { app: "antigravity", foreground: "agy" },
+    {
+      machines: [
+        { id: "m-a", name: remoteA, host: "mac-studio", state: "connected" },
+        { id: "m-b", name: remoteB, host: "linux-box", state: "connected" },
+      ],
+      spaces: [
+        { id: "sp-local", name: "deepbot", folder: dir, machine: null, active: true },
+        { id: `${remoteA}/sp-a`, name: "DeepBot · 100.112.60.86", folder: "/srv/a", machine: remoteA, active: false },
+        { id: `${remoteB}/sp-b`, name: "DeepBot · 100.112.60.87", folder: "/srv/b", machine: remoteB, active: false },
+      ],
+      remoteCwd: "/srv/a",
+    },
+  );
+  const herdr = new HerdrConnector({
+    dataDir: dir,
+    config: {
+      hc: herdrBin,
+      app: herdrBin,
+      controlExisting: false,
+      agents: [
+        { id: "claude", name: "Claude Code", command: herdrBin, modelFlag: "--model", models: ["opus"], installed: true },
+        { id: "antigravity", name: "Antigravity", command: "agy", modelFlag: "--model", installed: true },
+      ],
+      machines: {
+        [remoteA]: { defaultFolder: "/srv/a" },
+        [remoteB]: { defaultFolder: "C:\\work\\app" },
+      },
+    },
+    run: core.run,
+    observeMs: 0,
+    pathContext: { env: { HERDR_APP_HOME: herdrAppHome }, isExecutable: p => p === herdrBin },
+  });
+  const app = new DeepBotApp({
+    dataDir: dir,
+    storage: new MemoryStorage(),
+    models: quietModels(),
+    provider: "test",
+    modelId: "test-model",
+    connectors: [herdr],
+    debounceMs: 600_000,
+    tickMs: 25,
+  });
+  await app.start();
+  try {
+    // 1) Dynamic state exposes remote fallback agents cleanly WITHOUT `unconfirmed: true`,
+    //    inheriting portable bare-command profiles (antigravity -> agy) while never copying local binary paths.
+    const snap = await app.ledgerSnapshot();
+    const bot = snap.data.bots[0]!;
+    const dispatchSlice = buildFrontStateSlices(app, snap, bot).find(s => s.key === "dispatchers")!.content;
+    const dispatchers = JSON.parse(dispatchSlice) as Array<{ id: string; herdrAgents?: Array<Record<string, unknown>> }>;
+    const remoteADisp = dispatchers.find(d => d.id === `herdr:${remoteA}`);
+    assert.ok(remoteADisp?.herdrAgents?.some(a => a.id === "antigravity"), "remote fallback inherits portable antigravity profile");
+    assert.equal(
+      remoteADisp?.herdrAgents?.some(a => "unconfirmed" in a),
+      false,
+      "remote herdrAgents must not emit asymmetric unconfirmed:true flag",
+    );
+
+    // 2) Add a catch-all local Herdr rule ("*" -> "herdr" with claude).
+    await app.command({
+      type: "rule.upsert",
+      requestId: "rule-local-catchall",
+      rule: {
+        id: "r-local-all",
+        botId: "xiaocai",
+        name: "默认本机 Herdr",
+        match: { keywords: ["*"] },
+        assignee: "herdr",
+        herdrAgent: "claude",
+        askFirst: false,
+        enabled: true,
+        confirmed: true,
+      },
+    });
+
+    // 2a) User names remote machine directly (without the literal word "Herdr") + antigravity -> stays on remoteA!
+    await app.command({
+      type: "message.send",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: `在 ${remoteA} 上跑 antigravity 检查代码`,
+      requestId: "msg-remote-direct",
+    });
+    const directMsgId = (await app.ledgerSnapshot()).data.messages.find(m => m.requestId === "msg-remote-direct")!.id;
+    const directWork = await app.createWork("xiaocai", {
+      title: "远端直派 antigravity",
+      goal: "检查代码",
+      criteria: ["完成"],
+      assignee: `herdr:${remoteA}`,
+      herdrAgent: "antigravity",
+      sourceMessageIds: [directMsgId],
+    }, "work-remote-direct");
+    const directAssign = (await app.ledgerSnapshot()).data.assignments.find(a => a.workId === directWork.id);
+    assert.equal(directAssign?.assignee, `herdr:${remoteA}`, "must stay on remote machine, never pulled back to local herdr");
+    assert.deepEqual(directWork.herdrLaunch, { assignee: `herdr:${remoteA}`, agent: "antigravity" });
+    assert.equal(directWork.cwd, "/srv/a");
+
+    // 2b) User refers to remote machine informally ("去那台电脑") + Bot explicitly picks herdr:remoteA -> local "*" rule MUST NOT pull back to local herdr!
+    await app.command({
+      type: "message.send",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "去那台电脑用 antigravity 跑一下测试",
+      requestId: "msg-remote-informal",
+    });
+    const informalMsgId = (await app.ledgerSnapshot()).data.messages.find(m => m.requestId === "msg-remote-informal")!.id;
+    const informalWork = await app.createWork("xiaocai", {
+      title: "远端显式 assignee 不被本机规矩拉回",
+      goal: "跑测试",
+      criteria: ["完成"],
+      assignee: `herdr:${remoteA}`,
+      herdrAgent: "antigravity",
+      sourceMessageIds: [informalMsgId],
+    }, "work-remote-informal");
+    const informalAssign = (await app.ledgerSnapshot()).data.assignments.find(a => a.workId === informalWork.id);
+    assert.equal(informalAssign?.assignee, `herdr:${remoteA}`, "local herdr rule must not override explicit remote herdr:<machine>");
+    assert.deepEqual(informalWork.herdrLaunch, { assignee: `herdr:${remoteA}`, agent: "antigravity" });
+
+    // 3) Unlisted agent on remoteB (menu only lists claude) + shared Bot collaborator message (author.id !== "me") -> MUST pass and run on remoteB!
+    const guestMsgId = "msg-guest-remote-ag";
+    await app.mutateState(l => {
+      l.data.messages.push({
+        id: guestMsgId,
+        threadId: "dm:xiaocai",
+        author: { kind: "person", id: "acct:guest-collab", name: "协作者" },
+        kind: "text",
+        text: `用 ${remoteB} 的 antigravity 跑一下验证`,
+        createdAt: Date.now(),
+        requestId: "req-guest-remote-ag",
+      });
+    });
+    const collabWork = await app.createWork("xiaocai", {
+      title: "协作者远端未列出智能体",
+      goal: "远端跑 antigravity",
+      criteria: ["完成"],
+      assignee: `herdr:${remoteB}`,
+      herdrAgent: "antigravity",
+      sourceMessageIds: [guestMsgId],
+    }, "work-guest-remote-ag");
+    const collabAssign = (await app.ledgerSnapshot()).data.assignments.find(a => a.workId === collabWork.id);
+    assert.equal(collabAssign?.assignee, `herdr:${remoteB}`, "collaborator explicit remote dispatch stays on remoteB");
+    assert.deepEqual(collabWork.herdrLaunch, { assignee: `herdr:${remoteB}`, agent: "antigravity" });
+
+    // Unlisted custom agent (not in any menu) explicitly named by collaborator on remoteB also passes and launches via hc run --on remoteB.
+    const customMsgId = "msg-guest-custom-cli";
+    await app.mutateState(l => {
+      l.data.messages.push({
+        id: customMsgId,
+        threadId: "dm:xiaocai",
+        author: { kind: "person", id: "acct:guest-collab", name: "协作者" },
+        kind: "text",
+        text: `派给 herdr:${remoteB} 的 custom-cli 跑一下`,
+        createdAt: Date.now(),
+        requestId: "req-guest-custom-cli",
+      });
+    });
+    const customWork = await app.createWork("xiaocai", {
+      title: "协作者远端自定义智能体",
+      goal: "远端跑 custom-cli",
+      criteria: ["完成"],
+      assignee: `herdr:${remoteB}`,
+      herdrAgent: "custom-cli",
+      sourceMessageIds: [customMsgId],
+    }, "work-guest-custom-cli");
+    assert.deepEqual(customWork.herdrLaunch, { assignee: `herdr:${remoteB}`, agent: "custom-cli" });
+
+    // Verify remoteB actually launches antigravity with portable bare command "agy" (not "antigravity") and on remoteB!
+    const remoteBDispatch = app.dispatchers.get(`herdr:${remoteB}`)!;
+    const remoteBRef = await remoteBDispatch.start({
+      assignmentId: "a-remote-b-ag",
+      brief: {
+        workId: collabWork.id, botId: "xiaocai", botName: "小菜", threadId: "dm:xiaocai",
+        goal: "远端跑 antigravity", criteria: ["完成"], scope: "C:\\work\\app", cwd: "C:\\work\\app",
+        instructions: "", model: "m", provider: "test",
+        permissions: { files: true, browser: false, confirmPublish: true, deleteFiles: false },
+        connectedFolders: [], context: "", herdrAgent: "antigravity",
+      },
+    });
+    assert.ok(remoteBRef.conversationId?.startsWith(`${remoteB}/`), "must start on remoteB");
+    const runOrTab = core.calls.find(c =>
+      (c[0] === "run" && c.includes(remoteB)) ||
+      (c[0] === "do" && c[1] === "tab.new" && c[2]?.includes(`${remoteB}/sp-b`)),
+    );
+    assert.ok(runOrTab, "expected launch call targeting remoteB");
+    assert.ok(runOrTab.join(" ").includes("agy"), "portable agy command from base config should be used on remoteB");
+
+    // 4) Remote rule with Windows directory matches remoteB defaultFolder when folder is omitted.
+    await app.command({
+      type: "rule.upsert",
+      requestId: "rule-remote-win",
+      rule: {
+        id: "r-remote-win",
+        botId: "xiaocai",
+        name: "远端 Windows 目录规矩",
+        match: { directory: "C:\\work\\app" },
+        assignee: `herdr:${remoteB}`,
+        herdrAgent: "antigravity",
+        herdrModel: "gemini-pro",
+        askFirst: false,
+        enabled: true,
+        confirmed: true,
+      },
+    });
+    await app.command({
+      type: "message.send",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "帮我检查远端构建",
+      requestId: "msg-remote-win-rule",
+    });
+    const winRuleMsgId = (await app.ledgerSnapshot()).data.messages.find(m => m.requestId === "msg-remote-win-rule")!.id;
+    const winRuleWork = await app.createWork("xiaocai", {
+      title: "远端目录规矩",
+      goal: "检查构建",
+      criteria: ["完成"],
+      assignee: `herdr:${remoteB}`,
+      sourceMessageIds: [winRuleMsgId],
+    }, "work-remote-win-rule");
+    assert.deepEqual(winRuleWork.herdrLaunch, { assignee: `herdr:${remoteB}`, agent: "antigravity", model: "gemini-pro" });
+  } finally {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("work_reassign between local and remote Herdr preserves herdrAgent and herdrModel instead of falling back to default claude", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "deepbot-herdr-reassign-"));
+  const remoteA = "100.112.60.86";
+  const remoteB = "100.112.60.87";
+  const core = fakeHerdr(
+    false,
+    { app: "antigravity", foreground: "agy" },
+    {
+      machines: [
+        { id: "m-a", name: remoteA, host: "mac-a", state: "connected" },
+        { id: "m-b", name: remoteB, host: "mac-b", state: "connected" },
+      ],
+      remoteCwd: "/srv/a",
+    },
+  );
+  const herdr = new HerdrConnector({
+    dataDir: dir,
+    config: {
+      hc: herdrBin,
+      app: herdrBin,
+      controlExisting: false,
+      agents: [
+        { id: "claude", name: "Claude Code", command: herdrBin, modelFlag: "--model", models: ["opus"], installed: true },
+        { id: "antigravity", name: "Antigravity", command: "agy", modelFlag: "--model", installed: true },
+      ],
+      machines: {
+        [remoteA]: { defaultFolder: "/srv/a" },
+        [remoteB]: { defaultFolder: "/srv/b" },
+      },
+    },
+    run: core.run,
+    observeMs: 0,
+  });
+  const app = new DeepBotApp({
+    dataDir: dir,
+    storage: new MemoryStorage(),
+    models: quietModels(),
+    provider: "test",
+    modelId: "test-model",
+    connectors: [herdr],
+    debounceMs: 600_000,
+    tickMs: 25,
+  });
+  await app.start();
+  try {
+    // Start on local herdr with antigravity + custom model.
+    const work = await app.createWork("xiaocai", {
+      title: "改派保留智能体",
+      goal: "实现功能",
+      criteria: ["通过测试"],
+      assignee: "herdr",
+      herdrAgent: "antigravity",
+      herdrModel: "gemini-pro",
+    }, "work-reassign-keep");
+    assert.deepEqual(work.herdrLaunch, { assignee: "herdr", agent: "antigravity", model: "gemini-pro" });
+
+    // 1) Reassign local herdr -> remoteA: must preserve antigravity + gemini-pro!
+    await app.mutateState(async (l, tx) => {
+      await app.reassign(l, tx, work.id, `herdr:${remoteA}`, "r-to-remote-a");
+    });
+    const afterRemoteA = await app.ledgerSnapshot();
+    const workA = afterRemoteA.data.works.find(w => w.id === work.id)!;
+    const assignA = afterRemoteA.data.assignments.find(a => a.id === workA.assignmentId)!;
+    assert.equal(assignA.assignee, `herdr:${remoteA}`);
+    assert.deepEqual(workA.herdrLaunch, { assignee: `herdr:${remoteA}`, agent: "antigravity", model: "gemini-pro" });
+    assert.equal(assignA.brief.herdrAgent, "antigravity");
+    assert.equal(assignA.brief.herdrModel, "gemini-pro");
+    assert.equal(workA.cwd, "/srv/a");
+
+    // 2) Reassign remoteA -> remoteB: must preserve antigravity + gemini-pro!
+    await app.mutateState(async (l, tx) => {
+      await app.reassign(l, tx, work.id, `herdr:${remoteB}`, "r-to-remote-b");
+    });
+    const afterRemoteB = await app.ledgerSnapshot();
+    const workB = afterRemoteB.data.works.find(w => w.id === work.id)!;
+    const assignB = afterRemoteB.data.assignments.find(a => a.id === workB.assignmentId)!;
+    assert.equal(assignB.assignee, `herdr:${remoteB}`);
+    assert.deepEqual(workB.herdrLaunch, { assignee: `herdr:${remoteB}`, agent: "antigravity", model: "gemini-pro" });
+    assert.equal(assignB.brief.herdrAgent, "antigravity");
+    assert.equal(assignB.brief.herdrModel, "gemini-pro");
+    assert.equal(workB.cwd, "/srv/b");
+
+    // 3) Reassign remoteB -> local herdr: must preserve antigravity + gemini-pro!
+    await app.mutateState(async (l, tx) => {
+      await app.reassign(l, tx, work.id, "herdr", "r-to-local");
+    });
+    const afterLocal = await app.ledgerSnapshot();
+    const workL = afterLocal.data.works.find(w => w.id === work.id)!;
+    const assignL = afterLocal.data.assignments.find(a => a.id === workL.assignmentId)!;
+    assert.equal(assignL.assignee, "herdr");
+    assert.deepEqual(workL.herdrLaunch, { assignee: "herdr", agent: "antigravity", model: "gemini-pro" });
+    assert.equal(assignL.brief.herdrAgent, "antigravity");
+    assert.equal(assignL.brief.herdrModel, "gemini-pro");
+  } finally {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("completely unlisted agent (like antigravity absent from both local and remote menus) still dispatches strictly to target remote machine", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "deepbot-herdr-remote-unlisted-"));
+  const remoteMachine = "100.112.60.86";
+  const core = fakeHerdr(
+    true,
+    { app: "antigravity", foreground: "agy" },
+    {
+      machines: [{ id: "m-86", name: remoteMachine, host: "mac-mini", state: "connected" }],
+      spaces: [{ id: "sp-local", name: "deepbot", folder: dir, machine: null, active: true }],
+      remoteCwd: "/Users/dev/app",
+    },
+  );
+  const herdr = new HerdrConnector({
+    dataDir: dir,
+    config: {
+      hc: herdrBin,
+      app: herdrBin,
+      controlExisting: false,
+      agents: [{ id: "claude", name: "Claude Code", command: herdrBin, modelFlag: "--model", installed: true }],
+    },
+    run: core.run,
+    observeMs: 0,
+  });
+  const app = new DeepBotApp({
+    dataDir: dir,
+    storage: new MemoryStorage(),
+    models: quietModels(),
+    provider: "test",
+    modelId: "test-model",
+    connectors: [herdr],
+    debounceMs: 600_000,
+    tickMs: 25,
+  });
+  await app.start();
+  try {
+    // Even with a local catch-all Herdr rule, naming an unlisted agent for a remote machine MUST run on remoteMachine.
+    await app.command({
+      type: "rule.upsert",
+      requestId: "rule-local-only",
+      rule: {
+        id: "r-local-only",
+        botId: "xiaocai",
+        name: "默认本机",
+        match: { keywords: ["*"] },
+        assignee: "herdr",
+        herdrAgent: "claude",
+        askFirst: false,
+        enabled: true,
+        confirmed: true,
+      },
+    });
+    await app.command({
+      type: "message.send",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: `在 ${remoteMachine} 上用 antigravity 启动检查`,
+      requestId: "msg-unlisted-remote",
+    });
+    const msgId = (await app.ledgerSnapshot()).data.messages.find(m => m.requestId === "msg-unlisted-remote")!.id;
+    const work = await app.createWork("xiaocai", {
+      title: "远端未列出 antigravity",
+      goal: "启动检查",
+      criteria: ["完成"],
+      assignee: `herdr:${remoteMachine}`,
+      herdrAgent: "antigravity",
+      folder: "/Users/dev/app",
+      sourceMessageIds: [msgId],
+    }, "work-unlisted-remote");
+    const assign = (await app.ledgerSnapshot()).data.assignments.find(a => a.workId === work.id)!;
+    assert.equal(assign.assignee, `herdr:${remoteMachine}`);
+    assert.deepEqual(work.herdrLaunch, { assignee: `herdr:${remoteMachine}`, agent: "antigravity" });
+    assert.equal(assign.brief.herdrAgent, "antigravity");
+
+    // Directly start on remote dispatcher to verify hc run --on 100.112.60.86 -- antigravity (never local).
+    const remoteDispatch = app.dispatchers.get(`herdr:${remoteMachine}`)!;
+    const ref = await remoteDispatch.start({ assignmentId: "a-unlisted-remote", brief: assign.brief });
+    assert.ok(ref.conversationId?.startsWith(`${remoteMachine}/`));
+    const runCall = core.calls.find(c => c[0] === "run");
+    assert.ok(runCall, "unlisted agent launches via hc run");
+    assert.equal(runCall[runCall.indexOf("--on") + 1], remoteMachine);
+    assert.equal(runCall[runCall.indexOf("--") + 1], "antigravity");
+  } finally {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
