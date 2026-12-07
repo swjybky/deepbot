@@ -90,14 +90,105 @@ const createHerdrLaunchApp = (context?: HerdrPathContext) => (bin: string): Prom
 
 /** Terminal addresses (`t7`, `vps/t3`) and names; never something hc could read as an option. */
 export const ADDRESS = /^[A-Za-z0-9][A-Za-z0-9_./-]{0,96}$/;
-/** Herdr space, tab and pane IDs. */
-const HERDR_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,96}$/;
+/** Herdr space, tab and pane IDs (including remote space IDs like `100.76.248.119/sp...`). */
+const HERDR_ID = /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/)?[A-Za-z0-9][A-Za-z0-9_-]{0,96}$/;
 const MAX_TEXT = 20_000;
 const MAX_READ = 24_000;
 export const DEEPBOT_LABEL = "deepbot.started";
 
 const object = (properties: Record<string, object>, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
 const text = (description: string) => ({ type: "string", description });
+
+export type HerdrWindowSpace = {
+  id: string;
+  name?: string;
+  folder?: string;
+  /** Non-empty machine name for remote spaces; undefined for local spaces. */
+  machine?: string;
+  active: boolean;
+};
+
+/** Parse `herdr-app ls` space metadata; returns undefined when payload is missing or invalid. */
+export function parseWindowSpaces(raw: unknown): HerdrWindowSpace[] | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.spaces)) return undefined;
+  const out: HerdrWindowSpace[] = [];
+  for (const item of raw.spaces) {
+    if (!isRecord(item) || typeof item.id !== "string" || !item.id.trim()) continue;
+    const id = item.id.trim();
+    const rawMachine = typeof item.machine === "string" ? item.machine.trim() : "";
+    const slash = id.indexOf("/");
+    const inferredMachine = !rawMachine && slash > 0 ? id.slice(0, slash) : "";
+    const machine = rawMachine || inferredMachine || undefined;
+    const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : undefined;
+    const folder = typeof item.folder === "string" && item.folder.trim() ? item.folder.trim() : undefined;
+    out.push({
+      id,
+      ...(name ? { name } : {}),
+      ...(folder ? { folder } : {}),
+      ...(machine ? { machine } : {}),
+      active: item.active === true,
+    });
+  }
+  return out;
+}
+
+function normalizeFolderForMatch(folder: string): string {
+  const trimmed = folder.trim();
+  if (trimmed === "/") return "/";
+  return trimmed.replace(/\/+$/, "");
+}
+
+function folderMatchScore(spaceFolder: string | undefined, targetCwd: string | undefined): number {
+  if (!spaceFolder || !targetCwd?.trim()) return 0;
+  const root = normalizeFolderForMatch(spaceFolder);
+  const target = normalizeFolderForMatch(targetCwd);
+  if (root === target) return root.length + 1;
+  const prefix = root === "/" ? "/" : `${root}/`;
+  return target.startsWith(prefix) ? root.length : 0;
+}
+
+function bestFolderMatch(spaces: readonly HerdrWindowSpace[], cwd?: string): HerdrWindowSpace | undefined {
+  if (!cwd?.trim()) return undefined;
+  let best: HerdrWindowSpace | undefined;
+  let bestScore = 0;
+  for (const space of spaces) {
+    const score = folderMatchScore(space.folder, cwd);
+    if (score > bestScore) {
+      bestScore = score;
+      best = space;
+    }
+  }
+  return best;
+}
+
+/**
+ * Pick an existing Herdr window space strictly belonging to the target machine (`undefined` = local machine).
+ * Returns undefined when no space exists on that machine so callers create an explicit space with `space.new`.
+ */
+export function selectWindowSpace(
+  spaces: readonly HerdrWindowSpace[],
+  targetMachine: string | undefined,
+  cwd?: string,
+): string | undefined {
+  if (targetMachine) {
+    const remote = spaces.filter(space => space.machine === targetMachine);
+    if (!remote.length) return undefined;
+    return (
+      remote.find(space => space.name === `DeepBot · ${targetMachine}`)
+      ?? bestFolderMatch(remote, cwd)
+      ?? remote.find(space => space.active)
+      ?? remote[0]
+    )?.id;
+  }
+  const local = spaces.filter(space => !space.machine && !space.id.includes("/"));
+  if (!local.length) return undefined;
+  return (
+    local.find(space => space.active)
+    ?? bestFolderMatch(local, cwd)
+    ?? local.find(space => space.name === "DeepBot")
+    ?? local[0]
+  )?.id;
+}
 
 /** `observeMs`: how often a dispatched agent's terminal is checked; `bootMs`: how long a new agent may take to start (tests shorten both). */
 export type HerdrOptions = {
@@ -106,6 +197,7 @@ export type HerdrOptions = {
   run?: HerdrRun;
   observeMs?: number;
   bootMs?: number;
+  machineCacheMs?: number;
   launchApp?: (bin: string) => Promise<{ ok: boolean; error?: string }>;
   openTimeoutMs?: number;
   pathContext?: HerdrPathContext;
@@ -124,11 +216,14 @@ export class HerdrConnector implements Connector {
   private readonly opening = new KeyedSerial();
   private readonly remotePool = new Map<string, RemoteHerdrConnector>();
   private machineCache: { at: number; views: HerdrMachineView[] } | undefined;
+  readonly machineCacheMs: number;
+  onMachinesObserved?: (views: HerdrMachineView[]) => void | Promise<void>;
   readonly pathContext: HerdrPathContext | undefined;
   readonly run: HerdrRun;
   constructor(options: HerdrOptions) {
     this.options = options;
     this.pathContext = options.pathContext;
+    this.machineCacheMs = options.machineCacheMs ?? (options.observeMs === 0 ? 0 : MACHINE_LIST_TTL_MS);
     this.run = options.run ?? createHerdrRun(options.pathContext);
     this.dispatch = new HerdrDispatch(this, options.dataDir, options.observeMs, options.bootMs);
   }
@@ -152,7 +247,7 @@ export class HerdrConnector implements Connector {
    */
   async listMachines(forceRefresh = false): Promise<HerdrMachineView[]> {
     const now = Date.now();
-    if (!forceRefresh && this.machineCache && now - this.machineCache.at < MACHINE_LIST_TTL_MS) {
+    if (!forceRefresh && this.machineCache && now - this.machineCache.at < this.machineCacheMs) {
       return this.machineCache.views;
     }
     let config: HerdrConfig;
@@ -334,16 +429,27 @@ export class HerdrConnector implements Connector {
     }
   }
 
+  async listWindowSpaces(appBin: string): Promise<HerdrWindowSpace[] | undefined> {
+    const listed = await this.run(appBin, ["ls"], 10_000);
+    if (listed.code !== 0) return undefined;
+    return parseWindowSpaces(parseJson(listed.stdout));
+  }
+
   private async overview(config: HerdrConfig, includeFinished: boolean) {
     const agents = herdrAgentStatuses(config, this.pathContext);
     const appBin = this.resolveApp(config);
     const listed = appBin ? await this.run(appBin, ["ls"], 10_000) : { code: 1, stdout: "", stderr: "" };
     const window = listed.code === 0 ? parseJson(listed.stdout) : undefined;
     const terminals = await this.hcJson(config, includeFinished ? ["ls", "--all", "--json"] : ["ls", "--json"]);
-    const machines = await this.listMachines(false).catch(() => []);
+    const machines = await this.listMachines(true).catch(() => []);
+    if (this.onMachinesObserved) {
+      await Promise.resolve(this.onMachinesObserved(machines)).catch(() => {});
+    }
     return {
       agents,
-      ...(machines.length ? { machines } : {}),
+      ...(machines.length
+        ? { machines: machines.map(machine => ({ ...machine, assignee: remoteHerdrId(machine.name) })) }
+        : {}),
       window: window ?? { unavailable: "Herdr 桌面端未打开" },
       terminals: isRecord(terminals) && Array.isArray(terminals.terminals)
         ? terminals.terminals.map(terminal => slimTerminal(terminal, includeFinished))
@@ -397,16 +503,55 @@ export class HerdrConnector implements Connector {
   }
 
   private async startAgent(config: HerdrConfig, args: Record<string, unknown>) {
-    const launch = resolveLaunch(config, requireText(args.agent, "agent", 96), typeof args.model === "string" ? args.model : undefined, false, this.pathContext);
+    const machine = args.machine === undefined ? undefined : requireMachine(args.machine);
     const space = args.space === undefined ? undefined : requireId(args.space, "space");
-    const created = await this.app(config, "tab.new", {
-      name: typeof args.name === "string" && args.name.trim() ? args.name.trim().slice(0, 64) : `${launch.name}${launch.model ? ` · ${launch.model}` : ""}`,
-      argv: launch.argv,
-      ...(space ? { space } : {}),
-      ...optionalText(args, "folder", 1024),
-      ...(typeof args.task === "string" && args.task.trim() ? { task: requireText(args.task, "task", MAX_TEXT) } : {}),
-      focus: args.focus === true,
-    });
+    const effectiveConfig = machine ? readHerdrMachineConfig(config, machine, this.pathContext) : config;
+    const launch = resolveLaunch(
+      effectiveConfig,
+      requireText(args.agent, "agent", 96),
+      typeof args.model === "string" ? args.model : undefined,
+      Boolean(machine),
+      this.pathContext,
+      Boolean(machine),
+    );
+    const tabName = typeof args.name === "string" && args.name.trim()
+      ? args.name.trim().slice(0, 64)
+      : `${launch.name}${launch.model ? ` · ${launch.model}` : ""}`;
+    const folder = optionalText(args, "folder", 1024);
+    const task = typeof args.task === "string" && args.task.trim() ? { task: requireText(args.task, "task", MAX_TEXT) } : {};
+    const focus = args.focus === true;
+
+    let created: unknown;
+    if (space) {
+      created = await this.app(config, "tab.new", {
+        name: tabName,
+        argv: launch.argv,
+        space,
+        ...folder,
+        ...task,
+        focus,
+      });
+    } else if (machine) {
+      const appBin = this.resolveApp(config);
+      const spaces = appBin ? await this.listWindowSpaces(appBin) : undefined;
+      const targetSpace = spaces ? selectWindowSpace(spaces, machine, folder.folder) : undefined;
+      created = targetSpace
+        ? await this.app(config, "tab.new", { name: tabName, argv: launch.argv, space: targetSpace, ...folder, ...task, focus })
+        : await this.app(config, "space.new", { name: `DeepBot · ${machine}`, machine, tab: tabName, argv: launch.argv, ...folder, ...task, focus });
+    } else {
+      const appBin = this.resolveApp(config);
+      const spaces = appBin ? await this.listWindowSpaces(appBin) : undefined;
+      const activeIsRemote = Boolean(spaces?.some(item => item.active && item.machine));
+      const onlyRemoteSpaces = Boolean(spaces?.length && spaces.every(item => Boolean(item.machine)));
+      if (spaces && (activeIsRemote || onlyRemoteSpaces)) {
+        const localSpace = selectWindowSpace(spaces, undefined, folder.folder);
+        created = localSpace
+          ? await this.app(config, "tab.new", { name: tabName, argv: launch.argv, space: localSpace, ...folder, ...task, focus })
+          : await this.app(config, "space.new", { name: "DeepBot", machine: "", tab: tabName, argv: launch.argv, ...folder, ...task, focus });
+      } else {
+        created = await this.app(config, "tab.new", { name: tabName, argv: launch.argv, ...folder, ...task, focus });
+      }
+    }
     const terminal = isRecord(created) && typeof created.terminal === "string" ? created.terminal : undefined;
     if (terminal && ADDRESS.test(terminal)) await this.hc(config, ["label", "--", terminal, `${DEEPBOT_LABEL}=1`], 10_000).catch(() => undefined);
     return { ...(isRecord(created) ? created : {}), agent: launch.profile.id, ...(launch.model ? { model: launch.model } : {}), argv: launch.argv };
@@ -730,8 +875,12 @@ function requireAddress(value: unknown) {
   return value;
 }
 function requireId(value: unknown, field: string) {
-  if (typeof value !== "string" || !HERDR_ID.test(value)) throw new Error(`${field} 必须是 herdr_overview 返回的 ID`);
+  if (typeof value !== "string" || value.includes("..") || !HERDR_ID.test(value)) throw new Error(`${field} 必须是 herdr_overview 返回的 ID`);
   return value;
+}
+function requireMachine(value: unknown) {
+  if (typeof value !== "string" || !HERDR_MACHINE_NAME.test(value.trim())) throw new Error("machine 必须是 hc machine ls 中的有效机器名");
+  return value.trim();
 }
 function boundedInt(value: unknown, fallback: number, min: number, max: number) {
   return typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : fallback;
@@ -745,9 +894,9 @@ const TOOLS: ConnectorTool[] = [
     name: text("空间名称"), folder: text("空间内终端的起始目录（绝对路径）"), machine: text("hc machine ls 中的机器名，省略为本机"), focus: { type: "boolean", description: "是否立刻切换过去，默认 false" },
   }, ["name"]) },
   { name: "herdr_space_close", description: "关闭一个 Herdr 空间并结束其中所有终端。Herdr 会在窗口里先请用户确认。", inputSchema: object({ space: text("herdr_overview 返回的空间 ID") }, ["space"]) },
-  { name: "herdr_agent_start", description: "在 Herdr 里新开标签页启动 herdr_overview 列出的一个智能体，可指定模型和第一条任务。返回终端地址，之后用它发送、读取、等待。只用于临时操作：要交给 Herdr 完成的事情用 work_start（assignee 为 herdr，可带 herdrAgent、herdrModel），事项会显示在动态里并由后台跟踪和取回结果。work_start 失败时如实告诉用户，不要用本工具代替。", inputSchema: object({
+  { name: "herdr_agent_start", description: "在 Herdr 里新开标签页启动 herdr_overview 列出的一个智能体，可指定机器、模型和第一条任务。返回终端地址，之后用它发送、读取、等待。只用于临时操作：要交给 Herdr 完成的事情用 work_start（本机 assignee 为 herdr，远端机器为 herdr:<machine>，可带 herdrAgent、herdrModel），事项会显示在动态里并由后台跟踪和取回结果。work_start 失败时如实告诉用户，不要用本工具代替。", inputSchema: object({
     agent: text("herdr_overview 中的智能体 ID"), model: text("模型名，省略时用智能体默认模型"), task: text("启动后发给智能体的第一条任务"),
-    space: text("放入的空间 ID，省略为当前空间"), folder: text("工作目录（绝对路径）"), name: text("标签页名称"), focus: { type: "boolean", description: "是否切到新标签页，默认 false" },
+    space: text("放入的空间 ID，省略为本机空间"), machine: text("hc machine ls 中的远端机器名，省略为本机"), folder: text("工作目录（绝对路径）"), name: text("标签页名称"), focus: { type: "boolean", description: "是否切到新标签页，默认 false" },
   }, ["agent"]) },
   { name: "herdr_agent_status", description: "查看一个终端的状态：working、idle、done、blocked、error 或已结束。blocked 表示需要用户处理。", inputSchema: object({ terminal: text("终端地址，例如 t7") }, ["terminal"]) },
   { name: "herdr_agent_read", description: "读取终端屏幕和最近的历史输出，用于查看智能体的进展和结果。", inputSchema: object({ terminal: text("终端地址"), lines: { type: "integer", description: "历史行数，默认 80，最多 400；0 只读当前屏幕" } }, ["terminal"]) },

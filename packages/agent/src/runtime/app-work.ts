@@ -76,6 +76,9 @@ export function remoteHerdrMachine(app: DeepBotApp, l: Readonly<Ledger>, assigne
   return l.data.connectors.find((c) => c.id === assignee)?.herdr?.machine ?? parseHerdrMachine(assignee);
 }
 
+const EXPLICIT_LOCAL_HERDR =
+  /(?:本机|本地|这台(?:电脑|机器)|当前(?:电脑|机器))\s*(?:的|上|里)?\s*Herde?r(?![a-z])|Herde?r\s*(?:的)?\s*(?:本机|本地)|在(?:本机|本地)\s*(?:用|跑|开|执行)?\s*Herde?r(?![a-z])|local\s+Herde?r(?![a-z])/i;
+
 export function mentionedAssignees(l: Ledger, texts: string[]): { named?: string; refused: string[] } {
   const verb = "(?:用|交给|派给|换成?|使用)\\s*";
   const locVerb = "(?:用|交给|派给|换成?|使用|在|到|去)\\s*";
@@ -84,25 +87,38 @@ export function mentionedAssignees(l: Ledger, texts: string[]): { named?: string
   const remote = l.data.connectors.filter(c => c.remoteT3).toSorted((a, b) => b.name.length - a.name.length);
   const remoteHerdrs = l.data.connectors
     .filter(c => c.herdr?.machine && c.dispatch)
-    .toSorted((a, b) => Math.max(b.name.length, b.herdr!.machine!.length) - Math.max(a.name.length, a.herdr!.machine!.length));
+    .toSorted((a, b) => Math.max(b.name.length, b.herdr!.machine!.length, b.herdr!.machineHost?.length ?? 0) - Math.max(a.name.length, a.herdr!.machine!.length, a.herdr!.machineHost?.length ?? 0));
+  const hostCounts = new Map<string, number>();
+  for (const c of remoteHerdrs) {
+    const host = c.herdr?.machineHost?.trim().toLowerCase();
+    if (host) hostCounts.set(host, (hostCounts.get(host) ?? 0) + 1);
+  }
   const remoteNames = remote.map(c => escape(c.name)).join("|");
   const remoteMention = remoteNames ? new RegExp(`(${verb})(${remoteNames})`, "gi") : undefined;
   const names: [string, RegExp][] = [
     // Specific remote Herdr machines come before generic local Herdr.
     ...remoteHerdrs.map((c): [string, RegExp] => {
-      const m = escape(c.herdr!.machine!);
+      const tokens = [c.herdr!.machine!];
+      const host = c.herdr!.machineHost?.trim();
+      if (host && host.toLowerCase() !== c.herdr!.machine!.toLowerCase() && hostCounts.get(host.toLowerCase()) === 1) {
+        tokens.push(host);
+      }
+      const target = `(?:${tokens.map(escape).join("|")})`;
       const display = escape(c.name);
       return [
         c.id,
         new RegExp(
-          `(?:${locVerb})?(?:${escape(c.id)}(?![\\w.-])|${display}(?![\\w.-])|${m}(?:\\s*(?:上|里|的|机器|主机|服务器)?\\s*(?:的)?\\s*Herde?r(?![a-z])|\\s+(?:上|里)?\\s*(?:用|跑|执行)?\\s*Herde?r(?![a-z]))|Herde?r\\s*(?:里的?|上的?|中的?|·|\\s)\\s*${m}(?![\\w.-]))`,
+          `(?:${locVerb})?(?:${escape(c.id)}(?![\\w.-])|${display}(?![\\w.-])|${target}(?:\\s*(?:上|里|的|机器|主机|服务器)?\\s*(?:的)?\\s*Herde?r(?![a-z])|\\s+(?:上|里)?\\s*(?:用|跑|执行)?\\s*Herde?r(?![a-z]))|Herde?r\\s*(?:里的?|上的?|中的?|·|\\s|在|到|去|派给|派到|交给)\\s*${target}(?![\\w.-]))`,
           "i",
         ),
       ];
     }),
     // Local Herdr comes before ACP so "在 Herdr 里开 Codex" names Herdr rather than Codex ACP.
     ...(l.data.connectors.some(c => c.herdr && !c.herdr.machine && c.dispatch)
-      ? [["herdr", /(?:(?:用|交给|派给|换成?|使用|在|到|去)\s*)Herde?r(?![a-z])/i] as [string, RegExp]]
+      ? [[
+          "herdr",
+          new RegExp(`(?:${EXPLICIT_LOCAL_HERDR.source}|(?:(?:用|交给|派给|换成?|使用|在|到|去)\\s*)Herde?r(?![a-z]))`, "i"),
+        ] as [string, RegExp]]
       : []),
     ...remote.map((c): [string, RegExp] => [c.id, new RegExp(`${verb}${c.id}(?![\\w-])`, "i")]),
     ["t3code", new RegExp(`${verb}(?:T3\\s*Code|T3(?!-remote-))`, "i")],
@@ -160,6 +176,14 @@ export function routeWork(
   if (named?.startsWith("acp:") && requested && isHerdrAssignee(app, l, requested) && herdrAgent?.trim()) {
     const latest = texts.findLast((text) => namedAssignee(l, [text]) === named);
     if (latest && !/ACP/i.test(latest) && herdrAgentNamed(app, [latest], herdrAgent.trim(), requested)) named = requested;
+  }
+  // A generic "用 Herdr" mention names the Herdr family rather than excluding a remote Herdr machine the Bot explicitly picked;
+  // only an explicit local-machine mention (e.g. "本机 Herdr") overrides `requested = herdr:<machine>`.
+  if (named === "herdr" && requested && parseHerdrMachine(requested) && !refused.includes(requested)) {
+    const latest = texts.findLast((text) => namedAssignee(l, [text]) === "herdr");
+    if (latest && !EXPLICIT_LOCAL_HERDR.test(stripNonDirectiveQuotes(latest))) {
+      named = requested;
+    }
   }
   // Use the stored order so newer rules take precedence over older matching rules.
   const rule = l.data.rules.findLast(
@@ -340,6 +364,7 @@ export async function createWork(
   key: string,
 ) {
   const requestedSources = input.sourceMessageIds?.filter((id) => id.trim()) ?? [];
+  await app.ensureRemoteHerdrAvailable(input.assignee);
   const preSnapshot = await app.ledgerSnapshot();
   const preBot = preSnapshot.data.bots.find((b) => b.id === botId);
   if (preBot) app.assertBotExecutable(preBot);

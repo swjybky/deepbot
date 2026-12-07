@@ -833,6 +833,76 @@ test("local Herdr dispatch locks to local machine even when Herdr's active space
     await mixedHerdr.callTool("herdr_space_close", { space: `${remoteMachine}/sp-remote-active` });
     const startedLocalTool = await mixedHerdr.callTool("herdr_agent_start", { agent: "claude", folder: localCwd }) as Record<string, unknown>;
     assert.equal(String(startedLocalTool.terminal ?? "").includes("/"), false);
+
+    // Case 5: If herdr-app ls fails, local dispatch still explicitly creates a local space with machine: "".
+    const lsFailCalls: string[][] = [];
+    const lsFailCore = fakeHerdr(true, { app: "claude", foreground: "claude" }, { spaces: [] });
+    const lsFailHerdr = new HerdrConnector({
+      dataDir: dir,
+      config: {
+        hc: herdrBin,
+        app: herdrBin,
+        controlExisting: false,
+        agents: [{ id: "claude", name: "Claude Code", command: herdrBin, modelFlag: "--model", installed: true }],
+      },
+      run: async (bin, args, timeout) => {
+        lsFailCalls.push(args);
+        if (args[0] === "ls" && !args.includes("--json")) {
+          return { code: 1, stdout: "", stderr: "ls failed" };
+        }
+        return lsFailCore.run(bin, args, timeout);
+      },
+      observeMs: 0,
+    });
+    const lsFailRef = await lsFailHerdr.dispatch.start({
+      assignmentId: "a-ls-fail",
+      brief: {
+        workId: "w-ls-fail", botId: "xiaocai", botName: "小菜", threadId: "dm:xiaocai",
+        goal: "ls 失败时仍锁定本机", criteria: ["通过"], scope: localCwd, cwd: localCwd,
+        instructions: "", model: "m", provider: "test",
+        permissions: { files: true, browser: false, confirmPublish: true, deleteFiles: false },
+        connectedFolders: [], context: "", herdrAgent: "claude",
+      },
+    });
+    assert.equal(lsFailRef.conversationId?.includes("/"), false);
+    const lsFailSpaceNew = lsFailCalls.find(c => c[0] === "do" && c[1] === "space.new");
+    assert.ok(lsFailSpaceNew);
+    assert.equal(JSON.parse(lsFailSpaceNew[2]!).machine, "");
+
+    // Case 6: Post-launch boundary guard aborts before delivery if terminal address belongs to the wrong machine.
+    const misroutedCore = fakeHerdr(true, { app: "claude", foreground: "claude" }, {
+      spaces: [{ id: "sp-local", name: "deepbot", machine: null, active: true }],
+    });
+    const misroutedHerdr = new HerdrConnector({
+      dataDir: dir,
+      config: {
+        hc: herdrBin,
+        app: herdrBin,
+        controlExisting: false,
+        agents: [{ id: "claude", name: "Claude Code", command: herdrBin, modelFlag: "--model", installed: true }],
+      },
+      run: async (bin, args, timeout) => {
+        if (args[0] === "do" && args[1] === "tab.new") {
+          return { code: 0, stdout: JSON.stringify({ pane: "p1", terminal: `${remoteMachine}/t99` }), stderr: "" };
+        }
+        return misroutedCore.run(bin, args, timeout);
+      },
+      observeMs: 0,
+    });
+    await assert.rejects(
+      () => misroutedHerdr.dispatch.start({
+        assignmentId: "a-misrouted",
+        brief: {
+          workId: "w-misrouted", botId: "xiaocai", botName: "小菜", threadId: "dm:xiaocai",
+          goal: "拒绝跨机误投", criteria: ["无"], scope: localCwd, cwd: localCwd,
+          instructions: "", model: "m", provider: "test",
+          permissions: { files: true, browser: false, confirmPublish: true, deleteFiles: false },
+          connectedFolders: [], context: "", herdrAgent: "claude",
+        },
+      }),
+      /本机 Herdr 派活意外落到了远端终端/,
+    );
+    assert.equal(misroutedCore.sent.length, 0);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -956,12 +1026,21 @@ test("remote Herdr machines connected after startup auto-sync into Bot dynamic s
       host: "mac-studio",
       state: "connected",
     });
+    await app.command({
+      type: "message.send",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "帮我跑个检查",
+      requestId: "msg-fresh-remote",
+    });
+    const freshMsgId = (await app.ledgerSnapshot()).data.messages.find(m => m.requestId === "msg-fresh-remote")!.id;
     const freshWork = await app.createWork("xiaocai", {
       title: "按需发现远端机器",
       goal: "在新连上的机器上跑检查",
       criteria: ["完成"],
       assignee: "herdr:studio-mac",
       folder: "/Users/wenjia/studio",
+      sourceMessageIds: [freshMsgId],
     }, "work-fresh-remote");
     assert.equal(freshWork.cwd, "/Users/wenjia/studio");
     assert.equal((await app.ledgerSnapshot()).data.assignments.find(a => a.workId === freshWork.id)?.assignee, "herdr:studio-mac");

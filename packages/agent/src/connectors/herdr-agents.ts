@@ -50,7 +50,7 @@ const configShape = shape({}, {
   machines: recordOf(machineConfigShape),
 });
 export const HERDR_AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/;
-export const HERDR_MACHINE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+export const HERDR_MACHINE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9_.:/@[\]-]{0,127}$/;
 const menuAgent = shape({ key: string, name: string, run: strings, installed: boolean });
 const REMOTE_CONTROL_CHARS = /[\x00-\x1f\x7f]/;

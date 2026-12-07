@@ -795,6 +795,7 @@ export async function executeLocalCommand(
     return { seq: await app.sequence(), events: captured };
   }
   let preNewBotLease: { migratable: boolean; ownerEpoch: number; homeHostId: string; placement: BotPlacement; ownershipStatus: BotOwnershipStatus } | undefined;
+  if (cmd.type === "work.reassign") await app.ensureRemoteHerdrAvailable(cmd.assignee);
   if (cmd.type === "skill.access.update") {
     if (guest) throw ownerOnly();
     if (!isValidSkillId(cmd.skillId)) throw new Error("技能 ID 无效");

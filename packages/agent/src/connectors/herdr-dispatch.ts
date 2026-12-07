@@ -3,7 +3,7 @@ import type { DispatchPort, HerdrPermissionInput, HerdrPermissionResponse } from
 import { briefText } from "./port.ts";
 import { DurableRecords, KeyedSerial } from "./support.ts";
 import type { HerdrConnector } from "./herdr.ts";
-import { ADDRESS, DEEPBOT_LABEL, hcError, hcFailure, isHcUnsettledStartupError, parseJson, shellInForeground } from "./herdr.ts";
+import { ADDRESS, DEEPBOT_LABEL, hcError, hcFailure, isHcUnsettledStartupError, parseJson, selectWindowSpace, shellInForeground } from "./herdr.ts";
 import { findAgentCommand, herdrAgentStatuses, readHerdrMachineConfig, remoteHerdrId, resolveLaunch, type HerdrConfig, type HerdrMachineConfig, type HerdrPathContext } from "./herdr-agents.ts";
 import { classifyHerdrStartupScreen, type HerdrStartupClassifyOptions } from "./herdr-startup.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -278,8 +278,9 @@ export class HerdrDispatch implements DispatchPort {
     const window = !!appBin && (await this.connector.run(appBin, ["status"], 10_000)).code === 0;
     let terminal: string | undefined;
     if (window) {
+      const spaces = await this.connector.listWindowSpaces(appBin!);
+      const spaceId = spaces ? selectWindowSpace(spaces, this.machine, cwd) : undefined;
       if (this.machine) {
-        const spaceId = await this.findRemoteSpace(appBin!, this.machine);
         const created = spaceId
           ? await this.connector.app(config, "tab.new", {
               space: spaceId,
@@ -298,7 +299,10 @@ export class HerdrDispatch implements DispatchPort {
             });
         terminal = isRecord(created) && typeof created.terminal === "string" ? created.terminal : undefined;
       } else {
-        const created = await this.connector.app(config, "tab.new", { name, argv, folder: cwd, focus: false });
+        // Explicitly target a local space (or create a local space with machine:"") so an active remote space in Herdr never hijacks local dispatch.
+        const created = spaceId
+          ? await this.connector.app(config, "tab.new", { space: spaceId, name, argv, folder: cwd, focus: false })
+          : await this.connector.app(config, "space.new", { name: "DeepBot", machine: "", tab: name, argv, folder: cwd, focus: false });
         terminal = isRecord(created) && typeof created.terminal === "string" ? created.terminal : undefined;
       }
     } else {
@@ -319,21 +323,15 @@ export class HerdrDispatch implements DispatchPort {
       terminal = isRecord(started) && typeof started.address === "string" ? started.address : undefined;
     }
     if (!terminal || !ADDRESS.test(terminal)) throw new Error("Herdr 没有返回新终端的地址");
+    if (this.machine) {
+      if (!terminal.startsWith(`${this.machine}/`)) {
+        throw new Error(`远端 Herdr（${this.machine}）派活未落到目标机器（实际终端 ${terminal}）`);
+      }
+    } else if (terminal.includes("/")) {
+      throw new Error(`本机 Herdr 派活意外落到了远端终端（${terminal}），已中止投递`);
+    }
     if (window) await this.connector.hc(config, ["label", "--", terminal, `${DEEPBOT_LABEL}=1`], 10_000).catch(() => undefined);
     return terminal;
-  }
-
-  private async findRemoteSpace(appBin: string, machine: string): Promise<string | undefined> {
-    const listed = await this.connector.run(appBin, ["ls"], 10_000);
-    if (listed.code !== 0) return undefined;
-    const parsed = parseJson(listed.stdout);
-    const spaces = isRecord(parsed) && Array.isArray(parsed.spaces) ? parsed.spaces : [];
-    const matching = spaces.filter(
-      (space): space is Record<string, unknown> & { id: string } =>
-        isRecord(space) && typeof space.id === "string" && space.id.length > 0 && space.machine === machine,
-    );
-    const preferred = matching.find(space => space.name === `DeepBot · ${machine}`) ?? matching[0];
-    return preferred?.id;
   }
 
   private pollDelay(remainingMs: number): number {

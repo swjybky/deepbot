@@ -296,6 +296,8 @@ export class DeepBotApp {
   /** @internal */ pumpEnabled = false;
   /** @internal */ pumpRun: Promise<void> | undefined;
   /** @internal */ pumpWatch?: { detach(): void };
+  private herdrRefreshRun: Promise<void> | undefined;
+  private lastHerdrRefreshAt = 0;
   pumpTask;
   assignmentTask;
   effectTask;
@@ -444,7 +446,9 @@ export class DeepBotApp {
       warmInteractiveShellPath().then(async () => {
         const localHerdr = this.connectors.find((c): c is HerdrConnector => c instanceof HerdrConnector);
         if (localHerdr) {
+          localHerdr.onMachinesObserved = () => this.refreshHerdrMachinesIfStale(false, true);
           const discovered = await localHerdr.remoteConnectors(true).catch(() => [] as RemoteHerdrConnector[]);
+          this.lastHerdrRefreshAt = Date.now();
           const activeRemoteMachines = new Set(
             stored.data.assignments
               .filter(a => a.state !== "ended")
@@ -1226,11 +1230,40 @@ export class DeepBotApp {
   ) {
     return routeWork(this, l, bot, goal, cwd, requested, sources, resolvedSources, herdrAgent, skipRecentChatFallback);
   }
-  /** Rediscover remote Herdr machines from local herdr-core and sync connector statuses without dropping active assignments. */
-  async refreshHerdrMachines() {
+  /** On-demand discovery before dispatching/reassigning to a `herdr:<machine>` that is unregistered or marked unavailable. */
+  async ensureRemoteHerdrAvailable(assignee: string | undefined) {
+    if (!assignee || !parseHerdrMachine(assignee)) return;
+    const snap = await this.ledgerSnapshot();
+    if (this.dispatchers.has(assignee) && snap.data.connectors.find(c => c.id === assignee)?.available) return;
+    await this.refreshHerdrMachinesIfStale(true).catch(() => {});
+  }
+
+  /** Refresh remote Herdr machines when stale (or forced / reusing fresh overview cache), coalescing concurrent calls. */
+  async refreshHerdrMachinesIfStale(force = false, reuseObservedCache = false) {
+    if (this.closing) return;
     const localHerdr = this.connectors.find((c): c is HerdrConnector => c instanceof HerdrConnector);
     if (!localHerdr) return;
-    const discovered = await localHerdr.remoteConnectors(true);
+    if (!force && !reuseObservedCache && Date.now() - this.lastHerdrRefreshAt < localHerdr.machineCacheMs) {
+      return;
+    }
+    if (this.herdrRefreshRun) {
+      await this.herdrRefreshRun;
+      if (!force && !reuseObservedCache) return;
+    }
+    const run = this.refreshHerdrMachines(!reuseObservedCache).finally(() => {
+      if (this.herdrRefreshRun === run) this.herdrRefreshRun = undefined;
+    });
+    this.herdrRefreshRun = run;
+    await run;
+  }
+
+  /** Rediscover remote Herdr machines from local herdr-core and sync connector statuses without dropping active assignments. */
+  async refreshHerdrMachines(forceRefresh = true) {
+    if (this.closing) return;
+    const localHerdr = this.connectors.find((c): c is HerdrConnector => c instanceof HerdrConnector);
+    if (!localHerdr) return;
+    const discovered = await localHerdr.remoteConnectors(forceRefresh);
+    this.lastHerdrRefreshAt = Date.now();
     const snap = await this.ledgerSnapshot();
     const activeMachines = new Set(
       snap.data.assignments
@@ -1264,12 +1297,21 @@ export class DeepBotApp {
       localHerdr.status(),
       ...nextRemotes.map(c => c.status()),
     ]);
-    await this.mutateState((l) => {
-      const others = l.data.connectors.filter(c => c.id !== localHerdr.id && !c.herdr?.machine);
-      const insertAt = l.data.connectors.findIndex(c => c.id === localHerdr.id);
-      const next = insertAt >= 0
+    const buildConnectors = (existing: Ledger["data"]["connectors"]) => {
+      const others = existing.filter(c => c.id !== localHerdr.id && !c.herdr?.machine);
+      const rawIdx = existing.findIndex(c => c.id === localHerdr.id);
+      const insertAt = rawIdx >= 0
+        ? existing.slice(0, rawIdx).filter(c => c.id !== localHerdr.id && !c.herdr?.machine).length
+        : -1;
+      return insertAt >= 0
         ? [...others.slice(0, insertAt), localStatus, ...remoteStatuses, ...others.slice(insertAt)]
         : [...others, localStatus, ...remoteStatuses];
+    };
+    const existing = (await this.ledgerSnapshot()).data.connectors;
+    if (JSON.stringify(buildConnectors(existing)) === JSON.stringify(existing)) return;
+    await this.mutateState((l) => {
+      const next = buildConnectors(l.data.connectors);
+      if (JSON.stringify(next) === JSON.stringify(l.data.connectors)) return;
       l.data.connectors = next;
       changed(l);
     });

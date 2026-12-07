@@ -4302,7 +4302,7 @@ test("new and reopened dispatch bodies send only allowed fields across T3, ACP, 
 });
 
 test("Herdr cleanup replies with the results of individual closes in the current chat", async () => {
- const core = fakeHerdr();
+ const core = fakeHerdr(true, {}, { spaces: [{ id: "sp-local", name: "deepbot", machine: null, active: true }] });
  const owned = { turn: 1, screen: "", foreground: "", labels: { "deepbot.started": "1" } };
  core.terminals.set("t1", { ...owned, state: "finished", status: "", app: null, reason: "exited", exit: 0 });
  core.terminals.set("t2", { ...owned, state: "finished", status: "", app: null, reason: "exited", exit: 0, labels: {} });
@@ -4340,7 +4340,7 @@ test("Herdr cleanup replies with the results of individual closes in the current
 });
 
 test("Herdr executor takes work with a chosen agent and model, and its ready report moves the work to review", async () => {
- const herdrCore = fakeHerdr();
+ const herdrCore = fakeHerdr(true, {}, { spaces: [{ id: "sp-local", name: "deepbot", machine: null, active: true }] });
  const herdrDir = await mkdtemp(join(tmpdir(), "deepbot-herdr-runtime-"));
  const agents = [{ id: "claude", name: "Claude Code", command: process.execPath, modelFlag: "--model" }, { id: "plain", command: process.execPath }];
  const herdr = new HerdrConnector({ dataDir: herdrDir, config: { agents, controlExisting: false, hc: process.execPath, app: process.execPath }, run: herdrCore.run, observeMs: 0 });
@@ -4459,7 +4459,7 @@ test("Herdr work_start sees a newly announced agent and relays a real launch ref
  const herdrDir = await mkdtemp(join(tmpdir(), "deepbot-herdr-discover-"));
  const appHome = process.env.HERDR_APP_HOME;
  process.env.HERDR_APP_HOME = herdrDir;
- const core = fakeHerdr();
+ const core = fakeHerdr(true, {}, { spaces: [{ id: "sp-local", name: "deepbot", machine: null, active: true }] });
  const attempted: string[][] = [];
  const missing = "future-cli-not-installed";
  const failure = `could not start ${missing}: No such file or directory`;

@@ -304,14 +304,14 @@ async function collect(port: HerdrDispatch, session: SessionRef, cursor?: string
 }
 
 test("herdr dispatch opens a tab with the chosen agent and model, then reports work, a ready round, and a follow-up round", async () => {
-  const fakeCore = fakeHerdr();
+  const fakeCore = fakeHerdr(true, {}, { spaces: [{ id: "sp-local", name: "deepbot", machine: null, active: true }] });
   const dataDir = mkdtempSync(join(tmpdir(), "deepbot-herdr-dispatch-"));
   const port = new HerdrConnector({ dataDir, config, run: fakeCore.run, observeMs: 0 }).dispatch;
   assert.deepEqual(await port.available(), { available: true });
   const session = await port.start({ assignmentId: "a1", brief: brief({ herdrAgent: "claude", herdrModel: "opus" }) });
   assert.deepEqual(session, { assignee: "herdr", id: "a1", conversationId: "t9" });
   const tab = fakeCore.calls.find(args => args[1] === "tab.new")!;
-  assert.deepEqual(JSON.parse(tab[2]!), { name: "小菜 · Claude Code · opus", argv: [bin, "--model", "opus"], folder: "/tmp/project", focus: false });
+  assert.deepEqual(JSON.parse(tab[2]!), { space: "sp-local", name: "小菜 · Claude Code · opus", argv: [bin, "--model", "opus"], folder: "/tmp/project", focus: false });
   assert.equal(fakeCore.terminals.get("t9")!.labels["deepbot.started"], "1");
   assert.equal(fakeCore.sent.length, 1);
   assert.match(fakeCore.sent[0]!.text, /目标：修好 x\.rs 的测试[\s\S]*测试通过/);

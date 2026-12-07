@@ -234,6 +234,46 @@ function makeFrontStateSlice(key: FrontStateSectionKey, label: string, content: 
   return { key, label, content, hash: fingerprint(content) };
 }
 
+function buildFrontDispatchers(app: DeepBotApp, l: Readonly<Ledger>) {
+  return [
+    { id: "self", name: "Bot 自己的后台分身", available: true },
+    ...l.data.connectors
+      .filter((c) => c.dispatch)
+      .map((c) => ({
+        id: c.id,
+        name: c.name,
+        available: c.available,
+        ...(c.reason ? { reason: c.reason } : {}),
+        ...(c.remoteT3 ? { remoteT3: true } : {}),
+        ...(c.herdr
+          ? (() => {
+              const all = app.herdrAgents(c.id);
+              const confirmed = all.filter((agent) => agent.installed);
+              const list = confirmed.length || !c.herdr.machine ? confirmed : all;
+              return {
+                ...(c.herdr.machine
+                  ? {
+                      remoteHerdr: true,
+                      machine: c.herdr.machine,
+                      ...(c.herdr.machineHost ? { machineHost: c.herdr.machineHost } : {}),
+                      ...(c.herdr.machineState ? { machineState: c.herdr.machineState } : {}),
+                      ...(c.herdr.defaultFolder ? { defaultFolder: c.herdr.defaultFolder } : {}),
+                    }
+                  : { localHerdr: true }),
+                herdrAgents: list.map(({ id, name, models, defaultModel, installed }) => ({
+                  id,
+                  name,
+                  ...(defaultModel ? { defaultModel } : {}),
+                  models,
+                  ...(c.herdr?.machine && !installed ? { unconfirmed: true } : {}),
+                })),
+              };
+            })()
+          : {}),
+      })),
+  ];
+}
+
 /**
  * Lossless slimmed state slices for `agy` foreground fingerprint-delta injection.
  * Empty slices carry `content: ""` so non-empty -> empty transitions emit an explicit clear delta.
@@ -257,42 +297,7 @@ export function buildFrontStateSlices(
     .map((id) => readySkills.get(id))
     .filter((s): s is NonNullable<typeof s> => Boolean(s))
     .map(({ id, name, description }) => ({ id, name, description }));
-  const dispatchers = [
-    { id: "self", name: "Bot 自己的后台分身", available: true },
-    ...l.data.connectors
-      .filter((c) => c.dispatch)
-      .map((c) => ({
-        id: c.id,
-        name: c.name,
-        available: c.available,
-        ...(c.reason ? { reason: c.reason } : {}),
-        ...(c.remoteT3 ? { remoteT3: true } : {}),
-        ...(c.herdr
-          ? (() => {
-              const all = app.herdrAgents(c.id);
-              const confirmed = all.filter((agent) => agent.installed);
-              const list = confirmed.length || !c.herdr.machine ? confirmed : all;
-              return {
-                ...(c.herdr.machine
-                  ? {
-                      remoteHerdr: true,
-                      machine: c.herdr.machine,
-                      ...(c.herdr.machineState ? { machineState: c.herdr.machineState } : {}),
-                      ...(c.herdr.defaultFolder ? { defaultFolder: c.herdr.defaultFolder } : {}),
-                    }
-                  : {}),
-                herdrAgents: list.map(({ id, name, models, defaultModel, installed }) => ({
-                  id,
-                  name,
-                  ...(defaultModel ? { defaultModel } : {}),
-                  models,
-                  ...(c.herdr?.machine && !installed ? { unconfirmed: true } : {}),
-                })),
-              };
-            })()
-          : {}),
-      })),
-  ];
+  const dispatchers = buildFrontDispatchers(app, l);
   const toolConnectors = l.data.connectors
     .filter((c) => c.tools !== undefined && mcpAllowed(c, b.id))
     .map((c) => ({ id: c.id, name: c.name, tools: c.tools }));
@@ -387,42 +392,7 @@ export function renderFrontDynamicState(app: DeepBotApp, l: Readonly<Ledger>, b:
     `essential 记忆：${JSON.stringify(l.data.memories.filter((m) => m.botId === b.id))}`,
     `关联文件夹：${JSON.stringify(b.folders)}`,
     `已启用技能（仅可通过 skill_read 读取完整说明与附属资源）：${JSON.stringify(enabledSkills)}`,
-    `派活对象：${JSON.stringify([
-      { id: "self", name: "Bot 自己的后台分身", available: true },
-      ...l.data.connectors
-        .filter((c) => c.dispatch)
-        .map((c) => ({
-          id: c.id,
-          name: c.name,
-          available: c.available,
-          reason: c.reason,
-          ...(c.remoteT3 ? { remoteT3: true } : {}),
-          ...(c.herdr
-            ? (() => {
-                const all = app.herdrAgents(c.id);
-                const confirmed = all.filter(agent => agent.installed);
-                const list = confirmed.length || !c.herdr.machine ? confirmed : all;
-                return {
-                  ...(c.herdr.machine
-                    ? {
-                        remoteHerdr: true,
-                        machine: c.herdr.machine,
-                        ...(c.herdr.machineState ? { machineState: c.herdr.machineState } : {}),
-                        ...(c.herdr.defaultFolder ? { defaultFolder: c.herdr.defaultFolder } : {}),
-                      }
-                    : {}),
-                  herdrAgents: list.map(({ id, name, models, defaultModel, installed }) => ({
-                    id,
-                    name,
-                    models,
-                    ...(defaultModel ? { defaultModel } : {}),
-                    ...(c.herdr?.machine && !installed ? { unconfirmed: true } : {}),
-                  })),
-                };
-              })()
-            : {}),
-        })),
-    ])}`,
+    `派活对象：${JSON.stringify(buildFrontDispatchers(app, l))}`,
     `工具连接器（codemode / connector_call 可调）：${JSON.stringify(
       l.data.connectors
         .filter((c) => c.tools !== undefined && mcpAllowed(c, b.id))
@@ -504,7 +474,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
       defineTool({
         name: "work_start",
         description:
-          "开事项交给后台；前台立即返回，长任务、代码与文件工作使用这个工具。负责人保持不变。reply 是发给用户的回执，用自己的话说明发起了什么事、完成后会告知。assignee：self（你的后台分身）或派活连接器的 id，见系统提示里的派活对象。folder：事情和某个关联文件夹有关时填它的路径；和项目无关不填，在你的 workspace 里做。新开派单正文只发你的名字和安排的任务信息，不会自动附带用户原话；跨轮讨论后的事项，请把已确认结论整理写入 context，sourceMessageIds 仅用于路由与来源登记",
+          "开事项交给后台；前台立即返回，长任务、代码与文件工作使用这个工具。负责人保持不变。reply 是发给用户的回执，用自己的话说明发起了什么事、完成后会告知。assignee：self（你的后台分身）或派活连接器的 id，见系统提示里的派活对象（本机 Herdr 为 herdr，远端 Herdr 机器为 herdr:<machine>，可按 id、machine、machineHost 匹配目标机器）。folder：本机派活时填关联文件夹路径，和项目无关不填在你的 workspace 里做；远端 Herdr（herdr:<machine>）派活时填该远端机器上的绝对路径或留空使用其默认目录，不要填本机路径。新开派单正文只发你的名字和安排的任务信息，不会自动附带用户原话；跨轮讨论后的事项，请把已确认结论整理写入 context，sourceMessageIds 仅用于路由与来源登记",
         parameters: obj({
           reply: str(),
           title: str(),
@@ -691,6 +661,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
         execute: async (args, api) => {
           await ownerManagementBot(app, api);
           const w = await ownWork(app, api, args.workId);
+          await app.ensureRemoteHerdrAvailable(args.assignee);
           const { reportId, userTriggered } = await runTrigger(app, api);
           const acked = userTriggered || Boolean(args.reply?.trim());
           const replyHostedImages = acked && args.reply?.trim()
