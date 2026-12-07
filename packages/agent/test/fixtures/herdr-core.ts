@@ -25,12 +25,20 @@ export type FakeHerdrMachine = {
   why?: string;
   keeps_running_after_logout?: boolean;
 };
-export type FakeHerdrSpace = { id: string; name: string; machine?: string };
+export type FakeHerdrSpace = {
+  id: string;
+  name: string;
+  machine?: string | null;
+  folder?: string;
+  active?: boolean;
+};
 export type FakeHerdrOptions = {
   serverRunning?: boolean;
   machines?: FakeHerdrMachine[];
   spaces?: FakeHerdrSpace[];
   remoteCwd?: string;
+  /** Simulate remote host rejecting local-only folders (e.g. `/home/swj/...` on a macOS remote). */
+  rejectRemoteFolder?: (machine: string, folder: string) => boolean;
 };
 export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}, options: FakeHerdrOptions = {}) {
   const terminals = new Map<string, FakeTerminal>();
@@ -99,17 +107,34 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}, op
         let payload: Record<string, unknown> = {};
         try { payload = JSON.parse(args[2] ?? "{}") as Record<string, unknown>; } catch { /* ignore */ }
         if (args[1] === "space.new") {
-          const machine = typeof payload.machine === "string" ? payload.machine : undefined;
+          const rawMachine = typeof payload.machine === "string" ? payload.machine.trim() : "";
+          const machine = rawMachine || undefined;
           const folder = typeof payload.folder === "string" ? payload.folder : undefined;
+          if (machine && folder && options.rejectRemoteFolder?.(machine, folder)) {
+            return ok({ error: 'cannot start a terminal: terminal.run: cannot start "sh": No such file or directory (os error 2) (check the program name and cwd)' });
+          }
           const spaceId = `s${nextSpace++}`;
-          spaces.push({ id: spaceId, name: typeof payload.name === "string" ? payload.name : spaceId, ...(machine ? { machine } : {}) });
+          spaces.push({
+            id: spaceId,
+            name: typeof payload.name === "string" ? payload.name : spaceId,
+            ...(machine ? { machine } : { machine: null }),
+            ...(folder ? { folder } : {}),
+            active: spaces.length === 0 || payload.focus === true,
+          });
           return ok({ space: spaceId, pane: "p1", terminal: create(machine, folder) });
         }
         if (args[1] === "tab.new") {
           const spaceId = typeof payload.space === "string" ? payload.space : undefined;
-          const space = spaceId ? spaces.find(s => s.id === spaceId) : undefined;
+          // Mirror real herdr-app: omitting `space` targets the currently active space.
+          const space = spaceId
+            ? spaces.find(s => s.id === spaceId)
+            : spaces.find(s => s.active) ?? spaces[0];
+          const spaceMachine = typeof space?.machine === "string" && space.machine.trim() ? space.machine.trim() : undefined;
           const folder = typeof payload.folder === "string" ? payload.folder : undefined;
-          return ok({ pane: "p1", terminal: create(space?.machine, folder) });
+          if (spaceMachine && folder && options.rejectRemoteFolder?.(spaceMachine, folder)) {
+            return ok({ error: 'cannot start a terminal: terminal.run: cannot start "sh": No such file or directory (os error 2) (check the program name and cwd)' });
+          }
+          return ok({ pane: "p1", terminal: create(spaceMachine, folder) });
         }
         return ok({});
       }

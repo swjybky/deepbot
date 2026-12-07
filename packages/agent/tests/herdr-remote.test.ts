@@ -701,3 +701,369 @@ test("remote Herdr enforces manual approval with machine tag across policy, disp
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("local Herdr dispatch locks to local machine even when Herdr's active space is on a remote machine", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "deepbot-herdr-local-lock-"));
+  const remoteMachine = "100.76.248.119";
+  const localCwd = "/home/swj/project/deepbot";
+  const rejectLocalOnRemote = (_machine: string, folder: string) => folder.startsWith("/home/swj");
+
+  try {
+    // Case 1: Active space is remote, another local space exists -> local dispatch MUST target the local space, NOT the active remote space.
+    const mixedCore = fakeHerdr(
+      true,
+      { app: "claude", foreground: "claude" },
+      {
+        machines: [{ id: "75a806e044531c0a01f5c4cd91cd02d2", name: remoteMachine, host: "wenjiademacbook-air", state: "connected" }],
+        spaces: [
+          { id: "sp-local-deepbot", name: "deepbot", folder: "/home/swj", machine: null, active: false },
+          { id: `${remoteMachine}/sp-remote-active`, name: "deepwrite", folder: "/Users/wenjia/project/deepwrite", machine: remoteMachine, active: true },
+        ],
+        rejectRemoteFolder: rejectLocalOnRemote,
+      },
+    );
+    const mixedHerdr = new HerdrConnector({
+      dataDir: dir,
+      config: {
+        hc: herdrBin,
+        app: herdrBin,
+        controlExisting: false,
+        agents: [{ id: "claude", name: "Claude Code", command: herdrBin, modelFlag: "--model", installed: true }],
+      },
+      run: mixedCore.run,
+      observeMs: 0,
+    });
+    const localRef = await mixedHerdr.dispatch.start({
+      assignmentId: "a-local-mixed",
+      brief: {
+        workId: "w-local-1", botId: "xiaocai", botName: "小菜", threadId: "dm:xiaocai",
+        goal: "在本机跑检查", criteria: ["通过"], scope: localCwd, cwd: localCwd,
+        instructions: "", model: "m", provider: "test",
+        permissions: { files: true, browser: false, confirmPublish: true, deleteFiles: false },
+        connectedFolders: [], context: "", herdrAgent: "claude",
+      },
+    });
+    assert.equal(localRef.assignee, "herdr");
+    assert.equal(localRef.conversationId?.includes("/"), false, "local Herdr dispatch must create a local terminal without machine prefix");
+    const localTabCall = mixedCore.calls.find(c => c[0] === "do" && c[1] === "tab.new");
+    assert.ok(localTabCall, "expected tab.new targeting the existing local space");
+    assert.equal(JSON.parse(localTabCall[2]!).space, "sp-local-deepbot");
+
+    // Case 2: Active space is remote and NO local space exists -> local dispatch MUST create a local space with machine: "".
+    const remoteOnlyCore = fakeHerdr(
+      true,
+      { app: "claude", foreground: "claude" },
+      {
+        machines: [{ id: "75a806e044531c0a01f5c4cd91cd02d2", name: remoteMachine, host: "wenjiademacbook-air", state: "connected" }],
+        spaces: [
+          { id: `${remoteMachine}/sp-only-remote`, name: "deepwrite", folder: "/Users/wenjia/project/deepwrite", machine: remoteMachine, active: true },
+        ],
+        rejectRemoteFolder: rejectLocalOnRemote,
+      },
+    );
+    const remoteOnlyHerdr = new HerdrConnector({
+      dataDir: dir,
+      config: {
+        hc: herdrBin,
+        app: herdrBin,
+        controlExisting: false,
+        agents: [{ id: "claude", name: "Claude Code", command: herdrBin, modelFlag: "--model", installed: true }],
+      },
+      run: remoteOnlyCore.run,
+      observeMs: 0,
+    });
+    const localCreatedRef = await remoteOnlyHerdr.dispatch.start({
+      assignmentId: "a-local-newspace",
+      brief: {
+        workId: "w-local-2", botId: "xiaocai", botName: "小菜", threadId: "dm:xiaocai",
+        goal: "无本机空间时仍锁定本机", criteria: ["通过"], scope: localCwd, cwd: localCwd,
+        instructions: "", model: "m", provider: "test",
+        permissions: { files: true, browser: false, confirmPublish: true, deleteFiles: false },
+        connectedFolders: [], context: "", herdrAgent: "claude",
+      },
+    });
+    assert.equal(localCreatedRef.conversationId?.includes("/"), false);
+    const localSpaceNew = remoteOnlyCore.calls.find(c => c[0] === "do" && c[1] === "space.new");
+    assert.ok(localSpaceNew, "expected space.new with machine:'' when no local space exists");
+    assert.equal(JSON.parse(localSpaceNew[2]!).machine, "");
+
+    // Case 3: Remote dispatch still routes accurately to the remote machine space even when local space is active.
+    const localActiveCore = fakeHerdr(
+      true,
+      { app: "claude", foreground: "claude" },
+      {
+        machines: [{ id: "75a806e044531c0a01f5c4cd91cd02d2", name: remoteMachine, host: "wenjiademacbook-air", state: "connected" }],
+        spaces: [
+          { id: "sp-local-active", name: "deepbot", folder: "/home/swj", machine: null, active: true },
+          { id: `${remoteMachine}/sp-remote-mac`, name: "deepwrite", folder: "/Users/wenjia/project/deepwrite", machine: remoteMachine, active: false },
+        ],
+        remoteCwd: "/Users/wenjia/project/deepwrite",
+      },
+    );
+    const localActiveHerdr = new HerdrConnector({
+      dataDir: dir,
+      config: {
+        hc: herdrBin,
+        app: herdrBin,
+        controlExisting: false,
+        agents: [{ id: "claude", name: "Claude Code", command: "claude", modelFlag: "--model", installed: true }],
+      },
+      run: localActiveCore.run,
+      observeMs: 0,
+    });
+    const [macRemote] = await localActiveHerdr.remoteConnectors(true);
+    const remoteRef = await macRemote!.dispatch.start({
+      assignmentId: "a-remote-mac",
+      brief: {
+        workId: "w-remote-mac", botId: "xiaocai", botName: "小菜", threadId: "dm:xiaocai",
+        goal: "在远端 Mac 上运行", criteria: ["通过"], scope: "/Users/wenjia/project/deepwrite", cwd: "/Users/wenjia/project/deepwrite",
+        instructions: "", model: "m", provider: "test",
+        permissions: { files: true, browser: false, confirmPublish: true, deleteFiles: false },
+        connectedFolders: [], context: "", herdrAgent: "claude",
+      },
+    });
+    assert.equal(remoteRef.assignee, `herdr:${remoteMachine}`);
+    assert.ok(remoteRef.conversationId?.startsWith(`${remoteMachine}/`));
+    const remoteTabCall = localActiveCore.calls.find(c => c[0] === "do" && c[1] === "tab.new");
+    assert.ok(remoteTabCall);
+    assert.equal(JSON.parse(remoteTabCall[2]!).space, `${remoteMachine}/sp-remote-mac`);
+
+    // Case 4: Remote space IDs (containing dots and slash) are accepted by herdr_space_close and herdr_agent_start,
+    // and herdr_agent_start without space locks local when active space is remote.
+    await mixedHerdr.callTool("herdr_space_close", { space: `${remoteMachine}/sp-remote-active` });
+    const startedLocalTool = await mixedHerdr.callTool("herdr_agent_start", { agent: "claude", folder: localCwd }) as Record<string, unknown>;
+    assert.equal(String(startedLocalTool.terminal ?? "").includes("/"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("remote Herdr machines connected after startup auto-sync into Bot dynamic state, on-demand work_start, and host-aware routing", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "deepbot-herdr-auto-sync-"));
+  const remoteMachine = "100.76.248.119";
+  const remoteId = `herdr:${remoteMachine}`;
+  const core = fakeHerdr(
+    true,
+    { app: "claude", foreground: "claude" },
+    {
+      machines: [],
+      spaces: [{ id: "sp-local", name: "deepbot", folder: "/home/swj", machine: null, active: true }],
+      remoteCwd: "/Users/wenjia/project/deepwrite",
+    },
+  );
+  const herdr = new HerdrConnector({
+    dataDir: dir,
+    config: {
+      hc: herdrBin,
+      app: herdrBin,
+      controlExisting: false,
+      agents: [{ id: "claude", name: "Claude Code", command: herdrBin, modelFlag: "--model", installed: true }],
+    },
+    run: core.run,
+    observeMs: 0,
+  });
+  const app = new DeepBotApp({
+    dataDir: dir,
+    storage: new MemoryStorage(),
+    models: quietModels(),
+    provider: "test",
+    modelId: "test-model",
+    connectors: [herdr],
+    debounceMs: 10,
+    tickMs: 25,
+  });
+  await app.start();
+  try {
+    // Initially no remote machine is connected.
+    assert.equal((await app.ledgerSnapshot()).data.connectors.some(c => c.id === remoteId), false);
+
+    // User connects remote MacBook in Herdr AFTER DeepBot started.
+    core.machines.push({
+      id: "75a806e044531c0a01f5c4cd91cd02d2",
+      name: remoteMachine,
+      host: "wenjiademacbook-air",
+      state: "connected",
+    });
+
+    // 1) Calling herdr_overview observes the newly connected machine and automatically syncs it into ledger & dispatchers.
+    const overview = await herdr.callTool("herdr_overview", {}) as { machines?: Array<{ name: string; assignee?: string }> };
+    assert.equal(overview.machines?.[0]?.name, remoteMachine);
+    assert.equal(overview.machines?.[0]?.assignee, remoteId);
+    const ledgerAfterOverview = await app.ledgerSnapshot();
+    const synced = ledgerAfterOverview.data.connectors.find(c => c.id === remoteId);
+    assert.ok(synced, "herdr_overview must sync newly connected remote Herdr machine into ledger connectors");
+    assert.equal(synced.available, true);
+    assert.ok(app.dispatchers.has(remoteId));
+
+    // Dynamic state exposes both localHerdr and remote machineHost clearly.
+    const bot = ledgerAfterOverview.data.bots[0]!;
+    const rendered = renderFrontDynamicState(app, ledgerAfterOverview, bot);
+    const slices = buildFrontStateSlices(app, ledgerAfterOverview, bot);
+    const dispatchSlice = slices.find(s => s.key === "dispatchers")!.content;
+    assert.match(rendered, /"localHerdr":true/);
+    assert.match(rendered, /"machineHost":"wenjiademacbook-air"/);
+    assert.match(dispatchSlice, /"id":"herdr:100\.76\.248\.119"/);
+    assert.match(dispatchSlice, /"machineHost":"wenjiademacbook-air"/);
+
+    // 2) Host-aware mention routing & preserving explicit remote assignee under generic "用 Herdr".
+    assert.equal(app.namedAssignee(ledgerAfterOverview as never, ["在 wenjiademacbook-air 上用 Herdr 跑测试"]), remoteId);
+    assert.equal(app.namedAssignee(ledgerAfterOverview as never, ["用 Herdr 在 100.76.248.119 上跑测试"]), remoteId);
+
+    // Generic "用 Herdr 在远端 MacBook 上跑" + Bot explicitly selecting herdr:100.76.248.119 MUST stay remote (not downgrade to local herdr).
+    await app.command({
+      type: "message.send",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "用 Herdr 帮我在远端 MacBook 上跑个测试",
+      requestId: "msg-generic-remote",
+    });
+    const genericMsgId = (await app.ledgerSnapshot()).data.messages.find(m => m.requestId === "msg-generic-remote")!.id;
+    const remoteWork = await app.createWork("xiaocai", {
+      title: "远端 Mac 测试",
+      goal: "在远端运行测试",
+      criteria: ["完成"],
+      assignee: remoteId,
+      folder: "/Users/wenjia/project/deepwrite",
+      sourceMessageIds: [genericMsgId],
+    }, "work-generic-remote");
+    const remoteAssign = (await app.ledgerSnapshot()).data.assignments.find(a => a.workId === remoteWork.id);
+    assert.equal(remoteAssign?.assignee, remoteId);
+    assert.equal(remoteWork.cwd, "/Users/wenjia/project/deepwrite");
+
+    // Explicit "用本机 Herdr" MUST lock to local "herdr" even if Bot tried passing remoteId.
+    await app.command({
+      type: "message.send",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "这次用本机 Herdr 跑测试",
+      requestId: "msg-explicit-local",
+    });
+    const localMsgId = (await app.ledgerSnapshot()).data.messages.find(m => m.requestId === "msg-explicit-local")!.id;
+    const localWork = await app.createWork("xiaocai", {
+      title: "本机显式锁定",
+      goal: "在本机跑测试",
+      criteria: ["完成"],
+      assignee: remoteId,
+      sourceMessageIds: [localMsgId],
+    }, "work-explicit-local");
+    const localAssign = (await app.ledgerSnapshot()).data.assignments.find(a => a.workId === localWork.id);
+    assert.equal(localAssign?.assignee, "herdr");
+
+    // 3) A brand-new remote machine connected right before createWork is discovered on demand without manual refresh.
+    core.machines.push({
+      id: "m-fresh",
+      name: "studio-mac",
+      host: "mac-studio",
+      state: "connected",
+    });
+    const freshWork = await app.createWork("xiaocai", {
+      title: "按需发现远端机器",
+      goal: "在新连上的机器上跑检查",
+      criteria: ["完成"],
+      assignee: "herdr:studio-mac",
+      folder: "/Users/wenjia/studio",
+    }, "work-fresh-remote");
+    assert.equal(freshWork.cwd, "/Users/wenjia/studio");
+    assert.equal((await app.ledgerSnapshot()).data.assignments.find(a => a.workId === freshWork.id)?.assignee, "herdr:studio-mac");
+  } finally {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("foreground Bot turn automatically refreshes remote Herdr machines into dynamic state without manual refresh", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "deepbot-herdr-turn-refresh-"));
+  const remoteMachine = "100.76.248.119";
+  const remoteId = `herdr:${remoteMachine}`;
+  const core = fakeHerdr(true, { app: "claude", foreground: "claude" }, { machines: [] });
+  const herdr = new HerdrConnector({
+    dataDir: dir,
+    config: {
+      hc: herdrBin,
+      app: herdrBin,
+      controlExisting: false,
+      agents: [{ id: "claude", name: "Claude Code", command: herdrBin, modelFlag: "--model", installed: true }],
+    },
+    run: core.run,
+    observeMs: 0,
+  });
+  let seenStateSection = "";
+  const model: Model<Api> = {
+    id: "test-model",
+    name: "Test Model",
+    api: "test",
+    provider: "test",
+    baseUrl: "http://test.invalid",
+    reasoning: false,
+    input: ["text"],
+    contextWindow: 128000,
+    maxTokens: 1000,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  };
+  const stream = (_m: Model<Api>, context: TranscriptContext) => {
+    for (const m of context.messages) {
+      if (m.role === "system" && m.sections && "deepbot_state" in m.sections) {
+        seenStateSection = m.sections.deepbot_state ?? "";
+      }
+    }
+    const events = new AssistantMessageEventStream();
+    const result: AssistantMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: "看到了远端机器" }],
+      api: "test",
+      provider: "test",
+      model: "test-model",
+      stopReason: "stop",
+      timestamp: Date.now(),
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    };
+    queueMicrotask(() => {
+      events.push({ type: "start", partial: result });
+      events.push({ type: "done", reason: "stop", message: result });
+    });
+    return events;
+  };
+  const models = createModels();
+  models.setProvider(
+    createProvider({
+      id: "test",
+      models: [model],
+      api: { stream, streamSimple: stream },
+      auth: { apiKey: { name: "test", login: async () => ({ type: "api_key", key: "test" }), resolve: async () => ({ auth: { apiKey: "test" } }) } },
+    }),
+  );
+  const app = new DeepBotApp({
+    dataDir: dir,
+    storage: new MemoryStorage(),
+    models,
+    provider: "test",
+    modelId: "test-model",
+    connectors: [herdr],
+    debounceMs: 10,
+    tickMs: 25,
+  });
+  await app.start();
+  try {
+    assert.equal((await app.ledgerSnapshot()).data.connectors.some(c => c.id === remoteId), false);
+    // Remote machine connects after DeepBot startup, and user chats without clicking manual refresh.
+    core.machines.push({
+      id: "75a806e044531c0a01f5c4cd91cd02d2",
+      name: remoteMachine,
+      host: "wenjiademacbook-air",
+      state: "connected",
+    });
+    await app.command({
+      type: "message.send",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "看看现在有哪些派活机器",
+      requestId: "msg-turn-refresh",
+    });
+    await eventually(() => seenStateSection.length > 0, "Bot front turn receives deepbot_state section");
+    assert.match(seenStateSection, /"id":"herdr:100\.76\.248\.119"/);
+    assert.match(seenStateSection, /"machineHost":"wenjiademacbook-air"/);
+  } finally {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
