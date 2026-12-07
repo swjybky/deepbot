@@ -96,19 +96,89 @@ export const botColors = [
   { id: "gray", label: "灰色", hex: "#9A9A9A" },
 ] as const satisfies readonly BotColor[];
 
+type Rgb = readonly [number, number, number];
+
+function parseRgb(hex: string): Rgb {
+  return [
+    parseInt(hex.slice(1, 3), 16),
+    parseInt(hex.slice(3, 5), 16),
+    parseInt(hex.slice(5, 7), 16),
+  ];
+}
+
+function formatHex(rgb: Rgb): string {
+  return `#${rgb.map((v) => Math.round(v).toString(16).padStart(2, "0")).join("")}`;
+}
+
+function relativeLuminance(rgb: Rgb): number {
+  const linear = (v: number) => {
+    const x = v / 255;
+    return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2]);
+}
+
+function contrastRatio(a: Rgb, b: Rgb): number {
+  const la = relativeLuminance(a);
+  const lb = relativeLuminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+function mixRgb(a: Rgb, b: Rgb, ratio: number): Rgb {
+  return [
+    a[0] * (1 - ratio) + b[0] * ratio,
+    a[1] * (1 - ratio) + b[1] * ratio,
+    a[2] * (1 - ratio) + b[2] * ratio,
+  ];
+}
+
+const WHITE: Rgb = [255, 255, 255];
+const ACHROMATIC_SURFACE: Rgb = [248, 248, 247];
+
 /**
  * A bot's color as a fill under white text (the user's bubbles, the send button, a chosen letter): a little darker,
  * and dark enough for white text (contrast 4.5), keeping the hue. Lines and dots use the color as it is.
  */
 export function botFill(hex: string): string {
-  const channel = (index: number) => parseInt(hex.slice(index, index + 2), 16);
-  const rgb = [channel(1), channel(3), channel(5)] as const;
-  const linear = (v: number) => {
-    const x = v / 255;
-    return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
-  };
-  const luminance = (s: number) => 0.2126 * linear(rgb[0] * s) + 0.7152 * linear(rgb[1] * s) + 0.0722 * linear(rgb[2] * s);
+  const rgb = parseRgb(hex);
+  const scaled = (s: number): Rgb => [rgb[0] * s, rgb[1] * s, rgb[2] * s];
   let scale = 0.85;
-  while (scale > 0.3 && 1.05 / (luminance(scale) + 0.05) < 4.5) scale -= 0.05;
-  return `#${rgb.map((v) => Math.round(v * scale).toString(16).padStart(2, "0")).join("")}`;
+  while (scale > 0.3 && 1.05 / (relativeLuminance(scaled(scale)) + 0.05) < 4.5) scale -= 0.05;
+  return formatHex(scaled(scale));
+}
+
+export interface BotAccentTone {
+  /** Soft light background for a highlighted notification header band. */
+  surface: string;
+  /** Solid accent color for the leading vertical bar. */
+  bar: string;
+  /** High-contrast foreground color for the header icon and title (WCAG AA on surface). */
+  ink: string;
+  /** Subtle accent-tinted border framing the bubble. */
+  border: string;
+  /** Hairline separator between the notification header band and message body. */
+  divider: string;
+}
+
+/**
+ * Derived surface/ink/border tokens for a work-linked notification bubble in the open bot's color.
+ * Chromatic colors receive a soft pastel wash; achromatic colors (black/gray) lift off bg-muted cleanly.
+ */
+export function botAccentTone(hex: string): BotAccentTone {
+  const raw = parseRgb(hex);
+  const chroma = Math.max(...raw) - Math.min(...raw);
+  const achromatic = chroma < 20;
+  const surface = achromatic ? ACHROMATIC_SURFACE : mixRgb(WHITE, raw, 0.12);
+  let scale = 0.85;
+  while (scale > 0.2 && contrastRatio([raw[0] * scale, raw[1] * scale, raw[2] * scale], surface) < 5.2) scale -= 0.04;
+  const ink: Rgb = [Math.round(raw[0] * scale), Math.round(raw[1] * scale), Math.round(raw[2] * scale)];
+  const bar = achromatic && relativeLuminance(raw) > 0.2 ? ink : raw;
+  const borderBase = achromatic ? ink : mixRgb(raw, ink, 0.25);
+  return {
+    surface: formatHex(surface),
+    bar: formatHex(bar),
+    ink: formatHex(ink),
+    border: formatHex(mixRgb(WHITE, borderBase, achromatic ? 0.24 : 0.34)),
+    divider: formatHex(mixRgb(WHITE, borderBase, achromatic ? 0.16 : 0.24)),
+  };
 }

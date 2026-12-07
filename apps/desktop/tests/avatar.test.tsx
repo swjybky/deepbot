@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { eyeLook, glide, type Glide } from "../ui/components/BotAvatar";
+import { botAccentTone, botColors } from "../ui/theme/avatar";
 
 test("avatar eyes look straight ahead unless the mouse is over that avatar", () => {
   expect(eyeLook(null, 48)).toEqual({ x: 0, y: 0 });
@@ -34,6 +35,29 @@ test("avatar eyes glide: they set off gently, never jump, and settle without ove
     expect(farthest).toBeLessThan(1.001);
     expect(Math.abs(eyes.x - 1)).toBeLessThan(1e-3);
     expect(eyes.y).toBe(0);
+  }
+});
+
+test("botAccentTone keeps WCAG AA ink contrast and distinct surfaces for every bot color", () => {
+  const linear = (v: number) => {
+    const x = v / 255;
+    return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+  };
+  const lum = (hex: string) =>
+    0.2126 * linear(parseInt(hex.slice(1, 3), 16))
+    + 0.7152 * linear(parseInt(hex.slice(3, 5), 16))
+    + 0.0722 * linear(parseInt(hex.slice(5, 7), 16));
+  const contrast = (a: string, b: string) => {
+    const la = lum(a), lb = lum(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  };
+  for (const color of botColors) {
+    const tone = botAccentTone(color.hex);
+    for (const hex of Object.values(tone)) {
+      expect(hex).toMatch(/^#[0-9a-f]{6}$/i);
+    }
+    expect(contrast(tone.ink, tone.surface)).toBeGreaterThanOrEqual(4.5);
+    expect(tone.surface.toLowerCase()).not.toBe("#efefed");
   }
 });
 

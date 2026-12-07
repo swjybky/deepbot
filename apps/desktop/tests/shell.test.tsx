@@ -88,11 +88,13 @@ test("shows a title for work deliveries without labeling ordinary chat", async (
   { ...base, id: "work-ack", requestId: "work-ack:w1", kind: "text", workId: "w1" },
  ] });
  await app.waitFor("id:message-work-title-delivery-new");
+ expect(app.shows("id:message-work-header-delivery-new")).toBe(true);
  expect(app.shows("id:message-content-delivery-new >> text:事项 · 修复图片粘贴与发送")).toBe(true);
  expect(app.shows("id:message-content-delivery-legacy >> text:事项 · 整理资料")).toBe(true);
  expect(app.shows("id:message-work-title-report-legacy")).toBe(true);
  expect(app.shows("id:message-content-work-send-receipt >> text:事项 · 修复图片粘贴与发送")).toBe(true);
  for (const id of ["m1", "delivery-missing", "ordinary", "work-ack"]) {
+  expect(app.shows(`id:message-work-header-${id}`)).toBe(false);
   expect(app.shows(`id:message-work-title-${id}`)).toBe(false);
  }
  expect(app.texts()).not.toContain("work-image");
