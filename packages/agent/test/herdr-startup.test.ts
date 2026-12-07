@@ -358,3 +358,207 @@ test("remote Herdr keeps folder trust manual while still avoiding false-positive
   assert.equal(bannerCore.sent.length, 1);
   assert.equal(bannerCore.sent[0]!.force, true);
 });
+
+async function collectReports(
+  port: HerdrConnector["dispatch"],
+  session: Awaited<ReturnType<HerdrConnector["dispatch"]["start"]>>,
+  cursor?: string,
+) {
+  const out = [];
+  for await (const report of port.events(session, cursor)) out.push(report);
+  return out;
+}
+
+test("herdr dispatch auto-trusts managed bot workspace and shared folder under ~/.deepbot while blocking root and sensitive files", async (t) => {
+  const fakeHome = mkdtempSync(join(tmpdir(), "deepbot-herdr-home-"));
+  t.after(() => rmSync(fakeHome, { recursive: true, force: true }));
+  const dataDir = join(fakeHome, ".deepbot");
+  const botWorkspace = join(dataDir, "bots", "b1", "workspace");
+  const sharedDir = join(dataDir, "shared");
+  const sensitiveFile = join(dataDir, "connectors.json");
+
+  const makeTrustScreen = (dirPath: string) =>
+    [
+      "Accessing workspace:",
+      dirPath,
+      "Do you trust the contents of this project?",
+      "> Yes, I trust this folder",
+      "  No, exit",
+      "↑/↓ Navigate · enter Confirm",
+    ].join("\n");
+
+  for (const allowedDir of [botWorkspace, sharedDir]) {
+    const core = fakeHerdr(true, {
+      app: "antigravity",
+      foreground: "agy",
+      status: "blocked",
+      kind: "permission",
+      message: "Trust this folder?",
+      cwd: allowedDir,
+      screen: makeTrustScreen(allowedDir),
+    });
+    const run: HerdrRun = async (command, args, timeoutMs) => {
+      const res = await core.run(command, args, timeoutMs);
+      if (args[0] === "keys") {
+        const term = core.terminals.get("t9")!;
+        term.status = "idle";
+        delete term.kind;
+        delete term.message;
+        term.screen = "Antigravity CLI 1.5.25\n>\n? for shortcuts";
+      }
+      return res;
+    };
+    const port = new HerdrConnector({
+      dataDir,
+      config: baseConfig,
+      run,
+      observeMs: 0,
+      bootMs: 1_000,
+      pathContext: { homeDir: fakeHome },
+    }).dispatch;
+    const ref = await port.start({ assignmentId: `a-allow-${allowedDir}`, brief: brief({ botId: "b1", cwd: allowedDir }) });
+    assert.equal(ref.conversationId, "t9");
+    assert.deepEqual(core.keysSent, [{ terminal: "t9", keys: ["enter"] }]);
+    assert.equal(core.sent.length, 1);
+  }
+
+  for (const blockedDir of [dataDir, sensitiveFile, join(dataDir, "bots", "other-bot", "workspace")]) {
+    const core = fakeHerdr(true, {
+      app: "antigravity",
+      foreground: "agy",
+      status: "blocked",
+      kind: "permission",
+      message: "Trust this folder?",
+      cwd: blockedDir,
+      screen: makeTrustScreen(blockedDir),
+    });
+    const port = new HerdrConnector({
+      dataDir,
+      config: baseConfig,
+      run: core.run,
+      observeMs: 0,
+      bootMs: 500,
+      pathContext: { homeDir: fakeHome },
+    }).dispatch;
+    const ref = await port.start({ assignmentId: `a-deny-${blockedDir}`, brief: brief({ botId: "b1", cwd: blockedDir }) });
+    assert.equal(ref.conversationId, "t9");
+    assert.equal(core.keysSent.length, 0, `must not auto-trust ${blockedDir}`);
+    assert.equal(core.sent.length, 0, `must not deliver brief while blocked on ${blockedDir}`);
+    const reports = await collectReports(port, ref);
+    const blocked = reports.find((r) => r.kind === "blocked");
+    assert.ok(blocked, `expected blocked report for ${blockedDir}`);
+    assert.equal(blocked.herdrPermission?.terminal, "t9");
+  }
+});
+
+test("herdr dispatch handles exit code 9 when hc get status has not synced to blocked yet", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-herdr-code9-unsynced-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const core = fakeHerdr(true, {
+    app: "antigravity",
+    foreground: "agy",
+    status: "idle",
+    cwd: "/tmp/workspace/app",
+    screen: "Antigravity CLI 1.5.25\n>\n? for shortcuts",
+  });
+  let unsyncedBlockActive = true;
+  let sendCalls = 0;
+  const run: HerdrRun = async (command, args, timeoutMs) => {
+    if (args[0] === "send" && unsyncedBlockActive) {
+      sendCalls += 1;
+      // Screen already shows trust dialog, but hc get status stays "idle" (unsynced).
+      core.terminals.get("t9")!.screen = [
+        "Accessing workspace:",
+        "/tmp/workspace/app",
+        "Do you trust the contents of this project?",
+        "> Yes, I trust this folder",
+        "  No, exit",
+      ].join("\n");
+      return { code: 9, stdout: "", stderr: JSON.stringify({ error: { kind: "blocked", message: "blocked" } }) };
+    }
+    const res = await core.run(command, args, timeoutMs);
+    if (args[0] === "keys") {
+      unsyncedBlockActive = false;
+      core.terminals.get("t9")!.screen = "Antigravity CLI 1.5.25\n>\n? for shortcuts";
+    }
+    return res;
+  };
+  const port = new HerdrConnector({ dataDir: dir, config: baseConfig, run, observeMs: 0, bootMs: 1_000 }).dispatch;
+  const ref = await port.start({ assignmentId: "a-code9-unsynced", brief: brief() });
+  assert.equal(ref.conversationId, "t9");
+  assert.equal(sendCalls, 1);
+  assert.deepEqual(core.keysSent, [{ terminal: "t9", keys: ["enter"] }]);
+  assert.equal(core.sent.length, 1);
+});
+
+test("herdr dispatch suspends startup manual blocks into waiting state and delivers initial brief idempotently once unblocked", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-herdr-startup-suspend-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const dataDir = join(dir, "recover");
+  const core = fakeHerdr(true, {
+    app: "antigravity",
+    foreground: "agy",
+    status: "blocked",
+    kind: "permission",
+    message: "Trust this folder?",
+    cwd: "/etc",
+    screen: [
+      "Accessing workspace:",
+      "/etc",
+      "Do you trust the contents of this project?",
+      "> Yes, I trust this folder",
+      "  No, exit",
+    ].join("\n"),
+  });
+  const port = new HerdrConnector({ dataDir, config: baseConfig, run: core.run, observeMs: 0, bootMs: 500 }).dispatch;
+  const ref = await port.start({ assignmentId: "a-suspend-recover", brief: brief({ cwd: "/etc" }) });
+  assert.equal(ref.conversationId, "t9");
+  assert.equal(core.keysSent.length, 0);
+  assert.equal(core.sent.length, 0);
+
+  // 1. While still blocked, track() emits blocked with herdrPermission metadata so work stays waiting.
+  const waitingReports = await collectReports(port, ref);
+  const blocked = waitingReports.find((r) => r.kind === "blocked");
+  assert.ok(blocked);
+  assert.equal(blocked.herdrPermission?.terminal, "t9");
+  assert.equal(core.sent.length, 0);
+  let cursor = waitingReports.at(-1)?.id;
+
+  // 2. Simulate user/Bot approving the popup: terminal transitions blocked -> working (booting) -> idle.
+  const term = core.terminals.get("t9")!;
+  term.status = "working";
+  delete term.kind;
+  delete term.message;
+  term.screen = "Loading workspace...";
+  const bootingReports = await collectReports(port, ref, cursor);
+  assert.equal(bootingReports.some((r) => r.kind === "ready"), false, "must not mark ready before initial brief is sent");
+  assert.equal(core.sent.length, 0);
+  cursor = bootingReports.at(-1)?.id ?? cursor;
+
+  // 3. Simulate restart/reconnect with a brand-new HerdrConnector instance before delivery.
+  const restarted = new HerdrConnector({ dataDir, config: baseConfig, run: core.run, observeMs: 0, bootMs: 500 }).dispatch;
+  assert.equal(await restarted.reattach(ref), "alive");
+  term.status = "idle";
+  term.screen = "Antigravity CLI 1.5.25\n>\n? for shortcuts";
+  const deliveredReports = await collectReports(restarted, ref, cursor);
+  assert.equal(core.sent.length, 1);
+  assert.match(core.sent[0]!.text, /验证启动恢复/);
+  assert.ok(deliveredReports.some((r) => r.kind === "progress"));
+  cursor = deliveredReports.at(-1)?.id ?? cursor;
+
+  // 4. Subsequent polls and another reconnect must never duplicate the initial brief.
+  const restartedAgain = new HerdrConnector({ dataDir, config: baseConfig, run: core.run, observeMs: 0, bootMs: 500 }).dispatch;
+  await collectReports(restartedAgain, ref, cursor);
+  assert.equal(core.sent.length, 1);
+
+  // 5. After brief delivery, normal working -> done lifecycle emits ready.
+  term.status = "working";
+  await collectReports(restartedAgain, ref, cursor);
+  term.status = "done";
+  term.turn = 1;
+  term.screen = "全部完成";
+  const finalReports = await collectReports(restartedAgain, ref, cursor);
+  assert.ok(finalReports.some((r) => r.kind === "ready"));
+});
