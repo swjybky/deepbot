@@ -144,8 +144,16 @@ const BOOT_MS = 60_000;
 const SETTLE_RETRY_MS = 30_000;
 /** Brief post-shell wait when an initial `hc wait` returned before the agent replaced the tab's shell. */
 const POST_SHELL_WAIT_MS = 5_000;
-/** Max automatic startup keypress actions (e.g. target-folder trust or dismissible welcome banner) per dispatch start. */
-const MAX_STARTUP_ACTIONS = 3;
+/** Max automatic startup keypress actions (e.g. target-folder trust navigate+confirm or dismissible welcome banner) per dispatch start. */
+const MAX_STARTUP_ACTIONS = 6;
+/** Brief settle window before sending the first key to a newly observed folder trust dialog (clears TUI startup input guards like Claude Code's 150ms remount). */
+const FOLDER_TRUST_SETTLE_MS = 350;
+/** Brief pause after sending folder-trust navigation keys so the TUI repaints before we re-verify focus. */
+const FOLDER_TRUST_POST_NAVIGATE_MS = 180;
+/** Backoff before retrying a folder-trust navigation key when focus bounced back to the default cancel option. */
+const FOLDER_TRUST_NAV_RETRY_MS = 300;
+/** Max navigation attempts for the exact same folder-trust screen before failing closed (never sends Enter on unverified focus). */
+const MAX_FOLDER_TRUST_NAV_ATTEMPTS = 3;
 /** Grace window before force-sending over a startup ready banner still falsely flagged as blocked. */
 const READY_BANNER_GRACE_MS = 1_200;
 /** Max wait for the screen/status to advance after sending a startup confirmation/dismiss key. */
@@ -154,6 +162,13 @@ const STARTUP_TRANSITION_MS = 6_000;
 const MAX_CODE9_UNSYNCED_RECHECKS = 2;
 
 type StartupBlockedCategory = Extract<HerdrStartupScreenClassification, { kind: "manual_blocked" }>["category"];
+type StartupPromptState = {
+  actionsUsed: number;
+  lastActionFingerprint?: string;
+  lastActionAt: number;
+  folderTrustSeenAt?: number;
+  sameFingerprintAttempts: number;
+};
 
 class HerdrStartupBlocked extends Error {
   readonly category: StartupBlockedCategory;
@@ -282,13 +297,11 @@ export class HerdrDispatch implements DispatchPort {
       const requireAgent = launch.unlisted;
       let startupBlocked: HerdrStartupBlocked | undefined;
       try {
-        const readiness = await this.waitForReady(config, terminal, launch.name, requireAgent, record);
+        const startupState = await this.waitForReady(config, terminal, launch.name, requireAgent, record);
         await this.deliver(config, record, startupInputId, startupText, {
           requireAgent,
           startup: true,
-          startupActionsUsed: readiness.startupActionsUsed,
-          ...(readiness.lastActionFingerprint ? { lastActionFingerprint: readiness.lastActionFingerprint } : {}),
-          ...(readiness.lastActionAt ? { lastActionAt: readiness.lastActionAt } : {}),
+          startupState,
         });
       } catch (error) {
         if (error instanceof HerdrStartupBlocked) {
@@ -451,25 +464,69 @@ export class HerdrDispatch implements DispatchPort {
     return Math.min(capMs, Math.max(80, Math.floor(this.bootMs / divisor)));
   }
 
+  private folderTrustSettleMs(): number {
+    if (this.observeMs <= 0) return 0;
+    return Math.min(FOLDER_TRUST_SETTLE_MS, Math.max(80, Math.floor(this.bootMs / 10)));
+  }
+
+  private folderTrustPostNavigateMs(remainingMs: number): number {
+    const base = this.observeMs > 0 ? Math.min(FOLDER_TRUST_POST_NAVIGATE_MS, this.observeMs) : 20;
+    return Math.max(1, Math.min(remainingMs, base));
+  }
+
+  private folderTrustNavRetryMs(): number {
+    if (this.observeMs <= 0) return 20;
+    return Math.min(FOLDER_TRUST_NAV_RETRY_MS, Math.max(80, Math.floor(this.bootMs / 10)));
+  }
+
   private async advanceStartupPrompt(
     config: HerdrConfig,
     terminal: string,
-    classification: { kind: "folder_trust" | "dismissible_banner"; keys: string[]; reason: string },
+    classification: Extract<HerdrStartupScreenClassification, { kind: "folder_trust" | "dismissible_banner" }>,
     visibleScreen: string,
-    state: { actionsUsed: number; lastActionFingerprint?: string; lastActionAt: number },
+    state: StartupPromptState,
     deadline: number,
     transitionGraceMs: number,
   ): Promise<void> {
     const category: StartupBlockedCategory = classification.kind === "folder_trust" ? "permission" : "unknown";
-    const fingerprint = `${classification.kind}:${visibleScreen}`;
+    const now = Date.now();
+    if (classification.kind === "folder_trust") {
+      state.folderTrustSeenAt ??= now;
+      const settleMs = this.folderTrustSettleMs();
+      const seenElapsed = now - state.folderTrustSeenAt;
+      const remaining = deadline - now;
+      if (settleMs > 0 && seenElapsed < settleMs && remaining > 0) {
+        await delay(Math.max(1, Math.min(remaining, settleMs - seenElapsed)));
+        return;
+      }
+    }
+
+    const phaseTag = classification.kind === "folder_trust" ? `:${classification.phase}` : "";
+    const fingerprint = `${classification.kind}${phaseTag}:${visibleScreen}`;
+    const isFolderTrustNavigate = classification.kind === "folder_trust" && classification.phase === "navigate";
+
     if (fingerprint === state.lastActionFingerprint) {
       const elapsed = Date.now() - state.lastActionAt;
       const remaining = deadline - Date.now();
-      if (elapsed < transitionGraceMs && remaining > 0) {
-        await delay(this.pollDelay(Math.min(remaining, transitionGraceMs - elapsed)));
-        return;
+      if (
+        isFolderTrustNavigate &&
+        state.sameFingerprintAttempts < MAX_FOLDER_TRUST_NAV_ATTEMPTS &&
+        state.actionsUsed < MAX_STARTUP_ACTIONS
+      ) {
+        const retryWaitMs = this.folderTrustNavRetryMs();
+        if (elapsed < retryWaitMs && remaining > 0) {
+          await delay(Math.max(1, Math.min(remaining, retryWaitMs - elapsed)));
+          return;
+        }
+      } else {
+        if (elapsed < transitionGraceMs && remaining > 0) {
+          await delay(this.pollDelay(Math.min(remaining, transitionGraceMs - elapsed)));
+          return;
+        }
+        throw new HerdrStartupBlocked(category, classification.reason, visibleScreen);
       }
-      throw new HerdrStartupBlocked(category, classification.reason, visibleScreen);
+    } else {
+      state.sameFingerprintAttempts = 0;
     }
     if (state.actionsUsed >= MAX_STARTUP_ACTIONS) {
       throw new HerdrStartupBlocked(category, classification.reason, visibleScreen);
@@ -480,10 +537,11 @@ export class HerdrDispatch implements DispatchPort {
     }
     state.actionsUsed += 1;
     state.lastActionFingerprint = fingerprint;
+    state.sameFingerprintAttempts += 1;
     state.lastActionAt = Date.now();
     const remaining = deadline - Date.now();
     if (remaining > 0) {
-      await delay(this.pollDelay(remaining));
+      await delay(isFolderTrustNavigate ? this.folderTrustPostNavigateMs(remaining) : this.pollDelay(remaining));
     }
   }
 
@@ -494,24 +552,21 @@ export class HerdrDispatch implements DispatchPort {
     name: string,
     requireAgent: boolean,
     record: HerdrRecord,
-  ): Promise<{ startupActionsUsed: number; lastActionFingerprint?: string; lastActionAt?: number }> {
+  ): Promise<StartupPromptState> {
     const deadline = Date.now() + this.bootMs;
     await this.waitHc(config, terminal, this.bootMs);
 
     let sawShell = false;
     let waitedAfterShell = false;
-    const startupState: { actionsUsed: number; lastActionFingerprint?: string; lastActionAt: number } = {
+    const startupState: StartupPromptState = {
       actionsUsed: 0,
       lastActionAt: 0,
+      sameFingerprintAttempts: 0,
     };
     let readyBannerSince: number | undefined;
     const readyBannerGraceMs = this.startupWindowMs(READY_BANNER_GRACE_MS, 5);
     const transitionGraceMs = this.startupWindowMs(STARTUP_TRANSITION_MS, 4);
-    const readinessResult = () => ({
-      startupActionsUsed: startupState.actionsUsed,
-      ...(startupState.lastActionFingerprint ? { lastActionFingerprint: startupState.lastActionFingerprint } : {}),
-      ...(startupState.lastActionAt > 0 ? { lastActionAt: startupState.lastActionAt } : {}),
-    });
+    const readinessResult = (): StartupPromptState => ({ ...startupState });
 
     for (;;) {
       const observed = await this.observe(config, terminal);
@@ -600,7 +655,7 @@ export class HerdrDispatch implements DispatchPort {
     record: HerdrRecord,
     inputId: string,
     text: string,
-    options: { requireAgent?: boolean; startup?: boolean; startupActionsUsed?: number; lastActionFingerprint?: string; lastActionAt?: number } = {},
+    options: { requireAgent?: boolean; startup?: boolean; startupState?: StartupPromptState } = {},
   ) {
     if (record.inputs.includes(inputId)) {
       if (record.pendingStartupInput?.inputId === inputId) {
@@ -617,11 +672,9 @@ export class HerdrDispatch implements DispatchPort {
     const settleDeadline = Date.now() + Math.min(this.bootMs, SETTLE_RETRY_MS);
     const unsettledTimeoutMessage = `Herdr 终端（${terminal}）启动超时：终端输出尚未稳定（任务内容未写入）。`;
     const transitionGraceMs = this.startupWindowMs(STARTUP_TRANSITION_MS, 4);
-    const startupState: { actionsUsed: number; lastActionFingerprint?: string; lastActionAt: number } = {
-      actionsUsed: options.startupActionsUsed ?? 0,
-      ...(options.lastActionFingerprint ? { lastActionFingerprint: options.lastActionFingerprint } : {}),
-      lastActionAt: options.lastActionAt ?? 0,
-    };
+    const startupState: StartupPromptState = options.startupState
+      ? { ...options.startupState }
+      : { actionsUsed: 0, lastActionAt: 0, sameFingerprintAttempts: 0 };
     let attempt = 0;
     let forceNextStartupSend = false;
     let code9UnsyncedRechecks = 0;
@@ -641,11 +694,11 @@ export class HerdrDispatch implements DispatchPort {
 
       let forceStartupSend = forceNextStartupSend;
       forceNextStartupSend = false;
-      if (observed.status === "blocked") {
-        if (!startup) {
+      if (observed.status === "blocked" || (startup && observed.turn === 0 && !observed.status)) {
+        if (observed.status === "blocked" && !startup) {
           throw this.blockedError(terminal, "权限或提问");
         }
-        if (observed.turn !== 0) {
+        if (observed.status === "blocked" && observed.turn !== 0) {
           throw new HerdrStartupBlocked("unknown", "权限或提问");
         }
         const visibleScreen = await this.screen(config, terminal, 0);
@@ -659,9 +712,18 @@ export class HerdrDispatch implements DispatchPort {
           await this.advanceStartupPrompt(config, terminal, classification, visibleScreen, startupState, settleDeadline, transitionGraceMs);
           continue;
         }
-        if (classification.kind === "ready_banner") {
-          forceStartupSend = true;
-        } else {
+        if (observed.status === "blocked") {
+          if (classification.kind === "ready_banner") {
+            forceStartupSend = true;
+          } else {
+            throw new HerdrStartupBlocked(classification.category, classification.reason, visibleScreen);
+          }
+        } else if (
+          classification.kind === "manual_blocked" &&
+          (classification.category === "auth" ||
+            classification.category === "terms" ||
+            classification.category === "untrusted_path")
+        ) {
           throw new HerdrStartupBlocked(classification.category, classification.reason, visibleScreen);
         }
       }

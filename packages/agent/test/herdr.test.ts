@@ -1159,7 +1159,7 @@ test("herdr dispatch auto-confirms startup folder trust only for the dispatched 
   assert.equal(agyCore.sent.length, 1);
   assert.match(agyCore.sent[0]!.text, /目标：修好 x\.rs 的测试/);
 
-  // 2. Claude Code real layout: cursor starts on "❯ No, exit", trust option is below -> sends ["down", "enter"].
+  // 2. Claude Code real layout: cursor starts on "❯ No, exit", trust option is below -> navigates ["down"] first, then confirms ["enter"].
   const claudeTrustScreen = [
     " Accessing workspace:",
     " /tmp/workspace/my-repo",
@@ -1170,6 +1170,9 @@ test("herdr dispatch auto-confirms startup folder trust only for the dispatched 
     "   Yes, I trust this folder",
     " Enter to confirm · Esc to cancel",
   ].join("\n");
+  const claudeTrustFocusedScreen = claudeTrustScreen
+    .replace(" ❯ No, exit", "   No, exit")
+    .replace("   Yes, I trust this folder", " ❯ Yes, I trust this folder");
   const claudeCore = fakeHerdr(true, {
     app: "claude-code",
     foreground: "claude",
@@ -1182,9 +1185,15 @@ test("herdr dispatch auto-confirms startup folder trust only for the dispatched 
   const claudeRun: HerdrRun = async (command, args, timeoutMs) => {
     const res = await claudeCore.run(command, args, timeoutMs);
     if (args[0] === "keys") {
+      const keys = args.slice(args.indexOf("--") + 2);
       const t = claudeCore.terminals.get("t9")!;
-      t.status = "idle";
-      t.screen = "Claude Code v2.1.332\n❯";
+      if (keys.length === 1 && keys[0] === "down") {
+        t.status = "blocked";
+        t.screen = claudeTrustFocusedScreen;
+      } else if (keys.length === 1 && keys[0] === "enter" && t.screen === claudeTrustFocusedScreen) {
+        t.status = "idle";
+        t.screen = "Claude Code v2.1.332\n❯";
+      }
     }
     return res;
   };
@@ -1199,7 +1208,10 @@ test("herdr dispatch auto-confirms startup folder trust only for the dispatched 
     assignmentId: "a-claude-trust",
     brief: brief({ cwd: "/tmp/workspace/my-repo" }),
   });
-  assert.deepEqual(claudeCore.keysSent, [{ terminal: "t9", keys: ["down", "enter"] }]);
+  assert.deepEqual(claudeCore.keysSent, [
+    { terminal: "t9", keys: ["down"] },
+    { terminal: "t9", keys: ["enter"] },
+  ]);
   assert.equal(claudeCore.sent.length, 1);
 
   // 3. Statusless CLI (no OSC 7501, e.g. Kimi) showing folder trust dialog -> confirms before sending brief.

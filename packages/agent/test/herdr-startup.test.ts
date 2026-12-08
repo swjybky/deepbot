@@ -150,7 +150,25 @@ test("extractDialogPaths and classifyHerdrStartupScreen support spaces, CJK name
     );
     assert.equal(res.kind, "folder_trust", `expected folder_trust for option: ${yesOption}`);
     if (res.kind === "folder_trust") {
-      assert.deepEqual(res.keys, ["down", "enter"]);
+      assert.equal(res.phase, "navigate");
+      assert.deepEqual(res.keys, ["down"]);
+    }
+    const focusedScreen = [
+      `Accessing workspace: ${spaceTarget}`,
+      "Do you trust this folder?",
+      "  No, exit",
+      `❯ ${yesOption}`,
+    ].join("\n");
+    const confirmRes = classifyHerdrStartupScreen(
+      { status: "blocked", kind: "permission", message: "Trust this folder?", turn: 0 },
+      focusedScreen,
+      spaceTarget,
+      { allowFolderTrust: true, homeDir: "/Users/alice", resolveRealPath: () => undefined },
+    );
+    assert.equal(confirmRes.kind, "folder_trust");
+    if (confirmRes.kind === "folder_trust") {
+      assert.equal(confirmRes.phase, "confirm");
+      assert.deepEqual(confirmRes.keys, ["enter"]);
     }
   }
 
@@ -235,7 +253,8 @@ test("classifyHerdrStartupScreen matches tilde-abbreviated and wrapped folder tr
   );
   assert.equal(wrappedRes.kind, "folder_trust");
   if (wrappedRes.kind === "folder_trust") {
-    assert.deepEqual(wrappedRes.keys, ["down", "enter"]);
+    assert.equal(wrappedRes.phase, "navigate");
+    assert.deepEqual(wrappedRes.keys, ["down"]);
   }
 });
 
@@ -1019,4 +1038,258 @@ test("herdr dispatch never sends Enter alongside Down on default-No folder trust
     "must navigate without enter, recover from a remount bounce, and confirm only once trust option is focused",
   );
   assert.equal(core.sent.length, 1);
+});
+
+test("classifyHerdrStartupScreen handles reverse focus, backstop prompts, bullets, CJK exit focus, and y/N prompts", () => {
+  const home = "/home/tester";
+  const target = "/home/tester/project/deepwrite";
+
+  // 1. Default focus below trust option (numbered 2. No, exit) -> navigate ["up"] only, then confirm ["enter"].
+  const upNavScreen = [
+    `Accessing workspace: ${target}`,
+    "Do you trust the contents of this directory?",
+    "  1. Yes, continue",
+    "❯ 2. No, quit",
+  ].join("\n");
+  const upRes = classifyHerdrStartupScreen(
+    { status: "blocked", kind: "permission", turn: 0 },
+    upNavScreen,
+    target,
+    { allowFolderTrust: true, homeDir: home, resolveRealPath: () => undefined },
+  );
+  assert.equal(upRes.kind, "folder_trust");
+  if (upRes.kind === "folder_trust") {
+    assert.equal(upRes.phase, "navigate");
+    assert.deepEqual(upRes.keys, ["up"]);
+  }
+
+  // 2. Claude 2.1.332 backstop trust dialog + 3-option menu where trust is 2 rows below cancel.
+  const backstopScreen = [
+    "Accessing workspace:",
+    target,
+    "Quick safety check: Is this a project you created or one you trust?",
+    "⚠ This folder pre-approves 2 tool permissions in .claude/settings.json:",
+    "  Bash(git status)",
+    "❯ No, exit Claude Code",
+    "  No, continue without these permissions",
+    "  Yes, I trust this folder",
+    "Enter to confirm · Esc to cancel",
+  ].join("\n");
+  const backstopRes = classifyHerdrStartupScreen(
+    { status: "blocked", kind: "permission", message: "trust this folder", turn: 0 },
+    backstopScreen,
+    target,
+    { allowFolderTrust: true, homeDir: home, resolveRealPath: () => undefined },
+  );
+  assert.equal(backstopRes.kind, "folder_trust");
+  if (backstopRes.kind === "folder_trust") {
+    assert.equal(backstopRes.phase, "navigate");
+    assert.deepEqual(backstopRes.keys, ["down", "down"]);
+  }
+
+  // 3. Prose bullet list (`* ...`) above menu must not corrupt selectedIndex or delta.
+  const bulletedScreen = [
+    "Accessing workspace:",
+    target,
+    "Do you trust the authors of the files in this folder?",
+    "* Read and edit files",
+    "* Execute local commands",
+    "",
+    "❯ No, exit!",
+    "  Yes, trust folder",
+  ].join("\n");
+  const bulletRes = classifyHerdrStartupScreen(
+    { status: "blocked", kind: "permission", turn: 0 },
+    bulletedScreen,
+    target,
+    { allowFolderTrust: true, homeDir: home, resolveRealPath: () => undefined },
+  );
+  assert.equal(bulletRes.kind, "folder_trust");
+  if (bulletRes.kind === "folder_trust") {
+    assert.equal(bulletRes.phase, "navigate");
+    assert.deepEqual(bulletRes.keys, ["down"]);
+  }
+
+  // 4. Chinese prompt with default focus on "否，退出" -> navigate ["down"].
+  const cjkCancelFirst = [
+    `目录：${target}`,
+    "是否信任当前目录？",
+    "❯ 否，退出",
+    "  是，信任此目录",
+  ].join("\n");
+  const cjkRes = classifyHerdrStartupScreen(
+    { status: "blocked", kind: "permission", turn: 0 },
+    cjkCancelFirst,
+    target,
+    { allowFolderTrust: true, homeDir: home, resolveRealPath: () => undefined },
+  );
+  assert.equal(cjkRes.kind, "folder_trust");
+  if (cjkRes.kind === "folder_trust") {
+    assert.equal(cjkRes.phase, "navigate");
+    assert.deepEqual(cjkRes.keys, ["down"]);
+  }
+
+  // 5. Explicit [y/N] text prompt -> confirm ["y", "enter"].
+  const ynScreen = [
+    "Accessing workspace:",
+    `  ${target}`,
+    "Quick safety check: is this a project you created or one you trust?",
+    `Trust ${target}? [y/N]`,
+  ].join("\n");
+  const ynRes = classifyHerdrStartupScreen(
+    { turn: 0 },
+    ynScreen,
+    target,
+    { allowFolderTrust: true, homeDir: home, resolveRealPath: () => undefined },
+  );
+  assert.equal(ynRes.kind, "folder_trust");
+  if (ynRes.kind === "folder_trust") {
+    assert.equal(ynRes.phase, "confirm");
+    assert.deepEqual(ynRes.keys, ["y", "enter"]);
+  }
+
+  // 6. Ambiguous double-cursor inside menu must fail closed (never guess).
+  const ambiguousCursor = [
+    `Accessing workspace: ${target}`,
+    "Do you trust this folder?",
+    "❯ No, exit",
+    "❯ Yes, I trust this folder",
+  ].join("\n");
+  assert.equal(
+    classifyHerdrStartupScreen(
+      { status: "blocked", kind: "permission", turn: 0 },
+      ambiguousCursor,
+      target,
+      { allowFolderTrust: true, homeDir: home, resolveRealPath: () => undefined },
+    ).kind,
+    "manual_blocked",
+  );
+});
+
+test("herdr dispatch settles newly observed folder trust, fails closed if focus never moves off exit, and catches late non-OSC trust in deliver", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-herdr-trust-guards-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const claudeConfig: HerdrConfig = {
+    hc: bin,
+    app: bin,
+    controlExisting: false,
+    agents: [{ id: "claude", name: "Claude Code", command: bin, modelFlag: "--model" }],
+  };
+  const targetCwd = "/tmp/workspace/deepwrite";
+  const cancelScreen = [
+    "Accessing workspace:",
+    targetCwd,
+    "Quick safety check: Is this a project you created or one you trust?",
+    "❯ No, exit",
+    "  Yes, I trust this folder",
+  ].join("\n");
+  const confirmScreen = [
+    "Accessing workspace:",
+    targetCwd,
+    "Quick safety check: Is this a project you created or one you trust?",
+    "  No, exit",
+    "❯ Yes, I trust this folder",
+  ].join("\n");
+
+  // 1. Non-zero observeMs enforces settle delay before sending the first key to folder trust.
+  const settleCore = fakeHerdr(true, {
+    app: "claude-code",
+    foreground: "claude",
+    status: "blocked",
+    kind: "permission",
+    message: "trust this folder",
+    cwd: targetCwd,
+    screen: cancelScreen,
+  });
+  let firstReadAt = 0;
+  let firstKeyAt = 0;
+  const settleRun: HerdrRun = async (command, args, timeoutMs) => {
+    if (args[0] === "read" && firstReadAt === 0) firstReadAt = Date.now();
+    if (args[0] === "keys") {
+      if (firstKeyAt === 0) firstKeyAt = Date.now();
+      const keys = args.slice(args.indexOf("--") + 2);
+      settleCore.keysSent.push({ terminal: "t9", keys });
+      const term = settleCore.terminals.get("t9")!;
+      if (keys.length === 1 && keys[0] === "down") {
+        term.screen = confirmScreen;
+      } else if (keys.length === 1 && keys[0] === "enter") {
+        term.status = "idle";
+        delete term.kind;
+        delete term.message;
+        term.screen = "Claude Code v2.1.332\n❯\n? for shortcuts";
+      }
+      return { code: 0, stdout: JSON.stringify({ status: term.status, turn: 0 }), stderr: "" };
+    }
+    return settleCore.run(command, args, timeoutMs);
+  };
+  const settlePort = new HerdrConnector({ dataDir: join(dir, "settle"), config: claudeConfig, run: settleRun, observeMs: 50, bootMs: 1_200 }).dispatch;
+  await settlePort.start({ assignmentId: "a-settle", brief: brief({ cwd: targetCwd, herdrAgent: "claude" }) });
+  assert.ok(firstKeyAt - firstReadAt >= 90, `expected settle wait before first key, got ${firstKeyAt - firstReadAt}ms`);
+  assert.deepEqual(settleCore.keysSent.map((e) => e.keys), [["down"], ["enter"]]);
+  assert.equal(settleCore.sent.length, 1);
+
+  // 2. If Down never moves focus off "No, exit", HerdrDispatch fails closed into waiting and NEVER presses Enter.
+  const stuckNavCore = fakeHerdr(true, {
+    app: "claude-code",
+    foreground: "claude",
+    status: "blocked",
+    kind: "permission",
+    message: "trust this folder",
+    cwd: targetCwd,
+    screen: cancelScreen,
+  });
+  const stuckNavRun: HerdrRun = async (command, args, timeoutMs) => {
+    if (args[0] === "keys") {
+      stuckNavCore.keysSent.push({ terminal: "t9", keys: args.slice(args.indexOf("--") + 2) });
+      // Focus stays stuck on "No, exit".
+      return { code: 0, stdout: JSON.stringify({ status: "blocked", turn: 0 }), stderr: "" };
+    }
+    return stuckNavCore.run(command, args, timeoutMs);
+  };
+  const stuckNavPort = new HerdrConnector({ dataDir: join(dir, "stuck-nav"), config: claudeConfig, run: stuckNavRun, observeMs: 0, bootMs: 600 }).dispatch;
+  const stuckNavRef = await stuckNavPort.start({ assignmentId: "a-stuck-nav", brief: brief({ cwd: targetCwd, herdrAgent: "claude" }) });
+  assert.equal(stuckNavRef.conversationId, "t9");
+  assert.ok(stuckNavCore.keysSent.length >= 1 && stuckNavCore.keysSent.length <= 3);
+  assert.ok(
+    stuckNavCore.keysSent.every((entry) => entry.keys.every((k) => k === "down")),
+    "must NEVER press enter while cursor remains on No, exit",
+  );
+  assert.equal(stuckNavCore.sent.length, 0);
+
+  // 3. Late folder trust rendered on a non-OSC-7501 CLI right before deliver() sends -> handled via navigate+confirm before hc send.
+  const lateCore = fakeHerdr(true, {
+    app: null,
+    foreground: "claude",
+    status: "",
+    cwd: targetCwd,
+    screen: "",
+  });
+  let reads = 0;
+  const lateRun: HerdrRun = async (command, args, timeoutMs) => {
+    if (args[0] === "read") {
+      reads += 1;
+      const term = lateCore.terminals.get("t9")!;
+      // First read (during waitForReady) is still blank; by deliver()'s read the trust dialog has rendered.
+      if (reads === 2 && lateCore.keysSent.length === 0) {
+        term.screen = cancelScreen;
+      }
+    }
+    if (args[0] === "keys") {
+      const keys = args.slice(args.indexOf("--") + 2);
+      lateCore.keysSent.push({ terminal: "t9", keys });
+      const term = lateCore.terminals.get("t9")!;
+      if (keys.length === 1 && keys[0] === "down") {
+        term.screen = confirmScreen;
+      } else if (keys.length === 1 && keys[0] === "enter") {
+        term.screen = "Claude Code v2.1.332\n❯\n? for shortcuts";
+      }
+      return { code: 0, stdout: JSON.stringify({ status: null, turn: 0 }), stderr: "" };
+    }
+    return lateCore.run(command, args, timeoutMs);
+  };
+  const latePort = new HerdrConnector({ dataDir: join(dir, "late-no-osc"), config: claudeConfig, run: lateRun, observeMs: 0, bootMs: 1_000 }).dispatch;
+  await latePort.start({ assignmentId: "a-late-no-osc", brief: brief({ cwd: targetCwd, herdrAgent: "claude" }) });
+  assert.deepEqual(lateCore.keysSent.map((e) => e.keys), [["down"], ["enter"]]);
+  assert.equal(lateCore.sent.length, 1);
 });

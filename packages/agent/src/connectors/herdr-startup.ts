@@ -18,10 +18,12 @@ export type HerdrStartupClassifyOptions = {
   resolveRealPath?: (path: string) => string | undefined;
 };
 
+export type HerdrFolderTrustPhase = "navigate" | "confirm";
+
 export type HerdrStartupScreenClassification =
   | { kind: "ready_banner"; reason: string }
   | { kind: "dismissible_banner"; keys: string[]; reason: string }
-  | { kind: "folder_trust"; keys: string[]; matchedPath: string; reason: string }
+  | { kind: "folder_trust"; phase: HerdrFolderTrustPhase; keys: string[]; matchedPath: string; reason: string }
   | {
       kind: "manual_blocked";
       category: "auth" | "terms" | "permission" | "question" | "untrusted_path" | "unknown";
@@ -29,8 +31,9 @@ export type HerdrStartupScreenClassification =
     };
 
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[/\\]/;
-const CURSOR_PREFIX_RE = /^([>❯›▶●*])\s+(.*)$/;
-const NUMBERED_OPTION_RE = /^(\d+)\.\s+(.+)$/;
+const CURSOR_PREFIX_RE = /^([>❯›▶▸→➜●*])\s+(.*)$/;
+const BULLET_LIKE_CURSOR_CHARS = new Set(["*", "●"]);
+const NUMBERED_OPTION_RE = /^(?:\[(\d+)\]|(\d+)[.)])\s+(.+)$/;
 
 const SENSITIVE_SYSTEM_ROOTS = [
   "/etc",
@@ -67,7 +70,7 @@ const TERMS_SCREEN_RE =
 const FOLDER_TRUST_MESSAGE_RE =
   /trust\s+(?:this\s+)?(?:folder|directory|workspace|project)|信任(?:此|该|当前)?(?:文件夹|目录|工作区|项目)/i;
 const FOLDER_TRUST_SCREEN_RE =
-  /do\s+you\s+trust\s+(?:the\s+(?:contents|files)\s+of\s+)?this\s+(?:project|folder|directory|workspace)|is\s+this\s+a\s+project\s+you\s+created\s+or\s+one\s+you\s+trust|trust\s+(?:this\s+)?(?:folder|directory|workspace|project)\s*\?|信任(?:此|该|当前)?(?:文件夹|目录|工作区|项目)/i;
+  /do\s+you\s+trust\s+(?:the\s+(?:authors\s+of\s+(?:the\s+)?files\s+in\s+|contents\s+of\s+|files\s+(?:of|in)\s+))?this\s+(?:project|folder|directory|workspace)|is\s+this\s+a\s+project\s+you\s+created\s+or\s+one\s+you\s+trust|(?:are\s+you\s+sure\s+you\s+want\s+to\s+)?trust\s+(?:this\s+)?(?:folder|directory|workspace|project)\s*\?|信任(?:此|该|当前)?(?:文件夹|目录|工作区|项目)/i;
 
 const TOOL_PERMISSION_MESSAGE_RE =
   /^(?:approve|allow|confirm)\b|permission\s+needs\s+input|\b(?:bash|command|tool|edit|write|delete|exec|plan)\b/i;
@@ -75,9 +78,9 @@ const TOOL_PERMISSION_SCREEN_RE =
   /requesting\s+permission\s+for:|run\s+this\s+command\?|would\s+you\s+like\s+to\s+run|permission\s+required|\ballow\s+once\b|\balways\s+allow\b|\bapprove\s+(?:bash|command|tool|edit|write|plan)\b|\ballow\s+(?:edit|write|run|command|bash|delete|tool)\b|\bbash\s+command\b|\byes,\s*run\s+command\b|\byes,\s*and\s+(?:always\s+allow|don'?t\s+ask\s+again)\b|\bno,\s*cancel\b|\bsudo\b|\brm\s+-[a-z]*[rf]/i;
 
 const TRUST_YES_OPTION_RE =
-  /^(?:yes,?\s*(?:i\s+)?trust(?:\s+(?:this|the)\s+(?:folder|directory|workspace|project|contents|authors))?(?:\s+and\s+(?:continue|proceed))?|trust\s+(?:this\s+)?(?:folder|directory|workspace|project)(?:\s+and\s+(?:continue|proceed))?|trust\s*(?:and|&)\s*(?:continue|proceed)|yes,?\s*(?:proceed|continue)|信任(?:此|该|当前)?(?:文件夹|目录|工作区|项目)(?:并继续)?|是[，,]?\s*(?:我)?信任(?:(?:此|该|当前)?(?:文件夹|目录|工作区|项目))?|是[，,]?\s*继续)(?:\s*\((?:[a-z0-9]|yes|enter|return|default|recommended|推荐)\))?$/i;
+  /^(?:yes,?\s*(?:i\s+)?trust(?:\s+(?:(?:this|the)\s+)?(?:folder|directory|workspace|project|contents|authors))?(?:\s+and\s+(?:continue|proceed))?|trust\s+(?:(?:this|the)\s+)?(?:folder|directory|workspace|project)(?:\s+and\s+(?:continue|proceed))?|trust\s*(?:and|&)\s*(?:continue|proceed)|yes,?\s*(?:proceed|continue)|信任(?:此|该|当前)?(?:文件夹|目录|工作区|项目)(?:并继续)?|是[，,]?\s*(?:我)?信任(?:(?:此|该|当前)?(?:文件夹|目录|工作区|项目))?|是[，,]?\s*继续)(?:\s*\((?:[a-z0-9]|yes|enter|return|default|recommended|推荐)\))?$/i;
 const TRUST_NO_OPTION_RE =
-  /^(?:no,?\s*(?:exit|cancel|quit|reject|don'?t\s+trust|do\s+not\s+trust)|don'?t\s+trust|do\s+not\s+trust|exit|cancel|quit|reject|不信任|否|退出|取消|拒绝)(?:\s*\((?:[a-z0-9]|no|esc|escape)\))?$/i;
+  /^(?:no,?\s*(?:exit(?:\s+[a-z0-9][a-z0-9 -]{0,24})?|continue\s+without\b[^()]*|cancel|quit|reject|don'?t\s+trust|do\s+not\s+trust)|don'?t\s+trust|do\s+not\s+trust|exit(?:\s+[a-z0-9][a-z0-9 -]{0,24})?|cancel|quit|reject|不信任(?:[，,]\s*(?:退出|取消))?|否(?:[，,]\s*(?:退出|取消|不信任|拒绝))?|退出|取消|拒绝)!?(?:\s*\((?:[a-z0-9]|no|esc|escape)\))?$/i;
 
 const WELCOME_GUIDE_SCREEN_RE =
   /welcome\s+to\b|what'?s\s+new\b|release\s+notes\b|\bchangelog\b|getting\s+started\b|tips?\s+for\s+getting\s+started|quick\s+start\b|choose\s+your\s+(?:color\s+scheme|theme)|select\s+(?:a\s+)?theme|update\s+available|new\s+version\s+available|欢迎使用|更新日志|新功能|新手引导/i;
@@ -343,27 +346,72 @@ type ParsedOption = {
   text: string;
   selected: boolean;
   number?: string;
+  cursorChar?: string;
+  rawLineIndex: number;
+  nonBlankIndex: number;
+  knownOption: boolean;
 };
 
 function parseMenuOptions(
   screen: string,
   matchKnownOption: (text: string) => boolean,
 ): ParsedOption[] {
-  const options: ParsedOption[] = [];
-  for (const rawLine of screen.split("\n")) {
-    const cleaned = stripBoxChrome(rawLine);
+  const candidates: ParsedOption[] = [];
+  const rawLines = screen.split("\n");
+  let nonBlankIndex = 0;
+  for (let rawLineIndex = 0; rawLineIndex < rawLines.length; rawLineIndex++) {
+    const cleaned = stripBoxChrome(rawLines[rawLineIndex]!);
     if (!cleaned) continue;
+    const currentNonBlank = nonBlankIndex++;
     const cursorMatch = CURSOR_PREFIX_RE.exec(cleaned);
+    const cursorChar = cursorMatch?.[1];
     const selected = Boolean(cursorMatch);
     const body = (cursorMatch ? cursorMatch[2]! : cleaned).trim();
     const numMatch = NUMBERED_OPTION_RE.exec(body);
-    const number = numMatch?.[1];
-    const text = (numMatch ? numMatch[2]! : body).trim();
+    const number = numMatch ? (numMatch[1] ?? numMatch[2]) : undefined;
+    const text = (numMatch ? numMatch[3]! : body).trim();
     if (!text) continue;
     if (!selected && /[?？]$/.test(text)) continue;
-    if (selected || number !== undefined || matchKnownOption(text)) {
-      options.push({ text, selected, ...(number !== undefined ? { number } : {}) });
+    const knownOption = matchKnownOption(text);
+    if (selected || number !== undefined || knownOption) {
+      candidates.push({
+        text,
+        selected,
+        ...(number !== undefined ? { number } : {}),
+        ...(cursorChar !== undefined ? { cursorChar } : {}),
+        rawLineIndex,
+        nonBlankIndex: currentNonBlank,
+        knownOption,
+      });
     }
+  }
+
+  // Repeated bullet characters (`*`, `●`) are prose lists, not single-focus menu cursors.
+  const bulletCounts = new Map<string, number>();
+  let hasArrowCursor = false;
+  for (const item of candidates) {
+    if (!item.selected || !item.cursorChar) continue;
+    if (BULLET_LIKE_CURSOR_CHARS.has(item.cursorChar)) {
+      bulletCounts.set(item.cursorChar, (bulletCounts.get(item.cursorChar) ?? 0) + 1);
+    } else {
+      hasArrowCursor = true;
+    }
+  }
+
+  const options: ParsedOption[] = [];
+  for (const item of candidates) {
+    if (
+      item.selected &&
+      item.cursorChar &&
+      BULLET_LIKE_CURSOR_CHARS.has(item.cursorChar) &&
+      ((bulletCounts.get(item.cursorChar) ?? 0) > 1 || (hasArrowCursor && !item.knownOption && item.number === undefined))
+    ) {
+      if (item.knownOption || item.number !== undefined) {
+        options.push({ ...item, selected: false });
+      }
+      continue;
+    }
+    options.push(item);
   }
   return options;
 }
@@ -384,19 +432,58 @@ function keysForOption(options: readonly ParsedOption[], targetIndex: number): s
   return undefined;
 }
 
-function resolveFolderTrustKeys(screen: string): string[] | undefined {
-  const options = parseMenuOptions(
+function isContiguousTrustOption(prev: ParsedOption, curr: ParsedOption): boolean {
+  const nonBlankGap = curr.nonBlankIndex - prev.nonBlankIndex;
+  const rawGap = curr.rawLineIndex - prev.rawLineIndex;
+  if (nonBlankGap > 2 || rawGap > 3) return false;
+  return rawGap <= 2 || prev.knownOption || prev.number !== undefined || curr.knownOption || curr.number !== undefined;
+}
+
+function resolveFolderTrustAction(
+  screen: string,
+): { phase: HerdrFolderTrustPhase; keys: string[] } | undefined {
+  const allOptions = parseMenuOptions(
     screen,
     (text) => TRUST_YES_OPTION_RE.test(text) || TRUST_NO_OPTION_RE.test(text),
   );
-  const trustMatches = options
+  const trustMatches = allOptions
     .map((option, index) => ({ option, index }))
     .filter(({ option }) => TRUST_YES_OPTION_RE.test(option.text));
   if (trustMatches.length === 1) {
-    return keysForOption(options, trustMatches[0]!.index);
+    const anchor = trustMatches[0]!.index;
+    let start = anchor;
+    while (start > 0 && isContiguousTrustOption(allOptions[start - 1]!, allOptions[start]!)) {
+      start -= 1;
+    }
+    let end = anchor;
+    while (end + 1 < allOptions.length && isContiguousTrustOption(allOptions[end]!, allOptions[end + 1]!)) {
+      end += 1;
+    }
+    const menuOptions = allOptions.slice(start, end + 1);
+    const targetIndex = anchor - start;
+    const selectedIndices = menuOptions
+      .map((item, idx) => (item.selected ? idx : -1))
+      .filter((idx) => idx >= 0);
+    if (selectedIndices.length > 1) {
+      return undefined;
+    }
+    if (selectedIndices.length === 1) {
+      const delta = targetIndex - selectedIndices[0]!;
+      if (delta === 0) return { phase: "confirm", keys: ["enter"] };
+      // Never pair arrow navigation with Enter on folder trust: TUI startup input guards or
+      // component remounts (such as Claude Code's cancel-first 150ms remount) can reset focus back
+      // to "No, exit" before Enter arrives. Move focus first, then re-read and confirm.
+      if (delta > 0) return { phase: "navigate", keys: Array<string>(delta).fill("down") };
+      return { phase: "navigate", keys: Array<string>(-delta).fill("up") };
+    }
+    const target = menuOptions[targetIndex]!;
+    if (target.number && /^[0-9]$/.test(target.number)) {
+      return { phase: "confirm", keys: [target.number] };
+    }
+    return undefined;
   }
   if (/\btrust\b[\s\S]{0,120}(?:\(y\/n\)|\[y\/n\])/i.test(screen)) {
-    return ["y", "enter"];
+    return { phase: "confirm", keys: ["y", "enter"] };
   }
   return undefined;
 }
@@ -514,13 +601,14 @@ export function classifyHerdrStartupScreen(
     } else {
       return { kind: "manual_blocked", category: "untrusted_path", reason: "目录信任确认（无法确认弹窗对应派活目标目录）" };
     }
-    const keys = resolveFolderTrustKeys(screen);
-    if (!keys) {
+    const action = resolveFolderTrustAction(screen);
+    if (!action) {
       return { kind: "manual_blocked", category: "permission", reason: "目录信任确认（无法明确识别确认选项）" };
     }
     return {
       kind: "folder_trust",
-      keys,
+      phase: action.phase,
+      keys: action.keys,
       matchedPath,
       reason: "确认派活目标目录信任",
     };
