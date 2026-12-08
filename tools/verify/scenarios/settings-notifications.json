@@ -1,0 +1,57 @@
+{
+  "feature": "settings",
+  "description": "在「通用」检查并切换系统通知与仅在窗口未聚焦时提醒两个开关，并验证关闭总开关时子开关禁用",
+  "steps": [
+    {
+      "wait": "id:sidebar-account"
+    },
+    {
+      "press": "id:sidebar-account"
+    },
+    {
+      "wait": "id:settings"
+    },
+    {
+      "wait": "id:settings-notifications-enabled"
+    },
+    {
+      "wait": "id:settings-notifications-inactive-only"
+    },
+    {
+      "enabled": "id:settings-notifications-inactive-only"
+    },
+    {
+      "screenshot": "general-notifications-after"
+    },
+    {
+      "press": "id:settings-notifications-inactive-only"
+    },
+    {
+      "pause": 300
+    },
+    {
+      "screenshot": "general-notifications-inactive-only"
+    },
+    {
+      "press": "id:settings-notifications-enabled"
+    },
+    {
+      "disabled": "id:settings-notifications-inactive-only"
+    },
+    {
+      "screenshot": "general-notifications-muted"
+    },
+    {
+      "press": "id:settings-notifications-enabled"
+    },
+    {
+      "enabled": "id:settings-notifications-inactive-only"
+    },
+    {
+      "press": "id:settings-notifications-inactive-only"
+    },
+    {
+      "pause": 300
+    }
+  ]
+}

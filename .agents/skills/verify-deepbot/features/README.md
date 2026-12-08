@@ -64,9 +64,9 @@
 | `bot-configuration`、`bot-rules`、`bot-routines`、`routine-work-relay`、`bot-folders` | bot-configuration.md |
 | `work-start`、`work-overview`、`work-review`、`work-cancel` | work.md |
 | `model-settings`、`model-add` | model-settings.md |
-| `settings-permissions`、`settings-pages` | settings.md |
+| `settings-permissions`、`settings-pages`、`settings-notifications` | settings.md |
 | `skills-manage`、`skills-chat` | skills.md |
-| `sidebar-menu` | sidebar.md |
+| `sidebar-menu`、`sidebar-mute` | sidebar.md |
 | `team-collaboration` | team.md |
 | `library-memory` | library.md |
 | `attention-ask` | attention.md |

@@ -79,11 +79,11 @@ export function suiteJobs(suite) {
   }
   if (suite === 'desktop') {
     const check = { key: 'desktop:check', suite, command: 'nsh', args: ['check', 'apps/desktop'] };
-    // `nsh test <dir>` also runs `cargo test` of the app's crate; per-file runs do not. Keep the
-    // whole-directory run while the crate has Rust tests, so splitting never drops them.
-    if (rustTests(join(repo, 'apps/desktop/src'))) return [check, { key: 'desktop:all', suite, command: 'nsh', args: ['test', 'apps/desktop'] }];
+    const rust = rustTests(join(repo, 'apps/desktop/src'))
+      ? [{ key: 'desktop:rust', suite, command: 'cargo', args: ['test', '--manifest-path', 'apps/desktop/Cargo.toml', '--lib'] }]
+      : [];
     const files = listTests(join(repo, 'apps/desktop/tests'), '.test.tsx').map(f => `apps/desktop/tests/${f}`);
-    return [check, ...files.flatMap(file => desktopFileJobs(file))];
+    return [check, ...rust, ...files.flatMap(file => desktopFileJobs(file))];
   }
   throw new Error(`unknown suite ${suite}`);
 }
@@ -117,6 +117,9 @@ export const COVERAGE = {
   'apps/desktop/ui/features/chat/AttentionCard.tsx': ['attention'],
   'apps/desktop/src/chat_file_picker.rs': ['chat'],
   'apps/desktop/src/folder_picker.rs': ['skills', 'chat'],
+  'apps/desktop/src/notifications.rs': ['settings', 'sidebar', 'chat', 'work'],
+  'apps/desktop/ui/services/desktop-notifications.ts': ['settings', 'sidebar', 'chat', 'work'],
+  'apps/desktop/ui/state/desktop-notifications.ts': ['settings', 'sidebar', 'chat', 'work'],
   'apps/desktop/ui/services/folder-picker.ts': ['skills', 'chat'],
   'apps/desktop/ui/features/create-bot/': ['create-bot'],
   'apps/desktop/ui/features/bot-sharing/': ['create-bot'],

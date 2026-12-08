@@ -1,0 +1,87 @@
+{
+  "feature": "sidebar",
+  "description": "侧栏对置顶与普通列表 Bot 右键开启与取消「消息免打扰」，验证静默图标状态切换",
+  "steps": [
+    {
+      "wait": "id:sidebar-create"
+    },
+    {
+      "press": "id:sidebar-create"
+    },
+    {
+      "wait": "id:create-bot-name"
+    },
+    {
+      "type": [
+        "id:create-bot-name",
+        "免打扰{{token}}"
+      ]
+    },
+    {
+      "press": "id:create-bot-submit"
+    },
+    {
+      "gone": "id:create-bot-name"
+    },
+    {
+      "wait": "id:sidebar-column >> text:免打扰{{token}}"
+    },
+    {
+      "screenshot": "before-mute"
+    },
+    {
+      "rightClick": "id:sidebar-column >> text:免打扰{{token}}"
+    },
+    {
+      "chooseMenuItem": "消息免打扰"
+    },
+    {
+      "wait": "label:已开启消息免打扰"
+    },
+    {
+      "rightClick": "id:bot-xiaocai"
+    },
+    {
+      "chooseMenuItem": "消息免打扰"
+    },
+    {
+      "wait": "id:bot-muted-xiaocai"
+    },
+    {
+      "screenshot": "after-mute"
+    },
+    {
+      "rightClick": "id:bot-xiaocai"
+    },
+    {
+      "chooseMenuItem": "取消消息免打扰"
+    },
+    {
+      "gone": "id:bot-muted-xiaocai"
+    },
+    {
+      "rightClick": "id:sidebar-column >> text:免打扰{{token}}"
+    },
+    {
+      "chooseMenuItem": "取消消息免打扰"
+    },
+    {
+      "gone": "label:已开启消息免打扰"
+    },
+    {
+      "answerDialog": [
+        "删除 Bot",
+        "删除"
+      ]
+    },
+    {
+      "rightClick": "id:sidebar-column >> text:免打扰{{token}}"
+    },
+    {
+      "chooseMenuItem": "删除"
+    },
+    {
+      "gone": "id:sidebar-column >> text:免打扰{{token}}"
+    }
+  ]
+}

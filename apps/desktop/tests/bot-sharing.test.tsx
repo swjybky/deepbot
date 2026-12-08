@@ -112,7 +112,7 @@ test("only current local compatible owners can share, guests can leave and old d
   expect(remoteMenu).not.toContain("分享 Bot…");
   await app.closeMenu();
   await app.rightClick(guestRow);
-  expect(app.menu()?.map(item => item.label)).toEqual(["标为未读", "复制对话 ID", "退出共享"]);
+  expect(app.menu()?.map(item => item.label)).toEqual(["标为未读", "消息免打扰", "复制对话 ID", "退出共享"]);
   app.onDialog(() => "退出共享");
   await app.chooseMenuItem("退出共享");
   await app.waitFor(guestRow, { state: "gone" });

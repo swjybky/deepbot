@@ -5,6 +5,7 @@ import { AppShell } from "./ui/AppShell";
 import { infoTab, openModal, openWorkDetail, setInfoPanel, settingsSection } from "./ui/state/ui";
 import { notify, type Feedback } from "./ui/state/feedback";
 import { setAgentTransport } from "./ui/services/agent";
+import { setDesktopNotificationTransport, type DesktopNotificationActivation } from "./ui/services/desktop-notifications";
 import { setChatFileSource } from "./ui/services/chat-file-picker";
 import { setFolderPickerSource } from "./ui/services/folder-picker";
 import { setImageSizeReader } from "./ui/state/chat-images";
@@ -1453,6 +1454,44 @@ setT3DesktopOpener(async url => {
  if (host.params.t3DesktopOpenFail === "throw") throw new Error("launcher failed");
  if (host.params.t3DesktopOpenFail === "false") return false;
  return (await openUrl(url)).opened;
+});
+const activationQueue: DesktopNotificationActivation[] = [];
+let activationWake: ((value: DesktopNotificationActivation | null) => void) | null = null;
+host.on("desktop-notification-activate", (data) => {
+ if (!isRecord(data)) return;
+ const activation: DesktopNotificationActivation = {
+  botId: typeof data.botId === "string" ? data.botId : null,
+  workId: typeof data.workId === "string" ? data.workId : null,
+ };
+ if (activationWake) {
+  const resolve = activationWake;
+  activationWake = null;
+  resolve(activation);
+ } else {
+  activationQueue.push(activation);
+ }
+});
+const recordedNotifications: unknown[] = [];
+setDesktopNotificationTransport({
+ send: async (payload) => {
+  const mode = typeof host.params.notificationMode === "string" ? host.params.notificationMode : "ok";
+  if (host.params.recordNotifications) {
+   recordedNotifications.push({ ...payload, ...(mode !== "ok" ? { mode } : {}) });
+   void Storage.setItem("fixture:notifications", JSON.stringify(recordedNotifications));
+  }
+  if (mode === "throw") {
+   throw new Error("notification backend unavailable");
+  }
+  if (mode === "degraded") {
+   return { delivered: false, backend: "fixture", reason: "unavailable" };
+  }
+  return { delivered: true, backend: "fixture" };
+ },
+ nextActivation: () => {
+  const queued = activationQueue.shift();
+  if (queued) return Promise.resolve(queued);
+  return new Promise(resolve => { activationWake = resolve; });
+ },
 });
 mount(AppShell);
 

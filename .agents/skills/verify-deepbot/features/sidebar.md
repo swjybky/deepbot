@@ -9,6 +9,7 @@
 - `sidebar-hide` 右键「从侧边栏隐藏」后，它从列表消失，出现「已隐藏的 Bot」；展开后可以右键「在侧边栏显示」恢复。
 - `sidebar-pin` 右键「置顶」后，它移到置顶区。
 - `sidebar-delete` 右键「删除」，在确认框「删除 Bot」里点「删除」后，它从侧栏和快照里消失。
+- `sidebar-mute` 右键「消息免打扰」/「取消消息免打扰」，持久化该 Bot 的免打扰状态并显示/隐藏静默图标，开启后抑制该 Bot 的消息回复与事项完成系统通知。
 - `sidebar-unread` 右键「标为未读」/「标为已读」（未写成场景）。
 - `sidebar-supervisor` 右键「设为主管」后打开它的配置面板；主管的菜单项变成「管理成员」（未写成场景）。
 - `sidebar-drag` 把 Bot 拖进或拖出置顶区（未写成场景）。
@@ -16,7 +17,7 @@
 ## How to get to it (user POV)
 
 - 侧栏的 Bot 行或置顶头像（`id:bot-<botId>`），在侧栏 `id:sidebar-column` 里，分为置顶区 `id:sidebar-pinned-zone` 和列表区 `id:sidebar-list-zone`。
-- 右键 Bot 弹出系统菜单。普通 Bot 的菜单项依次是：「置顶」/「取消置顶」、「标为未读」/「标为已读」、「重命名 Bot」、「设为主管」或「管理成员」、「分享 Bot…」（只在登录后出现）、「复制对话 ID」、「从侧边栏隐藏」/「在侧边栏显示」、「删除」。
+- 右键 Bot 弹出系统菜单。普通 Bot 的菜单项依次是：「置顶」/「取消置顶」、「标为未读」/「标为已读」、「消息免打扰」/「取消消息免打扰」、「重命名 Bot」、「设为主管」或「管理成员」、「分享 Bot…」（只在登录后出现）、「组建/管理团队」、「复制对话 ID」、「从侧边栏隐藏」/「在侧边栏显示」、「删除」。
 - 「已隐藏的 Bot」开关（`id:sidebar-hidden-toggle`）只在至少有一个 Bot 被隐藏时出现。
 
 ## Driving it with verify CLI
@@ -33,6 +34,7 @@ Preconditions:
   4. 展开隐藏列表，右键选「在侧边栏显示」，确认开关消失、Bot 回到列表。
   5. 右键选「置顶」（`pinned.png`）。
   6. 预先回答确认框 `["删除 Bot", "删除"]`，再右键选「删除」，确认它从侧栏消失（`deleted.png`）。
+- **按 Bot 消息免打扰。** 运行 `pnpm --silent verify ui run sidebar-mute --run <run>`。创建临时 Bot 后分别对普通列表 Bot 与置顶「小菜」右键开启「消息免打扰」（`before-mute.png` / `after-mute.png`），验证静默图标出现与取消后消失。
 - **持久化。** 运行 `pnpm --silent verify api snapshot --run <run> --pick bots`。数组里没有 `改名<token>`，也没有 `菜单<token>`。
 
 ## Gotchas

@@ -128,7 +128,7 @@ pnpm --silent verify test desktop verify  # 只跑指定套件
 pnpm --silent verify test --jobs 1        # 串行，排查疑似并行干扰时用
 ```
 
-每个测试文件是一个任务，有 6 个以上测试的桌面端文件按测试拆（`nsh test <文件> --filter <测试名>`），有 10 个以上测试的 agent 文件按 6 个一组拆（`--test-name-pattern`）。用了 `describe` 或测试名读不出来的文件不拆。拆开的任务要在输出里看到自己的每个测试，否则判失败。桌面端 crate 里出现 Rust 测试时，改回整目录 `nsh test apps/desktop`，因为只有它会跑 `cargo test`。默认并行数为核数减 2，历史最慢的先跑，耗时记在 `durations.json`。返回每个套件的通过与否和失败任务的日志末尾。CLI 自己的测试在 `tools/verify/verify.test.mjs`。
+每个测试文件是一个任务，有 6 个以上测试的桌面端文件按测试拆（`nsh test <文件> --filter <测试名>`），有 10 个以上测试的 agent 文件按 6 个一组拆（`--test-name-pattern`）。用了 `describe` 或测试名读不出来的文件不拆。拆开的任务要在输出里看到自己的每个测试，否则判失败。桌面端 crate 里出现 Rust 测试时，额外并行跑一条 `desktop:rust`（`cargo test --manifest-path apps/desktop/Cargo.toml --lib`），不拖慢桌面端 TSX 测试并行拆分。默认并行数为核数减 2，历史最慢的先跑，耗时记在 `durations.json`。返回每个套件的通过与否和失败任务的日志末尾。CLI 自己的测试在 `tools/verify/verify.test.mjs`。
 
 ## Evidence
 

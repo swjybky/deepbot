@@ -1,7 +1,7 @@
 # 我的设置
 
 侧栏左下角的账号打开「我的设置」模态框，左侧导航有八个分区：通用、模型、智能体、执行器、工具、技能、连接、权限。模型分区见 [模型设置](./model-settings.md)，技能分区见 [技能管理与加载](./skills.md)。本文件覆盖其余六个分区：
-- 通用：前台最大轮数、打开对话时是否展开 Bot 信息。
+- 通用：前台最大轮数、打开对话时是否展开 Bot 信息、系统通知与仅在窗口未聚焦时提醒开关。
 - 智能体：本机已安装的 CLI 智能体。
 - 执行器：内置执行器的配置，以及 T3 Code 执行器。
 - 工具：MCP 工具的添加与管理。
@@ -11,6 +11,7 @@
 ## Sub-features
 
 - `settings-general-turns` 在「通用」修改「前台最大轮数」并保存。
+- `settings-general-notifications` 在「通用」切换「桌面通知」（关闭即免打扰，联动禁用子开关）与「仅在窗口未聚焦时提醒」。
 - `settings-permissions-toggle` 在「权限」切换开关，例如「允许删除文件」与「允许 Bot 自主代审 Herdr 权限」（均默认关闭）。
 - `settings-agents-list` 「智能体」列出本机检测到的 CLI 智能体。
 - `settings-executors-self` 「执行器」显示内置执行器（`id:connector-self`）。
@@ -31,6 +32,7 @@ Preconditions:
 - `env doctor --run <run>` 全部通过。
 
 - **权限与通用。** 运行 `pnpm --silent verify ui run settings-permissions --run <run>`。在「权限」依次按 `label:允许删除文件` 与 `label:允许 Bot 自主代审 Herdr 权限`（`permissions-before.png` / `permissions-after.png`）；在「通用」把 `id:settings-foreground-max-turns` 改成 `7` 并提交（`general-after.png`）。
+- **系统通知开关。** 运行 `pnpm --silent verify ui run settings-notifications --run <run>`。在「通用」验证 `id:settings-notifications-enabled` 与 `id:settings-notifications-inactive-only` 默认可用（`general-notifications-after.png`），切换仅在窗口未聚焦时提醒（`general-notifications-inactive-only.png`），关闭桌面通知后验证子开关被禁用（`general-notifications-muted.png`），再恢复默认状态。
 - **各分区与 MCP 编辑器、公共文件夹。** 运行 `pnpm --silent verify ui run settings-pages --run <run>`。依次截图「智能体」（`agents.png`）、「执行器」（`executors.png`）、「工具」（`tools.png`）。在「工具」里按 `id:mcp-add` 打开 `id:mcp-editor`，填名称后按 `id:mcp-cancel` 关闭（`mcp-editor.png`）。在「连接」里把实例数据目录添加为公共关联文件夹（`computer.png`）。
 - **持久化。** 运行 `pnpm --silent verify api snapshot --run <run> --pick settings`，核对四项：
   - `permissions.deleteFiles` 为 `true`（默认是 `false`）。

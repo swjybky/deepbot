@@ -258,7 +258,7 @@ test("sidebar right-click menu pins, renames, hides and deletes bots", async () 
  const app = await open("../FixtureApp.tsx", desktop);
  await app.waitFor("id:bot-other");
  await app.rightClick("id:bot-other");
- expect(app.menu()?.map((m) => m.label)).toEqual(["置顶", "标为未读", "重命名 Bot", "设为主管", "组建/管理团队", "复制对话 ID", "从侧边栏隐藏", "删除"]);
+ expect(app.menu()?.map((m) => m.label)).toEqual(["置顶", "标为未读", "消息免打扰", "重命名 Bot", "设为主管", "组建/管理团队", "复制对话 ID", "从侧边栏隐藏", "删除"]);
  await app.chooseMenuItem("置顶");
  await app.waitUntil(() => commands(app).some((c) => c.type === "bot.upsert"));
  expect(commands(app).at(-1)).toMatchObject({ type: "bot.upsert", bot: { id: "other", name: "另一个 Bot", pinned: true, hidden: false } });

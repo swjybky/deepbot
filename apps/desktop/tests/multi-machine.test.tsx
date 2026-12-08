@@ -267,6 +267,7 @@ test("logged-out sidebar right-click menu remains unchanged without migration en
   expect(app.menu()?.map((m) => m.label)).toEqual([
     "置顶",
     "标为未读",
+    "消息免打扰",
     "重命名 Bot",
     "设为主管",
     "组建/管理团队",
