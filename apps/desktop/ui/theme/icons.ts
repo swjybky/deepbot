@@ -52,6 +52,7 @@ export const icons = {
   rotateCcw: "M3 12a9 9 0 1 0 3-6.7L3 8 M3 3v5h5",
   play: "M7 5l12 7-12 7z",
   pause: "M9 5v14 M15 5v14",
+  bellOff: "M10.3 21a1.94 1.94 0 0 0 3.4 0 M8.7 3.7A6 6 0 0 1 18 8c0 2.5.4 4.4 1.1 5.8 M6.3 6.3A6 6 0 0 0 6 8c0 7-3 9-3 9h14 M3 3l18 18",
 } as const;
 
 export type IconName = keyof typeof icons;

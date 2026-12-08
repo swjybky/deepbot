@@ -3,6 +3,7 @@ import { GlobalMarkdownLinkHint } from "./components/MarkdownLinks";
 import { infoPanelOpen, modal, sharingBotId } from "./state/ui";
 import { View } from "nsh";
 import { connectAgent } from "./state/runtime";
+import { connectDesktopNotifications } from "./state/desktop-notifications";
 import { BotInfoPanel } from "./features/bot-info/BotInfoPanel";
 import { BotConfigurationDialog } from "./features/bot-info/BotConfiguration";
 import { SupervisorMembersDialog } from "./features/bot-info/SupervisorMembersDialog";
@@ -23,6 +24,7 @@ import { watchSharedGuests } from "./state/sharing";
  */
 export function AppShell() {
   connectAgent();
+  connectDesktopNotifications();
   watchSharedGuests(() => modal() === "shareBot" ? sharingBotId() : "");
   return (
     <View class="flex-1 flex-row bg-background">

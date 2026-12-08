@@ -11,6 +11,7 @@ mod sidecar;
 mod gtk_dialog;
 mod chat_file_picker;
 mod folder_picker;
+mod notifications;
 mod t3_link;
 
 use nsh_core::prelude::*;
@@ -20,6 +21,7 @@ use nsh_core::prelude::*;
 fn native(registry: &mut Registry) {
     registry.module::<Agent>();
     registry.module::<DesktopLinks>();
+    registry.module::<DesktopNotifications>();
     registry.module::<ChatFiles>();
     registry.module::<FolderPicker>();
 }
@@ -74,6 +76,25 @@ impl DesktopLinks {
     /// Open a scoped T3 thread using the Linux desktop's registered protocol handler.
     pub async fn open_t3_thread(uri: String) -> Result<bool, String> {
         t3_link::open_thread(uri).await
+    }
+}
+
+/// Cross-platform OS native desktop notifications with non-blocking delivery and safe degradation.
+#[module]
+pub struct DesktopNotifications;
+
+#[module]
+impl DesktopNotifications {
+    /// Send a native OS notification asynchronously without blocking the UI thread.
+    pub async fn send(
+        payload: notifications::NotificationPayload,
+    ) -> notifications::NotificationSendResult {
+        notifications::send(payload).await
+    }
+
+    /// Wait for the next notification click activation from the OS backend.
+    pub async fn next_activation() -> Option<notifications::NotificationActivation> {
+        notifications::next_activation().await
     }
 }
 

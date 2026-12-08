@@ -30,6 +30,23 @@ export type SkillEntry = NonNullable<SnapshotView["skills"]>[number];
 export type BotTeam = NonNullable<SnapshotView["teams"]>[number];
 export type RemoteQuestion = ReadonlyDeep<ProtocolQuestion>;
 
+export type RuntimeTransition =
+  | { kind: "snapshot"; previous: SnapshotView; next: SnapshotView; isInitial: boolean; isReconnect: boolean }
+  | { kind: "thread.delta"; previous: SnapshotView; next: SnapshotView; messages: readonly Message[] }
+  | { kind: "work.updated"; previous: SnapshotView; next: SnapshotView; work: Work };
+
+type RuntimeTransitionListener = (transition: RuntimeTransition) => void;
+const transitionListeners = new Set<RuntimeTransitionListener>();
+
+export function subscribeRuntimeTransitions(listener: RuntimeTransitionListener): () => void {
+  transitionListeners.add(listener);
+  return () => transitionListeners.delete(listener);
+}
+
+function emitRuntimeTransition(transition: RuntimeTransition) {
+  for (const listener of transitionListeners) listener(transition);
+}
+
 const initial = emptySnapshot();
 const snapshot = signal<SnapshotView>(initial);
 export const rtBots = signal<SnapshotView["bots"]>(initial.bots);
@@ -199,13 +216,16 @@ function receiveAgentEvent(event: AgentMessage) {
     for (const [threadId, error] of Object.entries(event.snapshot.errors)) {
       if (error && error !== previous.errors[threadId]) notify("error", error, `thread-error:${threadId}`);
     }
+    const isInitial = !snapshotReceived();
+    const isReconnect = reconnectedOnNextSnapshot;
     setSnapshot(event.snapshot);
     syncLocalAgentsFromSnapshot(event.snapshot.localAgents);
-    reconcileHistorySnapshot(previous, event.snapshot, reconnectedOnNextSnapshot);
+    reconcileHistorySnapshot(previous, event.snapshot, isReconnect);
     reconcilePendingSends(event.snapshot.messages);
     reconnectedOnNextSnapshot = false;
     snapshotReceived.set(true);
     currentSessionSnapshot.set(true);
+    emitRuntimeTransition({ kind: "snapshot", previous, next: event.snapshot, isInitial, isReconnect });
   }
   if (event.type === "thread.delta") {
     const { threadId, typing, messages, error, threadHistory } = event;
@@ -283,9 +303,17 @@ function receiveAgentEvent(event: AgentMessage) {
     if (messages.length > 0 || threadHistory) {
       reconcileHistorySnapshot(current, nextSnapshot, false, threadId);
     }
-    if (messages.length > 0) reconcilePendingSends(nextSnapshot.messages);
+    if (messages.length > 0) {
+      reconcilePendingSends(nextSnapshot.messages);
+      emitRuntimeTransition({ kind: "thread.delta", previous: current, next: nextSnapshot, messages });
+    }
   }
-  if (event.type === "work.updated") setSnapshot({ ...snapshot(), works: replace(snapshot().works, event.work) });
+  if (event.type === "work.updated") {
+    const previous = snapshot();
+    const next = { ...previous, works: replace(previous.works, event.work) };
+    setSnapshot(next);
+    emitRuntimeTransition({ kind: "work.updated", previous, next, work: event.work });
+  }
   if (event.type === "attention.opened") setSnapshot({ ...snapshot(), attentions: replace(snapshot().attentions, event.attention) });
   if (event.type === "attention.resolved") setSnapshot({ ...snapshot(), attentions: snapshot().attentions.map((a) => a.id === event.attentionId ? { ...a, state: "resolved" } : a) });
 }

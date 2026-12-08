@@ -31,5 +31,33 @@ export function GeneralSettings() {
         </View>
       } />
     </Group>
+    <SectionLabel title="系统通知" />
+    <Group>
+      <ListRow
+        title="桌面通知"
+        description="机器人回复新消息或事项完成时发送系统提醒；关闭即免打扰"
+        trailing={
+          <Switch
+            label="桌面通知"
+            checked={preferences().desktopNotifications}
+            onChange={(on) => setPreference("desktopNotifications", on)}
+            testID="settings-notifications-enabled"
+          />
+        }
+      />
+      <ListRow
+        title="仅在窗口未聚焦时提醒"
+        description="开启后，仅在切换出 DeepBot 或处于后台时提醒；关闭时，其他 Bot 的新动态也会提醒"
+        trailing={
+          <Switch
+            label="仅在窗口未聚焦时提醒"
+            checked={preferences().desktopNotificationsOnlyWhenInactive}
+            disabled={!preferences().desktopNotifications}
+            onChange={(on) => setPreference("desktopNotificationsOnlyWhenInactive", on)}
+            testID="settings-notifications-inactive-only"
+          />
+        }
+      />
+    </Group>
   </>;
 }

@@ -8,6 +8,12 @@ import { arrayOf, boolean, hasKey, shape, string } from "../../../../packages/ag
 export interface Preferences {
   /** 打开对话时展开 Bot 信息 */
   autoOpenInfo: boolean;
+  /** 启用操作系统原生桌面通知（关闭即免打扰） */
+  desktopNotifications: boolean;
+  /** 仅在应用窗口未聚焦或处于后台时发送系统通知 */
+  desktopNotificationsOnlyWhenInactive: boolean;
+  /** 已开启消息免打扰的 Bot ID 列表 */
+  mutedNotificationBotIds: string[];
   hiddenPeerDevices: string[];
 }
 
@@ -28,10 +34,16 @@ export const herdrApprovalPermission: { id: "herdrBotApproval"; label: string; d
 
 const defaults: Preferences = {
   autoOpenInfo: false,
+  desktopNotifications: true,
+  desktopNotificationsOnlyWhenInactive: false,
+  mutedNotificationBotIds: [],
   hiddenPeerDevices: [],
 };
 const savedPreferences = shape({}, {
   autoOpenInfo: boolean,
+  desktopNotifications: boolean,
+  desktopNotificationsOnlyWhenInactive: boolean,
+  mutedNotificationBotIds: arrayOf(string),
   hiddenPeerDevices: arrayOf(string),
 });
 export const preferences = signal<Preferences>(defaults);
@@ -47,6 +59,18 @@ void readLocalJson("preferences", savedPreferences).then(saved => {
 export function setPreference<K extends keyof Preferences>(key: K, value: Preferences[K]) {
   preferences.set({ ...preferences(), [key]: value });
   writeLocalJson("preferences", preferences());
+}
+
+export function isBotNotificationMuted(botId: string): boolean {
+  return preferences().mutedNotificationBotIds.includes(botId);
+}
+
+export function setBotNotificationMuted(botId: string, muted: boolean) {
+  const current = preferences().mutedNotificationBotIds;
+  const exists = current.includes(botId);
+  if (muted === exists) return;
+  const next = muted ? [...current, botId] : current.filter(id => id !== botId);
+  setPreference("mutedNotificationBotIds", next);
 }
 
 function deviceKey(hostId: string) {

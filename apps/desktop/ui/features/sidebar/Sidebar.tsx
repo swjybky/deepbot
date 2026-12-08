@@ -6,6 +6,7 @@ import { avatarHover, BotAvatar, computeFlip, configureSectionLayout, Icon, Icon
 import { ShareMarker } from "../../components/ShareMarker";
 import { bots, currentBotId, deleteBot, hiddenBots, lastLine, otherBots, pinnedBots, setBotHidden, setBotPinned, setBotSupervisor, supervisorOfBot, teams } from "../../state/bots";
 import { notify } from "../../state/feedback";
+import { isBotNotificationMuted, setBotNotificationMuted } from "../../state/preferences";
 import { isUnread, markRead, markUnread } from "../../state/unread";
 import { requestShare, runtime, type BotTeam } from "../../state/runtime";
 import { canShareBot, sharedBotLabel, shareErrorMessage } from "../../state/sharing";
@@ -345,10 +346,13 @@ function showBotMenu(bot: Bot, at: Point) {
   const rtBot = list.find((b) => b.id === bot.id);
   const supervisor = rtBot?.supervisor === true;
   const unread = isUnread(bot) ? { label: "标为已读", onSelect: () => markRead(bot.id) } : { label: "标为未读", onSelect: () => markUnread(bot.id) };
+  const muted = isBotNotificationMuted(bot.id);
+  const mute = { label: muted ? "取消消息免打扰" : "消息免打扰", onSelect: () => setBotNotificationMuted(bot.id, !muted) };
   const share = bot.share;
   if (share?.role === "guest") {
     void Menu.popup([
       unread,
+      mute,
       { label: "复制对话 ID", onSelect: () => void copyThreadId(bot) },
       { type: "separator" },
       { label: "退出共享", onSelect: () => void leaveShare(bot, share.grantId) },
@@ -358,6 +362,7 @@ function showBotMenu(bot: Bot, at: Point) {
   const items: Parameters<typeof Menu.popup>[0] = [
     { label: bot.pinned ? "取消置顶" : "置顶", onSelect: () => { void captureSidebarFlips().then(() => setBotPinned(bot.id, !bot.pinned)); } },
     unread,
+    mute,
     { type: "separator" },
     { label: "重命名 Bot", onSelect: () => { renamingBotId.set(bot.id); openModal("renameBot"); } },
     supervisor ? { label: "管理成员", onSelect: () => openSupervisorMembers(bot.id) }
@@ -421,6 +426,20 @@ function BotName(props: { bot: Bot; compact?: boolean }) {
       </If>
       <If when={!!props.bot.supervisor}>
         <Text testID={`bot-supervisor-badge-${props.bot.id}`} class="shrink-0 text-caption text-muted-foreground">主管</Text>
+      </If>
+      <If when={isBotNotificationMuted(props.bot.id)}>
+        <View
+          testID={`bot-muted-${props.bot.id}`}
+          class="shrink-0"
+          accessible role="image" accessibilityLabel="已开启消息免打扰"
+          tooltip={
+            <Tooltip class="rounded-control border border-edge bg-card px-2 py-1 shadow-popover">
+              <Text class="text-caption text-foreground">已开启消息免打扰</Text>
+            </Tooltip>
+          }
+        >
+          <Icon name="bellOff" size={props.compact ? 12 : 14} color={token("faint-foreground")} />
+        </View>
       </If>
     </View>
   );

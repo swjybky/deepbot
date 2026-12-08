@@ -2,8 +2,9 @@
 import { mount, openUrl, platform } from "nsh";
 import { isAvailable, Window } from "nsh/desktop";
 import { AppShell } from "./ui/AppShell";
-import { Agent, ChatFiles, DesktopLinks, FolderPicker } from "deepbot/native";
+import { Agent, ChatFiles, DesktopLinks, DesktopNotifications, FolderPicker } from "deepbot/native";
 import { setAgentTransport, setPreferFileImages } from "./ui/services/agent";
+import { setDesktopNotificationTransport } from "./ui/services/desktop-notifications";
 import { setT3DesktopOpener } from "./ui/state/t3-thread";
 import { setChatFileSource } from "./ui/services/chat-file-picker";
 import { setFolderPickerSource } from "./ui/services/folder-picker";
@@ -20,6 +21,7 @@ if (isAvailable) {
 
 setPreferFileImages(platform.os !== "web");
 setAgentTransport(Agent);
+setDesktopNotificationTransport(DesktopNotifications);
 setChatFileSource(ChatFiles);
 setFolderPickerSource({
   pick: (title) => FolderPicker.pick(title ?? null),
