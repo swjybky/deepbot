@@ -913,3 +913,110 @@ test("herdr startup waiting supports Bot permission approval, cancel, premature 
   assert.equal(legacyCore.sent.length, 0, "must deduplicate pendingStartupInput when inputId is already in record.inputs");
   assert.equal(store.get("a-dup")?.pendingStartupInput, undefined);
 });
+
+test("herdr dispatch never sends Enter alongside Down on default-No folder trust and survives Claude 2.1.332 remount guard", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-herdr-trust-remount-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const claudeConfig: HerdrConfig = {
+    hc: bin,
+    app: bin,
+    controlExisting: false,
+    agents: [{ id: "claude", name: "Claude Code", command: bin, modelFlag: "--model" }],
+  };
+  const targetCwd = "/tmp/workspace/deepwrite";
+  const makeClaudeTrustScreen = (selected: "cancel" | "confirm") =>
+    [
+      "────────────────────────────────────────────────────────────────────",
+      " Accessing workspace:",
+      "",
+      ` ${targetCwd}`,
+      "",
+      " Quick safety check: Is this a project you created or one you trust?",
+      "",
+      " Claude Code'll be able to read, edit, and execute files here.",
+      "",
+      " Security guide",
+      "",
+      selected === "cancel" ? " ❯ No, exit" : "   No, exit",
+      selected === "confirm" ? " ❯ Yes, I trust this folder" : "   Yes, I trust this folder",
+      "",
+      " Enter to confirm · Esc to cancel",
+    ].join("\n");
+
+  // Simulate Claude Code 2.1.332 TrustDialog:
+  // - cancelFirst=true, focus="cancel" (❯ No, exit)
+  // - When down + enter arrive in one batch (or enter arrives while focus is reset to cancel by remount),
+  //   the remount between down and enter causes Enter to hit "No, exit" and drop back to bash.
+  const core = fakeHerdr(true, {
+    app: "claude-code",
+    foreground: "claude",
+    status: "blocked",
+    kind: "permission",
+    message: "trust this folder",
+    cwd: targetCwd,
+    screen: makeClaudeTrustScreen("cancel"),
+  });
+  let selected: "cancel" | "confirm" = "cancel";
+  let remountBouncesRemaining = 1;
+  const run: HerdrRun = async (command, args, timeoutMs) => {
+    if (args[0] === "keys") {
+      const keys = args.slice(args.indexOf("--") + 2);
+      core.keysSent.push({ terminal: "t9", keys });
+      const term = core.terminals.get("t9")!;
+      // Reproduce the exact Claude Code 2.1.332 remount race: sending down+enter together
+      // lets the 150ms remount reset focus back to "cancel" before enter arrives -> exits to bash.
+      if (keys.includes("down") && keys.includes("enter")) {
+        selected = "cancel";
+        term.status = "";
+        term.app = null;
+        term.foreground = "bash";
+        delete term.kind;
+        delete term.message;
+        term.screen = `${makeClaudeTrustScreen("cancel")}\n\nClaude Code didn't start because this folder isn't trusted.\n$ `;
+        return { code: 0, stdout: JSON.stringify({ status: null, turn: 0 }), stderr: "" };
+      }
+      for (const key of keys) {
+        if (key === "down") {
+          if (remountBouncesRemaining > 0) {
+            // First down arrived while held -> remount resets focus back to cancel.
+            remountBouncesRemaining -= 1;
+            selected = "cancel";
+          } else {
+            selected = "confirm";
+          }
+          term.screen = makeClaudeTrustScreen(selected);
+        } else if (key === "enter") {
+          if (selected === "cancel") {
+            term.status = "";
+            term.app = null;
+            term.foreground = "bash";
+            delete term.kind;
+            delete term.message;
+            term.screen = "Claude Code didn't start because this folder isn't trusted.\n$ ";
+          } else {
+            term.status = "idle";
+            delete term.kind;
+            delete term.message;
+            term.screen = "Claude Code v2.1.332\n❯\n? for shortcuts";
+          }
+        }
+      }
+      return { code: 0, stdout: JSON.stringify({ status: term.status || null, turn: term.turn }), stderr: "" };
+    }
+    return core.run(command, args, timeoutMs);
+  };
+
+  const port = new HerdrConnector({ dataDir: dir, config: claudeConfig, run, observeMs: 0, bootMs: 1_500 }).dispatch;
+  const ref = await port.start({
+    assignmentId: "a-claude-trust-remount",
+    brief: brief({ cwd: targetCwd, herdrAgent: "claude" }),
+  });
+  assert.equal(ref.conversationId, "t9");
+  assert.deepEqual(
+    core.keysSent.map((entry) => entry.keys),
+    [["down"], ["down"], ["enter"]],
+    "must navigate without enter, recover from a remount bounce, and confirm only once trust option is focused",
+  );
+  assert.equal(core.sent.length, 1);
+});
