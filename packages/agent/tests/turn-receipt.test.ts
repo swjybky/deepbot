@@ -79,3 +79,105 @@ test("TurnReceiptAccumulator clears same-tool retry errors for work_reassign and
   assert.equal(acc.needsFallback(), false);
   assert.equal(acc.errors.size, 0);
 });
+
+test("TurnReceiptAccumulator does not report stale tool error after pass fails and retries in the same turn", () => {
+  const acc = new TurnReceiptAccumulator();
+  acc.recordToolResult({
+    name: "work_start",
+    isError: false,
+    receipt: true,
+  });
+  acc.recordToolResult({
+    name: "pass",
+    isError: true,
+    errorDetail: "参数无效：unknown field",
+  });
+  acc.recordToolResult({
+    name: "pass",
+    isError: false,
+  });
+  assert.equal(acc.needsFallback(), false, "pass failure followed by successful pass retry must not trigger fallback error");
+  assert.equal(acc.errors.size, 0);
+});
+
+test("TurnReceiptAccumulator does not emit user-facing tool error when silent control tool pass fails after delivery", () => {
+  const acc = new TurnReceiptAccumulator();
+  acc.recordToolResult({
+    name: "say",
+    isError: false,
+    receipt: true,
+  });
+  acc.recordToolResult({
+    name: "pass",
+    isError: true,
+    errorDetail: "参数无效：expected string, got null",
+  });
+  assert.equal(acc.needsFallback(), false, "pass failure after explicit say delivery must not emit false tool failure");
+  assert.equal(acc.errors.size, 0);
+
+  // Even when pass fails before work_start and is not retried, delivery suppresses false pass error.
+  const acc2 = new TurnReceiptAccumulator();
+  acc2.recordToolResult({
+    name: "pass",
+    isError: true,
+    errorDetail: "参数无效：unknown field",
+  });
+  acc2.recordToolResult({
+    name: "work_start",
+    isError: false,
+    receipt: true,
+  });
+  assert.equal(acc2.needsFallback(), false);
+  assert.equal(acc2.errors.size, 0);
+});
+
+test("TurnReceiptAccumulator keeps genuine unconfirmed tool errors even after pass succeeds, and falls back without false tool error when undelivered", () => {
+  const acc = new TurnReceiptAccumulator();
+  acc.recordToolResult({
+    name: "read_file",
+    isError: true,
+    errorDetail: "ENOENT",
+  });
+  acc.recordToolResult({
+    name: "pass",
+    isError: false,
+  });
+  assert.equal(acc.needsFallback(), true);
+  assert.equal(acc.fallbackText(), "读取文件失败，未能确认结果。");
+
+  // Unknown non-control tool failure still reports fallback until retried and succeeded.
+  const accUnknown = new TurnReceiptAccumulator();
+  accUnknown.recordToolResult({
+    name: "say",
+    isError: false,
+    receipt: true,
+  });
+  accUnknown.recordToolResult({
+    name: "custom_tool",
+    isError: true,
+    errorDetail: "boom",
+  });
+  accUnknown.recordToolResult({
+    name: "pass",
+    isError: false,
+  });
+  assert.equal(accUnknown.needsFallback(), true);
+  assert.equal(accUnknown.fallbackText(), "工具调用失败，未能确认结果。");
+
+  accUnknown.recordToolResult({
+    name: "custom_tool",
+    isError: false,
+  });
+  assert.equal(accUnknown.needsFallback(), false);
+  assert.equal(accUnknown.errors.size, 0);
+
+  // Undelivered turn with only pass failure still falls back, with no-result message instead of false tool error.
+  const accUndelivered = new TurnReceiptAccumulator();
+  accUndelivered.recordToolResult({
+    name: "pass",
+    isError: true,
+    errorDetail: "参数无效：unknown field",
+  });
+  assert.equal(accUndelivered.needsFallback(), true);
+  assert.equal(accUndelivered.fallbackText(), "这次请求没有生成可向你确认的结果。");
+});

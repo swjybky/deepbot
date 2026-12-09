@@ -3348,3 +3348,67 @@ test("foreground AGY session injects DEEPBOT_AGY_ROLE=front, writes guard hook, 
     await ctx.cleanup();
   }
 });
+
+test("foreground AGY turn suppresses false tool error after pass failure/retry and preserves real unconfirmed tool failure fallback", async () => {
+  const ctx = await openAgyTestApp();
+  try {
+    // 1. say succeeds, pass fails once then retries with extra field + null optional -> no false fallback bubble
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "req-agy-pass-retry",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "MOCK_PASS_EXTRA_AND_RETRY",
+    });
+    await eventually(async () => {
+      const l = await ctx.app.ledger();
+      return !l.data.typing["dm:xiaocai"] && l.data.messages.some(m => m.author.kind === "bot" && m.text === "已收到并处理完成");
+    }, "say delivery after pass retry");
+    const afterPassRetry = await ctx.app.ledger();
+    const botMsgs1 = afterPassRetry.data.messages.filter(m => m.threadId === "dm:xiaocai" && m.author.kind === "bot");
+    assert.deepEqual(
+      botMsgs1.map(m => m.text),
+      ["已收到并处理完成"],
+      "pass failure + retry must never append '工具调用失败，未能确认结果。'",
+    );
+
+    // 2. say succeeds + memory_set fails + repeated finalText (alreadySaidSame) -> memory_set error still reported
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "req-agy-repeat-with-error",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "MOCK_SAY_REPEAT_WITH_TOOL_ERROR",
+    });
+    await eventually(async () => {
+      const l = await ctx.app.ledger();
+      return !l.data.typing["dm:xiaocai"] && l.data.messages.some(m => m.author.kind === "bot" && m.text.includes("保存记忆失败"));
+    }, "fallback for memory_set failure when finalText repeats say");
+    const afterRepeatErr = await ctx.app.ledger();
+    const botMsgs2 = afterRepeatErr.data.messages.filter(m => m.threadId === "dm:xiaocai" && m.author.kind === "bot");
+    assert.equal(
+      botMsgs2.filter(m => m.text === "好的，我来记下").length,
+      1,
+      "repeated finalText must stay deduplicated",
+    );
+    assert.ok(
+      botMsgs2.some(m => m.text.includes("保存记忆失败")),
+      "genuine memory_set failure must still be surfaced as fallback",
+    );
+
+    // 3. read_file fails + pass({}) ends turn -> genuine lookup failure still reported
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "req-agy-lookup-error",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "MOCK_UNCONFIRMED_LOOKUP_ERROR_THEN_PASS",
+    });
+    await eventually(async () => {
+      const l = await ctx.app.ledger();
+      return !l.data.typing["dm:xiaocai"] && l.data.messages.some(m => m.author.kind === "bot" && m.text === "读取文件失败，未能确认结果。");
+    }, "fallback for unconfirmed read_file failure");
+  } finally {
+    await ctx.cleanup();
+  }
+});

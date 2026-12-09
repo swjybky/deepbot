@@ -657,6 +657,52 @@ async function handleLine(line) {
         answer(msg.id, { stopReason: "end_turn" });
         return;
       }
+      if (currentTurn.includes("MOCK_PASS_EXTRA_AND_RETRY") && mcp) {
+        await postMcp(mcp, "tools/call", {
+          name: "say",
+          arguments: { text: "已收到并处理完成" },
+        });
+        // First pass call sends an invalid type so it fails even after schema alignment,
+        // then retries pass with extra field + optional null to exercise both fixes.
+        await postMcp(mcp, "tools/call", {
+          name: "pass",
+          arguments: { quietRequest: 123 },
+        });
+        await postMcp(mcp, "tools/call", {
+          name: "pass",
+          arguments: { reason: "done", quietRequest: null },
+        });
+        emitUsage();
+        answer(msg.id, { stopReason: "end_turn" });
+        return;
+      }
+      if (currentTurn.includes("MOCK_SAY_REPEAT_WITH_TOOL_ERROR") && mcp) {
+        await postMcp(mcp, "tools/call", {
+          name: "say",
+          arguments: { text: "好的，我来记下" },
+        });
+        await postMcp(mcp, "tools/call", {
+          name: "memory_set",
+          arguments: { text: "测试记忆", sourceMessageIds: ["non-existent-msg-id"] },
+        });
+        emitText("好的，我来记下");
+        emitUsage();
+        answer(msg.id, { stopReason: "end_turn" });
+        return;
+      }
+      if (currentTurn.includes("MOCK_UNCONFIRMED_LOOKUP_ERROR_THEN_PASS") && mcp) {
+        await postMcp(mcp, "tools/call", {
+          name: "read_file",
+          arguments: { path: "/nonexistent/path/for-fallback-test.txt" },
+        });
+        await postMcp(mcp, "tools/call", {
+          name: "pass",
+          arguments: {},
+        });
+        emitUsage();
+        answer(msg.id, { stopReason: "end_turn" });
+        return;
+      }
       if (currentTurn.includes("TRY_FRONT_WRITE")) {
         const allowed = await askPermission(sessionId, {
           toolCallId: "front-write-1",
