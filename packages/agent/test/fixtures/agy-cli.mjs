@@ -690,11 +690,22 @@ async function handleLine(line) {
         answer(msg.id, { stopReason: "end_turn" });
         return;
       }
-      if (currentTurn.includes("MOCK_UNCONFIRMED_LOOKUP_ERROR_THEN_PASS") && mcp) {
-        await postMcp(mcp, "tools/call", {
+      const startAfterLookup = currentTurn.includes("先检查核验记录，再安排后台整理报告");
+      if ((startAfterLookup || currentTurn.includes("MOCK_UNCONFIRMED_LOOKUP_ERROR_THEN_PASS")) && mcp) {
+        const lookup = await postMcp(mcp, "tools/call", {
           name: "read_file",
           arguments: { path: "/nonexistent/path/for-fallback-test.txt" },
         });
+        if (!lookup.isError) throw new Error("Expected the out-of-workspace read to fail");
+        if (startAfterLookup) {
+          await postMcp(mcp, "tools/call", {
+            name: "work_start",
+            arguments: {
+              title: "整理核验报告", goal: "HANG_WORKER", criteria: ["完成报告"], assignee: "self",
+              reply: "已安排后台整理报告，完成后告诉你。",
+            },
+          });
+        }
         await postMcp(mcp, "tools/call", {
           name: "pass",
           arguments: {},

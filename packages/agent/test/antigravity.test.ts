@@ -3412,3 +3412,28 @@ test("foreground AGY turn suppresses false tool error after pass failure/retry a
     await ctx.cleanup();
   }
 });
+
+test("foreground AGY chat keeps just the work receipt after a failed file lookup and pass", async () => {
+  const ctx = await openAgyTestApp();
+  try {
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "read-before-start",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "先检查核验记录，再安排后台整理报告。",
+    });
+    await eventually(
+      async () => ((await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount ?? 0) >= 1,
+      "foreground pass and receipt processing complete",
+    );
+    const { data } = await ctx.app.ledger();
+    const work = data.works.find(w => w.title === "整理核验报告");
+    assert.ok(work);
+    const replies = data.messages.filter(m => m.threadId === "dm:xiaocai" && m.author.kind === "bot");
+    assert.deepEqual(replies.map(m => m.text), ["已安排后台整理报告，完成后告诉你。"]);
+    assert.equal(replies[0]?.workId, work.id);
+  } finally {
+    await ctx.cleanup();
+  }
+});

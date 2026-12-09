@@ -181,3 +181,31 @@ test("TurnReceiptAccumulator keeps genuine unconfirmed tool errors even after pa
   assert.equal(accUndelivered.needsFallback(), true);
   assert.equal(accUndelivered.fallbackText(), "这次请求没有生成可向你确认的结果。");
 });
+
+test("a delivered work receipt followed by pass supersedes earlier lookup failures", () => {
+  for (const name of ["work_start", "work_send", "work_review"]) {
+    const acc = new TurnReceiptAccumulator();
+    acc.recordToolResult({ name: "read_file", isError: true });
+    acc.recordToolResult({ name: "history_search", isError: true });
+    acc.recordToolResult({ name: "read_tool_output", isError: true });
+    acc.recordToolResult({ name, isError: false, receipt: true });
+    acc.recordToolResult({ name: "pass", isError: false });
+    assert.equal(acc.needsFallback(), false, `${name}: ${acc.fallbackText()}`);
+  }
+});
+
+test("a work receipt preserves action errors and lookup failures that follow delivery", () => {
+  const acc = new TurnReceiptAccumulator();
+  acc.recordToolResult({ name: "read_file", isError: true });
+  acc.recordToolResult({ name: "memory_set", isError: true, errorDetail: "缺少来源" });
+  acc.recordToolResult({ name: "connector_call", isError: true });
+  acc.recordToolResult({ name: "work_send", isError: false, receipt: true });
+  acc.recordToolResult({ name: "list_files", isError: true });
+  acc.recordToolResult({ name: "pass", isError: false });
+  assert.equal(acc.needsFallback(), true);
+  assert.equal(acc.fallbackText(), [
+    "保存记忆失败：缺少来源",
+    "调用连接器失败，未能确认结果。",
+    "列出文件失败，未能确认结果。",
+  ].join("\n"));
+});
