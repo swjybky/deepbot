@@ -347,6 +347,8 @@ export function isAttachmentSend(type: unknown): type is AttachmentSendType {
 export function isChatSend<T extends { type: string }>(cmd: T): cmd is Extract<T, { type: "message.send" | AttachmentSendType }> {
   return cmd.type === "message.send" || isAttachmentSend(cmd.type);
 }
+export const MESSAGE_WORK_ROLES = ["delivery", "receipt"] as const;
+export type MessageWorkRole = typeof MESSAGE_WORK_ROLES[number];
 export type MessageAuthor = { kind: "person"; id: PersonId; name?: string } | { kind: "bot" | "system"; id: string };
 export type Message = {
   id: string;
@@ -360,8 +362,10 @@ export type Message = {
   /** Single-line summary of `replyTo` captured server-side so older quoted messages need not be loaded. */
   replyText?: string;
   workId?: string;
-  /** Title captured when the Bot sends a work delivery or a work-linked report. */
+  /** Title captured when the Bot sends a work delivery or a work-linked receipt/update. */
   workTitle?: string;
+  /** Semantic role of a work-linked Bot message: final delivery vs lifecycle receipt/update. */
+  workRole?: MessageWorkRole;
   attentionId?: string;
   /** Ledger provenance for an answer displayed as a separate text message. */
   attentionReplyTo?: string;

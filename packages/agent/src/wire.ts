@@ -4,7 +4,7 @@ import type {
   Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
 import {
-  APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS,
+  APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MESSAGE_WORK_ROLES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS,
 } from "./protocol.ts";
 import { validFileInspectResult } from "./preview.ts";
 import { arrayOf, boolean, hasKey, isRecord, nullable, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
@@ -213,7 +213,7 @@ const messageAuthor: Guard<Message["author"]> = (v): v is Message["author"] => p
 const message: Guard<Message> = shape({
   id: string, threadId: string, author: messageAuthor,
   kind: oneOf("text", "ask", "result", "notice", "work"), text: string, createdAt: number, requestId: string,
-}, { replyTo: string, replyText: string, workId: string, workTitle: string, attentionId: string, attentionReplyTo: string, reactions: strings, images: arrayOf(chatImage), hostedImages: recordOf(hostedMessageImage), files: arrayOf(chatFile), collaboration: botCollaborationMeta });
+}, { replyTo: string, replyText: string, workId: string, workTitle: string, workRole: oneOf(...MESSAGE_WORK_ROLES), attentionId: string, attentionReplyTo: string, reactions: strings, images: arrayOf(chatImage), hostedImages: recordOf(hostedMessageImage), files: arrayOf(chatFile), collaboration: botCollaborationMeta });
 const work: Guard<Work> = shape({
   id: string, ownerBotId: string, threadId: string, title: string, goal: string, criteria: strings, scope: string,
   state: oneOf("open", "ended"), phase: oneOf("queued", "running", "waiting", "review", "done", "failed", "cancelled"),

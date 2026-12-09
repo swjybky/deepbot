@@ -1,4 +1,4 @@
-import type { Attention, Message } from "../../../packages/agent/src/protocol.ts";
+import type { Attention, Message, MessageWorkRole } from "../../../packages/agent/src/protocol.ts";
 export {
   attentionSourceNote,
   disambiguatedOptions,
@@ -21,6 +21,7 @@ export type Line = {
   attentionId?: string;
   workId?: string;
   workTitle?: string;
+  workRole?: MessageWorkRole;
 };
 
 export type MobileTimelineItem = {

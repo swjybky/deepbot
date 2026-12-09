@@ -17,6 +17,7 @@ import {
   copyableText,
   createReplyDraft,
   formatMessagePreviewText,
+  projectMessage,
   quotePreview,
   resolveReplySummary,
 } from "../ui/messages.ts";
@@ -77,6 +78,20 @@ test("mobile message quote and copy helpers normalize previews, handle pure imag
     messageId: "m-user",
     text: "我的原始问题",
   });
+
+  // projectMessage preserves explicit workRole and infers legacy workRole from kind.
+  const deliveryLine = projectMessage({
+    id: "m-del", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" },
+    kind: "result", text: "交付正文", createdAt: 130, requestId: "delivery:1",
+    workId: "w-1", workTitle: "整理清单",
+  });
+  const receiptLine = projectMessage({
+    id: "m-rec", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" },
+    kind: "text", text: "已排队", createdAt: 131, requestId: "work-send-ack:1",
+    workId: "w-1", workTitle: "整理清单", workRole: "receipt",
+  });
+  assert.equal(deliveryLine.workRole, "delivery");
+  assert.equal(receiptLine.workRole, "receipt");
 
   // Prefers server-captured replyText, falls back to loaded target message, returns undefined when missing.
   assert.equal(

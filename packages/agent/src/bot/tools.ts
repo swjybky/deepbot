@@ -21,6 +21,7 @@ import {
   fingerprint,
   isCurrentAssignment,
   touchWork,
+  workMessageMeta,
   type FrontStateSectionKey,
   type FrontStateSlice,
   type Ledger,
@@ -98,8 +99,7 @@ function recordWorkReceipt(
     author: { kind: "bot", id: work.ownerBotId },
     kind: "text",
     text,
-    workId: work.id,
-    workTitle: work.title,
+    ...workMessageMeta(work, "receipt"),
     requestId,
     ...(hostedImages ? { hostedImages } : {}),
   });
@@ -403,8 +403,17 @@ export function buildFrontToolSet(app: DeepBotApp) {
   const shared = ((defineTool: typeof defineSharedTool) => [
       defineTool({
         name: "say",
-        description: "立即发出一条消息；汇报某件事项时必须传对应 workId，系统会显示事项标题。普通回执不传。验收交付用 work_review，已发的消息无需在最终回答中重复",
-        parameters: obj({ text: str(), workId: opt(str()) }),
+        description:
+          "立即发出一条聊天消息。仅当本条消息专门针对某一件具体事项汇报进展、告知异常/受阻或提醒用户处理时，传对应 workId（系统会自动附带轻量的事项动态标签）。普通聊天、闲聊或同时总结多件事项时不要传 workId；发起/追加/改派/取消的过程回执由对应 work_* 工具自动发出，无需再用 say 重复；最终成果交付必须用 work_review(accepted: true)，不能用 say 冒充交付。已发的消息无需在最终回答中重复",
+        parameters: obj({
+          text: str(),
+          workId: opt(
+            str({
+              description:
+                "可选：仅当本条消息专门汇报某一件事项的过程进展、异常/受阻或操作提醒时填写该事项 ID；普通回复、跨事项汇总或与特定事项无关的内容留空",
+            }),
+          ),
+        }),
         replay: "safe",
         execute: async (args, api) => {
           const b = await bot(app, api);
@@ -421,7 +430,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
             threadId: b.threadId,
             text: args.text,
             requestId: `say:${api.taskId}`,
-            ...(work ? { workId: work.id, workTitle: work.title } : {}),
+            ...(work ? workMessageMeta(work, "receipt") : {}),
             ...(hostedImages ? { hostedImages } : {}),
           });
           return receiptOutput("消息已送达", true);
@@ -464,7 +473,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
       defineTool({
         name: "work_start",
         description:
-          "开事项交给后台；前台立即返回，长任务、代码与文件工作使用这个工具。负责人保持不变。reply 是发给用户的回执，用自己的话说明发起了什么事、完成后会告知。assignee：self（你的后台分身）或派活连接器的 id，见系统提示里的派活对象（本机 Herdr 为 herdr，远端 Herdr 机器为 herdr:<machine>，可按 id、machine、machineHost 匹配目标机器）。folder：本机派活时填关联文件夹路径，和项目无关不填在你的 workspace 里做；远端 Herdr（herdr:<machine>）派活时填该远端机器上的绝对路径或留空使用其默认目录，不要填本机路径。新开派单正文只发你的名字和安排的任务信息，不会自动附带用户原话；跨轮讨论后的事项，请把已确认结论整理写入 context，sourceMessageIds 仅用于路由与来源登记",
+          "开事项交给后台；前台立即返回，长任务、代码与文件工作使用这个工具。负责人保持不变。reply 是发给用户的过程回执（系统会自动附带轻量的事项动态标签，无需再用 say 重复），用自己的话说明发起了什么事、完成后会告知。assignee：self（你的后台分身）或派活连接器的 id，见系统提示里的派活对象（本机 Herdr 为 herdr，远端 Herdr 机器为 herdr:<machine>，可按 id、machine、machineHost 匹配目标机器）。folder：本机派活时填关联文件夹路径，和项目无关不填在你的 workspace 里做；远端 Herdr（herdr:<machine>）派活时填该远端机器上的绝对路径或留空使用其默认目录，不要填本机路径。新开派单正文只发你的名字和安排的任务信息，不会自动附带用户原话；跨轮讨论后的事项，请把已确认结论整理写入 context，sourceMessageIds 仅用于路由与来源登记",
         parameters: obj({
           reply: str(),
           title: str(),

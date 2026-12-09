@@ -1,5 +1,5 @@
 import type { AvatarShapeId } from "../theme/avatar";
-import type { Bot as ProtocolBot, BotOwnershipStatus, BotPreview, ChatFile, ChatImage } from "../../../../packages/agent/src/protocol";
+import type { Bot as ProtocolBot, BotOwnershipStatus, BotPreview, ChatFile, ChatImage, MessageWorkRole } from "../../../../packages/agent/src/protocol";
 
 export interface Bot {
   id: string;
@@ -50,6 +50,7 @@ export type ChatMessage = {
   workId?: string;
   resultWorkId?: string;
   workTitle?: string;
+  workRole?: MessageWorkRole;
   attentionId?: string;
   replyTo?: string;
   replyText?: string;

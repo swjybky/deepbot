@@ -9,6 +9,7 @@ import {
   type EventPayload,
   type HostedMessageImage,
   type Message,
+  type MessageWorkRole,
   type Report,
   type ThreadHistorySummary,
   type ThreadRunState,
@@ -507,6 +508,7 @@ export async function sayMessage(
     requestId: string;
     workId?: string;
     workTitle?: string;
+    workRole?: MessageWorkRole;
     hostedImages?: Record<string, HostedMessageImage>;
   },
 ) {
@@ -523,7 +525,13 @@ export async function sayMessage(
         kind: "text",
         text: input.text,
         requestId: input.requestId,
-        ...(input.workId ? { workId: input.workId, ...(input.workTitle ? { workTitle: input.workTitle } : {}) } : {}),
+        ...(input.workId
+          ? {
+              workId: input.workId,
+              ...(input.workTitle ? { workTitle: input.workTitle } : {}),
+              workRole: input.workRole ?? "receipt",
+            }
+          : {}),
         ...(input.hostedImages ? { hostedImages: input.hostedImages } : {}),
       });
       clearThreadActivity(l, input.threadId);

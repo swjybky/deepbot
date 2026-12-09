@@ -13,6 +13,7 @@ export function projectMessage(m: Message, guestAccountId?: string): Line {
     ...(m.attentionId ? { attentionId: m.attentionId } : {}),
     ...(m.workId ? { workId: m.workId } : {}),
     ...(m.workTitle ? { workTitle: m.workTitle } : {}),
+    ...(m.workTitle ? { workRole: m.workRole ?? (m.kind === "result" ? "delivery" : "receipt") } : {}),
   };
 }
 

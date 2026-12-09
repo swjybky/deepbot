@@ -122,6 +122,7 @@ export function projectShareHistory(principal: GuestPrincipal, messages: readonl
     // The ask message itself contains the question in the ledger. Mask its body as well as the card.
     if (m.attentionId && !allowed.has(m.attentionId)) return { ...base, text: "" };
     return { ...base, text: m.text, ...(m.images ? { images: m.images } : {}), ...(m.files ? { files: m.files } : {}), ...(m.workTitle ? { workTitle: m.workTitle } : {}),
+      ...(m.workRole ? { workRole: m.workRole } : {}),
       // The owner's delivery ID also identifies the completion in the guest's own read state.
       ...(m.kind === "result" && m.author.kind === "bot" && m.author.id === principal.botId && m.workId ? { workId: m.workId } : {}),
       ...(m.reactions ? { reactions: m.reactions } : {}), ...(m.replyTo ? { replyTo: m.replyTo } : {}) };

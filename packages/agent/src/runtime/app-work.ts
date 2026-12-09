@@ -35,6 +35,7 @@ import {
   queueInput,
   reportInputText,
   touchWork,
+  workMessageMeta,
   type Ledger,
 } from "../work/ledger.ts";
 import { advanceReport, type ReportFeed } from "../work/board-store.ts";
@@ -578,7 +579,7 @@ export async function createWork(
       author: { kind: "bot", id: bot.id },
       kind: "text",
       text: input.reply?.trim() || `已发起事项「${w.title}」，完成后告诉你`,
-      workId: w.id,
+      ...workMessageMeta(w, "receipt"),
       requestId: `work-ack:${w.id}`,
       ...(ackHostedImages ? { hostedImages: ackHostedImages } : {}),
     });
@@ -864,7 +865,7 @@ export async function reassignWork(
         author: { kind: "bot", id: w.ownerBotId },
         kind: "notice",
         text: `${assigneeName(l, a.assignee)} 不能远程停止，请到它那边停止原来的工作。新的派工会等它结束后再启动`,
-        workId: w.id,
+        ...workMessageMeta(w, "receipt"),
         requestId: `reassign-warning:${a.id}`,
       });
     const effect = await queueAssignmentCancellation(app, tx, l, a, `reassign-cancel:${a.id}`, "事项改派");
@@ -1409,8 +1410,7 @@ export async function reviewWork(
         author: { kind: "bot", id: w.ownerBotId },
         kind: "result",
         text: text.trim(),
-        workId: w.id,
-        workTitle: w.title,
+        ...workMessageMeta(w, "delivery"),
         requestId: `delivery:${key}`,
         ...(deliveryHostedImages ? { hostedImages: deliveryHostedImages } : {}),
       });
@@ -1428,7 +1428,7 @@ export async function reviewWork(
           author: { kind: "bot", id: w.ownerBotId },
           kind: "notice",
           text: `${w.title} 在两次返工后仍未通过验收：${text}`,
-          workId: w.id,
+          ...workMessageMeta(w, "receipt"),
           requestId: `review-failed:${key}`,
           ...(deliveryHostedImages ? { hostedImages: deliveryHostedImages } : {}),
         });

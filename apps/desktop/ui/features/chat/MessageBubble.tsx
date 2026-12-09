@@ -1,4 +1,4 @@
-import { Clipboard, computed, signal, Text, View, type ViewRef } from "nsh";
+import { Clipboard, computed, signal, Text, token, View, type ViewRef } from "nsh";
 import { Menu } from "nsh/desktop";
 import { Button, Icon, IconButton, MarkdownText, UserAvatar } from "../../components";
 import { accentColor, currentBot, currentBotOwner } from "../../state/bots";
@@ -47,7 +47,9 @@ export function MessageBubble(props: {
   const hasFiles = computed(() => files().length > 0);
   const showText = computed(() => !!text() || (!images().length && !hasFiles()));
   const workTitle = () => !mine() && props.message.workTitle ? singleLine(props.message.workTitle) : undefined;
-  const hasWorkTitle = computed(() => !!workTitle());
+  const workRole = computed(() => (workTitle() ? (props.message.workRole ?? "receipt") : undefined));
+  const isWorkDelivery = computed(() => workRole() === "delivery");
+  const isWorkReceipt = computed(() => workRole() === "receipt");
   const workTone = computed(() => botAccentTone(accentColor()));
   const replyText = () => props.message.replyText ? singleLine(props.message.replyText) : undefined;
   const hasReplyText = computed(() => !!replyText());
@@ -85,24 +87,33 @@ export function MessageBubble(props: {
     </View></If>
     <View class={`${mine() ? "max-w-full flex-row-reverse" : "max-w-[85%] flex-row"} items-center gap-2`} onMouseEnter={() => hovered.set(true)} onMouseLeave={() => hovered.set(false)}>
       <View
-        class={`min-w-0 max-w-[640px] shrink rounded-[18px] ${mine() ? "px-[15px] py-2.5" : hasWorkTitle() ? "overflow-hidden border bg-muted" : participant() ? "border border-edge bg-card px-[15px] py-2.5" : "bg-muted px-[15px] py-2.5"}`}
-        style={mine() ? { backgroundColor: botFill(accentColor()) } : hasWorkTitle() ? { borderColor: workTone().border } : undefined}
+        class={`min-w-0 max-w-[640px] shrink rounded-[18px] ${mine() ? "px-[15px] py-2.5" : isWorkDelivery() ? "overflow-hidden border bg-muted" : participant() ? "border border-edge bg-card px-[15px] py-2.5" : "bg-muted px-[15px] py-2.5"}`}
+        style={mine() ? { backgroundColor: botFill(accentColor()) } : isWorkDelivery() ? { borderColor: workTone().border } : undefined}
         testID={`message-content-${props.message.id}`}
         ref={(node) => props.contentRef?.(node)}
         onLayout={props.onGeometryChange}
       >
-        <If when={hasWorkTitle()}>
+        <If when={isWorkDelivery()}>
           <View
             class="min-w-0 flex-row items-center gap-2 border-b px-3.5 py-2"
             style={{ backgroundColor: workTone().surface, borderBottomColor: workTone().divider }}
             testID={`message-work-header-${props.message.id}`}
           >
             <View class="h-4 w-[3.5px] shrink-0 rounded-full" style={{ backgroundColor: workTone().bar }} />
-            <View class="shrink-0"><Icon name="activity" size={14} strokeWidth={2.2} color={workTone().ink} /></View>
-            <Text class="min-w-0 max-w-[520px] shrink line-clamp-1 text-body font-bold" style={{ color: workTone().ink }} testID={`message-work-title-${props.message.id}`}>{`事项 · ${workTitle()}`}</Text>
+            <View class="shrink-0"><Icon name="check" size={14} strokeWidth={2.4} color={workTone().ink} /></View>
+            <Text class="min-w-0 max-w-[520px] shrink line-clamp-1 text-body font-bold" style={{ color: workTone().ink }} testID={`message-work-title-${props.message.id}`}>{`事项交付 · ${workTitle()}`}</Text>
           </View>
         </If>
-        <View class={hasWorkTitle() ? "min-w-0 gap-2 px-[15px] py-2.5" : "min-w-0 gap-2"}>
+        <View class={isWorkDelivery() ? "min-w-0 gap-2 px-[15px] py-2.5" : "min-w-0 gap-2"}>
+          <If when={isWorkReceipt()}>
+            <View
+              class="min-w-0 max-w-full flex-row items-center gap-1.5 self-start rounded-full border border-edge bg-card px-2.5 py-0.5"
+              testID={`message-work-tag-${props.message.id}`}
+            >
+              <View class="shrink-0"><Icon name="activity" size={11} strokeWidth={2} color={token("muted-foreground")} /></View>
+              <Text class="min-w-0 max-w-[480px] shrink line-clamp-1 text-caption font-medium text-muted-foreground" testID={`message-work-title-${props.message.id}`}>{`事项动态 · ${workTitle()}`}</Text>
+            </View>
+          </If>
           <If when={images().length}><View class="w-[360px] max-w-full min-w-0 gap-2">
             <Each of={images()} key="index">
               {(image, index) => <MessageImage messageId={props.message.id} image={image()}

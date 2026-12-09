@@ -1,5 +1,5 @@
 import { computed, signal } from "nsh";
-import type { ChatFile, ChatImage } from "../../../../packages/agent/src/protocol";
+import type { ChatFile, ChatImage, MessageWorkRole } from "../../../../packages/agent/src/protocol";
 import { guestViewerOwnsAttention, isViewerMessage } from "../../../../packages/agent/src/wire-values";
 import { avatarShapes, botColors, type AvatarShapeId } from "../theme/avatar";
 import type { Bot, ChatMessage } from "./types";
@@ -83,6 +83,7 @@ function sameRawMessage(a: Message, b: Message): boolean {
     a.replyText === b.replyText &&
     a.workId === b.workId &&
     a.workTitle === b.workTitle &&
+    a.workRole === b.workRole &&
     a.attentionId === b.attentionId &&
     sameStrings(a.reactions, b.reactions) &&
     sameImages(a.images, b.images) &&
@@ -101,6 +102,7 @@ function sameChatMessage(a: ChatMessage, b: ChatMessage): boolean {
     a.workId === b.workId &&
     a.resultWorkId === b.resultWorkId &&
     a.workTitle === b.workTitle &&
+    a.workRole === b.workRole &&
     a.attentionId === b.attentionId &&
     a.replyTo === b.replyTo &&
     a.replyText === b.replyText &&
@@ -122,6 +124,7 @@ function messageReplyText(message: Message, threadById: ReadonlyMap<string, Mess
 function buildChatMessage(
   m: Message,
   workTitle: string | undefined,
+  workRole: MessageWorkRole | undefined,
   replyText: string | undefined,
   guestAccountId?: string,
   threadBotId?: string,
@@ -149,6 +152,7 @@ function buildChatMessage(
     ...(m.workId !== undefined && guestAccountId === undefined ? { workId: m.workId } : {}),
     ...(m.workId !== undefined && m.kind === "result" ? { resultWorkId: m.workId } : {}),
     ...(workTitle?.trim() ? { workTitle } : {}),
+    ...(workTitle?.trim() && workRole ? { workRole } : {}),
     ...(m.attentionId === undefined ? {} : { attentionId: m.attentionId }),
     ...(m.replyTo === undefined ? {} : { replyTo: m.replyTo }),
     ...(replyText ? { replyText } : {}),
@@ -542,14 +546,13 @@ export const currentMessages = computed<ChatMessage[]>(() => {
   const nextList: ChatMessage[] = [];
   const nextById = new Map<string, ChatMessage>();
   for (const m of raw) {
-    const workTitle = m.author.kind === "bot"
-      ? (m.workTitle?.trim() || (
-        m.workId && (m.kind === "result" || (m.kind === "text" && m.requestId.startsWith("say:")))
-          ? titles.get(`${m.author.id}:${m.workId}`)
-          : undefined
-      ))
+    const workTitle = m.author.kind === "bot" && m.kind !== "ask" && m.kind !== "work"
+      ? (m.workTitle?.trim() || (m.workId ? titles.get(`${m.author.id}:${m.workId}`) : undefined))
       : undefined;
-    const candidate = buildChatMessage(m, workTitle, messageReplyText(m, byId), guestAccountId, threadBotId);
+    const workRole: MessageWorkRole | undefined = workTitle
+      ? (m.workRole ?? (m.kind === "result" ? "delivery" : "receipt"))
+      : undefined;
+    const candidate = buildChatMessage(m, workTitle, workRole, messageReplyText(m, byId), guestAccountId, threadBotId);
     const prev = prevChatById.get(m.id);
     const stable = prev && sameChatMessage(prev, candidate) ? prev : candidate;
     nextList.push(stable);

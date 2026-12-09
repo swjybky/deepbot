@@ -211,6 +211,8 @@ export function MobileMessageBubble(props: {
   const isPerson = computed(() => isMine() || !!props.msg.authorName);
   const hasReply = computed(() => !!props.replySummary);
   const hasWorkTitle = computed(() => !props.msg.mine && !!props.msg.workTitle);
+  const isWorkDelivery = computed(() => hasWorkTitle() && (props.msg.workRole ?? (props.msg.kind === "result" ? "delivery" : "receipt")) === "delivery");
+  const workLabel = computed(() => (hasWorkTitle() ? `${isWorkDelivery() ? "事项交付" : "事项动态"} · ${props.msg.workTitle ?? ""}` : ""));
   const hasText = computed(() => !!props.msg.text);
   const images = () => props.msg.images ?? [];
   const files = () => props.msg.files ?? [];
@@ -257,7 +259,7 @@ export function MobileMessageBubble(props: {
       onLongPress={e => props.onLongPress(props.msg, bubbleRef, e.pagePosition.y)}
       class={bubbleClass()}
       style={bubbleStyle()}>
-      <If when={hasWorkTitle()}><Text class={`${hasImages() ? "mb-0.5 px-2 pt-0.5" : "mb-0.5"} text-caption font-semibold text-muted-foreground`}>{`事项 · ${props.msg.workTitle ?? ""}`}</Text></If>
+      <If when={hasWorkTitle()}><Text class={`${hasImages() ? "mb-0.5 px-2 pt-0.5" : "mb-0.5"} text-caption ${isWorkDelivery() ? "font-bold text-foreground" : "font-medium text-muted-foreground"}`}>{workLabel()}</Text></If>
       <If when={hasImages()}><View class="gap-1.5">
         <Each of={images()} key={i => i.id}>{i => <Attachment
           hostId={props.bot.hostId}
@@ -335,6 +337,11 @@ export function FloatingMessagePreview(props: {
   const isMine = computed(() => props.msg.mine);
   const isPerson = computed(() => isMine() || !!props.msg.authorName);
   const hasWorkTitle = computed(() => !props.msg.mine && !!props.msg.workTitle);
+  const workLabel = computed(() => {
+    if (!hasWorkTitle()) return "";
+    const delivery = (props.msg.workRole ?? (props.msg.kind === "result" ? "delivery" : "receipt")) === "delivery";
+    return `${delivery ? "事项交付" : "事项动态"} · ${props.msg.workTitle ?? ""}`;
+  });
   const imageCount = computed(() => props.msg.images?.length ?? 0);
   const hasText = computed(() => !!props.msg.text);
   const isTruncated = computed(() => props.truncated);
@@ -352,7 +359,7 @@ export function FloatingMessagePreview(props: {
     }}
   >
     <If when={!!props.msg.authorName}><Text class="text-caption font-semibold text-muted-foreground">{props.msg.authorName}</Text></If>
-    <If when={hasWorkTitle()}><Text class="mb-0.5 line-clamp-1 text-caption font-semibold text-muted-foreground">{`事项 · ${props.msg.workTitle ?? ""}`}</Text></If>
+    <If when={hasWorkTitle()}><Text class="mb-0.5 line-clamp-1 text-caption font-semibold text-muted-foreground">{workLabel()}</Text></If>
     <If when={imageCount() > 0}><View class="flex-row items-center gap-1.5">
       <Icon name="image" size={16} color={isMine() ? token("primary-foreground") : token("muted-foreground")} />
       <Text class={`text-meta font-medium ${isMine() ? "text-white" : "text-muted-foreground"}`}>{imageCount() > 1 ? `${imageCount()} 张图片` : "图片"}</Text>

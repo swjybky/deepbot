@@ -35,6 +35,7 @@ import {
   replyPreviewText,
   touchWork,
   uid,
+  workMessageMeta,
   type Ledger,
 } from "../work/ledger.ts";
 import {
@@ -1553,8 +1554,7 @@ export function settleWorkTriggeredRoutines(app: DeepBotApp, l: Ledger, work: Wo
       author: { kind: "bot", id: work.ownerBotId },
       kind: "notice",
       text: formatWorkAbortedNotice(work, matched),
-      workId: work.id,
-      workTitle: work.title,
+      ...workMessageMeta(work, "receipt"),
       requestId,
     });
   }

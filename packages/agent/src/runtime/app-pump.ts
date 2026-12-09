@@ -18,6 +18,7 @@ import {
   isCurrentAssignment,
   queueInput,
   touchWork,
+  workMessageMeta,
   type Ledger,
 } from "../work/ledger.ts";
 import { buildFrontStateSlices } from "../bot/tools.ts";
@@ -836,7 +837,7 @@ export async function processEffect(app: DeepBotApp, effectId: string): Promise<
             kind: "text",
             text: `该提问已先处理（${attention.value ?? "已处理"}），未重复提交。`,
             requestId: receiptId,
-            ...(work ? { workId: work.id, workTitle: work.title } : attention.workId ? { workId: attention.workId } : {}),
+            ...workMessageMeta(work, "receipt", attention.workId),
           });
           l.requests[receiptId] = "done";
         }
@@ -865,7 +866,7 @@ export async function processEffect(app: DeepBotApp, effectId: string): Promise<
               kind: "text",
               text: `该提问已先处理（${attention.value ?? "已处理"}），未重复提交。`,
               requestId: receiptId,
-              ...(work ? { workId: work.id, workTitle: work.title } : attention.workId ? { workId: attention.workId } : {}),
+              ...workMessageMeta(work, "receipt", attention.workId),
             });
             l.requests[receiptId] = "done";
           }
@@ -915,7 +916,7 @@ export async function processEffect(app: DeepBotApp, effectId: string): Promise<
               text,
               requestId: receiptId,
               attentionReplyTo: current.id,
-              ...(work ? { workId: work.id, workTitle: work.title } : current.workId ? { workId: current.workId } : {}),
+              ...workMessageMeta(work, "receipt", current.workId),
             });
             l.requests[receiptId] = "done";
           }
@@ -935,7 +936,7 @@ export async function processEffect(app: DeepBotApp, effectId: string): Promise<
             text: `未能代为提交提问答复：${result.error}。请在原聊天提问卡上选择。`,
             requestId: `bot-answer-error:${effect.id}:${Date.now()}`,
             attentionReplyTo: attention.id,
-            ...(work ? { workId: work.id, workTitle: work.title } : attention.workId ? { workId: attention.workId } : {}),
+            ...workMessageMeta(work, "receipt", attention.workId),
           });
         }
         changed(l);

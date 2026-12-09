@@ -74,27 +74,45 @@ test("ignores a malformed Agent event and continues receiving valid messages", a
  expect(app.shows("text:后续消息仍会显示")).toBe(true);
 });
 
-test("shows a title for work deliveries without labeling ordinary chat", async () => {
+test("distinguishes final work deliveries from work lifecycle receipts without labeling ordinary chat", async () => {
  const app = await open("../FixtureApp.tsx", desktop);
  await app.waitFor("id:message-m1");
  const base = { threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" }, text: "已完成", createdAt: 2 };
  await app.host.send("agent", { type: "thread.delta", threadId: base.threadId, typing: false, messages: [
-  { ...base, id: "delivery-new", requestId: "delivery:new", kind: "result", workId: "work-image", workTitle: "修复图片粘贴与发送" },
+  { ...base, id: "delivery-new", requestId: "delivery:new", kind: "result", workId: "work-image", workTitle: "修复图片粘贴与发送", workRole: "delivery" },
   { ...base, id: "delivery-legacy", requestId: "delivery:legacy", kind: "result", workId: "w1" },
   { ...base, id: "report-legacy", requestId: "say:legacy", kind: "text", workId: "w1" },
-  { ...base, id: "work-send-receipt", requestId: "work-send-ack:1", kind: "text", text: "补充已在 DeepBot 排队，等待 T3 Code 接收", workId: "work-image", workTitle: "修复图片粘贴与发送" },
+  { ...base, id: "work-send-receipt", requestId: "work-send-ack:1", kind: "text", text: "补充已在 DeepBot 排队，等待 T3 Code 接收", workId: "work-image", workTitle: "修复图片粘贴与发送", workRole: "receipt" },
+  { ...base, id: "work-start-receipt", requestId: "work-ack:work-image", kind: "text", text: "已发起事项，完成后告诉你", workId: "work-image", workTitle: "修复图片粘贴与发送", workRole: "receipt" },
+  { ...base, id: "review-failed-notice", requestId: "review-failed:1", kind: "notice", text: "修复图片粘贴与发送 在两次返工后仍未通过验收：缺少测试", workId: "work-image", workTitle: "修复图片粘贴与发送", workRole: "receipt" },
+  { ...base, id: "work-ack-legacy", requestId: "work-ack:w1", kind: "text", text: "旧版发起回执", workId: "w1" },
   { ...base, id: "delivery-missing", requestId: "delivery:missing", kind: "result", workId: "work-missing" },
   { ...base, id: "ordinary", requestId: "ordinary", kind: "text" },
-  { ...base, id: "work-ack", requestId: "work-ack:w1", kind: "text", workId: "w1" },
  ] });
  await app.waitFor("id:message-work-title-delivery-new");
+ // Final deliveries (new & legacy without workRole) render the prominent delivery card header.
  expect(app.shows("id:message-work-header-delivery-new")).toBe(true);
- expect(app.shows("id:message-content-delivery-new >> text:事项 · 修复图片粘贴与发送")).toBe(true);
- expect(app.shows("id:message-content-delivery-legacy >> text:事项 · 整理资料")).toBe(true);
- expect(app.shows("id:message-work-title-report-legacy")).toBe(true);
- expect(app.shows("id:message-content-work-send-receipt >> text:事项 · 修复图片粘贴与发送")).toBe(true);
- for (const id of ["m1", "delivery-missing", "ordinary", "work-ack"]) {
+ expect(app.shows("id:message-work-tag-delivery-new")).toBe(false);
+ expect(app.shows("id:message-content-delivery-new >> text:事项交付 · 修复图片粘贴与发送")).toBe(true);
+ expect(app.shows("id:message-work-header-delivery-legacy")).toBe(true);
+ expect(app.shows("id:message-work-tag-delivery-legacy")).toBe(false);
+ expect(app.shows("id:message-content-delivery-legacy >> text:事项交付 · 整理资料")).toBe(true);
+ // Lifecycle receipts & reports (new & legacy) render the lightweight receipt tag, never the delivery header.
+ for (const [id, title] of [
+  ["report-legacy", "整理资料"],
+  ["work-send-receipt", "修复图片粘贴与发送"],
+  ["work-start-receipt", "修复图片粘贴与发送"],
+  ["review-failed-notice", "修复图片粘贴与发送"],
+  ["work-ack-legacy", "整理资料"],
+ ] as const) {
+  expect(app.shows(`id:message-work-tag-${id}`)).toBe(true);
   expect(app.shows(`id:message-work-header-${id}`)).toBe(false);
+  expect(app.shows(`id:message-content-${id} >> text:事项动态 · ${title}`)).toBe(true);
+ }
+ // User messages, ordinary chat and unresolved missing work references show neither.
+ for (const id of ["m1", "delivery-missing", "ordinary"]) {
+  expect(app.shows(`id:message-work-header-${id}`)).toBe(false);
+  expect(app.shows(`id:message-work-tag-${id}`)).toBe(false);
   expect(app.shows(`id:message-work-title-${id}`)).toBe(false);
  }
  expect(app.texts()).not.toContain("work-image");

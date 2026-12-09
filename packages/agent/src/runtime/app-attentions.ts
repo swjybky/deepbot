@@ -15,6 +15,7 @@ import {
   clearThreadActivity,
   queueInput,
   touchWork,
+  workMessageMeta,
   type Ledger,
 } from "../work/ledger.ts";
 import { validateT3Answers } from "../connectors/t3-questions.ts";
@@ -477,7 +478,7 @@ export async function answerAttentionAsBot(
         text: formatBotAnswerReceipt(confirmedAt, chosenValue, args.reply),
         requestId: receiptId,
         attentionReplyTo: a.id,
-        ...(work ? { workId: work.id, workTitle: work.title } : a.workId ? { workId: a.workId } : {}),
+        ...workMessageMeta(work, "receipt", a.workId),
         ...(replyHostedImages ? { hostedImages: replyHostedImages } : {}),
       });
       l.requests[receiptId] = "done";
@@ -715,8 +716,7 @@ export async function respondHerdrPermissionAsBot(
         author: { kind: "bot", id: bot.id },
         kind: "text",
         text: summary,
-        workId: work.id,
-        workTitle: work.title,
+        ...workMessageMeta(work, "receipt"),
         requestId: `herdr-perm-escalate:${taskId}`,
       });
       clearThreadActivity(l, work.threadId);
@@ -880,7 +880,7 @@ export function openAttention(
     requestId: `ask:${a.id}`,
     attentionId: a.id,
     ...(hostedImages ? { hostedImages } : {}),
-    ...(a.workId ? { workId: a.workId } : {}),
+    ...(work ? { workId: work.id, workTitle: work.title } : a.workId ? { workId: a.workId } : {}),
   });
   return a;
 }

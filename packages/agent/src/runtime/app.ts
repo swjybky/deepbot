@@ -49,6 +49,7 @@ import type {
   HostedMessageImage,
   Memory,
   Message,
+  MessageWorkRole,
   RemoteAnswers,
   Report,
   RouteRule,
@@ -798,6 +799,7 @@ export class DeepBotApp {
     requestId: string;
     workId?: string;
     workTitle?: string;
+    workRole?: MessageWorkRole;
     hostedImages?: Record<string, HostedMessageImage>;
   }) {
     return sayMessage(this, input);

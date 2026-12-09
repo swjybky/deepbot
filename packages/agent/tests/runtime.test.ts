@@ -696,9 +696,9 @@ test("say can emit two messages and pass produces no synthetic reply",async()=>{
   await send(f.app,"multi","two replies");await eventually(async()=> (await f.app.ledger()).data.messages.filter(m=>m.requestId.startsWith("say:")).length===2,"two say messages");
   await send(f.app,"silent","silent");await eventually(()=>f.mock.requests.length>=3,"silent pass");await sleep(80);
   const messages=(await f.app.ledger()).data.messages.filter(m=>m.requestId.startsWith("say:"));
-  assert.deepEqual(messages.map(({text,workId,workTitle})=>({text,workId,workTitle})),[
-   {text:"第一条",workId,workTitle:"事项汇报验证"},
-   {text:"第二条",workId:undefined,workTitle:undefined},
+  assert.deepEqual(messages.map(({text,workId,workTitle,workRole})=>({text,workId,workTitle,workRole})),[
+   {text:"第一条",workId,workTitle:"事项汇报验证",workRole:"receipt"},
+   {text:"第二条",workId:undefined,workTitle:undefined,workRole:undefined},
   ]);
  }finally{await f.cleanup();}
 });
@@ -3098,6 +3098,7 @@ test("user-triggered work_send reopen and append emit exactly one titled receipt
   const reopenReceipt = afterReopen.at(-1)!;
   assert.equal(reopenReceipt.workId, workId);
   assert.equal(reopenReceipt.workTitle, "按 Web 重构 App AI 对话体验");
+  assert.equal(reopenReceipt.workRole, "receipt");
   assert.ok(reopenReceipt.requestId.startsWith("work-send-ack:"));
   assert.match(reopenReceipt.text, /重新打开/);
   assert.doesNotMatch(reopenReceipt.text, /我会把标题/);
@@ -3118,6 +3119,7 @@ test("user-triggered work_send reopen and append emit exactly one titled receipt
   const appendReceipt = afterAppend.at(-1)!;
   assert.equal(appendReceipt.workId, workId);
   assert.equal(appendReceipt.workTitle, "按 Web 重构 App AI 对话体验");
+  assert.equal(appendReceipt.workRole, "receipt");
   assert.ok(appendReceipt.requestId.startsWith("work-send-ack:"));
   assert.match(appendReceipt.text, /排队/);
   assert.doesNotMatch(appendReceipt.text, /「新对话」按钮也一起/);
@@ -3426,14 +3428,15 @@ test("background report work_send/work_reassign stay silent, work_start/work_rev
   await eventually(async () => second.starts === 1 && !(await f.app.ledger()).data.typing["dm:xiaocai"], "background work_reassign settled");
   assert.equal((await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length, botCountBeforeReassignReport);
 
-  // 3. Normal work_start + work_review produce 1 work-ack (no workTitle) and 1 delivery (with workTitle).
+  // 3. Normal work_start + work_review produce 1 work-ack (receipt with workTitle) and 1 delivery (delivery with workTitle).
   const beforeStart = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length;
   await send(f.app, "u-normal-start", "帮我正常新开事项");
   await eventually(async () => (await f.app.ledger()).data.works.some((w) => w.title === "正常新开事项") && !(await f.app.ledger()).data.typing["dm:xiaocai"], "work_start settled");
   const startMsgs = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").slice(beforeStart);
   assert.equal(startMsgs.length, 1);
   assert.equal(startMsgs[0]!.text, "已新开正常事项");
-  assert.equal(startMsgs[0]!.workTitle, undefined);
+  assert.equal(startMsgs[0]!.workTitle, "正常新开事项");
+  assert.equal(startMsgs[0]!.workRole, "receipt");
   const startedWork = (await f.app.ledger()).data.works.find((w) => w.title === "正常新开事项")!;
   await f.app.acceptReport({ id: "normal-ready", assignmentId: startedWork.assignmentId!, kind: "ready", text: "已做完", createdAt: Date.now() });
   await eventually(async () => (await f.app.ledger()).data.works.find((w) => w.id === startedWork.id)?.phase === "done" && !(await f.app.ledger()).data.typing["dm:xiaocai"], "work_review settled");
@@ -3441,6 +3444,7 @@ test("background report work_send/work_reassign stay silent, work_start/work_rev
   assert.equal(deliveryMsgs.length, 1);
   assert.equal(deliveryMsgs[0]!.text, "正常交付正文");
   assert.equal(deliveryMsgs[0]!.workTitle, "正常新开事项");
+  assert.equal(deliveryMsgs[0]!.workRole, "delivery");
 
   // 4. User-triggered work_reassign (without reply and with reply).
   const reassignWork = await openWork(f.app, "用户改派测试", first.id);
@@ -3453,6 +3457,7 @@ test("background report work_send/work_reassign stay silent, work_start/work_rev
   assert.equal(reassignMsgs1.length, 1);
   assert.equal(reassignMsgs1[0]!.workId, reassignWork.id);
   assert.equal(reassignMsgs1[0]!.workTitle, "用户改派测试");
+  assert.equal(reassignMsgs1[0]!.workRole, "receipt");
   assert.match(reassignMsgs1[0]!.text, /已改派给 第二执行器/);
 
   const beforeUserReassign2 = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length;
@@ -3461,6 +3466,7 @@ test("background report work_send/work_reassign stay silent, work_start/work_rev
   const reassignMsgs2 = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").slice(beforeUserReassign2);
   assert.equal(reassignMsgs2.length, 1);
   assert.equal(reassignMsgs2[0]!.text, "已为你改派给第一执行器继续跟进");
+  assert.equal(reassignMsgs2[0]!.workRole, "receipt");
 
   // 5. User-triggered work_cancel: premature stop on self is calibrated; immediate cancel emits 1 receipt; ended work without reply emits 0.
   const selfCancelWork = await openWork(f.app, "待取消self事项", "self");
@@ -3473,6 +3479,7 @@ test("background report work_send/work_reassign stay silent, work_start/work_rev
   assert.equal(selfCancelMsgs.length, 1);
   assert.equal(selfCancelMsgs[0]!.workId, selfCancelWork.id);
   assert.equal(selfCancelMsgs[0]!.workTitle, "待取消self事项");
+  assert.equal(selfCancelMsgs[0]!.workRole, "receipt");
   assert.equal(selfCancelMsgs[0]!.text, "正在停止后台执行…");
 
   const immediateCancelWork = await openWork(f.app, "待取消普通事项", first.id);
@@ -3485,13 +3492,14 @@ test("background report work_send/work_reassign stay silent, work_start/work_rev
   assert.equal(immCancelMsgs.length, 1);
   assert.equal(immCancelMsgs[0]!.text, "已取消");
   assert.equal(immCancelMsgs[0]!.workTitle, "待取消普通事项");
+  assert.equal(immCancelMsgs[0]!.workRole, "receipt");
 
   const beforeEndedCancel = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot").length;
   await send(f.app, "u-cancel-ended", "取消已结束事项");
   await eventually(async () => f.mock.requests.some((r) => content(r.filter((m) => m.role === "user").at(-1)).includes("取消已结束事项")) && !(await f.app.ledger()).data.typing["dm:xiaocai"], "ended cancel turn settled");
   const endedReceipts = (await f.app.ledger()).data.messages.filter(m => m.author.kind === "bot").slice(beforeEndedCancel);
-  assert.deepEqual(endedReceipts.map(m => [m.workId, m.workTitle, m.text]), [
-    [scenarioWorkId, "待取消普通事项", "事项此前已结束，当前状态：已取消"],
+  assert.deepEqual(endedReceipts.map(m => [m.workId, m.workTitle, m.workRole, m.text]), [
+    [scenarioWorkId, "待取消普通事项", "receipt", "事项此前已结束，当前状态：已取消"],
   ]);
  } finally {
   selfHeld.resolve();
@@ -5215,6 +5223,71 @@ test("shared collaborator business actions, executor approvals, and approvalPoli
     guest,
    ),
    (err: unknown) => err instanceof Error && "code" in err && (err as { code?: string }).code === "SHARE_UNAVAILABLE",
+  );
+ } finally {
+  await f.cleanup();
+ }
+});
+
+test("work lifecycle messages carry workId, workTitle and workRole across start, reassign warning, review failure and wire decode", async () => {
+ const nonCancel = new FixtureConnector("no-cancel", "不可停执行器");
+ const baseCaps = nonCancel.capabilities();
+ nonCancel.capabilities = () => ({ ...baseCaps, cancel: false });
+ const fallback = new FixtureConnector("second-exec", "备选执行器");
+ const f = await fixture({
+  script: () => call("pass"),
+  connectors: [nonCancel, fallback],
+ });
+ try {
+  const work = await openWork(f.app, "全生命周期标签验证", nonCancel.id);
+  await eventually(() => nonCancel.records.has(work.assignmentId!), "non-cancel assignment started");
+  const startAck = (await f.app.ledger()).data.messages.find((m) => m.requestId === `work-ack:${work.id}`);
+  assert.ok(startAck, "work_start ack recorded");
+  assert.equal(startAck.workId, work.id);
+  assert.equal(startAck.workTitle, "全生命周期标签验证");
+  assert.equal(startAck.workRole, "receipt");
+
+  // Reassign from non-cancellable connector emits reassign-warning with workId, workTitle and workRole: "receipt".
+  await f.app.command({ type: "work.reassign", requestId: "req-reassign-warn", workId: work.id, assignee: fallback.id });
+  const warningMsg = (await f.app.ledger()).data.messages.find((m) => m.requestId.startsWith("reassign-warning:"));
+  assert.ok(warningMsg, "reassign-warning recorded");
+  assert.equal(warningMsg.kind, "notice");
+  assert.equal(warningMsg.workId, work.id);
+  assert.equal(warningMsg.workTitle, "全生命周期标签验证");
+  assert.equal(warningMsg.workRole, "receipt");
+
+  // Fail review three times (2 reworks + final failure) -> review-failed notice carries workId, workTitle and workRole: "receipt".
+  const reviewWork = await openWork(f.app, "验收失败标签验证", fallback.id);
+  await eventually(() => fallback.records.has(reviewWork.assignmentId!), "reviewWork started");
+  for (let i = 1; i <= 3; i++) {
+   await f.app.acceptReport({
+    id: `ready-fail-${i}`,
+    assignmentId: reviewWork.assignmentId!,
+    kind: "ready",
+    text: `第 ${i} 次提交`,
+    createdAt: Date.now() + i,
+   });
+   await f.app.reviewWork(reviewWork.id, false, [], `第 ${i} 次未达标`, `fail-${i}`);
+  }
+  const failMsg = (await f.app.ledger()).data.messages.find((m) => m.requestId === "review-failed:fail-3");
+  assert.ok(failMsg, "review-failed notice recorded");
+  assert.equal(failMsg.kind, "notice");
+  assert.equal(failMsg.workId, reviewWork.id);
+  assert.equal(failMsg.workTitle, "验收失败标签验证");
+  assert.equal(failMsg.workRole, "receipt");
+
+  // Wire guard accepts valid workRole and rejects unknown workRole values.
+  const ledger = await f.app.ledger();
+  assert.equal(isAgentMessage({ type: "snapshot", snapshot: ledger.data, seq: ledger.seq }), true);
+  assert.equal(
+   isAgentMessage({
+    type: "thread.delta",
+    threadId: "dm:xiaocai",
+    typing: false,
+    messages: [{ ...startAck, workRole: "invalid" }],
+    seq: ledger.seq + 1,
+   }),
+   false,
   );
  } finally {
   await f.cleanup();
