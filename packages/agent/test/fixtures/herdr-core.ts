@@ -14,6 +14,8 @@ type FakeTerminal = {
   screen: string;
   app: string | null;
   foreground: string;
+  pid?: number;
+  argv?: string[];
   cwd?: string;
   records?: Record<string, { state: string; kind?: string; app?: string }>;
 };
@@ -160,6 +162,12 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}, op
         const force = args.slice(1, sep >= 0 ? sep : undefined).includes("--force");
         const terminal = terminals.get(address);
         if (!terminal) return missing;
+        const condition = args.indexOf("--if");
+        if (condition >= 0) {
+          const status = args[condition + 1];
+          if (status !== "idle" && status !== "working") return { code: 2, stdout: "", stderr: "possible values: idle, working" };
+          if (terminal.status !== status) return { code: 9, stdout: "", stderr: JSON.stringify({ error: { kind: "status_mismatch", message: "nothing was typed" } }) };
+        }
         if (terminal.status === "blocked" && !force) return { code: 9, stdout: "", stderr: JSON.stringify({ error: { kind: "blocked", message: "blocked" } }) };
         sent.push({ terminal: address, text, ...(force ? { force: true } : {}) });
         if (force && terminal.status === "blocked") {
@@ -181,7 +189,7 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}, op
           delete terminal.kind;
           delete terminal.message;
         }
-        return ok({ sent: true, keys });
+        return ok({ status: terminal.status, turn: terminal.turn });
       }
       case "get": {
         const forcedFailure = failGet.get(target);
@@ -208,10 +216,16 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}, op
           reason: terminal.reason,
           status: terminal.app ? { state: terminal.status, app: terminal.app, ...(terminal.kind ? { kind: terminal.kind } : {}), ...(terminal.message ? { msg: terminal.message } : {}) } : null,
           ...(terminal.records ? { records: terminal.records } : {}),
-          foreground: { name: terminal.foreground, argv: [terminal.foreground], ...(terminal.cwd ? { cwd: terminal.cwd } : {}) },
+          foreground: { pid: terminal.pid ?? 1001, name: terminal.foreground, argv: terminal.argv ?? [terminal.foreground], ...(terminal.cwd ? { cwd: terminal.cwd } : {}) },
         });
       }
-      case "read": return terminals.has(target) ? ok(`\n\n${terminals.get(target)!.screen}   \n\n[hc] only its screen: it is working\n`) : missing;
+      case "read": {
+        const terminal = terminals.get(target);
+        if (!terminal) return missing;
+        return args.includes("--json")
+          ? ok({ how: "screen", complete: true, text: terminal.screen })
+          : ok(`\n\n${terminal.screen}   \n\n[hc] only its screen: it is working\n`);
+      }
       case "interrupt": return ok({ interrupted: true });
       case "rm": {
         const terminal = terminals.get(target);

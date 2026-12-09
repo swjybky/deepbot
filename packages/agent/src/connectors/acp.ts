@@ -3,7 +3,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { resolve } from "node:path";
 import type { Action, Brief, ConnectorStatus, DispatchCapabilities, Permissions, Report, SessionRef } from "../protocol.ts";
-import { briefText, type Connector, type DispatchPort } from "./port.ts";
+import { briefText, type Connector, type DispatchInput, type DispatchPort } from "./port.ts";
 import { DurableRecords, executable, KeyedSerial, startConnectorProcess } from "./support.ts";
 import { pathInRoots } from "../policy/gate.ts";
 import { arrayOf, errorMessage, isArray, isRecord, jsonField, nullable, number, oneOf, shape, string } from "../wire-values.ts";
@@ -89,12 +89,12 @@ export class ACPConnector implements Connector, DispatchPort {
       return record.ref!;
     });
   }
-  async send(session: SessionRef, input: { inputId: string; text: string }): Promise<void> {
+  async send(session: SessionRef, { inputId, text }: DispatchInput): Promise<void> {
     await this.serial.run(session.id, async () => {
       let record = this.require(session);
       if (record.cancelled) throw new Error("ACP 派工已取消");
-      if (record.inputs.some((item) => item.inputId === input.inputId)) return;
-      record.inputs.push({ ...input, state: "queued", output: "" }); this.records.put(record);
+      if (record.inputs.some((item) => item.inputId === inputId)) return;
+      record.inputs.push({ inputId, text, state: "queued", output: "" }); this.records.put(record);
       if (!this.processes.has(session.id) || this.processes.get(session.id)?.dead) {
         if (await this.restore(record) === "lost") throw new Error("ACP 会话已丢失，需要重新派工");
       }

@@ -3,7 +3,7 @@ import {
   type LiveState,
   type EntryId,
 } from "@earendil-works/pi-durable";
-import { formatDispatchBrief, type DispatchPort } from "../connectors/port.ts";
+import { formatDispatchBrief, type DispatchInput, type DispatchPort } from "../connectors/port.ts";
 import type { Brief, DispatchCapabilities, Report, SessionRef } from "../protocol.ts";
 import type { DeepBotApp } from "../runtime/app.ts";
 import { ctx, textOf } from "../runtime/conversation-values.ts";
@@ -171,7 +171,7 @@ export class SelfWorker implements DispatchPort {
   }
   async send(
     ref: SessionRef,
-    input: { inputId: string; text: string },
+    input: DispatchInput,
   ): Promise<void> {
     if (ref.conversationId?.startsWith("agy:")) {
       const l = await this.app.ledgerSnapshot();

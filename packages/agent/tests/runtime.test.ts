@@ -16,7 +16,7 @@ import { readConnectorsConfig, readRemoteT3Settings, stageConnectorDeletion, wri
 import { ACPConnector } from "../src/connectors/acp.ts";
 import { DurableRecords } from "../src/connectors/support.ts";
 import { T3CodeConnector } from "../src/connectors/t3code.ts";
-import { briefText, type Connector, type DispatchPort } from "../src/connectors/port.ts";
+import { briefText, DispatchInputUnconfirmed, type Connector, type DispatchInput, type DispatchPort } from "../src/connectors/port.ts";
 import { formatBriefPrompt } from "../src/bot/self.ts";
 import { CHAT_RECENT_WINDOW, type AgentMessage, type Brief, type ConnectorStatus, type DispatchCapabilities, type Message, type Report, type SessionRef } from "../src/protocol.ts";
 import { startManagedMcpFixture } from "../test/fixtures/managed-mcp.ts";
@@ -80,13 +80,13 @@ function mockModels(script: Script = messages => {
 }
 /** A dispatch connector that records what DeepBot asks of it. */
 class FixtureConnector implements Connector, DispatchPort {
- readonly id: string; readonly name: string; readonly dispatch=this; records = new Map<string,{brief:Brief;reports:Report[];cancelled:boolean;inputs:{inputId:string;text:string}[]}>(); starts=0;
+ readonly id: string; readonly name: string; readonly dispatch=this; records = new Map<string,{brief:Brief;reports:Report[];cancelled:boolean;inputs:DispatchInput[]}>(); starts=0;
  constructor(id="fixture",name=id){this.id=id;this.name=name;}
  capabilities():DispatchCapabilities{return{steer:true,cancel:true,reattach:true,permissionRelay:true,stream:true};}
  async available():Promise<{available:boolean;reason?:string}>{return{available:true};}
  async status():Promise<ConnectorStatus>{return{id:this.id,name:this.name,transport:"acp",builtin:false,description:"",...(await this.available()),dispatch:this.capabilities()};}
  async start(input:{assignmentId:string;brief:Brief}):Promise<SessionRef>{if(!this.records.has(input.assignmentId)){this.starts++;this.records.set(input.assignmentId,{brief:input.brief,reports:[],cancelled:false,inputs:[]});}return{assignee:this.id,id:input.assignmentId};}
- async send(ref:SessionRef,input:{inputId:string;text:string}){const r=this.records.get(ref.id)!;if(!r.inputs.some(i=>i.inputId===input.inputId))r.inputs.push(input);}
+ async send(ref:SessionRef,input:DispatchInput){const r=this.records.get(ref.id)!;if(!r.inputs.some(i=>i.inputId===input.inputId))r.inputs.push(input);}
  async cancel(ref:SessionRef){const r=this.records.get(ref.id);if(r)r.cancelled=true;}
  async reattach(ref:SessionRef):Promise<"alive"|"lost">{return this.records.has(ref.id)?"alive":"lost";}
  async *events(ref:SessionRef,cursor?:string){const reports=this.records.get(ref.id)?.reports??[];const i=cursor?reports.findIndex(r=>r.id===cursor):-1;yield*reports.slice(i+1);}
@@ -880,6 +880,98 @@ test("a reply on a work goes to the Bot, which relays or reopens it through work
  }finally{await f.cleanup();}
 });
 
+test("work_send keeps queue and immediate across retries and restart, defaulting legacy inputs to queue", async () => {
+ const connector = new FixtureConnector();
+ const deliver = connector.send.bind(connector);
+ connector.send = async () => { throw new Error("测试执行器暂时离线"); };
+ const f = await fixture({ connectors: [connector], persistent: true });
+ let app = f.app;
+ try {
+  const work = await openWork(app, "补充消息投递方式");
+  const assignmentId = work.assignmentId!;
+  const conversationId = (await app.ledger()).data.threads[0]!.conversationId;
+  const toolFor = (id: string) => app.frontBridge
+   .map(factory => factory(conversationId, () => id))
+   .find(tool => tool.name === "work_send")!;
+  const sendInput = (id: string, text: string, delivery?: string) =>
+   toolFor(id).execute({ workId: work.id, text, ...(delivery ? { delivery } : {}) }, id);
+  await assert.rejects(sendInput("invalid", "无效模式", "other"), /参数无效/);
+  await sendInput("queue", "下一轮处理", "queue");
+  await sendInput("now", "立即转达", "immediate");
+  await sendInput("default", "普通补充");
+  await sendInput("now", "立即转达", "queue");
+  const ledger = await app.ledger();
+  assert.deepEqual(ledger.effects.map(e => [e.text, e.delivery]), [
+   ["下一轮处理", "queue"], ["立即转达", "immediate"], ["普通补充", "queue"],
+  ]);
+  await app.mutateState(l => {
+   l.effects.push({ kind: "send", id: "legacy", assignmentId, text: "旧版补充" });
+  });
+  await eventually(async () => (await app.ledger()).effects[0]?.lastError, "first dispatch failed before restart");
+  await app.close();
+  connector.send = deliver;
+  app = await f.open();
+  await eventually(async () => !(await app.ledger()).effects.length, "pending inputs delivered after restart");
+  assert.deepEqual(connector.records.get(assignmentId)!.inputs, [
+   ...ledger.effects.map(e => ({ inputId: e.id, text: e.text, delivery: e.delivery })),
+   { inputId: "legacy", text: "旧版补充", delivery: "queue" },
+  ]);
+  await sendInput("now", "立即转达", "immediate");
+  assert.deepEqual((await app.ledger()).effects, []);
+  await app.command({ type: "work.cancel", requestId: "end-delivered", workId: work.id });
+  await sendInput("now", "立即转达", "queue");
+  const closed = await app.ledger();
+  assert.equal(closed.data.works.find(w => w.id === work.id)!.state, "ended");
+  assert.equal(closed.data.assignments.filter(a => a.workId === work.id).length, 1);
+ } finally {
+  await app.close();
+  await rm(f.dataDir, { recursive: true, force: true });
+ }
+});
+
+test("an unconfirmed work_send records the reason once and releases the next input without resending", async () => {
+ const connector = new FixtureConnector();
+ const attempts: string[] = [];
+ const release = Promise.withResolvers<void>();
+ const reason = "正文已提交，但立即送达未确认：终端未显示快捷键回执";
+ const deliver = connector.send.bind(connector);
+ connector.send = async (ref, input) => {
+  attempts.push(input.inputId);
+  if (input.inputId === "tool-send:first") {
+   await release.promise;
+   throw new DispatchInputUnconfirmed(reason);
+  }
+  await deliver(ref, input);
+ };
+ const f = await fixture({ connectors: [connector] });
+ try {
+  const work = await openWork(f.app, "送达未确认后继续派工");
+  const conversationId = (await f.app.ledger()).data.threads[0]!.conversationId;
+  const supplement = (taskId: string) => executeWorkSend(
+   f.app, { workId: work.id, text: taskId, delivery: "immediate" }, { taskId, conversationId },
+  );
+  await supplement("first");
+  await eventually(() => attempts.length === 1, "first input pending confirmation");
+  await supplement("next");
+  release.resolve();
+  await eventually(async () => !(await f.app.ledger()).effects.length, "second input completed");
+  const ledger = await f.app.ledger();
+  const messages = ledger.data.messages.filter(m => m.workId === work.id && m.text.includes(reason));
+  assert.equal(messages.length, 1);
+  assert.match(messages[0]!.text, /停止自动重试/);
+  assert.deepEqual(connector.records.get(work.assignmentId!)!.inputs.map(i => i.text), ["next"]);
+  await f.app.command({ type: "work.cancel", requestId: "end-unconfirmed", workId: work.id });
+  assert.equal(await supplement("first"), messages[0]!.text);
+  const replay = await f.app.ledger();
+  assert.equal(replay.data.works.find(w => w.id === work.id)!.state, "ended");
+  assert.ok(!replay.effects.some(e => e.kind === "send"));
+  assert.deepEqual(attempts, ["tool-send:first", "tool-send:next"]);
+ } finally {
+  release.resolve();
+  await f.cleanup();
+ }
+});
+
 test("work_send steers the active T3 run and the work stays open", async t => {
  const server = await startT3Fixture({ root: tmpdir() });
  t.after(() => server.close());
@@ -1225,8 +1317,8 @@ test("composer and card answers each persist one message and relay it once to th
   assert.deepEqual(l.data.attentions.map(a => a.state), ["resolved", "resolved"]);
   assert.deepEqual(l.inbox, []);
   assert.deepEqual(deliver.mock.calls.map(({ arguments: [ref, input] }) => [ref.id, input]), [
-   [work.assignmentId, { inputId: composer.requestId, text: "继续" }],
-   [work.assignmentId, { inputId: card.requestId, text: "继续" }],
+   [work.assignmentId, { inputId: composer.requestId, text: "继续", delivery: "queue" }],
+   [work.assignmentId, { inputId: card.requestId, text: "继续", delivery: "queue" }],
   ]);
  } finally {
   await cleanup();

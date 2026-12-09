@@ -433,6 +433,8 @@ export type BriefArtifact = {
   url?: string;
   text?: string;
 };
+export const WORK_INPUT_DELIVERIES = ["queue", "immediate"] as const;
+export type WorkInputDelivery = typeof WORK_INPUT_DELIVERIES[number];
 export type BriefDispatch =
   | { kind: "new"; scope?: string; context?: string }
   | { kind: "reopen"; goal: string; artifacts?: BriefArtifact[] }

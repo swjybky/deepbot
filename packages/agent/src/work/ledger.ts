@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { fingerprint } from "../runtime/fingerprint.ts";
 import { emptySnapshot } from "../defaults.ts";
 export { fingerprint } from "../runtime/fingerprint.ts";
-import type { Action, Assignment, McpAccess, Message, MessageWorkRole, RemoteAnswers, Report, Snapshot, Work } from "../protocol.ts";
+import type { Action, Assignment, McpAccess, Message, MessageWorkRole, RemoteAnswers, Report, Snapshot, Work, WorkInputDelivery } from "../protocol.ts";
 import type { BotRelayContext, BotRelayRecord } from "../bot/team.ts";
 import type { PendingShareDeletion } from "../multihost/types.ts";
 
@@ -34,6 +34,7 @@ export type Effect = {
   kind: "send" | "cancel" | "permission" | "remote-reply";
   assignmentId: string;
   text: string;
+  delivery?: WorkInputDelivery;
   reportId?: string;
   attachmentMessageIds?: string[];
   approved?: boolean;

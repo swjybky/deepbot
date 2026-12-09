@@ -5,6 +5,7 @@
 ## Sub-features
 
 - `work-start` Bot 在聊天里开事项并回执。
+- `work-supplement` 在原聊天里要求排队补充或立即发送，Bot 将所选模式交给执行器。
 - `work-listed` 事项出现在信息面板「动态 → 事项」。
 - `work-progress` 后台分身执行完毕，写入进度，事项进入待验收（`review`）。
 - `work-review-done` Bot 用 `work_review` 验收通过，聊天里出现交付回复，事项进「已结束」，阶段变为 `done`。
@@ -16,6 +17,7 @@
 ## How to get to it (user POV)
 
 - 在聊天里交代一件事，由 Bot 决定开事项。
+- 在原聊天里引用进行中的 Herdr Antigravity 事项，说「把这条排在当前任务后面」或「把这条立即发给 Antigravity」。普通补充默认排队。
 - 信息面板「动态」页签的「事项」列表；「已结束」默认折叠（`id:works-ended-toggle`）。
 - 点事项卡片打开详情（`id:work-detail-dialog`），里面有「停止事项」（`label:停止事项`）。
 - 侧栏左上角的两个计数（`id:sidebar-work-overview`）：第一个是进行中的事项，第二个是已完成但还没看过的事项。
@@ -28,6 +30,7 @@ Preconditions:
 - 当前选中的是「小菜」。
 
 - **开事项并在面板里看到。** 运行 `pnpm --silent verify ui run work-start --run <run>`。聊天里出现回执 `已开事项 <token>`（`chat-receipt.png`），「动态」里出现精确文字 `验证事项<token>`（`work-listed.png`）。
+- **提交两种补充。** 运行 `pnpm --silent verify ui run work-supplement --run <run>`，核对同一事项的两次聊天回执（`queue-receipt.png`、`immediate-receipt.png`）。隔离场景用 self 验证聊天和工具入口。终端行为需在正在工作的 Antigravity 中核对待发消息与按键结果。
 - **待验收到结束，打开详情。** 运行 `pnpm --silent verify ui run work-review --run <run>`。场景的顺序是：
   1. 开事项 `验收事项<token>`。
   2. 等分身的汇报经前台转述出现（`目标：整理清单<token>`，`self-reported.png`）。
@@ -48,6 +51,8 @@ Preconditions:
 
 ## Gotchas
 
+- Antigravity 的立即发送快捷键会提升整批待发消息。已有其他消息排队时，DeepBot 保留队列顺序。旧会话的默认发送设置无法确认时，排队补充可在 DeepBot 等到本轮结束。
+- `work_send` 未传 `delivery` 时使用 `queue`。重启后，已登记的补充继续沿用原模式，升级前保存的补充按排队处理。若终端已经收到正文、立即发送结果无法确认，原聊天会显示原因，系统会停止重发这条补充。
 - 事项 ID 是运行时生成的（形如 `work:tool:73`），不能写死在场景里。界面里用精确文字 `text:验证事项<token>` 定位，必要时限定区域，例如 `id:works-ended >> text:…`。要在参数里引用事项，写 `$WORK_ID(<标题>)`：假模型会在提示词的事项看板里按标题查出真实 id；查不到时回复 `VERIFY_NO_WORK <工具名>`，不会调用工具。
 - 分身收到的最后一条用户消息就是派单正文，里面原样包含目标，所以把 `VERIFY_TOOL <工具> {…}` 写进 `goal` 就能让分身调用工具（`bash`、`record_artifact`、`report_progress` 等）。分身没有「交付」工具：它不调用工具、直接回复一句话时就算完成，事项进入 `review`。要让事项到 `done`，只能由前台调用 `work_review`，而且 `checks` 的条数不能少于验收标准的条数，`reply` 不能为空。
 - 用户的 `VERIFY_TOOL …` 气泡里包含了所有参数文字。等回执和交付回复要用 `text:` 精确匹配，不要用 `waitText`。

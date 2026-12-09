@@ -425,6 +425,41 @@ export function resolveHerdrSelection(
   return { profile, name, model, unlisted: !known };
 }
 
+export const isAgyProgram = (name: unknown) => typeof name === "string" && /^(?:agy|antigravity)(?:\.exe)?$/i.test(name);
+
+function agySettings(args: string[]) {
+  const end = args.indexOf("--");
+  const options = end < 0 ? args : args.slice(0, end);
+  const index = options.findIndex(arg => /^--?settings(?:=|$)/.test(arg));
+  if (index < 0) return undefined;
+  const flag = args[index]!;
+  const inline = flag.includes("=");
+  const valueIndex = inline ? index : index + 1;
+  const prefix = inline ? flag.slice(0, flag.indexOf("=") + 1) : "";
+  if (options.slice(index + 1).some(arg => /^--?settings(?:=|$)/.test(arg))) return null;
+  const value = options[valueIndex]?.slice(prefix.length);
+  if (!value?.trimStart().startsWith("{")) return null;
+  try {
+    const settings: unknown = JSON.parse(value);
+    return isRecord(settings) ? { valueIndex, prefix, settings } : null;
+  } catch { return null; }
+}
+
+export function hasPinnedAgyQueue(argv: unknown): boolean {
+  return Array.isArray(argv) && argv.every(arg => typeof arg === "string")
+    && agySettings(argv)?.settings.queuedMessages === "queue";
+}
+
+/** Reuse inline session settings. A file can live on a remote host and must stay a file argument. */
+function launchArgs(profile: HerdrProfile): string[] {
+  const args = [...(profile.args ?? [])];
+  if (!isAgyProgram(profile.command.split(/[\\/]/).at(-1))) return args;
+  const existing = agySettings(args);
+  if (existing === undefined) return ["--settings", '{"queuedMessages":"queue"}', ...args];
+  if (existing) args[existing.valueIndex] = existing.prefix + JSON.stringify({ ...existing.settings, queuedMessages: "queue" });
+  return args;
+}
+
 export function resolveLaunch(
   config: HerdrConfig,
   agentId?: string,
@@ -438,12 +473,12 @@ export function resolveLaunch(
   const { profile, model } = launch;
   if (remote) {
     // Never resolve remote commands against the local PATH: let the remote host's login shell / PATH resolve them.
-    const argv: [string, ...string[]] = [profile.command, ...(profile.args ?? []), ...(model && profile.modelFlag ? [profile.modelFlag, model] : [])];
+    const argv: [string, ...string[]] = [profile.command, ...launchArgs(profile), ...(model && profile.modelFlag ? [profile.modelFlag, model] : [])];
     return { ...launch, argv };
   }
   const command = profile.installed ? profile.command : findAgentCommand(profile.command, context);
   if (!command && !tryNamed)
     throw new Error(`本机未安装 ${launch.name}（在 DeepBot 和终端的 PATH 里都找不到 ${profile.command}）`);
-  const argv: [string, ...string[]] = [command ?? profile.command, ...(profile.args ?? []), ...(model && profile.modelFlag ? [profile.modelFlag, model] : [])];
+  const argv: [string, ...string[]] = [command ?? profile.command, ...launchArgs(profile), ...(model && profile.modelFlag ? [profile.modelFlag, model] : [])];
   return { ...launch, argv };
 }

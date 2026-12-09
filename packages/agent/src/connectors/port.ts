@@ -1,4 +1,4 @@
-import type { Brief, BriefArtifact, ConnectorStatus, DispatchCapabilities, RemoteAnswers, Report, SessionRef } from "../protocol.ts";
+import type { Brief, BriefArtifact, ConnectorStatus, DispatchCapabilities, RemoteAnswers, Report, SessionRef, WorkInputDelivery } from "../protocol.ts";
 import { isArray, isRecord } from "../wire-values.ts";
 
 export type HerdrPermissionDecision = "approve" | "reject" | "select";
@@ -14,6 +14,11 @@ export type HerdrPermissionResponse =
   | { ok: true; status: "submitted"; terminal: string; actionSummary: string; screenAfter?: string }
   | { ok: false; status: "not_blocked" | "unsupported" | "ended" | "failed"; error: string };
 
+export type DispatchInput = { inputId: string; text: string; delivery?: WorkInputDelivery };
+
+/** Retrying this input could deliver it twice. The connector supplies the user-visible reason. */
+export class DispatchInputUnconfirmed extends Error {}
+
 /**
  * Who can take dispatched work: the Bot's own background worker ("self"), or a dispatch connector
  * (the built-in T3 over MCP, user ACP agents). `events` is a finite batch; persist its last report id as the next cursor.
@@ -24,7 +29,7 @@ export interface DispatchPort {
   capabilities(): DispatchCapabilities;
   available(): Promise<{ available: boolean; reason?: string }>;
   start(input: { assignmentId: string; brief: Brief }): Promise<SessionRef>;
-  send(session: SessionRef, input: { inputId: string; text: string }): Promise<void>;
+  send(session: SessionRef, input: DispatchInput): Promise<void>;
   cancel(session: SessionRef, reason: string): Promise<void>;
   reattach(session: SessionRef): Promise<"alive" | "lost">;
   events(session: SessionRef, cursor?: string): AsyncIterable<Report>;

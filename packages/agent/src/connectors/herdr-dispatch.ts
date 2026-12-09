@@ -1,10 +1,11 @@
-import type { Brief, DispatchCapabilities, Report, SessionRef } from "../protocol.ts";
-import type { DispatchPort, HerdrPermissionInput, HerdrPermissionResponse } from "./port.ts";
-import { briefText } from "./port.ts";
+import type { Brief, DispatchCapabilities, Report, SessionRef, WorkInputDelivery } from "../protocol.ts";
+import type { DispatchInput, DispatchPort, HerdrPermissionInput, HerdrPermissionResponse } from "./port.ts";
+import { briefText, DispatchInputUnconfirmed } from "./port.ts";
 import { DurableRecords, KeyedSerial } from "./support.ts";
 import type { HerdrConnector } from "./herdr.ts";
+import { HerdrInputNotWritten, prepareAgyInput, type AgyInput } from "./herdr-input.ts";
 import { ADDRESS, DEEPBOT_LABEL, hcError, hcFailure, isHcUnsettledStartupError, parseJson, selectWindowSpace, shellInForeground } from "./herdr.ts";
-import { findAgentCommand, herdrAgentStatuses, readHerdrMachineConfig, remoteHerdrId, resolveLaunch, type HerdrConfig, type HerdrMachineConfig, type HerdrPathContext } from "./herdr-agents.ts";
+import { findAgentCommand, herdrAgentStatuses, isAgyProgram, readHerdrMachineConfig, remoteHerdrId, resolveLaunch, type HerdrConfig, type HerdrMachineConfig, type HerdrPathContext } from "./herdr-agents.ts";
 import { classifyHerdrStartupScreen, type HerdrStartupClassifyOptions, type HerdrStartupScreenClassification } from "./herdr-startup.ts";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -32,6 +33,7 @@ type HerdrRecord = {
   /** Each input (the brief, then every send) opens a round; one ready per round. */
   round: number;
   deliveredTurn: number;
+  antigravityPid?: number;
   sawWorking: boolean;
   readyRound?: number;
   activeBlockKey?: string;
@@ -39,6 +41,8 @@ type HerdrRecord = {
   blockedCount?: number;
   pendingStartupInput?: PendingStartupInput;
   inputs: string[];
+  /** A crash or ambiguous response may leave either write in flight. Replaying it would duplicate input. */
+  unconfirmedInputs?: { inputId: string; reason: string }[];
   cancelled: boolean;
   ended: boolean;
 };
@@ -194,7 +198,7 @@ class HerdrObserveError extends Error {
 }
 
 /** `shell`: the terminal is back at this shell with no agent in front, so anything sent would run as commands. */
-type Observed = { state?: string; status?: string; agent?: string; kind?: string; message?: string; turn: number; exitCode?: number | null; where?: string; cwd?: string; shell?: string };
+type Observed = { raw: Record<string, unknown>; state?: string; status?: string; agent?: string; kind?: string; message?: string; turn: number; exitCode?: number | null; where?: string; cwd?: string; shell?: string };
 
 export class HerdrDispatch implements DispatchPort {
   readonly id: string;
@@ -297,11 +301,9 @@ export class HerdrDispatch implements DispatchPort {
       const requireAgent = launch.unlisted;
       let startupBlocked: HerdrStartupBlocked | undefined;
       try {
-        const startupState = await this.waitForReady(config, terminal, launch.name, requireAgent, record);
-        await this.deliver(config, record, startupInputId, startupText, {
-          requireAgent,
-          startup: true,
-          startupState,
+        await this.connector.terminalInput.run(terminal, async () => {
+          const startupState = await this.waitForReady(config, terminal, launch.name, requireAgent, record);
+          await this.deliver(config, record, startupInputId, startupText, { requireAgent, startup: true, startupState });
         });
       } catch (error) {
         if (error instanceof HerdrStartupBlocked) {
@@ -312,6 +314,9 @@ export class HerdrDispatch implements DispatchPort {
       }
       record = this.records.get(input.assignmentId)!;
       const observed = await this.observe(config, terminal).catch(() => undefined);
+      if (observed?.agent === "antigravity" && isRecord(observed.raw.foreground) && typeof observed.raw.foreground.pid === "number") {
+        record.antigravityPid = observed.raw.foreground.pid;
+      }
       const remoteCwd = remote ? (observed?.cwd || input.brief.cwd || undefined) : undefined;
       record.ref = {
         assignee: this.id,
@@ -649,13 +654,24 @@ export class HerdrDispatch implements DispatchPort {
     }
   }
 
+  private saveInputReceipt(record: HerdrRecord, inputId: string, result?: string | { confirmed: WorkInputDelivery }) {
+    const remaining = (record.unconfirmedInputs ?? []).filter(input => input.inputId !== inputId);
+    if (typeof result === "string") remaining.push({ inputId, reason: result });
+    if (remaining.length) record.unconfirmedInputs = remaining;
+    else delete record.unconfirmedInputs;
+    if (typeof result === "object") {
+      const text = result.confirmed === "queue" ? "补充已在 Antigravity 排队" : "补充已发送至 Antigravity 当前轮";
+      this.records.report(record, { kind: "progress", text }, `input:${inputId}`);
+    } else this.records.put(record);
+  }
+
   /** Paste one input and remember the turn it went in at. Never into a shell: each line would run as a command. */
   private async deliver(
     config: HerdrConfig,
     record: HerdrRecord,
     inputId: string,
     text: string,
-    options: { requireAgent?: boolean; startup?: boolean; startupState?: StartupPromptState } = {},
+    options: { requireAgent?: boolean; startup?: boolean; startupState?: StartupPromptState; delivery?: WorkInputDelivery } = {},
   ) {
     if (record.inputs.includes(inputId)) {
       if (record.pendingStartupInput?.inputId === inputId) {
@@ -679,9 +695,26 @@ export class HerdrDispatch implements DispatchPort {
     let forceNextStartupSend = false;
     let code9UnsyncedRechecks = 0;
     let result: { code: number; stdout: string; stderr: string };
+    let agyInput: AgyInput | undefined;
+    const expectedAgy = !startup && (record.antigravityPid !== undefined || isAgyProgram(record.agent));
+    const notWritten = (error: unknown) => {
+      const reason = `补充没有写入：${errorMessage(error)}`;
+      this.saveInputReceipt(record, inputId, reason);
+      return new DispatchInputUnconfirmed(reason);
+    };
     for (;;) {
       if (this.records.get(record.assignmentId)?.cancelled) throw new Error("Herdr 派工已取消");
-      const observed = await this.observe(config, terminal);
+      const observed = await this.observe(config, terminal).catch(error => {
+        if (expectedAgy && options.delivery === "immediate") throw notWritten(error);
+        throw error;
+      });
+      if (expectedAgy) {
+        const foreground = observed.raw.foreground;
+        if (observed.state !== "live" || observed.agent !== "antigravity" || !isRecord(foreground) || !isAgyProgram(foreground.name)
+          || (record.antigravityPid !== undefined && foreground.pid !== record.antigravityPid)) {
+          throw notWritten(new Error("原派工的 Antigravity 已不在终端前台"));
+        }
+      }
       if (observed.state && observed.state !== "live") {
         await this.failWithScreen(
           config,
@@ -696,7 +729,11 @@ export class HerdrDispatch implements DispatchPort {
       forceNextStartupSend = false;
       if (observed.status === "blocked" || (startup && observed.turn === 0 && !observed.status)) {
         if (observed.status === "blocked" && !startup) {
-          throw this.blockedError(terminal, "权限或提问");
+          const blocked = this.blockedError(terminal, "权限或提问");
+          const foreground = observed.raw.foreground;
+          if (options.delivery === "immediate" && (expectedAgy || observed.agent === "antigravity"
+            || (isRecord(foreground) && isAgyProgram(foreground.name)))) throw notWritten(blocked);
+          throw blocked;
         }
         if (observed.status === "blocked" && observed.turn !== 0) {
           throw new HerdrStartupBlocked("unknown", "权限或提问");
@@ -734,10 +771,29 @@ export class HerdrDispatch implements DispatchPort {
         await this.waitWhileWorking(config, terminal, settleDeadline, this.retryDelay(Math.max(1, attempt), remaining));
         continue;
       }
-      const sendArgs = forceStartupSend
-        ? ["send", "--force", "--json", "--", terminal, text]
-        : ["send", "--json", "--", terminal, text];
-      result = await this.connector.runHc(config, sendArgs, 90_000);
+      if (!startup) {
+        try { agyInput = await prepareAgyInput(this.connector, config, terminal, observed.raw, options.delivery ?? "queue"); }
+        catch (error) {
+          if (options.delivery === "immediate") throw notWritten(error);
+          throw error;
+        }
+      }
+      if (agyInput) {
+        this.saveInputReceipt(record, inputId, "补充的正文发送结果未确认，已停止自动重发");
+        try { result = await agyInput.send(text); }
+        catch (error) {
+          const reason = errorMessage(error);
+          const retry = error instanceof HerdrInputNotWritten && options.delivery !== "immediate";
+          this.saveInputReceipt(record, inputId, retry ? undefined : reason);
+          if (retry) throw error;
+          throw new DispatchInputUnconfirmed(reason);
+        }
+      } else {
+        const sendArgs = forceStartupSend
+          ? ["send", "--force", "--json", "--", terminal, text]
+          : ["send", "--json", "--", terminal, text];
+        result = await this.connector.runHc(config, sendArgs, 90_000);
+      }
       if (result.code === 9) {
         if (startup && !forceStartupSend) {
           const afterBlocked = await this.observe(config, terminal);
@@ -822,12 +878,29 @@ export class HerdrDispatch implements DispatchPort {
     if (current.pendingStartupInput?.inputId === inputId) {
       delete current.pendingStartupInput;
     }
-    this.records.put(current);
+    if (agyInput) {
+      const unconfirmed = options.delivery === "immediate" ? "正文已提交，但立即送达未确认" : "正文已提交，但排队未确认";
+      this.saveInputReceipt(current, inputId, unconfirmed);
+      let confirmed: WorkInputDelivery | undefined;
+      try {
+        confirmed = await agyInput.confirm(text, sent);
+      } catch (error) {
+        const reason = `${unconfirmed}：${errorMessage(error)}`;
+        this.saveInputReceipt(current, inputId, reason);
+        throw new DispatchInputUnconfirmed(reason);
+      }
+      this.saveInputReceipt(current, inputId, confirmed ? { confirmed } : undefined);
+    } else {
+      this.records.put(current);
+    }
   }
 
-  async send(session: SessionRef, input: { inputId: string; text: string }): Promise<void> {
+  async send(session: SessionRef, input: DispatchInput): Promise<void> {
     await this.serial.run(session.id, async () => {
       const record = this.require(session);
+      const previousError = record.unconfirmedInputs?.find(previous => previous.inputId === input.inputId);
+      if (previousError) throw new DispatchInputUnconfirmed(previousError.reason);
+      if (record.inputs.includes(input.inputId)) return;
       if (record.cancelled) throw new Error("Herdr 派工已取消");
       if (record.ended) throw new Error(`Herdr 里的智能体（${record.terminal}）已退出，需要重新派工`);
       if (record.pendingStartupInput) {
@@ -838,7 +911,8 @@ export class HerdrDispatch implements DispatchPort {
           throw this.blockedError(record.terminal!, "启动弹窗待处理，首条任务指令尚未发出");
         }
       }
-      await this.deliver(this.connector.config(), record, input.inputId, input.text);
+      await this.connector.terminalInput.run(record.terminal!, () =>
+        this.deliver(this.connector.config(), record, input.inputId, input.text, { delivery: input.delivery ?? "queue" }));
     });
   }
 
@@ -1116,10 +1190,8 @@ export class HerdrDispatch implements DispatchPort {
           this.records.put(record);
         }
         try {
-          await this.deliver(config, record, pending.inputId, pending.text, {
-            requireAgent: pending.requireAgent,
-            startup: true,
-          });
+          await this.connector.terminalInput.run(record.terminal, () =>
+            this.deliver(config, record, pending.inputId, pending.text, { requireAgent: pending.requireAgent, startup: true }));
         } catch (error) {
           if (error instanceof HerdrStartupBlocked) {
             const after = await this.observe(config, record.terminal).catch(() => observed);
@@ -1295,6 +1367,7 @@ export class HerdrDispatch implements DispatchPort {
         ? value.cwd.trim()
         : undefined;
     return {
+      raw: value,
       ...(typeof value.state === "string" ? { state: value.state } : {}),
       ...(typeof status.state === "string" ? { status: status.state } : {}),
       ...(typeof status.app === "string" && status.app ? { agent: status.app } : {}),

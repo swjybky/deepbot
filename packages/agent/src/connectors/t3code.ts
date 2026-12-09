@@ -2,7 +2,7 @@ import { fingerprint } from "../runtime/fingerprint.ts";
 import { isLoopbackHost } from "../runtime/http.ts";
 import { resolve } from "node:path";
 import type { Brief, ConnectorStatus, DispatchCapabilities, Permissions, RemoteAnswers, RemoteQuestion, Report, SessionRef, T3ModelOption, T3ModelSelection, T3Project, T3RuntimeMode } from "../protocol.ts";
-import { briefText, type Connector, type ConnectorTool, type DispatchPort } from "./port.ts";
+import { briefText, type Connector, type ConnectorTool, type DispatchInput, type DispatchPort } from "./port.ts";
 import { writeT3Settings } from "./config.ts";
 import { McpClient, McpHttpError } from "./mcp.ts";
 import { T3FileRecords, type T3Records } from "./t3-records.ts";
@@ -451,19 +451,19 @@ export class T3CodeConnector implements Connector, DispatchPort {
       return record.ref;
     });
   }
-  async send(session: SessionRef, input: { inputId: string; text: string }): Promise<void> {
+  async send(session: SessionRef, { inputId, text }: DispatchInput): Promise<void> {
     return this.serial.run(session.id, async () => {
       const record = await this.require(session);
       if (record.cancelled) throw new Error("派工已取消");
-      let prior = record.inputs.find((item) => item.inputId === input.inputId);
+      let prior = record.inputs.find((item) => item.inputId === inputId);
       if (prior?.state === "sent") return;
       const threadId = record.ref!.conversationId!;
       // T3 deduplicates across threads; local effect IDs can repeat in separate databases.
-      prior ??= { ...input, state: "sending", clientRequestId: `deepbot:input:${fingerprint([threadId, input.inputId], 40)}` };
+      prior ??= { inputId, text, state: "sending", clientRequestId: `deepbot:input:${fingerprint([threadId, inputId], 40)}` };
       if (!record.inputs.includes(prior)) record.inputs.push(prior);
       await this.records.put(record);
       // In-flight inputs from the old connector must retry with the original key.
-      const clientRequestId = prior.clientRequestId ?? `deepbot:input:${input.inputId}`;
+      const clientRequestId = prior.clientRequestId ?? `deepbot:input:${inputId}`;
       const sent = await this.callJson("t3_thread_send", { threadId, message: prior.text, mode: "auto", clientRequestId });
       const { runId, messageId, delivery } = requireShape(sent, sentMessage, "T3 Code 返回的消息确认无效");
       let blockedByRequest = Boolean(record.pendingRequests?.length);
@@ -478,7 +478,7 @@ export class T3CodeConnector implements Connector, DispatchPort {
         record.runId = runId;
         this.unmarkSettledRun(record, runId);
       }
-      await this.records.report(record, { kind: "progress", text: inputProgressText(prior) }, `sent:${input.inputId}`);
+      await this.records.report(record, { kind: "progress", text: inputProgressText(prior) }, `sent:${inputId}`);
       await this.records.put(record);
     });
   }

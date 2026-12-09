@@ -1,0 +1,19 @@
+{
+  "feature": "work",
+  "order": 60,
+  "description": "从原聊天向同一事项分别提交排队和立即补充，确认两次工具回执",
+  "steps": [
+    { "wait": "id:composer-input" },
+    { "type": ["id:composer-input", "VERIFY_TOOL work_start {\"reply\":\"已开补充事项 {{token}}\",\"title\":\"补充事项{{token}}\",\"goal\":\"整理待办清单\",\"criteria\":[\"清单存在\"],\"assignee\":\"self\"}"] },
+    { "press": "id:composer-send" },
+    { "wait": "text:已开补充事项 {{token}}" },
+    { "type": ["id:composer-input", "VERIFY_TOOL work_send {\"workId\":\"$WORK_ID(补充事项{{token}})\",\"text\":\"清单末尾加上附录\",\"delivery\":\"queue\",\"reply\":\"附录要求已排队 {{token}}\"}"] },
+    { "press": "id:composer-send" },
+    { "wait": "text:附录要求已排队 {{token}}" },
+    { "screenshot": "queue-receipt" },
+    { "type": ["id:composer-input", "VERIFY_TOOL work_send {\"workId\":\"$WORK_ID(补充事项{{token}})\",\"text\":\"先修正清单标题\",\"delivery\":\"immediate\",\"reply\":\"立即发送请求已在 DeepBot 入队 {{token}}\"}"] },
+    { "press": "id:composer-send" },
+    { "wait": "text:立即发送请求已在 DeepBot 入队 {{token}}" },
+    { "screenshot": "immediate-receipt" }
+  ]
+}

@@ -4,9 +4,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HerdrConnector, type HerdrRun } from "../src/connectors/herdr.ts";
-import { DEFAULT_HERDR_AGENTS, readHerdrConfig, type HerdrConfig } from "../src/connectors/herdr-agents.ts";
+import { DEFAULT_HERDR_AGENTS, readHerdrConfig, resolveLaunch, type HerdrConfig } from "../src/connectors/herdr-agents.ts";
 import { resolveHerdrPermissionCommand, type HerdrDispatch } from "../src/connectors/herdr-dispatch.ts";
 import { fakeHerdr } from "./fixtures/herdr-core.ts";
+import { DispatchInputUnconfirmed } from "../src/connectors/port.ts";
 import type { Brief, Report, SessionRef } from "../src/protocol.ts";
 
 // Any installed executable stands in for hc, herdr-app and the agents; the fake runner answers instead.
@@ -1433,4 +1434,392 @@ test("herdr dispatch preserves strict approval boundaries for high-risk permissi
   await assert.rejects(followUpPort.send(session, { inputId: "s-follow", text: "继续" }), /正在等你在 Herdr 里处理/);
   assert.equal(followUpCore.keysSent.length, 0);
   assert.equal(followUpCore.sent.length, 1);
+});
+
+// Layout observed on Antigravity CLI 1.5.27 with hc read --lines 0 --json.
+const rule = "─".repeat(80);
+const spinner = "⣟  Generating...";
+function agyEditor(rows: string[] = [], draft = "", history = "> Earlier request") {
+  const footer = rows.length ? "  Press up to edit queued messages" : "esc to cancel";
+  return [history, spinner, ...rows, rule, `> ${draft}`.trimEnd(), rule, `${footer}       Gemini 3.1 Pro · low`].join("\n");
+}
+const agyQueued = (text: string) => `▸ ${text} (alt+m to send immediately)`;
+const agySending = (preview: string) => [`▸ ${preview}`, "  ⎿  Sending to agent..."];
+const agyIdleEditor = (draft = "") => ["> Earlier request", rule, `> ${draft}`.trimEnd(), rule, "? for shortcuts        Gemini 3.1 Pro · low"].join("\n");
+
+async function agyFollowupTerminal() {
+  const core = fakeHerdr(true, { app: "antigravity", foreground: "agy", argv: ["agy", "--settings", '{"queuedMessages":"queue"}'] });
+  const dataDir = mkdtempSync(join(tmpdir(), "deepbot-herdr-input-"));
+  const profile = { id: "antigravity", command: "agy", installed: true };
+  const options = { config: { ...config, agents: [profile] }, dataDir, observeMs: 0, bootMs: 1000 };
+  const driver: { run: HerdrRun } = { run: core.run };
+  const connect = () => new HerdrConnector({ ...options, run: (...args) => driver.run(...args) });
+  const connector = connect();
+  const session = await connector.dispatch.start({ assignmentId: "work", brief: brief({ herdrAgent: "antigravity" }) });
+  const terminal = core.terminals.get("t9")!;
+  Object.assign(terminal, { status: "working", turn: 1, screen: agyEditor() });
+  core.calls.length = 0;
+  core.sent.length = 0;
+  return { core, driver, connect, connector, session, terminal };
+}
+
+test("Herdr uses session-only queue settings for local and remote agy, preserving other settings and argv", () => {
+  for (const remote of [true, false]) {
+    for (const args of [[], ["--settings", '{"mode":"plan","queuedMessages":"send-immediately"}'], ['--settings={"mode":"plan"}']]) {
+      const profile = { id: "agy", command: "agy", installed: true, args: [...args, "--sandbox"] };
+      const launch = resolveLaunch({ ...config, agents: [profile] }, "agy", undefined, false, undefined, remote);
+      const value = launch.argv.find(arg => arg.startsWith("{") || arg.startsWith("--settings="))!;
+      assert.deepEqual(JSON.parse(value.replace(/^--settings=/, "")), { ...(args.length ? { mode: "plan" } : {}), queuedMessages: "queue" });
+      assert.equal(launch.argv.at(-1), "--sandbox");
+      assert.deepEqual(profile.args, [...args, "--sandbox"]);
+    }
+    const fileArgs = ["--settings", "/machine/settings.json"];
+    assert.deepEqual(resolveLaunch({ ...config, agents: [{ id: "agy", command: "agy", args: fileArgs, installed: true }] }, "agy", undefined, false, undefined, remote).argv, ["agy", ...fileArgs]);
+  }
+});
+
+test("Herdr waits for this exact pending input before pressing Alt+M, serializing the direct and dispatched sends", async () => {
+  const { connector, core, session, terminal, driver } = await agyFollowupTerminal();
+  const urgent = "补充优先事项";
+  let afterSendReads = 0;
+  driver.run = async (bin, args, ms) => {
+    if (args[0] === "read" && core.sent.length === 1 && ++afterSendReads >= 2) {
+      terminal.screen = agyEditor(core.keysSent.length ? agySending(urgent) : [agyQueued(urgent)]);
+    }
+    if (args[0] === "read" && core.sent.length === 2) terminal.screen = agyEditor([...agySending(urgent), agyQueued("普通补充")]);
+    const result = await core.run(bin, args, ms);
+    if (args[0] === "send") return { ...result, stdout: JSON.stringify({ turn: 1, started: true, status: "working" }) };
+    return result;
+  };
+  const send = connector.dispatch.send(session, { inputId: "urgent", text: urgent, delivery: "immediate" });
+  // Wait until hc accepted the body. A direct call must remain behind its screen confirmation.
+  while (!core.sent.length) await new Promise(resolve => setTimeout(resolve, 5));
+  await Promise.all([send, connector.callTool("herdr_agent_send", { terminal: "t9", text: "普通补充" })]);
+  await connector.dispatch.send(session, { inputId: "urgent", text: urgent, delivery: "immediate" });
+  assert.deepEqual(core.sent.map(item => item.text), [urgent, "普通补充"]);
+  assert.deepEqual(core.keysSent, [{ terminal: "t9", keys: ["alt+m"] }]);
+  assert.deepEqual(core.calls.filter(args => ["keys", "send"].includes(args[0]!)).map(args => args[0]), ["send", "keys", "send"]);
+  assert.ok(afterSendReads >= 2);
+  assert.ok(core.calls.filter(args => args[0] === "read").every(args => args.includes("0") && args.includes("--json")));
+  const receipts = (await collect(connector.dispatch, session)).filter(r => r.id.endsWith("input:urgent"));
+  assert.deepEqual(receipts.map(r => [r.kind, r.text]), [["progress", "补充已发送至 Antigravity 当前轮"]]);
+});
+
+test("Herdr refuses to promote stale, missing, mixed, drafted, blocked and changed-turn input, even after restart", async t => {
+  const text = "current supplemental input";
+  const onlyThis = [agyQueued(text)];
+  const cases = [
+    { name: "missing with shortcut only in history", screen: agyEditor([], "", agyEditor(onlyThis)) },
+    { name: "different pending text", screen: agyEditor([agyQueued(text + "!")]) },
+    { name: "unrelated pending text as well", screen: agyEditor(["▸ older", ...onlyThis]) },
+    { name: "user draft", screen: agyEditor(onlyThis, "personal draft") },
+    { name: "turn advanced", screen: agyEditor(onlyThis), mutate: { turn: 2 } },
+    { name: "blocked", screen: agyEditor(onlyThis), mutate: { status: "blocked" } },
+    { name: "working but showing permission", screen: agyEditor(onlyThis), mutate: { kind: "permission" } },
+    { name: "agent switched", screen: agyEditor(onlyThis), mutate: { app: "claude" } },
+    { name: "process replaced", screen: agyEditor(onlyThis), mutate: { pid: 7373 } },
+  ];
+  await Promise.all(cases.map(entry => t.test(entry.name, async () => {
+    const { core, driver, connector, session, terminal, connect } = await agyFollowupTerminal();
+    driver.run = async (bin, args, ms) => {
+      const result = await core.run(bin, args, ms);
+      if (args[0] === "send") Object.assign(terminal, { screen: entry.screen }, entry.mutate);
+      return result;
+    };
+    const input = { inputId: "x", text, delivery: "immediate" as const };
+    await assert.rejects(connector.dispatch.send(session, input), /正文已提交，但立即送达未确认/);
+    await assert.rejects(connect().dispatch.send(session, input), /正文已提交，但立即送达未确认/);
+    assert.equal(core.sent.length, 1);
+    assert.equal(core.keysSent.length, 0);
+  })));
+});
+
+test("Herdr does not replay either ambiguous write after a restart", async () => {
+  for (const failure of ["send", "keys"]) {
+    const { core, driver, connector, session, terminal, connect } = await agyFollowupTerminal();
+    driver.run = async (bin, args, ms) => {
+      const result = await core.run(bin, args, ms);
+      if (args[0] === "send") terminal.screen = agyEditor([agyQueued("extra")]);
+      return args[0] === failure ? { code: 124, stdout: "", stderr: "timed out" } : result;
+    };
+    const input = { inputId: "unique", text: "extra", delivery: "immediate" as const };
+    const unconfirmed = (error: unknown) => error instanceof DispatchInputUnconfirmed && /未确认/.test(error.message);
+    await assert.rejects(connector.dispatch.send(session, input), unconfirmed);
+    await assert.rejects(connect().dispatch.send(session, input), unconfirmed);
+    assert.equal(core.sent.length, 1);
+    assert.equal(core.keysSent.length, failure === "keys" ? 1 : 0);
+  }
+});
+
+test("Herdr direct immediate recognizes automatic delivery and protects an existing draft, queue or permission screen", async () => {
+  const { core, driver, connector, terminal } = await agyFollowupTerminal();
+  const send = () => connector.callTool("herdr_agent_send", { terminal: "t9", text: "extra", delivery: "immediate" });
+  for (const protectedScreen of [agyEditor([], "draft"), agyEditor([agyQueued("older")]), "Run this command?\n> Yes"]) {
+    terminal.screen = protectedScreen;
+    await assert.rejects(send(), /无法确认/);
+    assert.equal(core.sent.length, 0);
+  }
+  terminal.screen = agyEditor();
+  driver.run = async (bin, args, ms) => {
+    const result = await core.run(bin, args, ms);
+    if (args[0] === "send") terminal.screen = agyEditor(["▸ extra", "  ⎿  Sending to agent..."]);
+    return result;
+  };
+  assert.deepEqual(await send(), { sent: true, terminal: "t9" });
+  assert.equal(core.sent.length, 1);
+  assert.equal(core.keysSent.length, 0);
+});
+
+test("Herdr sends once without keypresses for idle Antigravity and other agents, and rejects invalid delivery", async () => {
+  const { core, connector, session, terminal } = await agyFollowupTerminal();
+  const direct = (delivery: unknown) => connector.callTool("herdr_agent_send", { terminal: "t9", text: "extra", delivery });
+  for (const mode of [null, "now", false]) await assert.rejects(direct(mode), /delivery/);
+  Object.assign(terminal, { status: "idle", screen: agyIdleEditor() });
+  await direct("immediate");
+  Object.assign(terminal, { app: "codex", foreground: "codex", status: "working" });
+  await assert.rejects(connector.dispatch.send(session, { inputId: "replaced", text: "private", delivery: "immediate" }), /原派工的 Antigravity/);
+  await connector.callTool("herdr_agent_send", { terminal: "t9", text: "supplement", delivery: "immediate" });
+  assert.deepEqual(core.sent.map(item => item.text), ["extra", "supplement"]);
+  assert.equal(core.keysSent.length, 0);
+});
+
+test("Herdr delivers default queue with Enter only and defers queue for a working session without a pinned setting", async () => {
+  const { core, connector, session, terminal, driver } = await agyFollowupTerminal();
+  driver.run = async (bin, args, ms) => {
+    const result = await core.run(bin, args, ms);
+    if (args[0] === "send" && terminal.status === "working") terminal.screen = agyEditor([agyQueued("queued in agy")]);
+    return result;
+  };
+  const input = { inputId: "deferred", text: "after current work" };
+  await connector.callTool("herdr_agent_send", { terminal: "t9", text: "queued in agy" });
+  assert.equal(core.keysSent.length, 0);
+  assert.deepEqual(core.sent.map(s => s.text), ["queued in agy"]);
+  terminal.argv = ["agy"];
+  await assert.rejects(connector.dispatch.send(session, input), /本轮工作结束前暂不发送/);
+  await assert.rejects(connector.callTool("herdr_agent_send", { terminal: "t9", text: "deferred", delivery: "queue" }), /本轮工作结束前暂不发送/);
+  assert.equal(core.sent.length, 1);
+  Object.assign(terminal, { status: "done", screen: agyIdleEditor() });
+  await connector.dispatch.send(session, input);
+  await connector.dispatch.send(session, input);
+  assert.deepEqual(core.sent.map(s => s.text), ["queued in agy", "after current work"]);
+  assert.equal(core.keysSent.length, 0);
+});
+
+test("Herdr retries the explicit startup refusal while the first turn is still working and the editor clears", async () => {
+  const { core, connector, driver, session, terminal } = await agyFollowupTerminal();
+  terminal.turn = 0;
+  let attempts = 0;
+  let redraws = 0;
+  driver.run = async (bin, args, ms) => {
+    if (args[0] === "wait") assert.fail("a working supplement must not wait for the current turn to finish");
+    if (args[0] === "send" && ++attempts === 1) return unsettledSendError("t9");
+    if (args[0] === "read" && core.sent.length) {
+      terminal.screen = agyEditor(core.keysSent.length ? agySending("extra") : [agyQueued("extra")], ++redraws === 1 ? "extra" : "");
+    }
+    return core.run(bin, args, ms);
+  };
+  await connector.dispatch.send(session, { inputId: "first-extra", text: "extra", delivery: "immediate" });
+  assert.equal(attempts, 2);
+  assert.equal(core.sent.length, 1);
+  assert.equal(core.keysSent.length, 1);
+  assert.ok(redraws >= 2);
+});
+
+test("Herdr does not accept a successful key response from a different turn", async () => {
+  const { core, connector, session, terminal, driver } = await agyFollowupTerminal();
+  driver.run = async (bin, args, ms) => {
+    if (args[0] === "send") terminal.screen = agyEditor([agyQueued("extra")]);
+    if (args[0] === "keys") terminal.turn += 1;
+    return core.run(bin, args, ms);
+  };
+  const input = { inputId: "check-key-turn", text: "extra", delivery: "immediate" as const };
+  await assert.rejects(connector.dispatch.send(session, input), /Alt\+M 回执未确认/);
+  await assert.rejects(connector.dispatch.send(session, input), /Alt\+M 回执未确认/);
+  assert.equal(core.sent.length, 1);
+  assert.equal(core.keysSent.length, 1);
+});
+
+test("Herdr matches a new sole multiline or long queue preview and refuses a short unrelated prefix", async () => {
+  const firstLine = "请逐项核对清单";
+  const long = "请逐项核对清单内的附件并且列出变化。".repeat(12);
+  for (const [text, preview, success] of [
+    [`${firstLine}\n\n附件路径：\n- /tmp/日报.txt`, firstLine + "...", true],
+    [long, Array.from(long).slice(0, 96).join("") + "...", true],
+    [long, "请逐项...", false],
+    [firstLine + "\n详细说明", firstLine + "有误...", false],
+  ] as const) {
+    const { core, connector, driver, terminal } = await agyFollowupTerminal();
+    driver.run = async (bin, args, ms) => {
+      if (args[0] === "send") terminal.screen = agyEditor([agyQueued(preview)]);
+      if (args[0] === "keys") terminal.screen = agyEditor(agySending(preview));
+      return core.run(bin, args, ms);
+    };
+    const result = connector.callTool("herdr_agent_send", { terminal: "t9", text, delivery: "immediate" });
+    if (success) await result;
+    else await assert.rejects(result, /不匹配/);
+    assert.equal(core.keysSent.length, success ? 1 : 0);
+    assert.equal(core.sent[0]?.text, text);
+  }
+});
+
+test("Herdr keeps the exact remote route when get returns a bare core address and rejects a different address", async () => {
+  const { core, connector, terminal, driver } = await agyFollowupTerminal();
+  const remote = "office/t9";
+  core.terminals.set(remote, { ...terminal, labels: { "deepbot.started": "1" } });
+  const remoteTerminal = core.terminals.get(remote)!;
+  let returned = "t9";
+  driver.run = async (bin, args, ms) => {
+    const result = await core.run(bin, args, ms);
+    if (args[0] === "get" && args.at(-1) === remote) {
+      return { ...result, stdout: JSON.stringify({ ...JSON.parse(result.stdout), address: returned }) };
+    }
+    if (args[0] === "send") remoteTerminal.screen = agyEditor([agyQueued("extra")]);
+    if (args[0] === "keys") remoteTerminal.screen = agyEditor(agySending("extra"));
+    return result;
+  };
+  const send = () => connector.callTool("herdr_agent_send", { terminal: remote, text: "extra", delivery: "immediate" });
+  await send();
+  returned = "home/t9";
+  await assert.rejects(send(), /地址与目标不符/);
+  assert.deepEqual(core.sent, [{ terminal: remote, text: "extra" }]);
+  assert.deepEqual(core.keysSent, [{ terminal: remote, keys: ["alt+m"] }]);
+});
+
+test("Herdr rechecks the visible composer immediately before Alt+M and preserves a new human draft", async () => {
+  const { core, connector, session, terminal, driver } = await agyFollowupTerminal();
+  let reads = 0;
+  driver.run = async (bin, args, ms) => {
+    if (args[0] === "read" && core.sent.length) {
+      terminal.screen = agyEditor([agyQueued("extra")], ++reads === 1 ? "" : "human draft");
+    }
+    return core.run(bin, args, ms);
+  };
+  await assert.rejects(connector.dispatch.send(session, { inputId: "draft-race", text: "extra", delivery: "immediate" }), /输入框或待发送队列已变化/);
+  assert.equal(core.sent.length, 1);
+  assert.equal(core.keysSent.length, 0);
+});
+
+test("Herdr can queue behind interleaved sending and pending messages and promote a sole pending row without a spinner", async () => {
+  const { core, connector, terminal, driver } = await agyFollowupTerminal();
+  const withoutSpinner = (rows: string[] = []) => agyEditor(rows).replace(spinner, "Reading project files");
+  terminal.screen = withoutSpinner(["▸ already promoted", "  ⎿  Sending to agent...", agyQueued("waiting")]);
+  driver.run = async (bin, args, ms) => {
+    if (args[0] === "send") terminal.screen = withoutSpinner([...agySending("already promoted"), "▸ waiting", agyQueued("next")]);
+    return core.run(bin, args, ms);
+  };
+  await connector.callTool("herdr_agent_send", { terminal: "t9", text: "next" });
+  assert.deepEqual(core.sent.map(send => send.text), ["next"]);
+  assert.equal(core.keysSent.length, 0);
+  terminal.screen = withoutSpinner();
+  driver.run = async (bin, args, ms) => {
+    if (args[0] === "send") terminal.screen = withoutSpinner([agyQueued("now")]);
+    if (args[0] === "keys") terminal.screen = withoutSpinner(agySending("now"));
+    return core.run(bin, args, ms);
+  };
+  await connector.callTool("herdr_agent_send", { terminal: "t9", text: "now", delivery: "immediate" });
+  assert.deepEqual(core.keysSent, [{ terminal: "t9", keys: ["alt+m"] }]);
+});
+
+test("Herdr writes one progress receipt only after the old tray and the newly appended preview are verified", async () => {
+  const { core, connector, session, terminal, driver, connect } = await agyFollowupTerminal();
+  const prior = "对照附件并核对每行内容".repeat(14);
+  const firstLine = "补充多行清单并保留所有附件";
+  const text = firstLine + "\n\n/tmp/日报.txt";
+  const before = [...agySending("in flight"), agyQueued(prior.slice(0, 50) + "...")];
+  const after = [...agySending("in flight"), "▸ " + prior.slice(0, 68) + "...", agyQueued(firstLine + "...")];
+  terminal.screen = agyEditor(before);
+  let redraws = 0;
+  driver.run = async (bin, args, ms) => {
+    if (args[0] === "read" && core.sent.length && ++redraws >= 2) terminal.screen = agyEditor(after);
+    return core.run(bin, args, ms);
+  };
+  const input = { inputId: "long-preview", text };
+  await connector.dispatch.send(session, input);
+  await connect().dispatch.send(session, input);
+  const receipts = (await collect(connector.dispatch, session)).filter(r => r.id.endsWith("input:long-preview"));
+  assert.deepEqual(receipts.map(r => [r.kind, r.text]), [["progress", "补充已在 Antigravity 排队"]]);
+  assert.deepEqual(core.sent.map(s => s.text), [text]);
+  assert.equal(core.keysSent.length, 0);
+});
+
+test("Herdr does not report queue success for a stale tray, draft, altered older entry or a sending row", async () => {
+  const before = [agyQueued("existing")];
+  for (const snapshot of [
+    agyEditor(before),
+    agyEditor(["▸ existing", agyQueued("new")], "new"),
+    agyEditor(["▸ replaced", agyQueued("new")]),
+    agyEditor(["▸ existing", agyQueued("somebody else")]),
+    agyEditor(["▸ existing", ...agySending("new")]),
+  ]) {
+    const { core, connector, session, terminal, driver, connect } = await agyFollowupTerminal();
+    terminal.screen = agyEditor(before);
+    driver.run = async (bin, args, ms) => {
+      const result = await core.run(bin, args, ms);
+      if (args[0] === "send") terminal.screen = snapshot;
+      return result;
+    };
+    const input = { inputId: "queue-check", text: "new" };
+    await assert.rejects(connector.dispatch.send(session, input), /排队未确认/);
+    await assert.rejects(connect().dispatch.send(session, input), /排队未确认/);
+    assert.equal((await collect(connector.dispatch, session)).some(r => r.id.endsWith("input:queue-check")), false);
+    assert.equal(core.sent.length, 1);
+    assert.equal(core.keysSent.length, 0);
+  }
+});
+
+test("Herdr checks Sending to agent after Alt+M and does not send again if only the key receipt arrived", async () => {
+  const { core, connector, session, terminal, driver, connect } = await agyFollowupTerminal();
+  driver.run = async (bin, args, ms) => {
+    const result = await core.run(bin, args, ms);
+    if (args[0] === "send") terminal.screen = agyEditor([agyQueued("new")]);
+    return result;
+  };
+  const input = { inputId: "no-sending", text: "new", delivery: "immediate" as const };
+  await assert.rejects(connector.dispatch.send(session, input), /Alt\+M 后未确认本条显示 Sending/);
+  await assert.rejects(connect().dispatch.send(session, input), /Alt\+M 后未确认本条显示 Sending/);
+  assert.equal((await collect(connector.dispatch, session)).some(r => r.id.endsWith("input:no-sending")), false);
+  assert.equal(core.sent.length, 1);
+  assert.equal(core.keysSent.length, 1);
+});
+
+test("Herdr aborts immediate before writing and preserves that outcome after restart and a turn change", async () => {
+  for (const preflight of [
+    { screen: agyEditor([], "other person's draft") },
+    { screen: agyEditor([agyQueued("pending")]) },
+    { screen: "unrecognized screen" },
+    { app: null },
+    { app: "codex" },
+    { kind: "permission" },
+    { status: "blocked" },
+    { status: "idle", screen: agyIdleEditor("私人的草稿") },
+    { status: "done", screen: agyIdleEditor("草稿\n  另一行") },
+  ]) {
+    const { core, connector, session, terminal, connect } = await agyFollowupTerminal();
+    Object.assign(terminal, preflight);
+    const input = { inputId: "stop-before-write", text: "new", delivery: "immediate" as const };
+    await assert.rejects(connector.dispatch.send(session, input), error => error instanceof DispatchInputUnconfirmed && /没有写入/.test(error.message));
+    await assert.rejects(connector.callTool("herdr_agent_send", { terminal: "t9", text: "direct", delivery: "immediate" }));
+    Object.assign(terminal, { status: "done", app: "antigravity", kind: undefined, turn: 2, screen: agyIdleEditor() });
+    await assert.rejects(connect().dispatch.send(session, input), /没有写入/);
+    assert.equal(core.sent.length, 0);
+    assert.equal(core.keysSent.length, 0);
+  }
+});
+
+test("Herdr checks idle and done Antigravity editors for both deliveries before ordinary submission", async () => {
+  for (const status of ["idle", "done"]) {
+    for (const delivery of ["queue", "immediate"] as const) {
+      const { core, connector, terminal } = await agyFollowupTerminal();
+      const send = () => connector.callTool("herdr_agent_send", { terminal: "t9", text: "new", delivery });
+      Object.assign(terminal, { status, screen: agyIdleEditor("an existing draft") });
+      await assert.rejects(send(), /输入框为空/);
+      assert.equal(core.sent.length, 0);
+      terminal.screen = agyIdleEditor();
+      await send();
+      assert.deepEqual(core.sent.map(s => s.text), ["new"]);
+      assert.equal(core.keysSent.length, 0);
+      const command = core.calls.find(c => c[0] === "send");
+      assert.deepEqual(command, ["send", ...(status === "done" ? [] : ["--if", "idle"]), "--json", "--", "t9", "new"]);
+    }
+  }
 });

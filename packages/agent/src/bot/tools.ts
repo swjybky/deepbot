@@ -10,7 +10,7 @@ import {
   type ToolExecutionApi,
   type Tx,
 } from "@earendil-works/pi-durable";
-import { obj, str, arr, bool, num, opt, map, union } from "@earendil-works/pi-schema";
+import { obj, str, arr, bool, num, opt, map, oneOf, union } from "@earendil-works/pi-schema";
 import { allowedPath } from "../policy/gate.ts";
 import type { DeepBotApp } from "../runtime/app.ts";
 import { ctx, textOf } from "../runtime/conversation-values.ts";
@@ -26,7 +26,7 @@ import {
   type FrontStateSlice,
   type Ledger,
 } from "../work/ledger.ts";
-import type { Bot, HostedMessageImage, RouteRule, Routine, Work } from "../protocol.ts";
+import { WORK_INPUT_DELIVERIES, type Bot, type HostedMessageImage, type RouteRule, type Routine, type Work, type WorkInputDelivery } from "../protocol.ts";
 import { defineSharedTool, type BridgeToolFactory } from "../runtime/bridge-mcp.ts";
 import { finishTurnReceipt, receiptOutput } from "./turn-receipt.ts";
 import { toolOutput as out } from "./tool-output.ts";
@@ -140,7 +140,7 @@ function recordWorkReceipt(
 /** Execute `work_send` (reopen ended work or queue supplement on active work) idempotently with atomic user receipts. */
 async function workSendResult(
   app: DeepBotApp,
-  args: { workId: string; text: string; reply?: string },
+  args: { workId: string; text: string; delivery?: WorkInputDelivery; reply?: string },
   api: { conversationId: string | number; taskId: string | number },
 ) {
   const preWork = await ownWork(app, api, args.workId);
@@ -159,6 +159,15 @@ async function workSendResult(
     : undefined;
   return app.mutateState(async (l, tx) => {
     const w = l.data.works.find((w) => w.id === args.workId)!;
+    const effectId = `tool-send:${api.taskId}`;
+    const unconfirmed = l.requests[`work-input-unconfirmed:${effectId}`];
+    if (unconfirmed) return receiptOutput(unconfirmed, true);
+    // A replay still belongs to the original assignment, even after the work was closed or reassigned.
+    const submitted = l.data.assignments.some(a => a.workId === w.id && a.inputIds.includes(effectId));
+    if (submitted || l.effects.some(e => e.id === effectId)) {
+      const status = submitted ? "这条补充已转交给原派活对象" : "这条补充已在 DeepBot 排队";
+      return receiptOutput(status, l.requests[ackRequestId] ? true : status);
+    }
     const activeSources = l.activeSources?.[w.threadId] ?? [];
     const sources = userTriggered ? activeSources : [];
     await requireCurrentReport(app, tx, l, w, reportId);
@@ -209,30 +218,24 @@ async function workSendResult(
     const assignment = l.data.assignments.find((a) => a.id === w.assignmentId);
     const assignee = assignment?.assignee ?? "self";
     const assigneeName = app.assigneeName(l, assignee);
-    const t3 = l.data.connectors.some((c) => c.id === assignee && c.t3);
-    const queued = t3 ? `补充在 DeepBot 排队，等待 ${assigneeName} 接收` : `补充已排队，等待 ${assigneeName} 接收`;
-    const receiptStatus = t3
+    const connector = l.data.connectors.find(c => c.id === assignee);
+    const delivery = args.delivery ?? "queue";
+    let queued = `补充已排队，等待 ${assigneeName} 接收`;
+    if (connector?.t3) queued = `补充在 DeepBot 排队，等待 ${assigneeName} 接收`;
+    if (connector?.herdr && delivery === "immediate") queued = `立即发送请求已提交，等待 ${assigneeName} 接收`;
+    const receiptStatus = connector?.t3
       ? `补充已在 DeepBot 排队，等待 ${assigneeName} 接收，送达状态会在事项进度中更新`
-      : `补充已排队，等待 ${assigneeName} 接收`;
-    const effectId = `tool-send:${api.taskId}`;
-    const alreadySent = assignment?.inputIds.includes(effectId) ?? false;
-    const alreadyQueued = l.effects.some((e) => e.id === effectId);
-    if (!alreadySent && !alreadyQueued) {
-      if (sources.length) w.attachmentMessageIds = [...new Set([...(w.attachmentMessageIds ?? []), ...sources])];
-      l.effects.push({
-        id: effectId,
-        kind: "send",
-        assignmentId: w.assignmentId,
-        text,
-        ...(sources.length ? { attachmentMessageIds: [...sources] } : {}),
-      });
-    }
-    if (
-      !alreadySent &&
-      !l.data.attentions.some(
-        (a) => a.workId === w.id && a.state === "open",
-      )
-    ) {
+      : queued;
+    if (sources.length) w.attachmentMessageIds = [...new Set([...(w.attachmentMessageIds ?? []), ...sources])];
+    l.effects.push({
+      id: effectId,
+      kind: "send",
+      assignmentId: w.assignmentId,
+      text,
+      delivery,
+      ...(sources.length ? { attachmentMessageIds: [...sources] } : {}),
+    });
+    if (!l.data.attentions.some(a => a.workId === w.id && a.state === "open")) {
       w.phase = "running";
       w.progress = queued;
       touchWork(l, w.id);
@@ -597,6 +600,10 @@ export function buildFrontToolSet(app: DeepBotApp) {
         parameters: obj({
           workId: str(),
           text: str(),
+          delivery: opt(oneOf(WORK_INPUT_DELIVERIES, {
+            description: "给 Herdr Antigravity 的进行中事项追加消息时，普通补充或要求稍后处理用 queue 排队；用户明确要求立即发送或现在插话时用 immediate。其他执行器沿用自身投递方式。",
+            default: "queue",
+          })),
           reply: opt(
             str({
               description:

@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
-import { HERDR_MACHINE_STATES, type ConnectorStatus, type HerdrMachineState } from "../protocol.ts";
+import { HERDR_MACHINE_STATES, WORK_INPUT_DELIVERIES, type ConnectorStatus, type HerdrMachineState } from "../protocol.ts";
 import type { Connector, ConnectorTool } from "./port.ts";
 import { HerdrDispatch } from "./herdr-dispatch.ts";
+import { prepareAgyInput, sameHerdrAddress } from "./herdr-input.ts";
 import {
   HERDR_MACHINE_NAME,
   herdrAgentStatuses,
@@ -212,6 +213,7 @@ export class HerdrConnector implements Connector {
   /** Work dispatched to a Herdr agent: launched in the window when it is open, else in the background. */
   readonly dispatch: HerdrDispatch;
   private readonly options: HerdrOptions;
+  readonly terminalInput = new KeyedSerial();
   private readonly closing = new KeyedSerial();
   private readonly opening = new KeyedSerial();
   private readonly remotePool = new Map<string, RemoteHerdrConnector>();
@@ -403,12 +405,39 @@ export class HerdrConnector implements Connector {
         return out.length > MAX_READ ? `…（前面已省略）\n${out.slice(-MAX_READ)}` : out;
       }
       case "herdr_agent_send": {
-        const terminal = await this.controllable(config, requireAddress(args.terminal));
-        // Text meant for an agent must never run as shell commands.
-        const shell = shellInForeground(await this.hcJson(config, ["get", "--", terminal]));
-        if (shell) throw new Error(`${terminal} 里的智能体已退出，前台是 ${shell}；不会把内容发进 shell，请用 herdr_agent_start 重新启动智能体`);
-        await this.hc(config, ["send", "--", terminal, requireText(args.text, "text", MAX_TEXT)], 70_000);
-        return { sent: true, terminal };
+        const delivery = args.delivery === undefined ? "queue" : args.delivery;
+        if (delivery !== "queue" && delivery !== "immediate") throw new Error("delivery 必须是 queue 或 immediate");
+        const text = requireText(args.text, "text", MAX_TEXT);
+        const requested = requireAddress(args.terminal);
+        // Resolve names before taking the lock; dispatch and aliases must serialize against the same core address.
+        const resolved = await this.hcJson(config, ["get", "--json", "--", requested]);
+        let terminal = requested;
+        if (isRecord(resolved) && typeof resolved.address === "string" && !sameHerdrAddress(requested, resolved.address)) {
+          const name = requested.split("/").at(-1);
+          if (resolved.name !== name) throw new Error("Herdr 返回的终端地址与目标不符");
+          const prefix = requested.slice(0, requested.length - name!.length);
+          const returned = requireAddress(resolved.address);
+          if (returned.includes("/") && (!prefix || !returned.startsWith(prefix))) throw new Error("Herdr 返回的机器与目标不符");
+          terminal = returned.includes("/") ? returned : prefix + returned;
+        }
+        return this.terminalInput.run(terminal, async () => {
+          const info = await this.hcJson(config, ["get", "--json", "--", terminal]);
+          if (!config.controlExisting && !startedByDeepBot(info)) throw new Error(`${terminal} 不是 DeepBot 启动的终端；如需操作已有终端，请在 connectors.json 的 herdr 中开启 controlExisting`);
+          const shell = shellInForeground(info);
+          if (shell) throw new Error(`${terminal} 里的智能体已退出，前台是 ${shell}；不会把内容发进 shell，请用 herdr_agent_start 重新启动智能体`);
+          if (isRecord(info) && terminalStatus(info) === "blocked") throw new Error(`补充没有写入：${terminal} 正在等你在 Herdr 里处理权限或提问`);
+          const agyInput = await prepareAgyInput(this, config, terminal, info, delivery).catch(error => {
+            throw new Error(`补充没有写入：${errorMessage(error)}`);
+          });
+          if (agyInput) {
+            const result = await agyInput.send(text);
+            try { await agyInput.confirm(text, parseJson(result.stdout)); }
+            catch (error) { throw new Error(`正文已提交，但${delivery === "immediate" ? "立即送达" : "排队"}未确认：${errorMessage(error)}`); }
+          } else {
+            await this.hc(config, ["send", "--", terminal, text], 70_000);
+          }
+          return { sent: true, terminal };
+        });
       }
       case "herdr_agent_wait": {
         const terminal = requireAddress(args.terminal);
@@ -901,7 +930,7 @@ const TOOLS: ConnectorTool[] = [
   }, ["agent"]) },
   { name: "herdr_agent_status", description: "查看一个终端的状态：working、idle、done、blocked、error 或已结束。blocked 表示需要用户处理。", inputSchema: object({ terminal: text("终端地址，例如 t7") }, ["terminal"]) },
   { name: "herdr_agent_read", description: "读取终端屏幕和最近的历史输出，用于查看智能体的进展和结果。", inputSchema: object({ terminal: text("终端地址"), lines: { type: "integer", description: "历史行数，默认 80，最多 400；0 只读当前屏幕" } }, ["terminal"]) },
-  { name: "herdr_agent_send", description: "给 DeepBot 启动的智能体发一条消息（粘贴并回车）。智能体处于 blocked 时不会发送，需要用户在 Herdr 里处理。", inputSchema: object({ terminal: text("终端地址"), text: text("要发送的内容") }, ["terminal", "text"]) },
+  { name: "herdr_agent_send", description: "给 DeepBot 启动的智能体发一条消息（粘贴并回车）。智能体处于 blocked 时不会发送，需要用户在 Herdr 里处理。", inputSchema: object({ terminal: text("终端地址"), text: text("要发送的内容"), delivery: { type: "string", enum: WORK_INPUT_DELIVERIES, description: "默认 queue，按终端常规方式发送。immediate 将工作中的 Antigravity 的这条补充送入当前轮。" } }, ["terminal", "text"]) },
   { name: "herdr_agent_wait", description: "等待智能体停止工作或终端结束，超时后返回当前状态（不代表失败，可再次等待）。派给 Herdr 的事项由后台跟踪，不要用它在前台反复等待。", inputSchema: object({ terminal: text("终端地址"), timeoutSeconds: { type: "integer", description: "最长等待秒数，默认 120，最多 600" } }, ["terminal"]) },
   { name: "herdr_agent_interrupt", description: "中断 DeepBot 启动的智能体当前这一轮（不结束进程）。", inputSchema: object({ terminal: text("终端地址") }, ["terminal"]) },
   { name: "herdr_agent_close", description: "用户明确要求清理不在执行的 Herdr 终端/标签页时，按地址关闭并移除单个终端（自动关闭其桌面标签页/窗格并清除历史）。支持 eligible（正常退出）、not_completed（非正常退出）、live_done（已完成仍在线）和 idle（在线空闲）；关闭前会实时重查状态，严格保护 working（运行中）、blocked（等待审批/提问/登录交互）、error 和 unknown_state 不被误删。在线终端先核验再 kill 后 rm（herdr-core 暂不支持带状态条件的原子 kill）。outcome 为 closed 才计为已关闭，skipped 表示保留或已不存在，unconfirmed 表示关闭结果无法确认。", inputSchema: object({

@@ -24,7 +24,7 @@ import {
 import { buildFrontStateSlices } from "../bot/tools.ts";
 import { isScheduleTrigger, isWorkDoneTrigger } from "../work/routine.ts";
 import { evaluateBotRelayGuard, resolveBotMessageAccess } from "../bot/team.ts";
-import { formatDispatchFiles } from "../connectors/port.ts";
+import { DispatchInputUnconfirmed, formatDispatchFiles } from "../connectors/port.ts";
 import { readChatImage } from "./chat-images.ts";
 import { extractMarkdownImageTargets } from "./preview-source.ts";
 import type { AgyRuntime } from "./agy-runtime.ts";
@@ -946,6 +946,7 @@ export async function processEffect(app: DeepBotApp, effectId: string): Promise<
     if (applied && "error" in result) app.emitAgentEvent({ type: "error", requestId: effect.id, message: result.error, seq: await app.sequence() });
     return true;
   }
+  let unconfirmed: DispatchInputUnconfirmed | undefined;
   if (effect.kind === "cancel") {
     const taskId = a.taskId ? Number(a.taskId) as TaskId : undefined;
     let ref = a.sessionRef;
@@ -981,10 +982,16 @@ export async function processEffect(app: DeepBotApp, effectId: string): Promise<
         return true;
       }
     }
-    await dispatcher?.send(a.sessionRef!, {
-      inputId: effect.id,
-      text: formatDispatchFiles(effect.text, paths),
-    });
+    try {
+      await dispatcher?.send(a.sessionRef!, {
+        inputId: effect.id,
+        text: formatDispatchFiles(effect.text, paths),
+        delivery: effect.delivery ?? "queue",
+      });
+    } catch (error) {
+      if (!(error instanceof DispatchInputUnconfirmed)) throw error;
+      unconfirmed = error;
+    }
   }
   await app.mutateState((l) => {
     if (!l.effects.some(e => e.id === effect.id)) return;
@@ -995,6 +1002,22 @@ export async function processEffect(app: DeepBotApp, effectId: string): Promise<
     if (!current) return;
     if (!current.inputIds.includes(effect.id))
       current.inputIds.push(effect.id);
+    if (unconfirmed) {
+      const work = l.data.works.find(w => w.id === current.workId);
+      if (!work) return;
+      const requestId = `work-input-unconfirmed:${effect.id}`;
+      const text = `补充消息已停止自动重试。${unconfirmed.message}`;
+      addMessage(l, {
+        threadId: work.threadId, author: { kind: "bot", id: work.ownerBotId },
+        kind: "text", text, requestId, ...workMessageMeta(work, "receipt"),
+      });
+      l.requests[requestId] = text;
+      if (isCurrentAssignment(l, current)) {
+        work.progress = text;
+        touchWork(l, work.id);
+      }
+      return;
+    }
     if (effect.kind === "send" && effect.id.startsWith("tool-send:")) {
       const work = l.data.works.find(
         (w) => w.id === current.workId && w.state === "open" && w.assignmentId === current.id,
