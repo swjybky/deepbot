@@ -60,7 +60,7 @@ export function defineSharedTool<S extends Schema & object>(spec: {
     name: spec.name,
     description: spec.description,
     inputSchema: isRecord(bridgeSchema) ? bridgeSchema : { type: "object" },
-    execute: async (rawArgs) => {
+    execute: async (rawArgs, callId) => {
       const normalized = normalizeBridgeArgs(rawArgs, spec.parameters);
       if (!validator.check(normalized)) {
         const detail = formatValidationError(validator.errors(normalized)[0]);
@@ -68,7 +68,7 @@ export function defineSharedTool<S extends Schema & object>(spec: {
       }
       const res = await spec.execute(
         normalized,
-        { conversationId, taskId: getTaskId() },
+        { conversationId, taskId: `${getTaskId()}:${callId}` },
         abortSignal ? { abortSignal } : {},
       );
       return {

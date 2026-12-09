@@ -2,7 +2,7 @@ import { open, readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { Bot, ExecutorSettings } from "../protocol.ts";
 import { DEFAULT_BOT_MAX_CONCURRENT, DEFAULT_FOREGROUND_MAX_TURNS, defaultExecutor } from "../defaults.ts";
-import type { Ledger } from "../work/ledger.ts";
+import { retireAttentions, type Ledger } from "../work/ledger.ts";
 import { normalizeRoutines } from "../work/routine.ts";
 import { migrateBotSupervisors } from "../bot/supervisor.ts";
 import { migrateBotTeams } from "../bot/team.ts";
@@ -172,6 +172,8 @@ export function migrateLedger(l: Ledger, workspaceOf: (botId: string) => string)
   }
   for (const r of data.rules) rename(r);
   for (const q of data.attentions) if (q.rule) rename(q.rule);
+  const ended = new Set(data.works.filter(w => w.state === "ended").map(w => w.id));
+  retireAttentions(l, q => q.workId !== undefined && ended.has(q.workId), "事项已结束");
   data.routines = normalizeRoutines(data.routines);
   for (const w of data.works)
     w.cwd ??= data.assignments.find((a) => a.id === w.assignmentId)?.brief.cwd ?? workspaceOf(w.ownerBotId);

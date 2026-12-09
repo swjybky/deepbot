@@ -13,7 +13,7 @@ import {
 import { obj, str, arr, bool, num, opt, map, union } from "@earendil-works/pi-schema";
 import { allowedPath } from "../policy/gate.ts";
 import type { DeepBotApp } from "../runtime/app.ts";
-import { textOf } from "../runtime/conversation-values.ts";
+import { ctx, textOf } from "../runtime/conversation-values.ts";
 import {
   addMessage,
   clearThreadActivity,
@@ -30,7 +30,7 @@ import type { Bot, HostedMessageImage, RouteRule, Routine, Work } from "../proto
 import { defineSharedTool, type BridgeToolFactory } from "../runtime/bridge-mcp.ts";
 import { finishTurnReceipt, receiptOutput } from "./turn-receipt.ts";
 import { toolOutput as out } from "./tool-output.ts";
-import { errorMessage } from "../wire-values.ts";
+import { arrayOf, errorMessage, shape, string } from "../wire-values.ts";
 import { mcpAllowed } from "../connectors/managed-mcp.ts";
 import { listBotCollaborators, teamsOfBot } from "./team.ts";
 import { isWorkDoneTrigger } from "../work/routine.ts";
@@ -44,10 +44,14 @@ async function ownWork(app: DeepBotApp, api: { conversationId: string | number }
   return w;
 }
 async function runTrigger(app: DeepBotApp, api: { conversationId: string | number }) {
-  const cliRequestId = app.activeCliRequestId(String(api.conversationId));
-  const input = cliRequestId !== undefined ? undefined : (await app.sessionLive(String(api.conversationId)))?.run?.inputs.at(-1);
-  const requestId = cliRequestId ?? (input === undefined ? undefined : (await app.sessionSubmissionStatus(String(input)))?.requestId);
+  const conversationId = String(api.conversationId);
+  const cliInput = app.activeCliInput(conversationId);
+  const inputs = cliInput ? [] : (await app.sessionLive(conversationId))?.run?.inputs ?? [];
+  const submissions = await Promise.all(inputs.map(id => app.sessionSubmissionStatus(String(id))));
+  const requestId = cliInput?.requestId ?? submissions.at(-1)?.requestId;
   return {
+    cliInput,
+    submissions,
     requestId,
     userMessageBatch: Boolean(requestId?.startsWith("batch:")),
     reportId: requestId?.startsWith("report:") ? requestId.slice("report:".length) : undefined,
@@ -61,6 +65,32 @@ async function requireCurrentReport(app: DeepBotApp, tx: Tx, l: Ledger, work: Wo
   const assignment = l.data.assignments.find(a => a.id === assignmentId);
   if (assignment?.workId === work.id && (assignment.outcome === "cancelled" || work.assignmentId !== assignment.id))
     throw new Error("旧派工的汇报不能变更此事项");
+}
+const questionBatch = shape({ messageIds: arrayOf(string) });
+async function questionTarget(app: DeepBotApp, api: { conversationId: string | number }, bot: Bot, requested?: string) {
+  const { cliInput, submissions, userMessageBatch, reportId } = await runTrigger(app, api);
+  const ledger = await app.ledgerSnapshot();
+  const sourceId = reportId ? await app.root.commit(tx => app.reportOwner(tx, ledger, reportId), ctx) : undefined;
+  const source = sourceId ? ledger.data.assignments.find(a => a.id === sourceId) : undefined;
+  let workId = requested ?? source?.workId;
+  if (!requested && !reportId) {
+    if (!userMessageBatch) return;
+    const messageIds = [...(cliInput?.userMessageIds ?? [])];
+    for (const submission of submissions) {
+      if (!submission?.requestId?.startsWith("batch:") || submission.entry === undefined) return;
+      const entry = await app.sessionEntry(submission.entry);
+      if (entry?.kind !== "im.batch" || !questionBatch(entry.data) || !entry.data.messageIds.length) return;
+      messageIds.push(...entry.data.messageIds);
+    }
+    const messages = await Promise.all(messageIds.map(id =>
+      ledger.data.messages.find(m => m.id === id && m.threadId === bot.threadId) ?? app.findMessage(id, bot.threadId),
+    ));
+    workId = messages[0]?.workId;
+    if (!workId || !messages.every(m => m?.author.kind === "person" && m.workId === workId)) return;
+  }
+  const work = ledger.data.works.find(w => w.id === workId && w.ownerBotId === bot.id);
+  if (!work) throw new Error("提问所属事项不存在或不属于当前 Bot");
+  return { workId: work.id, assignmentId: source?.workId === work.id ? source.id : work.assignmentId };
 }
 export type WorkReceiptKind = "reopen" | "append" | "reassign" | "cancel";
 const PREMATURE_EXECUTOR_CLAIM =
@@ -749,15 +779,17 @@ export function buildFrontToolSet(app: DeepBotApp) {
         execute: async (args, api) => {
           const b = await bot(app, api);
           if (!args.question.trim()) throw new Error("提问内容不能为空");
-          if (args.workId) await ownWork(app, api, args.workId);
+          const target = await questionTarget(app, api, b, args.workId);
           const hostedImages = await app.prepareOutboundHostedImages({
             botId: b.id,
             text: args.question,
-            ...(args.workId ? { workId: args.workId } : {}),
+            ...(target ? { workId: target.workId } : {}),
             conversationId: String(api.conversationId),
           });
           await app.mutateState((l) => {
-            const w = l.data.works.find((w) => w.id === args.workId);
+            const w = target && l.data.works.find(w => w.id === target.workId);
+            if (target && (w?.state !== "open" || w.assignmentId !== target.assignmentId))
+              throw new Error("派工已结束或已变更，请重新核对事项");
             app.openAttention(l, {
               id: `ask-tool:${api.taskId}`,
               botId: b.id,

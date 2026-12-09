@@ -34,6 +34,7 @@ import {
   fingerprint,
   queueInput,
   reportInputText,
+  retireAttentions,
   touchWork,
   workMessageMeta,
   type Ledger,
@@ -803,13 +804,7 @@ export async function cancelWork(app: DeepBotApp, l: Ledger, tx: Tx, workId: str
     else if (a.sessionRef && l.data.connectors.some(c => c.id === a.assignee && c.remoteT3))
       w.progress = "等待远端 T3 Code 确认停止";
   }
-  for (const a of l.data.attentions.filter(
-    (a) => a.workId === w.id && a.state === "open",
-  )) {
-    a.state = "resolved";
-    a.value = "事项已取消";
-    delete a.replyPending;
-  }
+  retireAttentions(l, a => a.workId === w.id, "事项已取消");
   for (const child of l.data.works.filter(
     (c) => c.parentWorkId === w.id && c.state === "open",
   ))
@@ -871,13 +866,7 @@ export async function reassignWork(
     const effect = await queueAssignmentCancellation(app, tx, l, a, `reassign-cancel:${a.id}`, "事项改派");
     if (a.assignee === "self") await app.scheduleEffect(tx, effect);
   }
-  for (const a of l.data.attentions.filter(
-    (a) => a.workId === w.id && a.state === "open",
-  )) {
-    a.state = "resolved";
-    a.value = "事项已改派";
-    delete a.replyPending;
-  }
+  retireAttentions(l, a => a.workId === w.id, "事项已改派");
   if (nextHerdrLaunch === null) {
     delete w.herdrLaunch;
   } else if (nextHerdrLaunch) {
@@ -1042,7 +1031,7 @@ export async function syncWorkerProgress(app: DeepBotApp, assignmentId: string, 
   if (!change(await app.ledgerSnapshot())) return;
   await app.updateLedger(l => {
     const update = change(l);
-    if (update) { update.work.progress = update.progress; touchWork(l, update.work.id); }
+    if (update) { update.work.progress = update.progress; touchWork(l, update.work.id, "progress"); }
   });
 }
 
@@ -1051,6 +1040,8 @@ export async function acceptReport(app: DeepBotApp, incoming: Report, feed?: Rep
       !Number.isFinite(incoming.createdAt) || !["progress", "ready", "failed", "permission", "question", "artifact", "blocked"].includes(incoming.kind))
     throw new Error("汇报字段无效");
   const sourceKey = feed && app.dispatchers.get(feed.ref.assignee) instanceof T3CodeConnector ? createHash("sha256").update(incoming.id).digest("hex") : undefined;
+  const progressOnly = incoming.kind === "progress" && !incoming.remoteRequest && !incoming.botApproved &&
+    !incoming.evidence?.length && !incoming.invalidatedPermissionIds?.length && !incoming.resolvedRequests?.length;
   const apply = async (l: Ledger, tx: Tx) => {
     let report = incoming;
     const a = l.data.assignments.find((a) => a.id === report.assignmentId);
@@ -1072,6 +1063,7 @@ export async function acceptReport(app: DeepBotApp, incoming: Report, feed?: Rep
       if (app.board) await app.board.append(tx, report, sourceKey); else l.reports.push(copy(report));
       return a.cursor;
     }
+    const previousPhase = w.phase;
     const remote = report.remoteRequest && app.dispatchers.get(a.assignee)?.respondRequest;
     const isRemoteHerdr = Boolean(remoteHerdrMachine(app, l, a.assignee));
     if (!remote && (report.kind === "progress" || report.kind === "artifact" || report.kind === "ready")) {
@@ -1179,20 +1171,15 @@ export async function acceptReport(app: DeepBotApp, incoming: Report, feed?: Rep
         externalUrl: report.externalUrl,
       });
     else if (report.kind !== "progress" && report.kind !== "artifact") {
-      if (report.kind === "ready" || report.kind === "failed")
-        for (const attention of l.data.attentions.filter(
-          (q) =>
-            q.assignmentId === a.id &&
-            q.kind === "external" &&
-            q.state === "open",
-        )) {
-          attention.state = "resolved";
-          attention.value = "对方已结束等待";
-        }
-      if (report.kind === "ready") w.phase = "review";
+      if (report.kind === "ready") {
+        retireAttentions(l, q => q.assignmentId === a.id &&
+          (q.kind === "external" || (q.kind === "decision" && !q.remoteRequest)), "对方已结束等待");
+        w.phase = "review";
+      }
       if (report.kind === "question" || report.kind === "blocked")
         w.phase = "waiting";
       if (report.kind === "failed") {
+        retireAttentions(l, q => q.workId === w.id, "对方已结束等待");
         a.state = "ended";
         a.outcome = "failed";
         w.phase = "failed";
@@ -1208,18 +1195,16 @@ export async function acceptReport(app: DeepBotApp, incoming: Report, feed?: Rep
         due: Date.now(),
       });
     }
-    touchWork(l, w.id);
+    touchWork(l, w.id, progressOnly && w.phase === previousPhase ? "progress" : "revision");
     if (w.state === "ended") app.settleWorkTriggeredRoutines(l, w);
     if (report.kind === "permission" || report.remoteRequest || (report.kind === "question" && report.externalUrl))
       await app.archiveOverflowForThread(tx, l, w.threadId);
     return a.cursor;
   };
-  const simple = incoming.kind === "progress" && !incoming.remoteRequest && !incoming.botApproved &&
-    !incoming.evidence?.length && !incoming.invalidatedPermissionIds?.length && !incoming.resolvedRequests?.length;
   const board = app.board;
-  const cursor = board ? await app.root.commit(tx => simple ? board.progress(tx, incoming, feed, sourceKey) : board.edit(tx, false, apply, incoming), ctx) : await app.updateLedger(apply);
+  const cursor = board ? await app.root.commit(tx => progressOnly ? board.progress(tx, incoming, feed, sourceKey) : board.edit(tx, false, apply, incoming), ctx) : await app.updateLedger(apply);
   if (board) {
-    if (simple) board.invalidateCache();
+    if (progressOnly) board.invalidateCache();
     else board.commitCache();
   }
   if (incoming.kind === "failed") void app.cleanTmpIfIdle().catch(() => {});
@@ -1444,7 +1429,10 @@ export async function reviewWork(
       }
     }
     const delivered = accepted || w.outcome === "failed";
-    if (delivered) clearThreadActivity(l, w.threadId);
+    if (delivered) {
+      retireAttentions(l, q => q.workId === w.id, "事项已结束");
+      clearThreadActivity(l, w.threadId);
+    }
     l.requests[`review:${key}`] = delivered ? "delivered" : "done";
     touchWork(l, w.id);
     if (w.state === "ended") app.settleWorkTriggeredRoutines(l, w);

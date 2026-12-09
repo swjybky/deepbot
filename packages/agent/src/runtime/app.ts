@@ -1579,8 +1579,8 @@ export class DeepBotApp {
       extensions: [this.worker, this.codingTools, this.connectorTools, this.codemode],
     };
   }
-  activeCliRequestId(conversationId: string): string | undefined {
-    return this.agyRuntime.activeRequestId(conversationId);
+  activeCliInput(conversationId: string) {
+    return this.agyRuntime.activeFrontInput(conversationId);
   }
   isLocalAgentBot(bot: Pick<Bot, "agentConfig">): boolean {
     return Boolean(bot.agentConfig);

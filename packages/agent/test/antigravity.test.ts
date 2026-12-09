@@ -335,6 +335,36 @@ test("antigravity Bot syncs AGENTS.md bidirectionally, accepts images unconditio
   }
 });
 
+test("a CLI question keeps its work when a later chat batch arrives during its MCP call", async t => {
+  const ctx = await openAgyTestApp();
+  t.after(() => ctx.cleanup());
+  const app = ctx.app;
+  const work = await app.createWork("xiaocai", { title: "核对部署环境", goal: "HANG_WORKER", criteria: ["确认环境"], assignee: "self" }, "cli-scope");
+  const send = { type: "message.send" as const, botId: "xiaocai", threadId: work.threadId };
+  const resolveBot = app.botForConversation.bind(app);
+  let advanced = false;
+  t.mock.method(app, "botForConversation", async (conversationId: string) => {
+    if (!advanced && app.activeCliInput(conversationId)?.requestId === "batch:scoped-question") {
+      advanced = true;
+      await app.command({ ...send, requestId: "later-chat", text: "另外聊件事" });
+      await eventually(async () => {
+        const l = await app.ledgerSnapshot();
+        const later = l.data.messages.find(m => m.requestId === "later-chat");
+        return later && l.activeSources?.[work.threadId]?.[0] === later.id;
+      }, "later chat becomes the latest thread source while ask is in flight");
+    }
+    return resolveBot(conversationId);
+  });
+  await app.command({ ...send, requestId: "scoped-question", text: "MOCK_ASK_USER", workId: work.id });
+  await eventually(async () => (await app.ledgerSnapshot()).data.attentions.some(a => a.question === "需要确认部署环境？"), "CLI question delivered");
+  const state = (await app.ledgerSnapshot()).data;
+  const card = state.attentions.find(a => a.question === "需要确认部署环境？")!;
+  assert.ok(advanced);
+  assert.equal(card.workId, work.id);
+  assert.equal(card.assignmentId, work.assignmentId);
+  assert.equal(state.messages.find(m => m.kind === "ask" && m.attentionId === card.id)!.workId, work.id);
+});
+
 test("antigravity foreground and self share the same agentConfig, deliver artifacts, reuse session on reopen, enforce path boundaries, and support cancel", async () => {
   const ctx = await openAgyTestApp();
   try {

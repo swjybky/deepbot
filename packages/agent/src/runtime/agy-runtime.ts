@@ -208,7 +208,7 @@ export class AgyRuntime {
   private readonly frontSlots = new Map<string, FrontSessionSlot>();
   private readonly frontEpochs = new Map<string, number>();
   private readonly warmTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly activeRequestIds = new Map<string, string>();
+  private readonly activeFrontInputs = new Map<string, { requestId: string; userMessageIds: readonly string[] }>();
   private readonly pendingFrontCounts = new Map<string, number>();
   private readonly lastCatalogRefreshAt = new Map<LocalAgentId, number>();
   private readonly breaker: AgyModelBreaker;
@@ -463,8 +463,8 @@ export class AgyRuntime {
     };
   }
 
-  activeRequestId(conversationId: string): string | undefined {
-    return this.activeRequestIds.get(conversationId);
+  activeFrontInput(conversationId: string) {
+    return this.activeFrontInputs.get(conversationId);
   }
 
   hasActiveFrontTurn(threadId: string): boolean {
@@ -745,7 +745,7 @@ export class AgyRuntime {
         producedPaths: new Set<string>(),
         outputTexts: [] as string[],
       };
-      this.activeRequestIds.set(input.conversationId, input.requestId);
+      this.activeFrontInputs.set(input.conversationId, { requestId: input.requestId, userMessageIds: input.userMessageIds });
 
       const stepList: { id: string; name: string; state: ChatToolStep["state"] }[] = [];
       let finalSegmentText = "";
@@ -1357,7 +1357,7 @@ export class AgyRuntime {
           }
         }
       } finally {
-        this.activeRequestIds.delete(input.conversationId);
+        this.activeFrontInputs.delete(input.conversationId);
         const currentSlot = activeSlot ?? this.frontSlots.get(input.threadId);
         if (currentSlot) {
           currentSlot.bridge.setHooks({});
@@ -1484,6 +1484,6 @@ export class AgyRuntime {
     }
     this.frontSlots.clear();
     this.workers.close();
-    this.activeRequestIds.clear();
+    this.activeFrontInputs.clear();
   }
 }

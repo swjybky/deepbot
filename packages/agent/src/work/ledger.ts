@@ -261,11 +261,24 @@ export function clearThreadActivity(ledger: Ledger, threadId: string) {
   if (ledger.data.chatActivity) delete ledger.data.chatActivity[threadId];
   if (ledger.data.chatTools) delete ledger.data.chatTools[threadId];
 }
-export function touchWork(ledger: Ledger, workId: string) {
+export function retireAttentions(ledger: Ledger, matches: (a: Snapshot["attentions"][number]) => boolean, reason: string) {
+  for (const a of ledger.data.attentions) {
+    if (a.state !== "open" || !matches(a)) continue;
+    a.state = "resolved";
+    a.value = reason;
+    if (a.replyPending) delete a.answeredVia;
+    delete a.replyPending;
+  }
+}
+export function markWorkUpdated(work: Partial<Pick<Work, "revision" | "updatedAt">>, change: "progress" | "revision") {
+  if (change === "revision") work.revision = (work.revision ?? 0) + 1;
+  // Remote detail views use updatedAt to observe progress even within the same millisecond.
+  work.updatedAt = Math.max(Date.now(), (work.updatedAt ?? 0) + 1);
+}
+export function touchWork(ledger: Ledger, workId: string, change: "progress" | "revision" = "revision") {
   const work = ledger.data.works.find((w) => w.id === workId);
   if (work) {
-    work.revision++;
-    work.updatedAt = Date.now();
+    markWorkUpdated(work, change);
     changed(ledger);
   }
 }

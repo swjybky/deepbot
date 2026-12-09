@@ -310,6 +310,9 @@ function receiveAgentEvent(event: AgentMessage) {
   }
   if (event.type === "work.updated") {
     const previous = snapshot();
+    const current = previous.works.find(w => w.id === event.work.id);
+    if (current && (event.work.revision < current.revision ||
+        (event.work.revision === current.revision && event.work.updatedAt < current.updatedAt))) return;
     const next = { ...previous, works: replace(previous.works, event.work) };
     setSnapshot(next);
     emitRuntimeTransition({ kind: "work.updated", previous, next, work: event.work });

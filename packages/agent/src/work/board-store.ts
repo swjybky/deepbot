@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDoc, defineDocFamily, type ConversationId, type DocumentReader, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import type { Assignment, Attention, Bot, Message, Report, SessionRef, Thread, Work } from "../protocol.ts";
-import { copy, CoreDoc, reportInputText, type Ledger } from "./ledger.ts";
+import { copy, CoreDoc, markWorkUpdated, reportInputText, type Ledger } from "./ledger.ts";
 
 const semantics = { version: 1, scope: "conversation", history: "latest", fork: "initial" } as const;
 export function boardMember<T extends JsonObject>(kind: string, initial: () => T, maxDeltas = 32) {
@@ -299,6 +299,7 @@ export class BoardStore {
     await this.append(tx, report, sourceKey);
     const work = await this.doc(tx, WorkState, a.workId);
     if (a.state !== "ended" && work.state === "open" && work.assignmentId === report.assignmentId) {
+      const previousPhase = work.phase;
       if (work.phase === "waiting") {
         const attentions = await this.workflow(tx, "attentions") as { assignmentId?: string; workId?: string; state?: string }[];
         if (!attentions.some(q => (q.assignmentId === report.assignmentId || q.workId === a.workId) && q.state === "open")) {
@@ -308,8 +309,7 @@ export class BoardStore {
       delete work.progress;
       delete work.liveStatus;
       work.progressKey = digest(report.id);
-      work.revision = work.revision! + 1;
-      work.updatedAt = Date.now();
+      markWorkUpdated(work, work.phase === previousPhase ? "progress" : "revision");
       await this.publishProgress(tx, a.workId, report.text);
     }
     return a.cursor;
@@ -335,8 +335,7 @@ export class BoardStore {
       delete work.liveStatus;
       work.progress = status;
     }
-    work.revision = work.revision! + 1;
-    work.updatedAt = Date.now();
+    markWorkUpdated(work, "progress");
     await this.publishProgress(tx, a.workId);
   }
   private async publishProgress(tx: Tx, workId: string, progress?: string) {
