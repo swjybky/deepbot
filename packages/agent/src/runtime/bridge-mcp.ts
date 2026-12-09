@@ -3,6 +3,7 @@ import { createServer, type Server } from "node:http";
 import { defineTool } from "@earendil-works/pi-durable";
 import { compile, type Schema, type Static } from "@earendil-works/pi-schema";
 import { textOf } from "./conversation-values.ts";
+import { mcpToolResult, OUTPUT_READER, outputReader } from "./bridge-output.ts";
 import { errorMessage, isArray, isRecord, number, string } from "../wire-values.ts";
 
 export type BridgeToolExecutionResult = {
@@ -111,6 +112,7 @@ export type BridgeStepEvent = {
 
 type BridgeSession = {
   token: string;
+  paginateOutput: boolean;
   tools: () => Promise<BridgeToolDefinition[]> | BridgeToolDefinition[];
   onStep?: (event: BridgeStepEvent) => void;
   onTerminate?: () => void;
@@ -226,17 +228,21 @@ export class BridgeMcpServer {
 
   async openSession(options: {
     tools: () => Promise<BridgeToolDefinition[]> | BridgeToolDefinition[];
+    paginateOutput?: boolean;
     onStep?: (event: BridgeStepEvent) => void;
     onTerminate?: () => void;
   }) {
     const origin = await this.ensureStarted();
     const token = randomBytes(24).toString("hex");
+    const calls: BridgeCallRecord[] = [];
+    const reader = options.paginateOutput ? outputReader(calls) : undefined;
     const session: BridgeSession = {
       token,
-      tools: options.tools,
+      paginateOutput: Boolean(reader),
+      tools: reader ? async () => [...await options.tools(), reader] : options.tools,
       ...(options.onStep ? { onStep: options.onStep } : {}),
       ...(options.onTerminate ? { onTerminate: options.onTerminate } : {}),
-      calls: [],
+      calls,
     };
     this.sessions.set(token, session);
     return {
@@ -369,6 +375,7 @@ export class BridgeMcpServer {
         throw new Error(`DeepBot MCP 未提供工具：${toolName}`);
       }
       const callId = `mcp-${randomUUID()}`;
+      const frontOutput = session.paginateOutput ? { name: target.name, callId } : undefined;
       session.onStep?.({ callId, name: target.name, state: "running" });
       try {
         const outcome = await target.execute(rawArgs, callId);
@@ -377,7 +384,8 @@ export class BridgeMcpServer {
           callId,
           name: target.name,
           args: rawArgs,
-          outputText: outcome.text,
+          // A page's original is already retained on its source call until drainCalls().
+          outputText: frontOutput && target.name === OUTPUT_READER && !isErr ? "" : outcome.text,
           isError: isErr,
           ...(isErr ? { errorDetail: outcome.text } : {}),
           ...(outcome.receipt !== undefined ? { receipt: outcome.receipt } : {}),
@@ -393,10 +401,7 @@ export class BridgeMcpServer {
           ...(outcome.terminate ? { terminate: true } : {}),
         });
         if (outcome.terminate) session.onTerminate?.();
-        return {
-          content: [{ type: "text", text: outcome.text }],
-          ...(isErr ? { isError: true } : {}),
-        };
+        return mcpToolResult(outcome.text, isErr, frontOutput);
       } catch (error) {
         const msg = errorMessage(error);
         session.calls.push({
@@ -409,10 +414,7 @@ export class BridgeMcpServer {
           timestamp: Date.now(),
         });
         session.onStep?.({ callId, name: target.name, state: "failed" });
-        return {
-          content: [{ type: "text", text: msg }],
-          isError: true,
-        };
+        return mcpToolResult(msg, true, frontOutput);
       }
     }
     return {};

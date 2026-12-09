@@ -1405,6 +1405,7 @@ export class AgyRuntime {
     if (existing) return existing;
     let slotRef: FrontSessionSlot | undefined;
     const bridge = await this.host.bridgeMcp.openSession({
+      paginateOutput: true,
       tools: () =>
         this.host.frontToolsFor(
           input.conversationId,

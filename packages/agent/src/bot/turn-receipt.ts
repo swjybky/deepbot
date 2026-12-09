@@ -21,10 +21,14 @@ export const TURN_ACTIONS: Record<string, string> = {
   routine_set: "保存例行", routine_delete: "请求删除例行", work_start: "发起事项", work_send: "补充事项", work_reassign: "改派事项",
   work_cancel: "停止事项", work_review: "验收事项",
 };
-export const TURN_LOOKUPS: Record<string, string> = {
+const readOnlyLookups = {
   routine_list: "查询例行", work_projects: "查询项目", work_detail: "查看事项",
   work_log: "读取事项日志", history_search: "检索历史", current_time: "查询时间",
-  read_file: "读取文件", list_files: "列出文件", web_read: "读取网页", skill_read: "读取技能", codemode: "调用连接器", connector_call: "调用连接器",
+  read_file: "读取文件", list_files: "列出文件", web_read: "读取网页", skill_read: "读取技能",
+  connector_list: "列出连接器", read_tool_output: "读取工具结果",
+};
+export const TURN_LOOKUPS: Record<string, string> = {
+  ...readOnlyLookups, codemode: "调用连接器", connector_call: "调用连接器",
 };
 const actions = TURN_ACTIONS;
 const lookups = TURN_LOOKUPS;
@@ -112,6 +116,11 @@ export class TurnReceiptAccumulator {
           this.summaries.clear();
           this.errors.clear();
           this.errorsByTool.clear();
+        } else {
+          // Delivery settles earlier lookups. An unrelated action may still need an error receipt.
+          for (const name of this.errorsByTool.keys()) {
+            if (Object.hasOwn(readOnlyLookups, name)) this.clearToolErrors(name);
+          }
         }
       } else if (typeof input.receipt === "string") {
         if (!this.explicitReply) this.summaries.add(input.receipt);
