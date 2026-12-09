@@ -467,10 +467,18 @@ export function createAgyHost(app: DeepBotApp): AgyRuntimeHost {
       }
     },
     commitFrontTurn: async (threadId, outcome) => {
+      const alreadySaidSame =
+        !outcome.aborted &&
+        Boolean(outcome.finalText) &&
+        outcome.calls.some(
+          c => !c.isError && c.name === "say" && String(c.args.text ?? "").trim() === outcome.finalText,
+        );
+      const effectiveFinalText = alreadySaidSame ? "" : outcome.finalText;
+
       let fallbackReceiptText: string | undefined;
       const userTriggered =
         outcome.requestId.startsWith("batch:") || outcome.requestId.startsWith("attention:");
-      if (!outcome.aborted && !outcome.error && !outcome.finalText && userTriggered) {
+      if (!outcome.aborted && !outcome.error && !effectiveFinalText && userTriggered) {
         const acc = new TurnReceiptAccumulator();
         for (const call of outcome.calls) {
           acc.recordToolResult({
@@ -490,14 +498,8 @@ export function createAgyHost(app: DeepBotApp): AgyRuntimeHost {
         }
       }
 
-      const alreadySaidSame =
-        !outcome.aborted &&
-        Boolean(outcome.finalText) &&
-        outcome.calls.some(
-          c => !c.isError && c.name === "say" && String(c.args.text ?? "").trim() === outcome.finalText,
-        );
       const replyBody = !outcome.aborted
-        ? (!alreadySaidSame && outcome.finalText ? outcome.finalText : fallbackReceiptText)
+        ? (effectiveFinalText || fallbackReceiptText)
         : undefined;
       const replyHostedImages = replyBody
         ? await app.prepareOutboundHostedImages({

@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { Cursor, EntryRecord, HookApi, RunSummary } from "@earendil-works/pi-durable";
 import type { DeepBotApp } from "../runtime/app.ts";
+import { isSilentControlTool } from "../runtime/chat-tools.ts";
 import { finalChatText, textOf } from "../runtime/conversation-values.ts";
 import { arrayOf, isRecord, shape, string } from "../wire-values.ts";
 import { addMessage } from "../work/ledger.ts";
@@ -87,6 +88,7 @@ export class TurnReceiptAccumulator {
     quietRequest?: string | undefined;
   }) {
     if (input.isError) {
+      if (isSilentControlTool(input.name)) return;
       const detail = Object.hasOwn(actions, input.name) && input.errorDetail
         ? input.errorDetail.split("\n", 1)[0]?.trim().slice(0, 240)
         : undefined;
@@ -98,12 +100,12 @@ export class TurnReceiptAccumulator {
         this.errorsByTool.set(input.name, list);
       }
       list.add(message);
-    } else if (input.name === "pass") {
-      if (input.quietRequest) this.quietRequest = input.quietRequest;
     } else {
       // A same-turn retry that succeeds supersedes earlier failure receipts from the same tool.
       this.clearToolErrors(input.name);
-      if (input.receipt === true) {
+      if (input.name === "pass") {
+        if (input.quietRequest) this.quietRequest = input.quietRequest;
+      } else if (input.receipt === true) {
         this.delivered = true;
         if (input.name === "say" || input.name === "react" || input.name === "ask") {
           this.explicitReply = true;

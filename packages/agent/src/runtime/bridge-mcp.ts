@@ -54,17 +54,19 @@ export function defineSharedTool<S extends Schema & object>(spec: {
       };
     },
   });
+  const bridgeSchema = sanitizeMcpSchema(spec.parameters);
   const toBridge: BridgeToolFactory = (conversationId, getTaskId, abortSignal) => ({
     name: spec.name,
     description: spec.description,
-    inputSchema: isRecord(spec.parameters) ? spec.parameters : { type: "object" },
+    inputSchema: isRecord(bridgeSchema) ? bridgeSchema : { type: "object" },
     execute: async (rawArgs) => {
-      if (!validator.check(rawArgs)) {
-        const firstErr = validator.errors(rawArgs)[0];
-        throw new Error(`参数无效${firstErr?.message ? `：${firstErr.message}` : ""}`);
+      const normalized = normalizeBridgeArgs(rawArgs, spec.parameters);
+      if (!validator.check(normalized)) {
+        const detail = formatValidationError(validator.errors(normalized)[0]);
+        throw new Error(`参数无效${detail ? `：${detail}` : ""}`);
       }
       const res = await spec.execute(
-        rawArgs,
+        normalized,
         { conversationId, taskId: getTaskId() },
         abortSignal ? { abortSignal } : {},
       );
@@ -122,6 +124,71 @@ function sanitizeMcpSchema(schema: unknown): unknown {
   for (const [key, value] of Object.entries(schema)) {
     if (key === "additionalProperties" && value === false) continue;
     out[key] = sanitizeMcpSchema(value);
+  }
+  return out;
+}
+
+function allowsNull(schema: unknown): boolean {
+  if (!isRecord(schema)) return false;
+  if (schema.type === "null") return true;
+  if (isArray(schema.type) && schema.type.includes("null")) return true;
+  const branches = isArray(schema.anyOf) ? schema.anyOf : isArray(schema.oneOf) ? schema.oneOf : undefined;
+  return Boolean(branches?.some(allowsNull));
+}
+
+function formatValidationError(error: { path?: string; message?: string } | undefined): string {
+  if (!error?.message) return "";
+  const fieldPath = error.path
+    ? error.path
+        .slice(1)
+        .split("/")
+        .map(segment => segment.replace(/~1/g, "/").replace(/~0/g, "~"))
+        .join(".")
+    : "";
+  return fieldPath ? `${fieldPath}: ${error.message}` : error.message;
+}
+
+/**
+ * Aligns incoming MCP arguments with the sanitized schema advertised to AGY:
+ * - Strips undeclared keys on closed object schemas (`additionalProperties: false`) so extra model fields never fail validation or leak into tool handlers.
+ * - Drops `null` / `undefined` on optional non-nullable properties while keeping required `null` values intact so validation still rejects them.
+ */
+function normalizeBridgeArgs(value: unknown, schema: unknown): unknown {
+  if (!isRecord(schema)) return value;
+  if (isArray(value)) {
+    return isRecord(schema.items) ? value.map(item => normalizeBridgeArgs(item, schema.items)) : value;
+  }
+  if (!isRecord(value)) return value;
+
+  const branches = isArray(schema.anyOf) ? schema.anyOf : isArray(schema.oneOf) ? schema.oneOf : undefined;
+  if (branches) {
+    const objectBranches = branches.filter(
+      branch =>
+        isRecord(branch) &&
+        (branch.type === "object" || isRecord(branch.properties) || branch.additionalProperties !== undefined),
+    );
+    return objectBranches.length === 1 ? normalizeBridgeArgs(value, objectBranches[0]) : value;
+  }
+
+  const props = isRecord(schema.properties) ? schema.properties : undefined;
+  if (!props && schema.additionalProperties === undefined) return value;
+
+  const required = new Set(isArray(schema.required) ? schema.required.filter(string) : []);
+  const stripUnknown = schema.additionalProperties === false && props !== undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (stripUnknown && !Object.hasOwn(props, key)) continue;
+    if (props && Object.hasOwn(props, key)) {
+      const propSchema = props[key];
+      if ((val === undefined || (val === null && !allowsNull(propSchema))) && !required.has(key)) {
+        continue;
+      }
+      out[key] = normalizeBridgeArgs(val, propSchema);
+    } else {
+      out[key] = isRecord(schema.additionalProperties)
+        ? normalizeBridgeArgs(val, schema.additionalProperties)
+        : val;
+    }
   }
   return out;
 }
@@ -283,13 +350,14 @@ export class BridgeMcpServer {
     if (method === "tools/list") {
       const tools = await session.tools();
       return {
-        tools: tools.map(tool => ({
-          name: tool.name,
-          description: tool.description,
-          inputSchema: isRecord(sanitizeMcpSchema(tool.inputSchema))
-            ? sanitizeMcpSchema(tool.inputSchema)
-            : { type: "object" },
-        })),
+        tools: tools.map(tool => {
+          const sanitized = sanitizeMcpSchema(tool.inputSchema);
+          return {
+            name: tool.name,
+            description: tool.description,
+            inputSchema: isRecord(sanitized) ? sanitized : { type: "object" },
+          };
+        }),
       };
     }
     if (method === "tools/call") {
