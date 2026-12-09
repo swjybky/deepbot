@@ -130,6 +130,32 @@ test("work list separates every active and ended phase and moves updated works b
  expect(app.count("id:works-ended")).toBe(0);
 });
 
+test("a late progress update cannot put a delivered work back in the active panel", async () => {
+ const app = await open("../FixtureApp.tsx", { width: 1280, height: 1000, platform: "linux" });
+ await app.waitFor("id:message-m1");
+ await app.press("id:bot-pill");
+ await app.press("id:works-ended-toggle");
+ const update = (phase: WorkPhase, revision: number) => app.host.send("agent", {
+   type: "work.updated", work: { ...work("confirmed", phase), revision, updatedAt: revision },
+ });
+ await update("waiting", 2);
+ await app.waitFor("id:works-active >> id:work-confirmed");
+ await update("running", 3);
+ await app.waitFor("id:work-confirmed-running");
+ await update("review", 4);
+ await app.waitFor("id:work-confirmed-running", { state: "gone" });
+ await update("done", 5);
+ await app.waitFor("id:works-ended >> id:work-confirmed");
+ await update("running", 3);
+ // The next work update is a barrier for the preceding progress event in the host queue.
+ await app.host.send("agent", { type: "work.updated", work: work("another", "running") });
+ await app.waitFor("id:works-active >> id:work-another");
+ expect(app.count("id:works-active >> id:work-confirmed")).toBe(0);
+ expect(app.count("id:works-ended >> id:work-confirmed")).toBe(1);
+ await update("running", 6);
+ await app.waitFor("id:works-active >> id:work-confirmed-running");
+});
+
 test("work list shows title-only rows and opens full content from both groups", async () => {
  const app = await open("../FixtureApp.tsx", { width: 1280, height: 1000, platform: "linux" });
  await app.waitFor("id:message-m1");

@@ -43,6 +43,12 @@
       "wait": "id:routine-work-select"
     },
     {
+      "select": [
+        "id:routine-work-select",
+        "上游事项{{token}} · 验收中"
+      ]
+    },
+    {
       "type": [
         "id:routine-name",
         "接力例行{{token}}"
