@@ -672,7 +672,7 @@ test("remote Herdr enforces manual approval with machine tag across policy, disp
         decision: "approve",
         reason: "trying to auto approve remote",
       }, "task-remote-approve"),
-      /远端 Herdr（vps）首期强制人工审批/,
+      /远端 Herdr（vps）的权限请求只能由用户本人审批/,
     );
     assert.equal(core.keysSent.length, 0, "no keys may be sent to remote terminal on refused auto-approval");
 
@@ -695,7 +695,7 @@ test("remote Herdr enforces manual approval with machine tag across policy, disp
       createdAt: Date.now(),
     });
     assert.match(guidance, /远端 Herdr（vps）/);
-    assert.match(guidance, /首期强制人工审批/);
+    assert.match(guidance, /只能由用户本人审批/);
   } finally {
     await app.close();
     await rm(dir, { recursive: true, force: true });

@@ -670,7 +670,7 @@ export async function respondHerdrPermissionAsBot(
   const preRemoteMachine = remoteMachineOf(pre, preAssignment.assignee);
   if (args.decision !== "escalate") {
     if (preRemoteMachine) {
-      throw new Error(`远端 Herdr（${preRemoteMachine}）首期强制人工审批，不能由 Bot 自主代审，请转交用户本人处理`);
+      throw new Error(`远端 Herdr（${preRemoteMachine}）的权限请求只能由用户本人审批，不能由 Bot 自主代审，请转交用户本人处理`);
     }
     if (pre.data.settings.permissions.herdrBotApproval !== true) {
       throw new Error("「允许 Bot 自主代审 Herdr 权限」开关已关闭，Herdr 权限审批必须由用户本人处理");

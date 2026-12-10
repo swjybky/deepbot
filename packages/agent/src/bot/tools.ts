@@ -269,6 +269,9 @@ function buildFrontDispatchers(app: DeepBotApp, l: Readonly<Ledger>) {
         available: c.available,
         ...(c.reason ? { reason: c.reason } : {}),
         ...(c.remoteT3 ? { remoteT3: true } : {}),
+        ...(c.transport === "acp"
+          ? { note: "ACP 执行器只有自己的专用工具：不能运行通用命令，也没有可供你调用的 read_file。让它用自己的文件编辑工具交付，你用 read_file 独立核验。" }
+          : {}),
         ...(c.herdr
           ? (() => {
               const all = app.herdrAgents(c.id);
@@ -844,7 +847,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
       defineTool({
         name: "herdr_permission_respond",
         description:
-          "处理运行中 Herdr 事项的权限审批或选项提示。仅对本机 Herdr（assignee 为 herdr）且系统动态状态中「Herdr 权限代审」为「已开启」的事项，才可自主执行 approve（同意）/ reject（拒绝）/ select（单选或多选选项）；远端 Herdr（herdr:<machine>）首期强制人工审批，禁止代审；高风险或拿不准时调用 decision=\"escalate\" 转交用户到 Herdr 或审批卡片处理（不向 Herdr 发送任何按键）。支持 option（单选）、options（多选数组）、keys（原生按键序列，如 [\"space\",\"down\",\"space\",\"enter\"]）、text（文本输入，走 hc send --force）及 answers（结构化提问卡答案）。reason 必填，用于记录审计理由。",
+          "处理运行中 Herdr 事项的权限审批或选项提示。仅对本机 Herdr（assignee 为 herdr）且系统动态状态中「Herdr 权限代审」为「已开启」的事项，才可自主执行 approve（同意）/ reject（拒绝）/ select（单选或多选选项）；远端 Herdr（herdr:<machine>）的权限请求只能由用户本人审批，禁止代审；高风险或拿不准时调用 decision=\"escalate\" 转交用户到 Herdr 或审批卡片处理（不向 Herdr 发送任何按键）。支持 option（单选）、options（多选数组）、keys（原生按键序列，如 [\"space\",\"down\",\"space\",\"enter\"]）、text（文本输入，走 hc send --force）及 answers（结构化提问卡答案）。reason 必填，用于记录审计理由。",
         parameters: obj({
           workId: str({ description: "目标 Herdr 事项 ID" }),
           decision: str({ description: '处理决定："approve"（同意）、"reject"（拒绝）、"select"（选择选项）或 "escalate"（拿不准时转交用户处理）' }),
