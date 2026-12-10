@@ -70,4 +70,4 @@ pnpm --silent verify env prune --dry-run                # 清理过期验证证�
 
 - 不读、不改、不删用户真实的 `~/.deepbot`、`~/.codex/auth.json` 和 `connectors.json` 里的凭据。测试数据用 verify 实例或显式的 `DEEPBOT_DATA_DIR`。
 - API Key、配对码、MCP 密钥不写进代码、测试、提交、日志或回复。`.env` 和 `.env.*` 已被 `.gitignore` 忽略。
-- 推送、打 tag、触发发布、删除用户数据、重启运行中的本机应用之前先问；涉及语音错字、歧义或隐含指令时必须复述并等用户明确确认。
+- 推送、打 tag、触发发布、删除用户数据、重启运行中的本机应用之前先问。这些操作的指令里有语音错字、歧义或隐含要求时，先复述并等用户明确确认。
