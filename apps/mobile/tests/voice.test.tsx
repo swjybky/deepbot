@@ -2,6 +2,7 @@ import { expect, open, test, type StubRequest, type StubResponse } from "nsh/tes
 
 const XIAOMI = "POST https://api.xiaomimimo.com/v1/chat/completions";
 const ALIYUN = "POST https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
+const DEEPSEEK = "POST https://api.deepseek.com/v1/tools/asr";
 const wav = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=";
 const ok = (content: string, delay = 0): StubResponse => ({ body: { choices: [{ message: { role: "assistant", content } }] }, delay });
 
@@ -49,6 +50,19 @@ test("direct sending holds to record, recognizes on release and sends through th
   expect(r.headers.authorization ?? r.headers.Authorization).toBeUndefined();
   expect(body).toMatchObject({ model: "mimo-v2.5-asr", stream: false, asr_options: { language: "auto" } });
   expect(body.messages[0].content[0].input_audio.data).toBe("data:audio/wav;base64," + wav);
+});
+
+test("DeepSeek recognizes an uploaded WAV and its text reaches the chat", async () => {
+  const requests: StubRequest[] = [];
+  const { app } = await start({ network: { [DEEPSEEK]: r => { requests.push(r); return { body: { request_id: "r", text: "打开灯", duration_ms: 1800 } }; } } });
+  await app.press("deepseek");
+  await app.dragAndHold("mic-pad", { x: 0, y: 0 });
+  await app.drop();
+  await app.waitFor("text:sent:bot-a:打开灯");
+  const r = requests[0]!;
+  expect(r.headers.authorization ?? r.headers.Authorization).toBe("Bearer test-key-deepseek");
+  expect(r.headers["content-type"] ?? r.headers["Content-Type"]).toMatch(/^multipart\/form-data; boundary=/);
+  expect(r.body).toContain('name="file"; filename="speech.wav"');
 });
 
 test("tapping again stops recording and appends to the editable draft without sending", async () => {

@@ -66,6 +66,7 @@ function Harness() {
     <If when={mounted()}><Composer/></If>
     {button("xiaomi", () => configure("xiaomi"))}
     {button("aliyun", () => configure("aliyun"))}
+    {button("deepseek", () => configure("deepseek"))}
     {button("unconfigured", () => configure(""))}
     {button("show-a", () => shown.set("a"))}
     {button("show-b", () => shown.set("b"))}

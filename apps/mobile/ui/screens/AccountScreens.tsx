@@ -59,7 +59,7 @@ export function AccountPage() {
 export function VoicePage() {
   const saved = voice.voiceConfig();
   const provider = signal<VoiceProvider>(saved.provider || "xiaomi");
-  const drafts = signal<Record<VoiceProvider, ProviderSettings>>({ xiaomi: { ...saved.providers.xiaomi, apiKey: "" }, aliyun: { ...saved.providers.aliyun, apiKey: "" } });
+  const drafts = signal(Object.fromEntries(voiceProviders.map(({ id }) => [id, { ...saved.providers[id], apiKey: "" }])) as Record<VoiceProvider, ProviderSettings>);
   const language = signal(saved.language);
   const busy = signal<"" | "save" | "test">(""), passed = signal("");
   const draft = () => drafts()[provider()];
@@ -69,7 +69,7 @@ export function VoicePage() {
   const compose = (): VoiceConfig => {
     const current = voice.voiceConfig(), id = provider(), d = draft();
     const next = { apiKey: d.apiKey.trim() || current.providers[id].apiKey, model: d.model.trim(), endpoint: validateEndpoint(d.endpoint) };
-    if (!next.model) throw new Error("请填写模型名称");
+    if (!next.model && !info().upload) throw new Error("请填写模型名称");
     if (!next.apiKey) throw new Error("请填写 API Key");
     return { ...current, provider: id, language: language(), providers: { ...current.providers, [id]: next } };
   };
@@ -92,16 +92,16 @@ export function VoicePage() {
         <Segment options={voiceProviders} value={provider()} set={v => { provider.set(v); passed.set(""); m.alert.set(""); }} testID="mobile-voice-provider" disabled={!!busy()}/></View>
       <View class="gap-2"><Label text="API Key"/>
         <Field label={hasKey() ? "已保存，留空保持不变" : `${info().label} API Key`} value={draft().apiKey} set={v => edit({ apiKey: v })} masked/></View>
-      <View class="gap-2"><Label text="模型"/><Field label="模型名称" value={draft().model} set={v => edit({ model: v })} max={64}/>
+      <If when={!info().upload}><View class="gap-2"><Label text="模型"/><Field label="模型名称" value={draft().model} set={v => edit({ model: v })} max={64}/>
         <View class="flex-row flex-wrap gap-2 px-1"><Each of={info().models} key={id => id}>{id => <Pressable accessibilityLabel={`使用 ${id()}`}
           class={`min-h-9 justify-center rounded-full border px-3 ${draft().model === id() ? "border-primary bg-card" : "border-edge bg-card"}`} onPress={() => edit({ model: id() })}>
-          <Text class="text-meta text-foreground">{id()}</Text></Pressable>}</Each></View></View>
+          <Text class="text-meta text-foreground">{id()}</Text></Pressable>}</Each></View></View></If>
       <View class="gap-2"><Label text="服务地址"/><Field label="服务地址" value={draft().endpoint} set={v => edit({ endpoint: v })} max={200}/>
         <View class="flex-row flex-wrap gap-2 px-1"><Each of={info().endpoints} key={e => e.url}>{e => <Pressable accessibilityLabel={`使用${e().label}地址`}
           class={`min-h-9 justify-center rounded-full border px-3 ${draft().endpoint === e().url ? "border-primary bg-card" : "border-edge bg-card"}`} onPress={() => edit({ endpoint: e().url })}>
           <Text class="text-meta text-foreground">{e().label}</Text></Pressable>}</Each></View></View>
-      <View class="gap-2"><Label text="识别语言"/>
-        <Segment options={languageLabels} value={language()} set={v => { language.set(v); passed.set(""); }} testID="mobile-voice-language"/></View>
+      <If when={!info().upload}><View class="gap-2"><Label text="识别语言"/>
+        <Segment options={languageLabels} value={language()} set={v => { language.set(v); passed.set(""); }} testID="mobile-voice-language"/></View></If>
       <View class="gap-3 pt-1">
         <Action label={busy() === "save" ? "正在保存…" : "保存"} disabled={!!busy()} press={() => { void run("save"); }} testID="mobile-voice-save"/>
         <Action label={busy() === "test" ? "正在测试…" : "测试连接"} tone="neutral" disabled={!!busy()} press={() => { void run("test"); }} testID="mobile-voice-test"/>

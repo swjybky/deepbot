@@ -57,6 +57,26 @@ test("Xiaomi MiMo and Bailian requests follow each official OpenAI-compatible fo
   assert.throws(() => buildAsrRequest(configured("xiaomi", { apiKey: "" }), "x"), /API Key/);
 });
 
+test("DeepSeek uploads the WAV to /tools/asr with no model or language and reads its text", async () => {
+  const c = configured("deepseek");
+  c.language = "zh";
+  assert.equal(c.providers.deepseek.model, "");
+  assert.equal(voiceReady(c), true);
+  const r = buildAsrRequest(c, "QUJD");
+  assert.equal(r.url, "https://api.deepseek.com/v1/tools/asr");
+  assert.deepEqual(r.headers, { Authorization: "Bearer sk-test" });
+  assert.deepEqual([...r.body.keys()], ["file"]);
+  const file = r.body.get("file");
+  assert.equal(file.name, "speech.wav");
+  assert.equal(file.type, "audio/wav");
+  assert.equal(await file.text(), "ABC");
+  assert.equal(buildAsrRequest(configured("deepseek", { endpoint: "https://api.deepseek.com/v1/tools/asr" }), "QUJD").url, r.url);
+  assert.equal(parseAsrResponse({ request_id: "r", text: " 今天天气怎么样 ", duration_ms: 3200 }), "今天天气怎么样");
+  assert.equal(normalizeVoiceConfig({ provider: "deepseek", providers: { deepseek: { apiKey: "k" } } }).provider, "deepseek");
+  const nsh = JSON.parse(readFileSync(join(mobileDir, "nsh.json"), "utf8"));
+  assert.ok(nsh.capabilities.network.http.some(rule => rule.host === "*" && rule.methods?.includes("POST") && rule.paths?.includes("/v1/tools/asr")));
+});
+
 test("service addresses are HTTPS roots nsh.json grants; plain HTTP only reaches this device", () => {
   assert.equal(validateEndpoint(" https://api.xiaomimimo.com/v1/chat/completions "), "https://api.xiaomimimo.com/v1");
   assert.equal(validateEndpoint("http://127.0.0.1:29891/v1"), "http://127.0.0.1:29891/v1");

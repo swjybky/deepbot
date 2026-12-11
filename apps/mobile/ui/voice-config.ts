@@ -1,9 +1,10 @@
 // Voice input settings and the cloud speech recognition requests they make. Pure: Node tests import it directly.
-// Both providers take one WAV in an OpenAI-compatible chat completion:
+// MiMo and Bailian take one WAV in an OpenAI-compatible chat completion; DeepSeek takes it as a multipart upload:
 // - Xiaomi MiMo: https://mimo.mi.com/docs/zh-CN/quick-start/usage-guide/audio/Speech-Recognition
 // - Alibaba Cloud Model Studio (Bailian) Qwen-ASR: https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference
+// - DeepSeek: https://api-docs.deepseek.com/guides/asr/ (`POST /v1/tools/asr`, field `file`, no model, language detected)
 
-export type VoiceProvider = "xiaomi" | "aliyun";
+export type VoiceProvider = "xiaomi" | "aliyun" | "deepseek";
 export type VoiceLanguage = "auto" | "zh" | "en";
 export type ProviderSettings = { apiKey: string; model: string; endpoint: string };
 export type VoiceConfig = {
@@ -15,17 +16,19 @@ export type VoiceConfig = {
   providers: Record<VoiceProvider, ProviderSettings>;
 };
 
-export const voiceProviders: { id: VoiceProvider; label: string; models: string[]; endpoints: { label: string; url: string }[] }[] = [
+/** `upload`: the WAV goes to `<endpoint>/tools/asr` as a file, so there is no model to name and no language to pick. */
+export const voiceProviders: { id: VoiceProvider; label: string; models: string[]; endpoints: { label: string; url: string }[]; upload?: true }[] = [
   { id: "xiaomi", label: "小米 MiMo", models: ["mimo-v2.5-asr"],
     endpoints: [{ label: "按量付费", url: "https://api.xiaomimimo.com/v1" }, { label: "Token Plan", url: "https://token-plan-cn.xiaomimimo.com/v1" }] },
   { id: "aliyun", label: "阿里云百炼", models: ["qwen3-asr-flash"],
     endpoints: [{ label: "北京", url: "https://dashscope.aliyuncs.com/compatible-mode/v1" }, { label: "新加坡", url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" }] },
+  { id: "deepseek", label: "DeepSeek", models: [], upload: true, endpoints: [{ label: "官方", url: "https://api.deepseek.com/v1" }] },
 ];
 export const providerInfo = (id: VoiceProvider) => voiceProviders.find(p => p.id === id)!;
 export const providerLabel = (id: VoiceProvider | "") => id ? providerInfo(id).label : "未配置";
 export const languageLabels: { id: VoiceLanguage; label: string }[] = [{ id: "auto", label: "自动" }, { id: "zh", label: "中文" }, { id: "en", label: "英文" }];
 
-/** The longest recording the phone keeps: 60 s of 16 kHz mono PCM is under 2 MiB, far inside both services' 10 MB. */
+/** The longest recording the phone keeps: 60 s of 16 kHz mono PCM is under 2 MiB, inside every service's limit (DeepSeek: 8 MiB, 120 s). */
 export const VOICE_MAX_MS = 60_000;
 /** Shorter than this is a tap, not speech: neither service is called. */
 export const VOICE_MIN_MS = 600;
@@ -37,10 +40,12 @@ export function isVoiceCancelSlide(startY: number, currentY: number): boolean {
   return Number.isFinite(startY) && Number.isFinite(currentY) && startY - currentY >= VOICE_CANCEL_SLIDE_PT;
 }
 
-const defaults = (id: VoiceProvider): ProviderSettings => ({ apiKey: "", model: providerInfo(id).models[0]!, endpoint: providerInfo(id).endpoints[0]!.url });
+const defaults = (id: VoiceProvider): ProviderSettings => ({ apiKey: "", model: providerInfo(id).models[0] ?? "", endpoint: providerInfo(id).endpoints[0]!.url });
 export const defaultVoiceConfig = (): VoiceConfig => ({
-  version: 1, provider: "", language: "auto", providers: { xiaomi: defaults("xiaomi"), aliyun: defaults("aliyun") },
+  version: 1, provider: "", language: "auto",
+  providers: Object.fromEntries(voiceProviders.map(p => [p.id, defaults(p.id)])) as Record<VoiceProvider, ProviderSettings>,
 });
+const isProvider = (v: unknown): v is VoiceProvider => voiceProviders.some(p => p.id === v);
 
 const text = (v: unknown, fallback: string) => typeof v === "string" && v.trim() ? v.trim() : fallback;
 /** Reads what the vault holds: missing, older or damaged fields take their defaults. */
@@ -49,13 +54,13 @@ export function normalizeVoiceConfig(raw: unknown): VoiceConfig {
   if (!raw || typeof raw !== "object") return base;
   const v = raw as Partial<VoiceConfig> & { providers?: Partial<Record<VoiceProvider, Partial<ProviderSettings>>> };
   const providers = { ...base.providers };
-  for (const id of ["xiaomi", "aliyun"] as const) {
+  for (const { id } of voiceProviders) {
     const p = v.providers?.[id];
     providers[id] = { apiKey: typeof p?.apiKey === "string" ? p.apiKey : "", model: text(p?.model, base.providers[id].model), endpoint: text(p?.endpoint, base.providers[id].endpoint) };
   }
   return {
     version: 1,
-    provider: v.provider === "xiaomi" || v.provider === "aliyun" ? v.provider : "",
+    provider: isProvider(v.provider) ? v.provider : "",
     language: v.language === "zh" || v.language === "en" ? v.language : "auto",
     providers,
   };
@@ -64,7 +69,7 @@ export function normalizeVoiceConfig(raw: unknown): VoiceConfig {
 /** Whether voice input can run: a service chosen, with its key. */
 export const voiceReady = (c: VoiceConfig) => !!c.provider && !!c.providers[c.provider].apiKey;
 
-/** The OpenAI-compatible roots nsh.json lets the app POST `/chat/completions` under. */
+/** The roots nsh.json lets the app POST `/chat/completions` (and, under `/v1`, `/tools/asr`) under. */
 const ENDPOINT_PATHS = ["/v1", "/compatible-mode/v1"];
 /**
  * HTTPS to any host (Bailian's workspace domains included); plain HTTP only to 127.0.0.1, a local test double
@@ -75,18 +80,27 @@ export function validateEndpoint(value: string) {
   try { url = new URL(value.trim()); } catch { throw new Error("服务地址格式不正确"); }
   if (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "127.0.0.1")) throw new Error("服务地址须使用 HTTPS");
   if (url.username || url.password || url.search || url.hash) throw new Error("服务地址不能包含账号、查询参数或锚点");
-  const path = url.pathname.replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
+  const path = url.pathname.replace(/\/+$/, "").replace(/\/(chat\/completions|tools\/asr)$/, "");
   if (!ENDPOINT_PATHS.includes(path)) throw new Error("服务地址须以 /v1 或 /compatible-mode/v1 结尾");
   return url.origin + path;
 }
 
-export type AsrRequest = { url: string; headers: Record<string, string>; body: string };
-/** The chat completion that transcribes one WAV recording (base64, no data: prefix). */
+export type AsrRequest = { url: string; headers: Record<string, string>; body: string | FormData };
+/** The request that transcribes one WAV recording (base64, no data: prefix). */
 export function buildAsrRequest(c: VoiceConfig, wavBase64: string): AsrRequest {
   if (!c.provider) throw new Error("请先在「我的设置」配置语音识别");
   const p = c.providers[c.provider];
   if (!p.apiKey) throw new Error("请先填写语音识别 API Key");
-  const url = validateEndpoint(p.endpoint) + "/chat/completions";
+  const root = validateEndpoint(p.endpoint);
+  if (providerInfo(c.provider).upload) {
+    const binary = atob(wavBase64), bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const form = new FormData();
+    form.append("file", new Blob([bytes], { type: "audio/wav" }), "speech.wav");
+    // fetch writes the multipart Content-Type with its boundary.
+    return { url: root + "/tools/asr", headers: { Authorization: "Bearer " + p.apiKey }, body: form };
+  }
+  const url = root + "/chat/completions";
   const auth: Record<string, string> = c.provider === "xiaomi" ? { "api-key": p.apiKey } : { Authorization: "Bearer " + p.apiKey };
   const asrOptions = c.provider === "xiaomi" ? { language: c.language } : c.language === "auto" ? {} : { language: c.language };
   return {
@@ -101,8 +115,10 @@ export function buildAsrRequest(c: VoiceConfig, wavBase64: string): AsrRequest {
   };
 }
 
-/** The transcript in a completion: a string, or the text parts of a content array. */
+/** The transcript: DeepSeek's `text`, or a completion's string or text parts of a content array. */
 export function parseAsrResponse(json: unknown): string {
+  const text = (json as { text?: unknown })?.text;
+  if (typeof text === "string") return text.trim();
   const content = (json as { choices?: { message?: { content?: unknown } }[] })?.choices?.[0]?.message?.content;
   if (typeof content === "string") return content.trim();
   if (Array.isArray(content)) return content.map(c => typeof c === "string" ? c : typeof c?.text === "string" ? c.text : "").join("").trim();

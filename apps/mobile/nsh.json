@@ -11,8 +11,8 @@
     "network": { "http": [
       { "host": "*", "schemes": ["https"], "methods": ["POST"], "paths": ["/api/v1/auth/challenge", "/api/v1/auth/login", "/api/v1/auth/register", "/api/v1/auth/logout", "/api/v1/ws-ticket"] },
       { "host": "*", "schemes": ["https"], "methods": ["GET"], "paths": ["/ws/v1/control", "/ws/v1/bulk"] },
-      { "host": "*", "schemes": ["https"], "methods": ["POST"], "paths": ["/v1/chat/completions", "/compatible-mode/v1/chat/completions"] },
-      { "host": "127.0.0.1", "schemes": ["http"], "methods": ["POST"], "paths": ["/v1/chat/completions", "/compatible-mode/v1/chat/completions"] },
+      { "host": "*", "schemes": ["https"], "methods": ["POST"], "paths": ["/v1/chat/completions", "/compatible-mode/v1/chat/completions", "/v1/tools/asr"] },
+      { "host": "127.0.0.1", "schemes": ["http"], "methods": ["POST"], "paths": ["/v1/chat/completions", "/compatible-mode/v1/chat/completions", "/v1/tools/asr"] },
       { "host": "127.0.0.1", "schemes": ["http"], "pathPrefixes": ["/api/v1/auth", "/api/v1/ws-ticket", "/ws/v1/control", "/ws/v1/bulk"] },
       { "host": "localhost", "schemes": ["http"], "pathPrefixes": ["/api/v1/auth", "/api/v1/ws-ticket", "/ws/v1/control", "/ws/v1/bulk"] },
       { "host": "[::1]", "schemes": ["http"], "pathPrefixes": ["/api/v1/auth", "/api/v1/ws-ticket", "/ws/v1/control", "/ws/v1/bulk"] }
