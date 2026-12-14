@@ -1,11 +1,34 @@
 import { expect, open, test } from "nsh/test";
 import { defaultSettings, emptySnapshot } from "../../../packages/agent/src/defaults";
-import type { Message, Snapshot, Work } from "../../../packages/agent/src/protocol";
+import type { Attention, Message, Snapshot, Work } from "../../../packages/agent/src/protocol";
+import type { DesktopNotificationPayload } from "../ui/services/desktop-notifications";
+import {
+  createDesktopPetStubTransport,
+  probeDesktopPet,
+  resetDesktopPetTransport,
+  sendDesktopPetNotification,
+  setDesktopPetTransport,
+} from "../ui/services/desktop-pet";
+import {
+  activateDesktopPet,
+  connectDesktopPetEvents,
+  disableDesktopPet,
+  markDesktopPetUnavailable,
+  pauseDesktopPet,
+  petAvailability,
+  reportDesktopPetRuntimeFailure,
+  resetDesktopPetState,
+  type PetAvailability,
+} from "../ui/state/desktop-pet";
 import {
   DesktopNotificationController,
+  deliverRoutedNotification,
   evaluateNotificationPolicy,
   formatNotificationSummary,
+  isApprovalAttention,
+  routeNotification,
   summarizeMessageBody,
+  type NotificationCandidateKind,
 } from "../ui/state/desktop-notifications";
 
 const fixture = (
@@ -591,4 +614,577 @@ test("persisted per-Bot mute state restores on startup for pinned Bots and suppr
   });
   await app.waitFor("text:重启后仍免打扰");
   expect(readNotifications(app)).toEqual([]);
+});
+
+test("routes all notification kinds across pet availability states and anti-disturb policies", () => {
+  const allKinds: NotificationCandidateKind[] = ["approval", "work_failed", "work_done", "ask", "message"];
+  const ordinaryKinds: NotificationCandidateKind[] = ["work_failed", "work_done", "ask", "message"];
+  const activePet: PetAvailability = { status: "active", backend: "linux-xwayland" };
+  const disabledPet: PetAvailability = { status: "disabled" };
+  const pausedManual: PetAvailability = { status: "paused", reason: "manual_hide" };
+  const pausedFullscreen: PetAvailability = { status: "paused", reason: "fullscreen" };
+  const pausedFocusDnd: PetAvailability = { status: "paused", reason: "focus_dnd" };
+  const unavailablePets: PetAvailability[] = [
+    { status: "unavailable", reason: "wayland_without_xwayland" },
+    { status: "unavailable", reason: "x11_no_compositor" },
+    { status: "unavailable", reason: "unsupported_platform" },
+    { status: "unavailable", reason: "window_init_failed", detail: "crashed" },
+    { status: "unavailable", reason: "native_unavailable" },
+  ];
+
+  // Active pet: ordinary -> pet-only with fallback; approval -> pet + system dual dispatch.
+  for (const kind of ordinaryKinds) {
+    expect(routeNotification({ kind }, activePet)).toEqual({
+      pet: true,
+      system: false,
+      fallbackToSystemOnPetFailure: true,
+    });
+  }
+  expect(routeNotification({ kind: "approval" }, activePet)).toEqual({
+    pet: true,
+    system: true,
+    fallbackToSystemOnPetFailure: false,
+  });
+
+  // Disabled / manual-hide / fullscreen / unavailable: all kinds degrade to system notifications.
+  for (const availability of [disabledPet, pausedManual, pausedFullscreen, ...unavailablePets]) {
+    for (const kind of allKinds) {
+      expect(routeNotification({ kind }, availability)).toEqual({
+        pet: false,
+        system: true,
+        fallbackToSystemOnPetFailure: false,
+      });
+    }
+  }
+
+  // focus_dnd pause silences both pet and system even at router layer.
+  for (const kind of allKinds) {
+    expect(routeNotification({ kind }, pausedFocusDnd)).toEqual({
+      pet: false,
+      system: false,
+      fallbackToSystemOnPetFailure: false,
+    });
+  }
+
+  // Policy matrix: global disable and focusDnd silence everything including approval.
+  const bg = { lifecycle: "background" as const, currentBotId: "other", modalCoversChat: false };
+  for (const kind of allKinds) {
+    expect(
+      evaluateNotificationPolicy({ kind, botId: "xiaocai" }, bg, { enabled: false, onlyWhenInactive: false }, undefined, 10_000),
+    ).toEqual({ notify: false, reason: "disabled" });
+    expect(
+      evaluateNotificationPolicy(
+        { kind, botId: "xiaocai" },
+        bg,
+        { enabled: true, onlyWhenInactive: false, focusDnd: true },
+        undefined,
+        10_000,
+      ),
+    ).toEqual({ notify: false, reason: "focus_dnd" });
+  }
+
+  // Per-Bot mute suppresses ordinary notifications but lets approval penetrate.
+  const mutedSettings = { enabled: true, onlyWhenInactive: false, mutedBotIds: new Set(["xiaocai"]) };
+  for (const kind of ordinaryKinds) {
+    expect(evaluateNotificationPolicy({ kind, botId: "xiaocai" }, bg, mutedSettings, undefined, 10_000)).toEqual({
+      notify: false,
+      reason: "bot_muted",
+    });
+  }
+  expect(evaluateNotificationPolicy({ kind: "approval", botId: "xiaocai" }, bg, mutedSettings, undefined, 10_000)).toEqual({
+    notify: true,
+  });
+
+  // onlyWhenInactive + active window: ordinary suppressed; unfocused approval gets pet_only constraint.
+  const activeOther = { lifecycle: "active" as const, currentBotId: "xiaocai", modalCoversChat: false };
+  const inactiveOnly = { enabled: true, onlyWhenInactive: true };
+  for (const kind of ordinaryKinds) {
+    expect(evaluateNotificationPolicy({ kind, botId: "other" }, activeOther, inactiveOnly, undefined, 10_000)).toEqual({
+      notify: false,
+      reason: "window_active",
+    });
+  }
+  const approvalActiveDecision = evaluateNotificationPolicy(
+    { kind: "approval", botId: "other" },
+    activeOther,
+    inactiveOnly,
+    undefined,
+    10_000,
+  );
+  expect(approvalActiveDecision).toEqual({ notify: true, constraint: "pet_only" });
+  expect(routeNotification({ kind: "approval" }, activePet, { constraint: "pet_only" })).toEqual({
+    pet: true,
+    system: false,
+    fallbackToSystemOnPetFailure: false,
+  });
+  expect(routeNotification({ kind: "approval" }, disabledPet, { constraint: "pet_only" })).toEqual({
+    pet: false,
+    system: false,
+    fallbackToSystemOnPetFailure: false,
+  });
+
+  // Focused thread suppresses even approval (user is already looking at the approval card).
+  expect(
+    evaluateNotificationPolicy(
+      { kind: "approval", botId: "xiaocai" },
+      { lifecycle: "active", currentBotId: "xiaocai", modalCoversChat: false },
+      { enabled: true, onlyWhenInactive: true },
+      undefined,
+      10_000,
+    ),
+  ).toEqual({ notify: false, reason: "focused_thread" });
+
+  // 3s cooldown applies only to ordinary messages; approval / ask / work_* bypass cooldown.
+  for (const kind of ["approval", "ask", "work_done", "work_failed"] as const) {
+    expect(
+      evaluateNotificationPolicy({ kind, botId: "xiaocai" }, bg, { enabled: true, onlyWhenInactive: false }, 9_500, 10_000, 3_000),
+    ).toEqual({ notify: true });
+  }
+  expect(
+    evaluateNotificationPolicy({ kind: "message", botId: "xiaocai" }, bg, { enabled: true, onlyWhenInactive: false }, 9_500, 10_000, 3_000),
+  ).toEqual({ notify: false, reason: "throttled" });
+});
+
+test("controller classifies approvals vs ordinary asks, handles attention.opened and attention-only deltas without duplicates", () => {
+  const controller = new DesktopNotificationController({ cooldownMs: 3_000 });
+  const baselineAtt: Attention = {
+    id: "att-baseline",
+    botId: "xiaocai",
+    threadId: "dm:xiaocai",
+    kind: "approval",
+    question: "初始化已存在的审批",
+    options: ["批准", "拒绝"],
+    state: "open",
+    createdAt: 1,
+  };
+  const initial: Snapshot = { ...baseSnapshot(), attentions: [baselineAtt] };
+  const bg = { lifecycle: "background" as const, currentBotId: "xiaocai", modalCoversChat: false };
+  const on = { enabled: true, onlyWhenInactive: false };
+  const activePet: PetAvailability = { status: "active", backend: "linux-xwayland" };
+
+  expect(isApprovalAttention(baselineAtt)).toBe(true);
+  expect(isApprovalAttention({ ...baselineAtt, state: "resolved" })).toBe(false);
+  expect(isApprovalAttention({ ...baselineAtt, kind: "decision" })).toBe(false);
+  expect(isApprovalAttention({ ...baselineAtt, kind: "rule" })).toBe(false);
+  expect(isApprovalAttention({ ...baselineAtt, kind: "external" })).toBe(true);
+  expect(
+    isApprovalAttention({
+      ...baselineAtt,
+      kind: "decision",
+      remoteRequest: { kind: "approval", options: ["批准", "拒绝"] },
+    }),
+  ).toBe(true);
+
+  // Baseline open attention never fires on initial snapshot.
+  expect(
+    controller.planTransition(
+      { kind: "snapshot", previous: emptySnapshot(), next: initial, isInitial: true, isReconnect: false },
+      bg,
+      on,
+      activePet,
+      1_000,
+    ),
+  ).toEqual([]);
+
+  // 1) ask message linked to T3 approval -> kind: approval, dual-dispatched when pet is active.
+  const t3Approval: Attention = {
+    id: "att-t3",
+    botId: "other",
+    threadId: "dm:other",
+    workId: "w-t3",
+    kind: "approval",
+    question: "允许执行 pnpm test 吗？",
+    options: ["批准", "拒绝"],
+    state: "open",
+    remoteRequest: {
+      kind: "approval",
+      options: ["批准", "拒绝"],
+      executor: { kind: "t3", assignee: "t3code", label: "T3 Code" },
+    },
+    createdAt: 10,
+  };
+  const t3AskMsg: Message = {
+    id: "m-t3-ask",
+    threadId: "dm:other",
+    author: { kind: "bot", id: "other" },
+    kind: "ask",
+    text: "允许执行 pnpm test 吗？",
+    attentionId: "att-t3",
+    workId: "w-t3",
+    createdAt: 10,
+    requestId: "ask:att-t3",
+  };
+  const nextWithT3: Snapshot = {
+    ...initial,
+    attentions: [...initial.attentions, t3Approval],
+    messages: [...initial.messages, t3AskMsg],
+  };
+  const routedT3 = controller.planTransition(
+    { kind: "thread.delta", previous: initial, next: nextWithT3, messages: [t3AskMsg], attentions: [t3Approval] },
+    bg,
+    on,
+    activePet,
+    2_000,
+  );
+  expect(routedT3).toHaveLength(1);
+  expect(routedT3[0]!.event).toMatchObject({
+    id: "approval:att-t3",
+    kind: "approval",
+    botId: "other",
+    attentionId: "att-t3",
+    workId: "w-t3",
+    payload: {
+      title: "架构师",
+      subtitle: "T3 Code 需要审批",
+      body: "允许执行 pnpm test 吗？",
+      tag: "approval:att-t3",
+    },
+  });
+  expect(routedT3[0]!.route).toEqual({ pet: true, system: true, fallbackToSystemOnPetFailure: false });
+
+  // A follow-up attention.opened for the same att-t3 is deduplicated.
+  expect(
+    controller.planTransition(
+      { kind: "attention.opened", previous: nextWithT3, next: nextWithT3, attention: t3Approval },
+      bg,
+      on,
+      activePet,
+      2_100,
+    ),
+  ).toEqual([]);
+
+  // 2) ask message linked to decision attention -> kind: ask, pet-only when pet is active.
+  const decisionAtt: Attention = {
+    id: "att-decision",
+    botId: "xiaocai",
+    threadId: "dm:xiaocai",
+    kind: "decision",
+    question: "优先发布哪个版本？",
+    options: ["v1", "v2"],
+    state: "open",
+    createdAt: 11,
+  };
+  const decisionMsg: Message = {
+    id: "m-decision-ask",
+    threadId: "dm:xiaocai",
+    author: { kind: "bot", id: "xiaocai" },
+    kind: "ask",
+    text: "优先发布哪个版本？",
+    attentionId: "att-decision",
+    createdAt: 11,
+    requestId: "ask:att-decision",
+  };
+  const nextWithDecision: Snapshot = {
+    ...nextWithT3,
+    attentions: [...nextWithT3.attentions, decisionAtt],
+    messages: [...nextWithT3.messages, decisionMsg],
+  };
+  const routedAsk = controller.planTransition(
+    { kind: "thread.delta", previous: nextWithT3, next: nextWithDecision, messages: [decisionMsg], attentions: [decisionAtt] },
+    bg,
+    on,
+    activePet,
+    3_000,
+  );
+  expect(routedAsk).toHaveLength(1);
+  expect(routedAsk[0]!.event.kind).toBe("ask");
+  expect(routedAsk[0]!.event.payload.subtitle).toBe("需要你确认");
+  expect(routedAsk[0]!.route).toEqual({ pet: true, system: false, fallbackToSystemOnPetFailure: true });
+
+  // 3) Direct attention.opened (Herdr external approval) fires even without any message, and suppresses companion ask duplicate.
+  const herdrAtt: Attention = {
+    id: "att-herdr",
+    botId: "xiaocai",
+    threadId: "dm:xiaocai",
+    kind: "external",
+    question: "终端请求确认删除缓存",
+    options: ["批准", "拒绝"],
+    state: "open",
+    remoteRequest: {
+      kind: "external",
+      executor: { kind: "herdr", assignee: "herdr", label: "Herdr" },
+    },
+    createdAt: 12,
+  };
+  const nextWithHerdr: Snapshot = { ...nextWithDecision, attentions: [...nextWithDecision.attentions, herdrAtt] };
+  const routedHerdr = controller.planTransition(
+    { kind: "attention.opened", previous: nextWithDecision, next: nextWithHerdr, attention: herdrAtt },
+    bg,
+    { enabled: true, onlyWhenInactive: false, mutedBotIds: new Set(["xiaocai"]) },
+    activePet,
+    4_000,
+  );
+  expect(routedHerdr).toHaveLength(1);
+  expect(routedHerdr[0]!.event).toMatchObject({
+    id: "approval:att-herdr",
+    kind: "approval",
+    attentionId: "att-herdr",
+    payload: { subtitle: "Herdr 需要审批", body: "终端请求确认删除缓存", tag: "approval:att-herdr" },
+  });
+  expect(routedHerdr[0]!.route).toEqual({ pet: true, system: true, fallbackToSystemOnPetFailure: false });
+
+  // Companion ask message arriving afterwards does not duplicate the notification.
+  const companionAsk: Message = {
+    id: "m-herdr-ask",
+    threadId: "dm:xiaocai",
+    author: { kind: "bot", id: "xiaocai" },
+    kind: "ask",
+    text: "终端请求确认删除缓存",
+    attentionId: "att-herdr",
+    createdAt: 12,
+    requestId: "ask:att-herdr",
+  };
+  expect(
+    controller.planTransition(
+      { kind: "thread.delta", previous: nextWithHerdr, next: nextWithHerdr, messages: [companionAsk] },
+      bg,
+      on,
+      activePet,
+      4_100,
+    ),
+  ).toEqual([]);
+
+  // 4) Attention-only thread.delta (messages: []) emits notification for new open attention.
+  const deltaOnlyAtt: Attention = {
+    id: "att-delta-only",
+    botId: "other",
+    threadId: "dm:other",
+    kind: "approval",
+    question: "批准写入配置文件",
+    options: ["批准", "拒绝"],
+    state: "open",
+    createdAt: 13,
+  };
+  const nextWithDeltaOnly: Snapshot = { ...nextWithHerdr, attentions: [...nextWithHerdr.attentions, deltaOnlyAtt] };
+  const routedDeltaOnly = controller.planTransition(
+    { kind: "thread.delta", previous: nextWithHerdr, next: nextWithDeltaOnly, messages: [], attentions: [deltaOnlyAtt] },
+    bg,
+    on,
+    { status: "disabled" },
+    5_000,
+  );
+  expect(routedDeltaOnly).toHaveLength(1);
+  expect(routedDeltaOnly[0]!.event.id).toBe("approval:att-delta-only");
+  expect(routedDeltaOnly[0]!.route).toEqual({ pet: false, system: true, fallbackToSystemOnPetFailure: false });
+});
+
+test("pet delivery stub supports dual dispatch, runtime circuit-breaker fallback, and window_lost degradation", async () => {
+  resetDesktopPetState();
+  resetDesktopPetTransport();
+
+  // Default state is disabled and noop transport degrades without throwing.
+  expect(petAvailability()).toEqual({ status: "disabled" });
+  expect(await probeDesktopPet()).toEqual({ supported: false, reason: "native_unavailable" });
+  reportDesktopPetRuntimeFailure("ignored_when_disabled");
+  expect(petAvailability()).toEqual({ status: "disabled" });
+
+  const stub = createDesktopPetStubTransport({ capability: { supported: true, backend: "linux-xwayland" } });
+  setDesktopPetTransport(stub.transport);
+  expect(await probeDesktopPet()).toEqual({ supported: true, backend: "linux-xwayland" });
+
+  const systemPayloads: DesktopNotificationPayload[] = [];
+  const fakeSendSystem = async (payload: DesktopNotificationPayload) => {
+    systemPayloads.push(payload);
+    return { delivered: true, backend: "test-system" };
+  };
+  const deliveryDeps = {
+    sendPet: sendDesktopPetNotification,
+    sendSystem: fakeSendSystem,
+  };
+
+  activateDesktopPet("linux-xwayland");
+  expect(petAvailability()).toEqual({ status: "active", backend: "linux-xwayland" });
+
+  const ordinaryEvent = {
+    id: "msg:1",
+    kind: "message" as const,
+    botId: "xiaocai",
+    botName: "小菜",
+    botColor: "#9EC5A7",
+    threadId: "dm:xiaocai",
+    createdAt: 100,
+    payload: { title: "小菜", body: "普通消息", tag: "bot:xiaocai:message", botId: "xiaocai" },
+  };
+  const approvalEvent = {
+    id: "approval:a1",
+    kind: "approval" as const,
+    botId: "xiaocai",
+    botName: "小菜",
+    botColor: "#9EC5A7",
+    threadId: "dm:xiaocai",
+    attentionId: "a1",
+    createdAt: 101,
+    payload: { title: "小菜", subtitle: "需要审批", body: "批准部署", tag: "approval:a1", botId: "xiaocai" },
+  };
+
+  // Active pet: ordinary goes only to pet; approval goes to both pet and system.
+  const r1 = await deliverRoutedNotification(
+    { event: ordinaryEvent, route: routeNotification(ordinaryEvent, petAvailability()) },
+    deliveryDeps,
+  );
+  expect(r1).toMatchObject({ petAttempted: true, petDelivered: true, systemDelivered: false, fellBackToSystem: false });
+  expect(stub.events).toHaveLength(1);
+  expect(systemPayloads).toHaveLength(0);
+
+  const r2 = await deliverRoutedNotification(
+    { event: approvalEvent, route: routeNotification(approvalEvent, petAvailability()) },
+    deliveryDeps,
+  );
+  expect(r2).toMatchObject({ petAttempted: true, petDelivered: true, systemDelivered: true, fellBackToSystem: false });
+  expect(stub.events).toHaveLength(2);
+  expect(systemPayloads).toHaveLength(1);
+
+  // Runtime failure on ordinary notification trips circuit breaker and immediately replays to system.
+  stub.setMode("throw", "xwayland_died");
+  const r3 = await deliverRoutedNotification(
+    { event: ordinaryEvent, route: routeNotification(ordinaryEvent, petAvailability()) },
+    deliveryDeps,
+  );
+  expect(r3).toMatchObject({ petAttempted: true, petDelivered: false, systemDelivered: true, fellBackToSystem: true });
+  expect(petAvailability()).toEqual({ status: "unavailable", reason: "window_init_failed", detail: "xwayland_died" });
+  expect(systemPayloads).toHaveLength(2);
+
+  // Subsequent notification routes straight to system without touching pet transport.
+  const r4 = await deliverRoutedNotification(
+    { event: ordinaryEvent, route: routeNotification(ordinaryEvent, petAvailability()) },
+    deliveryDeps,
+  );
+  expect(r4).toMatchObject({ petAttempted: false, petDelivered: false, systemDelivered: true, fellBackToSystem: false });
+  expect(systemPayloads).toHaveLength(3);
+
+  // Approval when pet fails during dual dispatch still sends system exactly once and trips breaker.
+  activateDesktopPet("linux-xwayland");
+  stub.setMode("fail", "surface_gone");
+  const r5 = await deliverRoutedNotification(
+    { event: approvalEvent, route: routeNotification(approvalEvent, petAvailability()) },
+    deliveryDeps,
+  );
+  expect(r5).toMatchObject({ petAttempted: true, petDelivered: false, systemDelivered: true, fellBackToSystem: false });
+  expect(petAvailability()).toEqual({ status: "unavailable", reason: "window_init_failed", detail: "surface_gone" });
+  expect(systemPayloads).toHaveLength(4);
+
+  // Native window_lost event transitions active pet into unavailable immediately.
+  stub.setMode("ok");
+  activateDesktopPet("linux-xwayland");
+  const stopLoop = connectDesktopPetEvents();
+  stub.emitEvent({ type: "window_lost", reason: "display_closed" });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(petAvailability()).toEqual({ status: "unavailable", reason: "window_init_failed", detail: "display_closed" });
+  stopLoop();
+
+  // Pause & disable transitions behave predictably.
+  pauseDesktopPet("manual_hide", 999);
+  expect(petAvailability()).toEqual({ status: "paused", reason: "manual_hide", until: 999 });
+  markDesktopPetUnavailable("wayland_without_xwayland");
+  expect(petAvailability()).toEqual({ status: "unavailable", reason: "wayland_without_xwayland" });
+  disableDesktopPet();
+  expect(petAvailability()).toEqual({ status: "disabled" });
+
+  resetDesktopPetState();
+  resetDesktopPetTransport();
+});
+
+test("AppShell notifies on attention.opened and attention-only deltas, letting approvals penetrate per-Bot mute but obey global DND", async () => {
+  const app = await fixture();
+  await app.waitFor("id:bot-other");
+
+  // Mute "other" via sidebar context menu.
+  await app.rightClick("id:bot-other");
+  await app.chooseMenuItem("消息免打扰");
+  await app.waitFor("id:bot-muted-other");
+
+  await app.setLifecycle("background");
+
+  // Ordinary message from muted "other" stays suppressed.
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:other",
+    typing: false,
+    messages: [{ id: "m-muted-ordinary", threadId: "dm:other", author: { kind: "bot", id: "other" }, kind: "text", text: "普通消息应静默", createdAt: 40, requestId: "ra-1" }],
+  });
+  await app.waitFor("text:普通消息应静默");
+  expect(readNotifications(app)).toEqual([]);
+
+  // attention.opened approval from muted "other" penetrates per-Bot mute and notifies.
+  await app.host.send("agent", {
+    type: "attention.opened",
+    attention: {
+      id: "att-live-approval",
+      botId: "other",
+      threadId: "dm:other",
+      kind: "approval",
+      question: "批准执行发布脚本",
+      options: ["批准", "拒绝"],
+      state: "open",
+      createdAt: 41,
+    },
+  });
+  await app.waitUntil(() => readNotifications(app).length === 1);
+  expect(readNotifications(app)[0]).toMatchObject({
+    title: "另一个 Bot",
+    subtitle: "需要审批",
+    body: "批准执行发布脚本",
+    tag: "approval:att-live-approval",
+    botId: "other",
+  });
+
+  // Attention-only thread.delta (no messages) for unmuted "xiaocai" also triggers notification.
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:xiaocai",
+    typing: false,
+    messages: [],
+    attentions: [{
+      id: "att-live-delta",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      kind: "decision",
+      question: "请选择输出格式",
+      options: ["PDF", "Markdown"],
+      state: "open",
+      createdAt: 42,
+    }],
+  });
+  await app.waitUntil(() => readNotifications(app).length === 2);
+  expect(readNotifications(app)[1]).toMatchObject({
+    title: "小菜",
+    subtitle: "需要你确认",
+    body: "请选择输出格式",
+    tag: "ask:att-live-delta",
+    botId: "xiaocai",
+  });
+
+  // Turning off global desktopNotifications silences even approval attention.opened.
+  await app.setLifecycle("active");
+  await app.press("id:sidebar-account");
+  await app.waitFor("id:settings-notifications-enabled");
+  await app.press("id:settings-notifications-enabled");
+  await app.waitUntil(() => JSON.parse(app.storage().preferences ?? "{}").desktopNotifications === false);
+  await app.press("label:关闭设置");
+  await app.waitFor("id:settings", { state: "gone" });
+
+  await app.setLifecycle("background");
+  await app.host.send("agent", {
+    type: "attention.opened",
+    attention: {
+      id: "att-live-dnd",
+      botId: "other",
+      threadId: "dm:other",
+      kind: "approval",
+      question: "全局免打扰下应静默的审批",
+      options: ["批准", "拒绝"],
+      state: "open",
+      createdAt: 43,
+    },
+  });
+  // Wait briefly via a follow-up message rendered in UI to prove the event processed with zero new notifications.
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:other",
+    typing: false,
+    messages: [{ id: "m-dnd-barrier", threadId: "dm:other", author: { kind: "bot", id: "other" }, kind: "text", text: "免打扰屏障消息", createdAt: 44, requestId: "ra-2" }],
+  });
+  await app.waitFor("text:免打扰屏障消息");
+  expect(readNotifications(app)).toHaveLength(2);
 });

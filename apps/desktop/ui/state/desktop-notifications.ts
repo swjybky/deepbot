@@ -1,15 +1,30 @@
 import { lifecycle, untracked } from "nsh";
 import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import type { ReadonlyDeep, Snapshot } from "../../../../packages/agent/src/protocol";
+import { guestViewerMayAnswer } from "../../../../packages/agent/src/wire-values";
 import {
   sendDesktopNotification,
   startDesktopNotificationActivationLoop,
   type DesktopNotificationPayload,
+  type DesktopNotificationResult,
 } from "../services/desktop-notifications";
+import {
+  sendDesktopPetNotification,
+  type PetDeliveryResult,
+  type PetNotificationEvent,
+  type PetNotificationKind,
+} from "../services/desktop-pet";
 import { bots, currentBotId } from "./bots";
+import {
+  connectDesktopPetEvents,
+  petAvailability,
+  reportDesktopPetRuntimeFailure,
+  type PetAvailability,
+} from "./desktop-pet";
 import { preferences } from "./preferences";
 import {
   subscribeRuntimeTransitions,
+  type Attention,
   type Message,
   type RuntimeBot,
   type RuntimeTransition,
@@ -29,29 +44,64 @@ export interface NotificationVisibility {
 export interface NotificationSettings {
   enabled: boolean;
   onlyWhenInactive: boolean;
+  focusDnd?: boolean;
   mutedBotIds?: ReadonlySet<string>;
 }
 
-export type NotificationCandidateKind = "message" | "ask" | "work_done" | "work_failed";
+export type NotificationCandidateKind = PetNotificationKind;
+export type NotificationEvent = PetNotificationEvent;
+export type NotificationCandidate = NotificationEvent;
 
-export interface NotificationCandidate {
-  kind: NotificationCandidateKind;
-  botId: string;
-  workId?: string;
-  payload: DesktopNotificationPayload;
-}
+export type SuppressionReason =
+  | "disabled"
+  | "focus_dnd"
+  | "bot_muted"
+  | "window_active"
+  | "focused_thread"
+  | "throttled";
 
-export type SuppressionReason = "disabled" | "bot_muted" | "window_active" | "focused_thread" | "throttled";
+export type NotificationPolicyChannelConstraint = "pet_only";
 
 export type NotificationDecision =
-  | { notify: true }
+  | { notify: true; constraint?: NotificationPolicyChannelConstraint }
   | { notify: false; reason: SuppressionReason };
 
+export interface NotificationRoutePlan {
+  pet: boolean;
+  system: boolean;
+  fallbackToSystemOnPetFailure: boolean;
+}
+
+export interface RoutedNotification {
+  event: NotificationEvent;
+  route: NotificationRoutePlan;
+  constraint?: NotificationPolicyChannelConstraint;
+}
+
+export interface NotificationDeliveryDeps {
+  getAvailability: () => PetAvailability;
+  onPetFailure: (reason: string) => void;
+  sendPet: (event: NotificationEvent) => Promise<PetDeliveryResult>;
+  sendSystem: (payload: DesktopNotificationPayload) => Promise<DesktopNotificationResult>;
+}
+
+export interface NotificationDeliveryOutcome {
+  event: NotificationEvent;
+  route: NotificationRoutePlan;
+  petAttempted: boolean;
+  petDelivered: boolean;
+  systemDelivered: boolean;
+  fellBackToSystem: boolean;
+}
+
 type SnapshotView = ReadonlyDeep<Snapshot>;
+type SeenAttentionLevel = "baseline" | "ask" | "approval";
 
 export const DEFAULT_MESSAGE_COOLDOWN_MS = 3_000;
 const WORK_MESSAGE_COALESCE_MS = 10_000;
 const MAX_SEEN_MESSAGE_IDS = 2_000;
+const MAX_SEEN_ATTENTION_IDS = 2_000;
+const DISABLED_PET: PetAvailability = { status: "disabled" };
 
 function truncateChars(text: string, maxChars: number): string {
   const chars = Array.from(text);
@@ -112,12 +162,49 @@ function summarizeWorkBody(
   return work.outcome === "failed" ? `「${title}」执行失败` : `「${title}」已完成`;
 }
 
+function summarizeAttentionBody(attention: Attention, isApproval: boolean): string {
+  const question = formatNotificationSummary(attention.question);
+  if (question) return question;
+  const actionDesc = attention.action?.description ? formatNotificationSummary(attention.action.description) : "";
+  if (actionDesc) return actionDesc;
+  return isApproval ? "有待审批的请求" : "需要你确认";
+}
+
+function approvalSubtitle(attention: Attention): string {
+  switch (attention.remoteRequest?.executor?.kind) {
+    case "t3":
+      return "T3 Code 需要审批";
+    case "herdr":
+      return "Herdr 需要审批";
+    case "acp":
+      return "ACP 需要审批";
+    default:
+      return "需要审批";
+  }
+}
+
+export function isApprovalAttention(attention: Attention | undefined): boolean {
+  if (!attention || attention.state !== "open") return false;
+  return (
+    attention.kind === "approval" ||
+    attention.kind === "external" ||
+    attention.remoteRequest?.kind === "approval"
+  );
+}
+
 function isRemoteBot(bot: RuntimeBot, localHostId?: string): boolean {
   return Boolean((bot.homeHostId && localHostId && bot.homeHostId !== localHostId) || bot.ownershipStatus === "remote_online");
 }
 
 function isNotifiableBot(bot: RuntimeBot | undefined): bot is RuntimeBot {
   return Boolean(bot && !bot.hidden && !excludedOwnership(bot));
+}
+
+function canViewerAnswerAttention(next: SnapshotView, bot: RuntimeBot, attention: Attention): boolean {
+  if (bot.share?.role === "guest" && !guestViewerMayAnswer(next.account?.accountId, attention)) {
+    return false;
+  }
+  return true;
 }
 
 function isBotReplyMessage(message: Message, bot: RuntimeBot): boolean {
@@ -129,6 +216,8 @@ function isBotReplyMessage(message: Message, bot: RuntimeBot): boolean {
 
 function candidatePriority(kind: NotificationCandidateKind): number {
   switch (kind) {
+    case "approval":
+      return 4;
     case "work_done":
     case "work_failed":
       return 3;
@@ -140,7 +229,7 @@ function candidatePriority(kind: NotificationCandidateKind): number {
 }
 
 export function evaluateNotificationPolicy(
-  candidate: Pick<NotificationCandidate, "kind" | "botId">,
+  candidate: Pick<NotificationEvent, "kind" | "botId">,
   visibility: NotificationVisibility,
   settings: NotificationSettings,
   lastMessageNotifiedAt: number | undefined,
@@ -148,17 +237,25 @@ export function evaluateNotificationPolicy(
   cooldownMs = DEFAULT_MESSAGE_COOLDOWN_MS,
 ): NotificationDecision {
   if (!settings.enabled) return { notify: false, reason: "disabled" };
-  if (settings.mutedBotIds?.has(candidate.botId)) {
+  if (settings.focusDnd) return { notify: false, reason: "focus_dnd" };
+  if (candidate.kind !== "approval" && settings.mutedBotIds?.has(candidate.botId)) {
     return { notify: false, reason: "bot_muted" };
+  }
+  const focused =
+    visibility.lifecycle === "active" &&
+    !visibility.modalCoversChat &&
+    visibility.currentBotId === candidate.botId;
+  if (candidate.kind === "approval") {
+    if (focused) return { notify: false, reason: "focused_thread" };
+    if (settings.onlyWhenInactive && visibility.lifecycle === "active") {
+      return { notify: true, constraint: "pet_only" };
+    }
+    return { notify: true };
   }
   if (settings.onlyWhenInactive && visibility.lifecycle === "active") {
     return { notify: false, reason: "window_active" };
   }
-  if (
-    visibility.lifecycle === "active" &&
-    !visibility.modalCoversChat &&
-    visibility.currentBotId === candidate.botId
-  ) {
+  if (focused) {
     return { notify: false, reason: "focused_thread" };
   }
   if (
@@ -171,15 +268,161 @@ export function evaluateNotificationPolicy(
   return { notify: true };
 }
 
+/** Pure channel routing matrix combining notification kind, pet availability, and policy constraints. */
+export function routeNotification(
+  event: Pick<NotificationEvent, "kind">,
+  availability: PetAvailability,
+  options?: { constraint?: NotificationPolicyChannelConstraint },
+): NotificationRoutePlan {
+  if (availability.status === "paused" && availability.reason === "focus_dnd") {
+    return { pet: false, system: false, fallbackToSystemOnPetFailure: false };
+  }
+  const petOnly = options?.constraint === "pet_only";
+  if (availability.status === "active") {
+    if (petOnly) {
+      return { pet: true, system: false, fallbackToSystemOnPetFailure: false };
+    }
+    if (event.kind === "approval") {
+      return { pet: true, system: true, fallbackToSystemOnPetFailure: false };
+    }
+    return { pet: true, system: false, fallbackToSystemOnPetFailure: true };
+  }
+  if (petOnly) {
+    return { pet: false, system: false, fallbackToSystemOnPetFailure: false };
+  }
+  return { pet: false, system: true, fallbackToSystemOnPetFailure: false };
+}
+
+const defaultDeliveryDeps: NotificationDeliveryDeps = {
+  getAvailability: () => untracked(() => petAvailability()),
+  onPetFailure: (reason) => reportDesktopPetRuntimeFailure(reason),
+  sendPet: sendDesktopPetNotification,
+  sendSystem: sendDesktopNotification,
+};
+
+async function safeSendPet(
+  sendPet: NotificationDeliveryDeps["sendPet"],
+  event: NotificationEvent,
+): Promise<PetDeliveryResult> {
+  try {
+    return await sendPet(event);
+  } catch (error) {
+    return { delivered: false, reason: error instanceof Error ? error.message : "exception" };
+  }
+}
+
+async function safeSendSystem(
+  sendSystem: NotificationDeliveryDeps["sendSystem"],
+  payload: DesktopNotificationPayload,
+): Promise<DesktopNotificationResult> {
+  try {
+    return await sendSystem(payload);
+  } catch {
+    return { delivered: false, backend: "error", reason: "exception" };
+  }
+}
+
+/**
+ * Executes a routed notification against pet and OS transports.
+ * If pet delivery fails while active, trips the circuit breaker and immediately
+ * replays the event to OS notifications when fallback is enabled.
+ */
+export async function deliverRoutedNotification(
+  item: RoutedNotification,
+  overrides?: Partial<NotificationDeliveryDeps>,
+): Promise<NotificationDeliveryOutcome> {
+  const deps: NotificationDeliveryDeps = { ...defaultDeliveryDeps, ...overrides };
+  const route = routeNotification(
+    item.event,
+    deps.getAvailability(),
+    item.constraint ? { constraint: item.constraint } : undefined,
+  );
+  if (!route.pet && !route.system) {
+    return {
+      event: item.event,
+      route,
+      petAttempted: false,
+      petDelivered: false,
+      systemDelivered: false,
+      fellBackToSystem: false,
+    };
+  }
+
+  if (route.pet && route.system) {
+    const [petResult, systemResult] = await Promise.all([
+      safeSendPet(deps.sendPet, item.event),
+      safeSendSystem(deps.sendSystem, item.event.payload),
+    ]);
+    if (!petResult.delivered) {
+      deps.onPetFailure(petResult.reason ?? "pet_delivery_failed");
+    }
+    return {
+      event: item.event,
+      route,
+      petAttempted: true,
+      petDelivered: petResult.delivered,
+      systemDelivered: systemResult.delivered,
+      fellBackToSystem: false,
+    };
+  }
+
+  if (route.pet) {
+    const petResult = await safeSendPet(deps.sendPet, item.event);
+    if (petResult.delivered) {
+      return {
+        event: item.event,
+        route,
+        petAttempted: true,
+        petDelivered: true,
+        systemDelivered: false,
+        fellBackToSystem: false,
+      };
+    }
+    deps.onPetFailure(petResult.reason ?? "pet_delivery_failed");
+    if (route.fallbackToSystemOnPetFailure) {
+      const systemResult = await safeSendSystem(deps.sendSystem, item.event.payload);
+      return {
+        event: item.event,
+        route,
+        petAttempted: true,
+        petDelivered: false,
+        systemDelivered: systemResult.delivered,
+        fellBackToSystem: true,
+      };
+    }
+    return {
+      event: item.event,
+      route,
+      petAttempted: true,
+      petDelivered: false,
+      systemDelivered: false,
+      fellBackToSystem: false,
+    };
+  }
+
+  const systemResult = await safeSendSystem(deps.sendSystem, item.event.payload);
+  return {
+    event: item.event,
+    route,
+    petAttempted: false,
+    petDelivered: false,
+    systemDelivered: systemResult.delivered,
+    fellBackToSystem: false,
+  };
+}
+
 type TrackedWork = { state: Work["state"]; outcome?: Work["outcome"]; phase: Work["phase"] };
 
 /**
- * Stateful transition tracker that converts live sidecar snapshots/deltas/work updates into
- * deduplicated, anti-disturb-filtered desktop notification payloads.
+ * Stateful transition pipeline:
+ * 1. Candidate normalization (dedup, 10s work-delivery coalesce, approval classification)
+ * 2. Anti-disturb policy filtering
+ * 3. Pet/system channel routing
  */
 export class DesktopNotificationController {
   private initialized = false;
   private seenMessageIds = new Set<string>();
+  private seenAttentionLevels = new Map<string, SeenAttentionLevel>();
   private workStates = new Map<string, TrackedWork>();
   private notifiedWorkEnds = new Map<string, number>();
   private remoteDoneWorkIds = new Map<string, Set<string>>();
@@ -199,10 +442,28 @@ export class DesktopNotificationController {
     this.seenMessageIds.add(id);
   }
 
+  private rememberAttention(id: string, level: SeenAttentionLevel) {
+    if (!this.seenAttentionLevels.has(id) && this.seenAttentionLevels.size >= MAX_SEEN_ATTENTION_IDS) {
+      const oldest = this.seenAttentionLevels.keys().next().value;
+      if (oldest !== undefined) this.seenAttentionLevels.delete(oldest);
+    }
+    this.seenAttentionLevels.set(id, level);
+  }
+
+  private claimAttentionNotification(attentionId: string, isApproval: boolean): boolean {
+    const prior = this.seenAttentionLevels.get(attentionId);
+    if (prior === "baseline" || prior === "approval") return false;
+    if (prior === "ask" && !isApproval) return false;
+    this.rememberAttention(attentionId, isApproval ? "approval" : "ask");
+    return true;
+  }
+
   private seedBaseline(snapshot: SnapshotView) {
     this.initialized = true;
     this.seenMessageIds.clear();
     for (const message of snapshot.messages) this.rememberMessageId(message.id);
+    this.seenAttentionLevels.clear();
+    for (const attention of snapshot.attentions) this.rememberAttention(attention.id, "baseline");
     this.workStates.clear();
     for (const work of snapshot.works) {
       this.workStates.set(work.id, { state: work.state, outcome: work.outcome, phase: work.phase });
@@ -216,13 +477,14 @@ export class DesktopNotificationController {
     }
   }
 
-  private filterCandidates(
-    candidates: NotificationCandidate[],
+  private filterAndRoute(
+    candidates: NotificationEvent[],
     visibility: NotificationVisibility,
     settings: NotificationSettings,
+    availability: PetAvailability,
     now: number,
-  ): DesktopNotificationPayload[] {
-    const out: DesktopNotificationPayload[] = [];
+  ): RoutedNotification[] {
+    const out: RoutedNotification[] = [];
     for (const candidate of candidates) {
       const decision = evaluateNotificationPolicy(
         candidate,
@@ -233,8 +495,18 @@ export class DesktopNotificationController {
         this.cooldownMs,
       );
       if (!decision.notify) continue;
+      const route = routeNotification(
+        candidate,
+        availability,
+        decision.constraint ? { constraint: decision.constraint } : undefined,
+      );
+      if (!route.pet && !route.system) continue;
       this.lastMessageNotifiedAtByBot.set(candidate.botId, now);
-      out.push(candidate.payload);
+      out.push({
+        event: candidate,
+        route,
+        ...(decision.constraint ? { constraint: decision.constraint } : {}),
+      });
     }
     return out;
   }
@@ -242,13 +514,19 @@ export class DesktopNotificationController {
   private buildWorkCandidate(
     bot: RuntimeBot,
     work: Work,
+    now: number,
     deliveryMessage?: Message,
-  ): NotificationCandidate {
+  ): NotificationEvent {
     const done = work.outcome === "done";
     return {
+      id: `work:${work.id}`,
       kind: done ? "work_done" : "work_failed",
       botId: bot.id,
+      botName: bot.name,
+      botColor: bot.color,
+      threadId: bot.threadId,
       workId: work.id,
+      createdAt: work.updatedAt || now,
       payload: {
         title: bot.name,
         subtitle: done ? "事项已完成" : "事项执行失败",
@@ -260,12 +538,86 @@ export class DesktopNotificationController {
     };
   }
 
-  private buildMessageCandidate(bot: RuntimeBot, message: Message): NotificationCandidate {
+  private buildAttentionCandidate(
+    next: SnapshotView,
+    bot: RuntimeBot,
+    attention: Attention,
+    now: number,
+  ): NotificationEvent | null {
+    if (attention.state !== "open") return null;
+    if (!canViewerAnswerAttention(next, bot, attention)) return null;
+    const isApproval = isApprovalAttention(attention);
+    if (!this.claimAttentionNotification(attention.id, isApproval)) return null;
+    const kind: NotificationCandidateKind = isApproval ? "approval" : "ask";
+    const id = isApproval ? `approval:${attention.id}` : `ask:${attention.id}`;
+    return {
+      id,
+      kind,
+      botId: bot.id,
+      botName: bot.name,
+      botColor: bot.color,
+      threadId: bot.threadId,
+      ...(attention.workId ? { workId: attention.workId } : {}),
+      attentionId: attention.id,
+      createdAt: attention.createdAt || now,
+      payload: {
+        title: bot.name,
+        subtitle: isApproval ? approvalSubtitle(attention) : "需要你确认",
+        body: summarizeAttentionBody(attention, isApproval),
+        tag: id,
+        botId: bot.id,
+        ...(attention.workId ? { workId: attention.workId } : {}),
+      },
+    };
+  }
+
+  private buildMessageCandidate(
+    next: SnapshotView,
+    bot: RuntimeBot,
+    message: Message,
+    attentionById: ReadonlyMap<string, Attention>,
+    now: number,
+  ): NotificationEvent | null {
     if (message.kind === "ask") {
+      const attention = message.attentionId ? attentionById.get(message.attentionId) : undefined;
+      if (attention && !canViewerAnswerAttention(next, bot, attention)) return null;
+      const isApproval = isApprovalAttention(attention);
+      if (message.attentionId && !this.claimAttentionNotification(message.attentionId, isApproval)) {
+        return null;
+      }
+      if (isApproval && attention) {
+        const body = formatNotificationSummary(message.text) || summarizeAttentionBody(attention, true);
+        const workId = message.workId ?? attention.workId;
+        return {
+          id: `approval:${attention.id}`,
+          kind: "approval",
+          botId: bot.id,
+          botName: bot.name,
+          botColor: bot.color,
+          threadId: bot.threadId,
+          ...(workId ? { workId } : {}),
+          attentionId: attention.id,
+          createdAt: message.createdAt || attention.createdAt || now,
+          payload: {
+            title: bot.name,
+            subtitle: approvalSubtitle(attention),
+            body,
+            tag: `approval:${attention.id}`,
+            botId: bot.id,
+            ...(workId ? { workId } : {}),
+          },
+        };
+      }
       return {
+        id: `ask:${message.id}`,
         kind: "ask",
         botId: bot.id,
+        botName: bot.name,
+        botColor: bot.color,
+        threadId: bot.threadId,
         ...(message.workId ? { workId: message.workId } : {}),
+        ...(message.attentionId ? { attentionId: message.attentionId } : {}),
+        createdAt: message.createdAt || now,
         payload: {
           title: bot.name,
           subtitle: "需要你确认",
@@ -276,18 +628,25 @@ export class DesktopNotificationController {
         },
       };
     }
+
     const workSubtitle = message.kind === "result" && message.workTitle?.trim()
       ? `事项「${truncateChars(message.workTitle.trim(), 28)}」已完成`
       : undefined;
+    const isWorkResult = message.kind === "result";
     return {
-      kind: message.kind === "result" ? "work_done" : "message",
+      id: isWorkResult && message.workId ? `work:${message.workId}` : `msg:${message.id}`,
+      kind: isWorkResult ? "work_done" : "message",
       botId: bot.id,
+      botName: bot.name,
+      botColor: bot.color,
+      threadId: bot.threadId,
       ...(message.workId ? { workId: message.workId } : {}),
+      createdAt: message.createdAt || now,
       payload: {
         title: bot.name,
         ...(workSubtitle ? { subtitle: workSubtitle } : {}),
         body: summarizeMessageBody(message),
-        tag: message.workId && message.kind === "result" ? `work:${message.workId}` : `bot:${bot.id}:message`,
+        tag: message.workId && isWorkResult ? `work:${message.workId}` : `bot:${bot.id}:message`,
         botId: bot.id,
         ...(message.workId ? { workId: message.workId } : {}),
       },
@@ -301,14 +660,24 @@ export class DesktopNotificationController {
     return now - at <= WORK_MESSAGE_COALESCE_MS;
   }
 
-  handleSnapshot(
+  private mergeBotBatch(
+    candidates: NotificationEvent[],
+    approvals: NotificationEvent[],
+    approvalBotIds: ReadonlySet<string>,
+    perBot: ReadonlyMap<string, NotificationEvent>,
+  ) {
+    for (const approval of approvals) candidates.push(approval);
+    for (const [botId, candidate] of perBot.entries()) {
+      if (!approvalBotIds.has(botId)) candidates.push(candidate);
+    }
+  }
+
+  private extractSnapshotCandidates(
     prev: SnapshotView,
     next: SnapshotView,
     flags: { isInitial: boolean; isReconnect: boolean },
-    visibility: NotificationVisibility,
-    settings: NotificationSettings,
-    now = Date.now(),
-  ): DesktopNotificationPayload[] {
+    now: number,
+  ): NotificationEvent[] {
     if (!this.initialized || flags.isInitial || flags.isReconnect) {
       this.seedBaseline(next);
       return [];
@@ -320,6 +689,7 @@ export class DesktopNotificationController {
       botById.set(bot.id, bot);
       botByThreadId.set(bot.threadId, bot);
     }
+    const attentionById = new Map<string, Attention>(next.attentions.map(item => [item.id, item]));
     const prevBotIds = new Set(prev.bots.map(bot => bot.id));
 
     // Collect newly arrived messages first so work completion can enrich its body with the matching delivery reply.
@@ -337,7 +707,7 @@ export class DesktopNotificationController {
       }
     }
 
-    const candidates: NotificationCandidate[] = [];
+    const candidates: NotificationEvent[] = [];
     const endedWorkIdsInBatch = new Set<string>();
 
     for (const work of next.works) {
@@ -357,7 +727,7 @@ export class DesktopNotificationController {
         endedWorkIdsInBatch.add(work.id);
         const bot = botById.get(work.ownerBotId);
         if (isNotifiableBot(bot)) {
-          candidates.push(this.buildWorkCandidate(bot, work, deliveryByWorkId.get(work.id)));
+          candidates.push(this.buildWorkCandidate(bot, work, now, deliveryByWorkId.get(work.id)));
         }
       }
     }
@@ -379,9 +749,14 @@ export class DesktopNotificationController {
         this.notifiedWorkEnds.set(item.id, now);
         endedWorkIdsInBatch.add(item.id);
         candidates.push({
+          id: `work:${item.id}`,
           kind: "work_done",
           botId: bot.id,
+          botName: bot.name,
+          botColor: bot.color,
+          threadId: bot.threadId,
           workId: item.id,
+          createdAt: item.at || now,
           payload: {
             title: bot.name,
             subtitle: "事项已完成",
@@ -394,8 +769,10 @@ export class DesktopNotificationController {
       }
     }
 
-    // Coalesce multiple new messages per Bot in a single snapshot to the highest-priority / latest one.
-    const perBotMessage = new Map<string, NotificationCandidate>();
+    // Coalesce multiple non-approval messages per Bot while preserving every distinct approval.
+    const approvals: NotificationEvent[] = [];
+    const approvalBotIds = new Set<string>();
+    const perBotMessage = new Map<string, NotificationEvent>();
     for (const message of newMessages) {
       if (message.workId && (endedWorkIdsInBatch.has(message.workId) || this.isRecentlyNotifiedWork(message.workId, now))) {
         if (message.kind === "result" || message.kind === "notice") continue;
@@ -403,27 +780,59 @@ export class DesktopNotificationController {
       const bot = botByThreadId.get(message.threadId);
       if (!isNotifiableBot(bot)) continue;
       if (!isBotReplyMessage(message, bot)) continue;
-      const nextCandidate = this.buildMessageCandidate(bot, message);
+      const nextCandidate = this.buildMessageCandidate(next, bot, message, attentionById, now);
+      if (!nextCandidate) continue;
+      if (nextCandidate.kind === "approval") {
+        approvals.push(nextCandidate);
+        approvalBotIds.add(bot.id);
+        continue;
+      }
       const existing = perBotMessage.get(bot.id);
       if (!existing || candidatePriority(nextCandidate.kind) >= candidatePriority(existing.kind)) {
         perBotMessage.set(bot.id, nextCandidate);
       }
     }
-    for (const candidate of perBotMessage.values()) candidates.push(candidate);
 
-    return this.filterCandidates(candidates, visibility, settings, now);
+    // Pick up newly opened attentions that arrived without a companion ask message.
+    for (const attention of next.attentions) {
+      if (attention.state !== "open") continue;
+      const bot = botById.get(attention.botId) ?? botByThreadId.get(attention.threadId);
+      if (!isNotifiableBot(bot)) continue;
+      const candidate = this.buildAttentionCandidate(next, bot, attention, now);
+      if (!candidate) continue;
+      if (candidate.kind === "approval") {
+        approvals.push(candidate);
+        approvalBotIds.add(bot.id);
+      } else {
+        const existing = perBotMessage.get(bot.id);
+        if (!existing || candidatePriority(candidate.kind) >= candidatePriority(existing.kind)) {
+          perBotMessage.set(bot.id, candidate);
+        }
+      }
+    }
+
+    this.mergeBotBatch(candidates, approvals, approvalBotIds, perBotMessage);
+    return candidates;
   }
 
-  handleThreadDelta(
+  private extractThreadDeltaCandidates(
     next: SnapshotView,
     deltaMessages: readonly Message[],
-    visibility: NotificationVisibility,
-    settings: NotificationSettings,
-    now = Date.now(),
-  ): DesktopNotificationPayload[] {
-    if (!this.initialized || deltaMessages.length === 0) return [];
-    const botByThreadId = new Map(next.bots.map(bot => [bot.threadId, bot]));
-    const perBot = new Map<string, NotificationCandidate>();
+    deltaAttentions: readonly Attention[] | undefined,
+    now: number,
+  ): NotificationEvent[] {
+    if (!this.initialized) return [];
+    if (deltaMessages.length === 0 && (!deltaAttentions || deltaAttentions.length === 0)) return [];
+    const botById = new Map<string, RuntimeBot>();
+    const botByThreadId = new Map<string, RuntimeBot>();
+    for (const bot of next.bots) {
+      botById.set(bot.id, bot);
+      botByThreadId.set(bot.threadId, bot);
+    }
+    const attentionById = new Map<string, Attention>(next.attentions.map(item => [item.id, item]));
+    const approvals: NotificationEvent[] = [];
+    const approvalBotIds = new Set<string>();
+    const perBot = new Map<string, NotificationEvent>();
 
     for (const message of deltaMessages) {
       if (this.seenMessageIds.has(message.id)) continue;
@@ -438,23 +847,48 @@ export class DesktopNotificationController {
       const bot = botByThreadId.get(message.threadId);
       if (!isNotifiableBot(bot)) continue;
       if (!isBotReplyMessage(message, bot)) continue;
-      const candidate = this.buildMessageCandidate(bot, message);
+      const candidate = this.buildMessageCandidate(next, bot, message, attentionById, now);
+      if (!candidate) continue;
+      if (candidate.kind === "approval") {
+        approvals.push(candidate);
+        approvalBotIds.add(bot.id);
+        continue;
+      }
       const existing = perBot.get(bot.id);
       if (!existing || candidatePriority(candidate.kind) >= candidatePriority(existing.kind)) {
         perBot.set(bot.id, candidate);
       }
     }
 
-    return this.filterCandidates([...perBot.values()], visibility, settings, now);
+    if (deltaAttentions) {
+      for (const attention of deltaAttentions) {
+        if (attention.state !== "open") continue;
+        const bot = botById.get(attention.botId) ?? botByThreadId.get(attention.threadId);
+        if (!isNotifiableBot(bot)) continue;
+        const candidate = this.buildAttentionCandidate(next, bot, attention, now);
+        if (!candidate) continue;
+        if (candidate.kind === "approval") {
+          approvals.push(candidate);
+          approvalBotIds.add(bot.id);
+        } else {
+          const existing = perBot.get(bot.id);
+          if (!existing || candidatePriority(candidate.kind) >= candidatePriority(existing.kind)) {
+            perBot.set(bot.id, candidate);
+          }
+        }
+      }
+    }
+
+    const candidates: NotificationEvent[] = [];
+    this.mergeBotBatch(candidates, approvals, approvalBotIds, perBot);
+    return candidates;
   }
 
-  handleWorkUpdated(
+  private extractWorkUpdatedCandidates(
     next: SnapshotView,
     work: Work,
-    visibility: NotificationVisibility,
-    settings: NotificationSettings,
-    now = Date.now(),
-  ): DesktopNotificationPayload[] {
+    now: number,
+  ): NotificationEvent[] {
     if (!this.initialized) return [];
     const prior = this.workStates.get(work.id);
     this.workStates.set(work.id, { state: work.state, outcome: work.outcome, phase: work.phase });
@@ -473,7 +907,96 @@ export class DesktopNotificationController {
     this.notifiedWorkEnds.set(work.id, now);
     const bot = next.bots.find(item => item.id === work.ownerBotId);
     if (!isNotifiableBot(bot)) return [];
-    return this.filterCandidates([this.buildWorkCandidate(bot, work)], visibility, settings, now);
+    return [this.buildWorkCandidate(bot, work, now)];
+  }
+
+  private extractAttentionOpenedCandidates(
+    next: SnapshotView,
+    attention: Attention,
+    now: number,
+  ): NotificationEvent[] {
+    if (!this.initialized || attention.state !== "open") return [];
+    const bot = next.bots.find(item => item.id === attention.botId)
+      ?? next.bots.find(item => item.threadId === attention.threadId);
+    if (!isNotifiableBot(bot)) return [];
+    const candidate = this.buildAttentionCandidate(next, bot, attention, now);
+    return candidate ? [candidate] : [];
+  }
+
+  planTransition(
+    transition: RuntimeTransition,
+    visibility: NotificationVisibility,
+    settings: NotificationSettings,
+    availability: PetAvailability = DISABLED_PET,
+    now = Date.now(),
+  ): RoutedNotification[] {
+    let candidates: NotificationEvent[] = [];
+    if (transition.kind === "snapshot") {
+      candidates = this.extractSnapshotCandidates(
+        transition.previous,
+        transition.next,
+        { isInitial: transition.isInitial, isReconnect: transition.isReconnect },
+        now,
+      );
+    } else if (transition.kind === "thread.delta") {
+      candidates = this.extractThreadDeltaCandidates(
+        transition.next,
+        transition.messages,
+        transition.attentions,
+        now,
+      );
+    } else if (transition.kind === "work.updated") {
+      candidates = this.extractWorkUpdatedCandidates(transition.next, transition.work, now);
+    } else if (transition.kind === "attention.opened") {
+      candidates = this.extractAttentionOpenedCandidates(transition.next, transition.attention, now);
+    }
+    return this.filterAndRoute(candidates, visibility, settings, availability, now);
+  }
+
+  handleSnapshot(
+    prev: SnapshotView,
+    next: SnapshotView,
+    flags: { isInitial: boolean; isReconnect: boolean },
+    visibility: NotificationVisibility,
+    settings: NotificationSettings,
+    now = Date.now(),
+  ): DesktopNotificationPayload[] {
+    const candidates = this.extractSnapshotCandidates(prev, next, flags, now);
+    return this.filterAndRoute(candidates, visibility, settings, DISABLED_PET, now).map(item => item.event.payload);
+  }
+
+  handleThreadDelta(
+    next: SnapshotView,
+    deltaMessages: readonly Message[],
+    visibility: NotificationVisibility,
+    settings: NotificationSettings,
+    now = Date.now(),
+    deltaAttentions?: readonly Attention[],
+  ): DesktopNotificationPayload[] {
+    const candidates = this.extractThreadDeltaCandidates(next, deltaMessages, deltaAttentions, now);
+    return this.filterAndRoute(candidates, visibility, settings, DISABLED_PET, now).map(item => item.event.payload);
+  }
+
+  handleWorkUpdated(
+    next: SnapshotView,
+    work: Work,
+    visibility: NotificationVisibility,
+    settings: NotificationSettings,
+    now = Date.now(),
+  ): DesktopNotificationPayload[] {
+    const candidates = this.extractWorkUpdatedCandidates(next, work, now);
+    return this.filterAndRoute(candidates, visibility, settings, DISABLED_PET, now).map(item => item.event.payload);
+  }
+
+  handleAttentionOpened(
+    next: SnapshotView,
+    attention: Attention,
+    visibility: NotificationVisibility,
+    settings: NotificationSettings,
+    now = Date.now(),
+  ): DesktopNotificationPayload[] {
+    const candidates = this.extractAttentionOpenedCandidates(next, attention, now);
+    return this.filterAndRoute(candidates, visibility, settings, DISABLED_PET, now).map(item => item.event.payload);
   }
 }
 
@@ -502,32 +1025,10 @@ function currentSettings(): NotificationSettings {
 function dispatchTransition(transition: RuntimeTransition) {
   const visibility = currentVisibility();
   const settings = currentSettings();
-  let payloads: DesktopNotificationPayload[] = [];
-  if (transition.kind === "snapshot") {
-    payloads = controller.handleSnapshot(
-      transition.previous,
-      transition.next,
-      { isInitial: transition.isInitial, isReconnect: transition.isReconnect },
-      visibility,
-      settings,
-    );
-  } else if (transition.kind === "thread.delta") {
-    payloads = controller.handleThreadDelta(
-      transition.next,
-      transition.messages,
-      visibility,
-      settings,
-    );
-  } else if (transition.kind === "work.updated") {
-    payloads = controller.handleWorkUpdated(
-      transition.next,
-      transition.work,
-      visibility,
-      settings,
-    );
-  }
-  for (const payload of payloads) {
-    void sendDesktopNotification(payload);
+  const availability = untracked(() => petAvailability());
+  const planned = controller.planTransition(transition, visibility, settings, availability);
+  for (const item of planned) {
+    void deliverRoutedNotification(item);
   }
 }
 
@@ -541,10 +1042,11 @@ export function handleNotificationActivation(activation: { botId?: string | null
   if (exists) openBot(botId);
 }
 
-/** Wire runtime transitions and OS notification click activations once per app mount. */
+/** Wire runtime transitions, OS notification activations, and pet window fallback events once per app mount. */
 export function connectDesktopNotifications() {
   if (connected) return;
   connected = true;
   subscribeRuntimeTransitions(dispatchTransition);
   startDesktopNotificationActivationLoop(handleNotificationActivation);
+  connectDesktopPetEvents();
 }

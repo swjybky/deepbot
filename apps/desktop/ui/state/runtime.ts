@@ -32,8 +32,9 @@ export type RemoteQuestion = ReadonlyDeep<ProtocolQuestion>;
 
 export type RuntimeTransition =
   | { kind: "snapshot"; previous: SnapshotView; next: SnapshotView; isInitial: boolean; isReconnect: boolean }
-  | { kind: "thread.delta"; previous: SnapshotView; next: SnapshotView; messages: readonly Message[] }
-  | { kind: "work.updated"; previous: SnapshotView; next: SnapshotView; work: Work };
+  | { kind: "thread.delta"; previous: SnapshotView; next: SnapshotView; messages: readonly Message[]; attentions?: readonly Attention[] }
+  | { kind: "work.updated"; previous: SnapshotView; next: SnapshotView; work: Work }
+  | { kind: "attention.opened"; previous: SnapshotView; next: SnapshotView; attention: Attention };
 
 type RuntimeTransitionListener = (transition: RuntimeTransition) => void;
 const transitionListeners = new Set<RuntimeTransitionListener>();
@@ -305,7 +306,15 @@ function receiveAgentEvent(event: AgentMessage) {
     }
     if (messages.length > 0) {
       reconcilePendingSends(nextSnapshot.messages);
-      emitRuntimeTransition({ kind: "thread.delta", previous: current, next: nextSnapshot, messages });
+    }
+    if (messages.length > 0 || (event.attentions?.length ?? 0) > 0) {
+      emitRuntimeTransition({
+        kind: "thread.delta",
+        previous: current,
+        next: nextSnapshot,
+        messages,
+        ...(event.attentions?.length ? { attentions: event.attentions } : {}),
+      });
     }
   }
   if (event.type === "work.updated") {
@@ -317,7 +326,12 @@ function receiveAgentEvent(event: AgentMessage) {
     setSnapshot(next);
     emitRuntimeTransition({ kind: "work.updated", previous, next, work: event.work });
   }
-  if (event.type === "attention.opened") setSnapshot({ ...snapshot(), attentions: replace(snapshot().attentions, event.attention) });
+  if (event.type === "attention.opened") {
+    const previous = snapshot();
+    const next = { ...previous, attentions: replace(previous.attentions, event.attention) };
+    setSnapshot(next);
+    emitRuntimeTransition({ kind: "attention.opened", previous, next, attention: event.attention });
+  }
   if (event.type === "attention.resolved") setSnapshot({ ...snapshot(), attentions: snapshot().attentions.map((a) => a.id === event.attentionId ? { ...a, state: "resolved" } : a) });
 }
 subscribeAgent(
