@@ -18,6 +18,7 @@ import { MemoryStorage } from "@earendil-works/pi-durable";
 import { DeepBotApp } from "../src/runtime/app.ts";
 import { T3CodeConnector } from "../src/connectors/t3code.ts";
 import { T3ApprovalClient } from "../src/connectors/t3-approvals.ts";
+import { formatFrontT3Providers, parseT3Capabilities } from "../src/connectors/t3-models.ts";
 import { startT3Fixture } from "../test/fixtures/t3-mcp.mjs";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -850,5 +851,366 @@ test("T3 edge cases: ambiguous model, work_reassign with T3 options, idle steer 
   await assert.rejects(
     app.respondT3PermissionAsBot("xiaocai", { workId: manualWork.id, attentionId: manualCard.id, decision: "approve", reason: "访客事项尝试" }, "t-guest-try"),
     /共享访客发起或参与的事项禁止 Bot 代审/,
+  );
+});
+
+test("T3 thinking-level detection recognizes Antigravity thought_level, generic/renamed options, and preserves Codex/Claude/Pi without false positives", async (t) => {
+  const realShapeProviders = [
+    {
+      providerInstanceId: "antigravity",
+      driverKind: "antigravity",
+      displayName: "Antigravity",
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini 4 Neon",
+          options: [{ id: "thought_level", values: ["low", "medium", "high", "xhigh"], default: "high" }],
+        },
+        {
+          id: "gemini-4-carbon",
+          label: "Gemini 4 Carbon",
+          options: [{ id: "thought_level", values: ["low", "medium", "high"], default: "high" }],
+        },
+        {
+          id: "claude-opus-5-5",
+          label: "Claude Opus 5.5",
+          options: [{ id: "thought_level", values: ["low", "medium", "high"], default: "medium" }],
+        },
+        {
+          id: "claude-sonnet-5-5",
+          label: "Claude Sonnet 5.5",
+          options: [{ id: "thought_level", values: ["low", "medium", "high"], default: "medium" }],
+        },
+        {
+          id: "gemini-pro-orchestrator-neon",
+          label: "Orchestrator (Neon)",
+        },
+      ],
+      constraints: [],
+    },
+    {
+      providerInstanceId: "codex",
+      driverKind: "codex",
+      displayName: "Codex",
+      models: [
+        {
+          id: "gpt-6.2-sol",
+          options: [
+            { id: "reasoningEffort", values: ["low", "medium", "high", "xhigh", "max", "ultra"], default: "low" },
+            { id: "serviceTier", values: ["default", "priority"], default: "priority" },
+          ],
+        },
+      ],
+      constraints: [],
+    },
+    {
+      providerInstanceId: "claudeAgent",
+      driverKind: "claudeAgent",
+      displayName: "Claude",
+      models: [
+        {
+          id: "claude-opus-5-5",
+          label: "Claude Opus 5.5",
+          options: [
+            { id: "effort", values: ["low", "medium", "high", "xhigh", "max", "ultrathink"], default: "medium" },
+            { id: "fastMode", values: [false, true] },
+          ],
+        },
+      ],
+      constraints: [],
+    },
+    {
+      providerInstanceId: "pi",
+      driverKind: "pi",
+      displayName: "Pi",
+      models: [
+        {
+          id: "magpie/codex/gpt-6.2-sol",
+          label: "GPT-6.2 Sol",
+          options: [{ id: "thinking", values: ["low", "medium", "high", "xhigh", "max"], default: "max" }],
+        },
+      ],
+      constraints: [],
+    },
+    {
+      providerInstanceId: "cursor",
+      driverKind: "cursor",
+      displayName: "Grok Build",
+      models: [
+        {
+          id: "grok-4.7",
+          label: "Grok 4.7",
+          options: [
+            { id: "contextWindow", values: ["256k", "500k"], default: "500k" },
+            { id: "fastMode", values: [false, true], default: true },
+            { id: "reasoning_effort", values: ["low", "medium", "high", "xhigh"], default: "high" },
+          ],
+        },
+      ],
+      constraints: [],
+    },
+    {
+      providerInstanceId: "opencode",
+      driverKind: "opencode",
+      displayName: "OpenCode",
+      models: [
+        {
+          id: "opencode/muse-ember-1.1-free",
+          label: "Muse Ember 1.1 Free",
+          options: [{ id: "variant", values: ["t3:default", "minimal", "low", "medium", "high", "xhigh", "max"], default: "t3:default" }],
+        },
+      ],
+      constraints: [],
+    },
+    {
+      providerInstanceId: "future",
+      driverKind: "future",
+      displayName: "Future Provider",
+      models: [
+        {
+          id: "future-thinker",
+          options: [
+            { id: "reasoningSummary", values: ["auto", "concise", "detailed"], default: "auto" },
+            { id: "deep_think_tier", values: ["off", "low", "medium", "high"], default: "medium" },
+          ],
+        },
+        {
+          id: "future-non-thinking",
+          options: [
+            { id: "verbosity", values: ["low", "medium", "high"], default: "medium" },
+            { id: "reasoningSummary", values: ["auto", "concise", "detailed"], default: "auto" },
+            { id: "serviceTier", values: ["default", "priority"], default: "default" },
+          ],
+        },
+      ],
+      constraints: [],
+    },
+  ];
+
+  const caps = parseT3Capabilities({ runtimeMode: "full-access", providers: realShapeProviders });
+  const front = formatFrontT3Providers(caps.providers);
+  assert.ok(front);
+
+  const findFrontModel = (providerId: string, modelId: string) =>
+    front.find((p) => p.id === providerId)?.models.find((m) => m.id === modelId);
+
+  assert.deepEqual(findFrontModel("antigravity", "gemini-4-neon"), {
+    id: "gemini-4-neon",
+    label: "Gemini 4 Neon",
+    thinkingOptionId: "thought_level",
+    thinkingLevels: ["low", "medium", "high", "xhigh"],
+    defaultThinkingLevel: "high",
+  });
+  assert.deepEqual(findFrontModel("antigravity", "gemini-4-carbon"), {
+    id: "gemini-4-carbon",
+    label: "Gemini 4 Carbon",
+    thinkingOptionId: "thought_level",
+    thinkingLevels: ["low", "medium", "high"],
+    defaultThinkingLevel: "high",
+  });
+  assert.deepEqual(findFrontModel("antigravity", "claude-opus-5-5"), {
+    id: "claude-opus-5-5",
+    label: "Claude Opus 5.5",
+    thinkingOptionId: "thought_level",
+    thinkingLevels: ["low", "medium", "high"],
+    defaultThinkingLevel: "medium",
+  });
+  assert.deepEqual(findFrontModel("antigravity", "claude-sonnet-5-5"), {
+    id: "claude-sonnet-5-5",
+    label: "Claude Sonnet 5.5",
+    thinkingOptionId: "thought_level",
+    thinkingLevels: ["low", "medium", "high"],
+    defaultThinkingLevel: "medium",
+  });
+  assert.deepEqual(findFrontModel("antigravity", "gemini-pro-orchestrator-neon"), {
+    id: "gemini-pro-orchestrator-neon",
+    label: "Orchestrator (Neon)",
+  });
+
+  // Existing Codex / Claude / Pi and snake_case / generic providers
+  assert.equal(findFrontModel("codex", "gpt-6.2-sol")?.thinkingOptionId, "reasoningEffort");
+  assert.equal(findFrontModel("codex", "gpt-6.2-sol")?.defaultThinkingLevel, "low");
+  assert.equal(findFrontModel("claudeAgent", "claude-opus-5-5")?.thinkingOptionId, "effort");
+  assert.equal(findFrontModel("claudeAgent", "claude-opus-5-5")?.defaultThinkingLevel, "medium");
+  assert.equal(findFrontModel("pi", "magpie/codex/gpt-6.2-sol")?.thinkingOptionId, "thinking");
+  assert.equal(findFrontModel("pi", "magpie/codex/gpt-6.2-sol")?.defaultThinkingLevel, "max");
+  assert.equal(findFrontModel("cursor", "grok-4.7")?.thinkingOptionId, "reasoning_effort");
+  assert.equal(findFrontModel("cursor", "grok-4.7")?.defaultThinkingLevel, "high");
+  assert.equal(findFrontModel("opencode", "opencode/muse-ember-1.1-free")?.thinkingOptionId, "variant");
+  assert.equal(findFrontModel("opencode", "opencode/muse-ember-1.1-free")?.defaultThinkingLevel, "t3:default");
+  assert.equal(findFrontModel("future", "future-thinker")?.thinkingOptionId, "deep_think_tier");
+  assert.equal(findFrontModel("future", "future-thinker")?.defaultThinkingLevel, "medium");
+
+  // Non-thinking options must NOT be misclassified as thinking levels
+  assert.equal(findFrontModel("future", "future-non-thinking")?.thinkingOptionId, undefined);
+  assert.equal(findFrontModel("future", "future-non-thinking")?.thinkingLevels, undefined);
+
+  // End-to-end dispatch via T3CodeConnector + DeepBotApp
+  const dataDir = await mkdtemp(join(tmpdir(), "deepbot-t3-thought-"));
+  const workDir = await mkdtemp(join(tmpdir(), "deepbot-t3-thought-proj-"));
+  const fixture = await startT3Fixture({
+    root: workDir,
+    projects: [{ id: "p-agy", workspaceRoot: workDir, defaultModelSelection: null }],
+    providers: realShapeProviders,
+  });
+  t.after(async () => {
+    await fixture.close();
+    await rm(dataDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  const connector = new T3CodeConnector({
+    dataDir,
+    url: fixture.url,
+    token: "secret",
+    pollMs: 0,
+  });
+  const mock = mockModels(() => call("pass"));
+  const app = await DeepBotApp.open({
+    dataDir,
+    ...mock,
+    provider: "test",
+    modelId: "test-model",
+    tickMs: 20,
+    debounceMs: 10,
+    storage: new MemoryStorage(),
+    connectors: [connector],
+  });
+  t.after(() => app.close());
+
+  await app.setFolder("xiaocai", workDir, true);
+
+  // Connector status exposes Antigravity models with thought_level to the dispatcher list
+  const liveT3Status = (await app.ledger()).data.connectors.find((c) => c.id === "t3code");
+  const liveFront = formatFrontT3Providers(liveT3Status?.t3?.providers);
+  assert.deepEqual(
+    liveFront?.find((p) => p.id === "antigravity")?.models.find((m) => m.id === "gemini-4-neon"),
+    {
+      id: "gemini-4-neon",
+      label: "Gemini 4 Neon",
+      thinkingOptionId: "thought_level",
+      thinkingLevels: ["low", "medium", "high", "xhigh"],
+      defaultThinkingLevel: "high",
+    },
+  );
+
+  // Antigravity Neon with thought_level + Chinese alias ("超高" -> "xhigh")
+  await app.createWork(
+    "xiaocai",
+    {
+      title: "反重力Neon超高",
+      goal: "用反重力思考等级派活",
+      criteria: ["完成"],
+      assignee: "t3code",
+      folder: workDir,
+      t3Provider: "反重力",
+      t3Model: "gemini-4-neon",
+      t3ThinkingLevel: "超高",
+    },
+    "agy-neon-xhigh",
+  );
+  await eventually(() => fixture.state.launchRequests.length === 1, "antigravity neon launch");
+  assert.deepEqual(fixture.state.launchRequests[0]?.modelSelection, {
+    instanceId: "antigravity",
+    model: "gemini-4-neon",
+    options: [{ id: "thought_level", value: "xhigh" }],
+  });
+
+  // Antigravity Claude Opus with thought_level
+  await app.createWork(
+    "xiaocai",
+    {
+      title: "反重力Opus高",
+      goal: "反重力Opus测试",
+      criteria: ["完成"],
+      assignee: "t3code",
+      folder: workDir,
+      t3Provider: "antigravity",
+      t3Model: "claude-opus-5-5",
+      t3ThinkingLevel: "high",
+    },
+    "agy-opus-high",
+  );
+  await eventually(() => fixture.state.launchRequests.length === 2, "antigravity opus launch");
+  assert.deepEqual(fixture.state.launchRequests[1]?.modelSelection, {
+    instanceId: "antigravity",
+    model: "claude-opus-5-5",
+    options: [{ id: "thought_level", value: "high" }],
+  });
+
+  // Codex / Claude / Pi / Future provider keep their original option IDs
+  await app.createWork(
+    "xiaocai",
+    {
+      title: "Pi思考等级",
+      goal: "Pi测试",
+      criteria: ["完成"],
+      assignee: "t3code",
+      folder: workDir,
+      t3Provider: "pi",
+      t3ThinkingLevel: "max",
+    },
+    "pi-max",
+  );
+  await app.createWork(
+    "xiaocai",
+    {
+      title: "Future思考等级",
+      goal: "新提供商字段名测试",
+      criteria: ["完成"],
+      assignee: "t3code",
+      folder: workDir,
+      t3Provider: "future",
+      t3Model: "future-thinker",
+      t3ThinkingLevel: "high",
+    },
+    "future-high",
+  );
+  await eventually(() => fixture.state.launchRequests.length === 4, "pi and future launches");
+  assert.deepEqual(fixture.state.launchRequests[2]?.modelSelection, {
+    instanceId: "pi",
+    model: "magpie/codex/gpt-6.2-sol",
+    options: [{ id: "thinking", value: "max" }],
+  });
+  assert.deepEqual(fixture.state.launchRequests[3]?.modelSelection, {
+    instanceId: "future",
+    model: "future-thinker",
+    options: [{ id: "deep_think_tier", value: "high" }],
+  });
+
+  // Unsupported level on Carbon and model without thinking option still fail cleanly
+  await assert.rejects(
+    app.createWork(
+      "xiaocai",
+      {
+        title: "Carbon不支持xhigh",
+        goal: "校验失败",
+        criteria: ["完成"],
+        assignee: "t3code",
+        folder: workDir,
+        t3Provider: "antigravity",
+        t3Model: "gemini-4-carbon",
+        t3ThinkingLevel: "xhigh",
+      },
+      "agy-carbon-bad",
+    ),
+    /不支持思考等级「xhigh」.*low、medium、high/,
+  );
+  await assert.rejects(
+    app.createWork(
+      "xiaocai",
+      {
+        title: "无思考等级模型",
+        goal: "校验失败",
+        criteria: ["完成"],
+        assignee: "t3code",
+        folder: workDir,
+        t3Provider: "future",
+        t3Model: "future-non-thinking",
+        t3ThinkingLevel: "high",
+      },
+      "future-no-think",
+    ),
+    /不支持设置思考等级/,
   );
 });
