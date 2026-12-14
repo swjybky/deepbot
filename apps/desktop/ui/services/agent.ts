@@ -1,5 +1,5 @@
 import { platform } from "nsh";
-import type { AgentMessage, Command, FileInspectResult, FilePreview, HostMessage, Message, PanelQuery, PanelResult, PreviewRef, PreviewUpdate, ReadonlyDeep } from "../../../../packages/agent/src/protocol";
+import type { AgentMessage, Command, FileInspectResult, FilePreview, HostMessage, Message, PanelQuery, PanelResult, PreviewRef, PreviewUpdate, ReadonlyDeep, VoiceConfigDraft } from "../../../../packages/agent/src/protocol";
 import { isAgentMessage } from "../../../../packages/agent/src/wire";
 import { errorMessage, isRecord } from "../../../../packages/agent/src/wire-values";
 
@@ -57,8 +57,8 @@ const pending = new Map<string, { line: string; threadId?: string; attentionId?:
 type ShareResponse = Extract<AgentMessage, { type: `share.${string}` }>;
 type ShareCommand = Extract<Command, { type: `share.${string}` }>;
 type AgentError = Extract<AgentMessage, { type: "error" }>;
-type PendingResponse = ShareResponse | Extract<AgentMessage, { type: "ack" | "error" | "message.image.loaded" | "message.history.loaded" | "panel.result" | "file.inspected" }>;
-type PendingCommand = ShareCommand | Extract<Command, { type: "artifact.open" | "message.image" | "message.open-file" | "message.reveal-file" | "message.history" | "panel.query" | "work.open-herdr" | "file.inspect" }>;
+type PendingResponse = ShareResponse | Extract<AgentMessage, { type: "ack" | "error" | "message.image.loaded" | "message.history.loaded" | "panel.result" | "file.inspected" | "voice.result" | "voice.transcribed" }>;
+type PendingCommand = ShareCommand | Extract<Command, { type: "artifact.open" | "message.image" | "message.open-file" | "message.reveal-file" | "message.history" | "panel.query" | "work.open-herdr" | "file.inspect" | "voice.config.save" | "voice.config.test" | "voice.transcribe" }>;
 export type DownloadedFile = Pick<Extract<AgentMessage, { type: "file.downloaded" }>, "path" | "name" | "bytes" | "entryType">;
 const pendingRequests = new Map<string, { receive: (event: PendingResponse) => void; fail: (reason: string) => void }>();
 const previewReaders = new Map<string, PreviewUpdate>();
@@ -287,6 +287,7 @@ export async function startAgent() {
           event.type === "message.image.loaded" ||
           event.type === "message.history.loaded" || event.type === "panel.result" ||
           event.type === "file.inspected" ||
+          event.type === "voice.result" || event.type === "voice.transcribed" ||
           event.type === "share.created" || event.type === "share.inspected" || event.type === "share.redeemed" ||
           event.type === "share.revoked" || event.type === "share.listed" ||
           event.type === "ack" ||
@@ -338,8 +339,17 @@ function requestCommand(command: PendingCommand, shareResponse?: ShareResponse["
         ? "打开 Herdr 超时，请重试"
         : command.type === "file.inspect"
           ? "获取文件信息超时，请重试"
-          : "后台没有返回文件结果，请重试";
-    const timeoutMs = command.type === "work.open-herdr" || command.type === "file.inspect" ? 20000 : 15000;
+          : command.type === "voice.transcribe" || command.type === "voice.config.test"
+            ? "识别超时，请检查网络后重试"
+            : command.type === "voice.config.save"
+              ? "保存语音识别配置超时，请重试"
+              : "后台没有返回文件结果，请重试";
+    const timeoutMs =
+      command.type === "voice.transcribe" || command.type === "voice.config.test"
+        ? 35_000
+        : command.type === "work.open-herdr" || command.type === "file.inspect"
+          ? 20_000
+          : 15_000;
     const timer = setTimeout(() => fail(timeoutMessage), timeoutMs);
     const finish = () => { clearTimeout(timer); pendingRequests.delete(id); };
     const fail = (reason: string) => { finish(); reject(new Error(reason)); };
@@ -354,7 +364,13 @@ function requestCommand(command: PendingCommand, shareResponse?: ShareResponse["
         if (shareResponse && event.type !== shareResponse) return;
         if (
           event.type === "ack" &&
-          (command.type === "message.image" || command.type === "message.history" || command.type === "panel.query" || command.type === "file.inspect")
+          (command.type === "message.image" ||
+            command.type === "message.history" ||
+            command.type === "panel.query" ||
+            command.type === "file.inspect" ||
+            command.type === "voice.config.save" ||
+            command.type === "voice.config.test" ||
+            command.type === "voice.transcribe")
         ) {
           return;
         }
@@ -428,6 +444,36 @@ export async function inspectFile(ref: PreviewRef): Promise<FileInspectResult> {
   const event = await requestCommand({ type: "file.inspect", ref });
   if (event.type !== "file.inspected") throw new Error("后台没有返回文件信息");
   return event.info;
+}
+
+export async function saveVoiceConfig(config: VoiceConfigDraft): Promise<{ ok: boolean; message: string }> {
+  const event = await requestCommand({ type: "voice.config.save", config });
+  if (event.type !== "voice.result") throw new Error("后台没有返回语音配置结果");
+  return { ok: event.ok, message: event.message };
+}
+
+export async function testVoiceConfig(config: VoiceConfigDraft): Promise<{ ok: boolean; message: string }> {
+  const event = await requestCommand({ type: "voice.config.test", config });
+  if (event.type !== "voice.result") throw new Error("后台没有返回语音连接测试结果");
+  return { ok: event.ok, message: event.message };
+}
+
+/**
+ * Sends a recorded WAV to the local sidecar for cloud ASR transcription.
+ * Uses `pendingRequests` (never `pending` replay queue), so a sidecar disconnect fails immediately
+ * and never replays stale voice messages after reconnect.
+ */
+export async function transcribeVoice(
+  wavBase64: string,
+  durationMs: number,
+): Promise<{ ok: boolean; text?: string; message?: string }> {
+  const event = await requestCommand({ type: "voice.transcribe", wavBase64, durationMs });
+  if (event.type !== "voice.transcribed") throw new Error("后台没有返回语音识别结果");
+  return {
+    ok: event.ok,
+    ...(event.text !== undefined ? { text: event.text } : {}),
+    ...(event.message !== undefined ? { message: event.message } : {}),
+  };
 }
 
 const DOWNLOAD_TIMEOUT_MS = 305_000;

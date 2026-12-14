@@ -14,6 +14,7 @@ mod folder_picker;
 mod notifications;
 mod pet;
 mod t3_link;
+mod voice;
 
 use nsh_core::prelude::*;
 
@@ -24,6 +25,7 @@ fn native(registry: &mut Registry) {
     registry.module::<DesktopLinks>();
     registry.module::<DesktopNotifications>();
     registry.module::<DesktopPet>();
+    registry.module::<DesktopVoice>();
     registry.module::<ChatFiles>();
     registry.module::<FolderPicker>();
 }
@@ -157,6 +159,38 @@ impl DesktopPet {
     /// Wait for the next interaction or lifecycle event from the native pet window.
     pub async fn next_event() -> Option<pet::PetNativeEvent> {
         pet::next_event().await
+    }
+}
+
+/// Cross-platform native microphone recorder (`cpal` 16 kHz mono 16-bit PCM WAV).
+#[module]
+pub struct DesktopVoice;
+
+#[module]
+impl DesktopVoice {
+    /// Probe whether a default microphone input device is available on this host.
+    pub async fn probe() -> voice::VoiceCapability {
+        voice::probe().await
+    }
+
+    /// Start capturing microphone input into a bounded 60s 16 kHz mono PCM buffer.
+    pub async fn start() -> Result<(), String> {
+        voice::start().await
+    }
+
+    /// Stop capturing, release the microphone, and return base64-encoded RIFF/WAVE bytes + duration.
+    pub async fn stop() -> Result<voice::RecordedWav, String> {
+        voice::stop().await
+    }
+
+    /// Cancel capturing immediately, release the microphone, and discard buffered audio.
+    pub async fn cancel() -> Result<(), String> {
+        voice::cancel().await
+    }
+
+    /// Wait for the next RMS level, 60s limit, or interruption event from the audio stream.
+    pub async fn next_event() -> Option<voice::VoiceNativeEvent> {
+        voice::next_event().await
     }
 }
 

@@ -56,6 +56,18 @@ export const composerFocusRequest = signal<{ seq: number; returnToHidden: boolea
   seq: 0,
   returnToHidden: false,
 });
+export const composerDraftAppend = signal<{ seq: number; botId: string; text: string }>({
+  seq: 0,
+  botId: "",
+  text: "",
+});
+
+export function appendComposerDraft(botId: string, text: string) {
+  const trimmed = text.trim();
+  if (!botId.trim() || !trimmed) return;
+  const prev = untracked(composerDraftAppend);
+  composerDraftAppend.set({ seq: prev.seq + 1, botId: botId.trim(), text: trimmed });
+}
 
 export function requestChatScrollToBottom() {
   chatScrollToBottomSeq.set(untracked(chatScrollToBottomSeq) + 1);

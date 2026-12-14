@@ -1,4 +1,15 @@
 /** Protocol v2. JSON-only domain contracts shared by Node and the NSH projection. */
+export {
+  VOICE_LANGUAGES,
+  VOICE_PROVIDERS,
+  type VoiceConfigDraft,
+  type VoiceConfigSummary,
+  type VoiceLanguage,
+  type VoiceProvider,
+  type VoiceProviderDraft,
+  type VoiceProviderSummary,
+} from "../../../apps/shared/voice-config.ts";
+import type { VoiceConfigDraft, VoiceConfigSummary } from "../../../apps/shared/voice-config.ts";
 export type ReadonlyDeep<T> = T extends object ? { readonly [K in keyof T]: ReadonlyDeep<T[K]> } : T;
 
 export const BOT_PLACEMENTS = ["active", "migrating_out", "archived_out", "migrating_in"] as const;
@@ -993,6 +1004,8 @@ export type Snapshot = {
   hosts?: HostInfo[];
   /** Active or recent Bot migration jobs. */
   migrations?: MigrationJobView[];
+  /** Local-only secret-free cloud ASR voice configuration summary (never carries API keys or syncs to peers). */
+  voiceConfig?: VoiceConfigSummary;
 };
 export type Command =
   | ({
@@ -1077,10 +1090,15 @@ export type Command =
   | { type: "bot.migrate"; botId: string; targetHostId: string }
   | { type: "bot.migrate.cancel"; migrationId: string }
   | { type: "bot.reverify"; botId?: string }
+  | { type: "voice.config.save"; config: VoiceConfigDraft }
+  | { type: "voice.config.test"; config: VoiceConfigDraft }
+  | { type: "voice.transcribe"; wavBase64: string; durationMs: number }
   | { type: "sync"; threadId?: string; afterSeq?: number };
 export type HostMessage = Command & { requestId: string };
 export type EventPayload =
   | ({ type: "model.result"; requestId: string } & ModelResult)
+  | { type: "voice.result"; requestId: string; ok: boolean; message: string }
+  | { type: "voice.transcribed"; requestId: string; ok: boolean; text?: string; message?: string }
   | { type: "local-agent.result"; requestId: string; agentId: LocalAgentId; ok: boolean; message: string; models?: string[] }
   | { type: "connector.t3.project-list"; requestId: string; projects: T3Project[] }
   | { type: "preview.progress"; requestId: string; received: number; total: number }

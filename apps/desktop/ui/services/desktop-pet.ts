@@ -65,6 +65,15 @@ export interface PetBotOption {
   disabledReason?: string;
 }
 
+export type PetVoicePhase = "idle" | "starting" | "recording" | "recognizing";
+
+export interface PetVoiceRenderState {
+  phase: PetVoicePhase;
+  elapsedMs: number;
+  level: number;
+  cancelling: boolean;
+}
+
 export interface PetRenderState {
   mood: PetMood;
   dnd: boolean;
@@ -75,6 +84,7 @@ export interface PetRenderState {
   badgeCount: number;
   approvalBadgeCount: number;
   bubble?: PetBubbleRenderState;
+  voice?: PetVoiceRenderState;
 }
 
 export interface PetWindowOpResult {
@@ -130,7 +140,9 @@ export type PetNativeWindowEvent =
   | { type: "bubble_hover_changed"; hovered: boolean }
   | { type: "quick_input_requested"; botId?: string; wasMainHidden: boolean }
   | { type: "target_bot_selected"; botId: string }
-  | { type: "voice_placeholder_clicked"; botId?: string };
+  | { type: "voice_hold_start"; botId?: string }
+  | { type: "voice_hold_cancel_zone"; cancelling: boolean }
+  | { type: "voice_hold_end"; cancelled: boolean };
 
 export interface DesktopPetTransport {
   probe(): Promise<PetCapability>;
@@ -233,11 +245,17 @@ function normalizeNativeEvent(raw: NativePetEvent): PetNativeWindowEvent | null 
   if (raw.kind === "target_bot_selected" && raw.botId) {
     return { type: "target_bot_selected", botId: raw.botId };
   }
-  if (raw.kind === "voice_placeholder_clicked") {
+  if (raw.kind === "voice_hold_start") {
     return {
-      type: "voice_placeholder_clicked",
+      type: "voice_hold_start",
       ...(raw.botId ? { botId: raw.botId } : {}),
     };
+  }
+  if (raw.kind === "voice_hold_cancel_zone" && typeof raw.cancelling === "boolean") {
+    return { type: "voice_hold_cancel_zone", cancelling: raw.cancelling };
+  }
+  if (raw.kind === "voice_hold_end") {
+    return { type: "voice_hold_end", cancelled: raw.cancelled === true };
   }
   return null;
 }
@@ -272,6 +290,14 @@ function toNativeRenderState(state: PetRenderState) {
           workId: state.bubble.workId ?? null,
           attentionId: state.bubble.attentionId ?? null,
           persistent: state.bubble.persistent,
+        }
+      : null,
+    voice: state.voice
+      ? {
+          phase: state.voice.phase,
+          elapsedMs: state.voice.elapsedMs,
+          level: state.voice.level,
+          cancelling: state.voice.cancelling,
         }
       : null,
   };

@@ -1,0 +1,478 @@
+import { test, expect } from "nsh/test";
+import type { DesktopVoiceModule } from "deepbot/native";
+import { emptySnapshot } from "../../../packages/agent/src/defaults";
+import type { AgentMessage, HostMessage, Snapshot, VoiceConfigSummary } from "../../../packages/agent/src/protocol";
+import { silentWav, VOICE_MAX_MS, VOICE_MIN_MS } from "../../shared/voice-config";
+import { setAgentTransport, type AgentTransport } from "../ui/services/agent";
+import {
+  createDesktopPetStubTransport,
+  resetDesktopPetTransport,
+  setDesktopPetTransport,
+} from "../ui/services/desktop-pet";
+import {
+  createDesktopVoiceStubTransport,
+  createNativeDesktopVoiceTransport,
+  resetDesktopVoiceTransport,
+  setDesktopVoiceTransport,
+} from "../ui/services/desktop-voice";
+import { currentBotId } from "../ui/state/bots";
+import {
+  connectDesktopPet,
+  currentPetBubble,
+  handleDesktopPetWindowEvent,
+  refreshDesktopPetCapability,
+  resetDesktopPetState,
+  selectPetTargetBot,
+} from "../ui/state/desktop-pet";
+import {
+  connectDesktopVoiceEvents,
+  petVoiceRenderState,
+  resetDesktopVoiceStateForTests,
+  resetVoiceTranscriber,
+  setVoiceTranscriber,
+  voicePhase,
+} from "../ui/state/desktop-voice";
+import { preferences, setPreference } from "../ui/state/preferences";
+import { connectAgent } from "../ui/state/runtime";
+import { closeModal, composerDraftAppend, modal, openBot, settingsSection } from "../ui/state/ui";
+
+async function flush(ticks = 6) {
+  for (let i = 0; i < ticks; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+function makeConfiguredSummary(provider: "xiaomi" | "aliyun" | "deepseek" = "xiaomi"): VoiceConfigSummary {
+  return {
+    provider,
+    language: "zh",
+    providers: {
+      xiaomi: { model: "mimo-v2.5-asr", endpoint: "https://api.xiaomimimo.com/v1", hasApiKey: provider === "xiaomi" },
+      aliyun: { model: "qwen3-asr-flash", endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1", hasApiKey: provider === "aliyun" },
+      deepseek: { model: "", endpoint: "https://api.deepseek.com/v1", hasApiKey: provider === "deepseek" },
+    },
+  };
+}
+
+function makeFakeAgent() {
+  const sent: HostMessage[] = [];
+  const queue: (string | null)[] = [];
+  let wake: ((line: string | null) => void) | null = null;
+  let seq = 1;
+
+  const push = (msg: AgentMessage | null) => {
+    const line = msg ? JSON.stringify(msg) : null;
+    if (wake) {
+      const resolve = wake;
+      wake = null;
+      resolve(line);
+    } else {
+      queue.push(line);
+    }
+  };
+
+  const transport: AgentTransport = {
+    start() {},
+    send(line: string) {
+      try {
+        const parsed = JSON.parse(line) as HostMessage;
+        sent.push(parsed);
+        if (parsed.requestId && parsed.type !== "sync") {
+          push({ type: "ack", requestId: parsed.requestId, seq: seq++ });
+        }
+      } catch {}
+    },
+    next() {
+      if (queue.length > 0) return Promise.resolve(queue.shift()!);
+      return new Promise((resolve) => {
+        wake = resolve;
+      });
+    },
+  };
+
+  return {
+    sent,
+    transport,
+    clearSent() {
+      sent.length = 0;
+    },
+    emitSnapshot(voiceConfig?: VoiceConfigSummary) {
+      const snap: Snapshot = {
+        ...emptySnapshot(),
+        bots: [
+          {
+            id: "xiaocai",
+            threadId: "dm:xiaocai",
+            name: "小菜",
+            shape: "flower",
+            color: "#9EC5A7",
+            pinned: true,
+            instructions: "",
+            modelConfigId: "default",
+            folders: [],
+            workspace: "/tmp/xiaocai",
+          },
+          {
+            id: "xiaobo",
+            threadId: "dm:xiaobo",
+            name: "小波",
+            shape: "jelly",
+            color: "#6A2CF0",
+            instructions: "",
+            modelConfigId: "default",
+            folders: [],
+            workspace: "/tmp/xiaobo",
+          },
+          {
+            id: "offline-bot",
+            threadId: "dm:offline-bot",
+            name: "离线Bot",
+            shape: "circle",
+            color: "#999999",
+            ownershipStatus: "remote_offline",
+            instructions: "",
+            modelConfigId: "default",
+            folders: [],
+            workspace: "/tmp/offline",
+          },
+        ],
+        ...(voiceConfig ? { voiceConfig } : {}),
+      };
+      push({ type: "ready", version: 2, storage: "/tmp/test", seq: seq++ });
+      push({ type: "snapshot", snapshot: snap, seq: seq++ });
+    },
+    disconnect() {
+      push({ type: "fatal", message: "本机服务已退出，请重新连接", seq: seq++ });
+    },
+  };
+}
+
+const sharedAgent = makeFakeAgent();
+let sharedAgentStarted = false;
+function ensureSharedAgent() {
+  sharedAgent.clearSent();
+  if (!sharedAgentStarted) {
+    sharedAgentStarted = true;
+    setAgentTransport(sharedAgent.transport);
+    connectAgent();
+  }
+  return sharedAgent;
+}
+
+function resetAllPrefs() {
+  setPreference("desktopNotifications", true);
+  setPreference("desktopPetEnabled", false);
+  setPreference("desktopPetVoiceAutoSend", true);
+  setPreference("desktopPetTargetBotId", "");
+  setPreference("desktopPetPosition", null);
+  closeModal();
+}
+
+test("native DesktopVoice adapter normalizes capability, recorded WAV, level clamping, and lifecycle events", async () => {
+  const nativeEvents = [
+    { kind: "unknown", level: null, reason: null },
+    { kind: "level", level: 1.7, reason: null },
+    { kind: "level", level: -0.4, reason: null },
+    { kind: "limit_reached", level: null, reason: null },
+    { kind: "interrupted", level: null, reason: "audio-capture" },
+    null,
+  ];
+  let idx = 0;
+  const fakeNative: DesktopVoiceModule = {
+    probe: async () => ({ supported: true, hasInputDevice: true, reason: null, detail: null }),
+    start: async () => {},
+    stop: async () => ({ wavBase64: silentWav(1000), durationMs: 1000.4 }),
+    cancel: async () => {},
+    nextEvent: async () => nativeEvents[idx++] ?? null,
+  };
+
+  const adapted = createNativeDesktopVoiceTransport(fakeNative);
+  expect(await adapted.probe()).toEqual({ supported: true, hasInputDevice: true });
+  expect((await adapted.stop()).durationMs).toBe(1000);
+  expect(await adapted.nextEvent!()).toEqual({ type: "level", level: 1 });
+  expect(await adapted.nextEvent!()).toEqual({ type: "level", level: 0 });
+  expect(await adapted.nextEvent!()).toEqual({ type: "limit_reached" });
+  expect(await adapted.nextEvent!()).toEqual({ type: "interrupted", reason: "audio-capture" });
+  expect(await adapted.nextEvent!()).toBeNull();
+});
+
+test("hold-to-talk shows actionable hint when ASR is unconfigured and opens General Settings on click", async () => {
+  const agent = ensureSharedAgent();
+  const petStub = createDesktopPetStubTransport();
+  const voiceStub = createDesktopVoiceStubTransport({ recording: { wavBase64: silentWav(1200), durationMs: 1200 } });
+  setDesktopPetTransport(petStub.transport);
+  setDesktopVoiceTransport(voiceStub.transport);
+  connectDesktopPet();
+  connectDesktopVoiceEvents();
+
+  try {
+    resetAllPrefs();
+    agent.emitSnapshot(); // unconfigured voiceConfig
+    setPreference("desktopPetEnabled", true);
+    await refreshDesktopPetCapability();
+    await flush();
+
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+
+    expect(voiceStub.startCalls).toBe(0);
+    expect(voicePhase()).toBe("idle");
+    const bubble = currentPetBubble();
+    expect(bubble?.kind).toBe("voice_toast");
+    expect(bubble?.id.startsWith("voice:settings:")).toBe(true);
+    expect(bubble?.body).toContain("未配置语音识别");
+
+    // Clicking the unconfigured toast opens Settings -> General.
+    handleDesktopPetWindowEvent({
+      type: "bubble_clicked",
+      bubbleId: bubble!.id,
+      botId: "xiaobo",
+    });
+    await flush();
+    expect(modal()).toBe("settings");
+    expect(settingsSection()).toBe("general");
+  } finally {
+    resetDesktopVoiceStateForTests();
+    resetVoiceTranscriber();
+    resetDesktopVoiceTransport();
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetAllPrefs();
+  }
+});
+
+test("hold-to-talk handles microphone unavailable, permission denied, too-short, and over-limit durations cleanly", async () => {
+  const agent = ensureSharedAgent();
+  const petStub = createDesktopPetStubTransport();
+  const voiceStub = createDesktopVoiceStubTransport({ recording: { wavBase64: silentWav(1000), durationMs: 1000 } });
+  let transcribeCalls = 0;
+  setVoiceTranscriber(async () => {
+    transcribeCalls += 1;
+    return { ok: true, text: "不应调用" };
+  });
+  setDesktopPetTransport(petStub.transport);
+  setDesktopVoiceTransport(voiceStub.transport);
+  connectDesktopPet();
+  connectDesktopVoiceEvents();
+
+  try {
+    resetAllPrefs();
+    agent.emitSnapshot(makeConfiguredSummary("xiaomi"));
+    setPreference("desktopPetEnabled", true);
+    await refreshDesktopPetCapability();
+    await flush();
+
+    // 1. Microphone unavailable / permission denied / busy error messages.
+    for (const [code, expected] of [
+      ["audio-capture", "麦克风被占用或不可用"],
+      ["not-allowed", "需要麦克风权限才能语音输入"],
+      ["blocked", "系统设置"],
+      ["busy", "正在录音"],
+    ] as const) {
+      voiceStub.setStartError(code);
+      handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+      await flush();
+      expect(voicePhase()).toBe("idle");
+      expect(currentPetBubble()?.body).toContain(expected);
+    }
+    voiceStub.setStartError(null);
+
+    // 2. Too short (< 600ms) -> never calls ASR, shows clear prompt.
+    voiceStub.setRecording({ wavBase64: silentWav(400), durationMs: VOICE_MIN_MS - 200 });
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    expect(voicePhase()).toBe("recording");
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush();
+    expect(voicePhase()).toBe("idle");
+    expect(transcribeCalls).toBe(0);
+    expect(currentPetBubble()?.body).toContain("说话时间太短");
+
+    // 3. Over length (> 60s + 1s guard) -> never calls ASR, shows over-length prompt.
+    voiceStub.setRecording({ wavBase64: silentWav(1000), durationMs: VOICE_MAX_MS + 2_000 });
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush();
+    expect(voicePhase()).toBe("idle");
+    expect(transcribeCalls).toBe(0);
+    expect(currentPetBubble()?.body).toContain("录音过长");
+
+    // 4. Drag-away cancel zone cancels mic without calling ASR.
+    voiceStub.setRecording({ wavBase64: silentWav(1200), durationMs: 1200 });
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    handleDesktopPetWindowEvent({ type: "voice_hold_cancel_zone", cancelling: true });
+    await flush();
+    expect(petVoiceRenderState()?.cancelling).toBe(true);
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: true });
+    await flush();
+    expect(voiceStub.cancelCalls).toBeGreaterThanOrEqual(1);
+    expect(transcribeCalls).toBe(0);
+    expect(voicePhase()).toBe("idle");
+    expect(currentPetBubble()?.body).toContain("已取消录音");
+  } finally {
+    resetDesktopVoiceStateForTests();
+    resetVoiceTranscriber();
+    resetDesktopVoiceTransport();
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetAllPrefs();
+  }
+});
+
+test("hold-to-talk locks target Bot at press time, updates recording/recognizing moods, sends to locked Bot, and falls back to draft when auto-send is off", async () => {
+  const agent = ensureSharedAgent();
+  const petStub = createDesktopPetStubTransport();
+  const wav = silentWav(1500);
+  const voiceStub = createDesktopVoiceStubTransport({ recording: { wavBase64: wav, durationMs: 1500 } });
+  let resolveAsr!: (res: { ok: boolean; text?: string; message?: string }) => void;
+  setVoiceTranscriber(() => new Promise((r) => { resolveAsr = r; }));
+
+  setDesktopPetTransport(petStub.transport);
+  setDesktopVoiceTransport(voiceStub.transport);
+  connectDesktopPet();
+  connectDesktopVoiceEvents();
+
+  try {
+    resetAllPrefs();
+    agent.emitSnapshot(makeConfiguredSummary("deepseek"));
+    openBot("xiaocai");
+    setPreference("desktopPetEnabled", true);
+    selectPetTargetBot("xiaobo");
+    await refreshDesktopPetCapability();
+    await flush();
+
+    // Start holding for 小波 (main window remains on 小菜).
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    expect(voicePhase()).toBe("recording");
+    voiceStub.emitEvent({ type: "level", level: 0.72 });
+    await flush();
+    expect(petStub.updateCalls.at(-1)?.mood).toBe("recording");
+    expect(petStub.updateCalls.at(-1)?.voice?.level).toBe(0.72);
+
+    // Release -> enters recognizing mood.
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush();
+    expect(voicePhase()).toBe("recognizing");
+    expect(petStub.updateCalls.at(-1)?.mood).toBe("recognizing");
+
+    // Switching pet target mid-recognition must NOT redirect the in-flight transcript.
+    selectPetTargetBot("xiaocai");
+    resolveAsr({ ok: true, text: "帮我检查构建状态" });
+    await flush();
+
+    expect(voicePhase()).toBe("idle");
+    const sendCmd = agent.sent.find((c) => c.type === "message.send");
+    expect(sendCmd).toBeDefined();
+    expect(sendCmd && "botId" in sendCmd ? sendCmd.botId : "").toBe("xiaobo");
+    expect(sendCmd && "threadId" in sendCmd ? sendCmd.threadId : "").toBe("dm:xiaobo");
+    expect(sendCmd && "text" in sendCmd ? sendCmd.text : "").toBe("帮我检查构建状态");
+    expect(currentPetBubble()?.body).toContain("已发给 小波");
+    expect(currentBotId()).toBe("xiaocai");
+
+    // With desktopPetVoiceAutoSend = false -> fills composer draft instead of auto-sending.
+    setPreference("desktopPetVoiceAutoSend", false);
+    const sendCountBefore = agent.sent.filter((c) => c.type === "message.send").length;
+    setVoiceTranscriber(async () => ({ ok: true, text: "先放草稿里确认" }));
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush();
+
+    expect(agent.sent.filter((c) => c.type === "message.send").length).toBe(sendCountBefore);
+    expect(composerDraftAppend().botId).toBe("xiaobo");
+    expect(composerDraftAppend().text).toBe("先放草稿里确认");
+    expect(currentPetBubble()?.body).toContain("已填入输入框");
+  } finally {
+    resetDesktopVoiceStateForTests();
+    resetVoiceTranscriber();
+    resetDesktopVoiceTransport();
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetAllPrefs();
+  }
+});
+
+test("hold-to-talk handles ASR failure, 60s limit auto-transcribe, and sidecar disconnect without retrying or double-sending", async () => {
+  const agent = ensureSharedAgent();
+  const petStub = createDesktopPetStubTransport();
+  const voiceStub = createDesktopVoiceStubTransport({ recording: { wavBase64: silentWav(1200), durationMs: 1200 } });
+  setDesktopPetTransport(petStub.transport);
+  setDesktopVoiceTransport(voiceStub.transport);
+  connectDesktopPet();
+  connectDesktopVoiceEvents();
+
+  try {
+    resetAllPrefs();
+    agent.emitSnapshot(makeConfiguredSummary("aliyun"));
+    setPreference("desktopPetEnabled", true);
+    await refreshDesktopPetCapability();
+    await flush();
+
+    // 1. ASR failure error message.
+    setVoiceTranscriber(async () => ({ ok: false, message: "语音识别 API Key 无效或无权使用该模型" }));
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush();
+    expect(voicePhase()).toBe("idle");
+    expect(currentPetBubble()?.body).toContain("API Key 无效");
+    expect(agent.sent.filter((c) => c.type === "message.send").length).toBe(0);
+
+    // 1b. Empty transcript -> clear message, never sends.
+    setVoiceTranscriber(async () => ({ ok: true, text: "   " }));
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush();
+    expect(voicePhase()).toBe("idle");
+    expect(currentPetBubble()?.body).toContain("没有识别到文字");
+    expect(agent.sent.filter((c) => c.type === "message.send").length).toBe(0);
+
+    // 1c. Read-only target Bot -> rejected up front before starting microphone.
+    const startCallsBefore = voiceStub.startCalls;
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "offline-bot" });
+    await flush();
+    expect(voiceStub.startCalls).toBe(startCallsBefore);
+    expect(voicePhase()).toBe("idle");
+    expect(currentPetBubble()?.kind).toBe("voice_toast");
+
+    // 2. 60s limit_reached automatically finishes and transcribes.
+    setVoiceTranscriber(async () => ({ ok: true, text: "六十秒自动发送" }));
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    voiceStub.emitEvent({ type: "limit_reached" });
+    await flush();
+    expect(voicePhase()).toBe("idle");
+    expect(agent.sent.filter((c) => c.type === "message.send").length).toBe(1);
+
+    // 3. Sidecar disconnect during recognition resets to idle, shows disconnect message, and discards late reply.
+    let resolveLate!: (res: { ok: boolean; text?: string; message?: string }) => void;
+    setVoiceTranscriber(() => new Promise((r) => { resolveLate = r; }));
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush();
+    expect(voicePhase()).toBe("recognizing");
+
+    agent.disconnect();
+    await flush();
+    expect(voicePhase()).toBe("idle");
+    expect(currentPetBubble()?.body).toContain("连接已断开");
+
+    // Late resolution after disconnect must be completely dropped.
+    resolveLate({ ok: true, text: "断线后的迟到消息" });
+    await flush();
+    expect(agent.sent.filter((c) => c.type === "message.send").length).toBe(1);
+    expect(preferences().desktopPetVoiceAutoSend).toBe(true);
+  } finally {
+    resetDesktopVoiceStateForTests();
+    resetVoiceTranscriber();
+    resetDesktopVoiceTransport();
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetAllPrefs();
+  }
+});

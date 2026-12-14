@@ -1,10 +1,10 @@
 import type {
   AccountPersonId, AccountState, Action, AgentMessage, ApprovalAuditActor, ApprovalAuditOutcome, ApprovalAuditRecord, ApprovalExecutorMeta, ApprovalRiskAssessment, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotApprovalPolicy, BotCollaborationMeta, BotPreview, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
   EventPayload, ExecutorSettings, FileInspectResult, FilePreview, HostInfo, HostMessage, HostedMessageImage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
-  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3CatalogModel, T3CatalogOption, T3CatalogProvider, T3ModelOption, T3ModelRequest, T3ModelSelection, Thread, Work,
+  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3CatalogModel, T3CatalogOption, T3CatalogProvider, T3ModelOption, T3ModelRequest, T3ModelSelection, Thread, VoiceConfigDraft, VoiceConfigSummary, VoiceProviderDraft, VoiceProviderSummary, Work,
 } from "./protocol.ts";
 import {
-  APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MESSAGE_WORK_ROLES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS,
+  APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MESSAGE_WORK_ROLES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS, VOICE_LANGUAGES, VOICE_PROVIDERS,
 } from "./protocol.ts";
 import { validFileInspectResult } from "./preview.ts";
 import { arrayOf, boolean, hasKey, isRecord, nullable, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
@@ -349,6 +349,22 @@ const connector: Guard<ConnectorStatus> = shape({
 const chatActivity = oneOf(...CHAT_ACTIVITIES);
 const chatTools = shape({ steps: arrayOf(shape({ name: string, state: oneOf(...CHAT_TOOL_STATES) })) }, { earlier: number });
 const threadHistorySummary = shape({ hasMore: boolean, archivedCount: number }, { oldestMessageId: string });
+const voiceProviderOrEmpty = oneOf(...VOICE_PROVIDERS, "");
+const voiceLanguage = oneOf(...VOICE_LANGUAGES);
+const voiceProviderSummary: Guard<VoiceProviderSummary> = shape({ model: string, endpoint: string, hasApiKey: boolean });
+const voiceConfigSummary: Guard<VoiceConfigSummary> = shape({
+  provider: voiceProviderOrEmpty,
+  language: voiceLanguage,
+  providers: shape({ xiaomi: voiceProviderSummary, aliyun: voiceProviderSummary, deepseek: voiceProviderSummary }),
+});
+const voiceProviderDraft: Guard<VoiceProviderDraft> = shape({}, { apiKey: string, model: string, endpoint: string });
+const voiceConfigDraft: Guard<VoiceConfigDraft> = shape(
+  { provider: voiceProviderOrEmpty },
+  {
+    language: voiceLanguage,
+    providers: shape({}, { xiaomi: voiceProviderDraft, aliyun: voiceProviderDraft, deepseek: voiceProviderDraft }),
+  },
+);
 const snapshot: Guard<Snapshot> = shape({
   modelConfigs: arrayOf(modelConfig), defaultModelConfigId: string, bots: arrayOf(bot), threads: arrayOf(thread),
   messages: arrayOf(message), works: arrayOf(work), assignments: arrayOf(assignment), attentions: arrayOf(attention),
@@ -367,6 +383,7 @@ const snapshot: Guard<Snapshot> = shape({
   hosts: arrayOf(hostInfo),
   migrations: arrayOf(migrationJob),
   attentionPlaceholders,
+  voiceConfig: voiceConfigSummary,
 });
 const textPreview = shape({ kind: oneOf("text"), text: string, truncated: boolean });
 const imagePreview = shape({ kind: oneOf("image"), image: string });
@@ -464,12 +481,17 @@ const commandFields = {
   "bot.migrate": shape({ botId: string, targetHostId: string }),
   "bot.migrate.cancel": shape({ migrationId: string }),
   "bot.reverify": shape({}, { botId: string }),
+  "voice.config.save": shape({ config: voiceConfigDraft }),
+  "voice.config.test": shape({ config: voiceConfigDraft }),
+  "voice.transcribe": shape({ wavBase64: string, durationMs: nonNegativeTime }),
   sync: shape({}, { threadId: string, afterSeq: number }),
 } satisfies TaggedFields<Command>;
 export const HOST_COMMAND_TYPES = Object.keys(commandFields) as Command["type"][];
 
 const eventFields = {
   "model.result": shape({ requestId: string, ok: boolean, message: string }, { models: strings }),
+  "voice.result": shape({ requestId: string, ok: boolean, message: string }),
+  "voice.transcribed": shape({ requestId: string, ok: boolean }, { text: string, message: string }),
   "local-agent.result": shape({ requestId: string, agentId: localAgentId, ok: boolean, message: string }, { models: strings }),
   "connector.t3.project-list": shape({ requestId: string, projects: arrayOf(shape({ id: string, workspaceRoot: string }, { title: string, defaultModelSelection: t3ModelSelection })) }),
   "preview.ready": shape({ requestId: string, file: viewedFile }),

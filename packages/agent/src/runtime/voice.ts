@@ -1,0 +1,207 @@
+import { chmodSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import {
+  VOICE_MAX_MS,
+  VOICE_MAX_WAV_BYTES,
+  VOICE_MIN_MS,
+  VOICE_PROVIDERS,
+  VOICE_TIMEOUT_MS,
+  asrErrorMessage,
+  buildAsrRequest,
+  defaultVoiceConfig,
+  isValidWavBytes,
+  normalizeVoiceConfig,
+  parseAsrResponse,
+  providerInfo,
+  silentWav,
+  summarizeVoiceConfig,
+  validateEndpoint,
+  voiceReady,
+  wavDurationMs,
+  type VoiceConfig,
+  type VoiceConfigDraft,
+  type VoiceConfigSummary,
+} from "../../../../apps/shared/voice-config.ts";
+import { errorMessage } from "../wire-values.ts";
+import { readJson, writePrivateJson } from "./private-json.ts";
+
+export type VoiceResultPayload = { ok: boolean; message: string };
+export type VoiceTranscribePayload = { ok: boolean; text?: string; message?: string };
+
+const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
+
+function decodeStrictWavBase64(wavBase64: string): Uint8Array {
+  const trimmed = wavBase64.trim();
+  if (!trimmed) throw new Error("录音数据为空，请重试");
+  if (trimmed.length % 4 !== 0 || !BASE64_PATTERN.test(trimmed)) {
+    throw new Error("录音音频编码无效");
+  }
+  const estimatedBytes = Math.floor((trimmed.length * 3) / 4);
+  if (estimatedBytes > VOICE_MAX_WAV_BYTES + 3) {
+    throw new Error("录音体积超出 4 MiB 上限，请缩短后重试");
+  }
+  const buf = Buffer.from(trimmed, "base64");
+  if (buf.byteLength > VOICE_MAX_WAV_BYTES) {
+    throw new Error("录音体积超出 4 MiB 上限，请缩短后重试");
+  }
+  const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (!isValidWavBytes(bytes)) {
+    throw new Error("录音音频格式无效，仅支持标准 WAV 音频");
+  }
+  return bytes;
+}
+
+async function runCloudAsr(config: VoiceConfig, wavBase64: string, signal?: AbortSignal): Promise<string> {
+  const request = buildAsrRequest(config, wavBase64);
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), VOICE_TIMEOUT_MS);
+  const onAbort = () => timeout.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  let response: Response;
+  try {
+    response = await fetch(request.url, {
+      method: "POST",
+      headers: request.headers,
+      body: request.body,
+      signal: timeout.signal,
+    });
+  } catch {
+    if (signal?.aborted) throw new Error("语音识别已取消");
+    throw new Error(timeout.signal.aborted ? "识别超时，请检查网络后重试" : "无法连接识别服务，请检查网络和服务地址");
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+  const body: unknown = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(asrErrorMessage(response.status, body));
+  return parseAsrResponse(body);
+}
+
+/**
+ * Protected local voice ASR store (`<dataDir>/voice.json`, mode 0600).
+ * API keys live solely in this file and in memory here; they never enter snapshots, SQLite ledger,
+ * multihost sync, or logs.
+ */
+export class VoiceSettings {
+  readonly path: string;
+  private config: VoiceConfig;
+
+  private constructor(path: string, config: VoiceConfig) {
+    this.path = path;
+    this.config = config;
+  }
+
+  static open(dataDir: string): VoiceSettings {
+    const path = join(dataDir, "voice.json");
+    if (!existsSync(path)) {
+      return new VoiceSettings(path, defaultVoiceConfig());
+    }
+    try {
+      chmodSync(path, 0o600);
+    } catch {
+      // Best effort on filesystems that do not support POSIX chmod.
+    }
+    try {
+      const raw = readJson(path);
+      return new VoiceSettings(path, normalizeVoiceConfig(raw));
+    } catch {
+      process.stderr.write("[voice] voice.json invalid or unreadable, falling back to default voice config\n");
+      return new VoiceSettings(path, defaultVoiceConfig());
+    }
+  }
+
+  summary(): VoiceConfigSummary {
+    return summarizeVoiceConfig(this.config);
+  }
+
+  mergeDraft(draft: VoiceConfigDraft): VoiceConfig {
+    const base = normalizeVoiceConfig(this.config);
+    const providers = { ...base.providers };
+    for (const id of VOICE_PROVIDERS) {
+      const patch = draft.providers?.[id];
+      if (!patch) continue;
+      const prev = base.providers[id];
+      const nextKey = typeof patch.apiKey === "string" && patch.apiKey.trim() ? patch.apiKey.trim() : prev.apiKey;
+      const nextModel =
+        typeof patch.model === "string" && patch.model.trim() ? patch.model.trim() : prev.model;
+      const nextEndpoint =
+        typeof patch.endpoint === "string" && patch.endpoint.trim() ? patch.endpoint.trim() : prev.endpoint;
+      providers[id] = { apiKey: nextKey, model: nextModel, endpoint: nextEndpoint };
+    }
+    return normalizeVoiceConfig({
+      version: 1,
+      provider: draft.provider,
+      language: draft.language ?? base.language,
+      providers,
+    });
+  }
+
+  private validateForUse(config: VoiceConfig): void {
+    for (const id of VOICE_PROVIDERS) {
+      const p = config.providers[id];
+      if (p.endpoint.trim()) {
+        p.endpoint = validateEndpoint(p.endpoint);
+      }
+    }
+    if (!config.provider) return;
+    const active = config.providers[config.provider];
+    active.endpoint = validateEndpoint(active.endpoint);
+    if (!active.apiKey) {
+      throw new Error("请先填写语音识别 API Key");
+    }
+    if (!providerInfo(config.provider).upload && !active.model.trim()) {
+      throw new Error("请填写语音识别模型名称");
+    }
+  }
+
+  save(draft: VoiceConfigDraft): VoiceConfigSummary {
+    const next = this.mergeDraft(draft);
+    this.validateForUse(next);
+    writePrivateJson(this.path, next);
+    try {
+      chmodSync(this.path, 0o600);
+    } catch {}
+    this.config = next;
+    return this.summary();
+  }
+
+  async test(draft: VoiceConfigDraft, signal?: AbortSignal): Promise<VoiceResultPayload> {
+    try {
+      const candidate = this.mergeDraft(draft);
+      if (!candidate.provider) {
+        return { ok: false, message: "请先选择语音识别服务" };
+      }
+      this.validateForUse(candidate);
+      await runCloudAsr(candidate, silentWav(), signal);
+      return { ok: true, message: `${providerInfo(candidate.provider).label} 连接成功` };
+    } catch (error) {
+      return { ok: false, message: errorMessage(error, "语音识别连接测试失败") };
+    }
+  }
+
+  async transcribe(wavBase64: string, durationMs: number, signal?: AbortSignal): Promise<VoiceTranscribePayload> {
+    if (!voiceReady(this.config)) {
+      return { ok: false, message: "请先在「我的设置」配置语音识别" };
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = decodeStrictWavBase64(wavBase64);
+    } catch (error) {
+      return { ok: false, message: errorMessage(error, "录音音频格式无效") };
+    }
+    const headerMs = wavDurationMs(bytes);
+    const effectiveMs = headerMs > 0 ? headerMs : Math.round(durationMs);
+    if (effectiveMs < VOICE_MIN_MS) {
+      return { ok: false, message: "说话时间太短，请按住说话" };
+    }
+    if (effectiveMs > VOICE_MAX_MS + 1_000) {
+      return { ok: false, message: "录音过长，请缩短后重试" };
+    }
+    try {
+      const text = await runCloudAsr(this.config, wavBase64.trim(), signal);
+      return { ok: true, text };
+    } catch (error) {
+      return { ok: false, message: errorMessage(error, "语音识别失败，请重试") };
+    }
+  }
+}

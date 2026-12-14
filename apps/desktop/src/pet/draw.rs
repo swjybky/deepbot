@@ -14,7 +14,7 @@ use super::geometry::{
     RadialMenuState, RadialSide, RadialSlot, radial_slot_position,
 };
 #[cfg(target_os = "linux")]
-use super::{PetBotOption, PetBubbleRenderState};
+use super::{PetBotOption, PetBubbleRenderState, PetVoiceRenderState};
 
 const BRAND_PURPLE: (f64, f64, f64) = (0x6A as f64 / 255.0, 0x2C as f64 / 255.0, 0xF0 as f64 / 255.0);
 const DEEP_PURPLE: (f64, f64, f64) = (0x45 as f64 / 255.0, 0x16 as f64 / 255.0, 0xB8 as f64 / 255.0);
@@ -94,6 +94,8 @@ pub struct PetAnimState {
     pub target_bot_rgb: Option<(f64, f64, f64)>,
     pub badge_count: u32,
     pub approval_badge_count: u32,
+    pub voice_level: f64,
+    pub voice_cancelling: bool,
     pub elapsed_ms: f64,
     pub blink_ms: Option<f64>,
     pub hover_local: Option<(f64, f64)>,
@@ -108,6 +110,8 @@ impl Default for PetAnimState {
             target_bot_rgb: None,
             badge_count: 0,
             approval_badge_count: 0,
+            voice_level: 0.0,
+            voice_cancelling: false,
             elapsed_ms: 0.0,
             blink_ms: None,
             hover_local: None,
@@ -133,6 +137,11 @@ impl PetAnimState {
         self.target_bot_rgb = target_bot_color.and_then(parse_hex_rgb);
         self.badge_count = badge_count;
         self.approval_badge_count = approval_badge_count;
+    }
+
+    pub fn set_voice(&mut self, level: f64, cancelling: bool) {
+        self.voice_level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+        self.voice_cancelling = cancelling;
     }
 
     pub fn has_badge(&self) -> bool {
@@ -354,10 +363,22 @@ pub fn draw_pet(
         }
         PetMood::Recording => {
             let pulse = 0.5 + 0.5 * (sec * 6.0).sin();
+            let lvl = anim.voice_level.clamp(0.0, 1.0);
+            let (rr, rg, rb) = if anim.voice_cancelling {
+                (0.88, 0.22, 0.22)
+            } else {
+                (0.55, 0.32, 0.98)
+            };
             cr.save().ok();
-            cr.set_source_rgba(0.55, 0.32, 0.98, (0.42 - pulse * 0.2) * opacity);
-            cr.set_line_width(3.2);
-            cr.arc(cx, cy, 35.0 + pulse * 8.0, 0.0, 2.0 * PI);
+            // Outer dynamic soundwave ring scaled by live RMS level.
+            cr.set_source_rgba(rr, rg, rb, (0.28 + lvl * 0.24 - pulse * 0.10).clamp(0.12, 0.55) * opacity);
+            cr.set_line_width(2.8 + lvl * 1.4);
+            cr.arc(cx, cy, 36.0 + pulse * 4.0 + lvl * 10.0, 0.0, 2.0 * PI);
+            let _ = cr.stroke();
+            // Inner crisp ripple ring.
+            cr.set_source_rgba(rr, rg, rb, (0.45 + lvl * 0.25).clamp(0.25, 0.75) * opacity);
+            cr.set_line_width(2.0);
+            cr.arc(cx, cy, 33.5 + lvl * 5.0, 0.0, 2.0 * PI);
             let _ = cr.stroke();
             cr.restore().ok();
         }
@@ -855,11 +876,17 @@ pub fn first_display_char(name: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn draw_mic_icon(cr: &cairo::Context, cx: f64, cy: f64, scale: f64, hovered: bool, opacity: f64) {
+fn draw_mic_icon(cr: &cairo::Context, cx: f64, cy: f64, scale: f64, hovered: bool, active: bool, opacity: f64) {
     cr.save().ok();
     cr.translate(cx, cy);
     cr.scale(scale, scale);
-    let (r, g, b) = if hovered { BRAND_PURPLE } else { (0.42, 0.39, 0.52) };
+    let (r, g, b) = if active {
+        (1.0, 1.0, 1.0)
+    } else if hovered {
+        BRAND_PURPLE
+    } else {
+        (0.42, 0.39, 0.52)
+    };
     cr.set_source_rgba(r, g, b, opacity);
     cr.set_line_width(1.7);
     cr.set_line_cap(cairo::LineCap::Round);
@@ -935,6 +962,7 @@ fn draw_bot_switch_icon(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn draw_radial_tooltip(
     widget: &gtk4::DrawingArea,
     cr: &cairo::Context,
@@ -944,6 +972,7 @@ fn draw_radial_tooltip(
     slot_x: f64,
     slot_y: f64,
     text: &str,
+    bg_rgb: (f64, f64, f64),
     opacity: f64,
 ) {
     let layout = make_pango_layout(widget, text, "Sans", 11.5);
@@ -965,7 +994,7 @@ fn draw_radial_tooltip(
     let _ = cr.fill();
 
     draw_rounded_rect_path(cr, px, py, pill_w, pill_h, 8.0);
-    cr.set_source_rgba(0.11, 0.11, 0.16, 0.92 * opacity);
+    cr.set_source_rgba(bg_rgb.0, bg_rgb.1, bg_rgb.2, 0.94 * opacity);
     let _ = cr.fill();
 
     cr.set_source_rgba(1.0, 1.0, 1.0, 0.98 * opacity);
@@ -973,8 +1002,15 @@ fn draw_radial_tooltip(
     pangocairo::functions::show_layout(cr, &layout);
 }
 
-/// Draws the floating radial menu (3 slots: Voice placeholder, Quick Input, Bot Switch),
-/// hover tooltip pill, and optional scrollable Bot picker card in the companion overlay window.
+pub fn format_voice_elapsed(elapsed_ms: u32) -> String {
+    let secs = elapsed_ms / 1000;
+    let mins = secs / 60;
+    let rem = secs % 60;
+    format!("{mins}:{rem:02}")
+}
+
+/// Draws the floating radial menu (3 slots: Hold-to-Talk Voice, Quick Input, Bot Switch),
+/// hover/recording status pill, and optional scrollable Bot picker card in the companion overlay window.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn draw_radial_menu(
@@ -988,6 +1024,7 @@ pub fn draw_radial_menu(
     target_bot_name: Option<&str>,
     target_bot_color: Option<&str>,
     bot_options: &[PetBotOption],
+    voice: Option<&PetVoiceRenderState>,
 ) {
     // 1. Clear full RGBA frame to transparent.
     cr.save().ok();
@@ -1004,6 +1041,10 @@ pub fn draw_radial_menu(
     let scale = 0.65 + 0.35 * eased;
     let opacity = eased;
     let bot_label = target_bot_name.filter(|s| !s.trim().is_empty()).unwrap_or("Bot");
+    let voice_phase = voice.map(|v| v.phase.as_str()).unwrap_or("idle");
+    let voice_recording = voice_phase == "starting" || voice_phase == "recording";
+    let voice_recognizing = voice_phase == "recognizing";
+    let voice_cancelling = voice.is_some_and(|v| v.cancelling);
 
     // 2. Draw the 3 radial fan buttons.
     for slot in RadialSlot::ALL {
@@ -1011,15 +1052,22 @@ pub fn draw_radial_menu(
         let r = RADIAL_BUTTON_RADIUS * scale;
         let hovered = state.hovered_slot == Some(slot);
         let active_ring = slot == RadialSlot::BotSwitch && state.picker_open;
+        let voice_active = slot == RadialSlot::Voice && (voice_recording || voice_recognizing);
 
         // Soft drop shadow.
         cr.set_source_rgba(0.07, 0.05, 0.16, 0.16 * opacity);
         cr.arc(sx, sy + 2.2, r + 0.5, 0.0, 2.0 * PI);
         let _ = cr.fill();
 
-        // Frosted circular pill fill.
+        // Frosted circular pill fill (solid purple/red while holding to talk).
         cr.arc(sx, sy, r, 0.0, 2.0 * PI);
-        if hovered || active_ring {
+        if voice_active {
+            if voice_cancelling {
+                cr.set_source_rgba(0.86, 0.18, 0.18, 0.98 * opacity);
+            } else {
+                cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, 0.98 * opacity);
+            }
+        } else if hovered || active_ring {
             cr.set_source_rgba(0.962, 0.942, 1.0, 0.99 * opacity);
         } else {
             cr.set_source_rgba(0.996, 0.996, 1.0, 0.975 * opacity);
@@ -1027,7 +1075,10 @@ pub fn draw_radial_menu(
         let _ = cr.fill_preserve();
 
         // Outer border.
-        if active_ring || hovered {
+        if voice_active {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.92 * opacity);
+            cr.set_line_width(1.8);
+        } else if active_ring || hovered {
             cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, 0.85 * opacity);
             cr.set_line_width(1.7);
         } else {
@@ -1037,7 +1088,7 @@ pub fn draw_radial_menu(
         let _ = cr.stroke();
 
         match slot {
-            RadialSlot::Voice => draw_mic_icon(cr, sx, sy, scale, hovered, opacity),
+            RadialSlot::Voice => draw_mic_icon(cr, sx, sy, scale, hovered, voice_active, opacity),
             RadialSlot::QuickInput => draw_quick_input_icon(cr, sx, sy, scale, hovered, opacity),
             RadialSlot::BotSwitch => {
                 draw_bot_switch_icon(widget, cr, sx, sy, scale, bot_label, target_bot_color, opacity);
@@ -1186,18 +1237,30 @@ pub fn draw_radial_menu(
         }
     }
 
-    // 4. Hover tooltip pill when picker is closed.
-    if !state.picker_open
-        && eased >= 0.85
-        && let Some(hovered) = state.hovered_slot
-    {
-        let (sx, sy) = radial_slot_position(layout, hovered, eased);
-        let tip = match hovered {
-            RadialSlot::Voice => format!("按住向 {bot_label} 说话（敬请期待）"),
-            RadialSlot::QuickInput => format!("给 {bot_label} 快捷输入"),
-            RadialSlot::BotSwitch => format!("切换 Bot · {bot_label}"),
-        };
-        draw_radial_tooltip(widget, cr, width, height, layout.side, sx, sy, &tip, opacity);
+    // 4. Live voice status pill or hover tooltip pill when picker is closed.
+    if !state.picker_open && eased >= 0.85 {
+        if voice_recording || voice_recognizing {
+            let (sx, sy) = radial_slot_position(layout, RadialSlot::Voice, eased);
+            let (tip, bg) = if voice_cancelling {
+                ("松手取消录音".to_owned(), (0.82, 0.16, 0.16))
+            } else if voice_phase == "recording" {
+                let elapsed = format_voice_elapsed(voice.map(|v| v.elapsed_ms).unwrap_or(0));
+                (format!("录音中 {elapsed} · 移开取消"), (0.34, 0.14, 0.72))
+            } else if voice_phase == "starting" {
+                ("准备录音…".to_owned(), (0.18, 0.15, 0.28))
+            } else {
+                ("正在识别…".to_owned(), (0.18, 0.15, 0.28))
+            };
+            draw_radial_tooltip(widget, cr, width, height, layout.side, sx, sy, &tip, bg, opacity);
+        } else if let Some(hovered) = state.hovered_slot {
+            let (sx, sy) = radial_slot_position(layout, hovered, eased);
+            let tip = match hovered {
+                RadialSlot::Voice => format!("按住向 {bot_label} 说话"),
+                RadialSlot::QuickInput => format!("给 {bot_label} 快捷输入"),
+                RadialSlot::BotSwitch => format!("切换 Bot · {bot_label}"),
+            };
+            draw_radial_tooltip(widget, cr, width, height, layout.side, sx, sy, &tip, (0.11, 0.11, 0.16), opacity);
+        }
     }
 }
 
@@ -1354,5 +1417,19 @@ mod tests {
         assert_eq!(first_display_char("小波"), "小");
         assert_eq!(first_display_char("  deepbot "), "D");
         assert_eq!(first_display_char(""), "B");
+    }
+
+    #[test]
+    fn formats_voice_elapsed_and_clamps_voice_level() {
+        assert_eq!(format_voice_elapsed(0), "0:00");
+        assert_eq!(format_voice_elapsed(3_400), "0:03");
+        assert_eq!(format_voice_elapsed(60_000), "1:00");
+        let mut anim = PetAnimState::default();
+        anim.set_voice(1.8, true);
+        assert_eq!(anim.voice_level, 1.0);
+        assert!(anim.voice_cancelling);
+        anim.set_voice(f64::NAN, false);
+        assert_eq!(anim.voice_level, 0.0);
+        assert!(!anim.voice_cancelling);
     }
 }

@@ -3,9 +3,10 @@ import type { ChatDraft } from "./drafts.ts";
 import { readVoice, saveVoice } from "./storage.ts";
 import {
   asrErrorMessage, buildAsrRequest, defaultVoiceConfig, isVoiceCancelSlide, joinTranscript, normalizeVoiceConfig,
-  parseAsrResponse, recorderErrorMessage, voiceReady, VOICE_MIN_MS, VOICE_TIMEOUT_MS,
+  parseAsrResponse, recorderErrorMessage, silentWav, voiceReady, VOICE_MIN_MS, VOICE_TIMEOUT_MS,
   type VoiceConfig,
 } from "./voice-config.ts";
+export { silentWav };
 
 export const voiceConfig = signal<VoiceConfig>(defaultVoiceConfig());
 let loaded: Promise<void> | undefined;
@@ -35,18 +36,6 @@ export async function transcribe(config: VoiceConfig, wavBase64: string, signal?
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok) throw new Error(asrErrorMessage(response.status, body));
   return parseAsrResponse(body);
-}
-
-/** One second of 16 kHz silence: enough for a service to check the key and the model without hearing anyone. */
-export function silentWav() {
-  const samples = 16000, bytes = new Uint8Array(44 + samples * 2), view = new DataView(bytes.buffer);
-  const tag = (at: number, s: string) => { for (let i = 0; i < 4; i++) bytes[at + i] = s.charCodeAt(i); };
-  tag(0, "RIFF"); view.setUint32(4, 36 + samples * 2, true); tag(8, "WAVE"); tag(12, "fmt ");
-  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true); view.setUint32(24, 16000, true);
-  view.setUint32(28, 32000, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true); tag(36, "data"); view.setUint32(40, samples * 2, true);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(binary);
 }
 
 export type VoicePhase = "idle" | "starting" | "recording" | "recognizing";

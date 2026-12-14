@@ -11,7 +11,8 @@ import { isPetActive } from "../../state/desktop-pet";
 import { notify } from "../../state/feedback";
 import { stageAttachmentSend, type PendingSendFile } from "../../state/pending-sends";
 import { canSend, command, replyTarget, runtime } from "../../state/runtime";
-import { clearComposerReturnToHidden, composerFocusRequest, modal } from "../../state/ui";
+import { joinTranscript } from "../../../../shared/voice-config";
+import { clearComposerReturnToHidden, composerDraftAppend, composerFocusRequest, modal } from "../../state/ui";
 import { hideDesktopMainWindow } from "../../services/desktop-pet";
 import { extractHtmlDataImageFiles, sniffSupportedImageMime, type InputImageFile } from "./pasted-images";
 import { ChatFileRow } from "./ChatFileRow";
@@ -49,6 +50,7 @@ export function Composer() {
   const importing = signal<Record<string, symbol>>({});
   let inputNode: InputRef | null = null;
   let lastFocusSeq = 0;
+  let lastDraftAppendSeq = untracked(composerDraftAppend).seq;
   let previousGuests = new Set<string>();
   effect(() => {
     const guests = new Set(runtime().bots.filter(bot => bot.share?.role === "guest").map(bot => bot.id));
@@ -79,6 +81,16 @@ export function Composer() {
   const readOnlyReason = () => currentBot().readOnlyReason;
   const isBusy = () => !!importing()[currentBot().id];
   const sendable = () => canSend() && !readOnlyReason() && !isBusy() && (!!draft().trim() || hasAttachments());
+
+  effect(() => {
+    const req = composerDraftAppend();
+    if (req.seq <= lastDraftAppendSeq || !req.botId || !req.text) return;
+    lastDraftAppendSeq = req.seq;
+    untracked(() => {
+      const current = drafts()[req.botId] ?? "";
+      drafts.set({ ...drafts(), [req.botId]: joinTranscript(current, req.text) });
+    });
+  });
 
   effect(() => {
     const req = composerFocusRequest();

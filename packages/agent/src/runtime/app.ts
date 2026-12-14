@@ -97,6 +97,7 @@ import { AgyRuntime, type AgyRuntimeHost } from "./agy-runtime.ts";
 import { BotAgentsFileSync } from "./bot-agents-file.ts";
 import { LocalAgentRegistry } from "./local-agents.ts";
 import { SkillRegistry } from "./skills.ts";
+import { VoiceSettings } from "./voice.ts";
 import {
   BridgeMcpServer,
   type BridgeCallRecord,
@@ -274,6 +275,7 @@ export class DeepBotApp {
   readonly agentsFiles = new BotAgentsFileSync();
   readonly localAgents: LocalAgentRegistry;
   readonly skills: SkillRegistry;
+  readonly voiceSettings: VoiceSettings;
   readonly agyRuntime: AgyRuntime;
   /** @internal */ skillOpQueue: Promise<unknown> = Promise.resolve();
   codemode!: Extension;
@@ -326,6 +328,7 @@ export class DeepBotApp {
     this.mcp = new ManagedMcp(options.dataDir, this, this.connectorShutdown.signal, () => this.installConnectorTools());
     this.localAgents = new LocalAgentRegistry(() => this.options.modelSettings?.runtimeEnv() ?? process.env, join(options.dataDir, "local-agents.json"));
     this.skills = new SkillRegistry(options.dataDir);
+    this.voiceSettings = VoiceSettings.open(options.dataDir);
     this.agyRuntime = new AgyRuntime(this.createAgyHost());
     const tasks = createAppTasks(this);
     this.pumpTask = tasks.pumpTask;
@@ -653,6 +656,7 @@ export class DeepBotApp {
         localAgents: this.localAgents.statuses(),
         skills: this.skills.entries(),
         skillsFolder: this.skills.root,
+        voiceConfig: this.voiceSettings.summary(),
       },
       seq: l.seq,
     });

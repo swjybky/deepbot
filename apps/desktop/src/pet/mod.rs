@@ -81,7 +81,15 @@ pub struct PetBotOption {
     pub disabled_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct PetVoiceRenderState {
+    pub phase: String,
+    pub elapsed_ms: u32,
+    pub level: f64,
+    pub cancelling: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct PetRenderState {
     pub mood: String,
     pub dnd: bool,
@@ -92,6 +100,7 @@ pub struct PetRenderState {
     pub badge_count: u32,
     pub approval_badge_count: u32,
     pub bubble: Option<PetBubbleRenderState>,
+    pub voice: Option<PetVoiceRenderState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
@@ -123,6 +132,8 @@ pub struct PetNativeEvent {
     pub attention_id: Option<String>,
     pub hovered: Option<bool>,
     pub was_main_hidden: Option<bool>,
+    pub cancelling: Option<bool>,
+    pub cancelled: Option<bool>,
 }
 
 impl PetNativeEvent {
@@ -139,6 +150,8 @@ impl PetNativeEvent {
             attention_id: None,
             hovered: None,
             was_main_hidden: None,
+            cancelling: None,
+            cancelled: None,
         }
     }
 
@@ -221,10 +234,26 @@ impl PetNativeEvent {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn voice_placeholder_clicked(bot_id: Option<String>) -> Self {
+    pub fn voice_hold_start(bot_id: Option<String>) -> Self {
         Self {
             bot_id,
-            ..Self::empty("voice_placeholder_clicked")
+            ..Self::empty("voice_hold_start")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn voice_hold_cancel_zone(cancelling: bool) -> Self {
+        Self {
+            cancelling: Some(cancelling),
+            ..Self::empty("voice_hold_cancel_zone")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn voice_hold_end(cancelled: bool) -> Self {
+        Self {
+            cancelled: Some(cancelled),
+            ..Self::empty("voice_hold_end")
         }
     }
 }

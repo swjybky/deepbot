@@ -370,7 +370,7 @@ test("native adapter normalizes capability, position bounds, events, and update 
       wasMainHidden: true,
     },
     {
-      kind: "voice_placeholder_clicked",
+      kind: "voice_hold_start",
       position: null,
       action: null,
       reason: null,
@@ -380,6 +380,36 @@ test("native adapter normalizes capability, position bounds, events, and update 
       attentionId: null,
       hovered: null,
       wasMainHidden: null,
+      cancelling: null,
+      cancelled: null,
+    },
+    {
+      kind: "voice_hold_cancel_zone",
+      position: null,
+      action: null,
+      reason: null,
+      bubbleId: null,
+      botId: null,
+      workId: null,
+      attentionId: null,
+      hovered: null,
+      wasMainHidden: null,
+      cancelling: true,
+      cancelled: null,
+    },
+    {
+      kind: "voice_hold_end",
+      position: null,
+      action: null,
+      reason: null,
+      bubbleId: null,
+      botId: null,
+      workId: null,
+      attentionId: null,
+      hovered: null,
+      wasMainHidden: null,
+      cancelling: null,
+      cancelled: true,
     },
     null,
   ];
@@ -420,7 +450,9 @@ test("native adapter normalizes capability, position bounds, events, and update 
     botId: "xiaobo",
     wasMainHidden: true,
   });
-  expect(await adapted.nextEvent!()).toEqual({ type: "voice_placeholder_clicked", botId: "xiaobo" });
+  expect(await adapted.nextEvent!()).toEqual({ type: "voice_hold_start", botId: "xiaobo" });
+  expect(await adapted.nextEvent!()).toEqual({ type: "voice_hold_cancel_zone", cancelling: true });
+  expect(await adapted.nextEvent!()).toEqual({ type: "voice_hold_end", cancelled: true });
 
   // Notification delivery reports failure cleanly when native update returns ok=false.
   updateOk = false;
@@ -624,13 +656,14 @@ test("radial Bot switch stays independent from main chat, quick input focuses ta
     expect(composerFocusRequest()).toEqual({ seq: seqBefore + 1, returnToHidden: true });
     expect(stub.updateCalls.at(-1)?.badgeCount).toBe(0);
 
-    // Voice placeholder shows a low-priority toast when no business bubble is active.
-    handleDesktopPetWindowEvent({ type: "voice_placeholder_clicked", botId: "xiaobo" });
+    // Holding voice when ASR is unconfigured shows a low-priority actionable hint toast.
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
     await flushMicrotasks();
     expect(currentPetBubble()?.kind).toBe("voice_toast");
-    expect(currentPetBubble()?.body).toContain("按住说话");
+    expect(currentPetBubble()?.id).toContain("voice:settings:");
+    expect(currentPetBubble()?.body).toContain("未配置语音识别");
 
-    // Voice placeholder must NEVER preempt an active approval bubble.
+    // Voice toast must NEVER preempt an active approval bubble.
     await deliverPetNotification(
       {
         id: "approval:a1",
@@ -645,7 +678,7 @@ test("radial Bot switch stays independent from main chat, quick input focuses ta
       },
       2_000,
     );
-    handleDesktopPetWindowEvent({ type: "voice_placeholder_clicked", botId: "xiaobo" });
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
     await flushMicrotasks();
     expect(currentPetBubble()?.kind).toBe("approval");
     expect(currentPetBubble()?.id).toBe("approval:a1");

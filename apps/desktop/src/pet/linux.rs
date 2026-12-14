@@ -18,12 +18,12 @@ use super::geometry::{
     PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, RADIAL_AUTO_CLOSE_MS, RadialMenuHit, RadialMenuLayout,
     RadialMenuState, RadialSlot, Rect, bubble_input_rects, choose_radial_side, circular_input_rects,
     compute_bubble_layout, compute_radial_menu_layout, compute_work_area, default_position,
-    hit_test_radial_menu, is_drag_exceeded, pet_badge_rect, radial_menu_input_rects,
-    resolve_saved_position, snap_and_clamp,
+    hit_test_radial_menu, is_drag_exceeded, is_voice_hold_cancelled, pet_badge_rect,
+    radial_menu_input_rects, resolve_saved_position, snap_and_clamp,
 };
 use super::{
     PetBotOption, PetBubbleRenderState, PetCapability, PetNativeEvent, PetOpResult,
-    PetPlatformBackend, PetPosition, PetRenderState, push_event,
+    PetPlatformBackend, PetPosition, PetRenderState, PetVoiceRenderState, push_event,
 };
 use super::x11;
 
@@ -197,6 +197,14 @@ struct DragState {
     scale: i32,
 }
 
+#[derive(Default)]
+struct MenuPressState {
+    voice_hold_active: bool,
+    voice_cancelling: bool,
+    start_x: f64,
+    start_y: f64,
+}
+
 struct PetWindowRuntime {
     display: gdk::Display,
     window: gtk4::Window,
@@ -212,6 +220,8 @@ struct PetWindowRuntime {
     menu_xid: RefCell<Option<u64>>,
     menu_state: RefCell<RadialMenuState>,
     menu_layout: RefCell<Option<RadialMenuLayout>>,
+    menu_press: RefCell<MenuPressState>,
+    voice_state: RefCell<Option<PetVoiceRenderState>>,
     menu_anim_timer: RefCell<Option<glib::SourceId>>,
     menu_leave_timer: RefCell<Option<glib::SourceId>>,
     menu_last_frame_at: RefCell<Option<Instant>>,
@@ -291,13 +301,21 @@ impl PetWindowRuntime {
 
     fn apply_state(&self, state: &PetRenderState) {
         let had_badge = self.anim.borrow().has_badge();
-        self.anim.borrow_mut().set_state(
-            PetMood::parse(&state.mood),
-            state.dnd,
-            state.target_bot_color.as_deref(),
-            state.badge_count,
-            state.approval_badge_count,
-        );
+        {
+            let mut anim = self.anim.borrow_mut();
+            anim.set_state(
+                PetMood::parse(&state.mood),
+                state.dnd,
+                state.target_bot_color.as_deref(),
+                state.badge_count,
+                state.approval_badge_count,
+            );
+            if let Some(voice) = state.voice.as_ref() {
+                anim.set_voice(voice.level, voice.cancelling);
+            } else {
+                anim.set_voice(0.0, false);
+            }
+        }
         let has_badge = self.anim.borrow().has_badge();
         if had_badge != has_badge
             && let Some(surface) = self.window.surface()
@@ -308,6 +326,7 @@ impl PetWindowRuntime {
         *self.target_bot_name.borrow_mut() = state.target_bot_name.clone();
         *self.target_bot_color.borrow_mut() = state.target_bot_color.clone();
         *self.bot_options.borrow_mut() = state.bot_options.clone();
+        *self.voice_state.borrow_mut() = state.voice.clone();
         self.menu_state.borrow_mut().clamp_scroll(state.bot_options.len());
         *self.bubble_state.borrow_mut() = state.bubble.clone();
         self.sync_bubble_window();
@@ -315,6 +334,16 @@ impl PetWindowRuntime {
             self.sync_menu_window();
         }
         self.drawing_area.queue_draw();
+    }
+
+    fn is_voice_recording_locked(&self) -> bool {
+        if self.menu_press.borrow().voice_hold_active {
+            return true;
+        }
+        self.voice_state
+            .borrow()
+            .as_ref()
+            .is_some_and(|v| v.phase == "starting" || v.phase == "recording")
     }
 
     fn active_work_area_and_scale(&self) -> (f64, f64, Rect, i32) {
@@ -428,6 +457,9 @@ impl PetWindowRuntime {
         if !self.menu_state.borrow().is_open_or_opening() {
             return;
         }
+        if self.is_voice_recording_locked() {
+            return;
+        }
         if *self.pet_pointer_inside.borrow() || *self.menu_pointer_inside.borrow() {
             return;
         }
@@ -439,7 +471,10 @@ impl PetWindowRuntime {
                     return;
                 };
                 *rt.menu_leave_timer.borrow_mut() = None;
-                if !*rt.pet_pointer_inside.borrow() && !*rt.menu_pointer_inside.borrow() {
+                if !rt.is_voice_recording_locked()
+                    && !*rt.pet_pointer_inside.borrow()
+                    && !*rt.menu_pointer_inside.borrow()
+                {
                     rt.close_radial_menu();
                 }
             },
@@ -848,6 +883,9 @@ impl LinuxPetHost {
             state.badge_count,
             state.approval_badge_count,
         );
+        if let Some(voice) = state.voice.as_ref() {
+            initial_anim.set_voice(voice.level, voice.cancelling);
+        }
 
         let runtime = Rc::new(PetWindowRuntime {
             display: display.clone(),
@@ -864,6 +902,8 @@ impl LinuxPetHost {
             menu_xid: RefCell::new(None),
             menu_state: RefCell::new(RadialMenuState::default()),
             menu_layout: RefCell::new(None),
+            menu_press: RefCell::new(MenuPressState::default()),
+            voice_state: RefCell::new(state.voice.clone()),
             menu_anim_timer: RefCell::new(None),
             menu_leave_timer: RefCell::new(None),
             menu_last_frame_at: RefCell::new(None),
@@ -963,6 +1003,7 @@ impl LinuxPetHost {
                     let target_name = rt.target_bot_name.borrow();
                     let target_color = rt.target_bot_color.borrow();
                     let options = rt.bot_options.borrow();
+                    let voice = rt.voice_state.borrow();
                     draw_radial_menu(
                         area,
                         cr,
@@ -974,6 +1015,7 @@ impl LinuxPetHost {
                         target_name.as_deref(),
                         target_color.as_deref(),
                         &options,
+                        voice.as_ref(),
                     );
                 }
             });
@@ -1255,6 +1297,16 @@ impl LinuxPetHost {
                     return glib::Propagation::Proceed;
                 };
                 if keyval == gdk::Key::Escape {
+                    if rt.is_voice_recording_locked() {
+                        {
+                            let mut press = rt.menu_press.borrow_mut();
+                            press.voice_hold_active = false;
+                            press.voice_cancelling = false;
+                        }
+                        push_event(PetNativeEvent::voice_hold_end(true));
+                        rt.close_radial_menu();
+                        return glib::Propagation::Stop;
+                    }
                     let picker_was_open = {
                         let mut st = rt.menu_state.borrow_mut();
                         if st.picker_open {
@@ -1279,29 +1331,105 @@ impl LinuxPetHost {
             menu_window.add_controller(key);
         }
 
-        // Radial menu & Bot picker click handling.
+        // Radial menu & Bot picker press/hold/drag/release handling:
+        // - Voice slot: press starts hold-to-talk immediately, dragging >= 64px enters cancel zone,
+        //   release ends or cancels recording and closes the menu.
+        // - QuickInput / BotSwitch / BotRow: normal press-and-release click handling.
         {
-            let mclick = gtk4::GestureClick::new();
-            mclick.set_button(1);
-            mclick.set_propagation_phase(gtk4::PropagationPhase::Capture);
-            mclick.connect_pressed(|gesture, _, _, _| {
+            let mdrag = gtk4::GestureDrag::new();
+            mdrag.set_button(1);
+            mdrag.set_propagation_phase(gtk4::PropagationPhase::Capture);
+
+            let weak_begin = Rc::downgrade(&runtime);
+            mdrag.connect_drag_begin(move |gesture, start_x, start_y| {
                 gesture.set_state(gtk4::EventSequenceState::Claimed);
-            });
-            let weak = Rc::downgrade(&runtime);
-            mclick.connect_released(move |_, _, x, y| {
-                let Some(rt) = weak.upgrade() else {
+                let Some(rt) = weak_begin.upgrade() else {
                     return;
                 };
                 let Some(layout) = rt.menu_layout.borrow().clone() else {
                     return;
                 };
                 let eased = rt.menu_state.borrow().eased_progress();
-                match hit_test_radial_menu(&layout, eased, x, y) {
-                    RadialMenuHit::Slot(RadialSlot::Voice) => {
-                        let bot_id = rt.target_bot_id.borrow().clone();
-                        rt.close_radial_menu();
-                        push_event(PetNativeEvent::voice_placeholder_clicked(bot_id));
+                let hit = hit_test_radial_menu(&layout, eased, start_x, start_y);
+                if matches!(hit, RadialMenuHit::Slot(RadialSlot::Voice)) {
+                    {
+                        let mut press = rt.menu_press.borrow_mut();
+                        press.voice_hold_active = true;
+                        press.voice_cancelling = false;
+                        press.start_x = start_x;
+                        press.start_y = start_y;
                     }
+                    rt.cancel_menu_leave_timer();
+                    {
+                        let mut st = rt.menu_state.borrow_mut();
+                        if st.picker_open {
+                            st.picker_open = false;
+                            st.hovered_bot_index = None;
+                        }
+                    }
+                    let bot_id = rt.target_bot_id.borrow().clone();
+                    push_event(PetNativeEvent::voice_hold_start(bot_id));
+                    rt.sync_menu_window();
+                } else {
+                    let mut press = rt.menu_press.borrow_mut();
+                    press.voice_hold_active = false;
+                    press.voice_cancelling = false;
+                    press.start_x = start_x;
+                    press.start_y = start_y;
+                }
+            });
+
+            let weak_update = Rc::downgrade(&runtime);
+            mdrag.connect_drag_update(move |_, offset_x, offset_y| {
+                let Some(rt) = weak_update.upgrade() else {
+                    return;
+                };
+                let changed_to = {
+                    let mut press = rt.menu_press.borrow_mut();
+                    if !press.voice_hold_active {
+                        None
+                    } else {
+                        let next = is_voice_hold_cancelled(offset_x, offset_y);
+                        if next != press.voice_cancelling {
+                            press.voice_cancelling = next;
+                            Some(next)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(cancelling) = changed_to {
+                    push_event(PetNativeEvent::voice_hold_cancel_zone(cancelling));
+                    rt.menu_drawing_area.queue_draw();
+                    rt.drawing_area.queue_draw();
+                }
+            });
+
+            let weak_end = Rc::downgrade(&runtime);
+            mdrag.connect_drag_end(move |_, offset_x, offset_y| {
+                let Some(rt) = weak_end.upgrade() else {
+                    return;
+                };
+                let (was_voice, start_x, start_y, was_cancelling) = {
+                    let mut press = rt.menu_press.borrow_mut();
+                    let info = (press.voice_hold_active, press.start_x, press.start_y, press.voice_cancelling);
+                    press.voice_hold_active = false;
+                    press.voice_cancelling = false;
+                    info
+                };
+                if was_voice {
+                    let cancelled = was_cancelling || is_voice_hold_cancelled(offset_x, offset_y);
+                    push_event(PetNativeEvent::voice_hold_end(cancelled));
+                    rt.close_radial_menu();
+                    return;
+                }
+                let Some(layout) = rt.menu_layout.borrow().clone() else {
+                    return;
+                };
+                let eased = rt.menu_state.borrow().eased_progress();
+                let x = start_x + offset_x;
+                let y = start_y + offset_y;
+                match hit_test_radial_menu(&layout, eased, x, y) {
                     RadialMenuHit::Slot(RadialSlot::QuickInput) => {
                         let bot_id = rt.target_bot_id.borrow().clone();
                         let was_hidden = !is_main_gtk_window_visible();
@@ -1333,10 +1461,29 @@ impl LinuxPetHost {
                             push_event(PetNativeEvent::target_bot_selected(opt.id));
                         }
                     }
-                    RadialMenuHit::PickerChrome | RadialMenuHit::None => {}
+                    RadialMenuHit::Slot(RadialSlot::Voice)
+                    | RadialMenuHit::PickerChrome
+                    | RadialMenuHit::None => {}
                 }
             });
-            menu_drawing_area.add_controller(mclick);
+
+            let weak_cancel = Rc::downgrade(&runtime);
+            mdrag.connect_cancel(move |_, _| {
+                if let Some(rt) = weak_cancel.upgrade() {
+                    let was_voice = {
+                        let mut press = rt.menu_press.borrow_mut();
+                        let active = press.voice_hold_active;
+                        press.voice_hold_active = false;
+                        press.voice_cancelling = false;
+                        active
+                    };
+                    if was_voice {
+                        push_event(PetNativeEvent::voice_hold_end(true));
+                        rt.close_radial_menu();
+                    }
+                }
+            });
+            menu_drawing_area.add_controller(mdrag);
         }
 
         // Bot picker wheel scrolling when more than 6 Bots exist.

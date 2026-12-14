@@ -578,6 +578,64 @@ export async function executeLocalCommand(
     });
     return { seq, events: captured };
   }
+  if (cmd.type === "voice.config.save") {
+    if (guest) throw ownerOnly();
+    const seq = await app.sequence();
+    try {
+      app.voiceSettings.save(cmd.config);
+      const latest = await app.ledgerSnapshot();
+      app.publish(latest);
+      emit({ type: "voice.result", requestId: cmd.requestId, ok: true, message: "语音识别配置已保存", seq: latest.seq });
+      emit({ type: "ack", requestId: cmd.requestId, seq: latest.seq });
+      return { seq: latest.seq, events: captured };
+    } catch (error) {
+      emit({
+        type: "voice.result",
+        requestId: cmd.requestId,
+        ok: false,
+        message: errorMessage(error, "保存语音识别配置失败"),
+        seq,
+      });
+      emit({ type: "ack", requestId: cmd.requestId, seq });
+      return { seq, events: captured };
+    }
+  }
+  if (cmd.type === "voice.config.test" || cmd.type === "voice.transcribe") {
+    if (guest) throw ownerOnly();
+    const digest = fingerprint(cmd);
+    let query = app.modelQueries.get(cmd.requestId);
+    if (query && query.digest !== digest) throw new Error("requestId 已被其他内容使用");
+    if (!query) {
+      const controller = new AbortController();
+      const signal = AbortSignal.any([app.connectorShutdown.signal, controller.signal, AbortSignal.timeout(35_000)]);
+      const result: Promise<EventPayload> = (async () => {
+        if (cmd.type === "voice.config.test") {
+          const res = await app.voiceSettings.test(cmd.config, signal);
+          return { type: "voice.result", requestId: cmd.requestId, ok: res.ok, message: res.message };
+        }
+        const res = await app.voiceSettings.transcribe(cmd.wavBase64, cmd.durationMs, signal);
+        return {
+          type: "voice.transcribed",
+          requestId: cmd.requestId,
+          ok: res.ok,
+          ...(res.text !== undefined ? { text: res.text } : {}),
+          ...(res.message !== undefined ? { message: res.message } : {}),
+        };
+      })();
+      query = { digest, result, controller };
+      app.modelQueries.set(cmd.requestId, query);
+    }
+    void query.result.then(async (event) => {
+      app.modelQueries.delete(cmd.requestId);
+      if (app.closing) return;
+      const seq = await app.sequence();
+      app.emitAgentEvent({ ...event, seq });
+      app.emitAgentEvent({ type: "ack", requestId: cmd.requestId, seq });
+    }).catch(() => {
+      app.modelQueries.delete(cmd.requestId);
+    });
+    return { seq: await app.sequence(), events: captured };
+  }
   if (cmd.type === "model.list" || cmd.type === "model.test") {
     const digest = fingerprint(cmd);
     const previous = (await app.ledgerSnapshot()).requests[cmd.requestId];

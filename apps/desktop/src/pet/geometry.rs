@@ -26,6 +26,7 @@ pub const RADIAL_HIT_RADIUS: f64 = 21.0;
 pub const RADIAL_MIRROR_THRESHOLD: f64 = 110.0;
 pub const RADIAL_ANIM_DURATION_MS: f64 = 160.0;
 pub const RADIAL_AUTO_CLOSE_MS: u64 = 4_000;
+pub const VOICE_CANCEL_DISTANCE: f64 = 64.0;
 pub const PICKER_WIDTH: i32 = 196;
 pub const PICKER_HEADER_HEIGHT: i32 = 28;
 pub const PICKER_ROW_HEIGHT: i32 = 34;
@@ -352,6 +353,12 @@ impl PetEdge {
 
 pub fn is_drag_exceeded(dx: f64, dy: f64) -> bool {
     dx.hypot(dy) >= PET_DRAG_THRESHOLD
+}
+
+/// Returns true when the pointer has moved at least `VOICE_CANCEL_DISTANCE` (64px) away from the
+/// voice button press origin while holding to talk (design doc Section 6.4).
+pub fn is_voice_hold_cancelled(dx: f64, dy: f64) -> bool {
+    dx.is_finite() && dy.is_finite() && dx.hypot(dy) >= VOICE_CANCEL_DISTANCE
 }
 
 pub fn center_from_window_origin(win_x: f64, win_y: f64) -> (f64, f64) {
@@ -1118,5 +1125,16 @@ mod tests {
         assert!(!state.advance(90.0));
         assert_eq!(state.phase, RadialMenuPhase::Closed);
         assert_eq!(state.progress, 0.0);
+    }
+
+    #[test]
+    fn voice_hold_cancel_zone_triggers_at_64px_radius() {
+        assert!(!is_voice_hold_cancelled(0.0, 0.0));
+        assert!(!is_voice_hold_cancelled(63.9, 0.0));
+        assert!(!is_voice_hold_cancelled(45.0, 45.0)); // hypot ~63.64
+        assert!(is_voice_hold_cancelled(64.0, 0.0));
+        assert!(is_voice_hold_cancelled(0.0, -64.0));
+        assert!(is_voice_hold_cancelled(-46.0, -46.0)); // hypot ~65.05
+        assert!(!is_voice_hold_cancelled(f64::NAN, 80.0));
     }
 }

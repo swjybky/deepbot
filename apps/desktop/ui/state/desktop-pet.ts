@@ -27,6 +27,16 @@ import {
   type PetUnavailableReason,
 } from "../services/desktop-pet";
 import { bots, currentBot, currentBotId } from "./bots";
+import {
+  cancelPetVoiceSession,
+  connectDesktopVoiceEvents,
+  handlePetVoiceCancelZone,
+  handlePetVoiceHoldEnd,
+  handlePetVoiceHoldStart,
+  petVoiceRenderState,
+  setPetVoiceFeedbackHandler,
+  voicePhase,
+} from "./desktop-voice";
 import { PetBubbleQueue } from "./pet-bubbles";
 import { preferences, setPreference } from "./preferences";
 import {
@@ -486,7 +496,11 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
       botById.has(work.ownerBotId),
   );
 
+  const curVoicePhase = voicePhase();
+  const voice = petVoiceRenderState();
   const mood = derivePetMood({
+    recording: curVoicePhase === "starting" || curVoicePhase === "recording",
+    recognizing: curVoicePhase === "recognizing",
     hasPendingApproval: badges.pendingApprovalCount > 0,
     transientMood: transientMood(),
     hasWorkingActivity: hasWorkingBot || hasWorkingWork,
@@ -506,6 +520,7 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
     badgeCount: badges.unreadBotCount,
     approvalBadgeCount: badges.pendingApprovalCount,
     ...(bubble ? { bubble } : {}),
+    ...(voice ? { voice } : {}),
   };
 }
 
@@ -530,7 +545,11 @@ function renderStateKey(state: PetRenderState): string {
   const optionsKey = (state.botOptions ?? [])
     .map((o) => `${o.id}\u001e${o.name}\u001e${o.color}\u001e${o.unread ? 1 : 0}\u001e${o.disabledReason ?? ""}`)
     .join("\u001d");
-  return `${state.mood}|${state.dnd ? 1 : 0}|${state.targetBotId ?? ""}|${state.targetBotName ?? ""}|${state.targetBotColor ?? ""}|${optionsKey}|${state.badgeCount}|${state.approvalBadgeCount}|${bubbleKey}`;
+  const v = state.voice;
+  const voiceKey = v
+    ? `${v.phase}\u001f${Math.floor(v.elapsedMs / 250)}\u001f${Math.round(v.level * 20)}\u001f${v.cancelling ? 1 : 0}`
+    : "";
+  return `${state.mood}|${state.dnd ? 1 : 0}|${state.targetBotId ?? ""}|${state.targetBotName ?? ""}|${state.targetBotColor ?? ""}|${optionsKey}|${state.badgeCount}|${state.approvalBadgeCount}|${bubbleKey}|${voiceKey}`;
 }
 
 export function dismissPetBubble(bubbleId?: string) {
@@ -591,6 +610,11 @@ export function handlePetBubbleClick(event: {
     try {
       Window.orderFront();
     } catch {}
+  }
+  if (event.bubbleId.startsWith("voice:settings:")) {
+    settingsSection.set("general");
+    openModal("settings");
+    return;
   }
   const botId = event.botId?.trim();
   if (!botId) return;
@@ -662,28 +686,28 @@ export function handlePetQuickInput(event?: {
 }
 
 /**
- * Placeholder feedback for the top radial Voice slot in Milestone 4 (recording/ASR lands in Milestone 5).
- * Uses low-priority `voice_toast` so active business/approval bubbles are never preempted.
+ * Enqueues a low-priority voice feedback bubble (unconfigured hint, recorder/ASR error,
+ * or sent receipt) without ever preempting an active business or approval notification bubble.
  */
-export function handlePetVoicePlaceholder(botId?: string, now = Date.now()) {
-  const options = untracked(() => buildPetBotOptions(bots(), isUnread));
-  const requestedId = botId?.trim() ?? "";
-  const target =
-    (requestedId ? options.find((opt) => opt.id === requestedId) : undefined) ??
-    resolvePetTargetBot(
-      untracked(() => preferences().desktopPetTargetBotId),
-      untracked(() => currentBot().id),
-      options,
-    );
-  const bot = target ?? { id: "", name: "DeepBot", color: "#6A2CF0" };
-  if (bubbleQueue.enqueueVoiceToast(bot, "按住说话将在下一阶段支持，可先使用快捷输入", now)) {
+export function showPetVoiceToast(
+  bot: { id: string; name: string; color: string },
+  message: string,
+  options?: { idPrefix?: string; ttlMs?: number; badgeLabel?: string },
+  now = Date.now(),
+) {
+  if (bubbleQueue.enqueueVoiceToast(bot, message, now, options)) {
     scheduleBubbleExpiryTimer(now);
     bubbleRevision.set(untracked(bubbleRevision) + 1);
   }
 }
 
+setPetVoiceFeedbackHandler((bot, message, options) => {
+  showPetVoiceToast(bot, message, options);
+});
+
 export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
   if (event.type === "window_lost") {
+    cancelPetVoiceSession();
     reportDesktopPetRuntimeFailure(event.reason ?? "window_lost");
     return;
   }
@@ -715,8 +739,16 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
     handlePetQuickInput(event);
     return;
   }
-  if (event.type === "voice_placeholder_clicked") {
-    handlePetVoicePlaceholder(event.botId);
+  if (event.type === "voice_hold_start") {
+    void handlePetVoiceHoldStart(event.botId);
+    return;
+  }
+  if (event.type === "voice_hold_cancel_zone") {
+    handlePetVoiceCancelZone(event.cancelling);
+    return;
+  }
+  if (event.type === "voice_hold_end") {
+    void handlePetVoiceHoldEnd(event.cancelled);
     return;
   }
   if (event.type === "context_action") {
@@ -779,6 +811,7 @@ export function connectDesktopPet() {
   if (connected) return;
   connected = true;
   connectDesktopPetEvents();
+  connectDesktopVoiceEvents();
   stopRuntimeSub?.();
   stopRuntimeSub = subscribeRuntimeTransitions(handleRuntimeTransitionForMood);
   void refreshDesktopPetCapability();

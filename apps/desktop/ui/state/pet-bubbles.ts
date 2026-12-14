@@ -273,21 +273,29 @@ export class PetBubbleQueue {
     bot: { id: string; name: string; color: string },
     body: string,
     now: number,
+    options?: { idPrefix?: string; ttlMs?: number; badgeLabel?: string },
   ): boolean {
     if (this.active && this.active.kind !== "voice_toast") return false;
+    const prefix = options?.idPrefix ?? "voice";
     this.active = {
-      id: `voice:${bot.id}:${now}`,
+      id: `${prefix}:${bot.id}:${now}`,
       kind: "voice_toast",
       botId: bot.id,
       botName: bot.name,
       botColor: bot.color,
+      ...(options?.badgeLabel ? { badgeLabel: options.badgeLabel } : {}),
       body,
       count: 1,
       createdAt: now,
       persistent: false,
       sawUnread: false,
     };
-    this.scheduleExpiry(this.active, now);
+    if (this.hovered) {
+      this.expiresAt = null;
+    } else {
+      const ttl = options?.ttlMs ?? bubbleTtlMs("voice_toast");
+      this.expiresAt = ttl === null ? null : now + ttl;
+    }
     return true;
   }
 
