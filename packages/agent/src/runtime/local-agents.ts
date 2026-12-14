@@ -1,6 +1,7 @@
 import type { LocalAgentId, LocalAgentStatus } from "../protocol.ts";
 import { findAgentCommand } from "../connectors/herdr-agents.ts";
 import { errorMessage } from "../wire-values.ts";
+import { readJson, writePrivateJson } from "./private-json.ts";
 import { listAgyModels, resolveAgyCommand, testAgyConnection } from "./agy-cli.ts";
 
 type LocalAgentSpec = {
@@ -45,24 +46,59 @@ const SPECS: readonly LocalAgentSpec[] = [
   },
 ];
 
+/** Last healthy model catalog per agent, persisted so a restart doesn't wait on (or lose to) a failed `agy models`. */
+type StoredCatalogs = { version: 1; catalogs: Partial<Record<LocalAgentId, { models: string[]; modelsUpdatedAt: number }>> };
+
+function readStoredCatalogs(path: string | undefined): StoredCatalogs["catalogs"] {
+  if (!path) return {};
+  try {
+    const raw = readJson(path) as Partial<StoredCatalogs>;
+    if (raw?.version !== 1 || !raw.catalogs || typeof raw.catalogs !== "object") return {};
+    const catalogs: StoredCatalogs["catalogs"] = {};
+    for (const spec of SPECS) {
+      const entry = raw.catalogs[spec.id];
+      if (!entry || !Array.isArray(entry.models) || typeof entry.modelsUpdatedAt !== "number") continue;
+      const models = entry.models.filter((id): id is string => typeof id === "string" && id.trim() !== "");
+      if (models.some(id => id !== "default")) catalogs[spec.id] = { models, modelsUpdatedAt: entry.modelsUpdatedAt };
+    }
+    return catalogs;
+  } catch {
+    return {};
+  }
+}
+
 /** Auto-detects installed local CLI agents and loads their available model catalogs on demand. */
 export class LocalAgentRegistry {
   private readonly cache = new Map<LocalAgentId, LocalAgentStatus>();
   private readonly envProvider: () => NodeJS.ProcessEnv;
+  private readonly catalogPath: string | undefined;
+  private readonly stored: StoredCatalogs["catalogs"];
 
-  constructor(envProvider: () => NodeJS.ProcessEnv) {
+  constructor(envProvider: () => NodeJS.ProcessEnv, catalogPath?: string) {
     this.envProvider = envProvider;
+    this.catalogPath = catalogPath;
+    this.stored = readStoredCatalogs(catalogPath);
+  }
+
+  private persistCatalog(agentId: LocalAgentId, models: string[], modelsUpdatedAt: number) {
+    const catalogs = { ...this.stored, [agentId]: { models: [...models], modelsUpdatedAt } };
+    try {
+      if (this.catalogPath) writePrivateJson(this.catalogPath, { version: 1, catalogs } satisfies StoredCatalogs);
+    } catch {
+      return; // In-memory catalog stays valid; leaving `stored` stale makes the next healthy refresh retry the write.
+    }
+    Object.assign(this.stored, catalogs);
   }
 
   /** Fast synchronous binary detection across known local CLI agents. */
   detect(): LocalAgentStatus[] {
     const env = this.envProvider();
     return SPECS.map((spec) => {
-      const prev = this.cache.get(spec.id);
+      const prev: Partial<LocalAgentStatus> | undefined = this.cache.get(spec.id) ?? this.stored[spec.id];
       const commandPath = spec.detect(env);
       const installed = Boolean(commandPath);
       const models = installed && spec.supported
-        ? (prev?.models.length ? [...prev.models] : ["default"])
+        ? (prev?.models?.length ? [...prev.models] : ["default"])
         : [];
       const reason = !installed
         ? `未在本机检测到 ${spec.command}`
@@ -126,6 +162,7 @@ export class LocalAgentRegistry {
       modelsUpdatedAt: Date.now(),
       catalogDegraded: false,
     };
+    if (modelsChanged || this.stored[agentId] === undefined) this.persistCatalog(agentId, nextModels, next.modelsUpdatedAt!);
     delete next.reason;
     if (nextUnavailable?.length) next.unavailableModels = nextUnavailable;
     else delete next.unavailableModels;

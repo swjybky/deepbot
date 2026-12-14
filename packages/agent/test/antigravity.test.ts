@@ -58,8 +58,9 @@ async function openAgyTestApp(options: {
   extraEnv?: Record<string, string>;
   assignAntigravity?: { model: string } | false;
   seedModelsJson?: object;
+  dataDir?: string;
 } = {}) {
-  const dataDir = await mkdtemp(join(tmpdir(), "deepbot-agy-test-"));
+  const dataDir = options.dataDir ?? await mkdtemp(join(tmpdir(), "deepbot-agy-test-"));
   const stateFile = join(dataDir, "mock-agy-state.json");
   const modelsPath = join(dataDir, "models.json");
   if (options.seedModelsJson) {
@@ -640,6 +641,41 @@ test("antigravity foreground injects enabled skills, reads via Bridge MCP skill_
   } finally {
     await ctx.cleanup();
     await rm(srcRoot, { recursive: true, force: true });
+  }
+});
+
+test("model catalog survives a restart even when the startup agy refresh fails", async () => {
+  const first = await openAgyTestApp({ assignAntigravity: false });
+  const expected = ["default", "gemini-4-carbon-high", "claude-sonnet-5-5-high", "claude-opus-5-5-high"];
+  try {
+    await first.app.command({ type: "agent.refresh", requestId: "persist-refresh", agentId: "antigravity" });
+    await eventually(
+      () => first.events.some(ev => ev.type === "local-agent.result" && ev.requestId === "persist-refresh"),
+      "refresh completes",
+    );
+  } finally {
+    await first.app.close();
+  }
+
+  const second = await openAgyTestApp({
+    dataDir: first.dataDir,
+    assignAntigravity: false,
+    extraEnv: { DEEPBOT_AGY_MOCK_AUTH: "unauthenticated" },
+  });
+  try {
+    const snap = second.events.find(ev => ev.type === "snapshot");
+    assert.ok(snap && snap.type === "snapshot");
+    const restored = snap.snapshot.localAgents?.find(a => a.id === "antigravity");
+    assert.deepEqual(restored?.models, expected, "first snapshot after restart already carries the stored catalog");
+    assert.ok(typeof restored?.modelsUpdatedAt === "number");
+
+    await eventually(
+      () => second.app.localAgents.statuses().find(a => a.id === "antigravity")?.catalogDegraded === true,
+      "startup refresh fails",
+    );
+    assert.deepEqual(second.app.localAgents.statuses().find(a => a.id === "antigravity")?.models, expected);
+  } finally {
+    await second.cleanup();
   }
 });
 

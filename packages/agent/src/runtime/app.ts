@@ -324,7 +324,7 @@ export class DeepBotApp {
   constructor(options: AppOptions) {
     this.options = options;
     this.mcp = new ManagedMcp(options.dataDir, this, this.connectorShutdown.signal, () => this.installConnectorTools());
-    this.localAgents = new LocalAgentRegistry(() => this.options.modelSettings?.runtimeEnv() ?? process.env);
+    this.localAgents = new LocalAgentRegistry(() => this.options.modelSettings?.runtimeEnv() ?? process.env, join(options.dataDir, "local-agents.json"));
     this.skills = new SkillRegistry(options.dataDir);
     this.agyRuntime = new AgyRuntime(this.createAgyHost());
     const tasks = createAppTasks(this);
