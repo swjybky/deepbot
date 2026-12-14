@@ -78,6 +78,7 @@ export const MessageArchivePageDoc = defineDocFamily<MessageArchivePage, null>({
 export type FrontStateSectionKey =
   | "memories"
   | "folders"
+  | "projectBriefs"
   | "enabledSkills"
   | "dispatchers"
   | "toolConnectors"

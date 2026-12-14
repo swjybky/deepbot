@@ -951,7 +951,7 @@ export class DeepBotApp {
     return {
       model,
       ...(bot.thinkingLevel !== undefined ? { thinkingLevel: bot.thinkingLevel } : {}),
-      instructions: `${FRONT_INSTRUCTIONS}\n${CHAT_FILE_INSTRUCTIONS}\n你的名字是${bot.name}。你的 workspace：${bot.workspace}；公共文件夹：${this.sharedFolder()}。面向用户用事项标题，不要展示 workId、assignmentId、requestId 或内部工具编号。${bot.instructions}`,
+      instructions: `${FRONT_INSTRUCTIONS}\n${CHAT_FILE_INSTRUCTIONS}\n你的名字是${bot.name}。你的 workspace：${bot.workspace}；公共文件夹：${this.sharedFolder()}。面向用户用事项标题，不要展示 workId、assignmentId、requestId 或内部工具编号。`,
       cwd: bot.workspace,
       extensions: [this.front, this.working, this.connectorTools, this.codemode],
       // Core tools stay function calls; connector tools are reached only through the one code mode tool.

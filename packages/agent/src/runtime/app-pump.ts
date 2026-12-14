@@ -641,13 +641,7 @@ export async function runTick(app: DeepBotApp) {
             threadId: thread.id,
             conversationId: thread.conversationId,
             workspace: currentBot.workspace,
-            additionalDirectories: [
-              ...new Set([
-                app.sharedFolder(),
-                ...currentBot.folders,
-                ...l.data.settings.connectedFolders,
-              ]),
-            ],
+            additionalDirectories: [],
             modelId: agyModelId,
             requestId: input.id,
             userMessageIds: messageIds,

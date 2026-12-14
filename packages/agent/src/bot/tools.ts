@@ -35,6 +35,7 @@ import { mcpAllowed } from "../connectors/managed-mcp.ts";
 import { formatFrontT3Providers, hasT3ModelRequest, parseT3ModelRequest } from "../connectors/t3-models.ts";
 import { listBotCollaborators, teamsOfBot } from "./team.ts";
 import { isWorkDoneTrigger } from "../work/routine.ts";
+import { formatProjectBotDocs, readProjectBotDocs, readWorkspaceAgents } from "../runtime/front-context.ts";
 const bot = (app: DeepBotApp, api: { conversationId: string | number }) =>
   app.botForConversation(String(api.conversationId));
 async function ownWork(app: DeepBotApp, api: { conversationId: string | number }, id: string) {
@@ -372,9 +373,15 @@ export function buildFrontStateSlices(
     }));
 
   const approvalStatus = l.data.settings.permissions.herdrBotApproval === true ? "已开启" : "已关闭";
+  const projectBriefs = formatProjectBotDocs(readProjectBotDocs(b.folders));
   return [
     makeFrontStateSlice("memories", "essential 记忆", memories.length ? JSON.stringify(memories) : ""),
     makeFrontStateSlice("folders", "关联文件夹", b.folders.length ? JSON.stringify(b.folders) : ""),
+    makeFrontStateSlice(
+      "projectBriefs",
+      "关联项目简介（BOT.md）",
+      projectBriefs ? `\n${projectBriefs}` : "",
+    ),
     makeFrontStateSlice(
       "enabledSkills",
       "已启用技能（仅可通过 skill_read 读取完整说明与附属资源）",
@@ -422,9 +429,15 @@ export function renderFrontDynamicState(app: DeepBotApp, l: Readonly<Ledger>, b:
     teamNames: c.teams.map((t) => t.name),
     ...(c.duty ? { duty: c.duty } : {}),
   }));
+  const workspaceAgents = readWorkspaceAgents(b.workspace, b.instructions);
+  const projectBriefs = formatProjectBotDocs(readProjectBotDocs(b.folders));
   return [
+    ...(workspaceAgents
+      ? [`人设与工作要求（${workspaceAgents.path ?? "Bot 配置"}）：\n${workspaceAgents.content}`]
+      : []),
     `essential 记忆：${JSON.stringify(l.data.memories.filter((m) => m.botId === b.id))}`,
     `关联文件夹：${JSON.stringify(b.folders)}`,
+    ...(projectBriefs ? [`关联项目简介（BOT.md）：\n${projectBriefs}`] : []),
     `已启用技能（仅可通过 skill_read 读取完整说明与附属资源）：${JSON.stringify(enabledSkills)}`,
     `派活对象：${JSON.stringify(buildFrontDispatchers(app, l))}`,
     `工具连接器（codemode / connector_call 可调）：${JSON.stringify(

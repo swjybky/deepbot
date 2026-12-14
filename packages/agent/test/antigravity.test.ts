@@ -3503,3 +3503,78 @@ test("foreground AGY chat keeps just the work receipt after a failed file lookup
     await ctx.cleanup();
   }
 });
+
+test("foreground AGY injects workspace AGENTS.md explicitly, mounts no project folders, and streams BOT.md / missing BOT.md via state slices", async () => {
+  const ctx = await openAgyTestApp({
+    extraEnv: { DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000" },
+  });
+  const projA = await mkdtemp(join(tmpdir(), "deepbot-agy-proja-"));
+  const projB = await mkdtemp(join(tmpdir(), "deepbot-agy-projb-"));
+  try {
+    ctx.patchMockState({ modernCapabilities: true });
+    const bot0 = (await ctx.app.ledger()).data.bots.find(b => b.id === "xiaocai")!;
+    writeFileSync(join(bot0.workspace, "AGENTS.md"), "反重力人设口令_AGY_PERSONA_1", "utf8");
+    writeFileSync(join(projA, "BOT.md"), "项目A简介_AGY_BOT_MD", "utf8");
+    writeFileSync(join(projA, "AGENTS.md"), "项目A执行规范_AGY_SECRET_A", "utf8");
+    writeFileSync(join(projB, "AGENTS.md"), "项目B执行规范_AGY_SECRET_B", "utf8");
+    await ctx.app.setFolder("xiaocai", projA, true);
+    await ctx.app.setFolder("xiaocai", projB, true);
+
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "agy-ctx-1",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第一轮核对前台上下文",
+    });
+    await eventually(
+      async () => ((await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount ?? 0) === 1,
+      "agy turn 1 completes",
+    );
+    const mock1 = ctx.readMockState();
+    const call1 = mock1.calls.at(-1)!;
+    const sess1 = mock1.sessions?.[call1.sessionId] as { additionalDirectories?: string[] } | undefined;
+    assert.deepEqual(sess1?.additionalDirectories ?? [], [], "agy foreground never mounts associated project folders in additionalDirectories");
+    assert.ok(call1.systemPromptAppend?.includes("反重力人设口令_AGY_PERSONA_1"), "agy frontSystemContract explicitly injects workspace AGENTS.md");
+    assert.ok(call1.promptText?.includes("项目A简介_AGY_BOT_MD"), "agy baseline includes projA/BOT.md");
+    assert.ok(call1.promptText?.includes(projB) && call1.promptText?.includes("缺少 BOT.md"), "agy baseline flags missing BOT.md for projB");
+    assert.ok(!call1.promptText?.includes("AGY_SECRET_A") && !call1.promptText?.includes("AGY_SECRET_B"), "agy foreground never loads project AGENTS.md");
+
+    // Turn 2: unchanged BOT.md -> 0-byte projectBriefs delta
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "agy-ctx-2",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第二轮未变更",
+    });
+    await eventually(
+      async () => ((await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount ?? 0) === 2,
+      "agy turn 2 completes",
+    );
+    const call2 = ctx.readMockState().calls.at(-1)!;
+    assert.ok(!call2.promptText?.includes("关联项目简介"), "unchanged projectBriefs emits no delta");
+
+    // Turn 3: create projB/BOT.md -> emits incremental update with new BOT.md and clears missing notice
+    writeFileSync(join(projB, "BOT.md"), "项目B新简介_AGY_BOT_MD_B", "utf8");
+    await ctx.app.command({
+      type: "message.send",
+      requestId: "agy-ctx-3",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "第三轮新增项目B简介",
+    });
+    await eventually(
+      async () => ((await ctx.app.ledger()).cliSessions?.["dm:xiaocai"]?.turnCount ?? 0) === 3,
+      "agy turn 3 completes",
+    );
+    const call3 = ctx.readMockState().calls.at(-1)!;
+    assert.ok(call3.promptText?.includes("[Bot 状态更新]"), "new BOT.md triggers state delta update");
+    assert.ok(call3.promptText?.includes("项目B新简介_AGY_BOT_MD_B"), "delta carries newly created projB/BOT.md");
+    assert.ok(!call3.promptText?.includes("缺少 BOT.md"), "missing notice disappears after projB/BOT.md is added");
+  } finally {
+    await ctx.cleanup();
+    await rm(projA, { recursive: true, force: true });
+    await rm(projB, { recursive: true, force: true });
+  }
+});
