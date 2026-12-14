@@ -11,7 +11,74 @@ import { isArray, isRecord, oneOf } from "../wire-values.ts";
 
 const runtimeModeValue = oneOf("approval-required", "auto-accept-edits", "auto", "full-access");
 
-const THINKING_OPTION_IDS = ["effort", "reasoningEffort", "thinkingLevel", "thinking"] as const;
+const THINKING_OPTION_KEYS = [
+  "effort",
+  "reasoningeffort",
+  "thoughtlevel",
+  "thinkinglevel",
+  "thinking",
+  "reasoning",
+  "reasoninglevel",
+  "thinkingeffort",
+  "thoughteffort",
+  "effortlevel",
+] as const;
+
+const THINKING_NAME_STEMS = new Set(["thinking", "thought", "think", "reasoning", "effort"]);
+
+const NON_THINKING_NAME_TOKENS = new Set([
+  "verbosity",
+  "verbose",
+  "speed",
+  "priority",
+  "quality",
+  "resolution",
+  "detail",
+  "summary",
+  "display",
+  "visibility",
+  "format",
+  "safety",
+  "tone",
+  "service",
+  "context",
+  "window",
+  "timeout",
+  "concurrency",
+  "retry",
+  "log",
+  "volume",
+  "compression",
+  "temperature",
+  "creativity",
+  "cost",
+]);
+
+const CORE_THINKING_VALUES = new Set([
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "ultrathink",
+]);
+
+const AUX_THINKING_VALUES = new Set(["off", "none", "auto", "default", "t3:default"]);
+
+function normalizeOptionKey(id: string): string {
+  return id.toLowerCase().replace(/[\s_-]+/g, "");
+}
+
+function tokenizeOptionId(id: string): string[] {
+  return id
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
 
 const PROVIDER_ALIASES: Record<string, string> = {
   "反重力": "antigravity",
@@ -214,13 +281,41 @@ export function parseT3Capabilities(raw: unknown): T3Capabilities {
 
 export function findT3ThinkingOption(model: T3CatalogModel | undefined): T3CatalogOption | undefined {
   if (!model?.options?.length) return undefined;
-  for (const preferred of THINKING_OPTION_IDS) {
-    const found = model.options.find(
-      opt => opt.id.toLowerCase() === preferred.toLowerCase() && opt.values.some(v => typeof v === "string"),
-    );
-    if (found) return found;
+  const candidates = model.options
+    .map((opt) => ({
+      opt,
+      key: normalizeOptionKey(opt.id),
+      tokens: tokenizeOptionId(opt.id),
+      values: opt.values
+        .filter((v): v is string => typeof v === "string")
+        .map((v) => v.trim().toLowerCase())
+        .filter(Boolean),
+    }))
+    .filter((entry) => entry.values.length > 0);
+  if (!candidates.length) return undefined;
+
+  for (const preferred of THINKING_OPTION_KEYS) {
+    const found = candidates.find((entry) => entry.key === preferred);
+    if (found) return found.opt;
   }
-  return undefined;
+
+  const bySemanticName = candidates.find(
+    (entry) =>
+      entry.tokens.some((token) => THINKING_NAME_STEMS.has(token)) &&
+      !entry.tokens.some((token) => NON_THINKING_NAME_TOKENS.has(token)) &&
+      entry.values.some((v) => CORE_THINKING_VALUES.has(v)),
+  );
+  if (bySemanticName) return bySemanticName.opt;
+
+  // Fallback for neutral option names (e.g. OpenCode's `variant`) whose value set is purely thinking levels.
+  const byValueSet = candidates.find((entry) => {
+    if (entry.tokens.some((token) => NON_THINKING_NAME_TOKENS.has(token))) return false;
+    if (!entry.values.every((v) => CORE_THINKING_VALUES.has(v) || AUX_THINKING_VALUES.has(v))) return false;
+    const coreCount = entry.values.filter((v) => CORE_THINKING_VALUES.has(v)).length;
+    if (coreCount >= 2) return true;
+    return coreCount >= 1 && entry.values.some((v) => v === "off" || v === "none" || v === "t3:default");
+  });
+  return byValueSet?.opt;
 }
 
 export function formatFrontT3Providers(providers: readonly T3CatalogProvider[] | undefined) {
@@ -299,6 +394,8 @@ function resolveThinkingValue(option: T3CatalogOption, rawLevel: string, provide
 
 function fallbackThinkingOptionId(instanceId: string): string {
   if (/codex/i.test(instanceId)) return "reasoningEffort";
+  if (/antigravity|agy/i.test(instanceId)) return "thought_level";
+  if (/pi/i.test(instanceId)) return "thinking";
   if (/claude|fx/i.test(instanceId)) return "effort";
   return "effort";
 }
