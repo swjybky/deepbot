@@ -6,7 +6,7 @@ import { readLocalJson, writeLocalJson } from "./local-json";
 export const unavailableOwnership = (bot: RuntimeBot) =>
   bot.ownershipStatus === "remote_offline" || bot.ownershipStatus === "offline_unverified" ||
   bot.ownershipStatus === "frozen_migrating" || (!!bot.placement && bot.placement !== "active");
-export const excludedOwnership = (bot: RuntimeBot) =>
+export const excludedOwnership = (bot: { readonly placement?: RuntimeBot["placement"] | undefined; readonly ownershipStatus?: RuntimeBot["ownershipStatus"] | undefined }) =>
   bot.placement === "archived_out" || bot.ownershipStatus === "fenced_out" || bot.ownershipStatus === "promoted_superseded";
 
 export const workHosts = computed(() => {

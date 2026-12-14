@@ -51,6 +51,11 @@ export const settingsSection = signal<SettingsSection>("general");
 /** The Bot the 重命名 dialog edits. */
 export const renamingBotId = signal("");
 export const sharingBotId = signal("");
+export const chatScrollToBottomSeq = signal(0);
+
+export function requestChatScrollToBottom() {
+  chatScrollToBottomSeq.set(untracked(chatScrollToBottomSeq) + 1);
+}
 
 export function setInfoPanel(open: boolean) {
   if (!open) sharedWorkList.set(null);

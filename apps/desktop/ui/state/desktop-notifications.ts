@@ -10,7 +10,6 @@ import {
 } from "../services/desktop-notifications";
 import {
   focusDesktopMainWindow,
-  sendDesktopPetNotification,
   type PetDeliveryResult,
   type PetNotificationEvent,
   type PetNotificationKind,
@@ -18,6 +17,7 @@ import {
 import { bots, currentBotId } from "./bots";
 import {
   connectDesktopPetEvents,
+  deliverPetNotification,
   petAvailability,
   reportDesktopPetRuntimeFailure,
   type PetAvailability,
@@ -297,7 +297,7 @@ export function routeNotification(
 const defaultDeliveryDeps: NotificationDeliveryDeps = {
   getAvailability: () => untracked(() => petAvailability()),
   onPetFailure: (reason) => reportDesktopPetRuntimeFailure(reason),
-  sendPet: sendDesktopPetNotification,
+  sendPet: deliverPetNotification,
   sendSystem: sendDesktopNotification,
 };
 

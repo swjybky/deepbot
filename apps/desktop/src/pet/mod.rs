@@ -57,10 +57,29 @@ pub struct PetPosition {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct PetBubbleRenderState {
+    pub id: String,
+    pub kind: String,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub bot_color: String,
+    pub badge_label: Option<String>,
+    pub body: String,
+    pub count: u32,
+    pub more_summary: Option<String>,
+    pub work_id: Option<String>,
+    pub attention_id: Option<String>,
+    pub persistent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct PetRenderState {
     pub mood: String,
     pub dnd: bool,
     pub target_bot_color: Option<String>,
+    pub badge_count: u32,
+    pub approval_badge_count: u32,
+    pub bubble: Option<PetBubbleRenderState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
@@ -86,46 +105,87 @@ pub struct PetNativeEvent {
     pub position: Option<PetPosition>,
     pub action: Option<String>,
     pub reason: Option<String>,
+    pub bubble_id: Option<String>,
+    pub bot_id: Option<String>,
+    pub work_id: Option<String>,
+    pub attention_id: Option<String>,
+    pub hovered: Option<bool>,
 }
 
 impl PetNativeEvent {
     #[cfg(target_os = "linux")]
-    pub fn position_changed(position: PetPosition) -> Self {
+    fn empty(kind: impl Into<String>) -> Self {
         Self {
-            kind: "position_changed".into(),
-            position: Some(position),
+            kind: kind.into(),
+            position: None,
             action: None,
             reason: None,
+            bubble_id: None,
+            bot_id: None,
+            work_id: None,
+            attention_id: None,
+            hovered: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn position_changed(position: PetPosition) -> Self {
+        Self {
+            position: Some(position),
+            ..Self::empty("position_changed")
         }
     }
 
     #[cfg(target_os = "linux")]
     pub fn pet_double_clicked() -> Self {
-        Self {
-            kind: "pet_double_clicked".into(),
-            position: None,
-            action: None,
-            reason: None,
-        }
+        Self::empty("pet_double_clicked")
     }
 
     #[cfg(target_os = "linux")]
     pub fn context_action(action: impl Into<String>) -> Self {
         Self {
-            kind: "context_action".into(),
-            position: None,
             action: Some(action.into()),
-            reason: None,
+            ..Self::empty("context_action")
         }
     }
 
     #[cfg(target_os = "linux")]
     pub fn window_lost(reason: impl Into<String>) -> Self {
         Self {
-            kind: "window_lost".into(),
-            position: None,
-            action: None,
             reason: Some(reason.into()),
+            ..Self::empty("window_lost")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn bubble_clicked(
+        bubble_id: impl Into<String>,
+        bot_id: impl Into<String>,
+        work_id: Option<String>,
+        attention_id: Option<String>,
+    ) -> Self {
+        Self {
+            bubble_id: Some(bubble_id.into()),
+            bot_id: Some(bot_id.into()),
+            work_id,
+            attention_id,
+            ..Self::empty("bubble_clicked")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn bubble_dismissed(bubble_id: impl Into<String>) -> Self {
+        Self {
+            bubble_id: Some(bubble_id.into()),
+            ..Self::empty("bubble_dismissed")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn bubble_hover_changed(hovered: bool) -> Self {
+        Self {
+            hovered: Some(hovered),
+            ..Self::empty("bubble_hover_changed")
         }
     }
 }

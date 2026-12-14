@@ -40,10 +40,30 @@ export type PetMood =
   | "dnd"
   | "idle";
 
+export type PetBubbleKind = PetNotificationKind | "voice_toast";
+
+export interface PetBubbleRenderState {
+  id: string;
+  kind: PetBubbleKind;
+  botId: string;
+  botName: string;
+  botColor: string;
+  badgeLabel?: string;
+  body: string;
+  count: number;
+  moreSummary?: string;
+  workId?: string;
+  attentionId?: string;
+  persistent: boolean;
+}
+
 export interface PetRenderState {
   mood: PetMood;
   dnd: boolean;
   targetBotColor?: string;
+  badgeCount: number;
+  approvalBadgeCount: number;
+  bubble?: PetBubbleRenderState;
 }
 
 export interface PetWindowOpResult {
@@ -87,7 +107,16 @@ export type PetNativeWindowEvent =
   | { type: "window_lost"; reason?: string }
   | { type: "position_changed"; position: PetSavedPosition }
   | { type: "pet_double_clicked" }
-  | { type: "context_action"; action: PetContextAction };
+  | { type: "context_action"; action: PetContextAction }
+  | {
+      type: "bubble_clicked";
+      bubbleId: string;
+      botId: string;
+      workId?: string;
+      attentionId?: string;
+    }
+  | { type: "bubble_dismissed"; bubbleId: string }
+  | { type: "bubble_hover_changed"; hovered: boolean };
 
 export interface DesktopPetTransport {
   probe(): Promise<PetCapability>;
@@ -164,7 +193,48 @@ function normalizeNativeEvent(raw: NativePetEvent): PetNativeWindowEvent | null 
   ) {
     return { type: "context_action", action: raw.action };
   }
+  if (raw.kind === "bubble_clicked" && raw.bubbleId && raw.botId) {
+    return {
+      type: "bubble_clicked",
+      bubbleId: raw.bubbleId,
+      botId: raw.botId,
+      ...(raw.workId ? { workId: raw.workId } : {}),
+      ...(raw.attentionId ? { attentionId: raw.attentionId } : {}),
+    };
+  }
+  if (raw.kind === "bubble_dismissed" && raw.bubbleId) {
+    return { type: "bubble_dismissed", bubbleId: raw.bubbleId };
+  }
+  if (raw.kind === "bubble_hover_changed" && typeof raw.hovered === "boolean") {
+    return { type: "bubble_hover_changed", hovered: raw.hovered };
+  }
   return null;
+}
+
+function toNativeRenderState(state: PetRenderState) {
+  return {
+    mood: state.mood,
+    dnd: state.dnd,
+    targetBotColor: state.targetBotColor ?? null,
+    badgeCount: state.badgeCount,
+    approvalBadgeCount: state.approvalBadgeCount,
+    bubble: state.bubble
+      ? {
+          id: state.bubble.id,
+          kind: state.bubble.kind,
+          botId: state.bubble.botId,
+          botName: state.bubble.botName,
+          botColor: state.bubble.botColor,
+          badgeLabel: state.bubble.badgeLabel ?? null,
+          body: state.bubble.body,
+          count: state.bubble.count,
+          moreSummary: state.bubble.moreSummary ?? null,
+          workId: state.bubble.workId ?? null,
+          attentionId: state.bubble.attentionId ?? null,
+          persistent: state.bubble.persistent,
+        }
+      : null,
+  };
 }
 
 function moodForNotification(event: PetNotificationEvent): PetMood {
@@ -183,7 +253,12 @@ function moodForNotification(event: PetNotificationEvent): PetMood {
 
 /** Adapts the Rust `deepbot/native::DesktopPet` module to the safe TSX `DesktopPetTransport`. */
 export function createNativeDesktopPetTransport(native: NativeDesktopPetModule): DesktopPetTransport {
-  let lastRenderState: PetRenderState = { mood: "idle", dnd: false };
+  let lastRenderState: PetRenderState = {
+    mood: "idle",
+    dnd: false,
+    badgeCount: 0,
+    approvalBadgeCount: 0,
+  };
 
   return {
     probe: async () => normalizeCapability(await native.probe()),
@@ -191,15 +266,26 @@ export function createNativeDesktopPetTransport(native: NativeDesktopPetModule):
       const mood = moodForNotification(event);
       const color = event.botColor || lastRenderState.targetBotColor;
       const nextState: PetRenderState = {
+        ...lastRenderState,
         dnd: lastRenderState.dnd,
         mood: mood === "idle" ? lastRenderState.mood : mood,
         ...(color ? { targetBotColor: color } : {}),
+        bubble: {
+          id: event.id,
+          kind: event.kind,
+          botId: event.botId,
+          botName: event.botName,
+          botColor: event.botColor,
+          ...(event.payload.subtitle ? { badgeLabel: event.payload.subtitle } : {}),
+          body: event.payload.body,
+          count: 1,
+          ...(event.workId ? { workId: event.workId } : {}),
+          ...(event.attentionId ? { attentionId: event.attentionId } : {}),
+          persistent: event.kind === "approval",
+        },
       };
-      const result = await native.update({
-        mood: nextState.mood,
-        dnd: nextState.dnd,
-        targetBotColor: nextState.targetBotColor ?? null,
-      });
+      lastRenderState = nextState;
+      const result = await native.update(toNativeRenderState(nextState));
       return {
         delivered: result.ok,
         ...(result.reason ? { reason: result.reason } : {}),
@@ -208,11 +294,7 @@ export function createNativeDesktopPetTransport(native: NativeDesktopPetModule):
     show: async (state, position) => {
       lastRenderState = state;
       const res = await native.show(
-        {
-          mood: state.mood,
-          dnd: state.dnd,
-          targetBotColor: state.targetBotColor ?? null,
-        },
+        toNativeRenderState(state),
         position
           ? {
               monitorKey: position.monitorKey,
@@ -240,11 +322,7 @@ export function createNativeDesktopPetTransport(native: NativeDesktopPetModule):
     },
     update: async (state) => {
       lastRenderState = state;
-      const res = await native.update({
-        mood: state.mood,
-        dnd: state.dnd,
-        targetBotColor: state.targetBotColor ?? null,
-      });
+      const res = await native.update(toNativeRenderState(state));
       return {
         ok: res.ok,
         ...(res.reason ? { reason: res.reason } : {}),

@@ -10,13 +10,19 @@ use std::time::Instant;
 
 use gtk4::{cairo, gdk, gio, glib, prelude::*};
 
-use super::draw::{PetAnimState, PetMood, draw_pet};
+use super::draw::{
+    PetAnimState, PetMood, draw_bubble, draw_pet, measure_bubble_card_height,
+};
 use super::geometry::{
-    MonitorInfo, PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS, PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH,
-    Rect, circular_input_rects, compute_work_area, default_position, is_drag_exceeded,
+    BUBBLE_CARD_WIDTH, BubbleLayout, MonitorInfo, PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS,
+    PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, Rect, bubble_input_rects, circular_input_rects,
+    compute_bubble_layout, compute_work_area, default_position, is_drag_exceeded, pet_badge_rect,
     resolve_saved_position, snap_and_clamp,
 };
-use super::{PetCapability, PetNativeEvent, PetOpResult, PetPlatformBackend, PetPosition, PetRenderState, push_event};
+use super::{
+    PetBubbleRenderState, PetCapability, PetNativeEvent, PetOpResult, PetPlatformBackend,
+    PetPosition, PetRenderState, push_event,
+};
 use super::x11;
 
 const PET_WINDOW_CLASS: &str = "deepbot-pet-window";
@@ -60,10 +66,26 @@ pub(crate) fn focus_main_gtk_window() -> bool {
     true
 }
 
-fn apply_input_region(surface: &gdk::Surface) {
-    let rects = circular_input_rects(PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS, 2);
+fn apply_pet_input_region(surface: &gdk::Surface, has_badge: bool) {
+    let mut rects = circular_input_rects(PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS, 2);
+    if has_badge {
+        rects.push(pet_badge_rect());
+    }
     let region = cairo::Region::create();
     for rect in rects {
+        let _ = region.union_rectangle(&cairo::RectangleInt::new(
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+        ));
+    }
+    surface.set_input_region(Some(&region));
+}
+
+fn apply_bubble_input_region(surface: &gdk::Surface, layout: &BubbleLayout) {
+    let region = cairo::Region::create();
+    for rect in bubble_input_rects(layout) {
         let _ = region.union_rectangle(&cairo::RectangleInt::new(
             rect.x,
             rect.y,
@@ -147,6 +169,12 @@ struct PetWindowRuntime {
     display: gdk::Display,
     window: gtk4::Window,
     drawing_area: gtk4::DrawingArea,
+    bubble_window: gtk4::Window,
+    bubble_drawing_area: gtk4::DrawingArea,
+    bubble_xid: RefCell<Option<u64>>,
+    bubble_state: RefCell<Option<PetBubbleRenderState>>,
+    bubble_layout: RefCell<Option<BubbleLayout>>,
+    bubble_close_hovered: RefCell<bool>,
     popover: gtk4::PopoverMenu,
     xid: RefCell<Option<u64>>,
     logical_origin: RefCell<(i32, i32)>,
@@ -187,6 +215,82 @@ impl PetWindowRuntime {
             let scale = scale_for_logical_point(&monitors, lx as f64 + PET_ANCHOR_X, ly as f64 + PET_ANCHOR_Y);
             x11::move_window(&self.display, xid, lx * scale, ly * scale);
         }
+        if self.bubble_state.borrow().is_some() {
+            self.sync_bubble_window();
+        }
+    }
+
+    fn apply_state(&self, state: &PetRenderState) {
+        let had_badge = self.anim.borrow().has_badge();
+        self.anim.borrow_mut().set_state(
+            PetMood::parse(&state.mood),
+            state.dnd,
+            state.target_bot_color.as_deref(),
+            state.badge_count,
+            state.approval_badge_count,
+        );
+        let has_badge = self.anim.borrow().has_badge();
+        if had_badge != has_badge
+            && let Some(surface) = self.window.surface()
+        {
+            apply_pet_input_region(&surface, has_badge);
+        }
+        *self.bubble_state.borrow_mut() = state.bubble.clone();
+        self.sync_bubble_window();
+        self.drawing_area.queue_draw();
+    }
+
+    fn sync_bubble_window(&self) {
+        let bubble = self.bubble_state.borrow().clone();
+        let Some(bubble) = bubble else {
+            *self.bubble_layout.borrow_mut() = None;
+            *self.bubble_close_hovered.borrow_mut() = false;
+            if self.bubble_window.is_visible() {
+                self.bubble_window.set_visible(false);
+            }
+            return;
+        };
+
+        let monitors = collect_monitors(&self.display);
+        let (lx, ly) = *self.logical_origin.borrow();
+        let pet_cx = lx as f64 + PET_ANCHOR_X;
+        let pet_cy = ly as f64 + PET_ANCHOR_Y;
+        let work_area = monitors
+            .iter()
+            .find(|m| m.geometry.contains_point(pet_cx, pet_cy))
+            .or_else(|| monitors.first())
+            .map(|m| m.work_area)
+            .unwrap_or_else(|| Rect::new(0, 0, 1280, 800));
+        let scale = scale_for_logical_point(&monitors, pet_cx, pet_cy);
+
+        let card_height = measure_bubble_card_height(
+            &self.bubble_drawing_area,
+            &bubble,
+            BUBBLE_CARD_WIDTH,
+        );
+        let layout = compute_bubble_layout(pet_cx, pet_cy, BUBBLE_CARD_WIDTH, card_height, work_area);
+        let prev_size = self.bubble_layout.borrow().map(|l| (l.win_w, l.win_h));
+        *self.bubble_layout.borrow_mut() = Some(layout);
+
+        if prev_size != Some((layout.win_w, layout.win_h)) {
+            self.bubble_drawing_area.set_content_width(layout.win_w);
+            self.bubble_drawing_area.set_content_height(layout.win_h);
+            self.bubble_window.set_default_size(layout.win_w, layout.win_h);
+        }
+
+        if !self.bubble_window.is_visible() {
+            self.bubble_window.set_visible(true);
+        }
+        if let Some(surface) = self.bubble_window.surface() {
+            apply_bubble_input_region(&surface, &layout);
+            if let Some(xid) = *self.bubble_xid.borrow() {
+                x11::move_window(&self.display, xid, layout.win_x * scale, layout.win_y * scale);
+            } else if let Ok(xid) = x11::configure_pet_window(&self.display, &surface) {
+                *self.bubble_xid.borrow_mut() = Some(xid);
+                x11::move_window(&self.display, xid, layout.win_x * scale, layout.win_y * scale);
+            }
+        }
+        self.bubble_drawing_area.queue_draw();
     }
 
     fn sync_timers(self: &Rc<Self>) {
@@ -300,6 +404,8 @@ impl PetWindowRuntime {
             model.disconnect(handler_id);
         }
         self.popover.unparent();
+        self.bubble_window.close();
+        self.bubble_window.destroy();
         self.window.close();
         self.window.destroy();
     }
@@ -443,6 +549,25 @@ impl LinuxPetHost {
         drawing_area.set_focusable(false);
         window.set_child(Some(&drawing_area));
 
+        // Companion transparent notification bubble window on the same X11/Xwayland Display.
+        // Uses PET_WINDOW_CLASS so `find_main_gtk_window()` always excludes it.
+        let bubble_window = gtk4::Window::builder()
+            .display(&display)
+            .title("DeepBot Pet Bubble")
+            .decorated(false)
+            .resizable(false)
+            .focusable(false)
+            .default_width(BUBBLE_CARD_WIDTH + 16)
+            .default_height(104)
+            .build();
+        bubble_window.add_css_class(PET_WINDOW_CLASS);
+
+        let bubble_drawing_area = gtk4::DrawingArea::new();
+        bubble_drawing_area.set_content_width(BUBBLE_CARD_WIDTH + 16);
+        bubble_drawing_area.set_content_height(104);
+        bubble_drawing_area.set_focusable(false);
+        bubble_window.set_child(Some(&bubble_drawing_area));
+
         // Build right-click context menu.
         let menu_model = gio::Menu::new();
         menu_model.append(Some("显示主窗口"), Some("pet.show_main"));
@@ -457,16 +582,24 @@ impl LinuxPetHost {
         popover.set_has_arrow(false);
 
         let mut initial_anim = PetAnimState::default();
-        initial_anim.set_mood(
+        initial_anim.set_state(
             PetMood::parse(&state.mood),
             state.dnd,
             state.target_bot_color.as_deref(),
+            state.badge_count,
+            state.approval_badge_count,
         );
 
         let runtime = Rc::new(PetWindowRuntime {
             display: display.clone(),
             window: window.clone(),
             drawing_area: drawing_area.clone(),
+            bubble_window: bubble_window.clone(),
+            bubble_drawing_area: bubble_drawing_area.clone(),
+            bubble_xid: RefCell::new(None),
+            bubble_state: RefCell::new(state.bubble.clone()),
+            bubble_layout: RefCell::new(None),
+            bubble_close_hovered: RefCell::new(false),
             popover: popover.clone(),
             xid: RefCell::new(None),
             logical_origin: RefCell::new((init_x, init_y)),
@@ -521,12 +654,26 @@ impl LinuxPetHost {
         }
         drawing_area.insert_action_group("pet", Some(&actions));
 
-        // Cairo render callback.
+        // Cairo render callback for pet body & badge.
         {
             let weak = Rc::downgrade(&runtime);
-            drawing_area.set_draw_func(move |_, cr, w, h| {
+            drawing_area.set_draw_func(move |area, cr, w, h| {
                 if let Some(rt) = weak.upgrade() {
-                    draw_pet(cr, w, h, &rt.anim.borrow());
+                    draw_pet(area, cr, w, h, &rt.anim.borrow());
+                }
+            });
+        }
+
+        // Cairo render callback for notification bubble.
+        {
+            let weak = Rc::downgrade(&runtime);
+            bubble_drawing_area.set_draw_func(move |area, cr, w, h| {
+                if let Some(rt) = weak.upgrade()
+                    && let Some(bubble) = rt.bubble_state.borrow().as_ref()
+                    && let Some(layout) = *rt.bubble_layout.borrow()
+                {
+                    let close_hovered = *rt.bubble_close_hovered.borrow();
+                    draw_bubble(area, cr, w, h, bubble, &layout, close_hovered);
                 }
             });
         }
@@ -539,13 +686,19 @@ impl LinuxPetHost {
                     return;
                 };
                 if let Some(surface) = win.surface() {
-                    apply_input_region(&surface);
+                    let has_badge = rt.anim.borrow().has_badge();
+                    apply_pet_input_region(&surface, has_badge);
+                    let weak_layout = Rc::downgrade(&rt);
                     // Must run AFTER GTK 4's default layout handler, which resets ShapeInput to the full box.
                     surface.connect_closure(
                         "layout",
                         true,
                         glib::closure_local!(move |surf: gdk::Surface, _w: i32, _h: i32| {
-                            apply_input_region(&surf);
+                            let badge = weak_layout
+                                .upgrade()
+                                .map(|r| r.anim.borrow().has_badge())
+                                .unwrap_or(false);
+                            apply_pet_input_region(&surf, badge);
                         }),
                     );
                     if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
@@ -565,7 +718,8 @@ impl LinuxPetHost {
                     return;
                 };
                 if let Some(surface) = win.surface() {
-                    apply_input_region(&surface);
+                    let has_badge = rt.anim.borrow().has_badge();
+                    apply_pet_input_region(&surface, has_badge);
                     if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
                         *rt.xid.borrow_mut() = Some(xid);
                         let (lx, ly) = *rt.logical_origin.borrow();
@@ -577,13 +731,156 @@ impl LinuxPetHost {
                     if let Some(rt) = weak_reapply.upgrade()
                         && let Some(surface) = rt.window.surface()
                     {
-                        apply_input_region(&surface);
+                        let has_badge = rt.anim.borrow().has_badge();
+                        apply_pet_input_region(&surface, has_badge);
                         let _ = x11::configure_pet_window(&rt.display, &surface);
                         let (lx, ly) = *rt.logical_origin.borrow();
                         rt.move_to_logical(lx, ly);
                     }
                 });
             });
+        }
+
+        // Bubble realize & map: attach connect_after("layout") XShape + EWMH always-on-top + exact placement.
+        {
+            let weak = Rc::downgrade(&runtime);
+            bubble_window.connect_realize(move |win| {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(surface) = win.surface() {
+                    if let Some(layout) = *rt.bubble_layout.borrow() {
+                        apply_bubble_input_region(&surface, &layout);
+                    }
+                    let weak_layout = Rc::downgrade(&rt);
+                    surface.connect_closure(
+                        "layout",
+                        true,
+                        glib::closure_local!(move |surf: gdk::Surface, _w: i32, _h: i32| {
+                            if let Some(r) = weak_layout.upgrade()
+                                && let Some(layout) = *r.bubble_layout.borrow()
+                            {
+                                apply_bubble_input_region(&surf, &layout);
+                            }
+                        }),
+                    );
+                    if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
+                        *rt.bubble_xid.borrow_mut() = Some(xid);
+                        rt.sync_bubble_window();
+                    }
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(&runtime);
+            bubble_window.connect_map(move |win| {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(surface) = win.surface() {
+                    if let Some(layout) = *rt.bubble_layout.borrow() {
+                        apply_bubble_input_region(&surface, &layout);
+                    }
+                    if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
+                        *rt.bubble_xid.borrow_mut() = Some(xid);
+                        rt.sync_bubble_window();
+                    }
+                }
+                let weak_reapply = Rc::downgrade(&rt);
+                glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
+                    if let Some(rt) = weak_reapply.upgrade()
+                        && rt.bubble_window.is_visible()
+                        && let Some(surface) = rt.bubble_window.surface()
+                    {
+                        if let Some(layout) = *rt.bubble_layout.borrow() {
+                            apply_bubble_input_region(&surface, &layout);
+                        }
+                        let _ = x11::configure_pet_window(&rt.display, &surface);
+                        rt.sync_bubble_window();
+                    }
+                });
+            });
+        }
+
+        // Bubble click: close button dismisses without markRead; card body focuses main window & jumps to Bot/card.
+        {
+            let bclick = gtk4::GestureClick::new();
+            bclick.set_button(1);
+            bclick.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            bclick.connect_pressed(|gesture, _, _, _| {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+            });
+            let weak = Rc::downgrade(&runtime);
+            bclick.connect_released(move |_, _, x, y| {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                let Some(layout) = *rt.bubble_layout.borrow() else {
+                    return;
+                };
+                let Some(bubble) = rt.bubble_state.borrow().clone() else {
+                    return;
+                };
+                if layout.close_rect.contains_point(x, y) {
+                    push_event(PetNativeEvent::bubble_dismissed(bubble.id));
+                } else if layout.card_rect.contains_point(x, y) {
+                    focus_main_gtk_window();
+                    push_event(PetNativeEvent::bubble_clicked(
+                        bubble.id,
+                        bubble.bot_id,
+                        bubble.work_id,
+                        bubble.attention_id,
+                    ));
+                }
+            });
+            bubble_drawing_area.add_controller(bclick);
+        }
+
+        // Bubble hover: pauses auto-dismiss countdown while pointer is over the bubble, and highlights × button.
+        {
+            let bmotion = gtk4::EventControllerMotion::new();
+            let weak_enter = Rc::downgrade(&runtime);
+            bmotion.connect_enter(move |_, x, y| {
+                if let Some(rt) = weak_enter.upgrade() {
+                    push_event(PetNativeEvent::bubble_hover_changed(true));
+                    let on_close = rt
+                        .bubble_layout
+                        .borrow()
+                        .is_some_and(|l| l.close_rect.contains_point(x, y));
+                    let mut hovered = rt.bubble_close_hovered.borrow_mut();
+                    if *hovered != on_close {
+                        *hovered = on_close;
+                        rt.bubble_drawing_area.queue_draw();
+                    }
+                }
+            });
+            let weak_move = Rc::downgrade(&runtime);
+            bmotion.connect_motion(move |_, x, y| {
+                if let Some(rt) = weak_move.upgrade() {
+                    let on_close = rt
+                        .bubble_layout
+                        .borrow()
+                        .is_some_and(|l| l.close_rect.contains_point(x, y));
+                    let mut hovered = rt.bubble_close_hovered.borrow_mut();
+                    if *hovered != on_close {
+                        *hovered = on_close;
+                        rt.bubble_drawing_area.queue_draw();
+                    }
+                }
+            });
+            let weak_leave = Rc::downgrade(&runtime);
+            bmotion.connect_leave(move |_| {
+                if let Some(rt) = weak_leave.upgrade() {
+                    push_event(PetNativeEvent::bubble_hover_changed(false));
+                    let mut hovered = rt.bubble_close_hovered.borrow_mut();
+                    if *hovered {
+                        *hovered = false;
+                        rt.bubble_drawing_area.queue_draw();
+                    }
+                }
+            });
+            bubble_drawing_area.add_controller(bmotion);
         }
 
         // Detect unexpected X11 display closure / window loss for runtime circuit breaking.
@@ -679,6 +976,9 @@ impl LinuxPetHost {
 
                 *rt.logical_origin.borrow_mut() = (nx_px / scale, ny_px / scale);
                 x11::move_window(&rt.display, xid, nx_px, ny_px);
+                if rt.bubble_state.borrow().is_some() {
+                    rt.sync_bubble_window();
+                }
             });
 
             let weak_end = Rc::downgrade(&runtime);
@@ -777,6 +1077,7 @@ impl LinuxPetHost {
         }
 
         window.set_visible(true);
+        runtime.sync_bubble_window();
         runtime.sync_timers();
         Ok(runtime)
     }
@@ -812,11 +1113,6 @@ impl PetPlatformBackend for LinuxPetBackend {
         HOST.with(|slot| {
             let mut host = slot.borrow_mut();
             if let Some(rt) = host.runtime.as_ref() {
-                rt.anim.borrow_mut().set_mood(
-                    PetMood::parse(&state.mood),
-                    state.dnd,
-                    state.target_bot_color.as_deref(),
-                );
                 if let Some(saved) = pos {
                     let monitors = collect_monitors(&rt.display);
                     let (lx, ly, resolved) = resolve_saved_position(saved, &monitors);
@@ -824,7 +1120,7 @@ impl PetPlatformBackend for LinuxPetBackend {
                     rt.move_to_logical(lx, ly);
                 }
                 rt.window.set_visible(true);
-                rt.drawing_area.queue_draw();
+                rt.apply_state(state);
                 rt.sync_timers();
                 return PetOpResult::success();
             }
@@ -858,12 +1154,7 @@ impl PetPlatformBackend for LinuxPetBackend {
                     detail: Some("宠物窗口尚未打开".into()),
                 };
             };
-            rt.anim.borrow_mut().set_mood(
-                PetMood::parse(&state.mood),
-                state.dnd,
-                state.target_bot_color.as_deref(),
-            );
-            rt.drawing_area.queue_draw();
+            rt.apply_state(state);
             rt.sync_timers();
             PetOpResult::success()
         })

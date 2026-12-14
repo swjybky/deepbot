@@ -299,12 +299,38 @@ test("pure Wayland and no-compositor environments automatically degrade to unava
 
 test("native adapter normalizes capability, position bounds, events, and update failure fallback", async () => {
   const events: Parameters<DesktopPetModule["nextEvent"]> extends [] ? unknown[] : never = [
-    { kind: "unknown_future_event", position: null, action: null, reason: null },
+    {
+      kind: "unknown_future_event",
+      position: null,
+      action: null,
+      reason: null,
+      bubbleId: null,
+      botId: null,
+      workId: null,
+      attentionId: null,
+      hovered: null,
+    },
     {
       kind: "position_changed",
       position: { monitorKey: "DP-2", edge: "weird", relX: 1.8, relY: -0.2, absX: 100, absY: 200 },
       action: null,
       reason: null,
+      bubbleId: null,
+      botId: null,
+      workId: null,
+      attentionId: null,
+      hovered: null,
+    },
+    {
+      kind: "bubble_clicked",
+      position: null,
+      action: null,
+      reason: null,
+      bubbleId: "approval:a1",
+      botId: "xiaobo",
+      workId: "w9",
+      attentionId: "a1",
+      hovered: null,
     },
     null,
   ];

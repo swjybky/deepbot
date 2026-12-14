@@ -5,7 +5,7 @@ import { bots, conversationItems, currentBot, currentBotId, currentMessages, rev
 import { cancelThreadImageQueue, clearPendingImagePreviews } from "../../state/chat-images";
 import { loadMoreHistory, loadRecentRemoteHistory, setThreadScrolledUp, threadHistoryState } from "../../state/history";
 import { pendingSendsForThread } from "../../state/pending-sends";
-import { botPillOriginRect, infoPanelOpen, openBot, setInfoPanel } from "../../state/ui";
+import { botPillOriginRect, chatScrollToBottomSeq, infoPanelOpen, openBot, setInfoPanel } from "../../state/ui";
 import { command, connectAgent, connected, conversationActivity, hydrated, rtBots, rtHosts, rtMessagesByThread } from "../../state/runtime";
 import { CHAT_ACTIVITY_LABELS } from "../../../../../packages/agent/src/protocol";
 import { AttentionCard, HeldAttentionCard } from "./AttentionCard";
@@ -174,6 +174,13 @@ export function ChatPane() {
     prependAnchor = null;
     applyScrollDecision(scrollState.onJumpToBottom(), lastThreadId);
   };
+  let handledScrollSeq = untracked(chatScrollToBottomSeq);
+  effect(() => {
+    const seq = chatScrollToBottomSeq();
+    if (seq === handledScrollSeq) return;
+    handledScrollSeq = seq;
+    jumpToBottom();
+  });
   const shareInset = () => (infoPanelOpen() ? 16 : titleBar().right + 16);
   return (
     <View class="min-w-0 flex-1 bg-background">

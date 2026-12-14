@@ -4,14 +4,39 @@
 
 use super::PetPosition;
 
-pub const PET_WINDOW_WIDTH: i32 = 96;
-pub const PET_WINDOW_HEIGHT: i32 = 104;
-pub const PET_ANCHOR_X: f64 = 48.0;
-pub const PET_ANCHOR_Y: f64 = 56.0;
+pub const PET_WINDOW_WIDTH: i32 = 108;
+pub const PET_WINDOW_HEIGHT: i32 = 112;
+pub const PET_ANCHOR_X: f64 = 50.0;
+pub const PET_ANCHOR_Y: f64 = 62.0;
 pub const PET_BODY_RADIUS: f64 = 38.0;
 pub const PET_SNAP_THRESHOLD: f64 = 48.0;
 pub const PET_DRAG_THRESHOLD: f64 = 5.0;
 pub const PET_DEFAULT_REL_Y: f64 = 0.80;
+
+pub const BUBBLE_CARD_WIDTH: i32 = 286;
+pub const BUBBLE_SHADOW_PAD: i32 = 8;
+pub const BUBBLE_ARROW_SIZE: i32 = 8;
+pub const BUBBLE_GAP: i32 = 10;
+pub const BUBBLE_TOP_FLIP_THRESHOLD: f64 = 128.0;
+pub const BUBBLE_EDGE_MARGIN: i32 = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BubbleDirection {
+    Above,
+    Below,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BubbleLayout {
+    pub win_x: i32,
+    pub win_y: i32,
+    pub win_w: i32,
+    pub win_h: i32,
+    pub direction: BubbleDirection,
+    pub card_rect: Rect,
+    pub close_rect: Rect,
+    pub arrow_x: f64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -301,6 +326,107 @@ pub fn circular_input_rects(cx: f64, cy: f64, radius: f64, band_height: i32) -> 
     rects
 }
 
+/// Bounding rectangle for the top-right unread/approval badge pill so XShape input covers it.
+pub fn pet_badge_rect() -> Rect {
+    Rect::new(
+        (PET_ANCHOR_X + 10.0).floor() as i32,
+        (PET_ANCHOR_Y - 40.0).floor() as i32,
+        44,
+        28,
+    )
+}
+
+/// Computes adaptive bubble window geometry and hit-test rects relative to the pet's logical
+/// center and the active monitor's work area (design doc Section 3.1):
+/// - Defaults above the pet (`BUBBLE_GAP = 10px`); flips below when distance to work_area top < 128px.
+/// - Clamps horizontally inside `work_area` with at least `12px` margin so it never clips off-screen.
+pub fn compute_bubble_layout(
+    pet_cx: f64,
+    pet_cy: f64,
+    card_width: i32,
+    card_height: i32,
+    work_area: Rect,
+) -> BubbleLayout {
+    let max_card_w = (work_area.width - 2 * BUBBLE_EDGE_MARGIN).max(160);
+    let cw = card_width.min(max_card_w).max(160);
+    let ch = card_height.max(56);
+    let win_w = cw + 2 * BUBBLE_SHADOW_PAD;
+    let win_h = ch + BUBBLE_ARROW_SIZE + 2 * BUBBLE_SHADOW_PAD;
+
+    let min_card_x = work_area.x + BUBBLE_EDGE_MARGIN;
+    let max_card_x = (work_area.right() - BUBBLE_EDGE_MARGIN - cw).max(min_card_x);
+    let ideal_card_x = (pet_cx - cw as f64 * 0.5).round() as i32;
+    let card_x_global = ideal_card_x.clamp(min_card_x, max_card_x);
+    let win_x = card_x_global - BUBBLE_SHADOW_PAD;
+
+    let dist_top = pet_cy - work_area.y as f64;
+    let direction = if dist_top < BUBBLE_TOP_FLIP_THRESHOLD {
+        BubbleDirection::Below
+    } else {
+        BubbleDirection::Above
+    };
+
+    let (win_y, card_rect) = match direction {
+        BubbleDirection::Above => {
+            let arrow_tip_y = (pet_cy - PET_BODY_RADIUS).round() as i32 - BUBBLE_GAP;
+            let ideal_win_y = arrow_tip_y - BUBBLE_ARROW_SIZE - ch - BUBBLE_SHADOW_PAD;
+            let min_win_y = work_area.y;
+            let max_win_y = (work_area.bottom() - win_h).max(min_win_y);
+            (
+                ideal_win_y.clamp(min_win_y, max_win_y),
+                Rect::new(BUBBLE_SHADOW_PAD, BUBBLE_SHADOW_PAD, cw, ch),
+            )
+        }
+        BubbleDirection::Below => {
+            let arrow_tip_y = (pet_cy + PET_BODY_RADIUS).round() as i32 + BUBBLE_GAP;
+            let ideal_win_y = arrow_tip_y - BUBBLE_SHADOW_PAD;
+            let min_win_y = work_area.y;
+            let max_win_y = (work_area.bottom() - win_h).max(min_win_y);
+            (
+                ideal_win_y.clamp(min_win_y, max_win_y),
+                Rect::new(
+                    BUBBLE_SHADOW_PAD,
+                    BUBBLE_SHADOW_PAD + BUBBLE_ARROW_SIZE,
+                    cw,
+                    ch,
+                ),
+            )
+        }
+    };
+
+    let arrow_min = (card_rect.x + 22) as f64;
+    let arrow_max = (card_rect.right() - 22).max(card_rect.x + 22) as f64;
+    let arrow_x = (pet_cx - win_x as f64).clamp(arrow_min, arrow_max);
+    let close_rect = Rect::new(card_rect.right() - 30, card_rect.y + 6, 24, 24);
+
+    BubbleLayout {
+        win_x,
+        win_y,
+        win_w,
+        win_h,
+        direction,
+        card_rect,
+        close_rect,
+        arrow_x,
+    }
+}
+
+/// Interactive `XShape` rectangles for the bubble overlay window (card body + arrow stem).
+pub fn bubble_input_rects(layout: &BubbleLayout) -> Vec<Rect> {
+    let arrow_left = (layout.arrow_x - BUBBLE_ARROW_SIZE as f64).floor() as i32;
+    let arrow_w = BUBBLE_ARROW_SIZE * 2;
+    let arrow_rect = match layout.direction {
+        BubbleDirection::Above => Rect::new(arrow_left, layout.card_rect.bottom(), arrow_w, BUBBLE_ARROW_SIZE),
+        BubbleDirection::Below => Rect::new(
+            arrow_left,
+            layout.card_rect.y - BUBBLE_ARROW_SIZE,
+            arrow_w,
+            BUBBLE_ARROW_SIZE,
+        ),
+    };
+    vec![layout.card_rect, arrow_rect]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +559,37 @@ mod tests {
             compute_work_area(secondary, Some(union_wa)),
             Rect::new(1280, 32, 1280, 720)
         );
+    }
+
+    #[test]
+    fn bubble_layout_clamps_to_screen_edges_and_flips_below_near_top() {
+        let work_area = Rect::new(0, 32, 1280, 720);
+
+        // Right-snapped pet near bottom-right: bubble sits above pet and clamps 12px from right edge.
+        let right_layout = compute_bubble_layout(1222.0, 620.0, BUBBLE_CARD_WIDTH, 88, work_area);
+        assert_eq!(right_layout.direction, BubbleDirection::Above);
+        let card_right_global = right_layout.win_x + right_layout.card_rect.right();
+        assert_eq!(card_right_global, work_area.right() - BUBBLE_EDGE_MARGIN);
+        assert!(right_layout.win_y + right_layout.card_rect.bottom() < 620);
+        assert!(right_layout.arrow_x > right_layout.card_rect.x as f64 + 180.0);
+
+        // Left-snapped pet: bubble clamps 12px from left edge and arrow stays near left side.
+        let left_layout = compute_bubble_layout(50.0, 500.0, BUBBLE_CARD_WIDTH, 88, work_area);
+        assert_eq!(left_layout.direction, BubbleDirection::Above);
+        assert_eq!(left_layout.win_x + left_layout.card_rect.x, work_area.x + BUBBLE_EDGE_MARGIN);
+        assert!(left_layout.arrow_x < left_layout.card_rect.x as f64 + 80.0);
+
+        // Pet near top edge (dist_top = 96 - 32 = 64 < 128): bubble automatically flips below.
+        let top_layout = compute_bubble_layout(640.0, 96.0, BUBBLE_CARD_WIDTH, 88, work_area);
+        assert_eq!(top_layout.direction, BubbleDirection::Below);
+        assert!(top_layout.win_y + top_layout.card_rect.y > 96 + PET_BODY_RADIUS as i32);
+
+        // Close button rect lies inside top-right corner of card_rect, and shadow pad stays click-through.
+        assert!(top_layout.card_rect.contains_point(
+            (top_layout.close_rect.x + 10) as f64,
+            (top_layout.close_rect.y + 10) as f64
+        ));
+        let input = bubble_input_rects(&top_layout);
+        assert!(!input.iter().any(|r| r.contains_point(1.0, 1.0)));
     }
 }
