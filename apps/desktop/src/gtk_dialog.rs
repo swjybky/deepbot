@@ -10,9 +10,13 @@ where
         let windows: Vec<_> = Window::list_toplevels()
             .into_iter()
             .filter_map(|widget| widget.downcast::<Window>().ok())
-            .filter(|window| window.is_visible())
+            .filter(|window| window.is_visible() && !window.has_css_class("deepbot-pet-window"))
             .collect();
-        let parent = windows.iter().find(|window| window.is_active()).or_else(|| windows.first());
+        let parent = windows
+            .iter()
+            .find(|window| window.has_css_class("nsh-main-window"))
+            .or_else(|| windows.iter().find(|window| window.is_active()))
+            .or_else(|| windows.first());
         let dialog = FileDialog::builder().title(&title).modal(true).build();
         open(dialog, parent, sender);
     });

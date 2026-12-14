@@ -1,6 +1,13 @@
 import { View } from "nsh";
 import { FOREGROUND_MAX_TURNS_LIMIT, isForegroundMaxTurns } from "../../../../../../packages/agent/src/defaults";
-import { AutoField, Group, ListRow, SectionLabel, Switch } from "../../../components";
+import { AutoField, Button, Group, ListRow, SectionLabel, Switch } from "../../../components";
+import {
+  isPetActive,
+  petAvailability,
+  petCapability,
+  petStatusSummary,
+  resetDesktopPetLocation,
+} from "../../../state/desktop-pet";
 import { notify } from "../../../state/feedback";
 import { preferences, setPreference } from "../../../state/preferences";
 import { command, runtime } from "../../../state/runtime";
@@ -56,6 +63,42 @@ export function GeneralSettings() {
             onChange={(on) => setPreference("desktopNotificationsOnlyWhenInactive", on)}
             testID="settings-notifications-inactive-only"
           />
+        }
+      />
+    </Group>
+    <SectionLabel title="桌面宠物" />
+    <Group>
+      <ListRow
+        title="启用桌面宠物"
+        description="开启透明置顶的 DeepBot 经典悬浮宠物；关闭主窗口时隐藏至后台，按 Ctrl+Q 或宠物右键菜单可彻底退出"
+        trailing={
+          <Switch
+            label="启用桌面宠物"
+            checked={preferences().desktopPetEnabled && petCapability().supported}
+            disabled={!petCapability().supported}
+            onChange={(on) => setPreference("desktopPetEnabled", on)}
+            testID="settings-pet-enabled"
+          />
+        }
+      />
+      <ListRow
+        title="运行状态"
+        description={petStatusSummary(petAvailability(), petCapability())}
+        testID="settings-pet-status"
+        trailing={
+          isPetActive(petAvailability()) ? (
+            <Button
+              label="重置位置"
+              variant="secondary"
+              size="sm"
+              onPress={() => {
+                void resetDesktopPetLocation().then((pos) => {
+                  if (pos) notify("info", "已重置桌面宠物位置");
+                });
+              }}
+              testID="settings-pet-reset-position"
+            />
+          ) : undefined
         }
       />
     </Group>

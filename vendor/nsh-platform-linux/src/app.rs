@@ -445,6 +445,14 @@ pub fn run_app(source: AppSource, options: AppOptions) -> glib::ExitCode {
             .default_width(options.size.0)
             .default_height(options.size.1)
             .build();
+        window.add_css_class("nsh-main-window");
+        window.connect_close_request(|window| {
+            if window.has_css_class("nsh-hide-on-close") {
+                window.set_visible(false);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
         let view = AppView::new(options.clone());
         window.set_child(Some(&view.widget()));
         match source {
@@ -489,6 +497,7 @@ fn install_shortcuts(app: &gtk::Application, window: &gtk::ApplicationWindow) {
         // Closing the windows stops their apps; the last one ends the run.
         if let Some(app) = weak.upgrade() {
             for window in app.windows() {
+                window.remove_css_class("nsh-hide-on-close");
                 window.close();
             }
         }

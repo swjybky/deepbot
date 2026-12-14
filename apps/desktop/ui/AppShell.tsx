@@ -4,6 +4,7 @@ import { infoPanelOpen, modal, sharingBotId } from "./state/ui";
 import { View } from "nsh";
 import { connectAgent } from "./state/runtime";
 import { connectDesktopNotifications } from "./state/desktop-notifications";
+import { connectDesktopPet } from "./state/desktop-pet";
 import { BotInfoPanel } from "./features/bot-info/BotInfoPanel";
 import { BotConfigurationDialog } from "./features/bot-info/BotConfiguration";
 import { SupervisorMembersDialog } from "./features/bot-info/SupervisorMembersDialog";
@@ -24,6 +25,7 @@ import { watchSharedGuests } from "./state/sharing";
  */
 export function AppShell() {
   connectAgent();
+  connectDesktopPet();
   connectDesktopNotifications();
   watchSharedGuests(() => modal() === "shareBot" ? sharingBotId() : "");
   return (

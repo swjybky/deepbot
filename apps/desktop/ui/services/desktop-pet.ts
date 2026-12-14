@@ -1,3 +1,9 @@
+import type {
+  DesktopPetModule as NativeDesktopPetModule,
+  PetCapability as NativePetCapability,
+  PetNativeEvent as NativePetEvent,
+  PetPosition as NativePetPosition,
+} from "deepbot/native";
 import type { DesktopNotificationPayload } from "./desktop-notifications";
 
 export type PetBackend =
@@ -12,6 +18,39 @@ export type PetUnavailableReason =
   | "unsupported_platform"
   | "window_init_failed"
   | "native_unavailable";
+
+export type PetEdge = "left" | "right" | "free";
+
+export interface PetSavedPosition {
+  monitorKey: string;
+  edge: PetEdge;
+  relX: number;
+  relY: number;
+  absX: number;
+  absY: number;
+}
+
+export type PetMood =
+  | "recording"
+  | "recognizing"
+  | "approval"
+  | "error"
+  | "celebrate"
+  | "working"
+  | "dnd"
+  | "idle";
+
+export interface PetRenderState {
+  mood: PetMood;
+  dnd: boolean;
+  targetBotColor?: string;
+}
+
+export interface PetWindowOpResult {
+  ok: boolean;
+  reason?: string;
+  detail?: string;
+}
 
 export type PetCapability =
   | { supported: true; backend: PetBackend }
@@ -42,13 +81,195 @@ export interface PetDeliveryResult {
   reason?: string;
 }
 
+export type PetContextAction = "show_main" | "open_settings" | "quit";
+
 export type PetNativeWindowEvent =
-  | { type: "window_lost"; reason?: string };
+  | { type: "window_lost"; reason?: string }
+  | { type: "position_changed"; position: PetSavedPosition }
+  | { type: "pet_double_clicked" }
+  | { type: "context_action"; action: PetContextAction };
 
 export interface DesktopPetTransport {
   probe(): Promise<PetCapability>;
   notify(event: PetNotificationEvent): Promise<PetDeliveryResult>;
+  show?: (state: PetRenderState, position: PetSavedPosition | null) => Promise<PetWindowOpResult>;
+  hide?: () => Promise<PetWindowOpResult>;
+  update?: (state: PetRenderState) => Promise<PetWindowOpResult>;
+  resetPosition?: () => Promise<PetSavedPosition | null>;
+  setHideOnClose?: (enabled: boolean) => Promise<void>;
+  focusMainWindow?: () => Promise<void>;
+  quitApp?: () => Promise<void>;
   nextEvent?: () => Promise<PetNativeWindowEvent | null>;
+}
+
+const VALID_BACKENDS = new Set<PetBackend>([
+  "linux-xwayland",
+  "linux-x11",
+  "macos-nspanel",
+  "windows-layered",
+]);
+
+const VALID_UNAVAILABLE_REASONS = new Set<PetUnavailableReason>([
+  "wayland_without_xwayland",
+  "x11_no_compositor",
+  "unsupported_platform",
+  "window_init_failed",
+  "native_unavailable",
+]);
+
+function normalizeEdge(raw: string): PetEdge {
+  if (raw === "left" || raw === "right") return raw;
+  return "free";
+}
+
+function normalizePosition(raw: NativePetPosition): PetSavedPosition {
+  return {
+    monitorKey: raw.monitorKey || "",
+    edge: normalizeEdge(raw.edge),
+    relX: Number.isFinite(raw.relX) ? Math.min(1, Math.max(0, raw.relX)) : 1,
+    relY: Number.isFinite(raw.relY) ? Math.min(1, Math.max(0, raw.relY)) : 0.8,
+    absX: Number.isFinite(raw.absX) ? raw.absX : 0,
+    absY: Number.isFinite(raw.absY) ? raw.absY : 0,
+  };
+}
+
+function normalizeCapability(raw: NativePetCapability): PetCapability {
+  if (raw.supported && raw.backend && VALID_BACKENDS.has(raw.backend as PetBackend)) {
+    return { supported: true, backend: raw.backend as PetBackend };
+  }
+  const reason: PetUnavailableReason =
+    raw.reason && VALID_UNAVAILABLE_REASONS.has(raw.reason as PetUnavailableReason)
+      ? (raw.reason as PetUnavailableReason)
+      : "window_init_failed";
+  return {
+    supported: false,
+    reason,
+    ...(raw.detail ? { detail: raw.detail } : {}),
+  };
+}
+
+function normalizeNativeEvent(raw: NativePetEvent): PetNativeWindowEvent | null {
+  if (raw.kind === "window_lost") {
+    return { type: "window_lost", ...(raw.reason ? { reason: raw.reason } : {}) };
+  }
+  if (raw.kind === "position_changed" && raw.position) {
+    return { type: "position_changed", position: normalizePosition(raw.position) };
+  }
+  if (raw.kind === "pet_double_clicked") {
+    return { type: "pet_double_clicked" };
+  }
+  if (
+    raw.kind === "context_action" &&
+    (raw.action === "show_main" || raw.action === "open_settings" || raw.action === "quit")
+  ) {
+    return { type: "context_action", action: raw.action };
+  }
+  return null;
+}
+
+function moodForNotification(event: PetNotificationEvent): PetMood {
+  switch (event.kind) {
+    case "approval":
+      return "approval";
+    case "work_failed":
+      return "error";
+    case "work_done":
+      return "celebrate";
+    case "ask":
+    case "message":
+      return "idle";
+  }
+}
+
+/** Adapts the Rust `deepbot/native::DesktopPet` module to the safe TSX `DesktopPetTransport`. */
+export function createNativeDesktopPetTransport(native: NativeDesktopPetModule): DesktopPetTransport {
+  let lastRenderState: PetRenderState = { mood: "idle", dnd: false };
+
+  return {
+    probe: async () => normalizeCapability(await native.probe()),
+    notify: async (event) => {
+      const mood = moodForNotification(event);
+      const color = event.botColor || lastRenderState.targetBotColor;
+      const nextState: PetRenderState = {
+        dnd: lastRenderState.dnd,
+        mood: mood === "idle" ? lastRenderState.mood : mood,
+        ...(color ? { targetBotColor: color } : {}),
+      };
+      const result = await native.update({
+        mood: nextState.mood,
+        dnd: nextState.dnd,
+        targetBotColor: nextState.targetBotColor ?? null,
+      });
+      return {
+        delivered: result.ok,
+        ...(result.reason ? { reason: result.reason } : {}),
+      };
+    },
+    show: async (state, position) => {
+      lastRenderState = state;
+      const res = await native.show(
+        {
+          mood: state.mood,
+          dnd: state.dnd,
+          targetBotColor: state.targetBotColor ?? null,
+        },
+        position
+          ? {
+              monitorKey: position.monitorKey,
+              edge: position.edge,
+              relX: position.relX,
+              relY: position.relY,
+              absX: position.absX,
+              absY: position.absY,
+            }
+          : null,
+      );
+      return {
+        ok: res.ok,
+        ...(res.reason ? { reason: res.reason } : {}),
+        ...(res.detail ? { detail: res.detail } : {}),
+      };
+    },
+    hide: async () => {
+      const res = await native.hide();
+      return {
+        ok: res.ok,
+        ...(res.reason ? { reason: res.reason } : {}),
+        ...(res.detail ? { detail: res.detail } : {}),
+      };
+    },
+    update: async (state) => {
+      lastRenderState = state;
+      const res = await native.update({
+        mood: state.mood,
+        dnd: state.dnd,
+        targetBotColor: state.targetBotColor ?? null,
+      });
+      return {
+        ok: res.ok,
+        ...(res.reason ? { reason: res.reason } : {}),
+        ...(res.detail ? { detail: res.detail } : {}),
+      };
+    },
+    resetPosition: async () => normalizePosition(await native.resetPosition()),
+    setHideOnClose: async (enabled) => {
+      await native.setHideOnClose(enabled);
+    },
+    focusMainWindow: async () => {
+      await native.focusMainWindow();
+    },
+    quitApp: async () => {
+      await native.quitApp();
+    },
+    nextEvent: async () => {
+      while (true) {
+        const raw = await native.nextEvent();
+        if (!raw) return null;
+        const normalized = normalizeNativeEvent(raw);
+        if (normalized) return normalized;
+      }
+    },
+  };
 }
 
 export const noopDesktopPetTransport: DesktopPetTransport = {
@@ -58,6 +279,10 @@ export const noopDesktopPetTransport: DesktopPetTransport = {
 
 let transport: DesktopPetTransport = noopDesktopPetTransport;
 let eventLoopGeneration = 0;
+
+export function getDesktopPetTransport(): DesktopPetTransport {
+  return transport;
+}
 
 export function setDesktopPetTransport(next: DesktopPetTransport) {
   transport = next;
@@ -96,6 +321,66 @@ export async function sendDesktopPetNotification(
   }
 }
 
+export async function showDesktopPetWindow(
+  state: PetRenderState,
+  position: PetSavedPosition | null,
+): Promise<PetWindowOpResult> {
+  if (!transport.show) return { ok: false, reason: "native_unavailable" };
+  try {
+    return await transport.show(state, position);
+  } catch (error) {
+    return { ok: false, reason: "window_init_failed", detail: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export async function hideDesktopPetWindow(): Promise<PetWindowOpResult> {
+  if (!transport.hide) return { ok: true };
+  try {
+    return await transport.hide();
+  } catch (error) {
+    return { ok: false, reason: "window_init_failed", detail: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export async function updateDesktopPetWindow(state: PetRenderState): Promise<PetWindowOpResult> {
+  if (!transport.update) return { ok: true };
+  try {
+    return await transport.update(state);
+  } catch (error) {
+    return { ok: false, reason: "window_init_failed", detail: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export async function resetDesktopPetPosition(): Promise<PetSavedPosition | null> {
+  if (!transport.resetPosition) return null;
+  try {
+    return await transport.resetPosition();
+  } catch {
+    return null;
+  }
+}
+
+export async function setMainWindowHideOnClose(enabled: boolean): Promise<void> {
+  if (!transport.setHideOnClose) return;
+  try {
+    await transport.setHideOnClose(enabled);
+  } catch {}
+}
+
+export async function focusDesktopMainWindow(): Promise<void> {
+  if (!transport.focusMainWindow) return;
+  try {
+    await transport.focusMainWindow();
+  } catch {}
+}
+
+export async function quitDesktopApp(): Promise<void> {
+  if (!transport.quitApp) return;
+  try {
+    await transport.quitApp();
+  } catch {}
+}
+
 export function startDesktopPetEventLoop(
   onEvent: (event: PetNativeWindowEvent) => void,
 ): () => void {
@@ -126,50 +411,56 @@ export interface DesktopPetStubOptions {
   capability?: PetCapability;
   mode?: "ok" | "fail" | "throw";
   failReason?: string;
+  resetPositionResult?: PetSavedPosition;
 }
 
 export interface DesktopPetStubHandle {
   transport: DesktopPetTransport;
   events: PetNotificationEvent[];
+  showCalls: { state: PetRenderState; position: PetSavedPosition | null }[];
+  hideCalls: number;
+  updateCalls: PetRenderState[];
+  hideOnCloseValues: boolean[];
+  focusCalls: number;
+  quitCalls: number;
+  resetCalls: number;
   setMode(mode: "ok" | "fail" | "throw", failReason?: string): void;
   setCapability(capability: PetCapability): void;
   emitEvent(event: PetNativeWindowEvent | null): void;
 }
 
-/** Deterministic in-memory pet transport stub for routing and fallback tests. */
+/** Deterministic in-memory pet transport stub for routing, window lifecycle, and fallback tests. */
 export function createDesktopPetStubTransport(
   options: DesktopPetStubOptions = {},
 ): DesktopPetStubHandle {
   let capability: PetCapability = options.capability ?? { supported: true, backend: "linux-xwayland" };
   let mode: "ok" | "fail" | "throw" = options.mode ?? "ok";
   let failReason = options.failReason ?? "window_closed";
+  const defaultResetPos: PetSavedPosition = options.resetPositionResult ?? {
+    monitorKey: "eDP-1",
+    edge: "right",
+    relX: 1,
+    relY: 0.8,
+    absX: 1232,
+    absY: 640,
+  };
   const events: PetNotificationEvent[] = [];
+  const showCalls: { state: PetRenderState; position: PetSavedPosition | null }[] = [];
+  const updateCalls: PetRenderState[] = [];
+  const hideOnCloseValues: boolean[] = [];
   const queue: (PetNativeWindowEvent | null)[] = [];
   let wake: ((event: PetNativeWindowEvent | null) => void) | null = null;
 
-  const transportStub: DesktopPetTransport = {
-    probe: async () => capability,
-    notify: async (event) => {
-      if (mode === "throw") {
-        throw new Error(failReason);
-      }
-      if (mode === "fail") {
-        return { delivered: false, reason: failReason };
-      }
-      events.push(event);
-      return { delivered: true };
-    },
-    nextEvent: () => {
-      if (queue.length > 0) return Promise.resolve(queue.shift()!);
-      return new Promise((resolve) => {
-        wake = resolve;
-      });
-    },
-  };
-
-  return {
-    transport: transportStub,
+  const handle: DesktopPetStubHandle = {
+    transport: null as unknown as DesktopPetTransport,
     events,
+    showCalls,
+    hideCalls: 0,
+    updateCalls,
+    hideOnCloseValues,
+    focusCalls: 0,
+    quitCalls: 0,
+    resetCalls: 0,
     setMode(nextMode, nextReason) {
       mode = nextMode;
       if (nextReason !== undefined) failReason = nextReason;
@@ -187,4 +478,51 @@ export function createDesktopPetStubTransport(
       }
     },
   };
+
+  handle.transport = {
+    probe: async () => capability,
+    notify: async (event) => {
+      if (mode === "throw") throw new Error(failReason);
+      if (mode === "fail") return { delivered: false, reason: failReason };
+      events.push(event);
+      return { delivered: true };
+    },
+    show: async (state, position) => {
+      showCalls.push({ state, position });
+      if (mode === "throw") throw new Error(failReason);
+      if (mode === "fail") return { ok: false, reason: failReason };
+      return { ok: true };
+    },
+    hide: async () => {
+      handle.hideCalls += 1;
+      return { ok: true };
+    },
+    update: async (state) => {
+      updateCalls.push(state);
+      if (mode === "throw") throw new Error(failReason);
+      if (mode === "fail") return { ok: false, reason: failReason };
+      return { ok: true };
+    },
+    resetPosition: async () => {
+      handle.resetCalls += 1;
+      return defaultResetPos;
+    },
+    setHideOnClose: async (enabled) => {
+      hideOnCloseValues.push(enabled);
+    },
+    focusMainWindow: async () => {
+      handle.focusCalls += 1;
+    },
+    quitApp: async () => {
+      handle.quitCalls += 1;
+    },
+    nextEvent: () => {
+      if (queue.length > 0) return Promise.resolve(queue.shift()!);
+      return new Promise((resolve) => {
+        wake = resolve;
+      });
+    },
+  };
+
+  return handle;
 }

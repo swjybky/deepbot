@@ -672,13 +672,7 @@ mod linux_impl {
     }
 
     fn focus_gtk_window() {
-        let windows: Vec<gtk4::Window> = gtk4::Window::list_toplevels()
-            .into_iter()
-            .filter_map(|widget| widget.downcast::<gtk4::Window>().ok())
-            .collect();
-        if let Some(window) = windows.iter().find(|w| w.is_visible()).or_else(|| windows.first()) {
-            window.present();
-        }
+        let _ = crate::pet::focus_main_gtk_window();
     }
 }
 

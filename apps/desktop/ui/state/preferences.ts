@@ -2,7 +2,8 @@ import { signal } from "nsh";
 import { command, runtime } from "./runtime";
 import { readLocalJson, writeLocalJson } from "./local-json";
 import type { ExecutorSettings, Permissions } from "../../../../packages/agent/src/protocol";
-import { arrayOf, boolean, hasKey, shape, string } from "../../../../packages/agent/src/wire-values";
+import { arrayOf, boolean, hasKey, nullable, number, oneOf, shape, string } from "../../../../packages/agent/src/wire-values";
+import type { PetSavedPosition } from "../services/desktop-pet";
 
 /** Local display preferences persist in NSH Storage; execution permissions come from the sidecar. */
 export interface Preferences {
@@ -15,6 +16,10 @@ export interface Preferences {
   /** 已开启消息免打扰的 Bot ID 列表 */
   mutedNotificationBotIds: string[];
   hiddenPeerDevices: string[];
+  /** 启用桌面宠物悬浮窗口（默认关闭，保持原有通知与关窗行为不变） */
+  desktopPetEnabled: boolean;
+  /** 桌面宠物最近一次停靠/拖动落位（跨重启与多屏恢复） */
+  desktopPetPosition: PetSavedPosition | null;
 }
 
 export type PermissionId = keyof Permissions;
@@ -38,13 +43,25 @@ const defaults: Preferences = {
   desktopNotificationsOnlyWhenInactive: false,
   mutedNotificationBotIds: [],
   hiddenPeerDevices: [],
+  desktopPetEnabled: false,
+  desktopPetPosition: null,
 };
+const savedPetPosition = shape({
+  monitorKey: string,
+  edge: oneOf("left", "right", "free"),
+  relX: number,
+  relY: number,
+  absX: number,
+  absY: number,
+});
 const savedPreferences = shape({}, {
   autoOpenInfo: boolean,
   desktopNotifications: boolean,
   desktopNotificationsOnlyWhenInactive: boolean,
   mutedNotificationBotIds: arrayOf(string),
   hiddenPeerDevices: arrayOf(string),
+  desktopPetEnabled: boolean,
+  desktopPetPosition: nullable(savedPetPosition),
 });
 export const preferences = signal<Preferences>(defaults);
 void readLocalJson("preferences", savedPreferences).then(saved => {

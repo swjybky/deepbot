@@ -9,6 +9,7 @@ import {
   type DesktopNotificationResult,
 } from "../services/desktop-notifications";
 import {
+  focusDesktopMainWindow,
   sendDesktopPetNotification,
   type PetDeliveryResult,
   type PetNotificationEvent,
@@ -1033,6 +1034,7 @@ function dispatchTransition(transition: RuntimeTransition) {
 }
 
 export function handleNotificationActivation(activation: { botId?: string | null; workId?: string | null }) {
+  void focusDesktopMainWindow();
   if (desktopAvailable) {
     try { Window.orderFront(); } catch {}
   }

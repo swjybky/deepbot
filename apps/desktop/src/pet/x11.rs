@@ -1,0 +1,415 @@
+//! Thin dynamic FFI to `libgtk-4.so.1` (GDK X11 backend symbols) and `libX11.so.6`.
+//! Loading `libX11.so.6` via `dlopen` keeps DeepBot runnable on pure-Wayland systems that do
+//! not install X11 client libraries, degrading cleanly to `wayland_without_xwayland`.
+
+use std::ffi::{CString, c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
+use std::ptr;
+use std::sync::OnceLock;
+
+use gtk4::{gdk, glib, glib::prelude::ObjectExt, glib::translate::{FromGlib, ToGlibPtr}};
+
+use super::geometry::Rect;
+
+const RTLD_LAZY: c_int = 0x1;
+const RTLD_LOCAL: c_int = 0x0;
+const RTLD_DEFAULT: *mut c_void = ptr::null_mut();
+
+const XA_ATOM: c_ulong = 4;
+const XA_CARDINAL: c_ulong = 6;
+const PROP_MODE_REPLACE: c_int = 0;
+const CLIENT_MESSAGE: c_int = 33;
+const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
+const SUBSTRUCTURE_REDIRECT_MASK: c_long = 1 << 20;
+const NET_WM_STATE_ADD: c_long = 1;
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+#[repr(C)]
+struct XClientMessageEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut c_void,
+    window: c_ulong,
+    message_type: c_ulong,
+    format: c_int,
+    data: [c_long; 5],
+}
+
+#[repr(C)]
+union XEvent {
+    client: std::mem::ManuallyDrop<XClientMessageEvent>,
+    pad: [c_long; 24],
+}
+
+struct GdkX11Symbols {
+    display_get_type: unsafe extern "C" fn() -> glib::ffi::GType,
+    display_get_xdisplay: unsafe extern "C" fn(*mut gdk::ffi::GdkDisplay) -> *mut c_void,
+    surface_get_xid: unsafe extern "C" fn(*mut gdk::ffi::GdkSurface) -> c_ulong,
+}
+
+struct X11Symbols {
+    _lib: *mut c_void,
+    intern_atom: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong,
+    default_screen: unsafe extern "C" fn(*mut c_void) -> c_int,
+    default_root_window: unsafe extern "C" fn(*mut c_void) -> c_ulong,
+    get_selection_owner: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_ulong,
+    change_property: unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        c_ulong,
+        c_ulong,
+        c_int,
+        c_int,
+        *const c_uchar,
+        c_int,
+    ) -> c_int,
+    send_event: unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_long, *mut XEvent) -> c_int,
+    move_window: unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int) -> c_int,
+    translate_coordinates: unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        c_ulong,
+        c_int,
+        c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_ulong,
+    ) -> c_int,
+    query_pointer: unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        *mut c_ulong,
+        *mut c_ulong,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_uint,
+    ) -> c_int,
+    get_window_property: unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        c_ulong,
+        c_long,
+        c_long,
+        c_int,
+        c_ulong,
+        *mut c_ulong,
+        *mut c_int,
+        *mut c_ulong,
+        *mut c_ulong,
+        *mut *mut c_uchar,
+    ) -> c_int,
+    free: unsafe extern "C" fn(*mut c_void) -> c_int,
+    flush: unsafe extern "C" fn(*mut c_void) -> c_int,
+}
+
+// SAFETY: loaded dynamic library symbols are immutable process-wide function pointers.
+unsafe impl Send for GdkX11Symbols {}
+unsafe impl Sync for GdkX11Symbols {}
+unsafe impl Send for X11Symbols {}
+unsafe impl Sync for X11Symbols {}
+
+static GDK_X11: OnceLock<Option<GdkX11Symbols>> = OnceLock::new();
+static X11: OnceLock<Option<X11Symbols>> = OnceLock::new();
+
+unsafe fn load_sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+    let ptr = unsafe { dlsym(handle, name.as_ptr().cast()) };
+    if ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { std::mem::transmute_copy(&ptr) })
+}
+
+fn gdk_x11() -> Option<&'static GdkX11Symbols> {
+    GDK_X11
+        .get_or_init(|| unsafe {
+            Some(GdkX11Symbols {
+                display_get_type: load_sym(RTLD_DEFAULT, b"gdk_x11_display_get_type\0")?,
+                display_get_xdisplay: load_sym(RTLD_DEFAULT, b"gdk_x11_display_get_xdisplay\0")?,
+                surface_get_xid: load_sym(RTLD_DEFAULT, b"gdk_x11_surface_get_xid\0")?,
+            })
+        })
+        .as_ref()
+}
+
+fn x11() -> Option<&'static X11Symbols> {
+    X11.get_or_init(|| unsafe {
+        let lib = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
+        let lib = if lib.is_null() {
+            dlopen(c"libX11.so".as_ptr(), RTLD_LAZY | RTLD_LOCAL)
+        } else {
+            lib
+        };
+        if lib.is_null() {
+            return None;
+        }
+        Some(X11Symbols {
+            _lib: lib,
+            intern_atom: load_sym(lib, b"XInternAtom\0")?,
+            default_screen: load_sym(lib, b"XDefaultScreen\0")?,
+            default_root_window: load_sym(lib, b"XDefaultRootWindow\0")?,
+            get_selection_owner: load_sym(lib, b"XGetSelectionOwner\0")?,
+            change_property: load_sym(lib, b"XChangeProperty\0")?,
+            send_event: load_sym(lib, b"XSendEvent\0")?,
+            move_window: load_sym(lib, b"XMoveWindow\0")?,
+            translate_coordinates: load_sym(lib, b"XTranslateCoordinates\0")?,
+            query_pointer: load_sym(lib, b"XQueryPointer\0")?,
+            get_window_property: load_sym(lib, b"XGetWindowProperty\0")?,
+            free: load_sym(lib, b"XFree\0")?,
+            flush: load_sym(lib, b"XFlush\0")?,
+        })
+    })
+    .as_ref()
+}
+
+pub fn is_x11_display(display: &gdk::Display) -> bool {
+    let Some(syms) = gdk_x11() else {
+        return false;
+    };
+    let x11_gtype = unsafe { (syms.display_get_type)() };
+    display.type_().is_a(unsafe { glib::Type::from_glib(x11_gtype) })
+}
+
+pub fn open_x11_display(display_name: &str) -> Option<gdk::Display> {
+    let _ = gdk_x11()?;
+    let _ = x11()?;
+    let display = gdk::Display::open(Some(display_name))?;
+    if is_x11_display(&display) {
+        Some(display)
+    } else {
+        None
+    }
+}
+
+fn raw_xdisplay(display: &gdk::Display) -> Option<*mut c_void> {
+    if !is_x11_display(display) {
+        return None;
+    }
+    let syms = gdk_x11()?;
+    let ptr = unsafe { (syms.display_get_xdisplay)(display.to_glib_none().0) };
+    if ptr.is_null() { None } else { Some(ptr) }
+}
+
+fn intern_atom(xlib: &X11Symbols, xdisp: *mut c_void, name: &str) -> Option<c_ulong> {
+    let cname = CString::new(name).ok()?;
+    let atom = unsafe { (xlib.intern_atom)(xdisp, cname.as_ptr(), 0) };
+    if atom == 0 { None } else { Some(atom) }
+}
+
+/// Checks `_NET_WM_CM_S<screen>` selection owner on pure X11 sessions to confirm an active
+/// compositor for RGBA transparency.
+pub fn has_x11_compositor(display: &gdk::Display) -> bool {
+    let (Some(xlib), Some(xdisp)) = (x11(), raw_xdisplay(display)) else {
+        return false;
+    };
+    let screen = unsafe { (xlib.default_screen)(xdisp) };
+    let atom_name = format!("_NET_WM_CM_S{screen}");
+    let Some(atom) = intern_atom(xlib, xdisp, &atom_name) else {
+        return false;
+    };
+    unsafe { (xlib.get_selection_owner)(xdisp, atom) != 0 }
+}
+
+pub fn surface_xid(display: &gdk::Display, surface: &gdk::Surface) -> Option<u64> {
+    if !is_x11_display(display) {
+        return None;
+    }
+    let syms = gdk_x11()?;
+    let xid = unsafe { (syms.surface_get_xid)(surface.to_glib_none().0) };
+    if xid == 0 { None } else { Some(xid as u64) }
+}
+
+fn send_wm_state_add(xlib: &X11Symbols, xdisp: *mut c_void, root: c_ulong, xid: c_ulong, a1: c_ulong, a2: c_ulong) {
+    let Some(wm_state) = intern_atom(xlib, xdisp, "_NET_WM_STATE") else {
+        return;
+    };
+    let mut ev = XEvent {
+        client: std::mem::ManuallyDrop::new(XClientMessageEvent {
+            type_: CLIENT_MESSAGE,
+            serial: 0,
+            send_event: 1,
+            display: xdisp,
+            window: xid,
+            message_type: wm_state,
+            format: 32,
+            data: [NET_WM_STATE_ADD, a1 as c_long, a2 as c_long, 1, 0],
+        }),
+    };
+    unsafe {
+        (xlib.send_event)(
+            xdisp,
+            root,
+            0,
+            SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+            &mut ev,
+        );
+    }
+}
+
+/// Configures EWMH utility type, always-on-top, sticky across workspaces, and taskbar/pager skipping.
+pub fn configure_pet_window(display: &gdk::Display, surface: &gdk::Surface) -> Result<u64, String> {
+    let xlib = x11().ok_or_else(|| "libX11 unavailable".to_owned())?;
+    let xdisp = raw_xdisplay(display).ok_or_else(|| "not an X11 display".to_owned())?;
+    let xid = surface_xid(display, surface).ok_or_else(|| "pet surface has no XID".to_owned())?;
+    let xid_ul = xid as c_ulong;
+    let root = unsafe { (xlib.default_root_window)(xdisp) };
+
+    if let (Some(wm_type), Some(utility)) = (
+        intern_atom(xlib, xdisp, "_NET_WM_WINDOW_TYPE"),
+        intern_atom(xlib, xdisp, "_NET_WM_WINDOW_TYPE_UTILITY"),
+    ) {
+        unsafe {
+            (xlib.change_property)(
+                xdisp,
+                xid_ul,
+                wm_type,
+                XA_ATOM,
+                32,
+                PROP_MODE_REPLACE,
+                (&utility as *const c_ulong).cast(),
+                1,
+            );
+        }
+    }
+
+    let above = intern_atom(xlib, xdisp, "_NET_WM_STATE_ABOVE").unwrap_or(0);
+    let sticky = intern_atom(xlib, xdisp, "_NET_WM_STATE_STICKY").unwrap_or(0);
+    let skip_taskbar = intern_atom(xlib, xdisp, "_NET_WM_STATE_SKIP_TASKBAR").unwrap_or(0);
+    let skip_pager = intern_atom(xlib, xdisp, "_NET_WM_STATE_SKIP_PAGER").unwrap_or(0);
+
+    // Set initial property (before/at map) and also send ClientMessages (for already-mapped windows).
+    if let Some(wm_state) = intern_atom(xlib, xdisp, "_NET_WM_STATE") {
+        let states: Vec<c_ulong> = [above, sticky, skip_taskbar, skip_pager]
+            .into_iter()
+            .filter(|&a| a != 0)
+            .collect();
+        if !states.is_empty() {
+            unsafe {
+                (xlib.change_property)(
+                    xdisp,
+                    xid_ul,
+                    wm_state,
+                    XA_ATOM,
+                    32,
+                    PROP_MODE_REPLACE,
+                    states.as_ptr().cast(),
+                    states.len() as c_int,
+                );
+            }
+        }
+    }
+
+    if above != 0 || sticky != 0 {
+        send_wm_state_add(xlib, xdisp, root, xid_ul, above, sticky);
+    }
+    if skip_taskbar != 0 || skip_pager != 0 {
+        send_wm_state_add(xlib, xdisp, root, xid_ul, skip_taskbar, skip_pager);
+    }
+    unsafe {
+        (xlib.flush)(xdisp);
+    }
+    Ok(xid)
+}
+
+pub fn move_window(display: &gdk::Display, xid: u64, x_px: i32, y_px: i32) {
+    let (Some(xlib), Some(xdisp)) = (x11(), raw_xdisplay(display)) else {
+        return;
+    };
+    unsafe {
+        (xlib.move_window)(xdisp, xid as c_ulong, x_px, y_px);
+        (xlib.flush)(xdisp);
+    }
+}
+
+pub fn query_window_origin(display: &gdk::Display, xid: u64) -> Option<(i32, i32)> {
+    let xlib = x11()?;
+    let xdisp = raw_xdisplay(display)?;
+    let root = unsafe { (xlib.default_root_window)(xdisp) };
+    let mut rx: c_int = 0;
+    let mut ry: c_int = 0;
+    let mut child: c_ulong = 0;
+    let ok = unsafe {
+        (xlib.translate_coordinates)(xdisp, xid as c_ulong, root, 0, 0, &mut rx, &mut ry, &mut child)
+    };
+    if ok != 0 { Some((rx, ry)) } else { None }
+}
+
+pub fn query_pointer_root(display: &gdk::Display, xid: u64) -> Option<(i32, i32)> {
+    let xlib = x11()?;
+    let xdisp = raw_xdisplay(display)?;
+    let mut root_ret: c_ulong = 0;
+    let mut child_ret: c_ulong = 0;
+    let mut root_x: c_int = 0;
+    let mut root_y: c_int = 0;
+    let mut win_x: c_int = 0;
+    let mut win_y: c_int = 0;
+    let mut mask: c_uint = 0;
+    let ok = unsafe {
+        (xlib.query_pointer)(
+            xdisp,
+            xid as c_ulong,
+            &mut root_ret,
+            &mut child_ret,
+            &mut root_x,
+            &mut root_y,
+            &mut win_x,
+            &mut win_y,
+            &mut mask,
+        )
+    };
+    if ok != 0 { Some((root_x, root_y)) } else { None }
+}
+
+pub fn query_net_workarea(display: &gdk::Display) -> Option<Rect> {
+    let xlib = x11()?;
+    let xdisp = raw_xdisplay(display)?;
+    let root = unsafe { (xlib.default_root_window)(xdisp) };
+    let atom = intern_atom(xlib, xdisp, "_NET_WORKAREA")?;
+
+    let mut actual_type: c_ulong = 0;
+    let mut actual_format: c_int = 0;
+    let mut nitems: c_ulong = 0;
+    let mut bytes_after: c_ulong = 0;
+    let mut prop: *mut c_uchar = ptr::null_mut();
+
+    let status = unsafe {
+        (xlib.get_window_property)(
+            xdisp,
+            root,
+            atom,
+            0,
+            4,
+            0,
+            XA_CARDINAL,
+            &mut actual_type,
+            &mut actual_format,
+            &mut nitems,
+            &mut bytes_after,
+            &mut prop,
+        )
+    };
+    if status != 0 || prop.is_null() {
+        return None;
+    }
+    let result = if actual_format == 32 && nitems >= 4 {
+        let vals = unsafe { std::slice::from_raw_parts(prop.cast::<c_long>(), 4) };
+        let w = vals[2] as i32;
+        let h = vals[3] as i32;
+        if w > 0 && h > 0 {
+            Some(Rect::new(vals[0] as i32, vals[1] as i32, w, h))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe {
+        (xlib.free)(prop.cast());
+    }
+    result
+}

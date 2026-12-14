@@ -1,0 +1,922 @@
+//! Linux floating desktop pet implementation:
+//! - Same-process dual-Display on Wayland + Xwayland (main window stays native Wayland;
+//!   pet window runs on `GdkX11Display` for always-on-top, positioning, snapping, and XShape).
+//! - Direct reuse of default `GdkX11Display` on pure X11 sessions (after `_NET_WM_CM_S<n>` check).
+//! - Clean degradation to `wayland_without_xwayland` / `x11_no_compositor` when unsupported.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use gtk4::{cairo, gdk, gio, glib, prelude::*};
+
+use super::draw::{PetAnimState, PetMood, draw_pet};
+use super::geometry::{
+    MonitorInfo, PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS, PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH,
+    Rect, circular_input_rects, compute_work_area, default_position, is_drag_exceeded,
+    resolve_saved_position, snap_and_clamp,
+};
+use super::{PetCapability, PetNativeEvent, PetOpResult, PetPlatformBackend, PetPosition, PetRenderState, push_event};
+use super::x11;
+
+const PET_WINDOW_CLASS: &str = "deepbot-pet-window";
+const MAIN_WINDOW_CLASS: &str = "nsh-main-window";
+const HIDE_ON_CLOSE_CLASS: &str = "nsh-hide-on-close";
+const SNAP_DURATION_MS: f64 = 180.0;
+const BLINK_INTERVAL_MS: u64 = 5300;
+
+const PET_CSS: &str = r#"
+window.deepbot-pet-window,
+window.deepbot-pet-window > * {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border: none;
+}
+"#;
+
+pub(crate) fn find_main_gtk_window() -> Option<gtk4::Window> {
+    let windows: Vec<gtk4::Window> = gtk4::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk4::Window>().ok())
+        .filter(|w| !w.has_css_class(PET_WINDOW_CLASS))
+        .collect();
+    windows
+        .iter()
+        .find(|w| w.has_css_class(MAIN_WINDOW_CLASS))
+        .or_else(|| windows.iter().find(|w| w.is_visible()))
+        .or_else(|| windows.first())
+        .cloned()
+}
+
+pub(crate) fn focus_main_gtk_window() -> bool {
+    let Some(window) = find_main_gtk_window() else {
+        return false;
+    };
+    if !window.is_visible() {
+        window.set_visible(true);
+    }
+    window.present();
+    true
+}
+
+fn apply_input_region(surface: &gdk::Surface) {
+    let rects = circular_input_rects(PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS, 2);
+    let region = cairo::Region::create();
+    for rect in rects {
+        let _ = region.union_rectangle(&cairo::RectangleInt::new(
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+        ));
+    }
+    surface.set_input_region(Some(&region));
+}
+
+fn collect_monitors(display: &gdk::Display) -> Vec<MonitorInfo> {
+    let list = display.monitors();
+    let count = list.n_items();
+    let mut primary_scale = 1;
+    let mut raw_monitors = Vec::with_capacity(count as usize);
+
+    for i in 0..count {
+        let Some(obj) = list.item(i) else {
+            continue;
+        };
+        let Ok(monitor) = obj.downcast::<gdk::Monitor>() else {
+            continue;
+        };
+        let g = monitor.geometry();
+        let scale = monitor.scale_factor().max(1);
+        if i == 0 {
+            primary_scale = scale;
+        }
+        let key = monitor
+            .connector()
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| monitor.model().map(|s| s.to_string()).filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| format!("monitor-{i}"));
+        raw_monitors.push((key, Rect::new(g.x(), g.y(), g.width(), g.height()), scale));
+    }
+
+    let net_workarea = x11::query_net_workarea(display).map(|wa| {
+        if primary_scale > 1 {
+            Rect::new(
+                wa.x / primary_scale,
+                wa.y / primary_scale,
+                wa.width / primary_scale,
+                wa.height / primary_scale,
+            )
+        } else {
+            wa
+        }
+    });
+
+    raw_monitors
+        .into_iter()
+        .map(|(key, geometry, scale_factor)| MonitorInfo {
+            key,
+            work_area: compute_work_area(geometry, net_workarea),
+            geometry,
+            scale_factor,
+        })
+        .collect()
+}
+
+fn scale_for_logical_point(monitors: &[MonitorInfo], lx: f64, ly: f64) -> i32 {
+    monitors
+        .iter()
+        .find(|m| m.geometry.contains_point(lx, ly))
+        .or_else(|| monitors.first())
+        .map(|m| m.scale_factor.max(1))
+        .unwrap_or(1)
+}
+
+#[derive(Default)]
+struct DragState {
+    active: bool,
+    just_dragged: bool,
+    start_win_px: (i32, i32),
+    start_ptr_px: (i32, i32),
+    scale: i32,
+}
+
+struct PetWindowRuntime {
+    display: gdk::Display,
+    window: gtk4::Window,
+    drawing_area: gtk4::DrawingArea,
+    popover: gtk4::PopoverMenu,
+    xid: RefCell<Option<u64>>,
+    logical_origin: RefCell<(i32, i32)>,
+    saved_position: RefCell<PetPosition>,
+    anim: RefCell<PetAnimState>,
+    drag: RefCell<DragState>,
+    frame_timer: RefCell<Option<(u32, glib::SourceId)>>,
+    blink_timer: RefCell<Option<glib::SourceId>>,
+    snap_timer: RefCell<Option<glib::SourceId>>,
+    last_frame_at: RefCell<Option<Instant>>,
+    monitors_signal: RefCell<Option<(gio::ListModel, glib::SignalHandlerId)>>,
+}
+
+impl PetWindowRuntime {
+    fn cancel_timers(&self) {
+        if let Some((_, id)) = self.frame_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = self.blink_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = self.snap_timer.borrow_mut().take() {
+            id.remove();
+        }
+        *self.last_frame_at.borrow_mut() = None;
+    }
+
+    fn cancel_snap_timer(&self) {
+        if let Some(id) = self.snap_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn move_to_logical(&self, lx: i32, ly: i32) {
+        *self.logical_origin.borrow_mut() = (lx, ly);
+        if let Some(xid) = *self.xid.borrow() {
+            let monitors = collect_monitors(&self.display);
+            let scale = scale_for_logical_point(&monitors, lx as f64 + PET_ANCHOR_X, ly as f64 + PET_ANCHOR_Y);
+            x11::move_window(&self.display, xid, lx * scale, ly * scale);
+        }
+    }
+
+    fn sync_timers(self: &Rc<Self>) {
+        let anim = self.anim.borrow();
+        let needs_frame = anim.needs_frame_timer();
+        let interval = anim.mood.continuous_interval_ms().unwrap_or(33);
+        let should_schedule_blink = !needs_frame && anim.mood == PetMood::Idle && !anim.dnd;
+        drop(anim);
+
+        if needs_frame {
+            if let Some(id) = self.blink_timer.borrow_mut().take() {
+                id.remove();
+            }
+            let restart = match *self.frame_timer.borrow() {
+                Some((cur, _)) => cur != interval,
+                None => true,
+            };
+            if restart {
+                if let Some((_, old)) = self.frame_timer.borrow_mut().take() {
+                    old.remove();
+                }
+                *self.last_frame_at.borrow_mut() = Some(Instant::now());
+                let weak = Rc::downgrade(self);
+                let id = glib::timeout_add_local(
+                    std::time::Duration::from_millis(interval as u64),
+                    move || {
+                        let Some(rt) = weak.upgrade() else {
+                            return glib::ControlFlow::Break;
+                        };
+                        let now = Instant::now();
+                        let dt_ms = rt
+                            .last_frame_at
+                            .borrow_mut()
+                            .replace(now)
+                            .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1000.0)
+                            .unwrap_or(interval as f64);
+                        let keep_going = rt.anim.borrow_mut().advance(dt_ms);
+                        rt.drawing_area.queue_draw();
+                        if !keep_going {
+                            *rt.frame_timer.borrow_mut() = None;
+                            *rt.last_frame_at.borrow_mut() = None;
+                            rt.sync_timers();
+                            return glib::ControlFlow::Break;
+                        }
+                        glib::ControlFlow::Continue
+                    },
+                );
+                *self.frame_timer.borrow_mut() = Some((interval, id));
+            }
+        } else {
+            if let Some((_, old)) = self.frame_timer.borrow_mut().take() {
+                old.remove();
+            }
+            *self.last_frame_at.borrow_mut() = None;
+            if should_schedule_blink && self.blink_timer.borrow().is_none() {
+                let weak = Rc::downgrade(self);
+                let id = glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(BLINK_INTERVAL_MS),
+                    move || {
+                        let Some(rt) = weak.upgrade() else {
+                            return;
+                        };
+                        *rt.blink_timer.borrow_mut() = None;
+                        rt.anim.borrow_mut().start_blink();
+                        rt.drawing_area.queue_draw();
+                        rt.sync_timers();
+                    },
+                );
+                *self.blink_timer.borrow_mut() = Some(id);
+            } else if !should_schedule_blink
+                && let Some(id) = self.blink_timer.borrow_mut().take()
+            {
+                id.remove();
+            }
+        }
+    }
+
+    fn animate_to_logical(self: &Rc<Self>, from: (i32, i32), to: (i32, i32), final_pos: PetPosition) {
+        self.cancel_snap_timer();
+        *self.saved_position.borrow_mut() = final_pos.clone();
+        if (from.0 - to.0).abs() <= 1 && (from.1 - to.1).abs() <= 1 {
+            self.move_to_logical(to.0, to.1);
+            push_event(PetNativeEvent::position_changed(final_pos));
+            return;
+        }
+        let start = Instant::now();
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+            let Some(rt) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            let t = (elapsed / SNAP_DURATION_MS).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let nx = (from.0 as f64 + (to.0 - from.0) as f64 * eased).round() as i32;
+            let ny = (from.1 as f64 + (to.1 - from.1) as f64 * eased).round() as i32;
+            rt.move_to_logical(nx, ny);
+            if t >= 1.0 {
+                *rt.snap_timer.borrow_mut() = None;
+                push_event(PetNativeEvent::position_changed(final_pos.clone()));
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+        *self.snap_timer.borrow_mut() = Some(id);
+    }
+
+    fn destroy(&self) {
+        self.cancel_timers();
+        if let Some((model, handler_id)) = self.monitors_signal.borrow_mut().take() {
+            model.disconnect(handler_id);
+        }
+        self.popover.unparent();
+        self.window.close();
+        self.window.destroy();
+    }
+}
+
+struct LinuxPetHost {
+    x11_display: Option<gdk::Display>,
+    css_installed_on_display: bool,
+    main_destroy_hooked: bool,
+    runtime: Option<Rc<PetWindowRuntime>>,
+}
+
+impl Default for LinuxPetHost {
+    fn default() -> Self {
+        Self {
+            x11_display: None,
+            css_installed_on_display: false,
+            main_destroy_hooked: false,
+            runtime: None,
+        }
+    }
+}
+
+thread_local! {
+    static HOST: RefCell<LinuxPetHost> = RefCell::new(LinuxPetHost::default());
+}
+
+impl LinuxPetHost {
+    fn resolve_x11_display(&mut self) -> Result<(gdk::Display, &'static str), PetCapability> {
+        let Some(default_display) = gdk::Display::default() else {
+            return Err(PetCapability::unavailable(
+                "window_init_failed",
+                "未检测到活跃图形显示会话，已自动降级为系统通知",
+            ));
+        };
+
+        if x11::is_x11_display(&default_display) {
+            if !x11::has_x11_compositor(&default_display) {
+                return Err(PetCapability::unavailable(
+                    "x11_no_compositor",
+                    "当前 X11 会话未运行合成器，无法透明置顶，已自动降级为系统通知",
+                ));
+            }
+            return Ok((default_display, "linux-x11"));
+        }
+
+        // Wayland session: open a companion GdkX11Display via Xwayland ($DISPLAY).
+        let display_name = std::env::var("DISPLAY").unwrap_or_default();
+        if display_name.trim().is_empty() {
+            return Err(PetCapability::unavailable(
+                "wayland_without_xwayland",
+                "当前为纯 Wayland 会话且未启用 Xwayland，桌面宠物不可用，已自动降级为系统通知",
+            ));
+        }
+
+        if let Some(existing) = self.x11_display.as_ref()
+            && !existing.is_closed()
+        {
+            return Ok((existing.clone(), "linux-xwayland"));
+        }
+
+        match x11::open_x11_display(&display_name) {
+            Some(x11_disp) => {
+                self.x11_display = Some(x11_disp.clone());
+                self.css_installed_on_display = false;
+                Ok((x11_disp, "linux-xwayland"))
+            }
+            None => Err(PetCapability::unavailable(
+                "wayland_without_xwayland",
+                "无法连接 Xwayland 显示服务，桌面宠物不可用，已自动降级为系统通知",
+            )),
+        }
+    }
+
+    fn ensure_css(&mut self, display: &gdk::Display) {
+        if self.css_installed_on_display {
+            return;
+        }
+        let provider = gtk4::CssProvider::new();
+        provider.load_from_string(PET_CSS);
+        gtk4::style_context_add_provider_for_display(
+            display,
+            &provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        self.css_installed_on_display = true;
+    }
+
+    fn ensure_main_destroy_hook(&mut self) {
+        if self.main_destroy_hooked {
+            return;
+        }
+        let Some(main_win) = find_main_gtk_window() else {
+            return;
+        };
+        self.main_destroy_hooked = true;
+        main_win.connect_destroy(|_| {
+            HOST.with(|slot| {
+                let mut host = slot.borrow_mut();
+                if let Some(rt) = host.runtime.take() {
+                    rt.destroy();
+                }
+            });
+        });
+    }
+
+    fn create_runtime(&mut self, state: &PetRenderState, saved: Option<&PetPosition>) -> Result<Rc<PetWindowRuntime>, PetOpResult> {
+        let (display, _backend) = match self.resolve_x11_display() {
+            Ok(pair) => pair,
+            Err(cap) => {
+                return Err(PetOpResult {
+                    ok: false,
+                    reason: cap.reason,
+                    detail: cap.detail,
+                });
+            }
+        };
+        self.ensure_css(&display);
+        self.ensure_main_destroy_hook();
+
+        let monitors = collect_monitors(&display);
+        let (init_x, init_y, init_pos) = match saved {
+            Some(pos) => resolve_saved_position(pos, &monitors),
+            None => default_position(&monitors),
+        };
+
+        let window = gtk4::Window::builder()
+            .display(&display)
+            .title("DeepBot Pet")
+            .decorated(false)
+            .resizable(false)
+            .focusable(false)
+            .default_width(PET_WINDOW_WIDTH)
+            .default_height(PET_WINDOW_HEIGHT)
+            .build();
+        window.add_css_class(PET_WINDOW_CLASS);
+
+        let drawing_area = gtk4::DrawingArea::new();
+        drawing_area.set_content_width(PET_WINDOW_WIDTH);
+        drawing_area.set_content_height(PET_WINDOW_HEIGHT);
+        drawing_area.set_focusable(false);
+        window.set_child(Some(&drawing_area));
+
+        // Build right-click context menu.
+        let menu_model = gio::Menu::new();
+        menu_model.append(Some("显示主窗口"), Some("pet.show_main"));
+        menu_model.append(Some("重置位置"), Some("pet.reset_position"));
+        menu_model.append(Some("打开设置"), Some("pet.open_settings"));
+        let quit_section = gio::Menu::new();
+        quit_section.append(Some("退出 DeepBot"), Some("pet.quit"));
+        menu_model.append_section(None, &quit_section);
+
+        let popover = gtk4::PopoverMenu::from_model(Some(&menu_model));
+        popover.set_parent(&drawing_area);
+        popover.set_has_arrow(false);
+
+        let mut initial_anim = PetAnimState::default();
+        initial_anim.set_mood(
+            PetMood::parse(&state.mood),
+            state.dnd,
+            state.target_bot_color.as_deref(),
+        );
+
+        let runtime = Rc::new(PetWindowRuntime {
+            display: display.clone(),
+            window: window.clone(),
+            drawing_area: drawing_area.clone(),
+            popover: popover.clone(),
+            xid: RefCell::new(None),
+            logical_origin: RefCell::new((init_x, init_y)),
+            saved_position: RefCell::new(init_pos),
+            anim: RefCell::new(initial_anim),
+            drag: RefCell::new(DragState::default()),
+            frame_timer: RefCell::new(None),
+            blink_timer: RefCell::new(None),
+            snap_timer: RefCell::new(None),
+            last_frame_at: RefCell::new(None),
+            monitors_signal: RefCell::new(None),
+        });
+
+        // Menu actions.
+        let actions = gio::SimpleActionGroup::new();
+        {
+            let action = gio::SimpleAction::new("show_main", None);
+            action.connect_activate(|_, _| {
+                focus_main_gtk_window();
+                push_event(PetNativeEvent::context_action("show_main"));
+            });
+            actions.add_action(&action);
+        }
+        {
+            let weak = Rc::downgrade(&runtime);
+            let action = gio::SimpleAction::new("reset_position", None);
+            action.connect_activate(move |_, _| {
+                if let Some(rt) = weak.upgrade() {
+                    let monitors = collect_monitors(&rt.display);
+                    let (tx, ty, pos) = default_position(&monitors);
+                    let cur = *rt.logical_origin.borrow();
+                    rt.animate_to_logical(cur, (tx, ty), pos);
+                }
+            });
+            actions.add_action(&action);
+        }
+        {
+            let action = gio::SimpleAction::new("open_settings", None);
+            action.connect_activate(|_, _| {
+                focus_main_gtk_window();
+                push_event(PetNativeEvent::context_action("open_settings"));
+            });
+            actions.add_action(&action);
+        }
+        {
+            let action = gio::SimpleAction::new("quit", None);
+            action.connect_activate(|_, _| {
+                push_event(PetNativeEvent::context_action("quit"));
+                quit_app_on_main_thread();
+            });
+            actions.add_action(&action);
+        }
+        drawing_area.insert_action_group("pet", Some(&actions));
+
+        // Cairo render callback.
+        {
+            let weak = Rc::downgrade(&runtime);
+            drawing_area.set_draw_func(move |_, cr, w, h| {
+                if let Some(rt) = weak.upgrade() {
+                    draw_pet(cr, w, h, &rt.anim.borrow());
+                }
+            });
+        }
+
+        // Realize: attach connect_after("layout") XShape input region + EWMH properties.
+        {
+            let weak = Rc::downgrade(&runtime);
+            window.connect_realize(move |win| {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(surface) = win.surface() {
+                    apply_input_region(&surface);
+                    // Must run AFTER GTK 4's default layout handler, which resets ShapeInput to the full box.
+                    surface.connect_closure(
+                        "layout",
+                        true,
+                        glib::closure_local!(move |surf: gdk::Surface, _w: i32, _h: i32| {
+                            apply_input_region(&surf);
+                        }),
+                    );
+                    if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
+                        *rt.xid.borrow_mut() = Some(xid);
+                        let (lx, ly) = *rt.logical_origin.borrow();
+                        rt.move_to_logical(lx, ly);
+                    }
+                }
+            });
+        }
+
+        // Map: re-apply EWMH & target position after window manager maps the X11 frame.
+        {
+            let weak = Rc::downgrade(&runtime);
+            window.connect_map(move |win| {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(surface) = win.surface() {
+                    apply_input_region(&surface);
+                    if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
+                        *rt.xid.borrow_mut() = Some(xid);
+                        let (lx, ly) = *rt.logical_origin.borrow();
+                        rt.move_to_logical(lx, ly);
+                    }
+                }
+                let weak_reapply = Rc::downgrade(&rt);
+                glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
+                    if let Some(rt) = weak_reapply.upgrade()
+                        && let Some(surface) = rt.window.surface()
+                    {
+                        apply_input_region(&surface);
+                        let _ = x11::configure_pet_window(&rt.display, &surface);
+                        let (lx, ly) = *rt.logical_origin.borrow();
+                        rt.move_to_logical(lx, ly);
+                    }
+                });
+            });
+        }
+
+        // Detect unexpected X11 display closure / window loss for runtime circuit breaking.
+        {
+            let weak = Rc::downgrade(&runtime);
+            display.connect_closed(move |_, is_error| {
+                if let Some(rt) = weak.upgrade() {
+                    rt.cancel_timers();
+                    push_event(PetNativeEvent::window_lost(if is_error {
+                        "x11_display_error"
+                    } else {
+                        "x11_display_closed"
+                    }));
+                }
+            });
+        }
+
+        // Multi-monitor hotplug / resolution change recovery.
+        {
+            let monitors_model = display.monitors();
+            let weak = Rc::downgrade(&runtime);
+            let handler_id = monitors_model.connect_items_changed(move |_, _, _, _| {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                let monitors = collect_monitors(&rt.display);
+                if monitors.is_empty() {
+                    return;
+                }
+                let prev = rt.saved_position.borrow().clone();
+                let (nx, ny, next_pos) = resolve_saved_position(&prev, &monitors);
+                let prev_origin = *rt.logical_origin.borrow();
+                *rt.saved_position.borrow_mut() = next_pos.clone();
+                rt.move_to_logical(nx, ny);
+                if prev_origin != (nx, ny) || prev.monitor_key != next_pos.monitor_key {
+                    push_event(PetNativeEvent::position_changed(next_pos));
+                }
+            });
+            *runtime.monitors_signal.borrow_mut() = Some((monitors_model, handler_id));
+        }
+
+        // Pointer drag with zero-drift global XQueryPointer + 48px ease-out edge snap.
+        {
+            let drag = gtk4::GestureDrag::new();
+            drag.set_button(1);
+            let weak_begin = Rc::downgrade(&runtime);
+            drag.connect_drag_begin(move |_, _, _| {
+                let Some(rt) = weak_begin.upgrade() else {
+                    return;
+                };
+                rt.cancel_snap_timer();
+                let Some(xid) = *rt.xid.borrow() else {
+                    return;
+                };
+                let monitors = collect_monitors(&rt.display);
+                let (lx, ly) = *rt.logical_origin.borrow();
+                let scale = scale_for_logical_point(&monitors, lx as f64 + PET_ANCHOR_X, ly as f64 + PET_ANCHOR_Y);
+                let win_px = x11::query_window_origin(&rt.display, xid).unwrap_or((lx * scale, ly * scale));
+                let ptr_px = x11::query_pointer_root(&rt.display, xid).unwrap_or((0, 0));
+                *rt.drag.borrow_mut() = DragState {
+                    active: false,
+                    just_dragged: false,
+                    start_win_px: win_px,
+                    start_ptr_px: ptr_px,
+                    scale,
+                };
+            });
+
+            let weak_update = Rc::downgrade(&runtime);
+            drag.connect_drag_update(move |_, offset_x, offset_y| {
+                let Some(rt) = weak_update.upgrade() else {
+                    return;
+                };
+                let Some(xid) = *rt.xid.borrow() else {
+                    return;
+                };
+                let mut d = rt.drag.borrow_mut();
+                let scale = d.scale.max(1);
+                let (dx_px, dy_px) = match x11::query_pointer_root(&rt.display, xid) {
+                    Some((px, py)) => (px - d.start_ptr_px.0, py - d.start_ptr_px.1),
+                    None => ((offset_x * scale as f64).round() as i32, (offset_y * scale as f64).round() as i32),
+                };
+                let dx_logical = dx_px as f64 / scale as f64;
+                let dy_logical = dy_px as f64 / scale as f64;
+                if !d.active && !is_drag_exceeded(dx_logical, dy_logical) {
+                    return;
+                }
+                d.active = true;
+                d.just_dragged = true;
+                let nx_px = d.start_win_px.0 + dx_px;
+                let ny_px = d.start_win_px.1 + dy_px;
+                drop(d);
+
+                *rt.logical_origin.borrow_mut() = (nx_px / scale, ny_px / scale);
+                x11::move_window(&rt.display, xid, nx_px, ny_px);
+            });
+
+            let weak_end = Rc::downgrade(&runtime);
+            drag.connect_drag_end(move |_, _, _| {
+                let Some(rt) = weak_end.upgrade() else {
+                    return;
+                };
+                let was_active = {
+                    let mut d = rt.drag.borrow_mut();
+                    let active = d.active;
+                    d.active = false;
+                    active
+                };
+                if !was_active {
+                    return;
+                }
+                let monitors = collect_monitors(&rt.display);
+                let cur_logical = if let Some(xid) = *rt.xid.borrow()
+                    && let Some((wx_px, wy_px)) = x11::query_window_origin(&rt.display, xid)
+                {
+                    let scale = rt.drag.borrow().scale.max(1);
+                    (wx_px / scale, wy_px / scale)
+                } else {
+                    *rt.logical_origin.borrow()
+                };
+                let (target_x, target_y, saved_pos) =
+                    snap_and_clamp(cur_logical.0 as f64, cur_logical.1 as f64, &monitors);
+                rt.animate_to_logical(cur_logical, (target_x, target_y), saved_pos);
+            });
+            drawing_area.add_controller(drag);
+        }
+
+        // Left double-click -> focus main window.
+        {
+            let click = gtk4::GestureClick::new();
+            click.set_button(1);
+            let weak = Rc::downgrade(&runtime);
+            click.connect_released(move |_, n_press, _, _| {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                let just_dragged = {
+                    let mut d = rt.drag.borrow_mut();
+                    let flag = d.just_dragged;
+                    d.just_dragged = false;
+                    flag
+                };
+                if !just_dragged && n_press == 2 {
+                    focus_main_gtk_window();
+                    push_event(PetNativeEvent::pet_double_clicked());
+                }
+            });
+            drawing_area.add_controller(click);
+        }
+
+        // Right-click -> open native PopoverMenu.
+        {
+            let rclick = gtk4::GestureClick::new();
+            rclick.set_button(3);
+            let weak = Rc::downgrade(&runtime);
+            rclick.connect_pressed(move |_, _, x, y| {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                rt.popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                rt.popover.popup();
+            });
+            drawing_area.add_controller(rclick);
+        }
+
+        // Hover eye-tracking (starts 30fps spring on hover, returns to 0fps once settled after leave).
+        {
+            let motion = gtk4::EventControllerMotion::new();
+            let weak_enter = Rc::downgrade(&runtime);
+            motion.connect_enter(move |_, x, y| {
+                if let Some(rt) = weak_enter.upgrade() {
+                    rt.anim.borrow_mut().hover_local = Some((x, y));
+                    rt.sync_timers();
+                }
+            });
+            let weak_motion = Rc::downgrade(&runtime);
+            motion.connect_motion(move |_, x, y| {
+                if let Some(rt) = weak_motion.upgrade() {
+                    rt.anim.borrow_mut().hover_local = Some((x, y));
+                    rt.sync_timers();
+                }
+            });
+            let weak_leave = Rc::downgrade(&runtime);
+            motion.connect_leave(move |_| {
+                if let Some(rt) = weak_leave.upgrade() {
+                    rt.anim.borrow_mut().hover_local = None;
+                    rt.sync_timers();
+                }
+            });
+            drawing_area.add_controller(motion);
+        }
+
+        window.set_visible(true);
+        runtime.sync_timers();
+        Ok(runtime)
+    }
+}
+
+fn quit_app_on_main_thread() {
+    HOST.with(|slot| {
+        let mut host = slot.borrow_mut();
+        if let Some(rt) = host.runtime.take() {
+            rt.destroy();
+        }
+    });
+    if let Some(main_win) = find_main_gtk_window() {
+        main_win.remove_css_class(HIDE_ON_CLOSE_CLASS);
+        main_win.close();
+    }
+}
+
+pub struct LinuxPetBackend;
+
+impl PetPlatformBackend for LinuxPetBackend {
+    fn probe() -> PetCapability {
+        HOST.with(|slot| {
+            let mut host = slot.borrow_mut();
+            match host.resolve_x11_display() {
+                Ok((_, backend)) => PetCapability::supported(backend),
+                Err(cap) => cap,
+            }
+        })
+    }
+
+    fn show(&mut self, state: &PetRenderState, pos: Option<&PetPosition>) -> PetOpResult {
+        HOST.with(|slot| {
+            let mut host = slot.borrow_mut();
+            if let Some(rt) = host.runtime.as_ref() {
+                rt.anim.borrow_mut().set_mood(
+                    PetMood::parse(&state.mood),
+                    state.dnd,
+                    state.target_bot_color.as_deref(),
+                );
+                if let Some(saved) = pos {
+                    let monitors = collect_monitors(&rt.display);
+                    let (lx, ly, resolved) = resolve_saved_position(saved, &monitors);
+                    *rt.saved_position.borrow_mut() = resolved;
+                    rt.move_to_logical(lx, ly);
+                }
+                rt.window.set_visible(true);
+                rt.drawing_area.queue_draw();
+                rt.sync_timers();
+                return PetOpResult::success();
+            }
+            match host.create_runtime(state, pos) {
+                Ok(rt) => {
+                    host.runtime = Some(rt);
+                    PetOpResult::success()
+                }
+                Err(err) => err,
+            }
+        })
+    }
+
+    fn hide(&mut self) -> PetOpResult {
+        HOST.with(|slot| {
+            let mut host = slot.borrow_mut();
+            if let Some(rt) = host.runtime.take() {
+                rt.destroy();
+            }
+            PetOpResult::success()
+        })
+    }
+
+    fn update(&mut self, state: &PetRenderState) -> PetOpResult {
+        HOST.with(|slot| {
+            let host = slot.borrow();
+            let Some(rt) = host.runtime.as_ref() else {
+                return PetOpResult {
+                    ok: false,
+                    reason: Some("window_not_open".into()),
+                    detail: Some("宠物窗口尚未打开".into()),
+                };
+            };
+            rt.anim.borrow_mut().set_mood(
+                PetMood::parse(&state.mood),
+                state.dnd,
+                state.target_bot_color.as_deref(),
+            );
+            rt.drawing_area.queue_draw();
+            rt.sync_timers();
+            PetOpResult::success()
+        })
+    }
+
+    fn reset_position(&mut self) -> Result<PetPosition, String> {
+        HOST.with(|slot| {
+            let mut host = slot.borrow_mut();
+            let (display, _) = host
+                .resolve_x11_display()
+                .map_err(|cap| cap.detail.or(cap.reason).unwrap_or_else(|| "unavailable".into()))?;
+            let monitors = collect_monitors(&display);
+            let (tx, ty, pos) = default_position(&monitors);
+            if let Some(rt) = host.runtime.as_ref() {
+                let cur = *rt.logical_origin.borrow();
+                rt.animate_to_logical(cur, (tx, ty), pos.clone());
+            }
+            Ok(pos)
+        })
+    }
+
+    fn set_hide_on_close(&mut self, enabled: bool) -> Result<(), String> {
+        if let Some(main_win) = find_main_gtk_window() {
+            if enabled {
+                main_win.add_css_class(HIDE_ON_CLOSE_CLASS);
+            } else {
+                main_win.remove_css_class(HIDE_ON_CLOSE_CLASS);
+            }
+        }
+        Ok(())
+    }
+
+    fn focus_main_window(&mut self) -> Result<(), String> {
+        focus_main_gtk_window();
+        Ok(())
+    }
+
+    fn quit_app(&mut self) -> Result<(), String> {
+        quit_app_on_main_thread();
+        Ok(())
+    }
+}
+
+pub async fn run_on_main<T, F>(work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut LinuxPetBackend) -> T + Send + 'static,
+{
+    let (tx, rx) = async_channel::bounded(1);
+    glib::idle_add_once(move || {
+        let mut backend = LinuxPetBackend;
+        let result = work(&mut backend);
+        let _ = tx.try_send(result);
+    });
+    rx.recv().await.map_err(|e| e.to_string())
+}

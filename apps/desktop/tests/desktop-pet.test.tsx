@@ -1,0 +1,368 @@
+import { expect, open, test } from "nsh/test";
+import type { DesktopPetModule } from "deepbot/native";
+import {
+  createDesktopPetStubTransport,
+  createNativeDesktopPetTransport,
+  resetDesktopPetTransport,
+  setDesktopPetTransport,
+  type PetSavedPosition,
+} from "../ui/services/desktop-pet";
+import {
+  connectDesktopPet,
+  connectDesktopPetEvents,
+  derivePetMood,
+  handleDesktopPetWindowEvent,
+  petAvailability,
+  petCapability,
+  petStatusSummary,
+  refreshDesktopPetCapability,
+  resetDesktopPetLocation,
+  resetDesktopPetState,
+  shouldHideMainWindowOnClose,
+  type PetAvailability,
+} from "../ui/state/desktop-pet";
+import { routeNotification } from "../ui/state/desktop-notifications";
+import { preferences, setPreference } from "../ui/state/preferences";
+import { closeModal, modal, settingsSection } from "../ui/state/ui";
+
+async function flushMicrotasks(rounds = 8) {
+  for (let i = 0; i < rounds; i++) {
+    await Promise.resolve();
+  }
+}
+
+function resetPrefs() {
+  setPreference("desktopNotifications", true);
+  setPreference("desktopPetEnabled", false);
+  setPreference("desktopPetPosition", null);
+  closeModal();
+}
+
+test("hide-on-close policy only activates when pet is both enabled and active", () => {
+  const states: PetAvailability[] = [
+    { status: "disabled" },
+    { status: "unavailable", reason: "wayland_without_xwayland" },
+    { status: "unavailable", reason: "x11_no_compositor" },
+    { status: "paused", reason: "manual_hide" },
+    { status: "paused", reason: "fullscreen" },
+    { status: "paused", reason: "focus_dnd" },
+    { status: "active", backend: "linux-xwayland" },
+  ];
+
+  for (const state of states) {
+    expect(shouldHideMainWindowOnClose(false, state)).toBe(false);
+    expect(shouldHideMainWindowOnClose(true, state)).toBe(state.status === "active");
+  }
+});
+
+test("derivePetMood obeys the 8-level expression priority and DND suppression rules", () => {
+  expect(
+    derivePetMood({
+      recording: true,
+      recognizing: true,
+      hasPendingApproval: true,
+      transientMood: "error",
+      hasWorkingActivity: true,
+      dnd: true,
+    }),
+  ).toBe("recording");
+
+  expect(
+    derivePetMood({
+      recognizing: true,
+      hasPendingApproval: true,
+      transientMood: "celebrate",
+      hasWorkingActivity: true,
+      dnd: false,
+    }),
+  ).toBe("recognizing");
+
+  expect(
+    derivePetMood({
+      hasPendingApproval: true,
+      transientMood: "error",
+      hasWorkingActivity: true,
+      dnd: false,
+    }),
+  ).toBe("approval");
+
+  expect(
+    derivePetMood({
+      hasPendingApproval: false,
+      transientMood: "error",
+      hasWorkingActivity: true,
+      dnd: false,
+    }),
+  ).toBe("error");
+
+  expect(
+    derivePetMood({
+      hasPendingApproval: false,
+      transientMood: "celebrate",
+      hasWorkingActivity: true,
+      dnd: false,
+    }),
+  ).toBe("celebrate");
+
+  expect(
+    derivePetMood({
+      hasPendingApproval: false,
+      transientMood: null,
+      hasWorkingActivity: true,
+      dnd: false,
+    }),
+  ).toBe("working");
+
+  // DND suppresses approval/error/celebrate down to dnd when idle.
+  expect(
+    derivePetMood({
+      hasPendingApproval: true,
+      transientMood: "error",
+      hasWorkingActivity: false,
+      dnd: true,
+    }),
+  ).toBe("dnd");
+
+  expect(
+    derivePetMood({
+      hasPendingApproval: false,
+      transientMood: null,
+      hasWorkingActivity: false,
+      dnd: false,
+    }),
+  ).toBe("idle");
+});
+
+test("pet lifecycle connects to availability, position persistence, hide-on-close, and window_lost fallback", async () => {
+  resetDesktopPetState();
+  resetDesktopPetTransport();
+  resetPrefs();
+
+  const savedPosition: PetSavedPosition = {
+    monitorKey: "DP-1",
+    edge: "right",
+    relX: 1,
+    relY: 0.65,
+    absX: 2512,
+    absY: 520,
+  };
+  const stub = createDesktopPetStubTransport({
+    capability: { supported: true, backend: "linux-xwayland" },
+    resetPositionResult: {
+      monitorKey: "eDP-1",
+      edge: "right",
+      relX: 1,
+      relY: 0.8,
+      absX: 1232,
+      absY: 640,
+    },
+  });
+  setDesktopPetTransport(stub.transport);
+
+  try {
+    // Default off: never shows pet window and never turns on hide-on-close.
+    connectDesktopPet();
+    // Repeated connectDesktopPetEvents() calls (as in AppShell + connectDesktopNotifications) must be idempotent
+    // and never spawn a second competing nextEvent() loop that drops position_changed events.
+    connectDesktopPetEvents();
+    await flushMicrotasks();
+    expect(petAvailability()).toEqual({ status: "disabled" });
+    expect(stub.showCalls.length).toBe(0);
+    expect(stub.hideOnCloseValues.at(-1) ?? false).toBe(false);
+
+    // Pre-populate a saved position and enable pet -> restores saved position and enables hide-on-close.
+    setPreference("desktopPetPosition", savedPosition);
+    setPreference("desktopPetEnabled", true);
+    await flushMicrotasks();
+    expect(stub.showCalls.length).toBe(1);
+    expect(stub.showCalls[0]!.position).toEqual(savedPosition);
+    expect(petAvailability()).toEqual({ status: "active", backend: "linux-xwayland" });
+    expect(stub.hideOnCloseValues.at(-1)).toBe(true);
+
+    // Drag & edge-snap event from native layer persists updated position into preferences.
+    const snappedLeft: PetSavedPosition = {
+      monitorKey: "eDP-1",
+      edge: "left",
+      relX: 0,
+      relY: 0.35,
+      absX: 48,
+      absY: 280,
+    };
+    stub.emitEvent({ type: "position_changed", position: snappedLeft });
+    await flushMicrotasks();
+    expect(preferences().desktopPetPosition).toEqual(snappedLeft);
+
+    // Reset location restores primary monitor bottom-right position and persists it.
+    const resetPos = await resetDesktopPetLocation();
+    expect(stub.resetCalls).toBe(1);
+    expect(resetPos?.edge).toBe("right");
+    expect(preferences().desktopPetPosition).toEqual(resetPos);
+
+    // Double-click and context actions route cleanly to focus / settings / quit.
+    handleDesktopPetWindowEvent({ type: "pet_double_clicked" });
+    expect(stub.focusCalls).toBe(1);
+    handleDesktopPetWindowEvent({ type: "context_action", action: "open_settings" });
+    expect(stub.focusCalls).toBe(2);
+    expect(modal()).toBe("settings");
+    expect(settingsSection()).toBe("general");
+    handleDesktopPetWindowEvent({ type: "context_action", action: "quit" });
+    expect(stub.quitCalls).toBe(1);
+
+    // Runtime window loss degrades availability, disables hide-on-close, and routes notifications back to OS.
+    stub.emitEvent({ type: "window_lost", reason: "x11_display_error" });
+    await flushMicrotasks();
+    expect(petAvailability()).toEqual({
+      status: "unavailable",
+      reason: "window_init_failed",
+      detail: "x11_display_error",
+    });
+    expect(stub.hideOnCloseValues.at(-1)).toBe(false);
+    expect(routeNotification({ kind: "message" }, petAvailability())).toEqual({
+      pet: false,
+      system: true,
+      fallbackToSystemOnPetFailure: false,
+    });
+
+    // Turning pet off hides the window and returns cleanly to disabled.
+    setPreference("desktopPetEnabled", false);
+    await flushMicrotasks();
+    expect(petAvailability()).toEqual({ status: "disabled" });
+    expect(stub.hideOnCloseValues.at(-1)).toBe(false);
+  } finally {
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetPrefs();
+  }
+});
+
+test("pure Wayland and no-compositor environments automatically degrade to unavailable and OS notifications", async () => {
+  resetDesktopPetState();
+  resetDesktopPetTransport();
+  resetPrefs();
+
+  const stub = createDesktopPetStubTransport({
+    capability: {
+      supported: false,
+      reason: "wayland_without_xwayland",
+      detail: "纯 Wayland 会话未启用 Xwayland",
+    },
+  });
+  setDesktopPetTransport(stub.transport);
+
+  try {
+    connectDesktopPet();
+    await flushMicrotasks();
+    expect(petCapability()).toEqual({
+      supported: false,
+      reason: "wayland_without_xwayland",
+      detail: "纯 Wayland 会话未启用 Xwayland",
+    });
+
+    // Even if desktopPetEnabled was persisted as true (e.g., user logged into pure Wayland),
+    // pet stays unavailable, never enables hide-on-close, and falls back to system notifications.
+    setPreference("desktopPetEnabled", true);
+    await flushMicrotasks();
+    expect(stub.showCalls.length).toBe(0);
+    expect(petAvailability()).toEqual({
+      status: "unavailable",
+      reason: "wayland_without_xwayland",
+      detail: "纯 Wayland 会话未启用 Xwayland",
+    });
+    expect(stub.hideOnCloseValues.at(-1) ?? false).toBe(false);
+    expect(petStatusSummary(petAvailability(), petCapability())).toContain("不可用");
+    expect(routeNotification({ kind: "message" }, petAvailability())).toEqual({
+      pet: false,
+      system: true,
+      fallbackToSystemOnPetFailure: false,
+    });
+    expect(routeNotification({ kind: "approval" }, petAvailability())).toEqual({
+      pet: false,
+      system: true,
+      fallbackToSystemOnPetFailure: false,
+    });
+
+    // Pure X11 without compositor degrades with x11_no_compositor.
+    stub.setCapability({ supported: false, reason: "x11_no_compositor" });
+    await refreshDesktopPetCapability();
+    await flushMicrotasks();
+    expect(petAvailability()).toEqual({
+      status: "unavailable",
+      reason: "x11_no_compositor",
+    });
+    expect(petStatusSummary(petAvailability(), petCapability())).toContain("合成器");
+  } finally {
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetPrefs();
+  }
+});
+
+test("native adapter normalizes capability, position bounds, events, and update failure fallback", async () => {
+  const events: Parameters<DesktopPetModule["nextEvent"]> extends [] ? unknown[] : never = [
+    { kind: "unknown_future_event", position: null, action: null, reason: null },
+    {
+      kind: "position_changed",
+      position: { monitorKey: "DP-2", edge: "weird", relX: 1.8, relY: -0.2, absX: 100, absY: 200 },
+      action: null,
+      reason: null,
+    },
+    null,
+  ];
+  let idx = 0;
+  let updateOk = true;
+  const fakeNative: DesktopPetModule = {
+    probe: async () => ({ supported: true, backend: "linux-xwayland", reason: null, detail: null }),
+    show: async () => ({ ok: true, reason: null, detail: null }),
+    hide: async () => ({ ok: true, reason: null, detail: null }),
+    update: async () => ({ ok: updateOk, reason: updateOk ? null : "window_not_open", detail: null }),
+    resetPosition: async () => ({
+      monitorKey: "eDP-1",
+      edge: "right",
+      relX: 1,
+      relY: 0.8,
+      absX: 1232,
+      absY: 640,
+    }),
+    setHideOnClose: async () => {},
+    focusMainWindow: async () => {},
+    quitApp: async () => {},
+    nextEvent: async () => (events[idx++] as Awaited<ReturnType<DesktopPetModule["nextEvent"]>>) ?? null,
+  };
+
+  const adapted = createNativeDesktopPetTransport(fakeNative);
+  expect(await adapted.probe()).toEqual({ supported: true, backend: "linux-xwayland" });
+
+  // Skips unknown event and clamps out-of-range relX/relY and unknown edge to "free".
+  const evt = await adapted.nextEvent!();
+  expect(evt).toEqual({
+    type: "position_changed",
+    position: { monitorKey: "DP-2", edge: "free", relX: 1, relY: 0, absX: 100, absY: 200 },
+  });
+
+  // Notification delivery reports failure cleanly when native update returns ok=false.
+  updateOk = false;
+  const delivery = await adapted.notify({
+    id: "msg:1",
+    kind: "message",
+    botId: "xiaocai",
+    botName: "小菜",
+    botColor: "#9EC5A7",
+    threadId: "dm:xiaocai",
+    createdAt: 1,
+    payload: { title: "小菜", body: "hi" },
+  });
+  expect(delivery).toEqual({ delivered: false, reason: "window_not_open" });
+});
+
+test("general settings shows desktop pet toggle disabled with degradation status when native pet is unavailable", async () => {
+  const app = await open("../FixtureApp.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "linux",
+  });
+  await app.press("id:sidebar-account");
+  await app.waitFor("id:settings-pet-enabled");
+  await app.waitFor("id:settings-pet-status");
+  expect(app.enabled("id:settings-pet-enabled")).toBe(false);
+  expect(app.texts().some((text) => text.includes("不可用"))).toBe(true);
+});

@@ -1,0 +1,278 @@
+//! Cross-platform native floating desktop pet boundary (`deepbot/native::DesktopPet`).
+//! Platform differences sit behind [`PetPlatformBackend`] so TSX state and notification routing
+//! remain platform-agnostic.
+
+pub mod draw;
+pub mod geometry;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(not(target_os = "linux"))]
+mod stub;
+#[cfg(target_os = "linux")]
+mod x11;
+
+use std::sync::OnceLock;
+
+use nsh_core::prelude::JsObject;
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::focus_main_gtk_window;
+
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct PetCapability {
+    pub supported: bool,
+    pub backend: Option<String>,
+    pub reason: Option<String>,
+    pub detail: Option<String>,
+}
+
+impl PetCapability {
+    pub fn supported(backend: impl Into<String>) -> Self {
+        Self {
+            supported: true,
+            backend: Some(backend.into()),
+            reason: None,
+            detail: None,
+        }
+    }
+
+    pub fn unavailable(reason: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            supported: false,
+            backend: None,
+            reason: Some(reason.into()),
+            detail: Some(detail.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct PetPosition {
+    pub monitor_key: String,
+    pub edge: String,
+    pub rel_x: f64,
+    pub rel_y: f64,
+    pub abs_x: f64,
+    pub abs_y: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct PetRenderState {
+    pub mood: String,
+    pub dnd: bool,
+    pub target_bot_color: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct PetOpResult {
+    pub ok: bool,
+    pub reason: Option<String>,
+    pub detail: Option<String>,
+}
+
+impl PetOpResult {
+    pub fn success() -> Self {
+        Self {
+            ok: true,
+            reason: None,
+            detail: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct PetNativeEvent {
+    pub kind: String,
+    pub position: Option<PetPosition>,
+    pub action: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl PetNativeEvent {
+    #[cfg(target_os = "linux")]
+    pub fn position_changed(position: PetPosition) -> Self {
+        Self {
+            kind: "position_changed".into(),
+            position: Some(position),
+            action: None,
+            reason: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn pet_double_clicked() -> Self {
+        Self {
+            kind: "pet_double_clicked".into(),
+            position: None,
+            action: None,
+            reason: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn context_action(action: impl Into<String>) -> Self {
+        Self {
+            kind: "context_action".into(),
+            position: None,
+            action: Some(action.into()),
+            reason: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn window_lost(reason: impl Into<String>) -> Self {
+        Self {
+            kind: "window_lost".into(),
+            position: None,
+            action: None,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+pub trait PetPlatformBackend {
+    fn probe() -> PetCapability;
+    fn show(&mut self, state: &PetRenderState, pos: Option<&PetPosition>) -> PetOpResult;
+    fn hide(&mut self) -> PetOpResult;
+    fn update(&mut self, state: &PetRenderState) -> PetOpResult;
+    fn reset_position(&mut self) -> Result<PetPosition, String>;
+    fn set_hide_on_close(&mut self, enabled: bool) -> Result<(), String>;
+    fn focus_main_window(&mut self) -> Result<(), String>;
+    fn quit_app(&mut self) -> Result<(), String>;
+}
+
+static PET_EVENTS: OnceLock<(
+    async_channel::Sender<PetNativeEvent>,
+    async_channel::Receiver<PetNativeEvent>,
+)> = OnceLock::new();
+
+fn events() -> &'static (
+    async_channel::Sender<PetNativeEvent>,
+    async_channel::Receiver<PetNativeEvent>,
+) {
+    PET_EVENTS.get_or_init(|| async_channel::bounded(64))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn push_event(event: PetNativeEvent) {
+    let _ = events().0.try_send(event);
+}
+
+pub async fn next_event() -> Option<PetNativeEvent> {
+    events().1.recv().await.ok()
+}
+
+pub async fn probe() -> PetCapability {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run_on_main(|_| linux::LinuxPetBackend::probe())
+            .await
+            .unwrap_or_else(|detail| PetCapability::unavailable("window_init_failed", detail))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        stub::StubPetBackend::probe()
+    }
+}
+
+pub async fn show(state: PetRenderState, position: Option<PetPosition>) -> PetOpResult {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run_on_main(move |backend| backend.show(&state, position.as_ref()))
+            .await
+            .unwrap_or_else(|detail| PetOpResult {
+                ok: false,
+                reason: Some("window_init_failed".into()),
+                detail: Some(detail),
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut backend = stub::StubPetBackend;
+        backend.show(&state, position.as_ref())
+    }
+}
+
+pub async fn hide() -> PetOpResult {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run_on_main(|backend| backend.hide())
+            .await
+            .unwrap_or_else(|detail| PetOpResult {
+                ok: false,
+                reason: Some("window_init_failed".into()),
+                detail: Some(detail),
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut backend = stub::StubPetBackend;
+        backend.hide()
+    }
+}
+
+pub async fn update(state: PetRenderState) -> PetOpResult {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run_on_main(move |backend| backend.update(&state))
+            .await
+            .unwrap_or_else(|detail| PetOpResult {
+                ok: false,
+                reason: Some("window_init_failed".into()),
+                detail: Some(detail),
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut backend = stub::StubPetBackend;
+        backend.update(&state)
+    }
+}
+
+pub async fn reset_position() -> Result<PetPosition, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run_on_main(|backend| backend.reset_position()).await?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut backend = stub::StubPetBackend;
+        backend.reset_position()
+    }
+}
+
+pub async fn set_hide_on_close(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run_on_main(move |backend| backend.set_hide_on_close(enabled)).await?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut backend = stub::StubPetBackend;
+        backend.set_hide_on_close(enabled)
+    }
+}
+
+pub async fn focus_main_window() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run_on_main(|backend| backend.focus_main_window()).await?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut backend = stub::StubPetBackend;
+        backend.focus_main_window()
+    }
+}
+
+pub async fn quit_app() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run_on_main(|backend| backend.quit_app()).await?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut backend = stub::StubPetBackend;
+        backend.quit_app()
+    }
+}

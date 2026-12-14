@@ -12,6 +12,7 @@ mod gtk_dialog;
 mod chat_file_picker;
 mod folder_picker;
 mod notifications;
+mod pet;
 mod t3_link;
 
 use nsh_core::prelude::*;
@@ -22,6 +23,7 @@ fn native(registry: &mut Registry) {
     registry.module::<Agent>();
     registry.module::<DesktopLinks>();
     registry.module::<DesktopNotifications>();
+    registry.module::<DesktopPet>();
     registry.module::<ChatFiles>();
     registry.module::<FolderPicker>();
 }
@@ -95,6 +97,61 @@ impl DesktopNotifications {
     /// Wait for the next notification click activation from the OS backend.
     pub async fn next_activation() -> Option<notifications::NotificationActivation> {
         notifications::next_activation().await
+    }
+}
+
+/// Cross-platform floating desktop pet window and main-window keep-alive bridge.
+#[module]
+pub struct DesktopPet;
+
+#[module]
+impl DesktopPet {
+    /// Probe whether the current desktop environment supports a floating pet window.
+    pub async fn probe() -> pet::PetCapability {
+        pet::probe().await
+    }
+
+    /// Show or create the floating pet window with initial render state and optional saved position.
+    pub async fn show(
+        state: pet::PetRenderState,
+        position: Option<pet::PetPosition>,
+    ) -> pet::PetOpResult {
+        pet::show(state, position).await
+    }
+
+    /// Hide and tear down the floating pet window and its timers.
+    pub async fn hide() -> pet::PetOpResult {
+        pet::hide().await
+    }
+
+    /// Push an updated mood / DND / target-bot render state to the active pet window.
+    pub async fn update(state: pet::PetRenderState) -> pet::PetOpResult {
+        pet::update(state).await
+    }
+
+    /// Reset the pet window to the primary monitor's bottom-right safe edge position.
+    pub async fn reset_position() -> Result<pet::PetPosition, String> {
+        pet::reset_position().await
+    }
+
+    /// Toggle whether closing the main window hides it instead of exiting the app.
+    pub async fn set_hide_on_close(enabled: bool) -> Result<(), String> {
+        pet::set_hide_on_close(enabled).await
+    }
+
+    /// Unhide and present the main application window (never the pet window).
+    pub async fn focus_main_window() -> Result<(), String> {
+        pet::focus_main_window().await
+    }
+
+    /// Destroy the pet window and terminate the application cleanly.
+    pub async fn quit_app() -> Result<(), String> {
+        pet::quit_app().await
+    }
+
+    /// Wait for the next interaction or lifecycle event from the native pet window.
+    pub async fn next_event() -> Option<pet::PetNativeEvent> {
+        pet::next_event().await
     }
 }
 
