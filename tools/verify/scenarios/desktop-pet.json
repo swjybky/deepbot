@@ -1,0 +1,124 @@
+{
+  "feature": "desktop-pet",
+  "description": "在「我的设置 → 通用」验证桌面宠物降级态与设置开关、专注免打扰、语音识别服务切换与保存（密钥不落快照）",
+  "order": 80,
+  "steps": [
+    {
+      "wait": "id:sidebar-account"
+    },
+    {
+      "press": "id:sidebar-account"
+    },
+    {
+      "wait": "id:settings"
+    },
+    {
+      "wait": "id:settings-focus-dnd"
+    },
+    {
+      "wait": "id:settings-pet-enabled"
+    },
+    {
+      "wait": "id:settings-pet-status"
+    },
+    {
+      "wait": "id:settings-pet-hide-fullscreen"
+    },
+    {
+      "wait": "id:settings-pet-voice-auto-send"
+    },
+    {
+      "disabled": "id:settings-pet-enabled"
+    },
+    {
+      "waitText": "已自动降级为系统通知"
+    },
+    {
+      "screenshot": "settings-general-top"
+    },
+    {
+      "select": [
+        "id:settings-focus-dnd",
+        "30 分钟"
+      ]
+    },
+    {
+      "waitText": "专注免打扰中"
+    },
+    {
+      "screenshot": "settings-focus-dnd-active"
+    },
+    {
+      "select": [
+        "id:settings-focus-dnd",
+        "关闭"
+      ]
+    },
+    {
+      "pause": 200
+    },
+    {
+      "raw": "await app.scroll(\"id:settings-scroll\", 520);"
+    },
+    {
+      "pause": 250
+    },
+    {
+      "wait": "id:settings-voice-status"
+    },
+    {
+      "wait": "id:settings-voice-provider-deepseek"
+    },
+    {
+      "screenshot": "settings-pet-and-voice"
+    },
+    {
+      "press": "id:settings-pet-hide-fullscreen"
+    },
+    {
+      "press": "id:settings-pet-voice-auto-send"
+    },
+    {
+      "press": "id:settings-voice-provider-deepseek"
+    },
+    {
+      "gone": "id:settings-voice-model"
+    },
+    {
+      "press": "id:settings-voice-provider-aliyun"
+    },
+    {
+      "wait": "id:settings-voice-model"
+    },
+    {
+      "press": "id:settings-voice-provider-xiaomi"
+    },
+    {
+      "wait": "id:settings-voice-api-key"
+    },
+    {
+      "type": [
+        "id:settings-voice-api-key",
+        "sk-verify-pet-{{token}}"
+      ]
+    },
+    {
+      "press": "id:settings-voice-save"
+    },
+    {
+      "waitText": "已配置密钥"
+    },
+    {
+      "screenshot": "settings-voice-saved"
+    },
+    {
+      "press": "id:settings-pet-hide-fullscreen"
+    },
+    {
+      "press": "id:settings-pet-voice-auto-send"
+    },
+    {
+      "pause": 200
+    }
+  ]
+}

@@ -9,6 +9,7 @@ import {
   quitDesktopApp,
   resetDesktopPetPosition,
   sendDesktopPetNotification,
+  setDesktopPetFullscreenWatch,
   setMainWindowHideOnClose,
   showDesktopPetWindow,
   startDesktopPetEventLoop,
@@ -38,7 +39,14 @@ import {
   voicePhase,
 } from "./desktop-voice";
 import { PetBubbleQueue } from "./pet-bubbles";
-import { preferences, setPreference } from "./preferences";
+import {
+  FOCUS_DND_ALWAYS,
+  clearFocusDnd,
+  formatFocusDndRemaining,
+  isFocusDndActive,
+  preferences,
+  setPreference,
+} from "./preferences";
 import {
   hydrated,
   rtAccount,
@@ -107,14 +115,41 @@ export interface PetBadgeCounts {
   openApprovalAttentionIds: Set<string>;
 }
 
+export interface PetAvailabilityInputs {
+  enabled: boolean;
+  capability: PetCapability;
+  runtimeFailure?: { reason: PetUnavailableReason; detail?: string } | null;
+  focusDndActive: boolean;
+  focusDndUntil?: number | null;
+  hideOnFullscreen: boolean;
+  fullscreenActive: boolean;
+  manualHide: { active: boolean; until?: number };
+}
+
+export interface PetFullscreenWatchInputs {
+  enabled: boolean;
+  hideOnFullscreen: boolean;
+  capabilitySupported: boolean;
+  hasRuntimeFailure: boolean;
+  focusDndActive: boolean;
+  manualHideActive: boolean;
+}
+
 const TRANSIENT_ERROR_MS = 3_000;
 const TRANSIENT_CELEBRATE_MS = 2_500;
+const MANUAL_HIDE_30M_MS = 30 * 60_000;
+const MANUAL_HIDE_1H_MS = 60 * 60_000;
+const MAX_TIMER_DELAY_MS = 2_147_483_000;
 
 const availability = signal<PetAvailability>({ status: "disabled" });
 const capability = signal<PetCapability>({ supported: false, reason: "native_unavailable" });
 const capabilityProbed = signal(false);
 const transientMood = signal<"error" | "celebrate" | null>(null);
 const bubbleRevision = signal(0);
+const fullscreenActive = signal(false);
+const manualHideState = signal<{ active: boolean; until?: number }>({ active: false });
+const runtimeFailure = signal<{ reason: PetUnavailableReason; detail?: string } | null>(null);
+const focusDndRevision = signal(0);
 
 const bubbleQueue = new PetBubbleQueue();
 let stopEventLoop: (() => void) | null = null;
@@ -122,9 +157,12 @@ let eventLoopTransport: DesktopPetTransport | null = null;
 let stopRuntimeSub: (() => void) | null = null;
 let transientTimer: ReturnType<typeof setTimeout> | null = null;
 let bubbleExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+let focusDndTimer: ReturnType<typeof setTimeout> | null = null;
+let manualHideTimer: ReturnType<typeof setTimeout> | null = null;
 let connected = false;
 let windowShown = false;
 let lastHideOnClose: boolean | null = null;
+let lastFullscreenWatch: boolean | null = null;
 let lastSentStateKey = "";
 let syncGeneration = 0;
 
@@ -161,6 +199,61 @@ export function shouldHideMainWindowOnClose(
   state: PetAvailability,
 ): boolean {
   return petEnabled && state.status === "active";
+}
+
+/**
+ * Pure pet availability resolver (design doc 1.3 & 7.3):
+ * combines user enable toggle, host capability, runtime circuit breaker,
+ * Focus DND, manual temporary hide, and fullscreen auto-hide.
+ */
+export function resolveDesiredPetAvailability(inputs: PetAvailabilityInputs): PetAvailability {
+  if (!inputs.enabled) return { status: "disabled" };
+  if (!inputs.capability.supported) {
+    return {
+      status: "unavailable",
+      reason: inputs.capability.reason,
+      ...(inputs.capability.detail ? { detail: inputs.capability.detail } : {}),
+    };
+  }
+  if (inputs.runtimeFailure) {
+    return {
+      status: "unavailable",
+      reason: inputs.runtimeFailure.reason,
+      ...(inputs.runtimeFailure.detail ? { detail: inputs.runtimeFailure.detail } : {}),
+    };
+  }
+  if (inputs.focusDndActive && inputs.hideOnFullscreen) {
+    return {
+      status: "paused",
+      reason: "focus_dnd",
+      ...(typeof inputs.focusDndUntil === "number" && inputs.focusDndUntil > 0
+        ? { until: inputs.focusDndUntil }
+        : {}),
+    };
+  }
+  if (inputs.manualHide.active) {
+    return {
+      status: "paused",
+      reason: "manual_hide",
+      ...(inputs.manualHide.until !== undefined ? { until: inputs.manualHide.until } : {}),
+    };
+  }
+  if (inputs.fullscreenActive && inputs.hideOnFullscreen) {
+    return { status: "paused", reason: "fullscreen" };
+  }
+  return { status: "active", backend: inputs.capability.backend };
+}
+
+/** Pure policy: keep native fullscreen watcher running only while pet can enter/exit fullscreen pause. */
+export function shouldWatchDesktopFullscreen(inputs: PetFullscreenWatchInputs): boolean {
+  return (
+    inputs.enabled &&
+    inputs.hideOnFullscreen &&
+    inputs.capabilitySupported &&
+    !inputs.hasRuntimeFailure &&
+    !inputs.focusDndActive &&
+    !inputs.manualHideActive
+  );
 }
 
 /**
@@ -210,13 +303,21 @@ export function petUnavailableDescription(reason: PetUnavailableReason, detail?:
 export function petStatusSummary(
   state: PetAvailability = availability(),
   cap: PetCapability = capability(),
+  now = Date.now(),
 ): string {
   if (state.status === "active") {
     return `运行中 · ${petBackendLabel(state.backend)}`;
   }
   if (state.status === "paused") {
-    if (state.reason === "focus_dnd") return "已暂停 · 专注模式隐藏";
+    if (state.reason === "focus_dnd") {
+      const rem = state.until ? formatFocusDndRemaining(state.until, now) : "";
+      return rem ? `已暂停 · 专注模式隐藏（${rem}）` : "已暂停 · 专注模式隐藏";
+    }
     if (state.reason === "fullscreen") return "已暂停 · 全屏自动隐藏";
+    if (state.until && state.until > now) {
+      const mins = Math.max(1, Math.ceil((state.until - now) / 60_000));
+      return `已暂停 · 已临时隐藏（剩余约 ${mins} 分钟）`;
+    }
     return "已暂停 · 已临时隐藏";
   }
   if (state.status === "unavailable") {
@@ -232,6 +333,99 @@ function syncHideOnCloseIfChanged(enabled: boolean) {
   if (lastHideOnClose === enabled) return;
   lastHideOnClose = enabled;
   void setMainWindowHideOnClose(enabled);
+}
+
+function syncFullscreenWatchIfChanged(enabled: boolean) {
+  if (lastFullscreenWatch === null && !enabled) {
+    lastFullscreenWatch = false;
+    return;
+  }
+  if (lastFullscreenWatch === enabled) return;
+  lastFullscreenWatch = enabled;
+  void setDesktopPetFullscreenWatch(enabled);
+}
+
+function clearFocusDndTimer() {
+  if (focusDndTimer) {
+    clearTimeout(focusDndTimer);
+    focusDndTimer = null;
+  }
+}
+
+function clearManualHideTimer() {
+  if (manualHideTimer) {
+    clearTimeout(manualHideTimer);
+    manualHideTimer = null;
+  }
+}
+
+function scheduleManualHideExpiry(until: number) {
+  clearManualHideTimer();
+  const remaining = until - Date.now();
+  if (remaining <= 0) {
+    manualHideState.set({ active: false });
+    return;
+  }
+  manualHideTimer = setTimeout(() => {
+    manualHideTimer = null;
+    if (Date.now() >= until) {
+      manualHideState.set({ active: false });
+    } else {
+      scheduleManualHideExpiry(until);
+    }
+  }, Math.min(remaining, MAX_TIMER_DELAY_MS));
+}
+
+function scheduleFocusDndExpiry(until: number | null) {
+  clearFocusDndTimer();
+  if (until === null || until === FOCUS_DND_ALWAYS || !Number.isFinite(until)) return;
+  const remaining = until - Date.now();
+  if (remaining <= 0) {
+    clearFocusDnd();
+    focusDndRevision.set(untracked(focusDndRevision) + 1);
+    return;
+  }
+  focusDndTimer = setTimeout(() => {
+    focusDndTimer = null;
+    if (Date.now() >= until) {
+      clearFocusDnd();
+      focusDndRevision.set(untracked(focusDndRevision) + 1);
+    } else {
+      scheduleFocusDndExpiry(until);
+    }
+  }, Math.min(remaining, MAX_TIMER_DELAY_MS));
+}
+
+export function pauseDesktopPetTemporarily(durationMs?: number, now = Date.now()) {
+  cancelPetVoiceSession();
+  const until =
+    typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
+      ? now + durationMs
+      : undefined;
+  manualHideState.set(until !== undefined ? { active: true, until } : { active: true });
+  if (until !== undefined) {
+    scheduleManualHideExpiry(until);
+  } else {
+    clearManualHideTimer();
+  }
+  if (!connected) {
+    pauseDesktopPet("manual_hide", until);
+  }
+}
+
+export function resumeDesktopPet() {
+  clearManualHideTimer();
+  manualHideState.set({ active: false });
+  if (!connected) {
+    const cap = untracked(capability);
+    if (untracked(() => preferences().desktopPetEnabled) && cap.supported) {
+      activateDesktopPet(cap.backend);
+    }
+  }
+}
+
+export function isDesktopFullscreenActive(): boolean {
+  return fullscreenActive();
 }
 
 function clearBubbleExpiryTimer() {
@@ -297,6 +491,7 @@ export function reportDesktopPetRuntimeFailure(detail?: string) {
   lastSentStateKey = "";
   clearBubbleExpiryTimer();
   bubbleQueue.clear();
+  runtimeFailure.set({ reason: "window_init_failed", ...(detail ? { detail } : {}) });
   markDesktopPetUnavailable("window_init_failed", detail);
 }
 
@@ -455,8 +650,9 @@ function currentFocusedBotId(): string {
 
 function computeCurrentRenderState(now = Date.now()): PetRenderState {
   bubbleRevision();
+  focusDndRevision();
   const prefs = preferences();
-  const dnd = !prefs.desktopNotifications;
+  const dnd = !prefs.desktopNotifications || isFocusDndActive(prefs.focusDndUntil, now);
   const mutedBotIds = new Set(prefs.mutedNotificationBotIds);
   const uiBots = bots();
   const activeRuntimeBots = rtBots().filter((b: RuntimeBot) => !b.hidden && !excludedOwnership(b));
@@ -576,7 +772,7 @@ export async function deliverPetNotification(
   if (!transport.update) {
     return sendDesktopPetNotification(event);
   }
-  const dnd = untracked(() => !preferences().desktopNotifications);
+  const dnd = untracked(() => !preferences().desktopNotifications || isFocusDndActive(preferences().focusDndUntil, now));
   if (!dnd) {
     const changed = bubbleQueue.enqueue(event, now);
     if (changed) {
@@ -715,6 +911,13 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
     setPreference("desktopPetPosition", event.position);
     return;
   }
+  if (event.type === "fullscreen_changed") {
+    fullscreenActive.set(event.active);
+    if (event.active && untracked(() => preferences().desktopPetHideOnFullscreen)) {
+      cancelPetVoiceSession();
+    }
+    return;
+  }
   if (event.type === "pet_double_clicked") {
     void focusDesktopMainWindow();
     return;
@@ -754,6 +957,12 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
   if (event.type === "context_action") {
     if (event.action === "show_main") {
       void focusDesktopMainWindow();
+    } else if (event.action === "pause_30m") {
+      pauseDesktopPetTemporarily(MANUAL_HIDE_30M_MS);
+    } else if (event.action === "pause_1h") {
+      pauseDesktopPetTemporarily(MANUAL_HIDE_1H_MS);
+    } else if (event.action === "pause_manual") {
+      pauseDesktopPetTemporarily();
     } else if (event.action === "open_settings") {
       void focusDesktopMainWindow();
       settingsSection.set("general");
@@ -816,38 +1025,75 @@ export function connectDesktopPet() {
   stopRuntimeSub = subscribeRuntimeTransitions(handleRuntimeTransitionForMood);
   void refreshDesktopPetCapability();
 
-  // Sync window visibility & availability whenever capability or user toggle changes.
+  // Keep timed Focus DND auto-expiry active even if the desktop pet itself is disabled.
+  effect(() => {
+    const until = preferences().focusDndUntil;
+    scheduleFocusDndExpiry(until);
+  });
+
+  // Sync window visibility, fullscreen watch, and availability whenever capability, toggle,
+  // Focus DND, manual hide, or fullscreen state changes.
   effect(() => {
     const ready = capabilityProbed();
     const cap = capability();
-    const enabled = preferences().desktopPetEnabled;
+    const prefs = preferences();
+    focusDndRevision();
+    const fsActive = fullscreenActive();
+    const manualHide = manualHideState();
+    const failure = runtimeFailure();
     if (!ready) return;
 
+    const focusDndActive = isFocusDndActive(prefs.focusDndUntil);
+    if (!prefs.desktopPetEnabled) {
+      if (failure) runtimeFailure.set(null);
+      if (manualHide.active) {
+        clearManualHideTimer();
+        manualHideState.set({ active: false });
+      }
+      if (fsActive) fullscreenActive.set(false);
+    }
+
+    syncFullscreenWatchIfChanged(
+      shouldWatchDesktopFullscreen({
+        enabled: prefs.desktopPetEnabled,
+        hideOnFullscreen: prefs.desktopPetHideOnFullscreen,
+        capabilitySupported: cap.supported,
+        hasRuntimeFailure: Boolean(prefs.desktopPetEnabled && failure),
+        focusDndActive,
+        manualHideActive: prefs.desktopPetEnabled && manualHide.active,
+      }),
+    );
+
+    const desired = resolveDesiredPetAvailability({
+      enabled: prefs.desktopPetEnabled,
+      capability: cap,
+      runtimeFailure: prefs.desktopPetEnabled ? failure : null,
+      focusDndActive,
+      focusDndUntil: prefs.focusDndUntil,
+      hideOnFullscreen: prefs.desktopPetHideOnFullscreen,
+      fullscreenActive: prefs.desktopPetEnabled ? fsActive : false,
+      manualHide: prefs.desktopPetEnabled ? manualHide : { active: false },
+    });
+
+    if (desired.status !== "active") {
+      syncGeneration += 1;
+      lastSentStateKey = "";
+      clearBubbleExpiryTimer();
+      bubbleQueue.clear();
+      if (windowShown) {
+        cancelPetVoiceSession();
+        windowShown = false;
+        void hideDesktopPetWindow();
+      }
+      setPetAvailability(desired);
+      return;
+    }
+
+    if (windowShown && untracked(availability).status === "active") {
+      return;
+    }
+
     const gen = ++syncGeneration;
-    if (!enabled) {
-      lastSentStateKey = "";
-      clearBubbleExpiryTimer();
-      bubbleQueue.clear();
-      if (windowShown) {
-        windowShown = false;
-        void hideDesktopPetWindow();
-      }
-      disableDesktopPet();
-      return;
-    }
-
-    if (!cap.supported) {
-      lastSentStateKey = "";
-      clearBubbleExpiryTimer();
-      bubbleQueue.clear();
-      if (windowShown) {
-        windowShown = false;
-        void hideDesktopPetWindow();
-      }
-      markDesktopPetUnavailable(cap.reason, cap.detail);
-      return;
-    }
-
     const initialRender = untracked(computeCurrentRenderState);
     const savedPos = untracked(() => preferences().desktopPetPosition);
     void showDesktopPetWindow(initialRender, savedPos).then((res) => {
@@ -855,14 +1101,13 @@ export function connectDesktopPet() {
       if (res.ok) {
         windowShown = true;
         lastSentStateKey = renderStateKey(initialRender);
-        activateDesktopPet(cap.backend);
+        activateDesktopPet(desired.backend);
       } else {
         windowShown = false;
         lastSentStateKey = "";
-        markDesktopPetUnavailable(
-          (res.reason as PetUnavailableReason | undefined) ?? "window_init_failed",
-          res.detail,
-        );
+        const failReason = (res.reason as PetUnavailableReason | undefined) ?? "window_init_failed";
+        runtimeFailure.set({ reason: failReason, ...(res.detail ? { detail: res.detail } : {}) });
+        markDesktopPetUnavailable(failReason, res.detail);
       }
     });
   });
@@ -894,14 +1139,21 @@ export function resetDesktopPetState() {
     transientTimer = null;
   }
   clearBubbleExpiryTimer();
+  clearFocusDndTimer();
+  clearManualHideTimer();
   bubbleQueue.clear();
   connected = false;
   windowShown = false;
   lastHideOnClose = null;
+  lastFullscreenWatch = null;
   lastSentStateKey = "";
   syncGeneration += 1;
   transientMood.set(null);
   bubbleRevision.set(0);
+  fullscreenActive.set(false);
+  manualHideState.set({ active: false });
+  runtimeFailure.set(null);
+  focusDndRevision.set(0);
   capability.set({ supported: false, reason: "native_unavailable" });
   capabilityProbed.set(false);
   availability.set({ status: "disabled" });

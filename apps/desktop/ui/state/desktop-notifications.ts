@@ -22,7 +22,7 @@ import {
   reportDesktopPetRuntimeFailure,
   type PetAvailability,
 } from "./desktop-pet";
-import { preferences } from "./preferences";
+import { isFocusDndActive, preferences } from "./preferences";
 import {
   subscribeRuntimeTransitions,
   type Attention,
@@ -1018,6 +1018,7 @@ function currentSettings(): NotificationSettings {
     return {
       enabled: prefs.desktopNotifications,
       onlyWhenInactive: prefs.desktopNotificationsOnlyWhenInactive,
+      focusDnd: isFocusDndActive(prefs.focusDndUntil),
       mutedBotIds: new Set(prefs.mutedNotificationBotIds),
     };
   });

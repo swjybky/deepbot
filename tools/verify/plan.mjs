@@ -117,9 +117,16 @@ export const COVERAGE = {
   'apps/desktop/ui/features/chat/AttentionCard.tsx': ['attention'],
   'apps/desktop/src/chat_file_picker.rs': ['chat'],
   'apps/desktop/src/folder_picker.rs': ['skills', 'chat'],
-  'apps/desktop/src/notifications.rs': ['settings', 'sidebar', 'chat', 'work'],
-  'apps/desktop/ui/services/desktop-notifications.ts': ['settings', 'sidebar', 'chat', 'work'],
-  'apps/desktop/ui/state/desktop-notifications.ts': ['settings', 'sidebar', 'chat', 'work'],
+  'apps/desktop/src/notifications.rs': ['settings', 'sidebar', 'chat', 'work', 'desktop-pet'],
+  'apps/desktop/src/pet/': ['desktop-pet'],
+  'apps/desktop/src/voice.rs': ['desktop-pet'],
+  'apps/desktop/ui/services/desktop-notifications.ts': ['settings', 'sidebar', 'chat', 'work', 'desktop-pet'],
+  'apps/desktop/ui/services/desktop-pet.ts': ['desktop-pet', 'settings'],
+  'apps/desktop/ui/services/desktop-voice.ts': ['desktop-pet'],
+  'apps/desktop/ui/state/desktop-notifications.ts': ['settings', 'sidebar', 'chat', 'work', 'desktop-pet'],
+  'apps/desktop/ui/state/desktop-pet.ts': ['desktop-pet', 'settings'],
+  'apps/desktop/ui/state/pet-bubbles.ts': ['desktop-pet'],
+  'apps/desktop/ui/state/desktop-voice.ts': ['desktop-pet'],
   'apps/desktop/ui/services/folder-picker.ts': ['skills', 'chat'],
   'apps/desktop/ui/features/create-bot/': ['create-bot'],
   'apps/desktop/ui/features/bot-sharing/': ['create-bot'],
@@ -130,6 +137,8 @@ export const COVERAGE = {
   'apps/desktop/ui/features/bot-info/LibraryPreviewDialog.tsx': ['library', 'chat'],
   'apps/desktop/ui/state/routine-display.ts': ['bot-configuration', 'work'],
   'apps/desktop/ui/features/settings/': ['settings'],
+  'apps/desktop/ui/features/settings/sections/DesktopPetSettings.tsx': ['desktop-pet', 'settings'],
+  'apps/desktop/ui/features/settings/sections/VoiceSettings.tsx': ['desktop-pet', 'settings'],
   'apps/desktop/ui/features/settings/models/': ['model-settings'],
   'apps/desktop/ui/features/settings/sections/SkillSettings.tsx': ['skills'],
   'apps/desktop/ui/features/sidebar/': ['sidebar', 'team'],
@@ -155,6 +164,8 @@ export const COVERAGE = {
   'packages/agent/src/runtime/chat-images.ts': ['chat'],
   'packages/agent/src/runtime/chat-files.ts': ['chat'],
   'packages/agent/src/runtime/skills.ts': ['skills'],
+  'packages/agent/src/runtime/voice.ts': ['desktop-pet'],
+  'apps/shared/voice-config.ts': ['desktop-pet'],
 };
 export const SHARED = [
   'apps/desktop/App.tsx', 'apps/desktop/ui/AppShell.tsx', 'apps/desktop/ui/state/', 'apps/desktop/ui/services/',
@@ -209,7 +220,9 @@ export function selectWork(changed, scenarios) {
       if (/^apps\/desktop\/tests\/[^/]+\.test\.tsx$/.test(file)) desktopTests.add(file);
       else desktopSource = true;
     } else if (file.startsWith('apps/mobile/')) { note('mobile', file); continue; } // Android has no desktop scenarios
-    else if (file.startsWith('tools/verify/')) {
+    else if (file.startsWith('apps/shared/')) {
+      for (const s of ['agent-types', 'agent', 'desktop', 'mobile']) note(s, file);
+    } else if (file.startsWith('tools/verify/')) {
       note('verify', file);
       const scenario = /^tools\/verify\/scenarios\/([^/]+)\.json$/.exec(file)?.[1];
       if (scenario) extraScenarios.add(scenario);

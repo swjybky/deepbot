@@ -122,11 +122,18 @@ export interface PetDeliveryResult {
   reason?: string;
 }
 
-export type PetContextAction = "show_main" | "open_settings" | "quit";
+export type PetContextAction =
+  | "show_main"
+  | "pause_30m"
+  | "pause_1h"
+  | "pause_manual"
+  | "open_settings"
+  | "quit";
 
 export type PetNativeWindowEvent =
   | { type: "window_lost"; reason?: string }
   | { type: "position_changed"; position: PetSavedPosition }
+  | { type: "fullscreen_changed"; active: boolean }
   | { type: "pet_double_clicked" }
   | { type: "context_action"; action: PetContextAction }
   | {
@@ -152,6 +159,7 @@ export interface DesktopPetTransport {
   update?: (state: PetRenderState) => Promise<PetWindowOpResult>;
   resetPosition?: () => Promise<PetSavedPosition | null>;
   setHideOnClose?: (enabled: boolean) => Promise<void>;
+  setFullscreenWatch?: (enabled: boolean) => Promise<void>;
   focusMainWindow?: () => Promise<void>;
   hideMainWindow?: () => Promise<void>;
   quitApp?: () => Promise<void>;
@@ -211,12 +219,20 @@ function normalizeNativeEvent(raw: NativePetEvent): PetNativeWindowEvent | null 
   if (raw.kind === "position_changed" && raw.position) {
     return { type: "position_changed", position: normalizePosition(raw.position) };
   }
+  if (raw.kind === "fullscreen_changed" && typeof raw.active === "boolean") {
+    return { type: "fullscreen_changed", active: raw.active };
+  }
   if (raw.kind === "pet_double_clicked") {
     return { type: "pet_double_clicked" };
   }
   if (
     raw.kind === "context_action" &&
-    (raw.action === "show_main" || raw.action === "open_settings" || raw.action === "quit")
+    (raw.action === "show_main" ||
+      raw.action === "pause_30m" ||
+      raw.action === "pause_1h" ||
+      raw.action === "pause_manual" ||
+      raw.action === "open_settings" ||
+      raw.action === "quit")
   ) {
     return { type: "context_action", action: raw.action };
   }
@@ -399,6 +415,9 @@ export function createNativeDesktopPetTransport(native: NativeDesktopPetModule):
     setHideOnClose: async (enabled) => {
       await native.setHideOnClose(enabled);
     },
+    setFullscreenWatch: async (enabled) => {
+      await native.setFullscreenWatch(enabled);
+    },
     focusMainWindow: async () => {
       await native.focusMainWindow();
     },
@@ -514,6 +533,13 @@ export async function setMainWindowHideOnClose(enabled: boolean): Promise<void> 
   } catch {}
 }
 
+export async function setDesktopPetFullscreenWatch(enabled: boolean): Promise<void> {
+  if (!transport.setFullscreenWatch) return;
+  try {
+    await transport.setFullscreenWatch(enabled);
+  } catch {}
+}
+
 export async function focusDesktopMainWindow(): Promise<void> {
   if (!transport.focusMainWindow) return;
   try {
@@ -575,6 +601,7 @@ export interface DesktopPetStubHandle {
   hideCalls: number;
   updateCalls: PetRenderState[];
   hideOnCloseValues: boolean[];
+  fullscreenWatchValues: boolean[];
   focusCalls: number;
   hideMainCalls: number;
   quitCalls: number;
@@ -603,6 +630,7 @@ export function createDesktopPetStubTransport(
   const showCalls: { state: PetRenderState; position: PetSavedPosition | null }[] = [];
   const updateCalls: PetRenderState[] = [];
   const hideOnCloseValues: boolean[] = [];
+  const fullscreenWatchValues: boolean[] = [];
   const queue: (PetNativeWindowEvent | null)[] = [];
   let wake: ((event: PetNativeWindowEvent | null) => void) | null = null;
 
@@ -613,6 +641,7 @@ export function createDesktopPetStubTransport(
     hideCalls: 0,
     updateCalls,
     hideOnCloseValues,
+    fullscreenWatchValues,
     focusCalls: 0,
     hideMainCalls: 0,
     quitCalls: 0,
@@ -665,6 +694,9 @@ export function createDesktopPetStubTransport(
     },
     setHideOnClose: async (enabled) => {
       hideOnCloseValues.push(enabled);
+    },
+    setFullscreenWatch: async (enabled) => {
+      fullscreenWatchValues.push(enabled);
     },
     focusMainWindow: async () => {
       handle.focusCalls += 1;

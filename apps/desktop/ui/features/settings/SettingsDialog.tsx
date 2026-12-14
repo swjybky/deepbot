@@ -53,7 +53,7 @@ export function SettingsDialog() {
             ))}
           </NavList>
         </View>
-        <Scroll class="flex-1" contentClass="px-10 pb-10 pt-8">
+        <Scroll testID="settings-scroll" class="flex-1" contentClass="px-10 pb-10 pt-8">
           <DirectionalPane keyValue={current().id} direction={direction()} axis="y" distance={14} duration={MOTION_MS.desktop.tab}>
             <Text role="header" class="mb-6 text-heading font-semibold text-foreground">
               {current().label}

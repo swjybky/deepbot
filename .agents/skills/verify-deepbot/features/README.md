@@ -54,6 +54,7 @@
 - [Bot 团队与协作](./team.md)：组建/管理独立团队、侧栏团队模式分组视图、同团队 Bot 双向互发消息协作。
 - [资料库](./library.md)：添加、预览、删除记忆；事项资料的做法。
 - [提问卡片](./attention.md)：Bot 用 `ask` 发问，用户点选项作答，答案回到 Bot。
+- [桌面宠物与语音识别](./desktop-pet.md)：「我的设置 → 通用」的专注免打扰、桌面宠物开关与降级提示、全屏隐藏与云端语音识别配置。
 
 ## 场景与功能对照
 
@@ -70,3 +71,4 @@
 | `team-collaboration` | team.md |
 | `library-memory` | library.md |
 | `attention-ask` | attention.md |
+| `desktop-pet` | desktop-pet.md |

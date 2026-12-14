@@ -12,6 +12,7 @@ import { setFolderPickerSource } from "./ui/services/folder-picker";
 import { setImageSizeReader } from "./ui/state/chat-images";
 import { setT3DesktopOpener } from "./ui/state/t3-thread";
 import { classifyTextFormat, sanitizeDownloadName, type EventPayload, type FileInspectResult, type HostMessage, type ModelConfig, type SkillEntry, type Snapshot } from "../../packages/agent/src/protocol";
+import { defaultVoiceConfig, providerLabel, summarizeVoiceConfig, VOICE_PROVIDERS } from "../shared/voice-config";
 import { defaultSettings, emptySnapshot } from "../../packages/agent/src/defaults";
 import { decodeHostMessage } from "../../packages/agent/src/wire";
 import { isRecord } from "../../packages/agent/src/wire-values";
@@ -49,6 +50,7 @@ const initial: Snapshot = {
  sharedFolder: "/tmp/deepbot-data/shared",
  skills: [],
  skillsFolder: "/tmp/deepbot-data/skills",
+ voiceConfig: summarizeVoiceConfig(defaultVoiceConfig()),
 };
 let snapshot = initial;
 if (host.params.longCards) snapshot = { ...snapshot,
@@ -1057,6 +1059,35 @@ setAgentTransport({
    }, 800);
   }
   if (command.type === "settings.update") snapshot = { ...snapshot, settings: { ...snapshot.settings, ...command.settings } };
+  if (command.type === "voice.config.save") {
+   const current = snapshot.voiceConfig ?? summarizeVoiceConfig(defaultVoiceConfig());
+   const providers = { ...current.providers };
+   for (const id of VOICE_PROVIDERS) {
+    const patch = command.config.providers?.[id];
+    if (!patch) continue;
+    const prev = providers[id];
+    providers[id] = {
+     model: patch.model?.trim() || prev.model,
+     endpoint: patch.endpoint?.trim() || prev.endpoint,
+     hasApiKey: prev.hasApiKey || Boolean(patch.apiKey?.trim()),
+    };
+   }
+   snapshot = {
+    ...snapshot,
+    voiceConfig: {
+     provider: command.config.provider,
+     language: command.config.language ?? current.language,
+     providers,
+    },
+   };
+   push({ type: "snapshot", snapshot });
+   push({ type: "voice.result", requestId: command.requestId, ok: true, message: "语音识别配置已保存" });
+   return;
+  }
+  if (command.type === "voice.config.test") {
+   push({ type: "voice.result", requestId: command.requestId, ok: true, message: `${providerLabel(command.config.provider)} 连接成功` });
+   return;
+  }
   if (command.type === "rule.upsert") snapshot = { ...snapshot, rules: [...snapshot.rules.filter(r => r.id !== command.rule.id), command.rule] };
   if (command.type === "routine.upsert") snapshot = { ...snapshot, routines: [...snapshot.routines.filter(r => r.id !== command.routine.id), command.routine] };
   if (command.type === "routine.delete") snapshot = { ...snapshot, routines: snapshot.routines.filter(r => r.id !== command.routineId || r.botId !== command.botId) };
@@ -1496,6 +1527,36 @@ setDesktopNotificationTransport({
 });
 if (host.params.petStub) {
  const petStub = createDesktopPetStubTransport({ capability: { supported: true, backend: "linux-xwayland" } });
+ const syncStats = () => {
+  void Storage.setItem("fixture:pet-stats", JSON.stringify({
+   shows: petStub.showCalls.length,
+   hides: petStub.hideCalls,
+   fullscreenWatch: petStub.fullscreenWatchValues,
+   hideOnClose: petStub.hideOnCloseValues,
+  }));
+ };
+ const origShow = petStub.transport.show;
+ petStub.transport.show = async (state, pos) => {
+  const res = await origShow!(state, pos);
+  syncStats();
+  return res;
+ };
+ const origHide = petStub.transport.hide;
+ petStub.transport.hide = async () => {
+  const res = await origHide!();
+  syncStats();
+  return res;
+ };
+ const origFs = petStub.transport.setFullscreenWatch;
+ petStub.transport.setFullscreenWatch = async (enabled) => {
+  await origFs?.(enabled);
+  syncStats();
+ };
+ const origHideClose = petStub.transport.setHideOnClose;
+ petStub.transport.setHideOnClose = async (enabled) => {
+  await origHideClose?.(enabled);
+  syncStats();
+ };
  const origHideMain = petStub.transport.hideMainWindow;
  petStub.transport.hideMainWindow = async () => {
   await origHideMain?.();

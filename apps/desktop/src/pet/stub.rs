@@ -41,6 +41,10 @@ impl PetPlatformBackend for StubPetBackend {
         Ok(())
     }
 
+    fn set_fullscreen_watch(&mut self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
     fn focus_main_window(&mut self) -> Result<(), String> {
         Ok(())
     }

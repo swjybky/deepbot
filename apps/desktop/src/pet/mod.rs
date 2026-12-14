@@ -134,6 +134,7 @@ pub struct PetNativeEvent {
     pub was_main_hidden: Option<bool>,
     pub cancelling: Option<bool>,
     pub cancelled: Option<bool>,
+    pub active: Option<bool>,
 }
 
 impl PetNativeEvent {
@@ -152,6 +153,15 @@ impl PetNativeEvent {
             was_main_hidden: None,
             cancelling: None,
             cancelled: None,
+            active: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn fullscreen_changed(active: bool) -> Self {
+        Self {
+            active: Some(active),
+            ..Self::empty("fullscreen_changed")
         }
     }
 
@@ -265,6 +275,7 @@ pub trait PetPlatformBackend {
     fn update(&mut self, state: &PetRenderState) -> PetOpResult;
     fn reset_position(&mut self) -> Result<PetPosition, String>;
     fn set_hide_on_close(&mut self, enabled: bool) -> Result<(), String>;
+    fn set_fullscreen_watch(&mut self, enabled: bool) -> Result<(), String>;
     fn focus_main_window(&mut self) -> Result<(), String>;
     fn hide_main_window(&mut self) -> Result<(), String>;
     fn quit_app(&mut self) -> Result<(), String>;
@@ -379,6 +390,18 @@ pub async fn set_hide_on_close(enabled: bool) -> Result<(), String> {
     {
         let mut backend = stub::StubPetBackend;
         backend.set_hide_on_close(enabled)
+    }
+}
+
+pub async fn set_fullscreen_watch(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run_on_main(move |backend| backend.set_fullscreen_watch(enabled)).await?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut backend = stub::StubPetBackend;
+        backend.set_fullscreen_watch(enabled)
     }
 }
 

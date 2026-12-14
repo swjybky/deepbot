@@ -5,6 +5,13 @@ import type { ExecutorSettings, Permissions } from "../../../../packages/agent/s
 import { arrayOf, boolean, hasKey, nullable, number, oneOf, shape, string } from "../../../../packages/agent/src/wire-values";
 import type { PetSavedPosition } from "../services/desktop-pet";
 
+export type FocusDndPreset = "off" | "30m" | "1h" | "always";
+
+/** Canonical persisted sentinel for indefinite Focus DND (JSON cannot encode Infinity). */
+export const FOCUS_DND_ALWAYS = -1;
+export const FOCUS_DND_30M_MS = 30 * 60_000;
+export const FOCUS_DND_1H_MS = 60 * 60_000;
+
 /** Local display preferences persist in NSH Storage; execution permissions come from the sidecar. */
 export interface Preferences {
   /** 打开对话时展开 Bot 信息 */
@@ -18,12 +25,16 @@ export interface Preferences {
   hiddenPeerDevices: string[];
   /** 启用桌面宠物悬浮窗口（默认关闭，保持原有通知与关窗行为不变） */
   desktopPetEnabled: boolean;
+  /** 全屏与专注免打扰时自动隐藏桌面宠物 */
+  desktopPetHideOnFullscreen: boolean;
   /** 桌面宠物按住说话识别成功后是否自动直接发送（关闭时填入主窗口输入框草稿） */
   desktopPetVoiceAutoSend: boolean;
   /** 桌面宠物独立选定的发信目标 Bot ID（为空时回退至主窗口当前 Bot） */
   desktopPetTargetBotId: string;
   /** 桌面宠物最近一次停靠/拖动落位（跨重启与多屏恢复） */
   desktopPetPosition: PetSavedPosition | null;
+  /** 专注免打扰截止时间：null = 关闭，-1 = 持续开启，正时间戳 = 定时到期自动恢复 */
+  focusDndUntil: number | null;
 }
 
 export type PermissionId = keyof Permissions;
@@ -48,9 +59,11 @@ const defaults: Preferences = {
   mutedNotificationBotIds: [],
   hiddenPeerDevices: [],
   desktopPetEnabled: false,
+  desktopPetHideOnFullscreen: true,
   desktopPetVoiceAutoSend: true,
   desktopPetTargetBotId: "",
   desktopPetPosition: null,
+  focusDndUntil: null,
 };
 const savedPetPosition = shape({
   monitorKey: string,
@@ -67,9 +80,11 @@ const savedPreferences = shape({}, {
   mutedNotificationBotIds: arrayOf(string),
   hiddenPeerDevices: arrayOf(string),
   desktopPetEnabled: boolean,
+  desktopPetHideOnFullscreen: boolean,
   desktopPetVoiceAutoSend: boolean,
   desktopPetTargetBotId: string,
   desktopPetPosition: nullable(savedPetPosition),
+  focusDndUntil: nullable(number),
 });
 export const preferences = signal<Preferences>(defaults);
 void readLocalJson("preferences", savedPreferences).then(saved => {
@@ -78,8 +93,57 @@ void readLocalJson("preferences", savedPreferences).then(saved => {
   for (const key of Object.keys(defaults)) {
     if (hasKey(saved, key)) Object.assign(value, { [key]: saved[key] });
   }
+  if (
+    value.focusDndUntil !== null &&
+    value.focusDndUntil !== FOCUS_DND_ALWAYS &&
+    (!Number.isFinite(value.focusDndUntil) || value.focusDndUntil <= Date.now())
+  ) {
+    value.focusDndUntil = null;
+  }
   preferences.set(value);
 });
+
+export function isFocusDndActive(until: number | null | undefined, now = Date.now()): boolean {
+  if (until === null || until === undefined) return false;
+  if (until === FOCUS_DND_ALWAYS || until === Infinity) return true;
+  return Number.isFinite(until) && until > now;
+}
+
+export function focusDndPreset(until: number | null | undefined, now = Date.now()): FocusDndPreset {
+  if (!isFocusDndActive(until, now)) return "off";
+  if (until === FOCUS_DND_ALWAYS || until === Infinity) return "always";
+  return (until as number) - now <= 35 * 60_000 ? "30m" : "1h";
+}
+
+export function focusDndUntilForPreset(preset: FocusDndPreset, now = Date.now()): number | null {
+  switch (preset) {
+    case "off":
+      return null;
+    case "30m":
+      return now + FOCUS_DND_30M_MS;
+    case "1h":
+      return now + FOCUS_DND_1H_MS;
+    case "always":
+      return FOCUS_DND_ALWAYS;
+  }
+}
+
+export function formatFocusDndRemaining(until: number | null | undefined, now = Date.now()): string {
+  if (!isFocusDndActive(until, now)) return "";
+  if (until === FOCUS_DND_ALWAYS || until === Infinity) return "持续开启";
+  const mins = Math.max(1, Math.ceil(((until as number) - now) / 60_000));
+  return `剩余约 ${mins} 分钟`;
+}
+
+export function setFocusDndPreset(preset: FocusDndPreset, now = Date.now()) {
+  setPreference("focusDndUntil", focusDndUntilForPreset(preset, now));
+}
+
+export function clearFocusDnd() {
+  if (preferences().focusDndUntil !== null) {
+    setPreference("focusDndUntil", null);
+  }
+}
 
 export function setPreference<K extends keyof Preferences>(key: K, value: Preferences[K]) {
   preferences.set({ ...preferences(), [key]: value });

@@ -54,8 +54,11 @@ async function flushMicrotasks(rounds = 8) {
 function resetPrefs() {
   setPreference("desktopNotifications", true);
   setPreference("desktopPetEnabled", false);
+  setPreference("desktopPetHideOnFullscreen", true);
+  setPreference("desktopPetVoiceAutoSend", true);
   setPreference("desktopPetTargetBotId", "");
   setPreference("desktopPetPosition", null);
+  setPreference("focusDndUntil", null);
   clearComposerReturnToHidden();
   closeModal();
 }
@@ -429,6 +432,7 @@ test("native adapter normalizes capability, position bounds, events, and update 
       absY: 640,
     }),
     setHideOnClose: async () => {},
+    setFullscreenWatch: async () => {},
     focusMainWindow: async () => {},
     hideMainWindow: async () => {},
     quitApp: async () => {},

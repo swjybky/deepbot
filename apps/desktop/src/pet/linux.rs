@@ -689,6 +689,10 @@ struct LinuxPetHost {
     x11_display: Option<gdk::Display>,
     css_installed_on_display: bool,
     main_destroy_hooked: bool,
+    fullscreen_watch_enabled: bool,
+    last_fullscreen_active: bool,
+    main_fullscreen_signal: Option<(gtk4::Window, glib::SignalHandlerId)>,
+    x11_fullscreen_timer: Option<glib::SourceId>,
     runtime: Option<Rc<PetWindowRuntime>>,
 }
 
@@ -698,6 +702,10 @@ impl Default for LinuxPetHost {
             x11_display: None,
             css_installed_on_display: false,
             main_destroy_hooked: false,
+            fullscreen_watch_enabled: false,
+            last_fullscreen_active: false,
+            main_fullscreen_signal: None,
+            x11_fullscreen_timer: None,
             runtime: None,
         }
     }
@@ -768,6 +776,96 @@ impl LinuxPetHost {
         self.css_installed_on_display = true;
     }
 
+    fn own_pet_xids(&self) -> Vec<u64> {
+        let Some(rt) = self.runtime.as_ref() else {
+            return Vec::new();
+        };
+        let mut xids = Vec::with_capacity(3);
+        if let Some(id) = *rt.xid.borrow() {
+            xids.push(id);
+        }
+        if let Some(id) = *rt.bubble_xid.borrow() {
+            xids.push(id);
+        }
+        if let Some(id) = *rt.menu_xid.borrow() {
+            xids.push(id);
+        }
+        xids
+    }
+
+    fn query_fullscreen_active(&self) -> bool {
+        if find_main_gtk_window().is_some_and(|w| w.is_fullscreen()) {
+            return true;
+        }
+        if let Some(default_display) = gdk::Display::default()
+            && x11::is_x11_display(&default_display)
+        {
+            return x11::is_active_window_fullscreen(&default_display, &self.own_pet_xids());
+        }
+        false
+    }
+
+    fn sync_fullscreen_state(&mut self) {
+        if !self.fullscreen_watch_enabled {
+            return;
+        }
+        let active = self.query_fullscreen_active();
+        if active != self.last_fullscreen_active {
+            self.last_fullscreen_active = active;
+            push_event(PetNativeEvent::fullscreen_changed(active));
+        }
+    }
+
+    fn stop_fullscreen_watch(&mut self) {
+        self.fullscreen_watch_enabled = false;
+        self.last_fullscreen_active = false;
+        if let Some(timer) = self.x11_fullscreen_timer.take() {
+            timer.remove();
+        }
+        if let Some((win, handler_id)) = self.main_fullscreen_signal.take() {
+            win.disconnect(handler_id);
+        }
+    }
+
+    fn set_fullscreen_watch(&mut self, enabled: bool) {
+        if !enabled {
+            self.stop_fullscreen_watch();
+            return;
+        }
+        if self.fullscreen_watch_enabled {
+            return;
+        }
+        self.fullscreen_watch_enabled = true;
+        self.ensure_main_destroy_hook();
+
+        if let Some(main_win) = find_main_gtk_window() {
+            let handler_id = main_win.connect_fullscreened_notify(|_| {
+                HOST.with(|slot| {
+                    slot.borrow_mut().sync_fullscreen_state();
+                });
+            });
+            self.main_fullscreen_signal = Some((main_win, handler_id));
+        }
+
+        if let Some(default_display) = gdk::Display::default()
+            && x11::is_x11_display(&default_display)
+        {
+            let timer_id = glib::timeout_add_local(std::time::Duration::from_secs(1), || {
+                HOST.with(|slot| {
+                    let mut host = slot.borrow_mut();
+                    if !host.fullscreen_watch_enabled {
+                        return glib::ControlFlow::Break;
+                    }
+                    host.sync_fullscreen_state();
+                    glib::ControlFlow::Continue
+                })
+            });
+            self.x11_fullscreen_timer = Some(timer_id);
+        }
+
+        self.sync_fullscreen_state();
+    }
+
     fn ensure_main_destroy_hook(&mut self) {
         if self.main_destroy_hooked {
             return;
@@ -779,6 +877,7 @@ impl LinuxPetHost {
         main_win.connect_destroy(|_| {
             HOST.with(|slot| {
                 let mut host = slot.borrow_mut();
+                host.stop_fullscreen_watch();
                 if let Some(rt) = host.runtime.take() {
                     rt.destroy();
                 }
@@ -866,6 +965,11 @@ impl LinuxPetHost {
         let menu_model = gio::Menu::new();
         menu_model.append(Some("显示主窗口"), Some("pet.show_main"));
         menu_model.append(Some("重置位置"), Some("pet.reset_position"));
+        let pause_submenu = gio::Menu::new();
+        pause_submenu.append(Some("30 分钟"), Some("pet.pause_30m"));
+        pause_submenu.append(Some("1 小时"), Some("pet.pause_1h"));
+        pause_submenu.append(Some("直到手动恢复"), Some("pet.pause_manual"));
+        menu_model.append_submenu(Some("暂时隐藏"), &pause_submenu);
         menu_model.append(Some("打开设置"), Some("pet.open_settings"));
         let quit_section = gio::Menu::new();
         quit_section.append(Some("退出 DeepBot"), Some("pet.quit"));
@@ -946,6 +1050,27 @@ impl LinuxPetHost {
                     let cur = *rt.logical_origin.borrow();
                     rt.animate_to_logical(cur, (tx, ty), pos);
                 }
+            });
+            actions.add_action(&action);
+        }
+        {
+            let action = gio::SimpleAction::new("pause_30m", None);
+            action.connect_activate(|_, _| {
+                push_event(PetNativeEvent::context_action("pause_30m"));
+            });
+            actions.add_action(&action);
+        }
+        {
+            let action = gio::SimpleAction::new("pause_1h", None);
+            action.connect_activate(|_, _| {
+                push_event(PetNativeEvent::context_action("pause_1h"));
+            });
+            actions.add_action(&action);
+        }
+        {
+            let action = gio::SimpleAction::new("pause_manual", None);
+            action.connect_activate(|_, _| {
+                push_event(PetNativeEvent::context_action("pause_manual"));
             });
             actions.add_action(&action);
         }
@@ -1799,6 +1924,7 @@ impl LinuxPetHost {
 fn quit_app_on_main_thread() {
     HOST.with(|slot| {
         let mut host = slot.borrow_mut();
+        host.stop_fullscreen_watch();
         if let Some(rt) = host.runtime.take() {
             rt.destroy();
         }
@@ -1897,6 +2023,13 @@ impl PetPlatformBackend for LinuxPetBackend {
                 main_win.remove_css_class(HIDE_ON_CLOSE_CLASS);
             }
         }
+        Ok(())
+    }
+
+    fn set_fullscreen_watch(&mut self, enabled: bool) -> Result<(), String> {
+        HOST.with(|slot| {
+            slot.borrow_mut().set_fullscreen_watch(enabled);
+        });
         Ok(())
     }
 

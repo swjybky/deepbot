@@ -5,8 +5,9 @@ import { Menu, titleBar } from "nsh/desktop";
 import { avatarHover, BotAvatar, computeFlip, configureSectionLayout, Icon, IconButton, measureRect, MOTION_MS, MOVE_EASE, Pressable, UserAvatar, type ScreenRect } from "../../components";
 import { ShareMarker } from "../../components/ShareMarker";
 import { bots, currentBotId, deleteBot, hiddenBots, lastLine, otherBots, pinnedBots, setBotHidden, setBotPinned, setBotSupervisor, supervisorOfBot, teams } from "../../state/bots";
+import { petAvailability, resumeDesktopPet } from "../../state/desktop-pet";
 import { notify } from "../../state/feedback";
-import { isBotNotificationMuted, setBotNotificationMuted } from "../../state/preferences";
+import { clearFocusDnd, isBotNotificationMuted, preferences, setBotNotificationMuted } from "../../state/preferences";
 import { isUnread, markRead, markUnread } from "../../state/unread";
 import { requestShare, runtime, type BotTeam } from "../../state/runtime";
 import { canShareBot, sharedBotLabel, shareErrorMessage } from "../../state/sharing";
@@ -327,6 +328,42 @@ export function Sidebar() {
             </If>
           </Scroll>
         </View>
+      </If>
+
+      <If when={preferences().desktopPetEnabled && petAvailability().status === "paused"}>
+        {() => {
+          const state = petAvailability();
+          const reason = state.status === "paused" ? state.reason : "manual_hide";
+          const label =
+            reason === "focus_dnd"
+              ? "专注免打扰 · 点击恢复宠物"
+              : reason === "fullscreen"
+                ? "全屏自动隐藏 · 退出全屏恢复"
+                : "宠物已隐藏 · 点击恢复";
+          return (
+            <View class="px-3 pb-1">
+              <Pressable
+                onPress={() => {
+                  if (reason === "focus_dnd") {
+                    clearFocusDnd();
+                    notify("info", "已结束专注免打扰并恢复桌面宠物");
+                  } else if (reason === "manual_hide") {
+                    resumeDesktopPet();
+                    notify("info", "已恢复桌面宠物显示");
+                  } else {
+                    openModal("settings");
+                  }
+                }}
+                accessibilityLabel={label}
+                testID="sidebar-pet-paused-pill"
+                class="flex-row items-center gap-1.5 rounded-full border border-edge bg-card px-2.5 py-1 hover:bg-sidebar-accent/60 active:bg-sidebar-accent"
+              >
+                <Icon name={reason === "focus_dnd" ? "bellOff" : "clock"} size={13} color={token("muted-foreground")} />
+                <Text class="min-w-0 flex-1 line-clamp-1 text-caption text-muted-foreground">{label}</Text>
+              </Pressable>
+            </View>
+          );
+        }}
       </If>
 
       <View class="px-2 py-3.5">

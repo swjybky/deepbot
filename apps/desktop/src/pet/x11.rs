@@ -16,6 +16,7 @@ const RTLD_DEFAULT: *mut c_void = ptr::null_mut();
 
 const XA_ATOM: c_ulong = 4;
 const XA_CARDINAL: c_ulong = 6;
+const XA_WINDOW: c_ulong = 33;
 const PROP_MODE_REPLACE: c_int = 0;
 const CLIENT_MESSAGE: c_int = 33;
 const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
@@ -49,6 +50,8 @@ struct GdkX11Symbols {
     display_get_type: unsafe extern "C" fn() -> glib::ffi::GType,
     display_get_xdisplay: unsafe extern "C" fn(*mut gdk::ffi::GdkDisplay) -> *mut c_void,
     surface_get_xid: unsafe extern "C" fn(*mut gdk::ffi::GdkSurface) -> c_ulong,
+    error_trap_push: Option<unsafe extern "C" fn(*mut gdk::ffi::GdkDisplay)>,
+    error_trap_pop_ignored: Option<unsafe extern "C" fn(*mut gdk::ffi::GdkDisplay)>,
 }
 
 struct X11Symbols {
@@ -132,6 +135,11 @@ fn gdk_x11() -> Option<&'static GdkX11Symbols> {
                 display_get_type: load_sym(RTLD_DEFAULT, b"gdk_x11_display_get_type\0")?,
                 display_get_xdisplay: load_sym(RTLD_DEFAULT, b"gdk_x11_display_get_xdisplay\0")?,
                 surface_get_xid: load_sym(RTLD_DEFAULT, b"gdk_x11_surface_get_xid\0")?,
+                error_trap_push: load_sym(RTLD_DEFAULT, b"gdk_x11_display_error_trap_push\0"),
+                error_trap_pop_ignored: load_sym(
+                    RTLD_DEFAULT,
+                    b"gdk_x11_display_error_trap_pop_ignored\0",
+                ),
             })
         })
         .as_ref()
@@ -412,4 +420,137 @@ pub fn query_net_workarea(display: &gdk::Display) -> Option<Rect> {
         (xlib.free)(prop.cast());
     }
     result
+}
+
+pub(crate) fn should_ignore_active_xid(active_xid: u64, own_xids: &[u64]) -> bool {
+    active_xid == 0 || own_xids.contains(&active_xid)
+}
+
+pub(crate) fn atoms_contain(atoms: &[c_ulong], target: c_ulong) -> bool {
+    target != 0 && atoms.contains(&target)
+}
+
+/// Pure X11 check: reads `_NET_ACTIVE_WINDOW` on the root window and inspects whether its
+/// `_NET_WM_STATE` contains `_NET_WM_STATE_FULLSCREEN`. Uses GDK's X11 error trap so racing
+/// against a closing window never aborts the process.
+pub fn is_active_window_fullscreen(display: &gdk::Display, own_xids: &[u64]) -> bool {
+    let (Some(syms), Some(xlib), Some(xdisp)) = (gdk_x11(), x11(), raw_xdisplay(display)) else {
+        return false;
+    };
+    let root = unsafe { (xlib.default_root_window)(xdisp) };
+    let Some(active_atom) = intern_atom(xlib, xdisp, "_NET_ACTIVE_WINDOW") else {
+        return false;
+    };
+    let Some(wm_state_atom) = intern_atom(xlib, xdisp, "_NET_WM_STATE") else {
+        return false;
+    };
+    let Some(fullscreen_atom) = intern_atom(xlib, xdisp, "_NET_WM_STATE_FULLSCREEN") else {
+        return false;
+    };
+
+    let mut actual_type: c_ulong = 0;
+    let mut actual_format: c_int = 0;
+    let mut nitems: c_ulong = 0;
+    let mut bytes_after: c_ulong = 0;
+    let mut prop: *mut c_uchar = ptr::null_mut();
+
+    let active_xid = {
+        let status = unsafe {
+            (xlib.get_window_property)(
+                xdisp,
+                root,
+                active_atom,
+                0,
+                1,
+                0,
+                XA_WINDOW,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut prop,
+            )
+        };
+        if status != 0 || prop.is_null() {
+            return false;
+        }
+        let xid = if actual_format == 32 && nitems >= 1 {
+            let vals = unsafe { std::slice::from_raw_parts(prop.cast::<c_ulong>(), 1) };
+            vals[0] as u64
+        } else {
+            0
+        };
+        unsafe {
+            (xlib.free)(prop.cast());
+        }
+        xid
+    };
+
+    if should_ignore_active_xid(active_xid, own_xids) {
+        return false;
+    }
+
+    let gdk_ptr = display.to_glib_none().0;
+    if let Some(push) = syms.error_trap_push {
+        unsafe { push(gdk_ptr) };
+    }
+
+    actual_type = 0;
+    actual_format = 0;
+    nitems = 0;
+    bytes_after = 0;
+    prop = ptr::null_mut();
+
+    let status = unsafe {
+        (xlib.get_window_property)(
+            xdisp,
+            active_xid as c_ulong,
+            wm_state_atom,
+            0,
+            64,
+            0,
+            XA_ATOM,
+            &mut actual_type,
+            &mut actual_format,
+            &mut nitems,
+            &mut bytes_after,
+            &mut prop,
+        )
+    };
+
+    let is_fullscreen = if status == 0 && !prop.is_null() && actual_format == 32 && nitems > 0 {
+        let atoms = unsafe { std::slice::from_raw_parts(prop.cast::<c_ulong>(), nitems as usize) };
+        atoms_contain(atoms, fullscreen_atom)
+    } else {
+        false
+    };
+
+    if !prop.is_null() {
+        unsafe {
+            (xlib.free)(prop.cast());
+        }
+    }
+    if let Some(pop) = syms.error_trap_pop_ignored {
+        unsafe { pop(gdk_ptr) };
+    }
+    is_fullscreen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_zero_and_own_pet_xids() {
+        assert!(should_ignore_active_xid(0, &[101, 102]));
+        assert!(should_ignore_active_xid(101, &[101, 102]));
+        assert!(!should_ignore_active_xid(999, &[101, 102]));
+    }
+
+    #[test]
+    fn detects_fullscreen_atom_in_wm_state_list() {
+        assert!(atoms_contain(&[10, 42, 77], 42));
+        assert!(!atoms_contain(&[10, 77], 42));
+        assert!(!atoms_contain(&[0, 10], 0));
+    }
 }

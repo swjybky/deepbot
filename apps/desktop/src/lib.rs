@@ -141,6 +141,11 @@ impl DesktopPet {
         pet::set_hide_on_close(enabled).await
     }
 
+    /// Enable or disable native fullscreen monitoring (main window + pure X11 active window).
+    pub async fn set_fullscreen_watch(enabled: bool) -> Result<(), String> {
+        pet::set_fullscreen_watch(enabled).await
+    }
+
     /// Unhide and present the main application window (never the pet window).
     pub async fn focus_main_window() -> Result<(), String> {
         pet::focus_main_window().await
