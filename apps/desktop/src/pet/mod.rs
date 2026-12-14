@@ -73,10 +73,22 @@ pub struct PetBubbleRenderState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct PetBotOption {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub unread: bool,
+    pub disabled_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct PetRenderState {
     pub mood: String,
     pub dnd: bool,
+    pub target_bot_id: Option<String>,
+    pub target_bot_name: Option<String>,
     pub target_bot_color: Option<String>,
+    pub bot_options: Vec<PetBotOption>,
     pub badge_count: u32,
     pub approval_badge_count: u32,
     pub bubble: Option<PetBubbleRenderState>,
@@ -110,6 +122,7 @@ pub struct PetNativeEvent {
     pub work_id: Option<String>,
     pub attention_id: Option<String>,
     pub hovered: Option<bool>,
+    pub was_main_hidden: Option<bool>,
 }
 
 impl PetNativeEvent {
@@ -125,6 +138,7 @@ impl PetNativeEvent {
             work_id: None,
             attention_id: None,
             hovered: None,
+            was_main_hidden: None,
         }
     }
 
@@ -188,6 +202,31 @@ impl PetNativeEvent {
             ..Self::empty("bubble_hover_changed")
         }
     }
+
+    #[cfg(target_os = "linux")]
+    pub fn quick_input_requested(bot_id: Option<String>, was_main_hidden: bool) -> Self {
+        Self {
+            bot_id,
+            was_main_hidden: Some(was_main_hidden),
+            ..Self::empty("quick_input_requested")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn target_bot_selected(bot_id: impl Into<String>) -> Self {
+        Self {
+            bot_id: Some(bot_id.into()),
+            ..Self::empty("target_bot_selected")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn voice_placeholder_clicked(bot_id: Option<String>) -> Self {
+        Self {
+            bot_id,
+            ..Self::empty("voice_placeholder_clicked")
+        }
+    }
 }
 
 pub trait PetPlatformBackend {
@@ -198,6 +237,7 @@ pub trait PetPlatformBackend {
     fn reset_position(&mut self) -> Result<PetPosition, String>;
     fn set_hide_on_close(&mut self, enabled: bool) -> Result<(), String>;
     fn focus_main_window(&mut self) -> Result<(), String>;
+    fn hide_main_window(&mut self) -> Result<(), String>;
     fn quit_app(&mut self) -> Result<(), String>;
 }
 
@@ -322,6 +362,18 @@ pub async fn focus_main_window() -> Result<(), String> {
     {
         let mut backend = stub::StubPetBackend;
         backend.focus_main_window()
+    }
+}
+
+pub async fn hide_main_window() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run_on_main(|backend| backend.hide_main_window()).await?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut backend = stub::StubPetBackend;
+        backend.hide_main_window()
     }
 }
 

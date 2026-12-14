@@ -52,9 +52,27 @@ export const settingsSection = signal<SettingsSection>("general");
 export const renamingBotId = signal("");
 export const sharingBotId = signal("");
 export const chatScrollToBottomSeq = signal(0);
+export const composerFocusRequest = signal<{ seq: number; returnToHidden: boolean }>({
+  seq: 0,
+  returnToHidden: false,
+});
 
 export function requestChatScrollToBottom() {
   chatScrollToBottomSeq.set(untracked(chatScrollToBottomSeq) + 1);
+}
+
+export function requestComposerFocus(options?: { returnToHidden?: boolean }) {
+  const prev = untracked(composerFocusRequest);
+  composerFocusRequest.set({
+    seq: prev.seq + 1,
+    returnToHidden: options?.returnToHidden === true,
+  });
+}
+
+export function clearComposerReturnToHidden() {
+  const prev = untracked(composerFocusRequest);
+  if (!prev.returnToHidden) return;
+  composerFocusRequest.set({ seq: prev.seq, returnToHidden: false });
 }
 
 export function setInfoPanel(open: boolean) {

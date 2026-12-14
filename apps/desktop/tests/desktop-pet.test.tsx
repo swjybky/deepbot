@@ -1,5 +1,8 @@
 import { expect, open, test } from "nsh/test";
 import type { DesktopPetModule } from "deepbot/native";
+import { defaultSettings, emptySnapshot } from "../../../packages/agent/src/defaults";
+import type { Snapshot } from "../../../packages/agent/src/protocol";
+import { setAgentTransport } from "../ui/services/agent";
 import {
   createDesktopPetStubTransport,
   createNativeDesktopPetTransport,
@@ -8,22 +11,39 @@ import {
   type PetSavedPosition,
 } from "../ui/services/desktop-pet";
 import {
+  buildPetBotOptions,
   connectDesktopPet,
   connectDesktopPetEvents,
+  currentPetBubble,
+  deliverPetNotification,
   derivePetMood,
   handleDesktopPetWindowEvent,
+  handlePetQuickInput,
   petAvailability,
   petCapability,
   petStatusSummary,
+  petTargetBot,
   refreshDesktopPetCapability,
   resetDesktopPetLocation,
   resetDesktopPetState,
+  resolvePetTargetBot,
+  selectPetTargetBot,
   shouldHideMainWindowOnClose,
   type PetAvailability,
 } from "../ui/state/desktop-pet";
 import { routeNotification } from "../ui/state/desktop-notifications";
+import { bots, currentBotId } from "../ui/state/bots";
 import { preferences, setPreference } from "../ui/state/preferences";
-import { closeModal, modal, settingsSection } from "../ui/state/ui";
+import { connectAgent } from "../ui/state/runtime";
+import {
+  clearComposerReturnToHidden,
+  closeModal,
+  composerFocusRequest,
+  modal,
+  openModal,
+  settingsSection,
+} from "../ui/state/ui";
+import { isUnread, markRead, markUnread } from "../ui/state/unread";
 
 async function flushMicrotasks(rounds = 8) {
   for (let i = 0; i < rounds; i++) {
@@ -34,7 +54,9 @@ async function flushMicrotasks(rounds = 8) {
 function resetPrefs() {
   setPreference("desktopNotifications", true);
   setPreference("desktopPetEnabled", false);
+  setPreference("desktopPetTargetBotId", "");
   setPreference("desktopPetPosition", null);
+  clearComposerReturnToHidden();
   closeModal();
 }
 
@@ -309,6 +331,7 @@ test("native adapter normalizes capability, position bounds, events, and update 
       workId: null,
       attentionId: null,
       hovered: null,
+      wasMainHidden: null,
     },
     {
       kind: "position_changed",
@@ -320,17 +343,43 @@ test("native adapter normalizes capability, position bounds, events, and update 
       workId: null,
       attentionId: null,
       hovered: null,
+      wasMainHidden: null,
     },
     {
-      kind: "bubble_clicked",
+      kind: "target_bot_selected",
       position: null,
       action: null,
       reason: null,
-      bubbleId: "approval:a1",
+      bubbleId: null,
       botId: "xiaobo",
-      workId: "w9",
-      attentionId: "a1",
+      workId: null,
+      attentionId: null,
       hovered: null,
+      wasMainHidden: null,
+    },
+    {
+      kind: "quick_input_requested",
+      position: null,
+      action: null,
+      reason: null,
+      bubbleId: null,
+      botId: "xiaobo",
+      workId: null,
+      attentionId: null,
+      hovered: null,
+      wasMainHidden: true,
+    },
+    {
+      kind: "voice_placeholder_clicked",
+      position: null,
+      action: null,
+      reason: null,
+      bubbleId: null,
+      botId: "xiaobo",
+      workId: null,
+      attentionId: null,
+      hovered: null,
+      wasMainHidden: null,
     },
     null,
   ];
@@ -351,6 +400,7 @@ test("native adapter normalizes capability, position bounds, events, and update 
     }),
     setHideOnClose: async () => {},
     focusMainWindow: async () => {},
+    hideMainWindow: async () => {},
     quitApp: async () => {},
     nextEvent: async () => (events[idx++] as Awaited<ReturnType<DesktopPetModule["nextEvent"]>>) ?? null,
   };
@@ -364,6 +414,13 @@ test("native adapter normalizes capability, position bounds, events, and update 
     type: "position_changed",
     position: { monitorKey: "DP-2", edge: "free", relX: 1, relY: 0, absX: 100, absY: 200 },
   });
+  expect(await adapted.nextEvent!()).toEqual({ type: "target_bot_selected", botId: "xiaobo" });
+  expect(await adapted.nextEvent!()).toEqual({
+    type: "quick_input_requested",
+    botId: "xiaobo",
+    wasMainHidden: true,
+  });
+  expect(await adapted.nextEvent!()).toEqual({ type: "voice_placeholder_clicked", botId: "xiaobo" });
 
   // Notification delivery reports failure cleanly when native update returns ok=false.
   updateOk = false;
@@ -391,4 +448,281 @@ test("general settings shows desktop pet toggle disabled with degradation status
   await app.waitFor("id:settings-pet-status");
   expect(app.enabled("id:settings-pet-enabled")).toBe(false);
   expect(app.texts().some((text) => text.includes("不可用"))).toBe(true);
+});
+
+test("buildPetBotOptions mirrors sidebar order, filters hidden/excluded Bots, and flags read-only & unread Bots", () => {
+  const sample = [
+    { id: "older-unpinned", name: "老王", color: "#112233", createdAt: 100, lastReplyAt: 200 },
+    { id: "pin-second", name: "置顶二", color: "#223344", pinned: true, pinnedAt: 20, createdAt: 50 },
+    { id: "hidden-bot", name: "隐藏", color: "#334455", hidden: true, createdAt: 999 },
+    { id: "fenced-bot", name: "封存", color: "#445566", ownershipStatus: "fenced_out" as const, createdAt: 999 },
+    { id: "pin-first", name: "置顶一", color: "#556677", pinned: true, pinnedAt: 10, createdAt: 10 },
+    { id: "newest-unpinned", name: "新动态", color: "#667788", createdAt: 100, lastReplyAt: 500 },
+    { id: "offline-bot", name: "离线只读", color: "#778899", createdAt: 300, readOnlyReason: "所属电脑离线" },
+  ];
+  const unread = new Set(["newest-unpinned", "pin-second"]);
+  const options = buildPetBotOptions(sample, (b) => unread.has(b.id));
+
+  expect(options.map((o) => o.id)).toEqual([
+    "pin-first",
+    "pin-second",
+    "newest-unpinned",
+    "offline-bot",
+    "older-unpinned",
+  ]);
+  expect(options.find((o) => o.id === "newest-unpinned")?.unread).toBe(true);
+  expect(options.find((o) => o.id === "pin-first")?.unread).toBe(false);
+  expect(options.find((o) => o.id === "offline-bot")?.disabledReason).toBe("所属电脑离线");
+
+  // Target resolution prefers saved sendable -> current main sendable -> first sendable.
+  expect(resolvePetTargetBot("newest-unpinned", "pin-first", options)?.id).toBe("newest-unpinned");
+  expect(resolvePetTargetBot("", "pin-second", options)?.id).toBe("pin-second");
+  // Saved read-only or deleted bot gracefully falls back to current main bot, then first sendable.
+  expect(resolvePetTargetBot("offline-bot", "pin-second", options)?.id).toBe("pin-second");
+  expect(resolvePetTargetBot("deleted-bot", "offline-bot", options)?.id).toBe("pin-first");
+});
+
+test("radial Bot switch stays independent from main chat, quick input focuses target & clears unread/bubble, and voice placeholder never preempts approval", async () => {
+  resetDesktopPetState();
+  resetDesktopPetTransport();
+  resetPrefs();
+
+  const seedBotBase = {
+    instructions: "测试职责",
+    modelConfigId: "default",
+    folders: [] as string[],
+    workspace: "/tmp/w",
+  };
+  const runtimeBots: Snapshot["bots"] = [
+    {
+      ...seedBotBase,
+      id: "xiaocai",
+      name: "小菜",
+      shape: "flower",
+      color: "#E8A65D",
+      pinned: true,
+      pinnedAt: 1,
+      createdAt: 10,
+      threadId: "dm:xiaocai",
+    },
+    {
+      ...seedBotBase,
+      id: "xiaobo",
+      name: "小波",
+      shape: "jelly",
+      color: "#E85D75",
+      createdAt: 20,
+      lastReplyAt: 500,
+      threadId: "dm:xiaobo",
+    },
+    {
+      ...seedBotBase,
+      id: "offline-remote",
+      name: "离线助手",
+      shape: "drop",
+      color: "#7C8AA5",
+      createdAt: 15,
+      homeHostId: "remote-1",
+      ownershipStatus: "remote_offline",
+      threadId: "dm:offline-remote",
+    },
+  ];
+  const snapshot: Snapshot = {
+    ...emptySnapshot(),
+    localHost: { hostId: "local-1", label: "本机", platform: "linux" },
+    bots: runtimeBots,
+    attentions: [
+      {
+        id: "a1",
+        botId: "xiaocai",
+        threadId: "dm:xiaocai",
+        kind: "approval",
+        question: "请求执行命令",
+        options: ["批准", "拒绝"],
+        state: "open",
+        createdAt: 2_000,
+      },
+    ],
+    settings: defaultSettings(),
+  };
+  const agentLines = [
+    JSON.stringify({ type: "ready", version: 2, storage: "test" }),
+    JSON.stringify({ type: "snapshot", seq: 1, snapshot }),
+  ];
+  setAgentTransport({
+    start: () => {},
+    send: () => {},
+    next: () => (agentLines.length ? Promise.resolve(agentLines.shift()!) : new Promise(() => {})),
+  });
+
+  const stub = createDesktopPetStubTransport({
+    capability: { supported: true, backend: "linux-xwayland" },
+  });
+  setDesktopPetTransport(stub.transport);
+
+  try {
+    connectAgent();
+    connectDesktopPet();
+    await flushMicrotasks(16);
+    currentBotId.set("xiaocai");
+    markRead("xiaocai");
+    markUnread("xiaobo");
+    setPreference("desktopPetEnabled", true);
+    await flushMicrotasks(16);
+
+    expect(petAvailability()).toEqual({ status: "active", backend: "linux-xwayland" });
+    expect(petTargetBot()?.id).toBe("xiaocai");
+
+    // Enqueue a normal bubble from 小波 so unread badge = 1 and bubble points to 小波.
+    await deliverPetNotification(
+      {
+        id: "msg:xb-1",
+        kind: "message",
+        botId: "xiaobo",
+        botName: "小波",
+        botColor: "#E85D75",
+        threadId: "dm:xiaobo",
+        createdAt: 1_000,
+        payload: { title: "小波", body: "我写好了，来看一下" },
+      },
+      1_000,
+    );
+    await flushMicrotasks();
+    expect(currentPetBubble()?.botId).toBe("xiaobo");
+
+    // Switching target Bot via radial menu updates petTargetBotId & render state WITHOUT hijacking main chat or clearing unread!
+    expect(selectPetTargetBot("offline-remote")).toBe(false);
+    handleDesktopPetWindowEvent({ type: "target_bot_selected", botId: "xiaobo" });
+    await flushMicrotasks();
+    expect(preferences().desktopPetTargetBotId).toBe("xiaobo");
+    expect(petTargetBot()?.id).toBe("xiaobo");
+    expect(currentBotId()).toBe("xiaocai");
+    expect(isUnread(bots().find((b) => b.id === "xiaobo")!)).toBe(true);
+    const latestAfterSwitch = stub.updateCalls.at(-1)!;
+    expect(latestAfterSwitch.targetBotId).toBe("xiaobo");
+    expect(latestAfterSwitch.targetBotName).toBe("小波");
+    expect(latestAfterSwitch.targetBotColor).toBe("#E85D75");
+    expect(latestAfterSwitch.badgeCount).toBe(1);
+    expect(latestAfterSwitch.botOptions?.find((o) => o.id === "offline-remote")?.disabledReason).toBeTruthy();
+
+    // Switching main window manually does NOT overwrite the user's explicit pet target Bot.
+    currentBotId.set("xiaocai");
+    expect(petTargetBot()?.id).toBe("xiaobo");
+
+    // Clicking Quick Input while settings modal is open & main window was hidden:
+    // focuses main window, closes modal, switches to 小波, marks 小波 read (badge -> 0, bubble withdraws), requests Composer focus with returnToHidden.
+    openModal("settings");
+    const seqBefore = composerFocusRequest().seq;
+    const chosenId = handlePetQuickInput({ botId: "xiaobo", wasMainHidden: true });
+    await flushMicrotasks();
+    expect(chosenId).toBe("xiaobo");
+    expect(stub.focusCalls).toBe(1);
+    expect(modal()).toBeNull();
+    expect(currentBotId()).toBe("xiaobo");
+    expect(isUnread(bots().find((b) => b.id === "xiaobo")!)).toBe(false);
+    expect(currentPetBubble()).toBeUndefined();
+    expect(composerFocusRequest()).toEqual({ seq: seqBefore + 1, returnToHidden: true });
+    expect(stub.updateCalls.at(-1)?.badgeCount).toBe(0);
+
+    // Voice placeholder shows a low-priority toast when no business bubble is active.
+    handleDesktopPetWindowEvent({ type: "voice_placeholder_clicked", botId: "xiaobo" });
+    await flushMicrotasks();
+    expect(currentPetBubble()?.kind).toBe("voice_toast");
+    expect(currentPetBubble()?.body).toContain("按住说话");
+
+    // Voice placeholder must NEVER preempt an active approval bubble.
+    await deliverPetNotification(
+      {
+        id: "approval:a1",
+        kind: "approval",
+        botId: "xiaocai",
+        botName: "小菜",
+        botColor: "#E8A65D",
+        threadId: "dm:xiaocai",
+        attentionId: "a1",
+        createdAt: 2_000,
+        payload: { title: "小菜", subtitle: "需要审批", body: "请求执行命令" },
+      },
+      2_000,
+    );
+    handleDesktopPetWindowEvent({ type: "voice_placeholder_clicked", botId: "xiaobo" });
+    await flushMicrotasks();
+    expect(currentPetBubble()?.kind).toBe("approval");
+    expect(currentPetBubble()?.id).toBe("approval:a1");
+
+    // Clicking the 小菜 approval bubble jumps to 小菜 while preserving petTargetBotId = 小波!
+    handleDesktopPetWindowEvent({
+      type: "bubble_clicked",
+      bubbleId: "approval:a1",
+      botId: "xiaocai",
+      attentionId: "a1",
+    });
+    await flushMicrotasks();
+    expect(currentBotId()).toBe("xiaocai");
+    expect(preferences().desktopPetTargetBotId).toBe("xiaobo");
+    expect(petTargetBot()?.id).toBe("xiaobo");
+  } finally {
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetPrefs();
+  }
+});
+
+test("Composer quick input sends directly to switched target Bot and returns hidden window on Esc only when pet is active", async () => {
+  const app = await open("../FixtureApp.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "linux",
+    host: { params: { petStub: true } },
+  });
+  await app.waitFor("id:composer-input");
+
+  // Enable desktop pet in settings so pet becomes active inside the mounted app.
+  await app.press("id:sidebar-account");
+  await app.waitFor("id:settings-pet-enabled");
+  await app.press("id:settings-pet-enabled");
+  await app.press("label:关闭设置");
+  await app.waitFor("id:settings", { state: "gone" });
+
+  // Main window starts on 小菜 ("xiaocai"); switch pet target Bot to "other" ("另一个 Bot").
+  await app.host.send("pet-event", { type: "target_bot_selected", botId: "other" });
+  await app.wait(100);
+  // Main window stays on 小菜 (independent from pet target Bot): header still shows "小菜".
+  expect(app.texts().at(-1)).toBe("小菜");
+
+  // Trigger Quick Input with wasMainHidden = true -> main window switches to "other" and focuses composer.
+  await app.host.send("pet-event", {
+    type: "quick_input_requested",
+    botId: "other",
+    wasMainHidden: true,
+  });
+  await app.waitUntil(() => app.texts().at(-1) === "另一个 Bot", { timeout: 5000 });
+
+  // Type and send a message directly to "other".
+  await app.type("id:composer-input", "快捷发送给目标Bot");
+  await app.press("id:composer-send");
+  await app.waitFor("text:快捷发送给目标Bot");
+
+  // Input is now empty and returnToHidden is armed while pet is active -> Esc hides main window back to background.
+  await app.keyboard.press("Escape");
+  await app.waitUntil(() => app.storage()["fixture:pet-hide-main-calls"] === "1", {
+    timeout: 5000,
+  });
+
+  // Disable desktop pet -> Esc on empty composer must NOT hide main window anymore.
+  await app.press("id:sidebar-account");
+  await app.waitFor("id:settings-pet-enabled");
+  await app.press("id:settings-pet-enabled");
+  await app.press("label:关闭设置");
+  await app.waitFor("id:settings", { state: "gone" });
+
+  await app.host.send("pet-event", {
+    type: "quick_input_requested",
+    botId: "other",
+    wasMainHidden: true,
+  });
+  await app.wait(100);
+  await app.keyboard.press("Escape");
+  await app.wait(150);
+  expect(app.storage()["fixture:pet-hide-main-calls"]).toBe("1");
 });

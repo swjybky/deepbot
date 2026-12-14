@@ -6,6 +6,7 @@ import { infoTab, openModal, openWorkDetail, setInfoPanel, settingsSection } fro
 import { notify, type Feedback } from "./ui/state/feedback";
 import { setAgentTransport } from "./ui/services/agent";
 import { setDesktopNotificationTransport, type DesktopNotificationActivation } from "./ui/services/desktop-notifications";
+import { createDesktopPetStubTransport, setDesktopPetTransport, type PetNativeWindowEvent } from "./ui/services/desktop-pet";
 import { setChatFileSource } from "./ui/services/chat-file-picker";
 import { setFolderPickerSource } from "./ui/services/folder-picker";
 import { setImageSizeReader } from "./ui/state/chat-images";
@@ -1493,6 +1494,20 @@ setDesktopNotificationTransport({
   return new Promise(resolve => { activationWake = resolve; });
  },
 });
+if (host.params.petStub) {
+ const petStub = createDesktopPetStubTransport({ capability: { supported: true, backend: "linux-xwayland" } });
+ const origHideMain = petStub.transport.hideMainWindow;
+ petStub.transport.hideMainWindow = async () => {
+  await origHideMain?.();
+  void Storage.setItem("fixture:pet-hide-main-calls", String(petStub.hideMainCalls));
+ };
+ setDesktopPetTransport(petStub.transport);
+ host.on("pet-event", (data) => {
+  if (isRecord(data) && typeof data.type === "string") {
+   petStub.emitEvent(data as unknown as PetNativeWindowEvent);
+  }
+ });
+}
 mount(AppShell);
 
 // Timed toggles keep the test driver from fast-forwarding between animation frames.

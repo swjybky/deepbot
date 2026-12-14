@@ -1,8 +1,10 @@
+import type { InputRef } from "nsh";
 import { Input, type InputProps } from "nsh/base";
 /** Borderless input, used only inside the message composer. */
-export function MessageInput(props: { value: string; onChange: (value: string) => void; onSubmit: () => void; onPaste?: InputProps["onPaste"]; placeholder: string; disabled?: boolean }) {
+export function MessageInput(props: { value: string; onChange: (value: string) => void; onSubmit: () => void; onPaste?: InputProps["onPaste"]; placeholder: string; disabled?: boolean; inputRef?: (node: InputRef) => void }) {
   return <Input
     multiline
+    ref={props.inputRef}
     value={props.value}
     onChange={({ value }) => props.onChange(value)}
     onSubmit={props.onSubmit}

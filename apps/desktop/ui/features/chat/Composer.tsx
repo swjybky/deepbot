@@ -1,4 +1,4 @@
-import { computed, effect, Image, Picker, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, Image, keymap, Picker, signal, Text, untracked, View, type InputRef } from "nsh";
 import { Tooltip } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { CHAT_FILE_BYTES, CHAT_FILE_LIMIT, CHAT_IMAGE_BYTES, CHAT_IMAGE_LIMIT, CHAT_IMAGE_PIXELS, CHAT_IMAGE_TOTAL_BYTES, type ChatImageUpload } from "../../../../../packages/agent/src/protocol";
@@ -7,9 +7,12 @@ import { Button, IconButton, MessageInput } from "../../components";
 import { pickChatFiles, readPastedChatFiles } from "../../services/chat-file-picker";
 import { accentColor, currentBot } from "../../state/bots";
 import { readImageSize } from "../../state/chat-images";
+import { isPetActive } from "../../state/desktop-pet";
 import { notify } from "../../state/feedback";
 import { stageAttachmentSend, type PendingSendFile } from "../../state/pending-sends";
 import { canSend, command, replyTarget, runtime } from "../../state/runtime";
+import { clearComposerReturnToHidden, composerFocusRequest, modal } from "../../state/ui";
+import { hideDesktopMainWindow } from "../../services/desktop-pet";
 import { extractHtmlDataImageFiles, sniffSupportedImageMime, type InputImageFile } from "./pasted-images";
 import { ChatFileRow } from "./ChatFileRow";
 
@@ -44,6 +47,8 @@ export function Composer() {
   const imageDrafts = signal<Record<string, readonly DraftImage[]>>({});
   const fileDrafts = signal<Record<string, readonly PendingSendFile[]>>({});
   const importing = signal<Record<string, symbol>>({});
+  let inputNode: InputRef | null = null;
+  let lastFocusSeq = 0;
   let previousGuests = new Set<string>();
   effect(() => {
     const guests = new Set(runtime().bots.filter(bot => bot.share?.role === "guest").map(bot => bot.id));
@@ -74,6 +79,23 @@ export function Composer() {
   const readOnlyReason = () => currentBot().readOnlyReason;
   const isBusy = () => !!importing()[currentBot().id];
   const sendable = () => canSend() && !readOnlyReason() && !isBusy() && (!!draft().trim() || hasAttachments());
+
+  effect(() => {
+    const req = composerFocusRequest();
+    if (req.seq <= lastFocusSeq) return;
+    lastFocusSeq = req.seq;
+    inputNode?.focus();
+    queueMicrotask(() => inputNode?.focus());
+  });
+
+  effect(() => {
+    if (!composerFocusRequest().returnToHidden) return;
+    cleanup(keymap.bind("escape", () => {
+      if (modal() !== null || draft().trim() || hasAttachments() || !isPetActive()) return;
+      clearComposerReturnToHidden();
+      void hideDesktopMainWindow();
+    }, { when: "always" }));
+  });
 
   async function importAttachments(run: (id: string, active: () => boolean) => Promise<void>) {
     const id = currentBot().id;
@@ -183,7 +205,7 @@ export function Composer() {
             onPress={selectAttachments} />
         </View>
         <View class="min-w-0" style={{ gridColumn: hasAttachments() ? "1 / 4" : 2, gridRow: 1 }}>
-          <MessageInput value={draft()} onChange={setDraft} onSubmit={send} onPaste={(event) => {
+          <MessageInput inputRef={(node) => { inputNode = node; }} value={draft()} onChange={setDraft} onSubmit={send} onPaste={(event) => {
             if (readOnlyReason()) return;
             const pastedImages = event.files.length ? event.files : extractHtmlDataImageFiles(event.html);
             if (!pastedImages.length && !event.uris.length) return;

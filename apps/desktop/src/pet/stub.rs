@@ -45,6 +45,10 @@ impl PetPlatformBackend for StubPetBackend {
         Ok(())
     }
 
+    fn hide_main_window(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     fn quit_app(&mut self) -> Result<(), String> {
         Ok(())
     }

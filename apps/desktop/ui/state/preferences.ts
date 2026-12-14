@@ -18,6 +18,8 @@ export interface Preferences {
   hiddenPeerDevices: string[];
   /** 启用桌面宠物悬浮窗口（默认关闭，保持原有通知与关窗行为不变） */
   desktopPetEnabled: boolean;
+  /** 桌面宠物独立选定的发信目标 Bot ID（为空时回退至主窗口当前 Bot） */
+  desktopPetTargetBotId: string;
   /** 桌面宠物最近一次停靠/拖动落位（跨重启与多屏恢复） */
   desktopPetPosition: PetSavedPosition | null;
 }
@@ -44,6 +46,7 @@ const defaults: Preferences = {
   mutedNotificationBotIds: [],
   hiddenPeerDevices: [],
   desktopPetEnabled: false,
+  desktopPetTargetBotId: "",
   desktopPetPosition: null,
 };
 const savedPetPosition = shape({
@@ -61,6 +64,7 @@ const savedPreferences = shape({}, {
   mutedNotificationBotIds: arrayOf(string),
   hiddenPeerDevices: arrayOf(string),
   desktopPetEnabled: boolean,
+  desktopPetTargetBotId: string,
   desktopPetPosition: nullable(savedPetPosition),
 });
 export const preferences = signal<Preferences>(defaults);

@@ -15,6 +15,7 @@ import {
   updateDesktopPetWindow,
   type DesktopPetTransport,
   type PetBackend,
+  type PetBotOption,
   type PetBubbleRenderState,
   type PetCapability,
   type PetDeliveryResult,
@@ -51,6 +52,7 @@ import {
   openModal,
   openWorkDetail,
   requestChatScrollToBottom,
+  requestComposerFocus,
   setInfoPanel,
   settingsSection,
 } from "./ui";
@@ -59,6 +61,7 @@ import { excludedOwnership } from "./work-seen";
 
 export type {
   PetBackend,
+  PetBotOption,
   PetBubbleRenderState,
   PetCapability,
   PetMood,
@@ -318,6 +321,80 @@ export interface PetBadgeBotLike {
   readonly share?: RuntimeBot["share"] | undefined;
 }
 
+export interface PetSelectableBotLike extends PetBadgeBotLike {
+  readonly name: string;
+  readonly color: string;
+  readonly pinned?: boolean | undefined;
+  readonly pinnedAt?: number | undefined;
+  readonly createdAt?: number | undefined;
+  readonly lastReplyAt?: number | undefined;
+  readonly readOnlyReason?: string | undefined;
+}
+
+/**
+ * Pure Bot picker list aligned 100% with sidebar ordering (Section 4.2):
+ * pinnedBots (oldest pin first), then non-hidden active Bots by recent activity;
+ * hidden / excluded-ownership Bots are filtered out; read-only Bots remain visible with `disabledReason`.
+ */
+export function buildPetBotOptions<T extends PetSelectableBotLike>(
+  allBots: readonly T[],
+  isBotUnread: (bot: T) => boolean,
+): PetBotOption[] {
+  const visible = allBots.filter((b) => !b.hidden && !excludedOwnership(b));
+  const pinned = visible
+    .filter((b) => b.pinned)
+    .sort((a, b) => (a.pinnedAt ?? 0) - (b.pinnedAt ?? 0));
+  const activityAt = (b: T) => Math.max(b.createdAt ?? 0, b.lastReplyAt ?? 0);
+  const others = visible
+    .filter((b) => !b.pinned)
+    .sort((a, b) => activityAt(b) - activityAt(a));
+
+  return [...pinned, ...others].map((bot) => ({
+    id: bot.id,
+    name: bot.name,
+    color: bot.color,
+    unread: isBotUnread(bot),
+    ...(bot.readOnlyReason ? { disabledReason: bot.readOnlyReason } : {}),
+  }));
+}
+
+/**
+ * Resolves the pet's independent target Bot (Section 4.3):
+ * 1. Explicit persisted `savedTargetBotId` when present and sendable (not read-only).
+ * 2. Fallback to the main window's `currentMainBotId` when present and sendable.
+ * 3. First sendable Bot in picker order, or first Bot overall if all are read-only.
+ */
+export function resolvePetTargetBot(
+  savedTargetBotId: string,
+  currentMainBotId: string,
+  options: readonly PetBotOption[],
+): PetBotOption | undefined {
+  const sendable = (opt: PetBotOption) => !opt.disabledReason;
+  const saved = savedTargetBotId.trim();
+  if (saved) {
+    const match = options.find((opt) => opt.id === saved);
+    if (match && sendable(match)) return match;
+  }
+  const current = currentMainBotId.trim();
+  if (current) {
+    const match = options.find((opt) => opt.id === current);
+    if (match && sendable(match)) return match;
+  }
+  return options.find(sendable) ?? options[0];
+}
+
+export function petBotOptions(): PetBotOption[] {
+  return buildPetBotOptions(bots(), isUnread);
+}
+
+export function petTargetBot(): PetBotOption | undefined {
+  return resolvePetTargetBot(
+    preferences().desktopPetTargetBotId,
+    currentBot().id,
+    petBotOptions(),
+  );
+}
+
 /**
  * Pure badge computation aligned 100% with sidebar `unread.ts` and mute/approval rules (Section 3.3):
  * - `pendingApprovalCount`: open approval attentions across active, non-hidden bots viewer may answer (pierces per-bot mute).
@@ -416,12 +493,16 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
     dnd,
   });
 
-  const target = currentBot();
+  const botOptions = buildPetBotOptions(uiBots, isUnread);
+  const target = resolvePetTargetBot(prefs.desktopPetTargetBotId, currentBot().id, botOptions);
+  const fallbackColor = target?.color ?? currentBot().color;
   const bubble = bubbleQueue.renderState();
   return {
     mood,
     dnd,
-    ...(target?.color ? { targetBotColor: target.color } : {}),
+    ...(target ? { targetBotId: target.id, targetBotName: target.name } : {}),
+    ...(fallbackColor ? { targetBotColor: fallbackColor } : {}),
+    botOptions,
     badgeCount: badges.unreadBotCount,
     approvalBadgeCount: badges.pendingApprovalCount,
     ...(bubble ? { bubble } : {}),
@@ -446,7 +527,10 @@ function renderStateKey(state: PetRenderState): string {
         b.persistent ? 1 : 0,
       ].join("\u001f")
     : "";
-  return `${state.mood}|${state.dnd ? 1 : 0}|${state.targetBotColor ?? ""}|${state.badgeCount}|${state.approvalBadgeCount}|${bubbleKey}`;
+  const optionsKey = (state.botOptions ?? [])
+    .map((o) => `${o.id}\u001e${o.name}\u001e${o.color}\u001e${o.unread ? 1 : 0}\u001e${o.disabledReason ?? ""}`)
+    .join("\u001d");
+  return `${state.mood}|${state.dnd ? 1 : 0}|${state.targetBotId ?? ""}|${state.targetBotName ?? ""}|${state.targetBotColor ?? ""}|${optionsKey}|${state.badgeCount}|${state.approvalBadgeCount}|${bubbleKey}`;
 }
 
 export function dismissPetBubble(bubbleId?: string) {
@@ -530,6 +614,74 @@ export function handlePetBubbleClick(event: {
   requestChatScrollToBottom();
 }
 
+/**
+ * Updates the pet's independent target Bot without switching the main window's active chat
+ * or clearing unread state (Section 4.3). Ignores hidden, missing, or read-only Bots.
+ */
+export function selectPetTargetBot(botId: string): boolean {
+  const trimmed = botId.trim();
+  if (!trimmed) return false;
+  const options = untracked(() => buildPetBotOptions(bots(), isUnread));
+  const match = options.find((opt) => opt.id === trimmed);
+  if (!match || match.disabledReason) return false;
+  setPreference("desktopPetTargetBotId", match.id);
+  return true;
+}
+
+/**
+ * Main-window quick input handler (Section 5.3):
+ * focuses/unhides main window, closes blocking modal, switches to the pet's target Bot
+ * (marking it read so its unread badge & bubble reconcile naturally), and focuses the native Composer.
+ */
+export function handlePetQuickInput(event?: {
+  botId?: string;
+  wasMainHidden?: boolean;
+}): string | null {
+  void focusDesktopMainWindow();
+  if (desktopAvailable) {
+    try {
+      Window.orderFront();
+    } catch {}
+  }
+  const options = untracked(() => buildPetBotOptions(bots(), isUnread));
+  const requestedId = event?.botId?.trim() ?? "";
+  const explicit = requestedId ? options.find((opt) => opt.id === requestedId && !opt.disabledReason) : undefined;
+  const target =
+    explicit ??
+    resolvePetTargetBot(
+      untracked(() => preferences().desktopPetTargetBotId),
+      untracked(() => currentBot().id),
+      options,
+    );
+  if (!target) return null;
+  if (untracked(modal) !== null) closeModal();
+  openBot(target.id);
+  requestComposerFocus({ returnToHidden: event?.wasMainHidden === true });
+  requestChatScrollToBottom();
+  return target.id;
+}
+
+/**
+ * Placeholder feedback for the top radial Voice slot in Milestone 4 (recording/ASR lands in Milestone 5).
+ * Uses low-priority `voice_toast` so active business/approval bubbles are never preempted.
+ */
+export function handlePetVoicePlaceholder(botId?: string, now = Date.now()) {
+  const options = untracked(() => buildPetBotOptions(bots(), isUnread));
+  const requestedId = botId?.trim() ?? "";
+  const target =
+    (requestedId ? options.find((opt) => opt.id === requestedId) : undefined) ??
+    resolvePetTargetBot(
+      untracked(() => preferences().desktopPetTargetBotId),
+      untracked(() => currentBot().id),
+      options,
+    );
+  const bot = target ?? { id: "", name: "DeepBot", color: "#6A2CF0" };
+  if (bubbleQueue.enqueueVoiceToast(bot, "按住说话将在下一阶段支持，可先使用快捷输入", now)) {
+    scheduleBubbleExpiryTimer(now);
+    bubbleRevision.set(untracked(bubbleRevision) + 1);
+  }
+}
+
 export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
   if (event.type === "window_lost") {
     reportDesktopPetRuntimeFailure(event.reason ?? "window_lost");
@@ -553,6 +705,18 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
   }
   if (event.type === "bubble_hover_changed") {
     setPetBubbleHovered(event.hovered);
+    return;
+  }
+  if (event.type === "target_bot_selected") {
+    selectPetTargetBot(event.botId);
+    return;
+  }
+  if (event.type === "quick_input_requested") {
+    handlePetQuickInput(event);
+    return;
+  }
+  if (event.type === "voice_placeholder_clicked") {
+    handlePetVoicePlaceholder(event.botId);
     return;
   }
   if (event.type === "context_action") {

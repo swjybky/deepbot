@@ -144,6 +144,11 @@ impl DesktopPet {
         pet::focus_main_window().await
     }
 
+    /// Hide the main application window back to the background when pet keep-alive is active.
+    pub async fn hide_main_window() -> Result<(), String> {
+        pet::hide_main_window().await
+    }
+
     /// Destroy the pet window and terminate the application cleanly.
     pub async fn quit_app() -> Result<(), String> {
         pet::quit_app().await

@@ -10,9 +10,11 @@ use gtk4::{cairo, pango, prelude::*};
 
 use super::geometry::{
     BUBBLE_ARROW_SIZE, BubbleDirection, BubbleLayout, PET_ANCHOR_X, PET_ANCHOR_Y,
+    PICKER_HEADER_HEIGHT, PICKER_MAX_VISIBLE_ROWS, RADIAL_BUTTON_RADIUS, RadialMenuLayout,
+    RadialMenuState, RadialSide, RadialSlot, radial_slot_position,
 };
 #[cfg(target_os = "linux")]
-use super::PetBubbleRenderState;
+use super::{PetBotOption, PetBubbleRenderState};
 
 const BRAND_PURPLE: (f64, f64, f64) = (0x6A as f64 / 255.0, 0x2C as f64 / 255.0, 0xF0 as f64 / 255.0);
 const DEEP_PURPLE: (f64, f64, f64) = (0x45 as f64 / 255.0, 0x16 as f64 / 255.0, 0xB8 as f64 / 255.0);
@@ -844,6 +846,361 @@ pub fn draw_bubble(
     }
 }
 
+pub fn first_display_char(name: &str) -> String {
+    name.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "B".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn draw_mic_icon(cr: &cairo::Context, cx: f64, cy: f64, scale: f64, hovered: bool, opacity: f64) {
+    cr.save().ok();
+    cr.translate(cx, cy);
+    cr.scale(scale, scale);
+    let (r, g, b) = if hovered { BRAND_PURPLE } else { (0.42, 0.39, 0.52) };
+    cr.set_source_rgba(r, g, b, opacity);
+    cr.set_line_width(1.7);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+
+    // Microphone capsule.
+    draw_rounded_rect_path(cr, -3.2, -8.0, 6.4, 10.2, 3.2);
+    let _ = cr.stroke();
+
+    // U-shaped stand arc.
+    cr.new_path();
+    cr.arc(0.0, -0.8, 6.0, 0.12 * PI, 0.88 * PI);
+    let _ = cr.stroke();
+
+    // Stem + base.
+    cr.move_to(0.0, 5.2);
+    cr.line_to(0.0, 8.2);
+    cr.move_to(-3.8, 8.2);
+    cr.line_to(3.8, 8.2);
+    let _ = cr.stroke();
+    cr.restore().ok();
+}
+
+#[cfg(target_os = "linux")]
+fn draw_quick_input_icon(cr: &cairo::Context, cx: f64, cy: f64, scale: f64, hovered: bool, opacity: f64) {
+    cr.save().ok();
+    cr.translate(cx, cy);
+    cr.scale(scale, scale);
+    let (r, g, b) = if hovered { BRAND_PURPLE } else { (0.24, 0.22, 0.34) };
+    cr.set_source_rgba(r, g, b, opacity);
+    cr.set_line_width(1.7);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+
+    // Compact keyboard / quick-compose card outline.
+    draw_rounded_rect_path(cr, -8.5, -5.8, 17.0, 11.6, 3.0);
+    let _ = cr.stroke();
+
+    // Top key dots & bottom spacebar line.
+    for kx in [-4.8, -1.6, 1.6, 4.8] {
+        cr.move_to(kx, -2.0);
+        cr.line_to(kx + 0.01, -2.0);
+    }
+    cr.move_to(-4.2, 2.2);
+    cr.line_to(4.2, 2.2);
+    let _ = cr.stroke();
+    cr.restore().ok();
+}
+
+#[cfg(target_os = "linux")]
+fn draw_bot_switch_icon(
+    widget: &gtk4::DrawingArea,
+    cr: &cairo::Context,
+    cx: f64,
+    cy: f64,
+    scale: f64,
+    bot_name: &str,
+    bot_color: Option<&str>,
+    opacity: f64,
+) {
+    let (r, g, b) = bot_color.and_then(parse_hex_rgb).unwrap_or(BRAND_PURPLE);
+    let badge_r = 12.6 * scale;
+    cr.set_source_rgba(r, g, b, opacity);
+    cr.arc(cx, cy, badge_r, 0.0, 2.0 * PI);
+    let _ = cr.fill();
+
+    let glyph = first_display_char(bot_name);
+    let layout = make_pango_layout(widget, &glyph, "Sans Bold", (11.5 * scale).max(7.0));
+    let (tw, th) = layout.pixel_size();
+    cr.set_source_rgba(1.0, 1.0, 1.0, opacity);
+    cr.move_to(cx - tw as f64 * 0.5, cy - th as f64 * 0.5 - 0.5);
+    pangocairo::functions::show_layout(cr, &layout);
+}
+
+#[cfg(target_os = "linux")]
+fn draw_radial_tooltip(
+    widget: &gtk4::DrawingArea,
+    cr: &cairo::Context,
+    width: i32,
+    height: i32,
+    side: RadialSide,
+    slot_x: f64,
+    slot_y: f64,
+    text: &str,
+    opacity: f64,
+) {
+    let layout = make_pango_layout(widget, text, "Sans", 11.5);
+    let (tw, th) = layout.pixel_size();
+    let pad_x = 10.0;
+    let pad_y = 5.0;
+    let pill_w = tw as f64 + pad_x * 2.0;
+    let pill_h = (th as f64 + pad_y * 2.0).max(24.0);
+    let gap = RADIAL_BUTTON_RADIUS + 10.0;
+    let ideal_x = match side {
+        RadialSide::Right => slot_x + gap,
+        RadialSide::Left => slot_x - gap - pill_w,
+    };
+    let px = ideal_x.clamp(4.0, (width as f64 - pill_w - 4.0).max(4.0));
+    let py = (slot_y - pill_h * 0.5).clamp(4.0, (height as f64 - pill_h - 4.0).max(4.0));
+
+    draw_rounded_rect_path(cr, px, py + 1.5, pill_w, pill_h, 8.0);
+    cr.set_source_rgba(0.05, 0.05, 0.10, 0.18 * opacity);
+    let _ = cr.fill();
+
+    draw_rounded_rect_path(cr, px, py, pill_w, pill_h, 8.0);
+    cr.set_source_rgba(0.11, 0.11, 0.16, 0.92 * opacity);
+    let _ = cr.fill();
+
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.98 * opacity);
+    cr.move_to(px + pad_x, py + (pill_h - th as f64) * 0.5 - 0.5);
+    pangocairo::functions::show_layout(cr, &layout);
+}
+
+/// Draws the floating radial menu (3 slots: Voice placeholder, Quick Input, Bot Switch),
+/// hover tooltip pill, and optional scrollable Bot picker card in the companion overlay window.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn draw_radial_menu(
+    widget: &gtk4::DrawingArea,
+    cr: &cairo::Context,
+    width: i32,
+    height: i32,
+    layout: &RadialMenuLayout,
+    state: &RadialMenuState,
+    target_bot_id: Option<&str>,
+    target_bot_name: Option<&str>,
+    target_bot_color: Option<&str>,
+    bot_options: &[PetBotOption],
+) {
+    // 1. Clear full RGBA frame to transparent.
+    cr.save().ok();
+    cr.set_operator(cairo::Operator::Source);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+    cr.rectangle(0.0, 0.0, width as f64, height as f64);
+    let _ = cr.fill();
+    cr.restore().ok();
+
+    let eased = state.eased_progress();
+    if eased <= 0.01 {
+        return;
+    }
+    let scale = 0.65 + 0.35 * eased;
+    let opacity = eased;
+    let bot_label = target_bot_name.filter(|s| !s.trim().is_empty()).unwrap_or("Bot");
+
+    // 2. Draw the 3 radial fan buttons.
+    for slot in RadialSlot::ALL {
+        let (sx, sy) = radial_slot_position(layout, slot, eased);
+        let r = RADIAL_BUTTON_RADIUS * scale;
+        let hovered = state.hovered_slot == Some(slot);
+        let active_ring = slot == RadialSlot::BotSwitch && state.picker_open;
+
+        // Soft drop shadow.
+        cr.set_source_rgba(0.07, 0.05, 0.16, 0.16 * opacity);
+        cr.arc(sx, sy + 2.2, r + 0.5, 0.0, 2.0 * PI);
+        let _ = cr.fill();
+
+        // Frosted circular pill fill.
+        cr.arc(sx, sy, r, 0.0, 2.0 * PI);
+        if hovered || active_ring {
+            cr.set_source_rgba(0.962, 0.942, 1.0, 0.99 * opacity);
+        } else {
+            cr.set_source_rgba(0.996, 0.996, 1.0, 0.975 * opacity);
+        }
+        let _ = cr.fill_preserve();
+
+        // Outer border.
+        if active_ring || hovered {
+            cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, 0.85 * opacity);
+            cr.set_line_width(1.7);
+        } else {
+            cr.set_source_rgba(0.10, 0.10, 0.18, 0.14 * opacity);
+            cr.set_line_width(1.1);
+        }
+        let _ = cr.stroke();
+
+        match slot {
+            RadialSlot::Voice => draw_mic_icon(cr, sx, sy, scale, hovered, opacity),
+            RadialSlot::QuickInput => draw_quick_input_icon(cr, sx, sy, scale, hovered, opacity),
+            RadialSlot::BotSwitch => {
+                draw_bot_switch_icon(widget, cr, sx, sy, scale, bot_label, target_bot_color, opacity);
+            }
+        }
+    }
+
+    // 3. Draw Bot picker card when open.
+    if eased >= 0.4
+        && state.picker_open
+        && let Some(pr) = layout.picker_rect
+    {
+        let card_opacity = ((eased - 0.4) / 0.6).clamp(0.0, 1.0);
+        let x = pr.x as f64;
+        let y = pr.y as f64;
+        let w = pr.width as f64;
+        let h = pr.height as f64;
+        let radius = 14.0;
+
+        for (dy, alpha) in [(3.5, 0.10), (1.5, 0.11)] {
+            draw_rounded_rect_path(cr, x, y + dy, w, h, radius);
+            cr.set_source_rgba(0.06, 0.05, 0.14, alpha * card_opacity);
+            let _ = cr.fill();
+        }
+
+        draw_rounded_rect_path(cr, x, y, w, h, radius);
+        cr.set_source_rgba(0.996, 0.996, 0.998, 0.985 * card_opacity);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(0.10, 0.10, 0.18, 0.14 * card_opacity);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+
+        // Picker header.
+        let hdr = make_pango_layout(widget, "切换目标 Bot", "Sans Bold", 11.0);
+        let (_, hh) = hdr.pixel_size();
+        cr.set_source_rgba(0.42, 0.42, 0.50, card_opacity);
+        cr.move_to(x + 12.0, y + (PICKER_HEADER_HEIGHT as f64 - hh as f64) * 0.5);
+        pangocairo::functions::show_layout(cr, &hdr);
+
+        if bot_options.len() > PICKER_MAX_VISIBLE_ROWS {
+            let start = layout.picker_scroll + 1;
+            let end = (layout.picker_scroll + layout.picker_rows.len()).min(bot_options.len());
+            let hint_text = format!("{start}–{end}/{}", bot_options.len());
+            let hint = make_pango_layout(widget, &hint_text, "Sans", 10.0);
+            let (hw, hth) = hint.pixel_size();
+            cr.set_source_rgba(0.54, 0.54, 0.62, card_opacity);
+            cr.move_to(x + w - hw as f64 - 12.0, y + (PICKER_HEADER_HEIGHT as f64 - hth as f64) * 0.5);
+            pangocairo::functions::show_layout(cr, &hint);
+        }
+
+        // Subtle header divider.
+        let div_y = y + PICKER_HEADER_HEIGHT as f64 - 0.5;
+        cr.set_source_rgba(0.10, 0.10, 0.18, 0.08 * card_opacity);
+        cr.set_line_width(1.0);
+        cr.move_to(x + 10.0, div_y);
+        cr.line_to(x + w - 10.0, div_y);
+        let _ = cr.stroke();
+
+        if layout.picker_rows.is_empty() {
+            let empty = make_pango_layout(widget, "暂无可用 Bot", "Sans", 11.5);
+            let (ew, eh) = empty.pixel_size();
+            cr.set_source_rgba(0.52, 0.52, 0.58, card_opacity);
+            cr.move_to(x + (w - ew as f64) * 0.5, y + PICKER_HEADER_HEIGHT as f64 + (34.0 - eh as f64) * 0.5);
+            pangocairo::functions::show_layout(cr, &empty);
+        } else {
+            for (bot_idx, row_rect) in &layout.picker_rows {
+                let Some(opt) = bot_options.get(*bot_idx) else {
+                    continue;
+                };
+                let is_selected = target_bot_id.is_some_and(|id| id == opt.id);
+                let is_disabled = opt.disabled_reason.is_some();
+                let is_hovered = !is_disabled && state.hovered_bot_index == Some(*bot_idx);
+
+                let rx = row_rect.x as f64;
+                let ry = row_rect.y as f64;
+                let rw = row_rect.width as f64;
+                let rh = row_rect.height as f64;
+                let row_cy = ry + rh * 0.5;
+
+                if is_hovered || is_selected {
+                    draw_rounded_rect_path(cr, rx, ry + 2.0, rw, rh - 4.0, 8.0);
+                    let alpha = if is_hovered { 0.11 } else { 0.065 };
+                    cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, alpha * card_opacity);
+                    let _ = cr.fill();
+                }
+
+                // Bot color dot.
+                let (br, bg, bb) = parse_hex_rgb(&opt.color).unwrap_or(BRAND_PURPLE);
+                let dot_alpha = if is_disabled { 0.38 } else { 1.0 } * card_opacity;
+                cr.set_source_rgba(br, bg, bb, dot_alpha);
+                cr.arc(rx + 12.0, row_cy, 4.5, 0.0, 2.0 * PI);
+                let _ = cr.fill();
+
+                let mut right_edge = rx + rw - 8.0;
+
+                // Selected checkmark.
+                if is_selected {
+                    cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, card_opacity);
+                    cr.set_line_width(1.8);
+                    cr.set_line_cap(cairo::LineCap::Round);
+                    cr.set_line_join(cairo::LineJoin::Round);
+                    let cx_check = right_edge - 6.0;
+                    cr.new_path();
+                    cr.move_to(cx_check - 4.2, row_cy);
+                    cr.line_to(cx_check - 1.2, row_cy + 3.2);
+                    cr.line_to(cx_check + 4.4, row_cy - 3.4);
+                    let _ = cr.stroke();
+                    right_edge -= 18.0;
+                }
+
+                // Unread red indicator dot.
+                if opt.unread {
+                    let ux = right_edge - 4.0;
+                    cr.set_source_rgba(0.90, 0.22, 0.21, card_opacity);
+                    cr.arc(ux, row_cy, 3.2, 0.0, 2.0 * PI);
+                    let _ = cr.fill();
+                    right_edge -= 12.0;
+                }
+
+                // Disabled muted tag ("只读").
+                if is_disabled {
+                    let tag = make_pango_layout(widget, "只读", "Sans", 10.0);
+                    let (tw, th) = tag.pixel_size();
+                    cr.set_source_rgba(0.55, 0.55, 0.62, card_opacity);
+                    cr.move_to(right_edge - tw as f64, row_cy - th as f64 * 0.5 - 0.5);
+                    pangocairo::functions::show_layout(cr, &tag);
+                    right_edge -= tw as f64 + 6.0;
+                }
+
+                // Bot name (ellipsized cleanly).
+                let name_x = rx + 24.0;
+                let name_max_w = (right_edge - name_x).max(32.0) as i32;
+                let font_spec = if is_selected { "Sans Bold" } else { "Sans" };
+                let name_layout = make_pango_layout(widget, &opt.name, font_spec, 12.2);
+                name_layout.set_width(name_max_w * pango::SCALE);
+                name_layout.set_ellipsize(pango::EllipsizeMode::End);
+                let (_, nh) = name_layout.pixel_size();
+                if is_disabled {
+                    cr.set_source_rgba(0.56, 0.56, 0.62, card_opacity);
+                } else {
+                    cr.set_source_rgba(0.12, 0.12, 0.16, card_opacity);
+                }
+                cr.move_to(name_x, row_cy - nh as f64 * 0.5 - 0.5);
+                pangocairo::functions::show_layout(cr, &name_layout);
+            }
+        }
+    }
+
+    // 4. Hover tooltip pill when picker is closed.
+    if !state.picker_open
+        && eased >= 0.85
+        && let Some(hovered) = state.hovered_slot
+    {
+        let (sx, sy) = radial_slot_position(layout, hovered, eased);
+        let tip = match hovered {
+            RadialSlot::Voice => format!("按住向 {bot_label} 说话（敬请期待）"),
+            RadialSlot::QuickInput => format!("给 {bot_label} 快捷输入"),
+            RadialSlot::BotSwitch => format!("切换 Bot · {bot_label}"),
+        };
+        draw_radial_tooltip(widget, cr, width, height, layout.side, sx, sy, &tip, opacity);
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
     let look_x = anim.eyes.x;
@@ -990,5 +1347,12 @@ mod tests {
         assert_eq!(format_badge_text(5, 1), Some(("!1".into(), true)));
         assert_eq!(format_badge_text(0, 9), Some(("!9".into(), true)));
         assert_eq!(format_badge_text(12, 14), Some(("!9+".into(), true)));
+    }
+
+    #[test]
+    fn extracts_first_display_char_for_bot_switch_badge() {
+        assert_eq!(first_display_char("小波"), "小");
+        assert_eq!(first_display_char("  deepbot "), "D");
+        assert_eq!(first_display_char(""), "B");
     }
 }

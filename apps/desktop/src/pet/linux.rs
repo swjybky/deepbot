@@ -11,17 +11,19 @@ use std::time::Instant;
 use gtk4::{cairo, gdk, gio, glib, prelude::*};
 
 use super::draw::{
-    PetAnimState, PetMood, draw_bubble, draw_pet, measure_bubble_card_height,
+    PetAnimState, PetMood, draw_bubble, draw_pet, draw_radial_menu, measure_bubble_card_height,
 };
 use super::geometry::{
     BUBBLE_CARD_WIDTH, BubbleLayout, MonitorInfo, PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS,
-    PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, Rect, bubble_input_rects, circular_input_rects,
-    compute_bubble_layout, compute_work_area, default_position, is_drag_exceeded, pet_badge_rect,
+    PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, RADIAL_AUTO_CLOSE_MS, RadialMenuHit, RadialMenuLayout,
+    RadialMenuState, RadialSlot, Rect, bubble_input_rects, choose_radial_side, circular_input_rects,
+    compute_bubble_layout, compute_radial_menu_layout, compute_work_area, default_position,
+    hit_test_radial_menu, is_drag_exceeded, pet_badge_rect, radial_menu_input_rects,
     resolve_saved_position, snap_and_clamp,
 };
 use super::{
-    PetBubbleRenderState, PetCapability, PetNativeEvent, PetOpResult, PetPlatformBackend,
-    PetPosition, PetRenderState, push_event,
+    PetBotOption, PetBubbleRenderState, PetCapability, PetNativeEvent, PetOpResult,
+    PetPlatformBackend, PetPosition, PetRenderState, push_event,
 };
 use super::x11;
 
@@ -61,8 +63,25 @@ pub(crate) fn focus_main_gtk_window() -> bool {
     };
     if !window.is_visible() {
         window.set_visible(true);
+        window.present();
+    } else if !window.is_active() {
+        window.present();
     }
-    window.present();
+    true
+}
+
+pub(crate) fn is_main_gtk_window_visible() -> bool {
+    find_main_gtk_window().is_some_and(|w| w.is_visible())
+}
+
+pub(crate) fn hide_main_gtk_window() -> bool {
+    let Some(window) = find_main_gtk_window() else {
+        return false;
+    };
+    if !window.has_css_class(HIDE_ON_CLOSE_CLASS) {
+        return false;
+    }
+    window.set_visible(false);
     true
 }
 
@@ -86,6 +105,19 @@ fn apply_pet_input_region(surface: &gdk::Surface, has_badge: bool) {
 fn apply_bubble_input_region(surface: &gdk::Surface, layout: &BubbleLayout) {
     let region = cairo::Region::create();
     for rect in bubble_input_rects(layout) {
+        let _ = region.union_rectangle(&cairo::RectangleInt::new(
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+        ));
+    }
+    surface.set_input_region(Some(&region));
+}
+
+fn apply_menu_input_region(surface: &gdk::Surface, layout: &RadialMenuLayout, eased: f64) {
+    let region = cairo::Region::create();
+    for rect in radial_menu_input_rects(layout, eased) {
         let _ = region.union_rectangle(&cairo::RectangleInt::new(
             rect.x,
             rect.y,
@@ -175,6 +207,20 @@ struct PetWindowRuntime {
     bubble_state: RefCell<Option<PetBubbleRenderState>>,
     bubble_layout: RefCell<Option<BubbleLayout>>,
     bubble_close_hovered: RefCell<bool>,
+    menu_window: gtk4::Window,
+    menu_drawing_area: gtk4::DrawingArea,
+    menu_xid: RefCell<Option<u64>>,
+    menu_state: RefCell<RadialMenuState>,
+    menu_layout: RefCell<Option<RadialMenuLayout>>,
+    menu_anim_timer: RefCell<Option<glib::SourceId>>,
+    menu_leave_timer: RefCell<Option<glib::SourceId>>,
+    menu_last_frame_at: RefCell<Option<Instant>>,
+    pet_pointer_inside: RefCell<bool>,
+    menu_pointer_inside: RefCell<bool>,
+    target_bot_id: RefCell<Option<String>>,
+    target_bot_name: RefCell<Option<String>>,
+    target_bot_color: RefCell<Option<String>>,
+    bot_options: RefCell<Vec<PetBotOption>>,
     popover: gtk4::PopoverMenu,
     xid: RefCell<Option<u64>>,
     logical_origin: RefCell<(i32, i32)>,
@@ -199,7 +245,27 @@ impl PetWindowRuntime {
         if let Some(id) = self.snap_timer.borrow_mut().take() {
             id.remove();
         }
+        if let Some(id) = self.menu_anim_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = self.menu_leave_timer.borrow_mut().take() {
+            id.remove();
+        }
         *self.last_frame_at.borrow_mut() = None;
+        *self.menu_last_frame_at.borrow_mut() = None;
+    }
+
+    fn cancel_menu_leave_timer(&self) {
+        if let Some(id) = self.menu_leave_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn cancel_menu_anim_timer(&self) {
+        if let Some(id) = self.menu_anim_timer.borrow_mut().take() {
+            id.remove();
+        }
+        *self.menu_last_frame_at.borrow_mut() = None;
     }
 
     fn cancel_snap_timer(&self) {
@@ -218,6 +284,9 @@ impl PetWindowRuntime {
         if self.bubble_state.borrow().is_some() {
             self.sync_bubble_window();
         }
+        if self.menu_state.borrow().is_visible() {
+            self.sync_menu_window();
+        }
     }
 
     fn apply_state(&self, state: &PetRenderState) {
@@ -235,9 +304,177 @@ impl PetWindowRuntime {
         {
             apply_pet_input_region(&surface, has_badge);
         }
+        *self.target_bot_id.borrow_mut() = state.target_bot_id.clone();
+        *self.target_bot_name.borrow_mut() = state.target_bot_name.clone();
+        *self.target_bot_color.borrow_mut() = state.target_bot_color.clone();
+        *self.bot_options.borrow_mut() = state.bot_options.clone();
+        self.menu_state.borrow_mut().clamp_scroll(state.bot_options.len());
         *self.bubble_state.borrow_mut() = state.bubble.clone();
         self.sync_bubble_window();
+        if self.menu_state.borrow().is_visible() {
+            self.sync_menu_window();
+        }
         self.drawing_area.queue_draw();
+    }
+
+    fn active_work_area_and_scale(&self) -> (f64, f64, Rect, i32) {
+        let monitors = collect_monitors(&self.display);
+        let (lx, ly) = *self.logical_origin.borrow();
+        let pet_cx = lx as f64 + PET_ANCHOR_X;
+        let pet_cy = ly as f64 + PET_ANCHOR_Y;
+        let work_area = monitors
+            .iter()
+            .find(|m| m.geometry.contains_point(pet_cx, pet_cy))
+            .or_else(|| monitors.first())
+            .map(|m| m.work_area)
+            .unwrap_or_else(|| Rect::new(0, 0, 1280, 800));
+        let scale = scale_for_logical_point(&monitors, pet_cx, pet_cy);
+        (pet_cx, pet_cy, work_area, scale)
+    }
+
+    fn sync_menu_window(&self) {
+        let state = self.menu_state.borrow().clone();
+        if !state.is_visible() {
+            *self.menu_layout.borrow_mut() = None;
+            *self.menu_pointer_inside.borrow_mut() = false;
+            self.cancel_menu_leave_timer();
+            if self.menu_window.is_visible() {
+                self.menu_window.set_visible(false);
+            }
+            return;
+        }
+
+        let (pet_cx, pet_cy, work_area, scale) = self.active_work_area_and_scale();
+        let bot_count = self.bot_options.borrow().len();
+        let layout = compute_radial_menu_layout(
+            pet_cx,
+            pet_cy,
+            work_area,
+            state.side,
+            state.picker_open,
+            bot_count,
+            state.picker_scroll,
+        );
+        let prev_size = self.menu_layout.borrow().as_ref().map(|l| (l.win_w, l.win_h));
+        *self.menu_layout.borrow_mut() = Some(layout.clone());
+
+        if prev_size != Some((layout.win_w, layout.win_h)) {
+            self.menu_drawing_area.set_content_width(layout.win_w);
+            self.menu_drawing_area.set_content_height(layout.win_h);
+            self.menu_window.set_default_size(layout.win_w, layout.win_h);
+        }
+
+        if !self.menu_window.is_visible() {
+            self.menu_window.set_visible(true);
+        }
+        if let Some(surface) = self.menu_window.surface() {
+            apply_menu_input_region(&surface, &layout, state.eased_progress());
+            if let Some(xid) = *self.menu_xid.borrow() {
+                x11::move_window(&self.display, xid, layout.win_x * scale, layout.win_y * scale);
+            } else if let Ok(xid) = x11::configure_pet_window(&self.display, &surface) {
+                *self.menu_xid.borrow_mut() = Some(xid);
+                x11::move_window(&self.display, xid, layout.win_x * scale, layout.win_y * scale);
+            }
+        }
+        self.menu_drawing_area.queue_draw();
+    }
+
+    fn sync_menu_anim_timer(self: &Rc<Self>) {
+        if !self.menu_state.borrow().needs_anim_timer() {
+            self.cancel_menu_anim_timer();
+            return;
+        }
+        if self.menu_anim_timer.borrow().is_some() {
+            return;
+        }
+        *self.menu_last_frame_at.borrow_mut() = Some(Instant::now());
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+            let Some(rt) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let now = Instant::now();
+            let dt_ms = rt
+                .menu_last_frame_at
+                .borrow_mut()
+                .replace(now)
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1000.0)
+                .unwrap_or(16.0);
+            let keep_going = rt.menu_state.borrow_mut().advance(dt_ms);
+            let visible = rt.menu_state.borrow().is_visible();
+            let eased = rt.menu_state.borrow().eased_progress();
+            if !visible {
+                rt.sync_menu_window();
+            } else {
+                if let Some(surface) = rt.menu_window.surface()
+                    && let Some(layout) = rt.menu_layout.borrow().as_ref()
+                {
+                    apply_menu_input_region(&surface, layout, eased);
+                }
+                rt.menu_drawing_area.queue_draw();
+            }
+            if !keep_going {
+                *rt.menu_anim_timer.borrow_mut() = None;
+                *rt.menu_last_frame_at.borrow_mut() = None;
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+        *self.menu_anim_timer.borrow_mut() = Some(id);
+    }
+
+    fn schedule_menu_auto_close(self: &Rc<Self>) {
+        self.cancel_menu_leave_timer();
+        if !self.menu_state.borrow().is_open_or_opening() {
+            return;
+        }
+        if *self.pet_pointer_inside.borrow() || *self.menu_pointer_inside.borrow() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(
+            std::time::Duration::from_millis(RADIAL_AUTO_CLOSE_MS),
+            move || {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                *rt.menu_leave_timer.borrow_mut() = None;
+                if !*rt.pet_pointer_inside.borrow() && !*rt.menu_pointer_inside.borrow() {
+                    rt.close_radial_menu();
+                }
+            },
+        );
+        *self.menu_leave_timer.borrow_mut() = Some(id);
+    }
+
+    fn toggle_radial_menu(self: &Rc<Self>) {
+        let (pet_cx, _, work_area, _) = self.active_work_area_and_scale();
+        let side = choose_radial_side(pet_cx, work_area);
+        let opened = self.menu_state.borrow_mut().toggle(side);
+        if opened {
+            self.cancel_menu_leave_timer();
+        }
+        self.sync_menu_window();
+        self.sync_menu_anim_timer();
+    }
+
+    fn close_radial_menu(self: &Rc<Self>) {
+        if !self.menu_state.borrow().is_open_or_opening() {
+            return;
+        }
+        self.cancel_menu_leave_timer();
+        self.menu_state.borrow_mut().close();
+        self.sync_menu_window();
+        self.sync_menu_anim_timer();
+    }
+
+    fn close_radial_menu_immediately(&self) {
+        self.cancel_menu_anim_timer();
+        self.cancel_menu_leave_timer();
+        if self.menu_state.borrow().is_visible() {
+            self.menu_state.borrow_mut().close_immediately();
+            self.sync_menu_window();
+        }
     }
 
     fn sync_bubble_window(&self) {
@@ -404,6 +641,8 @@ impl PetWindowRuntime {
             model.disconnect(handler_id);
         }
         self.popover.unparent();
+        self.menu_window.close();
+        self.menu_window.destroy();
         self.bubble_window.close();
         self.bubble_window.destroy();
         self.window.close();
@@ -568,6 +807,26 @@ impl LinuxPetHost {
         bubble_drawing_area.set_focusable(false);
         bubble_window.set_child(Some(&bubble_drawing_area));
 
+        // Companion transparent radial-menu + Bot picker overlay window on the same X11/Xwayland Display.
+        // Kept non-focusable (like the pet & bubble windows) so opening the menu or switching Bot never
+        // steals active focus from the user's IDE/browser or triggers Wayland focus-stealing toasts.
+        let menu_window = gtk4::Window::builder()
+            .display(&display)
+            .title("DeepBot Pet Menu")
+            .decorated(false)
+            .resizable(false)
+            .focusable(false)
+            .default_width(240)
+            .default_height(180)
+            .build();
+        menu_window.add_css_class(PET_WINDOW_CLASS);
+
+        let menu_drawing_area = gtk4::DrawingArea::new();
+        menu_drawing_area.set_content_width(240);
+        menu_drawing_area.set_content_height(180);
+        menu_drawing_area.set_focusable(false);
+        menu_window.set_child(Some(&menu_drawing_area));
+
         // Build right-click context menu.
         let menu_model = gio::Menu::new();
         menu_model.append(Some("显示主窗口"), Some("pet.show_main"));
@@ -600,6 +859,20 @@ impl LinuxPetHost {
             bubble_state: RefCell::new(state.bubble.clone()),
             bubble_layout: RefCell::new(None),
             bubble_close_hovered: RefCell::new(false),
+            menu_window: menu_window.clone(),
+            menu_drawing_area: menu_drawing_area.clone(),
+            menu_xid: RefCell::new(None),
+            menu_state: RefCell::new(RadialMenuState::default()),
+            menu_layout: RefCell::new(None),
+            menu_anim_timer: RefCell::new(None),
+            menu_leave_timer: RefCell::new(None),
+            menu_last_frame_at: RefCell::new(None),
+            pet_pointer_inside: RefCell::new(false),
+            menu_pointer_inside: RefCell::new(false),
+            target_bot_id: RefCell::new(state.target_bot_id.clone()),
+            target_bot_name: RefCell::new(state.target_bot_name.clone()),
+            target_bot_color: RefCell::new(state.target_bot_color.clone()),
+            bot_options: RefCell::new(state.bot_options.clone()),
             popover: popover.clone(),
             xid: RefCell::new(None),
             logical_origin: RefCell::new((init_x, init_y)),
@@ -674,6 +947,34 @@ impl LinuxPetHost {
                 {
                     let close_hovered = *rt.bubble_close_hovered.borrow();
                     draw_bubble(area, cr, w, h, bubble, &layout, close_hovered);
+                }
+            });
+        }
+
+        // Cairo render callback for radial menu & Bot picker.
+        {
+            let weak = Rc::downgrade(&runtime);
+            menu_drawing_area.set_draw_func(move |area, cr, w, h| {
+                if let Some(rt) = weak.upgrade()
+                    && let Some(layout) = rt.menu_layout.borrow().as_ref()
+                {
+                    let state = rt.menu_state.borrow();
+                    let target_id = rt.target_bot_id.borrow();
+                    let target_name = rt.target_bot_name.borrow();
+                    let target_color = rt.target_bot_color.borrow();
+                    let options = rt.bot_options.borrow();
+                    draw_radial_menu(
+                        area,
+                        cr,
+                        w,
+                        h,
+                        layout,
+                        &state,
+                        target_id.as_deref(),
+                        target_name.as_deref(),
+                        target_color.as_deref(),
+                        &options,
+                    );
                 }
             });
         }
@@ -883,6 +1184,259 @@ impl LinuxPetHost {
             bubble_drawing_area.add_controller(bmotion);
         }
 
+        // Radial menu realize & map: attach connect_after("layout") XShape + EWMH always-on-top + exact placement.
+        {
+            let weak = Rc::downgrade(&runtime);
+            menu_window.connect_realize(move |win| {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(surface) = win.surface() {
+                    if let Some(layout) = rt.menu_layout.borrow().as_ref() {
+                        apply_menu_input_region(&surface, layout, rt.menu_state.borrow().eased_progress());
+                    }
+                    let weak_layout = Rc::downgrade(&rt);
+                    surface.connect_closure(
+                        "layout",
+                        true,
+                        glib::closure_local!(move |surf: gdk::Surface, _w: i32, _h: i32| {
+                            if let Some(r) = weak_layout.upgrade()
+                                && let Some(layout) = r.menu_layout.borrow().as_ref()
+                            {
+                                apply_menu_input_region(&surf, layout, r.menu_state.borrow().eased_progress());
+                            }
+                        }),
+                    );
+                    if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
+                        *rt.menu_xid.borrow_mut() = Some(xid);
+                        rt.sync_menu_window();
+                    }
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(&runtime);
+            menu_window.connect_map(move |win| {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(surface) = win.surface() {
+                    if let Some(layout) = rt.menu_layout.borrow().as_ref() {
+                        apply_menu_input_region(&surface, layout, rt.menu_state.borrow().eased_progress());
+                    }
+                    if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
+                        *rt.menu_xid.borrow_mut() = Some(xid);
+                        rt.sync_menu_window();
+                    }
+                }
+                let weak_reapply = Rc::downgrade(&rt);
+                glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
+                    if let Some(rt) = weak_reapply.upgrade()
+                        && rt.menu_window.is_visible()
+                        && let Some(surface) = rt.menu_window.surface()
+                    {
+                        if let Some(layout) = rt.menu_layout.borrow().as_ref() {
+                            apply_menu_input_region(&surface, layout, rt.menu_state.borrow().eased_progress());
+                        }
+                        let _ = x11::configure_pet_window(&rt.display, &surface);
+                        rt.sync_menu_window();
+                    }
+                });
+            });
+        }
+
+        // Escape closes Bot picker first, then collapses radial menu.
+        {
+            let key = gtk4::EventControllerKey::new();
+            let weak = Rc::downgrade(&runtime);
+            key.connect_key_pressed(move |_, keyval, _, _| {
+                let Some(rt) = weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                if keyval == gdk::Key::Escape {
+                    let picker_was_open = {
+                        let mut st = rt.menu_state.borrow_mut();
+                        if st.picker_open {
+                            st.picker_open = false;
+                            st.hovered_bot_index = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if picker_was_open {
+                        rt.sync_menu_window();
+                        return glib::Propagation::Stop;
+                    }
+                    if rt.menu_state.borrow().is_open_or_opening() {
+                        rt.close_radial_menu();
+                        return glib::Propagation::Stop;
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+            menu_window.add_controller(key);
+        }
+
+        // Radial menu & Bot picker click handling.
+        {
+            let mclick = gtk4::GestureClick::new();
+            mclick.set_button(1);
+            mclick.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            mclick.connect_pressed(|gesture, _, _, _| {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+            });
+            let weak = Rc::downgrade(&runtime);
+            mclick.connect_released(move |_, _, x, y| {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                let Some(layout) = rt.menu_layout.borrow().clone() else {
+                    return;
+                };
+                let eased = rt.menu_state.borrow().eased_progress();
+                match hit_test_radial_menu(&layout, eased, x, y) {
+                    RadialMenuHit::Slot(RadialSlot::Voice) => {
+                        let bot_id = rt.target_bot_id.borrow().clone();
+                        rt.close_radial_menu();
+                        push_event(PetNativeEvent::voice_placeholder_clicked(bot_id));
+                    }
+                    RadialMenuHit::Slot(RadialSlot::QuickInput) => {
+                        let bot_id = rt.target_bot_id.borrow().clone();
+                        let was_hidden = !is_main_gtk_window_visible();
+                        rt.close_radial_menu_immediately();
+                        focus_main_gtk_window();
+                        push_event(PetNativeEvent::quick_input_requested(bot_id, was_hidden));
+                    }
+                    RadialMenuHit::Slot(RadialSlot::BotSwitch) => {
+                        rt.cancel_menu_leave_timer();
+                        rt.menu_state.borrow_mut().toggle_picker();
+                        rt.sync_menu_window();
+                    }
+                    RadialMenuHit::BotRow(idx) => {
+                        let chosen = rt.bot_options.borrow().get(idx).cloned();
+                        if let Some(opt) = chosen
+                            && opt.disabled_reason.is_none()
+                        {
+                            *rt.target_bot_id.borrow_mut() = Some(opt.id.clone());
+                            *rt.target_bot_name.borrow_mut() = Some(opt.name.clone());
+                            *rt.target_bot_color.borrow_mut() = Some(opt.color.clone());
+                            rt.anim.borrow_mut().target_bot_rgb = super::draw::parse_hex_rgb(&opt.color);
+                            {
+                                let mut st = rt.menu_state.borrow_mut();
+                                st.picker_open = false;
+                                st.hovered_bot_index = None;
+                            }
+                            rt.sync_menu_window();
+                            rt.drawing_area.queue_draw();
+                            push_event(PetNativeEvent::target_bot_selected(opt.id));
+                        }
+                    }
+                    RadialMenuHit::PickerChrome | RadialMenuHit::None => {}
+                }
+            });
+            menu_drawing_area.add_controller(mclick);
+        }
+
+        // Bot picker wheel scrolling when more than 6 Bots exist.
+        {
+            let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+            let weak = Rc::downgrade(&runtime);
+            scroll.connect_scroll(move |_, _dx, dy| {
+                let Some(rt) = weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                let delta = if dy > 0.0 {
+                    1
+                } else if dy < 0.0 {
+                    -1
+                } else {
+                    0
+                };
+                if delta != 0 {
+                    let total = rt.bot_options.borrow().len();
+                    if rt.menu_state.borrow_mut().scroll_picker(delta, total) {
+                        rt.sync_menu_window();
+                    }
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            menu_drawing_area.add_controller(scroll);
+        }
+
+        // Radial menu hover tracking + 4s auto-close timer on pointer leave.
+        {
+            let mmotion = gtk4::EventControllerMotion::new();
+            let weak_enter = Rc::downgrade(&runtime);
+            mmotion.connect_enter(move |_, x, y| {
+                if let Some(rt) = weak_enter.upgrade() {
+                    *rt.menu_pointer_inside.borrow_mut() = true;
+                    rt.cancel_menu_leave_timer();
+                    if let Some(layout) = rt.menu_layout.borrow().as_ref() {
+                        let eased = rt.menu_state.borrow().eased_progress();
+                        let hit = hit_test_radial_menu(layout, eased, x, y);
+                        let mut st = rt.menu_state.borrow_mut();
+                        let next_slot = match hit {
+                            RadialMenuHit::Slot(s) => Some(s),
+                            _ => None,
+                        };
+                        let next_bot = match hit {
+                            RadialMenuHit::BotRow(i) => Some(i),
+                            _ => None,
+                        };
+                        if st.hovered_slot != next_slot || st.hovered_bot_index != next_bot {
+                            st.hovered_slot = next_slot;
+                            st.hovered_bot_index = next_bot;
+                            rt.menu_drawing_area.queue_draw();
+                        }
+                    }
+                }
+            });
+            let weak_move = Rc::downgrade(&runtime);
+            mmotion.connect_motion(move |_, x, y| {
+                if let Some(rt) = weak_move.upgrade() {
+                    if let Some(layout) = rt.menu_layout.borrow().as_ref() {
+                        let eased = rt.menu_state.borrow().eased_progress();
+                        let hit = hit_test_radial_menu(layout, eased, x, y);
+                        let mut st = rt.menu_state.borrow_mut();
+                        let next_slot = match hit {
+                            RadialMenuHit::Slot(s) => Some(s),
+                            _ => None,
+                        };
+                        let next_bot = match hit {
+                            RadialMenuHit::BotRow(i) => Some(i),
+                            _ => None,
+                        };
+                        if st.hovered_slot != next_slot || st.hovered_bot_index != next_bot {
+                            st.hovered_slot = next_slot;
+                            st.hovered_bot_index = next_bot;
+                            rt.menu_drawing_area.queue_draw();
+                        }
+                    }
+                }
+            });
+            let weak_leave = Rc::downgrade(&runtime);
+            mmotion.connect_leave(move |_| {
+                if let Some(rt) = weak_leave.upgrade() {
+                    *rt.menu_pointer_inside.borrow_mut() = false;
+                    let changed = {
+                        let mut st = rt.menu_state.borrow_mut();
+                        let was = st.hovered_slot.is_some() || st.hovered_bot_index.is_some();
+                        st.hovered_slot = None;
+                        st.hovered_bot_index = None;
+                        was
+                    };
+                    if changed {
+                        rt.menu_drawing_area.queue_draw();
+                    }
+                    rt.schedule_menu_auto_close();
+                }
+            });
+            menu_drawing_area.add_controller(mmotion);
+        }
+
         // Detect unexpected X11 display closure / window loss for runtime circuit breaking.
         {
             let weak = Rc::downgrade(&runtime);
@@ -974,6 +1528,7 @@ impl LinuxPetHost {
                 let ny_px = d.start_win_px.1 + dy_px;
                 drop(d);
 
+                rt.close_radial_menu_immediately();
                 *rt.logical_origin.borrow_mut() = (nx_px / scale, ny_px / scale);
                 x11::move_window(&rt.display, xid, nx_px, ny_px);
                 if rt.bubble_state.borrow().is_some() {
@@ -1011,7 +1566,7 @@ impl LinuxPetHost {
             drawing_area.add_controller(drag);
         }
 
-        // Left double-click -> focus main window.
+        // Left single-click -> toggle radial menu; left double-click -> focus main window.
         {
             let click = gtk4::GestureClick::new();
             click.set_button(1);
@@ -1026,7 +1581,13 @@ impl LinuxPetHost {
                     d.just_dragged = false;
                     flag
                 };
-                if !just_dragged && n_press == 2 {
+                if just_dragged {
+                    return;
+                }
+                if n_press == 1 {
+                    rt.toggle_radial_menu();
+                } else if n_press == 2 {
+                    rt.close_radial_menu_immediately();
                     focus_main_gtk_window();
                     push_event(PetNativeEvent::pet_double_clicked());
                 }
@@ -1043,6 +1604,7 @@ impl LinuxPetHost {
                 let Some(rt) = weak.upgrade() else {
                     return;
                 };
+                rt.close_radial_menu_immediately();
                 rt.popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
                 rt.popover.popup();
             });
@@ -1055,6 +1617,8 @@ impl LinuxPetHost {
             let weak_enter = Rc::downgrade(&runtime);
             motion.connect_enter(move |_, x, y| {
                 if let Some(rt) = weak_enter.upgrade() {
+                    *rt.pet_pointer_inside.borrow_mut() = true;
+                    rt.cancel_menu_leave_timer();
                     rt.anim.borrow_mut().hover_local = Some((x, y));
                     rt.sync_timers();
                 }
@@ -1069,8 +1633,10 @@ impl LinuxPetHost {
             let weak_leave = Rc::downgrade(&runtime);
             motion.connect_leave(move |_| {
                 if let Some(rt) = weak_leave.upgrade() {
+                    *rt.pet_pointer_inside.borrow_mut() = false;
                     rt.anim.borrow_mut().hover_local = None;
                     rt.sync_timers();
+                    rt.schedule_menu_auto_close();
                 }
             });
             drawing_area.add_controller(motion);
@@ -1189,6 +1755,11 @@ impl PetPlatformBackend for LinuxPetBackend {
 
     fn focus_main_window(&mut self) -> Result<(), String> {
         focus_main_gtk_window();
+        Ok(())
+    }
+
+    fn hide_main_window(&mut self) -> Result<(), String> {
+        hide_main_gtk_window();
         Ok(())
     }
 

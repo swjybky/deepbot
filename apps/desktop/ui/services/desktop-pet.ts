@@ -57,10 +57,21 @@ export interface PetBubbleRenderState {
   persistent: boolean;
 }
 
+export interface PetBotOption {
+  id: string;
+  name: string;
+  color: string;
+  unread: boolean;
+  disabledReason?: string;
+}
+
 export interface PetRenderState {
   mood: PetMood;
   dnd: boolean;
+  targetBotId?: string;
+  targetBotName?: string;
   targetBotColor?: string;
+  botOptions?: PetBotOption[];
   badgeCount: number;
   approvalBadgeCount: number;
   bubble?: PetBubbleRenderState;
@@ -116,7 +127,10 @@ export type PetNativeWindowEvent =
       attentionId?: string;
     }
   | { type: "bubble_dismissed"; bubbleId: string }
-  | { type: "bubble_hover_changed"; hovered: boolean };
+  | { type: "bubble_hover_changed"; hovered: boolean }
+  | { type: "quick_input_requested"; botId?: string; wasMainHidden: boolean }
+  | { type: "target_bot_selected"; botId: string }
+  | { type: "voice_placeholder_clicked"; botId?: string };
 
 export interface DesktopPetTransport {
   probe(): Promise<PetCapability>;
@@ -127,6 +141,7 @@ export interface DesktopPetTransport {
   resetPosition?: () => Promise<PetSavedPosition | null>;
   setHideOnClose?: (enabled: boolean) => Promise<void>;
   focusMainWindow?: () => Promise<void>;
+  hideMainWindow?: () => Promise<void>;
   quitApp?: () => Promise<void>;
   nextEvent?: () => Promise<PetNativeWindowEvent | null>;
 }
@@ -208,6 +223,22 @@ function normalizeNativeEvent(raw: NativePetEvent): PetNativeWindowEvent | null 
   if (raw.kind === "bubble_hover_changed" && typeof raw.hovered === "boolean") {
     return { type: "bubble_hover_changed", hovered: raw.hovered };
   }
+  if (raw.kind === "quick_input_requested") {
+    return {
+      type: "quick_input_requested",
+      ...(raw.botId ? { botId: raw.botId } : {}),
+      wasMainHidden: raw.wasMainHidden === true,
+    };
+  }
+  if (raw.kind === "target_bot_selected" && raw.botId) {
+    return { type: "target_bot_selected", botId: raw.botId };
+  }
+  if (raw.kind === "voice_placeholder_clicked") {
+    return {
+      type: "voice_placeholder_clicked",
+      ...(raw.botId ? { botId: raw.botId } : {}),
+    };
+  }
   return null;
 }
 
@@ -215,7 +246,16 @@ function toNativeRenderState(state: PetRenderState) {
   return {
     mood: state.mood,
     dnd: state.dnd,
+    targetBotId: state.targetBotId ?? null,
+    targetBotName: state.targetBotName ?? null,
     targetBotColor: state.targetBotColor ?? null,
+    botOptions: (state.botOptions ?? []).map((opt) => ({
+      id: opt.id,
+      name: opt.name,
+      color: opt.color,
+      unread: opt.unread,
+      disabledReason: opt.disabledReason ?? null,
+    })),
     badgeCount: state.badgeCount,
     approvalBadgeCount: state.approvalBadgeCount,
     bubble: state.bubble
@@ -336,6 +376,9 @@ export function createNativeDesktopPetTransport(native: NativeDesktopPetModule):
     focusMainWindow: async () => {
       await native.focusMainWindow();
     },
+    hideMainWindow: async () => {
+      await native.hideMainWindow();
+    },
     quitApp: async () => {
       await native.quitApp();
     },
@@ -452,6 +495,13 @@ export async function focusDesktopMainWindow(): Promise<void> {
   } catch {}
 }
 
+export async function hideDesktopMainWindow(): Promise<void> {
+  if (!transport.hideMainWindow) return;
+  try {
+    await transport.hideMainWindow();
+  } catch {}
+}
+
 export async function quitDesktopApp(): Promise<void> {
   if (!transport.quitApp) return;
   try {
@@ -500,6 +550,7 @@ export interface DesktopPetStubHandle {
   updateCalls: PetRenderState[];
   hideOnCloseValues: boolean[];
   focusCalls: number;
+  hideMainCalls: number;
   quitCalls: number;
   resetCalls: number;
   setMode(mode: "ok" | "fail" | "throw", failReason?: string): void;
@@ -537,6 +588,7 @@ export function createDesktopPetStubTransport(
     updateCalls,
     hideOnCloseValues,
     focusCalls: 0,
+    hideMainCalls: 0,
     quitCalls: 0,
     resetCalls: 0,
     setMode(nextMode, nextReason) {
@@ -590,6 +642,9 @@ export function createDesktopPetStubTransport(
     },
     focusMainWindow: async () => {
       handle.focusCalls += 1;
+    },
+    hideMainWindow: async () => {
+      handle.hideMainCalls += 1;
     },
     quitApp: async () => {
       handle.quitCalls += 1;

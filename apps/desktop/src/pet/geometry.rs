@@ -20,6 +20,230 @@ pub const BUBBLE_GAP: i32 = 10;
 pub const BUBBLE_TOP_FLIP_THRESHOLD: f64 = 128.0;
 pub const BUBBLE_EDGE_MARGIN: i32 = 12;
 
+pub const RADIAL_RADIUS: f64 = 68.0;
+pub const RADIAL_BUTTON_RADIUS: f64 = 19.0;
+pub const RADIAL_HIT_RADIUS: f64 = 21.0;
+pub const RADIAL_MIRROR_THRESHOLD: f64 = 110.0;
+pub const RADIAL_ANIM_DURATION_MS: f64 = 160.0;
+pub const RADIAL_AUTO_CLOSE_MS: u64 = 4_000;
+pub const PICKER_WIDTH: i32 = 196;
+pub const PICKER_HEADER_HEIGHT: i32 = 28;
+pub const PICKER_ROW_HEIGHT: i32 = 34;
+pub const PICKER_FOOTER_PAD: i32 = 6;
+pub const PICKER_MAX_VISIBLE_ROWS: usize = 6;
+pub const PICKER_GAP: i32 = 12;
+pub const MENU_SHADOW_PAD: i32 = 12;
+const TOOLTIP_EXTRA_WIDTH: i32 = 196;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadialSide {
+    Right,
+    Left,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadialSlot {
+    Voice,
+    QuickInput,
+    BotSwitch,
+}
+
+impl RadialSlot {
+    pub const ALL: [RadialSlot; 3] = [
+        RadialSlot::Voice,
+        RadialSlot::QuickInput,
+        RadialSlot::BotSwitch,
+    ];
+
+    pub const fn angle_deg(self) -> f64 {
+        match self {
+            RadialSlot::Voice => -50.0,
+            RadialSlot::QuickInput => 0.0,
+            RadialSlot::BotSwitch => 50.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadialMenuPhase {
+    Closed,
+    Opening,
+    Open,
+    Closing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RadialSlotLayout {
+    pub slot: RadialSlot,
+    pub cx: f64,
+    pub cy: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadialMenuLayout {
+    pub win_x: i32,
+    pub win_y: i32,
+    pub win_w: i32,
+    pub win_h: i32,
+    pub side: RadialSide,
+    pub anchor_x: f64,
+    pub anchor_y: f64,
+    pub slots: [RadialSlotLayout; 3],
+    pub picker_rect: Option<Rect>,
+    pub picker_rows: Vec<(usize, Rect)>,
+    pub picker_scroll: usize,
+    pub total_bots: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadialMenuHit {
+    Slot(RadialSlot),
+    BotRow(usize),
+    PickerChrome,
+    None,
+}
+
+#[derive(Debug, Clone)]
+pub struct RadialMenuState {
+    pub phase: RadialMenuPhase,
+    pub progress: f64,
+    pub side: RadialSide,
+    pub picker_open: bool,
+    pub picker_scroll: usize,
+    pub hovered_slot: Option<RadialSlot>,
+    pub hovered_bot_index: Option<usize>,
+}
+
+impl Default for RadialMenuState {
+    fn default() -> Self {
+        Self {
+            phase: RadialMenuPhase::Closed,
+            progress: 0.0,
+            side: RadialSide::Right,
+            picker_open: false,
+            picker_scroll: 0,
+            hovered_slot: None,
+            hovered_bot_index: None,
+        }
+    }
+}
+
+impl RadialMenuState {
+    pub fn is_open_or_opening(&self) -> bool {
+        matches!(self.phase, RadialMenuPhase::Opening | RadialMenuPhase::Open)
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.phase != RadialMenuPhase::Closed
+    }
+
+    pub fn needs_anim_timer(&self) -> bool {
+        matches!(self.phase, RadialMenuPhase::Opening | RadialMenuPhase::Closing)
+    }
+
+    pub fn eased_progress(&self) -> f64 {
+        let t = self.progress.clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    pub fn open(&mut self, side: RadialSide) {
+        self.side = side;
+        self.phase = RadialMenuPhase::Opening;
+    }
+
+    pub fn close(&mut self) {
+        self.picker_open = false;
+        self.hovered_slot = None;
+        self.hovered_bot_index = None;
+        if self.phase != RadialMenuPhase::Closed {
+            self.phase = RadialMenuPhase::Closing;
+        }
+    }
+
+    pub fn close_immediately(&mut self) {
+        self.phase = RadialMenuPhase::Closed;
+        self.progress = 0.0;
+        self.picker_open = false;
+        self.picker_scroll = 0;
+        self.hovered_slot = None;
+        self.hovered_bot_index = None;
+    }
+
+    pub fn toggle(&mut self, side: RadialSide) -> bool {
+        if self.is_open_or_opening() {
+            self.close();
+            false
+        } else {
+            self.open(side);
+            true
+        }
+    }
+
+    pub fn toggle_picker(&mut self) -> bool {
+        if !self.is_open_or_opening() {
+            return false;
+        }
+        self.picker_open = !self.picker_open;
+        if !self.picker_open {
+            self.hovered_bot_index = None;
+        }
+        self.picker_open
+    }
+
+    pub fn scroll_picker(&mut self, delta: i32, total_bots: usize) -> bool {
+        if !self.picker_open {
+            return false;
+        }
+        let max_scroll = total_bots.saturating_sub(PICKER_MAX_VISIBLE_ROWS);
+        let next = if delta > 0 {
+            self.picker_scroll.saturating_add(delta as usize).min(max_scroll)
+        } else {
+            self.picker_scroll.saturating_sub((-delta) as usize)
+        };
+        if next != self.picker_scroll {
+            self.picker_scroll = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clamp_scroll(&mut self, total_bots: usize) {
+        let max_scroll = total_bots.saturating_sub(PICKER_MAX_VISIBLE_ROWS);
+        if self.picker_scroll > max_scroll {
+            self.picker_scroll = max_scroll;
+        }
+    }
+
+    /// Advances the 160ms open/close animation and returns whether more frames are required.
+    pub fn advance(&mut self, dt_ms: f64) -> bool {
+        let step = (dt_ms.clamp(0.0, 100.0)) / RADIAL_ANIM_DURATION_MS;
+        match self.phase {
+            RadialMenuPhase::Opening => {
+                self.progress = (self.progress + step).min(1.0);
+                if self.progress >= 1.0 {
+                    self.phase = RadialMenuPhase::Open;
+                    false
+                } else {
+                    true
+                }
+            }
+            RadialMenuPhase::Closing => {
+                self.progress = (self.progress - step).max(0.0);
+                if self.progress <= 0.0 {
+                    self.phase = RadialMenuPhase::Closed;
+                    self.picker_open = false;
+                    self.picker_scroll = 0;
+                    false
+                } else {
+                    true
+                }
+            }
+            RadialMenuPhase::Open | RadialMenuPhase::Closed => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BubbleDirection {
     Above,
@@ -427,6 +651,209 @@ pub fn bubble_input_rects(layout: &BubbleLayout) -> Vec<Rect> {
     vec![layout.card_rect, arrow_rect]
 }
 
+/// Chooses the radial menu side relative to the pet body (design doc Section 4.1):
+/// mirrors to the left whenever the pet center is within 110px of the monitor work-area right edge.
+pub fn choose_radial_side(pet_cx: f64, work_area: Rect) -> RadialSide {
+    let dist_right = work_area.right() as f64 - pet_cx;
+    if dist_right < RADIAL_MIRROR_THRESHOLD {
+        RadialSide::Left
+    } else {
+        RadialSide::Right
+    }
+}
+
+/// Computes the companion transparent overlay window geometry, 3 radial button positions,
+/// and optional Bot picker card/rows inside the active monitor work area.
+pub fn compute_radial_menu_layout(
+    pet_cx: f64,
+    pet_cy: f64,
+    work_area: Rect,
+    side: RadialSide,
+    picker_open: bool,
+    bot_count: usize,
+    picker_scroll: usize,
+) -> RadialMenuLayout {
+    let sign = match side {
+        RadialSide::Right => 1.0,
+        RadialSide::Left => -1.0,
+    };
+
+    let mut global_slots = [(RadialSlot::Voice, 0.0_f64, 0.0_f64); 3];
+    for (idx, slot) in RadialSlot::ALL.iter().enumerate() {
+        let rad = slot.angle_deg().to_radians();
+        let gx = pet_cx + sign * RADIAL_RADIUS * rad.cos();
+        let gy = pet_cy + RADIAL_RADIUS * rad.sin();
+        global_slots[idx] = (*slot, gx, gy);
+    }
+
+    let max_scroll = bot_count.saturating_sub(PICKER_MAX_VISIBLE_ROWS);
+    let clamped_scroll = picker_scroll.min(max_scroll);
+
+    let global_picker = if picker_open {
+        let visible_rows = bot_count.clamp(1, PICKER_MAX_VISIBLE_ROWS) as i32;
+        let picker_h = PICKER_HEADER_HEIGHT + visible_rows * PICKER_ROW_HEIGHT + PICKER_FOOTER_PAD;
+        let min_x = work_area.x + 8;
+        let max_x = (work_area.right() - 8 - PICKER_WIDTH).max(min_x);
+        let ideal_x = match side {
+            RadialSide::Right => (pet_cx + RADIAL_RADIUS + RADIAL_BUTTON_RADIUS + PICKER_GAP as f64).round() as i32,
+            RadialSide::Left => {
+                (pet_cx - RADIAL_RADIUS - RADIAL_BUTTON_RADIUS - PICKER_GAP as f64).round() as i32 - PICKER_WIDTH
+            }
+        };
+        let px = ideal_x.clamp(min_x, max_x);
+        let min_y = work_area.y + 8;
+        let max_y = (work_area.bottom() - 8 - picker_h).max(min_y);
+        let ideal_y = (pet_cy + 16.0 - picker_h as f64 * 0.5).round() as i32;
+        let py = ideal_y.clamp(min_y, max_y);
+        Some(Rect::new(px, py, PICKER_WIDTH, picker_h))
+    } else {
+        None
+    };
+
+    let btn_pad = RADIAL_HIT_RADIUS + MENU_SHADOW_PAD as f64;
+    let mut min_x = (pet_cx - 24.0).floor() as i32;
+    let mut max_x = (pet_cx + 24.0).ceil() as i32;
+    let mut min_y = (pet_cy - 24.0).floor() as i32;
+    let mut max_y = (pet_cy + 24.0).ceil() as i32;
+
+    for (_, gx, gy) in global_slots {
+        min_x = min_x.min((gx - btn_pad).floor() as i32);
+        max_x = max_x.max((gx + btn_pad).ceil() as i32);
+        min_y = min_y.min((gy - btn_pad).floor() as i32);
+        max_y = max_y.max((gy + btn_pad).ceil() as i32);
+    }
+
+    if let Some(p) = global_picker {
+        min_x = min_x.min(p.x - MENU_SHADOW_PAD);
+        max_x = max_x.max(p.right() + MENU_SHADOW_PAD);
+        min_y = min_y.min(p.y - MENU_SHADOW_PAD);
+        max_y = max_y.max(p.bottom() + MENU_SHADOW_PAD);
+    } else {
+        // Extra transparent room for hover tooltip pills (excluded from XShape so always click-through).
+        match side {
+            RadialSide::Right => max_x += TOOLTIP_EXTRA_WIDTH,
+            RadialSide::Left => min_x -= TOOLTIP_EXTRA_WIDTH,
+        }
+    }
+
+    min_x = min_x.max(work_area.x);
+    max_x = max_x.min(work_area.right());
+    min_y = min_y.max(work_area.y);
+    max_y = max_y.min(work_area.bottom());
+
+    let win_x = min_x;
+    let win_y = min_y;
+    let win_w = (max_x - min_x).max(80);
+    let win_h = (max_y - min_y).max(80);
+
+    let slots = [
+        RadialSlotLayout {
+            slot: global_slots[0].0,
+            cx: global_slots[0].1 - win_x as f64,
+            cy: global_slots[0].2 - win_y as f64,
+        },
+        RadialSlotLayout {
+            slot: global_slots[1].0,
+            cx: global_slots[1].1 - win_x as f64,
+            cy: global_slots[1].2 - win_y as f64,
+        },
+        RadialSlotLayout {
+            slot: global_slots[2].0,
+            cx: global_slots[2].1 - win_x as f64,
+            cy: global_slots[2].2 - win_y as f64,
+        },
+    ];
+
+    let picker_rect = global_picker.map(|p| Rect::new(p.x - win_x, p.y - win_y, p.width, p.height));
+    let mut picker_rows = Vec::new();
+    if let Some(pr) = picker_rect {
+        let visible_count = bot_count.saturating_sub(clamped_scroll).min(PICKER_MAX_VISIBLE_ROWS);
+        for row in 0..visible_count {
+            let bot_index = clamped_scroll + row;
+            let ry = pr.y + PICKER_HEADER_HEIGHT + (row as i32) * PICKER_ROW_HEIGHT;
+            picker_rows.push((bot_index, Rect::new(pr.x + 6, ry, pr.width - 12, PICKER_ROW_HEIGHT)));
+        }
+    }
+
+    RadialMenuLayout {
+        win_x,
+        win_y,
+        win_w,
+        win_h,
+        side,
+        anchor_x: pet_cx - win_x as f64,
+        anchor_y: pet_cy - win_y as f64,
+        slots,
+        picker_rect,
+        picker_rows,
+        picker_scroll: clamped_scroll,
+        total_bots: bot_count,
+    }
+}
+
+/// Interpolated local center for a radial slot at animation progress `eased ∈ [0, 1]`.
+pub fn radial_slot_position(layout: &RadialMenuLayout, slot: RadialSlot, eased: f64) -> (f64, f64) {
+    let t = eased.clamp(0.0, 1.0);
+    let target = layout
+        .slots
+        .iter()
+        .find(|s| s.slot == slot)
+        .expect("all 3 slots exist");
+    (
+        layout.anchor_x + (target.cx - layout.anchor_x) * t,
+        layout.anchor_y + (target.cy - layout.anchor_y) * t,
+    )
+}
+
+/// Interactive `XShape` rectangles for the radial menu overlay window:
+/// covers only the 3 circular button hot zones (42px diameter) and the optional Bot picker card.
+/// All transparent gaps, anchor space over the pet, and tooltip areas remain click-through.
+pub fn radial_menu_input_rects(layout: &RadialMenuLayout, eased: f64) -> Vec<Rect> {
+    if eased <= 0.05 {
+        return Vec::new();
+    }
+    let hit_r = RADIAL_HIT_RADIUS * (0.6 + 0.4 * eased.clamp(0.0, 1.0));
+    let mut rects = Vec::new();
+    for slot in RadialSlot::ALL {
+        let (sx, sy) = radial_slot_position(layout, slot, eased);
+        rects.extend(circular_input_rects(sx, sy, hit_r, 4));
+    }
+    if eased >= 0.4
+        && let Some(pr) = layout.picker_rect
+    {
+        rects.push(pr);
+    }
+    rects
+}
+
+/// Hit-tests a local pointer coordinate `(px, py)` against the Bot picker and 3 radial buttons.
+pub fn hit_test_radial_menu(layout: &RadialMenuLayout, eased: f64, px: f64, py: f64) -> RadialMenuHit {
+    if eased <= 0.25 {
+        return RadialMenuHit::None;
+    }
+    if eased >= 0.4
+        && let Some(pr) = layout.picker_rect
+        && pr.contains_point(px, py)
+    {
+        for (bot_idx, row_rect) in &layout.picker_rows {
+            if row_rect.contains_point(px, py) {
+                return RadialMenuHit::BotRow(*bot_idx);
+            }
+        }
+        return RadialMenuHit::PickerChrome;
+    }
+    let hit_r_sq = RADIAL_HIT_RADIUS * RADIAL_HIT_RADIUS;
+    for slot in RadialSlot::ALL {
+        let (sx, sy) = radial_slot_position(layout, slot, eased);
+        let dx = px - sx;
+        let dy = py - sy;
+        if dx * dx + dy * dy <= hit_r_sq {
+            return RadialMenuHit::Slot(slot);
+        }
+    }
+    RadialMenuHit::None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,5 +1018,105 @@ mod tests {
         ));
         let input = bubble_input_rects(&top_layout);
         assert!(!input.iter().any(|r| r.contains_point(1.0, 1.0)));
+    }
+
+    #[test]
+    fn radial_menu_mirrors_left_near_right_edge_and_stays_right_elsewhere() {
+        let work_area = Rect::new(0, 32, 1280, 720);
+        // Right-snapped pet (center at x = 1222 -> dist_right = 58 < 110): mirrors left.
+        assert_eq!(choose_radial_side(1222.0, work_area), RadialSide::Left);
+        // Right threshold boundary: 1170 -> dist_right = 110 -> Right; 1171 -> dist_right = 109 -> Left.
+        assert_eq!(choose_radial_side(1170.0, work_area), RadialSide::Right);
+        assert_eq!(choose_radial_side(1171.0, work_area), RadialSide::Left);
+        // Left-snapped & center free positions expand to the right.
+        assert_eq!(choose_radial_side(50.0, work_area), RadialSide::Right);
+        assert_eq!(choose_radial_side(600.0, work_area), RadialSide::Right);
+    }
+
+    #[test]
+    fn radial_menu_hit_testing_mirrors_slots_and_preserves_transparent_click_through() {
+        let work_area = Rect::new(0, 32, 1280, 720);
+
+        // Free center position -> right-side fan (-50°, 0°, +50°).
+        let right = compute_radial_menu_layout(500.0, 400.0, work_area, RadialSide::Right, false, 3, 0);
+        assert_eq!(right.side, RadialSide::Right);
+        let (vx, vy) = radial_slot_position(&right, RadialSlot::Voice, 1.0);
+        let (qx, qy) = radial_slot_position(&right, RadialSlot::QuickInput, 1.0);
+        let (bx, by) = radial_slot_position(&right, RadialSlot::BotSwitch, 1.0);
+        assert!(vx > right.anchor_x && vy < right.anchor_y);
+        assert!((qx - (right.anchor_x + RADIAL_RADIUS)).abs() < 0.5 && (qy - right.anchor_y).abs() < 0.5);
+        assert!(bx > right.anchor_x && by > right.anchor_y);
+
+        assert_eq!(hit_test_radial_menu(&right, 1.0, vx, vy), RadialMenuHit::Slot(RadialSlot::Voice));
+        assert_eq!(hit_test_radial_menu(&right, 1.0, qx, qy), RadialMenuHit::Slot(RadialSlot::QuickInput));
+        assert_eq!(hit_test_radial_menu(&right, 1.0, bx, by), RadialMenuHit::Slot(RadialSlot::BotSwitch));
+        // Anchor over pet body and transparent gaps are NOT hit and NOT in XShape input rects.
+        assert_eq!(hit_test_radial_menu(&right, 1.0, right.anchor_x, right.anchor_y), RadialMenuHit::None);
+        let input = radial_menu_input_rects(&right, 1.0);
+        assert!(input.iter().any(|r| r.contains_point(qx, qy)));
+        assert!(!input.iter().any(|r| r.contains_point(right.anchor_x, right.anchor_y)));
+        assert!(!input.iter().any(|r| r.contains_point((right.win_w - 2) as f64, 2.0)));
+
+        // Right-snapped pet -> mirrored left fan (-130°, 180°, +130°) + Bot picker stays inside work_area.
+        let mirrored = compute_radial_menu_layout(1222.0, 620.0, work_area, RadialSide::Left, true, 8, 2);
+        let (mqx, mqy) = radial_slot_position(&mirrored, RadialSlot::QuickInput, 1.0);
+        assert!(mqx < mirrored.anchor_x && (mqy - mirrored.anchor_y).abs() < 0.5);
+        assert!(mirrored.win_x >= work_area.x);
+        assert!(mirrored.win_x + mirrored.win_w <= work_area.right());
+        assert!(mirrored.win_y >= work_area.y);
+        assert!(mirrored.win_y + mirrored.win_h <= work_area.bottom());
+
+        // Picker displays at most 6 rows starting from scroll offset 2 -> indices 2..8.
+        let pr = mirrored.picker_rect.expect("picker_rect present");
+        assert_eq!(mirrored.picker_rows.len(), PICKER_MAX_VISIBLE_ROWS);
+        assert_eq!(mirrored.picker_rows[0].0, 2);
+        assert_eq!(mirrored.picker_rows[5].0, 7);
+        let first_row = mirrored.picker_rows[0].1;
+        assert_eq!(
+            hit_test_radial_menu(&mirrored, 1.0, (first_row.x + 20) as f64, (first_row.y + 10) as f64),
+            RadialMenuHit::BotRow(2)
+        );
+        assert_eq!(
+            hit_test_radial_menu(&mirrored, 1.0, (pr.x + 10) as f64, (pr.y + 6) as f64),
+            RadialMenuHit::PickerChrome
+        );
+    }
+
+    #[test]
+    fn radial_menu_state_machine_animates_160ms_and_clamps_picker_scroll() {
+        let mut state = RadialMenuState::default();
+        assert!(!state.is_visible());
+        assert!(state.toggle(RadialSide::Right));
+        assert_eq!(state.phase, RadialMenuPhase::Opening);
+        assert!(state.needs_anim_timer());
+
+        // Halfway through 160ms open animation.
+        assert!(state.advance(80.0));
+        assert!((state.progress - 0.5).abs() < 1e-6);
+        assert!(state.eased_progress() > 0.8);
+
+        // Complete opening.
+        assert!(!state.advance(90.0));
+        assert_eq!(state.phase, RadialMenuPhase::Open);
+        assert_eq!(state.progress, 1.0);
+
+        // Toggle picker & scroll within 8-bot bounds (max_scroll = 2).
+        assert!(state.toggle_picker());
+        assert!(state.scroll_picker(1, 8));
+        assert_eq!(state.picker_scroll, 1);
+        assert!(state.scroll_picker(5, 8));
+        assert_eq!(state.picker_scroll, 2);
+        assert!(!state.scroll_picker(1, 8));
+        assert!(state.scroll_picker(-10, 8));
+        assert_eq!(state.picker_scroll, 0);
+
+        // Toggling again closes picker and animates smoothly back to Closed across frames.
+        assert!(!state.toggle(RadialSide::Right));
+        assert!(!state.picker_open);
+        assert_eq!(state.phase, RadialMenuPhase::Closing);
+        assert!(state.advance(80.0));
+        assert!(!state.advance(90.0));
+        assert_eq!(state.phase, RadialMenuPhase::Closed);
+        assert_eq!(state.progress, 0.0);
     }
 }
