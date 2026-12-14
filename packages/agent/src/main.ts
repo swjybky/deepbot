@@ -73,6 +73,7 @@ async function main() {
         new T3CodeConnector({
           dataDir, url: config.t3.url, token: config.t3.token, runtimeMode: config.t3.runtimeMode, approvalToken: config.t3.approvalToken, ...t3Model,
           activePermissions: async assignmentId => app?.activeAssignmentPermissions(assignmentId),
+          activeApprovalContext: async assignmentId => app?.activeApprovalContext(assignmentId),
         }),
         ...config.acp.map((entry) => new ACPConnector({ dataDir, ...entry, policy: () => app!.connectorPolicy() })),
         new HerdrConnector({ dataDir }),

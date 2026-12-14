@@ -13,7 +13,9 @@ import {
 const letter = (index: number) => String.fromCharCode(65 + index);
 
 function cardTag(attention: Attention): string {
-  if (attention.remoteRequest?.kind === "question") return "T3 Code 提问";
+  if (attention.remoteRequest?.kind === "question") {
+    return `${attention.remoteRequest.executor?.label ?? "T3 Code"} 提问`;
+  }
   if (attention.kind === "approval" || attention.remoteRequest?.kind === "approval") return "需要你批准";
   if (attention.kind === "external" || attention.remoteRequest?.kind === "external") return "对方在等你";
   if (attention.kind === "rule") return "确认规矩";
@@ -21,15 +23,25 @@ function cardTag(attention: Attention): string {
 }
 
 function actionDetail(attention: Attention): string {
-  if (!attention.action) return "";
-  return [
-    attention.remoteRequest?.kind === "approval" ? null : attention.action.description,
-    attention.action.destination,
-    attention.action.path,
-    attention.action.content,
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const parts: string[] = [];
+  if (attention.remoteRequest?.kind === "approval" && attention.remoteRequest.risk) {
+    const { risk } = attention.remoteRequest;
+    if (risk.hardBlocked || risk.level === "high" || risk.level === "critical") {
+      const why = risk.reasons.length ? `（${risk.reasons.join("；")}）` : "";
+      parts.push(`高风险操作${why} · 需你本人确认`);
+    }
+  }
+  if (attention.action) {
+    parts.push(
+      ...[
+        attention.remoteRequest?.kind === "approval" ? null : attention.action.description,
+        attention.action.destination,
+        attention.action.path,
+        attention.action.content,
+      ].filter((item): item is string => Boolean(item)),
+    );
+  }
+  return parts.join("\n");
 }
 
 function OptionBadge(props: { index: number; selected?: boolean; accent: string }) {
@@ -193,7 +205,7 @@ export function MobileAttentionCard(props: {
         <Text class="text-[12px] font-semibold text-muted-foreground">{cardTag(props.attention)}</Text>
         <If when={pending()}>
           <Text class="text-[12px] font-medium text-muted-foreground">
-            {props.attention.remoteRequest ? "正在提交给 T3 Code…" : "正在提交…"}
+            {props.attention.remoteRequest ? `正在提交给 ${props.attention.remoteRequest.executor?.label ?? "T3 Code"}…` : "正在提交…"}
           </Text>
         </If>
       </View>
@@ -229,7 +241,7 @@ export function MobileAttentionCard(props: {
       <If when={!resolved() && isExternal()}>
         {() => (
           <View testID={`${testPrefix()}-external-hint`} class="rounded-[10px] border border-edge bg-secondary px-3 py-2.5">
-            <Text class="text-[14px] font-medium text-muted-foreground">请在电脑上的 T3 Code 处理</Text>
+            <Text class="text-[14px] font-medium text-muted-foreground">{`请在电脑上的 ${props.attention.remoteRequest?.executor?.label ?? "T3 Code"} 处理`}</Text>
           </View>
         )}
       </If>

@@ -146,7 +146,9 @@ import {
   openAttention,
   resolveRemoteAttention,
   respondHerdrPermissionAsBot,
+  respondT3PermissionAsBot,
   type RespondHerdrPermissionArgs,
+  type RespondT3PermissionArgs,
 } from "./app-attentions.ts";
 import {
   namedAssignee,
@@ -156,6 +158,8 @@ import {
   herdrAgentNamed,
   requireDispatcher,
   t3Projects,
+  inspectWorkT3Progress,
+  resolveT3ModelForAssignee,
   herdrLaunch,
   createWork,
   assigneeName,
@@ -1197,6 +1201,13 @@ export class DeepBotApp {
   ) {
     return respondHerdrPermissionAsBot(this, botId, args, taskId);
   }
+  respondT3PermissionAsBot(
+    botId: string,
+    args: RespondT3PermissionArgs,
+    taskId: string,
+  ) {
+    return respondT3PermissionAsBot(this, botId, args, taskId);
+  }
   openAttention(
     l: Ledger,
     input: Omit<Attention, "state" | "createdAt" | "requestedBy" | "requestedByName" | "viewerMayAnswer">,
@@ -1330,6 +1341,15 @@ export class DeepBotApp {
   t3Projects(assignee: string) {
     return t3Projects(this, assignee);
   }
+  inspectWorkT3Progress(workId: string) {
+    return inspectWorkT3Progress(this, workId);
+  }
+  resolveT3ModelForAssignee(
+    assignee: string,
+    input: Parameters<typeof resolveT3ModelForAssignee>[2],
+  ) {
+    return resolveT3ModelForAssignee(this, assignee, input);
+  }
   /** @internal */ herdrLaunch(assignee: string, agent?: string, model?: string, personTexts?: string[], ruleAgent?: string) {
     return herdrLaunch(this, assignee, agent, model, personTexts, ruleAgent);
   }
@@ -1366,8 +1386,9 @@ export class DeepBotApp {
     key: string,
     t3ProjectId?: string,
     herdrOptions?: { herdrAgent?: string; herdrModel?: string },
+    t3Selection?: Parameters<typeof reassignWork>[8],
   ) {
-    return reassignWork(this, l, tx, workId, assignee, key, t3ProjectId, herdrOptions);
+    return reassignWork(this, l, tx, workId, assignee, key, t3ProjectId, herdrOptions, t3Selection);
   }
   recoverAssignment(assignmentId: string) {
     return recoverAssignment(this, assignmentId);

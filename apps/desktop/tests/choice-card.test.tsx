@@ -198,3 +198,62 @@ test("bot-answered card shows source attribution while user-answered card omits 
  await plain.waitFor("id:attention-q1-answer");
  expect(plain.shows("id:attention-q1-source")).toBe(false);
 });
+
+test("high-risk T3 approval card shows risk warning and bot-approved card shows delegation attribution", async () => {
+ const app = await open("../FixtureApp.tsx", desktop);
+ await app.waitFor("id:attention-q1");
+ await app.host.send("agent", {
+  type: "attention.opened",
+  attention: {
+   id: "t3-high-risk",
+   botId: "xiaocai",
+   threadId: "dm:xiaocai",
+   kind: "approval",
+   question: "T3 Code 请求执行命令",
+   options: ["批准", "拒绝"],
+   state: "open",
+   createdAt: 10,
+   action: { kind: "command", description: "执行命令", content: "git push origin main" },
+   remoteRequest: {
+    kind: "approval",
+    options: ["批准", "拒绝"],
+    executor: { kind: "t3", assignee: "t3code", label: "T3 Code" },
+    risk: {
+     level: "high",
+     category: "vcs_publish",
+     parseConfidence: "structured",
+     reasons: ["推送或发布代码到远端仓库"],
+     hardBlocked: true,
+    },
+    singleShotOnly: true,
+   },
+  },
+ });
+ await app.waitFor("id:attention-t3-high-risk");
+ expect(app.shows("id:attention-t3-high-risk >> text:/高风险操作（推送或发布代码到远端仓库） · 需你本人确认/")).toBe(true);
+
+ await app.host.send("agent", {
+  type: "attention.opened",
+  attention: {
+   id: "t3-bot-approved",
+   botId: "xiaocai",
+   threadId: "dm:xiaocai",
+   kind: "approval",
+   question: "T3 Code 请求执行命令",
+   options: ["批准", "拒绝"],
+   state: "resolved",
+   value: "批准",
+   answeredVia: { kind: "bot", messageIds: [] },
+   createdAt: 11,
+   action: { kind: "command", description: "执行命令", content: "git status --short" },
+   remoteRequest: {
+    kind: "approval",
+    options: ["批准", "拒绝"],
+    executor: { kind: "t3", assignee: "t3code", label: "T3 Code" },
+    singleShotOnly: true,
+   },
+  },
+ });
+ await app.waitFor("id:attention-t3-bot-approved-source");
+ expect(app.shows("id:attention-t3-bot-approved >> text:由 Bot 自主代审")).toBe(true);
+});

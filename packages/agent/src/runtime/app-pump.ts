@@ -11,6 +11,7 @@ import { errorMessage } from "../wire-values.ts";
 import { DEFAULT_BOT_MAX_CONCURRENT } from "../defaults.ts";
 import type { EventPayload, HostedMessageImage, Message, Report } from "../protocol.ts";
 import { T3CodeConnector } from "../connectors/t3code.ts";
+import { isHighRiskT3Approval } from "../connectors/t3-approvals.ts";
 import {
   addMessage,
   changed,
@@ -576,13 +577,42 @@ export async function runTick(app: DeepBotApp) {
                 (assignment.assignee.startsWith("herdr:") ||
                   l.data.connectors.some((c) => c.id === assignment.assignee && Boolean(c.herdr?.machine)))),
             );
+            const isT3Card = Boolean(
+              !isHerdrCard &&
+              a.remoteRequest?.kind === "approval" &&
+              (a.remoteRequest.executor?.kind === "t3" ||
+                assignment?.assignee === "t3code" ||
+                (assignment && app.dispatchers.get(assignment.assignee) instanceof T3CodeConnector) ||
+                (assignment && l.data.connectors.some((c) => c.id === assignment.assignee && Boolean(c.t3 || c.remoteT3)))),
+            );
+            const isRemoteT3Card = Boolean(
+              isT3Card &&
+              (a.remoteRequest?.executor?.machine ||
+                (assignment &&
+                  (assignment.assignee.startsWith("t3-remote-") ||
+                    l.data.connectors.some((c) => c.id === assignment.assignee && Boolean(c.remoteT3))))),
+            );
+            const workForCard = a.workId ? l.data.works.find((w) => w.id === a.workId) : undefined;
+            const highRiskT3 = isT3Card && a.remoteRequest?.kind === "approval" && isHighRiskT3Approval(a.remoteRequest.risk);
             const canBotApproveHerdr = herdrBotApprovalEnabled && isHerdrCard && !isRemoteHerdrCard;
+            const canBotApproveT3 = Boolean(
+              herdrBotApprovalEnabled &&
+              isT3Card &&
+              !isRemoteT3Card &&
+              !highRiskT3 &&
+              !workForCard?.t3RequireApproval &&
+              (workForCard?.requestedBy ?? "me") === "me" &&
+              !workForCard?.guestTouched,
+            );
             return {
               attentionId: a.id,
               ...(a.workId ? { workId: a.workId } : {}),
               kind,
               canBotAnswer,
               ...(canBotApproveHerdr ? { canBotApproveHerdr: true } : {}),
+              ...(canBotApproveT3 ? { canBotApproveT3: true } : {}),
+              ...(highRiskT3 ? { highRisk: true } : {}),
+              ...(a.remoteRequest?.kind === "approval" && a.remoteRequest.risk ? { risk: a.remoteRequest.risk } : {}),
               question: Array.from(a.question).slice(0, 300).join(""),
               ...(a.remoteRequest?.kind === "question"
                 ? {
@@ -947,6 +977,7 @@ export async function processEffect(app: DeepBotApp, effectId: string): Promise<
     return true;
   }
   let unconfirmed: DispatchInputUnconfirmed | undefined;
+  let degradedNotice: string | undefined;
   if (effect.kind === "cancel") {
     const taskId = a.taskId ? Number(a.taskId) as TaskId : undefined;
     let ref = a.sessionRef;
@@ -983,11 +1014,14 @@ export async function processEffect(app: DeepBotApp, effectId: string): Promise<
       }
     }
     try {
-      await dispatcher?.send(a.sessionRef!, {
+      const sentResult = await dispatcher?.send(a.sessionRef!, {
         inputId: effect.id,
         text: formatDispatchFiles(effect.text, paths),
         delivery: effect.delivery ?? "queue",
       });
+      if (sentResult && typeof sentResult === "object" && typeof sentResult.degradedNotice === "string" && sentResult.degradedNotice.trim()) {
+        degradedNotice = sentResult.degradedNotice.trim();
+      }
     } catch (error) {
       if (!(error instanceof DispatchInputUnconfirmed)) throw error;
       unconfirmed = error;
@@ -1017,6 +1051,23 @@ export async function processEffect(app: DeepBotApp, effectId: string): Promise<
         touchWork(l, work.id);
       }
       return;
+    }
+    if (degradedNotice) {
+      const work = l.data.works.find(w => w.id === current.workId);
+      if (work) {
+        const requestId = `work-input-degraded:${effect.id}`;
+        if (!l.requests[requestId]) {
+          addMessage(l, {
+            threadId: work.threadId, author: { kind: "bot", id: work.ownerBotId },
+            kind: "text", text: degradedNotice, requestId, ...workMessageMeta(work, "receipt"),
+          });
+          l.requests[requestId] = degradedNotice;
+        }
+        if (isCurrentAssignment(l, current) && !l.data.attentions.some((q) => q.workId === work.id && q.state === "open")) {
+          work.progress = degradedNotice;
+          touchWork(l, work.id);
+        }
+      }
     }
     if (effect.kind === "send" && effect.id.startsWith("tool-send:")) {
       const work = l.data.works.find(

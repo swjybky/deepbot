@@ -3,8 +3,15 @@ import { resolve } from "node:path";
 import { readHttpText, requestHttp } from "../runtime/http.ts";
 import { isRecord } from "../wire-values.ts";
 import { within } from "../policy/gate.ts";
+import {
+  DEFAULT_BOT_APPROVAL_POLICY,
+  evaluateApprovalPolicy,
+  type ActiveApprovalContext,
+  type ProposalFileChange,
+  type UnifiedPermissionProposal,
+} from "../policy/approval-policy.ts";
 import { t3ApprovalEndpoint } from "./t3-pairing.ts";
-import type { Action, Brief, Permissions } from "../protocol.ts";
+import type { Action, ApprovalExecutorMeta, ApprovalRiskAssessment, Brief, Permissions } from "../protocol.ts";
 
 type NativeItemRef = { driver: string; nativeId: string };
 type ApprovalItem = {
@@ -233,10 +240,87 @@ export function approvalAction({ item, tool }: T3Approval): Action {
   return { kind: item.requestKind === "command" ? "command" : "files", description: label, ...(body ? { content: body } : {}) };
 }
 
+function normalizeProposalOperation(raw: string): ProposalFileChange["operation"] {
+  const lower = raw.trim().toLowerCase();
+  if (lower === "create" || lower === "add" || lower === "new") return "create";
+  if (lower === "update" || lower === "edit" || lower === "modify") return "update";
+  if (lower === "delete" || lower === "remove") return "delete";
+  if (lower === "rename" || lower === "move") return "rename";
+  return "unknown";
+}
+
+export function t3ApprovalProposal(
+  { item, tool }: T3Approval,
+  executor: ApprovalExecutorMeta,
+): UnifiedPermissionProposal {
+  const requestKind: UnifiedPermissionProposal["requestKind"] =
+    item.requestKind === "command"
+      ? "command"
+      : item.requestKind === "file-change"
+        ? "file-change"
+        : item.requestKind === "file-read"
+          ? "file-read"
+          : "unknown";
+  const command = requestKind === "command" && tool?.type === "command_execution" && typeof tool.input === "string"
+    ? tool.input.trim()
+    : undefined;
+  const fileChanges: ProposalFileChange[] | undefined =
+    tool?.type === "file_change" && tool.changes?.length
+      ? tool.changes.map((change) => ({
+          path: change.path,
+          operation: normalizeProposalOperation(change.operation),
+          ...(change.oldPath ? { oldPath: change.oldPath } : {}),
+        }))
+      : undefined;
+  const rawSummary = [item.prompt, item.reason].filter(Boolean).join(" ").trim() || undefined;
+  return {
+    executor,
+    requestKind,
+    parseConfidence: tool ? "structured" : "low",
+    ...(command !== undefined ? { command } : {}),
+    ...(fileChanges ? { fileChanges } : {}),
+    ...(item.fullAccessOverride ? { fullAccessOverride: true } : {}),
+    ...(rawSummary ? { rawSummary } : {}),
+  };
+}
+
+export async function assessT3ApprovalRisk(
+  approval: T3Approval,
+  executor: ApprovalExecutorMeta,
+  input: {
+    brief: Brief;
+    workspace: string;
+    approvalContext?: ActiveApprovalContext | undefined;
+    permissions?: Permissions | undefined;
+  },
+): Promise<ApprovalRiskAssessment> {
+  const proposal = t3ApprovalProposal(approval, executor);
+  const ctx: ActiveApprovalContext = input.approvalContext ?? {
+    botId: input.brief.botId,
+    workId: input.brief.workId,
+    cwd: input.workspace,
+    workspace: input.workspace,
+    allowedRoots: [...new Set([input.workspace, input.brief.cwd, ...input.brief.connectedFolders].filter(Boolean))],
+    permissions: input.permissions ?? input.brief.permissions,
+    policy: DEFAULT_BOT_APPROVAL_POLICY,
+    requestedBy: "me",
+    t3RequireApproval: Boolean(input.brief.t3RequireApproval),
+    autoApprovedCountInWork: 0,
+    autoApprovedCountRecent10m: 0,
+  };
+  const decision = await evaluateApprovalPolicy(proposal, ctx);
+  return decision.risk;
+}
+
+export function isHighRiskT3Approval(risk: ApprovalRiskAssessment | undefined): boolean {
+  if (!risk) return true;
+  return risk.hardBlocked || risk.level === "high" || risk.level === "critical";
+}
+
 // Check the provider's correlated tool item. Approval reasons may contain arbitrary text.
 export async function canAutoApprove(approval: T3Approval, brief: Brief, workspace: string, permissions: Permissions): Promise<boolean> {
   const { item, tool, options } = approval;
-  if (!permissions.files || !brief.permissions.files || !tool || item.fullAccessOverride || !options.includes("批准")) return false;
+  if (!permissions.herdrBotApproval || !permissions.files || !brief.permissions.files || !tool || item.fullAccessOverride || !options.includes("批准")) return false;
   try {
     const root = await realpath(workspace);
     if (await realpath(brief.cwd) !== root) return false;

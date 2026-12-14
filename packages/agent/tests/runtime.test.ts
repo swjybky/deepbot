@@ -983,7 +983,7 @@ test("work_send steers the active T3 run and the work stays open", async t => {
   if (messages.at(-1)?.role === "toolResult") return call("pass");
   const prompt = content(messages.filter(m => m.role === "user").at(-1));
   const workId = /"workId":"([^"]+)"/.exec(prompt)?.[1];
-  return workId && prompt.includes(supplemental) ? call("work_send", { workId, text: supplemental }) : call("pass");
+  return workId && prompt.includes(supplemental) ? call("work_send", { workId, text: supplemental, delivery: "immediate" }) : call("pass");
  } });
  try {
   const work = await openWork(f.app, "LONG_RUNNING T3 work", "t3code");
@@ -3202,9 +3202,9 @@ test("user-triggered work_send reopen and append emit exactly one titled receipt
   await eventually(
    async () =>
     server.state.sends === 1 &&
-    (await f.app.ledger()).data.works.find((w) => w.id === workId)?.progress.includes("补充已送达 T3 Code 当前运行") &&
+    (await f.app.ledger()).data.works.find((w) => w.id === workId)?.progress.includes("补充在 T3 Code 排队，等待送达") &&
     !(await f.app.ledger()).data.typing["dm:xiaocai"],
-   "T3 work steered and settled",
+   "T3 work queued and settled",
   );
   const afterAppend = (await f.app.ledger()).data.messages.filter((m) => m.author.kind === "bot");
   assert.equal(afterAppend.length - beforeAppend, 1);
@@ -3420,7 +3420,7 @@ test("work_send async retries, T3 queued-to-steered transitions, self delivery, 
     const l = await f.app.ledger();
     const a = l.data.assignments.find((x) => x.id === "assignment:reopen:replay-reopen-1");
     const w = l.data.works.find((x) => x.id === endedWork.id);
-    return Boolean(a?.inputIds.includes("tool-send:replay-append-1") && w?.progress.includes("已送达 T3 Code"));
+    return Boolean(a?.inputIds.includes("tool-send:replay-append-1") && w?.progress.includes("补充在 T3 Code 排队，等待送达"));
    },
    "append effect delivered and confirmed in work.progress",
   );
@@ -3441,7 +3441,7 @@ test("work_send async retries, T3 queued-to-steered transitions, self delivery, 
   );
   assert.match(
    afterAppendReplay.data.works.find((w) => w.id === endedWork.id)!.progress,
-   /已送达 T3 Code/,
+   /补充在 T3 Code 排队，等待送达/,
    "replaying append must not overwrite confirmed delivery progress",
   );
  } finally {

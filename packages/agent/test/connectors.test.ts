@@ -464,7 +464,7 @@ test("T3 respondRequest detects external T3 UI resolution before poll without ca
  assert.ok((await reports(a,ref)).some(r=>r.resolvedRequests?.some(item=>item.reportId===q.id&&item.value==="在 T3 Code 选择：开发分支")));
 });
 
-test("T3 automatically approves only a verified tool call from its own active run", async (t) => {
+test("T3 turns approvals into risk-tagged chat cards and canAutoApprove requires the shared switch", async (t) => {
  const {brief,fixture,make}=await t3(t,"WAIT_HUMAN");
  const connector=make({approvalToken:"approval-fixture",runtimeMode:"approval-required",activePermissions:async()=>brief.permissions});
  const ref=await connector.start({assignmentId:"auto",brief});
@@ -477,11 +477,14 @@ test("T3 automatically approves only a verified tool call from its own active ru
  const tool={type:"command_execution" as const,runId,nativeItemRef,input:"/bin/bash -lc 'git status --short'"};
  const projection={thread:{id:ref.conversationId!},runtimeRequests:[{id:item.requestId,kind:"command",status:"pending",responseCapability:{type:"live"}}],turnItems:[item,tool]};
  const own=liveApprovals(projection,new Set([runId]))[0]!;
- assert.equal(await canAutoApprove(own,brief,brief.cwd,brief.permissions),true);
- assert.equal(await canAutoApprove({...own,item:{...item,fullAccessOverride:"ask_rule"}},brief,brief.cwd,brief.permissions),false);
- assert.equal(await canAutoApprove({...own,tool:{...tool,input:"git status; printf done"}},brief,brief.cwd,brief.permissions),false);
- assert.equal(await canAutoApprove({...own,tool:undefined,item:{...item,prompt:"git status"}},brief,brief.cwd,brief.permissions),false);
- assert.equal(await canAutoApprove(own,brief,brief.cwd,{...brief.permissions,files:false}),false);
+ // Shared switch off -> never auto-approve.
+ assert.equal(await canAutoApprove(own,brief,brief.cwd,brief.permissions),false);
+ const enabledPerms = { ...brief.permissions, herdrBotApproval: true };
+ assert.equal(await canAutoApprove(own,brief,brief.cwd,enabledPerms),true);
+ assert.equal(await canAutoApprove({...own,item:{...item,fullAccessOverride:"ask_rule"}},brief,brief.cwd,enabledPerms),false);
+ assert.equal(await canAutoApprove({...own,tool:{...tool,input:"git status; printf done"}},brief,brief.cwd,enabledPerms),false);
+ assert.equal(await canAutoApprove({...own,tool:undefined,item:{...item,prompt:"git status"}},brief,brief.cwd,enabledPerms),false);
+ assert.equal(await canAutoApprove(own,brief,brief.cwd,{...enabledPerms,files:false}),false);
  assert.equal(liveApprovals(projection,new Set(["other-run"])).length,0);
  t.mock.method(T3ApprovalClient.prototype,"projection",async()=>projection);
  const respond=t.mock.method(T3ApprovalClient.prototype,"respond",async()=>{
@@ -491,10 +494,16 @@ test("T3 automatically approves only a verified tool call from its own active ru
    assert.ok(run);
    run.status = "completed";
  });
+ // Connector always surfaces approval as a structured card with risk & executor metadata (never silently bypasses).
+ const card = await waitReport(connector,ref,"permission");
+ assert.equal(card.remoteRequest?.kind,"approval");
+ assert.equal(card.remoteRequest.executor?.kind,"t3");
+ assert.equal(card.remoteRequest.risk?.level,"low");
+ assert.equal(card.remoteRequest.risk?.hardBlocked,false);
+ assert.equal(respond.mock.callCount(),0);
+ assert.deepEqual(await connector.respondRequest(ref,card.id,{inputId:"approve-1",value:"批准"}),{value:"批准",resolvedBy:"self"});
  await waitReport(connector,ref,"ready");
- assert.ok((await reports(connector,ref)).some(report=>report.botApproved));
- assert.ok(!(await reports(connector,ref)).some(report=>report.remoteRequest));
- assert.deepEqual(respond.mock.calls.map(call=>call.arguments),[[ref.conversationId,"need-git","deepbot:auto:auto:need-git","accept"]]);
+ assert.deepEqual(respond.mock.calls.map(call=>call.arguments),[[ref.conversationId,"need-git","deepbot:reply:approve-1","accept"]]);
 });
 
 test("T3 attaches approval to the exact pending request and waits for a human when required", async (t) => {

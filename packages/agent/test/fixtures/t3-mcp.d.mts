@@ -30,6 +30,23 @@ export function startT3Fixture(options: {
   fallbackModelSelection?: T3ModelSelection | null;
   exhaustedProviders?: string[];
   callerModelSelection?: T3ModelSelection | null;
+  providers?: {
+    providerInstanceId: string;
+    driverKind?: string;
+    displayName?: string;
+    models?: { id: string; label?: string; options?: { id: string; values: (string | boolean)[]; default?: string | boolean }[] }[];
+    omittedModels?: number;
+    constraints?: string[];
+  }[];
+  extraSearchModels?: Record<string, { id: string; label?: string; options?: { id: string; values: (string | boolean)[]; default?: string | boolean }[] }[]>;
+  inheritedSelection?: T3ModelSelection | null;
+  sendBehavior?: {
+    steerUnsupported?: boolean;
+    queueUnsupported?: boolean;
+    steerReturnsQueued?: boolean;
+    rejectSteerWhenIdle?: boolean;
+    forceQueueOnAuto?: boolean;
+  };
   token?: string;
   pairingCodes?: Record<string, Access>;
   initialAccess?: Access;

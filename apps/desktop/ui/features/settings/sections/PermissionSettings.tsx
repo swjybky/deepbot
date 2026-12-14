@@ -24,7 +24,7 @@ export function PermissionSettings() {
         ))}
       </Group>
       <Text class="text-caption text-muted-foreground">Bot 的后台分身直接在本机运行命令，这些开关对它只写进派工要求，不由代码拦截</Text>
-      <SectionLabel title="Herdr 权限审批" />
+      <SectionLabel title="执行器权限审批" />
       <Group>
         <ListRow
           title={herdrApprovalPermission.label}
@@ -38,7 +38,7 @@ export function PermissionSettings() {
           }
         />
       </Group>
-      <Text class="text-caption text-muted-foreground">默认关闭，全部由你本人审批；仅对 Herdr 派工生效，不影响其他执行器</Text>
+      <Text class="text-caption text-muted-foreground">默认关闭，全部由你本人审批；对本机 Herdr 与 T3 Code 派工生效，高风险及远端执行器操作仍由你本人审批</Text>
     </>
   );
 }

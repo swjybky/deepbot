@@ -1,7 +1,7 @@
 import type {
   AccountPersonId, AccountState, Action, AgentMessage, ApprovalAuditActor, ApprovalAuditOutcome, ApprovalAuditRecord, ApprovalExecutorMeta, ApprovalRiskAssessment, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotApprovalPolicy, BotCollaborationMeta, BotPreview, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
   EventPayload, ExecutorSettings, FileInspectResult, FilePreview, HostInfo, HostMessage, HostedMessageImage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
-  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3ModelOption, T3ModelSelection, Thread, Work,
+  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3CatalogModel, T3CatalogOption, T3CatalogProvider, T3ModelOption, T3ModelRequest, T3ModelSelection, Thread, Work,
 } from "./protocol.ts";
 import {
   APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MESSAGE_WORK_ROLES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS,
@@ -49,6 +49,25 @@ const t3ModelOption: Guard<T3ModelOption> = shape({
 const t3ModelSelection: Guard<T3ModelSelection> = shape(
   { instanceId: string, model: string },
   { options: arrayOf(t3ModelOption) },
+);
+const t3ModelRequest: Guard<T3ModelRequest> = shape(
+  {},
+  { provider: string, model: string, thinkingLevel: string, options: arrayOf(t3ModelOption) },
+);
+const t3CatalogOption: Guard<T3CatalogOption> = shape(
+  {
+    id: string,
+    values: arrayOf((value): value is string | boolean => string(value) || boolean(value)),
+  },
+  { default: (value): value is string | boolean => string(value) || boolean(value) },
+);
+const t3CatalogModel: Guard<T3CatalogModel> = shape(
+  { id: string },
+  { label: string, options: arrayOf(t3CatalogOption) },
+);
+const t3CatalogProvider: Guard<T3CatalogProvider> = shape(
+  { id: string, name: string, enabled: boolean, models: arrayOf(t3CatalogModel) },
+  { driverKind: string, omittedModels: number, constraints: strings },
 );
 const permissions: Guard<Permissions> = shape(
   { files: boolean, browser: boolean, confirmPublish: boolean, deleteFiles: boolean },
@@ -233,7 +252,7 @@ const briefDispatch: Guard<BriefDispatch> = (value): value is BriefDispatch =>
 const brief: Guard<Brief> = shape({
   workId: string, botId: string, botName: string, threadId: string, goal: string, criteria: strings, scope: string,
   cwd: string, instructions: string, model: string, provider: string, permissions, connectedFolders: strings, context: string,
-}, { modelConfigId: string, agentConfig: botAgentConfig, thinkingLevel, t3RequireApproval: boolean, t3ProjectId: string, t3ModelSelection, herdrAgent: string, herdrModel: string, filePaths: strings, dispatch: briefDispatch });
+}, { modelConfigId: string, agentConfig: botAgentConfig, thinkingLevel, t3RequireApproval: boolean, t3ProjectId: string, t3ModelSelection, t3ModelRequest, herdrAgent: string, herdrModel: string, filePaths: strings, dispatch: briefDispatch });
 const assignment: Guard<Assignment> = shape({
   id: string, workId: string, assignee: string, brief, state: oneOf("pending", "running", "ended"),
   attempt: number, inputIds: strings, createdAt: number,
@@ -311,7 +330,7 @@ const connector: Guard<ConnectorStatus> = shape({
 }, {
   reason: string, tools: number, removable: boolean,
   dispatch: shape({ steer: boolean, cancel: boolean, reattach: boolean, permissionRelay: boolean, stream: boolean }),
-  t3: shape({ runtimeMode: mode, approvalAvailable: boolean }, { localPort: string, grantedMode: mode, approvalReason: string, desktopLocal: boolean }),
+  t3: shape({ runtimeMode: mode, approvalAvailable: boolean }, { localPort: string, grantedMode: mode, approvalReason: string, desktopLocal: boolean, providers: arrayOf(t3CatalogProvider) }),
   remoteT3: shape({ url: string, enabled: boolean, hasApprovalCredential: boolean }),
   mcp: shape({ ...mcpAccessFields, kind: oneOf("http", "stdio"), enabled: boolean, hasCredential: boolean }),
   herdr: shape({ controlExisting: boolean,

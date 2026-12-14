@@ -11,6 +11,10 @@ export async function startT3Fixture({
   fallbackModelSelection = null,
   exhaustedProviders = [],
   callerModelSelection = null,
+  providers = undefined,
+  extraSearchModels = {},
+  inheritedSelection = null,
+  sendBehavior = {},
   pairingCodes = {},
   initialAccess = 'full-access',
   omitTools = [],
@@ -42,7 +46,9 @@ export async function startT3Fixture({
   const clientTokens = new Map([[token, initialAccess]]);
   const modes = ['read-only', 'approval-required', 'auto-accept-edits', 'auto', 'full-access'];
   const omitted = new Set(omitTools);
-  const tools = ['t3_project_list', 't3_project_create', 't3_thread_launch', 't3_thread_send', 't3_thread_interrupt', 't3_thread_read', 't3_thread_wait', 't3_pending_request', 'orchestrator_capabilities']
+  const baseTools = ['t3_project_list', 't3_project_create', 't3_thread_launch', 't3_thread_send', 't3_thread_interrupt', 't3_thread_read', 't3_thread_wait', 't3_pending_request', 'orchestrator_capabilities'];
+  const extraTools = providers !== undefined ? ['t3_queue', 't3_thread_configure'] : [];
+  const tools = [...baseTools, ...extraTools]
     .filter((name) => !omitted.has(name))
     .map((name) => ({ name, description: `fixture ${name}`, inputSchema: { type: 'object' } }));
   const thread = (id) => state.threads.find((t) => t.thread.threadId === id);
@@ -69,7 +75,51 @@ export async function startT3Fixture({
     }
   };
   const call = (name, args, access) => {
-    if (name === 'orchestrator_capabilities') return { runtimeMode: access };
+    if (name === 'orchestrator_capabilities') {
+      const search = typeof args.search === 'string' ? args.search.trim().toLowerCase() : '';
+      const mappedProviders = providers
+        ? providers.map((p) => {
+            if (!search) return structuredClone(p);
+            const allModels = [...(p.models ?? []), ...(extraSearchModels[p.providerInstanceId] ?? [])];
+            const filtered = allModels.filter(
+              (m) => m.id.toLowerCase().includes(search) || (m.label && m.label.toLowerCase().includes(search)),
+            );
+            return { ...structuredClone(p), models: filtered, omittedModels: 0 };
+          })
+        : undefined;
+      return {
+        runtimeMode: access,
+        ...(inheritedSelection
+          ? {
+              inheritedProviderInstanceId: inheritedSelection.instanceId,
+              inheritedModel: inheritedSelection.model,
+              inheritedOptions: inheritedSelection.options ?? [],
+            }
+          : {}),
+        ...(mappedProviders ? { providers: mappedProviders } : {}),
+      };
+    }
+    if (name === 't3_queue') {
+      const t = thread(args.threadId);
+      if (!t) throw new Error('thread not found');
+      if (args.action === 'list') {
+        const queued = t.runs
+          .filter((r) => r.status === 'queued')
+          .map((r) => ({ runId: r.runId, status: r.status, text: r.queuedText ?? '' }));
+        return { items: queued, nextCursor: null };
+      }
+      throw new Error(`unsupported queue action ${args.action}`);
+    }
+    if (name === 't3_thread_configure') {
+      const t = thread(args.threadId);
+      if (!t) throw new Error('thread not found');
+      return {
+        threadId: t.thread.threadId,
+        modelSelection: t.thread.modelSelection ?? null,
+        runtimeMode: t.thread.runtimeMode,
+        interactionMode: 'default',
+      };
+    }
     if (name === 't3_project_list') return { projects: state.projects, nextCursor: null };
     if (name === 't3_project_create') { const project = { id: `p${state.projects.length + 1}`, workspaceRoot: args.workspaceRoot }; state.projects.push(project); return project; }
     if (name === 't3_thread_launch') return once(args.clientRequestId, () => {
@@ -118,14 +168,30 @@ export async function startT3Fixture({
       const run = `sent-${state.sends}`, long = args.message.includes('LONG_RUNNING');
       const messageId = `message-${state.sends}`;
       const active = t.thread.activeRunId;
-      if (active && args.mode !== 'queue' && t.thread.status === 'running') {
+      if (args.mode === 'steer') {
+        if (!active && sendBehavior.rejectSteerWhenIdle) {
+          throw new Error('Cannot steer an idle thread');
+        }
+        if (active && sendBehavior.steerUnsupported) {
+          throw new Error('Provider does not support steering active turns');
+        }
+        if (active && sendBehavior.steerReturnsQueued) {
+          t.thread.latestRunId = run;
+          t.runs.push({ runId: run, status: 'queued', startedAt: null, queuedText: args.message });
+          return { threadId: args.threadId, messageId, runId: run, delivery: 'queued', status: 'queued' };
+        }
+      }
+      if (args.mode === 'queue' && sendBehavior.queueUnsupported) {
+        throw new Error('Queue mode is not supported on this thread');
+      }
+      if (active && args.mode !== 'queue' && t.thread.status === 'running' && !sendBehavior.forceQueueOnAuto) {
         t.items.push({ type: 'user_message', runId: active, messageId, text: args.message });
         t.thread.itemCount = t.items.length;
         return { threadId: args.threadId, messageId, runId: active, delivery: 'steered', status: 'running' };
       }
       if (active) {
         t.thread.latestRunId = run;
-        t.runs.push({ runId: run, status: 'queued', startedAt: null });
+        t.runs.push({ runId: run, status: 'queued', startedAt: null, queuedText: args.message });
         return { threadId: args.threadId, messageId, runId: run, delivery: 'queued', status: 'queued' };
       }
       Object.assign(t.thread, { latestRunId: run, status: long ? 'running' : 'completed', activeRunId: long ? run : null, pendingRequestCount: 0 });

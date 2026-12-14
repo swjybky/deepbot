@@ -458,6 +458,7 @@ export type Brief = {
   t3RequireApproval?: boolean;
   t3ProjectId?: string;
   t3ModelSelection?: T3ModelSelection;
+  t3ModelRequest?: T3ModelRequest;
   /** Herdr dispatch: which configured agent to start, and its model; absent: the configured defaults. */
   herdrAgent?: string;
   herdrModel?: string;
@@ -798,7 +799,7 @@ export type Permissions = {
   browser: boolean;
   confirmPublish: boolean;
   deleteFiles: boolean;
-  /** 允许负责事项的 Bot 自主代审 Herdr 权限（默认关闭）。 */
+  /** 允许负责事项的 Bot 自主代审执行器（本机 Herdr 与 T3 Code）权限（默认关闭）。 */
   herdrBotApproval?: boolean;
 };
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -833,6 +834,47 @@ export type DispatchCapabilities = {
 export type T3RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 export type T3ModelOption = { id: string; value: string | boolean };
 export type T3ModelSelection = { instanceId: string; model: string; options?: T3ModelOption[] };
+export type T3ModelRequest = {
+  provider?: string;
+  model?: string;
+  thinkingLevel?: string;
+  options?: T3ModelOption[];
+};
+export type T3CatalogOption = {
+  id: string;
+  values: (string | boolean)[];
+  default?: string | boolean;
+};
+export type T3CatalogModel = {
+  id: string;
+  label?: string;
+  options?: T3CatalogOption[];
+};
+export type T3CatalogProvider = {
+  id: string;
+  driverKind?: string;
+  name: string;
+  enabled: boolean;
+  models: T3CatalogModel[];
+  omittedModels?: number;
+  constraints?: string[];
+};
+export type T3ThreadProgress = {
+  assignee: string;
+  threadId: string;
+  url?: string;
+  status: string;
+  activeRunId?: string | null;
+  latestRunId?: string | null;
+  modelSelection?: T3ModelSelection;
+  runtimeMode?: string;
+  pendingRequestCount: number;
+  delegatedWaiting: boolean;
+  queuedMessages: { runId?: string; text?: string; status?: string }[];
+  recentRuns: { runId: string; status: string; startedAt?: string | null }[];
+  recentActivity: { type: string; status?: string | null; summary: string }[];
+  latestAssistantMessage?: string;
+};
 export type T3Project = { id: string; workspaceRoot: string; title?: string; defaultModelSelection?: T3ModelSelection };
 export type McpAccess = { botIds: string[]; allowNewBots: boolean };
 export const HERDR_MACHINE_STATES = ["connecting", "connected", "needs_login", "unreachable"] as const;
@@ -865,7 +907,15 @@ export type ConnectorStatus = {
   tools?: number;
   /** Present when work can be dispatched to it. */
   dispatch?: DispatchCapabilities;
-  t3?: { localPort?: string; runtimeMode: T3RuntimeMode; grantedMode?: T3RuntimeMode; approvalAvailable: boolean; approvalReason?: string; desktopLocal?: boolean };
+  t3?: {
+    localPort?: string;
+    runtimeMode: T3RuntimeMode;
+    grantedMode?: T3RuntimeMode;
+    approvalAvailable: boolean;
+    approvalReason?: string;
+    desktopLocal?: boolean;
+    providers?: T3CatalogProvider[];
+  };
   remoteT3?: { url: string; enabled: boolean; hasApprovalCredential: boolean };
   mcp?: McpAccess & { kind: "http" | "stdio"; enabled: boolean; hasCredential: boolean };
   /** The built-in local Herdr connector or a remote Herdr machine projected from herdr-core. */

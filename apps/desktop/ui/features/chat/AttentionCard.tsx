@@ -15,11 +15,36 @@ export function AttentionCard(props: { attention: Attention }) {
   const pending = () => !!props.attention.replyPending || requestPending(lastRequest()) ||
     (!!guest() && (!canSend() || !!currentBot().readOnlyReason || !guestViewerMayAnswer(runtime().account?.accountId, props.attention)));
   const send = (text: string, answers?: RemoteAnswers) => { if (text.trim() && !pending()) lastRequest.set(respond(props.attention.id, text, answers) ?? ""); };
-  const detail = () => props.attention.routineDeletion
-    ? `删除后不再触发，已生成的事项和历史会保留\n任务：${props.attention.routineDeletion.prompt}`
-    : props.attention.action ? [props.attention.remoteRequest?.kind === "approval" ? null : props.attention.action.description, props.attention.action.destination, props.attention.action.path, props.attention.action.content].filter(Boolean).join("\n") : "";
+  const detail = () => {
+    if (props.attention.routineDeletion) {
+      return `删除后不再触发，已生成的事项和历史会保留\n任务：${props.attention.routineDeletion.prompt}`;
+    }
+    const parts: string[] = [];
+    if (props.attention.remoteRequest?.kind === "approval" && props.attention.remoteRequest.risk) {
+      const { risk } = props.attention.remoteRequest;
+      if (risk.hardBlocked || risk.level === "high" || risk.level === "critical") {
+        const why = risk.reasons.length ? `（${risk.reasons.join("；")}）` : "";
+        parts.push(`高风险操作${why} · 需你本人确认`);
+      }
+    }
+    if (props.attention.action) {
+      parts.push(
+        ...[
+          props.attention.remoteRequest?.kind === "approval" ? null : props.attention.action.description,
+          props.attention.action.destination,
+          props.attention.action.path,
+          props.attention.action.content,
+        ].filter((item): item is string => Boolean(item)),
+      );
+    }
+    return parts.join("\n");
+  };
   const label = () => props.attention.kind === "approval" ? "需要你批准" : props.attention.kind === "external" ? "对方在等你" : props.attention.kind === "rule" ? "确认规矩" : "需要你决定";
   const questions = () => props.attention.remoteRequest?.kind === "question" ? props.attention.remoteRequest.questions : undefined;
+  const questionLabel = () => {
+    const exec = props.attention.remoteRequest?.executor?.label;
+    return exec ? `${exec} 提问` : "T3 Code 提问";
+  };
   const showRemoteQuestions = computed(() => props.attention.state === "open" && !!questions());
   const t3 = computed(() => isT3Request(props.attention));
   const showActions = computed(() => !guest() && props.attention.state === "open" && (t3() || !!props.attention.externalUrl));
@@ -50,7 +75,7 @@ export function AttentionCard(props: { attention: Attention }) {
       allowOther={!props.attention.remoteRequest && !props.attention.routineDeletion && !(guest() && props.attention.kind === "approval")} answer={props.attention.state === "resolved" ? props.attention.value ?? "已处理" : undefined}
       answerNote={answerNote()} note={note()} pending={pending()} onChoose={send} accent={accentColor()} label={label()} testID={testID()}>{link()}</ChoiceCard>
   }>
-    <RemoteQuestionForm questions={questions() ?? []} pending={pending()} onSubmit={answers => send("答复", answers)} testID={testID()} note={note()} />
+    <RemoteQuestionForm questions={questions() ?? []} pending={pending()} onSubmit={answers => send("答复", answers)} testID={testID()} note={note()} label={questionLabel()} />
   </If>;
 }
 
@@ -71,7 +96,7 @@ export function HeldAttentionCard(props: { placeholder: AttentionPlaceholder }) 
   </View>;
 }
 
-function RemoteQuestionForm(props: { questions: readonly RemoteQuestion[]; pending: boolean; onSubmit: (answers: RemoteAnswers) => void; testID: string; note?: string | undefined }) {
+function RemoteQuestionForm(props: { questions: readonly RemoteQuestion[]; pending: boolean; onSubmit: (answers: RemoteAnswers) => void; testID: string; note?: string | undefined; label?: string }) {
   const draft = signal<RemoteAnswers>({});
   const optionValue = (question: RemoteQuestion, label: string) => disambiguatedOptions(question).find(option => option.label === label)?.value ?? label.trim();
   const detail = (question: RemoteQuestion) => disambiguatedOptions(question).filter(option => option.description && option.description !== option.label).map(option => `${option.label} · ${option.description}`).join("\n");
@@ -93,7 +118,7 @@ function RemoteQuestionForm(props: { questions: readonly RemoteQuestion[]; pendi
           options={[...disambiguatedOptions(item()).map(option => option.label), ...current(item()).filter(value => !item().options.some(option => option.value === value))]}
           selectedOptions={current(item()).map(value => disambiguatedOptions(item()).find(option => option.value === value)?.label ?? value)} multiple={item().multiSelect}
           allowOther={item().allowCustomAnswer} pending={props.pending} onChoose={value => choose(item(), value)}
-          accent={accentColor()} label="T3 Code 提问" testID={`${props.testID}-${item().id}`} />}</Each>
+          accent={accentColor()} label={props.label ?? "T3 Code 提问"} testID={`${props.testID}-${item().id}`} />}</Each>
         <View class="flex-row justify-end px-2 pb-1.5"><Button label={props.pending ? "提交中" : "提交答复"} size="sm" variant="primary" disabled={!valid() || props.pending} onPress={submit} testID={`${props.testID}-send`} /></View>
         <If when={!!props.note}><Text class="px-2 pb-1 text-caption text-muted-foreground" testID={`${props.testID}-note`}>{props.note}</Text></If>
       </View>
@@ -101,6 +126,6 @@ function RemoteQuestionForm(props: { questions: readonly RemoteQuestion[]; pendi
     <Each of={props.questions} key={item => item.id}>{item => <ChoiceCard
       question={item().question} detail={detail(item())} options={disambiguatedOptions(item()).map(option => option.label)}
       allowOther={item().allowCustomAnswer} pending={props.pending} note={props.note} onChoose={value => props.onSubmit({ [item().id]: [optionValue(item(), value)] })}
-      accent={accentColor()} label="T3 Code 提问" testID={props.testID} />}</Each>
+      accent={accentColor()} label={props.label ?? "T3 Code 提问"} testID={props.testID} />}</Each>
   </If>;
 }

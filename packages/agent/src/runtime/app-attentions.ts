@@ -19,6 +19,8 @@ import {
   type Ledger,
 } from "../work/ledger.ts";
 import { validateT3Answers } from "../connectors/t3-questions.ts";
+import { isHighRiskT3Approval } from "../connectors/t3-approvals.ts";
+import { T3CodeConnector } from "../connectors/t3code.ts";
 import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
 import { parseHerdrMachine } from "../connectors/herdr-agents.ts";
 import {
@@ -845,6 +847,245 @@ export async function respondHerdrPermissionAsBot(
       actionSummary: res.actionSummary,
       summary,
       ...(res.screenAfter ? { screenAfter: res.screenAfter } : {}),
+    };
+    l.requests[taskKey] = JSON.stringify(result);
+    changed(l);
+    return result;
+  });
+}
+
+export type RespondT3PermissionArgs = {
+  workId: string;
+  decision: "approve" | "reject" | "escalate";
+  reason: string;
+  attentionId?: string;
+  message?: string;
+};
+
+export type RespondT3PermissionResult =
+  | {
+      status: "escalated";
+      workId: string;
+      summary: string;
+      deliveredToChat: true;
+    }
+  | {
+      status: "submitted";
+      workId: string;
+      decision: "approve" | "reject";
+      actionSummary: string;
+      summary: string;
+    };
+
+function parseCachedT3PermResult(
+  raw: string,
+  args: Pick<RespondT3PermissionArgs, "workId" | "decision" | "reason">,
+): RespondT3PermissionResult {
+  try {
+    const parsed = JSON.parse(raw) as RespondT3PermissionResult;
+    if (parsed && typeof parsed === "object" && (parsed.status === "submitted" || parsed.status === "escalated")) {
+      return parsed;
+    }
+  } catch {
+  }
+  if (args.decision === "escalate") {
+    return {
+      status: "escalated",
+      workId: args.workId,
+      summary: `已转交用户处理 T3 Code 权限：${args.reason.trim()}`,
+      deliveredToChat: true,
+    };
+  }
+  return {
+    status: "submitted",
+    workId: args.workId,
+    decision: args.decision,
+    actionSummary: args.decision === "approve" ? "批准" : "拒绝",
+    summary: `Bot 代审 T3 Code 权限：${args.reason.trim()}`,
+  };
+}
+
+export async function respondT3PermissionAsBot(
+  app: DeepBotApp,
+  botId: string,
+  args: RespondT3PermissionArgs,
+  taskId: string,
+): Promise<RespondT3PermissionResult> {
+  const reason = args.reason?.trim() ?? "";
+  if (!reason) throw new Error("必须填写处理原因 reason");
+  if (args.decision !== "approve" && args.decision !== "reject" && args.decision !== "escalate") {
+    throw new Error('decision 仅支持 "approve"、"reject" 或 "escalate"');
+  }
+  const taskKey = `t3-perm:${taskId}`;
+  const pre = await app.ledgerSnapshot();
+  const preBot = pre.data.bots.find((b) => b.id === botId);
+  if (!preBot) throw new Error("Bot 不存在");
+  app.assertBotExecutable(preBot);
+  if (pre.requests[taskKey]) {
+    return parseCachedT3PermResult(pre.requests[taskKey]!, args);
+  }
+  const preWork = pre.data.works.find((w) => w.id === args.workId && w.ownerBotId === preBot.id);
+  if (!preWork || preWork.state !== "open") {
+    throw new Error("事项不存在、不属于当前 Bot 或已结束");
+  }
+  const preAssignment = pre.data.assignments.find(
+    (a) => a.id === preWork.assignmentId && a.workId === preWork.id && a.state === "running",
+  );
+  if (!preAssignment) {
+    throw new Error("事项当前没有运行中的活动派工");
+  }
+  const isT3Connector = (l: Readonly<Ledger>, assignee: string) =>
+    assignee === "t3code" ||
+    app.dispatchers.get(assignee) instanceof T3CodeConnector ||
+    l.data.connectors.some((c) => c.id === assignee && Boolean(c.t3 || c.remoteT3));
+  const isRemoteT3Connector = (l: Readonly<Ledger>, assignee: string) =>
+    l.data.connectors.some((c) => c.id === assignee && Boolean(c.remoteT3)) || assignee.startsWith("t3-remote-");
+  if (!isT3Connector(pre, preAssignment.assignee)) {
+    throw new Error("仅支持处理 T3 Code 事项的权限审批");
+  }
+
+  const openApprovalCards = pre.data.attentions.filter(
+    (item) =>
+      item.workId === preWork.id &&
+      item.assignmentId === preAssignment.id &&
+      item.state === "open" &&
+      item.remoteRequest?.kind === "approval",
+  );
+  let targetAttention: Attention | undefined;
+  if (args.attentionId?.trim()) {
+    const requestedId = args.attentionId.trim();
+    const found = pre.data.attentions.find(
+      (item) => item.id === requestedId && item.workId === preWork.id && item.botId === preBot.id,
+    );
+    if (!found) throw new Error(`未找到对应的 T3 Code 审批卡片：${requestedId}`);
+    if (found.state !== "open") throw new Error("该 T3 Code 审批卡片已处理");
+    if (found.assignmentId !== preAssignment.id) throw new Error("该卡片不属于当前运行中的派工");
+    if (found.remoteRequest?.kind !== "approval") {
+      throw new Error("仅支持处理 T3 Code 权限审批卡片；普通提问请用 question_answer，外部请求请由用户在 T3 Code 处理");
+    }
+    targetAttention = found;
+  } else if (openApprovalCards.length === 1) {
+    targetAttention = openApprovalCards[0];
+  } else if (openApprovalCards.length > 1) {
+    throw new Error("当前事项存在多张未决的 T3 Code 审批卡片，请指定 attentionId");
+  } else if (args.decision !== "escalate") {
+    throw new Error("当前事项没有待处理的 T3 Code 权限审批卡片");
+  }
+
+  if (args.decision !== "escalate") {
+    if (isRemoteT3Connector(pre, preAssignment.assignee) || Boolean(targetAttention?.remoteRequest?.executor?.machine)) {
+      throw new Error("远端 T3 Code 的权限请求只能由用户本人审批，不能由 Bot 自主代审，请转交用户本人处理");
+    }
+    if (pre.data.settings.permissions.herdrBotApproval !== true) {
+      throw new Error("「允许 Bot 自主代审执行器权限」开关已关闭，T3 Code 权限审批必须由用户本人处理");
+    }
+    if (preWork.t3RequireApproval === true) {
+      throw new Error("该事项要求全部 T3 Code 操作由用户本人审批，禁止 Bot 代审");
+    }
+    if ((preWork.requestedBy ?? "me") !== "me" || preWork.guestTouched === true) {
+      throw new Error("共享访客发起或参与的事项禁止 Bot 代审权限，必须由主人本人在卡片上确认");
+    }
+    if (
+      args.decision === "approve" &&
+      targetAttention?.remoteRequest?.kind === "approval" &&
+      isHighRiskT3Approval(targetAttention.remoteRequest.risk)
+    ) {
+      const reasons = targetAttention.remoteRequest.risk?.reasons?.join("；") || "高风险或无法验证安全边界";
+      throw new Error(`该 T3 Code 权限请求属于高风险操作（${reasons}），禁止 Bot 自动批准，请调用 decision="escalate" 转交用户本人处理`);
+    }
+  }
+
+  if (args.decision === "escalate") {
+    return app.mutateState((l) => {
+      const bot = l.data.bots.find((b) => b.id === botId);
+      if (!bot) throw new Error("Bot 不存在");
+      app.assertBotExecutable(bot);
+      if (l.requests[taskKey]) return parseCachedT3PermResult(l.requests[taskKey]!, args);
+      const work = l.data.works.find((w) => w.id === args.workId && w.ownerBotId === bot.id);
+      if (!work || work.state !== "open") throw new Error("事项不存在、不属于当前 Bot 或已结束");
+      const assignment = l.data.assignments.find(
+        (a) => a.id === work.assignmentId && a.workId === work.id && a.state === "running",
+      );
+      if (!assignment) throw new Error("事项当前没有运行中的活动派工");
+      if (!isT3Connector(l, assignment.assignee)) throw new Error("仅支持处理 T3 Code 事项的权限审批");
+      work.phase = "waiting";
+      work.progress = `等待你处理 T3 Code 权限：${reason}`;
+      touchWork(l, work.id);
+
+      const hasOpenCard = l.data.attentions.some(
+        (a) =>
+          a.workId === work.id &&
+          a.assignmentId === assignment.id &&
+          a.state === "open" &&
+          a.remoteRequest?.kind === "approval",
+      );
+      const whereHint = hasOpenCard ? "聊天中的审批卡片或 T3 Code" : "T3 Code";
+      const extra = args.message?.trim();
+      const summary = extra
+        ? `「${work.title}」的 T3 Code 权限请求需要你处理（原因：${reason}）。${extra} 请在${whereHint}处理。`
+        : `「${work.title}」的 T3 Code 权限请求需要你处理（原因：${reason}），请在${whereHint}处理。`;
+
+      addMessage(l, {
+        threadId: work.threadId,
+        author: { kind: "bot", id: bot.id },
+        kind: "text",
+        text: summary,
+        ...workMessageMeta(work, "receipt"),
+        requestId: `t3-perm-escalate:${taskId}`,
+      });
+      clearThreadActivity(l, work.threadId);
+      const result: RespondT3PermissionResult = {
+        status: "escalated",
+        workId: work.id,
+        summary,
+        deliveredToChat: true,
+      };
+      l.requests[taskKey] = JSON.stringify(result);
+      changed(l);
+      return result;
+    });
+  }
+
+  const dispatcher = app.dispatchers.get(preAssignment.assignee);
+  if (!dispatcher?.respondRequest) throw new Error("T3 Code 执行器当前不支持权限回传");
+  if (!preAssignment.sessionRef) throw new Error("T3 Code 派工缺少会话引用");
+  if (!targetAttention?.remoteRequest || targetAttention.remoteRequest.kind !== "approval") {
+    throw new Error("当前事项没有待处理的 T3 Code 权限审批卡片");
+  }
+  if (targetAttention.replyPending) throw new Error("该卡片答复正在提交中");
+
+  const reportId = targetAttention.id.startsWith("report-attention:")
+    ? targetAttention.id.slice("report-attention:".length)
+    : targetAttention.id;
+  const value: "批准" | "拒绝" = args.decision === "approve" ? "批准" : "拒绝";
+  if (!targetAttention.remoteRequest.options.includes(value)) {
+    throw new Error(`T3 Code 审批卡未提供「${value}」选项`);
+  }
+
+  const res = await dispatcher.respondRequest(preAssignment.sessionRef, reportId, {
+    inputId: `bot-t3-perm:${taskId}`,
+    value,
+  });
+  if ("error" in res) {
+    throw new Error(res.error);
+  }
+  const auditText = `Bot 代审 T3 Code 权限（${res.value}）：${reason}`;
+  return app.mutateState((l) => {
+    if (l.requests[taskKey]) return parseCachedT3PermResult(l.requests[taskKey]!, args);
+    const card = l.data.attentions.find((item) => item.id === targetAttention!.id);
+    if (card && card.state === "open") {
+      card.state = "resolved";
+      card.value = res.value;
+      card.answeredVia = res.resolvedBy === "t3" ? { kind: "t3" } : { kind: "bot", messageIds: [] };
+      delete card.replyPending;
+    }
+    recordHerdrBotApproval(l, preWork.id, preAssignment.id, auditText);
+    const result: RespondT3PermissionResult = {
+      status: "submitted",
+      workId: preWork.id,
+      decision: args.decision as "approve" | "reject",
+      actionSummary: res.value,
+      summary: auditText,
     };
     l.requests[taskKey] = JSON.stringify(result);
     changed(l);

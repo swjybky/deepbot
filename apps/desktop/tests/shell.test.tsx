@@ -381,17 +381,17 @@ test("persists permission and folder commands and shows shared connectors", asyn
  expect(app.shows("text:T3 Code MCP HTTP 401，密钥无效或缺失")).toBe(true);
 });
 
-test("toggles the Herdr Bot approval permission switch on and off from default off", async () => {
+test("toggles the executor Bot approval permission switch on and off from default off", async () => {
  const app = await open("../FixtureApp.tsx", desktop);
  await app.waitFor("id:message-m1");
  await app.press("id:sidebar-account");
  await app.press("id:settings-permissions");
- await app.waitFor("label:允许 Bot 自主代审 Herdr 权限");
- expect(app.shows("text:Herdr 权限审批")).toBe(true);
- expect(app.shows("label:允许 Bot 自主代审 Herdr 权限")).toBe(true);
- expect(app.shows("text:默认关闭，全部由你本人审批；仅对 Herdr 派工生效，不影响其他执行器")).toBe(true);
+ await app.waitFor("label:允许 Bot 自主代审执行器权限");
+ expect(app.shows("text:执行器权限审批")).toBe(true);
+ expect(app.shows("label:允许 Bot 自主代审执行器权限")).toBe(true);
+ expect(app.shows("text:默认关闭，全部由你本人审批；对本机 Herdr 与 T3 Code 派工生效，高风险及远端执行器操作仍由你本人审批")).toBe(true);
 
- await app.press("label:允许 Bot 自主代审 Herdr 权限");
+ await app.press("label:允许 Bot 自主代审执行器权限");
  await app.waitUntil(() => commands(app).filter((c) => c.type === "settings.update").length === 1);
  expect(commands(app).filter((c) => c.type === "settings.update")[0]).toMatchObject({
   type: "settings.update",
@@ -399,7 +399,7 @@ test("toggles the Herdr Bot approval permission switch on and off from default o
  });
 
  await app.wait(50);
- await app.press("label:允许 Bot 自主代审 Herdr 权限");
+ await app.press("label:允许 Bot 自主代审执行器权限");
  await app.waitUntil(() => commands(app).filter((c) => c.type === "settings.update").length === 2);
  expect(commands(app).filter((c) => c.type === "settings.update")[1]).toMatchObject({
   type: "settings.update",

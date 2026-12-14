@@ -80,6 +80,15 @@ function WorkDetail(props: { work: Work }) {
     if ((state.kind === "ready" || state.kind === "opening" || state.kind === "failed") && state.terminal) {
       return `${assigneeName()} · 终端 ${state.terminal}`;
     }
+    if (isT3Work()) {
+      const sel = props.work.t3Model?.selection ?? assignment()?.brief.t3ModelSelection;
+      if (sel) {
+        const thinking = sel.options?.find((opt) =>
+          ["effort", "reasoningeffort", "thinkinglevel", "thinking"].includes(opt.id.toLowerCase()),
+        );
+        return `${assigneeName()} · ${sel.instanceId} / ${sel.model}${thinking ? ` · ${String(thinking.value)}` : ""}`;
+      }
+    }
     return assigneeName();
   };
   const herdrStatusHint = computed(() => {

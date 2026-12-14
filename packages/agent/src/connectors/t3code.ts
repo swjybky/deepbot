@@ -1,23 +1,53 @@
 import { fingerprint } from "../runtime/fingerprint.ts";
 import { isLoopbackHost } from "../runtime/http.ts";
 import { resolve } from "node:path";
-import type { Brief, ConnectorStatus, DispatchCapabilities, Permissions, RemoteAnswers, RemoteQuestion, Report, SessionRef, T3ModelOption, T3ModelSelection, T3Project, T3RuntimeMode } from "../protocol.ts";
-import { briefText, type Connector, type ConnectorTool, type DispatchInput, type DispatchPort } from "./port.ts";
+import type {
+  ApprovalExecutorMeta,
+  Brief,
+  ConnectorStatus,
+  DispatchCapabilities,
+  Permissions,
+  RemoteAnswers,
+  RemoteQuestion,
+  Report,
+  SessionRef,
+  T3ModelOption,
+  T3ModelRequest,
+  T3ModelSelection,
+  T3Project,
+  T3RuntimeMode,
+  T3ThreadProgress,
+  WorkInputDelivery,
+} from "../protocol.ts";
+import { briefText, type Connector, type ConnectorTool, type DispatchInput, type DispatchPort, type DispatchSendResult } from "./port.ts";
 import { writeT3Settings } from "./config.ts";
 import { McpClient, McpHttpError } from "./mcp.ts";
 import { T3FileRecords, type T3Records } from "./t3-records.ts";
 import { KeyedSerial } from "./support.ts";
 import { parseT3Credential, resolveT3ApprovalCredential, resolveT3Credential, t3EnvironmentId } from "./t3-pairing.ts";
-import { approvalAction, canAutoApprove, liveApprovals, T3ApprovalClient } from "./t3-approvals.ts";
+import { approvalAction, assessT3ApprovalRisk, liveApprovals, T3ApprovalClient } from "./t3-approvals.ts";
+import {
+  hasT3ModelRequest,
+  normalizeT3ModelSelection,
+  parseT3Capabilities,
+  resolveT3ModelRequest,
+  type T3Capabilities,
+} from "./t3-models.ts";
 import { t3Questions, validateT3Answers } from "./t3-questions.ts";
 import { within } from "../policy/gate.ts";
+import type { ActiveApprovalContext } from "../policy/approval-policy.ts";
 import { arrayOf, boolean, errorMessage, isArray, isRecord, jsonField, nullable, number, oneOf, requireShape, shape, string } from "../wire-values.ts";
+
+export { normalizeT3ModelSelection };
 
 type PendingRequest = { requestId: string; reportId: string; kind: "question" | "approval" | "external"; questions?: RemoteQuestion[] };
 type InputDelivery = "steered" | "started" | "restarted" | "queued" | "unconfirmed";
 type T3Input = {
   inputId: string; text: string; state: "sending" | "sent";
   clientRequestId?: string; runId?: string; messageId?: string; delivery?: InputDelivery;
+  requestedDelivery?: WorkInputDelivery;
+  degradedFrom?: WorkInputDelivery;
+  degradedReason?: string;
   blockedByRequest?: boolean;
 };
 export type T3Record = {
@@ -39,6 +69,7 @@ export interface T3Options {
   provider?: string | undefined; model?: string | undefined;
   runtimeMode?: T3RuntimeMode | undefined; approvalToken?: string | undefined;
   activePermissions?: (assignmentId: string) => Promise<Permissions | undefined>;
+  activeApprovalContext?: (assignmentId: string) => Promise<ActiveApprovalContext | undefined>;
 }
 
 /** Tools that start, steer or stop T3 work. Only the dispatch path uses them, so every T3 thread DeepBot opens is a tracked work. */
@@ -90,36 +121,6 @@ const launchedThread = shape(
   { runId: optionalText, latestRunId: optionalText, link: optionalText, modelSelection: nullable(jsonField) },
 );
 
-/** Normalize a T3 ModelSelection from project metadata or dispatch input, supporting legacy provider/object options. */
-export function normalizeT3ModelSelection(raw: unknown): T3ModelSelection | undefined {
-  if (!isRecord(raw)) return undefined;
-  const instanceRaw = typeof raw.instanceId === "string"
-    ? raw.instanceId
-    : typeof raw.provider === "string"
-      ? raw.provider
-      : "";
-  const instanceId = instanceRaw.trim();
-  const model = typeof raw.model === "string" ? raw.model.trim() : "";
-  if (!instanceId || !model) return undefined;
-  const byId = new Map<string, string | boolean>();
-  if (isArray(raw.options)) {
-    for (const entry of raw.options) {
-      if (!isRecord(entry) || typeof entry.id !== "string") continue;
-      const id = entry.id.trim();
-      if (!id || (typeof entry.value !== "string" && typeof entry.value !== "boolean")) continue;
-      byId.set(id, entry.value);
-    }
-  } else if (isRecord(raw.options)) {
-    for (const [rawId, value] of Object.entries(raw.options)) {
-      const id = rawId.trim();
-      if (!id || (typeof value !== "string" && typeof value !== "boolean")) continue;
-      byId.set(id, value);
-    }
-  }
-  const options: T3ModelOption[] = [...byId.entries()].map(([id, value]) => ({ id, value }));
-  return { instanceId, model, ...(options.length ? { options } : {}) };
-}
-
 /** Extract only explicit T3 connector model overrides; DeepBot's own runtime model never overrides T3. */
 export function resolveExplicitT3ConnectorModel(t3: { provider?: string | undefined; model?: string | undefined }): {
   provider?: string;
@@ -149,6 +150,27 @@ export function resolveT3LaunchModelSelection(input: {
   }
   return normalizeT3ModelSelection(input.projectDefault);
 }
+
+function cleanT3ServerError(error: unknown): string {
+  const raw = errorMessage(error);
+  const jsonStart = raw.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart));
+      if (isRecord(parsed) && typeof parsed.message === "string" && parsed.message.trim()) {
+        return parsed.message.trim();
+      }
+    } catch {}
+  }
+  return raw;
+}
+
+function isT3TransportOrAuthError(error: unknown): boolean {
+  if (error instanceof McpHttpError) return true;
+  const msg = errorMessage(error);
+  return /HTTP 401|HTTP 403|超时|无法连接|已更新|已断开|不匹配|timeout|ECONNREFUSED|fetch failed/i.test(msg);
+}
+
 const sentMessage = shape({ runId: string, messageId: string, delivery: oneOf("steered", "started", "restarted", "queued") });
 const failedStatus = oneOf("failed", "cancelled", "interrupted", "rolled_back");
 const STEERED_BLOCKED_TEXT = "补充已交给 T3 Code；它正在等你回答提问，提问解除前不会读取";
@@ -159,10 +181,25 @@ const deliveryText: Record<InputDelivery, string> = {
   queued: "补充在 T3 Code 排队，等待送达",
   unconfirmed: "T3 Code 补充排队已结束，送达未确认",
 };
-function inputProgressText(input: Pick<T3Input, "delivery" | "blockedByRequest">): string {
+function inputProgressText(input: Pick<T3Input, "delivery" | "requestedDelivery" | "degradedFrom" | "degradedReason" | "blockedByRequest">): string {
   const delivery = input.delivery;
   if (!delivery) return "";
-  return delivery === "steered" && input.blockedByRequest ? STEERED_BLOCKED_TEXT : deliveryText[delivery];
+  if (delivery === "steered" && input.blockedByRequest) return STEERED_BLOCKED_TEXT;
+  if (input.degradedFrom === "immediate" && delivery === "queued") {
+    const why = input.degradedReason ? `（${input.degradedReason}）` : "";
+    return `T3 Code 当前不支持立即发送${why}，已降级为排队等待送达`;
+  }
+  if (input.degradedFrom === "queue" && (delivery === "steered" || delivery === "restarted")) {
+    const why = input.degradedReason ? `（${input.degradedReason}）` : "";
+    return `T3 Code 当前不支持排队模式${why}，已降级为送达当前运行`;
+  }
+  if (input.requestedDelivery === "immediate" && delivery === "steered") {
+    return "补充已送达 T3 Code 当前运行（立即插话）";
+  }
+  if (input.requestedDelivery === "immediate" && delivery === "started") {
+    return "补充已送达 T3 Code，已开始执行（立即发送）";
+  }
+  return deliveryText[delivery];
 }
 function normalizeAnswerValues(raw: unknown): string[] {
   if (typeof raw === "string") {
@@ -216,6 +253,7 @@ export class T3CodeConnector implements Connector, DispatchPort {
   private lastPoll = new Map<string, number>();
   private readCache = new Map<string, { afterPosition: number; itemCount: number; messages: TimelineItem[] }>();
   private remoteIdentityCache: { url: string; environmentId: string; checkedAt: number } | undefined;
+  private capabilitiesCache: { value: T3Capabilities; fetchedAt: number } | undefined;
   useRecords(records: T3Records) { this.records = records; }
   private serial: KeyedSerial;
   private activeClient?: McpClient;
@@ -379,17 +417,60 @@ export class T3CodeConnector implements Connector, DispatchPort {
     }
     catch (error) { return { available: false, reason: errorMessage(error) }; }
   }
+  async capabilitiesInfo(options?: { refresh?: boolean; signal?: AbortSignal }): Promise<T3Capabilities> {
+    const now = Date.now();
+    if (!options?.refresh && this.capabilitiesCache && now - this.capabilitiesCache.fetchedAt < 30_000) {
+      return this.capabilitiesCache.value;
+    }
+    const listed = await this.all();
+    if (!listed.some(tool => tool.name === "orchestrator_capabilities")) return {};
+    const raw = await this.callJson("orchestrator_capabilities", {}, options?.signal ?? AbortSignal.timeout(5000));
+    const parsed = parseT3Capabilities(raw);
+    this.capabilitiesCache = { value: parsed, fetchedAt: Date.now() };
+    return parsed;
+  }
+  async searchCapabilities(query: string, signal?: AbortSignal): Promise<T3Capabilities | undefined> {
+    const trimmed = query.trim();
+    if (!trimmed) return undefined;
+    const listed = await this.all();
+    if (!listed.some(tool => tool.name === "orchestrator_capabilities")) return undefined;
+    const raw = await this.callJson("orchestrator_capabilities", { search: trimmed }, signal ?? AbortSignal.timeout(5000));
+    return parseT3Capabilities(raw);
+  }
+  async resolveLaunchSelection(input: {
+    cwd?: string | undefined;
+    t3ProjectId?: string | undefined;
+    request?: T3ModelRequest | undefined;
+    explicitSelection?: T3ModelSelection | undefined;
+    signal?: AbortSignal | undefined;
+  }): Promise<T3ModelSelection | undefined> {
+    const signal = input.signal ?? AbortSignal.timeout(10_000);
+    const caps = await this.capabilitiesInfo({ signal }).catch(() => ({} as T3Capabilities));
+    let projectDefault: T3ModelSelection | undefined;
+    if (input.t3ProjectId || input.cwd) {
+      const project = await this.resolveProject(input.cwd ?? "", input.t3ProjectId).catch(() => undefined);
+      projectDefault = project?.defaultModelSelection;
+    }
+    return resolveT3ModelRequest({
+      request: input.request,
+      explicitSelection: input.explicitSelection,
+      connector: { provider: this.options.provider, model: this.options.model },
+      projectDefault,
+      capabilities: caps,
+      searchCapabilities: (query) => this.searchCapabilities(query, signal),
+    });
+  }
   async status(): Promise<ConnectorStatus> {
     const state = await this.available();
     const listed = state.available ? await this.all() : undefined;
     const remote = this.options.remote;
-    const [grantedMode, approvalReason] = await Promise.all([
+    const [caps, approvalReason] = await Promise.all([
       listed?.some(tool => tool.name === "orchestrator_capabilities")
-        ? this.callJson("orchestrator_capabilities", {}, AbortSignal.timeout(3500)).then(result =>
-          isRecord(result) && runtimeModeValue(result.runtimeMode) ? result.runtimeMode : undefined, () => undefined)
-        : undefined,
+        ? this.capabilitiesInfo({ refresh: true, signal: AbortSignal.timeout(3500) }).catch(() => ({} as T3Capabilities))
+        : ({} as T3Capabilities),
       !remote || state.available ? this.approval?.check(AbortSignal.timeout(3500)).then(() => undefined, errorMessage) : undefined,
     ]);
+    const grantedMode = caps.runtimeMode;
     const endpoint = this.options.url ? new URL(this.options.url) : undefined;
     const desktopLocal = !remote && (!endpoint || isLoopbackHost(endpoint.hostname));
     const approvalAvailable = !!this.approval && !approvalReason && (!remote || state.available);
@@ -400,8 +481,15 @@ export class T3CodeConnector implements Connector, DispatchPort {
       ...state,
       ...(!remote && listed ? { tools: listed.filter(tool => !internalTool(tool.name)).length } : {}),
       ...(!listed || T3_DISPATCH_TOOLS.every(name => listed.some(tool => tool.name === name)) ? { dispatch: { ...CAPABILITIES, permissionRelay: approvalAvailable } } : {}),
-      t3: { runtimeMode: this.runtimeMode, ...(grantedMode ? { grantedMode } : {}), approvalAvailable,
-        ...(approvalReason ? { approvalReason } : {}), desktopLocal: desktopLocal && !!endpoint, ...(desktopLocal ? { localPort: endpoint ? portOf(endpoint) : "" } : {}) },
+      t3: {
+        runtimeMode: this.runtimeMode,
+        ...(grantedMode ? { grantedMode } : {}),
+        approvalAvailable,
+        ...(approvalReason ? { approvalReason } : {}),
+        desktopLocal: desktopLocal && !!endpoint,
+        ...(desktopLocal ? { localPort: endpoint ? portOf(endpoint) : "" } : {}),
+        ...(caps.providers ? { providers: caps.providers } : {}),
+      },
     };
   }
   async start(input: { assignmentId: string; brief: Brief }): Promise<SessionRef> {
@@ -413,11 +501,22 @@ export class T3CodeConnector implements Connector, DispatchPort {
       const runtimeMode = record.runtimeMode ??= record.brief.t3RequireApproval ? "approval-required" : this.runtimeMode;
       await this.records.put(record);
       const project = await this.resolveProject(record.brief.cwd, record.brief.t3ProjectId);
-      const modelSelection = resolveT3LaunchModelSelection({
-        explicit: record.brief.t3ModelSelection,
-        connector: { provider: this.options.provider, model: this.options.model },
-        projectDefault: project.defaultModelSelection,
-      });
+      const wantsCatalog = Boolean(record.brief.t3ModelSelection) || hasT3ModelRequest(record.brief.t3ModelRequest);
+      const caps = wantsCatalog ? await this.capabilitiesInfo().catch(() => ({} as T3Capabilities)) : undefined;
+      const modelSelection = wantsCatalog
+        ? await resolveT3ModelRequest({
+            request: record.brief.t3ModelRequest,
+            explicitSelection: record.brief.t3ModelSelection,
+            connector: { provider: this.options.provider, model: this.options.model },
+            projectDefault: project.defaultModelSelection,
+            capabilities: caps,
+            searchCapabilities: (query) => this.searchCapabilities(query),
+          })
+        : resolveT3LaunchModelSelection({
+            explicit: record.brief.t3ModelSelection,
+            connector: { provider: this.options.provider, model: this.options.model },
+            projectDefault: project.defaultModelSelection,
+          });
       const launched = await this.callJson("t3_thread_launch", {
         projectId: project.id,
         title: `[${record.brief.botName}] ${record.brief.goal}`.slice(0, 200),
@@ -429,8 +528,11 @@ export class T3CodeConnector implements Connector, DispatchPort {
         runtimeMode,
         ...(modelSelection ? { modelSelection } : {}),
       }).catch(error => {
-        if (runtimeMode === "full-access" && /runtime.?mode|full-access|approval-required/i.test(errorMessage(error)))
-          throw new Error(`T3 Code 无法使用完全访问模式，请在连接器设置核对配对权限和 T3 提供方支持。${errorMessage(error)}`);
+        const cleaned = cleanT3ServerError(error);
+        if (runtimeMode === "full-access" && /runtime.?mode|full-access|approval-required/i.test(cleaned))
+          throw new Error(`T3 Code 无法使用完全访问模式，请在连接器设置核对配对权限和 T3 提供方支持。${cleaned}`);
+        if (/model_unavailable|is not advertised|rejected options|is disabled for project|no default model/i.test(cleaned))
+          throw new Error(`T3 Code 拒绝了模型配置：${cleaned}`);
         throw error;
       });
       const thread = requireShape(launched, launchedThread, "T3 Code 未返回有效 threadId");
@@ -451,35 +553,134 @@ export class T3CodeConnector implements Connector, DispatchPort {
       return record.ref;
     });
   }
-  async send(session: SessionRef, { inputId, text }: DispatchInput): Promise<void> {
+  async send(session: SessionRef, { inputId, text, delivery: requestedDelivery }: DispatchInput): Promise<void | DispatchSendResult> {
     return this.serial.run(session.id, async () => {
       const record = await this.require(session);
       if (record.cancelled) throw new Error("派工已取消");
       let prior = record.inputs.find((item) => item.inputId === inputId);
-      if (prior?.state === "sent") return;
+      if (prior?.state === "sent") {
+        return prior.degradedFrom ? { degradedNotice: inputProgressText(prior) } : undefined;
+      }
       const threadId = record.ref!.conversationId!;
       // T3 deduplicates across threads; local effect IDs can repeat in separate databases.
-      prior ??= { inputId, text, state: "sending", clientRequestId: `deepbot:input:${fingerprint([threadId, inputId], 40)}` };
+      prior ??= {
+        inputId,
+        text,
+        state: "sending",
+        clientRequestId: `deepbot:input:${fingerprint([threadId, inputId], 40)}`,
+        ...(requestedDelivery ? { requestedDelivery } : {}),
+      };
+      if (requestedDelivery && !prior.requestedDelivery) prior.requestedDelivery = requestedDelivery;
       if (!record.inputs.includes(prior)) record.inputs.push(prior);
       await this.records.put(record);
       // In-flight inputs from the old connector must retry with the original key.
       const clientRequestId = prior.clientRequestId ?? `deepbot:input:${inputId}`;
-      const sent = await this.callJson("t3_thread_send", { threadId, message: prior.text, mode: "auto", clientRequestId });
+      const desired = prior.requestedDelivery;
+      const primaryMode = desired === "immediate" ? "steer" : desired === "queue" ? "queue" : "auto";
+      let sent: unknown;
+      let fallbackReason: string | undefined;
+      try {
+        sent = await this.callJson("t3_thread_send", { threadId, message: prior.text, mode: primaryMode, clientRequestId });
+      } catch (error) {
+        if (primaryMode === "auto" || isT3TransportOrAuthError(error)) throw error;
+        fallbackReason = cleanT3ServerError(error);
+        sent = await this.callJson("t3_thread_send", {
+          threadId,
+          message: prior.text,
+          mode: "auto",
+          clientRequestId: `${clientRequestId}:fallback`,
+        });
+      }
       const { runId, messageId, delivery } = requireShape(sent, sentMessage, "T3 Code 返回的消息确认无效");
+      let degradedFrom: WorkInputDelivery | undefined;
+      let degradedReason: string | undefined;
+      if (desired === "immediate" && delivery === "queued") {
+        degradedFrom = "immediate";
+        degradedReason = fallbackReason ?? "当前运行暂不支持立即插话";
+      } else if (desired === "queue" && (delivery === "steered" || delivery === "restarted")) {
+        degradedFrom = "queue";
+        degradedReason = fallbackReason ?? "当前运行未接受排队模式";
+      }
       let blockedByRequest = Boolean(record.pendingRequests?.length);
       if (!blockedByRequest && delivery === "steered") {
         const page = await this.callJson("t3_thread_read", { threadId, view: "messages", limit: 1, maxCharsPerItem: 256, runLimit: 1 }).catch(() => undefined);
         if (threadPage(page) && (page.thread?.pendingRequestCount ?? 0) > 0) blockedByRequest = true;
       }
       Object.assign(prior, { runId, messageId, delivery, state: "sent" });
+      if (degradedFrom) {
+        prior.degradedFrom = degradedFrom;
+        if (degradedReason) prior.degradedReason = degradedReason;
+      } else {
+        delete prior.degradedFrom;
+        delete prior.degradedReason;
+      }
       if (delivery === "steered" && blockedByRequest) prior.blockedByRequest = true;
       else delete prior.blockedByRequest;
       if (delivery !== "queued") {
         record.runId = runId;
         this.unmarkSettledRun(record, runId);
       }
-      await this.records.report(record, { kind: "progress", text: inputProgressText(prior) }, `sent:${inputId}`);
+      const progressText = inputProgressText(prior);
+      await this.records.report(record, { kind: "progress", text: progressText }, `sent:${inputId}`);
       await this.records.put(record);
+      return degradedFrom ? { degradedNotice: progressText } : undefined;
+    });
+  }
+  async inspectProgress(session: SessionRef): Promise<T3ThreadProgress | undefined> {
+    return this.serial.run(session.id, async () => {
+      const record = await this.require(session);
+      const threadId = record.ref!.conversationId!;
+      const listed = await this.all().catch(() => [] as ConnectorTool[]);
+      const hasQueue = listed.some(tool => tool.name === "t3_queue");
+      const hasConfigure = listed.some(tool => tool.name === "t3_thread_configure");
+      const signal = AbortSignal.timeout(5000);
+      const [msgRaw, actRaw, queueRaw, cfgRaw] = await Promise.all([
+        this.callJson("t3_thread_read", { threadId, view: "messages", limit: 10, maxCharsPerItem: 2000, runLimit: 10 }, signal),
+        this.callJson("t3_thread_read", { threadId, view: "activity", limit: 15, maxCharsPerItem: 500, runLimit: 10 }, signal).catch(() => undefined),
+        hasQueue ? this.callJson("t3_queue", { action: "list", threadId, limit: 10 }, signal).catch(() => undefined) : undefined,
+        hasConfigure ? this.callJson("t3_thread_configure", { threadId }, signal).catch(() => undefined) : undefined,
+      ]);
+      const msgPage = requireShape(msgRaw, threadPage, "T3 Code 返回的消息页无效");
+      const thread = msgPage.thread ?? {};
+      const actPage = threadPage(actRaw) ? actRaw : undefined;
+      const queuedMessages: T3ThreadProgress["queuedMessages"] = [];
+      if (isRecord(queueRaw) && isArray(queueRaw.items)) {
+        for (const item of queueRaw.items) {
+          if (!isRecord(item)) continue;
+          const runId = typeof item.runId === "string" ? item.runId : typeof item.queuedRunId === "string" ? item.queuedRunId : undefined;
+          const text = typeof item.text === "string" ? item.text.slice(0, 200) : typeof item.preview === "string" ? item.preview.slice(0, 200) : undefined;
+          const status = typeof item.status === "string" ? item.status : undefined;
+          queuedMessages.push({ ...(runId ? { runId } : {}), ...(text ? { text } : {}), ...(status ? { status } : {}) });
+        }
+      }
+      const cfgSelection = isRecord(cfgRaw) ? normalizeT3ModelSelection(cfgRaw.modelSelection) : undefined;
+      const modelSelection = cfgSelection ?? record.modelSelection;
+      const runtimeMode = (isRecord(cfgRaw) && typeof cfgRaw.runtimeMode === "string" ? cfgRaw.runtimeMode : undefined) ?? record.runtimeMode;
+      const recentActivity = (actPage?.items ?? [])
+        .slice(-8)
+        .map((item) => ({
+          type: item.type,
+          ...(item.status !== undefined ? { status: item.status } : {}),
+          summary: (item.text ?? "").replace(/\s+/g, " ").trim().slice(0, 240) || item.type,
+        }));
+      const latestAssistant = (msgPage.items ?? []).findLast(item => item.type === "assistant_message" && item.text?.trim())?.text?.trim().slice(-600);
+      const url = thread.link ?? record.ref?.url;
+      return {
+        assignee: this.id,
+        threadId,
+        ...(url ? { url } : {}),
+        status: thread.status ?? "unknown",
+        ...(thread.activeRunId !== undefined ? { activeRunId: thread.activeRunId } : {}),
+        ...(thread.latestRunId !== undefined ? { latestRunId: thread.latestRunId } : {}),
+        ...(modelSelection ? { modelSelection } : {}),
+        ...(runtimeMode ? { runtimeMode } : {}),
+        pendingRequestCount: thread.pendingRequestCount ?? 0,
+        delegatedWaiting: this.hasDirectDelegatedWait(thread) || thread.status === "waiting",
+        queuedMessages,
+        recentRuns: (msgPage.recentRuns ?? []).slice(0, 10),
+        recentActivity,
+        ...(latestAssistant ? { latestAssistantMessage: latestAssistant } : {}),
+      };
     });
   }
   async cancel(session: SessionRef, reason: string): Promise<void> {
@@ -824,8 +1025,14 @@ export class T3CodeConnector implements Connector, DispatchPort {
     const threadId = record.ref!.conversationId!;
     const externalUrl = record.ref!.url;
     const link = externalUrl ? { externalUrl } : {};
+    const executor: ApprovalExecutorMeta = {
+      kind: "t3",
+      assignee: this.id,
+      label: this.name,
+      ...(this.options.remote ? { machine: this.options.remote.name } : {}),
+    };
     const pending: PendingRequest[] = [];
-    let handled = 0;
+    const handled = 0;
     if (waiting && runId && runs.has(runId)) {
       const supportsQuestions = (await this.all()).some(tool => tool.name === PENDING_TOOL);
       if (supportsQuestions) {
@@ -839,7 +1046,7 @@ export class T3CodeConnector implements Connector, DispatchPort {
           if (!questions.length) continue;
           const report = await this.records.report(record, {
             kind: "question", text: questions.length === 1 ? questions[0]!.question : "T3 Code 有几个问题要确认",
-            remoteRequest: { kind: "question", questions }, ...link,
+            remoteRequest: { kind: "question", questions, executor }, ...link,
           }, `t3-question:${requestId}`);
           pending.push({ kind: "question", requestId, reportId: report.id, questions });
         }
@@ -853,17 +1060,28 @@ export class T3CodeConnector implements Connector, DispatchPort {
         const existing = previous.find(entry => entry.requestId === requestId && entry.kind === "approval");
         if (existing) { pending.push(existing); continue; }
         const action = approvalAction(request);
-        const workspace = projection.thread.worktreePath ?? record.projectRoot;
-        const permissions = workspace && !record.brief.t3RequireApproval && await this.options.activePermissions?.(record.assignmentId);
-        if (workspace && permissions && await canAutoApprove(request, record.brief, workspace, permissions)) {
-          const accepted = await approval.respond(threadId, requestId, `deepbot:auto:${record.assignmentId}:${requestId}`, "accept").then(() => true, () => false);
-          if (accepted) {
-            handled++;
-            await this.records.report(record, { kind: "progress", text: action.content ?? action.description, botApproved: true }, `t3-auto:${requestId}`);
-            continue;
+        const workspace = projection.thread.worktreePath ?? record.projectRoot ?? record.brief.cwd;
+        const approvalContext = await this.options.activeApprovalContext?.(record.assignmentId);
+        const permissions = approvalContext?.permissions ?? await this.options.activePermissions?.(record.assignmentId);
+        const risk = await assessT3ApprovalRisk(request, executor, {
+          brief: record.brief,
+          workspace,
+          approvalContext,
+          permissions,
+        });
+        if (this.options.remote) {
+          risk.hardBlocked = true;
+          if (!risk.reasons.includes("远端 T3 Code 权限审批需由用户本人确认")) {
+            risk.reasons.push("远端 T3 Code 权限审批需由用户本人确认");
           }
         }
-        const report = await this.records.report(record, { kind: "permission", text: `T3 Code 请求${action.description}`, action, remoteRequest: { kind: "approval", options: request.options }, ...link }, `t3-approval:${requestId}`);
+        const report = await this.records.report(record, {
+          kind: "permission",
+          text: `T3 Code 请求${action.description}`,
+          action,
+          remoteRequest: { kind: "approval", options: request.options, executor, risk, singleShotOnly: true },
+          ...link,
+        }, `t3-approval:${requestId}`);
         pending.push({ kind: "approval", requestId, reportId: report.id });
       }
     }
@@ -875,7 +1093,7 @@ export class T3CodeConnector implements Connector, DispatchPort {
         const item = threadPage(activity) ? activity.items?.find(candidate => candidate.type === "approval_request" && candidate.status === "waiting" && candidate.runId === runId) : undefined;
         const requestId = `wait:${runId}:${this.records.length(record)}`;
         const report = await this.records.report(record, {
-          kind: "permission", text: "请在 T3 Code 处理待回复请求", remoteRequest: { kind: "external" }, ...link,
+          kind: "permission", text: "请在 T3 Code 处理待回复请求", remoteRequest: { kind: "external", executor }, ...link,
           ...(typeof item?.text === "string" && item.text ? { action: { kind: "command", description: item.text } } : {}),
         }, requestId);
         pending.push({ kind: "external", requestId, reportId: report.id });

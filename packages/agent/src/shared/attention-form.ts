@@ -15,6 +15,7 @@ export type AnswersLike = Readonly<Record<string, readonly string[]>>;
 
 export type AttentionSourceLike = {
   readonly state: string;
+  readonly kind?: string | undefined;
   readonly answeredVia?: { readonly kind: string } | undefined;
 };
 
@@ -64,8 +65,12 @@ export function formatQuestionSelectionSummary(
 }
 
 export function attentionSourceNote(attention: AttentionSourceLike): string | undefined {
-  if (attention.state === "resolved" && attention.answeredVia?.kind === "bot") {
-    return "由 Bot 按你的消息代选";
+  if (attention.state !== "resolved") return undefined;
+  if (attention.answeredVia?.kind === "bot") {
+    return attention.kind === "approval" ? "由 Bot 自主代审" : "由 Bot 按你的消息代选";
+  }
+  if (attention.answeredVia?.kind === "bot_policy") {
+    return "由 Bot 按安全策略代审";
   }
   return undefined;
 }

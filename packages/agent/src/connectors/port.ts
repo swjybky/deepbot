@@ -1,4 +1,4 @@
-import type { Brief, BriefArtifact, ConnectorStatus, DispatchCapabilities, RemoteAnswers, Report, SessionRef, WorkInputDelivery } from "../protocol.ts";
+import type { Brief, BriefArtifact, ConnectorStatus, DispatchCapabilities, RemoteAnswers, Report, SessionRef, T3ThreadProgress, WorkInputDelivery } from "../protocol.ts";
 import { isArray, isRecord } from "../wire-values.ts";
 
 export type HerdrPermissionDecision = "approve" | "reject" | "select";
@@ -15,6 +15,7 @@ export type HerdrPermissionResponse =
   | { ok: false; status: "not_blocked" | "unsupported" | "ended" | "failed"; error: string };
 
 export type DispatchInput = { inputId: string; text: string; delivery?: WorkInputDelivery };
+export type DispatchSendResult = { degradedNotice?: string };
 
 /** Retrying this input could deliver it twice. The connector supplies the user-visible reason. */
 export class DispatchInputUnconfirmed extends Error {}
@@ -29,12 +30,14 @@ export interface DispatchPort {
   capabilities(): DispatchCapabilities;
   available(): Promise<{ available: boolean; reason?: string }>;
   start(input: { assignmentId: string; brief: Brief }): Promise<SessionRef>;
-  send(session: SessionRef, input: DispatchInput): Promise<void>;
+  send(session: SessionRef, input: DispatchInput): Promise<void | DispatchSendResult>;
   cancel(session: SessionRef, reason: string): Promise<void>;
   reattach(session: SessionRef): Promise<"alive" | "lost">;
   events(session: SessionRef, cursor?: string): AsyncIterable<Report>;
   /** Current remote state, never inferred from historical completion reports. */
   isSettled?(session: SessionRef): Promise<boolean>;
+  /** Best-effort live progress snapshot for remote executors (e.g. T3 Code threads). */
+  inspectProgress?(session: SessionRef): Promise<T3ThreadProgress | undefined>;
   respondPermission?(session: SessionRef, reportId: string, approved: boolean): Promise<void>;
   respondRequest?(session: SessionRef, reportId: string, input: { inputId: string; value: string; answers?: RemoteAnswers }): Promise<{ value: string; resolvedBy?: "self" | "t3" } | { error: string }>;
   respondHerdrPermission?(session: SessionRef, input: HerdrPermissionInput): Promise<HerdrPermissionResponse>;

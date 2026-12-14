@@ -32,6 +32,7 @@ import { finishTurnReceipt, receiptOutput } from "./turn-receipt.ts";
 import { toolOutput as out } from "./tool-output.ts";
 import { arrayOf, errorMessage, shape, string } from "../wire-values.ts";
 import { mcpAllowed } from "../connectors/managed-mcp.ts";
+import { formatFrontT3Providers, hasT3ModelRequest, parseT3ModelRequest } from "../connectors/t3-models.ts";
 import { listBotCollaborators, teamsOfBot } from "./team.ts";
 import { isWorkDoneTrigger } from "../work/routine.ts";
 const bot = (app: DeepBotApp, api: { conversationId: string | number }) =>
@@ -221,10 +222,16 @@ async function workSendResult(
     const connector = l.data.connectors.find(c => c.id === assignee);
     const delivery = args.delivery ?? "queue";
     let queued = `补充已排队，等待 ${assigneeName} 接收`;
-    if (connector?.t3) queued = `补充在 DeepBot 排队，等待 ${assigneeName} 接收`;
+    if (connector?.t3) {
+      queued = delivery === "immediate"
+        ? `立即发送请求已提交，等待 ${assigneeName} 接收`
+        : `补充在 DeepBot 排队，等待 ${assigneeName} 接收`;
+    }
     if (connector?.herdr && delivery === "immediate") queued = `立即发送请求已提交，等待 ${assigneeName} 接收`;
     const receiptStatus = connector?.t3
-      ? `补充已在 DeepBot 排队，等待 ${assigneeName} 接收，送达状态会在事项进度中更新`
+      ? (delivery === "immediate"
+          ? `立即发送请求已提交，等待 ${assigneeName} 接收，送达状态会在事项进度中更新`
+          : `补充已在 DeepBot 排队，等待 ${assigneeName} 接收，送达状态会在事项进度中更新`)
       : queued;
     if (sources.length) w.attachmentMessageIds = [...new Set([...(w.attachmentMessageIds ?? []), ...sources])];
     l.effects.push({
@@ -269,6 +276,7 @@ function buildFrontDispatchers(app: DeepBotApp, l: Readonly<Ledger>) {
         available: c.available,
         ...(c.reason ? { reason: c.reason } : {}),
         ...(c.remoteT3 ? { remoteT3: true } : {}),
+        ...(c.t3?.providers?.length ? { t3Providers: formatFrontT3Providers(c.t3.providers) } : {}),
         ...(c.transport === "acp"
           ? { note: "ACP 执行器只有自己的专用工具：不能运行通用命令，也没有可供你调用的 read_file。让它用自己的文件编辑工具交付，你用 read_file 独立核验。" }
           : {}),
@@ -363,7 +371,7 @@ export function buildFrontStateSlices(
       updatedAt: new Date(w.updatedAt).toISOString(),
     }));
 
-  const herdrApprovalStatus = l.data.settings.permissions.herdrBotApproval === true ? "已开启" : "已关闭";
+  const approvalStatus = l.data.settings.permissions.herdrBotApproval === true ? "已开启" : "已关闭";
   return [
     makeFrontStateSlice("memories", "essential 记忆", memories.length ? JSON.stringify(memories) : ""),
     makeFrontStateSlice("folders", "关联文件夹", b.folders.length ? JSON.stringify(b.folders) : ""),
@@ -385,7 +393,7 @@ export function buildFrontStateSlices(
       "可协作 Bot（可通过 bot_message 发消息）",
       collaborators.length ? JSON.stringify(collaborators) : "",
     ),
-    makeFrontStateSlice("herdrApproval", "Herdr 权限代审", herdrApprovalStatus),
+    makeFrontStateSlice("herdrApproval", "Herdr 权限代审", `${approvalStatus}（共用开关，T3 Code 权限代审：${approvalStatus}）`),
     makeFrontStateSlice("recentEnded", "近期已结束事项", recentEnded.length ? JSON.stringify(recentEnded) : ""),
   ];
 }
@@ -430,6 +438,7 @@ export function renderFrontDynamicState(app: DeepBotApp, l: Readonly<Ledger>, b:
       ),
     )}`,
     `Herdr 权限代审：${l.data.settings.permissions.herdrBotApproval === true ? "已开启" : "已关闭"}`,
+    `T3 Code 权限代审：${l.data.settings.permissions.herdrBotApproval === true ? "已开启" : "已关闭"}`,
     ...(myTeams.length ? [`所属团队：${JSON.stringify(myTeams)}`] : []),
     ...(collaborators.length ? [`可协作 Bot（可通过 bot_message 发消息）：${JSON.stringify(collaborators)}`] : []),
   ].join("\n");
@@ -518,11 +527,15 @@ export function buildFrontToolSet(app: DeepBotApp) {
           scope: opt(str()),
           assignee: opt(str()),
           t3ProjectId: opt(str({ description: "从所选 T3 Code 实例查询到的项目 ID。另行使用 assignee 指定该实例" })),
+          t3Provider: opt(str({ description: "可选：派给 T3 Code 时指定提供商（如 antigravity / Antigravity、claudeAgent、codex）；可单独指定、与 t3Model/t3ThinkingLevel 自由组合，省略时沿用 T3 Code 当前默认" })),
+          t3Model: opt(str({ description: "可选：派给 T3 Code 时指定模型 ID（见派活对象的 t3Providers）；可单独指定或与 t3Provider/t3ThinkingLevel 组合，省略时沿用 T3 Code 当前默认，不要填 Bot 自己的模型" })),
+          t3ThinkingLevel: opt(str({ description: "可选：派给 T3 Code 时指定思考等级（如 low、medium、high、xhigh、max，按目标模型支持的等级校验）；可单独指定或与 t3Provider/t3Model 组合，省略时沿用默认" })),
           t3ModelSelection: opt(
             obj(
               {
-                instanceId: str({ description: "T3 Code 提供方实例 ID，例如 claudeAgent 或 codex" }),
-                model: str({ description: "T3 Code 模型 ID，例如 claude-opus-5-5" }),
+                instanceId: opt(str({ description: "T3 Code 提供方实例 ID，例如 antigravity、claudeAgent 或 codex" })),
+                model: opt(str({ description: "T3 Code 模型 ID，例如 claude-opus-5-5" })),
+                thinkingLevel: opt(str({ description: "可选思考等级，例如 low、medium、high、xhigh、max" })),
                 options: opt(
                   arr(
                     obj({
@@ -534,7 +547,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
               },
               {
                 description:
-                  "仅在用户明确要求本次 T3 派活覆盖模型时填写；省略时采用目标 T3 项目保存的默认模型，不要填 Bot 自己的模型",
+                  "可选：结构化指定 T3 派活提供商/模型/选项（支持部分或全部填写；也可直接用 t3Provider、t3Model、t3ThinkingLevel）。全部省略时采用 T3 Code 默认设置，不要填 Bot 自己的模型",
               },
             ),
           ),
@@ -569,14 +582,16 @@ export function buildFrontToolSet(app: DeepBotApp) {
       }),
       defineTool({
         name: "work_detail",
-        description: "读取事项派工、汇报和实际产物证据，验收前必读",
+        description: "读取事项派工、实时进度（T3 Code 事项附带线程状态、运行中活动、排队消息与模型配置）、汇报和实际产物证据，查进度或验收前必读",
         parameters: obj({ workId: str() }),
         replay: "safe",
         execute: async (args, api) => {
           const w = await ownWork(app, api, args.workId);
           const l = await app.ledgerSnapshot();
+          const t3Progress = await app.inspectWorkT3Progress(w.id);
           return out({
             work: w,
+            ...(t3Progress ? { t3Progress } : {}),
             executionLog: await app.executionLog(w.id),
             assignments: l.data.assignments.filter((a) => a.workId === w.id),
             reports: await app.detailReports(l.data.assignments.filter(a => a.workId === w.id).map(a => a.id)),
@@ -604,7 +619,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
           workId: str(),
           text: str(),
           delivery: opt(oneOf(WORK_INPUT_DELIVERIES, {
-            description: "给 Herdr Antigravity 的进行中事项追加消息时，普通补充或要求稍后处理用 queue 排队；用户明确要求立即发送或现在插话时用 immediate。其他执行器沿用自身投递方式。",
+            description: "给 Herdr Antigravity 或 T3 Code 的进行中事项追加消息时，默认 queue 排队稍后处理；用户明确要求立即发送或现在插话时用 immediate（若当前执行器不支持该方式会自动降级并告知用户）。其他执行器沿用自身投递方式。",
             default: "queue",
           })),
           reply: opt(
@@ -688,6 +703,17 @@ export function buildFrontToolSet(app: DeepBotApp) {
           workId: str(),
           assignee: str(),
           t3ProjectId: opt(str()),
+          t3Provider: opt(str({ description: "可选：改派到 T3 Code 时指定提供商" })),
+          t3Model: opt(str({ description: "可选：改派到 T3 Code 时指定模型 ID" })),
+          t3ThinkingLevel: opt(str({ description: "可选：改派到 T3 Code 时指定思考等级" })),
+          t3ModelSelection: opt(
+            obj({
+              instanceId: opt(str()),
+              model: opt(str()),
+              thinkingLevel: opt(str()),
+              options: opt(arr(obj({ id: str(), value: union([str(), bool()]) }))),
+            }),
+          ),
           herdrAgent: opt(str({ description: "可选：改派到 Herdr（本机 herdr 或远端 herdr:<machine>）时默认保留原事项的 herdrAgent，仅需更换智能体时填写" })),
           herdrModel: opt(str({ description: "可选：改派到 Herdr 时默认保留原事项的 herdrModel，仅需更换模型时填写" })),
           reply: opt(
@@ -701,6 +727,19 @@ export function buildFrontToolSet(app: DeepBotApp) {
         execute: async (args, api) => {
           const w = await ownWork(app, api, args.workId);
           await app.ensureRemoteHerdrAvailable(args.assignee);
+          const parsedT3Request = parseT3ModelRequest({
+            t3Provider: args.t3Provider,
+            t3Model: args.t3Model,
+            t3ThinkingLevel: args.t3ThinkingLevel,
+            t3ModelSelection: args.t3ModelSelection,
+          });
+          const resolvedT3 = hasT3ModelRequest(parsedT3Request)
+            ? await app.resolveT3ModelForAssignee(args.assignee, {
+                cwd: w.cwd,
+                t3ProjectId: args.t3ProjectId,
+                request: parsedT3Request!,
+              })
+            : undefined;
           const { reportId, userTriggered } = await runTrigger(app, api);
           const acked = userTriggered || Boolean(args.reply?.trim());
           const replyHostedImages = acked && args.reply?.trim()
@@ -727,6 +766,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
                     ...(args.herdrModel !== undefined ? { herdrModel: args.herdrModel } : {}),
                   }
                 : undefined,
+              resolvedT3?.selection,
             );
             if (acked) {
               recordWorkReceipt(
@@ -883,6 +923,40 @@ export function buildFrontToolSet(app: DeepBotApp) {
               ...(args.keys !== undefined ? { keys: args.keys } : {}),
               ...(args.text !== undefined ? { text: args.text } : {}),
               ...(args.answers !== undefined ? { answers: args.answers } : {}),
+              ...(args.message !== undefined ? { message: args.message } : {}),
+            },
+            String(api.taskId),
+          );
+          if (result.status === "escalated") {
+            return receiptOutput(result, true);
+          }
+          return receiptOutput(result, result.summary);
+        },
+      }),
+      defineTool({
+        name: "t3_permission_respond",
+        description:
+          "处理运行中本机 T3 Code 事项的权限审批卡片。仅当系统动态状态中「T3 Code 权限代审」为「已开启」、卡片带 canBotApproveT3: true 且不属于高风险操作时，才可自主执行 approve（批准）或 reject（拒绝）；高风险操作（服务端会硬拦截 approve）、远端 T3 Code、要求全人工审批的事项或拿不准时调用 decision=\"escalate\" 转交用户在聊天卡片上处理。reason 必填，用于记录审计理由。",
+        parameters: obj({
+          workId: str({ description: "目标 T3 Code 事项 ID" }),
+          decision: str({ description: '处理决定："approve"（批准）、"reject"（拒绝）或 "escalate"（高风险或拿不准时转交用户处理）' }),
+          reason: str({ description: "必填：本次代审或转交用户的简明理由（写入审计记录）" }),
+          attentionId: opt(str({ description: "可选：目标 T3 Code 审批卡片的 attentionId" })),
+          message: opt(str({ description: "可选：仅 decision=\"escalate\" 时附带给用户的补充说明" })),
+        }),
+        replay: "safe",
+        execute: async (args, api) => {
+          const b = await bot(app, api);
+          if (args.decision !== "approve" && args.decision !== "reject" && args.decision !== "escalate") {
+            throw new Error('decision 仅支持 "approve"、"reject" 或 "escalate"');
+          }
+          const result = await app.respondT3PermissionAsBot(
+            b.id,
+            {
+              workId: args.workId,
+              decision: args.decision,
+              reason: args.reason,
+              ...(args.attentionId !== undefined ? { attentionId: args.attentionId } : {}),
               ...(args.message !== undefined ? { message: args.message } : {}),
             },
             String(api.taskId),

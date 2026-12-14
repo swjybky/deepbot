@@ -41,7 +41,10 @@ export function isT3Assignee(assignee: string | undefined): boolean {
 }
 
 export function isT3Request(attention: Attention) {
-  if (attention.remoteRequest) return true;
+  if (attention.remoteRequest) {
+    if (attention.remoteRequest.executor) return attention.remoteRequest.executor.kind === "t3";
+    return true;
+  }
   return isT3Assignee(assignmentFor(attention)?.assignee);
 }
 
