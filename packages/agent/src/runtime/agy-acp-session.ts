@@ -161,7 +161,7 @@ export const FRONT_FORBIDDEN_BUILTIN_TOOLS = [
 ] as const;
 
 const FRONT_GUARD_DENY_REASON =
-  "前台对话层禁止直接调用该原生工具；读/列文件请用 deepbot MCP 的 read_file/list_files，耗时排查、执行命令或修改代码请调用 work_start 派给后台。";
+  "前台对话层禁止直接调用该原生工具；读/列文件请用 deepbot MCP 的 read_file/list_files，更新关联项目根目录 BOT.md 请用 deepbot MCP 的 project_bot_md，耗时排查、执行命令或修改代码请调用 work_start 派给后台。";
 
 export function buildFrontGuardHookCommand(nodeCommand = process.execPath): string {
   const denyPayload = JSON.stringify({ decision: "deny", reason: FRONT_GUARD_DENY_REASON });

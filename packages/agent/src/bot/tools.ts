@@ -36,6 +36,7 @@ import { formatFrontT3Providers, hasT3ModelRequest, parseT3ModelRequest } from "
 import { listBotCollaborators, teamsOfBot } from "./team.ts";
 import { isWorkDoneTrigger } from "../work/routine.ts";
 import { formatProjectBotDocs, readProjectBotDocs, readWorkspaceAgents } from "../runtime/front-context.ts";
+import { executeProjectBotMd, PROJECT_BOT_MD_ACTIONS } from "../runtime/project-bot-md.ts";
 const bot = (app: DeepBotApp, api: { conversationId: string | number }) =>
   app.botForConversation(String(api.conversationId));
 async function ownWork(app: DeepBotApp, api: { conversationId: string | number }, id: string) {
@@ -1057,6 +1058,61 @@ export function buildFrontToolSet(app: DeepBotApp) {
           const b = await bot(app, api);
           const status = `已解除文件夹关联：${await app.setFolder(b.id, args.path, false)}`;
           return receiptOutput(status, status);
+        },
+      }),
+      defineTool({
+        name: "project_bot_md",
+        description:
+          '直接读写当前 Bot 关联项目文件夹根目录的 BOT.md（仅允许操作关联文件夹根目录的 BOT.md，严禁写其他任何路径；写入受 200 行 / 12000 字篇幅上限约束，超出将拒绝并说明原因）。支持 action："read"（读取内容与段落目录）、"create"（新建，已存在则拒绝）、"replace"（整体替换）、"update_section"（按 Markdown 标题段落局部更新，可选 createIfMissing 追加新段落）。写入成功后返回改动摘要。规范：对关联项目有新认识或发现信息过时时，可直接用本工具改 BOT.md，改完在聊天里告诉用户改了什么；如果关联项目缺少 BOT.md，请调用 work_start 派后台阅读项目并生成第一版。',
+        parameters: obj({
+          action: oneOf(PROJECT_BOT_MD_ACTIONS, {
+            description: '操作类型："read"（读取）、"create"（新建）、"replace"（整体替换）、"update_section"（按段落更新）',
+          }),
+          folder: opt(
+            str({
+              description: "关联项目文件夹的根目录绝对路径；若当前 Bot 仅关联了 1 个文件夹可省略",
+            }),
+          ),
+          path: opt(
+            str({
+              description: "可选：显式指定 BOT.md 路径（必须严格位于已关联项目文件夹根目录且文件名为 BOT.md，其他路径会被拒绝）",
+            }),
+          ),
+          section: opt(
+            str({
+              description: '仅 update_section 必填：目标 Markdown 标题（可写纯标题如 "当前状态" 或带 # 级别如 "## 当前状态"）',
+            }),
+          ),
+          content: opt(
+            str({
+              description: "create / replace / update_section 必填：要写入的 Markdown 内容（update_section 可带标题行或只传段落正文）",
+            }),
+          ),
+          createIfMissing: opt(
+            bool({
+              description: "仅 update_section 可选：找不到目标段落时是否追加到文档末尾，默认 false",
+            }),
+          ),
+        }),
+        execute: async (args, api) => {
+          const b = await bot(app, api);
+          const l = await app.ledgerSnapshot();
+          const result = await executeProjectBotMd({
+            folders: b.folders,
+            allowFileWrite: l.data.settings.permissions.files,
+            input: {
+              action: args.action,
+              folder: args.folder,
+              path: args.path,
+              section: args.section,
+              content: args.content,
+              createIfMissing: args.createIfMissing,
+            },
+          });
+          if (result.action === "read") {
+            return out(result);
+          }
+          return receiptOutput(result, result.summary);
         },
       }),
       defineTool({
