@@ -12,7 +12,7 @@ import { requestShare, runtime, type BotTeam } from "../../state/runtime";
 import { canShareBot, sharedBotLabel, shareErrorMessage } from "../../state/sharing";
 import { openBot, openBotConfigurationPanel, openModal, openShareBot, openSupervisorMembers, openTeamManagement, renamingBotId, setSidebarMode, sidebarMode, duringNativeModal } from "../../state/ui";
 import type { Bot } from "../../state/types";
-import { WorkOverview } from "./WorkOverview";
+import { createWorkOverview, WorkOverviewButton } from "./WorkOverview";
 
 const sidebarBotNodes = new Map<string, ViewRef>();
 const pendingBotFlips = new Map<string, ScreenRect>();
@@ -104,12 +104,14 @@ export function Sidebar() {
   const toolbarWidth = signal(280);
   // The native macOS controls are on the left. At narrow widths put the row below them.
   const belowChrome = () => titleBar().left > 0 && toolbarWidth() < titleBar().left + 220;
+  const workOverview = createWorkOverview();
   let root: ViewRef | undefined;
   let pins: ViewRef | undefined;
   let list: ViewRef | undefined;
-  let overviewAction: ViewRef | undefined;
   let teamModeAction: ViewRef | undefined;
+  let runningOverviewAction: ViewRef | undefined;
   let createAction: ViewRef | undefined;
+  let unseenOverviewAction: ViewRef | undefined;
   type Box = { pagePosition: Point; bounds: { size: { width: number; height: number } } };
   let boxes: (Box | null | undefined)[] = [];
   let preparation: Promise<void> = Promise.resolve();
@@ -124,12 +126,12 @@ export function Sidebar() {
     // The pin grid stays above the scroller. An upward drag can overshoot it into the empty title bar,
     // but only after all toolbar cancel zones have been measured.
     const overTop = pinnedZone && contains(sidebar, x, y) && y < pinnedZone.pagePosition.y &&
-      toolbarActions.length === 3 && toolbarActions.every(box => box && !contains(box, x, y));
+      toolbarActions.length === 4 && toolbarActions.every(box => box && !contains(box, x, y));
     if (contains(pinnedZone, x, y) || overTop) return active.bot.pinned ? null : "pin";
     return active.bot.pinned && contains(listZone, x, y) ? "list" : null;
   };
   const cancel = () => { drag.set(null); target.set(null); };
-  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure(), overviewAction?.measure(), teamModeAction?.measure(), createAction?.measure()]).then((value) => { boxes = value; });
+  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure(), teamModeAction?.measure(), runningOverviewAction?.measure(), createAction?.measure(), unseenOverviewAction?.measure()]).then((value) => { boxes = value; });
   const source = (bot: Accessor<Bot>, child: JSX.Element) => <DragSource testID={`drag-${bot().id}`}
     onPrepare={() => { preparation = measure(); }}
     onMove={(event) => {
@@ -160,7 +162,6 @@ export function Sidebar() {
       <View desktop={{ windowDrag: true }} class="flex-row items-center justify-between px-4 pb-2 pt-4"
         onLayout={(e) => toolbarWidth.set(e.bounds.size.width)}
         style={titleBar().left > 0 ? (belowChrome() ? { paddingTop: titleBar().height } : { paddingLeft: titleBar().left + 16 }) : undefined}>
-        <View ref={(node) => { overviewAction = node; }}><WorkOverview /></View>
         <View class="flex-row items-center gap-2">
           <View ref={(node) => { teamModeAction = node; }}>
             <IconButton
@@ -176,8 +177,16 @@ export function Sidebar() {
               testID="sidebar-team-mode"
             />
           </View>
+          <View ref={(node) => { runningOverviewAction = node; }}>
+            <WorkOverviewButton controller={workOverview} kind="running" />
+          </View>
+        </View>
+        <View class="flex-row items-center gap-2">
           <View ref={(node) => { createAction = node; }}>
             <IconButton icon="plus" label="创建新 Bot" onPress={() => openModal("createBot")} testID="sidebar-create" />
+          </View>
+          <View ref={(node) => { unseenOverviewAction = node; }}>
+            <WorkOverviewButton controller={workOverview} kind="unseen" />
           </View>
         </View>
       </View>

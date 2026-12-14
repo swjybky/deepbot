@@ -52,43 +52,76 @@ function overviewListHeights({ availableHeight, runningRows, doneRows, showDone,
   return { runningHeight, doneHeight: fitSectionHeight(doneRows, budget - runningHeight) };
 }
 
-export function WorkOverview() {
-  const open = signal(false);
+type OverviewKind = "running" | "unseen";
+
+export type WorkOverviewController = ReturnType<typeof createWorkOverview>;
+
+export function createWorkOverview() {
+  const openTarget = signal<OverviewKind | null>(null);
   const openedByKey = signal(false);
-  const placement = signal<Placement>("bottom");
-  const topInset = signal(fallbackTopInset);
   const overview = useWorkOverview();
   const running = () => overview().available ? String(overview().runningTotal) : "–";
   const unseen = () => overview().available ? String(overview().unseenTotal) : "–";
   const label = () => `运行概览：进行中 ${running()} 件，已完成未看 ${unseen()} 件（${keymap.label(shortcut)}）`;
-  const listHeights = computed(() => overviewListHeights({
-    availableHeight: Math.max(0, windowSize().height - topInset()),
-    runningRows: overview().running.length,
-    doneRows: overview().done.length,
-    showDone: overview().available,
-    partial: overview().partial,
-  }));
+
   effect(() => {
     if (modalCoversChat()) {
-      open.set(false);
+      openTarget.set(null);
       return;
     }
-    cleanup(keymap.bind(shortcut, () => { openedByKey.set(true); open.set(!open()); }, { when: "always" }));
+    cleanup(keymap.bind(shortcut, () => {
+      openedByKey.set(true);
+      openTarget.set(openTarget() ? null : "running");
+    }, { when: "always" }));
   });
   effect(() => {
-    if (open()) cleanup(keymap.bind("escape", () => open.set(false), { when: "always" }));
+    if (openTarget()) cleanup(keymap.bind("escape", () => openTarget.set(null), { when: "always" }));
   });
 
   const selectBot = (id: string, kind: OverviewWorkList) => {
-    open.set(false);
+    openTarget.set(null);
     openBot(id, kind);
   };
+
+  return { openTarget, openedByKey, overview, running, unseen, label, selectBot };
+}
+
+export function WorkOverviewButton(props: { controller: WorkOverviewController; kind: OverviewKind }) {
+  const { controller, kind } = props;
+  const placement = signal<Placement>("bottom");
+  const topInset = signal(fallbackTopInset);
+  const align = kind === "running" ? "start" : "end";
+  const isOpen = () => controller.openTarget() === kind;
+  const listHeights = computed(() => overviewListHeights({
+    availableHeight: Math.max(0, windowSize().height - topInset()),
+    runningRows: controller.overview().running.length,
+    doneRows: controller.overview().done.length,
+    showDone: controller.overview().available,
+    partial: controller.overview().partial,
+  }));
+
+  const circle = kind === "running"
+    ? (
+      <View testID="sidebar-work-overview" accessibilityLabel={controller.label()}>
+        <CountCircle testID="work-overview-running-total" icon="activity" label={`进行中 ${controller.running()} 件`}
+          value={controller.running()} active={controller.overview().runningTotal > 0} />
+      </View>
+    )
+    : (
+      <CountCircle testID="work-overview-unseen-total" icon="check" label={`已完成未看 ${controller.unseen()} 件`}
+        value={controller.unseen()} active={controller.overview().unseenTotal > 0} />
+    );
+
   const popover = (
     <Popover
-      open={open()}
+      open={isOpen()}
       onOpenChange={({ open: next }) => {
-        if (next) openedByKey.set(false);
-        open.set(next && !modalCoversChat());
+        if (next) {
+          controller.openedByKey.set(false);
+          controller.openTarget.set(modalCoversChat() ? null : kind);
+        } else if (controller.openTarget() === kind) {
+          controller.openTarget.set(null);
+        }
       }}
       onPosition={({ placement: side, available }) => {
         placement.set(side);
@@ -97,32 +130,25 @@ export function WorkOverview() {
           if (inset >= 0) topInset.set(inset);
         }
       }}
-      align="start"
+      align={align}
       offset={8}
       margin={12}
       popupClass="w-[296px] rounded-row border border-edge bg-popover p-2 shadow-popover"
-      popupStyle={popoverAnchorStyle(placement(), "start", openedByKey() ? MOTION_MS.desktop.popoverKey : MOTION_MS.desktop.popover)}
+      popupStyle={popoverAnchorStyle(placement(), align, controller.openedByKey() ? MOTION_MS.desktop.popoverKey : MOTION_MS.desktop.popover)}
       popupStartingStyle={popoverEdgeStyle(placement())}
       popupEndingStyle={popoverEdgeStyle(placement())}
-      trigger={
-        <View testID="sidebar-work-overview" accessibilityLabel={label()} class="flex-row items-center gap-2">
-          <CountCircle testID="work-overview-running-total" icon="activity" label={`进行中 ${running()} 件`}
-            value={running()} active={overview().runningTotal > 0} />
-          <CountCircle testID="work-overview-unseen-total" icon="check" label={`已完成未看 ${unseen()} 件`}
-            value={unseen()} active={overview().unseenTotal > 0} />
-        </View>
-      }
+      trigger={circle}
     >
-      <If when={open()}>
+      <If when={isOpen()}>
         <View testID="work-overview" class="gap-1.5 select-none">
-          <OverviewSection kind="running" rows={overview().running} total={overview().runningTotal}
-            listHeight={listHeights().runningHeight} onSelect={selectBot}
-            emptyLabel={overview().available ? "暂无正在执行的事项" : "暂无法读取运行状态"} />
-          <If when={overview().available}>
-            <OverviewSection kind="done" rows={overview().done} total={overview().doneTotal} unseen={overview().unseenTotal}
-              listHeight={listHeights().doneHeight} onSelect={selectBot} emptyLabel="暂无已完成的事项" />
+          <OverviewSection kind="running" rows={controller.overview().running} total={controller.overview().runningTotal}
+            listHeight={listHeights().runningHeight} onSelect={controller.selectBot}
+            emptyLabel={controller.overview().available ? "暂无正在执行的事项" : "暂无法读取运行状态"} />
+          <If when={controller.overview().available}>
+            <OverviewSection kind="done" rows={controller.overview().done} total={controller.overview().doneTotal} unseen={controller.overview().unseenTotal}
+              listHeight={listHeights().doneHeight} onSelect={controller.selectBot} emptyLabel="暂无已完成的事项" />
           </If>
-          <If when={overview().partial}>
+          <If when={controller.overview().partial}>
             <Text class="px-2 py-1 text-caption text-muted-foreground">部分 Bot 状态暂不可用</Text>
           </If>
         </View>
@@ -131,8 +157,8 @@ export function WorkOverview() {
   );
   // Keep the tooltip on its own anchor so the Popover trigger's overlay does not replace it.
   return (
-    <View tooltip={<Tooltip placement="bottom" align="start" disabled={open()} class="rounded-control bg-primary px-2 py-1">
-      <Text class="text-caption text-primary-foreground">{label()}</Text>
+    <View tooltip={<Tooltip placement="bottom" align={align} disabled={isOpen()} class="rounded-control bg-primary px-2 py-1">
+      <Text class="text-caption text-primary-foreground">{controller.label()}</Text>
     </Tooltip>}>
       {popover}
     </View>
