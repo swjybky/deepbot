@@ -110,8 +110,8 @@ export function Sidebar() {
   let list: ViewRef | undefined;
   let teamModeAction: ViewRef | undefined;
   let runningOverviewAction: ViewRef | undefined;
-  let createAction: ViewRef | undefined;
   let unseenOverviewAction: ViewRef | undefined;
+  let createAction: ViewRef | undefined;
   type Box = { pagePosition: Point; bounds: { size: { width: number; height: number } } };
   let boxes: (Box | null | undefined)[] = [];
   let preparation: Promise<void> = Promise.resolve();
@@ -131,7 +131,7 @@ export function Sidebar() {
     return active.bot.pinned && contains(listZone, x, y) ? "list" : null;
   };
   const cancel = () => { drag.set(null); target.set(null); };
-  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure(), teamModeAction?.measure(), runningOverviewAction?.measure(), createAction?.measure(), unseenOverviewAction?.measure()]).then((value) => { boxes = value; });
+  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure(), teamModeAction?.measure(), runningOverviewAction?.measure(), unseenOverviewAction?.measure(), createAction?.measure()]).then((value) => { boxes = value; });
   const source = (bot: Accessor<Bot>, child: JSX.Element) => <DragSource testID={`drag-${bot().id}`}
     onPrepare={() => { preparation = measure(); }}
     onMove={(event) => {
@@ -182,11 +182,11 @@ export function Sidebar() {
           </View>
         </View>
         <View class="flex-row items-center gap-2">
-          <View ref={(node) => { createAction = node; }}>
-            <IconButton icon="plus" label="创建新 Bot" onPress={() => openModal("createBot")} testID="sidebar-create" />
-          </View>
           <View ref={(node) => { unseenOverviewAction = node; }}>
             <WorkOverviewButton controller={workOverview} kind="unseen" />
+          </View>
+          <View ref={(node) => { createAction = node; }}>
+            <IconButton icon="plus" label="创建新 Bot" onPress={() => openModal("createBot")} testID="sidebar-create" />
           </View>
         </View>
       </View>
