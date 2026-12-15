@@ -10,7 +10,7 @@ import {
   VOICE_MIN_MS,
   silentWav,
   wavDurationMs,
-} from "../../../apps/shared/voice-config.ts";
+} from "../src/voice-config.ts";
 import { VoiceSettings } from "../src/runtime/voice.ts";
 import { decodeHostMessage, isAgentMessage } from "../src/wire.ts";
 

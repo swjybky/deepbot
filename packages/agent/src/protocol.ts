@@ -12,8 +12,8 @@ export {
   type VoiceProvider,
   type VoiceProviderDraft,
   type VoiceProviderSummary,
-} from "../../../apps/shared/voice-config.ts";
-import type { VoiceConfigDraft, VoiceConfigSummary } from "../../../apps/shared/voice-config.ts";
+} from "./voice-config.ts";
+import type { VoiceConfigDraft, VoiceConfigSummary } from "./voice-config.ts";
 export type ReadonlyDeep<T> = T extends object ? { readonly [K in keyof T]: ReadonlyDeep<T[K]> } : T;
 
 export const BOT_PLACEMENTS = ["active", "migrating_out", "archived_out", "migrating_in"] as const;

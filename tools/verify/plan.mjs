@@ -169,6 +169,7 @@ export const COVERAGE = {
   'packages/agent/src/runtime/chat-files.ts': ['chat'],
   'packages/agent/src/runtime/skills.ts': ['skills'],
   'packages/agent/src/runtime/voice.ts': ['desktop-pet'],
+  'packages/agent/src/voice-config.ts': ['desktop-pet'],
   'apps/shared/voice-config.ts': ['desktop-pet'],
 };
 export const SHARED = [

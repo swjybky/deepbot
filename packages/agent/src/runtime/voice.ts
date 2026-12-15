@@ -22,7 +22,7 @@ import {
   type VoiceConfig,
   type VoiceConfigDraft,
   type VoiceConfigSummary,
-} from "../../../../apps/shared/voice-config.ts";
+} from "../voice-config.ts";
 import { errorMessage } from "../wire-values.ts";
 import { readJson, writePrivateJson } from "./private-json.ts";
 
