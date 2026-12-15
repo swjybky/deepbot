@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -686,6 +686,63 @@ test("DeepBotApp integrates OpenCode permission delegation switch and high-risk 
     assert.equal(escalated.status, "escalated");
   } finally {
     await app?.close();
+    await mock.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("OpenCodeConnector opens dispatched session in local OpenCode Rune desktop once via deep link", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-oc-open-"));
+  const mock = await startMockOpenCodeServer("open-pw");
+  try {
+    const svcDir = join(dir, ".local", "share", "opencode-rune", "profile", "xdg", "state", "opencode");
+    mkdirSync(svcDir, { recursive: true });
+    writeFileSync(join(svcDir, "service.json"), JSON.stringify({
+      id: "svc-local",
+      version: "0.0.0-dev-1427",
+      url: mock.url,
+      pid: process.pid,
+      password: mock.password,
+    }));
+
+    const binDir = join(dir, ".local", "bin");
+    mkdirSync(binDir, { recursive: true });
+    const openedLog = join(dir, "opened.log");
+    const fakeBin = join(binDir, "opencode-rune");
+    writeFileSync(fakeBin, `#!/bin/sh\nprintf '%s\\n' "$@" >> "${openedLog}"\n`);
+    chmodSync(fakeBin, 0o755);
+
+    // Intentionally omit ~/.local/bin from PATH to mirror GNOME .desktop launches.
+    const connector = new OpenCodeConnector({
+      dataDir: dir,
+      pollMs: 10,
+      env: { HOME: dir, PATH: "/usr/bin:/bin" },
+    });
+    try {
+      const brief = makeBrief(dir);
+      const ref = await connector.start({ assignmentId: "a-open-1", brief });
+      const expectedLink = `opencode-rune://session?id=${encodeURIComponent(ref.conversationId!)}`;
+
+      let lines: string[] = [];
+      for (let i = 0; i < 40; i++) {
+        if (existsSync(openedLog)) {
+          lines = readFileSync(openedLog, "utf8").trim().split(/\r?\n/).filter(Boolean);
+          if (lines.length > 0) break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.deepEqual(lines, [expectedLink]);
+
+      // Idempotent start retry and follow-up send must NOT spam-reopen the desktop tab.
+      await connector.start({ assignmentId: "a-open-1", brief });
+      await connector.send(ref, { inputId: "fu-open-1", text: "继续推进", delivery: "immediate" });
+      await new Promise((r) => setTimeout(r, 80));
+      const linesAfter = readFileSync(openedLog, "utf8").trim().split(/\r?\n/).filter(Boolean);
+      assert.deepEqual(linesAfter, [expectedLink]);
+    } finally {
+      await connector.close();
+    }
+  } finally {
     await mock.close();
     rmSync(dir, { recursive: true, force: true });
   }
