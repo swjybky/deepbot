@@ -1345,7 +1345,7 @@ test("chat-proposed rules wait for confirmation and ask-first dispatch works",as
   await send(f.app,"propose","以后代码走外部执行者");await eventually(async()=> (await f.app.ledger()).data.attentions.some(a=>a.kind==="rule"),"proposed rule");
   let l=await f.app.ledger();assert.equal(l.data.rules.length,0);const a=l.data.attentions.find(a=>a.kind==="rule")!;
   await f.app.command({type:"attention.reply",requestId:"confirm-rule",attentionId:a.id,value:"确认"});l=await f.app.ledger();assert.ok(l.data.rules[0]!.confirmed);
-  const w=await openWork(f.app,"代码修复","self");l=await f.app.ledger();assert.equal(l.data.assignments.length,0);const dispatch=l.data.attentions.find(a=>a.workId===w.id)!;
+  const w=await f.app.createWork("xiaocai",{title:"代码修复",goal:"代码修复",criteria:["提供实际结果"]},"代码修复");l=await f.app.ledger();assert.equal(l.data.assignments.length,0);const dispatch=l.data.attentions.find(a=>a.workId===w.id)!;
   await f.app.command({type:"attention.reply",requestId:"dispatch-rule",attentionId:dispatch.id,value:dispatch.options[0]!});
   await eventually(()=>executor.starts===1,"approved rule dispatch");
   await f.app.command({type:"rule.upsert",requestId:"disable-rule",rule:{...l.data.rules[0]!,enabled:false}});assert.equal((await f.app.ledger()).data.rules[0]!.enabled,false);
@@ -1582,7 +1582,7 @@ test("the latest confirmed rule wins when a chat follow-up matches conflicting d
   if (!prompt.includes('"text":"行，用他再跑一遍"')) return call("pass");
   return call("work_start", {
    title: goal, goal, criteria: ["返回 README 第一行"], folder: dataDir,
-   reply: "已发起复查，完成后告诉你", assignee: "t3code",
+   reply: "已发起复查，完成后告诉你",
   });
  });
  let app: DeepBotApp | undefined;
@@ -1622,10 +1622,11 @@ test("the latest confirmed rule wins when a chat follow-up matches conflicting d
   await running.command({ type: "rule.upsert", requestId: "disable-t3", rule: { ...t3Rule, enabled: false } });
   const disabled = await running.ledger();
   const rerun = disabled.data.messages.find(m => m.requestId === "rerun")!;
-  assert.equal(running.route(disabled, bot, goal, dataDir, "t3code", [rerun.id]).assignee, "self");
+  assert.equal(running.route(disabled, bot, goal, dataDir, undefined, [rerun.id]).assignee, "self");
+  assert.equal(running.route(disabled, bot, goal, dataDir, "t3code", [rerun.id]).assignee, "t3code");
   await running.command({ type: "rule.upsert", requestId: "enable-t3", rule: t3Rule });
   await running.command({ type: "rule.upsert", requestId: "edit-older-rule", rule: { ...rule, askFirst: true } });
-  const { assignee, askFirst, reason } = running.route(await running.ledger(), bot, goal, dataDir, "t3code", [rerun.id]);
+  const { assignee, askFirst, reason } = running.route(await running.ledger(), bot, goal, dataDir, undefined, [rerun.id]);
   assert.deepEqual({ assignee, askFirst, reason }, { assignee: "self", askFirst: true, reason: "rule" });
  } finally {
   await app?.close();

@@ -203,22 +203,23 @@ export function routeWork(
   const texts = sourceMessages.map((m) => m.text);
   const mentioned = mentionedAssignees(l, texts);
   const { refused } = mentioned;
+  const explicit = requested?.trim() || undefined;
   let named = mentioned.named;
   // "使用codex" names Codex ACP and Herdr's codex agent alike. The Bot chose Herdr's; only "ACP" spelled out names the ACP.
-  if (named?.startsWith("acp:") && requested && isHerdrAssignee(app, l, requested) && herdrAgent?.trim()) {
+  if (named?.startsWith("acp:") && explicit && isHerdrAssignee(app, l, explicit) && herdrAgent?.trim()) {
     const latest = texts.findLast((text) => namedAssignee(l, [text]) === named);
-    if (latest && !/ACP/i.test(latest) && herdrAgentNamed(app, [latest], herdrAgent.trim(), requested)) named = requested;
+    if (latest && !/ACP/i.test(latest) && herdrAgentNamed(app, [latest], herdrAgent.trim(), explicit)) named = explicit;
   }
-  if (named === "opencode" && requested && isHerdrAssignee(app, l, requested) && herdrAgent?.trim()?.toLowerCase() === "opencode") {
+  if (named === "opencode" && explicit && isHerdrAssignee(app, l, explicit) && herdrAgent?.trim()?.toLowerCase() === "opencode") {
     const latest = texts.findLast((text) => namedAssignee(l, [text]) === "opencode");
-    if (latest && !/(?:桌面|Rune)/i.test(latest) && herdrAgentNamed(app, [latest], "opencode", requested)) named = requested;
+    if (latest && !/(?:桌面|Rune)/i.test(latest) && herdrAgentNamed(app, [latest], "opencode", explicit)) named = explicit;
   }
   // A generic "用 Herdr" mention names the Herdr family rather than excluding a remote Herdr machine the Bot explicitly picked;
   // only an explicit local-machine mention (e.g. "本机 Herdr") overrides `requested = herdr:<machine>`.
-  if (named === "herdr" && requested && parseHerdrMachine(requested) && !refused.includes(requested)) {
+  if (named === "herdr" && explicit && parseHerdrMachine(explicit) && !refused.includes(explicit)) {
     const latest = texts.findLast((text) => namedAssignee(l, [text]) === "herdr");
     if (latest && !EXPLICIT_LOCAL_HERDR.test(stripNonDirectiveQuotes(latest))) {
-      named = requested;
+      named = explicit;
     }
   }
   // Use the stored order so newer rules take precedence over older matching rules.
@@ -256,17 +257,22 @@ export function routeWork(
       return true;
     },
   );
-  // A local Herdr rule (e.g. catch-all "*" -> "herdr") must not pull an explicit remote Herdr request back to local.
-  let rule = matchingRules.at(-1);
-  if (!named && requested && parseHerdrMachine(requested) && rule?.assignee === "herdr") {
-    rule = matchingRules.findLast(r => r.assignee === requested);
-  }
-  const assignee = named ?? rule?.assignee ?? requested ?? "self";
+  const fallbackRule = matchingRules.at(-1);
+  const assignee = named ?? explicit ?? fallbackRule?.assignee ?? "self";
   // T3 manages its own permissions, so nothing else stops work the user just said not to send there.
   if (refused.includes(assignee))
     throw new Error(`用户说了不要交给 ${assigneeName(l, assignee)}，请换一个派活对象或先问用户`);
   requireDispatcher(app, l, assignee);
-  const reason = named ? "named" as const : rule ? "rule" as const : requested ? "requested" as const : "default" as const;
+  const reason = named
+    ? ("named" as const)
+    : explicit
+      ? ("requested" as const)
+      : fallbackRule
+        ? ("rule" as const)
+        : ("default" as const);
+  const rule = reason === "rule"
+    ? fallbackRule
+    : matchingRules.findLast((r) => r.assignee === assignee);
   return { assignee, askFirst: !named && !!rule?.askFirst, reason, ...(rule ? { rule } : {}), texts };
 }
 
@@ -526,7 +532,8 @@ export async function createWork(
   key: string,
 ) {
   const requestedSources = input.sourceMessageIds?.filter((id) => id.trim()) ?? [];
-  await app.ensureRemoteHerdrAvailable(input.assignee);
+  const requestedAssignee = input.assignee?.trim() || undefined;
+  await app.ensureRemoteHerdrAvailable(requestedAssignee);
   const parsedT3Request = parseT3ModelRequest({
     t3Provider: input.t3Provider,
     t3Model: input.t3Model,
@@ -543,10 +550,10 @@ export async function createWork(
   if (preBot) app.assertBotExecutable(preBot);
   let preResolvedOpenCodeModel: { assignee: string; selection: OpenCodeModelSelection } | undefined;
   if (hasOpenCodeModelRequest(parsedOpenCodeRequest)) {
-    const candidateAssignee = input.assignee ?? "opencode";
+    const candidateAssignee = requestedAssignee ?? "opencode";
     const candidateDispatcher = app.dispatchers.get(candidateAssignee);
     if (!(candidateDispatcher instanceof OpenCodeConnector)) {
-      if (input.assignee !== undefined) {
+      if (requestedAssignee !== undefined) {
         throw new Error("只有 OpenCode Rune 执行器支持指定 OpenCode Rune 派活模型");
       }
     } else {
@@ -557,10 +564,10 @@ export async function createWork(
   }
   let preResolvedT3Model: { assignee: string; selection: T3ModelSelection } | undefined;
   if (hasT3ModelRequest(parsedT3Request)) {
-    const candidateAssignee = input.assignee ?? "t3code";
+    const candidateAssignee = requestedAssignee ?? "t3code";
     const candidateDispatcher = app.dispatchers.get(candidateAssignee);
     if (!(candidateDispatcher instanceof T3CodeConnector)) {
-      if (input.assignee !== undefined) {
+      if (requestedAssignee !== undefined) {
         throw new Error("只有 T3 Code 执行器支持指定派活模型");
       }
     } else {
@@ -649,18 +656,18 @@ export async function createWork(
     const isExplicitPath = rawFolder
       ? rawFolder.startsWith("/") || rawFolder === "~" || rawFolder.startsWith("~/") || /^[A-Za-z]:[/\\]/.test(rawFolder)
       : false;
-    const requestedRemote = input.assignee ? remoteHerdrMachine(app, l, input.assignee) : undefined;
-    const requestedDispatcher = requestedRemote ? app.dispatchers.get(input.assignee!) : undefined;
+    const requestedRemote = requestedAssignee ? remoteHerdrMachine(app, l, requestedAssignee) : undefined;
+    const requestedDispatcher = requestedRemote ? app.dispatchers.get(requestedAssignee!) : undefined;
     const requestedMachineCfg = requestedDispatcher instanceof HerdrDispatch ? requestedDispatcher.machineConfig() : undefined;
     const parentSameRequestedRemote = requestedRemote && parent?.assignmentId
-      ? l.data.assignments.find(a => a.id === parent.assignmentId)?.assignee === input.assignee
+      ? l.data.assignments.find(a => a.id === parent.assignmentId)?.assignee === requestedAssignee
       : false;
     const probeCwd = rawFolder
       ? (isExplicitPath ? rawFolder : resolve(bot.workspace, rawFolder))
       : requestedRemote
         ? (parent && parentSameRequestedRemote ? parent.cwd : (requestedMachineCfg?.defaultFolder ?? ""))
         : (parent?.cwd ?? bot.workspace);
-    const inferredAssignee = input.assignee ?? (herdrRequested ? "herdr" : t3Requested ? "t3code" : opencodeRequested ? "opencode" : undefined);
+    const inferredAssignee = requestedAssignee ?? (herdrRequested ? "herdr" : t3Requested ? "t3code" : opencodeRequested ? "opencode" : undefined);
     let route = routeWork(
       app,
       l,
@@ -715,11 +722,11 @@ export async function createWork(
         }
       }
     }
-    if (input.t3ProjectId !== undefined && input.assignee !== undefined && route.assignee !== input.assignee)
+    if (input.t3ProjectId !== undefined && requestedAssignee !== undefined && route.assignee !== requestedAssignee)
       throw new Error("实际派活对象与项目所属执行器不同，请重新确认派活对象及项目");
-    if (hasT3ModelRequest(parsedT3Request) && input.assignee !== undefined && route.assignee !== input.assignee)
+    if (hasT3ModelRequest(parsedT3Request) && requestedAssignee !== undefined && route.assignee !== requestedAssignee)
       throw new Error("实际派活对象与指定 T3 模型所属执行器不同，请重新确认派活对象");
-    if (hasOpenCodeModelRequest(parsedOpenCodeRequest) && input.assignee !== undefined && route.assignee !== input.assignee)
+    if (hasOpenCodeModelRequest(parsedOpenCodeRequest) && requestedAssignee !== undefined && route.assignee !== requestedAssignee)
       throw new Error("实际派活对象与指定 OpenCode Rune 模型所属执行器不同，请重新确认派活对象");
     const targetIsHerdr = isHerdrAssignee(app, l, route.assignee);
     const targetIsT3 = isT3Assignee(app, l, route.assignee);
