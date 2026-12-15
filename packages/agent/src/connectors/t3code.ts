@@ -96,8 +96,44 @@ const optionalText = nullable(string);
 const threadSummary = shape({}, { threadId: optionalText, link: optionalText, status: optionalText,
   latestRunId: optionalText, activeRunId: optionalText, pendingRequestCount: number, itemCount: number,
   blockedOnThreadWait: nullable(boolean), pendingBackgroundTasks: nullable(arrayOf(jsonField)) });
-const timelineItem = shape({ type: string }, { itemId: optionalText, runId: optionalText, messageId: optionalText, text: optionalText, status: optionalText });
-type TimelineItem = { type: string; itemId?: string | null; runId?: string | null; messageId?: string | null; text?: string | null; status?: string | null };
+const timelineItem = shape(
+  { type: string },
+  {
+    position: nullable(number),
+    itemId: optionalText,
+    runId: optionalText,
+    messageId: optionalText,
+    text: optionalText,
+    status: optionalText,
+    textTruncated: nullable(boolean),
+    nextTextOffset: nullable(number),
+  },
+);
+type TimelineItem = {
+  type: string;
+  position?: number | null;
+  itemId?: string | null;
+  runId?: string | null;
+  messageId?: string | null;
+  text?: string | null;
+  status?: string | null;
+  textTruncated?: boolean | null;
+  nextTextOffset?: number | null;
+};
+function hasNonBlankText(text: string | null | undefined): text is string {
+  return typeof text === "string" && text.trim().length > 0;
+}
+function timelineItemKey(item: TimelineItem): string | undefined {
+  return item.itemId ?? item.messageId ?? (item.position != null ? `pos:${item.position}` : undefined);
+}
+function isCacheableTimelineItem(item: TimelineItem, activeRunId: string | null | undefined): boolean {
+  if (item.position == null || item.status !== "completed") return false;
+  if (item.type === "assistant_message") {
+    if (activeRunId && item.runId === activeRunId) return false;
+    if (!hasNonBlankText(item.text)) return false;
+  }
+  return true;
+}
 type ThreadSummary = {
   threadId?: string | null; link?: string | null; status?: string | null;
   latestRunId?: string | null; activeRunId?: string | null; pendingRequestCount?: number; itemCount?: number;
@@ -252,6 +288,7 @@ export class T3CodeConnector implements Connector, DispatchPort {
   private records: T3Records;
   private lastPoll = new Map<string, number>();
   private readCache = new Map<string, { afterPosition: number; itemCount: number; messages: TimelineItem[] }>();
+  private terminalRefreshed = new Map<string, string>();
   private remoteIdentityCache: { url: string; environmentId: string; checkedAt: number } | undefined;
   private capabilitiesCache: { value: T3Capabilities; fetchedAt: number } | undefined;
   useRecords(records: T3Records) { this.records = records; }
@@ -771,7 +808,8 @@ export class T3CodeConnector implements Connector, DispatchPort {
   }
   private async replay(record: T3Record, cursor?: string) {
     const obsolete = new Set(record.inputs.filter(input => input.delivery === "unconfirmed").map(input => `${record.assignmentId}:ended:${input.runId}:cancelled`));
-    return (await this.records.after(record, cursor)).filter(report => !obsolete.has(report.id));
+    return (await this.records.after(record, cursor)).filter(report =>
+      !obsolete.has(report.id) && (report.kind !== "ready" || hasNonBlankText(report.text)));
   }
   async *events(session: SessionRef, cursor?: string): AsyncIterable<Report> {
     const record = await this.serial.run(session.id, async () => {
@@ -818,34 +856,75 @@ export class T3CodeConnector implements Connector, DispatchPort {
           for (const input of current.inputs) delete input.blockedByRequest;
         }
         const owned = this.ownedRuns(current);
-        const activeRunId = thread.activeRunId && owned.has(thread.activeRunId) ? thread.activeRunId : undefined;
+        let activeRunId = thread.activeRunId && owned.has(thread.activeRunId) ? thread.activeRunId : undefined;
         // recentRuns is newest first. Only runs linked to this assignment can provide its result.
         const runId = !settlement.delegatedActive && settlement.targetRunId && owned.has(settlement.targetRunId)
           ? settlement.targetRunId
           : (activeRunId ?? runs.find(run => owned.has(run.runId))?.runId ?? [...owned].at(-1));
         if (runId) current.runId = runId;
-        const exact = messages.filter(item => !runId || item.runId === runId);
-        const last = exact.findLast(item => item.type === "assistant_message");
-        const run = runs.find(item => item.runId === runId);
-        const status = run?.status ?? (runId && thread.latestRunId !== runId ? undefined : thread.status);
+        let exact = messages.filter(item => !runId || item.runId === runId);
+        let lastAssistant = exact.findLast(item => item.type === "assistant_message");
+        let run = runs.find(item => item.runId === runId);
+        let status = run?.status ?? (runId && thread.latestRunId !== runId ? undefined : thread.status);
         const queued = current.inputs.some(input => input.delivery === "queued");
         const lastInput = current.inputs.at(-1);
         const delivery = queued ? "queued" : lastInput?.delivery;
         const supplementText = queued ? deliveryText.queued : (lastInput ? inputProgressText(lastInput) : "");
         const supplement = supplementText ? `${supplementText}\n` : "";
-        const waitingWithoutRequest = (thread.pendingRequestCount ?? 0) === 0 && thread.status === "waiting";
-        const delegatedWaiting = settlement.delegatedActive || waitingWithoutRequest;
-        const settled = !activeRunId && !queued && !delegatedWaiting;
+        let waitingWithoutRequest = (thread.pendingRequestCount ?? 0) === 0 && thread.status === "waiting";
+        let delegatedWaiting = settlement.delegatedActive || waitingWithoutRequest;
+        let settled = !activeRunId && !queued && !delegatedWaiting;
+        const threadId = current.ref!.conversationId!;
+        const terminalKeyOf = (
+          targetThread: ThreadSummary,
+          targetStatus: string | null | undefined,
+          targetAssistant: TimelineItem | undefined,
+        ) => `${runId ?? targetThread.latestRunId ?? ""}:${targetStatus ?? ""}:${targetThread.itemCount ?? ""}:${targetAssistant?.position ?? ""}`;
+        if ((thread.pendingRequestCount ?? 0) === 0 && settled && (status === "completed" || failedStatus(status))) {
+          const lastKey = lastAssistant ? timelineItemKey(lastAssistant) : undefined;
+          const needsRefresh = result.usedCache &&
+            (!lastAssistant || !lastKey || !result.freshKeys.has(lastKey) || !hasNonBlankText(lastAssistant.text));
+          const terminalKey = terminalKeyOf(thread, status, lastAssistant);
+          if (needsRefresh && this.terminalRefreshed.get(threadId) !== terminalKey) {
+            result = lastAssistant?.position != null
+              ? await this.read(current, { rewindTo: Math.max(-1, lastAssistant.position - 1) })
+              : await this.read(current, { fresh: true });
+            if (result.thread?.link && current.ref) current.ref.url = result.thread.link;
+            thread = result.thread ?? {};
+            messages = result.messages;
+            runs = result.recentRuns ?? [];
+            activeRunId = thread.activeRunId && owned.has(thread.activeRunId) ? thread.activeRunId : undefined;
+            exact = messages.filter(item => !runId || item.runId === runId);
+            lastAssistant = exact.findLast(item => item.type === "assistant_message");
+            run = runs.find(item => item.runId === runId);
+            status = run?.status ?? (runId && thread.latestRunId !== runId ? undefined : thread.status);
+            waitingWithoutRequest = (thread.pendingRequestCount ?? 0) === 0 && thread.status === "waiting";
+            delegatedWaiting = settlement.delegatedActive || waitingWithoutRequest;
+            settled = !activeRunId && !queued && !delegatedWaiting;
+            const refreshedWriting = Boolean(lastAssistant?.status && lastAssistant.status !== "completed");
+            if (settled && !refreshedWriting && (hasNonBlankText(lastAssistant?.text) || failedStatus(status))) {
+              this.terminalRefreshed.set(threadId, terminalKeyOf(thread, status, lastAssistant));
+            }
+          } else if (!needsRefresh && !(lastAssistant?.status && lastAssistant.status !== "completed") && (hasNonBlankText(lastAssistant?.text) || failedStatus(status))) {
+            this.terminalRefreshed.set(threadId, terminalKey);
+          }
+        }
+        const lastAssistantWriting = Boolean(lastAssistant?.status && lastAssistant.status !== "completed");
+        let last = exact.findLast(item => item.type === "assistant_message" && hasNonBlankText(item.text));
+        if ((thread.pendingRequestCount ?? 0) === 0 && settled && !lastAssistantWriting && (status === "completed" || failedStatus(status)) && last?.textTruncated) {
+          last = await this.hydrateItemText(threadId, last);
+        }
+        const lastText = hasNonBlankText(last?.text) ? last.text : undefined;
         const externalUrl = current.ref?.url;
         if ((thread.pendingRequestCount ?? 0) === 0) {
-          if (settled && status === "completed" && last?.text) {
-            const text = delivery === "unconfirmed" ? supplement + last.text : last.text;
+          if (settled && !lastAssistantWriting && status === "completed" && lastText) {
+            const text = delivery === "unconfirmed" ? supplement + lastText : lastText;
             await this.records.report(current, { kind: "ready", text, evidence: [{ ...(externalUrl ? { url: externalUrl } : {}), text: `T3 Code 运行 ${runId ?? thread.latestRunId} 的完成汇报；尚需 Bot 验收` }], ...(externalUrl ? { externalUrl } : {}) }, `ready:${runId ?? thread.latestRunId}:${fingerprint(text, 24)}`);
           } else if (settled && failedStatus(status)) {
-            await this.records.report(current, { kind: "failed", text: `${supplement}T3 Code 执行结束：${status}${last?.text ? `\n${last.text}` : ""}`, ...(externalUrl ? { externalUrl } : {}) }, `ended:${runId}:${status}`);
+            await this.records.report(current, { kind: "failed", text: `${supplement}T3 Code 执行结束：${status}${lastText ? `\n${lastText}` : ""}`, ...(externalUrl ? { externalUrl } : {}) }, `ended:${runId}:${status}`);
           } else {
-            const progress = last?.text
-              ? last.text.slice(-1000)
+            const progress = lastText
+              ? lastText.slice(-1000)
               : activeRunId
                 ? `T3 Code：${status ?? thread.status ?? "执行中"}`
                 : delegatedWaiting
@@ -1126,39 +1205,99 @@ export class T3CodeConnector implements Connector, DispatchPort {
     if (!record?.ref || record.ref.conversationId !== session.conversationId) throw new Error("T3 Code 派工记录不存在");
     return record;
   }
-  private async read(record: T3Record): Promise<{
+  private async hydrateItemText(threadId: string, item: TimelineItem): Promise<TimelineItem> {
+    if (!item.textTruncated || !item.itemId || typeof item.nextTextOffset !== "number") return item;
+    let text = item.text ?? "";
+    let offset = item.nextTextOffset;
+    let truncated = Boolean(item.textTruncated);
+    // Bound continuation reads so a misbehaving server cannot loop indefinitely.
+    for (let chunk = 0; chunk < 50 && truncated; chunk++) {
+      const page = requireShape(
+        await this.callJson("t3_thread_read", {
+          threadId,
+          itemId: item.itemId,
+          textOffset: offset,
+          maxCharsPerItem: 20_000,
+        }),
+        threadPage,
+        "T3 Code 返回的消息页无效",
+      );
+      const next = (page.items ?? []).find(candidate => candidate.itemId === item.itemId) ?? page.items?.[0];
+      if (!next?.text) break;
+      text += next.text;
+      truncated = Boolean(next.textTruncated);
+      if (!truncated) break;
+      if (typeof next.nextTextOffset !== "number" || next.nextTextOffset <= offset) break;
+      offset = next.nextTextOffset;
+    }
+    const hydrated: TimelineItem = {
+      ...item,
+      text,
+      textTruncated: truncated,
+      nextTextOffset: truncated ? offset : null,
+    };
+    const cached = this.readCache.get(threadId);
+    const key = timelineItemKey(hydrated);
+    if (cached && key) {
+      const idx = cached.messages.findIndex(candidate => timelineItemKey(candidate) === key);
+      if (idx >= 0) cached.messages[idx] = hydrated;
+    }
+    return hydrated;
+  }
+  private async read(record: T3Record, options?: { fresh?: boolean; rewindTo?: number }): Promise<{
     thread?: ThreadSummary | null;
     items?: TimelineItem[];
     recentRuns?: { runId: string; status: string; startedAt?: string | null }[];
     hasMore?: boolean;
     nextPosition?: number | null;
     messages: TimelineItem[];
+    usedCache: boolean;
+    freshKeys: Set<string>;
   }> {
     const threadId = record.ref!.conversationId!;
     const args = { threadId, view: "messages", limit: 100, maxCharsPerItem: 20_000, runLimit: 50 };
-    const cached = this.readCache.get(threadId);
-    let afterPosition = cached ? cached.afterPosition : -1;
-    let messages: TimelineItem[] = cached ? [...cached.messages] : [];
-    const seenIndex = new Map<string, number>();
-    if (cached) {
-      for (let i = 0; i < messages.length; i++) {
-        const key = messages[i]!.itemId ?? messages[i]!.messageId;
-        if (key) seenIndex.set(key, i);
+    if (options?.fresh) this.readCache.delete(threadId);
+    const stored = options?.fresh ? undefined : this.readCache.get(threadId);
+    let baseCached: { afterPosition: number; itemCount: number; messages: TimelineItem[] } | undefined;
+    if (stored && options?.rewindTo !== undefined) {
+      if (options.rewindTo >= 0) {
+        const startAfter = Math.min(stored.afterPosition, options.rewindTo);
+        baseCached = {
+          afterPosition: startAfter,
+          itemCount: stored.itemCount,
+          messages: stored.messages.filter(item => item.position != null && item.position <= startAfter),
+        };
       }
+    } else {
+      baseCached = stored;
     }
-    // Page incrementally when the server provides a monotonic cursor; fall back to full read on rollback.
+    const usedCache = Boolean(baseCached);
+    let afterPosition = baseCached ? baseCached.afterPosition : -1;
+    const baseMessages: TimelineItem[] = baseCached ? [...baseCached.messages] : [];
+    const messages: TimelineItem[] = [...baseMessages];
+    const seenIndex = new Map<string, number>();
+    for (let i = 0; i < messages.length; i++) {
+      const key = timelineItemKey(messages[i]!);
+      if (key) seenIndex.set(key, i);
+    }
+    const fetchedMessages: TimelineItem[] = [];
+    const freshKeys = new Set<string>();
+    // Advance cache watermark only across contiguous finalized items so streaming replies are always re-read in-place.
     for (;;) {
       const page = requireShape(await this.callJson("t3_thread_read", { ...args, afterPosition }), threadPage, "T3 Code 返回的消息页无效");
       const rolledBack = page.thread?.status === "rolled_back" ||
-        (cached && page.thread?.itemCount !== undefined && page.thread.itemCount < cached.itemCount) ||
-        (cached && page.nextPosition != null && page.nextPosition < cached.afterPosition);
-      if (cached && rolledBack) {
+        (baseCached && page.thread?.itemCount !== undefined && page.thread.itemCount < baseCached.itemCount) ||
+        (baseCached && page.nextPosition != null && page.nextPosition < baseCached.afterPosition);
+      if (baseCached && rolledBack) {
         this.readCache.delete(threadId);
-        return this.read(record);
+        this.terminalRefreshed.delete(threadId);
+        return this.read(record, { fresh: true });
       }
       for (const item of page.items ?? []) {
         if (item.type !== "user_message" && item.type !== "assistant_message") continue;
-        const key = item.itemId ?? item.messageId;
+        fetchedMessages.push(item);
+        const key = timelineItemKey(item);
+        if (key) freshKeys.add(key);
         if (key && seenIndex.has(key)) {
           messages[seenIndex.get(key)!] = item;
         } else {
@@ -1168,14 +1307,39 @@ export class T3CodeConnector implements Connector, DispatchPort {
       }
       if (messages.length > 10_000) throw new Error("T3 Code 消息数量超过同步上限");
       if (!page.hasMore) {
-        if (page.nextPosition != null && page.nextPosition > -1 && page.thread?.status !== "rolled_back") {
-          this.readCache.set(threadId, {
-            afterPosition: page.nextPosition,
-            itemCount: page.thread?.itemCount ?? messages.length,
-            messages,
-          });
+        if (page.thread?.status === "rolled_back") {
+          this.readCache.delete(threadId);
+        } else {
+          let safeAfter = baseCached ? baseCached.afterPosition : -1;
+          const committed: TimelineItem[] = [...baseMessages];
+          const committedIndex = new Map<string, number>();
+          for (let i = 0; i < committed.length; i++) {
+            const key = timelineItemKey(committed[i]!);
+            if (key) committedIndex.set(key, i);
+          }
+          const activeRun = page.thread?.activeRunId;
+          for (const item of fetchedMessages) {
+            if (!isCacheableTimelineItem(item, activeRun)) break;
+            const key = timelineItemKey(item);
+            if (key && committedIndex.has(key)) {
+              committed[committedIndex.get(key)!] = item;
+            } else {
+              if (key) committedIndex.set(key, committed.length);
+              committed.push(item);
+            }
+            safeAfter = Math.max(safeAfter, item.position!);
+          }
+          if (safeAfter >= 0) {
+            this.readCache.set(threadId, {
+              afterPosition: safeAfter,
+              itemCount: page.thread?.itemCount ?? committed.length,
+              messages: committed,
+            });
+          } else {
+            this.readCache.delete(threadId);
+          }
         }
-        return { ...page, messages };
+        return { ...page, messages, usedCache, freshKeys };
       }
       if (page.nextPosition == null || page.nextPosition <= afterPosition) throw new Error("T3 Code 返回的消息分页游标无效");
       afterPosition = page.nextPosition;

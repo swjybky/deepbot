@@ -1257,10 +1257,16 @@ export async function syncWorkerProgress(app: DeepBotApp, assignmentId: string, 
   });
 }
 
+function hasReadyReportText(text: string | undefined): boolean {
+  return Boolean(text?.trim());
+}
+
 export async function acceptReport(app: DeepBotApp, incoming: Report, feed?: ReportFeed): Promise<string | undefined> {
   if (typeof incoming?.id !== "string" || !incoming.id || typeof incoming.assignmentId !== "string" || !incoming.assignmentId || typeof incoming.text !== "string" ||
       !Number.isFinite(incoming.createdAt) || !["progress", "ready", "failed", "permission", "question", "artifact", "blocked"].includes(incoming.kind))
     throw new Error("汇报字段无效");
+  if (incoming.kind === "ready" && !hasReadyReportText(incoming.text))
+    throw new Error("派活对象没有提交结果");
   const sourceKey = feed && app.dispatchers.get(feed.ref.assignee) instanceof T3CodeConnector ? createHash("sha256").update(incoming.id).digest("hex") : undefined;
   const progressOnly = incoming.kind === "progress" && !incoming.remoteRequest && !incoming.botApproved &&
     !incoming.evidence?.length && !incoming.invalidatedPermissionIds?.length && !incoming.resolvedRequests?.length;
@@ -1635,7 +1641,7 @@ export async function reviewWork(
     }, ctx) : l.reports
       .filter((r) => r.assignmentId === w.assignmentId && r.kind === "ready")
       .at(-1);
-    if (!ready?.text.trim()) throw new Error("派活对象没有提交结果");
+    if (!hasReadyReportText(ready?.text)) throw new Error("派活对象没有提交结果");
     for (const artifact of new Map(
       l.data.artifacts
         .filter((a) => a.workId === w.id && a.path)
