@@ -1,5 +1,10 @@
 import type {
   DesktopVoiceModule as NativeDesktopVoiceModule,
+  LocalVoiceModelCandidate as NativeLocalVoiceModelCandidate,
+  LocalVoiceModelInfo as NativeLocalVoiceModelInfo,
+  LocalVoiceScanResult as NativeLocalVoiceScanResult,
+  LocalVoiceTestResult as NativeLocalVoiceTestResult,
+  LocalVoiceTranscribeResult as NativeLocalVoiceTranscribeResult,
   RecordedWav as NativeRecordedWav,
   VoiceCapability as NativeVoiceCapability,
   VoiceNativeEvent as NativeVoiceEvent,
@@ -17,6 +22,50 @@ export interface RecordedWav {
   durationMs: number;
 }
 
+export interface LocalVoiceModelCandidate {
+  path: string;
+  fileName: string;
+  displayName: string;
+  architecture: string;
+  sizeBytes: number;
+  source: string;
+}
+
+export interface LocalVoiceScanResult {
+  models: LocalVoiceModelCandidate[];
+  runtimeAvailable: boolean;
+  runtimePath?: string;
+  runtimeDetail?: string;
+  searchedDirs: string[];
+}
+
+export interface LocalVoiceModelInfo {
+  valid: boolean;
+  resolvedPath?: string;
+  fileName?: string;
+  displayName?: string;
+  architecture?: string;
+  sizeBytes?: number;
+  runtimeAvailable: boolean;
+  runtimePath?: string;
+  errorCode?: string;
+  message: string;
+}
+
+export interface LocalVoiceTestResult {
+  ok: boolean;
+  resolvedPath?: string;
+  displayName?: string;
+  architecture?: string;
+  message: string;
+}
+
+export interface LocalVoiceTranscribeResult {
+  ok: boolean;
+  text?: string;
+  message?: string;
+}
+
 export type DesktopVoiceNativeEvent =
   | { type: "level"; level: number }
   | { type: "limit_reached" }
@@ -28,6 +77,10 @@ export interface DesktopVoiceTransport {
   stop(): Promise<RecordedWav>;
   cancel(): Promise<void>;
   nextEvent?: () => Promise<DesktopVoiceNativeEvent | null>;
+  scanLocalModels?: () => Promise<LocalVoiceScanResult>;
+  inspectLocalModel?: (path: string) => Promise<LocalVoiceModelInfo>;
+  testLocalModel?: (path: string, language: string) => Promise<LocalVoiceTestResult>;
+  transcribeLocal?: (path: string, wavBase64: string, language: string) => Promise<LocalVoiceTranscribeResult>;
 }
 
 function normalizeCapability(raw: NativeVoiceCapability): VoiceCapability {
@@ -60,6 +113,60 @@ function normalizeEvent(raw: NativeVoiceEvent): DesktopVoiceNativeEvent | null {
   return null;
 }
 
+function normalizeCandidate(raw: NativeLocalVoiceModelCandidate): LocalVoiceModelCandidate {
+  return {
+    path: typeof raw.path === "string" ? raw.path : "",
+    fileName: typeof raw.fileName === "string" ? raw.fileName : "",
+    displayName: typeof raw.displayName === "string" ? raw.displayName : "",
+    architecture: typeof raw.architecture === "string" ? raw.architecture : "",
+    sizeBytes: typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) ? raw.sizeBytes : 0,
+    source: typeof raw.source === "string" ? raw.source : "voice-space",
+  };
+}
+
+function normalizeScanResult(raw: NativeLocalVoiceScanResult): LocalVoiceScanResult {
+  return {
+    models: Array.isArray(raw.models) ? raw.models.map(normalizeCandidate) : [],
+    runtimeAvailable: Boolean(raw.runtimeAvailable),
+    ...(raw.runtimePath ? { runtimePath: raw.runtimePath } : {}),
+    ...(raw.runtimeDetail ? { runtimeDetail: raw.runtimeDetail } : {}),
+    searchedDirs: Array.isArray(raw.searchedDirs) ? raw.searchedDirs.filter(s => typeof s === "string") : [],
+  };
+}
+
+function normalizeModelInfo(raw: NativeLocalVoiceModelInfo): LocalVoiceModelInfo {
+  return {
+    valid: Boolean(raw.valid),
+    ...(raw.resolvedPath ? { resolvedPath: raw.resolvedPath } : {}),
+    ...(raw.fileName ? { fileName: raw.fileName } : {}),
+    ...(raw.displayName ? { displayName: raw.displayName } : {}),
+    ...(raw.architecture ? { architecture: raw.architecture } : {}),
+    ...(typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) ? { sizeBytes: raw.sizeBytes } : {}),
+    runtimeAvailable: Boolean(raw.runtimeAvailable),
+    ...(raw.runtimePath ? { runtimePath: raw.runtimePath } : {}),
+    ...(raw.errorCode ? { errorCode: raw.errorCode } : {}),
+    message: typeof raw.message === "string" ? raw.message : "",
+  };
+}
+
+function normalizeTestResult(raw: NativeLocalVoiceTestResult): LocalVoiceTestResult {
+  return {
+    ok: Boolean(raw.ok),
+    ...(raw.resolvedPath ? { resolvedPath: raw.resolvedPath } : {}),
+    ...(raw.displayName ? { displayName: raw.displayName } : {}),
+    ...(raw.architecture ? { architecture: raw.architecture } : {}),
+    message: typeof raw.message === "string" ? raw.message : "",
+  };
+}
+
+function normalizeTranscribeResult(raw: NativeLocalVoiceTranscribeResult): LocalVoiceTranscribeResult {
+  return {
+    ok: Boolean(raw.ok),
+    ...(typeof raw.text === "string" ? { text: raw.text } : {}),
+    ...(raw.message ? { message: raw.message } : {}),
+  };
+}
+
 export function createNativeDesktopVoiceTransport(native: NativeDesktopVoiceModule): DesktopVoiceTransport {
   return {
     probe: async () => normalizeCapability(await native.probe()),
@@ -78,6 +185,11 @@ export function createNativeDesktopVoiceTransport(native: NativeDesktopVoiceModu
         if (normalized) return normalized;
       }
     },
+    scanLocalModels: async () => normalizeScanResult(await native.scanLocalModels()),
+    inspectLocalModel: async (path) => normalizeModelInfo(await native.inspectLocalModel(path)),
+    testLocalModel: async (path, language) => normalizeTestResult(await native.testLocalModel(path, language)),
+    transcribeLocal: async (path, wavBase64, language) =>
+      normalizeTranscribeResult(await native.transcribeLocal(path, wavBase64, language)),
   };
 }
 
@@ -93,6 +205,26 @@ export const noopDesktopVoiceTransport: DesktopVoiceTransport = {
   },
   stop: async () => ({ wavBase64: "", durationMs: 0 }),
   cancel: async () => {},
+  scanLocalModels: async () => ({
+    models: [],
+    runtimeAvailable: false,
+    runtimeDetail: "当前环境不支持本地语音识别引擎",
+    searchedDirs: [],
+  }),
+  inspectLocalModel: async () => ({
+    valid: false,
+    runtimeAvailable: false,
+    errorCode: "unsupported_env",
+    message: "当前环境不支持本地语音识别引擎",
+  }),
+  testLocalModel: async () => ({
+    ok: false,
+    message: "当前环境不支持本地语音识别引擎",
+  }),
+  transcribeLocal: async () => ({
+    ok: false,
+    message: "当前环境不支持本地语音识别引擎",
+  }),
 };
 
 let transport: DesktopVoiceTransport = noopDesktopVoiceTransport;
@@ -138,6 +270,74 @@ export async function cancelDesktopVoice(): Promise<void> {
   } catch {}
 }
 
+export async function scanLocalVoiceModels(): Promise<LocalVoiceScanResult> {
+  if (!transport.scanLocalModels) {
+    return {
+      models: [],
+      runtimeAvailable: false,
+      runtimeDetail: "当前环境不支持本地语音识别引擎",
+      searchedDirs: [],
+    };
+  }
+  try {
+    return await transport.scanLocalModels();
+  } catch (error) {
+    return {
+      models: [],
+      runtimeAvailable: false,
+      runtimeDetail: error instanceof Error ? error.message : String(error),
+      searchedDirs: [],
+    };
+  }
+}
+
+export async function inspectLocalVoiceModel(path: string): Promise<LocalVoiceModelInfo> {
+  if (!transport.inspectLocalModel) {
+    return {
+      valid: false,
+      runtimeAvailable: false,
+      errorCode: "unsupported_env",
+      message: "当前环境不支持本地语音识别引擎",
+    };
+  }
+  try {
+    return await transport.inspectLocalModel(path);
+  } catch (error) {
+    return {
+      valid: false,
+      runtimeAvailable: false,
+      errorCode: "inspect_failed",
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+export async function testLocalVoiceModel(path: string, language: string): Promise<LocalVoiceTestResult> {
+  if (!transport.testLocalModel) {
+    return { ok: false, message: "当前环境不支持本地语音识别引擎" };
+  }
+  try {
+    return await transport.testLocalModel(path, language);
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export async function transcribeLocalVoice(
+  path: string,
+  wavBase64: string,
+  language: string,
+): Promise<LocalVoiceTranscribeResult> {
+  if (!transport.transcribeLocal) {
+    return { ok: false, message: "当前环境不支持本地语音识别引擎" };
+  }
+  try {
+    return await transport.transcribeLocal(path, wavBase64, language);
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 export function startDesktopVoiceEventLoop(
   onEvent: (event: DesktopVoiceNativeEvent) => void,
 ): () => void {
@@ -170,6 +370,14 @@ export interface DesktopVoiceStubOptions {
   stopError?: string | null;
   recording?: RecordedWav;
   startDelayMs?: number;
+  localScan?: LocalVoiceScanResult;
+  localInspect?: (path: string) => LocalVoiceModelInfo | Promise<LocalVoiceModelInfo>;
+  localTest?: (path: string, language: string) => LocalVoiceTestResult | Promise<LocalVoiceTestResult>;
+  localTranscribe?: (
+    path: string,
+    wavBase64: string,
+    language: string,
+  ) => LocalVoiceTranscribeResult | Promise<LocalVoiceTranscribeResult>;
 }
 
 export interface DesktopVoiceStubHandle {
@@ -177,13 +385,18 @@ export interface DesktopVoiceStubHandle {
   startCalls: number;
   stopCalls: number;
   cancelCalls: number;
+  localScanCalls: number;
+  localInspectCalls: string[];
+  localTestCalls: { path: string; language: string }[];
+  localTranscribeCalls: { path: string; wavBase64: string; language: string }[];
   setStartError(code: string | null): void;
   setStopError(code: string | null): void;
   setRecording(recording: RecordedWav): void;
+  setLocalScan(result: LocalVoiceScanResult): void;
   emitEvent(event: DesktopVoiceNativeEvent | null): void;
 }
 
-/** Deterministic in-memory voice recorder stub for unit tests (fake audio source). */
+/** Deterministic in-memory voice recorder & local ASR stub for unit tests. */
 export function createDesktopVoiceStubTransport(
   options: DesktopVoiceStubOptions = {},
 ): DesktopVoiceStubHandle {
@@ -191,6 +404,12 @@ export function createDesktopVoiceStubTransport(
   let startError: string | null = options.startError ?? null;
   let stopError: string | null = options.stopError ?? null;
   let recording: RecordedWav = options.recording ?? { wavBase64: "", durationMs: 1200 };
+  let localScan: LocalVoiceScanResult = options.localScan ?? {
+    models: [],
+    runtimeAvailable: true,
+    runtimePath: "/usr/lib/voice-space/local-asr",
+    searchedDirs: ["/home/user/.local/share/com.voicespace.desktop/models"],
+  };
   const startDelayMs = options.startDelayMs ?? 0;
   const queue: (DesktopVoiceNativeEvent | null)[] = [];
   let wake: ((event: DesktopVoiceNativeEvent | null) => void) | null = null;
@@ -200,6 +419,10 @@ export function createDesktopVoiceStubTransport(
     startCalls: 0,
     stopCalls: 0,
     cancelCalls: 0,
+    localScanCalls: 0,
+    localInspectCalls: [],
+    localTestCalls: [],
+    localTranscribeCalls: [],
     setStartError(code) {
       startError = code;
     },
@@ -208,6 +431,9 @@ export function createDesktopVoiceStubTransport(
     },
     setRecording(next) {
       recording = next;
+    },
+    setLocalScan(next) {
+      localScan = next;
     },
     emitEvent(event) {
       if (wake) {
@@ -242,6 +468,50 @@ export function createDesktopVoiceStubTransport(
       return new Promise(resolve => {
         wake = resolve;
       });
+    },
+    scanLocalModels: async () => {
+      handle.localScanCalls += 1;
+      return localScan;
+    },
+    inspectLocalModel: async (path) => {
+      handle.localInspectCalls.push(path);
+      if (options.localInspect) return await options.localInspect(path);
+      const trimmed = path.trim();
+      if (!trimmed) {
+        return {
+          valid: false,
+          runtimeAvailable: localScan.runtimeAvailable,
+          errorCode: "empty_path",
+          message: "请先选择或填写本地语音模型路径",
+        };
+      }
+      return {
+        valid: true,
+        resolvedPath: trimmed,
+        fileName: trimmed.split(/[\\/]/).pop() ?? trimmed,
+        displayName: "SenseVoice Small",
+        architecture: "sensevoice",
+        sizeBytes: 252_684_608,
+        runtimeAvailable: true,
+        runtimePath: "/usr/lib/voice-space/local-asr",
+        message: "已就绪：SenseVoice Small（sensevoice）",
+      };
+    },
+    testLocalModel: async (path, language) => {
+      handle.localTestCalls.push({ path, language });
+      if (options.localTest) return await options.localTest(path, language);
+      return {
+        ok: true,
+        resolvedPath: path.trim(),
+        displayName: "SenseVoice Small",
+        architecture: "sensevoice",
+        message: "本地模型就绪（SenseVoice Small），离线识别测试通过",
+      };
+    },
+    transcribeLocal: async (path, wavBase64, language) => {
+      handle.localTranscribeCalls.push({ path, wavBase64, language });
+      if (options.localTranscribe) return await options.localTranscribe(path, wavBase64, language);
+      return { ok: true, text: "本地模型识别结果" };
     },
   };
 

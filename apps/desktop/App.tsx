@@ -29,6 +29,7 @@ setDesktopVoiceTransport(createNativeDesktopVoiceTransport(DesktopVoice));
 setChatFileSource(ChatFiles);
 setFolderPickerSource({
   pick: (title) => FolderPicker.pick(title ?? null),
+  pickFile: (title, extensions) => FolderPicker.pickFile(title ?? null, extensions ?? null),
   saveFile: (title, defaultName) => FolderPicker.saveFile(title ?? null, defaultName ?? null),
 });
 setT3DesktopOpener(platform.os === "linux" ? DesktopLinks.openT3Thread : async url => (await openUrl(url)).opened);

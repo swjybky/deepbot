@@ -8,16 +8,17 @@ import {
   VOICE_TIMEOUT_MS,
   asrErrorMessage,
   buildAsrRequest,
-  defaultVoiceConfig,
+  defaultDesktopVoiceConfig,
+  desktopVoiceReady,
   isValidWavBytes,
-  normalizeVoiceConfig,
+  normalizeDesktopVoiceConfig,
   parseAsrResponse,
   providerInfo,
   silentWav,
   summarizeVoiceConfig,
   validateEndpoint,
-  voiceReady,
   wavDurationMs,
+  type DesktopVoiceConfig,
   type VoiceConfig,
   type VoiceConfigDraft,
   type VoiceConfigSummary,
@@ -84,9 +85,9 @@ async function runCloudAsr(config: VoiceConfig, wavBase64: string, signal?: Abor
  */
 export class VoiceSettings {
   readonly path: string;
-  private config: VoiceConfig;
+  private config: DesktopVoiceConfig;
 
-  private constructor(path: string, config: VoiceConfig) {
+  private constructor(path: string, config: DesktopVoiceConfig) {
     this.path = path;
     this.config = config;
   }
@@ -94,7 +95,7 @@ export class VoiceSettings {
   static open(dataDir: string): VoiceSettings {
     const path = join(dataDir, "voice.json");
     if (!existsSync(path)) {
-      return new VoiceSettings(path, defaultVoiceConfig());
+      return new VoiceSettings(path, defaultDesktopVoiceConfig());
     }
     try {
       chmodSync(path, 0o600);
@@ -103,10 +104,10 @@ export class VoiceSettings {
     }
     try {
       const raw = readJson(path);
-      return new VoiceSettings(path, normalizeVoiceConfig(raw));
+      return new VoiceSettings(path, normalizeDesktopVoiceConfig(raw));
     } catch {
       process.stderr.write("[voice] voice.json invalid or unreadable, falling back to default voice config\n");
-      return new VoiceSettings(path, defaultVoiceConfig());
+      return new VoiceSettings(path, defaultDesktopVoiceConfig());
     }
   }
 
@@ -114,8 +115,8 @@ export class VoiceSettings {
     return summarizeVoiceConfig(this.config);
   }
 
-  mergeDraft(draft: VoiceConfigDraft): VoiceConfig {
-    const base = normalizeVoiceConfig(this.config);
+  mergeDraft(draft: VoiceConfigDraft): DesktopVoiceConfig {
+    const base = normalizeDesktopVoiceConfig(this.config);
     const providers = { ...base.providers };
     for (const id of VOICE_PROVIDERS) {
       const patch = draft.providers?.[id];
@@ -128,15 +129,18 @@ export class VoiceSettings {
         typeof patch.endpoint === "string" && patch.endpoint.trim() ? patch.endpoint.trim() : prev.endpoint;
       providers[id] = { apiKey: nextKey, model: nextModel, endpoint: nextEndpoint };
     }
-    return normalizeVoiceConfig({
+    const nextLocalPath =
+      typeof draft.local?.modelPath === "string" ? draft.local.modelPath.trim() : base.local.modelPath;
+    return normalizeDesktopVoiceConfig({
       version: 1,
       provider: draft.provider,
       language: draft.language ?? base.language,
       providers,
+      local: { modelPath: nextLocalPath },
     });
   }
 
-  private validateForUse(config: VoiceConfig): void {
+  private validateForUse(config: DesktopVoiceConfig): void {
     for (const id of VOICE_PROVIDERS) {
       const p = config.providers[id];
       if (p.endpoint.trim()) {
@@ -144,6 +148,17 @@ export class VoiceSettings {
       }
     }
     if (!config.provider) return;
+    if (config.provider === "local") {
+      const modelPath = config.local.modelPath.trim();
+      if (!modelPath) {
+        throw new Error("请先选择本地语音模型路径");
+      }
+      if (modelPath.includes("\0")) {
+        throw new Error("本地语音模型路径包含无效字符");
+      }
+      config.local.modelPath = modelPath;
+      return;
+    }
     const active = config.providers[config.provider];
     active.endpoint = validateEndpoint(active.endpoint);
     if (!active.apiKey) {
@@ -172,7 +187,16 @@ export class VoiceSettings {
         return { ok: false, message: "请先选择语音识别服务" };
       }
       this.validateForUse(candidate);
-      await runCloudAsr(candidate, silentWav(), signal);
+      if (candidate.provider === "local") {
+        return { ok: false, message: "本地语音模型测试请在桌面端本地引擎中执行" };
+      }
+      const cloudConfig: VoiceConfig = {
+        version: 1,
+        provider: candidate.provider,
+        language: candidate.language,
+        providers: candidate.providers,
+      };
+      await runCloudAsr(cloudConfig, silentWav(), signal);
       return { ok: true, message: `${providerInfo(candidate.provider).label} 连接成功` };
     } catch (error) {
       return { ok: false, message: errorMessage(error, "语音识别连接测试失败") };
@@ -180,8 +204,11 @@ export class VoiceSettings {
   }
 
   async transcribe(wavBase64: string, durationMs: number, signal?: AbortSignal): Promise<VoiceTranscribePayload> {
-    if (!voiceReady(this.config)) {
+    if (!desktopVoiceReady(this.config)) {
       return { ok: false, message: "请先在「我的设置」配置语音识别" };
+    }
+    if (this.config.provider === "local") {
+      return { ok: false, message: "当前已配置为本地语音模型，请通过桌面端本地引擎识别" };
     }
     let bytes: Uint8Array;
     try {
@@ -198,7 +225,13 @@ export class VoiceSettings {
       return { ok: false, message: "录音过长，请缩短后重试" };
     }
     try {
-      const text = await runCloudAsr(this.config, wavBase64.trim(), signal);
+      const cloudConfig: VoiceConfig = {
+        version: 1,
+        provider: this.config.provider,
+        language: this.config.language,
+        providers: this.config.providers,
+      };
+      const text = await runCloudAsr(cloudConfig, wavBase64.trim(), signal);
       return { ok: true, text };
     } catch (error) {
       return { ok: false, message: errorMessage(error, "语音识别失败，请重试") };

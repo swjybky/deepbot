@@ -1548,6 +1548,7 @@ dependencies = [
  "block2",
  "cpal",
  "gtk4",
+ "libloading",
  "nsh-base",
  "nsh-core",
  "objc2",

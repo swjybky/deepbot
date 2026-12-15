@@ -250,4 +250,74 @@ test("wire guards accept valid voice commands/events and reject malformed payloa
   assert.equal(isAgentMessage({ type: "voice.result", requestId: "r1", ok: true, message: "ok", seq: 1 }), true);
   assert.equal(isAgentMessage({ type: "voice.transcribed", requestId: "r2", ok: true, text: "你好", seq: 2 }), true);
   assert.equal(isAgentMessage({ type: "voice.transcribed", requestId: "r3", ok: false, message: "失败", seq: 3 }), true);
+
+  const localSaveCmd = decodeHostMessage({
+    type: "voice.config.save",
+    requestId: "r-local-save",
+    config: {
+      provider: "local",
+      language: "auto",
+      local: { modelPath: "/home/user/.local/share/com.voicespace.desktop/models/SenseVoiceSmall-Q8_0.gguf" },
+    },
+  });
+  assert.equal(localSaveCmd.type, "voice.config.save");
+});
+
+test("VoiceSettings persists local offline model path, preserves cloud keys on switch, and rejects invalid local paths", async () => {
+  const dir = makeTempDir();
+  try {
+    const store = VoiceSettings.open(dir);
+    // First configure a cloud provider key.
+    store.save({
+      provider: "xiaomi",
+      language: "zh",
+      providers: { xiaomi: { apiKey: "sk-keep-cloud-key" } },
+    });
+
+    // Empty local model path is rejected.
+    assert.throws(
+      () => store.save({ provider: "local", language: "auto", local: { modelPath: "   " } }),
+      /选择本地语音模型路径/,
+    );
+    // NUL byte in path is rejected.
+    assert.throws(
+      () => store.save({ provider: "local", local: { modelPath: "/tmp/a\0b.gguf" } }),
+      /无效字符/,
+    );
+
+    // Save valid local model path.
+    const modelPath = "/home/user/.local/share/com.voicespace.desktop/models/SenseVoiceSmall-Q8_0.gguf";
+    const summary = store.save({
+      provider: "local",
+      language: "zh",
+      local: { modelPath: `  ${modelPath}  ` },
+    });
+    assert.equal(summary.provider, "local");
+    assert.equal(summary.language, "zh");
+    assert.equal(summary.local?.modelPath, modelPath);
+    assert.equal(summary.providers.xiaomi.hasApiKey, true);
+    assert.equal(JSON.stringify(summary).includes("sk-keep-cloud-key"), false);
+
+    // Reopen from disk -> local path and cloud key both preserved.
+    const reopened = VoiceSettings.open(dir);
+    assert.equal(reopened.summary().provider, "local");
+    assert.equal(reopened.summary().local?.modelPath, modelPath);
+    assert.equal(reopened.summary().providers.xiaomi.hasApiKey, true);
+
+    // Sidecar cloud transcribe/test guards reject local provider instead of making any network request.
+    const testRes = await reopened.test({ provider: "local", local: { modelPath } });
+    assert.equal(testRes.ok, false);
+    assert.match(testRes.message, /桌面端本地引擎/);
+    const txRes = await reopened.transcribe(silentWav(1000), 1000);
+    assert.equal(txRes.ok, false);
+    assert.match(txRes.message ?? "", /桌面端本地引擎/);
+
+    // Switching back to cloud preserves saved local path and cloud key.
+    const backCloud = reopened.save({ provider: "xiaomi", language: "auto" });
+    assert.equal(backCloud.provider, "xiaomi");
+    assert.equal(backCloud.providers.xiaomi.hasApiKey, true);
+    assert.equal(backCloud.local?.modelPath, modelPath);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

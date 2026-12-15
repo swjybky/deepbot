@@ -28,7 +28,9 @@ import {
   connectDesktopVoiceEvents,
   petVoiceRenderState,
   resetDesktopVoiceStateForTests,
+  resetLocalVoiceTranscriber,
   resetVoiceTranscriber,
+  setLocalVoiceTranscriber,
   setVoiceTranscriber,
   voicePhase,
 } from "../ui/state/desktop-voice";
@@ -184,6 +186,42 @@ test("native DesktopVoice adapter normalizes capability, recorded WAV, level cla
     stop: async () => ({ wavBase64: silentWav(1000), durationMs: 1000.4 }),
     cancel: async () => {},
     nextEvent: async () => nativeEvents[idx++] ?? null,
+    scanLocalModels: async () => ({
+      models: [
+        {
+          path: "/models/SenseVoiceSmall-Q8_0.gguf",
+          fileName: "SenseVoiceSmall-Q8_0.gguf",
+          displayName: "SenseVoice Small",
+          architecture: "sensevoice",
+          sizeBytes: 252684608,
+          source: "voice-space",
+        },
+      ],
+      runtimeAvailable: true,
+      runtimePath: "/usr/lib/voice-space/local-asr",
+      runtimeDetail: null,
+      searchedDirs: ["/models"],
+    }),
+    inspectLocalModel: async (path) => ({
+      valid: true,
+      resolvedPath: path,
+      fileName: "SenseVoiceSmall-Q8_0.gguf",
+      displayName: "SenseVoice Small",
+      architecture: "sensevoice",
+      sizeBytes: 252684608,
+      runtimeAvailable: true,
+      runtimePath: "/usr/lib/voice-space/local-asr",
+      errorCode: null,
+      message: "已就绪",
+    }),
+    testLocalModel: async (path) => ({
+      ok: true,
+      resolvedPath: path,
+      displayName: "SenseVoice Small",
+      architecture: "sensevoice",
+      message: "本地模型就绪",
+    }),
+    transcribeLocal: async () => ({ ok: true, text: "离线识别成功", message: null }),
   };
 
   const adapted = createNativeDesktopVoiceTransport(fakeNative);
@@ -194,6 +232,13 @@ test("native DesktopVoice adapter normalizes capability, recorded WAV, level cla
   expect(await adapted.nextEvent!()).toEqual({ type: "limit_reached" });
   expect(await adapted.nextEvent!()).toEqual({ type: "interrupted", reason: "audio-capture" });
   expect(await adapted.nextEvent!()).toBeNull();
+  expect((await adapted.scanLocalModels!()).models[0]?.displayName).toBe("SenseVoice Small");
+  expect((await adapted.inspectLocalModel!("/models/SenseVoiceSmall-Q8_0.gguf")).valid).toBe(true);
+  expect((await adapted.testLocalModel!("/models/SenseVoiceSmall-Q8_0.gguf", "auto")).ok).toBe(true);
+  expect(await adapted.transcribeLocal!("/models/SenseVoiceSmall-Q8_0.gguf", silentWav(1000), "zh")).toEqual({
+    ok: true,
+    text: "离线识别成功",
+  });
 });
 
 test("hold-to-talk shows actionable hint when ASR is unconfigured and opens General Settings on click", async () => {
@@ -470,6 +515,91 @@ test("hold-to-talk handles ASR failure, 60s limit auto-transcribe, and sidecar d
   } finally {
     resetDesktopVoiceStateForTests();
     resetVoiceTranscriber();
+    resetDesktopVoiceTransport();
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetAllPrefs();
+  }
+});
+
+test("hold-to-talk with local offline model transcribes locally without calling cloud ASR and handles local failures", async () => {
+  const agent = ensureSharedAgent();
+  const petStub = createDesktopPetStubTransport();
+  const wav = silentWav(1400);
+  const voiceStub = createDesktopVoiceStubTransport({
+    recording: { wavBase64: wav, durationMs: 1400 },
+  });
+  setDesktopPetTransport(petStub.transport);
+  setDesktopVoiceTransport(voiceStub.transport);
+  connectDesktopPet();
+  connectDesktopVoiceEvents();
+
+  let cloudCalls = 0;
+  const localCalls: { modelPath: string; wavBase64: string; language: string }[] = [];
+
+  try {
+    resetAllPrefs();
+    const modelPath = "/home/user/.local/share/com.voicespace.desktop/models/SenseVoiceSmall-Q8_0.gguf";
+    agent.emitSnapshot({
+      provider: "local",
+      language: "zh",
+      providers: {
+        xiaomi: { model: "mimo-v2.5-asr", endpoint: "https://api.xiaomimimo.com/v1", hasApiKey: false },
+        aliyun: { model: "qwen3-asr-flash", endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1", hasApiKey: false },
+        deepseek: { model: "", endpoint: "https://api.deepseek.com/v1", hasApiKey: false },
+      },
+      local: { modelPath },
+    });
+    setPreference("desktopPetEnabled", true);
+    await refreshDesktopPetCapability();
+    await flush();
+
+    setVoiceTranscriber(async () => {
+      cloudCalls += 1;
+      return { ok: true, text: "不应调用云端" };
+    });
+    setLocalVoiceTranscriber(async (path, wavBase64, language) => {
+      localCalls.push({ modelPath: path, wavBase64, language });
+      return { ok: true, text: "离线本地语音识别完成" };
+    });
+
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    expect(voicePhase()).toBe("recording");
+
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush();
+
+    expect(voicePhase()).toBe("idle");
+    expect(cloudCalls).toBe(0);
+    expect(localCalls.length).toBe(1);
+    expect(localCalls[0]).toEqual({ modelPath, wavBase64: wav, language: "zh" });
+
+    const sentMsgs = agent.sent.filter((c) => c.type === "message.send");
+    expect(sentMsgs.length).toBe(1);
+    const firstSent = sentMsgs[0] as { type: string; botId?: string; threadId?: string; text?: string };
+    expect(firstSent.botId).toBe("xiaobo");
+    expect(firstSent.threadId).toBe("dm:xiaobo");
+    expect(firstSent.text).toBe("离线本地语音识别完成");
+
+    // Local model failure surfaces clear error and never sends a message.
+    setLocalVoiceTranscriber(async () => ({
+      ok: false,
+      message: "本地模型路径不存在，请检查文件或目录是否已被移动或删除",
+    }));
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush();
+
+    expect(voicePhase()).toBe("idle");
+    expect(currentPetBubble()?.body).toContain("本地模型路径不存在");
+    expect(agent.sent.filter((c) => c.type === "message.send").length).toBe(1);
+    expect(cloudCalls).toBe(0);
+  } finally {
+    resetDesktopVoiceStateForTests();
+    resetVoiceTranscriber();
+    resetLocalVoiceTranscriber();
     resetDesktopVoiceTransport();
     resetDesktopPetState();
     resetDesktopPetTransport();

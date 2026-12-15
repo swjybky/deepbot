@@ -6,10 +6,13 @@
 
 export const VOICE_PROVIDERS = ["xiaomi", "aliyun", "deepseek"] as const;
 export type VoiceProvider = (typeof VOICE_PROVIDERS)[number];
+export const DESKTOP_VOICE_PROVIDERS = ["xiaomi", "aliyun", "deepseek", "local"] as const;
+export type DesktopVoiceProvider = (typeof DESKTOP_VOICE_PROVIDERS)[number];
 export const VOICE_LANGUAGES = ["auto", "zh", "en"] as const;
 export type VoiceLanguage = (typeof VOICE_LANGUAGES)[number];
 
 export type ProviderSettings = { apiKey: string; model: string; endpoint: string };
+export type LocalVoiceSettings = { modelPath: string };
 export type VoiceConfig = {
   version: 1;
   /** The service in use; "" until the user saves one. */
@@ -18,20 +21,31 @@ export type VoiceConfig = {
   /** Each provider keeps its own key, so switching back does not ask for it again. */
   providers: Record<VoiceProvider, ProviderSettings>;
 };
+export type DesktopVoiceConfig = {
+  version: 1;
+  provider: DesktopVoiceProvider | "";
+  language: VoiceLanguage;
+  providers: Record<VoiceProvider, ProviderSettings>;
+  local: LocalVoiceSettings;
+};
 
 /** Public, secret-free voice configuration summary safe for snapshots and UI state. */
 export type VoiceProviderSummary = { model: string; endpoint: string; hasApiKey: boolean };
+export type LocalVoiceSummary = { modelPath: string };
 export type VoiceConfigSummary = {
-  provider: VoiceProvider | "";
+  provider: DesktopVoiceProvider | "";
   language: VoiceLanguage;
   providers: Record<VoiceProvider, VoiceProviderSummary>;
+  local?: LocalVoiceSummary;
 };
 
 export type VoiceProviderDraft = { apiKey?: string; model?: string; endpoint?: string };
+export type LocalVoiceDraft = { modelPath?: string };
 export type VoiceConfigDraft = {
-  provider: VoiceProvider | "";
+  provider: DesktopVoiceProvider | "";
   language?: VoiceLanguage;
   providers?: Partial<Record<VoiceProvider, VoiceProviderDraft>>;
+  local?: LocalVoiceDraft;
 };
 
 /** `upload`: the WAV goes to `<endpoint>/tools/asr` as a file, so there is no model to name and no language to pick. */
@@ -71,6 +85,15 @@ export const voiceProviders: {
 
 export const providerInfo = (id: VoiceProvider) => voiceProviders.find(p => p.id === id)!;
 export const providerLabel = (id: VoiceProvider | "") => (id ? providerInfo(id).label : "未配置");
+export const desktopVoiceProviders: { id: DesktopVoiceProvider; label: string; local?: true }[] = [
+  ...voiceProviders.map(p => ({ id: p.id as DesktopVoiceProvider, label: p.label })),
+  { id: "local", label: "本地模型", local: true },
+];
+export const isCloudVoiceProvider = (id: unknown): id is VoiceProvider => voiceProviders.some(p => p.id === id);
+export const isDesktopVoiceProvider = (id: unknown): id is DesktopVoiceProvider =>
+  id === "local" || isCloudVoiceProvider(id);
+export const desktopProviderLabel = (id: DesktopVoiceProvider | "") =>
+  id === "local" ? "本地模型" : providerLabel(id);
 export const languageLabels: { id: VoiceLanguage; label: string }[] = [
   { id: "auto", label: "自动" },
   { id: "zh", label: "中文" },
@@ -104,6 +127,11 @@ export const defaultVoiceConfig = (): VoiceConfig => ({
   providers: Object.fromEntries(voiceProviders.map(p => [p.id, defaults(p.id)])) as Record<VoiceProvider, ProviderSettings>,
 });
 
+export const defaultDesktopVoiceConfig = (): DesktopVoiceConfig => ({
+  ...defaultVoiceConfig(),
+  local: { modelPath: "" },
+});
+
 const isProvider = (v: unknown): v is VoiceProvider => voiceProviders.some(p => p.id === v);
 
 const text = (v: unknown, fallback: string) => (typeof v === "string" && v.trim() ? v.trim() : fallback);
@@ -130,11 +158,34 @@ export function normalizeVoiceConfig(raw: unknown): VoiceConfig {
   };
 }
 
-/** Whether voice input can run: a service chosen, with its key. */
+/** Reads desktop voice config including optional local offline model path. */
+export function normalizeDesktopVoiceConfig(raw: unknown): DesktopVoiceConfig {
+  const base = normalizeVoiceConfig(raw);
+  const v =
+    raw && typeof raw === "object"
+      ? (raw as Partial<DesktopVoiceConfig> & { local?: Partial<LocalVoiceSettings> })
+      : undefined;
+  const modelPath = typeof v?.local?.modelPath === "string" ? v.local.modelPath.trim() : "";
+  return {
+    ...base,
+    provider: isDesktopVoiceProvider(v?.provider) ? v.provider : "",
+    local: { modelPath },
+  };
+}
+
+/** Whether cloud voice input can run: a service chosen, with its key. */
 export const voiceReady = (c: VoiceConfig) => !!c.provider && !!c.providers[c.provider].apiKey;
 
+/** Whether desktop voice input can run: either a cloud service with key or a local model path. */
+export const desktopVoiceReady = (c: DesktopVoiceConfig) => {
+  if (!c.provider) return false;
+  if (c.provider === "local") return Boolean(c.local.modelPath.trim());
+  return Boolean(c.providers[c.provider].apiKey);
+};
+
 /** Strips all API keys to produce a snapshot-safe summary. */
-export function summarizeVoiceConfig(c: VoiceConfig): VoiceConfigSummary {
+export function summarizeVoiceConfig(c: VoiceConfig | DesktopVoiceConfig): VoiceConfigSummary {
+  const localPath = "local" in c && typeof c.local?.modelPath === "string" ? c.local.modelPath.trim() : "";
   return {
     provider: c.provider,
     language: c.language,
@@ -155,13 +206,32 @@ export function summarizeVoiceConfig(c: VoiceConfig): VoiceConfigSummary {
         hasApiKey: !!c.providers.deepseek.apiKey,
       },
     },
+    ...(localPath || c.provider === "local" ? { local: { modelPath: localPath } } : {}),
   };
 }
 
 /** Whether a snapshot's secret-free voice summary indicates voice recognition is ready. */
 export function voiceSummaryReady(s: VoiceConfigSummary | undefined): boolean {
   if (!s || !s.provider) return false;
+  if (s.provider === "local") return Boolean(s.local?.modelPath?.trim());
   return Boolean(s.providers[s.provider]?.hasApiKey);
+}
+
+/** Human-readable file size for local voice model display. */
+export function formatModelBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${Math.round(bytes / (1024 * 1024))} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
+/** Extracts the basename from a POSIX or Windows file path for concise status labels. */
+export function voiceModelBasename(modelPath: string): string {
+  const trimmed = modelPath.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return "";
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || trimmed;
 }
 
 /** The roots nsh.json lets the mobile app POST `/chat/completions` (and, under `/v1`, `/tools/asr`) under. */

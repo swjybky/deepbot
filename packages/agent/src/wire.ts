@@ -1,10 +1,10 @@
 import type {
   AccountPersonId, AccountState, Action, AgentMessage, ApprovalAuditActor, ApprovalAuditOutcome, ApprovalAuditRecord, ApprovalExecutorMeta, ApprovalRiskAssessment, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotApprovalPolicy, BotCollaborationMeta, BotPreview, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
   EventPayload, ExecutorSettings, FileInspectResult, FilePreview, HostInfo, HostMessage, HostedMessageImage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
-  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3CatalogModel, T3CatalogOption, T3CatalogProvider, T3ModelOption, T3ModelRequest, T3ModelSelection, Thread, VoiceConfigDraft, VoiceConfigSummary, VoiceProviderDraft, VoiceProviderSummary, Work,
+  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3CatalogModel, T3CatalogOption, T3CatalogProvider, T3ModelOption, T3ModelRequest, T3ModelSelection, Thread, LocalVoiceDraft, LocalVoiceSummary, VoiceConfigDraft, VoiceConfigSummary, VoiceProviderDraft, VoiceProviderSummary, Work,
 } from "./protocol.ts";
 import {
-  APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, LOCAL_AGENT_IDS, MESSAGE_WORK_ROLES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS, VOICE_LANGUAGES, VOICE_PROVIDERS,
+  APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, DESKTOP_VOICE_PROVIDERS, LOCAL_AGENT_IDS, MESSAGE_WORK_ROLES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS, VOICE_LANGUAGES, VOICE_PROVIDERS,
 } from "./protocol.ts";
 import { validFileInspectResult } from "./preview.ts";
 import { arrayOf, boolean, hasKey, isRecord, nullable, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
@@ -349,20 +349,26 @@ const connector: Guard<ConnectorStatus> = shape({
 const chatActivity = oneOf(...CHAT_ACTIVITIES);
 const chatTools = shape({ steps: arrayOf(shape({ name: string, state: oneOf(...CHAT_TOOL_STATES) })) }, { earlier: number });
 const threadHistorySummary = shape({ hasMore: boolean, archivedCount: number }, { oldestMessageId: string });
-const voiceProviderOrEmpty = oneOf(...VOICE_PROVIDERS, "");
+const voiceProviderOrEmpty = oneOf(...DESKTOP_VOICE_PROVIDERS, "");
 const voiceLanguage = oneOf(...VOICE_LANGUAGES);
 const voiceProviderSummary: Guard<VoiceProviderSummary> = shape({ model: string, endpoint: string, hasApiKey: boolean });
-const voiceConfigSummary: Guard<VoiceConfigSummary> = shape({
-  provider: voiceProviderOrEmpty,
-  language: voiceLanguage,
-  providers: shape({ xiaomi: voiceProviderSummary, aliyun: voiceProviderSummary, deepseek: voiceProviderSummary }),
-});
+const localVoiceSummary: Guard<LocalVoiceSummary> = shape({ modelPath: string });
+const voiceConfigSummary: Guard<VoiceConfigSummary> = shape(
+  {
+    provider: voiceProviderOrEmpty,
+    language: voiceLanguage,
+    providers: shape({ xiaomi: voiceProviderSummary, aliyun: voiceProviderSummary, deepseek: voiceProviderSummary }),
+  },
+  { local: localVoiceSummary },
+);
 const voiceProviderDraft: Guard<VoiceProviderDraft> = shape({}, { apiKey: string, model: string, endpoint: string });
+const localVoiceDraft: Guard<LocalVoiceDraft> = shape({}, { modelPath: string });
 const voiceConfigDraft: Guard<VoiceConfigDraft> = shape(
   { provider: voiceProviderOrEmpty },
   {
     language: voiceLanguage,
     providers: shape({}, { xiaomi: voiceProviderDraft, aliyun: voiceProviderDraft, deepseek: voiceProviderDraft }),
+    local: localVoiceDraft,
   },
 );
 const snapshot: Guard<Snapshot> = shape({

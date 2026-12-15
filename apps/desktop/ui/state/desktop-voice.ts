@@ -5,6 +5,7 @@ import {
   VOICE_MIN_MS,
   recorderErrorMessage,
   voiceSummaryReady,
+  type VoiceLanguage,
 } from "../../../shared/voice-config";
 import { transcribeVoice as defaultTranscribeVoice } from "../services/agent";
 import { focusDesktopMainWindow, type PetVoicePhase, type PetVoiceRenderState } from "../services/desktop-pet";
@@ -14,6 +15,7 @@ import {
   startDesktopVoice,
   startDesktopVoiceEventLoop,
   stopDesktopVoice,
+  transcribeLocalVoice as defaultTranscribeLocalVoice,
   type DesktopVoiceNativeEvent,
   type DesktopVoiceTransport,
 } from "../services/desktop-voice";
@@ -32,6 +34,12 @@ import {
 export type VoiceTranscribeFn = (
   wavBase64: string,
   durationMs: number,
+) => Promise<{ ok: boolean; text?: string; message?: string }>;
+
+export type LocalVoiceTranscribeFn = (
+  modelPath: string,
+  wavBase64: string,
+  language: VoiceLanguage,
 ) => Promise<{ ok: boolean; text?: string; message?: string }>;
 
 export interface PetVoiceTargetBot {
@@ -83,6 +91,7 @@ let disconnectWatcherInstalled = false;
 let wasConnected = false;
 
 let transcriber: VoiceTranscribeFn = defaultTranscribeVoice;
+let localTranscriber: LocalVoiceTranscribeFn = defaultTranscribeLocalVoice;
 let feedbackHandler: PetVoiceFeedbackHandler | null = null;
 
 export function voicePhase(): PetVoicePhase {
@@ -127,6 +136,14 @@ export function setVoiceTranscriber(fn: VoiceTranscribeFn) {
 
 export function resetVoiceTranscriber() {
   transcriber = defaultTranscribeVoice;
+}
+
+export function setLocalVoiceTranscriber(fn: LocalVoiceTranscribeFn) {
+  localTranscriber = fn;
+}
+
+export function resetLocalVoiceTranscriber() {
+  localTranscriber = defaultTranscribeLocalVoice;
 }
 
 function stopTicker() {
@@ -444,7 +461,10 @@ async function finishPetVoiceRecording(): Promise<void> {
     return;
   }
 
-  if (!untracked(connected)) {
+  const voiceCfg = untracked(() => runtime().voiceConfig);
+  const useLocal = voiceCfg?.provider === "local";
+
+  if (!useLocal && !untracked(connected)) {
     ++generation;
     session = null;
     resetState();
@@ -458,14 +478,23 @@ async function finishPetVoiceRecording(): Promise<void> {
 
   let result: { ok: boolean; text?: string; message?: string };
   try {
-    result = await transcriber(recorded.wavBase64, recorded.durationMs);
+    if (useLocal) {
+      const modelPath = voiceCfg.local?.modelPath?.trim() ?? "";
+      if (!modelPath) {
+        result = { ok: false, message: "未配置本地语音模型，请前往「我的设置」配置" };
+      } else {
+        result = await localTranscriber(modelPath, recorded.wavBase64, voiceCfg.language);
+      }
+    } else {
+      result = await transcriber(recorded.wavBase64, recorded.durationMs);
+    }
   } catch (error) {
     if (active.generation === generation && session === active) {
       ++generation;
       session = null;
       resetState();
       const raw = reasonText(error);
-      const userMsg = isDisconnectReason(raw) ? "连接已断开，请重试" : raw || "语音识别失败，请重试";
+      const userMsg = !useLocal && isDisconnectReason(raw) ? "连接已断开，请重试" : raw || "语音识别失败，请重试";
       emitFeedback(active.target, userMsg, {
         idPrefix: "voice:error",
         ttlMs: ERROR_TOAST_TTL_MS,
@@ -543,7 +572,8 @@ export function connectDesktopVoiceEvents(): () => void {
     wasConnected = untracked(connected);
     effect(() => {
       const nowConnected = connected();
-      if (wasConnected && !nowConnected && untracked(phase) === "recognizing") {
+      const isLocal = untracked(() => runtime().voiceConfig?.provider === "local");
+      if (wasConnected && !nowConnected && untracked(phase) === "recognizing" && !isLocal) {
         const target = session?.target;
         ++generation;
         session = null;
@@ -573,4 +603,5 @@ export function resetDesktopVoiceStateForTests() {
   stopVoiceEventLoop = null;
   voiceEventLoopTransport = null;
   transcriber = defaultTranscribeVoice;
+  localTranscriber = defaultTranscribeLocalVoice;
 }

@@ -91,6 +91,48 @@
       "wait": "id:settings-voice-model"
     },
     {
+      "press": "id:settings-voice-provider-local"
+    },
+    {
+      "wait": "id:settings-voice-local-panel"
+    },
+    {
+      "gone": "id:settings-voice-api-key"
+    },
+    {
+      "wait": "id:settings-voice-local-path"
+    },
+    {
+      "raw": "await app.scroll(\"id:settings-scroll\", 780);"
+    },
+    {
+      "pause": 250
+    },
+    {
+      "screenshot": "settings-voice-local"
+    },
+    {
+      "clear": "id:settings-voice-local-path"
+    },
+    {
+      "type": [
+        "id:settings-voice-local-path",
+        "/tmp/nonexistent-voice-model-{{token}}.gguf"
+      ]
+    },
+    {
+      "press": "id:settings-voice-local-validate"
+    },
+    {
+      "wait": "id:settings-voice-local-validation"
+    },
+    {
+      "waitText": "本地模型路径不存在"
+    },
+    {
+      "screenshot": "settings-voice-local-error"
+    },
+    {
       "press": "id:settings-voice-provider-xiaomi"
     },
     {

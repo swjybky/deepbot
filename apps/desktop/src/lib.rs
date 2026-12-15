@@ -11,6 +11,7 @@ mod sidecar;
 mod gtk_dialog;
 mod chat_file_picker;
 mod folder_picker;
+mod local_asr;
 mod notifications;
 mod pet;
 mod t3_link;
@@ -39,6 +40,14 @@ impl FolderPicker {
     /// Select a local folder and return its UTF-8 path, or `None` when cancelled.
     pub async fn pick(title: Option<String>) -> Result<Option<String>, String> {
         folder_picker::pick(title).await
+    }
+
+    /// Select a local file (optionally filtered by extensions) and return its UTF-8 path, or `None` when cancelled.
+    pub async fn pick_file(
+        title: Option<String>,
+        extensions: Option<Vec<String>>,
+    ) -> Result<Option<String>, String> {
+        folder_picker::pick_file(title, extensions).await
     }
 
     /// Select a local destination path for saving a file and return its UTF-8 path, or `None` when cancelled.
@@ -196,6 +205,33 @@ impl DesktopVoice {
     /// Wait for the next RMS level, 60s limit, or interruption event from the audio stream.
     pub async fn next_event() -> Option<voice::VoiceNativeEvent> {
         voice::next_event().await
+    }
+
+    /// Scan Voice Space's standard model directories for locally downloaded GGUF ASR models.
+    pub async fn scan_local_models() -> local_asr::LocalVoiceScanResult {
+        local_asr::scan_models().await
+    }
+
+    /// Inspect and validate a local GGUF model file or directory path without running inference.
+    pub async fn inspect_local_model(path: String) -> local_asr::LocalVoiceModelInfo {
+        local_asr::inspect_model(path).await
+    }
+
+    /// Validate and run an offline 1-second silent inference check against a local GGUF model.
+    pub async fn test_local_model(
+        path: String,
+        language: String,
+    ) -> local_asr::LocalVoiceTestResult {
+        local_asr::test_model(path, language).await
+    }
+
+    /// Transcribe a base64-encoded WAV recording completely offline using a local GGUF model.
+    pub async fn transcribe_local(
+        path: String,
+        wav_base64: String,
+        language: String,
+    ) -> local_asr::LocalVoiceTranscribeResult {
+        local_asr::transcribe_local(path, wav_base64, language).await
     }
 }
 

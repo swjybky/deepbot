@@ -7,12 +7,18 @@ import { notify, type Feedback } from "./ui/state/feedback";
 import { setAgentTransport } from "./ui/services/agent";
 import { setDesktopNotificationTransport, type DesktopNotificationActivation } from "./ui/services/desktop-notifications";
 import { createDesktopPetStubTransport, setDesktopPetTransport, type PetNativeWindowEvent } from "./ui/services/desktop-pet";
+import { createDesktopVoiceStubTransport, setDesktopVoiceTransport } from "./ui/services/desktop-voice";
 import { setChatFileSource } from "./ui/services/chat-file-picker";
 import { setFolderPickerSource } from "./ui/services/folder-picker";
 import { setImageSizeReader } from "./ui/state/chat-images";
 import { setT3DesktopOpener } from "./ui/state/t3-thread";
 import { classifyTextFormat, sanitizeDownloadName, type EventPayload, type FileInspectResult, type HostMessage, type ModelConfig, type SkillEntry, type Snapshot } from "../../packages/agent/src/protocol";
-import { defaultVoiceConfig, providerLabel, summarizeVoiceConfig, VOICE_PROVIDERS } from "../shared/voice-config";
+import {
+  defaultVoiceConfig,
+  desktopProviderLabel,
+  summarizeVoiceConfig,
+  VOICE_PROVIDERS,
+} from "../shared/voice-config";
 import { defaultSettings, emptySnapshot } from "../../packages/agent/src/defaults";
 import { decodeHostMessage } from "../../packages/agent/src/wire";
 import { isRecord } from "../../packages/agent/src/wire-values";
@@ -309,6 +315,8 @@ if (host.params.guestBot) {
 }
 let pickedFolderResult: unknown = host.params.pickedFolder;
 host.on("set-picked-folder", (value) => { pickedFolderResult = value; });
+let pickedFileResult: unknown = host.params.pickedFile;
+host.on("set-picked-file", (value) => { pickedFileResult = value; });
 let pickedSaveFileResult: unknown = host.params.pickedSaveFile;
 host.on("set-picked-save-file", (value) => { pickedSaveFileResult = value; });
 const saveFileCalls: { title?: string; defaultName?: string }[] = [];
@@ -318,6 +326,12 @@ setFolderPickerSource({
    throw new Error(pickedFolderResult.error);
   }
   return typeof pickedFolderResult === "string" ? pickedFolderResult : null;
+ },
+ pickFile: async () => {
+  if (isRecord(pickedFileResult) && typeof pickedFileResult.error === "string") {
+   throw new Error(pickedFileResult.error);
+  }
+  return typeof pickedFileResult === "string" ? pickedFileResult : null;
  },
  saveFile: async (title, defaultName) => {
   saveFileCalls.push({ ...(title !== undefined ? { title } : {}), ...(defaultName !== undefined ? { defaultName } : {}) });
@@ -1072,12 +1086,17 @@ setAgentTransport({
      hasApiKey: prev.hasApiKey || Boolean(patch.apiKey?.trim()),
     };
    }
+   const nextLocalPath =
+    typeof command.config.local?.modelPath === "string"
+     ? command.config.local.modelPath.trim()
+     : (current.local?.modelPath ?? "");
    snapshot = {
     ...snapshot,
     voiceConfig: {
      provider: command.config.provider,
      language: command.config.language ?? current.language,
      providers,
+     ...(nextLocalPath || command.config.provider === "local" ? { local: { modelPath: nextLocalPath } } : {}),
     },
    };
    push({ type: "snapshot", snapshot });
@@ -1085,7 +1104,7 @@ setAgentTransport({
    return;
   }
   if (command.type === "voice.config.test") {
-   push({ type: "voice.result", requestId: command.requestId, ok: true, message: `${providerLabel(command.config.provider)} 连接成功` });
+   push({ type: "voice.result", requestId: command.requestId, ok: true, message: `${desktopProviderLabel(command.config.provider)} 连接成功` });
    return;
   }
   if (command.type === "rule.upsert") snapshot = { ...snapshot, rules: [...snapshot.rules.filter(r => r.id !== command.rule.id), command.rule] };
@@ -1568,6 +1587,78 @@ if (host.params.petStub) {
    petStub.emitEvent(data as unknown as PetNativeWindowEvent);
   }
  });
+}
+if (host.params.localVoiceMode) {
+ const mode = String(host.params.localVoiceMode);
+ const discoveredPath = "/home/user/.local/share/com.voicespace.desktop/models/SenseVoiceSmall-Q8_0.gguf";
+ const voiceStub = createDesktopVoiceStubTransport({
+  localScan: mode === "discovered"
+   ? {
+    models: [
+     {
+      path: discoveredPath,
+      fileName: "SenseVoiceSmall-Q8_0.gguf",
+      displayName: "SenseVoice Small",
+      architecture: "sensevoice",
+      sizeBytes: 252_684_608,
+      source: "voice-space",
+     },
+    ],
+    runtimeAvailable: true,
+    runtimePath: "/usr/lib/voice-space/local-asr",
+    searchedDirs: ["/home/user/.local/share/com.voicespace.desktop/models"],
+   }
+   : {
+    models: [],
+    runtimeAvailable: mode !== "runtime_missing",
+    ...(mode === "runtime_missing" ? { runtimeDetail: "未检测到本地识别引擎（libtranscribe.so）" } : { runtimePath: "/usr/lib/voice-space/local-asr" }),
+    searchedDirs: ["/home/user/.local/share/com.voicespace.desktop/models"],
+   },
+  localInspect: (rawPath) => {
+   const trimmed = rawPath.trim();
+   if (!trimmed) {
+    return { valid: false, runtimeAvailable: true, errorCode: "empty_path", message: "请先选择或填写本地语音模型路径" };
+   }
+   if (trimmed.includes("missing")) {
+    return { valid: false, runtimeAvailable: true, errorCode: "not_found", message: "本地模型路径不存在，请检查文件或目录是否已被移动或删除" };
+   }
+   if (trimmed.endsWith(".bin") || trimmed.includes("badformat")) {
+    return { valid: false, runtimeAvailable: true, errorCode: "unsupported_format", message: "不支持的模型格式：仅支持 GGUF 语音识别模型" };
+   }
+   if (mode === "runtime_missing") {
+    return { valid: false, resolvedPath: trimmed, runtimeAvailable: false, errorCode: "runtime_missing", message: "未检测到本地识别引擎（libtranscribe.so）" };
+   }
+   const resolved = trimmed.endsWith(".gguf") ? trimmed : `${trimmed.replace(/\/+$/, "")}/SenseVoiceSmall-Q8_0.gguf`;
+   return {
+    valid: true,
+    resolvedPath: resolved,
+    fileName: resolved.split("/").pop() ?? "SenseVoiceSmall-Q8_0.gguf",
+    displayName: "SenseVoice Small",
+    architecture: "sensevoice",
+    sizeBytes: 252_684_608,
+    runtimeAvailable: true,
+    runtimePath: "/usr/lib/voice-space/local-asr",
+    message: "已就绪：SenseVoice Small（sensevoice）",
+   };
+  },
+  localTest: (rawPath) => {
+   const trimmed = rawPath.trim();
+   if (!trimmed || trimmed.includes("missing") || trimmed.endsWith(".bin")) {
+    return { ok: false, message: "本地模型校验失败，请检查模型路径" };
+   }
+   if (mode === "runtime_missing") {
+    return { ok: false, message: "未检测到本地识别引擎（libtranscribe.so）" };
+   }
+   return {
+    ok: true,
+    resolvedPath: trimmed,
+    displayName: "SenseVoice Small",
+    architecture: "sensevoice",
+    message: "本地模型就绪（SenseVoice Small），离线识别测试通过",
+   };
+  },
+ });
+ setDesktopVoiceTransport(voiceStub.transport);
 }
 mount(AppShell);
 

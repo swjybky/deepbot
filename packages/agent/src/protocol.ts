@@ -1,7 +1,11 @@
 /** Protocol v2. JSON-only domain contracts shared by Node and the NSH projection. */
 export {
+  DESKTOP_VOICE_PROVIDERS,
   VOICE_LANGUAGES,
   VOICE_PROVIDERS,
+  type DesktopVoiceProvider,
+  type LocalVoiceDraft,
+  type LocalVoiceSummary,
   type VoiceConfigDraft,
   type VoiceConfigSummary,
   type VoiceLanguage,

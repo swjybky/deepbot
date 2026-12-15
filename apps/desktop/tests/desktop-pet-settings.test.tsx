@@ -572,3 +572,99 @@ test("VoiceSettings switches MiMo/Bailian/DeepSeek, tests connection, saves key 
   expect(voiceSaves[1]?.config?.providers?.xiaomi?.apiKey).toBeUndefined();
   expect(voiceSaves[1]?.config?.language).toBe("en");
 });
+
+test("VoiceSettings local tab auto-discovers Voice Space model, runs offline test, and saves local config", async () => {
+  const app = await open("../FixtureApp.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "linux",
+    host: { params: { localVoiceMode: "discovered" } },
+  });
+
+  await app.press("id:sidebar-account");
+  await app.waitFor("id:settings-voice-provider-local");
+  await app.press("id:settings-voice-provider-local");
+
+  await app.waitFor("id:settings-voice-local-panel");
+  await app.waitFor("id:settings-voice-local-candidate-0");
+  await app.waitFor("id:settings-voice-local-validation");
+
+  // Cloud-only inputs are hidden on the local tab.
+  await app.waitFor("id:settings-voice-api-key", { state: "gone" });
+  await app.waitFor("id:settings-voice-endpoint", { state: "gone" });
+
+  const discoveredPath = "/home/user/.local/share/com.voicespace.desktop/models/SenseVoiceSmall-Q8_0.gguf";
+  expect(app.value("id:settings-voice-local-path")).toBe(discoveredPath);
+  expect(app.texts().some((t) => t.includes("已就绪：SenseVoice Small"))).toBe(true);
+
+  // Offline model test succeeds without touching cloud voice.config.test.
+  await app.press("id:settings-voice-test");
+  await app.waitFor("id:settings-voice-feedback");
+  expect(app.texts().some((t) => t.includes("离线识别测试通过"))).toBe(true);
+
+  await app.press("id:settings-voice-save");
+  await app.waitFor("text:当前服务：本地模型 · SenseVoiceSmall-Q8_0.gguf（离线）");
+
+  const commands = JSON.parse(app.storage()["commands"] ?? "[]") as Array<{
+    type: string;
+    config?: { provider?: string; local?: { modelPath?: string } };
+  }>;
+  expect(commands.filter((c) => c.type === "voice.config.test").length).toBe(0);
+  const saves = commands.filter((c) => c.type === "voice.config.save");
+  expect(saves.length).toBe(1);
+  expect(saves[0]?.config?.provider).toBe("local");
+  expect(saves[0]?.config?.local?.modelPath).toBe(discoveredPath);
+});
+
+test("VoiceSettings local tab handles empty scan, manual path picker, and invalid path/format errors", async () => {
+  const app = await open("../FixtureApp.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "linux",
+    host: {
+      params: {
+        localVoiceMode: "empty",
+        pickedFile: "/opt/models/custom-sensevoice.gguf",
+      },
+    },
+  });
+
+  await app.press("id:sidebar-account");
+  await app.waitFor("id:settings-voice-provider-local");
+  await app.press("id:settings-voice-provider-local");
+
+  await app.waitFor("id:settings-voice-local-empty");
+  expect(app.texts().some((t) => t.includes("未在默认位置扫描到 Voice Space 本地模型"))).toBe(true);
+
+  // Saving with empty path shows clear validation error and does not emit save command.
+  await app.press("id:settings-voice-save");
+  await app.waitFor("id:settings-voice-local-validation");
+  expect(app.texts().some((t) => t.includes("选择或填写本地语音模型路径"))).toBe(true);
+
+  // Missing path error branch.
+  await app.type("id:settings-voice-local-path", "/tmp/missing-model.gguf");
+  await app.press("id:settings-voice-local-validate");
+  await app.waitFor("id:settings-voice-local-validation");
+  expect(app.texts().some((t) => t.includes("本地模型路径不存在"))).toBe(true);
+
+  // Unsupported format error branch.
+  await app.clear("id:settings-voice-local-path");
+  await app.type("id:settings-voice-local-path", "/tmp/badformat.bin");
+  await app.press("id:settings-voice-save");
+  await app.waitFor("id:settings-voice-local-validation");
+  expect(app.texts().some((t) => t.includes("不支持的模型格式"))).toBe(true);
+
+  const commandsBeforePick = JSON.parse(app.storage()["commands"] ?? "[]") as Array<{ type: string }>;
+  expect(commandsBeforePick.filter((c) => c.type === "voice.config.save").length).toBe(0);
+
+  // Pick a valid manual GGUF file via native file picker -> validates and saves cleanly.
+  await app.press("id:settings-voice-local-pick-file");
+  await app.waitUntil(() => app.value("id:settings-voice-local-path") === "/opt/models/custom-sensevoice.gguf", {
+    timeout: 5000,
+  });
+  await app.waitFor("id:settings-voice-local-validation");
+  expect(app.texts().some((t) => t.includes("已就绪"))).toBe(true);
+
+  await app.press("id:settings-voice-save");
+  await app.waitFor("text:当前服务：本地模型 · custom-sensevoice.gguf（离线）");
+});
