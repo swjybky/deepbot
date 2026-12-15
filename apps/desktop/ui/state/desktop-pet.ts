@@ -1,4 +1,4 @@
-import { effect, lifecycle, signal, untracked } from "nsh";
+import { computed, effect, lifecycle, signal, untracked } from "nsh";
 import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { guestViewerMayAnswer } from "../../../../packages/agent/src/wire-values";
 import {
@@ -29,7 +29,8 @@ import {
   type PetWorkOverviewKind,
   type PetWorkStatusState,
 } from "../services/desktop-pet";
-import { bots, currentBot, currentBotId } from "./bots";
+import { avatarShapes, type AvatarShape } from "../theme/avatar";
+import { bots, currentBotId } from "./bots";
 import {
   cancelPetVoiceSession,
   connectDesktopVoiceEvents,
@@ -50,6 +51,7 @@ import {
   setPreference,
 } from "./preferences";
 import {
+  hasCurrentSnapshot,
   hydrated,
   rtAccount,
   rtAttentions,
@@ -543,9 +545,12 @@ export interface PetBadgeBotLike {
   readonly share?: RuntimeBot["share"] | undefined;
 }
 
+const petAvatars = new Map<string, AvatarShape>(avatarShapes.map((shape) => [shape.id, shape]));
+
 export interface PetSelectableBotLike extends PetBadgeBotLike {
   readonly name: string;
   readonly color: string;
+  readonly shape?: string | undefined;
   readonly pinned?: boolean | undefined;
   readonly pinnedAt?: number | undefined;
   readonly createdAt?: number | undefined;
@@ -561,6 +566,7 @@ export interface PetSelectableBotLike extends PetBadgeBotLike {
 export function buildPetBotOptions<T extends PetSelectableBotLike>(
   allBots: readonly T[],
   isBotUnread: (bot: T) => boolean,
+  shapeFor: (bot: T) => string | undefined = (bot) => bot.shape,
 ): PetBotOption[] {
   const visible = allBots.filter((b) => !b.hidden && !excludedOwnership(b));
   const pinned = visible
@@ -575,46 +581,32 @@ export function buildPetBotOptions<T extends PetSelectableBotLike>(
     id: bot.id,
     name: bot.name,
     color: bot.color,
+    avatar: petAvatars.get(shapeFor(bot) ?? "") ?? null,
     unread: isBotUnread(bot),
     ...(bot.readOnlyReason ? { disabledReason: bot.readOnlyReason } : {}),
   }));
 }
 
-/**
- * Resolves the pet's independent target Bot (Section 4.3):
- * 1. Explicit persisted `savedTargetBotId` when present and sendable (not read-only).
- * 2. Fallback to the main window's `currentMainBotId` when present and sendable.
- * 3. First sendable Bot in picker order, or first Bot overall if all are read-only.
- */
 export function resolvePetTargetBot(
   savedTargetBotId: string,
-  currentMainBotId: string,
   options: readonly PetBotOption[],
 ): PetBotOption | undefined {
-  const sendable = (opt: PetBotOption) => !opt.disabledReason;
   const saved = savedTargetBotId.trim();
-  if (saved) {
-    const match = options.find((opt) => opt.id === saved);
-    if (match && sendable(match)) return match;
-  }
-  const current = currentMainBotId.trim();
-  if (current) {
-    const match = options.find((opt) => opt.id === current);
-    if (match && sendable(match)) return match;
-  }
-  return options.find(sendable) ?? options[0];
+  return options.find((opt) => opt.id === saved && !opt.disabledReason)
+    ?? options.find((opt) => !opt.disabledReason);
 }
 
-export function petBotOptions(): PetBotOption[] {
-  return buildPetBotOptions(bots(), isUnread);
-}
+export const petBotOptions = computed(() => {
+  // The sidebar substitutes a flower for unknown shapes. The pet keeps its classic silhouette.
+  const rawShapes = new Map(rtBots().map((bot) => [bot.id, bot.shape]));
+  return buildPetBotOptions(bots(), isUnread, (bot) => rawShapes.get(bot.id));
+});
 
-export function petTargetBot(): PetBotOption | undefined {
-  return resolvePetTargetBot(
-    preferences().desktopPetTargetBotId,
-    currentBot().id,
-    petBotOptions(),
-  );
+export function petTargetBot(requestedId?: string): PetBotOption | undefined {
+  const options = petBotOptions();
+  const requested = requestedId?.trim();
+  return options.find((opt) => opt.id === requested)
+    ?? resolvePetTargetBot(preferences().desktopPetTargetBotId, options);
 }
 
 /**
@@ -726,15 +718,13 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
     runningCount: overview.runningTotal,
     unseenCount: overview.unseenTotal,
   };
-  const botOptions = buildPetBotOptions(uiBots, isUnread);
-  const target = resolvePetTargetBot(prefs.desktopPetTargetBotId, currentBot().id, botOptions);
-  const fallbackColor = target?.color ?? currentBot().color;
+  const botOptions = petBotOptions();
+  const target = petTargetBot();
   const bubbleStack = bubbleQueue.renderStack();
   return {
     mood,
     dnd,
-    ...(target ? { targetBotId: target.id, targetBotName: target.name } : {}),
-    ...(fallbackColor ? { targetBotColor: fallbackColor } : {}),
+    ...(target ? { targetBotId: target.id, targetBotName: target.name, targetBotColor: target.color } : {}),
     botOptions,
     badgeCount: badges.unreadBotCount,
     approvalBadgeCount: badges.pendingApprovalCount,
@@ -768,7 +758,7 @@ function renderStateKey(state: PetRenderState): string {
     .join("\u001e");
   const overflowKey = `${state.bubbleOverflowCount ?? 0}:${state.bubbleOverflowSummary ?? ""}`;
   const optionsKey = (state.botOptions ?? [])
-    .map((o) => `${o.id}\u001e${o.name}\u001e${o.color}\u001e${o.unread ? 1 : 0}\u001e${o.disabledReason ?? ""}`)
+    .map((o) => `${o.id}\u001e${o.name}\u001e${o.color}\u001e${o.avatar?.id ?? ""}\u001e${o.unread ? 1 : 0}\u001e${o.disabledReason ?? ""}`)
     .join("\u001d");
   const v = state.voice;
   const voiceKey = v
@@ -875,7 +865,7 @@ export function handlePetBubbleClick(event: {
 export function selectPetTargetBot(botId: string): boolean {
   const trimmed = botId.trim();
   if (!trimmed) return false;
-  const options = untracked(() => buildPetBotOptions(bots(), isUnread));
+  const options = untracked(petBotOptions);
   const match = options.find((opt) => opt.id === trimmed);
   if (!match || match.disabledReason) return false;
   setPreference("desktopPetTargetBotId", match.id);
@@ -897,17 +887,8 @@ export function handlePetQuickInput(event?: {
       Window.orderFront();
     } catch {}
   }
-  const options = untracked(() => buildPetBotOptions(bots(), isUnread));
-  const requestedId = event?.botId?.trim() ?? "";
-  const explicit = requestedId ? options.find((opt) => opt.id === requestedId && !opt.disabledReason) : undefined;
-  const target =
-    explicit ??
-    resolvePetTargetBot(
-      untracked(() => preferences().desktopPetTargetBotId),
-      untracked(() => currentBot().id),
-      options,
-    );
-  if (!target) return null;
+  const target = untracked(() => petTargetBot(event?.botId));
+  if (!target || target.disabledReason) return null;
   if (untracked(modal) !== null) closeModal();
   openBot(target.id);
   requestComposerFocus({ returnToHidden: event?.wasMainHidden === true });
@@ -993,7 +974,7 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
     return;
   }
   if (event.type === "voice_hold_start") {
-    void handlePetVoiceHoldStart(event.botId);
+    void handlePetVoiceHoldStart(untracked(() => petTargetBot(event.botId)));
     return;
   }
   if (event.type === "voice_hold_cancel_zone") {
@@ -1083,6 +1064,17 @@ export function connectDesktopPet() {
   effect(() => {
     const until = preferences().focusDndUntil;
     scheduleFocusDndExpiry(until);
+  });
+
+  // Remember the first usable target, including after deletion. Incoming replies reorder
+  // unpinned Bots, so resolving an empty preference on each render would switch the pet.
+  effect(() => {
+    const prefs = preferences();
+    if (!prefs.desktopPetEnabled || !hasCurrentSnapshot()) return;
+    const target = petTargetBot();
+    if (target && target.id !== prefs.desktopPetTargetBotId) {
+      setPreference("desktopPetTargetBotId", target.id);
+    }
   });
 
   // Sync window visibility, fullscreen watch, and availability whenever capability, toggle,

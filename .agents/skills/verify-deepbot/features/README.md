@@ -71,4 +71,4 @@
 | `team-collaboration` | team.md |
 | `library-memory` | library.md |
 | `attention-ask` | attention.md |
-| `desktop-pet` | desktop-pet.md |
+| `desktop-pet`、`desktop-pet-avatar.sh`（独立 Xwayland） | desktop-pet.md |

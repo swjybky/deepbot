@@ -388,8 +388,8 @@ test("hold-to-talk locks target Bot at press time, updates recording/recognizing
     await refreshDesktopPetCapability();
     await flush();
 
-    // Start holding for 小波 (main window remains on 小菜).
-    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    // Without an explicit native ID the hold must still lock to the pet, not the main chat.
+    handleDesktopPetWindowEvent({ type: "voice_hold_start" });
     await flush();
     expect(voicePhase()).toBe("recording");
     voiceStub.emitEvent({ type: "level", level: 0.72 });

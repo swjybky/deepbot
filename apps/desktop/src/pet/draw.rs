@@ -1,9 +1,13 @@
-//! Classic DeepBot jelly shark Cairo renderer, 8-mood expression animations, and critically
+//! DeepBot avatar shark Cairo renderer, 8-mood expression animations, and critically
 //! damped spring eye tracking.
 //!
 //! Frame scheduling is strictly demand-driven so `idle` and `dnd` moods wake up at ~0 fps.
 
 use std::f64::consts::PI;
+
+use nsh_core::canvas::{PathOp, parse_svg_path};
+
+use super::{PetAvatar, PetBotOption, PetRenderState};
 
 #[cfg(target_os = "linux")]
 use gtk4::{cairo, pango, prelude::*};
@@ -16,10 +20,14 @@ use super::geometry::{
     bubble_expanded_max_card_height, radial_slot_position,
 };
 #[cfg(target_os = "linux")]
-use super::{PetBotOption, PetBubbleRenderState, PetVoiceRenderState};
+use super::{PetBubbleRenderState, PetVoiceRenderState};
 
 const BRAND_PURPLE: (f64, f64, f64) = (0x6A as f64 / 255.0, 0x2C as f64 / 255.0, 0xF0 as f64 / 255.0);
-const DEEP_PURPLE: (f64, f64, f64) = (0x45 as f64 / 255.0, 0x16 as f64 / 255.0, 0xB8 as f64 / 255.0);
+const CLASSIC_JELLY: &str = concat!(
+    "M18.5 9.5h11C39.5 9.5 44.5 14.5 44.5 24.5v5.5C44.5 40 39.5 45 29.5 45h-11",
+    "C8.5 45 3.5 40 3.5 30v-5.5C3.5 14.5 8.5 9.5 18.5 9.5z ",
+    "M17 13 C19.5 5.5 24.5 0.5 30.5 -0.5 C32.1 -0.7 32 0.6 31.6 1.6 C30.6 5 30.9 9 33 13 Z",
+);
 
 const EYES_FOLLOW_STIFFNESS: f64 = 18.0;
 const EYES_RETURN_STIFFNESS: f64 = 5.0;
@@ -122,11 +130,31 @@ pub fn format_work_status_count(available: bool, count: u32) -> (String, bool) {
     (label, true)
 }
 
+// Only the selected shape needs parsing. Blinks, pointer motion and voice levels reuse it.
+#[derive(Debug, Clone)]
+struct SharkShape {
+    source: Option<PetAvatar>,
+    silhouette: Vec<PathOp>,
+    rounding: Vec<PathOp>,
+}
+
+impl SharkShape {
+    fn new(source: Option<&PetAvatar>) -> Self {
+        let silhouette = parse_svg_path(source.map_or(CLASSIC_JELLY, |a| a.d.as_str()));
+        let rounding = match source {
+            Some(a) if a.stroke_width > 0 => parse_svg_path(&a.body),
+            _ => Vec::new(),
+        };
+        Self { source: source.cloned(), silhouette, rounding }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PetAnimState {
     pub mood: PetMood,
     pub dnd: bool,
-    pub target_bot_rgb: Option<(f64, f64, f64)>,
+    target_bot_rgb: Option<(f64, f64, f64)>,
+    shape: SharkShape,
     pub badge_count: u32,
     pub approval_badge_count: u32,
     pub work_status: PetWorkStatus,
@@ -146,6 +174,7 @@ impl Default for PetAnimState {
             mood: PetMood::Idle,
             dnd: false,
             target_bot_rgb: None,
+            shape: SharkShape::new(None),
             badge_count: 0,
             approval_badge_count: 0,
             work_status: PetWorkStatus::default(),
@@ -162,26 +191,30 @@ impl Default for PetAnimState {
 }
 
 impl PetAnimState {
-    pub fn set_state(
-        &mut self,
-        mood: PetMood,
-        dnd: bool,
-        target_bot_color: Option<&str>,
-        badge_count: u32,
-        approval_badge_count: u32,
-    ) {
+    pub fn set_state(&mut self, state: &PetRenderState) {
+        let mood = PetMood::parse(&state.mood);
         if self.mood != mood {
             self.mood = mood;
             self.elapsed_ms = 0.0;
         }
-        self.dnd = dnd;
-        self.target_bot_rgb = target_bot_color.and_then(parse_hex_rgb);
-        self.badge_count = badge_count;
-        self.approval_badge_count = approval_badge_count;
+        self.dnd = state.dnd;
+        self.badge_count = state.badge_count;
+        self.approval_badge_count = state.approval_badge_count;
+        self.work_status = state.work_status.as_ref().map_or_else(PetWorkStatus::default, |ws| PetWorkStatus {
+            available: ws.available,
+            running_count: ws.running_count,
+            unseen_count: ws.unseen_count,
+        });
+        let target = state.target_bot_id.as_ref().and_then(|id| state.bot_options.iter().find(|b| b.id == *id));
+        self.set_target(target);
     }
 
-    pub fn set_work_status(&mut self, work_status: PetWorkStatus) {
-        self.work_status = work_status;
+    pub fn set_target(&mut self, target: Option<&PetBotOption>) {
+        self.target_bot_rgb = target.and_then(|b| parse_hex_rgb(&b.color));
+        let avatar = target.and_then(|b| b.avatar.as_ref()).filter(|a| !a.d.is_empty());
+        if self.shape.source.as_ref() != avatar {
+            self.shape = SharkShape::new(avatar);
+        }
     }
 
     pub fn set_voice(&mut self, level: f64, elapsed_ms: u32, cancelling: bool) {
@@ -323,7 +356,7 @@ pub fn format_badge_text(badge_count: u32, approval_badge_count: u32) -> Option<
 
 pub fn parse_hex_rgb(hex: &str) -> Option<(f64, f64, f64)> {
     let trimmed = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
-    if trimmed.len() != 6 {
+    if trimmed.len() != 6 || !trimmed.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
@@ -333,30 +366,110 @@ pub fn parse_hex_rgb(hex: &str) -> Option<(f64, f64, f64)> {
 }
 
 #[cfg(target_os = "linux")]
-fn build_jelly_shark_path(cr: &cairo::Context) {
-    // Mirrors `avatar.ts` ("jelly"): rounded shark body + right-leaning dorsal fin on a 48x48 grid.
+fn shark_path(cr: &cairo::Context, ops: &[PathOp]) {
+    let n = |v: nsh_core::canvas::Num| f64::from(v.get(|_| 0.0));
     cr.new_path();
-    // Rounded body: M18.5 9.5 h11 C39.5 9.5 44.5 14.5 44.5 24.5 v5.5 C44.5 40 39.5 45 29.5 45 h-11
-    // C8.5 45 3.5 40 3.5 30 v-5.5 C3.5 14.5 8.5 9.5 18.5 9.5 Z
-    cr.move_to(18.5, 9.5);
-    cr.line_to(29.5, 9.5);
-    cr.curve_to(39.5, 9.5, 44.5, 14.5, 44.5, 24.5);
-    cr.line_to(44.5, 30.0);
-    cr.curve_to(44.5, 40.0, 39.5, 45.0, 29.5, 45.0);
-    cr.line_to(18.5, 45.0);
-    cr.curve_to(8.5, 45.0, 3.5, 40.0, 3.5, 30.0);
-    cr.line_to(3.5, 24.5);
-    cr.curve_to(3.5, 14.5, 8.5, 9.5, 18.5, 9.5);
-    cr.close_path();
+    for op in ops {
+        match op {
+            PathOp::MoveTo(x, y) => cr.move_to(n(*x), n(*y)),
+            PathOp::LineTo(x, y) => cr.line_to(n(*x), n(*y)),
+            PathOp::CubicTo(points) => {
+                let [x1, y1, x2, y2, x, y] = points.map(n);
+                cr.curve_to(x1, y1, x2, y2, x, y);
+            }
+            PathOp::QuadTo(points) => {
+                let [cx, cy, x, y] = points.map(n);
+                let (x0, y0) = cr.current_point().unwrap_or((cx, cy));
+                cr.curve_to(
+                    (x0 + 2.0 * cx) / 3.0, (y0 + 2.0 * cy) / 3.0,
+                    (x + 2.0 * cx) / 3.0, (y + 2.0 * cy) / 3.0, x, y,
+                );
+            }
+            PathOp::Close => cr.close_path(),
+            // NSH expands SVG arcs to cubics and never emits the Canvas-only operations.
+            _ => {}
+        }
+    }
+}
 
-    // Right-leaning dorsal fin: M17 13 C19.5 5.5 24.5 0.5 30.5 -0.5 C32.1 -0.7 32 0.6 31.6 1.6
-    // C30.6 5 30.9 9 33 13 Z
-    cr.new_sub_path();
-    cr.move_to(17.0, 13.0);
-    cr.curve_to(19.5, 5.5, 24.5, 0.5, 30.5, -0.5);
-    cr.curve_to(32.1, -0.7, 32.0, 0.6, 31.6, 1.6);
-    cr.curve_to(30.6, 5.0, 30.9, 9.0, 33.0, 13.0);
-    cr.close_path();
+#[cfg(target_os = "linux")]
+fn draw_shark_body(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
+    let shape = &anim.shape;
+    let recording = anim.effective_mood() == PetMood::Recording;
+    let (r, g, b) = if recording && anim.voice_cancelling {
+        (0.84, 0.22, 0.26)
+    } else {
+        anim.target_bot_rgb.unwrap_or(BRAND_PURPLE)
+    };
+    // Keep the face upright and round only the polygon body, exactly as in BotAvatar.
+    cr.push_group();
+    cr.save().ok();
+    if let Some(avatar) = &shape.source {
+        cr.translate(24.0, 24.0);
+        cr.rotate(f64::from(avatar.rotate).to_radians());
+        cr.translate(-24.0, -24.0);
+    }
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.set_source_rgb(r, g, b);
+    shark_path(cr, &shape.silhouette);
+    let _ = cr.fill();
+    let rounding = shape.source.as_ref().map_or(0.0, |a| f64::from(a.stroke_width));
+    if rounding > 0.0 {
+        shark_path(cr, &shape.rounding);
+        cr.set_line_width(rounding);
+        let _ = cr.stroke();
+    }
+
+    // Stroke behind the opaque fill so overlapping petals and the fin have no inside seams.
+    cr.set_operator(cairo::Operator::DestOver);
+    let rim_width = if recording { 4.2 } else { 1.6 };
+    if recording && anim.voice_cancelling {
+        cr.set_source_rgba(1.0, 0.80, 0.78, 0.85);
+    } else if recording {
+        cr.set_source_rgba(0.65, 0.92, 1.0, 0.82);
+    } else {
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.28);
+    }
+    shark_path(cr, &shape.silhouette);
+    cr.set_line_width(rim_width);
+    let _ = cr.stroke();
+    if rounding > 0.0 {
+        shark_path(cr, &shape.rounding);
+        cr.set_line_width(rounding + rim_width);
+        let _ = cr.stroke();
+    }
+    cr.restore().ok();
+
+    // Shade the assembled silhouette, including the rounded sides.
+    cr.set_operator(cairo::Operator::Atop);
+    // Subtle deeper inner core toward bottom-right.
+    let deep = |v: f64| v * (0.62 + 0.38 * v);
+    let core = cairo::RadialGradient::new(26.0, 28.0, 3.0, 26.0, 28.0, 24.0);
+    core.add_color_stop_rgba(0.0, deep(r), deep(g), deep(b), 0.42);
+    core.add_color_stop_rgba(1.0, deep(r), deep(g), deep(b), 0.0);
+    let _ = cr.set_source(&core);
+    cr.rectangle(0.0, -4.0, 48.0, 52.0);
+    let _ = cr.fill();
+
+    // Key light highlight at top-left (matching BotAvatar.tsx 3D jelly sheen).
+    let key = cairo::RadialGradient::new(14.0, 14.0, 0.5, 14.0, 14.0, 16.0);
+    key.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.56);
+    key.add_color_stop_rgba(0.45, 1.0, 1.0, 1.0, 0.16);
+    key.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
+    let _ = cr.set_source(&key);
+    cr.rectangle(0.0, -4.0, 48.0, 52.0);
+    let _ = cr.fill();
+
+    // Bottom translucent bounce glow.
+    let bounce = cairo::LinearGradient::new(0.0, 34.0, 0.0, 46.0);
+    bounce.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.0);
+    bounce.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.26);
+    let _ = cr.set_source(&bounce);
+    cr.rectangle(0.0, 34.0, 48.0, 14.0);
+    let _ = cr.fill();
+
+    let _ = cr.pop_group_to_source();
+    let _ = cr.paint_with_alpha(opacity);
 }
 
 #[cfg(target_os = "linux")]
@@ -516,7 +629,7 @@ pub fn draw_pet(
     let _ = cr.fill();
     cr.restore().ok();
 
-    // 4. Classic DeepBot jelly shark body (48x48 grid scaled to ~70x70 centered on anchor).
+    // 4. Selected Bot’s shark body (48x48 grid scaled to ~70x70 centered on anchor).
     let body_size = 70.0;
     let unit = body_size / 48.0;
 
@@ -528,65 +641,7 @@ pub fn draw_pet(
     cr.scale(unit * body_scale, unit * body_scale);
     cr.translate(-24.0, -25.0);
 
-    // Base brand purple fill (shifts slightly toward warm crimson while in cancel zone).
-    // Draw outer neon listening rim BEFORE fill so the dorsal fin seam stays completely seamless.
-    if mood == PetMood::Recording {
-        build_jelly_shark_path(cr);
-        if anim.voice_cancelling {
-            cr.set_source_rgba(1.0, 0.80, 0.78, 0.85 * opacity);
-        } else {
-            cr.set_source_rgba(0.65, 0.92, 1.0, 0.82 * opacity);
-        }
-        cr.set_line_width(4.2);
-        cr.set_line_join(cairo::LineJoin::Round);
-        let _ = cr.stroke();
-    }
-
-    build_jelly_shark_path(cr);
-    if mood == PetMood::Recording && anim.voice_cancelling {
-        cr.set_source_rgba(0.84, 0.22, 0.26, opacity);
-    } else {
-        cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, opacity);
-    }
-    let _ = cr.fill_preserve();
-
-    // Clip all 3D jelly shading layers inside the shark silhouette.
-    cr.save().ok();
-    cr.clip();
-
-    // Subtle deeper inner core toward bottom-right.
-    let core = cairo::RadialGradient::new(26.0, 28.0, 3.0, 26.0, 28.0, 24.0);
-    core.add_color_stop_rgba(0.0, DEEP_PURPLE.0, DEEP_PURPLE.1, DEEP_PURPLE.2, 0.42 * opacity);
-    core.add_color_stop_rgba(1.0, DEEP_PURPLE.0, DEEP_PURPLE.1, DEEP_PURPLE.2, 0.0);
-    let _ = cr.set_source(&core);
-    cr.rectangle(0.0, -4.0, 48.0, 52.0);
-    let _ = cr.fill();
-
-    // Key light highlight at top-left (matching BotAvatar.tsx 3D jelly sheen).
-    let key = cairo::RadialGradient::new(14.0, 14.0, 0.5, 14.0, 14.0, 16.0);
-    key.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.56 * opacity);
-    key.add_color_stop_rgba(0.45, 1.0, 1.0, 1.0, 0.16 * opacity);
-    key.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
-    let _ = cr.set_source(&key);
-    cr.rectangle(0.0, -4.0, 48.0, 52.0);
-    let _ = cr.fill();
-
-    // Bottom translucent bounce glow.
-    let bounce = cairo::LinearGradient::new(0.0, 34.0, 0.0, 46.0);
-    bounce.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.0);
-    bounce.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.26 * opacity);
-    let _ = cr.set_source(&bounce);
-    cr.rectangle(0.0, 34.0, 48.0, 14.0);
-    let _ = cr.fill();
-
-    // Crisp top-left rim light along silhouette edge (skipped during Recording where outer neon rim is already drawn).
-    if mood != PetMood::Recording {
-        build_jelly_shark_path(cr);
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.28 * opacity);
-        cr.set_line_width(1.6);
-        let _ = cr.stroke();
-    }
-    cr.restore().ok();
+    draw_shark_body(cr, anim, opacity);
 
     // 5. Eyes & mood expressions (in the 48x48 body coordinate space).
     draw_eyes(cr, anim, opacity);
@@ -2293,6 +2348,55 @@ mod tests {
         assert!(parse_hex_rgb("invalid").is_none());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_shark_pixels_follow_picker_and_snapshot_without_resetting_blink() {
+        fn pixel(anim: &PetAnimState, x: usize, y: usize) -> [u8; 4] {
+            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 48, 48).unwrap();
+            draw_shark_body(&cairo::Context::new(&surface).unwrap(), anim, 1.0);
+            let i = y * surface.stride() as usize + x * 4;
+            u32::from_ne_bytes(surface.data().unwrap()[i..i + 4].try_into().unwrap()).to_be_bytes()
+        }
+        let mut anim = PetAnimState::default();
+        let classic = pixel(&anim, 24, 24);
+        let mut state = PetRenderState {
+            target_bot_id: Some("round".into()),
+            bot_options: vec![
+                PetBotOption {
+                    id: "bar".into(), name: "bar".into(), color: "#00ff00".into(),
+                    unread: true, disabled_reason: None,
+                    avatar: Some(PetAvatar {
+                        d: "M20 10h8v28h-8z M23 8h2v4h-2z".into(),
+                        body: "M20 10h8v28h-8z".into(),
+                        stroke_width: 6, rotate: 90,
+                    }),
+                },
+                PetBotOption {
+                    id: "round".into(), name: "round".into(), color: "#ff0000".into(),
+                    unread: false, disabled_reason: None,
+                    avatar: Some(PetAvatar {
+                        d: "M24 16a8 8 0 1 1 0 16a8 8 0 1 1 0-16z".into(),
+                        body: String::new(), stroke_width: 0, rotate: 0,
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+        anim.set_state(&state);
+        assert_eq!(pixel(&anim, 24, 28), [255, 255, 0, 0]);
+        assert_eq!(pixel(&anim, 12, 24)[0], 0);
+        anim.start_blink();
+        anim.advance(80.0);
+        anim.set_target(Some(&state.bot_options[0]));
+        assert_eq!(pixel(&anim, 12, 24)[0], 255); // rotated horizontal
+        assert_eq!(pixel(&anim, 24, 29), [255, 0, 255, 0]); // rounded stroke
+        assert_eq!(pixel(&anim, 24, 13)[0], 0);
+        assert!(anim.blink_closeness() > 0.9);
+        state.bot_options.clear();
+        anim.set_state(&state);
+        assert_eq!(pixel(&anim, 24, 24), classic);
+    }
+
     #[test]
     fn formats_unread_and_approval_badge_priority_and_caps() {
         assert_eq!(format_badge_text(0, 0), None);
@@ -2340,14 +2444,14 @@ mod tests {
         assert_eq!(anim.effective_mood().continuous_interval_ms(), Some(33));
 
         // Transition into real Recording state from TSX takes over seamlessly.
-        anim.set_state(PetMood::Recording, false, Some("#6A2CF0"), 0, 0);
+        anim.set_state(&PetRenderState { mood: "recording".into(), ..Default::default() });
         anim.set_voice(0.65, 1_800, false);
         assert!(!anim.direct_voice_pending);
         assert_eq!(anim.effective_mood(), PetMood::Recording);
         assert_eq!(anim.voice_elapsed_ms, 1_800);
 
         // Ending recording returns cleanly to 0fps idle.
-        anim.set_state(PetMood::Idle, false, Some("#6A2CF0"), 0, 0);
+        anim.set_state(&PetRenderState::default());
         anim.set_voice(0.0, 0, false);
         assert_eq!(anim.effective_mood(), PetMood::Idle);
         assert!(!anim.needs_frame_timer());
@@ -2362,10 +2466,13 @@ mod tests {
         assert_eq!(format_work_status_count(true, 120), ("99+".into(), true));
 
         let mut anim = PetAnimState::default();
-        anim.set_work_status(PetWorkStatus {
-            available: true,
-            running_count: 3,
-            unseen_count: 5,
+        anim.set_state(&PetRenderState {
+            work_status: Some(crate::pet::PetWorkStatusState {
+                available: true,
+                running_count: 3,
+                unseen_count: 5,
+            }),
+            ..Default::default()
         });
         assert_eq!(anim.work_status.count_for(PetWorkStatusKind::Running), 3);
         assert_eq!(anim.work_status.count_for(PetWorkStatusKind::Unseen), 5);
@@ -2592,13 +2699,10 @@ mod tests {
             let pet_cr = cairo::Context::new(&pet_surf).unwrap();
             pet_cr.scale(2.0, 2.0);
             let mut pet_anim = PetAnimState::default();
-            pet_anim.set_state(
-                PetMood::Idle,
-                false,
-                Some("#E85D75"),
-                (bubbles.len() as u32) + overflow_count,
-                0,
-            );
+            pet_anim.set_state(&PetRenderState {
+                badge_count: (bubbles.len() as u32) + overflow_count,
+                ..Default::default()
+            });
             draw_pet(&area, &pet_cr, PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT, &pet_anim);
             cr.save().ok();
             cr.translate((pet_win_x - view_x) as f64, (pet_win_y - view_y) as f64);

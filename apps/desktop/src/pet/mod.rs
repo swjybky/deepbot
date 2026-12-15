@@ -74,10 +74,19 @@ pub struct PetBubbleRenderState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct PetAvatar {
+    pub d: String,
+    pub body: String,
+    pub stroke_width: i32,
+    pub rotate: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct PetBotOption {
     pub id: String,
     pub name: String,
     pub color: String,
+    pub avatar: Option<PetAvatar>,
     pub unread: bool,
     pub disabled_reason: Option<String>,
 }
@@ -97,7 +106,7 @@ pub struct PetWorkStatusState {
     pub unseen_count: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, JsObject)]
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
 pub struct PetRenderState {
     pub mood: String,
     pub dnd: bool,

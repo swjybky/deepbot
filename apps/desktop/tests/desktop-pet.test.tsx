@@ -35,7 +35,8 @@ import {
 import { routeNotification } from "../ui/state/desktop-notifications";
 import { bots, currentBotId } from "../ui/state/bots";
 import { preferences, setPreference } from "../ui/state/preferences";
-import { connectAgent } from "../ui/state/runtime";
+import { avatarShapes, botColors } from "../ui/theme/avatar";
+import { connectAgent, rtBots } from "../ui/state/runtime";
 import {
   clearComposerReturnToHidden,
   closeModal,
@@ -324,7 +325,7 @@ test("pure Wayland and no-compositor environments automatically degrade to unava
   }
 });
 
-test("native adapter normalizes capability, position bounds, events, and update failure fallback", async () => {
+test("native adapter normalizes events, delivers every avatar and preserves the target on notifications", async () => {
   const events: Parameters<DesktopPetModule["nextEvent"]> extends [] ? unknown[] : never = [
     {
       kind: "unknown_future_event",
@@ -462,11 +463,15 @@ test("native adapter normalizes capability, position bounds, events, and update 
   ];
   let idx = 0;
   let updateOk = true;
+  const frames: Parameters<DesktopPetModule["update"]>[0][] = [];
   const fakeNative: DesktopPetModule = {
     probe: async () => ({ supported: true, backend: "linux-xwayland", reason: null, detail: null }),
     show: async () => ({ ok: true, reason: null, detail: null }),
     hide: async () => ({ ok: true, reason: null, detail: null }),
-    update: async () => ({ ok: updateOk, reason: updateOk ? null : "window_not_open", detail: null }),
+    update: async (state) => {
+      frames.push(state);
+      return { ok: updateOk, reason: updateOk ? null : "window_not_open", detail: null };
+    },
     resetPosition: async () => ({
       monitorKey: "eDP-1",
       edge: "right",
@@ -510,6 +515,28 @@ test("native adapter normalizes capability, position bounds, events, and update 
   });
   expect(await adapted.nextEvent!()).toBeNull();
 
+  const combinations = avatarShapes.flatMap((shape) => botColors.map(({ hex }) => ({
+    id: shape.id + hex, name: shape.label, shape: shape.id, color: hex,
+  })));
+  const options = buildPetBotOptions(combinations, () => false);
+  expect(options.length).toBe(13 * 11);
+  const target = options[0]!;
+  await adapted.update!({
+    mood: "idle", dnd: false, badgeCount: 0, approvalBadgeCount: 0,
+    targetBotId: target.id, targetBotColor: target.color, botOptions: options,
+  });
+  const nativeOptions = frames[0]!.botOptions;
+  for (const shape of avatarShapes) {
+    for (const color of botColors) {
+      const opt = nativeOptions.find((o) => o.id === shape.id + color.hex);
+      expect(opt?.avatar?.d).toBe(shape.d);
+      expect(opt?.avatar?.body).toBe(shape.body);
+      expect(opt?.avatar?.rotate).toBe(shape.rotate);
+      expect(opt?.avatar?.strokeWidth).toBe(shape.strokeWidth);
+      expect(opt?.color).toBe(color.hex);
+    }
+  }
+
   // Notification delivery reports failure cleanly when native update returns ok=false.
   updateOk = false;
   const delivery = await adapted.notify({
@@ -523,6 +550,9 @@ test("native adapter normalizes capability, position bounds, events, and update 
     payload: { title: "小菜", body: "hi" },
   });
   expect(delivery).toEqual({ delivered: false, reason: "window_not_open" });
+  expect(frames.at(-1)?.targetBotId).toBe(target.id);
+  expect(frames.at(-1)?.targetBotColor).toBe(target.color);
+  expect(frames.at(-1)?.bubbles[0]?.botName).toBe("小菜");
 });
 
 test("general settings shows desktop pet toggle disabled with degradation status when native pet is unavailable", async () => {
@@ -562,12 +592,12 @@ test("buildPetBotOptions mirrors sidebar order, filters hidden/excluded Bots, an
   expect(options.find((o) => o.id === "pin-first")?.unread).toBe(false);
   expect(options.find((o) => o.id === "offline-bot")?.disabledReason).toBe("所属电脑离线");
 
-  // Target resolution prefers saved sendable -> current main sendable -> first sendable.
-  expect(resolvePetTargetBot("newest-unpinned", "pin-first", options)?.id).toBe("newest-unpinned");
-  expect(resolvePetTargetBot("", "pin-second", options)?.id).toBe("pin-second");
-  // Saved read-only or deleted bot gracefully falls back to current main bot, then first sendable.
-  expect(resolvePetTargetBot("offline-bot", "pin-second", options)?.id).toBe("pin-second");
-  expect(resolvePetTargetBot("deleted-bot", "offline-bot", options)?.id).toBe("pin-first");
+  expect(resolvePetTargetBot("newest-unpinned", options)?.id).toBe("newest-unpinned");
+  expect(resolvePetTargetBot("", options)?.id).toBe("pin-first");
+  expect(resolvePetTargetBot("offline-bot", options)?.id).toBe("pin-first");
+  expect(resolvePetTargetBot("deleted-bot", options)?.id).toBe("pin-first");
+  expect(resolvePetTargetBot("", options.filter((o) => o.disabledReason))).toBeUndefined();
+  expect(options[0]?.avatar).toBeNull();
 });
 
 test("radial Bot switch stays independent from main chat, quick input focuses target & clears unread/bubble, and voice placeholder never preempts approval", async () => {
@@ -661,6 +691,12 @@ test("radial Bot switch stays independent from main chat, quick input focuses ta
     expect(petAvailability()).toEqual({ status: "active", backend: "linux-xwayland" });
     expect(petTargetBot()?.id).toBe("xiaocai");
 
+    expect(preferences().desktopPetTargetBotId).toBe("xiaocai");
+    currentBotId.set("xiaobo");
+    await flushMicrotasks();
+    expect(petTargetBot()?.id).toBe("xiaocai");
+    currentBotId.set("xiaocai");
+    markUnread("xiaobo");
     // Enqueue a normal bubble from 小波 so unread badge = 1 and bubble points to 小波.
     await deliverPetNotification(
       {
@@ -677,6 +713,8 @@ test("radial Bot switch stays independent from main chat, quick input focuses ta
     );
     await flushMicrotasks();
     expect(currentPetBubble()?.botId).toBe("xiaobo");
+    expect(stub.updateCalls.at(-1)?.targetBotId).toBe("xiaocai");
+    expect(stub.updateCalls.at(-1)?.bubbles?.[0]?.botName).toBe("小波");
 
     // Switching target Bot via radial menu updates petTargetBotId & render state WITHOUT hijacking main chat or clearing unread!
     expect(selectPetTargetBot("offline-remote")).toBe(false);
@@ -693,9 +731,10 @@ test("radial Bot switch stays independent from main chat, quick input focuses ta
     expect(latestAfterSwitch.badgeCount).toBe(1);
     expect(latestAfterSwitch.botOptions?.find((o) => o.id === "offline-remote")?.disabledReason).toBeTruthy();
 
-    // Switching main window manually does NOT overwrite the user's explicit pet target Bot.
-    currentBotId.set("xiaocai");
-    expect(petTargetBot()?.id).toBe("xiaobo");
+    // A shape-only edit must reach the surface even when the selected ID and color stay put.
+    rtBots.set(runtimeBots.map((b) => b.id === "xiaobo" ? { ...b, shape: "hex" } : b));
+    await flushMicrotasks();
+    expect(stub.updateCalls.at(-1)?.botOptions?.find((o) => o.id === "xiaobo")?.avatar?.id).toBe("hex");
 
     // Clicking Quick Input while settings modal is open & main window was hidden:
     // focuses main window, closes modal, switches to 小波, marks 小波 read (badge -> 0, bubble withdraws), requests Composer focus with returnToHidden.
@@ -750,6 +789,21 @@ test("radial Bot switch stays independent from main chat, quick input focuses ta
     expect(currentBotId()).toBe("xiaocai");
     expect(preferences().desktopPetTargetBotId).toBe("xiaobo");
     expect(petTargetBot()?.id).toBe("xiaobo");
+
+    rtBots.set(runtimeBots.filter((b) => b.id !== "xiaobo"));
+    await flushMicrotasks();
+    expect(preferences().desktopPetTargetBotId).toBe("xiaocai");
+    expect(stub.updateCalls.at(-1)?.targetBotId).toBe("xiaocai");
+    // Reordering unpinned Bots on a new reply must not replace the fallback.
+    rtBots.set(runtimeBots.map((bot) => ({ ...bot, pinned: false })));
+    await flushMicrotasks();
+    expect(stub.updateCalls.at(-1)?.botOptions?.[0]?.id).toBe("xiaobo");
+    expect(stub.updateCalls.at(-1)?.targetBotId).toBe("xiaocai");
+    rtBots.set([]);
+    await flushMicrotasks();
+    expect(stub.updateCalls.at(-1)?.targetBotId).toBeUndefined();
+    expect(stub.updateCalls.at(-1)?.targetBotColor).toBeUndefined();
+    rtBots.set(runtimeBots);
   } finally {
     resetDesktopPetState();
     resetDesktopPetTransport();

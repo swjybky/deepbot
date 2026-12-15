@@ -8,7 +8,7 @@ import {
   type VoiceLanguage,
 } from "../../../shared/voice-config";
 import { transcribeVoice as defaultTranscribeVoice } from "../services/agent";
-import { focusDesktopMainWindow, type PetVoicePhase, type PetVoiceRenderState } from "../services/desktop-pet";
+import { focusDesktopMainWindow, type PetBotOption, type PetVoicePhase, type PetVoiceRenderState } from "../services/desktop-pet";
 import {
   cancelDesktopVoice,
   getDesktopVoiceTransport,
@@ -19,7 +19,7 @@ import {
   type DesktopVoiceNativeEvent,
   type DesktopVoiceTransport,
 } from "../services/desktop-voice";
-import { bots, currentBot } from "./bots";
+import { bots } from "./bots";
 import { preferences } from "./preferences";
 import { canSend, command, connected, runtime } from "./runtime";
 import {
@@ -42,14 +42,6 @@ export type LocalVoiceTranscribeFn = (
   language: VoiceLanguage,
 ) => Promise<{ ok: boolean; text?: string; message?: string }>;
 
-export interface PetVoiceTargetBot {
-  id: string;
-  threadId: string;
-  name: string;
-  color: string;
-  readOnlyReason?: string;
-}
-
 export interface PetVoiceFeedbackOptions {
   idPrefix?: string;
   ttlMs?: number;
@@ -66,7 +58,7 @@ type PendingHoldOutcome = "active" | "released" | "cancelled";
 
 interface ActiveVoiceSession {
   generation: number;
-  target: PetVoiceTargetBot;
+  target: PetBotOption;
   holdOutcome: PendingHoldOutcome;
   startedAt: number;
 }
@@ -189,30 +181,6 @@ function summarizeTranscript(text: string): string {
   return `${singleLine.slice(0, 32)}…`;
 }
 
-function resolveTargetBot(requestedBotId?: string): PetVoiceTargetBot | null {
-  const all = untracked(bots);
-  const requested = requestedBotId?.trim() ?? "";
-  const saved = untracked(() => preferences().desktopPetTargetBotId.trim());
-  const current = untracked(currentBot);
-
-  const pick = (id: string) => (id ? all.find(b => b.id === id && !b.hidden) : undefined);
-  const chosen =
-    pick(requested) ??
-    pick(saved) ??
-    (current.id ? pick(current.id) : undefined) ??
-    all.find(b => !b.hidden && !b.readOnlyReason) ??
-    all.find(b => !b.hidden);
-
-  if (!chosen) return null;
-  return {
-    id: chosen.id,
-    threadId: chosen.threadId ?? "",
-    name: chosen.name,
-    color: chosen.color,
-    ...(chosen.readOnlyReason ? { readOnlyReason: chosen.readOnlyReason } : {}),
-  };
-}
-
 function focusMainWindowBestEffort() {
   void focusDesktopMainWindow();
   if (desktopAvailable) {
@@ -222,7 +190,7 @@ function focusMainWindowBestEffort() {
   }
 }
 
-function deliverTranscript(target: PetVoiceTargetBot, transcript: string) {
+function deliverTranscript(target: PetBotOption, transcript: string) {
   const live = untracked(bots).find(b => b.id === target.id && !b.hidden);
   const autoSend = untracked(() => preferences().desktopPetVoiceAutoSend);
   const maySend = autoSend && untracked(canSend) && Boolean(live?.threadId) && !live?.readOnlyReason;
@@ -260,10 +228,9 @@ function deliverTranscript(target: PetVoiceTargetBot, transcript: string) {
 }
 
 /** Starts hold-to-talk for the locked target Bot (or surfaces clear actionable feedback). */
-export async function handlePetVoiceHoldStart(requestedBotId?: string): Promise<void> {
+export async function handlePetVoiceHoldStart(target: PetBotOption | undefined): Promise<void> {
   if (untracked(phase) !== "idle") return;
 
-  const target = resolveTargetBot(requestedBotId);
   if (!target) {
     emitFeedback(DEFAULT_BOT_FALLBACK, "暂无可发送消息的 Bot", {
       idPrefix: "voice:error",
@@ -273,8 +240,8 @@ export async function handlePetVoiceHoldStart(requestedBotId?: string): Promise<
     return;
   }
 
-  if (target.readOnlyReason) {
-    emitFeedback(target, target.readOnlyReason, {
+  if (target.disabledReason) {
+    emitFeedback(target, target.disabledReason, {
       idPrefix: "voice:error",
       ttlMs: ERROR_TOAST_TTL_MS,
       badgeLabel: "暂不可发送",

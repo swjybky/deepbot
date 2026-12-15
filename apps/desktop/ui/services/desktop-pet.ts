@@ -4,6 +4,7 @@ import type {
   PetNativeEvent as NativePetEvent,
   PetPosition as NativePetPosition,
 } from "deepbot/native";
+import type { AvatarShape } from "../theme/avatar";
 import type { DesktopNotificationPayload } from "./desktop-notifications";
 
 export type PetBackend =
@@ -62,6 +63,7 @@ export interface PetBotOption {
   id: string;
   name: string;
   color: string;
+  avatar: AvatarShape | null;
   unread: boolean;
   disabledReason?: string;
 }
@@ -308,6 +310,7 @@ function toNativeRenderState(state: PetRenderState) {
       id: opt.id,
       name: opt.name,
       color: opt.color,
+      avatar: opt.avatar,
       unread: opt.unread,
       disabledReason: opt.disabledReason ?? null,
     })),
@@ -375,12 +378,9 @@ export function createNativeDesktopPetTransport(native: NativeDesktopPetModule):
     probe: async () => normalizeCapability(await native.probe()),
     notify: async (event) => {
       const mood = moodForNotification(event);
-      const color = event.botColor || lastRenderState.targetBotColor;
       const nextState: PetRenderState = {
         ...lastRenderState,
-        dnd: lastRenderState.dnd,
         mood: mood === "idle" ? lastRenderState.mood : mood,
-        ...(color ? { targetBotColor: color } : {}),
         bubbles: [
           {
             id: event.id,

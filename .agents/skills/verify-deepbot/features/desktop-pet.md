@@ -4,6 +4,8 @@
 
 ## Sub-features
 
+- `desktop-pet-avatar` 在宠物环形菜单选择 Bot，宠物立即换造型与配色。主窗口切换对话、收到和点击其他 Bot 的通知都不改变宠物目标。删除目标后选中首个可发信 Bot。
+
 - `desktop-pet-degradation` 在纯 Wayland 无 Xwayland 的隔离无头 GNOME Shell 中，「启用桌面宠物」开关置灰且状态行清晰提示已自动降级为系统通知。
 - `desktop-pet-focus-dnd` 在「通用 → 通知与免打扰」切换「专注免打扰」（关闭 / 30 分钟 / 1 小时 / 持续开启），即时显示免打扰状态并静默系统通知与宠物气泡；定时到期自动恢复。
 - `desktop-pet-toggles` 切换「全屏与专注时自动隐藏」「语音识别后直接发送」并持久化。
@@ -27,7 +29,9 @@ Preconditions:
   - 滚动 `id:settings-scroll` 展开桌面宠物与语音识别区（`settings-pet-and-voice.png`），切换 `id:settings-pet-hide-fullscreen` 与 `id:settings-pet-voice-auto-send`。
   - 依次切换 `id:settings-voice-provider-deepseek`（断言 `id:settings-voice-model` 消失）、`id:settings-voice-provider-aliyun`（断言 `id:settings-voice-model` 出现）、`id:settings-voice-provider-local`（断言 `id:settings-voice-local-panel` 出现、`id:settings-voice-api-key` 消失，向 `id:settings-voice-local-path` 填入不存在路径并点 `id:settings-voice-local-validate` 验证「本地模型路径不存在」提示，`settings-voice-local.png`）、`id:settings-voice-provider-xiaomi`，向 `id:settings-voice-api-key` 填入测试密钥并按 `id:settings-voice-save`，等待出现「已配置密钥」（`settings-voice-saved.png`）。
 - **持久化与密钥脱敏旁证。** 运行 `pnpm --silent verify api snapshot --run <run> --pick voiceConfig`，核对 `provider` 为 `"xiaomi"`、`providers.xiaomi.hasApiKey` 为 `true`，且输出中不包含明文 `apiKey` 字段。
-- **无法在隔离无头实例直接覆盖的实机项。** 真实 Xwayland/X11 悬浮窗视觉与拖拽吸边、真实麦克风硬件采集、真实云端 ASR 网络连通、第三方全屏应用自动隐藏需在实机桌面环境验证；纯逻辑与 UI 状态流转由 `apps/desktop/tests/desktop-pet-settings.test.tsx`、`desktop-pet.test.tsx`、`pet-bubbles.test.tsx`、`desktop-voice.test.tsx`、`desktop-notifications.test.tsx` 与 `cargo test` 覆盖。
+- **悬浮窗切换。** 在仓库根目录运行 `bash tools/verify/scenarios/desktop-pet-avatar.sh`。需要 Xwayland、xcompmgr、xdotool、ImageMagick 7。脚本自建并停止独立实例，输出 run 和证据目录。对比 `picker.png` 和 `blue.png`，小菜的珊瑚鲨变为海蓝的水滴鲨。核对 `main-unchanged.png` 仍为小菜，点键盘图标后 `quick-input.png` 为海蓝。
+- **通知与回退。** 关闭「仅在窗口未聚焦时提醒」，让另外两个 Bot 在离开其聊天后回复。核对气泡向上堆叠并各自显示来源，点其中一条只切换主窗口。在隔离实例的侧栏删除宠物目标，核对宠物回退、主窗口保留原对话。
+- **无法在隔离无头实例直接覆盖的实机项。** 多屏拖拽吸边、真实麦克风硬件采集、真实云端 ASR 网络连通、第三方全屏应用自动隐藏需在实机桌面环境验证；纯逻辑与 UI 状态流转由 `apps/desktop/tests/desktop-pet-settings.test.tsx`、`desktop-pet.test.tsx`、`pet-bubbles.test.tsx`、`desktop-voice.test.tsx`、`desktop-notifications.test.tsx` 与 `cargo test` 覆盖。
 
 ## Gotchas
 

@@ -11,7 +11,7 @@ use std::time::Instant;
 use gtk4::{cairo, gdk, gio, glib, prelude::*};
 
 use super::draw::{
-    BubbleMetrics, BubbleStackAnimState, PetAnimState, PetMood, PetWorkStatus, draw_bubble_stack,
+    BubbleMetrics, BubbleStackAnimState, PetAnimState, PetMood, draw_bubble_stack,
     draw_pet, draw_radial_menu, measure_bubble_metrics_bounded,
 };
 use super::geometry::{
@@ -512,21 +512,7 @@ impl PetWindowRuntime {
         let had_badge = self.anim.borrow().has_badge();
         {
             let mut anim = self.anim.borrow_mut();
-            anim.set_state(
-                PetMood::parse(&state.mood),
-                state.dnd,
-                state.target_bot_color.as_deref(),
-                state.badge_count,
-                state.approval_badge_count,
-            );
-            anim.set_work_status(match state.work_status.as_ref() {
-                Some(ws) => PetWorkStatus {
-                    available: ws.available,
-                    running_count: ws.running_count,
-                    unseen_count: ws.unseen_count,
-                },
-                None => PetWorkStatus::default(),
-            });
+            anim.set_state(state);
             if let Some(voice) = state.voice.as_ref() {
                 anim.set_voice(voice.level, voice.elapsed_ms, voice.cancelling);
             } else {
@@ -1296,21 +1282,7 @@ impl LinuxPetHost {
         popover.set_has_arrow(false);
 
         let mut initial_anim = PetAnimState::default();
-        initial_anim.set_state(
-            PetMood::parse(&state.mood),
-            state.dnd,
-            state.target_bot_color.as_deref(),
-            state.badge_count,
-            state.approval_badge_count,
-        );
-        initial_anim.set_work_status(match state.work_status.as_ref() {
-            Some(ws) => PetWorkStatus {
-                available: ws.available,
-                running_count: ws.running_count,
-                unseen_count: ws.unseen_count,
-            },
-            None => PetWorkStatus::default(),
-        });
+        initial_anim.set_state(state);
         if let Some(voice) = state.voice.as_ref() {
             initial_anim.set_voice(voice.level, voice.elapsed_ms, voice.cancelling);
         }
@@ -1980,7 +1952,7 @@ impl LinuxPetHost {
                             *rt.target_bot_id.borrow_mut() = Some(opt.id.clone());
                             *rt.target_bot_name.borrow_mut() = Some(opt.name.clone());
                             *rt.target_bot_color.borrow_mut() = Some(opt.color.clone());
-                            rt.anim.borrow_mut().target_bot_rgb = super::draw::parse_hex_rgb(&opt.color);
+                            rt.anim.borrow_mut().set_target(Some(&opt));
                             {
                                 let mut st = rt.menu_state.borrow_mut();
                                 st.picker_open = false;

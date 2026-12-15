@@ -14,7 +14,7 @@
 为 DeepBot PC 端构建一套「**桌面宠物悬浮伴侣 + 统一通知路由与自动降级体系**」，使后续 6 个开发阶段可以直接按本文档拆单实施与验收：
 
 1. **统一通知路由与无感降级**：启用桌面宠物且宿主能力可用时，常规通知走宠物气泡与角标，不再重复弹系统通知；未启用、暂停或环境不支持（纯 Wayland 无 Xwayland、纯 X11 无合成器等）时自动退回现有系统原生通知；**审批类消息始终双通道同时触发（宠物紧急气泡 + 系统原生通知）**。
-2. **全 Bot 共用经典形象**：所有 Bot 共用一个 DeepBot 经典果冻鲨鱼形象，不随 Bot 更换物种，统一承载多 Bot 通知汇聚、未读角标、状态表情、拖拽贴边记位、透明区点穿、多屏适配与全屏/专注自动隐藏。
+2. **宠物随选中的 Bot 变身**。宠物使用独立目标的鲨鱼造型和颜色，保留多 Bot 通知汇聚、未读角标、状态表情、拖拽贴边记位、透明区点穿、多屏适配与全屏/专注自动隐藏。
 3. **高频轻交互闭环**：宠物右侧环形菜单提供「按住说话」「快捷输入」「Bot 切换」三个高频入口，支持明确指定发信目标 Bot；快捷输入弹回主窗口侧完成以彻底规避 Xwayland 中文输入法风险；按住说话复用手机端云端 ASR 能力。
 4. **最小侵入与可分单验证**：前 4 个开发单完全零后端协议改动，仅按住说话阶段引入极薄的 ASR 配置与转写协议，复用现有 `~/.deepbot/` `0600` 密钥安全模型。
 
@@ -147,12 +147,11 @@ export type PetAvailability =
 
 ## 2. 宠物窗口设计
 
-### 2.1 形象定位：全 Bot 共用 DeepBot 经典形象
+### 2.1 宠物形象随目标 Bot 变化
 
-- **统一主体**：所有 Bot 共用一个 DeepBot 经典形象——以 [avatar.ts](../apps/desktop/ui/theme/avatar.ts#L45-L52) 的 `jelly`（圆润果冻鲨鱼身 + 右倾背鳍）与品牌紫 `#6A2CF0`（参考 [deepbot-macos.svg](../apps/desktop/assets/deepbot-macos.svg)）为基准，在 Cairo / CoreGraphics / Direct2D 中绘制一致的 3D 果冻高光、底部通透反光与两颗白色胶囊眼。
-- **不换形象，只做轻量来源标记**：
-  - 宠物本体始终保持经典紫色果冻鲨鱼外观；
-  - 在宠物左下/下方（或环形菜单的 Bot 切换按钮上）展示当前选定发信目标 Bot 的小型彩色指示点（`targetBot.color`），气泡弹出时在气泡顶部用彩色圆点 + Bot 名标明消息来源，做到「一眼认出是 DeepBot，又能分清是哪个 Bot」。
+- 环形菜单切换 Bot 后，宠物立即换成该 Bot 的造型与配色。头像和宠物共用 [avatar.ts](../apps/desktop/ui/theme/avatar.ts) 中的 13 种鲨鱼造型和 11 种配色，保留圆角、旋转、背鳍、果冻高光、眨眼和悬停跟随。
+- 造型缺失时使用经典果冻鲨鱼，颜色缺失时使用品牌紫 `#6A2CF0`。没有可用 Bot 时显示经典紫色果冻鲨鱼。
+- 宠物左下方和切换按钮显示目标 Bot 的颜色。每条通知气泡顶部用圆点和名字标明发送者。收到或点击其他 Bot 的气泡都不改变宠物形象。
 
 ### 2.2 窗口几何、透明穿透与 Linux 双 Display 实现
 
@@ -362,13 +361,11 @@ export interface PetSavedPosition {
      - 最多直接展示 6 个 Bot，超过时支持鼠标滚轮滚动；每行展示 `Bot 颜色圆点 + Bot 名称 + 未读小红点 + 当前勾选标记`；
      - 点击某 Bot 后立即更新 `petTargetBotId`、持久化至本地偏好、关闭选择浮层并轻闪确认。
 
-### 4.3 `petTargetBotId` 状态与主窗口解耦规则
+### 4.3 宠物与主窗口独立选择 Bot
 
-- 宠物维护独立的 `petTargetBotId`（存入本地 `Preferences`，缺省回退至主窗口 `currentBotId`，若该 Bot 被删除/隐藏/变只读则自动回退到首个可发信 Bot）；
-- **单向独立，按需联动**：
-  - 在宠物环形菜单里切换 `petTargetBotId`，**只改变宠物的「按住说话」与「快捷输入」目标**，不强行切走用户主窗口里正在浏览的对话；
-  - 用户点击宠物的「快捷输入」时，主窗口侧明确切向 `petTargetBotId` 并准备发信；
-  - 用户在主窗口正常切换 Bot 时，不覆盖用户在宠物上显式锁定的 `petTargetBotId`（避免用户刚固定把语音发给「小波」又被切主窗时意外改走）。
+- 继续使用本地偏好 `desktopPetTargetBotId`，旧数据无需迁移。重连后收到当前会话的快照再核对目标。首次启用或目标已删除、隐藏、变为只读时，选择列表首个可发信的 Bot 并记住它。新回复造成的排序变化不影响选择。
+- 环形菜单只改变宠物的形象、按住说话与快捷输入的目标。主窗口切换对话不改变宠物目标。
+- 点击快捷输入时，主窗口打开宠物目标的输入框。点击通知气泡时，主窗口打开来源 Bot 的对话。
 
 ---
 
@@ -589,7 +586,7 @@ impl DesktopVoice {
 ```
 
 关键载荷摘要：
-- `PetRenderState`：`mood`、`badgeCount`、`approvalBadgeCount`、`targetBot: { id, name, color }`、`botOptions: [{ id, name, color, unread, disabledReason? }]`、`bubble?: { id, kind, botId, botName, botColor, title, body, count, moreSummary?, persistent }`、`voice?: { phase, elapsedMs, level, cancelling }`、`hideOnFullscreen`、`dnd`。
+- `PetRenderState`：`mood`、`badgeCount`、`approvalBadgeCount`、`targetBotId`、`targetBotName`、`targetBotColor`、`botOptions: [{ id, name, color, avatar?: { d, body, strokeWidth, rotate }, unread, disabledReason? }]`、`bubbles: [{ id, kind, botId, botName, botColor, body, count, moreSummary?, persistent }]`、`voice?: { phase, elapsedMs, level, cancelling }`、`hideOnFullscreen`、`dnd`。
 - `PetNativeEvent`（枚举标签）：`bubble_clicked { bubbleId, botId, workId?, attentionId? }`、`bubble_dismissed { bubbleId }`、`pet_double_clicked`、`quick_input_requested { targetBotId }`、`target_bot_selected { botId }`、`voice_hold_start { targetBotId }`、`voice_hold_cancel_zone { cancelling }`、`voice_hold_end { cancelled }`、`position_changed { position }`、`fullscreen_changed { active }`、`context_action { action: "show_main" | "pause_30m" | "pause_1h" | "pause_manual" | "open_settings" | "quit" }`、`window_lost { reason }`。
 
 ### 8.3 协议改动清单（仅阶段 5，前 4 阶段零改动）
@@ -736,7 +733,7 @@ flowchart LR
   - [ ] 右侧边缘自动镜像向左展开，点击透明外部或按 `Esc` 自动收起
   - [ ] Bot 选择列表支持置顶优先、过滤隐藏、置灰只读、选中持久化且不打断主窗当前阅读
   - [ ] 快捷输入唤起主窗口切换目标 Bot 并自动聚焦原生输入框（保留已有草稿）
-- **可观察结果**：单击宠物展开扇形菜单，靠右吸边时自动向左展开不裁切；在菜单中切换目标 Bot 后底部槽位颜色同步变化；点击快捷输入立即拉起主窗口并聚焦到目标 Bot 输入框，可直接原生中文输入并回车发送。
+- **可观察结果**：单击宠物展开扇形菜单，靠右吸边时自动向左展开不裁切；在菜单中切换目标 Bot 后宠物造型、配色与切换按钮同步变化。点击快捷输入时主窗口打开目标 Bot 的输入框，可直接输入中文并回车发送。
 - **验收标准**：
   - [ ] **单元**：`nsh test apps/desktop/tests/desktop-pet.test.tsx` + Rust 扇形命中与镜像坐标单测全绿
   - [ ] **实测**：隔离无头 GNOME Shell 原生实测并附成对截图：① 自由位置右侧展开环形菜单；② 贴右边缘左侧镜像展开 + Bot 选择列表；③ 点击快捷输入拉起主窗口聚焦目标 Bot 输入框并发送消息；`pnpm --silent verify quick` 全绿
