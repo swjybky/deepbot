@@ -4,11 +4,16 @@
 
 use super::PetPosition;
 
-pub const PET_WINDOW_WIDTH: i32 = 108;
+pub const PET_WINDOW_WIDTH: i32 = 120;
 pub const PET_WINDOW_HEIGHT: i32 = 112;
 pub const PET_ANCHOR_X: f64 = 50.0;
 pub const PET_ANCHOR_Y: f64 = 62.0;
 pub const PET_BODY_RADIUS: f64 = 38.0;
+pub const PET_WORK_BUTTON_X: f64 = 99.5;
+pub const PET_WORK_RUNNING_Y: f64 = 52.5;
+pub const PET_WORK_UNSEEN_Y: f64 = 82.0;
+pub const PET_WORK_BUTTON_RADIUS: f64 = 13.0;
+pub const PET_WORK_HIT_RADIUS: f64 = 14.5;
 pub const PET_SNAP_THRESHOLD: f64 = 48.0;
 pub const PET_DRAG_THRESHOLD: f64 = 5.0;
 pub const PET_LONG_PRESS_MS: u64 = 280;
@@ -355,14 +360,73 @@ impl PetEdge {
     }
 }
 
-/// Explicit state machine separating short click, drag-to-move, and long-press direct voice hold
-/// on the pet body without scattered boolean flags.
+/// Two compact work-overview status buttons docked on the right side of the pet,
+/// mirroring the sidebar top-left "进行中" (`Running`) and "已完成" (`Unseen`) circles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PetWorkStatusKind {
+    Running,
+    Unseen,
+}
+
+impl PetWorkStatusKind {
+    pub const ALL: [PetWorkStatusKind; 2] = [PetWorkStatusKind::Running, PetWorkStatusKind::Unseen];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PetWorkStatusKind::Running => "running",
+            PetWorkStatusKind::Unseen => "unseen",
+        }
+    }
+}
+
+/// Center `(cx, cy)` in pet-window local coordinates for each right-side work status button.
+pub const fn pet_work_button_center(kind: PetWorkStatusKind) -> (f64, f64) {
+    match kind {
+        PetWorkStatusKind::Running => (PET_WORK_BUTTON_X, PET_WORK_RUNNING_Y),
+        PetWorkStatusKind::Unseen => (PET_WORK_BUTTON_X, PET_WORK_UNSEEN_Y),
+    }
+}
+
+/// Hit-tests local coordinates against the two right-side work status buttons.
+/// Returns `None` whenever the buttons are hidden (e.g. during recording or right-side radial menu).
+pub fn hit_test_pet_work_status(px: f64, py: f64, visible: bool) -> Option<PetWorkStatusKind> {
+    if !visible || !px.is_finite() || !py.is_finite() {
+        return None;
+    }
+    let hit_r_sq = PET_WORK_HIT_RADIUS * PET_WORK_HIT_RADIUS;
+    for kind in PetWorkStatusKind::ALL {
+        let (cx, cy) = pet_work_button_center(kind);
+        let dx = px - cx;
+        let dy = py - cy;
+        if dx * dx + dy * dy <= hit_r_sq {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+/// Interactive `XShape` scanline rectangles for the two right-side work status buttons.
+pub fn pet_work_status_input_rects(visible: bool) -> Vec<Rect> {
+    if !visible {
+        return Vec::new();
+    }
+    let mut rects = Vec::new();
+    for kind in PetWorkStatusKind::ALL {
+        let (cx, cy) = pet_work_button_center(kind);
+        rects.extend(circular_input_rects(cx, cy, PET_WORK_HIT_RADIUS, 2));
+    }
+    rects
+}
+
+/// Explicit state machine separating short click, drag-to-move, long-press direct voice hold
+/// on the pet body, and dedicated clicks on the right-side work status buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PetPressMode {
     Idle,
     PendingHold,
     Dragging,
     VoiceHold { cancelling: bool },
+    WorkStatusButton(PetWorkStatusKind),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,6 +438,7 @@ pub enum PetPressAction {
     StartVoiceHold,
     VoiceCancelZone(bool),
     EndVoiceHold { cancelled: bool },
+    ActivateWorkStatus(PetWorkStatusKind),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,6 +460,30 @@ impl PetPressState {
     pub fn on_press_begin(&mut self) {
         self.mode = PetPressMode::PendingHold;
         self.suppress_click = false;
+    }
+
+    pub fn on_work_button_press(&mut self, kind: PetWorkStatusKind) {
+        self.mode = PetPressMode::WorkStatusButton(kind);
+        self.suppress_click = true;
+    }
+
+    pub fn pressed_work_button(&self) -> Option<PetWorkStatusKind> {
+        match self.mode {
+            PetPressMode::WorkStatusButton(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
+    pub fn on_work_button_end(&mut self, released_on: Option<PetWorkStatusKind>) -> PetPressAction {
+        let prev = self.mode;
+        self.mode = PetPressMode::Idle;
+        self.suppress_click = true;
+        match prev {
+            PetPressMode::WorkStatusButton(kind) if released_on == Some(kind) => {
+                PetPressAction::ActivateWorkStatus(kind)
+            }
+            _ => PetPressAction::None,
+        }
     }
 
     pub fn on_long_press_timeout(&mut self) -> PetPressAction {
@@ -428,7 +517,7 @@ impl PetPressState {
                     PetPressAction::None
                 }
             }
-            PetPressMode::Idle => PetPressAction::None,
+            PetPressMode::Idle | PetPressMode::WorkStatusButton(_) => PetPressAction::None,
         }
     }
 
@@ -437,6 +526,10 @@ impl PetPressState {
         self.mode = PetPressMode::Idle;
         match prev {
             PetPressMode::PendingHold | PetPressMode::Idle => PetPressAction::None,
+            PetPressMode::WorkStatusButton(_) => {
+                self.suppress_click = true;
+                PetPressAction::None
+            }
             PetPressMode::Dragging => {
                 self.suppress_click = true;
                 PetPressAction::EndDrag
@@ -461,6 +554,10 @@ impl PetPressState {
             PetPressMode::Dragging => {
                 self.suppress_click = true;
                 PetPressAction::EndDrag
+            }
+            PetPressMode::WorkStatusButton(_) => {
+                self.suppress_click = true;
+                PetPressAction::None
             }
             PetPressMode::PendingHold | PetPressMode::Idle => PetPressAction::None,
         }
@@ -686,9 +783,9 @@ pub fn circular_input_rects(cx: f64, cy: f64, radius: f64, band_height: i32) -> 
 /// Bounding rectangle for the top-right unread/approval badge pill so XShape input covers it.
 pub fn pet_badge_rect() -> Rect {
     Rect::new(
-        (PET_ANCHOR_X + 10.0).floor() as i32,
-        (PET_ANCHOR_Y - 40.0).floor() as i32,
-        44,
+        (PET_ANCHOR_X + 7.0).floor() as i32,
+        (PET_ANCHOR_Y - 42.0).floor() as i32,
+        42,
         28,
     )
 }
@@ -1350,5 +1447,65 @@ mod tests {
             assert!(e.x <= c.x && e.right() >= c.right());
             assert!(e.y <= c.y && e.bottom() >= c.bottom());
         }
+    }
+
+    #[test]
+    fn work_status_buttons_sit_outside_pet_body_and_badge_with_click_through_gaps() {
+        let (rx, ry) = pet_work_button_center(PetWorkStatusKind::Running);
+        let (ux, uy) = pet_work_button_center(PetWorkStatusKind::Unseen);
+
+        // Both circles lie inside the pet window, to the right of the visual shark body (x <= 80),
+        // without overlapping each other or the top-right unread badge.
+        assert!(rx - PET_WORK_BUTTON_RADIUS > 80.0);
+        assert!(rx + PET_WORK_BUTTON_RADIUS < PET_WINDOW_WIDTH as f64);
+        assert!(uy - ry >= PET_WORK_BUTTON_RADIUS * 2.0 + 2.0);
+        assert!(uy + PET_WORK_BUTTON_RADIUS < PET_WINDOW_HEIGHT as f64);
+        let badge = pet_badge_rect();
+        assert!(!badge.contains_point(rx, ry));
+        assert!(!badge.contains_point(ux, uy));
+
+        // Hit testing detects both buttons when visible and ignores them when hidden.
+        assert_eq!(hit_test_pet_work_status(rx, ry, true), Some(PetWorkStatusKind::Running));
+        assert_eq!(hit_test_pet_work_status(ux, uy, true), Some(PetWorkStatusKind::Unseen));
+        assert_eq!(hit_test_pet_work_status(PET_ANCHOR_X, PET_ANCHOR_Y, true), None);
+        assert_eq!(hit_test_pet_work_status(2.0, 2.0, true), None);
+        assert_eq!(hit_test_pet_work_status(rx, ry, false), None);
+        assert_eq!(hit_test_pet_work_status(ux, uy, false), None);
+
+        // XShape input rects cover both buttons when visible, stay click-through in corners, and vanish when hidden.
+        let rects = pet_work_status_input_rects(true);
+        assert!(rects.iter().any(|r| r.contains_point(rx, ry)));
+        assert!(rects.iter().any(|r| r.contains_point(ux, uy)));
+        assert!(!rects.iter().any(|r| r.contains_point(PET_ANCHOR_X, PET_ANCHOR_Y)));
+        assert!(!rects.iter().any(|r| r.contains_point((PET_WINDOW_WIDTH - 2) as f64, 2.0)));
+        assert!(pet_work_status_input_rects(false).is_empty());
+    }
+
+    #[test]
+    fn pet_press_state_machine_isolates_work_status_buttons_from_drag_voice_and_body_click() {
+        let mut press = PetPressState::default();
+
+        // Clicking a right-side work status button never triggers drag, voice hold, or body click.
+        press.on_work_button_press(PetWorkStatusKind::Running);
+        assert_eq!(press.pressed_work_button(), Some(PetWorkStatusKind::Running));
+        assert_eq!(press.on_pointer_move(20.0, 0.0), PetPressAction::None);
+        assert_eq!(press.on_long_press_timeout(), PetPressAction::None);
+        assert!(!press.is_voice_hold());
+        assert_eq!(
+            press.on_work_button_end(Some(PetWorkStatusKind::Running)),
+            PetPressAction::ActivateWorkStatus(PetWorkStatusKind::Running)
+        );
+        assert_eq!(press.pressed_work_button(), None);
+        assert!(press.take_suppress_click());
+        assert!(!press.take_suppress_click());
+
+        // Dragging pointer off the button before release cancels activation while still suppressing body click.
+        press.on_work_button_press(PetWorkStatusKind::Unseen);
+        assert_eq!(press.on_work_button_end(None), PetPressAction::None);
+        assert!(press.take_suppress_click());
+
+        press.on_work_button_press(PetWorkStatusKind::Unseen);
+        assert_eq!(press.on_press_cancel(), PetPressAction::None);
+        assert!(press.take_suppress_click());
     }
 }

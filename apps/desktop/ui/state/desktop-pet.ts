@@ -26,6 +26,8 @@ import {
   type PetRenderState,
   type PetSavedPosition,
   type PetUnavailableReason,
+  type PetWorkOverviewKind,
+  type PetWorkStatusState,
 } from "../services/desktop-pet";
 import { bots, currentBot, currentBotId } from "./bots";
 import {
@@ -69,9 +71,11 @@ import {
   openModal,
   requestChatScrollToBottom,
   requestComposerFocus,
+  requestWorkOverview,
   settingsSection,
 } from "./ui";
 import { isUnread } from "./unread";
+import { workOverview } from "./work-overview";
 import { excludedOwnership } from "./work-seen";
 
 export type {
@@ -83,6 +87,8 @@ export type {
   PetRenderState,
   PetSavedPosition,
   PetUnavailableReason,
+  PetWorkOverviewKind,
+  PetWorkStatusState,
 } from "../services/desktop-pet";
 
 export type PetPauseReason =
@@ -700,6 +706,12 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
     dnd,
   });
 
+  const overview = workOverview();
+  const workStatus: PetWorkStatusState = {
+    available: overview.available,
+    runningCount: overview.runningTotal,
+    unseenCount: overview.unseenTotal,
+  };
   const botOptions = buildPetBotOptions(uiBots, isUnread);
   const target = resolvePetTargetBot(prefs.desktopPetTargetBotId, currentBot().id, botOptions);
   const fallbackColor = target?.color ?? currentBot().color;
@@ -712,6 +724,7 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
     botOptions,
     badgeCount: badges.unreadBotCount,
     approvalBadgeCount: badges.pendingApprovalCount,
+    workStatus,
     ...(bubble ? { bubble } : {}),
     ...(voice ? { voice } : {}),
   };
@@ -743,7 +756,9 @@ function renderStateKey(state: PetRenderState): string {
   const voiceKey = v
     ? `${v.phase}\u001f${Math.floor(v.elapsedMs / 250)}\u001f${Math.round(v.level * 20)}\u001f${v.cancelling ? 1 : 0}`
     : "";
-  return `${state.mood}|${state.dnd ? 1 : 0}|${state.targetBotId ?? ""}|${state.targetBotName ?? ""}|${state.targetBotColor ?? ""}|${optionsKey}|${state.badgeCount}|${state.approvalBadgeCount}|${bubbleKey}|${voiceKey}`;
+  const ws = state.workStatus;
+  const workKey = ws ? `${ws.available ? 1 : 0}:${ws.runningCount}:${ws.unseenCount}` : "";
+  return `${state.mood}|${state.dnd ? 1 : 0}|${state.targetBotId ?? ""}|${state.targetBotName ?? ""}|${state.targetBotColor ?? ""}|${optionsKey}|${state.badgeCount}|${state.approvalBadgeCount}|${workKey}|${bubbleKey}|${voiceKey}`;
 }
 
 export function dismissPetBubble(bubbleId?: string) {
@@ -883,6 +898,22 @@ export function handlePetQuickInput(event?: {
 }
 
 /**
+ * Click handler for the pet's right-side "进行中" / "已完成" status icons:
+ * brings the main window to front, dismisses any covering modal, and opens the exact
+ * sidebar WorkOverview popover matching the clicked icon.
+ */
+export function handlePetWorkOverviewClick(kind: PetWorkOverviewKind): void {
+  void focusDesktopMainWindow();
+  if (desktopAvailable) {
+    try {
+      Window.orderFront();
+    } catch {}
+  }
+  if (untracked(modal) !== null) closeModal();
+  requestWorkOverview(kind);
+}
+
+/**
  * Enqueues a low-priority voice feedback bubble (unconfigured hint, recorder/ASR error,
  * or sent receipt) without ever preempting an active business or approval notification bubble.
  */
@@ -953,6 +984,10 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
   }
   if (event.type === "voice_hold_end") {
     void handlePetVoiceHoldEnd(event.cancelled);
+    return;
+  }
+  if (event.type === "work_overview_clicked") {
+    handlePetWorkOverviewClick(event.kind);
     return;
   }
   if (event.type === "context_action") {

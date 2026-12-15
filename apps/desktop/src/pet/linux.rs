@@ -11,8 +11,8 @@ use std::time::Instant;
 use gtk4::{cairo, gdk, gio, glib, prelude::*};
 
 use super::draw::{
-    BubbleMetrics, PetAnimState, PetMood, draw_bubble, draw_pet, draw_radial_menu,
-    measure_bubble_metrics,
+    BubbleMetrics, PetAnimState, PetMood, PetWorkStatus, draw_bubble, draw_pet, draw_radial_menu,
+    measure_bubble_metrics, work_status_buttons_visible,
 };
 use super::geometry::{
     BUBBLE_CARD_WIDTH, BUBBLE_HOVER_LEAVE_DEBOUNCE_MS, BubbleLayout, MonitorInfo, PET_ANCHOR_X,
@@ -20,8 +20,8 @@ use super::geometry::{
     PetPressAction, PetPressState, RADIAL_AUTO_CLOSE_MS, RadialMenuHit, RadialMenuLayout,
     RadialMenuState, RadialSlot, Rect, bubble_input_rects, choose_radial_side, circular_input_rects,
     compute_bubble_layout, compute_radial_menu_layout, compute_work_area, default_position,
-    hit_test_radial_menu, is_voice_hold_cancelled, pet_badge_rect, radial_menu_input_rects,
-    resolve_saved_position, snap_and_clamp,
+    hit_test_pet_work_status, hit_test_radial_menu, is_voice_hold_cancelled, pet_badge_rect,
+    pet_work_status_input_rects, radial_menu_input_rects, resolve_saved_position, snap_and_clamp,
 };
 use super::{
     PetBotOption, PetBubbleRenderState, PetCapability, PetNativeEvent, PetOpResult,
@@ -85,10 +85,13 @@ pub(crate) fn hide_main_gtk_window() -> bool {
     true
 }
 
-fn apply_pet_input_region(surface: &gdk::Surface, has_badge: bool) {
+fn apply_pet_input_region(surface: &gdk::Surface, has_badge: bool, work_status_visible: bool) {
     let mut rects = circular_input_rects(PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS, 2);
     if has_badge {
         rects.push(pet_badge_rect());
+    }
+    if work_status_visible {
+        rects.extend(pet_work_status_input_rects(true));
     }
     let region = cairo::Region::create();
     for rect in rects {
@@ -191,6 +194,7 @@ fn scale_for_logical_point(monitors: &[MonitorInfo], lx: f64, ly: f64) -> i32 {
 #[derive(Default)]
 struct DragState {
     press: PetPressState,
+    start_local: (f64, f64),
     start_win_px: (i32, i32),
     start_ptr_px: (i32, i32),
     scale: i32,
@@ -232,6 +236,7 @@ struct PetWindowRuntime {
     menu_last_frame_at: RefCell<Option<Instant>>,
     pet_pointer_inside: RefCell<bool>,
     menu_pointer_inside: RefCell<bool>,
+    last_work_status_visible: RefCell<bool>,
     target_bot_id: RefCell<Option<String>>,
     target_bot_name: RefCell<Option<String>>,
     target_bot_color: RefCell<Option<String>>,
@@ -384,8 +389,60 @@ impl PetWindowRuntime {
         }
     }
 
+    fn sync_pet_input_region(&self) {
+        if let Some(surface) = self.window.surface() {
+            let anim = self.anim.borrow();
+            apply_pet_input_region(&surface, anim.has_badge(), anim.work_status_visible());
+        }
+    }
+
+    fn sync_work_status_visibility(&self) {
+        let (menu_visible, menu_side) = {
+            let menu = self.menu_state.borrow();
+            (menu.is_visible(), menu.side)
+        };
+        let visible_now = {
+            let mut anim = self.anim.borrow_mut();
+            anim.work_status_suppressed_by_menu =
+                menu_visible && matches!(menu_side, super::geometry::RadialSide::Right);
+            let visible = work_status_buttons_visible(anim.effective_mood(), menu_visible, menu_side);
+            if !visible {
+                anim.hovered_work_status = None;
+                anim.pressed_work_status = None;
+            }
+            visible
+        };
+        let prev_visible = self.last_work_status_visible.replace(visible_now);
+        if prev_visible != visible_now {
+            if !visible_now {
+                self.drawing_area.set_cursor_from_name(None);
+            }
+            self.sync_pet_input_region();
+            self.drawing_area.queue_draw();
+        }
+    }
+
+    fn update_pet_hover(&self, x: f64, y: f64) {
+        let (hover_changed, hovered_btn) = {
+            let mut anim = self.anim.borrow_mut();
+            anim.hover_local = Some((x, y));
+            let next_btn = hit_test_pet_work_status(x, y, anim.work_status_visible());
+            let changed = anim.hovered_work_status != next_btn;
+            anim.hovered_work_status = next_btn;
+            (changed, next_btn)
+        };
+        if hover_changed {
+            self.drawing_area
+                .set_cursor_from_name(hovered_btn.map(|_| "pointer"));
+            self.drawing_area.queue_draw();
+        }
+    }
+
     fn apply_state(&self, state: &PetRenderState) {
-        let had_badge = self.anim.borrow().has_badge();
+        let (had_badge, had_work_visible) = {
+            let anim = self.anim.borrow();
+            (anim.has_badge(), anim.work_status_visible())
+        };
         {
             let mut anim = self.anim.borrow_mut();
             anim.set_state(
@@ -395,6 +452,14 @@ impl PetWindowRuntime {
                 state.badge_count,
                 state.approval_badge_count,
             );
+            anim.set_work_status(match state.work_status.as_ref() {
+                Some(ws) => PetWorkStatus {
+                    available: ws.available,
+                    running_count: ws.running_count,
+                    unseen_count: ws.unseen_count,
+                },
+                None => PetWorkStatus::default(),
+            });
             if let Some(voice) = state.voice.as_ref() {
                 anim.set_voice(voice.level, voice.elapsed_ms, voice.cancelling);
             } else {
@@ -409,12 +474,21 @@ impl PetWindowRuntime {
                 let keep_cancelling = anim.voice_cancelling && anim.direct_voice_pending;
                 anim.set_voice(0.0, 0, keep_cancelling);
             }
+            if !anim.work_status_visible() {
+                anim.hovered_work_status = None;
+                anim.pressed_work_status = None;
+            }
         }
-        let has_badge = self.anim.borrow().has_badge();
-        if had_badge != has_badge
-            && let Some(surface) = self.window.surface()
-        {
-            apply_pet_input_region(&surface, has_badge);
+        let (has_badge, work_visible) = {
+            let anim = self.anim.borrow();
+            (anim.has_badge(), anim.work_status_visible())
+        };
+        *self.last_work_status_visible.borrow_mut() = work_visible;
+        if had_badge != has_badge || had_work_visible != work_visible {
+            if !work_visible {
+                self.drawing_area.set_cursor_from_name(None);
+            }
+            self.sync_pet_input_region();
         }
         *self.target_bot_id.borrow_mut() = state.target_bot_id.clone();
         *self.target_bot_name.borrow_mut() = state.target_bot_name.clone();
@@ -456,6 +530,7 @@ impl PetWindowRuntime {
     }
 
     fn sync_menu_window(&self) {
+        self.sync_work_status_visibility();
         let state = self.menu_state.borrow().clone();
         if !state.is_visible() {
             *self.menu_layout.borrow_mut() = None;
@@ -1087,6 +1162,14 @@ impl LinuxPetHost {
             state.badge_count,
             state.approval_badge_count,
         );
+        initial_anim.set_work_status(match state.work_status.as_ref() {
+            Some(ws) => PetWorkStatus {
+                available: ws.available,
+                running_count: ws.running_count,
+                unseen_count: ws.unseen_count,
+            },
+            None => PetWorkStatus::default(),
+        });
         if let Some(voice) = state.voice.as_ref() {
             initial_anim.set_voice(voice.level, voice.elapsed_ms, voice.cancelling);
         }
@@ -1119,6 +1202,7 @@ impl LinuxPetHost {
             menu_last_frame_at: RefCell::new(None),
             pet_pointer_inside: RefCell::new(false),
             menu_pointer_inside: RefCell::new(false),
+            last_work_status_visible: RefCell::new(initial_anim.work_status_visible()),
             target_bot_id: RefCell::new(state.target_bot_id.clone()),
             target_bot_name: RefCell::new(state.target_bot_name.clone()),
             target_bot_color: RefCell::new(state.target_bot_color.clone()),
@@ -1263,19 +1347,24 @@ impl LinuxPetHost {
                     return;
                 };
                 if let Some(surface) = win.surface() {
-                    let has_badge = rt.anim.borrow().has_badge();
-                    apply_pet_input_region(&surface, has_badge);
+                    {
+                        let anim = rt.anim.borrow();
+                        apply_pet_input_region(&surface, anim.has_badge(), anim.work_status_visible());
+                    }
                     let weak_layout = Rc::downgrade(&rt);
                     // Must run AFTER GTK 4's default layout handler, which resets ShapeInput to the full box.
                     surface.connect_closure(
                         "layout",
                         true,
                         glib::closure_local!(move |surf: gdk::Surface, _w: i32, _h: i32| {
-                            let badge = weak_layout
+                            let (badge, work_visible) = weak_layout
                                 .upgrade()
-                                .map(|r| r.anim.borrow().has_badge())
-                                .unwrap_or(false);
-                            apply_pet_input_region(&surf, badge);
+                                .map(|r| {
+                                    let anim = r.anim.borrow();
+                                    (anim.has_badge(), anim.work_status_visible())
+                                })
+                                .unwrap_or((false, false));
+                            apply_pet_input_region(&surf, badge, work_visible);
                         }),
                     );
                     if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
@@ -1295,8 +1384,7 @@ impl LinuxPetHost {
                     return;
                 };
                 if let Some(surface) = win.surface() {
-                    let has_badge = rt.anim.borrow().has_badge();
-                    apply_pet_input_region(&surface, has_badge);
+                    rt.sync_pet_input_region();
                     if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
                         *rt.xid.borrow_mut() = Some(xid);
                         let (lx, ly) = *rt.logical_origin.borrow();
@@ -1308,8 +1396,7 @@ impl LinuxPetHost {
                     if let Some(rt) = weak_reapply.upgrade()
                         && let Some(surface) = rt.window.surface()
                     {
-                        let has_badge = rt.anim.borrow().has_badge();
-                        apply_pet_input_region(&surface, has_badge);
+                        rt.sync_pet_input_region();
                         let _ = x11::configure_pet_window(&rt.display, &surface);
                         let (lx, ly) = *rt.logical_origin.borrow();
                         rt.move_to_logical(lx, ly);
@@ -1911,17 +1998,29 @@ impl LinuxPetHost {
             *runtime.monitors_signal.borrow_mut() = Some((monitors_model, handler_id));
         }
 
-        // Pointer drag (movement >= 5px before 280ms) + direct long-press hold-to-talk (held >= 280ms).
+        // Pointer drag (movement >= 5px before 280ms), direct long-press hold-to-talk (held >= 280ms),
+        // and dedicated clicks on the right-side work status buttons (isolated from drag/voice/radial).
         {
             let drag = gtk4::GestureDrag::new();
             drag.set_button(1);
             let weak_begin = Rc::downgrade(&runtime);
-            drag.connect_drag_begin(move |_, _, _| {
+            drag.connect_drag_begin(move |_, start_x, start_y| {
                 let Some(rt) = weak_begin.upgrade() else {
                     return;
                 };
                 rt.cancel_snap_timer();
                 rt.cancel_long_press_timer();
+                let work_visible = rt.anim.borrow().work_status_visible();
+                if let Some(kind) = hit_test_pet_work_status(start_x, start_y, work_visible) {
+                    {
+                        let mut d = rt.drag.borrow_mut();
+                        d.press.on_work_button_press(kind);
+                        d.start_local = (start_x, start_y);
+                    }
+                    rt.anim.borrow_mut().pressed_work_status = Some(kind);
+                    rt.drawing_area.queue_draw();
+                    return;
+                }
                 let Some(xid) = *rt.xid.borrow() else {
                     return;
                 };
@@ -1933,6 +2032,7 @@ impl LinuxPetHost {
                 {
                     let mut d = rt.drag.borrow_mut();
                     d.press.on_press_begin();
+                    d.start_local = (start_x, start_y);
                     d.start_win_px = win_px;
                     d.start_ptr_px = ptr_px;
                     d.scale = scale;
@@ -1949,6 +2049,7 @@ impl LinuxPetHost {
                         if action == PetPressAction::StartVoiceHold {
                             rt.close_radial_menu_immediately();
                             rt.anim.borrow_mut().set_direct_voice_pending(true, false);
+                            rt.sync_work_status_visibility();
                             rt.sync_timers();
                             rt.drawing_area.queue_draw();
                             let bot_id = rt.target_bot_id.borrow().clone();
@@ -1964,6 +2065,19 @@ impl LinuxPetHost {
                 let Some(rt) = weak_update.upgrade() else {
                     return;
                 };
+                if let Some(pressed_kind) = rt.drag.borrow().press.pressed_work_button() {
+                    let (sx, sy) = rt.drag.borrow().start_local;
+                    let work_visible = rt.anim.borrow().work_status_visible();
+                    let still_on = hit_test_pet_work_status(sx + offset_x, sy + offset_y, work_visible) == Some(pressed_kind);
+                    let next_visual = still_on.then_some(pressed_kind);
+                    let mut anim = rt.anim.borrow_mut();
+                    if anim.pressed_work_status != next_visual {
+                        anim.pressed_work_status = next_visual;
+                        drop(anim);
+                        rt.drawing_area.queue_draw();
+                    }
+                    return;
+                }
                 let Some(xid) = *rt.xid.borrow() else {
                     return;
                 };
@@ -2007,6 +2121,20 @@ impl LinuxPetHost {
                     return;
                 };
                 rt.cancel_long_press_timer();
+                if rt.drag.borrow().press.pressed_work_button().is_some() {
+                    let (sx, sy) = rt.drag.borrow().start_local;
+                    let work_visible = rt.anim.borrow().work_status_visible();
+                    let released_on = hit_test_pet_work_status(sx + offset_x, sy + offset_y, work_visible);
+                    let action = rt.drag.borrow_mut().press.on_work_button_end(released_on);
+                    rt.anim.borrow_mut().pressed_work_status = None;
+                    rt.drawing_area.queue_draw();
+                    if let PetPressAction::ActivateWorkStatus(kind) = action {
+                        rt.close_radial_menu_immediately();
+                        focus_main_gtk_window();
+                        push_event(PetNativeEvent::work_overview_clicked(kind));
+                    }
+                    return;
+                }
                 let (dx_logical, dy_logical) = {
                     let d = rt.drag.borrow();
                     let scale = d.scale.max(1);
@@ -2022,6 +2150,7 @@ impl LinuxPetHost {
                 match action {
                     PetPressAction::EndVoiceHold { cancelled } => {
                         rt.anim.borrow_mut().set_direct_voice_pending(false, false);
+                        rt.sync_work_status_visibility();
                         rt.sync_timers();
                         rt.drawing_area.queue_draw();
                         push_event(PetNativeEvent::voice_hold_end(cancelled));
@@ -2050,10 +2179,12 @@ impl LinuxPetHost {
                     return;
                 };
                 rt.cancel_long_press_timer();
+                let had_work_pressed = rt.anim.borrow_mut().pressed_work_status.take().is_some();
                 let action = rt.drag.borrow_mut().press.on_press_cancel();
                 match action {
                     PetPressAction::EndVoiceHold { .. } => {
                         rt.anim.borrow_mut().set_direct_voice_pending(false, false);
+                        rt.sync_work_status_visibility();
                         rt.sync_timers();
                         rt.drawing_area.queue_draw();
                         push_event(PetNativeEvent::voice_hold_end(true));
@@ -2065,7 +2196,11 @@ impl LinuxPetHost {
                             snap_and_clamp(cur_logical.0 as f64, cur_logical.1 as f64, &monitors);
                         rt.animate_to_logical(cur_logical, (target_x, target_y), saved_pos);
                     }
-                    _ => {}
+                    _ => {
+                        if had_work_pressed {
+                            rt.drawing_area.queue_draw();
+                        }
+                    }
                 }
             });
             drawing_area.add_controller(drag);
@@ -2120,7 +2255,7 @@ impl LinuxPetHost {
             drawing_area.add_controller(rclick);
         }
 
-        // Hover eye-tracking (starts 30fps spring on hover, returns to 0fps once settled after leave).
+        // Hover eye-tracking + right-side work status button hover feedback.
         {
             let motion = gtk4::EventControllerMotion::new();
             let weak_enter = Rc::downgrade(&runtime);
@@ -2131,14 +2266,14 @@ impl LinuxPetHost {
                     if *rt.bubble_hovered.borrow() {
                         rt.end_bubble_hover();
                     }
-                    rt.anim.borrow_mut().hover_local = Some((x, y));
+                    rt.update_pet_hover(x, y);
                     rt.sync_timers();
                 }
             });
             let weak_motion = Rc::downgrade(&runtime);
             motion.connect_motion(move |_, x, y| {
                 if let Some(rt) = weak_motion.upgrade() {
-                    rt.anim.borrow_mut().hover_local = Some((x, y));
+                    rt.update_pet_hover(x, y);
                     rt.sync_timers();
                 }
             });
@@ -2146,7 +2281,15 @@ impl LinuxPetHost {
             motion.connect_leave(move |_| {
                 if let Some(rt) = weak_leave.upgrade() {
                     *rt.pet_pointer_inside.borrow_mut() = false;
-                    rt.anim.borrow_mut().hover_local = None;
+                    let hover_changed = {
+                        let mut anim = rt.anim.borrow_mut();
+                        anim.hover_local = None;
+                        anim.hovered_work_status.take().is_some()
+                    };
+                    if hover_changed {
+                        rt.drawing_area.set_cursor_from_name(None);
+                        rt.drawing_area.queue_draw();
+                    }
                     rt.sync_timers();
                     rt.schedule_menu_auto_close();
                 }

@@ -1578,9 +1578,12 @@ setDesktopNotificationTransport({
 if (host.params.petStub) {
  const petStub = createDesktopPetStubTransport({ capability: { supported: true, backend: "linux-xwayland" } });
  const syncStats = () => {
+  const latestState = petStub.updateCalls.at(-1) ?? petStub.showCalls.at(-1)?.state;
   void Storage.setItem("fixture:pet-stats", JSON.stringify({
    shows: petStub.showCalls.length,
    hides: petStub.hideCalls,
+   focusCalls: petStub.focusCalls,
+   lastWorkStatus: latestState?.workStatus ?? null,
    fullscreenWatch: petStub.fullscreenWatchValues,
    hideOnClose: petStub.hideOnCloseValues,
   }));
@@ -1591,11 +1594,22 @@ if (host.params.petStub) {
   syncStats();
   return res;
  };
+ const origUpdate = petStub.transport.update;
+ petStub.transport.update = async (state) => {
+  const res = await origUpdate!(state);
+  syncStats();
+  return res;
+ };
  const origHide = petStub.transport.hide;
  petStub.transport.hide = async () => {
   const res = await origHide!();
   syncStats();
   return res;
+ };
+ const origFocus = petStub.transport.focusMainWindow;
+ petStub.transport.focusMainWindow = async () => {
+  await origFocus?.();
+  syncStats();
  };
  const origFs = petStub.transport.setFullscreenWatch;
  petStub.transport.setFullscreenWatch = async (enabled) => {

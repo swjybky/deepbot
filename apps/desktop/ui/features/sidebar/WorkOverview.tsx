@@ -1,8 +1,8 @@
-import { cleanup, computed, effect, keymap, Scroll, signal, Text, token, View, windowSize } from "nsh";
+import { cleanup, computed, effect, keymap, Scroll, signal, Text, token, untracked, View, windowSize } from "nsh";
 import { Popover, Tooltip, type Placement } from "nsh/base";
 import { BotAvatar, Icon, MOTION_MS, popoverAnchorStyle, popoverEdgeStyle, Pressable, StaggerRow } from "../../components";
 import { useWorkOverview, type WorkOverviewRow } from "../../state/work-overview";
-import { modalCoversChat, openBot, type OverviewWorkList } from "../../state/ui";
+import { modalCoversChat, openBot, workOverviewRequest, type OverviewWorkList, type WorkOverviewKind } from "../../state/ui";
 
 const shortcut = "mod+shift+o";
 const rowHeight = 44;
@@ -52,17 +52,25 @@ function overviewListHeights({ availableHeight, runningRows, doneRows, showDone,
   return { runningHeight, doneHeight: fitSectionHeight(doneRows, budget - runningHeight) };
 }
 
-type OverviewKind = "running" | "unseen";
-
 export type WorkOverviewController = ReturnType<typeof createWorkOverview>;
 
 export function createWorkOverview() {
-  const openTarget = signal<OverviewKind | null>(null);
+  const openTarget = signal<WorkOverviewKind | null>(null);
   const openedByKey = signal(false);
   const overview = useWorkOverview();
   const running = () => overview().available ? String(overview().runningTotal) : "–";
   const unseen = () => overview().available ? String(overview().unseenTotal) : "–";
   const label = () => `运行概览：进行中 ${running()} 件，已完成未看 ${unseen()} 件（${keymap.label(shortcut)}）`;
+  let handledRequestSeq = untracked(workOverviewRequest).seq;
+
+  effect(() => {
+    const req = workOverviewRequest();
+    if (req.seq <= handledRequestSeq) return;
+    handledRequestSeq = req.seq;
+    if (modalCoversChat()) return;
+    openedByKey.set(false);
+    openTarget.set(req.kind);
+  });
 
   effect(() => {
     if (modalCoversChat()) {
@@ -86,7 +94,7 @@ export function createWorkOverview() {
   return { openTarget, openedByKey, overview, running, unseen, label, selectBot };
 }
 
-export function WorkOverviewButton(props: { controller: WorkOverviewController; kind: OverviewKind }) {
+export function WorkOverviewButton(props: { controller: WorkOverviewController; kind: WorkOverviewKind }) {
   const { controller, kind } = props;
   const placement = signal<Placement>("bottom");
   const topInset = signal(fallbackTopInset);

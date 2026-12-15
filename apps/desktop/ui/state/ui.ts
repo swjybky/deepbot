@@ -24,6 +24,7 @@ type LibraryEntry =
 export type SettingsSection = "general" | "models" | "agents" | "executors" | "tools" | "skills" | "computer" | "permissions";
 export type InfoTab = "activity" | "library" | "configuration";
 export type OverviewWorkList = "running" | "done";
+export type WorkOverviewKind = "running" | "unseen";
 
 /** The right-hand bot info panel (点击头像拉出). */
 export const infoPanelOpen = signal(false);
@@ -61,6 +62,15 @@ export const composerDraftAppend = signal<{ seq: number; botId: string; text: st
   botId: "",
   text: "",
 });
+export const workOverviewRequest = signal<{ seq: number; kind: WorkOverviewKind }>({
+  seq: 0,
+  kind: "running",
+});
+
+export function requestWorkOverview(kind: WorkOverviewKind) {
+  const prev = untracked(workOverviewRequest);
+  workOverviewRequest.set({ seq: prev.seq + 1, kind });
+}
 
 export function appendComposerDraft(botId: string, text: string) {
   const trimmed = text.trim();

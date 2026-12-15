@@ -75,6 +75,14 @@ export interface PetVoiceRenderState {
   cancelling: boolean;
 }
 
+export type PetWorkOverviewKind = "running" | "unseen";
+
+export interface PetWorkStatusState {
+  available: boolean;
+  runningCount: number;
+  unseenCount: number;
+}
+
 export interface PetRenderState {
   mood: PetMood;
   dnd: boolean;
@@ -84,6 +92,7 @@ export interface PetRenderState {
   botOptions?: PetBotOption[];
   badgeCount: number;
   approvalBadgeCount: number;
+  workStatus?: PetWorkStatusState;
   bubble?: PetBubbleRenderState;
   voice?: PetVoiceRenderState;
 }
@@ -151,7 +160,8 @@ export type PetNativeWindowEvent =
   | { type: "target_bot_selected"; botId: string }
   | { type: "voice_hold_start"; botId?: string }
   | { type: "voice_hold_cancel_zone"; cancelling: boolean }
-  | { type: "voice_hold_end"; cancelled: boolean };
+  | { type: "voice_hold_end"; cancelled: boolean }
+  | { type: "work_overview_clicked"; kind: PetWorkOverviewKind };
 
 export interface DesktopPetTransport {
   probe(): Promise<PetCapability>;
@@ -275,6 +285,9 @@ function normalizeNativeEvent(raw: NativePetEvent): PetNativeWindowEvent | null 
   if (raw.kind === "voice_hold_end") {
     return { type: "voice_hold_end", cancelled: raw.cancelled === true };
   }
+  if (raw.kind === "work_overview_clicked" && (raw.action === "running" || raw.action === "unseen")) {
+    return { type: "work_overview_clicked", kind: raw.action };
+  }
   return null;
 }
 
@@ -294,6 +307,13 @@ function toNativeRenderState(state: PetRenderState) {
     })),
     badgeCount: state.badgeCount,
     approvalBadgeCount: state.approvalBadgeCount,
+    workStatus: state.workStatus
+      ? {
+          available: state.workStatus.available,
+          runningCount: state.workStatus.runningCount,
+          unseenCount: state.workStatus.unseenCount,
+        }
+      : null,
     bubble: state.bubble
       ? {
           id: state.bubble.id,

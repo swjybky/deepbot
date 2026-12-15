@@ -19,6 +19,7 @@ import {
   derivePetMood,
   handleDesktopPetWindowEvent,
   handlePetQuickInput,
+  handlePetWorkOverviewClick,
   petAvailability,
   petCapability,
   petStatusSummary,
@@ -42,6 +43,7 @@ import {
   modal,
   openModal,
   settingsSection,
+  workOverviewRequest,
 } from "../ui/state/ui";
 import { isUnread, markRead, markUnread } from "../ui/state/unread";
 
@@ -414,6 +416,34 @@ test("native adapter normalizes capability, position bounds, events, and update 
       cancelling: null,
       cancelled: true,
     },
+    {
+      kind: "work_overview_clicked",
+      position: null,
+      action: "running",
+      reason: null,
+      bubbleId: null,
+      botId: null,
+      workId: null,
+      attentionId: null,
+      hovered: null,
+      wasMainHidden: null,
+      cancelling: null,
+      cancelled: null,
+    },
+    {
+      kind: "work_overview_clicked",
+      position: null,
+      action: "unseen",
+      reason: null,
+      bubbleId: null,
+      botId: null,
+      workId: null,
+      attentionId: null,
+      hovered: null,
+      wasMainHidden: null,
+      cancelling: null,
+      cancelled: null,
+    },
     null,
   ];
   let idx = 0;
@@ -457,6 +487,9 @@ test("native adapter normalizes capability, position bounds, events, and update 
   expect(await adapted.nextEvent!()).toEqual({ type: "voice_hold_start", botId: "xiaobo" });
   expect(await adapted.nextEvent!()).toEqual({ type: "voice_hold_cancel_zone", cancelling: true });
   expect(await adapted.nextEvent!()).toEqual({ type: "voice_hold_end", cancelled: true });
+  expect(await adapted.nextEvent!()).toEqual({ type: "work_overview_clicked", kind: "running" });
+  expect(await adapted.nextEvent!()).toEqual({ type: "work_overview_clicked", kind: "unseen" });
+  expect(await adapted.nextEvent!()).toBeNull();
 
   // Notification delivery reports failure cleanly when native update returns ok=false.
   updateOk = false;
@@ -762,4 +795,113 @@ test("Composer quick input sends directly to switched target Bot and returns hid
   await app.keyboard.press("Escape");
   await app.wait(150);
   expect(app.storage()["fixture:pet-hide-main-calls"]).toBe("1");
+});
+
+test("pet work status icons stay synced with sidebar counts and open the matching work overview popover", async () => {
+  const app = await open("../FixtureApp.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "linux",
+    host: { params: { petStub: true } },
+  });
+  await app.waitFor("id:work-overview-running-total >> text:1");
+  await app.waitUntil(() => app.storage().workSeen?.includes("xiaocai") === true);
+
+  // Enable desktop pet so it receives initial and real-time workStatus updates.
+  await app.press("id:sidebar-account");
+  await app.waitFor("id:settings-pet-enabled");
+  await app.press("id:settings-pet-enabled");
+
+  const stats = () => JSON.parse(app.storage()["fixture:pet-stats"] ?? "{}") as {
+    shows?: number;
+    focusCalls?: number;
+    lastWorkStatus?: { available: boolean; runningCount: number; unseenCount: number } | null;
+  };
+  await app.waitUntil(
+    () => {
+      const ws = stats().lastWorkStatus;
+      return ws?.available === true && ws.runningCount === 1 && ws.unseenCount === 0;
+    },
+    { timeout: 5000 },
+  );
+
+  // Start a second running work and finish one unseen work on "other" -> pet counts track sidebar immediately.
+  const makeWork = (id: string, phase: "running" | "done", ownerBotId: string) => ({
+    id,
+    ownerBotId,
+    threadId: `dm:${ownerBotId}`,
+    title: id,
+    goal: "测试事项",
+    criteria: [],
+    scope: "",
+    state: phase === "done" ? "ended" : "open",
+    phase,
+    ...(phase === "done" ? { outcome: "done" } : {}),
+    revision: 1,
+    artifactIds: [],
+    progress: "",
+    createdAt: 1,
+    updatedAt: 2,
+    reviewAttempts: 0,
+    sourceMessageIds: [],
+    cwd: "/tmp",
+  });
+  await app.host.send("agent", { type: "work.updated", work: makeWork("w-run-2", "running", "other") });
+  await app.host.send("agent", { type: "work.updated", work: makeWork("w-done-1", "done", "other") });
+  await app.waitFor("id:work-overview-running-total >> text:2");
+  await app.waitFor("id:work-overview-unseen-total >> text:1");
+  await app.waitUntil(
+    () => {
+      const ws = stats().lastWorkStatus;
+      return ws?.available === true && ws.runningCount === 2 && ws.unseenCount === 1;
+    },
+    { timeout: 5000 },
+  );
+
+  // Clicking the pet's "进行中" icon while Settings modal is covering chat must focus main window,
+  // dismiss Settings, and open the sidebar WorkOverview popover showing live rows.
+  const focusBefore = stats().focusCalls ?? 0;
+  await app.host.send("pet-event", { type: "work_overview_clicked", kind: "running" });
+  await app.waitFor("id:settings", { state: "gone" });
+  await app.waitFor("id:work-overview");
+  await app.waitFor("id:work-overview-running >> text:2 件");
+  await app.waitFor("id:work-overview-done >> text:1 未看");
+  await app.waitUntil(() => (stats().focusCalls ?? 0) > focusBefore, { timeout: 5000 });
+
+  // Clicking the pet's "已完成" icon focuses main window and opens the overview anchored to unseen,
+  // and selecting a Bot inside the popover navigates identically to clicking the sidebar button.
+  await app.keyboard.press("Escape");
+  await app.waitFor("id:work-overview", { state: "gone" });
+  const focusBeforeUnseen = stats().focusCalls ?? 0;
+  await app.host.send("pet-event", { type: "work_overview_clicked", kind: "unseen" });
+  await app.waitFor("id:work-overview");
+  await app.waitUntil(() => (stats().focusCalls ?? 0) > focusBeforeUnseen, { timeout: 5000 });
+  await app.press("id:work-overview-done-bot-other");
+  await app.waitFor("id:work-overview", { state: "gone" });
+  await app.waitFor("label:查看 另一个 Bot 的信息");
+});
+
+test("handlePetWorkOverviewClick focuses main window, closes covering modal, and dispatches request", () => {
+  resetDesktopPetState();
+  resetDesktopPetTransport();
+  resetPrefs();
+  const stub = createDesktopPetStubTransport();
+  setDesktopPetTransport(stub.transport);
+
+  try {
+    openModal("settings");
+    const seqBefore = workOverviewRequest().seq;
+    handlePetWorkOverviewClick("unseen");
+    expect(stub.focusCalls).toBe(1);
+    expect(modal()).toBeNull();
+    expect(workOverviewRequest()).toEqual({ seq: seqBefore + 1, kind: "unseen" });
+
+    handleDesktopPetWindowEvent({ type: "work_overview_clicked", kind: "running" });
+    expect(stub.focusCalls).toBe(2);
+    expect(workOverviewRequest()).toEqual({ seq: seqBefore + 2, kind: "running" });
+  } finally {
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetPrefs();
+  }
 });

@@ -90,6 +90,13 @@ pub struct PetVoiceRenderState {
     pub cancelling: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct PetWorkStatusState {
+    pub available: bool,
+    pub running_count: u32,
+    pub unseen_count: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct PetRenderState {
     pub mood: String,
@@ -100,6 +107,7 @@ pub struct PetRenderState {
     pub bot_options: Vec<PetBotOption>,
     pub badge_count: u32,
     pub approval_badge_count: u32,
+    pub work_status: Option<PetWorkStatusState>,
     pub bubble: Option<PetBubbleRenderState>,
     pub voice: Option<PetVoiceRenderState>,
 }
@@ -265,6 +273,14 @@ impl PetNativeEvent {
         Self {
             cancelled: Some(cancelled),
             ..Self::empty("voice_hold_end")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn work_overview_clicked(kind: geometry::PetWorkStatusKind) -> Self {
+        Self {
+            action: Some(kind.as_str().into()),
+            ..Self::empty("work_overview_clicked")
         }
     }
 }
