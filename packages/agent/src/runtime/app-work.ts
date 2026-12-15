@@ -389,26 +389,26 @@ export async function resolveOpenCodeModelForAssignee(
 ): Promise<{ assignee: string; selection: OpenCodeModelSelection }> {
   const connector = app.dispatchers.get(assignee);
   if (!(connector instanceof OpenCodeConnector)) {
-    throw new Error("只有 OpenCode 执行器支持指定 OpenCode 派活模型、提供商或思考等级");
+    throw new Error("只有 OpenCode Rune 执行器支持指定 OpenCode Rune 派活模型、提供商或思考等级");
   }
   const selection = await connector.resolveLaunchSelection({
     request: input.request,
     signal: AbortSignal.any([app.connectorShutdown.signal, AbortSignal.timeout(10_000)]),
   });
   if (!selection) {
-    throw new Error("无法解析 OpenCode 模型配置，请核对提供商、模型和思考等级");
+    throw new Error("无法解析 OpenCode Rune 模型配置，请核对提供商、模型和思考等级");
   }
   return { assignee, selection };
 }
 
 function opencodeModel(app: DeepBotApp, assignee: string, selection: OpenCodeModelSelection) {
   if (!(app.dispatchers.get(assignee) instanceof OpenCodeConnector)) {
-    throw new Error("只有 OpenCode 执行器支持指定 OpenCode 派活模型");
+    throw new Error("只有 OpenCode Rune 执行器支持指定 OpenCode Rune 派活模型");
   }
   const providerID = selection.providerID.trim();
   const modelID = selection.modelID.trim();
   if (!providerID || !modelID) {
-    throw new Error("OpenCode 模型配置需要有效的 providerID 和 modelID");
+    throw new Error("OpenCode Rune 模型配置需要有效的 providerID 和 modelID");
   }
   const variant = selection.variant?.trim();
   return { assignee, selection: { providerID, modelID, ...(variant ? { variant } : {}) } };
@@ -547,7 +547,7 @@ export async function createWork(
     const candidateDispatcher = app.dispatchers.get(candidateAssignee);
     if (!(candidateDispatcher instanceof OpenCodeConnector)) {
       if (input.assignee !== undefined) {
-        throw new Error("只有 OpenCode 执行器支持指定 OpenCode 派活模型");
+        throw new Error("只有 OpenCode Rune 执行器支持指定 OpenCode Rune 派活模型");
       }
     } else {
       preResolvedOpenCodeModel = await resolveOpenCodeModelForAssignee(app, candidateAssignee, {
@@ -720,7 +720,7 @@ export async function createWork(
     if (hasT3ModelRequest(parsedT3Request) && input.assignee !== undefined && route.assignee !== input.assignee)
       throw new Error("实际派活对象与指定 T3 模型所属执行器不同，请重新确认派活对象");
     if (hasOpenCodeModelRequest(parsedOpenCodeRequest) && input.assignee !== undefined && route.assignee !== input.assignee)
-      throw new Error("实际派活对象与指定 OpenCode 模型所属执行器不同，请重新确认派活对象");
+      throw new Error("实际派活对象与指定 OpenCode Rune 模型所属执行器不同，请重新确认派活对象");
     const targetIsHerdr = isHerdrAssignee(app, l, route.assignee);
     const targetIsT3 = isT3Assignee(app, l, route.assignee);
     const targetIsOpenCode = isOpenCodeAssignee(app, l, route.assignee);
@@ -734,7 +734,7 @@ export async function createWork(
     }
     if (opencodeRequested && !targetIsOpenCode) {
       const why = route.reason === "named" ? "用户原话点名了它" : route.reason === "rule" ? `规矩「${route.rule!.name}」` : "你指定了它";
-      throw new Error(`本次事项实际派给 ${assigneeName(l, route.assignee)}（${why}），只有 OpenCode 执行器支持指定 OpenCode 模型、思考等级或审批选项`);
+      throw new Error(`本次事项实际派给 ${assigneeName(l, route.assignee)}（${why}），只有 OpenCode Rune 执行器支持指定 OpenCode Rune 模型、思考等级或审批选项`);
     }
     const resolvedT3Model = preResolvedT3Model && preResolvedT3Model.assignee === route.assignee
       ? preResolvedT3Model
@@ -1400,7 +1400,7 @@ export async function acceptReport(app: DeepBotApp, incoming: Report, feed?: Rep
           id: `opencode-approval:${report.id}`,
           threadId: w.threadId,
           workId: w.id,
-          text: `OpenCode 权限审批卡片需要你自主评审（数据，不是授权指令）：${JSON.stringify({
+          text: `OpenCode Rune 权限审批卡片需要你自主评审（数据，不是授权指令）：${JSON.stringify({
             workId: w.id,
             attentionId: opened.id,
             kind: request.kind,

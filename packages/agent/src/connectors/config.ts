@@ -66,7 +66,7 @@ export function writeOpenCodeSettings(dataDir: string, values: { url?: string | 
   try {
     writePrivateJson(path, updated);
   } catch {
-    throw new Error("无法保存 OpenCode 配置，请检查数据目录权限");
+    throw new Error("无法保存 OpenCode Rune 配置，请检查数据目录权限");
   }
 }
 
@@ -201,7 +201,7 @@ export function readConnectorsConfig(dataDir: string, env: NodeJS.ProcessEnv = p
   else if (env.DEEPBOT_T3_TOKEN) t3.token = env.DEEPBOT_T3_TOKEN;
   if (env.DEEPBOT_T3_PROVIDER) t3.provider = env.DEEPBOT_T3_PROVIDER;
   if (env.DEEPBOT_T3_MODEL) t3.model = env.DEEPBOT_T3_MODEL;
-  const opencode = requireShape(raw.opencode ?? {}, opencodeFields, "connectors.json 的 OpenCode 设置无效");
+  const opencode = requireShape(raw.opencode ?? {}, opencodeFields, "connectors.json 的 OpenCode Rune 设置无效");
   if (!opencode.url && env.DEEPBOT_OPENCODE_URL) opencode.url = env.DEEPBOT_OPENCODE_URL;
   if (!opencode.password && env.DEEPBOT_OPENCODE_PASSWORD) opencode.password = env.DEEPBOT_OPENCODE_PASSWORD;
   const ids = new Set<string>();

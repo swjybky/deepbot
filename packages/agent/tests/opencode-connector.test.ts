@@ -384,7 +384,7 @@ test("OpenCode approval & form mapping helpers produce structured DeepBot payloa
   assert.equal(action.description, "执行命令");
   assert.equal(action.content, "git status");
 
-  const proposal = openCodeApprovalProposal(perm, { kind: "opencode", assignee: "opencode", label: "OpenCode" });
+  const proposal = openCodeApprovalProposal(perm, { kind: "opencode", assignee: "opencode", label: "OpenCode Rune" });
   assert.equal(proposal.requestKind, "command");
   assert.equal(proposal.command, "git status");
   assert.equal(proposal.parseConfidence, "structured");
@@ -416,6 +416,7 @@ test("OpenCodeConnector full lifecycle: configure, start, progress, permission, 
     const initial = await connector.status();
     assert.equal(initial.available, false);
     assert.equal(initial.id, "opencode");
+    assert.equal(initial.name, "OpenCode Rune");
     assert.equal(initial.transport, "http");
 
     // Configure with mock URL + password and verify persisted in connectors.json
@@ -462,6 +463,7 @@ test("OpenCodeConnector full lifecycle: configure, start, progress, permission, 
     assert.ok(permReport);
     assert.equal(permReport.remoteRequest?.kind, "approval");
     assert.equal(permReport.remoteRequest?.executor?.kind, "opencode");
+    assert.equal(permReport.remoteRequest?.executor?.label, "OpenCode Rune");
 
     // inspectProgress reflects waiting + pendingRequestCount
     const progress1 = await connector.inspectProgress(ref);
@@ -556,6 +558,7 @@ test("DeepBotApp integrates OpenCode permission delegation switch and high-risk 
     // Verify mentionedAssignees picks opencode cleanly, and defers to Herdr when Herdr is registered & named
     const snap = await app.ledgerSnapshot();
     assert.equal(app.mentionedAssignees(snap, ["派给 OpenCode 桌面端帮我查一下"]).named, "opencode");
+    assert.equal(app.mentionedAssignees(snap, ["用 OpenCode Rune 帮我写测试"]).named, "opencode");
     assert.equal(app.mentionedAssignees(snap, ["用 OpenCode 帮我写测试"]).named, "opencode");
     const snapWithHerdr = structuredClone(snap);
     snapWithHerdr.data.connectors.push({

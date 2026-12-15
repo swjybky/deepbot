@@ -38,7 +38,7 @@ export function PermissionSettings() {
           }
         />
       </Group>
-      <Text class="text-caption text-muted-foreground">默认关闭，全部由你本人审批；对本机 Herdr、T3 Code 与 OpenCode 派工生效，高风险及远端执行器操作仍由你本人审批</Text>
+      <Text class="text-caption text-muted-foreground">默认关闭，全部由你本人审批；对本机 Herdr、T3 Code 与 OpenCode Rune 派工生效，高风险及远端执行器操作仍由你本人审批</Text>
     </>
   );
 }

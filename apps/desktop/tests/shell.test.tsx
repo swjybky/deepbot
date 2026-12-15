@@ -389,7 +389,7 @@ test("toggles the executor Bot approval permission switch on and off from defaul
  await app.waitFor("label:允许 Bot 自主代审执行器权限");
  expect(app.shows("text:执行器权限审批")).toBe(true);
  expect(app.shows("label:允许 Bot 自主代审执行器权限")).toBe(true);
- expect(app.shows("text:默认关闭，全部由你本人审批；对本机 Herdr、T3 Code 与 OpenCode 派工生效，高风险及远端执行器操作仍由你本人审批")).toBe(true);
+ expect(app.shows("text:默认关闭，全部由你本人审批；对本机 Herdr、T3 Code 与 OpenCode Rune 派工生效，高风险及远端执行器操作仍由你本人审批")).toBe(true);
 
  await app.press("label:允许 Bot 自主代审执行器权限");
  await app.waitUntil(() => commands(app).filter((c) => c.type === "settings.update").length === 1);

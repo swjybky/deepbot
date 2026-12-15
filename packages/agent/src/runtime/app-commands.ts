@@ -112,7 +112,7 @@ async function configureOpenCode(
   if (previous) throw new Error("requestId 已被其他内容使用");
 
   const connector = app.dispatchers.get("opencode");
-  if (!(connector instanceof OpenCodeConnector)) throw new Error("OpenCode 连接器不可用");
+  if (!(connector instanceof OpenCodeConnector)) throw new Error("OpenCode Rune 连接器不可用");
   const signal = AbortSignal.any([app.connectorShutdown.signal, AbortSignal.timeout(10_000)]);
   let configError: unknown;
   try {
