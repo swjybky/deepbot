@@ -5,8 +5,9 @@ import type {
   PetNotificationKind,
 } from "../services/desktop-pet";
 
+export const MAX_VISIBLE_BUBBLES = 4;
 export const BUBBLE_HOVER_LEAVE_MS = 2_000;
-const MAX_PENDING_BUBBLES = 50;
+const MAX_OVERFLOW_BUBBLES = 50;
 const MAX_DISMISSED_IDS = 200;
 
 const PRIORITY: Record<PetBubbleKind, number> = {
@@ -38,6 +39,17 @@ export interface PetBubbleReconcileContext {
   dnd: boolean;
 }
 
+export interface PetBubbleStackRenderState {
+  bubbles: PetBubbleRenderState[];
+  overflowCount: number;
+  overflowSummary?: string;
+}
+
+export interface PetBubbleQueueOptions {
+  /** Maximum simultaneously visible stacked bubbles (default 4, clamped to 1..=4). */
+  maxVisible?: number;
+}
+
 interface BubbleEntry {
   id: string;
   kind: PetBubbleKind;
@@ -51,7 +63,12 @@ interface BubbleEntry {
   workId?: string;
   attentionId?: string;
   createdAt: number;
+  arrivedAt: number;
   persistent: boolean;
+  /** Independent auto-dismiss deadline (ms epoch), or null when persistent or hover-paused. */
+  expiresAt: number | null;
+  /** Remaining TTL captured when hover paused this bubble so leaving resumes smoothly. */
+  pausedRemainingMs: number | null;
   /** Tracks whether this bot was observed unread after arrival so read transitions withdraw reliably. */
   sawUnread: boolean;
 }
@@ -82,9 +99,15 @@ export function bubbleBadgeLabel(
   }
 }
 
-function entryFromEvent(event: PetNotificationEvent): BubbleEntry {
+function computeExpiry(kind: PetBubbleKind, now: number, ttlOverride?: number | null): number | null {
+  const ttl = ttlOverride !== undefined ? ttlOverride : bubbleTtlMs(kind);
+  return ttl === null ? null : now + ttl;
+}
+
+function entryFromEvent(event: PetNotificationEvent, now: number): BubbleEntry {
   const badgeLabel = bubbleBadgeLabel(event.kind, event.payload.subtitle);
   const fullBody = event.fullBody?.trim();
+  const persistent = event.kind === "approval";
   return {
     id: event.id,
     kind: event.kind,
@@ -98,40 +121,73 @@ function entryFromEvent(event: PetNotificationEvent): BubbleEntry {
     ...(event.workId ? { workId: event.workId } : {}),
     ...(event.attentionId ? { attentionId: event.attentionId } : {}),
     createdAt: event.createdAt,
-    persistent: event.kind === "approval",
+    arrivedAt: now,
+    persistent,
+    expiresAt: persistent ? null : computeExpiry(event.kind, now),
+    pausedRemainingMs: null,
     sawUnread: false,
   };
 }
 
-function formatMoreSummary(pending: readonly BubbleEntry[]): string | undefined {
-  let extraCount = 0;
+function toRenderState(entry: BubbleEntry): PetBubbleRenderState {
+  return {
+    id: entry.id,
+    kind: entry.kind,
+    botId: entry.botId,
+    botName: entry.botName,
+    botColor: entry.botColor,
+    ...(entry.badgeLabel ? { badgeLabel: entry.badgeLabel } : {}),
+    body: entry.body,
+    ...(entry.fullBody ? { fullBody: entry.fullBody } : {}),
+    count: entry.count,
+    ...(entry.workId ? { workId: entry.workId } : {}),
+    ...(entry.attentionId ? { attentionId: entry.attentionId } : {}),
+    persistent: entry.persistent,
+  };
+}
+
+function formatOverflowSummary(overflow: readonly BubbleEntry[]): { count: number; summary?: string } {
+  let count = 0;
   const botNames: string[] = [];
   const seenNames = new Set<string>();
-  for (const item of pending) {
-    extraCount += item.count;
+  for (const item of overflow) {
+    count += item.count;
     const name = item.botName.trim();
     if (name && !seenNames.has(name)) {
       seenNames.add(name);
       botNames.push(name);
     }
   }
-  if (extraCount <= 0) return undefined;
-  if (botNames.length === 0) return `还有 ${extraCount} 条未读`;
-  if (botNames.length <= 2) return `还有 ${extraCount} 条未读 · 来自 ${botNames.join("、")}`;
-  return `还有 ${extraCount} 条未读 · 来自 ${botNames.slice(0, 2).join("、")} 等`;
+  if (count <= 0) return { count: 0 };
+  if (botNames.length === 0) return { count, summary: `还有 ${count} 条更早通知` };
+  if (botNames.length <= 2) {
+    return { count, summary: `还有 ${count} 条更早通知 · 来自 ${botNames.join("、")}` };
+  }
+  return { count, summary: `还有 ${count} 条更早通知 · 来自 ${botNames.slice(0, 2).join("、")} 等` };
+}
+
+function isSameNotification(a: Pick<BubbleEntry, "id" | "attentionId">, b: Pick<BubbleEntry, "id" | "attentionId">): boolean {
+  return a.id === b.id || Boolean(b.attentionId && a.attentionId === b.attentionId);
 }
 
 /**
- * Pure, clock-driven state machine for the single desktop pet notification bubble.
- * Enforces priority preemption, same-bot coalescing, cross-bot summary merging,
- * hover countdown pause, persistent approvals, and read/resolved auto-withdrawal.
+ * Pure, clock-driven state machine for stacked desktop pet notification bubbles.
+ * - Stacks up to `maxVisible` (default 4) bubbles from the pet upward without preempting/flickering.
+ * - Keeps persistent approvals pinned near the pet anchor and never evicts them on overflow.
+ * - Tracks independent TTL expiry and per-bubble hover pause/resume for each bubble.
+ * - Folds earliest non-persistent bubbles into an overflow summary when exceeding the stack cap.
  */
 export class PetBubbleQueue {
-  private active: BubbleEntry | null = null;
-  private pending: BubbleEntry[] = [];
-  private hovered = false;
-  private expiresAt: number | null = null;
+  private readonly maxVisible: number;
+  private visible: BubbleEntry[] = [];
+  private overflow: BubbleEntry[] = [];
+  private hoveredIds = new Set<string>();
   private dismissedIds = new Set<string>();
+
+  constructor(options?: PetBubbleQueueOptions) {
+    const raw = options?.maxVisible ?? MAX_VISIBLE_BUBBLES;
+    this.maxVisible = Math.max(1, Math.min(MAX_VISIBLE_BUBBLES, Math.floor(raw)));
+  }
 
   private rememberDismissed(id: string) {
     if (this.dismissedIds.has(id)) return;
@@ -142,135 +198,145 @@ export class PetBubbleQueue {
     this.dismissedIds.add(id);
   }
 
-  private scheduleExpiry(entry: BubbleEntry | null, now: number) {
-    if (!entry || entry.persistent || this.hovered) {
-      this.expiresAt = null;
-      return;
+  private pauseEntry(entry: BubbleEntry, now: number) {
+    if (entry.persistent) return;
+    if (entry.expiresAt !== null) {
+      entry.pausedRemainingMs = Math.max(0, entry.expiresAt - now);
+      entry.expiresAt = null;
     }
-    const ttl = bubbleTtlMs(entry.kind);
-    this.expiresAt = ttl === null ? null : now + ttl;
   }
 
-  private addToPending(entry: BubbleEntry) {
-    if (entry.kind === "voice_toast") return;
-    if (entry.kind === "message") {
-      const idx = this.pending.findIndex((p) => p.kind === "message" && p.botId === entry.botId);
-      if (idx >= 0) {
-        const existing = this.pending[idx]!;
-        this.pending.splice(idx, 1);
-        this.pending.unshift({
-          ...entry,
-          count: existing.count + entry.count,
-          sawUnread: existing.sawUnread || entry.sawUnread,
-        });
-        return;
+  private resumeEntry(entry: BubbleEntry, now: number) {
+    if (entry.persistent) {
+      entry.pausedRemainingMs = null;
+      entry.expiresAt = null;
+      return;
+    }
+    const baseRemaining = entry.pausedRemainingMs ?? 0;
+    entry.pausedRemainingMs = null;
+    entry.expiresAt = now + Math.max(baseRemaining, BUBBLE_HOVER_LEAVE_MS);
+  }
+
+  private insertVisible(entry: BubbleEntry) {
+    if (entry.persistent) {
+      this.visible.unshift(entry);
+    } else {
+      // Keep persistent approvals pinned closest to the pet; stack newer non-persistent bubbles immediately above them.
+      let insertAt = 0;
+      while (insertAt < this.visible.length && this.visible[insertAt]!.persistent) {
+        insertAt += 1;
       }
+      this.visible.splice(insertAt, 0, entry);
     }
-    const dupIdx = this.pending.findIndex(
-      (p) => p.id === entry.id || (entry.attentionId && p.attentionId === entry.attentionId),
-    );
-    if (dupIdx >= 0) {
-      this.pending.splice(dupIdx, 1);
+  }
+
+  private pushOverflow(entry: BubbleEntry) {
+    if (entry.kind === "voice_toast") return;
+    this.hoveredIds.delete(entry.id);
+    if (entry.pausedRemainingMs !== null && !entry.persistent) {
+      entry.expiresAt = entry.arrivedAt + (bubbleTtlMs(entry.kind) ?? BUBBLE_HOVER_LEAVE_MS);
+      entry.pausedRemainingMs = null;
     }
-    this.pending.unshift(entry);
-    if (this.pending.length > MAX_PENDING_BUBBLES) {
-      // Drop the oldest non-persistent item first so open approvals are never evicted.
+    this.overflow.unshift(entry);
+    if (this.overflow.length > MAX_OVERFLOW_BUBBLES) {
+      // Drop oldest non-persistent overflow entry first so approvals are never lost.
       let dropIdx = -1;
-      for (let i = this.pending.length - 1; i >= 0; i--) {
-        if (!this.pending[i]!.persistent) {
+      for (let i = this.overflow.length - 1; i >= 0; i--) {
+        if (!this.overflow[i]!.persistent) {
           dropIdx = i;
           break;
         }
       }
-      this.pending.splice(dropIdx >= 0 ? dropIdx : this.pending.length - 1, 1);
+      this.overflow.splice(dropIdx >= 0 ? dropIdx : this.overflow.length - 1, 1);
     }
   }
 
-  private promoteNextPending(now: number) {
-    if (this.pending.length === 0) {
-      this.active = null;
-      this.expiresAt = null;
-      this.hovered = false;
-      return;
+  private enforceVisibleCap() {
+    while (this.visible.length > this.maxVisible) {
+      // Fold the oldest non-persistent visible bubble first (top of stack) so approvals remain visible.
+      let evictIdx = -1;
+      for (let i = this.visible.length - 1; i >= 0; i--) {
+        if (!this.visible[i]!.persistent) {
+          evictIdx = i;
+          break;
+        }
+      }
+      const idx = evictIdx >= 0 ? evictIdx : this.visible.length - 1;
+      const [evicted] = this.visible.splice(idx, 1);
+      if (evicted) this.pushOverflow(evicted);
     }
-    let bestIdx = 0;
-    for (let i = 1; i < this.pending.length; i++) {
-      if (bubblePriority(this.pending[i]!.kind) > bubblePriority(this.pending[bestIdx]!.kind)) {
-        bestIdx = i;
+  }
+
+  private refillFromOverflow(now: number) {
+    this.pruneExpiredOverflow(now);
+    while (this.visible.length < this.maxVisible && this.overflow.length > 0) {
+      // Prefer persistent approvals first, otherwise newest unexpired folded bubble.
+      let bestIdx = 0;
+      for (let i = 1; i < this.overflow.length; i++) {
+        if (this.overflow[i]!.persistent && !this.overflow[bestIdx]!.persistent) {
+          bestIdx = i;
+        }
+      }
+      const [promoted] = this.overflow.splice(bestIdx, 1);
+      if (!promoted) break;
+      if (promoted.persistent) {
+        let insertAt = 0;
+        while (insertAt < this.visible.length && this.visible[insertAt]!.persistent) {
+          insertAt += 1;
+        }
+        this.visible.splice(insertAt, 0, promoted);
+      } else {
+        // Place promoted earlier bubble at the oldest visible position (top of stack).
+        this.visible.push(promoted);
       }
     }
-    const [next] = this.pending.splice(bestIdx, 1);
-    this.active = next ?? null;
-    this.scheduleExpiry(this.active, now);
+  }
+
+  private pruneExpiredOverflow(now: number): boolean {
+    const before = this.overflow.length;
+    this.overflow = this.overflow.filter(
+      (entry) => entry.persistent || entry.expiresAt === null || now < entry.expiresAt,
+    );
+    return this.overflow.length !== before;
   }
 
   enqueue(event: PetNotificationEvent, now: number): boolean {
     if (this.dismissedIds.has(event.id)) return false;
-    const incoming = entryFromEvent(event);
+    this.pruneExpiredOverflow(now);
 
-    if (!this.active) {
-      this.active = incoming;
-      this.scheduleExpiry(this.active, now);
-      return true;
+    const incoming = entryFromEvent(event, now);
+
+    // Replace any transient voice_toast once a real notification arrives.
+    const toastIds = this.visible.filter((v) => v.kind === "voice_toast").map((v) => v.id);
+    if (toastIds.length > 0) {
+      this.visible = this.visible.filter((v) => v.kind !== "voice_toast");
+      for (const id of toastIds) this.hoveredIds.delete(id);
     }
 
-    if (this.active.kind === "voice_toast") {
-      this.active = incoming;
-      this.scheduleExpiry(this.active, now);
-      return true;
-    }
-
-    // Same-Bot consecutive ordinary messages coalesce in place with (+k) without jumping.
-    if (
-      this.active.kind === "message" &&
-      incoming.kind === "message" &&
-      this.active.botId === incoming.botId
-    ) {
-      const { fullBody: _oldFull, ...activeBase } = this.active;
-      this.active = {
-        ...activeBase,
-        id: incoming.id,
-        body: incoming.body,
-        ...(incoming.fullBody ? { fullBody: incoming.fullBody } : {}),
-        createdAt: incoming.createdAt,
-        count: this.active.count + 1,
-      };
-      this.scheduleExpiry(this.active, now);
-      return true;
-    }
-
-    // Duplicate of currently active approval/item: update text in place without duplicating into pending.
-    if (
-      this.active.id === incoming.id ||
-      (incoming.attentionId && this.active.attentionId === incoming.attentionId)
-    ) {
-      this.active = {
-        ...this.active,
+    // Update duplicate notification/approval in place without creating a second stacked card.
+    const existingVisIdx = this.visible.findIndex((item) => isSameNotification(item, incoming));
+    if (existingVisIdx >= 0) {
+      const existing = this.visible[existingVisIdx]!;
+      const wasHovered = this.hoveredIds.has(existing.id);
+      const updated: BubbleEntry = {
         ...incoming,
-        count: this.active.count,
-        sawUnread: this.active.sawUnread,
+        count: existing.count,
+        sawUnread: existing.sawUnread,
       };
-      this.scheduleExpiry(this.active, now);
+      if (wasHovered) {
+        this.hoveredIds.delete(existing.id);
+        this.hoveredIds.add(updated.id);
+        this.pauseEntry(updated, now);
+      }
+      this.visible[existingVisIdx] = updated;
       return true;
     }
 
-    const incomingPrio = bubblePriority(incoming.kind);
-    const activePrio = bubblePriority(this.active.kind);
+    // Remove matching entry from overflow if an update re-surfaces it.
+    this.overflow = this.overflow.filter((item) => !isSameNotification(item, incoming));
 
-    if (incomingPrio < activePrio) {
-      // Lower-priority notification never preempts a higher-priority active bubble (e.g. approval).
-      this.addToPending(incoming);
-      return true;
-    }
-
-    // Same or higher priority becomes the primary bubble; previous active moves into pending summary.
-    const previous = this.active;
-    this.pending = this.pending.filter(
-      (p) => p.id !== incoming.id && (!incoming.attentionId || p.attentionId !== incoming.attentionId),
-    );
-    this.addToPending(previous);
-    this.active = incoming;
-    this.scheduleExpiry(this.active, now);
+    this.insertVisible(incoming);
+    this.enforceVisibleCap();
     return true;
   }
 
@@ -280,10 +346,12 @@ export class PetBubbleQueue {
     now: number,
     options?: { idPrefix?: string; ttlMs?: number; badgeLabel?: string },
   ): boolean {
-    if (this.active && this.active.kind !== "voice_toast") return false;
+    // Low-priority voice feedback never competes with active business/approval notifications.
+    if (this.visible.some((item) => item.kind !== "voice_toast")) return false;
     const prefix = options?.idPrefix ?? "voice";
-    this.active = {
-      id: `${prefix}:${bot.id}:${now}`,
+    const id = `${prefix}:${bot.id}:${now}`;
+    const entry: BubbleEntry = {
+      id,
       kind: "voice_toast",
       botId: bot.id,
       botName: bot.name,
@@ -292,61 +360,134 @@ export class PetBubbleQueue {
       body,
       count: 1,
       createdAt: now,
+      arrivedAt: now,
       persistent: false,
+      expiresAt: computeExpiry("voice_toast", now, options?.ttlMs),
+      pausedRemainingMs: null,
       sawUnread: false,
     };
-    if (this.hovered) {
-      this.expiresAt = null;
-    } else {
-      const ttl = options?.ttlMs ?? bubbleTtlMs("voice_toast");
-      this.expiresAt = ttl === null ? null : now + ttl;
+    const wasHovered = this.visible.some((item) => this.hoveredIds.has(item.id));
+    this.hoveredIds.clear();
+    if (wasHovered) {
+      this.hoveredIds.add(id);
+      this.pauseEntry(entry, now);
     }
+    this.visible = [entry];
     return true;
   }
 
-  setHovered(hovered: boolean, now: number): boolean {
-    if (this.hovered === hovered) return false;
-    this.hovered = hovered;
-    if (!this.active || this.active.persistent) return false;
+  /**
+   * Pauses or resumes auto-dismiss countdown.
+   * - When `bubbleId` is provided: pauses only that bubble (and resumes any previously hovered sibling).
+   * - When `bubbleId` is omitted: applies hover pause/resume across all visible bubbles.
+   */
+  setHovered(hovered: boolean, now: number, bubbleId?: string): boolean {
     if (hovered) {
-      this.expiresAt = null;
-    } else {
-      this.expiresAt = now + BUBBLE_HOVER_LEAVE_MS;
+      if (bubbleId) {
+        const target = this.visible.find((item) => item.id === bubbleId);
+        if (!target) return false;
+        let changed = false;
+        for (const item of this.visible) {
+          if (item.id === bubbleId) {
+            if (!this.hoveredIds.has(item.id)) {
+              this.hoveredIds.add(item.id);
+              this.pauseEntry(item, now);
+              changed = true;
+            }
+          } else if (this.hoveredIds.delete(item.id)) {
+            this.resumeEntry(item, now);
+            changed = true;
+          }
+        }
+        return changed;
+      }
+
+      if (this.visible.length === 0) return false;
+      let changed = false;
+      for (const item of this.visible) {
+        if (!this.hoveredIds.has(item.id)) {
+          this.hoveredIds.add(item.id);
+          this.pauseEntry(item, now);
+          changed = true;
+        }
+      }
+      return changed;
+    }
+
+    if (bubbleId) {
+      if (!this.hoveredIds.delete(bubbleId)) return false;
+      const target = this.visible.find((item) => item.id === bubbleId);
+      if (target) this.resumeEntry(target, now);
+      return true;
+    }
+
+    if (this.hoveredIds.size === 0) return false;
+    const prevIds = [...this.hoveredIds];
+    this.hoveredIds.clear();
+    for (const id of prevIds) {
+      const target = this.visible.find((item) => item.id === id);
+      if (target) this.resumeEntry(target, now);
     }
     return true;
   }
 
   tick(now: number): boolean {
-    if (!this.active || this.active.persistent || this.hovered) return false;
-    if (this.expiresAt === null || now < this.expiresAt) return false;
-    // Non-persistent bubble expired: keep only open persistent approvals in pending (if any).
-    this.pending = this.pending.filter((item) => item.persistent);
-    this.promoteNextPending(now);
-    return true;
+    let changed = this.pruneExpiredOverflow(now);
+    const remaining: BubbleEntry[] = [];
+    for (const entry of this.visible) {
+      const hovered = this.hoveredIds.has(entry.id);
+      if (!entry.persistent && !hovered && entry.expiresAt !== null && now >= entry.expiresAt) {
+        this.hoveredIds.delete(entry.id);
+        changed = true;
+        continue;
+      }
+      remaining.push(entry);
+    }
+    if (remaining.length !== this.visible.length) {
+      this.visible = remaining;
+      this.refillFromOverflow(now);
+    }
+    return changed;
   }
 
   /**
-   * Dismisses the current bubble (e.g. clicking × or clicking the bubble to jump).
+   * Dismisses one specific bubble (or clears all when `bubbleId` is omitted).
    * Never marks any Bot read; callers decide whether to navigate/markRead.
    */
-  dismiss(bubbleId?: string): boolean {
-    if (!this.active) return false;
-    if (bubbleId && this.active.id !== bubbleId) return false;
-    this.rememberDismissed(this.active.id);
-    this.active = null;
-    this.pending = [];
-    this.expiresAt = null;
-    this.hovered = false;
-    return true;
+  dismiss(bubbleId?: string, now = Date.now()): boolean {
+    if (this.visible.length === 0 && this.overflow.length === 0) return false;
+    if (!bubbleId) {
+      for (const item of this.visible) this.rememberDismissed(item.id);
+      this.visible = [];
+      this.overflow = [];
+      this.hoveredIds.clear();
+      return true;
+    }
+
+    const visIdx = this.visible.findIndex((item) => item.id === bubbleId);
+    if (visIdx >= 0) {
+      this.visible.splice(visIdx, 1);
+      this.hoveredIds.delete(bubbleId);
+      this.rememberDismissed(bubbleId);
+      this.refillFromOverflow(now);
+      return true;
+    }
+
+    const overIdx = this.overflow.findIndex((item) => item.id === bubbleId);
+    if (overIdx >= 0) {
+      this.overflow.splice(overIdx, 1);
+      this.rememberDismissed(bubbleId);
+      return true;
+    }
+    return false;
   }
 
   reconcile(context: PetBubbleReconcileContext, now: number): boolean {
     if (context.dnd) {
-      if (!this.active && this.pending.length === 0) return false;
-      this.active = null;
-      this.pending = [];
-      this.expiresAt = null;
-      this.hovered = false;
+      if (this.visible.length === 0 && this.overflow.length === 0) return false;
+      this.visible = [];
+      this.overflow = [];
+      this.hoveredIds.clear();
       return true;
     }
 
@@ -369,71 +510,78 @@ export class PetBubbleQueue {
     };
 
     const prevKey = this.snapshotKey();
-    this.pending = this.pending.filter(keepEntry);
-    if (this.active && !keepEntry(this.active)) {
-      this.promoteNextPending(now);
-    }
+    this.overflow = this.overflow.filter(keepEntry);
+    this.visible = this.visible.filter((entry) => {
+      const kept = keepEntry(entry);
+      if (!kept) this.hoveredIds.delete(entry.id);
+      return kept;
+    });
+    this.refillFromOverflow(now);
     return this.snapshotKey() !== prevKey;
   }
 
   clear() {
-    this.active = null;
-    this.pending = [];
-    this.expiresAt = null;
-    this.hovered = false;
+    this.visible = [];
+    this.overflow = [];
+    this.hoveredIds.clear();
     this.dismissedIds.clear();
   }
 
-  isHovered(): boolean {
-    return this.hovered;
+  isHovered(bubbleId?: string): boolean {
+    if (bubbleId) return this.hoveredIds.has(bubbleId);
+    return this.hoveredIds.size > 0;
   }
 
   nextExpiryAt(): number | null {
-    return this.expiresAt;
+    let earliest: number | null = null;
+    const consider = (entry: BubbleEntry, skipHovered: boolean) => {
+      if (entry.persistent || entry.expiresAt === null) return;
+      if (skipHovered && this.hoveredIds.has(entry.id)) return;
+      if (earliest === null || entry.expiresAt < earliest) {
+        earliest = entry.expiresAt;
+      }
+    };
+    for (const entry of this.visible) consider(entry, true);
+    for (const entry of this.overflow) consider(entry, false);
+    return earliest;
   }
 
   activeEntry(): Readonly<BubbleEntry> | null {
-    return this.active;
+    return this.visible[0] ?? null;
   }
 
-  renderState(): PetBubbleRenderState | undefined {
-    const cur = this.active;
-    if (!cur) return undefined;
-    const moreSummary = formatMoreSummary(this.pending);
+  renderStack(): PetBubbleStackRenderState {
+    const bubbles = this.visible.map(toRenderState);
+    const { count, summary } = formatOverflowSummary(this.overflow);
     return {
-      id: cur.id,
-      kind: cur.kind,
-      botId: cur.botId,
-      botName: cur.botName,
-      botColor: cur.botColor,
-      ...(cur.badgeLabel ? { badgeLabel: cur.badgeLabel } : {}),
-      body: cur.body,
-      ...(cur.fullBody ? { fullBody: cur.fullBody } : {}),
-      count: cur.count,
-      ...(moreSummary ? { moreSummary } : {}),
-      ...(cur.workId ? { workId: cur.workId } : {}),
-      ...(cur.attentionId ? { attentionId: cur.attentionId } : {}),
-      persistent: cur.persistent,
+      bubbles,
+      overflowCount: count,
+      ...(summary ? { overflowSummary: summary } : {}),
     };
   }
 
+  renderState(): PetBubbleRenderState | undefined {
+    return this.renderStack().bubbles[0];
+  }
+
   private snapshotKey(): string {
-    const state = this.renderState();
-    if (!state) return "";
-    return [
-      state.id,
-      state.kind,
-      state.botId,
-      state.botName,
-      state.botColor,
-      state.badgeLabel ?? "",
-      state.body,
-      state.fullBody ?? "",
-      state.count,
-      state.moreSummary ?? "",
-      state.workId ?? "",
-      state.attentionId ?? "",
-      state.persistent ? 1 : 0,
-    ].join("\u001f");
+    const stack = this.renderStack();
+    const parts = stack.bubbles.map((state) =>
+      [
+        state.id,
+        state.kind,
+        state.botId,
+        state.botName,
+        state.botColor,
+        state.badgeLabel ?? "",
+        state.body,
+        state.fullBody ?? "",
+        state.count,
+        state.workId ?? "",
+        state.attentionId ?? "",
+        state.persistent ? 1 : 0,
+      ].join("\u001f"),
+    );
+    return `${stack.overflowCount}|${stack.overflowSummary ?? ""}|${parts.join("\u001e")}`;
   }
 }

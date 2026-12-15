@@ -93,7 +93,9 @@ export interface PetRenderState {
   badgeCount: number;
   approvalBadgeCount: number;
   workStatus?: PetWorkStatusState;
-  bubble?: PetBubbleRenderState;
+  bubbles?: PetBubbleRenderState[];
+  bubbleOverflowCount?: number;
+  bubbleOverflowSummary?: string;
   voice?: PetVoiceRenderState;
 }
 
@@ -155,7 +157,7 @@ export type PetNativeWindowEvent =
       attentionId?: string;
     }
   | { type: "bubble_dismissed"; bubbleId: string }
-  | { type: "bubble_hover_changed"; hovered: boolean }
+  | { type: "bubble_hover_changed"; hovered: boolean; bubbleId?: string }
   | { type: "quick_input_requested"; botId?: string; wasMainHidden: boolean }
   | { type: "target_bot_selected"; botId: string }
   | { type: "voice_hold_start"; botId?: string }
@@ -261,7 +263,11 @@ function normalizeNativeEvent(raw: NativePetEvent): PetNativeWindowEvent | null 
     return { type: "bubble_dismissed", bubbleId: raw.bubbleId };
   }
   if (raw.kind === "bubble_hover_changed" && typeof raw.hovered === "boolean") {
-    return { type: "bubble_hover_changed", hovered: raw.hovered };
+    return {
+      type: "bubble_hover_changed",
+      hovered: raw.hovered,
+      ...(raw.bubbleId ? { bubbleId: raw.bubbleId } : {}),
+    };
   }
   if (raw.kind === "quick_input_requested") {
     return {
@@ -314,23 +320,23 @@ function toNativeRenderState(state: PetRenderState) {
           unseenCount: state.workStatus.unseenCount,
         }
       : null,
-    bubble: state.bubble
-      ? {
-          id: state.bubble.id,
-          kind: state.bubble.kind,
-          botId: state.bubble.botId,
-          botName: state.bubble.botName,
-          botColor: state.bubble.botColor,
-          badgeLabel: state.bubble.badgeLabel ?? null,
-          body: state.bubble.body,
-          fullBody: state.bubble.fullBody ?? null,
-          count: state.bubble.count,
-          moreSummary: state.bubble.moreSummary ?? null,
-          workId: state.bubble.workId ?? null,
-          attentionId: state.bubble.attentionId ?? null,
-          persistent: state.bubble.persistent,
-        }
-      : null,
+    bubbles: (state.bubbles ?? []).map((b) => ({
+      id: b.id,
+      kind: b.kind,
+      botId: b.botId,
+      botName: b.botName,
+      botColor: b.botColor,
+      badgeLabel: b.badgeLabel ?? null,
+      body: b.body,
+      fullBody: b.fullBody ?? null,
+      count: b.count,
+      moreSummary: b.moreSummary ?? null,
+      workId: b.workId ?? null,
+      attentionId: b.attentionId ?? null,
+      persistent: b.persistent,
+    })),
+    bubbleOverflowCount: state.bubbleOverflowCount ?? 0,
+    bubbleOverflowSummary: state.bubbleOverflowSummary ?? null,
     voice: state.voice
       ? {
           phase: state.voice.phase,
@@ -375,20 +381,22 @@ export function createNativeDesktopPetTransport(native: NativeDesktopPetModule):
         dnd: lastRenderState.dnd,
         mood: mood === "idle" ? lastRenderState.mood : mood,
         ...(color ? { targetBotColor: color } : {}),
-        bubble: {
-          id: event.id,
-          kind: event.kind,
-          botId: event.botId,
-          botName: event.botName,
-          botColor: event.botColor,
-          ...(event.payload.subtitle ? { badgeLabel: event.payload.subtitle } : {}),
-          body: event.payload.body,
-          ...(event.fullBody ? { fullBody: event.fullBody } : {}),
-          count: 1,
-          ...(event.workId ? { workId: event.workId } : {}),
-          ...(event.attentionId ? { attentionId: event.attentionId } : {}),
-          persistent: event.kind === "approval",
-        },
+        bubbles: [
+          {
+            id: event.id,
+            kind: event.kind,
+            botId: event.botId,
+            botName: event.botName,
+            botColor: event.botColor,
+            ...(event.payload.subtitle ? { badgeLabel: event.payload.subtitle } : {}),
+            body: event.payload.body,
+            ...(event.fullBody ? { fullBody: event.fullBody } : {}),
+            count: 1,
+            ...(event.workId ? { workId: event.workId } : {}),
+            ...(event.attentionId ? { attentionId: event.attentionId } : {}),
+            persistent: event.kind === "approval",
+          },
+        ],
       };
       lastRenderState = nextState;
       const result = await native.update(toNativeRenderState(nextState));

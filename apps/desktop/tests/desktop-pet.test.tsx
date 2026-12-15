@@ -444,6 +444,20 @@ test("native adapter normalizes capability, position bounds, events, and update 
       cancelling: null,
       cancelled: null,
     },
+    {
+      kind: "bubble_hover_changed",
+      position: null,
+      action: null,
+      reason: null,
+      bubbleId: "msg:stack-2",
+      botId: null,
+      workId: null,
+      attentionId: null,
+      hovered: true,
+      wasMainHidden: null,
+      cancelling: null,
+      cancelled: null,
+    },
     null,
   ];
   let idx = 0;
@@ -489,6 +503,11 @@ test("native adapter normalizes capability, position bounds, events, and update 
   expect(await adapted.nextEvent!()).toEqual({ type: "voice_hold_end", cancelled: true });
   expect(await adapted.nextEvent!()).toEqual({ type: "work_overview_clicked", kind: "running" });
   expect(await adapted.nextEvent!()).toEqual({ type: "work_overview_clicked", kind: "unseen" });
+  expect(await adapted.nextEvent!()).toEqual({
+    type: "bubble_hover_changed",
+    hovered: true,
+    bubbleId: "msg:stack-2",
+  });
   expect(await adapted.nextEvent!()).toBeNull();
 
   // Notification delivery reports failure cleanly when native update returns ok=false.

@@ -192,6 +192,20 @@ export function currentPetBubble(): PetBubbleRenderState | undefined {
   return bubbleQueue.renderState();
 }
 
+export function currentPetBubbles(): PetBubbleRenderState[] {
+  bubbleRevision();
+  return bubbleQueue.renderStack().bubbles;
+}
+
+export function currentPetBubbleOverflow(): { count: number; summary?: string } {
+  bubbleRevision();
+  const stack = bubbleQueue.renderStack();
+  return {
+    count: stack.overflowCount,
+    ...(stack.overflowSummary ? { summary: stack.overflowSummary } : {}),
+  };
+}
+
 /**
  * Pure policy: closing the main window hides instead of quitting ONLY when the user enabled the
  * pet AND the pet window is currently active. Default (disabled) and degraded environments keep
@@ -715,7 +729,7 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
   const botOptions = buildPetBotOptions(uiBots, isUnread);
   const target = resolvePetTargetBot(prefs.desktopPetTargetBotId, currentBot().id, botOptions);
   const fallbackColor = target?.color ?? currentBot().color;
-  const bubble = bubbleQueue.renderState();
+  const bubbleStack = bubbleQueue.renderStack();
   return {
     mood,
     dnd,
@@ -725,15 +739,17 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
     badgeCount: badges.unreadBotCount,
     approvalBadgeCount: badges.pendingApprovalCount,
     workStatus,
-    ...(bubble ? { bubble } : {}),
+    ...(bubbleStack.bubbles.length > 0 ? { bubbles: bubbleStack.bubbles } : {}),
+    ...(bubbleStack.overflowCount > 0 ? { bubbleOverflowCount: bubbleStack.overflowCount } : {}),
+    ...(bubbleStack.overflowSummary ? { bubbleOverflowSummary: bubbleStack.overflowSummary } : {}),
     ...(voice ? { voice } : {}),
   };
 }
 
 function renderStateKey(state: PetRenderState): string {
-  const b = state.bubble;
-  const bubbleKey = b
-    ? [
+  const bubbleKey = (state.bubbles ?? [])
+    .map((b) =>
+      [
         b.id,
         b.kind,
         b.botId,
@@ -747,8 +763,10 @@ function renderStateKey(state: PetRenderState): string {
         b.workId ?? "",
         b.attentionId ?? "",
         b.persistent ? 1 : 0,
-      ].join("\u001f")
-    : "";
+      ].join("\u001f"),
+    )
+    .join("\u001e");
+  const overflowKey = `${state.bubbleOverflowCount ?? 0}:${state.bubbleOverflowSummary ?? ""}`;
   const optionsKey = (state.botOptions ?? [])
     .map((o) => `${o.id}\u001e${o.name}\u001e${o.color}\u001e${o.unread ? 1 : 0}\u001e${o.disabledReason ?? ""}`)
     .join("\u001d");
@@ -758,7 +776,7 @@ function renderStateKey(state: PetRenderState): string {
     : "";
   const ws = state.workStatus;
   const workKey = ws ? `${ws.available ? 1 : 0}:${ws.runningCount}:${ws.unseenCount}` : "";
-  return `${state.mood}|${state.dnd ? 1 : 0}|${state.targetBotId ?? ""}|${state.targetBotName ?? ""}|${state.targetBotColor ?? ""}|${optionsKey}|${state.badgeCount}|${state.approvalBadgeCount}|${workKey}|${bubbleKey}|${voiceKey}`;
+  return `${state.mood}|${state.dnd ? 1 : 0}|${state.targetBotId ?? ""}|${state.targetBotName ?? ""}|${state.targetBotColor ?? ""}|${optionsKey}|${state.badgeCount}|${state.approvalBadgeCount}|${workKey}|${overflowKey}|${bubbleKey}|${voiceKey}`;
 }
 
 export function dismissPetBubble(bubbleId?: string) {
@@ -767,8 +785,8 @@ export function dismissPetBubble(bubbleId?: string) {
   bubbleRevision.set(untracked(bubbleRevision) + 1);
 }
 
-export function setPetBubbleHovered(hovered: boolean, now = Date.now()) {
-  if (!bubbleQueue.setHovered(hovered, now)) return;
+export function setPetBubbleHovered(hovered: boolean, now = Date.now(), bubbleId?: string) {
+  if (!bubbleQueue.setHovered(hovered, now, bubbleId)) return;
   scheduleBubbleExpiryTimer(now);
 }
 
@@ -963,7 +981,7 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
     return;
   }
   if (event.type === "bubble_hover_changed") {
-    setPetBubbleHovered(event.hovered);
+    setPetBubbleHovered(event.hovered, Date.now(), event.bubbleId);
     return;
   }
   if (event.type === "target_bot_selected") {

@@ -14,6 +14,8 @@ import {
   computePetBadgeCounts,
   connectDesktopPet,
   currentPetBubble,
+  currentPetBubbleOverflow,
+  currentPetBubbles,
   deliverPetNotification,
   handleDesktopPetWindowEvent,
   petAvailability,
@@ -28,6 +30,7 @@ import {
 } from "../ui/state/desktop-notifications";
 import {
   BUBBLE_HOVER_LEAVE_MS,
+  MAX_VISIBLE_BUBBLES,
   PetBubbleQueue,
   bubbleBadgeLabel,
   bubblePriority,
@@ -90,8 +93,9 @@ function makeEvent(
   };
 }
 
-test("priority preemption keeps approval bubbles on top while accumulating lower-priority summary", () => {
+test("multiple notifications stack without overwriting each other and keep persistent approvals pinned at anchor", () => {
   const queue = new PetBubbleQueue();
+  expect(MAX_VISIBLE_BUBBLES).toBe(4);
   expect(bubblePriority("approval")).toBeGreaterThan(bubblePriority("work_failed"));
   expect(bubblePriority("work_failed")).toBe(bubblePriority("work_done"));
   expect(bubblePriority("work_done")).toBeGreaterThan(bubblePriority("ask"));
@@ -110,6 +114,7 @@ test("priority preemption keeps approval bubbles on top while accumulating lower
   expect(queue.renderState()?.kind).toBe("voice_toast");
 
   queue.enqueue(makeEvent({ id: "msg:1", kind: "message", botId: "xiaocai", botName: "小菜", body: "刚整理完" }), 1_100);
+  expect(queue.renderStack().bubbles).toHaveLength(1);
   expect(queue.renderState()).toMatchObject({
     id: "msg:1",
     kind: "message",
@@ -119,9 +124,9 @@ test("priority preemption keeps approval bubbles on top while accumulating lower
     persistent: false,
   });
   expect(queue.renderState()?.badgeLabel).toBeUndefined();
-  expect(queue.renderState()?.moreSummary).toBeUndefined();
+  expect(queue.renderStack().overflowSummary).toBeUndefined();
 
-  // Approval preempts ordinary message and demotes 小菜 into the merged summary footer.
+  // Approval pins at slot 0 (closest to pet) while keeping 小菜 visible right above it!
   queue.enqueue(
     makeEvent({
       id: "approval:att1",
@@ -134,6 +139,7 @@ test("priority preemption keeps approval bubbles on top while accumulating lower
     }),
     1_200,
   );
+  expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["approval:att1", "msg:1"]);
   expect(queue.renderState()).toMatchObject({
     id: "approval:att1",
     kind: "approval",
@@ -141,10 +147,10 @@ test("priority preemption keeps approval bubbles on top while accumulating lower
     badgeLabel: "T3 Code 需要审批",
     body: "终端请求执行：pnpm build",
     persistent: true,
-    moreSummary: "还有 1 条未读 · 来自 小菜",
   });
+  expect(queue.renderStack().overflowCount).toBe(0);
 
-  // Lower-priority work_done and message never preempt the active approval bubble.
+  // Subsequent work_done stacks directly above approval without preempting approval or hiding 小菜.
   queue.enqueue(
     makeEvent({
       id: "work:w2",
@@ -156,40 +162,54 @@ test("priority preemption keeps approval bubbles on top while accumulating lower
     }),
     1_500,
   );
-  expect(queue.renderState()).toMatchObject({
-    id: "approval:att1",
-    kind: "approval",
-    moreSummary: "还有 2 条未读 · 来自 架构师、小菜",
-  });
+  expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["approval:att1", "work:w2", "msg:1"]);
+  expect(queue.renderStack().overflowCount).toBe(0);
+
+  // Voice toast never competes with active business/approval bubbles.
+  expect(queue.enqueueVoiceToast({ id: "xiaobo", name: "小波", color: "#6A2CF0" }, "已发送", 1_600)).toBe(false);
+
+  // Ordinary notifications expire on their own independent timers while approval never expires.
+  expect(queue.tick(7_100)).toBe(true); // msg:1 (1_100 + 6_000) expires first
+  expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["approval:att1", "work:w2"]);
+  expect(queue.tick(7_500)).toBe(true); // work:w2 (1_500 + 6_000) expires independently
+  expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["approval:att1"]);
 
   // Approval never expires even after 10 minutes.
   expect(queue.tick(1_500 + 600_000)).toBe(false);
   expect(queue.renderState()?.id).toBe("approval:att1");
 });
 
-test("same-Bot message coalescing increments (+k) and cross-Bot burst caps summary with 等", () => {
+test("stack caps at 4 visible bubbles, folds earliest non-persistent entries into overflow, and promotes unexpired overflow on dismiss", () => {
   const queue = new PetBubbleQueue();
   queue.enqueue(makeEvent({ id: "msg:1", kind: "message", botId: "xiaobo", botName: "小波", body: "第一条" }), 1_000);
   queue.enqueue(makeEvent({ id: "msg:2", kind: "message", botId: "xiaobo", botName: "小波", body: "第二条" }), 2_000);
-  queue.enqueue(makeEvent({ id: "msg:3", kind: "message", botId: "xiaobo", botName: "小波", body: "第三条" }), 3_000);
+  queue.enqueue(makeEvent({ id: "msg:3", kind: "message", botId: "xiaocai", botName: "小菜", body: "第三条" }), 3_000);
+  queue.enqueue(makeEvent({ id: "msg:4", kind: "work_done", botId: "arch", botName: "架构师", body: "第四条" }), 4_000);
 
-  expect(queue.renderState()).toMatchObject({
-    id: "msg:3",
-    botName: "小波",
-    body: "第三条",
-    count: 3,
-  });
-  expect(queue.renderState()?.moreSummary).toBeUndefined();
-  expect(queue.nextExpiryAt()).toBe(9_000);
+  // 4 notifications stack cleanly newest-first from the pet upward with zero overflow.
+  expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["msg:4", "msg:3", "msg:2", "msg:1"]);
+  expect(queue.renderStack().overflowCount).toBe(0);
+  expect(queue.nextExpiryAt()).toBe(7_000); // earliest expiry belongs to msg:1 (1_000 + 6_000)
 
-  // Rapid cross-Bot burst (20 messages across 4 bots) promotes latest and keeps summary bounded.
+  // 5th notification smoothly folds the oldest visible bubble (msg:1) into overflow.
+  queue.enqueue(makeEvent({ id: "msg:5", kind: "message", botId: "ops", botName: "运维助手", body: "第五条" }), 4_500);
+  expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["msg:5", "msg:4", "msg:3", "msg:2"]);
+  expect(queue.renderStack().overflowCount).toBe(1);
+  expect(queue.renderStack().overflowSummary).toBe("还有 1 条更早通知 · 来自 小波");
+
+  // Dismissing one visible bubble promotes the unexpired folded bubble (msg:1) back cleanly.
+  expect(queue.dismiss("msg:3", 4_600)).toBe(true);
+  expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["msg:5", "msg:4", "msg:2", "msg:1"]);
+  expect(queue.renderStack().overflowCount).toBe(0);
+
+  // Rapid burst across 4 bots keeps 4 newest visible and caps overflow summary cleanly with 等.
   const botRoster = [
     { id: "xiaocai", name: "小菜", color: "#9EC5A7" },
     { id: "arch", name: "架构师", color: "#5C7CFA" },
     { id: "ops", name: "运维助手", color: "#F59E0B" },
     { id: "qa", name: "测试员", color: "#10B981" },
   ];
-  let ts = 4_000;
+  let ts = 5_000;
   for (let i = 0; i < 20; i++) {
     const bot = botRoster[i % botRoster.length]!;
     ts += 50;
@@ -205,29 +225,45 @@ test("same-Bot message coalescing increments (+k) and cross-Bot burst caps summa
       ts,
     );
   }
-  const state = queue.renderState()!;
-  expect(state.botName).toBe("测试员");
-  expect(state.body).toBe("批量消息 20");
-  expect(state.moreSummary).toContain("还有 22 条未读 · 来自 ");
-  expect(state.moreSummary?.endsWith(" 等")).toBe(true);
+  const stack = queue.renderStack();
+  expect(stack.bubbles).toHaveLength(4);
+  expect(stack.bubbles.map((b) => b.id)).toEqual(["burst:19", "burst:18", "burst:17", "burst:16"]);
+  expect(stack.overflowCount).toBe(20);
+  expect(stack.overflowSummary).toContain("还有 20 条更早通知 · 来自 ");
+  expect(stack.overflowSummary?.endsWith(" 等")).toBe(true);
 });
 
-test("hover pauses auto-dismiss countdown and schedules 2s expiry after pointer leaves", () => {
+test("independent per-bubble expiry and per-bubble hover pause keep other stacked bubbles running smoothly", () => {
   const queue = new PetBubbleQueue();
-  queue.enqueue(makeEvent({ id: "msg:h1", kind: "message", body: "悬停测试" }), 10_000);
+  queue.enqueue(makeEvent({ id: "msg:h1", kind: "message", botId: "xiaocai", botName: "小菜", body: "先到 6s" }), 10_000);
+  queue.enqueue(makeEvent({ id: "ask:h2", kind: "ask", botId: "xiaobo", botName: "小波", body: "后到 10s" }), 11_000);
+  expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["ask:h2", "msg:h1"]);
   expect(queue.nextExpiryAt()).toBe(16_000);
 
-  // Hover pauses timer indefinitely.
-  expect(queue.setHovered(true, 15_000)).toBe(true);
+  // Hovering only ask:h2 pauses ask:h2 while msg:h1 still expires independently at 16_000!
+  expect(queue.setHovered(true, 15_000, "ask:h2")).toBe(true);
+  expect(queue.isHovered("ask:h2")).toBe(true);
+  expect(queue.isHovered("msg:h1")).toBe(false);
+  expect(queue.nextExpiryAt()).toBe(16_000);
+  expect(queue.tick(16_000)).toBe(true);
+  expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["ask:h2"]);
   expect(queue.nextExpiryAt()).toBeNull();
   expect(queue.tick(50_000)).toBe(false);
-  expect(queue.renderState()?.id).toBe("msg:h1");
 
-  // Leaving schedules 2s dismiss from leave timestamp.
-  expect(queue.setHovered(false, 50_000)).toBe(true);
-  expect(queue.nextExpiryAt()).toBe(50_000 + BUBBLE_HOVER_LEAVE_MS);
-  expect(queue.tick(51_999)).toBe(false);
-  expect(queue.tick(52_000)).toBe(true);
+  // Leaving resumes ask:h2 with its remaining TTL (6s left from pause at 15_000 >= 2s floor).
+  expect(queue.setHovered(false, 50_000, "ask:h2")).toBe(true);
+  expect(queue.nextExpiryAt()).toBe(56_000);
+  expect(queue.tick(55_999)).toBe(false);
+  expect(queue.tick(56_000)).toBe(true);
+  expect(queue.renderStack().bubbles).toEqual([]);
+
+  // Single-bubble hover near expiry grants the full BUBBLE_HOVER_LEAVE_MS (2s) grace window on leave.
+  queue.enqueue(makeEvent({ id: "msg:h3", kind: "message", body: "悬停测试" }), 60_000);
+  expect(queue.setHovered(true, 65_000)).toBe(true);
+  expect(queue.nextExpiryAt()).toBeNull();
+  expect(queue.setHovered(false, 80_000)).toBe(true);
+  expect(queue.nextExpiryAt()).toBe(80_000 + BUBBLE_HOVER_LEAVE_MS);
+  expect(queue.tick(80_000 + BUBBLE_HOVER_LEAVE_MS)).toBe(true);
   expect(queue.renderState()).toBeUndefined();
 });
 
@@ -470,10 +506,26 @@ test("clicking × dismisses bubble without clearing unread, while clicking bubbl
     expect(delivered.delivered).toBe(true);
     expect(currentPetBubble()?.id).toBe("msg:other-1");
     expect(stub.updateCalls.at(-1)?.badgeCount).toBe(1);
-    expect(stub.updateCalls.at(-1)?.bubble?.id).toBe("msg:other-1");
+    expect(stub.updateCalls.at(-1)?.bubbles?.[0]?.id).toBe("msg:other-1");
 
-    // Clicking × dismisses the bubble WITHOUT marking "other" read or focusing main window.
+    // Second stacked notification from another Bot appears alongside the first; dismissing one keeps the other!
+    const sibling = makeEvent({
+      id: "msg:other-sibling",
+      kind: "work_done",
+      botId: "other",
+      botName: "另一个 Bot",
+      botColor: "#E85D75",
+      body: "第二条堆叠气泡",
+    });
+    await deliverPetNotification(sibling);
+    expect(currentPetBubbles().map((b) => b.id)).toEqual(["msg:other-sibling", "msg:other-1"]);
+    expect(currentPetBubbleOverflow().count).toBe(0);
+
+    // Clicking × dismisses ONLY the targeted bubble WITHOUT marking "other" read or focusing main window.
     const focusBefore = stub.focusCalls;
+    handleDesktopPetWindowEvent({ type: "bubble_dismissed", bubbleId: "msg:other-sibling" });
+    await flushMicrotasks(8);
+    expect(currentPetBubbles().map((b) => b.id)).toEqual(["msg:other-1"]);
     handleDesktopPetWindowEvent({ type: "bubble_dismissed", bubbleId: "msg:other-1" });
     await flushMicrotasks(8);
     expect(currentPetBubble()).toBeUndefined();
@@ -580,7 +632,7 @@ test("deliverRoutedNotification delivers ordinary bubbles to pet only, approvals
     );
     expect(r1).toMatchObject({ petAttempted: true, petDelivered: true, systemDelivered: false, fellBackToSystem: false });
     expect(systemSent).toEqual([]);
-    expect(stub.updateCalls.at(-1)?.bubble?.id).toBe("msg:rt1");
+    expect(stub.updateCalls.at(-1)?.bubbles?.[0]?.id).toBe("msg:rt1");
 
     const approval = makeEvent({
       id: "approval:rt2",
@@ -595,8 +647,8 @@ test("deliverRoutedNotification delivers ordinary bubbles to pet only, approvals
     );
     expect(r2).toMatchObject({ petAttempted: true, petDelivered: true, systemDelivered: true, fellBackToSystem: false });
     expect(systemSent).toEqual(["审批双通道提醒"]);
-    expect(stub.updateCalls.at(-1)?.bubble?.id).toBe("approval:rt2");
-    expect(stub.updateCalls.at(-1)?.bubble?.persistent).toBe(true);
+    expect(stub.updateCalls.at(-1)?.bubbles?.map((b) => b.id)).toEqual(["approval:rt2", "msg:rt1"]);
+    expect(stub.updateCalls.at(-1)?.bubbles?.[0]?.persistent).toBe(true);
 
     // If pet window fails at runtime, ordinary notification trips breaker and replays to system notification.
     stub.setMode("fail", "window_not_open");
@@ -680,7 +732,7 @@ test("long notifications preserve untruncated fullBody for hover expansion while
   expect(queue.renderState()?.body).toBe(longEvent.payload.body);
   expect(queue.renderState()?.fullBody).toBe(fullFormatted);
 
-  // Coalescing a subsequent short message from the same Bot clears stale fullBody from the earlier long message.
+  // Subsequent short message from the same Bot stacks as its own bubble without overwriting the earlier long bubble's fullBody!
   const plannedShort = controller.planTransition(
     {
       kind: "thread.delta",
@@ -705,7 +757,10 @@ test("long notifications preserve untruncated fullBody for hover expansion while
   );
   expect(plannedShort[0]!.event.fullBody).toBeUndefined();
   queue.enqueue(plannedShort[0]!.event, 3_000);
-  expect(queue.renderState()?.body).toBe("好的收到");
-  expect(queue.renderState()?.fullBody).toBeUndefined();
-  expect(queue.renderState()?.count).toBe(2);
+  const stacked = queue.renderStack().bubbles;
+  expect(stacked).toHaveLength(2);
+  expect(stacked[0]?.body).toBe("好的收到");
+  expect(stacked[0]?.fullBody).toBeUndefined();
+  expect(stacked[1]?.body).toBe(longEvent.payload.body);
+  expect(stacked[1]?.fullBody).toBe(fullFormatted);
 });

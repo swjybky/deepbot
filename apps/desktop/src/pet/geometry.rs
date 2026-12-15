@@ -23,6 +23,12 @@ pub const BUBBLE_ARROW_SIZE: i32 = 8;
 pub const BUBBLE_GAP: i32 = 10;
 pub const BUBBLE_TOP_FLIP_THRESHOLD: f64 = 128.0;
 pub const BUBBLE_EDGE_MARGIN: i32 = 12;
+pub const BUBBLE_STACK_GAP: i32 = 8;
+pub const BUBBLE_OVERFLOW_PILL_HEIGHT: i32 = 26;
+pub const BUBBLE_OVERFLOW_PILL_GAP: i32 = 6;
+pub const BUBBLE_STACK_MAX_CANVAS_HEIGHT: i32 = 540;
+pub const BUBBLE_ENTER_ANIM_MS: f64 = 150.0;
+pub const BUBBLE_EXIT_ANIM_MS: f64 = 180.0;
 
 pub const RADIAL_RADIUS: f64 = 76.0;
 pub const RADIAL_BUTTON_RADIUS: f64 = 18.5;
@@ -272,16 +278,38 @@ pub enum BubbleDirection {
     Below,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BubbleLayout {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BubbleCardSize {
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BubbleCardLayout {
+    pub index: usize,
+    pub card_rect: Rect,
+    pub close_rect: Rect,
+    pub has_arrow: bool,
+    pub arrow_x: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BubbleStackLayout {
     pub win_x: i32,
     pub win_y: i32,
     pub win_w: i32,
     pub win_h: i32,
     pub direction: BubbleDirection,
-    pub card_rect: Rect,
-    pub close_rect: Rect,
-    pub arrow_x: f64,
+    pub cards: Vec<BubbleCardLayout>,
+    pub overflow_pill_rect: Option<Rect>,
+    pub clipped_hidden_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BubbleStackHit {
+    Close(usize),
+    Card(usize),
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -727,81 +755,6 @@ pub fn pet_badge_rect() -> Rect {
     )
 }
 
-/// Computes adaptive bubble window geometry and hit-test rects relative to the pet's logical
-/// center and the active monitor's work area (design doc Section 3.1):
-/// - Defaults above the pet (`BUBBLE_GAP = 10px`); flips below when distance to work_area top < 128px.
-/// - Clamps horizontally inside `work_area` with at least `12px` margin so it never clips off-screen.
-pub fn compute_bubble_layout(
-    pet_cx: f64,
-    pet_cy: f64,
-    card_width: i32,
-    card_height: i32,
-    work_area: Rect,
-) -> BubbleLayout {
-    let max_card_w = (work_area.width - 2 * BUBBLE_EDGE_MARGIN).max(160);
-    let cw = card_width.min(max_card_w).max(160);
-    let ch = card_height.max(56);
-    let win_w = cw + 2 * BUBBLE_SHADOW_PAD;
-    let win_h = ch + BUBBLE_ARROW_SIZE + 2 * BUBBLE_SHADOW_PAD;
-
-    let min_card_x = work_area.x + BUBBLE_EDGE_MARGIN;
-    let max_card_x = (work_area.right() - BUBBLE_EDGE_MARGIN - cw).max(min_card_x);
-    let ideal_card_x = (pet_cx - cw as f64 * 0.5).round() as i32;
-    let card_x_global = ideal_card_x.clamp(min_card_x, max_card_x);
-    let win_x = card_x_global - BUBBLE_SHADOW_PAD;
-
-    let dist_top = pet_cy - work_area.y as f64;
-    let direction = if dist_top < BUBBLE_TOP_FLIP_THRESHOLD {
-        BubbleDirection::Below
-    } else {
-        BubbleDirection::Above
-    };
-
-    let (win_y, card_rect) = match direction {
-        BubbleDirection::Above => {
-            let arrow_tip_y = (pet_cy - PET_BODY_RADIUS).round() as i32 - BUBBLE_GAP;
-            let ideal_win_y = arrow_tip_y - BUBBLE_ARROW_SIZE - ch - BUBBLE_SHADOW_PAD;
-            let min_win_y = work_area.y;
-            let max_win_y = (work_area.bottom() - win_h).max(min_win_y);
-            (
-                ideal_win_y.clamp(min_win_y, max_win_y),
-                Rect::new(BUBBLE_SHADOW_PAD, BUBBLE_SHADOW_PAD, cw, ch),
-            )
-        }
-        BubbleDirection::Below => {
-            let arrow_tip_y = (pet_cy + PET_BODY_RADIUS).round() as i32 + BUBBLE_GAP;
-            let ideal_win_y = arrow_tip_y - BUBBLE_SHADOW_PAD;
-            let min_win_y = work_area.y;
-            let max_win_y = (work_area.bottom() - win_h).max(min_win_y);
-            (
-                ideal_win_y.clamp(min_win_y, max_win_y),
-                Rect::new(
-                    BUBBLE_SHADOW_PAD,
-                    BUBBLE_SHADOW_PAD + BUBBLE_ARROW_SIZE,
-                    cw,
-                    ch,
-                ),
-            )
-        }
-    };
-
-    let arrow_min = (card_rect.x + 22) as f64;
-    let arrow_max = (card_rect.right() - 22).max(card_rect.x + 22) as f64;
-    let arrow_x = (pet_cx - win_x as f64).clamp(arrow_min, arrow_max);
-    let close_rect = Rect::new(card_rect.right() - 30, card_rect.y + 6, 24, 24);
-
-    BubbleLayout {
-        win_x,
-        win_y,
-        win_w,
-        win_h,
-        direction,
-        card_rect,
-        close_rect,
-        arrow_x,
-    }
-}
-
 /// Computes the expanded card width for hover-to-read-full-text bubbles, bounded cleanly inside `work_area`.
 pub fn bubble_expanded_card_width(work_area: Rect) -> i32 {
     let max_card_w = (work_area.width - 2 * BUBBLE_EDGE_MARGIN).max(BUBBLE_CARD_WIDTH);
@@ -813,20 +766,269 @@ pub fn bubble_expanded_max_card_height(work_area: Rect) -> i32 {
     (work_area.height - 140).clamp(160, BUBBLE_EXPANDED_MAX_HEIGHT)
 }
 
-/// Interactive `XShape` rectangles for the bubble overlay window (card body + arrow stem).
-pub fn bubble_input_rects(layout: &BubbleLayout) -> Vec<Rect> {
-    let arrow_left = (layout.arrow_x - BUBBLE_ARROW_SIZE as f64).floor() as i32;
-    let arrow_w = BUBBLE_ARROW_SIZE * 2;
-    let arrow_rect = match layout.direction {
-        BubbleDirection::Above => Rect::new(arrow_left, layout.card_rect.bottom(), arrow_w, BUBBLE_ARROW_SIZE),
-        BubbleDirection::Below => Rect::new(
-            arrow_left,
-            layout.card_rect.y - BUBBLE_ARROW_SIZE,
-            arrow_w,
-            BUBBLE_ARROW_SIZE,
-        ),
+/// Computes available net vertical card-stack height above and below the pet strictly inside
+/// `work_area` without overlapping the pet body.
+pub fn bubble_vertical_budgets(pet_cy: f64, work_area: Rect) -> (i32, i32) {
+    let above_arrow_tip_y = (pet_cy - PET_BODY_RADIUS).round() as i32 - BUBBLE_GAP;
+    let below_arrow_tip_y = (pet_cy + PET_BODY_RADIUS).round() as i32 + BUBBLE_GAP;
+    let avail_above = (above_arrow_tip_y - BUBBLE_ARROW_SIZE - BUBBLE_SHADOW_PAD - work_area.y).max(0);
+    let avail_below = (work_area.bottom() - (below_arrow_tip_y + BUBBLE_ARROW_SIZE + BUBBLE_SHADOW_PAD)).max(0);
+    (avail_above, avail_below)
+}
+
+/// Computes multi-bubble stacked overlay layout relative to the pet center and monitor work area:
+/// - Stacks cards upward from the pet (index 0 closest to pet with speech arrow, older above).
+/// - Uses a stable transparent overlay canvas `(win_x, win_y, win_w, win_h)` for a given
+///   `(pet_cx, pet_cy, direction, work_area)` so adding/removing/hover-expanding bubbles never
+///   causes X11 window resize jitter or flicker.
+/// - Adaptively flips below the pet whenever top space is insufficient for the stack and more
+///   room exists below, and dynamically folds excess cards when vertical space is tight so no card
+///   ever clips at screen edges or overlaps the pet body.
+pub fn compute_bubble_stack_layout(
+    pet_cx: f64,
+    pet_cy: f64,
+    card_sizes: &[BubbleCardSize],
+    has_external_overflow: bool,
+    work_area: Rect,
+) -> BubbleStackLayout {
+    let max_card_w = (work_area.width - 2 * BUBBLE_EDGE_MARGIN).max(160);
+    let canvas_card_w = bubble_expanded_card_width(work_area).min(max_card_w).max(160);
+    let win_w = canvas_card_w + 2 * BUBBLE_SHADOW_PAD;
+
+    let min_canvas_card_x = work_area.x + BUBBLE_EDGE_MARGIN;
+    let max_canvas_card_x = (work_area.right() - BUBBLE_EDGE_MARGIN - canvas_card_w).max(min_canvas_card_x);
+    let ideal_canvas_card_x = (pet_cx - canvas_card_w as f64 * 0.5).round() as i32;
+    let canvas_card_x_global = ideal_canvas_card_x.clamp(min_canvas_card_x, max_canvas_card_x);
+    let win_x = canvas_card_x_global - BUBBLE_SHADOW_PAD;
+
+    let above_arrow_tip_y = (pet_cy - PET_BODY_RADIUS).round() as i32 - BUBBLE_GAP;
+    let below_arrow_tip_y = (pet_cy + PET_BODY_RADIUS).round() as i32 + BUBBLE_GAP;
+    let (avail_above, avail_below) = bubble_vertical_budgets(pet_cy, work_area);
+
+    let mut needed_h = 0i32;
+    for (i, sz) in card_sizes.iter().enumerate() {
+        if i > 0 {
+            needed_h += BUBBLE_STACK_GAP;
+        }
+        needed_h += sz.height.max(56);
+    }
+    if has_external_overflow && !card_sizes.is_empty() {
+        needed_h += BUBBLE_OVERFLOW_PILL_GAP + BUBBLE_OVERFLOW_PILL_HEIGHT;
+    }
+
+    let dist_top = pet_cy - work_area.y as f64;
+    let direction = if dist_top < BUBBLE_TOP_FLIP_THRESHOLD {
+        if avail_below >= avail_above {
+            BubbleDirection::Below
+        } else {
+            BubbleDirection::Above
+        }
+    } else if avail_above >= needed_h {
+        BubbleDirection::Above
+    } else if avail_below > avail_above {
+        BubbleDirection::Below
+    } else {
+        BubbleDirection::Above
     };
-    vec![layout.card_rect, arrow_rect]
+
+    let (win_y, win_h, avail_stack_h) = match direction {
+        BubbleDirection::Above => {
+            let bottom_y = (above_arrow_tip_y + BUBBLE_SHADOW_PAD).min(work_area.bottom());
+            let top_y = (bottom_y - BUBBLE_STACK_MAX_CANVAS_HEIGHT).max(work_area.y);
+            let h = (bottom_y - top_y).max(72);
+            let usable = (above_arrow_tip_y - BUBBLE_ARROW_SIZE - BUBBLE_SHADOW_PAD - top_y).max(56);
+            (top_y, h, usable)
+        }
+        BubbleDirection::Below => {
+            let top_y = (below_arrow_tip_y - BUBBLE_SHADOW_PAD).max(work_area.y);
+            let bottom_y = (top_y + BUBBLE_STACK_MAX_CANVAS_HEIGHT).min(work_area.bottom());
+            let h = (bottom_y - top_y).max(72);
+            let usable = (bottom_y - BUBBLE_SHADOW_PAD - (below_arrow_tip_y + BUBBLE_ARROW_SIZE)).max(56);
+            (top_y, h, usable)
+        }
+    };
+
+    let pill_space = BUBBLE_OVERFLOW_PILL_GAP + BUBBLE_OVERFLOW_PILL_HEIGHT;
+    let mut placed_sizes: Vec<(usize, i32, i32)> = Vec::with_capacity(card_sizes.len());
+    let mut used_h = 0i32;
+
+    for (idx, sz) in card_sizes.iter().enumerate() {
+        let cw = sz.width.clamp(160, canvas_card_w);
+        let ch = sz.height.max(56);
+        let is_last = idx + 1 == card_sizes.len();
+        let need_pill_after_this = has_external_overflow || !is_last;
+        let reserve = if need_pill_after_this { pill_space } else { 0 };
+        let step_h = if idx == 0 { ch } else { BUBBLE_STACK_GAP + ch };
+
+        if idx == 0 {
+            let max_first_h = (avail_stack_h
+                - if has_external_overflow || card_sizes.len() > 1 {
+                    pill_space
+                } else {
+                    0
+                })
+            .max(56)
+            .min(avail_stack_h);
+            let final_h = ch.min(max_first_h);
+            placed_sizes.push((idx, cw, final_h));
+            used_h = final_h;
+        } else if used_h + step_h + reserve <= avail_stack_h {
+            placed_sizes.push((idx, cw, ch));
+            used_h += step_h;
+        } else if is_last && !has_external_overflow && used_h + step_h <= avail_stack_h {
+            placed_sizes.push((idx, cw, ch));
+            used_h += step_h;
+        } else {
+            break;
+        }
+    }
+
+    let clipped_hidden_count = card_sizes.len().saturating_sub(placed_sizes.len());
+    let show_overflow_pill = !placed_sizes.is_empty()
+        && (has_external_overflow || clipped_hidden_count > 0)
+        && used_h + pill_space <= avail_stack_h;
+
+    let card_local_x_for = |cw: i32| -> i32 {
+        let min_cx = work_area.x + BUBBLE_EDGE_MARGIN;
+        let max_cx = (work_area.right() - BUBBLE_EDGE_MARGIN - cw).max(min_cx);
+        let ideal_cx = (pet_cx - cw as f64 * 0.5).round() as i32;
+        let global_x = ideal_cx.clamp(min_cx, max_cx);
+        (global_x - win_x).clamp(
+            BUBBLE_SHADOW_PAD,
+            (win_w - BUBBLE_SHADOW_PAD - cw).max(BUBBLE_SHADOW_PAD),
+        )
+    };
+
+    let mut cards = Vec::with_capacity(placed_sizes.len());
+    let mut overflow_pill_rect = None;
+
+    match direction {
+        BubbleDirection::Above => {
+            let mut cursor_bottom = (above_arrow_tip_y - BUBBLE_ARROW_SIZE) - win_y;
+            for (pos, (orig_idx, cw, ch)) in placed_sizes.iter().enumerate() {
+                let cx = card_local_x_for(*cw);
+                let cy = (cursor_bottom - *ch).max(BUBBLE_SHADOW_PAD);
+                let card_rect = Rect::new(cx, cy, *cw, *ch);
+                let close_rect = Rect::new(card_rect.right() - 30, card_rect.y + 6, 24, 24);
+                let arrow_min = (card_rect.x + 22) as f64;
+                let arrow_max = (card_rect.right() - 22).max(card_rect.x + 22) as f64;
+                let arrow_x = (pet_cx - win_x as f64).clamp(arrow_min, arrow_max);
+                cards.push(BubbleCardLayout {
+                    index: *orig_idx,
+                    card_rect,
+                    close_rect,
+                    has_arrow: pos == 0,
+                    arrow_x,
+                });
+                cursor_bottom = cy - BUBBLE_STACK_GAP;
+            }
+            if show_overflow_pill {
+                let pill_w = BUBBLE_CARD_WIDTH.min(canvas_card_w);
+                let pill_x = card_local_x_for(pill_w);
+                let top_card_y = cards.last().map(|c| c.card_rect.y).unwrap_or(BUBBLE_SHADOW_PAD);
+                let pill_y = (top_card_y - BUBBLE_OVERFLOW_PILL_GAP - BUBBLE_OVERFLOW_PILL_HEIGHT)
+                    .max(BUBBLE_SHADOW_PAD);
+                overflow_pill_rect = Some(Rect::new(pill_x, pill_y, pill_w, BUBBLE_OVERFLOW_PILL_HEIGHT));
+            }
+        }
+        BubbleDirection::Below => {
+            let mut cursor_top = (below_arrow_tip_y + BUBBLE_ARROW_SIZE) - win_y;
+            for (pos, (orig_idx, cw, ch)) in placed_sizes.iter().enumerate() {
+                let cx = card_local_x_for(*cw);
+                let card_rect = Rect::new(cx, cursor_top, *cw, *ch);
+                let close_rect = Rect::new(card_rect.right() - 30, card_rect.y + 6, 24, 24);
+                let arrow_min = (card_rect.x + 22) as f64;
+                let arrow_max = (card_rect.right() - 22).max(card_rect.x + 22) as f64;
+                let arrow_x = (pet_cx - win_x as f64).clamp(arrow_min, arrow_max);
+                cards.push(BubbleCardLayout {
+                    index: *orig_idx,
+                    card_rect,
+                    close_rect,
+                    has_arrow: pos == 0,
+                    arrow_x,
+                });
+                cursor_top = card_rect.bottom() + BUBBLE_STACK_GAP;
+            }
+            if show_overflow_pill {
+                let pill_w = BUBBLE_CARD_WIDTH.min(canvas_card_w);
+                let pill_x = card_local_x_for(pill_w);
+                let bottom_card_bottom = cards
+                    .last()
+                    .map(|c| c.card_rect.bottom())
+                    .unwrap_or(BUBBLE_SHADOW_PAD);
+                let pill_y = (bottom_card_bottom + BUBBLE_OVERFLOW_PILL_GAP)
+                    .min((win_h - BUBBLE_SHADOW_PAD - BUBBLE_OVERFLOW_PILL_HEIGHT).max(BUBBLE_SHADOW_PAD));
+                overflow_pill_rect = Some(Rect::new(pill_x, pill_y, pill_w, BUBBLE_OVERFLOW_PILL_HEIGHT));
+            }
+        }
+    }
+
+    BubbleStackLayout {
+        win_x,
+        win_y,
+        win_w,
+        win_h,
+        direction,
+        cards,
+        overflow_pill_rect,
+        clipped_hidden_count,
+    }
+}
+
+/// Interactive `XShape` rectangles for the stacked bubble overlay window: covers only active
+/// cards and the anchor card's speech arrow, keeping all remaining transparent canvas click-through.
+pub fn bubble_stack_input_rects(layout: &BubbleStackLayout) -> Vec<Rect> {
+    let mut rects = Vec::with_capacity(layout.cards.len() + 1);
+    for card in &layout.cards {
+        rects.push(card.card_rect);
+        if card.has_arrow {
+            let arrow_left = (card.arrow_x - BUBBLE_ARROW_SIZE as f64).floor() as i32;
+            let arrow_w = BUBBLE_ARROW_SIZE * 2;
+            let arrow_rect = match layout.direction {
+                BubbleDirection::Above => {
+                    Rect::new(arrow_left, card.card_rect.bottom(), arrow_w, BUBBLE_ARROW_SIZE)
+                }
+                BubbleDirection::Below => Rect::new(
+                    arrow_left,
+                    card.card_rect.y - BUBBLE_ARROW_SIZE,
+                    arrow_w,
+                    BUBBLE_ARROW_SIZE,
+                ),
+            };
+            rects.push(arrow_rect);
+        }
+    }
+    rects
+}
+
+/// Hit-tests a local pointer coordinate `(px, py)` against all stacked bubble cards & close buttons.
+pub fn hit_test_bubble_stack(layout: &BubbleStackLayout, px: f64, py: f64) -> BubbleStackHit {
+    for card in &layout.cards {
+        if card.close_rect.contains_point(px, py) {
+            return BubbleStackHit::Close(card.index);
+        }
+        if card.card_rect.contains_point(px, py) {
+            return BubbleStackHit::Card(card.index);
+        }
+    }
+    BubbleStackHit::None
+}
+
+/// Bounding rectangle spanning all active cards (including the thin 8px gaps between them) so the
+/// X11 hover guard does not drop hover while the pointer moves smoothly between adjacent stacked bubbles.
+pub fn bubble_stack_hover_bounds(layout: &BubbleStackLayout) -> Option<Rect> {
+    let first = layout.cards.first()?.card_rect;
+    let mut min_x = first.x;
+    let mut min_y = first.y;
+    let mut max_r = first.right();
+    let mut max_b = first.bottom();
+    for card in layout.cards.iter().skip(1) {
+        min_x = min_x.min(card.card_rect.x);
+        min_y = min_y.min(card.card_rect.y);
+        max_r = max_r.max(card.card_rect.right());
+        max_b = max_b.max(card.card_rect.bottom());
+    }
+    Some(Rect::new(min_x, min_y, max_r - min_x, max_b - min_y))
 }
 
 /// Chooses the radial menu side relative to the pet body (design doc Section 4.1):
@@ -1236,32 +1438,36 @@ mod tests {
     #[test]
     fn bubble_layout_clamps_to_screen_edges_and_flips_below_near_top() {
         let work_area = Rect::new(0, 32, 1280, 720);
+        let one_card = [BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 88 }];
 
         // Right-snapped pet near bottom-right: bubble sits above pet and clamps 12px from right edge.
-        let right_layout = compute_bubble_layout(1222.0, 620.0, BUBBLE_CARD_WIDTH, 88, work_area);
+        let right_layout = compute_bubble_stack_layout(1222.0, 620.0, &one_card, false, work_area);
+        let right_card = &right_layout.cards[0];
         assert_eq!(right_layout.direction, BubbleDirection::Above);
-        let card_right_global = right_layout.win_x + right_layout.card_rect.right();
+        let card_right_global = right_layout.win_x + right_card.card_rect.right();
         assert_eq!(card_right_global, work_area.right() - BUBBLE_EDGE_MARGIN);
-        assert!(right_layout.win_y + right_layout.card_rect.bottom() < 620);
-        assert!(right_layout.arrow_x > right_layout.card_rect.x as f64 + 180.0);
+        assert!(right_layout.win_y + right_card.card_rect.bottom() < 620);
+        assert!(right_card.arrow_x > right_card.card_rect.x as f64 + 180.0);
 
         // Left-snapped pet: bubble clamps 12px from left edge and arrow stays near left side.
-        let left_layout = compute_bubble_layout(50.0, 500.0, BUBBLE_CARD_WIDTH, 88, work_area);
+        let left_layout = compute_bubble_stack_layout(50.0, 500.0, &one_card, false, work_area);
+        let left_card = &left_layout.cards[0];
         assert_eq!(left_layout.direction, BubbleDirection::Above);
-        assert_eq!(left_layout.win_x + left_layout.card_rect.x, work_area.x + BUBBLE_EDGE_MARGIN);
-        assert!(left_layout.arrow_x < left_layout.card_rect.x as f64 + 80.0);
+        assert_eq!(left_layout.win_x + left_card.card_rect.x, work_area.x + BUBBLE_EDGE_MARGIN);
+        assert!(left_card.arrow_x < left_card.card_rect.x as f64 + 80.0);
 
         // Pet near top edge (dist_top = 96 - 32 = 64 < 128): bubble automatically flips below.
-        let top_layout = compute_bubble_layout(640.0, 96.0, BUBBLE_CARD_WIDTH, 88, work_area);
+        let top_layout = compute_bubble_stack_layout(640.0, 96.0, &one_card, false, work_area);
+        let top_card = &top_layout.cards[0];
         assert_eq!(top_layout.direction, BubbleDirection::Below);
-        assert!(top_layout.win_y + top_layout.card_rect.y > 96 + PET_BODY_RADIUS as i32);
+        assert!(top_layout.win_y + top_card.card_rect.y > 96 + PET_BODY_RADIUS as i32);
 
         // Close button rect lies inside top-right corner of card_rect, and shadow pad stays click-through.
-        assert!(top_layout.card_rect.contains_point(
-            (top_layout.close_rect.x + 10) as f64,
-            (top_layout.close_rect.y + 10) as f64
+        assert!(top_card.card_rect.contains_point(
+            (top_card.close_rect.x + 10) as f64,
+            (top_card.close_rect.y + 10) as f64
         ));
-        let input = bubble_input_rects(&top_layout);
+        let input = bubble_stack_input_rects(&top_layout);
         assert!(!input.iter().any(|r| r.contains_point(1.0, 1.0)));
     }
 
@@ -1516,20 +1722,28 @@ mod tests {
         assert_eq!(exp_w, BUBBLE_EXPANDED_CARD_WIDTH);
         assert_eq!(exp_max_h, BUBBLE_EXPANDED_MAX_HEIGHT);
 
-        let global_card = |l: BubbleLayout| {
-            Rect::new(
-                l.win_x + l.card_rect.x,
-                l.win_y + l.card_rect.y,
-                l.card_rect.width,
-                l.card_rect.height,
-            )
+        let global_card = |l: &BubbleStackLayout| {
+            let cr = l.cards[0].card_rect;
+            Rect::new(l.win_x + cr.x, l.win_y + cr.y, cr.width, cr.height)
         };
 
         for (pet_cx, pet_cy) in [(1222.0, 620.0), (50.0, 500.0), (640.0, 500.0), (640.0, 96.0)] {
-            let compact = compute_bubble_layout(pet_cx, pet_cy, BUBBLE_CARD_WIDTH, 92, work_area);
-            let expanded = compute_bubble_layout(pet_cx, pet_cy, exp_w, 260, work_area);
-            let c = global_card(compact);
-            let e = global_card(expanded);
+            let compact = compute_bubble_stack_layout(
+                pet_cx,
+                pet_cy,
+                &[BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 92 }],
+                false,
+                work_area,
+            );
+            let expanded = compute_bubble_stack_layout(
+                pet_cx,
+                pet_cy,
+                &[BubbleCardSize { width: exp_w, height: 260 }],
+                false,
+                work_area,
+            );
+            let c = global_card(&compact);
+            let e = global_card(&expanded);
 
             // Expanded card stays cleanly inside work area and strictly covers compact card (no hover flicker).
             assert!(e.x >= work_area.x + BUBBLE_EDGE_MARGIN);
@@ -1549,5 +1763,135 @@ mod tests {
         assert_eq!(RadialSlot::WorkRunning.work_status_kind(), Some(PetWorkStatusKind::Running));
         assert_eq!(RadialSlot::WorkUnseen.work_status_kind(), Some(PetWorkStatusKind::Unseen));
         assert_eq!(PET_WINDOW_WIDTH, 108);
+    }
+
+    #[test]
+    fn bubble_stack_stacks_upward_keeps_stable_window_geometry_and_hit_tests_independently() {
+        let work_area = Rect::new(0, 32, 1280, 720);
+        let pet_cx = 1222.0;
+        let pet_cy = 602.0;
+
+        let one = compute_bubble_stack_layout(
+            pet_cx,
+            pet_cy,
+            &[BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 82 }],
+            false,
+            work_area,
+        );
+        let four = compute_bubble_stack_layout(
+            pet_cx,
+            pet_cy,
+            &[
+                BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 82 },
+                BubbleCardSize { width: BUBBLE_EXPANDED_CARD_WIDTH, height: 150 },
+                BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 78 },
+                BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 78 },
+            ],
+            true,
+            work_area,
+        );
+
+        assert_eq!(one.direction, BubbleDirection::Above);
+        assert_eq!(four.direction, BubbleDirection::Above);
+        // Stable overlay window size & position: adding bubbles or expanding one card never resizes/moves the X11 window.
+        assert_eq!((one.win_x, one.win_y, one.win_w, one.win_h), (four.win_x, four.win_y, four.win_w, four.win_h));
+        assert_eq!(four.cards.len(), 4);
+        assert_eq!(four.clipped_hidden_count, 0);
+        assert!(four.overflow_pill_rect.is_some());
+
+        // Cards stack cleanly upward with exact 8px gap, zero overlap, right-aligned to margin, strictly above pet.
+        let pet_top = (pet_cy - PET_BODY_RADIUS).round() as i32;
+        for (i, card) in four.cards.iter().enumerate() {
+            assert_eq!(card.has_arrow, i == 0);
+            let gx = four.win_x + card.card_rect.x;
+            let gy = four.win_y + card.card_rect.y;
+            assert!(gx >= work_area.x + BUBBLE_EDGE_MARGIN);
+            assert_eq!(gx + card.card_rect.width, work_area.right() - BUBBLE_EDGE_MARGIN);
+            assert!(gy >= work_area.y);
+            assert!(gy + card.card_rect.height <= pet_top - BUBBLE_GAP - BUBBLE_ARROW_SIZE);
+            if i > 0 {
+                let prev = &four.cards[i - 1];
+                assert_eq!(card.card_rect.bottom() + BUBBLE_STACK_GAP, prev.card_rect.y);
+            }
+            // Hit-test close button and card body independently.
+            assert_eq!(
+                hit_test_bubble_stack(
+                    &four,
+                    (card.close_rect.x + 8) as f64,
+                    (card.close_rect.y + 8) as f64,
+                ),
+                BubbleStackHit::Close(i)
+            );
+            assert_eq!(
+                hit_test_bubble_stack(
+                    &four,
+                    (card.card_rect.x + 20) as f64,
+                    (card.card_rect.y + 40) as f64,
+                ),
+                BubbleStackHit::Card(i)
+            );
+        }
+
+        // Transparent area outside cards remains click-through in XShape input rects.
+        let input = bubble_stack_input_rects(&four);
+        assert!(!input.iter().any(|r| r.contains_point(1.0, 1.0)));
+        assert_eq!(hit_test_bubble_stack(&four, 1.0, 1.0), BubbleStackHit::None);
+    }
+
+    #[test]
+    fn bubble_stack_adapts_below_when_top_space_is_tight_and_never_clips_or_covers_pet() {
+        let work_area = Rect::new(0, 32, 1280, 720);
+        let three_cards = [
+            BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 82 },
+            BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 82 },
+            BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 82 },
+        ];
+
+        // 1. Pet near top edge (pet_cy = 100): flips Below, stacks downward cleanly with zero pet overlap.
+        let near_top = compute_bubble_stack_layout(1222.0, 100.0, &three_cards, false, work_area);
+        assert_eq!(near_top.direction, BubbleDirection::Below);
+        assert_eq!(near_top.cards.len(), 3);
+        let pet_bottom = (100.0 + PET_BODY_RADIUS).round() as i32;
+        for (i, card) in near_top.cards.iter().enumerate() {
+            let gy = near_top.win_y + card.card_rect.y;
+            assert!(gy >= pet_bottom + BUBBLE_GAP + BUBBLE_ARROW_SIZE);
+            assert!(gy + card.card_rect.height <= work_area.bottom());
+            if i > 0 {
+                let prev = &near_top.cards[i - 1];
+                assert_eq!(prev.card_rect.bottom() + BUBBLE_STACK_GAP, card.card_rect.y);
+            }
+        }
+
+        // 2. Pet in upper-middle (pet_cy = 240, dist_top = 208 >= 128, but 3 stacked bubbles need ~262px > 144px above):
+        // space-aware placement flips Below so all 3 bubbles fit without top clipping or covering the pet!
+        let upper_mid = compute_bubble_stack_layout(640.0, 240.0, &three_cards, false, work_area);
+        assert_eq!(upper_mid.direction, BubbleDirection::Below);
+        assert_eq!(upper_mid.cards.len(), 3);
+        assert_eq!(upper_mid.clipped_hidden_count, 0);
+        let upper_pet_bottom = (240.0 + PET_BODY_RADIUS).round() as i32;
+        for card in &upper_mid.cards {
+            let gy = upper_mid.win_y + card.card_rect.y;
+            assert!(gy >= upper_pet_bottom + BUBBLE_GAP + BUBBLE_ARROW_SIZE);
+            assert!(gy + card.card_rect.height <= work_area.bottom());
+        }
+
+        // 3. Very short monitor (height = 420) with pet centered: dynamically folds excess bubbles into overflow pill
+        // instead of clipping or covering the pet.
+        let tiny_wa = Rect::new(0, 32, 1024, 420);
+        let four_cards = [
+            BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 82 },
+            BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 82 },
+            BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 82 },
+            BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 82 },
+        ];
+        let tight = compute_bubble_stack_layout(512.0, 242.0, &four_cards, false, tiny_wa);
+        assert!(!tight.cards.is_empty());
+        assert!(tight.clipped_hidden_count > 0);
+        assert!(tight.overflow_pill_rect.is_some());
+        for card in &tight.cards {
+            let gy = tight.win_y + card.card_rect.y;
+            assert!(gy >= tiny_wa.y);
+            assert!(gy + card.card_rect.height <= tiny_wa.bottom());
+        }
     }
 }

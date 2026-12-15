@@ -108,7 +108,9 @@ pub struct PetRenderState {
     pub badge_count: u32,
     pub approval_badge_count: u32,
     pub work_status: Option<PetWorkStatusState>,
-    pub bubble: Option<PetBubbleRenderState>,
+    pub bubbles: Vec<PetBubbleRenderState>,
+    pub bubble_overflow_count: u32,
+    pub bubble_overflow_summary: Option<String>,
     pub voice: Option<PetVoiceRenderState>,
 }
 
@@ -228,8 +230,9 @@ impl PetNativeEvent {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn bubble_hover_changed(hovered: bool) -> Self {
+    pub fn bubble_hover_changed(hovered: bool, bubble_id: Option<String>) -> Self {
         Self {
+            bubble_id,
             hovered: Some(hovered),
             ..Self::empty("bubble_hover_changed")
         }
