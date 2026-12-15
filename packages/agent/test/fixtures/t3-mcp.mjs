@@ -33,6 +33,7 @@ export async function startT3Fixture({
     launchRequests: [],
     sendRequests: [],
     waitRequests: [],
+    readRequests: [],
     exhaustedProviders: new Set(exhaustedProviders),
     interrupts: [],
     threads: [],
@@ -239,9 +240,57 @@ export async function startT3Fixture({
       return { ok: true };
     }
     if (name === 't3_thread_read') {
+      state.readRequests.push(structuredClone(args));
       const t = thread(args.threadId);
       if (!t) throw new Error('thread not found');
-      return { thread: t.thread, items: t.items, recentRuns: t.runs.toReversed(), hasMore: false };
+      const normalized = t.items.map((item, idx) => ({
+        ...item,
+        position: item.position ?? idx,
+        itemId: item.itemId ?? `turn-item:${t.thread.threadId}:${item.position ?? idx}`,
+        status: item.status ?? 'completed',
+      }));
+      const maxChars = typeof args.maxCharsPerItem === 'number' && args.maxCharsPerItem > 0
+        ? Math.min(args.maxCharsPerItem, 20000)
+        : 20000;
+      const sliceItem = (item, offset = 0) => {
+        const full = typeof item.text === 'string' ? item.text : '';
+        const start = Math.max(0, offset);
+        const chunk = full.slice(start, start + maxChars);
+        const truncated = start + chunk.length < full.length;
+        return {
+          ...item,
+          text: chunk,
+          textTruncated: truncated,
+          ...(truncated ? { nextTextOffset: start + chunk.length } : {}),
+        };
+      };
+      if (typeof args.itemId === 'string' && args.itemId) {
+        const found = normalized.find((item) => item.itemId === args.itemId);
+        return {
+          thread: t.thread,
+          items: found ? [sliceItem(found, typeof args.textOffset === 'number' ? args.textOffset : 0)] : [],
+          recentRuns: [],
+          nextPosition: found ? found.position : null,
+          hasMore: false,
+        };
+      }
+      const view = args.view ?? 'messages';
+      let visible = view === 'messages'
+        ? normalized.filter((item) => item.type === 'user_message' || item.type === 'assistant_message')
+        : normalized;
+      const limit = typeof args.limit === 'number' && args.limit > 0 ? args.limit : 100;
+      let pageItems;
+      let hasMore;
+      if (typeof args.afterPosition === 'number') {
+        const after = visible.filter((item) => item.position > args.afterPosition);
+        hasMore = after.length > limit;
+        pageItems = after.slice(0, limit).map((item) => sliceItem(item, 0));
+      } else {
+        hasMore = visible.length > limit;
+        pageItems = visible.slice(-limit).map((item) => sliceItem(item, 0));
+      }
+      const nextPosition = pageItems.length ? pageItems.at(-1).position : null;
+      return { thread: t.thread, items: pageItems, recentRuns: t.runs.toReversed(), hasMore, nextPosition };
     }
     if (name === 't3_thread_wait') {
       state.waits++;

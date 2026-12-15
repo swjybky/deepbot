@@ -962,3 +962,129 @@ test("briefText and T3 remote dispatch send concise new/reopen/legacy bodies wit
   };
   assert.equal(briefText("assignment:reopen:placeholder", reopenPlaceholderOnly), "Bot：小器\n\n目标：占位过滤重开");
 });
+
+test("T3 streaming blank first frame updated in-place delivers full final reply instead of blank ready", async t => {
+  const { brief, fixture, make } = await t3(t, "LONG_RUNNING");
+  const connector = make();
+  const ref = await connector.start({ assignmentId: "stream-blank", brief });
+  const remote = fixture.state.threads[0]!;
+  const run = remote.runs[0]!;
+
+  // Replace fixture's placeholder assistant message with an in-flight "\n\n" frame at position 59.
+  remote.items.splice(1, 1, {
+    type: "assistant_message",
+    position: 59,
+    itemId: "turn-item:stream-blank:59",
+    runId: run.runId,
+    status: "streaming",
+    text: "\n\n",
+  });
+  remote.thread.itemCount = 60;
+
+  const whileStreaming = await reports(connector, ref);
+  assert.equal(whileStreaming.some(r => r.kind === "ready"), false);
+  assert.equal(whileStreaming.some(r => r.text === "\n\n"), false);
+
+  // T3 updates the exact same position/itemId in-place when the reply finishes.
+  const finalReply = "**目标**\n\n完整排查与修复结论，包含全部验证细节。";
+  remote.items[1]!.text = finalReply;
+  remote.items[1]!.status = "completed";
+  run.status = "completed";
+  Object.assign(remote.thread, { status: "completed", activeRunId: null, itemCount: 61 });
+
+  const ready = await waitReport(connector, ref, "ready");
+  assert.equal(ready.text, finalReply);
+});
+
+test("T3 streaming partial prefix updated in-place delivers full reply without truncation", async t => {
+  const { brief, fixture, make } = await t3(t, "LONG_RUNNING");
+  const connector = make();
+  const ref = await connector.start({ assignmentId: "stream-partial", brief });
+  const remote = fixture.state.threads[0]!;
+  const run = remote.runs[0]!;
+
+  // Simulate a provider whose in-flight item is polled mid-write (even if status is already reported completed while activeRunId is set).
+  remote.items.splice(1, 1, {
+    type: "assistant_message",
+    position: 12,
+    itemId: "turn-item:stream-partial:12",
+    runId: run.runId,
+    status: "completed",
+    text: "已原样复制并核对：",
+  });
+  remote.thread.itemCount = 13;
+
+  const duringRun = await reports(connector, ref);
+  assert.equal(duringRun.some(r => r.kind === "ready"), false);
+
+  const fullReply = `已原样复制并核对：\n\n${"完整结果段落。".repeat(300)}\n结尾标记_FULL_END`;
+  remote.items[1]!.text = fullReply;
+  run.status = "completed";
+  Object.assign(remote.thread, { status: "completed", activeRunId: null, itemCount: 14 });
+
+  const ready = await waitReport(connector, ref, "ready");
+  assert.equal(ready.text, fullReply);
+});
+
+test("T3 overlong final reply exceeding maxCharsPerItem is stitched completely via itemId and textOffset", async t => {
+  const { brief, fixture, make } = await t3(t, "LONG_RUNNING");
+  const connector = make();
+  const ref = await connector.start({ assignmentId: "overlong-reply", brief });
+  const remote = fixture.state.threads[0]!;
+  const run = remote.runs[0]!;
+
+  const fullReply = `HEAD_MARKER_${"甲".repeat(20_000)}_MID_MARKER_${"乙".repeat(22_000)}_TAIL_MARKER`;
+  remote.items.splice(1, 1, {
+    type: "assistant_message",
+    position: 20,
+    itemId: "turn-item:overlong:20",
+    runId: run.runId,
+    status: "completed",
+    text: fullReply,
+  });
+  run.status = "completed";
+  Object.assign(remote.thread, { status: "completed", activeRunId: null, itemCount: 21 });
+
+  const ready = await waitReport(connector, ref, "ready");
+  assert.equal(ready.text.length, fullReply.length);
+  assert.equal(ready.text, fullReply);
+
+  const readsAfterReady = fixture.state.readRequests.filter(req => req.itemId === "turn-item:overlong:20").length;
+  assert.ok(readsAfterReady >= 2, "expected continuation reads via itemId and textOffset");
+
+  // Subsequent polls while waiting in review should not re-fetch continuation chunks.
+  await reports(connector, ref, ready.id);
+  assert.equal(
+    fixture.state.readRequests.filter(req => req.itemId === "turn-item:overlong:20").length,
+    readsAfterReady,
+  );
+});
+
+test("T3 replay skips legacy persisted blank ready reports and delivers complete ready after restart", async t => {
+  const { brief, directory, fixture, make } = await t3(t, "LONG_RUNNING");
+  const connector = make();
+  const ref = await connector.start({ assignmentId: "legacy-blank-ready", brief });
+  const remote = fixture.state.threads[0]!;
+  const run = remote.runs[0]!;
+
+  const records = new DurableRecords<{ assignmentId: string; reports: Report[] }>(directory, "t3code");
+  const stored = records.get(ref.id)!;
+  records.report(stored, { kind: "ready", text: "\n\n" }, `ready:${run.runId}:legacy-blank`);
+
+  remote.items.splice(1, 1, {
+    type: "assistant_message",
+    position: 30,
+    itemId: "turn-item:legacy:30",
+    runId: run.runId,
+    status: "completed",
+    text: "重启后重读得到的完整交付结果",
+  });
+  run.status = "completed";
+  Object.assign(remote.thread, { status: "completed", activeRunId: null, itemCount: 31 });
+
+  const reopened = make();
+  const replayed = await reports(reopened, ref);
+  assert.equal(replayed.some(r => r.kind === "ready" && !r.text.trim()), false);
+  const ready = replayed.find(r => r.kind === "ready");
+  assert.equal(ready?.text, "重启后重读得到的完整交付结果");
+});

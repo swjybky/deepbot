@@ -229,3 +229,122 @@ for (const partitioned of [true, false]) {
     assert.equal((await app.ledger()).data.works.find(w => w.id === work.id)?.phase, "waiting");
   });
 }
+
+for (const partitioned of [true, false]) {
+  test(`acceptReport rejects blank ready consistently with reviewWork (partitioned=${partitioned})`, async t => {
+    const dataDir = await mkdtemp(join(tmpdir(), `deepbot-blank-ready-${partitioned}-`));
+    t.after(() => rm(dataDir, { recursive: true, force: true }));
+    const server = await startT3Fixture({ root: dataDir });
+    t.after(() => server.close());
+    const connector = new T3CodeConnector({ dataDir, url: server.url, token: "secret", pollMs: 0 });
+    const app = await DeepBotApp.open({
+      dataDir, partitioned, models: mockModels(async () => call("pass")),
+      provider: "test", modelId: "test-model", tickMs: 20, debounceMs: 10,
+      storage: new MemoryStorage(), connectors: [connector], emit: () => {},
+    });
+    t.after(() => app.close());
+
+    const work = await app.createWork("xiaocai", {
+      title: "空白 ready 一致性测试", goal: "LONG_RUNNING 空白拦截", criteria: ["有完整结果"], assignee: "t3code",
+    }, "blank-ready-1");
+    await eventually(async () => (await app.ledger()).data.assignments.find(a => a.workId === work.id)?.sessionRef, "attached");
+    const assignmentId = (await app.ledger()).data.works.find(w => w.id === work.id)!.assignmentId!;
+
+    for (const blank of ["", "\n\n", "  \t\r\n "]) {
+      await assert.rejects(
+        () => app.acceptReport({
+          id: `blank-ready:${Buffer.from(blank).toString("hex")}`,
+          assignmentId,
+          kind: "ready",
+          text: blank,
+          createdAt: Date.now(),
+        }),
+        /派活对象没有提交结果/,
+      );
+    }
+    const afterBlank = (await app.ledger()).data.works.find(w => w.id === work.id)!;
+    assert.equal(afterBlank.phase, "running", "blank ready must never push work into unreviewable review phase");
+
+    // A non-blank ready report enters review and passes reviewWork cleanly.
+    await app.acceptReport({
+      id: "valid-ready",
+      assignmentId,
+      kind: "ready",
+      text: "完整交付正文",
+      createdAt: Date.now(),
+    });
+    assert.equal((await app.ledger()).data.works.find(w => w.id === work.id)?.phase, "review");
+    await app.reviewWork(work.id, true, ["已核对完整正文"], "验收通过：完整交付正文", "review-valid-1");
+    assert.equal((await app.ledger()).data.works.find(w => w.id === work.id)?.phase, "done");
+  });
+}
+
+test("DeepBotApp delivers full T3 result and completes review after streaming blank first frame", async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), "deepbot-t3-stream-review-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const server = await startT3Fixture({ root: dataDir });
+  t.after(() => server.close());
+
+  const connector = new T3CodeConnector({ dataDir, url: server.url, token: "secret", pollMs: 0 });
+  const reviewReports: string[] = [];
+  const models = mockModels(async messages => {
+    const last = messages.at(-1);
+    const prompt = content(messages.filter(m => m.role === "user").at(-1));
+    const batch = prompt.split("\n\n当前事项看板")[0] ?? prompt;
+    if (last?.role === "toolResult") return call("pass");
+    if (batch.includes("派活结构化汇报")) {
+      const wid = /"workId":"([^"]+)"/.exec(batch)?.[1];
+      if (wid && batch.includes('"kind":"ready"')) {
+        reviewReports.push(batch);
+        return call("work_review", {
+          workId: wid,
+          accepted: true,
+          checks: ["已收到完整最终回复"],
+          reply: "已验收通过：STREAMED_FULL_RESULT_OK",
+        });
+      }
+      return call("pass");
+    }
+    return text("ok");
+  });
+  const app = await DeepBotApp.open({
+    dataDir, partitioned: true, models, provider: "test", modelId: "test-model",
+    tickMs: 20, debounceMs: 10, storage: new MemoryStorage(),
+    connectors: [connector], emit: () => {},
+  });
+  t.after(() => app.close());
+
+  const work = await app.createWork("xiaocai", {
+    title: "T3 流式空白首帧端到端验收", goal: "LONG_RUNNING 流式首帧", criteria: ["完整交付并验收通过"], assignee: "t3code",
+  }, "stream-review-1");
+  await eventually(() => server.state.threads.length === 1, "t3 thread launched");
+  const remote = server.state.threads[0]!;
+  const run = remote.runs[0]!;
+  remote.items.splice(1, 1, {
+    type: "assistant_message",
+    position: 59,
+    itemId: "turn-item:e2e-stream:59",
+    runId: run.runId,
+    status: "streaming",
+    text: "\n\n",
+  });
+  remote.thread.itemCount = 60;
+
+  // Wait until DeepBot has polled at least twice while the item is streaming "\n\n".
+  const baselineReads = server.state.readRequests.length;
+  await eventually(() => server.state.readRequests.length >= baselineReads + 2, "polled while streaming blank frame");
+  assert.equal((await app.ledger()).data.works.find(w => w.id === work.id)?.phase, "running");
+
+  // Complete the item in-place at the exact same position.
+  remote.items[1]!.text = "STREAMED_FULL_RESULT_OK";
+  remote.items[1]!.status = "completed";
+  run.status = "completed";
+  Object.assign(remote.thread, { status: "completed", activeRunId: null, itemCount: 61 });
+
+  await eventually(
+    async () => (await app.ledger()).data.works.find(w => w.id === work.id)?.phase === "done",
+    "work reviewed and marked done with full streamed result",
+  );
+  assert.equal(reviewReports.length, 1);
+  assert.ok(reviewReports[0]!.includes("STREAMED_FULL_RESULT_OK"));
+});

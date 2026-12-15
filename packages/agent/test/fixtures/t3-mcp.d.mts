@@ -18,7 +18,7 @@ type FixtureThread = {
     link: string;
   };
   questions: Map<string, RemoteQuestion[]>;
-  items: { type: "user_message" | "assistant_message" | "user_input_request" | "dynamic_tool"; runId: string; text: string; messageId?: string; itemId?: string; status?: string }[];
+  items: { type: "user_message" | "assistant_message" | "user_input_request" | "dynamic_tool"; runId: string; text: string; position?: number; messageId?: string; itemId?: string; status?: string }[];
   runs: { runId: string; status: Status; startedAt?: string | null }[];
 };
 
@@ -64,6 +64,7 @@ export function startT3Fixture(options: {
     launchRequests: Record<string, unknown>[];
     sendRequests: Record<string, unknown>[];
     waitRequests: Record<string, unknown>[];
+    readRequests: Record<string, unknown>[];
     exhaustedProviders: Set<string>;
     interrupts: { threadId: string; clientRequestId: string }[];
     threads: FixtureThread[];
