@@ -28,6 +28,7 @@ import {
   OpenCodeHttpError,
   hasOpenCodeModelRequest,
   normalizeOpenCodeUrl,
+  openOpenCodeDesktopSession,
   resolveOpenCodeEndpoint,
   resolveOpenCodeModelRequest,
   toOpenCodeModelEntries,
@@ -60,6 +61,7 @@ export type OpenCodeRecord = {
   ref?: SessionRef;
   sessionId?: string;
   initialPromptSent?: boolean;
+  desktopOpened?: boolean;
   initialMessageId?: string;
   lastSentMessageId?: string;
   lastSettledIdleId?: string;
@@ -158,6 +160,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
     password?: string | undefined;
     pollMs?: number | undefined;
     env?: NodeJS.ProcessEnv | undefined;
+    openSession?: ((sessionID: string, endpoint: OpenCodeEndpoint) => Promise<void> | void) | undefined;
     activePermissions?: (assignmentId: string) => Promise<Permissions | undefined>;
     activeApprovalContext?: (assignmentId: string) => Promise<ActiveApprovalContext | undefined>;
   };
@@ -169,6 +172,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
       password?: string | undefined;
       pollMs?: number | undefined;
       env?: NodeJS.ProcessEnv | undefined;
+      openSession?: ((sessionID: string, endpoint: OpenCodeEndpoint) => Promise<void> | void) | undefined;
       activePermissions?: (assignmentId: string) => Promise<Permissions | undefined>;
       activeApprovalContext?: (assignmentId: string) => Promise<ActiveApprovalContext | undefined>;
     },
@@ -488,8 +492,20 @@ export class OpenCodeConnector implements Connector, DispatchPort {
 
       this.trackedSessions.set(record.sessionId, input.assignmentId);
       this.ensureSse(endpoint);
+      this.triggerDesktopOpen(record, endpoint);
       return record.ref!;
     });
+  }
+
+  private triggerDesktopOpen(record: OpenCodeRecord, endpoint: OpenCodeEndpoint): void {
+    if (!record.sessionId || record.desktopOpened) return;
+    record.desktopOpened = true;
+    this.records.put(record);
+    const sessionID = record.sessionId;
+    const task = this.options.openSession
+      ? Promise.resolve().then(() => this.options.openSession!(sessionID, endpoint))
+      : openOpenCodeDesktopSession(sessionID, endpoint, this.env());
+    void task.catch(() => undefined);
   }
 
   async send(session: SessionRef, { inputId, text, delivery }: DispatchInput): Promise<void | DispatchSendResult> {

@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { OpenCodeModelEntry, OpenCodeModelRequest, OpenCodeModelSelection } from "../protocol.ts";
@@ -268,6 +269,131 @@ export function resolveOpenCodeEndpoint(
     };
   }
   return undefined;
+}
+
+export function openCodeSessionDeepLink(sessionID: string): string {
+  return `opencode-rune://session?id=${encodeURIComponent(sessionID)}`;
+}
+
+function sameLoopbackPort(a: string, b: string): boolean {
+  try {
+    const left = new URL(normalizeOpenCodeUrl(a));
+    const right = new URL(normalizeOpenCodeUrl(b));
+    return isLoopbackHost(left.hostname)
+      && isLoopbackHost(right.hostname)
+      && (left.port || "80") === (right.port || "80");
+  } catch {
+    return false;
+  }
+}
+
+export function shouldOpenOpenCodeDesktop(
+  endpoint: OpenCodeEndpoint,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const flag = env.DEEPBOT_OPENCODE_AUTO_OPEN?.trim().toLowerCase();
+  if (flag === "0" || flag === "false") return false;
+  if (!endpoint.serviceFile || endpoint.serviceFile.alive === false) return false;
+  return sameLoopbackPort(endpoint.url, endpoint.serviceFile.url);
+}
+
+function isExecutableFile(filePath: string, platform: NodeJS.Platform): boolean {
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    if (platform !== "win32") accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function findOpenCodeRuneBinary(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const candidates: string[] = [];
+  const explicit = env.DEEPBOT_OPENCODE_BIN?.trim();
+  if (explicit) candidates.push(explicit);
+
+  const binName = platform === "win32" ? "opencode-rune.exe" : "opencode-rune";
+  const pathSep = platform === "win32" ? ";" : ":";
+  const pathEnv = env.PATH ?? env.Path ?? "";
+  for (const dir of pathEnv.split(pathSep)) {
+    const trimmed = dir.trim();
+    if (trimmed) candidates.push(join(trimmed, binName));
+  }
+
+  const home = env.HOME?.trim() || (env === process.env ? homedir() : "");
+  if (platform === "darwin") {
+    candidates.push("/Applications/OpenCode Rune.app/Contents/MacOS/OpenCode Rune");
+    if (home) {
+      candidates.push(join(home, "Applications", "OpenCode Rune.app", "Contents", "MacOS", "OpenCode Rune"));
+      candidates.push(join(home, ".local", "bin", "opencode-rune"));
+    }
+    candidates.push("/opt/homebrew/bin/opencode-rune", "/usr/local/bin/opencode-rune");
+  } else if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (localAppData) {
+      candidates.push(join(localAppData, "Programs", "OpenCode Rune", "opencode-rune.exe"));
+    }
+  } else {
+    if (home) candidates.push(join(home, ".local", "bin", "opencode-rune"));
+    candidates.push("/usr/local/bin/opencode-rune", "/usr/bin/opencode-rune");
+  }
+
+  for (const candidate of new Set(candidates)) {
+    if (isExecutableFile(candidate, platform)) return candidate;
+  }
+  return undefined;
+}
+
+export function openOpenCodeDesktopSession(
+  sessionID: string,
+  endpoint: OpenCodeEndpoint,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Promise<{ opened: boolean; launcher?: string; reason?: string }> {
+  if (!shouldOpenOpenCodeDesktop(endpoint, env)) {
+    return Promise.resolve({ opened: false, reason: "not-local-desktop" });
+  }
+  const deepLink = openCodeSessionDeepLink(sessionID);
+  const bin = findOpenCodeRuneBinary(env, platform);
+  let cmd: string | undefined = bin;
+  let args: string[] = [deepLink];
+  if (!cmd) {
+    if (platform === "darwin") {
+      cmd = "open";
+    } else if (platform === "linux" && (env.DISPLAY || env.WAYLAND_DISPLAY)) {
+      cmd = "xdg-open";
+    } else {
+      return Promise.resolve({ opened: false, reason: "launcher-not-found" });
+    }
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: { opened: boolean; launcher?: string; reason?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(cmd!, args, { env, detached: true, stdio: "ignore", windowsHide: true });
+    } catch (error) {
+      finish({ opened: false, launcher: cmd, reason: errorMessage(error) });
+      return;
+    }
+    child.once("error", (error) => finish({ opened: false, launcher: cmd, reason: error.message }));
+    child.once("exit", (code, signal) => {
+      if (code === 0) finish({ opened: true, launcher: cmd });
+      else finish({ opened: false, launcher: cmd, reason: signal ? `signal ${signal}` : `exit ${code ?? 1}` });
+    });
+    child.unref();
+    const timer = setTimeout(() => finish({ opened: true, launcher: cmd }), 100);
+    timer.unref?.();
+  });
 }
 
 export class OpenCodeClient {

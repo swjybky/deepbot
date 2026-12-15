@@ -10,10 +10,13 @@ import {
 } from "../src/connectors/opencode.ts";
 import {
   discoverLocalOpenCodeService,
+  findOpenCodeRuneBinary,
   normalizeOpenCodeUrl,
+  openCodeSessionDeepLink,
   parseOpenCodeModelRequest,
   resolveOpenCodeEndpoint,
   resolveOpenCodeModelRequest,
+  shouldOpenOpenCodeDesktop,
   type OpenCodeFormInfo,
   type OpenCodeMessage,
   type OpenCodeModelInfo,
@@ -739,6 +742,67 @@ test("OpenCodeConnector opens dispatched session in local OpenCode Rune desktop 
       await new Promise((r) => setTimeout(r, 80));
       const linesAfter = readFileSync(openedLog, "utf8").trim().split(/\r?\n/).filter(Boolean);
       assert.deepEqual(linesAfter, [expectedLink]);
+    } finally {
+      await connector.close();
+    }
+  } finally {
+    await mock.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("OpenCode desktop auto-open guardrails respect local service match, opt-out env, and launcher failures", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "deepbot-oc-guard-"));
+  const mock = await startMockOpenCodeServer("guard-pw");
+  try {
+    assert.equal(openCodeSessionDeepLink("ses_a/b"), "opencode-rune://session?id=ses_a%2Fb");
+
+    const localEndpoint = {
+      url: "http://localhost:49374",
+      source: "configured" as const,
+      serviceFile: {
+        url: "http://127.0.0.1:49374",
+        password: "pw",
+        sourcePath: join(dir, "service.json"),
+        alive: true,
+      },
+    };
+    assert.equal(shouldOpenOpenCodeDesktop(localEndpoint, {}), true);
+    assert.equal(shouldOpenOpenCodeDesktop(localEndpoint, { DEEPBOT_OPENCODE_AUTO_OPEN: "0" }), false);
+    assert.equal(shouldOpenOpenCodeDesktop(localEndpoint, { DEEPBOT_OPENCODE_AUTO_OPEN: "false" }), false);
+    assert.equal(shouldOpenOpenCodeDesktop({ url: "http://127.0.0.1:49374", source: "configured" }, {}), false);
+    assert.equal(
+      shouldOpenOpenCodeDesktop({
+        ...localEndpoint,
+        url: "http://127.0.0.1:4096",
+      }, {}),
+      false,
+    );
+    assert.equal(
+      shouldOpenOpenCodeDesktop({
+        ...localEndpoint,
+        serviceFile: { ...localEndpoint.serviceFile, alive: false },
+      }, {}),
+      false,
+    );
+
+    const customBin = join(dir, "custom-rune");
+    writeFileSync(customBin, "#!/bin/sh\nexit 1\n");
+    chmodSync(customBin, 0o755);
+    assert.equal(findOpenCodeRuneBinary({ HOME: dir, PATH: "", DEEPBOT_OPENCODE_BIN: customBin }, "linux"), customBin);
+    assert.equal(findOpenCodeRuneBinary({ HOME: dir, PATH: "" }, "linux"), undefined);
+
+    // Launcher failure (exit 1) must never fail OpenCodeConnector.start().
+    const svcPath = join(dir, "service.json");
+    writeFileSync(svcPath, JSON.stringify({ url: mock.url, pid: process.pid, password: mock.password }));
+    const connector = new OpenCodeConnector({
+      dataDir: dir,
+      pollMs: 10,
+      env: { HOME: dir, PATH: "", DEEPBOT_OPENCODE_SERVICE_FILE: svcPath, DEEPBOT_OPENCODE_BIN: customBin },
+    });
+    try {
+      const ref = await connector.start({ assignmentId: "a-guard-1", brief: makeBrief(dir) });
+      assert.ok(ref.conversationId?.startsWith("ses_mock_"));
     } finally {
       await connector.close();
     }
