@@ -407,6 +407,34 @@ function mergeOptions(base: readonly T3ModelOption[] | undefined, extra: readonl
   return [...byId.entries()].map(([id, value]) => ({ id, value }));
 }
 
+function matchCatalogOptionValue(
+  schema: T3CatalogOption,
+  value: string | boolean,
+): string | boolean | undefined {
+  return schema.values.find((candidate) =>
+    typeof candidate === "string" && typeof value === "string"
+      ? candidate.toLowerCase() === value.trim().toLowerCase()
+      : candidate === value,
+  );
+}
+
+/** Drop unknown or disallowed options from inherited/default T3 selections using the model's current catalog schema. */
+function sanitizeCatalogOptions(
+  model: T3CatalogModel,
+  options: readonly T3ModelOption[] | undefined,
+): T3ModelOption[] {
+  if (!options?.length || !model.options?.length) return [];
+  const sanitized: T3ModelOption[] = [];
+  for (const opt of options) {
+    const schema = model.options.find((candidate) => candidate.id === opt.id);
+    if (!schema) continue;
+    const matched = matchCatalogOptionValue(schema, opt.value);
+    if (matched === undefined) continue;
+    sanitized.push({ id: schema.id, value: matched });
+  }
+  return sanitized;
+}
+
 function validateAndMergeCatalogOptions(
   provider: T3CatalogProvider,
   model: T3CatalogModel,
@@ -424,11 +452,7 @@ function validateAndMergeCatalogOptions(
         throw new Error(`T3 Code 模型「${model.id}」（${providerLabel}）不支持选项「${opt.id}」，可用选项：${known}`);
       }
       if (schema) {
-        const matched = schema.values.find((v) =>
-          typeof v === "string" && typeof opt.value === "string"
-            ? v.toLowerCase() === opt.value.trim().toLowerCase()
-            : v === opt.value,
-        );
+        const matched = matchCatalogOptionValue(schema, opt.value);
         if (matched === undefined) {
           throw new Error(
             `T3 Code 模型「${model.id}」（${providerLabel}）的选项「${opt.id}」不支持「${String(opt.value)}」，可选值：${schema.values.map(String).join("、")}`,
@@ -448,14 +472,14 @@ function validateAndMergeCatalogOptions(
     const resolved = resolveThinkingValue(thinkingOpt, thinkingLevel, providerLabel, model.id);
     additions.push({ id: thinkingOpt.id, value: resolved });
   }
-  return mergeOptions(baseOptions, additions);
+  return mergeOptions(sanitizeCatalogOptions(model, baseOptions), additions);
 }
 
 /**
  * Resolve any combination of T3 provider / model / thinkingLevel / options against the T3 catalog
  * and defaults (explicit connector default, project default, inherited thread default).
  *
- * - None specified -> returns fallback default (`connector > projectDefault > undefined`).
+ * - None specified -> returns fallback default (`connector > projectDefault > undefined`), stripping stale catalog options.
  * - Partial or full specification -> resolves missing parts from defaults/catalog and validates strictly.
  */
 export async function resolveT3ModelRequest(input: {
@@ -476,40 +500,7 @@ export async function resolveT3ModelRequest(input: {
   const projectDefault = normalizeT3ModelSelection(input.projectDefault);
   const inherited = input.capabilities?.inheritedSelection;
   const baseDefault = connectorSelection ?? projectDefault ?? inherited;
-
-  if (!wantsExplicit) {
-    return connectorSelection ?? projectDefault;
-  }
-
-  const reqProvider = req?.provider?.trim() || normalizedExplicit?.instanceId;
-  const reqModel = req?.model?.trim() || normalizedExplicit?.model;
-  const reqThinking = req?.thinkingLevel?.trim() || undefined;
-  const reqOptions = req?.options?.length ? req.options : normalizedExplicit?.options;
-
   const providers = input.capabilities?.providers;
-
-  // Legacy / minimal T3 server without `orchestrator_capabilities.providers`:
-  if (!providers) {
-    const instanceId = reqProvider ?? baseDefault?.instanceId;
-    const model = reqModel ?? (
-      !reqProvider || (baseDefault && baseDefault.instanceId.toLowerCase() === reqProvider.toLowerCase())
-        ? baseDefault?.model
-        : undefined
-    );
-    if (!instanceId || !model) {
-      throw new Error("当前 T3 Code 服务未提供模型目录，无法仅指定部分参数自动补全；请同时指定提供商和模型");
-    }
-    const baseOpts = baseDefault && baseDefault.instanceId === instanceId && baseDefault.model === model
-      ? baseDefault.options
-      : undefined;
-    const extra: T3ModelOption[] = [...(reqOptions ?? [])];
-    if (reqThinking) {
-      const aliased = THINKING_LEVEL_ALIASES[reqThinking] ?? THINKING_LEVEL_ALIASES[reqThinking.toLowerCase()] ?? reqThinking.toLowerCase();
-      extra.push({ id: fallbackThinkingOptionId(instanceId), value: aliased });
-    }
-    const merged = mergeOptions(baseOpts, extra);
-    return { instanceId, model, ...(merged.length ? { options: merged } : {}) };
-  }
 
   const searchCache = new Map<string, T3Capabilities | undefined>();
   const searchOnce = async (query: string): Promise<T3Capabilities | undefined> => {
@@ -537,6 +528,52 @@ export async function resolveT3ModelRequest(input: {
     }
     return undefined;
   };
+
+  if (!wantsExplicit) {
+    if (connectorSelection) return connectorSelection;
+    if (!projectDefault) return undefined;
+    if (!projectDefault.options?.length || !providers) return projectDefault;
+    const provider =
+      providers.find((p) => p.id === projectDefault.instanceId) ??
+      matchProviderInList(providers, projectDefault.instanceId);
+    if (!provider) return projectDefault;
+    const model = await resolveModelOnProvider(provider, projectDefault.model);
+    if (!model) return projectDefault;
+    const options = sanitizeCatalogOptions(model, projectDefault.options);
+    return {
+      instanceId: projectDefault.instanceId,
+      model: projectDefault.model,
+      ...(options.length ? { options } : {}),
+    };
+  }
+
+  const reqProvider = req?.provider?.trim() || normalizedExplicit?.instanceId;
+  const reqModel = req?.model?.trim() || normalizedExplicit?.model;
+  const reqThinking = req?.thinkingLevel?.trim() || undefined;
+  const reqOptions = req?.options?.length ? req.options : normalizedExplicit?.options;
+
+  // Legacy / minimal T3 server without `orchestrator_capabilities.providers`:
+  if (!providers) {
+    const instanceId = reqProvider ?? baseDefault?.instanceId;
+    const model = reqModel ?? (
+      !reqProvider || (baseDefault && baseDefault.instanceId.toLowerCase() === reqProvider.toLowerCase())
+        ? baseDefault?.model
+        : undefined
+    );
+    if (!instanceId || !model) {
+      throw new Error("当前 T3 Code 服务未提供模型目录，无法仅指定部分参数自动补全；请同时指定提供商和模型");
+    }
+    const baseOpts = baseDefault && baseDefault.instanceId === instanceId && baseDefault.model === model
+      ? baseDefault.options
+      : undefined;
+    const extra: T3ModelOption[] = [...(reqOptions ?? [])];
+    if (reqThinking) {
+      const aliased = THINKING_LEVEL_ALIASES[reqThinking] ?? THINKING_LEVEL_ALIASES[reqThinking.toLowerCase()] ?? reqThinking.toLowerCase();
+      extra.push({ id: fallbackThinkingOptionId(instanceId), value: aliased });
+    }
+    const merged = mergeOptions(baseOpts, extra);
+    return { instanceId, model, ...(merged.length ? { options: merged } : {}) };
+  }
 
   const assertProviderEnabled = (provider: T3CatalogProvider) => {
     if (provider.enabled) return;

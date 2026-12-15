@@ -1214,3 +1214,286 @@ test("T3 thinking-level detection recognizes Antigravity thought_level, generic/
     /不支持设置思考等级/,
   );
 });
+
+test("T3 dispatch sanitizes stale project default options across none, partial, and full model parameter modes", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "deepbot-t3-stale-opts-"));
+  const workDir = await mkdtemp(join(tmpdir(), "deepbot-t3-stale-proj-"));
+  const allInvalidDir = await mkdtemp(join(tmpdir(), "deepbot-t3-all-invalid-proj-"));
+  const omittedModelDir = await mkdtemp(join(tmpdir(), "deepbot-t3-omitted-proj-"));
+  const providers = [
+    {
+      providerInstanceId: "codex",
+      driverKind: "codex",
+      displayName: "Codex",
+      models: [
+        {
+          id: "gpt-6.2-sol",
+          label: "GPT-6.2 Sol",
+          options: [
+            { id: "reasoningEffort", values: ["low", "medium", "high", "xhigh", "max", "ultra"], default: "low" },
+            { id: "serviceTier", values: ["default", "priority"], default: "priority" },
+            { id: "cyberAccessProgram", values: ["standard"], default: "standard" },
+          ],
+        },
+      ],
+      omittedModels: 1,
+      constraints: [],
+    },
+    {
+      providerInstanceId: "antigravity",
+      driverKind: "antigravity",
+      displayName: "Antigravity",
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini 4 Neon",
+          options: [{ id: "thought_level", values: ["low", "medium", "high", "xhigh"], default: "high" }],
+        },
+      ],
+      constraints: [],
+    },
+  ];
+  const extraSearchModels = {
+    codex: [
+      {
+        id: "gpt-6.1-archived",
+        label: "GPT-6.1 Archived",
+        options: [
+          { id: "reasoningEffort", values: ["low", "medium", "high"], default: "medium" },
+          { id: "serviceTier", values: ["default", "priority"], default: "priority" },
+        ],
+      },
+    ],
+  };
+  const staleDefault = {
+    instanceId: "codex",
+    model: "gpt-6.2-sol",
+    options: [
+      { id: "reasoningEffort", value: "max" },
+      { id: "serviceTier", value: "ultrafast" },
+      { id: "cyberAccessProgram", value: "standard" },
+      { id: "removedOption", value: true },
+    ],
+  };
+  const fixture = await startT3Fixture({
+    root: workDir,
+    projects: [
+      { id: "p-stale", workspaceRoot: workDir, title: "DeepBot", defaultModelSelection: staleDefault },
+      {
+        id: "p-all-stale",
+        workspaceRoot: allInvalidDir,
+        title: "AllStale",
+        defaultModelSelection: {
+          instanceId: "codex",
+          model: "gpt-6.2-sol",
+          options: [{ id: "serviceTier", value: "ultrafast" }],
+        },
+      },
+      {
+        id: "p-omitted",
+        workspaceRoot: omittedModelDir,
+        title: "OmittedDefault",
+        defaultModelSelection: {
+          instanceId: "codex",
+          model: "gpt-6.1-archived",
+          options: [
+            { id: "reasoningEffort", value: "high" },
+            { id: "serviceTier", value: "ultrafast" },
+          ],
+        },
+      },
+    ],
+    providers,
+    extraSearchModels,
+  });
+  t.after(async () => {
+    await fixture.close();
+    await rm(dataDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true });
+    await rm(allInvalidDir, { recursive: true, force: true });
+    await rm(omittedModelDir, { recursive: true, force: true });
+  });
+
+  const connector = new T3CodeConnector({ dataDir, url: fixture.url, token: "secret", pollMs: 0 });
+  const mock = mockModels(() => call("pass"));
+  const app = await DeepBotApp.open({
+    dataDir,
+    ...mock,
+    provider: "test",
+    modelId: "test-model",
+    tickMs: 20,
+    debounceMs: 10,
+    storage: new MemoryStorage(),
+    connectors: [connector],
+  });
+  t.after(() => app.close());
+
+  await app.setFolder("xiaocai", workDir, true);
+  await app.setFolder("xiaocai", allInvalidDir, true);
+  await app.setFolder("xiaocai", omittedModelDir, true);
+
+  // 1. None specified -> drops stale serviceTier/removedOption, preserves valid project default options.
+  await app.createWork(
+    "xiaocai",
+    { title: "不传模型", goal: "使用清理后的项目默认", criteria: ["完成"], assignee: "t3code", folder: workDir },
+    "stale-none",
+  );
+  await eventually(() => fixture.state.launchRequests.length === 1, "launch stale-none");
+  assert.deepEqual(fixture.state.launchRequests[0]?.modelSelection, {
+    instanceId: "codex",
+    model: "gpt-6.2-sol",
+    options: [
+      { id: "reasoningEffort", value: "max" },
+      { id: "cyberAccessProgram", value: "standard" },
+    ],
+  });
+
+  // 1b. None specified when ALL default options are stale -> omits options completely.
+  await app.createWork(
+    "xiaocai",
+    { title: "不传模型-全过期选项", goal: "清空过期选项", criteria: ["完成"], assignee: "t3code", folder: allInvalidDir },
+    "stale-none-all-invalid",
+  );
+  await eventually(() => fixture.state.launchRequests.length === 2, "launch stale-none-all-invalid");
+  assert.deepEqual(fixture.state.launchRequests[1]?.modelSelection, {
+    instanceId: "codex",
+    model: "gpt-6.2-sol",
+  });
+
+  // 1c. None specified when default model is omitted from top catalog list -> resolves via search and sanitizes.
+  await app.createWork(
+    "xiaocai",
+    { title: "不传模型-省略列表模型", goal: "搜索目录并清理选项", criteria: ["完成"], assignee: "t3code", folder: omittedModelDir },
+    "stale-none-omitted",
+  );
+  await eventually(() => fixture.state.launchRequests.length === 3, "launch stale-none-omitted");
+  assert.deepEqual(fixture.state.launchRequests[2]?.modelSelection, {
+    instanceId: "codex",
+    model: "gpt-6.1-archived",
+    options: [{ id: "reasoningEffort", value: "high" }],
+  });
+
+  // 2a. Partial: only thinkingLevel -> drops stale serviceTier, overrides reasoningEffort, keeps cyberAccessProgram.
+  await app.createWork(
+    "xiaocai",
+    { title: "部分-仅思考等级", goal: "仅改思考等级", criteria: ["完成"], assignee: "t3code", folder: workDir, t3ThinkingLevel: "high" },
+    "stale-partial-think",
+  );
+  await eventually(() => fixture.state.launchRequests.length === 4, "launch stale-partial-think");
+  assert.deepEqual(fixture.state.launchRequests[3]?.modelSelection, {
+    instanceId: "codex",
+    model: "gpt-6.2-sol",
+    options: [
+      { id: "reasoningEffort", value: "high" },
+      { id: "cyberAccessProgram", value: "standard" },
+    ],
+  });
+
+  // 2b. Partial: only provider matching project default -> strips stale serviceTier.
+  await app.createWork(
+    "xiaocai",
+    { title: "部分-仅提供商", goal: "仅传提供商", criteria: ["完成"], assignee: "t3code", folder: workDir, t3Provider: "codex" },
+    "stale-partial-provider",
+  );
+  await eventually(() => fixture.state.launchRequests.length === 5, "launch stale-partial-provider");
+  assert.deepEqual(fixture.state.launchRequests[4]?.modelSelection, {
+    instanceId: "codex",
+    model: "gpt-6.2-sol",
+    options: [
+      { id: "reasoningEffort", value: "max" },
+      { id: "cyberAccessProgram", value: "standard" },
+    ],
+  });
+
+  // 2c. Partial: only model matching project default -> strips stale serviceTier.
+  await app.createWork(
+    "xiaocai",
+    { title: "部分-仅模型", goal: "仅传模型", criteria: ["完成"], assignee: "t3code", folder: workDir, t3Model: "gpt-6.2-sol" },
+    "stale-partial-model",
+  );
+  await eventually(() => fixture.state.launchRequests.length === 6, "launch stale-partial-model");
+  assert.deepEqual(fixture.state.launchRequests[5]?.modelSelection, {
+    instanceId: "codex",
+    model: "gpt-6.2-sol",
+    options: [
+      { id: "reasoningEffort", value: "max" },
+      { id: "cyberAccessProgram", value: "standard" },
+    ],
+  });
+
+  // 3a. Full: provider + model + thinkingLevel matching project default -> strips stale serviceTier.
+  await app.createWork(
+    "xiaocai",
+    {
+      title: "全传-无options",
+      goal: "全传提供商模型与思考等级",
+      criteria: ["完成"],
+      assignee: "t3code",
+      folder: workDir,
+      t3Provider: "codex",
+      t3Model: "gpt-6.2-sol",
+      t3ThinkingLevel: "xhigh",
+    },
+    "stale-full-params",
+  );
+  await eventually(() => fixture.state.launchRequests.length === 7, "launch stale-full-params");
+  assert.deepEqual(fixture.state.launchRequests[6]?.modelSelection, {
+    instanceId: "codex",
+    model: "gpt-6.2-sol",
+    options: [
+      { id: "reasoningEffort", value: "xhigh" },
+      { id: "cyberAccessProgram", value: "standard" },
+    ],
+  });
+
+  // 3b. Full: explicit t3ModelSelection with valid options -> passes exact valid options.
+  await app.createWork(
+    "xiaocai",
+    {
+      title: "全传-带合法options",
+      goal: "全传带合法选项",
+      criteria: ["完成"],
+      assignee: "t3code",
+      folder: workDir,
+      t3ModelSelection: {
+        instanceId: "codex",
+        model: "gpt-6.2-sol",
+        options: [
+          { id: "reasoningEffort", value: "medium" },
+          { id: "serviceTier", value: "priority" },
+        ],
+      },
+    },
+    "stale-full-explicit-options",
+  );
+  await eventually(() => fixture.state.launchRequests.length === 8, "launch stale-full-explicit-options");
+  assert.deepEqual(fixture.state.launchRequests[7]?.modelSelection, {
+    instanceId: "codex",
+    model: "gpt-6.2-sol",
+    options: [
+      { id: "reasoningEffort", value: "medium" },
+      { id: "serviceTier", value: "priority" },
+    ],
+  });
+
+  // 3c. Explicit invalid option from caller is still rejected fast before dispatch.
+  await assert.rejects(
+    app.createWork(
+      "xiaocai",
+      {
+        title: "显式非法选项",
+        goal: "显式非法应被拒绝",
+        criteria: ["完成"],
+        assignee: "t3code",
+        folder: workDir,
+        t3ModelSelection: {
+          instanceId: "codex",
+          model: "gpt-6.2-sol",
+          options: [{ id: "serviceTier", value: "ultrafast" }],
+        },
+      },
+      "stale-explicit-invalid",
+    ),
+    /选项「serviceTier」不支持「ultrafast」.*default、priority/,
+  );
+});

@@ -126,6 +126,39 @@ export async function startT3Fixture({
       const project = state.projects.find(candidate => candidate.id === args.projectId);
       if (!project) throw new Error('unknown project');
       if (!args.runtimeMode || modes.indexOf(args.runtimeMode) > modes.indexOf(access)) throw new Error(`requested runtime mode ${args.runtimeMode} exceeds ${access}`);
+      if (providers && args.modelSelection?.options?.length) {
+        const provider = providers.find((p) => p.providerInstanceId === args.modelSelection.instanceId);
+        const allModels = provider ? [...(provider.models ?? []), ...(extraSearchModels[provider.providerInstanceId] ?? [])] : [];
+        const model = allModels.find((m) => m.id === args.modelSelection.model);
+        if (model) {
+          const descriptors = model.options ?? [];
+          const invalid = [];
+          const seen = new Set();
+          for (const opt of args.modelSelection.options) {
+            if (seen.has(opt.id)) {
+              invalid.push(`Option ${opt.id} was specified more than once.`);
+              continue;
+            }
+            seen.add(opt.id);
+            const descriptor = descriptors.find((d) => d.id === opt.id);
+            if (!descriptor) {
+              const known = descriptors.map((d) => d.id).join(', ');
+              invalid.push(`Unknown option ${opt.id}; supported options: ${known || 'none'}.`);
+              continue;
+            }
+            if (!descriptor.values.includes(opt.value)) {
+              invalid.push(`Option ${opt.id} must be one of: ${descriptor.values.join(', ')}.`);
+            }
+          }
+          if (invalid.length > 0) {
+            throw new Error(JSON.stringify({
+              _tag: 'OrchestratorMcpFailure',
+              code: 'invalid_request',
+              message: `Model ${args.modelSelection.model} on provider ${args.modelSelection.instanceId} rejected options: ${invalid.join(' ')}`,
+            }));
+          }
+        }
+      }
       state.launches++;
       state.launchRequests.push(structuredClone(args));
       let modelSelection = args.modelSelection ?? callerModelSelection ?? null;

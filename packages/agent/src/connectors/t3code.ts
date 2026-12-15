@@ -501,22 +501,20 @@ export class T3CodeConnector implements Connector, DispatchPort {
       const runtimeMode = record.runtimeMode ??= record.brief.t3RequireApproval ? "approval-required" : this.runtimeMode;
       await this.records.put(record);
       const project = await this.resolveProject(record.brief.cwd, record.brief.t3ProjectId);
-      const wantsCatalog = Boolean(record.brief.t3ModelSelection) || hasT3ModelRequest(record.brief.t3ModelRequest);
+      const hasConnectorOverride = Boolean(this.options.provider?.trim() && this.options.model?.trim());
+      const wantsCatalog =
+        Boolean(record.brief.t3ModelSelection) ||
+        hasT3ModelRequest(record.brief.t3ModelRequest) ||
+        (!hasConnectorOverride && Boolean(project.defaultModelSelection?.options?.length));
       const caps = wantsCatalog ? await this.capabilitiesInfo().catch(() => ({} as T3Capabilities)) : undefined;
-      const modelSelection = wantsCatalog
-        ? await resolveT3ModelRequest({
-            request: record.brief.t3ModelRequest,
-            explicitSelection: record.brief.t3ModelSelection,
-            connector: { provider: this.options.provider, model: this.options.model },
-            projectDefault: project.defaultModelSelection,
-            capabilities: caps,
-            searchCapabilities: (query) => this.searchCapabilities(query),
-          })
-        : resolveT3LaunchModelSelection({
-            explicit: record.brief.t3ModelSelection,
-            connector: { provider: this.options.provider, model: this.options.model },
-            projectDefault: project.defaultModelSelection,
-          });
+      const modelSelection = await resolveT3ModelRequest({
+        request: record.brief.t3ModelRequest,
+        explicitSelection: record.brief.t3ModelSelection,
+        connector: { provider: this.options.provider, model: this.options.model },
+        projectDefault: project.defaultModelSelection,
+        capabilities: caps,
+        searchCapabilities: (query) => this.searchCapabilities(query),
+      });
       const launched = await this.callJson("t3_thread_launch", {
         projectId: project.id,
         title: `[${record.brief.botName}] ${record.brief.goal}`.slice(0, 200),
