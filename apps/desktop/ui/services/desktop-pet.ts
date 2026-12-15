@@ -50,6 +50,7 @@ export interface PetBubbleRenderState {
   botColor: string;
   badgeLabel?: string;
   body: string;
+  fullBody?: string;
   count: number;
   moreSummary?: string;
   workId?: string;
@@ -114,6 +115,7 @@ export interface PetNotificationEvent {
   workId?: string;
   attentionId?: string;
   createdAt: number;
+  fullBody?: string;
   payload: DesktopNotificationPayload;
 }
 
@@ -301,6 +303,7 @@ function toNativeRenderState(state: PetRenderState) {
           botColor: state.bubble.botColor,
           badgeLabel: state.bubble.badgeLabel ?? null,
           body: state.bubble.body,
+          fullBody: state.bubble.fullBody ?? null,
           count: state.bubble.count,
           moreSummary: state.bubble.moreSummary ?? null,
           workId: state.bubble.workId ?? null,
@@ -360,6 +363,7 @@ export function createNativeDesktopPetTransport(native: NativeDesktopPetModule):
           botColor: event.botColor,
           ...(event.payload.subtitle ? { badgeLabel: event.payload.subtitle } : {}),
           body: event.payload.body,
+          ...(event.fullBody ? { fullBody: event.fullBody } : {}),
           count: 1,
           ...(event.workId ? { workId: event.workId } : {}),
           ...(event.attentionId ? { attentionId: event.attentionId } : {}),

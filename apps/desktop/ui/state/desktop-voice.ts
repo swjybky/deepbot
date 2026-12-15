@@ -77,6 +77,7 @@ const ERROR_TOAST_TTL_MS = 4_000;
 const RECEIPT_TOAST_TTL_MS = 2_500;
 
 const phase = signal<PetVoicePhase>("idle");
+const holdReleasedWhileStarting = signal(false);
 const elapsedMs = signal(0);
 const level = signal(0);
 const cancelling = signal(false);
@@ -114,10 +115,11 @@ export function voiceLockedTargetBotId(): string {
   return lockedTargetBotId();
 }
 
-/** Render payload pushed to the native pet window; omitted while idle to avoid unnecessary updates. */
+/** Render payload pushed to the native pet window; omitted while idle or already released before stream start. */
 export function petVoiceRenderState(): PetVoiceRenderState | undefined {
   const cur = phase();
   if (cur === "idle") return undefined;
+  if (cur === "starting" && holdReleasedWhileStarting()) return undefined;
   return {
     phase: cur,
     elapsedMs: elapsedMs(),
@@ -157,6 +159,7 @@ function resetState() {
   stopTicker();
   batch(() => {
     phase.set("idle");
+    holdReleasedWhileStarting.set(false);
     elapsedMs.set(0);
     level.set(0);
     cancelling.set(false);
@@ -300,6 +303,7 @@ export async function handlePetVoiceHoldStart(requestedBotId?: string): Promise<
 
   batch(() => {
     lockedTargetBotId.set(target.id);
+    holdReleasedWhileStarting.set(false);
     cancelling.set(false);
     level.set(0);
     elapsedMs.set(0);
@@ -374,7 +378,10 @@ export function handlePetVoiceHoldEnd(cancelled: boolean): Promise<void> {
   const shouldCancel = cancelled || untracked(cancelling);
   if (cur === "starting") {
     active.holdOutcome = shouldCancel ? "cancelled" : "released";
-    cancelling.set(false);
+    batch(() => {
+      holdReleasedWhileStarting.set(true);
+      cancelling.set(false);
+    });
     return Promise.resolve();
   }
 

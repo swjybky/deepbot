@@ -46,6 +46,7 @@ interface BubbleEntry {
   botColor: string;
   badgeLabel?: string;
   body: string;
+  fullBody?: string;
   count: number;
   workId?: string;
   attentionId?: string;
@@ -83,6 +84,7 @@ export function bubbleBadgeLabel(
 
 function entryFromEvent(event: PetNotificationEvent): BubbleEntry {
   const badgeLabel = bubbleBadgeLabel(event.kind, event.payload.subtitle);
+  const fullBody = event.fullBody?.trim();
   return {
     id: event.id,
     kind: event.kind,
@@ -91,6 +93,7 @@ function entryFromEvent(event: PetNotificationEvent): BubbleEntry {
     botColor: event.botColor,
     ...(badgeLabel ? { badgeLabel } : {}),
     body: event.payload.body,
+    ...(fullBody && fullBody !== event.payload.body ? { fullBody } : {}),
     count: 1,
     ...(event.workId ? { workId: event.workId } : {}),
     ...(event.attentionId ? { attentionId: event.attentionId } : {}),
@@ -223,10 +226,12 @@ export class PetBubbleQueue {
       incoming.kind === "message" &&
       this.active.botId === incoming.botId
     ) {
+      const { fullBody: _oldFull, ...activeBase } = this.active;
       this.active = {
-        ...this.active,
+        ...activeBase,
         id: incoming.id,
         body: incoming.body,
+        ...(incoming.fullBody ? { fullBody: incoming.fullBody } : {}),
         createdAt: incoming.createdAt,
         count: this.active.count + 1,
       };
@@ -403,6 +408,7 @@ export class PetBubbleQueue {
       botColor: cur.botColor,
       ...(cur.badgeLabel ? { badgeLabel: cur.badgeLabel } : {}),
       body: cur.body,
+      ...(cur.fullBody ? { fullBody: cur.fullBody } : {}),
       count: cur.count,
       ...(moreSummary ? { moreSummary } : {}),
       ...(cur.workId ? { workId: cur.workId } : {}),
@@ -422,6 +428,7 @@ export class PetBubbleQueue {
       state.botColor,
       state.badgeLabel ?? "",
       state.body,
+      state.fullBody ?? "",
       state.count,
       state.moreSummary ?? "",
       state.workId ?? "",

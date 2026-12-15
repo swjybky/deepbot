@@ -20,7 +20,10 @@ import {
   resetDesktopPetState,
 } from "../ui/state/desktop-pet";
 import {
+  DesktopNotificationController,
   deliverRoutedNotification,
+  formatNotificationFullText,
+  handleNotificationActivation,
   routeNotification,
 } from "../ui/state/desktop-notifications";
 import {
@@ -36,9 +39,9 @@ import {
   chatScrollToBottomSeq,
   closeModal,
   infoPanelOpen,
-  infoTab,
   modal,
   openModal,
+  openWorkDetail,
   setInfoPanel,
   workDetailId,
 } from "../ui/state/ui";
@@ -510,8 +513,13 @@ test("clicking × dismisses bubble without clearing unread, while clicking bubbl
     expect(isUnread(bots().find((b) => b.id === "other")!)).toBe(false);
     expect(stub.updateCalls.at(-1)?.badgeCount).toBe(0);
 
-    // Clicking a work_done bubble with a local workId opens Activity panel + WorkDetail dialog.
+    // Clicking a work_done bubble with a local workId lands directly in the Bot's chat page,
+    // NEVER jumping to the Activity panel or WorkDetail dialog.
     setInfoPanel(false);
+    openWorkDetail("w1");
+    expect(modal()).toBe("workDetail");
+    const workScrollBefore = chatScrollToBottomSeq();
+    const workFocusBefore = stub.focusCalls;
     handleDesktopPetWindowEvent({
       type: "bubble_clicked",
       bubbleId: "work:w1",
@@ -519,11 +527,25 @@ test("clicking × dismisses bubble without clearing unread, while clicking bubbl
       workId: "w1",
     });
     await flushMicrotasks(8);
+    expect(stub.focusCalls).toBe(workFocusBefore + 1);
     expect(currentBotId()).toBe("xiaocai");
-    expect(infoPanelOpen()).toBe(true);
-    expect(infoTab()).toBe("activity");
-    expect(modal()).toBe("workDetail");
-    expect(workDetailId()).toBe("w1");
+    expect(infoPanelOpen()).toBe(false);
+    expect(modal()).toBeNull();
+    expect(workDetailId()).toBeNull();
+    expect(chatScrollToBottomSeq()).toBeGreaterThan(workScrollBefore);
+
+    // OS system notification click shares the exact same direct-to-chat path (closes settings/work modals too).
+    openModal("settings");
+    const osScrollBefore = chatScrollToBottomSeq();
+    const osFocusBefore = stub.focusCalls;
+    handleNotificationActivation({ botId: "other", workId: "w1" });
+    await flushMicrotasks(8);
+    expect(stub.focusCalls).toBe(osFocusBefore + 1);
+    expect(currentBotId()).toBe("other");
+    expect(modal()).toBeNull();
+    expect(infoPanelOpen()).toBe(false);
+    expect(workDetailId()).toBeNull();
+    expect(chatScrollToBottomSeq()).toBeGreaterThan(osScrollBefore);
     closeModal();
   } finally {
     setPreference("desktopPetEnabled", false);
@@ -590,4 +612,100 @@ test("deliverRoutedNotification delivers ordinary bubbles to pet only, approvals
     resetDesktopPetState();
     resetDesktopPetTransport();
   }
+});
+
+test("long notifications preserve untruncated fullBody for hover expansion while short messages omit redundant fullBody", () => {
+  const longText = [
+    "第一段：这是一条超过一百四十个字符的完整长消息，用来验证桌面宠物通知气泡在折叠状态下保持简洁摘要，而鼠标悬停时能完整展开阅读所有内容。",
+    "第二段：点击通知气泡或系统通知都会前置主窗口并直接切入对应 Bot 的聊天页面，不会再误跳进事项详情页。",
+    "第三段：长按桌面宠物本体可以直接开始语音输入并呈现明显的正在聆听声波动画【全文结尾-END】。",
+  ].join("\n\n");
+
+  const fullFormatted = formatNotificationFullText(longText);
+  expect(fullFormatted).toContain("\n");
+  expect(fullFormatted).toContain("【全文结尾-END】");
+
+  const controller = new DesktopNotificationController({ cooldownMs: 0 });
+  const bot = {
+    id: "xiaobo",
+    threadId: "dm:xiaobo",
+    name: "小波",
+    shape: "jelly",
+    color: "#E85D75",
+    instructions: "协助",
+    modelConfigId: "default",
+    folders: [],
+    workspace: "/tmp/w/xiaobo",
+  };
+  const initial: Snapshot = {
+    ...emptySnapshot(),
+    bots: [bot],
+    settings: defaultSettings(),
+  };
+  const vis = { lifecycle: "background" as const, currentBotId: "other", modalCoversChat: false };
+  const settings = { enabled: true, onlyWhenInactive: false };
+  const activePet = { status: "active" as const, backend: "linux-xwayland" as const };
+  controller.planTransition({ kind: "snapshot", previous: emptySnapshot(), next: initial, isInitial: true, isReconnect: false }, vis, settings, activePet, 1_000);
+
+  const plannedLong = controller.planTransition(
+    {
+      kind: "thread.delta",
+      previous: initial,
+      next: initial,
+      messages: [
+        {
+          id: "m-long-1",
+          requestId: "r-long-1",
+          threadId: "dm:xiaobo",
+          author: { kind: "bot", id: "xiaobo" },
+          kind: "text",
+          text: longText,
+          createdAt: 2_000,
+        },
+      ],
+    },
+    vis,
+    settings,
+    activePet,
+    2_000,
+  );
+  expect(plannedLong.length).toBe(1);
+  const longEvent = plannedLong[0]!.event;
+  expect(longEvent.payload.body.length).toBeLessThanOrEqual(140);
+  expect(longEvent.payload.body.endsWith("…")).toBe(true);
+  expect(longEvent.fullBody).toBe(fullFormatted);
+
+  const queue = new PetBubbleQueue();
+  queue.enqueue(longEvent, 2_000);
+  expect(queue.renderState()?.body).toBe(longEvent.payload.body);
+  expect(queue.renderState()?.fullBody).toBe(fullFormatted);
+
+  // Coalescing a subsequent short message from the same Bot clears stale fullBody from the earlier long message.
+  const plannedShort = controller.planTransition(
+    {
+      kind: "thread.delta",
+      previous: initial,
+      next: initial,
+      messages: [
+        {
+          id: "m-short-2",
+          requestId: "r-short-2",
+          threadId: "dm:xiaobo",
+          author: { kind: "bot", id: "xiaobo" },
+          kind: "text",
+          text: "好的收到",
+          createdAt: 3_000,
+        },
+      ],
+    },
+    vis,
+    settings,
+    activePet,
+    3_000,
+  );
+  expect(plannedShort[0]!.event.fullBody).toBeUndefined();
+  queue.enqueue(plannedShort[0]!.event, 3_000);
+  expect(queue.renderState()?.body).toBe("好的收到");
+  expect(queue.renderState()?.fullBody).toBeUndefined();
+  expect(queue.renderState()?.count).toBe(2);
 });

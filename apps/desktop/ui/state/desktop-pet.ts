@@ -63,15 +63,12 @@ import {
 } from "./runtime";
 import {
   closeModal,
-  infoTab,
   modal,
   modalCoversChat,
   openBot,
   openModal,
-  openWorkDetail,
   requestChatScrollToBottom,
   requestComposerFocus,
-  setInfoPanel,
   settingsSection,
 } from "./ui";
 import { isUnread } from "./unread";
@@ -695,7 +692,7 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
   const curVoicePhase = voicePhase();
   const voice = petVoiceRenderState();
   const mood = derivePetMood({
-    recording: curVoicePhase === "starting" || curVoicePhase === "recording",
+    recording: Boolean(voice && (voice.phase === "starting" || voice.phase === "recording")),
     recognizing: curVoicePhase === "recognizing",
     hasPendingApproval: badges.pendingApprovalCount > 0,
     transientMood: transientMood(),
@@ -731,6 +728,7 @@ function renderStateKey(state: PetRenderState): string {
         b.botColor,
         b.badgeLabel ?? "",
         b.body,
+        b.fullBody ?? "",
         b.count,
         b.moreSummary ?? "",
         b.workId ?? "",
@@ -790,9 +788,31 @@ export async function deliverPetNotification(
 }
 
 /**
- * Click-to-jump handler (Section 3.4):
- * restores/focuses main window, closes blocking modal, opens target Bot (marking read so badge clears),
- * scrolls to bottom for approval/ask/message cards, or opens Activity + WorkDetail for work notifications.
+ * Shared notification click-to-chat navigation used by both desktop pet bubbles and OS notifications:
+ * restores/focuses the main window, closes any covering modal (such as settings or work detail),
+ * switches directly to the notifying Bot's chat thread (marking it read), and scrolls to bottom.
+ */
+export function openBotChatFromNotification(botId?: string | null): boolean {
+  void focusDesktopMainWindow();
+  if (desktopAvailable) {
+    try {
+      Window.orderFront();
+    } catch {}
+  }
+  const targetId = botId?.trim();
+  if (!targetId) return false;
+  const exists = untracked(() => bots().some((b) => b.id === targetId));
+  if (!exists) return false;
+  if (untracked(modal) !== null) closeModal();
+  openBot(targetId);
+  requestChatScrollToBottom();
+  return true;
+}
+
+/**
+ * Click-to-jump handler for desktop pet notification bubbles:
+ * voice settings hints jump to General Settings; all Bot notifications (including work completions
+ * and approvals) focus the main window and land directly on the Bot's chat page.
  */
 export function handlePetBubbleClick(event: {
   bubbleId: string;
@@ -801,37 +821,18 @@ export function handlePetBubbleClick(event: {
   attentionId?: string;
 }) {
   dismissPetBubble(event.bubbleId);
-  void focusDesktopMainWindow();
-  if (desktopAvailable) {
-    try {
-      Window.orderFront();
-    } catch {}
-  }
   if (event.bubbleId.startsWith("voice:settings:")) {
+    void focusDesktopMainWindow();
+    if (desktopAvailable) {
+      try {
+        Window.orderFront();
+      } catch {}
+    }
     settingsSection.set("general");
     openModal("settings");
     return;
   }
-  const botId = event.botId?.trim();
-  if (!botId) return;
-  const exists = untracked(() => bots().some((b) => b.id === botId));
-  if (!exists) return;
-  if (untracked(modal) !== null) closeModal();
-  openBot(botId);
-  if (event.attentionId) {
-    requestChatScrollToBottom();
-    return;
-  }
-  if (event.workId) {
-    const hasLocalWork = untracked(() => rtWorks().some((w) => w.id === event.workId));
-    infoTab.set("activity");
-    setInfoPanel(true);
-    if (hasLocalWork) {
-      openWorkDetail(event.workId);
-    }
-    return;
-  }
-  requestChatScrollToBottom();
+  openBotChatFromNotification(event.botId);
 }
 
 /**

@@ -606,3 +606,52 @@ test("hold-to-talk with local offline model transcribes locally without calling 
     resetAllPrefs();
   }
 });
+
+test("releasing hold while microphone start is still pending immediately clears listening render state", async () => {
+  const agent = ensureSharedAgent();
+  const petStub = createDesktopPetStubTransport();
+  let resolveStart!: () => void;
+  const baseVoice = createDesktopVoiceStubTransport({ recording: { wavBase64: silentWav(1000), durationMs: 1000 } });
+  const slowStartTransport = {
+    ...baseVoice.transport,
+    start: () => new Promise<void>((resolve) => { resolveStart = resolve; }),
+  };
+
+  setDesktopPetTransport(petStub.transport);
+  setDesktopVoiceTransport(slowStartTransport);
+  connectDesktopPet();
+  connectDesktopVoiceEvents();
+
+  try {
+    resetAllPrefs();
+    agent.emitSnapshot(makeConfiguredSummary("xiaomi"));
+    setPreference("desktopPetEnabled", true);
+    await refreshDesktopPetCapability();
+    await flush();
+
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush(2);
+    expect(voicePhase()).toBe("starting");
+    expect(petVoiceRenderState()?.phase).toBe("starting");
+    expect(petStub.updateCalls.at(-1)?.mood).toBe("recording");
+
+    // Release before audio stream finishes opening -> pet must leave listening animation immediately.
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush(2);
+    expect(petVoiceRenderState()).toBeUndefined();
+    expect(petStub.updateCalls.at(-1)?.mood).not.toBe("recording");
+
+    // Once start eventually resolves, the released session stops/cancels cleanly.
+    resolveStart();
+    await flush();
+    expect(voicePhase()).toBe("idle");
+    expect(petStub.updateCalls.at(-1)?.mood).not.toBe("recording");
+  } finally {
+    resetDesktopVoiceStateForTests();
+    resetVoiceTranscriber();
+    resetDesktopVoiceTransport();
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetAllPrefs();
+  }
+});

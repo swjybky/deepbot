@@ -332,7 +332,7 @@ export function VoiceSettings() {
       }
       return `当前服务：${desktopProviderLabel(s!.provider)} · 已配置密钥`;
     }
-    return "当前服务：未配置（保存后可在桌面宠物环形菜单按住说话）";
+    return "当前服务：未配置（保存后可长按桌面宠物直接说话）";
   };
 
   return (

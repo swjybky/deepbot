@@ -11,9 +11,13 @@ pub const PET_ANCHOR_Y: f64 = 62.0;
 pub const PET_BODY_RADIUS: f64 = 38.0;
 pub const PET_SNAP_THRESHOLD: f64 = 48.0;
 pub const PET_DRAG_THRESHOLD: f64 = 5.0;
+pub const PET_LONG_PRESS_MS: u64 = 280;
 pub const PET_DEFAULT_REL_Y: f64 = 0.80;
 
 pub const BUBBLE_CARD_WIDTH: i32 = 286;
+pub const BUBBLE_EXPANDED_CARD_WIDTH: i32 = 340;
+pub const BUBBLE_EXPANDED_MAX_HEIGHT: i32 = 440;
+pub const BUBBLE_HOVER_LEAVE_DEBOUNCE_MS: u64 = 90;
 pub const BUBBLE_SHADOW_PAD: i32 = 8;
 pub const BUBBLE_ARROW_SIZE: i32 = 8;
 pub const BUBBLE_GAP: i32 = 10;
@@ -351,6 +355,128 @@ impl PetEdge {
     }
 }
 
+/// Explicit state machine separating short click, drag-to-move, and long-press direct voice hold
+/// on the pet body without scattered boolean flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PetPressMode {
+    Idle,
+    PendingHold,
+    Dragging,
+    VoiceHold { cancelling: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PetPressAction {
+    None,
+    StartDrag,
+    MoveDrag,
+    EndDrag,
+    StartVoiceHold,
+    VoiceCancelZone(bool),
+    EndVoiceHold { cancelled: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PetPressState {
+    pub mode: PetPressMode,
+    suppress_click: bool,
+}
+
+impl Default for PetPressState {
+    fn default() -> Self {
+        Self {
+            mode: PetPressMode::Idle,
+            suppress_click: false,
+        }
+    }
+}
+
+impl PetPressState {
+    pub fn on_press_begin(&mut self) {
+        self.mode = PetPressMode::PendingHold;
+        self.suppress_click = false;
+    }
+
+    pub fn on_long_press_timeout(&mut self) -> PetPressAction {
+        if self.mode == PetPressMode::PendingHold {
+            self.mode = PetPressMode::VoiceHold { cancelling: false };
+            self.suppress_click = true;
+            PetPressAction::StartVoiceHold
+        } else {
+            PetPressAction::None
+        }
+    }
+
+    pub fn on_pointer_move(&mut self, dx_logical: f64, dy_logical: f64) -> PetPressAction {
+        match self.mode {
+            PetPressMode::PendingHold => {
+                if is_drag_exceeded(dx_logical, dy_logical) {
+                    self.mode = PetPressMode::Dragging;
+                    self.suppress_click = true;
+                    PetPressAction::StartDrag
+                } else {
+                    PetPressAction::None
+                }
+            }
+            PetPressMode::Dragging => PetPressAction::MoveDrag,
+            PetPressMode::VoiceHold { cancelling } => {
+                let next = is_voice_hold_cancelled(dx_logical, dy_logical);
+                if next != cancelling {
+                    self.mode = PetPressMode::VoiceHold { cancelling: next };
+                    PetPressAction::VoiceCancelZone(next)
+                } else {
+                    PetPressAction::None
+                }
+            }
+            PetPressMode::Idle => PetPressAction::None,
+        }
+    }
+
+    pub fn on_press_end(&mut self, dx_logical: f64, dy_logical: f64) -> PetPressAction {
+        let prev = self.mode;
+        self.mode = PetPressMode::Idle;
+        match prev {
+            PetPressMode::PendingHold | PetPressMode::Idle => PetPressAction::None,
+            PetPressMode::Dragging => {
+                self.suppress_click = true;
+                PetPressAction::EndDrag
+            }
+            PetPressMode::VoiceHold { cancelling } => {
+                self.suppress_click = true;
+                PetPressAction::EndVoiceHold {
+                    cancelled: cancelling || is_voice_hold_cancelled(dx_logical, dy_logical),
+                }
+            }
+        }
+    }
+
+    pub fn on_press_cancel(&mut self) -> PetPressAction {
+        let prev = self.mode;
+        self.mode = PetPressMode::Idle;
+        match prev {
+            PetPressMode::VoiceHold { .. } => {
+                self.suppress_click = true;
+                PetPressAction::EndVoiceHold { cancelled: true }
+            }
+            PetPressMode::Dragging => {
+                self.suppress_click = true;
+                PetPressAction::EndDrag
+            }
+            PetPressMode::PendingHold | PetPressMode::Idle => PetPressAction::None,
+        }
+    }
+
+    pub fn is_voice_hold(&self) -> bool {
+        matches!(self.mode, PetPressMode::VoiceHold { .. })
+    }
+
+    pub fn take_suppress_click(&mut self) -> bool {
+        let flag = self.suppress_click;
+        self.suppress_click = false;
+        flag
+    }
+}
+
 pub fn is_drag_exceeded(dx: f64, dy: f64) -> bool {
     dx.hypot(dy) >= PET_DRAG_THRESHOLD
 }
@@ -640,6 +766,17 @@ pub fn compute_bubble_layout(
         close_rect,
         arrow_x,
     }
+}
+
+/// Computes the expanded card width for hover-to-read-full-text bubbles, bounded cleanly inside `work_area`.
+pub fn bubble_expanded_card_width(work_area: Rect) -> i32 {
+    let max_card_w = (work_area.width - 2 * BUBBLE_EDGE_MARGIN).max(BUBBLE_CARD_WIDTH);
+    BUBBLE_EXPANDED_CARD_WIDTH.min(max_card_w).max(BUBBLE_CARD_WIDTH)
+}
+
+/// Computes the maximum expanded card height so long bubbles never overflow the active monitor's work area.
+pub fn bubble_expanded_max_card_height(work_area: Rect) -> i32 {
+    (work_area.height - 140).clamp(160, BUBBLE_EXPANDED_MAX_HEIGHT)
 }
 
 /// Interactive `XShape` rectangles for the bubble overlay window (card body + arrow stem).
@@ -1136,5 +1273,82 @@ mod tests {
         assert!(is_voice_hold_cancelled(0.0, -64.0));
         assert!(is_voice_hold_cancelled(-46.0, -46.0)); // hypot ~65.05
         assert!(!is_voice_hold_cancelled(f64::NAN, 80.0));
+    }
+
+    #[test]
+    fn pet_press_state_machine_separates_click_drag_and_long_press_voice_hold() {
+        let mut press = PetPressState::default();
+
+        // 1. Short click (< threshold, released before long-press): does not suppress click.
+        press.on_press_begin();
+        assert_eq!(press.on_pointer_move(2.0, -1.5), PetPressAction::None);
+        assert_eq!(press.on_press_end(2.0, -1.5), PetPressAction::None);
+        assert!(!press.take_suppress_click());
+
+        // 2. Drag (>= 5px before long-press): starts drag, blocks long-press timeout, suppresses click.
+        press.on_press_begin();
+        assert_eq!(press.on_pointer_move(6.0, 0.0), PetPressAction::StartDrag);
+        assert_eq!(press.on_long_press_timeout(), PetPressAction::None);
+        assert_eq!(press.on_pointer_move(20.0, 10.0), PetPressAction::MoveDrag);
+        assert_eq!(press.on_press_end(20.0, 10.0), PetPressAction::EndDrag);
+        assert!(press.take_suppress_click());
+        assert!(!press.take_suppress_click());
+
+        // 3. Long press (held still until timeout): starts direct voice hold, tracks 64px cancel zone, suppresses click.
+        press.on_press_begin();
+        assert_eq!(press.on_pointer_move(1.5, 1.5), PetPressAction::None);
+        assert_eq!(press.on_long_press_timeout(), PetPressAction::StartVoiceHold);
+        assert!(press.is_voice_hold());
+        assert_eq!(press.on_pointer_move(30.0, 0.0), PetPressAction::None);
+        assert_eq!(press.on_pointer_move(70.0, 0.0), PetPressAction::VoiceCancelZone(true));
+        assert_eq!(press.on_pointer_move(75.0, 0.0), PetPressAction::None);
+        assert_eq!(press.on_pointer_move(20.0, 0.0), PetPressAction::VoiceCancelZone(false));
+        assert_eq!(press.on_press_end(20.0, 0.0), PetPressAction::EndVoiceHold { cancelled: false });
+        assert!(!press.is_voice_hold());
+        assert!(press.take_suppress_click());
+
+        // 4. Long press released in cancel zone or cancelled by system cancels recording cleanly.
+        press.on_press_begin();
+        assert_eq!(press.on_long_press_timeout(), PetPressAction::StartVoiceHold);
+        assert_eq!(press.on_press_end(0.0, -80.0), PetPressAction::EndVoiceHold { cancelled: true });
+        assert!(press.take_suppress_click());
+
+        press.on_press_begin();
+        assert_eq!(press.on_long_press_timeout(), PetPressAction::StartVoiceHold);
+        assert_eq!(press.on_press_cancel(), PetPressAction::EndVoiceHold { cancelled: true });
+        assert!(press.take_suppress_click());
+    }
+
+    #[test]
+    fn expanded_bubble_layout_contains_compact_card_and_clamps_within_work_area() {
+        let work_area = Rect::new(0, 32, 1280, 720);
+        let exp_w = bubble_expanded_card_width(work_area);
+        let exp_max_h = bubble_expanded_max_card_height(work_area);
+        assert_eq!(exp_w, BUBBLE_EXPANDED_CARD_WIDTH);
+        assert_eq!(exp_max_h, BUBBLE_EXPANDED_MAX_HEIGHT);
+
+        let global_card = |l: BubbleLayout| {
+            Rect::new(
+                l.win_x + l.card_rect.x,
+                l.win_y + l.card_rect.y,
+                l.card_rect.width,
+                l.card_rect.height,
+            )
+        };
+
+        for (pet_cx, pet_cy) in [(1222.0, 620.0), (50.0, 500.0), (640.0, 500.0), (640.0, 96.0)] {
+            let compact = compute_bubble_layout(pet_cx, pet_cy, BUBBLE_CARD_WIDTH, 92, work_area);
+            let expanded = compute_bubble_layout(pet_cx, pet_cy, exp_w, 260, work_area);
+            let c = global_card(compact);
+            let e = global_card(expanded);
+
+            // Expanded card stays cleanly inside work area and strictly covers compact card (no hover flicker).
+            assert!(e.x >= work_area.x + BUBBLE_EDGE_MARGIN);
+            assert!(e.right() <= work_area.right() - BUBBLE_EDGE_MARGIN);
+            assert!(e.y >= work_area.y);
+            assert!(e.bottom() <= work_area.bottom());
+            assert!(e.x <= c.x && e.right() >= c.right());
+            assert!(e.y <= c.y && e.bottom() >= c.bottom());
+        }
     }
 }

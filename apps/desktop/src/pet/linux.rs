@@ -11,15 +11,17 @@ use std::time::Instant;
 use gtk4::{cairo, gdk, gio, glib, prelude::*};
 
 use super::draw::{
-    PetAnimState, PetMood, draw_bubble, draw_pet, draw_radial_menu, measure_bubble_card_height,
+    BubbleMetrics, PetAnimState, PetMood, draw_bubble, draw_pet, draw_radial_menu,
+    measure_bubble_metrics,
 };
 use super::geometry::{
-    BUBBLE_CARD_WIDTH, BubbleLayout, MonitorInfo, PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS,
-    PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, RADIAL_AUTO_CLOSE_MS, RadialMenuHit, RadialMenuLayout,
+    BUBBLE_CARD_WIDTH, BUBBLE_HOVER_LEAVE_DEBOUNCE_MS, BubbleLayout, MonitorInfo, PET_ANCHOR_X,
+    PET_ANCHOR_Y, PET_BODY_RADIUS, PET_LONG_PRESS_MS, PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH,
+    PetPressAction, PetPressState, RADIAL_AUTO_CLOSE_MS, RadialMenuHit, RadialMenuLayout,
     RadialMenuState, RadialSlot, Rect, bubble_input_rects, choose_radial_side, circular_input_rects,
     compute_bubble_layout, compute_radial_menu_layout, compute_work_area, default_position,
-    hit_test_radial_menu, is_drag_exceeded, is_voice_hold_cancelled, pet_badge_rect,
-    radial_menu_input_rects, resolve_saved_position, snap_and_clamp,
+    hit_test_radial_menu, is_voice_hold_cancelled, pet_badge_rect, radial_menu_input_rects,
+    resolve_saved_position, snap_and_clamp,
 };
 use super::{
     PetBotOption, PetBubbleRenderState, PetCapability, PetNativeEvent, PetOpResult,
@@ -63,10 +65,8 @@ pub(crate) fn focus_main_gtk_window() -> bool {
     };
     if !window.is_visible() {
         window.set_visible(true);
-        window.present();
-    } else if !window.is_active() {
-        window.present();
     }
+    window.present();
     true
 }
 
@@ -190,8 +190,7 @@ fn scale_for_logical_point(monitors: &[MonitorInfo], lx: f64, ly: f64) -> i32 {
 
 #[derive(Default)]
 struct DragState {
-    active: bool,
-    just_dragged: bool,
+    press: PetPressState,
     start_win_px: (i32, i32),
     start_ptr_px: (i32, i32),
     scale: i32,
@@ -214,7 +213,13 @@ struct PetWindowRuntime {
     bubble_xid: RefCell<Option<u64>>,
     bubble_state: RefCell<Option<PetBubbleRenderState>>,
     bubble_layout: RefCell<Option<BubbleLayout>>,
+    bubble_metrics: RefCell<Option<BubbleMetrics>>,
+    bubble_hovered: RefCell<bool>,
     bubble_close_hovered: RefCell<bool>,
+    bubble_scroll_y: RefCell<f64>,
+    bubble_leave_timer: RefCell<Option<glib::SourceId>>,
+    bubble_hover_guard_timer: RefCell<Option<glib::SourceId>>,
+    last_bubble_id: RefCell<Option<String>>,
     menu_window: gtk4::Window,
     menu_drawing_area: gtk4::DrawingArea,
     menu_xid: RefCell<Option<u64>>,
@@ -237,6 +242,7 @@ struct PetWindowRuntime {
     saved_position: RefCell<PetPosition>,
     anim: RefCell<PetAnimState>,
     drag: RefCell<DragState>,
+    long_press_timer: RefCell<Option<glib::SourceId>>,
     frame_timer: RefCell<Option<(u32, glib::SourceId)>>,
     blink_timer: RefCell<Option<glib::SourceId>>,
     snap_timer: RefCell<Option<glib::SourceId>>,
@@ -261,8 +267,87 @@ impl PetWindowRuntime {
         if let Some(id) = self.menu_leave_timer.borrow_mut().take() {
             id.remove();
         }
+        if let Some(id) = self.bubble_leave_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = self.bubble_hover_guard_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = self.long_press_timer.borrow_mut().take() {
+            id.remove();
+        }
         *self.last_frame_at.borrow_mut() = None;
         *self.menu_last_frame_at.borrow_mut() = None;
+    }
+
+    fn cancel_long_press_timer(&self) {
+        if let Some(id) = self.long_press_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn cancel_bubble_leave_timer(&self) {
+        if let Some(id) = self.bubble_leave_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn cancel_bubble_hover_guard_timer(&self) {
+        if let Some(id) = self.bubble_hover_guard_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn end_bubble_hover(&self) {
+        self.cancel_bubble_leave_timer();
+        self.cancel_bubble_hover_guard_timer();
+        let was_hovered = {
+            let mut h = self.bubble_hovered.borrow_mut();
+            let prev = *h;
+            *h = false;
+            prev
+        };
+        *self.bubble_close_hovered.borrow_mut() = false;
+        *self.bubble_scroll_y.borrow_mut() = 0.0;
+        if was_hovered {
+            push_event(PetNativeEvent::bubble_hover_changed(false));
+            self.sync_bubble_window();
+        }
+    }
+
+    fn start_bubble_hover_guard(self: &Rc<Self>, motion: &gtk4::EventControllerMotion) {
+        if self.bubble_hover_guard_timer.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let motion_weak = motion.downgrade();
+        let id = glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+            let Some(rt) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !*rt.bubble_hovered.borrow() || rt.bubble_state.borrow().is_none() {
+                *rt.bubble_hover_guard_timer.borrow_mut() = None;
+                return glib::ControlFlow::Break;
+            }
+            let pointer_outside_x11 = rt.bubble_xid.borrow().and_then(|xid| {
+                let (px, py) = x11::query_pointer_root(&rt.display, xid)?;
+                let (wx, wy) = x11::query_window_origin(&rt.display, xid)?;
+                let layout = (*rt.bubble_layout.borrow())?;
+                let (_, _, _, scale) = rt.active_work_area_and_scale();
+                let s = scale.max(1) as f64;
+                let lx = (px - wx) as f64 / s;
+                let ly = (py - wy) as f64 / s;
+                Some(!layout.card_rect.contains_point(lx, ly))
+            });
+            let motion_left = motion_weak.upgrade().is_some_and(|m| !m.contains_pointer());
+            if pointer_outside_x11 == Some(true) || motion_left {
+                *rt.bubble_hover_guard_timer.borrow_mut() = None;
+                rt.end_bubble_hover();
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+        *self.bubble_hover_guard_timer.borrow_mut() = Some(id);
     }
 
     fn cancel_menu_leave_timer(&self) {
@@ -311,9 +396,18 @@ impl PetWindowRuntime {
                 state.approval_badge_count,
             );
             if let Some(voice) = state.voice.as_ref() {
-                anim.set_voice(voice.level, voice.cancelling);
+                anim.set_voice(voice.level, voice.elapsed_ms, voice.cancelling);
             } else {
-                anim.set_voice(0.0, false);
+                let holding_pet = self.drag.borrow().press.is_voice_hold();
+                let voice_feedback_toast = state
+                    .bubble
+                    .as_ref()
+                    .is_some_and(|b| b.kind == "voice_toast" && b.id.starts_with("voice:"));
+                if !holding_pet || voice_feedback_toast {
+                    anim.set_direct_voice_pending(false, false);
+                }
+                let keep_cancelling = anim.voice_cancelling && anim.direct_voice_pending;
+                anim.set_voice(0.0, 0, keep_cancelling);
             }
         }
         let has_badge = self.anim.borrow().has_badge();
@@ -337,7 +431,7 @@ impl PetWindowRuntime {
     }
 
     fn is_voice_recording_locked(&self) -> bool {
-        if self.menu_press.borrow().voice_hold_active {
+        if self.menu_press.borrow().voice_hold_active || self.drag.borrow().press.is_voice_hold() {
             return true;
         }
         self.voice_state
@@ -515,39 +609,44 @@ impl PetWindowRuntime {
     fn sync_bubble_window(&self) {
         let bubble = self.bubble_state.borrow().clone();
         let Some(bubble) = bubble else {
+            self.cancel_bubble_leave_timer();
+            self.cancel_bubble_hover_guard_timer();
             *self.bubble_layout.borrow_mut() = None;
+            *self.bubble_metrics.borrow_mut() = None;
+            *self.bubble_hovered.borrow_mut() = false;
             *self.bubble_close_hovered.borrow_mut() = false;
+            *self.bubble_scroll_y.borrow_mut() = 0.0;
+            *self.last_bubble_id.borrow_mut() = None;
             if self.bubble_window.is_visible() {
                 self.bubble_window.set_visible(false);
             }
             return;
         };
 
-        let monitors = collect_monitors(&self.display);
-        let (lx, ly) = *self.logical_origin.borrow();
-        let pet_cx = lx as f64 + PET_ANCHOR_X;
-        let pet_cy = ly as f64 + PET_ANCHOR_Y;
-        let work_area = monitors
-            .iter()
-            .find(|m| m.geometry.contains_point(pet_cx, pet_cy))
-            .or_else(|| monitors.first())
-            .map(|m| m.work_area)
-            .unwrap_or_else(|| Rect::new(0, 0, 1280, 800));
-        let scale = scale_for_logical_point(&monitors, pet_cx, pet_cy);
+        let mut last_id = self.last_bubble_id.borrow_mut();
+        if last_id.as_deref() != Some(bubble.id.as_str()) {
+            *last_id = Some(bubble.id.clone());
+            *self.bubble_scroll_y.borrow_mut() = 0.0;
+        }
+        drop(last_id);
 
-        let card_height = measure_bubble_card_height(
-            &self.bubble_drawing_area,
-            &bubble,
-            BUBBLE_CARD_WIDTH,
-        );
-        let layout = compute_bubble_layout(pet_cx, pet_cy, BUBBLE_CARD_WIDTH, card_height, work_area);
+        let (pet_cx, pet_cy, work_area, scale) = self.active_work_area_and_scale();
+        let hovered = *self.bubble_hovered.borrow();
+        let metrics = measure_bubble_metrics(&self.bubble_drawing_area, &bubble, hovered, work_area);
+        let layout = compute_bubble_layout(pet_cx, pet_cy, metrics.card_width, metrics.card_height, work_area);
         let prev_size = self.bubble_layout.borrow().map(|l| (l.win_w, l.win_h));
+        *self.bubble_metrics.borrow_mut() = Some(metrics);
         *self.bubble_layout.borrow_mut() = Some(layout);
+        {
+            let mut scroll = self.bubble_scroll_y.borrow_mut();
+            *scroll = scroll.clamp(0.0, metrics.max_scroll_y);
+        }
 
         if prev_size != Some((layout.win_w, layout.win_h)) {
             self.bubble_drawing_area.set_content_width(layout.win_w);
             self.bubble_drawing_area.set_content_height(layout.win_h);
             self.bubble_window.set_default_size(layout.win_w, layout.win_h);
+            self.bubble_window.queue_resize();
         }
 
         if !self.bubble_window.is_visible() {
@@ -568,8 +667,9 @@ impl PetWindowRuntime {
     fn sync_timers(self: &Rc<Self>) {
         let anim = self.anim.borrow();
         let needs_frame = anim.needs_frame_timer();
-        let interval = anim.mood.continuous_interval_ms().unwrap_or(33);
-        let should_schedule_blink = !needs_frame && anim.mood == PetMood::Idle && !anim.dnd;
+        let eff_mood = anim.effective_mood();
+        let interval = eff_mood.continuous_interval_ms().unwrap_or(33);
+        let should_schedule_blink = !needs_frame && eff_mood == PetMood::Idle && !anim.dnd;
         drop(anim);
 
         if needs_frame {
@@ -988,7 +1088,7 @@ impl LinuxPetHost {
             state.approval_badge_count,
         );
         if let Some(voice) = state.voice.as_ref() {
-            initial_anim.set_voice(voice.level, voice.cancelling);
+            initial_anim.set_voice(voice.level, voice.elapsed_ms, voice.cancelling);
         }
 
         let runtime = Rc::new(PetWindowRuntime {
@@ -1000,7 +1100,13 @@ impl LinuxPetHost {
             bubble_xid: RefCell::new(None),
             bubble_state: RefCell::new(state.bubble.clone()),
             bubble_layout: RefCell::new(None),
+            bubble_metrics: RefCell::new(None),
+            bubble_hovered: RefCell::new(false),
             bubble_close_hovered: RefCell::new(false),
+            bubble_scroll_y: RefCell::new(0.0),
+            bubble_leave_timer: RefCell::new(None),
+            bubble_hover_guard_timer: RefCell::new(None),
+            last_bubble_id: RefCell::new(state.bubble.as_ref().map(|b| b.id.clone())),
             menu_window: menu_window.clone(),
             menu_drawing_area: menu_drawing_area.clone(),
             menu_xid: RefCell::new(None),
@@ -1023,6 +1129,7 @@ impl LinuxPetHost {
             saved_position: RefCell::new(init_pos),
             anim: RefCell::new(initial_anim),
             drag: RefCell::new(DragState::default()),
+            long_press_timer: RefCell::new(None),
             frame_timer: RefCell::new(None),
             blink_timer: RefCell::new(None),
             snap_timer: RefCell::new(None),
@@ -1109,9 +1216,11 @@ impl LinuxPetHost {
                 if let Some(rt) = weak.upgrade()
                     && let Some(bubble) = rt.bubble_state.borrow().as_ref()
                     && let Some(layout) = *rt.bubble_layout.borrow()
+                    && let Some(metrics) = *rt.bubble_metrics.borrow()
                 {
                     let close_hovered = *rt.bubble_close_hovered.borrow();
-                    draw_bubble(area, cr, w, h, bubble, &layout, close_hovered);
+                    let scroll_y = *rt.bubble_scroll_y.borrow();
+                    draw_bubble(area, cr, w, h, bubble, &layout, &metrics, close_hovered, scroll_y);
                 }
             });
         }
@@ -1229,6 +1338,10 @@ impl LinuxPetHost {
                                 && let Some(layout) = *r.bubble_layout.borrow()
                             {
                                 apply_bubble_input_region(&surf, &layout);
+                                if let Some(xid) = *r.bubble_xid.borrow() {
+                                    let (_, _, _, scale) = r.active_work_area_and_scale();
+                                    x11::move_window(&r.display, xid, layout.win_x * scale, layout.win_y * scale);
+                                }
                             }
                         }),
                     );
@@ -1305,13 +1418,26 @@ impl LinuxPetHost {
             bubble_drawing_area.add_controller(bclick);
         }
 
-        // Bubble hover: pauses auto-dismiss countdown while pointer is over the bubble, and highlights × button.
+        // Bubble hover: pauses auto-dismiss countdown, expands truncated body to full text,
+        // highlights × button, and smoothly collapses back on pointer leave (with short debounce
+        // to absorb transient X11 crossing events during window resize).
         {
             let bmotion = gtk4::EventControllerMotion::new();
             let weak_enter = Rc::downgrade(&runtime);
-            bmotion.connect_enter(move |_, x, y| {
+            bmotion.connect_enter(move |controller, x, y| {
                 if let Some(rt) = weak_enter.upgrade() {
-                    push_event(PetNativeEvent::bubble_hover_changed(true));
+                    rt.cancel_bubble_leave_timer();
+                    let was_hovered = {
+                        let mut h = rt.bubble_hovered.borrow_mut();
+                        let prev = *h;
+                        *h = true;
+                        prev
+                    };
+                    if !was_hovered {
+                        push_event(PetNativeEvent::bubble_hover_changed(true));
+                        rt.sync_bubble_window();
+                    }
+                    rt.start_bubble_hover_guard(controller);
                     let on_close = rt
                         .bubble_layout
                         .borrow()
@@ -1340,15 +1466,52 @@ impl LinuxPetHost {
             let weak_leave = Rc::downgrade(&runtime);
             bmotion.connect_leave(move |_| {
                 if let Some(rt) = weak_leave.upgrade() {
-                    push_event(PetNativeEvent::bubble_hover_changed(false));
-                    let mut hovered = rt.bubble_close_hovered.borrow_mut();
-                    if *hovered {
-                        *hovered = false;
-                        rt.bubble_drawing_area.queue_draw();
-                    }
+                    rt.cancel_bubble_leave_timer();
+                    let weak_timer = Rc::downgrade(&rt);
+                    let id = glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(BUBBLE_HOVER_LEAVE_DEBOUNCE_MS),
+                        move || {
+                            let Some(rt) = weak_timer.upgrade() else {
+                                return;
+                            };
+                            *rt.bubble_leave_timer.borrow_mut() = None;
+                            rt.end_bubble_hover();
+                        },
+                    );
+                    *rt.bubble_leave_timer.borrow_mut() = Some(id);
                 }
             });
             bubble_drawing_area.add_controller(bmotion);
+        }
+
+        // Bubble wheel scroll when an extremely long hover-expanded message exceeds the viewport cap.
+        {
+            let bscroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+            let weak = Rc::downgrade(&runtime);
+            bscroll.connect_scroll(move |_, _dx, dy| {
+                let Some(rt) = weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                let max_scroll = rt
+                    .bubble_metrics
+                    .borrow()
+                    .filter(|m| m.expanded)
+                    .map(|m| m.max_scroll_y)
+                    .unwrap_or(0.0);
+                if max_scroll <= 0.5 || dy.abs() < 1e-4 {
+                    return glib::Propagation::Proceed;
+                }
+                let mut scroll = rt.bubble_scroll_y.borrow_mut();
+                let next = (*scroll + dy * 36.0).clamp(0.0, max_scroll);
+                if (next - *scroll).abs() > 0.25 {
+                    *scroll = next;
+                    drop(scroll);
+                    rt.bubble_drawing_area.queue_draw();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            bubble_drawing_area.add_controller(bscroll);
         }
 
         // Radial menu realize & map: attach connect_after("layout") XShape + EWMH always-on-top + exact placement.
@@ -1748,7 +1911,7 @@ impl LinuxPetHost {
             *runtime.monitors_signal.borrow_mut() = Some((monitors_model, handler_id));
         }
 
-        // Pointer drag with zero-drift global XQueryPointer + 48px ease-out edge snap.
+        // Pointer drag (movement >= 5px before 280ms) + direct long-press hold-to-talk (held >= 280ms).
         {
             let drag = gtk4::GestureDrag::new();
             drag.set_button(1);
@@ -1758,6 +1921,7 @@ impl LinuxPetHost {
                     return;
                 };
                 rt.cancel_snap_timer();
+                rt.cancel_long_press_timer();
                 let Some(xid) = *rt.xid.borrow() else {
                     return;
                 };
@@ -1766,13 +1930,33 @@ impl LinuxPetHost {
                 let scale = scale_for_logical_point(&monitors, lx as f64 + PET_ANCHOR_X, ly as f64 + PET_ANCHOR_Y);
                 let win_px = x11::query_window_origin(&rt.display, xid).unwrap_or((lx * scale, ly * scale));
                 let ptr_px = x11::query_pointer_root(&rt.display, xid).unwrap_or((0, 0));
-                *rt.drag.borrow_mut() = DragState {
-                    active: false,
-                    just_dragged: false,
-                    start_win_px: win_px,
-                    start_ptr_px: ptr_px,
-                    scale,
-                };
+                {
+                    let mut d = rt.drag.borrow_mut();
+                    d.press.on_press_begin();
+                    d.start_win_px = win_px;
+                    d.start_ptr_px = ptr_px;
+                    d.scale = scale;
+                }
+                let weak_lp = Rc::downgrade(&rt);
+                let timer_id = glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(PET_LONG_PRESS_MS),
+                    move || {
+                        let Some(rt) = weak_lp.upgrade() else {
+                            return;
+                        };
+                        *rt.long_press_timer.borrow_mut() = None;
+                        let action = rt.drag.borrow_mut().press.on_long_press_timeout();
+                        if action == PetPressAction::StartVoiceHold {
+                            rt.close_radial_menu_immediately();
+                            rt.anim.borrow_mut().set_direct_voice_pending(true, false);
+                            rt.sync_timers();
+                            rt.drawing_area.queue_draw();
+                            let bot_id = rt.target_bot_id.borrow().clone();
+                            push_event(PetNativeEvent::voice_hold_start(bot_id));
+                        }
+                    },
+                );
+                *rt.long_press_timer.borrow_mut() = Some(timer_id);
             });
 
             let weak_update = Rc::downgrade(&runtime);
@@ -1783,77 +1967,129 @@ impl LinuxPetHost {
                 let Some(xid) = *rt.xid.borrow() else {
                     return;
                 };
-                let mut d = rt.drag.borrow_mut();
-                let scale = d.scale.max(1);
-                let (dx_px, dy_px) = match x11::query_pointer_root(&rt.display, xid) {
-                    Some((px, py)) => (px - d.start_ptr_px.0, py - d.start_ptr_px.1),
-                    None => ((offset_x * scale as f64).round() as i32, (offset_y * scale as f64).round() as i32),
+                let (action, scale, nx_px, ny_px) = {
+                    let mut d = rt.drag.borrow_mut();
+                    let scale = d.scale.max(1);
+                    let (dx_px, dy_px) = match x11::query_pointer_root(&rt.display, xid) {
+                        Some((px, py)) => (px - d.start_ptr_px.0, py - d.start_ptr_px.1),
+                        None => ((offset_x * scale as f64).round() as i32, (offset_y * scale as f64).round() as i32),
+                    };
+                    let dx_logical = dx_px as f64 / scale as f64;
+                    let dy_logical = dy_px as f64 / scale as f64;
+                    let action = d.press.on_pointer_move(dx_logical, dy_logical);
+                    (action, scale, d.start_win_px.0 + dx_px, d.start_win_px.1 + dy_px)
                 };
-                let dx_logical = dx_px as f64 / scale as f64;
-                let dy_logical = dy_px as f64 / scale as f64;
-                if !d.active && !is_drag_exceeded(dx_logical, dy_logical) {
-                    return;
-                }
-                d.active = true;
-                d.just_dragged = true;
-                let nx_px = d.start_win_px.0 + dx_px;
-                let ny_px = d.start_win_px.1 + dy_px;
-                drop(d);
 
-                rt.close_radial_menu_immediately();
-                *rt.logical_origin.borrow_mut() = (nx_px / scale, ny_px / scale);
-                x11::move_window(&rt.display, xid, nx_px, ny_px);
-                if rt.bubble_state.borrow().is_some() {
-                    rt.sync_bubble_window();
+                match action {
+                    PetPressAction::StartDrag | PetPressAction::MoveDrag => {
+                        if action == PetPressAction::StartDrag {
+                            rt.cancel_long_press_timer();
+                        }
+                        rt.close_radial_menu_immediately();
+                        *rt.logical_origin.borrow_mut() = (nx_px / scale, ny_px / scale);
+                        x11::move_window(&rt.display, xid, nx_px, ny_px);
+                        if rt.bubble_state.borrow().is_some() {
+                            rt.sync_bubble_window();
+                        }
+                    }
+                    PetPressAction::VoiceCancelZone(cancelling) => {
+                        rt.anim.borrow_mut().voice_cancelling = cancelling;
+                        rt.drawing_area.queue_draw();
+                        push_event(PetNativeEvent::voice_hold_cancel_zone(cancelling));
+                    }
+                    _ => {}
                 }
             });
 
             let weak_end = Rc::downgrade(&runtime);
-            drag.connect_drag_end(move |_, _, _| {
+            drag.connect_drag_end(move |_, offset_x, offset_y| {
                 let Some(rt) = weak_end.upgrade() else {
                     return;
                 };
-                let was_active = {
-                    let mut d = rt.drag.borrow_mut();
-                    let active = d.active;
-                    d.active = false;
-                    active
+                rt.cancel_long_press_timer();
+                let (dx_logical, dy_logical) = {
+                    let d = rt.drag.borrow();
+                    let scale = d.scale.max(1);
+                    if let Some(xid) = *rt.xid.borrow()
+                        && let Some((px, py)) = x11::query_pointer_root(&rt.display, xid)
+                    {
+                        ((px - d.start_ptr_px.0) as f64 / scale as f64, (py - d.start_ptr_px.1) as f64 / scale as f64)
+                    } else {
+                        (offset_x, offset_y)
+                    }
                 };
-                if !was_active {
-                    return;
+                let action = rt.drag.borrow_mut().press.on_press_end(dx_logical, dy_logical);
+                match action {
+                    PetPressAction::EndVoiceHold { cancelled } => {
+                        rt.anim.borrow_mut().set_direct_voice_pending(false, false);
+                        rt.sync_timers();
+                        rt.drawing_area.queue_draw();
+                        push_event(PetNativeEvent::voice_hold_end(cancelled));
+                    }
+                    PetPressAction::EndDrag => {
+                        let monitors = collect_monitors(&rt.display);
+                        let cur_logical = if let Some(xid) = *rt.xid.borrow()
+                            && let Some((wx_px, wy_px)) = x11::query_window_origin(&rt.display, xid)
+                        {
+                            let scale = rt.drag.borrow().scale.max(1);
+                            (wx_px / scale, wy_px / scale)
+                        } else {
+                            *rt.logical_origin.borrow()
+                        };
+                        let (target_x, target_y, saved_pos) =
+                            snap_and_clamp(cur_logical.0 as f64, cur_logical.1 as f64, &monitors);
+                        rt.animate_to_logical(cur_logical, (target_x, target_y), saved_pos);
+                    }
+                    _ => {}
                 }
-                let monitors = collect_monitors(&rt.display);
-                let cur_logical = if let Some(xid) = *rt.xid.borrow()
-                    && let Some((wx_px, wy_px)) = x11::query_window_origin(&rt.display, xid)
-                {
-                    let scale = rt.drag.borrow().scale.max(1);
-                    (wx_px / scale, wy_px / scale)
-                } else {
-                    *rt.logical_origin.borrow()
+            });
+
+            let weak_cancel = Rc::downgrade(&runtime);
+            drag.connect_cancel(move |_, _| {
+                let Some(rt) = weak_cancel.upgrade() else {
+                    return;
                 };
-                let (target_x, target_y, saved_pos) =
-                    snap_and_clamp(cur_logical.0 as f64, cur_logical.1 as f64, &monitors);
-                rt.animate_to_logical(cur_logical, (target_x, target_y), saved_pos);
+                rt.cancel_long_press_timer();
+                let action = rt.drag.borrow_mut().press.on_press_cancel();
+                match action {
+                    PetPressAction::EndVoiceHold { .. } => {
+                        rt.anim.borrow_mut().set_direct_voice_pending(false, false);
+                        rt.sync_timers();
+                        rt.drawing_area.queue_draw();
+                        push_event(PetNativeEvent::voice_hold_end(true));
+                    }
+                    PetPressAction::EndDrag => {
+                        let monitors = collect_monitors(&rt.display);
+                        let cur_logical = *rt.logical_origin.borrow();
+                        let (target_x, target_y, saved_pos) =
+                            snap_and_clamp(cur_logical.0 as f64, cur_logical.1 as f64, &monitors);
+                        rt.animate_to_logical(cur_logical, (target_x, target_y), saved_pos);
+                    }
+                    _ => {}
+                }
             });
             drawing_area.add_controller(drag);
         }
 
         // Left single-click -> toggle radial menu; left double-click -> focus main window.
+        // Suppressed automatically whenever the gesture resolved as a drag or long-press voice hold.
         {
             let click = gtk4::GestureClick::new();
             click.set_button(1);
+            let weak_press = Rc::downgrade(&runtime);
+            click.connect_pressed(move |_, n_press, _, _| {
+                if n_press >= 2
+                    && let Some(rt) = weak_press.upgrade()
+                {
+                    rt.cancel_long_press_timer();
+                }
+            });
             let weak = Rc::downgrade(&runtime);
             click.connect_released(move |_, n_press, _, _| {
                 let Some(rt) = weak.upgrade() else {
                     return;
                 };
-                let just_dragged = {
-                    let mut d = rt.drag.borrow_mut();
-                    let flag = d.just_dragged;
-                    d.just_dragged = false;
-                    flag
-                };
-                if just_dragged {
+                if rt.drag.borrow_mut().press.take_suppress_click() {
                     return;
                 }
                 if n_press == 1 {
@@ -1876,6 +2112,7 @@ impl LinuxPetHost {
                 let Some(rt) = weak.upgrade() else {
                     return;
                 };
+                rt.cancel_long_press_timer();
                 rt.close_radial_menu_immediately();
                 rt.popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
                 rt.popover.popup();
@@ -1891,6 +2128,9 @@ impl LinuxPetHost {
                 if let Some(rt) = weak_enter.upgrade() {
                     *rt.pet_pointer_inside.borrow_mut() = true;
                     rt.cancel_menu_leave_timer();
+                    if *rt.bubble_hovered.borrow() {
+                        rt.end_bubble_hover();
+                    }
                     rt.anim.borrow_mut().hover_local = Some((x, y));
                     rt.sync_timers();
                 }

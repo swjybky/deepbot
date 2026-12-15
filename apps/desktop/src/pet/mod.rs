@@ -65,6 +65,7 @@ pub struct PetBubbleRenderState {
     pub bot_color: String,
     pub badge_label: Option<String>,
     pub body: String,
+    pub full_body: Option<String>,
     pub count: u32,
     pub more_summary: Option<String>,
     pub work_id: Option<String>,

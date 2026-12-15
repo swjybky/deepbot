@@ -9,9 +9,10 @@ use std::f64::consts::PI;
 use gtk4::{cairo, pango, prelude::*};
 
 use super::geometry::{
-    BUBBLE_ARROW_SIZE, BubbleDirection, BubbleLayout, PET_ANCHOR_X, PET_ANCHOR_Y,
+    BUBBLE_ARROW_SIZE, BUBBLE_CARD_WIDTH, BubbleDirection, BubbleLayout, PET_ANCHOR_X, PET_ANCHOR_Y,
     PICKER_HEADER_HEIGHT, PICKER_MAX_VISIBLE_ROWS, RADIAL_BUTTON_RADIUS, RadialMenuLayout,
-    RadialMenuState, RadialSide, RadialSlot, radial_slot_position,
+    RadialMenuState, RadialSide, RadialSlot, Rect, bubble_expanded_card_width,
+    bubble_expanded_max_card_height, radial_slot_position,
 };
 #[cfg(target_os = "linux")]
 use super::{PetBotOption, PetBubbleRenderState, PetVoiceRenderState};
@@ -95,7 +96,9 @@ pub struct PetAnimState {
     pub badge_count: u32,
     pub approval_badge_count: u32,
     pub voice_level: f64,
+    pub voice_elapsed_ms: u32,
     pub voice_cancelling: bool,
+    pub direct_voice_pending: bool,
     pub elapsed_ms: f64,
     pub blink_ms: Option<f64>,
     pub hover_local: Option<(f64, f64)>,
@@ -111,7 +114,9 @@ impl Default for PetAnimState {
             badge_count: 0,
             approval_badge_count: 0,
             voice_level: 0.0,
+            voice_elapsed_ms: 0,
             voice_cancelling: false,
+            direct_voice_pending: false,
             elapsed_ms: 0.0,
             blink_ms: None,
             hover_local: None,
@@ -139,9 +144,33 @@ impl PetAnimState {
         self.approval_badge_count = approval_badge_count;
     }
 
-    pub fn set_voice(&mut self, level: f64, cancelling: bool) {
+    pub fn set_voice(&mut self, level: f64, elapsed_ms: u32, cancelling: bool) {
         self.voice_level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+        self.voice_elapsed_ms = elapsed_ms;
         self.voice_cancelling = cancelling;
+        if self.mood == PetMood::Recording || elapsed_ms > 0 {
+            self.direct_voice_pending = false;
+        }
+    }
+
+    pub fn set_direct_voice_pending(&mut self, active: bool, cancelling: bool) {
+        if active && !self.direct_voice_pending && self.mood != PetMood::Recording {
+            self.elapsed_ms = 0.0;
+        }
+        self.direct_voice_pending = active;
+        if active {
+            self.voice_cancelling = cancelling;
+        } else if self.mood != PetMood::Recording {
+            self.voice_cancelling = false;
+        }
+    }
+
+    pub fn effective_mood(&self) -> PetMood {
+        if self.direct_voice_pending {
+            PetMood::Recording
+        } else {
+            self.mood
+        }
     }
 
     pub fn has_badge(&self) -> bool {
@@ -206,7 +235,7 @@ impl PetAnimState {
     }
 
     pub fn needs_frame_timer(&self) -> bool {
-        if self.mood.continuous_interval_ms().is_some() {
+        if self.effective_mood().continuous_interval_ms().is_some() {
             return true;
         }
         if self.blink_ms.is_some() {
@@ -307,18 +336,21 @@ pub fn draw_pet(
     cr.restore().ok();
 
     let sec = anim.elapsed_ms / 1000.0;
-    let opacity = if anim.mood == PetMood::Dnd || anim.dnd {
+    let mood = anim.effective_mood();
+    let opacity = if mood == PetMood::Dnd || (anim.dnd && mood != PetMood::Recording) {
         0.72
     } else {
         1.0
     };
 
-    // Mood motion offsets (body bounce / shake / tilt).
-    let (mut dx, mut dy, mut tilt_rad) = (0.0, 0.0, 0.0);
-    match anim.mood {
+    // Mood motion offsets (body bounce / shake / tilt / breathing scale).
+    let (mut dx, mut dy, mut tilt_rad, mut body_scale) = (0.0, 0.0, 0.0, 1.0);
+    match mood {
         PetMood::Recording => {
-            tilt_rad = (sec * 5.0).sin() * 0.06;
-            dy = (sec * 6.0).sin() * 1.5;
+            let lvl = anim.voice_level.clamp(0.0, 1.0);
+            tilt_rad = (sec * 4.4).sin() * 0.075;
+            dy = (sec * 5.6).sin() * 1.8 - 1.5;
+            body_scale = 1.02 + 0.032 * (sec * 6.8).sin() + lvl * 0.045;
         }
         PetMood::Approval => {
             if sec < 1.8 {
@@ -350,7 +382,7 @@ pub fn draw_pet(
     let cy = PET_ANCHOR_Y + dy;
 
     // 2. Mood-specific outer halos/rings behind the body.
-    match anim.mood {
+    match mood {
         PetMood::Approval => {
             let pulse = 0.5 + 0.5 * (sec * 4.5).sin();
             let ring_r = 35.0 + pulse * 7.0;
@@ -362,24 +394,62 @@ pub fn draw_pet(
             cr.restore().ok();
         }
         PetMood::Recording => {
-            let pulse = 0.5 + 0.5 * (sec * 6.0).sin();
             let lvl = anim.voice_level.clamp(0.0, 1.0);
             let (rr, rg, rb) = if anim.voice_cancelling {
-                (0.88, 0.22, 0.22)
+                (0.92, 0.20, 0.22)
             } else {
-                (0.55, 0.32, 0.98)
+                (0.48, 0.26, 0.98)
+            };
+            let (ar, ag, ab) = if anim.voice_cancelling {
+                (1.0, 0.42, 0.36)
+            } else {
+                (0.22, 0.74, 0.98)
             };
             cr.save().ok();
-            // Outer dynamic soundwave ring scaled by live RMS level.
-            cr.set_source_rgba(rr, rg, rb, (0.28 + lvl * 0.24 - pulse * 0.10).clamp(0.12, 0.55) * opacity);
-            cr.set_line_width(2.8 + lvl * 1.4);
-            cr.arc(cx, cy, 36.0 + pulse * 4.0 + lvl * 10.0, 0.0, 2.0 * PI);
-            let _ = cr.stroke();
-            // Inner crisp ripple ring.
-            cr.set_source_rgba(rr, rg, rb, (0.45 + lvl * 0.25).clamp(0.25, 0.75) * opacity);
-            cr.set_line_width(2.0);
-            cr.arc(cx, cy, 33.5 + lvl * 5.0, 0.0, 2.0 * PI);
-            let _ = cr.stroke();
+            // Soft ambient listening aura behind the shark body.
+            let aura_r = 46.0 + lvl * 4.0;
+            let aura = cairo::RadialGradient::new(cx, cy, 18.0, cx, cy, aura_r);
+            aura.add_color_stop_rgba(0.0, rr, rg, rb, (0.32 + lvl * 0.18) * opacity);
+            aura.add_color_stop_rgba(0.68, ar, ag, ab, (0.16 + lvl * 0.12) * opacity);
+            aura.add_color_stop_rgba(1.0, ar, ag, ab, 0.0);
+            let _ = cr.set_source(&aura);
+            cr.arc(cx, cy, aura_r, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+
+            // Three staggered expanding soundwave ripple rings (vivid even at level=0).
+            for i in 0..3 {
+                let phase = (sec * 0.85 + i as f64 / 3.0).fract();
+                let radius = 31.0 + phase * (16.5 + lvl * 3.5);
+                let fade = (1.0 - phase).powf(1.3);
+                let alpha = (fade * (0.68 + lvl * 0.24)).clamp(0.0, 0.88) * opacity;
+                let mix = phase;
+                cr.set_source_rgba(
+                    rr + (ar - rr) * mix,
+                    rg + (ag - rg) * mix,
+                    rb + (ab - rb) * mix,
+                    alpha,
+                );
+                cr.set_line_width(2.6 - phase * 1.1 + lvl * 0.8);
+                cr.arc(cx, cy, radius, 0.0, 2.0 * PI);
+                let _ = cr.stroke();
+            }
+
+            // Symmetric acoustic listening arcs `((  ))` flanking the left & right of the pet.
+            cr.set_line_cap(cairo::LineCap::Round);
+            for side in [-1.0_f64, 1.0_f64] {
+                let base_angle = if side > 0.0 { 0.0 } else { PI };
+                for wave in 0..2 {
+                    let w_phase = (sec * 2.2 - wave as f64 * 0.45).sin() * 0.5 + 0.5;
+                    let r = 38.0 + wave as f64 * 6.5 + w_phase * 2.2 + lvl * 2.0;
+                    let span = 0.44 - wave as f64 * 0.06;
+                    let alpha = (0.42 + w_phase * 0.44 + lvl * 0.14).clamp(0.25, 0.94) * opacity;
+                    cr.set_source_rgba(ar, ag, ab, alpha);
+                    cr.set_line_width(2.4 - wave as f64 * 0.4);
+                    cr.new_path();
+                    cr.arc(cx, cy, r, base_angle - span, base_angle + span);
+                    let _ = cr.stroke();
+                }
+            }
             cr.restore().ok();
         }
         PetMood::Working => {
@@ -415,12 +485,29 @@ pub fn draw_pet(
     if tilt_rad.abs() > 1e-4 {
         cr.rotate(tilt_rad);
     }
-    cr.scale(unit, unit);
+    cr.scale(unit * body_scale, unit * body_scale);
     cr.translate(-24.0, -25.0);
 
-    // Base brand purple fill.
+    // Base brand purple fill (shifts slightly toward warm crimson while in cancel zone).
+    // Draw outer neon listening rim BEFORE fill so the dorsal fin seam stays completely seamless.
+    if mood == PetMood::Recording {
+        build_jelly_shark_path(cr);
+        if anim.voice_cancelling {
+            cr.set_source_rgba(1.0, 0.80, 0.78, 0.85 * opacity);
+        } else {
+            cr.set_source_rgba(0.65, 0.92, 1.0, 0.82 * opacity);
+        }
+        cr.set_line_width(4.2);
+        cr.set_line_join(cairo::LineJoin::Round);
+        let _ = cr.stroke();
+    }
+
     build_jelly_shark_path(cr);
-    cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, opacity);
+    if mood == PetMood::Recording && anim.voice_cancelling {
+        cr.set_source_rgba(0.84, 0.22, 0.26, opacity);
+    } else {
+        cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, opacity);
+    }
     let _ = cr.fill_preserve();
 
     // Clip all 3D jelly shading layers inside the shark silhouette.
@@ -452,11 +539,13 @@ pub fn draw_pet(
     cr.rectangle(0.0, 34.0, 48.0, 14.0);
     let _ = cr.fill();
 
-    // Crisp top-left rim light along silhouette edge.
-    build_jelly_shark_path(cr);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.28 * opacity);
-    cr.set_line_width(1.6);
-    let _ = cr.stroke();
+    // Crisp top-left rim light along silhouette edge (skipped during Recording where outer neon rim is already drawn).
+    if mood != PetMood::Recording {
+        build_jelly_shark_path(cr);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.28 * opacity);
+        cr.set_line_width(1.6);
+        let _ = cr.stroke();
+    }
     cr.restore().ok();
 
     // 5. Eyes & mood expressions (in the 48x48 body coordinate space).
@@ -464,8 +553,11 @@ pub fn draw_pet(
 
     cr.restore().ok();
 
-    // 6. Recognizing mood: three soft animated light dots above the fin.
-    if anim.mood == PetMood::Recognizing {
+    // 6. Recording / listening foreground indicators: top status pill + bottom animated EQ bars.
+    if mood == PetMood::Recording {
+        draw_listening_overlay(widget, cr, width, height, cx, cy, anim, sec, opacity);
+    } else if mood == PetMood::Recognizing {
+        // Recognizing mood: three soft animated light dots above the fin.
         for i in 0..3 {
             let phase = ((sec * 3.2 - i as f64 * 0.35).sin() * 0.5 + 0.5).clamp(0.2, 1.0);
             let dot_x = cx + (i as f64 - 1.0) * 9.0;
@@ -477,7 +569,9 @@ pub fn draw_pet(
     }
 
     // 7. Subtle target-bot color dot at bottom-left of pet body (Section 2.1).
-    if let Some((r, g, b)) = anim.target_bot_rgb {
+    if mood != PetMood::Recording
+        && let Some((r, g, b)) = anim.target_bot_rgb
+    {
         let dot_x = cx - 22.0;
         let dot_y = cy + 25.0;
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.92 * opacity);
@@ -488,9 +582,123 @@ pub fn draw_pet(
         let _ = cr.fill();
     }
 
-    // 8. Top-right unread / approval badge pill (Section 3.3).
-    if let Some((label, urgent)) = format_badge_text(anim.badge_count, anim.approval_badge_count) {
+    // 8. Top-right unread / approval badge pill (hidden while listening so the top listening pill stays clean).
+    if mood != PetMood::Recording
+        && let Some((label, urgent)) = format_badge_text(anim.badge_count, anim.approval_badge_count)
+    {
         draw_badge(widget, cr, cx + 26.0, cy - 26.0, &label, urgent, sec, opacity);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn draw_listening_overlay(
+    widget: &gtk4::DrawingArea,
+    cr: &cairo::Context,
+    width: i32,
+    height: i32,
+    cx: f64,
+    _cy: f64,
+    anim: &PetAnimState,
+    sec: f64,
+    opacity: f64,
+) {
+    let cancelling = anim.voice_cancelling;
+    let lvl = anim.voice_level.clamp(0.0, 1.0);
+
+    // A. Top high-contrast status pill ("聆听中" / "聆听 0:02" / "松手取消").
+    let pill_text = if cancelling {
+        "松手取消".to_owned()
+    } else if anim.voice_elapsed_ms >= 1000 {
+        format!("聆听 {}", format_voice_elapsed(anim.voice_elapsed_ms))
+    } else {
+        "正在聆听".to_owned()
+    };
+    let layout = make_pango_layout(widget, &pill_text, "Sans Bold", 10.5);
+    let (tw, th) = layout.pixel_size();
+    let dot_space = 11.0;
+    let pad_x = 8.0;
+    let pill_h = 20.0;
+    let pill_w = (tw as f64 + dot_space + pad_x * 2.0).clamp(64.0, width as f64 - 6.0);
+    let pill_x = ((width as f64 - pill_w) * 0.5).clamp(3.0, (width as f64 - pill_w - 3.0).max(3.0));
+    let pill_y = 2.0;
+
+    // Pill shadow.
+    draw_rounded_rect_path(cr, pill_x, pill_y + 1.4, pill_w, pill_h, pill_h * 0.5);
+    cr.set_source_rgba(0.06, 0.04, 0.14, 0.28 * opacity);
+    let _ = cr.fill();
+
+    // Pill fill.
+    draw_rounded_rect_path(cr, pill_x, pill_y, pill_w, pill_h, pill_h * 0.5);
+    if cancelling {
+        cr.set_source_rgba(0.86, 0.16, 0.18, 0.96 * opacity);
+    } else {
+        let grad = cairo::LinearGradient::new(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h);
+        grad.add_color_stop_rgba(0.0, 0.36, 0.15, 0.82, 0.96 * opacity);
+        grad.add_color_stop_rgba(1.0, 0.52, 0.22, 0.96, 0.96 * opacity);
+        let _ = cr.set_source(&grad);
+    }
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.85 * opacity);
+    cr.set_line_width(1.1);
+    let _ = cr.stroke();
+
+    // Pulsing live indicator dot inside pill.
+    let dot_pulse = 0.55 + 0.45 * (sec * 7.5).sin();
+    let dot_x = pill_x + pad_x + 3.2;
+    let dot_y = pill_y + pill_h * 0.5;
+    if cancelling {
+        cr.set_source_rgba(1.0, 0.92, 0.92, opacity);
+    } else {
+        cr.set_source_rgba(0.32, 0.92, 1.0, dot_pulse * opacity);
+    }
+    cr.arc(dot_x, dot_y, 2.8 + dot_pulse * 0.6, 0.0, 2.0 * PI);
+    let _ = cr.fill();
+
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.98 * opacity);
+    cr.move_to(pill_x + pad_x + dot_space, pill_y + (pill_h - th as f64) * 0.5 - 0.5);
+    pangocairo::functions::show_layout(cr, &layout);
+
+    // B. Bottom 5-bar animated audio equalizer pill at the base of the pet.
+    let eq_w = 56.0;
+    let eq_h = 20.0;
+    let eq_x = (cx - eq_w * 0.5).clamp(4.0, (width as f64 - eq_w - 4.0).max(4.0));
+    let eq_y = (height as f64 - eq_h - 3.0).max(84.0);
+    draw_rounded_rect_path(cr, eq_x, eq_y, eq_w, eq_h, eq_h * 0.5);
+    if cancelling {
+        cr.set_source_rgba(0.68, 0.12, 0.14, 0.92 * opacity);
+    } else {
+        cr.set_source_rgba(0.14, 0.08, 0.30, 0.88 * opacity);
+    }
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.65 * opacity);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    let bar_count = 5usize;
+    let bar_w = 3.6;
+    let bar_gap = 4.4;
+    let total_w = bar_count as f64 * bar_w + (bar_count - 1) as f64 * bar_gap;
+    let start_x = eq_x + (eq_w - total_w) * 0.5;
+    let mid_y = eq_y + eq_h * 0.5;
+    let freqs = [6.2_f64, 8.8, 10.6, 7.9, 5.7];
+    let phases = [0.0_f64, 1.1, 2.3, 0.7, 1.9];
+    let weights = [0.68_f64, 0.92, 1.0, 0.88, 0.65];
+
+    for i in 0..bar_count {
+        let wave = 0.5 + 0.5 * (sec * freqs[i] + phases[i]).sin();
+        let norm = (0.28 + wave * 0.52 + lvl * 0.35).clamp(0.22, 1.0) * weights[i];
+        let bh = (4.0 + norm * 10.5).clamp(4.0, 14.0);
+        let bx = start_x + i as f64 * (bar_w + bar_gap);
+        draw_rounded_rect_path(cr, bx, mid_y - bh * 0.5, bar_w, bh, bar_w * 0.5);
+        if cancelling {
+            cr.set_source_rgba(1.0, 0.86, 0.86, 0.96 * opacity);
+        } else if i == 2 {
+            cr.set_source_rgba(0.40, 0.92, 1.0, 0.98 * opacity);
+        } else {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95 * opacity);
+        }
+        let _ = cr.fill();
     }
 }
 
@@ -580,6 +788,17 @@ fn make_pango_layout(
     layout
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BubbleMetrics {
+    pub card_width: i32,
+    pub card_height: i32,
+    pub is_truncated: bool,
+    pub expanded: bool,
+    pub body_viewport_h: i32,
+    pub body_content_h: i32,
+    pub max_scroll_y: f64,
+}
+
 #[cfg(target_os = "linux")]
 fn configure_body_layout(layout: &pango::Layout, max_width_px: i32) {
     layout.set_width(max_width_px.max(60) * pango::SCALE);
@@ -589,17 +808,34 @@ fn configure_body_layout(layout: &pango::Layout, max_width_px: i32) {
     layout.set_spacing(2 * pango::SCALE);
 }
 
-/// Measures the exact compact card height for a bubble before positioning/sizing its window.
 #[cfg(target_os = "linux")]
-pub fn measure_bubble_card_height(
+fn configure_expanded_body_layout(layout: &pango::Layout, max_width_px: i32) {
+    layout.set_width(max_width_px.max(80) * pango::SCALE);
+    layout.set_wrap(pango::WrapMode::WordChar);
+    layout.set_ellipsize(pango::EllipsizeMode::None);
+    layout.set_spacing(3 * pango::SCALE);
+}
+
+#[cfg(target_os = "linux")]
+fn bubble_full_body_text(bubble: &PetBubbleRenderState) -> &str {
+    bubble
+        .full_body
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&bubble.body)
+}
+
+/// Measures compact or hover-expanded bubble dimensions, truncation status, and scroll bounds.
+#[cfg(target_os = "linux")]
+pub fn measure_bubble_metrics(
     widget: &gtk4::DrawingArea,
     bubble: &PetBubbleRenderState,
-    card_width: i32,
-) -> i32 {
-    let pad_x = 14;
-    let body_layout = make_pango_layout(widget, &bubble.body, "Sans", 12.5);
-    configure_body_layout(&body_layout, card_width - pad_x * 2);
-    let (_, body_h) = body_layout.pixel_size();
+    hovered: bool,
+    work_area: Rect,
+) -> BubbleMetrics {
+    let pad_left = if bubble.kind == "approval" { 16 } else { 14 };
+    let pad_right = 14;
     let header_h = 22;
     let top_pad = 11;
     let gap_header_body = 6;
@@ -609,7 +845,49 @@ pub fn measure_bubble_card_height(
     } else {
         0
     };
-    (top_pad + header_h + gap_header_body + body_h.clamp(16, 42) + footer_h + bottom_pad).clamp(68, 132)
+    let chrome_h = top_pad + header_h + gap_header_body + footer_h + bottom_pad;
+
+    let compact_body_w = (BUBBLE_CARD_WIDTH - pad_left - pad_right).max(80);
+    let compact_layout = make_pango_layout(widget, &bubble.body, "Sans", 12.5);
+    configure_body_layout(&compact_layout, compact_body_w);
+    let (_, compact_body_h) = compact_layout.pixel_size();
+    let clamped_compact_body_h = compact_body_h.clamp(16, 42);
+    let compact_h = (chrome_h + clamped_compact_body_h).clamp(68, 132);
+
+    let full_text = bubble_full_body_text(bubble);
+    let is_truncated = compact_layout.is_ellipsized() || full_text != bubble.body.trim();
+
+    if hovered && is_truncated {
+        let expanded_w = bubble_expanded_card_width(work_area);
+        let max_card_h = bubble_expanded_max_card_height(work_area);
+        let expanded_body_w = (expanded_w - pad_left - pad_right).max(80);
+        let full_layout = make_pango_layout(widget, full_text, "Sans", 12.5);
+        configure_expanded_body_layout(&full_layout, expanded_body_w);
+        let (_, full_body_h) = full_layout.pixel_size();
+        let max_body_h = (max_card_h - chrome_h).max(80);
+        let viewport_h = full_body_h.clamp(clamped_compact_body_h, max_body_h);
+        let card_h = (chrome_h + viewport_h).max(compact_h).min(max_card_h);
+        let max_scroll_y = (full_body_h - viewport_h).max(0) as f64;
+        return BubbleMetrics {
+            card_width: expanded_w,
+            card_height: card_h,
+            is_truncated: true,
+            expanded: true,
+            body_viewport_h: viewport_h,
+            body_content_h: full_body_h,
+            max_scroll_y,
+        };
+    }
+
+    BubbleMetrics {
+        card_width: BUBBLE_CARD_WIDTH,
+        card_height: compact_h,
+        is_truncated,
+        expanded: false,
+        body_viewport_h: clamped_compact_body_h,
+        body_content_h: clamped_compact_body_h,
+        max_scroll_y: 0.0,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -685,9 +963,10 @@ fn kind_pill_palette(kind: &str) -> ((f64, f64, f64), (f64, f64, f64), (f64, f64
 }
 
 /// Draws the floating notification speech bubble with Pango CJK typography, Bot color dot,
-/// semantic kind tag (distinct amber-orange emphasis for approvals), 2-line ellipsized body,
-/// optional merged multi-notification summary footer, and close button.
+/// semantic kind tag (distinct amber-orange emphasis for approvals), 2-line ellipsized body
+/// that expands cleanly to full text on hover, optional merged multi-notification footer, and × button.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 pub fn draw_bubble(
     widget: &gtk4::DrawingArea,
     cr: &cairo::Context,
@@ -695,7 +974,9 @@ pub fn draw_bubble(
     height: i32,
     bubble: &PetBubbleRenderState,
     layout: &BubbleLayout,
+    metrics: &BubbleMetrics,
     close_hovered: bool,
+    scroll_y: f64,
 ) {
     // 1. Clear full RGBA frame to transparent.
     cr.save().ok();
@@ -747,14 +1028,17 @@ pub fn draw_bubble(
         cr.restore().ok();
     }
 
-    // Crisp outer border (bold amber-orange for approvals, subtle red for failure, soft neutral otherwise).
+    // Crisp outer border (bold amber-orange for approvals, subtle red for failure, brand highlight on hover-expand).
     build_speech_bubble_path(cr, layout, radius);
     if is_approval {
-        cr.set_source_rgba(0.918, 0.420, 0.060, 0.90);
-        cr.set_line_width(1.8);
+        cr.set_source_rgba(0.918, 0.420, 0.060, if metrics.expanded { 0.98 } else { 0.90 });
+        cr.set_line_width(if metrics.expanded { 2.0 } else { 1.8 });
     } else if is_failed {
-        cr.set_source_rgba(0.863, 0.180, 0.180, 0.50);
-        cr.set_line_width(1.2);
+        cr.set_source_rgba(0.863, 0.180, 0.180, if metrics.expanded { 0.72 } else { 0.50 });
+        cr.set_line_width(if metrics.expanded { 1.5 } else { 1.2 });
+    } else if metrics.expanded {
+        cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, 0.36);
+        cr.set_line_width(1.4);
     } else {
         cr.set_source_rgba(0.10, 0.10, 0.16, 0.13);
         cr.set_line_width(1.0);
@@ -837,20 +1121,50 @@ pub fn draw_bubble(
     cr.move_to(name_x, header_cy - name_h as f64 * 0.5 - 0.5);
     pangocairo::functions::show_layout(cr, &name_layout);
 
-    // 5. Body text (up to 2 wrapped lines with clean ellipsis truncation).
+    // 5. Body text: compact 2-line ellipsized view by default, or full wrapped text when hover-expanded.
     let body_x = card_x + pad_left;
     let body_y = card_y + 37.0;
     let body_w = (card_w - pad_left - 14.0).max(80.0) as i32;
-    let body_layout = make_pango_layout(widget, &bubble.body, "Sans", 12.5);
-    configure_body_layout(&body_layout, body_w);
-    let (_, body_h) = body_layout.pixel_size();
-    cr.set_source_rgba(0.22, 0.22, 0.27, 0.96);
-    cr.move_to(body_x, body_y);
-    pangocairo::functions::show_layout(cr, &body_layout);
+    let body_h_for_footer: f64;
+    if metrics.expanded {
+        let full_text = bubble_full_body_text(bubble);
+        let body_layout = make_pango_layout(widget, full_text, "Sans", 12.5);
+        configure_expanded_body_layout(&body_layout, body_w);
+        let clamped_scroll = scroll_y.clamp(0.0, metrics.max_scroll_y);
+        let viewport_h = metrics.body_viewport_h as f64;
+
+        cr.save().ok();
+        cr.rectangle(body_x - 1.0, body_y - 1.0, body_w as f64 + 2.0, viewport_h + 2.0);
+        cr.clip();
+        cr.set_source_rgba(0.16, 0.16, 0.21, 0.98);
+        cr.move_to(body_x, body_y - clamped_scroll);
+        pangocairo::functions::show_layout(cr, &body_layout);
+        cr.restore().ok();
+
+        // Subtle scrollbar indicator only when extremely long text exceeds the monitor-safe max height.
+        if metrics.max_scroll_y > 0.5 && metrics.body_content_h > 0 {
+            let track_x = card_x + card_w - 7.5;
+            let track_h = viewport_h.max(24.0);
+            let thumb_h = ((viewport_h / metrics.body_content_h as f64) * track_h).clamp(20.0, track_h);
+            let thumb_y = body_y + (clamped_scroll / metrics.max_scroll_y) * (track_h - thumb_h);
+            draw_rounded_rect_path(cr, track_x, thumb_y, 3.0, thumb_h, 1.5);
+            cr.set_source_rgba(0.32, 0.30, 0.42, 0.32);
+            let _ = cr.fill();
+        }
+        body_h_for_footer = viewport_h;
+    } else {
+        let body_layout = make_pango_layout(widget, &bubble.body, "Sans", 12.5);
+        configure_body_layout(&body_layout, body_w);
+        let (_, body_h) = body_layout.pixel_size();
+        cr.set_source_rgba(0.22, 0.22, 0.27, 0.96);
+        cr.move_to(body_x, body_y);
+        pangocairo::functions::show_layout(cr, &body_layout);
+        body_h_for_footer = body_h.clamp(16, 42) as f64;
+    }
 
     // 6. Optional multi-notification merged summary footer.
     if let Some(summary) = bubble.more_summary.as_deref().filter(|s| !s.is_empty()) {
-        let div_y = (body_y + body_h.clamp(16, 42) as f64 + 8.0)
+        let div_y = (body_y + body_h_for_footer + 8.0)
             .min(card_y + layout.card_rect.height as f64 - 24.0);
         cr.set_source_rgba(0.10, 0.10, 0.16, 0.08);
         cr.set_line_width(1.0);
@@ -1274,7 +1588,45 @@ fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
 
-    match anim.mood {
+    let mood = anim.effective_mood();
+    match mood {
+        PetMood::Recording => {
+            if anim.voice_cancelling {
+                // Furrowed alert eyes when dragged into the cancel zone.
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.96 * opacity);
+                cr.set_line_width(3.4);
+                for side in [-1.0_f64, 1.0_f64] {
+                    let x = 24.0 + side * gap;
+                    cr.new_path();
+                    cr.move_to(x - side * 2.6, base_cy - 1.8);
+                    cr.line_to(x + side * 2.6, base_cy + 1.4);
+                    let _ = cr.stroke();
+                }
+            } else {
+                // Attentive bright wide eyes looking slightly up while actively listening.
+                let pulse = 0.5 + 0.5 * ((anim.elapsed_ms / 1000.0) * 6.5).sin();
+                let length = 5.4 + pulse * 0.8 + anim.voice_level.clamp(0.0, 1.0) * 1.0;
+                let cy_eye = 23.4;
+                let top = cy_eye - length * 0.5;
+                let bottom = cy_eye + length * 0.5;
+                for side in [-1.0_f64, 1.0_f64] {
+                    let x = 24.0 + side * 6.3;
+                    cr.set_source_rgba(0.60, 0.95, 1.0, (0.42 + pulse * 0.20) * opacity);
+                    cr.set_line_width(7.4);
+                    cr.new_path();
+                    cr.move_to(x, top);
+                    cr.line_to(x, bottom);
+                    let _ = cr.stroke();
+
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.99 * opacity);
+                    cr.set_line_width(5.2);
+                    cr.new_path();
+                    cr.move_to(x, top);
+                    cr.line_to(x, bottom);
+                    let _ = cr.stroke();
+                }
+            }
+        }
         PetMood::Celebrate => {
             // Happy upward crescent eyes (^ ^).
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.96 * opacity);
@@ -1425,11 +1777,38 @@ mod tests {
         assert_eq!(format_voice_elapsed(3_400), "0:03");
         assert_eq!(format_voice_elapsed(60_000), "1:00");
         let mut anim = PetAnimState::default();
-        anim.set_voice(1.8, true);
+        anim.set_voice(1.8, 3_400, true);
         assert_eq!(anim.voice_level, 1.0);
+        assert_eq!(anim.voice_elapsed_ms, 3_400);
         assert!(anim.voice_cancelling);
-        anim.set_voice(f64::NAN, false);
+        anim.set_voice(f64::NAN, 0, false);
         assert_eq!(anim.voice_level, 0.0);
+        assert_eq!(anim.voice_elapsed_ms, 0);
         assert!(!anim.voice_cancelling);
+    }
+
+    #[test]
+    fn direct_voice_pending_drives_recording_mood_and_continuous_animation() {
+        let mut anim = PetAnimState::default();
+        assert_eq!(anim.effective_mood(), PetMood::Idle);
+        assert!(!anim.needs_frame_timer());
+
+        anim.set_direct_voice_pending(true, false);
+        assert_eq!(anim.effective_mood(), PetMood::Recording);
+        assert!(anim.needs_frame_timer());
+        assert_eq!(anim.effective_mood().continuous_interval_ms(), Some(33));
+
+        // Transition into real Recording state from TSX takes over seamlessly.
+        anim.set_state(PetMood::Recording, false, Some("#6A2CF0"), 0, 0);
+        anim.set_voice(0.65, 1_800, false);
+        assert!(!anim.direct_voice_pending);
+        assert_eq!(anim.effective_mood(), PetMood::Recording);
+        assert_eq!(anim.voice_elapsed_ms, 1_800);
+
+        // Ending recording returns cleanly to 0fps idle.
+        anim.set_state(PetMood::Idle, false, Some("#6A2CF0"), 0, 0);
+        anim.set_voice(0.0, 0, false);
+        assert_eq!(anim.effective_mood(), PetMood::Idle);
+        assert!(!anim.needs_frame_timer());
     }
 }

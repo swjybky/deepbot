@@ -1,5 +1,4 @@
 import { lifecycle, untracked } from "nsh";
-import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import type { ReadonlyDeep, Snapshot } from "../../../../packages/agent/src/protocol";
 import { guestViewerMayAnswer } from "../../../../packages/agent/src/wire-values";
 import {
@@ -9,15 +8,15 @@ import {
   type DesktopNotificationResult,
 } from "../services/desktop-notifications";
 import {
-  focusDesktopMainWindow,
   type PetDeliveryResult,
   type PetNotificationEvent,
   type PetNotificationKind,
 } from "../services/desktop-pet";
-import { bots, currentBotId } from "./bots";
+import { currentBotId } from "./bots";
 import {
   connectDesktopPetEvents,
   deliverPetNotification,
+  openBotChatFromNotification,
   petAvailability,
   reportDesktopPetRuntimeFailure,
   type PetAvailability,
@@ -31,7 +30,7 @@ import {
   type RuntimeTransition,
   type Work,
 } from "./runtime";
-import { modalCoversChat, openBot } from "./ui";
+import { modalCoversChat } from "./ui";
 import { excludedOwnership } from "./work-seen";
 
 export type AppLifecycle = "active" | "inactive" | "background";
@@ -126,6 +125,31 @@ export function formatNotificationSummary(raw: string, maxChars = 140): string {
   return truncateChars(stripped, maxChars);
 }
 
+/**
+ * Strip markdown noise while preserving meaningful line breaks so hovering a truncated
+ * desktop pet bubble can reveal the full readable message body.
+ */
+export function formatNotificationFullText(raw: string, maxChars = 1600): string {
+  const stripped = raw
+    .replace(/```[^\n]*\n?([\s\S]*?)```/g, "$1")
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, (_, alt: string) => alt.trim() || "[图片]")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/(^|\n)\s{0,3}#{1,6}\s+/g, "$1")
+    .replace(/(\*\*|__|\*|~~)/g, "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map(line => line.replace(/[ \t]+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+  return truncateChars(stripped, maxChars);
+}
+
+function optionalFullBody(summary: string, full: string): string | undefined {
+  return full && full !== summary ? full : undefined;
+}
+
 export function summarizeMessageBody(message: Pick<Message, "text" | "images" | "files">): string {
   const text = formatNotificationSummary(message.text);
   if (text) return text;
@@ -139,6 +163,11 @@ export function summarizeMessageBody(message: Pick<Message, "text" | "images" | 
     return `发来了 ${fileCount} 个文件`;
   }
   return "发来了一条新消息";
+}
+
+function fullMessageBody(message: Pick<Message, "text" | "images" | "files">, summary: string): string | undefined {
+  const full = formatNotificationFullText(message.text);
+  return optionalFullBody(summary, full);
 }
 
 function workDisplayTitle(work: Pick<Work, "title" | "goal">): string {
@@ -163,12 +192,36 @@ function summarizeWorkBody(
   return work.outcome === "failed" ? `「${title}」执行失败` : `「${title}」已完成`;
 }
 
+function fullWorkBody(
+  work: Pick<Work, "title" | "goal" | "progress" | "outcome">,
+  summary: string,
+  deliveryMessage?: Pick<Message, "text" | "images" | "files">,
+): string | undefined {
+  const title = workDisplayTitle(work);
+  if (deliveryMessage) {
+    const fullDelivery = formatNotificationFullText(deliveryMessage.text);
+    if (fullDelivery) return optionalFullBody(summary, formatNotificationFullText(`「${title}」\n${fullDelivery}`));
+  }
+  const fullProgress = formatNotificationFullText(work.progress);
+  if (fullProgress && fullProgress !== title) {
+    return optionalFullBody(summary, formatNotificationFullText(`「${title}」\n${fullProgress}`));
+  }
+  return undefined;
+}
+
 function summarizeAttentionBody(attention: Attention, isApproval: boolean): string {
   const question = formatNotificationSummary(attention.question);
   if (question) return question;
   const actionDesc = attention.action?.description ? formatNotificationSummary(attention.action.description) : "";
   if (actionDesc) return actionDesc;
   return isApproval ? "有待审批的请求" : "需要你确认";
+}
+
+function fullAttentionBody(attention: Attention, summary: string): string | undefined {
+  const fullQuestion = formatNotificationFullText(attention.question);
+  if (fullQuestion) return optionalFullBody(summary, fullQuestion);
+  const fullDesc = attention.action?.description ? formatNotificationFullText(attention.action.description) : "";
+  return optionalFullBody(summary, fullDesc);
 }
 
 function approvalSubtitle(attention: Attention): string {
@@ -521,6 +574,8 @@ export class DesktopNotificationController {
     deliveryMessage?: Message,
   ): NotificationEvent {
     const done = work.outcome === "done";
+    const body = summarizeWorkBody(work, deliveryMessage);
+    const fullBody = fullWorkBody(work, body, deliveryMessage);
     return {
       id: `work:${work.id}`,
       kind: done ? "work_done" : "work_failed",
@@ -530,10 +585,11 @@ export class DesktopNotificationController {
       threadId: bot.threadId,
       workId: work.id,
       createdAt: work.updatedAt || now,
+      ...(fullBody ? { fullBody } : {}),
       payload: {
         title: bot.name,
         subtitle: done ? "事项已完成" : "事项执行失败",
-        body: summarizeWorkBody(work, deliveryMessage),
+        body,
         tag: `work:${work.id}`,
         botId: bot.id,
         workId: work.id,
@@ -553,6 +609,8 @@ export class DesktopNotificationController {
     if (!this.claimAttentionNotification(attention.id, isApproval)) return null;
     const kind: NotificationCandidateKind = isApproval ? "approval" : "ask";
     const id = isApproval ? `approval:${attention.id}` : `ask:${attention.id}`;
+    const body = summarizeAttentionBody(attention, isApproval);
+    const fullBody = fullAttentionBody(attention, body);
     return {
       id,
       kind,
@@ -563,10 +621,11 @@ export class DesktopNotificationController {
       ...(attention.workId ? { workId: attention.workId } : {}),
       attentionId: attention.id,
       createdAt: attention.createdAt || now,
+      ...(fullBody ? { fullBody } : {}),
       payload: {
         title: bot.name,
         subtitle: isApproval ? approvalSubtitle(attention) : "需要你确认",
-        body: summarizeAttentionBody(attention, isApproval),
+        body,
         tag: id,
         botId: bot.id,
         ...(attention.workId ? { workId: attention.workId } : {}),
@@ -590,6 +649,7 @@ export class DesktopNotificationController {
       }
       if (isApproval && attention) {
         const body = formatNotificationSummary(message.text) || summarizeAttentionBody(attention, true);
+        const fullBody = fullMessageBody(message, body) ?? fullAttentionBody(attention, body);
         const workId = message.workId ?? attention.workId;
         return {
           id: `approval:${attention.id}`,
@@ -601,6 +661,7 @@ export class DesktopNotificationController {
           ...(workId ? { workId } : {}),
           attentionId: attention.id,
           createdAt: message.createdAt || attention.createdAt || now,
+          ...(fullBody ? { fullBody } : {}),
           payload: {
             title: bot.name,
             subtitle: approvalSubtitle(attention),
@@ -611,6 +672,8 @@ export class DesktopNotificationController {
           },
         };
       }
+      const askBody = summarizeMessageBody(message);
+      const askFullBody = fullMessageBody(message, askBody);
       return {
         id: `ask:${message.id}`,
         kind: "ask",
@@ -621,10 +684,11 @@ export class DesktopNotificationController {
         ...(message.workId ? { workId: message.workId } : {}),
         ...(message.attentionId ? { attentionId: message.attentionId } : {}),
         createdAt: message.createdAt || now,
+        ...(askFullBody ? { fullBody: askFullBody } : {}),
         payload: {
           title: bot.name,
           subtitle: "需要你确认",
-          body: summarizeMessageBody(message),
+          body: askBody,
           tag: `ask:${message.id}`,
           botId: bot.id,
           ...(message.workId ? { workId: message.workId } : {}),
@@ -636,6 +700,8 @@ export class DesktopNotificationController {
       ? `事项「${truncateChars(message.workTitle.trim(), 28)}」已完成`
       : undefined;
     const isWorkResult = message.kind === "result";
+    const body = summarizeMessageBody(message);
+    const fullBody = fullMessageBody(message, body);
     return {
       id: isWorkResult && message.workId ? `work:${message.workId}` : `msg:${message.id}`,
       kind: isWorkResult ? "work_done" : "message",
@@ -645,10 +711,11 @@ export class DesktopNotificationController {
       threadId: bot.threadId,
       ...(message.workId ? { workId: message.workId } : {}),
       createdAt: message.createdAt || now,
+      ...(fullBody ? { fullBody } : {}),
       payload: {
         title: bot.name,
         ...(workSubtitle ? { subtitle: workSubtitle } : {}),
-        body: summarizeMessageBody(message),
+        body,
         tag: message.workId && isWorkResult ? `work:${message.workId}` : `bot:${bot.id}:message`,
         botId: bot.id,
         ...(message.workId ? { workId: message.workId } : {}),
@@ -1037,14 +1104,7 @@ function dispatchTransition(transition: RuntimeTransition) {
 }
 
 export function handleNotificationActivation(activation: { botId?: string | null; workId?: string | null }) {
-  void focusDesktopMainWindow();
-  if (desktopAvailable) {
-    try { Window.orderFront(); } catch {}
-  }
-  const botId = activation.botId?.trim();
-  if (!botId) return;
-  const exists = untracked(() => bots().some(bot => bot.id === botId));
-  if (exists) openBot(botId);
+  openBotChatFromNotification(activation.botId);
 }
 
 /** Wire runtime transitions, OS notification activations, and pet window fallback events once per app mount. */
