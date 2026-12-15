@@ -45,7 +45,7 @@ DeepBot 是一款面向个人开发者的多端个人 Bot 应用，目标是让�
 
 ## 当前状态与方向
 
-- **版本与发布**：桌面端与 Android 端当前版本为 `1.3.16`（Android `versionCode` 20），协调服务为 `0.1.0`。项目直接在 `main` 分支推进，日常以本地多平台打包和覆盖安装为主，GitHub Actions 仅按需手动触发构建或正式 Release（公开 tag 目前停留在 `v1.0.0`）。多端打包指南见 [docs/release.md](docs/release.md) 与 [docs/local-macos.md](docs/local-macos.md)，手机端与协调服务部署见 [apps/mobile/README.md](apps/mobile/README.md) 和 [packages/coordinator/README.md](packages/coordinator/README.md)。
+- **版本与发布**：桌面端与 Android 端当前版本为 `1.3.18`（Android `versionCode` 22），协调服务为 `0.1.0`。项目直接在 `main` 分支推进，日常以本地多平台打包和覆盖安装为主，GitHub Actions 仅按需手动触发构建或正式 Release（公开 tag 目前停留在 `v1.0.0`）。多端打包指南见 [docs/release.md](docs/release.md) 与 [docs/local-macos.md](docs/local-macos.md)，手机端与协调服务部署见 [apps/mobile/README.md](apps/mobile/README.md) 和 [packages/coordinator/README.md](packages/coordinator/README.md)。
 - **近期迭代主线**：
   - 执行器体验拉齐：补齐 T3 Code 的派活选项、进度查询、双模式补充、模型思考等级识别与权限代审；落地远端 Herdr 机器执行器（Phase 1）与本机/远端路由对齐。
   - 交互与多端体验：新增跨平台系统原生通知与防打扰控制；支持桌面与手机对聊天 `file://` 链接的预览与下载；放开分享 Bot 协作者的业务操作权限；Android 语音识别扩展至 MiMo、阿里云百炼与 DeepSeek。
