@@ -25,7 +25,7 @@ import { isRecord } from "../../packages/agent/src/wire-values";
 import { applyBotSupervisor, removeBotFromSupervisorLists } from "../../packages/agent/src/bot/supervisor";
 import { deleteBotTeam, removeBotFromTeams, upsertBotTeam } from "../../packages/agent/src/bot/team";
 
-function availableConnector(connector: Snapshot["connectors"][number], details: Pick<Snapshot["connectors"][number], "t3" | "tools">) {
+function availableConnector(connector: Snapshot["connectors"][number], details: Pick<Snapshot["connectors"][number], "t3" | "tools" | "opencode">) {
  const { reason: _reason, ...status } = connector;
  return { ...status, ...details, available: true };
 }
@@ -1064,6 +1064,26 @@ setAgentTransport({
    }
    snapshot = { ...snapshot, connectors: snapshot.connectors.map(c => c.id === "t3code" ? availableConnector(c, { tools: 3, t3: { runtimeMode: "full-access", approvalAvailable: false, localPort } }) : c) };
   }
+  if (command.type === "connector.opencode.configure") {
+   if (command.url && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/.test(command.url)) {
+    push({ type: "error", requestId: command.requestId, message: "OpenCode 执行器仅支持本机连接（127.0.0.1 / localhost）" });
+    return;
+   }
+   const activeUrl = command.url?.trim() || "http://127.0.0.1:49374";
+   snapshot = {
+    ...snapshot,
+    connectors: snapshot.connectors.map(c => c.id === "opencode" ? availableConnector(c, {
+     opencode: {
+      ...(command.url?.trim() ? { configuredUrl: command.url.trim() } : {}),
+      activeUrl,
+      hasPassword: Boolean(command.password?.trim() || c.opencode?.hasPassword),
+      version: "0.0.0-dev-1427",
+      defaultModel: { providerID: "google-ai-plan", modelID: "gemini-4-neon" },
+      models: [{ providerID: "google-ai-plan", id: "gemini-4-neon", name: "Gemini 4 Neon", variants: ["low", "high"] }],
+     },
+    }) : c),
+   };
+  }
   if (command.type === "attention.reply") {
    snapshot = { ...snapshot, attentions: snapshot.attentions.map((a) => a.id === command.attentionId ? a.remoteRequest ? { ...a, replyPending: true } : { ...a, state: "resolved", value: command.value } : a) };
    if (host.params.t3Cards === "after") setTimeout(() => {
@@ -1288,6 +1308,17 @@ if (host.params.executorPage) {
  snapshot = { ...snapshot, connectors: [
   ...snapshot.connectors,
   { id: "herdr", name: "Herdr", transport: "mcp", builtin: true, available: false, description: "", herdr: { controlExisting: false, agents: [] } },
+  ...(host.params.opencodeConnector ? [{
+   id: "opencode",
+   name: "OpenCode",
+   transport: "http" as const,
+   builtin: true,
+   available: false,
+   reason: "未检测到运行中的本机 OpenCode 桌面端",
+   description: "在已安装的本机 OpenCode 桌面端里派活执行",
+   dispatch: { steer: true, cancel: true, reattach: true, permissionRelay: true, stream: true },
+   opencode: { hasPassword: false },
+  }] : []),
   ...(host.params.herdrRemoteConnectors ? [
    {
     id: "herdr:vps",

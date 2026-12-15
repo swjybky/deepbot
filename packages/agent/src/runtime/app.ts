@@ -148,6 +148,7 @@ import {
   resolveRemoteAttention,
   respondHerdrPermissionAsBot,
   respondT3PermissionAsBot,
+  respondOpenCodePermissionAsBot,
   type RespondHerdrPermissionArgs,
   type RespondT3PermissionArgs,
 } from "./app-attentions.ts";
@@ -161,6 +162,7 @@ import {
   t3Projects,
   inspectWorkT3Progress,
   resolveT3ModelForAssignee,
+  resolveOpenCodeModelForAssignee,
   herdrLaunch,
   createWork,
   assigneeName,
@@ -743,7 +745,7 @@ export class DeepBotApp {
       policy,
       requestedBy: work.requestedBy ?? "me",
       ...(work.guestTouched ? { guestTouched: true } : {}),
-      t3RequireApproval: Boolean(work.t3RequireApproval),
+      t3RequireApproval: Boolean(work.t3RequireApproval || work.opencodeRequireApproval),
       autoApprovedCountInWork,
       autoApprovedCountRecent10m,
     };
@@ -1212,6 +1214,13 @@ export class DeepBotApp {
   ) {
     return respondT3PermissionAsBot(this, botId, args, taskId);
   }
+  respondOpenCodePermissionAsBot(
+    botId: string,
+    args: RespondT3PermissionArgs,
+    taskId: string,
+  ) {
+    return respondOpenCodePermissionAsBot(this, botId, args, taskId);
+  }
   openAttention(
     l: Ledger,
     input: Omit<Attention, "state" | "createdAt" | "requestedBy" | "requestedByName" | "viewerMayAnswer">,
@@ -1354,6 +1363,12 @@ export class DeepBotApp {
   ) {
     return resolveT3ModelForAssignee(this, assignee, input);
   }
+  resolveOpenCodeModelForAssignee(
+    assignee: string,
+    input: Parameters<typeof resolveOpenCodeModelForAssignee>[2],
+  ) {
+    return resolveOpenCodeModelForAssignee(this, assignee, input);
+  }
   /** @internal */ herdrLaunch(assignee: string, agent?: string, model?: string, personTexts?: string[], ruleAgent?: string) {
     return herdrLaunch(this, assignee, agent, model, personTexts, ruleAgent);
   }
@@ -1391,8 +1406,9 @@ export class DeepBotApp {
     t3ProjectId?: string,
     herdrOptions?: { herdrAgent?: string; herdrModel?: string },
     t3Selection?: Parameters<typeof reassignWork>[8],
+    opencodeSelection?: Parameters<typeof reassignWork>[9],
   ) {
-    return reassignWork(this, l, tx, workId, assignee, key, t3ProjectId, herdrOptions, t3Selection);
+    return reassignWork(this, l, tx, workId, assignee, key, t3ProjectId, herdrOptions, t3Selection, opencodeSelection);
   }
   recoverAssignment(assignmentId: string) {
     return recoverAssignment(this, assignmentId);

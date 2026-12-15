@@ -8,21 +8,28 @@ import { arrayOf, boolean, isArray, isRecord, oneOf, recordOf, requireShape, sha
 export type McpConnectorConfig = { id: string; name: string; description?: string } & McpEndpoint;
 /** A user ACP connector: dispatch only. */
 export type AcpConnectorConfig = { id: string; name: string; description?: string; command: string; args?: string[]; mode?: string; env?: Record<string, string>; removable?: boolean };
+export type OpenCodeSettings = {
+  url?: string;
+  password?: string;
+};
 export type ConnectorsConfig = {
   /** The built-in T3 Code connector. */
   t3: { url?: string; token?: string; provider?: string; model?: string; runtimeMode?: T3RuntimeMode; approvalToken?: string };
+  /** The built-in local OpenCode desktop connector. */
+  opencode: OpenCodeSettings;
   mcp: McpConnectorConfig[];
   acp: AcpConnectorConfig[];
 };
 
 const ID = /^[a-zA-Z0-9_-]{1,40}$/;
-const RESERVED = ["self", "t3code"];
+const RESERVED = ["self", "t3code", "opencode"];
 
 function readConfigFile(path: string): Record<string, unknown> {
   try {
     const raw = readJson(path);
     if (!isRecord(raw)) throw new Error();
     if (raw.t3 != null && !isRecord(raw.t3)) throw new Error();
+    if (raw.opencode != null && !isRecord(raw.opencode)) throw new Error();
     return raw;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
@@ -43,12 +50,33 @@ export function writeT3Settings(dataDir: string, values: { savedUrl?: string; sa
   }
 }
 
+export function writeOpenCodeSettings(dataDir: string, values: { url?: string | undefined; password?: string | undefined }) {
+  const path = join(dataDir, "connectors.json");
+  const raw = readConfigFile(path);
+  const current = isRecord(raw.opencode) ? { ...raw.opencode } : {};
+  if (Object.hasOwn(values, "url")) {
+    if (values.url) current.url = values.url;
+    else delete current.url;
+  }
+  if (Object.hasOwn(values, "password")) {
+    if (values.password) current.password = values.password;
+    else delete current.password;
+  }
+  const updated = { ...raw, opencode: current };
+  try {
+    writePrivateJson(path, updated);
+  } catch {
+    throw new Error("无法保存 OpenCode 配置，请检查数据目录权限");
+  }
+}
+
 const strings = arrayOf(string);
 const vars = recordOf(string);
 const t3Fields = shape({}, {
   url: string, savedUrl: string, savedToken: string, token: string, approvalToken: string, provider: string, model: string,
   runtimeMode: oneOf("approval-required", "auto-accept-edits", "auto", "full-access"),
 });
+const opencodeFields = shape({}, { url: string, password: string });
 const connectorFields = shape({ id: string }, { name: string, description: string });
 const httpEndpoint = shape({ url: string }, { headers: vars });
 const processEndpoint = shape({ command: string }, { args: strings, env: vars, cwd: string, mode: string });
@@ -173,6 +201,9 @@ export function readConnectorsConfig(dataDir: string, env: NodeJS.ProcessEnv = p
   else if (env.DEEPBOT_T3_TOKEN) t3.token = env.DEEPBOT_T3_TOKEN;
   if (env.DEEPBOT_T3_PROVIDER) t3.provider = env.DEEPBOT_T3_PROVIDER;
   if (env.DEEPBOT_T3_MODEL) t3.model = env.DEEPBOT_T3_MODEL;
+  const opencode = requireShape(raw.opencode ?? {}, opencodeFields, "connectors.json 的 OpenCode 设置无效");
+  if (!opencode.url && env.DEEPBOT_OPENCODE_URL) opencode.url = env.DEEPBOT_OPENCODE_URL;
+  if (!opencode.password && env.DEEPBOT_OPENCODE_PASSWORD) opencode.password = env.DEEPBOT_OPENCODE_PASSWORD;
   const ids = new Set<string>();
   const checkId = (id: unknown, kind: string) => {
     if (typeof id !== "string" || !ID.test(id) || RESERVED.includes(id) || ids.has(id))
@@ -203,5 +234,5 @@ export function readConnectorsConfig(dataDir: string, env: NodeJS.ProcessEnv = p
       acp.push({ id, name: id === "acp:hermes" ? "Hermes" : id.replace(/^acp:/, ""), command: env.DEEPBOT_ACP_COMMAND, args: env.DEEPBOT_ACP_ARGS ? requireShape(JSON.parse(env.DEEPBOT_ACP_ARGS), strings, "DEEPBOT_ACP_ARGS 必须是字符串列表") : ["acp"], ...(env.DEEPBOT_ACP_MODE ? { mode: env.DEEPBOT_ACP_MODE } : {}) });
   }
   // Codex ACP is retired: a leftover tools/codex-acp install no longer registers a hidden executor. Codex runs in Herdr or T3 Code.
-  return { t3, mcp, acp };
+  return { t3, opencode, mcp, acp };
 }

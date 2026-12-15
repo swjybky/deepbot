@@ -89,6 +89,12 @@ function WorkDetail(props: { work: Work }) {
         return `${assigneeName()} · ${sel.instanceId} / ${sel.model}${thinking ? ` · ${String(thinking.value)}` : ""}`;
       }
     }
+    if (assignment()?.assignee === "opencode") {
+      const sel = props.work.opencodeModel?.selection ?? assignment()?.brief.opencodeModelSelection;
+      if (sel) {
+        return `${assigneeName()} · ${sel.providerID} / ${sel.modelID}${sel.variant ? ` · ${sel.variant}` : ""}`;
+      }
+    }
     return assigneeName();
   };
   const herdrStatusHint = computed(() => {

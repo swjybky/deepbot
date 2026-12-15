@@ -1,7 +1,7 @@
 import type {
   AccountPersonId, AccountState, Action, AgentMessage, ApprovalAuditActor, ApprovalAuditOutcome, ApprovalAuditRecord, ApprovalExecutorMeta, ApprovalRiskAssessment, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotApprovalPolicy, BotCollaborationMeta, BotPreview, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
   EventPayload, ExecutorSettings, FileInspectResult, FilePreview, HostInfo, HostMessage, HostedMessageImage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
-  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3CatalogModel, T3CatalogOption, T3CatalogProvider, T3ModelOption, T3ModelRequest, T3ModelSelection, Thread, LocalVoiceDraft, LocalVoiceSummary, VoiceConfigDraft, VoiceConfigSummary, VoiceProviderDraft, VoiceProviderSummary, Work,
+  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3CatalogModel, T3CatalogOption, T3CatalogProvider, T3ModelOption, T3ModelRequest, T3ModelSelection, OpenCodeConnectorDetails, OpenCodeModelEntry, OpenCodeModelRequest, OpenCodeModelSelection, Thread, LocalVoiceDraft, LocalVoiceSummary, VoiceConfigDraft, VoiceConfigSummary, VoiceProviderDraft, VoiceProviderSummary, Work,
 } from "./protocol.ts";
 import {
   APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, DESKTOP_VOICE_PROVIDERS, LOCAL_AGENT_IDS, MESSAGE_WORK_ROLES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS, VOICE_LANGUAGES, VOICE_PROVIDERS,
@@ -68,6 +68,29 @@ const t3CatalogModel: Guard<T3CatalogModel> = shape(
 const t3CatalogProvider: Guard<T3CatalogProvider> = shape(
   { id: string, name: string, enabled: boolean, models: arrayOf(t3CatalogModel) },
   { driverKind: string, omittedModels: number, constraints: strings },
+);
+const opencodeModelSelection: Guard<OpenCodeModelSelection> = shape(
+  { providerID: string, modelID: string },
+  { variant: string },
+);
+const opencodeModelRequest: Guard<OpenCodeModelRequest> = shape(
+  {},
+  { provider: string, model: string, thinkingLevel: string },
+);
+const opencodeModelEntry: Guard<OpenCodeModelEntry> = shape(
+  { providerID: string, id: string },
+  { name: string, variants: strings },
+);
+const opencodeConnectorDetails: Guard<OpenCodeConnectorDetails> = shape(
+  {},
+  {
+    configuredUrl: string,
+    activeUrl: string,
+    hasPassword: boolean,
+    version: string,
+    defaultModel: opencodeModelSelection,
+    models: arrayOf(opencodeModelEntry),
+  },
 );
 const permissions: Guard<Permissions> = shape(
   { files: boolean, browser: boolean, confirmPublish: boolean, deleteFiles: boolean },
@@ -239,7 +262,7 @@ const work: Guard<Work> = shape({
   revision: number, artifactIds: strings, progress: string, createdAt: number, updatedAt: number, reviewAttempts: number,
   sourceMessageIds: strings, cwd: string,
 }, { outcome: oneOf("done", "failed", "cancelled"), parentWorkId: string, assignmentId: string, botApprovals: strings, t3RequireApproval: boolean,
-  t3Project: shape({ assignee: string, id: string }), t3Model: shape({ assignee: string, selection: t3ModelSelection }), herdrLaunch: shape({ assignee: string }, { agent: string, model: string }), context: string,
+  t3Project: shape({ assignee: string, id: string }), t3Model: shape({ assignee: string, selection: t3ModelSelection }), opencodeRequireApproval: boolean, opencodeModel: shape({ assignee: string, selection: opencodeModelSelection }), herdrLaunch: shape({ assignee: string }, { agent: string, model: string }), context: string,
   requestedBy: person, requestedByName: string, guestTouched: literalTrue, attachmentMessageIds: strings });
 const briefArtifact: Guard<BriefArtifact> = shape(
   { name: string },
@@ -252,7 +275,7 @@ const briefDispatch: Guard<BriefDispatch> = (value): value is BriefDispatch =>
 const brief: Guard<Brief> = shape({
   workId: string, botId: string, botName: string, threadId: string, goal: string, criteria: strings, scope: string,
   cwd: string, instructions: string, model: string, provider: string, permissions, connectedFolders: strings, context: string,
-}, { modelConfigId: string, agentConfig: botAgentConfig, thinkingLevel, t3RequireApproval: boolean, t3ProjectId: string, t3ModelSelection, t3ModelRequest, herdrAgent: string, herdrModel: string, filePaths: strings, dispatch: briefDispatch });
+}, { modelConfigId: string, agentConfig: botAgentConfig, thinkingLevel, t3RequireApproval: boolean, t3ProjectId: string, t3ModelSelection, t3ModelRequest, opencodeRequireApproval: boolean, opencodeModelSelection, opencodeModelRequest, herdrAgent: string, herdrModel: string, filePaths: strings, dispatch: briefDispatch });
 const assignment: Guard<Assignment> = shape({
   id: string, workId: string, assignee: string, brief, state: oneOf("pending", "running", "ended"),
   attempt: number, inputIds: strings, createdAt: number,
@@ -305,7 +328,7 @@ export const answeredVia: Guard<AttentionAnswerSource> = (value): value is Atten
   shape({ kind: oneOf("bot"), messageIds: strings })(value) ||
   shape({ kind: oneOf("bot_policy"), ruleId: string, riskLevel: approvalRiskLevel })(value) ||
   shape({ kind: oneOf("person"), id: accountPerson }, { messageIds: strings })(value) ||
-  shape({ kind: oneOf("card", "chat", "t3", "herdr") })(value);
+  shape({ kind: oneOf("card", "chat", "t3", "herdr", "opencode") })(value);
 const attention: Guard<Attention> = shape({
   id: string, botId: string, threadId: string, kind: attentionKind,
   question: string, options: strings, state: attentionState, createdAt: number,
@@ -326,7 +349,7 @@ const routine: Guard<Routine> = shape(
 const memory: Guard<Memory> = shape({ id: string, botId: string, text: string, sourceMessageIds: strings, revision: number });
 const mcpAccessFields = { botIds: strings, allowNewBots: boolean };
 const connector: Guard<ConnectorStatus> = shape({
-  id: string, name: string, transport: oneOf("mcp", "acp"), builtin: boolean, description: string, available: boolean,
+  id: string, name: string, transport: oneOf("mcp", "acp", "http"), builtin: boolean, description: string, available: boolean,
 }, {
   reason: string, tools: number, removable: boolean,
   dispatch: shape({ steer: boolean, cancel: boolean, reattach: boolean, permissionRelay: boolean, stream: boolean }),
@@ -345,6 +368,7 @@ const connector: Guard<ConnectorStatus> = shape({
     keepsRunningAfterLogout: boolean,
     defaultFolder: string,
   }),
+  opencode: opencodeConnectorDetails,
 });
 const chatActivity = oneOf(...CHAT_ACTIVITIES);
 const chatTools = shape({ steps: arrayOf(shape({ name: string, state: oneOf(...CHAT_TOOL_STATES) })) }, { earlier: number });
@@ -464,6 +488,7 @@ const commandFields = {
   "connector.t3.save": shape({ name: string, runtimeMode: mode }, { connectorId: string, url: string, token: string, approvalCredential: string }),
   "connector.t3.connect": shape({ connectorId: string, enabled: boolean }),
   "connector.t3.projects": shape({ connectorId: string }),
+  "connector.opencode.configure": shape({}, { url: string, password: string, clearPassword: boolean, testOnly: boolean }),
   "connector.herdr.refresh": shape({}),
   "connector.mcp.save": shape({ name: string, access: shape(mcpAccessFields) }, { connectorId: string, url: string, token: string }),
   "connector.mcp.connect": shape({ connectorId: string, enabled: boolean }),

@@ -11,6 +11,7 @@ import { errorMessage } from "../wire-values.ts";
 import { DEFAULT_BOT_MAX_CONCURRENT } from "../defaults.ts";
 import type { EventPayload, HostedMessageImage, Message, Report } from "../protocol.ts";
 import { T3CodeConnector } from "../connectors/t3code.ts";
+import { OpenCodeConnector } from "../connectors/opencode.ts";
 import { isHighRiskT3Approval } from "../connectors/t3-approvals.ts";
 import {
   addMessage,
@@ -577,8 +578,17 @@ export async function runTick(app: DeepBotApp) {
                 (assignment.assignee.startsWith("herdr:") ||
                   l.data.connectors.some((c) => c.id === assignment.assignee && Boolean(c.herdr?.machine)))),
             );
+            const isOpenCodeCard = Boolean(
+              !isHerdrCard &&
+              a.remoteRequest?.kind === "approval" &&
+              (a.remoteRequest.executor?.kind === "opencode" ||
+                assignment?.assignee === "opencode" ||
+                (assignment && app.dispatchers.get(assignment.assignee) instanceof OpenCodeConnector) ||
+                (assignment && l.data.connectors.some((c) => c.id === assignment.assignee && Boolean(c.opencode)))),
+            );
             const isT3Card = Boolean(
               !isHerdrCard &&
+              !isOpenCodeCard &&
               a.remoteRequest?.kind === "approval" &&
               (a.remoteRequest.executor?.kind === "t3" ||
                 assignment?.assignee === "t3code" ||
@@ -593,7 +603,7 @@ export async function runTick(app: DeepBotApp) {
                     l.data.connectors.some((c) => c.id === assignment.assignee && Boolean(c.remoteT3))))),
             );
             const workForCard = a.workId ? l.data.works.find((w) => w.id === a.workId) : undefined;
-            const highRiskT3 = isT3Card && a.remoteRequest?.kind === "approval" && isHighRiskT3Approval(a.remoteRequest.risk);
+            const highRiskT3 = (isT3Card || isOpenCodeCard) && a.remoteRequest?.kind === "approval" && isHighRiskT3Approval(a.remoteRequest.risk);
             const canBotApproveHerdr = herdrBotApprovalEnabled && isHerdrCard && !isRemoteHerdrCard;
             const canBotApproveT3 = Boolean(
               herdrBotApprovalEnabled &&
@@ -604,6 +614,14 @@ export async function runTick(app: DeepBotApp) {
               (workForCard?.requestedBy ?? "me") === "me" &&
               !workForCard?.guestTouched,
             );
+            const canBotApproveOpenCode = Boolean(
+              herdrBotApprovalEnabled &&
+              isOpenCodeCard &&
+              !highRiskT3 &&
+              !workForCard?.opencodeRequireApproval &&
+              (workForCard?.requestedBy ?? "me") === "me" &&
+              !workForCard?.guestTouched,
+            );
             return {
               attentionId: a.id,
               ...(a.workId ? { workId: a.workId } : {}),
@@ -611,6 +629,7 @@ export async function runTick(app: DeepBotApp) {
               canBotAnswer,
               ...(canBotApproveHerdr ? { canBotApproveHerdr: true } : {}),
               ...(canBotApproveT3 ? { canBotApproveT3: true } : {}),
+              ...(canBotApproveOpenCode ? { canBotApproveOpenCode: true } : {}),
               ...(highRiskT3 ? { highRisk: true } : {}),
               ...(a.remoteRequest?.kind === "approval" && a.remoteRequest.risk ? { risk: a.remoteRequest.risk } : {}),
               question: Array.from(a.question).slice(0, 300).join(""),
@@ -924,7 +943,12 @@ export async function processEffect(app: DeepBotApp, effectId: string): Promise<
       if (!l.effects.some(entry => entry.id === effect.id)) return false;
       l.effects = l.effects.filter(entry => entry.id !== effect.id);
       if ("value" in result) {
-        app.resolveRemoteAttention(l, a.id, reportId, result.value, result.resolvedBy === "t3" ? { kind: "t3" } : undefined);
+        const externalVia = result.resolvedBy === "t3"
+          ? ({ kind: "t3" } as const)
+          : result.resolvedBy === "opencode"
+            ? ({ kind: "opencode" } as const)
+            : undefined;
+        app.resolveRemoteAttention(l, a.id, reportId, result.value, externalVia);
         if (effect.botAnswer) {
           const current = l.data.attentions.find(entry => entry.id === attention.id) ?? attention;
           const work = current.workId ? l.data.works.find(w => w.id === current.workId) : undefined;
@@ -932,7 +956,9 @@ export async function processEffect(app: DeepBotApp, effectId: string): Promise<
           if (!l.requests[receiptId]) {
             const text = result.resolvedBy === "t3"
               ? `该提问已先在 T3 Code 处理（${result.value}），未重复提交。`
-              : formatBotAnswerReceipt(effect.botAnswer.confirmedAt, result.value, effect.botAnswer.reply);
+              : result.resolvedBy === "opencode"
+                ? `该提问已先在 OpenCode 处理（${result.value}），未重复提交。`
+                : formatBotAnswerReceipt(effect.botAnswer.confirmedAt, result.value, effect.botAnswer.reply);
             addMessage(l, {
               threadId: current.threadId,
               author: { kind: "bot", id: current.botId },

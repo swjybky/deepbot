@@ -39,7 +39,7 @@ export interface DispatchPort {
   /** Best-effort live progress snapshot for remote executors (e.g. T3 Code threads). */
   inspectProgress?(session: SessionRef): Promise<T3ThreadProgress | undefined>;
   respondPermission?(session: SessionRef, reportId: string, approved: boolean): Promise<void>;
-  respondRequest?(session: SessionRef, reportId: string, input: { inputId: string; value: string; answers?: RemoteAnswers }): Promise<{ value: string; resolvedBy?: "self" | "t3" } | { error: string }>;
+  respondRequest?(session: SessionRef, reportId: string, input: { inputId: string; value: string; answers?: RemoteAnswers }): Promise<{ value: string; resolvedBy?: "self" | "t3" | "opencode" } | { error: string }>;
   respondHerdrPermission?(session: SessionRef, input: HerdrPermissionInput): Promise<HerdrPermissionResponse>;
 }
 

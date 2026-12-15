@@ -29,6 +29,7 @@ function SelfTile(props: { expanded: boolean; onToggle: () => void }) {
 function ExecutorTiles(props: { onEditRemote: (id: string) => void; deleteAction: ConnectorDeleteAction }) {
   const connectors = () => runtime().connectors;
   const t3 = () => connectors().find(connector => connector.id === "t3code");
+  const opencode = () => connectors().find(connector => connector.id === "opencode");
   const localHerdr = () => connectors().find(connector => connector.herdr && !connector.herdr.machine);
   const remoteHerdrs = () => connectors().filter(connector => Boolean(connector.herdr?.machine));
   const remotes = () => connectors().filter(connector => connector.remoteT3);
@@ -74,8 +75,114 @@ function ExecutorTiles(props: { onEditRemote: (id: string) => void; deleteAction
     });
   });
   effect(() => {
-    if (modal() !== "settings") untracked(closeEditor);
+    if (modal() !== "settings") untracked(() => {
+      closeEditor();
+      closeOcEditor();
+    });
   });
+
+  const ocEditing = signal(false);
+  const ocUrl = signal("");
+  const ocPassword = signal("");
+  const ocRequest = signal("");
+  const ocTestRequest = signal("");
+  const ocSettings = () => opencode()?.opencode;
+  const ocSavedUrl = () => ocSettings()?.configuredUrl ?? "";
+  const ocSaving = () => requestPending(ocRequest());
+  const ocTesting = () => requestPending(ocTestRequest());
+  const ocBusy = () => ocSaving() || ocTesting();
+  const closeOcEditor = () => {
+    configureSectionLayout();
+    ocEditing.set(false);
+    ocUrl.set("");
+    ocPassword.set("");
+    if (!ocSaving()) {
+      if (requestStatus(ocRequest())?.status === "failed") dismissFeedback(ocRequest());
+      ocRequest.set("");
+    }
+  };
+  const saveOc = () => {
+    if (!canSend() || ocBusy()) return;
+    if (requestStatus(ocRequest())?.status === "failed") dismissFeedback(ocRequest());
+    ocRequest.set(command({
+      type: "connector.opencode.configure",
+      url: ocUrl().trim(),
+      ...(ocPassword().trim() ? { password: ocPassword().trim() } : {}),
+    }));
+  };
+  const testOc = () => {
+    if (!canSend() || ocBusy()) return;
+    if (requestStatus(ocTestRequest())?.status === "failed") dismissFeedback(ocTestRequest());
+    ocTestRequest.set(command({ type: "connector.opencode.configure", testOnly: true }));
+  };
+  effect(() => {
+    const id = ocRequest();
+    if (requestStatus(id)?.status === "succeeded") untracked(() => {
+      closeOcEditor();
+      notify("success", "OpenCode 配置已保存并连接", id);
+    });
+  });
+  effect(() => {
+    const id = ocTestRequest();
+    if (requestStatus(id)?.status === "succeeded") untracked(() => {
+      ocTestRequest.set("");
+      notify("success", "OpenCode 桌面端连接正常", id);
+    });
+  });
+  const ocInfo = () => {
+    const cfg = ocSettings();
+    const active = cfg?.activeUrl;
+    const configured = cfg?.configuredUrl;
+    const endpointText = active
+      ? `${active}（${configured ? "手动配置" : "自动发现"}）`
+      : configured
+        ? `${configured}（手动配置）`
+        : "自动发现（未检测到）";
+    const def = cfg?.defaultModel;
+    const modelCount = cfg?.models?.length ?? 0;
+    const modelText = def
+      ? `${def.providerID}/${def.modelID}${modelCount ? ` · ${modelCount} 个可用` : ""}`
+      : modelCount
+        ? `${modelCount} 个可用模型`
+        : cfg?.version
+          ? `版本 ${cfg.version}`
+          : "连接后自动读取";
+    return [
+      { label: "连接地址", value: endpointText, testID: "opencode-url-status" },
+      { label: "默认模型", value: modelText, testID: "opencode-model-status" },
+    ];
+  };
+  const renderOpenCode = () => (
+    <TileCard
+      icon="terminal" title={opencode()?.name ?? "OpenCode"} subtitle="桌面执行器" testID="connector-opencode"
+      status={{ online: !!opencode()?.available, label: opencode()?.available ? "可用" : "未连接" }}
+      description={opencode()?.available ? undefined : opencode()?.reason}
+      info={ocEditing() ? undefined : ocInfo()}
+      actions={ocEditing() ? <>
+        <Button size="sm" label="取消" disabled={ocSaving()} onPress={closeOcEditor} testID="opencode-cancel" />
+        <Button size="sm" variant="primary" label={ocSaving() ? "检测中" : "保存并检测"}
+          disabled={!canSend() || ocBusy()} onPress={saveOc} testID="opencode-save" />
+      </> : <>
+        <Button size="sm" label={ocTesting() ? "检测中" : "检测连接"} disabled={!canSend() || ocBusy()} onPress={testOc} testID="opencode-test" />
+        <Button size="sm" label="配置连接" disabled={ocBusy()}
+          onPress={() => { configureSectionLayout(); ocUrl.set(ocSavedUrl()); ocPassword.set(""); ocEditing.set(true); }} testID="opencode-configure" />
+      </>}
+    >
+      {ocEditing() ? <View class="w-full min-w-0 gap-3" testID="opencode-editor">
+        <FormField label="本机连接地址（留空自动发现）">
+          <TextField value={ocUrl()} onChange={value => ocUrl.set(value)} onSubmit={saveOc}
+            accessibilityLabel="OpenCode 连接地址" placeholder="留空自动发现，或填 http://127.0.0.1:端口"
+            readonly={ocSaving()} autoFocus testID="opencode-url" />
+        </FormField>
+        <FormField label="访问密码（可选）">
+          <TextField value={ocPassword()} onChange={value => ocPassword.set(value)} onSubmit={saveOc}
+            accessibilityLabel="OpenCode 访问密码"
+            placeholder={ocSettings()?.hasPassword ? "已保存密码，留空保留原密码" : "留空自动读取本机 service.json"}
+            masked readonly={ocSaving()} testID="opencode-password" />
+        </FormField>
+      </View> : null}
+    </TileCard>
+  );
 
   const info = () => {
     const granted = settings()?.grantedMode;
@@ -86,6 +193,7 @@ function ExecutorTiles(props: { onEditRemote: (id: string) => void; deleteAction
   };
   const items = () => [
     ...(t3() ? [{ id: "t3code", wide: editing() }] : []),
+    ...(opencode() ? [{ id: "opencode", wide: ocEditing() }] : []),
     ...(localHerdr() ? [{ id: localHerdr()!.id }] : []),
     ...remoteHerdrs().map(connector => ({ id: connector.id })),
     ...remotes().map(connector => ({ id: connector.id })),
@@ -130,6 +238,7 @@ function ExecutorTiles(props: { onEditRemote: (id: string) => void; deleteAction
   const renderItem = (id: string) => {
     if (!id) return <AddTileCard title="添加执行器" subtitle="远端 T3 Code" accessibilityLabel="添加执行器" testID="executor-add" onPress={() => props.onEditRemote("")} />;
     if (id === "t3code") return renderT3();
+    if (id === "opencode") return renderOpenCode();
     return <If when={connectors().find(entry => entry.id === id)}>{connector =>
       <If when={connector().herdr} else={
         <If when={connector().remoteT3} else={<AcpTile connector={connector()} deleteAction={props.deleteAction(connector)} />}>

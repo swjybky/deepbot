@@ -59,6 +59,7 @@ import {
 import { updateMcpBotAccess } from "../connectors/managed-mcp.ts";
 import { createConnectorTools } from "../connectors/mcp-tools.ts";
 import { T3CodeConnector } from "../connectors/t3code.ts";
+import { OpenCodeConnector } from "../connectors/opencode.ts";
 import { HerdrConnector } from "../connectors/herdr.ts";
 import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
 import { remoteT3Candidate, remoteT3Connector, type RemoteT3Command } from "../connectors/t3-remote.ts";
@@ -99,6 +100,35 @@ async function configureT3Token(
     l.requests[cmd.requestId] = digest;
     changed(l);
   });
+}
+
+async function configureOpenCode(
+  app: DeepBotApp,
+  cmd: Extract<HostMessage, { type: "connector.opencode.configure" }>,
+  digest: string,
+) {
+  const previous = (await app.ledgerSnapshot()).requests[cmd.requestId];
+  if (previous === digest) return;
+  if (previous) throw new Error("requestId 已被其他内容使用");
+
+  const connector = app.dispatchers.get("opencode");
+  if (!(connector instanceof OpenCodeConnector)) throw new Error("OpenCode 连接器不可用");
+  const signal = AbortSignal.any([app.connectorShutdown.signal, AbortSignal.timeout(10_000)]);
+  let configError: unknown;
+  try {
+    await connector.configure(cmd, signal);
+  } catch (error) {
+    configError = error;
+  }
+  const status = await connector.status();
+  await app.mutateState(l => {
+    l.data.connectors = l.data.connectors.some(c => c.id === status.id)
+      ? l.data.connectors.map(c => c.id === status.id ? status : c)
+      : [...l.data.connectors, status];
+    if (!configError) l.requests[cmd.requestId] = digest;
+    changed(l);
+  });
+  if (configError) throw configError;
 }
 
 async function configureRemoteT3(
@@ -204,9 +234,10 @@ export async function removeExecutorBindings(app: DeepBotApp, l: Ledger, tx: Tx,
     a.outcome = "interrupted";
   }
   for (const w of l.data.works) {
-    const linked = w.t3Project?.assignee === id || w.t3Model?.assignee === id;
+    const linked = w.t3Project?.assignee === id || w.t3Model?.assignee === id || w.opencodeModel?.assignee === id;
     if (w.t3Project?.assignee === id) delete w.t3Project;
     if (w.t3Model?.assignee === id) delete w.t3Model;
+    if (w.opencodeModel?.assignee === id) delete w.opencodeModel;
     if (w.state === "open" && (w.assignmentId ? activeIds.has(w.assignmentId) : workIds.has(w.id))) {
       w.state = "ended";
       w.phase = w.outcome = "cancelled";
@@ -830,9 +861,10 @@ export async function executeLocalCommand(
     return { seq, events: captured };
   }
   if (cmd.type === "connector.t3.configure" || cmd.type === "connector.t3.save" || cmd.type === "connector.t3.connect" ||
+      cmd.type === "connector.opencode.configure" ||
       cmd.type === "connector.herdr.refresh" ||
       cmd.type === "connector.mcp.save" || cmd.type === "connector.mcp.connect" || cmd.type === "connector.delete") {
-    if (guest && cmd.type === "connector.herdr.refresh") throw ownerOnly();
+    if (guest && (cmd.type === "connector.herdr.refresh" || cmd.type === "connector.opencode.configure")) throw ownerOnly();
     // Serialize credential changes while the host continues to handle chat and other commands.
     app.connectorUpdate = app.connectorUpdate.then(async () => {
       if (app.closing) return;
@@ -843,6 +875,7 @@ export async function executeLocalCommand(
         if (cmd.type === "connector.delete") await deleteConnector(app, cmd, digest);
         else if (cmd.type === "connector.t3.configure") await configureT3Token(app, cmd, digest);
         else if (cmd.type === "connector.t3.save" || cmd.type === "connector.t3.connect") await configureRemoteT3(app, cmd, digest);
+        else if (cmd.type === "connector.opencode.configure") await configureOpenCode(app, cmd, digest);
         else if (cmd.type === "connector.herdr.refresh") await app.refreshHerdrMachines();
         else await app.mcp.configure(cmd, digest);
         result = { type: "ack", requestId: cmd.requestId };

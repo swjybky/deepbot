@@ -88,7 +88,7 @@ export type SkillEntry = {
   updatedAt: number;
 };
 
-export const APPROVAL_EXECUTOR_KINDS = ["t3", "herdr", "acp"] as const;
+export const APPROVAL_EXECUTOR_KINDS = ["t3", "herdr", "acp", "opencode"] as const;
 export type ApprovalExecutorKind = typeof APPROVAL_EXECUTOR_KINDS[number];
 
 export const APPROVAL_RISK_LEVELS = ["low", "medium", "high", "critical"] as const;
@@ -427,6 +427,8 @@ export type Work = {
   t3RequireApproval?: boolean;
   t3Project?: { assignee: string; id: string };
   t3Model?: { assignee: string; selection: T3ModelSelection };
+  opencodeRequireApproval?: boolean;
+  opencodeModel?: { assignee: string; selection: OpenCodeModelSelection };
   herdrLaunch?: { assignee: string; agent?: string; model?: string };
   createdAt: number;
   updatedAt: number;
@@ -474,6 +476,9 @@ export type Brief = {
   t3ProjectId?: string;
   t3ModelSelection?: T3ModelSelection;
   t3ModelRequest?: T3ModelRequest;
+  opencodeRequireApproval?: boolean;
+  opencodeModelSelection?: OpenCodeModelSelection;
+  opencodeModelRequest?: OpenCodeModelRequest;
   /** Herdr dispatch: which configured agent to start, and its model; absent: the configured defaults. */
   herdrAgent?: string;
   herdrModel?: string;
@@ -738,6 +743,7 @@ export type AttentionAnswerSource =
   | { kind: "chat" }
   | { kind: "t3" }
   | { kind: "herdr" }
+  | { kind: "opencode" }
   | { kind: "person"; id: AccountPersonId; messageIds?: string[] };
 export type Attention = {
   id: string;
@@ -891,6 +897,23 @@ export type T3ThreadProgress = {
   latestAssistantMessage?: string;
 };
 export type T3Project = { id: string; workspaceRoot: string; title?: string; defaultModelSelection?: T3ModelSelection };
+export type OpenCodeModelSelection = { providerID: string; modelID: string; variant?: string };
+export type OpenCodeModelRequest = { provider?: string; model?: string; thinkingLevel?: string };
+export type OpenCodeModelEntry = { providerID: string; id: string; name?: string; variants?: string[] };
+export type OpenCodeConnectorDetails = {
+  /** User-configured loopback URL; omitted when auto-discovering via service.json. */
+  configuredUrl?: string;
+  /** Active resolved loopback URL. */
+  activeUrl?: string;
+  /** Whether a manual password override is saved. */
+  hasPassword?: boolean;
+  /** Reported OpenCode service version from GET /api/info. */
+  version?: string;
+  /** Default model reported by GET /api/model/default. */
+  defaultModel?: OpenCodeModelSelection;
+  /** Enabled chat models advertised by OpenCode. */
+  models?: OpenCodeModelEntry[];
+};
 export type McpAccess = { botIds: string[]; allowNewBots: boolean };
 export const HERDR_MACHINE_STATES = ["connecting", "connected", "needs_login", "unreachable"] as const;
 export type HerdrMachineState = typeof HERDR_MACHINE_STATES[number];
@@ -911,7 +934,7 @@ export type HerdrConnectorDetails = {
 export type ConnectorStatus = {
   id: string;
   name: string;
-  transport: "mcp" | "acp";
+  transport: "mcp" | "acp" | "http";
   builtin: boolean;
   /** Has a user-owned definition that DeepBot can remove. */
   removable?: boolean;
@@ -935,6 +958,8 @@ export type ConnectorStatus = {
   mcp?: McpAccess & { kind: "http" | "stdio"; enabled: boolean; hasCredential: boolean };
   /** The built-in local Herdr connector or a remote Herdr machine projected from herdr-core. */
   herdr?: HerdrConnectorDetails;
+  /** The built-in local OpenCode desktop connector. */
+  opencode?: OpenCodeConnectorDetails;
 };
 /** One agent a Bot may start in Herdr: `command args… [modelFlag model]`, as configured in connectors.json. */
 export type HerdrAgentProfile = { id: string; name?: string; command: string; args?: string[]; modelFlag?: string; models?: string[]; defaultModel?: string };
@@ -1071,6 +1096,7 @@ export type Command =
   | { type: "connector.t3.save"; connectorId?: string; name: string; url?: string; token?: string; approvalCredential?: string; runtimeMode: T3RuntimeMode }
   | { type: "connector.t3.connect"; connectorId: string; enabled: boolean }
   | { type: "connector.t3.projects"; connectorId: string }
+  | { type: "connector.opencode.configure"; url?: string; password?: string; clearPassword?: boolean; testOnly?: boolean }
   | { type: "connector.herdr.refresh" }
   | { type: "connector.mcp.save"; connectorId?: string; name: string; url?: string; token?: string; access: McpAccess }
   | { type: "connector.mcp.connect"; connectorId: string; enabled: boolean }

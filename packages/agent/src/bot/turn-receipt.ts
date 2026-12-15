@@ -16,7 +16,7 @@ const batchData = shape({ messageIds: arrayOf(string) }, { requestId: string });
 const diagnostic = shape({ severity: string, message: string, code: string });
 export const TURN_ACTIONS: Record<string, string> = {
   say: "发送聊天回复", react: "添加表情", ask: "发送提问", question_answer: "提交提问答复",
-  herdr_permission_respond: "处理 Herdr 权限审批", t3_permission_respond: "处理 T3 Code 权限审批", route_propose: "提出派活规矩",
+  herdr_permission_respond: "处理 Herdr 权限审批", t3_permission_respond: "处理 T3 Code 权限审批", opencode_permission_respond: "处理 OpenCode 权限审批", route_propose: "提出派活规矩",
   memory_set: "保存记忆", memory_forget: "删除记忆", folder_remember: "关联文件夹", folder_forget: "解除文件夹关联",
   project_bot_md: "读写项目 BOT.md",
   routine_set: "保存例行", routine_delete: "请求删除例行", work_start: "发起事项", work_send: "补充事项", work_reassign: "改派事项",

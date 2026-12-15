@@ -14,6 +14,7 @@ import { DeepBotApp } from "./runtime/app.ts";
 import { createConfiguredModelRuntime } from "./runtime/model-config.ts";
 import { dataDirectory, prepareDataDirectory } from "./runtime/data-directory.ts";
 import { resolveExplicitT3ConnectorModel, T3CodeConnector } from "./connectors/t3code.ts";
+import { OpenCodeConnector } from "./connectors/opencode.ts";
 import { ACPConnector } from "./connectors/acp.ts";
 import { HerdrConnector } from "./connectors/herdr.ts";
 import { readConnectorsConfig } from "./connectors/config.ts";
@@ -72,6 +73,13 @@ async function main() {
       connectors: [
         new T3CodeConnector({
           dataDir, url: config.t3.url, token: config.t3.token, runtimeMode: config.t3.runtimeMode, approvalToken: config.t3.approvalToken, ...t3Model,
+          activePermissions: async assignmentId => app?.activeAssignmentPermissions(assignmentId),
+          activeApprovalContext: async assignmentId => app?.activeApprovalContext(assignmentId),
+        }),
+        new OpenCodeConnector({
+          dataDir,
+          url: config.opencode.url,
+          password: config.opencode.password,
           activePermissions: async assignmentId => app?.activeAssignmentPermissions(assignmentId),
           activeApprovalContext: async assignmentId => app?.activeApprovalContext(assignmentId),
         }),
