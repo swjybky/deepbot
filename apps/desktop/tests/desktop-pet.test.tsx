@@ -797,7 +797,7 @@ test("Composer quick input sends directly to switched target Bot and returns hid
   expect(app.storage()["fixture:pet-hide-main-calls"]).toBe("1");
 });
 
-test("pet work status icons stay synced with sidebar counts and open the matching work overview popover", async () => {
+test("pet radial menu work status entries stay synced with sidebar counts and open the matching work overview popover", async () => {
   const app = await open("../FixtureApp.tsx", {
     width: 1280,
     height: 900,

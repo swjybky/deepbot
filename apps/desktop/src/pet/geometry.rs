@@ -4,16 +4,11 @@
 
 use super::PetPosition;
 
-pub const PET_WINDOW_WIDTH: i32 = 120;
+pub const PET_WINDOW_WIDTH: i32 = 108;
 pub const PET_WINDOW_HEIGHT: i32 = 112;
 pub const PET_ANCHOR_X: f64 = 50.0;
 pub const PET_ANCHOR_Y: f64 = 62.0;
 pub const PET_BODY_RADIUS: f64 = 38.0;
-pub const PET_WORK_BUTTON_X: f64 = 99.5;
-pub const PET_WORK_RUNNING_Y: f64 = 52.5;
-pub const PET_WORK_UNSEEN_Y: f64 = 82.0;
-pub const PET_WORK_BUTTON_RADIUS: f64 = 13.0;
-pub const PET_WORK_HIT_RADIUS: f64 = 14.5;
 pub const PET_SNAP_THRESHOLD: f64 = 48.0;
 pub const PET_DRAG_THRESHOLD: f64 = 5.0;
 pub const PET_LONG_PRESS_MS: u64 = 280;
@@ -29,10 +24,12 @@ pub const BUBBLE_GAP: i32 = 10;
 pub const BUBBLE_TOP_FLIP_THRESHOLD: f64 = 128.0;
 pub const BUBBLE_EDGE_MARGIN: i32 = 12;
 
-pub const RADIAL_RADIUS: f64 = 68.0;
-pub const RADIAL_BUTTON_RADIUS: f64 = 19.0;
-pub const RADIAL_HIT_RADIUS: f64 = 21.0;
+pub const RADIAL_RADIUS: f64 = 76.0;
+pub const RADIAL_BUTTON_RADIUS: f64 = 18.5;
+pub const RADIAL_HIT_RADIUS: f64 = 20.0;
 pub const RADIAL_MIRROR_THRESHOLD: f64 = 110.0;
+pub const RADIAL_ARC_HALF_SPAN_DEG: f64 = 76.0;
+pub const RADIAL_EDGE_MARGIN: f64 = RADIAL_BUTTON_RADIUS + 4.5;
 pub const RADIAL_ANIM_DURATION_MS: f64 = 160.0;
 pub const RADIAL_AUTO_CLOSE_MS: u64 = 4_000;
 pub const VOICE_CANCEL_DISTANCE: f64 = 64.0;
@@ -56,20 +53,35 @@ pub enum RadialSlot {
     Voice,
     QuickInput,
     BotSwitch,
+    WorkRunning,
+    WorkUnseen,
 }
 
 impl RadialSlot {
-    pub const ALL: [RadialSlot; 3] = [
+    pub const COUNT: usize = 5;
+    pub const ALL: [RadialSlot; Self::COUNT] = [
         RadialSlot::Voice,
         RadialSlot::QuickInput,
         RadialSlot::BotSwitch,
+        RadialSlot::WorkRunning,
+        RadialSlot::WorkUnseen,
     ];
 
     pub const fn angle_deg(self) -> f64 {
         match self {
-            RadialSlot::Voice => -50.0,
-            RadialSlot::QuickInput => 0.0,
-            RadialSlot::BotSwitch => 50.0,
+            RadialSlot::Voice => -76.0,
+            RadialSlot::QuickInput => -38.0,
+            RadialSlot::BotSwitch => 0.0,
+            RadialSlot::WorkRunning => 38.0,
+            RadialSlot::WorkUnseen => 76.0,
+        }
+    }
+
+    pub const fn work_status_kind(self) -> Option<PetWorkStatusKind> {
+        match self {
+            RadialSlot::WorkRunning => Some(PetWorkStatusKind::Running),
+            RadialSlot::WorkUnseen => Some(PetWorkStatusKind::Unseen),
+            _ => None,
         }
     }
 }
@@ -98,7 +110,7 @@ pub struct RadialMenuLayout {
     pub side: RadialSide,
     pub anchor_x: f64,
     pub anchor_y: f64,
-    pub slots: [RadialSlotLayout; 3],
+    pub slots: [RadialSlotLayout; RadialSlot::COUNT],
     pub picker_rect: Option<Rect>,
     pub picker_rows: Vec<(usize, Rect)>,
     pub picker_scroll: usize,
@@ -360,8 +372,8 @@ impl PetEdge {
     }
 }
 
-/// Two compact work-overview status buttons docked on the right side of the pet,
-/// mirroring the sidebar top-left "进行中" (`Running`) and "已完成" (`Unseen`) circles.
+/// Work-overview entry kinds exposed in the radial menu, mirroring sidebar top-left
+/// "进行中" (`Running`) and "已完成" (`Unseen`) circles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PetWorkStatusKind {
     Running,
@@ -369,8 +381,6 @@ pub enum PetWorkStatusKind {
 }
 
 impl PetWorkStatusKind {
-    pub const ALL: [PetWorkStatusKind; 2] = [PetWorkStatusKind::Running, PetWorkStatusKind::Unseen];
-
     pub const fn as_str(self) -> &'static str {
         match self {
             PetWorkStatusKind::Running => "running",
@@ -379,54 +389,14 @@ impl PetWorkStatusKind {
     }
 }
 
-/// Center `(cx, cy)` in pet-window local coordinates for each right-side work status button.
-pub const fn pet_work_button_center(kind: PetWorkStatusKind) -> (f64, f64) {
-    match kind {
-        PetWorkStatusKind::Running => (PET_WORK_BUTTON_X, PET_WORK_RUNNING_Y),
-        PetWorkStatusKind::Unseen => (PET_WORK_BUTTON_X, PET_WORK_UNSEEN_Y),
-    }
-}
-
-/// Hit-tests local coordinates against the two right-side work status buttons.
-/// Returns `None` whenever the buttons are hidden (e.g. during recording or right-side radial menu).
-pub fn hit_test_pet_work_status(px: f64, py: f64, visible: bool) -> Option<PetWorkStatusKind> {
-    if !visible || !px.is_finite() || !py.is_finite() {
-        return None;
-    }
-    let hit_r_sq = PET_WORK_HIT_RADIUS * PET_WORK_HIT_RADIUS;
-    for kind in PetWorkStatusKind::ALL {
-        let (cx, cy) = pet_work_button_center(kind);
-        let dx = px - cx;
-        let dy = py - cy;
-        if dx * dx + dy * dy <= hit_r_sq {
-            return Some(kind);
-        }
-    }
-    None
-}
-
-/// Interactive `XShape` scanline rectangles for the two right-side work status buttons.
-pub fn pet_work_status_input_rects(visible: bool) -> Vec<Rect> {
-    if !visible {
-        return Vec::new();
-    }
-    let mut rects = Vec::new();
-    for kind in PetWorkStatusKind::ALL {
-        let (cx, cy) = pet_work_button_center(kind);
-        rects.extend(circular_input_rects(cx, cy, PET_WORK_HIT_RADIUS, 2));
-    }
-    rects
-}
-
-/// Explicit state machine separating short click, drag-to-move, long-press direct voice hold
-/// on the pet body, and dedicated clicks on the right-side work status buttons.
+/// Explicit state machine separating short click, drag-to-move, and long-press direct voice hold
+/// on the pet body without scattered boolean flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PetPressMode {
     Idle,
     PendingHold,
     Dragging,
     VoiceHold { cancelling: bool },
-    WorkStatusButton(PetWorkStatusKind),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,7 +408,6 @@ pub enum PetPressAction {
     StartVoiceHold,
     VoiceCancelZone(bool),
     EndVoiceHold { cancelled: bool },
-    ActivateWorkStatus(PetWorkStatusKind),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,30 +429,6 @@ impl PetPressState {
     pub fn on_press_begin(&mut self) {
         self.mode = PetPressMode::PendingHold;
         self.suppress_click = false;
-    }
-
-    pub fn on_work_button_press(&mut self, kind: PetWorkStatusKind) {
-        self.mode = PetPressMode::WorkStatusButton(kind);
-        self.suppress_click = true;
-    }
-
-    pub fn pressed_work_button(&self) -> Option<PetWorkStatusKind> {
-        match self.mode {
-            PetPressMode::WorkStatusButton(kind) => Some(kind),
-            _ => None,
-        }
-    }
-
-    pub fn on_work_button_end(&mut self, released_on: Option<PetWorkStatusKind>) -> PetPressAction {
-        let prev = self.mode;
-        self.mode = PetPressMode::Idle;
-        self.suppress_click = true;
-        match prev {
-            PetPressMode::WorkStatusButton(kind) if released_on == Some(kind) => {
-                PetPressAction::ActivateWorkStatus(kind)
-            }
-            _ => PetPressAction::None,
-        }
     }
 
     pub fn on_long_press_timeout(&mut self) -> PetPressAction {
@@ -517,7 +462,7 @@ impl PetPressState {
                     PetPressAction::None
                 }
             }
-            PetPressMode::Idle | PetPressMode::WorkStatusButton(_) => PetPressAction::None,
+            PetPressMode::Idle => PetPressAction::None,
         }
     }
 
@@ -526,10 +471,6 @@ impl PetPressState {
         self.mode = PetPressMode::Idle;
         match prev {
             PetPressMode::PendingHold | PetPressMode::Idle => PetPressAction::None,
-            PetPressMode::WorkStatusButton(_) => {
-                self.suppress_click = true;
-                PetPressAction::None
-            }
             PetPressMode::Dragging => {
                 self.suppress_click = true;
                 PetPressAction::EndDrag
@@ -554,10 +495,6 @@ impl PetPressState {
             PetPressMode::Dragging => {
                 self.suppress_click = true;
                 PetPressAction::EndDrag
-            }
-            PetPressMode::WorkStatusButton(_) => {
-                self.suppress_click = true;
-                PetPressAction::None
             }
             PetPressMode::PendingHold | PetPressMode::Idle => PetPressAction::None,
         }
@@ -903,7 +840,74 @@ pub fn choose_radial_side(pet_cx: f64, work_area: Rect) -> RadialSide {
     }
 }
 
-/// Computes the companion transparent overlay window geometry, 3 radial button positions,
+/// Computes adaptive fan angles (in degrees, relative to the chosen side's horizontal axis)
+/// for all 5 radial slots so buttons stay evenly spaced, never overlap the pet or each other,
+/// and rotate smoothly inside `work_area` near top/bottom edges and all four corners.
+fn compute_radial_slot_angles_deg(
+    pet_cx: f64,
+    pet_cy: f64,
+    work_area: Rect,
+    side: RadialSide,
+) -> [f64; RadialSlot::COUNT] {
+    let min_gx = work_area.x as f64 + RADIAL_EDGE_MARGIN;
+    let max_gx = (work_area.right() as f64 - RADIAL_EDGE_MARGIN).max(min_gx);
+    let min_gy = work_area.y as f64 + RADIAL_EDGE_MARGIN;
+    let max_gy = (work_area.bottom() as f64 - RADIAL_EDGE_MARGIN).max(min_gy);
+
+    // Back-edge horizontal limit prevents wrapping past ±90° off the edge behind the pet.
+    let back_cos_min = match side {
+        RadialSide::Right => ((min_gx - pet_cx) / RADIAL_RADIUS).clamp(-1.0, 1.0),
+        RadialSide::Left => ((pet_cx - max_gx) / RADIAL_RADIUS).clamp(-1.0, 1.0),
+    };
+    let back_limit_deg = back_cos_min.acos().to_degrees();
+
+    // Vertical limits only bind when the radial circle actually intersects the top or bottom edge.
+    let top_ratio = (min_gy - pet_cy) / RADIAL_RADIUS;
+    let top_min_deg = if top_ratio > -1.0 {
+        top_ratio.clamp(-1.0, 1.0).asin().to_degrees()
+    } else {
+        -180.0
+    };
+    let bottom_ratio = (max_gy - pet_cy) / RADIAL_RADIUS;
+    let bottom_max_deg = if bottom_ratio < 1.0 {
+        bottom_ratio.clamp(-1.0, 1.0).asin().to_degrees()
+    } else {
+        180.0
+    };
+
+    let valid_min = top_min_deg.max(-back_limit_deg);
+    let valid_max = bottom_max_deg.min(back_limit_deg);
+    if valid_min >= valid_max {
+        return RadialSlot::ALL.map(RadialSlot::angle_deg);
+    }
+
+    let ideal_span = RADIAL_ARC_HALF_SPAN_DEG * 2.0;
+    let (arc_start, arc_end) = if valid_max - valid_min >= ideal_span {
+        let mut lo = -RADIAL_ARC_HALF_SPAN_DEG;
+        let mut hi = RADIAL_ARC_HALF_SPAN_DEG;
+        if lo < valid_min {
+            let shift = valid_min - lo;
+            lo += shift;
+            hi += shift;
+        } else if hi > valid_max {
+            let shift = hi - valid_max;
+            lo -= shift;
+            hi -= shift;
+        }
+        (lo, hi)
+    } else {
+        (valid_min, valid_max)
+    };
+
+    let step = (arc_end - arc_start) / (RadialSlot::COUNT - 1) as f64;
+    let mut angles = [0.0_f64; RadialSlot::COUNT];
+    for (idx, angle) in angles.iter_mut().enumerate() {
+        *angle = arc_start + step * idx as f64;
+    }
+    angles
+}
+
+/// Computes the companion transparent overlay window geometry, 5 radial button positions,
 /// and optional Bot picker card/rows inside the active monitor work area.
 pub fn compute_radial_menu_layout(
     pet_cx: f64,
@@ -919,16 +923,28 @@ pub fn compute_radial_menu_layout(
         RadialSide::Left => -1.0,
     };
 
-    let mut global_slots = [(RadialSlot::Voice, 0.0_f64, 0.0_f64); 3];
+    let min_gx = work_area.x as f64 + RADIAL_EDGE_MARGIN;
+    let max_gx = (work_area.right() as f64 - RADIAL_EDGE_MARGIN).max(min_gx);
+    let min_gy = work_area.y as f64 + RADIAL_EDGE_MARGIN;
+    let max_gy = (work_area.bottom() as f64 - RADIAL_EDGE_MARGIN).max(min_gy);
+
+    let angles = compute_radial_slot_angles_deg(pet_cx, pet_cy, work_area, side);
+    let mut global_slots = [(RadialSlot::Voice, 0.0_f64, 0.0_f64); RadialSlot::COUNT];
     for (idx, slot) in RadialSlot::ALL.iter().enumerate() {
-        let rad = slot.angle_deg().to_radians();
-        let gx = pet_cx + sign * RADIAL_RADIUS * rad.cos();
-        let gy = pet_cy + RADIAL_RADIUS * rad.sin();
+        let rad = angles[idx].to_radians();
+        let gx = (pet_cx + sign * RADIAL_RADIUS * rad.cos()).clamp(min_gx, max_gx);
+        let gy = (pet_cy + RADIAL_RADIUS * rad.sin()).clamp(min_gy, max_gy);
         global_slots[idx] = (*slot, gx, gy);
     }
 
     let max_scroll = bot_count.saturating_sub(PICKER_MAX_VISIBLE_ROWS);
     let clamped_scroll = picker_scroll.min(max_scroll);
+
+    let bot_switch_gy = global_slots
+        .iter()
+        .find(|(slot, _, _)| *slot == RadialSlot::BotSwitch)
+        .map(|(_, _, gy)| *gy)
+        .unwrap_or(pet_cy);
 
     let global_picker = if picker_open {
         let visible_rows = bot_count.clamp(1, PICKER_MAX_VISIBLE_ROWS) as i32;
@@ -944,7 +960,7 @@ pub fn compute_radial_menu_layout(
         let px = ideal_x.clamp(min_x, max_x);
         let min_y = work_area.y + 8;
         let max_y = (work_area.bottom() - 8 - picker_h).max(min_y);
-        let ideal_y = (pet_cy + 16.0 - picker_h as f64 * 0.5).round() as i32;
+        let ideal_y = (bot_switch_gy - picker_h as f64 * 0.5).round() as i32;
         let py = ideal_y.clamp(min_y, max_y);
         Some(Rect::new(px, py, PICKER_WIDTH, picker_h))
     } else {
@@ -987,23 +1003,11 @@ pub fn compute_radial_menu_layout(
     let win_w = (max_x - min_x).max(80);
     let win_h = (max_y - min_y).max(80);
 
-    let slots = [
-        RadialSlotLayout {
-            slot: global_slots[0].0,
-            cx: global_slots[0].1 - win_x as f64,
-            cy: global_slots[0].2 - win_y as f64,
-        },
-        RadialSlotLayout {
-            slot: global_slots[1].0,
-            cx: global_slots[1].1 - win_x as f64,
-            cy: global_slots[1].2 - win_y as f64,
-        },
-        RadialSlotLayout {
-            slot: global_slots[2].0,
-            cx: global_slots[2].1 - win_x as f64,
-            cy: global_slots[2].2 - win_y as f64,
-        },
-    ];
+    let slots = global_slots.map(|(slot, gx, gy)| RadialSlotLayout {
+        slot,
+        cx: gx - win_x as f64,
+        cy: gy - win_y as f64,
+    });
 
     let picker_rect = global_picker.map(|p| Rect::new(p.x - win_x, p.y - win_y, p.width, p.height));
     let mut picker_rows = Vec::new();
@@ -1039,7 +1043,7 @@ pub fn radial_slot_position(layout: &RadialMenuLayout, slot: RadialSlot, eased: 
         .slots
         .iter()
         .find(|s| s.slot == slot)
-        .expect("all 3 slots exist");
+        .expect("all 5 slots exist");
     (
         layout.anchor_x + (target.cx - layout.anchor_x) * t,
         layout.anchor_y + (target.cy - layout.anchor_y) * t,
@@ -1047,7 +1051,7 @@ pub fn radial_slot_position(layout: &RadialMenuLayout, slot: RadialSlot, eased: 
 }
 
 /// Interactive `XShape` rectangles for the radial menu overlay window:
-/// covers only the 3 circular button hot zones (42px diameter) and the optional Bot picker card.
+/// covers only the 5 circular button hot zones and the optional Bot picker card.
 /// All transparent gaps, anchor space over the pet, and tooltip areas remain click-through.
 pub fn radial_menu_input_rects(layout: &RadialMenuLayout, eased: f64) -> Vec<Rect> {
     if eased <= 0.05 {
@@ -1067,7 +1071,7 @@ pub fn radial_menu_input_rects(layout: &RadialMenuLayout, eased: f64) -> Vec<Rec
     rects
 }
 
-/// Hit-tests a local pointer coordinate `(px, py)` against the Bot picker and 3 radial buttons.
+/// Hit-tests a local pointer coordinate `(px, py)` against the Bot picker and 5 radial buttons.
 pub fn hit_test_radial_menu(layout: &RadialMenuLayout, eased: f64, px: f64, py: f64) -> RadialMenuHit {
     if eased <= 0.25 {
         return RadialMenuHit::None;
@@ -1275,33 +1279,39 @@ mod tests {
     }
 
     #[test]
-    fn radial_menu_hit_testing_mirrors_slots_and_preserves_transparent_click_through() {
+    fn radial_menu_hit_testing_mirrors_all_5_slots_and_preserves_transparent_click_through() {
         let work_area = Rect::new(0, 32, 1280, 720);
 
-        // Free center position -> right-side fan (-50°, 0°, +50°).
+        // Free center position -> right-side 5-slot fan (-76°, -38°, 0°, +38°, +76°).
         let right = compute_radial_menu_layout(500.0, 400.0, work_area, RadialSide::Right, false, 3, 0);
         assert_eq!(right.side, RadialSide::Right);
         let (vx, vy) = radial_slot_position(&right, RadialSlot::Voice, 1.0);
         let (qx, qy) = radial_slot_position(&right, RadialSlot::QuickInput, 1.0);
         let (bx, by) = radial_slot_position(&right, RadialSlot::BotSwitch, 1.0);
-        assert!(vx > right.anchor_x && vy < right.anchor_y);
-        assert!((qx - (right.anchor_x + RADIAL_RADIUS)).abs() < 0.5 && (qy - right.anchor_y).abs() < 0.5);
-        assert!(bx > right.anchor_x && by > right.anchor_y);
+        let (rx, ry) = radial_slot_position(&right, RadialSlot::WorkRunning, 1.0);
+        let (ux, uy) = radial_slot_position(&right, RadialSlot::WorkUnseen, 1.0);
+        assert!(vx > right.anchor_x && qx > right.anchor_x && vy < qy && qy < by);
+        assert!((bx - (right.anchor_x + RADIAL_RADIUS)).abs() < 0.5 && (by - right.anchor_y).abs() < 0.5);
+        assert!(rx > right.anchor_x && ux > right.anchor_x && ry > by && uy > ry);
 
-        assert_eq!(hit_test_radial_menu(&right, 1.0, vx, vy), RadialMenuHit::Slot(RadialSlot::Voice));
-        assert_eq!(hit_test_radial_menu(&right, 1.0, qx, qy), RadialMenuHit::Slot(RadialSlot::QuickInput));
-        assert_eq!(hit_test_radial_menu(&right, 1.0, bx, by), RadialMenuHit::Slot(RadialSlot::BotSwitch));
+        for slot in RadialSlot::ALL {
+            let (sx, sy) = radial_slot_position(&right, slot, 1.0);
+            assert_eq!(hit_test_radial_menu(&right, 1.0, sx, sy), RadialMenuHit::Slot(slot));
+        }
         // Anchor over pet body and transparent gaps are NOT hit and NOT in XShape input rects.
         assert_eq!(hit_test_radial_menu(&right, 1.0, right.anchor_x, right.anchor_y), RadialMenuHit::None);
         let input = radial_menu_input_rects(&right, 1.0);
-        assert!(input.iter().any(|r| r.contains_point(qx, qy)));
+        for slot in RadialSlot::ALL {
+            let (sx, sy) = radial_slot_position(&right, slot, 1.0);
+            assert!(input.iter().any(|r| r.contains_point(sx, sy)), "slot {slot:?} missing from XShape");
+        }
         assert!(!input.iter().any(|r| r.contains_point(right.anchor_x, right.anchor_y)));
         assert!(!input.iter().any(|r| r.contains_point((right.win_w - 2) as f64, 2.0)));
 
-        // Right-snapped pet -> mirrored left fan (-130°, 180°, +130°) + Bot picker stays inside work_area.
-        let mirrored = compute_radial_menu_layout(1222.0, 620.0, work_area, RadialSide::Left, true, 8, 2);
-        let (mqx, mqy) = radial_slot_position(&mirrored, RadialSlot::QuickInput, 1.0);
-        assert!(mqx < mirrored.anchor_x && (mqy - mirrored.anchor_y).abs() < 0.5);
+        // Right-snapped pet -> mirrored left 5-slot fan + Bot picker stays inside work_area.
+        let mirrored = compute_radial_menu_layout(1222.0, 580.0, work_area, RadialSide::Left, true, 8, 2);
+        let (mbx, mby) = radial_slot_position(&mirrored, RadialSlot::BotSwitch, 1.0);
+        assert!(mbx < mirrored.anchor_x && (mby - mirrored.anchor_y).abs() < 0.5);
         assert!(mirrored.win_x >= work_area.x);
         assert!(mirrored.win_x + mirrored.win_w <= work_area.right());
         assert!(mirrored.win_y >= work_area.y);
@@ -1321,6 +1331,88 @@ mod tests {
             hit_test_radial_menu(&mirrored, 1.0, (pr.x + 10) as f64, (pr.y + 6) as f64),
             RadialMenuHit::PickerChrome
         );
+    }
+
+    #[test]
+    fn radial_menu_5_slots_never_overlap_or_clip_at_any_screen_edge_or_corner() {
+        let work_area = Rect::new(0, 32, 1280, 720);
+        let (min_cx, max_cx, min_cy, max_cy) = center_bounds(work_area);
+        let mid_cx = (min_cx + max_cx) * 0.5;
+        let mid_cy = (min_cy + max_cy) * 0.5;
+
+        let positions = [
+            ("center", mid_cx, mid_cy),
+            ("left-edge", min_cx, mid_cy),
+            ("right-edge", max_cx, mid_cy),
+            ("top-edge", mid_cx, min_cy),
+            ("bottom-edge", mid_cx, max_cy),
+            ("top-left", min_cx, min_cy),
+            ("top-right", max_cx, min_cy),
+            ("bottom-left", min_cx, max_cy),
+            ("bottom-right", max_cx, max_cy),
+        ];
+
+        for (label, pet_cx, pet_cy) in positions {
+            let side = choose_radial_side(pet_cx, work_area);
+            let layout = compute_radial_menu_layout(pet_cx, pet_cy, work_area, side, false, 4, 0);
+
+            assert!(layout.win_x >= work_area.x, "{label}: win_x clipped");
+            assert!(layout.win_x + layout.win_w <= work_area.right(), "{label}: win right clipped");
+            assert!(layout.win_y >= work_area.y, "{label}: win_y clipped");
+            assert!(layout.win_y + layout.win_h <= work_area.bottom(), "{label}: win bottom clipped");
+
+            let centers: Vec<(RadialSlot, f64, f64)> = RadialSlot::ALL
+                .into_iter()
+                .map(|slot| {
+                    let (sx, sy) = radial_slot_position(&layout, slot, 1.0);
+                    // Must stay strictly inside overlay window & global work_area with margin outside circle.
+                    let gx = layout.win_x as f64 + sx;
+                    let gy = layout.win_y as f64 + sy;
+                    assert!(
+                        gx - RADIAL_BUTTON_RADIUS >= work_area.x as f64 + 4.0,
+                        "{label} {slot:?}: left edge clipped (gx={gx})"
+                    );
+                    assert!(
+                        gx + RADIAL_BUTTON_RADIUS <= work_area.right() as f64 - 4.0,
+                        "{label} {slot:?}: right edge clipped (gx={gx})"
+                    );
+                    assert!(
+                        gy - RADIAL_BUTTON_RADIUS >= work_area.y as f64 + 4.0,
+                        "{label} {slot:?}: top edge clipped (gy={gy})"
+                    );
+                    assert!(
+                        gy + RADIAL_BUTTON_RADIUS <= work_area.bottom() as f64 - 4.0,
+                        "{label} {slot:?}: bottom edge clipped (gy={gy})"
+                    );
+                    assert!(sx - RADIAL_BUTTON_RADIUS >= 0.0 && sx + RADIAL_BUTTON_RADIUS <= layout.win_w as f64);
+                    assert!(sy - RADIAL_BUTTON_RADIUS >= 0.0 && sy + RADIAL_BUTTON_RADIUS <= layout.win_h as f64);
+
+                    // Must never overlap pet body.
+                    let dist_pet = (sx - layout.anchor_x).hypot(sy - layout.anchor_y);
+                    assert!(
+                        dist_pet >= PET_BODY_RADIUS + RADIAL_BUTTON_RADIUS + 10.0,
+                        "{label} {slot:?}: too close to pet body ({dist_pet})"
+                    );
+
+                    // Hit test resolves cleanly to this exact slot.
+                    assert_eq!(hit_test_radial_menu(&layout, 1.0, sx, sy), RadialMenuHit::Slot(slot));
+                    (slot, sx, sy)
+                })
+                .collect();
+
+            // Pairwise non-overlap across all 5 radial buttons (visual & hit-zone).
+            for i in 0..centers.len() {
+                for j in (i + 1)..centers.len() {
+                    let dist = (centers[i].1 - centers[j].1).hypot(centers[i].2 - centers[j].2);
+                    assert!(
+                        dist >= RADIAL_HIT_RADIUS * 2.0 + 2.0,
+                        "{label}: slots {:?} & {:?} overlap (dist={dist:.2})",
+                        centers[i].0,
+                        centers[j].0
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1450,62 +1542,12 @@ mod tests {
     }
 
     #[test]
-    fn work_status_buttons_sit_outside_pet_body_and_badge_with_click_through_gaps() {
-        let (rx, ry) = pet_work_button_center(PetWorkStatusKind::Running);
-        let (ux, uy) = pet_work_button_center(PetWorkStatusKind::Unseen);
-
-        // Both circles lie inside the pet window, to the right of the visual shark body (x <= 80),
-        // without overlapping each other or the top-right unread badge.
-        assert!(rx - PET_WORK_BUTTON_RADIUS > 80.0);
-        assert!(rx + PET_WORK_BUTTON_RADIUS < PET_WINDOW_WIDTH as f64);
-        assert!(uy - ry >= PET_WORK_BUTTON_RADIUS * 2.0 + 2.0);
-        assert!(uy + PET_WORK_BUTTON_RADIUS < PET_WINDOW_HEIGHT as f64);
-        let badge = pet_badge_rect();
-        assert!(!badge.contains_point(rx, ry));
-        assert!(!badge.contains_point(ux, uy));
-
-        // Hit testing detects both buttons when visible and ignores them when hidden.
-        assert_eq!(hit_test_pet_work_status(rx, ry, true), Some(PetWorkStatusKind::Running));
-        assert_eq!(hit_test_pet_work_status(ux, uy, true), Some(PetWorkStatusKind::Unseen));
-        assert_eq!(hit_test_pet_work_status(PET_ANCHOR_X, PET_ANCHOR_Y, true), None);
-        assert_eq!(hit_test_pet_work_status(2.0, 2.0, true), None);
-        assert_eq!(hit_test_pet_work_status(rx, ry, false), None);
-        assert_eq!(hit_test_pet_work_status(ux, uy, false), None);
-
-        // XShape input rects cover both buttons when visible, stay click-through in corners, and vanish when hidden.
-        let rects = pet_work_status_input_rects(true);
-        assert!(rects.iter().any(|r| r.contains_point(rx, ry)));
-        assert!(rects.iter().any(|r| r.contains_point(ux, uy)));
-        assert!(!rects.iter().any(|r| r.contains_point(PET_ANCHOR_X, PET_ANCHOR_Y)));
-        assert!(!rects.iter().any(|r| r.contains_point((PET_WINDOW_WIDTH - 2) as f64, 2.0)));
-        assert!(pet_work_status_input_rects(false).is_empty());
-    }
-
-    #[test]
-    fn pet_press_state_machine_isolates_work_status_buttons_from_drag_voice_and_body_click() {
-        let mut press = PetPressState::default();
-
-        // Clicking a right-side work status button never triggers drag, voice hold, or body click.
-        press.on_work_button_press(PetWorkStatusKind::Running);
-        assert_eq!(press.pressed_work_button(), Some(PetWorkStatusKind::Running));
-        assert_eq!(press.on_pointer_move(20.0, 0.0), PetPressAction::None);
-        assert_eq!(press.on_long_press_timeout(), PetPressAction::None);
-        assert!(!press.is_voice_hold());
-        assert_eq!(
-            press.on_work_button_end(Some(PetWorkStatusKind::Running)),
-            PetPressAction::ActivateWorkStatus(PetWorkStatusKind::Running)
-        );
-        assert_eq!(press.pressed_work_button(), None);
-        assert!(press.take_suppress_click());
-        assert!(!press.take_suppress_click());
-
-        // Dragging pointer off the button before release cancels activation while still suppressing body click.
-        press.on_work_button_press(PetWorkStatusKind::Unseen);
-        assert_eq!(press.on_work_button_end(None), PetPressAction::None);
-        assert!(press.take_suppress_click());
-
-        press.on_work_button_press(PetWorkStatusKind::Unseen);
-        assert_eq!(press.on_press_cancel(), PetPressAction::None);
-        assert!(press.take_suppress_click());
+    fn radial_work_slots_map_to_matching_work_overview_kinds() {
+        assert_eq!(RadialSlot::Voice.work_status_kind(), None);
+        assert_eq!(RadialSlot::QuickInput.work_status_kind(), None);
+        assert_eq!(RadialSlot::BotSwitch.work_status_kind(), None);
+        assert_eq!(RadialSlot::WorkRunning.work_status_kind(), Some(PetWorkStatusKind::Running));
+        assert_eq!(RadialSlot::WorkUnseen.work_status_kind(), Some(PetWorkStatusKind::Unseen));
+        assert_eq!(PET_WINDOW_WIDTH, 108);
     }
 }

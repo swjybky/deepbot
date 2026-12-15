@@ -10,10 +10,9 @@ use gtk4::{cairo, pango, prelude::*};
 
 use super::geometry::{
     BUBBLE_ARROW_SIZE, BUBBLE_CARD_WIDTH, BubbleDirection, BubbleLayout, PET_ANCHOR_X, PET_ANCHOR_Y,
-    PET_WORK_BUTTON_RADIUS, PICKER_HEADER_HEIGHT, PICKER_MAX_VISIBLE_ROWS, PetWorkStatusKind,
-    RADIAL_BUTTON_RADIUS, RadialMenuLayout, RadialMenuState, RadialSide, RadialSlot, Rect,
-    bubble_expanded_card_width, bubble_expanded_max_card_height, pet_work_button_center,
-    radial_slot_position,
+    PICKER_HEADER_HEIGHT, PICKER_MAX_VISIBLE_ROWS, PetWorkStatusKind, RADIAL_BUTTON_RADIUS,
+    RadialMenuLayout, RadialMenuState, RadialSide, RadialSlot, Rect, bubble_expanded_card_width,
+    bubble_expanded_max_card_height, radial_slot_position,
 };
 #[cfg(target_os = "linux")]
 use super::{PetBotOption, PetBubbleRenderState, PetVoiceRenderState};
@@ -105,17 +104,6 @@ impl PetWorkStatus {
     }
 }
 
-/// Pure visibility policy for the right-side work status icons:
-/// hidden while actively recording voice (so acoustic waves stay clean) and while the radial menu
-/// fans out on the right side (so the 3 radial slots never overlap the status buttons).
-pub const fn work_status_buttons_visible(
-    mood: PetMood,
-    radial_menu_visible: bool,
-    radial_menu_side: RadialSide,
-) -> bool {
-    !matches!(mood, PetMood::Recording) && !(radial_menu_visible && matches!(radial_menu_side, RadialSide::Right))
-}
-
 /// Formats one work-overview count to match sidebar `WorkOverview.tsx` (`–` when unavailable,
 /// `0` inactive, `1..=99` active, `99+` capped active).
 pub fn format_work_status_count(available: bool, count: u32) -> (String, bool) {
@@ -141,9 +129,6 @@ pub struct PetAnimState {
     pub badge_count: u32,
     pub approval_badge_count: u32,
     pub work_status: PetWorkStatus,
-    pub work_status_suppressed_by_menu: bool,
-    pub hovered_work_status: Option<PetWorkStatusKind>,
-    pub pressed_work_status: Option<PetWorkStatusKind>,
     pub voice_level: f64,
     pub voice_elapsed_ms: u32,
     pub voice_cancelling: bool,
@@ -163,9 +148,6 @@ impl Default for PetAnimState {
             badge_count: 0,
             approval_badge_count: 0,
             work_status: PetWorkStatus::default(),
-            work_status_suppressed_by_menu: false,
-            hovered_work_status: None,
-            pressed_work_status: None,
             voice_level: 0.0,
             voice_elapsed_ms: 0,
             voice_cancelling: false,
@@ -199,10 +181,6 @@ impl PetAnimState {
 
     pub fn set_work_status(&mut self, work_status: PetWorkStatus) {
         self.work_status = work_status;
-    }
-
-    pub fn work_status_visible(&self) -> bool {
-        self.effective_mood() != PetMood::Recording && !self.work_status_suppressed_by_menu
     }
 
     pub fn set_voice(&mut self, level: f64, elapsed_ms: u32, cancelling: bool) {
@@ -649,81 +627,6 @@ pub fn draw_pet(
     {
         draw_badge(widget, cr, width, height, cx + 23.0, cy - 28.0, &label, urgent, sec, opacity);
     }
-
-    // 9. Right-side compact work-status icons ("进行中" & "已完成"), matching sidebar top-left CountCircles.
-    if anim.work_status_visible() {
-        draw_work_status_buttons(widget, cr, anim, opacity);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn draw_work_status_buttons(
-    widget: &gtk4::DrawingArea,
-    cr: &cairo::Context,
-    anim: &PetAnimState,
-    opacity: f64,
-) {
-    for kind in PetWorkStatusKind::ALL {
-        let (bx, by) = pet_work_button_center(kind);
-        let r = PET_WORK_BUTTON_RADIUS;
-        let count = anim.work_status.count_for(kind);
-        let (label, active) = format_work_status_count(anim.work_status.available, count);
-        let hovered = anim.hovered_work_status == Some(kind);
-        let pressed = anim.pressed_work_status == Some(kind);
-
-        // Soft floating drop shadow so the white pill stays crisp on both light and dark wallpapers.
-        let shadow_alpha = if pressed {
-            0.09
-        } else if hovered {
-            0.18
-        } else {
-            0.13
-        };
-        let shadow_dy = if pressed { 0.8 } else { 1.4 };
-        cr.set_source_rgba(0.06, 0.05, 0.14, shadow_alpha * opacity);
-        cr.arc(bx, by + shadow_dy, r + 0.35, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-
-        // Circular card fill matching sidebar `bg-card` (#FFFFFF), `hover:bg-secondary` (#F6F6F5), `active:bg-chip` (#F1F1EF).
-        cr.arc(bx, by, r, 0.0, 2.0 * PI);
-        if pressed {
-            cr.set_source_rgba(0.945, 0.945, 0.937, 0.995 * opacity);
-        } else if hovered {
-            cr.set_source_rgba(0.965, 0.965, 0.961, 0.995 * opacity);
-        } else {
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.985 * opacity);
-        }
-        let _ = cr.fill_preserve();
-
-        // Hairline border matching sidebar `border-edge` (#E6E6E3) with subtle contrast on floating surfaces.
-        if pressed || hovered {
-            cr.set_source_rgba(0.75, 0.75, 0.735, 0.98 * opacity);
-            cr.set_line_width(1.05);
-        } else {
-            cr.set_source_rgba(0.875, 0.875, 0.863, 0.96 * opacity);
-            cr.set_line_width(0.95);
-        }
-        let _ = cr.stroke();
-
-        // Foreground tone matching `foreground` (#1A1A1A) when count > 0 and `faint-foreground` (#8A8A87) otherwise.
-        let (fr, fg, fb) = if active {
-            (0.102, 0.102, 0.102)
-        } else {
-            (0.541, 0.541, 0.529)
-        };
-
-        // Top vector stroke icon (`activity` or `check`, exact 24x24 paths from `ui/theme/icons.ts`).
-        draw_work_status_icon(cr, kind, bx, by - 4.4, (fr, fg, fb), opacity);
-
-        // Bottom tabular count directly underneath the icon.
-        let font_spec = if active { "Sans Bold" } else { "Sans" };
-        let font_size = if label.len() >= 3 { 7.4 } else { 8.6 };
-        let layout = make_pango_layout(widget, &label, font_spec, font_size);
-        let (tw, th) = layout.pixel_size();
-        cr.set_source_rgba(fr, fg, fb, opacity);
-        cr.move_to(bx - tw as f64 * 0.5, by + 4.9 - th as f64 * 0.5 - 0.5);
-        pangocairo::functions::show_layout(cr, &layout);
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -732,15 +635,16 @@ fn draw_work_status_icon(
     kind: PetWorkStatusKind,
     cx: f64,
     cy: f64,
+    scale: f64,
     rgb: (f64, f64, f64),
     opacity: f64,
 ) {
-    let icon_size = 9.6;
-    let scale = icon_size / 24.0;
+    let icon_size = 12.0 * scale;
+    let unit = icon_size / 24.0;
     cr.save().ok();
     cr.translate(cx, cy);
     cr.set_source_rgba(rgb.0, rgb.1, rgb.2, opacity);
-    cr.set_line_width(1.3);
+    cr.set_line_width(1.65 * scale);
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
     cr.new_path();
@@ -749,8 +653,8 @@ fn draw_work_status_icon(
             // Exact `activity` icon path: M3 12h4l3-6 4 12 3-6h4
             let pts = [(3.0, 12.0), (7.0, 12.0), (10.0, 6.0), (14.0, 18.0), (17.0, 12.0), (21.0, 12.0)];
             for (idx, (px, py)) in pts.iter().enumerate() {
-                let x = (*px - 12.0) * scale;
-                let y = (*py - 12.0) * scale;
+                let x = (*px - 12.0) * unit;
+                let y = (*py - 12.0) * unit;
                 if idx == 0 {
                     cr.move_to(x, y);
                 } else {
@@ -762,8 +666,8 @@ fn draw_work_status_icon(
             // Exact `check` icon path: M5 12l4 4L19 6
             let pts = [(5.0, 12.0), (9.0, 16.0), (19.0, 6.0)];
             for (idx, (px, py)) in pts.iter().enumerate() {
-                let x = (*px - 12.0) * scale;
-                let y = (*py - 11.5) * scale;
+                let x = (*px - 12.0) * unit;
+                let y = (*py - 11.5) * unit;
                 if idx == 0 {
                     cr.move_to(x, y);
                 } else {
@@ -774,6 +678,40 @@ fn draw_work_status_icon(
     }
     let _ = cr.stroke();
     cr.restore().ok();
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn draw_work_status_radial_slot(
+    widget: &gtk4::DrawingArea,
+    cr: &cairo::Context,
+    cx: f64,
+    cy: f64,
+    scale: f64,
+    kind: PetWorkStatusKind,
+    work_status: PetWorkStatus,
+    hovered: bool,
+    opacity: f64,
+) {
+    let count = work_status.count_for(kind);
+    let (label, active) = format_work_status_count(work_status.available, count);
+    let rgb = if hovered {
+        BRAND_PURPLE
+    } else if active {
+        (0.102, 0.102, 0.102)
+    } else {
+        (0.541, 0.541, 0.529)
+    };
+
+    draw_work_status_icon(cr, kind, cx, cy - 5.4 * scale, scale, rgb, opacity);
+
+    let font_spec = if active { "Sans Bold" } else { "Sans" };
+    let base_size = if label.len() >= 3 { 8.4 } else { 10.2 };
+    let layout = make_pango_layout(widget, &label, font_spec, (base_size * scale).max(6.0));
+    let (tw, th) = layout.pixel_size();
+    cr.set_source_rgba(rgb.0, rgb.1, rgb.2, opacity);
+    cr.move_to(cx - tw as f64 * 0.5, cy + 6.3 * scale - th as f64 * 0.5 - 0.5);
+    pangocairo::functions::show_layout(cr, &layout);
 }
 
 #[cfg(target_os = "linux")]
@@ -1514,8 +1452,9 @@ pub fn format_voice_elapsed(elapsed_ms: u32) -> String {
     format!("{mins}:{rem:02}")
 }
 
-/// Draws the floating radial menu (3 slots: Hold-to-Talk Voice, Quick Input, Bot Switch),
-/// hover/recording status pill, and optional scrollable Bot picker card in the companion overlay window.
+/// Draws the floating radial menu (5 slots: Hold-to-Talk Voice, Quick Input, Bot Switch,
+/// Running Work Overview, Unseen Done Work Overview), hover/recording status pill,
+/// and optional scrollable Bot picker card in the companion overlay window.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn draw_radial_menu(
@@ -1529,6 +1468,7 @@ pub fn draw_radial_menu(
     target_bot_name: Option<&str>,
     target_bot_color: Option<&str>,
     bot_options: &[PetBotOption],
+    work_status: PetWorkStatus,
     voice: Option<&PetVoiceRenderState>,
 ) {
     // 1. Clear full RGBA frame to transparent.
@@ -1551,7 +1491,7 @@ pub fn draw_radial_menu(
     let voice_recognizing = voice_phase == "recognizing";
     let voice_cancelling = voice.is_some_and(|v| v.cancelling);
 
-    // 2. Draw the 3 radial fan buttons.
+    // 2. Draw the 5 radial fan buttons.
     for slot in RadialSlot::ALL {
         let (sx, sy) = radial_slot_position(layout, slot, eased);
         let r = RADIAL_BUTTON_RADIUS * scale;
@@ -1597,6 +1537,32 @@ pub fn draw_radial_menu(
             RadialSlot::QuickInput => draw_quick_input_icon(cr, sx, sy, scale, hovered, opacity),
             RadialSlot::BotSwitch => {
                 draw_bot_switch_icon(widget, cr, sx, sy, scale, bot_label, target_bot_color, opacity);
+            }
+            RadialSlot::WorkRunning => {
+                draw_work_status_radial_slot(
+                    widget,
+                    cr,
+                    sx,
+                    sy,
+                    scale,
+                    PetWorkStatusKind::Running,
+                    work_status,
+                    hovered,
+                    opacity,
+                );
+            }
+            RadialSlot::WorkUnseen => {
+                draw_work_status_radial_slot(
+                    widget,
+                    cr,
+                    sx,
+                    sy,
+                    scale,
+                    PetWorkStatusKind::Unseen,
+                    work_status,
+                    hovered,
+                    opacity,
+                );
             }
         }
     }
@@ -1763,6 +1729,20 @@ pub fn draw_radial_menu(
                 RadialSlot::Voice => format!("按住向 {bot_label} 说话"),
                 RadialSlot::QuickInput => format!("给 {bot_label} 快捷输入"),
                 RadialSlot::BotSwitch => format!("切换 Bot · {bot_label}"),
+                RadialSlot::WorkRunning => {
+                    if work_status.available {
+                        format!("进行中 · {} 件", work_status.running_count)
+                    } else {
+                        "进行中（暂不可用）".to_owned()
+                    }
+                }
+                RadialSlot::WorkUnseen => {
+                    if work_status.available {
+                        format!("已完成 · {} 未看", work_status.unseen_count)
+                    } else {
+                        "已完成（暂不可用）".to_owned()
+                    }
+                }
             };
             draw_radial_tooltip(widget, cr, width, height, layout.side, sx, sy, &tip, (0.11, 0.11, 0.16), opacity);
         }
@@ -2004,31 +1984,20 @@ mod tests {
     }
 
     #[test]
-    fn formats_work_status_counts_and_visibility_across_recording_and_radial_sides() {
+    fn formats_work_status_counts_for_radial_menu_slots() {
         assert_eq!(format_work_status_count(false, 4), ("–".into(), false));
         assert_eq!(format_work_status_count(true, 0), ("0".into(), false));
         assert_eq!(format_work_status_count(true, 2), ("2".into(), true));
         assert_eq!(format_work_status_count(true, 99), ("99".into(), true));
         assert_eq!(format_work_status_count(true, 120), ("99+".into(), true));
 
-        // Visible during normal moods when radial menu is closed or fans to the left (right-snapped pet).
-        assert!(work_status_buttons_visible(PetMood::Idle, false, RadialSide::Right));
-        assert!(work_status_buttons_visible(PetMood::Working, true, RadialSide::Left));
-        assert!(work_status_buttons_visible(PetMood::Approval, false, RadialSide::Left));
-        assert!(work_status_buttons_visible(PetMood::Dnd, false, RadialSide::Right));
-
-        // Hidden during active voice recording and while radial menu expands on the right side.
-        assert!(!work_status_buttons_visible(PetMood::Recording, false, RadialSide::Left));
-        assert!(!work_status_buttons_visible(PetMood::Idle, true, RadialSide::Right));
-
         let mut anim = PetAnimState::default();
-        assert!(anim.work_status_visible());
-        anim.work_status_suppressed_by_menu = true;
-        assert!(!anim.work_status_visible());
-        anim.work_status_suppressed_by_menu = false;
-        anim.set_direct_voice_pending(true, false);
-        assert!(!anim.work_status_visible());
-        anim.set_direct_voice_pending(false, false);
-        assert!(anim.work_status_visible());
+        anim.set_work_status(PetWorkStatus {
+            available: true,
+            running_count: 3,
+            unseen_count: 5,
+        });
+        assert_eq!(anim.work_status.count_for(PetWorkStatusKind::Running), 3);
+        assert_eq!(anim.work_status.count_for(PetWorkStatusKind::Unseen), 5);
     }
 }
