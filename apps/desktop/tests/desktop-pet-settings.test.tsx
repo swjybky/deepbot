@@ -59,6 +59,7 @@ function resetAllState() {
   setPreference("desktopPetEnabled", false);
   setPreference("desktopPetHideOnFullscreen", true);
   setPreference("desktopPetVoiceAutoSend", true);
+  setPreference("desktopPetIdleActionsEnabled", true);
   setPreference("desktopPetTargetBotId", "");
   setPreference("desktopPetPosition", null);
   setPreference("focusDndUntil", null);
@@ -471,6 +472,7 @@ test("General Settings toggles pet, Focus DND, fullscreen hide, and sidebar paus
   await app.waitFor("id:settings-pet-enabled");
   await app.waitFor("id:settings-pet-hide-fullscreen");
   await app.waitFor("id:settings-pet-voice-auto-send");
+  await app.waitFor("id:settings-pet-idle-actions");
   expect(app.enabled("id:settings-pet-enabled")).toBe(true);
 
   // Turn desktop pet ON -> immediately activates and shows reset position button.
