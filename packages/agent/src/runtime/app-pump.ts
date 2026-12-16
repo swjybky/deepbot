@@ -1342,7 +1342,6 @@ export async function projectForeground(app: DeepBotApp): Promise<boolean> {
             {
               title: "继续处理未完成的请求",
               goal: last.map((m) => m.text).join("\n"),
-              criteria: ["完成用户请求并提供实际执行证据"],
               sourceMessageIds: last.map((m) => m.id),
             },
             `budget:${cid}:${budgetFailure.first ?? last.at(-1)!.id}`,

@@ -546,7 +546,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
           reply: str(),
           title: str(),
           goal: str(),
-          criteria: arr(str()),
+          criteria: opt(arr(str(), { description: "可选兼容字段，默认不填；不会自动拼入发给执行器的任务正文" })),
           scope: opt(str()),
           assignee: opt(str()),
           t3ProjectId: opt(str({ description: "从所选 T3 Code 实例查询到的项目 ID。另行使用 assignee 指定该实例" })),
@@ -831,11 +831,11 @@ export function buildFrontToolSet(app: DeepBotApp) {
       defineTool({
         name: "work_review",
         description:
-          "按验收标准逐条核对实际证据后验收。accepted=true 时 reply 必填：读完结果后用自己的话回答用户原本的目标（答案、结论或产物位置），作为交付消息发出，随后 pass；false 时 feedback 写返工要求，最多两次",
+          "核对实际结果与证据后验收。accepted=true 时 reply 必填：读完结果后用自己的话回答用户原本的目标（答案、结论或产物位置），作为交付消息发出，随后 pass；false 时 feedback 写返工要求，最多两次",
         parameters: obj({
           workId: str(),
           accepted: bool(),
-          checks: arr(str()),
+          checks: opt(arr(str())),
           reply: opt(str()),
           feedback: opt(str()),
         }),
@@ -845,7 +845,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
           const delivered = await app.reviewWork(
             args.workId,
             args.accepted,
-            args.checks,
+            args.checks ?? [],
             (args.accepted ? args.reply : args.feedback) ?? "",
             `review:${api.taskId}`,
           );

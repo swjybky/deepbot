@@ -138,11 +138,6 @@ export function formatDispatchBrief(brief: Brief): string {
   const goal = brief.goal.trim();
   if (goal) sections.push(`目标：${goal}`);
 
-  const criteria = brief.criteria.map((value) => value.trim()).filter(Boolean);
-  if (criteria.length) {
-    sections.push(`验收标准：\n${criteria.map((value) => `- ${value}`).join("\n")}`);
-  }
-
   const rawScope = brief.dispatch
     ? (brief.dispatch.scope?.trim() ?? "")
     : (brief.scope.trim() && brief.scope.trim() !== brief.cwd.trim() ? brief.scope.trim() : "");

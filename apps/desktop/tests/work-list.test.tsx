@@ -224,3 +224,28 @@ test("work list shows title-only rows and opens full content from both groups", 
   if (!String(error).includes("a screenshot needs a real platform")) throw error;
  }
 });
+
+test("work detail hides criteria heading when empty while preserving historical criteria", async () => {
+ const noCriteriaWork: Work = { ...work("plain", "running"), title: "无标准新事项", goal: "直接完成即可", criteria: [] };
+ const legacyWork: Work = { ...work("legacy", "done"), title: "历史标准事项", goal: "历史目标\n第二段", criteria: ["保留历史验收项"] };
+ const app = await open("../FixtureApp.tsx", { width: 1280, height: 900, platform: "linux" });
+ await app.waitFor("id:message-m1");
+ await app.host.send("agent", { type: "work.updated", work: noCriteriaWork });
+ await app.host.send("agent", { type: "work.updated", work: legacyWork });
+ await app.host.send("info-panel", true);
+ await app.waitFor("id:work-plain");
+ await app.press("id:work-plain");
+ await app.waitFor("id:work-detail-plain");
+ expect(app.shows("text:/直接完成即可/")).toBe(true);
+ expect(app.shows("text:/验收标准/")).toBe(false);
+ await app.press("id:work-detail-dialog >> label:关闭");
+ await app.waitFor("id:work-detail-dialog", { state: "gone" });
+
+ await app.press("id:works-ended-toggle");
+ await app.waitFor("id:works-ended >> id:work-legacy");
+ await app.press("id:work-legacy");
+ await app.waitFor("id:work-detail-legacy");
+ await app.press("id:work-detail-legacy-toggle");
+ expect(app.shows("text:/验收标准/")).toBe(true);
+ expect(app.shows("text:/保留历史验收项/")).toBe(true);
+});

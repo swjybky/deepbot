@@ -112,7 +112,12 @@ function WorkDetail(props: { work: Work }) {
     return connector?.herdr?.machine ? `远端机器 ${connector.herdr.machine} 默认目录` : props.work.cwd;
   };
   const showStop = computed(() => !preview() && props.work.state !== "ended");
-  const summary = () => [props.work.goal, "", "验收标准", ...props.work.criteria.map((c) => `· ${c}`)].join("\n");
+  const summary = () => {
+    const criteria = props.work.criteria.map((c) => c.trim()).filter(Boolean);
+    return criteria.length
+      ? [props.work.goal, "", "验收标准", ...criteria.map((c) => `· ${c}`)].join("\n")
+      : props.work.goal;
+  };
   return <>
     <ModalHeader title={preview()?.name ?? "事项详情"} onClose={closeModal} actions={
       showStop()

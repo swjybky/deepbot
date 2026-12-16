@@ -43,6 +43,16 @@ test("panel windows page and update only visible summaries; subjects, epochs, do
     assert.equal(reportReads, 0);
     const detail = await read({ topic: "work", item: "w0" });
     assert.match(JSON.stringify(detail), /报告正文/); assert.equal(reportReads, 1);
+    assert.equal(detail.sections?.some(section => section.title === "验收标准"), false);
+    s.works[1] = { ...s.works[1]!, criteria: ["保留历史标准"] };
+    const legacyDetail = await read({ topic: "work", item: "w1" });
+    assert.deepEqual(legacyDetail.sections?.find(section => section.title === "验收标准")?.rows, ["保留历史标准"]);
+    const guestEmpty = await hub.read(bridge, "guest", "pc", "电脑", "owner", 3,
+      { watch: "guest-empty", topic: "work", item: "w0" }, { kind: "guest", active: () => true, assertOwner: () => {} });
+    assert.equal(guestEmpty.sections?.some(section => section.title === "验收标准"), false);
+    const guestLegacy = await hub.read(bridge, "guest", "pc", "电脑", "owner", 3,
+      { watch: "guest-legacy", topic: "work", item: "w1" }, { kind: "guest", active: () => true, assertOwner: () => {} });
+    assert.deepEqual(guestLegacy.sections?.find(section => section.title === "验收标准")?.rows, ["保留历史标准"]);
     assert.match(JSON.stringify(await read({ topic: "artifact", item: "a" })), /PRIVATE-LONG/);
     for (const [topic, item] of [["work", "w0"], ["memory", "m"], ["artifact", "a"]] as const)
       await assert.rejects(read({ topic, item }, "other"));

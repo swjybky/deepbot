@@ -881,8 +881,9 @@ test("briefText and T3 remote dispatch send concise new/reopen/legacy bodies wit
   const legacyFormatted = briefText("assignment:legacy:1", legacyBrief);
   assert.equal(
     legacyFormatted,
-    "Bot：小器\n\n目标：整理接口返回\n\n验收标准：\n- 有实际结果\n\n背景：已确认只保留公开字段\n\n上一次产物：\n- /tmp/result.txt",
+    "Bot：小器\n\n目标：整理接口返回\n\n背景：已确认只保留公开字段\n\n上一次产物：\n- /tmp/result.txt",
   );
+  assert.equal(legacyFormatted.includes("验收标准"), false);
   assert.equal(formatBriefPrompt(legacyBrief, true), legacyFormatted);
 
   const remoteRoot = "/isolated/remote-proj";
@@ -913,7 +914,7 @@ test("briefText and T3 remote dispatch send concise new/reopen/legacy bodies wit
   });
   assert.equal(
     fixture.state.launchRequests[0]?.message,
-    "Bot：小器\n\n目标：整理接口返回\n\n验收标准：\n- 有实际结果",
+    "Bot：小器\n\n目标：整理接口返回",
   );
 
   await remote.start({

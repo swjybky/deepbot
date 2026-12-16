@@ -1047,7 +1047,7 @@ test("remote T3 persists the chosen environment through restart, reply, steering
   assert.equal(two.state.launches, 1);
   assert.equal(one.state.launches, 0);
   assert.equal(two.state.launchRequests[0]!.projectId, "two-project");
-  assert.equal(two.state.threads[0]!.items[0]!.text, "Bot：小菜\n\n目标：WAIT_QUESTION\n\n验收标准：\n- 回答后继续");
+  assert.equal(two.state.threads[0]!.items[0]!.text, "Bot：小菜\n\n目标：WAIT_QUESTION");
   const availability = (enabled: boolean) => submit({ type: "connector.t3.connect", requestId: enabled ? "reconnect" : "disconnect", connectorId: second.id, enabled });
   assert.equal((await availability(false)).type, "ack");
   await app.close();
@@ -1162,7 +1162,7 @@ test("ready is not done; review verifies changed artifact and accepts latest rew
  const executor=new FixtureConnector();const f=await fixture({connectors:[executor]});try{
   const w=await openWork(f.app,"review");await eventually(()=>executor.records.has(w.assignmentId!),"assignment ready");const path=join(f.dataDir,"artifact.txt");await writeFile(path,"v1");
   await f.app.addArtifact(w.assignmentId!,{path},"v1");await f.app.acceptReport({id:"ready1",assignmentId:w.assignmentId!,kind:"ready",text:"v1 complete",createdAt:Date.now()});
-  assert.equal((await f.app.ledger()).data.works.find(x=>x.id===w.id)!.phase,"review");await assert.rejects(f.app.reviewWork(w.id,true,[],"","invalid"),/验收证据/);
+  assert.equal((await f.app.ledger()).data.works.find(x=>x.id===w.id)!.phase,"review");await assert.rejects(f.app.reviewWork(w.id,true,[],"","invalid"),/交付答复/);
   await writeFile(path,"changed");await assert.rejects(f.app.reviewWork(w.id,true,["file checked"],"结果见 artifact.txt","changed"),/变更/);
   await f.app.reviewWork(w.id,false,[],"fix","reject");await writeFile(path,"v2");await f.app.addArtifact(w.assignmentId!,{path},"v2");await f.app.acceptReport({id:"ready2",assignmentId:w.assignmentId!,kind:"ready",text:"v2 complete",createdAt:Date.now()});
   await assert.rejects(f.app.reviewWork(w.id,true,["v2 read and checked"],"  ","no-reply"),/交付答复/);
@@ -2024,7 +2024,7 @@ test("managed MCP grants migrate and govern real foreground and background HTTP 
  const mock = mockModels(messages => {
   const last = messages.findLast(message => message.role !== "system");
   const prompt = content(messages.findLast(message => message.role === "user"));
-  const marker = /\n目标：MCP验收 ([\w-]+)\n/.exec(prompt)?.[1] ??
+  const marker = /\n目标：MCP验收 ([\w-]+)(?:\n|$)/.exec(prompt)?.[1] ??
    /\n本批事件：\n[^\n]*"text":"MCP验收 ([\w-]+)"/.exec(prompt)?.[1];
   if (!marker) return last?.role === "toolResult" || prompt.includes("派活结构化汇报") ? call("pass") : text("收到");
   if (last?.role === "toolResult" && last.toolName === "codemode") {
@@ -2415,7 +2415,7 @@ test("reopening an ended self work reuses the original conversation, formats a c
   const firstAssign = (await f.app.ledger()).data.assignments.find((a) => a.workId === w.id)!;
   const firstSelfCall = f.mock.calls.find((c) => c.model.provider === "self:test")!;
   const firstPrompt = content(firstSelfCall.messages.find((m) => m.role === "user"));
-  assert.equal(firstPrompt, "Bot：小菜\n\n目标：可复用事项\n\n验收标准：\n- 提供实际结果");
+  assert.equal(firstPrompt, "Bot：小菜\n\n目标：可复用事项");
   assert.ok(!JSON.stringify(firstSelfCall.messages).includes("唯一自定义分身指令ABC"), "bot instructions stay out of worker system and user prompts");
 
   await f.app.command({
@@ -2841,7 +2841,7 @@ test("cross-turn handoff carries plain replyTo, timestamps, recent ended works a
 
   await eventually(() => f.mock.calls.some((c) => c.model.provider === "self:test"), "self starts work");
   const selfUser = content(f.mock.calls.find((c) => c.model.provider === "self:test")!.messages.find((m) => m.role === "user"));
-  assert.equal(selfUser, "Bot：小菜\n\n目标：拆分 schema 与 loader\n\n验收标准：\n- 拆分完成并自测\n\n背景：采用两步拆分方案");
+  assert.equal(selfUser, "Bot：小菜\n\n目标：拆分 schema 与 loader\n\n背景：采用两步拆分方案");
   assert.doesNotMatch(selfUser, /我想重构配置模块|建议拆分为 schema 与 loader 两步|不要用 T3，按这个方案做/);
 
   await assert.rejects(
@@ -4208,7 +4208,7 @@ test("new and reopened dispatch bodies send only allowed fields across T3, ACP, 
     const launch1 = t3Server.state.launchRequests[0]!;
     assert.equal(launch1.projectId, "p1");
     assert.equal(launch1.runtimeMode, "full-access");
-    assert.equal(launch1.message, "Bot：小器\n\n目标：修复派单正文\n\n验收标准：\n- 核验派单正文");
+    assert.equal(launch1.message, "Bot：小器\n\n目标：修复派单正文");
     await eventually(async () => (await f.app.ledger()).data.works.find((w) => w.id === w1Id)?.phase === "done", "T3 new work done");
     const work1AfterDone = (await f.app.ledger()).data.works.find((w) => w.id === w1Id)!;
     assert.ok(work1AfterDone.sourceMessageIds.includes(u1Id), "sourceMessageIds still retained on work");
@@ -4232,7 +4232,7 @@ test("new and reopened dispatch bodies send only allowed fields across T3, ACP, 
     const launch3 = t3Server.state.launchRequests[2]!;
     assert.equal(
       launch3.message,
-      "Bot：小器\n\n目标：实现新功能\n\n验收标准：\n- 测试通过\n\n范围：仅限派单模块\n\n背景：跨轮确认结论：采用精简格式",
+      "Bot：小器\n\n目标：实现新功能\n\n范围：仅限派单模块\n\n背景：跨轮确认结论：采用精简格式",
     );
     const v1Path = join(projDir, "v1.txt");
     const v2Path = join(projDir, "v2.txt");
@@ -4281,7 +4281,7 @@ test("new and reopened dispatch bodies send only allowed fields across T3, ACP, 
     assert.ok(!JSON.stringify(selfCallsRound1[0]!.messages).includes("聊天人设：必须先复述需求再确认"));
     assert.equal(
       content(selfCallsRound1[0]!.messages.find((m) => m.role === "user")),
-      "Bot：小器\n\n目标：self创建产物\n\n验收标准：\n- 生成self-out.txt",
+      "Bot：小器\n\n目标：self创建产物",
     );
 
     const callsBeforeSelfReopen = f.mock.calls.filter((c) => c.model.provider === "self:test").length;
@@ -4312,7 +4312,7 @@ test("new and reopened dispatch bodies send only allowed fields across T3, ACP, 
     const acpRecords = new DurableRecords<{ assignmentId: string; reports: Report[]; inputs: { inputId: string; text: string }[] }>(connDir, "acp:test");
     assert.equal(
       acpRecords.get(acpWork.assignmentId!)!.inputs[0]!.text,
-      "Bot：小器\n\n目标：ACP新任务\n\n验收标准：\n- 完成ACP检查",
+      "Bot：小器\n\n目标：ACP新任务",
     );
 
     await f.app.command({ type: "message.send", requestId: "u-acp-2", botId: "xiaoqi", threadId: "dm:xiaoqi", workId: wAcpId, text: "用户原话-ACP第一次重开" });
@@ -4364,7 +4364,7 @@ test("new and reopened dispatch bodies send only allowed fields across T3, ACP, 
       ...[acpWork.assignmentId!, acpAssignment2.id, acpArtAssign3.id].map((id) => acpRecords.get(id)!.inputs[0]!.text),
     ];
     for (const body of allDispatched) {
-      for (const forbidden of ["用户原话-", "聊天人设：", "长期记忆：", "[DeepBot assignment:", "工作目录：", "负责人指令：", "上下文与交接：", "权限约束：", "连接的目录：", "不要扩大任务范围"]) {
+      for (const forbidden of ["用户原话-", "聊天人设：", "长期记忆：", "[DeepBot assignment:", "工作目录：", "负责人指令：", "上下文与交接：", "权限约束：", "连接的目录：", "不要扩大任务范围", "验收标准："]) {
         assert.equal(body.includes(forbidden), false, `dispatch body must not include ${forbidden}: ${body}`);
       }
     }
@@ -4395,7 +4395,75 @@ test("new and reopened dispatch bodies send only allowed fields across T3, ACP, 
     });
     assert.equal(
       legacyRendered,
-      "Bot：小器\n\n目标：修复派单正文\n\n验收标准：\n- 核验派单正文\n\n背景：人工背景",
+      "Bot：小器\n\n目标：修复派单正文\n\n背景：人工背景",
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("work_start and work_review do not require criteria or checks, omit criteria from dispatch prompts, and remain compatible with historical works", async () => {
+  const { FRONT_INSTRUCTIONS } = await import("../src/runtime/app-agy-host.ts");
+  const { reportInputText } = await import("../src/work/ledger.ts");
+  assert.equal(FRONT_INSTRUCTIONS.includes("验收标准"), false);
+  assert.equal(FRONT_INSTRUCTIONS.includes("按 criteria 逐条验收"), false);
+  const readyPrompt = reportInputText("work:1", { id: "r1", assignmentId: "a1", kind: "ready", text: "完成", createdAt: 1 });
+  assert.equal(readyPrompt.includes("验收标准"), false);
+
+  const f = await fixture({
+    script: (messages) => {
+      const last = messages.filter((m) => m.role !== "system").at(-1);
+      const user = content(messages.filter((m) => m.role === "user").at(-1));
+      const batch = user.split("\n\n当前事项看板")[0] ?? user;
+      if (isWorkerRequest(messages)) return text("后台已完成无标准事项");
+      if (last?.role === "toolResult") return call("pass");
+      if (batch.includes("派活结构化汇报") && batch.includes('"kind":"ready"')) {
+        const wid = /"workId":"([^"]+)"/.exec(batch)?.[1];
+        if (wid) return call("work_review", { workId: wid, accepted: true, reply: "无 checks 直接交付完成" });
+        return call("pass");
+      }
+      if (batch.includes("发起无标准派单")) {
+        return call("work_start", {
+          reply: "已发起无标准事项",
+          title: "自由派单测试",
+          goal: "按个人规矩直接完成任务",
+          assignee: "self",
+        });
+      }
+      return call("pass");
+    },
+  });
+  try {
+    const frontBridgeTools = f.app.frontBridge.map((factory) => factory("conv:test", () => "task:test"));
+    const startSchema = frontBridgeTools.find((t) => t.name === "work_start")?.inputSchema as { required?: string[] } | undefined;
+    const reviewSchema = frontBridgeTools.find((t) => t.name === "work_review")?.inputSchema as { required?: string[] } | undefined;
+    assert.ok(startSchema && !startSchema.required?.includes("criteria"), "work_start schema must not require criteria");
+    assert.ok(reviewSchema && !reviewSchema.required?.includes("checks"), "work_review schema must not require checks");
+
+    await send(f.app, "free-dispatch", "发起无标准派单");
+    await eventually(
+      async () => (await f.app.ledger()).data.works.find((w) => w.title === "自由派单测试")?.phase === "done",
+      "criteria-free work started and reviewed without checks",
+    );
+    const created = (await f.app.ledger()).data.works.find((w) => w.title === "自由派单测试")!;
+    assert.deepEqual(created.criteria, []);
+    assert.equal(created.progress, "已验收交付");
+    const selfCall = f.mock.calls.find((c) => c.model.provider === "self:test")!;
+    const selfBody = content(selfCall.messages.find((m) => m.role === "user"));
+    assert.equal(selfBody, "Bot：小菜\n\n目标：按个人规矩直接完成任务");
+    assert.equal(selfBody.includes("验收标准"), false);
+
+    // Historical work with non-empty criteria still reviews smoothly without checks.
+    const legacy = await f.app.createWork("xiaocai", {
+      title: "历史事项兼容",
+      goal: "兼容已有 criteria 字段",
+      criteria: ["历史标准1", "历史标准2"],
+      assignee: "self",
+    }, "legacy-criteria-compat");
+    assert.deepEqual(legacy.criteria, ["历史标准1", "历史标准2"]);
+    await eventually(
+      async () => (await f.app.ledger()).data.works.find((w) => w.id === legacy.id)?.phase === "done",
+      "historical work reviewed without checks",
     );
   } finally {
     await f.cleanup();

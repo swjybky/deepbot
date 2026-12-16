@@ -9,7 +9,7 @@
     {
       "type": [
         "id:composer-input",
-        "VERIFY_TOOL work_start {\"reply\":\"已开事项 {{token}}\",\"title\":\"验证事项{{token}}\",\"goal\":\"整理一份验证清单\",\"criteria\":[\"清单存在\"],\"assignee\":\"self\"}"
+        "VERIFY_TOOL work_start {\"reply\":\"已开事项 {{token}}\",\"title\":\"验证事项{{token}}\",\"goal\":\"整理一份验证清单\",\"assignee\":\"self\"}"
       ]
     },
     {

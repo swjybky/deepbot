@@ -315,7 +315,8 @@ test("herdr dispatch opens a tab with the chosen agent and model, then reports w
   assert.deepEqual(JSON.parse(tab[2]!), { space: "sp-local", name: "小菜 · Claude Code · opus", argv: [bin, "--model", "opus"], folder: "/tmp/project", focus: false });
   assert.equal(fakeCore.terminals.get("t9")!.labels["deepbot.started"], "1");
   assert.equal(fakeCore.sent.length, 1);
-  assert.match(fakeCore.sent[0]!.text, /目标：修好 x\.rs 的测试[\s\S]*测试通过/);
+  assert.equal(fakeCore.sent[0]!.text, "Bot：小菜\n\n目标：修好 x.rs 的测试");
+  assert.equal(fakeCore.sent[0]!.text.includes("验收标准"), false);
   // Starting again (a replayed launch) neither relaunches nor resends.
   assert.deepEqual(await port.start({ assignmentId: "a1", brief: brief() }), session);
   assert.equal(fakeCore.sent.length, 1);

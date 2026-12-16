@@ -450,6 +450,8 @@ test("OpenCodeConnector full lifecycle: configure, start, progress, permission, 
     const session = mock.sessions.get(ref.conversationId!)!;
     assert.deepEqual(session.model, { providerID: "google-ai-plan", id: "gemini-4-neon", variant: "high" });
     assert.deepEqual(session.permissions, [{ action: "*", resource: "*", effect: "ask" }]);
+    assert.equal(mock.receivedPrompts[0]?.body.text, `Bot：小菜\n\n目标：${brief.goal}`);
+    assert.equal(String(mock.receivedPrompts[0]?.body.text ?? "").includes("验收标准"), false);
 
     // Simulate pending permission request
     session.pendingPerms.push({

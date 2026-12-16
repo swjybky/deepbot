@@ -9,7 +9,7 @@
     {
       "type": [
         "id:composer-input",
-        "VERIFY_TOOL work_start {\"reply\": \"已开事项 {{token}}\", \"title\": \"验收事项{{token}}\", \"goal\": \"整理清单{{token}}\", \"criteria\": [\"清单存在\"], \"assignee\": \"self\"}"
+        "VERIFY_TOOL work_start {\"reply\": \"已开事项 {{token}}\", \"title\": \"验收事项{{token}}\", \"goal\": \"整理清单{{token}}\", \"assignee\": \"self\"}"
       ]
     },
     {
@@ -30,7 +30,7 @@
     {
       "type": [
         "id:composer-input",
-        "VERIFY_TOOL work_review {\"workId\": \"$WORK_ID(验收事项{{token}})\", \"accepted\": true, \"checks\": [\"清单存在\"], \"reply\": \"已交付 {{token}}\"}"
+        "VERIFY_TOOL work_review {\"workId\": \"$WORK_ID(验收事项{{token}})\", \"accepted\": true, \"reply\": \"已交付 {{token}}\"}"
       ]
     },
     {
@@ -65,6 +65,12 @@
     },
     {
       "wait": "id:work-detail-dialog"
+    },
+    {
+      "noText": "验收标准"
+    },
+    {
+      "waitText": "已验收交付"
     },
     {
       "screenshot": "detail"

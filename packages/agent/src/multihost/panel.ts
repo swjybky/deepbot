@@ -167,11 +167,12 @@ function sharedWorkDetail(s: Snapshot, b: Bot, w: Work, reports: Report[], artif
   const workDone = isDoneWork(w), shareableReports = reports.filter(shareableReport);
   const result = workDone ? s.messages.findLast(m => m.threadId === b.threadId && m.workId === w.id && m.kind === "result" &&
     m.author.kind === "bot" && m.author.id === b.id)?.text ?? shareableReports.findLast(r => r.kind === "ready")?.text : undefined;
+  const criteria = w.criteria.map((c) => c.trim()).filter(Boolean);
   const sections = [
     group("事项", [sharedText(w.title), status[w.phase]]),
     ...(result ? [group("结果", [sharedText(result)])] : []),
     group("目标", [sharedText(w.goal)]),
-    group("验收标准", w.criteria.map(sharedText)),
+    ...(criteria.length ? [group("验收标准", criteria.map(sharedText))] : []),
     group("进展", w.progress ? [privateProgress ? "等待确认" : sharedText(w.progress)] : []),
   ];
   const reportsText = shareableReports.filter(r => r.text !== result).map(r => sharedText(r.text));
@@ -212,8 +213,14 @@ async function item(bridge: PanelSource, s: Snapshot, b: Bot, q: PanelQuery, acc
     const reports = await bridge.readPanelReports?.(s.assignments.filter(a => a.workId === w.id).map(a => a.id)) ?? [];
     const artifacts = s.artifacts.filter(a => a.workId === w.id);
     if (guest) return sharedWorkDetail(s, b, w, reports, artifacts);
-    sections = [group(w.title, [status[w.phase]]), group("目标", [w.goal]), group("验收标准", w.criteria),
-      group("进展", w.progress ? [w.progress] : []), group("报告", reports.map(r => r.text))];
+    const criteria = w.criteria.map((c) => c.trim()).filter(Boolean);
+    sections = [
+      group(w.title, [status[w.phase]]),
+      group("目标", [w.goal]),
+      ...(criteria.length ? [group("验收标准", criteria)] : []),
+      group("进展", w.progress ? [w.progress] : []),
+      group("报告", reports.map(r => r.text)),
+    ];
     const relaySection = workRelaySection(s, b, w, false);
     if (relaySection) sections.push(relaySection);
     if (fileRefs) files = artifacts.map(a => ({ artifactId: a.id, name: a.name, hasFile: !!a.path }));

@@ -502,7 +502,7 @@ export async function createWork(
   input: {
     title: string;
     goal: string;
-    criteria: string[];
+    criteria?: string[];
     scope?: string;
     assignee?: string;
     t3RequireApproval?: boolean;
@@ -610,12 +610,9 @@ export async function createWork(
     const bot = l.data.bots.find((b) => b.id === botId);
     if (!bot) throw new Error("Bot 不存在");
     app.assertBotExecutable(bot);
-    if (
-      !input.goal.trim() ||
-      !input.criteria.length ||
-      input.criteria.some((c) => !c.trim())
-    )
-      throw new Error("派工必须有目标和验收标准");
+    if (!input.goal.trim())
+      throw new Error("派工必须有目标");
+    const criteria = (input.criteria ?? []).map((c) => c.trim()).filter(Boolean);
     const parent = input.parentWorkId
       ? l.data.works.find((w) => w.id === input.parentWorkId && w.ownerBotId === botId)
       : undefined;
@@ -756,7 +753,7 @@ export async function createWork(
       threadId: bot.threadId,
       title: input.title.trim() || input.goal.trim().slice(0, 40),
       goal: input.goal,
-      criteria: input.criteria,
+      criteria,
       scope: input.scope ?? (cwd || (remoteMachine ? `远端机器 ${remoteMachine} 默认目录` : cwd)),
       cwd,
       state: "open",
@@ -1624,9 +1621,8 @@ export async function reviewWork(
   if (!w || w.state !== "open" || w.phase !== "review")
     throw new Error("事项尚未提交验收");
   const verifiedHashes = new Map<string, string>();
+  const normalizedChecks = (checks ?? []).map((x) => x.trim()).filter(Boolean);
   if (accepted) {
-    if (checks.length < w.criteria.length || checks.some((x) => !x.trim()))
-      throw new Error("必须逐条给出验收证据");
     if (!text.trim())
       throw new Error("验收通过时必须写给用户的交付答复 reply");
     if (
@@ -1682,7 +1678,7 @@ export async function reviewWork(
       w.state = "ended";
       w.outcome = "done";
       w.phase = "done";
-      w.progress = checks.join("；");
+      w.progress = normalizedChecks.length ? normalizedChecks.join("；") : "已验收交付";
       addMessage(l, {
         threadId: w.threadId,
         author: { kind: "bot", id: w.ownerBotId },
@@ -1717,7 +1713,7 @@ export async function reviewWork(
           id: `review:${key}`,
           kind: "send",
           assignmentId: a.id,
-          text: `负责人验收未通过：${text}。按标准修复并重新提交真实证据。`,
+          text: `负责人验收未通过：${text}。请按要求修复并重新提交结果。`,
         });
       }
     }
