@@ -122,6 +122,7 @@ pub struct PetWorkStatusState {
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 pub struct PetRenderState {
     pub mood: String,
+    pub idle_action: Option<String>,
     pub dnd: bool,
     pub target_bot_id: Option<String>,
     pub target_bot_name: Option<String>,
@@ -347,6 +348,30 @@ impl PetNativeEvent {
     #[cfg(target_os = "linux")]
     pub fn work_unseen_clear_all() -> Self {
         Self::empty("work_unseen_clear_all")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn pet_interacted(reason: impl Into<String>) -> Self {
+        Self {
+            reason: Some(reason.into()),
+            ..Self::empty("pet_interacted")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn idle_action_finished(action: impl Into<String>) -> Self {
+        Self {
+            action: Some(action.into()),
+            ..Self::empty("idle_action_finished")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn pet_visibility_changed(visible: bool) -> Self {
+        Self {
+            active: Some(visible),
+            ..Self::empty("pet_visibility_changed")
+        }
     }
 }
 

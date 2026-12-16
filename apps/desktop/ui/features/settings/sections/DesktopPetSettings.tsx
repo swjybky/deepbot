@@ -125,6 +125,18 @@ export function DesktopPetSettings() {
             />
           }
         />
+        <ListRow
+          title="空闲小动作"
+          description="长时间无任务和交互时，自动吃饭、听歌、伸懒腰、桌面晃悠或打盹；点击、拖拽、提醒或有任务时立即打断"
+          trailing={
+            <Switch
+              label="空闲小动作"
+              checked={preferences().desktopPetIdleActionsEnabled}
+              onChange={(on) => setPreference("desktopPetIdleActionsEnabled", on)}
+              testID="settings-pet-idle-actions"
+            />
+          }
+        />
       </Group>
     </>
   );

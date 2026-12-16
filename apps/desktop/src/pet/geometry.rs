@@ -1985,6 +1985,255 @@ pub fn hit_test_context_menu(
     ContextMenuHit::None
 }
 
+pub const PATROL_EDGE_MARGIN: i32 = 10;
+pub const PATROL_SPEED_PX_PER_SEC: f64 = 34.0;
+pub const PATROL_MIN_DISTANCE_PX: f64 = 150.0;
+pub const PATROL_MAX_DISTANCE_PX: f64 = 290.0;
+pub const PATROL_LEG_TRANSITION_MS: f64 = 240.0;
+pub const PATROL_STRIDE_RAD_PER_SEC: f64 = 8.4;
+
+/// Clamped logical top-left origin bounds for the pet window strictly inside a monitor's work area.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PatrolBounds {
+    pub min_x: f64,
+    pub max_x: f64,
+    pub min_y: f64,
+    pub max_y: f64,
+}
+
+impl PatrolBounds {
+    pub fn clamp(&self, x: f64, y: f64) -> (f64, f64) {
+        (x.clamp(self.min_x, self.max_x), y.clamp(self.min_y, self.max_y))
+    }
+}
+
+/// Computes safe logical window-origin bounds inside `work_area` so strolling never clips or exits
+/// the visible desktop work area (even on narrow/small monitors).
+pub fn compute_patrol_bounds(work_area: Rect) -> PatrolBounds {
+    let raw_min_x = work_area.x as f64;
+    let raw_max_x = (work_area.right() - PET_WINDOW_WIDTH).max(work_area.x) as f64;
+    let raw_min_y = work_area.y as f64;
+    let raw_max_y = (work_area.bottom() - PET_WINDOW_HEIGHT).max(work_area.y) as f64;
+
+    let margin_x = (PATROL_EDGE_MARGIN as f64).min(((raw_max_x - raw_min_x) * 0.25).max(0.0));
+    let margin_y = (PATROL_EDGE_MARGIN as f64).min(((raw_max_y - raw_min_y) * 0.25).max(0.0));
+    PatrolBounds {
+        min_x: raw_min_x + margin_x,
+        max_x: (raw_max_x - margin_x).max(raw_min_x + margin_x),
+        min_y: raw_min_y + margin_y,
+        max_y: (raw_max_y - margin_y).max(raw_min_y + margin_y),
+    }
+}
+
+/// Builds an in-bounds `PetPosition` for a logical window origin without edge-snapping it away
+/// (used to keep monitor-hotplug recovery aligned with a pet's current stroll stop location).
+pub fn position_from_logical_origin(
+    lx: f64,
+    ly: f64,
+    monitors: &[MonitorInfo],
+) -> PetPosition {
+    if monitors.is_empty() {
+        return default_position(monitors).2;
+    }
+    let (cx, cy) = center_from_window_origin(lx, ly);
+    let monitor = pick_monitor_for_point(cx, cy, monitors);
+    let (min_cx, max_cx, _, _) = center_bounds(monitor.work_area);
+    let edge = if (cx - min_cx).abs() <= 2.0 {
+        PetEdge::Left
+    } else if (max_cx - cx).abs() <= 2.0 {
+        PetEdge::Right
+    } else {
+        PetEdge::Free
+    };
+    build_position(monitor, edge, cx, cy).2
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PetPatrolPhase {
+    Inactive,
+    Extending,
+    Walking,
+    Retracting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PatrolStepResult {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub leg_progress: f64,
+    pub stride_phase: f64,
+    pub facing: f64,
+    pub finished: bool,
+}
+
+/// Bounded desktop strolling state machine:
+/// - Smoothly extends two short legs (`Extending`), walks leisurely inside `work_area` (`Walking`),
+///   then retracts legs cleanly (`Retracting`) upon covering its segment distance or reaching any
+///   work-area boundary.
+/// - `stop_immediately()` halts movement in place and retracts legs immediately on user interrupt.
+#[derive(Debug, Clone)]
+pub struct PetPatrolState {
+    pub phase: PetPatrolPhase,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub base_y: f64,
+    pub facing: f64,
+    pub leg_progress: f64,
+    pub stride_phase: f64,
+    pub walked_px: f64,
+    pub target_distance_px: f64,
+    pub wander_amp_y: f64,
+}
+
+impl Default for PetPatrolState {
+    fn default() -> Self {
+        Self {
+            phase: PetPatrolPhase::Inactive,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            base_y: 0.0,
+            facing: -1.0,
+            leg_progress: 0.0,
+            stride_phase: 0.0,
+            walked_px: 0.0,
+            target_distance_px: 0.0,
+            wander_amp_y: 0.0,
+        }
+    }
+}
+
+impl PetPatrolState {
+    pub fn is_active(&self) -> bool {
+        self.phase != PetPatrolPhase::Inactive
+    }
+
+    pub fn start(&mut self, origin_x: f64, origin_y: f64, work_area: Rect, seed: u64) {
+        let bounds = compute_patrol_bounds(work_area);
+        let (x, y) = bounds.clamp(origin_x, origin_y);
+        let room_left = (x - bounds.min_x).max(0.0);
+        let room_right = (bounds.max_x - x).max(0.0);
+
+        // Prefer walking away from the nearest edge into open visible desktop space.
+        let facing = if room_left < 36.0 && room_right >= room_left {
+            1.0
+        } else if room_right < 36.0 && room_left >= room_right {
+            -1.0
+        } else if (room_left - room_right).abs() > 140.0 {
+            if room_left > room_right { -1.0 } else { 1.0 }
+        } else if seed % 2 == 0 {
+            -1.0
+        } else {
+            1.0
+        };
+
+        let avail = if facing < 0.0 { room_left } else { room_right };
+        let mix = ((seed.wrapping_mul(2654435761) >> 16) % 1000) as f64 / 999.0;
+        let desired = PATROL_MIN_DISTANCE_PX + (PATROL_MAX_DISTANCE_PX - PATROL_MIN_DISTANCE_PX) * mix;
+        let target_distance_px = desired.min(avail).max(0.0);
+
+        let vert_room = (y - bounds.min_y).min(bounds.max_y - y).max(0.0);
+        let wander_amp_y = (10.0_f64).min(vert_room * 0.5);
+
+        self.phase = PetPatrolPhase::Extending;
+        self.origin_x = x;
+        self.origin_y = y;
+        self.base_y = y;
+        self.facing = facing;
+        self.leg_progress = 0.0;
+        self.stride_phase = 0.0;
+        self.walked_px = 0.0;
+        self.target_distance_px = target_distance_px;
+        self.wander_amp_y = wander_amp_y;
+    }
+
+    pub fn stop_immediately(&mut self) {
+        self.phase = PetPatrolPhase::Inactive;
+        self.leg_progress = 0.0;
+        self.stride_phase = 0.0;
+        self.walked_px = 0.0;
+        self.target_distance_px = 0.0;
+    }
+
+    pub fn step(
+        &mut self,
+        dt_ms: f64,
+        work_area: Rect,
+        paused_by_hover: bool,
+    ) -> PatrolStepResult {
+        let dt = dt_ms.clamp(0.0, 100.0);
+        let bounds = compute_patrol_bounds(work_area);
+        let (cx, cy) = bounds.clamp(self.origin_x, self.origin_y);
+        self.origin_x = cx;
+        self.origin_y = cy;
+
+        let leg_delta = dt / PATROL_LEG_TRANSITION_MS;
+        let mut finished = false;
+
+        match self.phase {
+            PetPatrolPhase::Inactive => {}
+            PetPatrolPhase::Extending => {
+                self.leg_progress = (self.leg_progress + leg_delta).min(1.0);
+                if self.leg_progress >= 1.0 {
+                    if self.target_distance_px < 12.0 {
+                        self.phase = PetPatrolPhase::Retracting;
+                    } else {
+                        self.phase = PetPatrolPhase::Walking;
+                    }
+                }
+            }
+            PetPatrolPhase::Walking => {
+                if !paused_by_hover {
+                    let step_px = PATROL_SPEED_PX_PER_SEC * (dt / 1000.0);
+                    let remaining = (self.target_distance_px - self.walked_px).max(0.0);
+                    let move_px = step_px.min(remaining);
+                    let raw_next_x = self.origin_x + self.facing * move_px;
+                    let clamped_x = raw_next_x.clamp(bounds.min_x, bounds.max_x);
+                    let actual_dx = (clamped_x - self.origin_x).abs();
+                    self.origin_x = clamped_x;
+                    self.walked_px += actual_dx;
+                    self.stride_phase += PATROL_STRIDE_RAD_PER_SEC * (dt / 1000.0);
+
+                    let progress = if self.target_distance_px > 1.0 {
+                        (self.walked_px / self.target_distance_px).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let wave_y = self.base_y + (progress * std::f64::consts::PI).sin() * self.wander_amp_y * self.facing;
+                    self.origin_y = wave_y.clamp(bounds.min_y, bounds.max_y);
+
+                    let hit_boundary = (raw_next_x - clamped_x).abs() > 1e-4
+                        || (self.facing < 0.0 && clamped_x <= bounds.min_x + 0.5)
+                        || (self.facing > 0.0 && clamped_x >= bounds.max_x - 0.5);
+                    if hit_boundary || self.walked_px + 0.5 >= self.target_distance_px {
+                        self.phase = PetPatrolPhase::Retracting;
+                    }
+                }
+            }
+            PetPatrolPhase::Retracting => {
+                self.leg_progress = (self.leg_progress - leg_delta).max(0.0);
+                if self.leg_progress <= 0.0 {
+                    self.phase = PetPatrolPhase::Inactive;
+                    self.stride_phase = 0.0;
+                    finished = true;
+                }
+            }
+        }
+
+        let (final_x, final_y) = bounds.clamp(self.origin_x, self.origin_y);
+        self.origin_x = final_x;
+        self.origin_y = final_y;
+
+        PatrolStepResult {
+            origin_x: final_x.round() as i32,
+            origin_y: final_y.round() as i32,
+            leg_progress: self.leg_progress,
+            stride_phase: self.stride_phase,
+            facing: self.facing,
+            finished,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2778,5 +3027,96 @@ mod tests {
         let (changed3, sub_changed3) = state.apply_hover(settings_hit);
         assert!(changed3 && sub_changed3);
         assert!(!state.submenu_open);
+    }
+
+    #[test]
+    fn patrol_stays_strictly_inside_work_area_and_retracts_legs_at_boundary() {
+        let work_area = Rect::new(40, 28, 1240, 740);
+        let bounds = compute_patrol_bounds(work_area);
+        assert!(bounds.min_x >= work_area.x as f64);
+        assert!(bounds.max_x + PET_WINDOW_WIDTH as f64 <= work_area.right() as f64);
+        assert!(bounds.min_y >= work_area.y as f64);
+        assert!(bounds.max_y + PET_WINDOW_HEIGHT as f64 <= work_area.bottom() as f64);
+
+        // Start docked on the right edge: pet must walk LEFT into open desktop space.
+        let mut patrol = PetPatrolState::default();
+        patrol.start(bounds.max_x, 520.0, work_area, 7);
+        assert_eq!(patrol.facing, -1.0);
+        assert_eq!(patrol.phase, PetPatrolPhase::Extending);
+
+        let mut max_leg = 0.0_f64;
+        let mut finished = false;
+        for _ in 0..500 {
+            let step = patrol.step(33.0, work_area, false);
+            max_leg = max_leg.max(step.leg_progress);
+            assert!(
+                step.origin_x >= work_area.x
+                    && step.origin_x + PET_WINDOW_WIDTH <= work_area.right(),
+                "patrol x={} escaped work_area {:?}",
+                step.origin_x,
+                work_area
+            );
+            assert!(
+                step.origin_y >= work_area.y
+                    && step.origin_y + PET_WINDOW_HEIGHT <= work_area.bottom(),
+                "patrol y={} escaped work_area {:?}",
+                step.origin_y,
+                work_area
+            );
+            if step.finished {
+                finished = true;
+                assert_eq!(step.leg_progress, 0.0);
+                break;
+            }
+        }
+        assert!(max_leg >= 0.99, "legs should fully extend while strolling");
+        assert!(finished, "patrol segment should finish cleanly and retract legs");
+        assert!(!patrol.is_active());
+        assert!(patrol.origin_x < bounds.max_x - 100.0, "pet should have strolled left");
+
+        // Start near the left edge on a narrow monitor: must walk RIGHT and clamp at right edge.
+        let narrow = Rect::new(0, 0, 260, 200);
+        let mut narrow_patrol = PetPatrolState::default();
+        narrow_patrol.start(0.0, 50.0, narrow, 3);
+        assert_eq!(narrow_patrol.facing, 1.0);
+        let mut narrow_finished = false;
+        for _ in 0..300 {
+            let step = narrow_patrol.step(33.0, narrow, false);
+            assert!(step.origin_x >= narrow.x && step.origin_x + PET_WINDOW_WIDTH <= narrow.right());
+            assert!(step.origin_y >= narrow.y && step.origin_y + PET_WINDOW_HEIGHT <= narrow.bottom());
+            if step.finished {
+                narrow_finished = true;
+                break;
+            }
+        }
+        assert!(narrow_finished, "boundary hit should retract legs and end stroll cleanly");
+
+        // Immediate stop halts walking in place and snaps legs retracted without jumping.
+        let mut interrupted = PetPatrolState::default();
+        interrupted.start(bounds.max_x, 420.0, work_area, 11);
+        for _ in 0..25 {
+            interrupted.step(33.0, work_area, false);
+        }
+        let stopped_x = interrupted.origin_x;
+        let stopped_y = interrupted.origin_y;
+        assert!(interrupted.leg_progress > 0.5);
+        interrupted.stop_immediately();
+        assert!(!interrupted.is_active());
+        assert_eq!(interrupted.leg_progress, 0.0);
+        assert_eq!(interrupted.origin_x, stopped_x);
+        assert_eq!(interrupted.origin_y, stopped_y);
+
+        // Hover pause holds position while pointer rests over pet.
+        let mut hovered = PetPatrolState::default();
+        hovered.start(bounds.max_x, 420.0, work_area, 5);
+        for _ in 0..12 {
+            hovered.step(33.0, work_area, false);
+        }
+        assert_eq!(hovered.phase, PetPatrolPhase::Walking);
+        let before_hover = (hovered.origin_x, hovered.origin_y);
+        for _ in 0..10 {
+            hovered.step(33.0, work_area, true);
+        }
+        assert_eq!((hovered.origin_x, hovered.origin_y), before_hover);
     }
 }

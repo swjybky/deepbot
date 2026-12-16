@@ -41,6 +41,13 @@ export type PetMood =
   | "dnd"
   | "idle";
 
+export type PetIdleAction =
+  | "eating"
+  | "listening"
+  | "sleeping"
+  | "stretching"
+  | "strolling";
+
 export type PetBubbleKind =
   | PetNotificationKind
   | "voice_toast"
@@ -102,6 +109,7 @@ export interface PetWorkStatusState {
 
 export interface PetRenderState {
   mood: PetMood;
+  idleAction?: PetIdleAction;
   dnd: boolean;
   targetBotId?: string;
   targetBotName?: string;
@@ -184,7 +192,10 @@ export type PetNativeWindowEvent =
   | { type: "work_panel_changed"; open: boolean; kind?: PetWorkOverviewKind }
   | { type: "work_item_clicked"; kind: PetWorkOverviewKind; botId: string; workId?: string }
   | { type: "work_unseen_dismissed"; botId: string; workId: string }
-  | { type: "work_unseen_clear_all" };
+  | { type: "work_unseen_clear_all" }
+  | { type: "pet_interacted"; reason?: string }
+  | { type: "idle_action_finished"; action: PetIdleAction }
+  | { type: "pet_visibility_changed"; visible: boolean };
 
 export interface DesktopPetTransport {
   probe(): Promise<PetCapability>;
@@ -215,6 +226,21 @@ const VALID_UNAVAILABLE_REASONS = new Set<PetUnavailableReason>([
   "window_init_failed",
   "native_unavailable",
 ]);
+
+const VALID_IDLE_ACTIONS = new Set<PetIdleAction>([
+  "eating",
+  "listening",
+  "sleeping",
+  "stretching",
+  "strolling",
+]);
+
+function normalizeIdleAction(raw: string | null | undefined): PetIdleAction | null {
+  if (raw && VALID_IDLE_ACTIONS.has(raw as PetIdleAction)) {
+    return raw as PetIdleAction;
+  }
+  return null;
+}
 
 function normalizeEdge(raw: string): PetEdge {
   if (raw === "left" || raw === "right") return raw;
@@ -346,12 +372,26 @@ function normalizeNativeEvent(raw: NativePetEvent): PetNativeWindowEvent | null 
   if (raw.kind === "work_unseen_clear_all") {
     return { type: "work_unseen_clear_all" };
   }
+  if (raw.kind === "pet_interacted") {
+    return {
+      type: "pet_interacted",
+      ...(raw.reason ? { reason: raw.reason } : {}),
+    };
+  }
+  if (raw.kind === "idle_action_finished") {
+    const action = normalizeIdleAction(raw.action);
+    if (action) return { type: "idle_action_finished", action };
+  }
+  if (raw.kind === "pet_visibility_changed" && typeof raw.active === "boolean") {
+    return { type: "pet_visibility_changed", visible: raw.active };
+  }
   return null;
 }
 
 function toNativeRenderState(state: PetRenderState) {
   return {
     mood: state.mood,
+    idleAction: state.idleAction ?? null,
     dnd: state.dnd,
     targetBotId: state.targetBotId ?? null,
     targetBotName: state.targetBotName ?? null,

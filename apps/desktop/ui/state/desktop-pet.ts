@@ -20,6 +20,7 @@ import {
   type PetBubbleRenderState,
   type PetCapability,
   type PetDeliveryResult,
+  type PetIdleAction,
   type PetMood,
   type PetNativeWindowEvent,
   type PetNotificationEvent,
@@ -52,6 +53,10 @@ import {
   type PetBubbleStackRenderState,
   type PetUnseenReminderItem,
 } from "./pet-bubbles";
+import {
+  PetIdleController,
+  type PetIdleScheduleOptions,
+} from "./pet-idle";
 import {
   FOCUS_DND_ALWAYS,
   clearFocusDnd,
@@ -99,6 +104,7 @@ export type {
   PetBotOption,
   PetBubbleRenderState,
   PetCapability,
+  PetIdleAction,
   PetMood,
   PetRenderState,
   PetSavedPosition,
@@ -168,6 +174,8 @@ const transientMood = signal<"error" | "celebrate" | null>(null);
 const bubbleRevision = signal(0);
 const unseenReminderRevision = signal(0);
 const runningHoverRevision = signal(0);
+const idleRevision = signal(0);
+const petNativeVisible = signal(true);
 const workPanelOpen = signal(false);
 const fullscreenActive = signal(false);
 const manualHideState = signal<{ active: boolean; until?: number }>({ active: false });
@@ -177,6 +185,7 @@ const focusDndRevision = signal(0);
 const bubbleQueue = new PetBubbleQueue();
 const unseenReminder = new PetUnseenReminderController();
 const runningHoverBubble = new PetRunningHoverBubbleController();
+const idleController = new PetIdleController();
 let stopEventLoop: (() => void) | null = null;
 let eventLoopTransport: DesktopPetTransport | null = null;
 let stopRuntimeSub: (() => void) | null = null;
@@ -184,6 +193,7 @@ let transientTimer: ReturnType<typeof setTimeout> | null = null;
 let bubbleExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 let unseenReminderTimer: ReturnType<typeof setTimeout> | null = null;
 let runningHoverTimer: ReturnType<typeof setTimeout> | null = null;
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let focusDndTimer: ReturnType<typeof setTimeout> | null = null;
 let manualHideTimer: ReturnType<typeof setTimeout> | null = null;
 let connected = false;
@@ -496,6 +506,46 @@ function clearRunningHoverTimer() {
   }
 }
 
+function clearIdleTimer() {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+function scheduleIdleTimer(now = Date.now()) {
+  clearIdleTimer();
+  const nextAt = idleController.nextTickAt();
+  if (nextAt === null) return;
+  const delayMs = Math.max(0, Math.min(nextAt - now, MAX_TIMER_DELAY_MS));
+  idleTimer = setTimeout(() => {
+    idleTimer = null;
+    const tickNow = Date.now();
+    if (idleController.tick(tickNow)) {
+      idleRevision.set(untracked(idleRevision) + 1);
+    }
+    scheduleIdleTimer(tickNow);
+  }, delayMs);
+}
+
+export function currentPetIdleAction(): PetIdleAction | null {
+  idleRevision();
+  return idleController.currentAction();
+}
+
+export function interruptPetIdleAction(now = Date.now()): void {
+  const changed = idleController.interrupt(now);
+  scheduleIdleTimer(now);
+  if (changed) {
+    idleRevision.set(untracked(idleRevision) + 1);
+  }
+}
+
+export function configurePetIdleSchedule(options: PetIdleScheduleOptions): void {
+  idleController.configure(options);
+  idleRevision.set(untracked(idleRevision) + 1);
+}
+
 function scheduleUnseenReminderTimer(now = Date.now()) {
   clearUnseenReminderTimer();
   const nextAt = unseenReminder.nextTickAt();
@@ -583,9 +633,11 @@ export function reportDesktopPetRuntimeFailure(detail?: string) {
   clearBubbleExpiryTimer();
   clearUnseenReminderTimer();
   clearRunningHoverTimer();
+  clearIdleTimer();
   bubbleQueue.clear();
   unseenReminder.clear();
   runningHoverBubble.clear();
+  idleController.clear();
   workPanelOpen.set(false);
   runtimeFailure.set({ reason: "window_init_failed", ...(detail ? { detail } : {}) });
   markDesktopPetUnavailable("window_init_failed", detail);
@@ -1014,7 +1066,9 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
   bubbleRevision();
   unseenReminderRevision();
   runningHoverRevision();
+  idleRevision();
   focusDndRevision();
+  const nativeVisible = petNativeVisible();
   const prefs = preferences();
   const dnd = !prefs.desktopNotifications || isFocusDndActive(prefs.focusDndUntil, now);
   const mutedBotIds = new Set(prefs.mutedNotificationBotIds);
@@ -1121,8 +1175,25 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
   const baseStack = bubbleStack.bubbles.length > 0 ? bubbleStack : unseenReminder.renderStack();
   const finalStack = composePetBubbleStack(baseStack, runningHoverBubble.renderBubble());
 
+  idleController.sync(
+    {
+      petActive: isActivePet,
+      windowVisible: nativeVisible,
+      enabled: prefs.desktopPetIdleActionsEnabled,
+      mood,
+      hasBubbles: finalStack.bubbles.length > 0,
+      hasOverlayOpen: panelOpen,
+      hasRunningTask: hasWorkingBot || hasWorkingWork,
+      voiceActive: Boolean(voice),
+    },
+    now,
+  );
+  scheduleIdleTimer(now);
+  const idleAction = idleController.currentAction();
+
   return {
     mood,
+    ...(idleAction ? { idleAction } : {}),
     dnd,
     ...(target ? { targetBotId: target.id, targetBotName: target.name, targetBotColor: target.color } : {}),
     botOptions,
@@ -1172,7 +1243,7 @@ function renderStateKey(state: PetRenderState): string {
   const workKey = ws
     ? `${ws.available ? 1 : 0}:${ws.runningCount}:${ws.unseenCount}:${workItemKey(ws.runningItems)}|${workItemKey(ws.unseenItems)}`
     : "";
-  return `${state.mood}|${state.dnd ? 1 : 0}|${state.targetBotId ?? ""}|${state.targetBotName ?? ""}|${state.targetBotColor ?? ""}|${optionsKey}|${state.badgeCount}|${state.approvalBadgeCount}|${workKey}|${overflowKey}|${bubbleKey}|${voiceKey}`;
+  return `${state.mood}|${state.idleAction ?? ""}|${state.dnd ? 1 : 0}|${state.targetBotId ?? ""}|${state.targetBotName ?? ""}|${state.targetBotColor ?? ""}|${optionsKey}|${state.badgeCount}|${state.approvalBadgeCount}|${workKey}|${overflowKey}|${bubbleKey}|${voiceKey}`;
 }
 
 export function dismissPetBubble(bubbleId?: string, now = Date.now()) {
@@ -1292,6 +1363,7 @@ export async function deliverPetNotification(
   if (!dnd) {
     const changed = bubbleQueue.enqueue(event, now);
     if (changed) {
+      idleController.interrupt(now);
       scheduleBubbleExpiryTimer(now);
       bubbleRevision.set(untracked(bubbleRevision) + 1);
     }
@@ -1454,6 +1526,7 @@ export function showPetVoiceToast(
   now = Date.now(),
 ) {
   if (bubbleQueue.enqueueVoiceToast(bot, message, now, options)) {
+    idleController.interrupt(now);
     scheduleBubbleExpiryTimer(now);
     bubbleRevision.set(untracked(bubbleRevision) + 1);
   }
@@ -1469,7 +1542,26 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
     reportDesktopPetRuntimeFailure(event.reason ?? "window_lost");
     return;
   }
+  if (event.type === "pet_interacted") {
+    interruptPetIdleAction();
+    return;
+  }
+  if (event.type === "idle_action_finished") {
+    if (idleController.notifyActionFinished(event.action)) {
+      scheduleIdleTimer();
+      idleRevision.set(untracked(idleRevision) + 1);
+    }
+    return;
+  }
+  if (event.type === "pet_visibility_changed") {
+    petNativeVisible.set(event.visible);
+    if (!event.visible) {
+      interruptPetIdleAction();
+    }
+    return;
+  }
   if (event.type === "position_changed") {
+    interruptPetIdleAction();
     setPreference("desktopPetPosition", event.position);
     return;
   }
@@ -1481,14 +1573,17 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
     return;
   }
   if (event.type === "pet_double_clicked") {
+    interruptPetIdleAction();
     bringMainWindowToFront();
     return;
   }
   if (event.type === "bubble_clicked") {
+    interruptPetIdleAction();
     handlePetBubbleClick(event);
     return;
   }
   if (event.type === "bubble_dismissed") {
+    interruptPetIdleAction();
     dismissPetBubble(event.bubbleId);
     return;
   }
@@ -1501,14 +1596,17 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
     return;
   }
   if (event.type === "target_bot_selected") {
+    interruptPetIdleAction();
     selectPetTargetBot(event.botId);
     return;
   }
   if (event.type === "quick_input_requested") {
+    interruptPetIdleAction();
     handlePetQuickInput(event);
     return;
   }
   if (event.type === "voice_hold_start") {
+    interruptPetIdleAction();
     void handlePetVoiceHoldStart(untracked(() => petTargetBot(event.botId)));
     return;
   }
@@ -1517,26 +1615,32 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
     return;
   }
   if (event.type === "voice_hold_end") {
+    interruptPetIdleAction();
     void handlePetVoiceHoldEnd(event.cancelled);
     return;
   }
   if (event.type === "work_panel_changed") {
+    if (event.open) interruptPetIdleAction();
     workPanelOpen.set(event.open);
     return;
   }
   if (event.type === "work_item_clicked") {
+    interruptPetIdleAction();
     handlePetWorkItemClick(event);
     return;
   }
   if (event.type === "work_unseen_dismissed") {
+    interruptPetIdleAction();
     handlePetWorkUnseenDismiss(event);
     return;
   }
   if (event.type === "work_unseen_clear_all") {
+    interruptPetIdleAction();
     handlePetWorkUnseenClearAll();
     return;
   }
   if (event.type === "context_action") {
+    interruptPetIdleAction();
     if (event.action === "show_main") {
       bringMainWindowToFront();
     } else if (event.action === "pause_30m") {
@@ -1674,9 +1778,11 @@ export function connectDesktopPet() {
       clearBubbleExpiryTimer();
       clearUnseenReminderTimer();
       clearRunningHoverTimer();
+      clearIdleTimer();
       bubbleQueue.clear();
       unseenReminder.clear();
       runningHoverBubble.clear();
+      idleController.clear();
       workPanelOpen.set(false);
       if (windowShown) {
         cancelPetVoiceSession();
@@ -1739,11 +1845,14 @@ export function resetDesktopPetState() {
   clearBubbleExpiryTimer();
   clearUnseenReminderTimer();
   clearRunningHoverTimer();
+  clearIdleTimer();
   clearFocusDndTimer();
   clearManualHideTimer();
   bubbleQueue.clear();
   unseenReminder.clear();
   runningHoverBubble.clear();
+  idleController.clear();
+  idleController.resetConfig();
   connected = false;
   windowShown = false;
   lastHideOnClose = null;
@@ -1754,6 +1863,8 @@ export function resetDesktopPetState() {
   bubbleRevision.set(0);
   unseenReminderRevision.set(0);
   runningHoverRevision.set(0);
+  idleRevision.set(0);
+  petNativeVisible.set(true);
   workPanelOpen.set(false);
   fullscreenActive.set(false);
   manualHideState.set({ active: false });

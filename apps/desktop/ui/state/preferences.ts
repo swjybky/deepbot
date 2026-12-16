@@ -29,6 +29,8 @@ export interface Preferences {
   desktopPetHideOnFullscreen: boolean;
   /** 桌面宠物按住说话识别成功后是否自动直接发送（关闭时填入主窗口输入框草稿） */
   desktopPetVoiceAutoSend: boolean;
+  /** 空闲时自动播放桌面宠物日常小动作（吃饭、听歌、睡觉、伸懒腰、巡视晃悠） */
+  desktopPetIdleActionsEnabled: boolean;
   /** 桌面宠物独立选定的发信目标 Bot ID（为空或目标已删除时选取列表首个可用 Bot） */
   desktopPetTargetBotId: string;
   /** 桌面宠物最近一次停靠/拖动落位（跨重启与多屏恢复） */
@@ -61,6 +63,7 @@ const defaults: Preferences = {
   desktopPetEnabled: false,
   desktopPetHideOnFullscreen: true,
   desktopPetVoiceAutoSend: true,
+  desktopPetIdleActionsEnabled: true,
   desktopPetTargetBotId: "",
   desktopPetPosition: null,
   focusDndUntil: null,
@@ -82,6 +85,7 @@ const savedPreferences = shape({}, {
   desktopPetEnabled: boolean,
   desktopPetHideOnFullscreen: boolean,
   desktopPetVoiceAutoSend: boolean,
+  desktopPetIdleActionsEnabled: boolean,
   desktopPetTargetBotId: string,
   desktopPetPosition: nullable(savedPetPosition),
   focusDndUntil: nullable(number),
