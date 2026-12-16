@@ -15,7 +15,6 @@ pub const PET_LONG_PRESS_MS: u64 = 280;
 pub const PET_DEFAULT_REL_Y: f64 = 0.80;
 
 pub const BUBBLE_CARD_WIDTH: i32 = 286;
-pub const BUBBLE_EXPANDED_CARD_WIDTH: i32 = 340;
 pub const BUBBLE_EXPANDED_MAX_HEIGHT: i32 = 440;
 pub const BUBBLE_HOVER_LEAVE_DEBOUNCE_MS: u64 = 90;
 pub const BUBBLE_SHADOW_PAD: i32 = 8;
@@ -882,10 +881,11 @@ pub fn circular_input_rects(cx: f64, cy: f64, radius: f64, band_height: i32) -> 
     rects
 }
 
-/// Computes the expanded card width for hover-to-read-full-text bubbles, bounded cleanly inside `work_area`.
-pub fn bubble_expanded_card_width(work_area: Rect) -> i32 {
-    let max_card_w = (work_area.width - 2 * BUBBLE_EDGE_MARGIN).max(BUBBLE_CARD_WIDTH);
-    BUBBLE_EXPANDED_CARD_WIDTH.min(max_card_w).max(BUBBLE_CARD_WIDTH)
+/// Computes the notification bubble card width bounded cleanly inside `work_area`.
+/// Both compact and hover-expanded states share this exact width so hover only grows height.
+pub fn bubble_card_width(work_area: Rect) -> i32 {
+    let max_card_w = (work_area.width - 2 * BUBBLE_EDGE_MARGIN).max(160);
+    BUBBLE_CARD_WIDTH.min(max_card_w)
 }
 
 /// Computes the maximum expanded card height so long bubbles never overflow the active monitor's work area.
@@ -918,8 +918,7 @@ pub fn compute_bubble_stack_layout(
     has_external_overflow: bool,
     work_area: Rect,
 ) -> BubbleStackLayout {
-    let max_card_w = (work_area.width - 2 * BUBBLE_EDGE_MARGIN).max(160);
-    let canvas_card_w = bubble_expanded_card_width(work_area).min(max_card_w).max(160);
+    let canvas_card_w = bubble_card_width(work_area);
     let win_w = canvas_card_w + 2 * BUBBLE_SHADOW_PAD;
 
     let min_canvas_card_x = work_area.x + BUBBLE_EDGE_MARGIN;
@@ -2475,11 +2474,12 @@ mod tests {
     }
 
     #[test]
-    fn expanded_bubble_layout_contains_compact_card_and_clamps_within_work_area() {
+    fn expanded_bubble_layout_keeps_width_grows_height_and_clamps_within_work_area() {
         let work_area = Rect::new(0, 32, 1280, 720);
-        let exp_w = bubble_expanded_card_width(work_area);
+        let card_w = bubble_card_width(work_area);
         let exp_max_h = bubble_expanded_max_card_height(work_area);
-        assert_eq!(exp_w, BUBBLE_EXPANDED_CARD_WIDTH);
+        assert_eq!(card_w, BUBBLE_CARD_WIDTH);
+        assert_eq!(bubble_card_width(Rect::new(0, 0, 240, 600)), 216);
         assert_eq!(exp_max_h, BUBBLE_EXPANDED_MAX_HEIGHT);
 
         let global_card = |l: &BubbleStackLayout| {
@@ -2491,27 +2491,31 @@ mod tests {
             let compact = compute_bubble_stack_layout(
                 pet_cx,
                 pet_cy,
-                &[BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 92 }],
+                &[BubbleCardSize { width: card_w, height: 92 }],
                 false,
                 work_area,
             );
             let expanded = compute_bubble_stack_layout(
                 pet_cx,
                 pet_cy,
-                &[BubbleCardSize { width: exp_w, height: 260 }],
+                &[BubbleCardSize { width: card_w, height: 260 }],
                 false,
                 work_area,
             );
             let c = global_card(&compact);
             let e = global_card(&expanded);
 
-            // Expanded card stays cleanly inside work area and strictly covers compact card (no hover flicker).
+            // Expanded card stays cleanly inside work area, keeps exact width/X, and only grows vertically.
             assert!(e.x >= work_area.x + BUBBLE_EDGE_MARGIN);
             assert!(e.right() <= work_area.right() - BUBBLE_EDGE_MARGIN);
             assert!(e.y >= work_area.y);
             assert!(e.bottom() <= work_area.bottom());
-            assert!(e.x <= c.x && e.right() >= c.right());
+            assert_eq!(e.width, c.width);
+            assert_eq!(e.x, c.x);
+            assert_eq!(e.right(), c.right());
+            assert!(e.height > c.height);
             assert!(e.y <= c.y && e.bottom() >= c.bottom());
+            assert_eq!((expanded.win_x, expanded.win_w), (compact.win_x, compact.win_w));
         }
     }
 
@@ -2543,7 +2547,7 @@ mod tests {
             pet_cy,
             &[
                 BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 82 },
-                BubbleCardSize { width: BUBBLE_EXPANDED_CARD_WIDTH, height: 150 },
+                BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 150 },
                 BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 78 },
                 BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 78 },
             ],

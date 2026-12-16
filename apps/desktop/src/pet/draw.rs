@@ -18,7 +18,7 @@ use super::geometry::{
     ContextMenuPlacement, ContextMenuState, MenuPanel, PET_ANCHOR_X, PET_ANCHOR_Y,
     PICKER_HEADER_HEIGHT, PICKER_MAX_VISIBLE_ROWS, PetWorkStatusKind, RADIAL_BUTTON_RADIUS,
     RadialMenuLayout, RadialMenuState, RadialSide, RadialSlot, Rect, WORK_LIST_HEADER_HEIGHT,
-    WORK_LIST_MAX_VISIBLE_ROWS, bubble_expanded_card_width, bubble_expanded_max_card_height,
+    WORK_LIST_MAX_VISIBLE_ROWS, bubble_card_width, bubble_expanded_max_card_height,
     radial_slot_position,
 };
 #[cfg(target_os = "linux")]
@@ -1121,9 +1121,10 @@ pub fn measure_bubble_metrics_bounded(
     };
     let chrome_h = top_pad + header_h + gap_header_body + footer_h + bottom_pad;
 
-    let compact_body_w = (BUBBLE_CARD_WIDTH - pad_left - pad_right).max(80);
+    let card_w = bubble_card_width(work_area);
+    let body_w = (card_w - pad_left - pad_right).max(80);
     let compact_layout = make_pango_layout(widget, &bubble.body, "Sans", 12.5);
-    configure_body_layout(&compact_layout, compact_body_w);
+    configure_body_layout(&compact_layout, body_w);
     let (_, compact_body_h) = compact_layout.pixel_size();
     let clamped_compact_body_h = compact_body_h.clamp(16, 42);
     let compact_h = (chrome_h + clamped_compact_body_h).clamp(68, 132);
@@ -1132,20 +1133,18 @@ pub fn measure_bubble_metrics_bounded(
     let is_truncated = compact_layout.is_ellipsized() || full_text != bubble.body.trim();
 
     if hovered && is_truncated {
-        let expanded_w = bubble_expanded_card_width(work_area);
         let max_card_h = max_expanded_height
             .min(bubble_expanded_max_card_height(work_area))
             .max(compact_h);
-        let expanded_body_w = (expanded_w - pad_left - pad_right).max(80);
         let full_layout = make_pango_layout(widget, full_text, "Sans", 12.5);
-        configure_expanded_body_layout(&full_layout, expanded_body_w);
+        configure_expanded_body_layout(&full_layout, body_w);
         let (_, full_body_h) = full_layout.pixel_size();
         let max_body_h = (max_card_h - chrome_h).max(42);
         let viewport_h = full_body_h.clamp(clamped_compact_body_h, max_body_h);
         let card_h = (chrome_h + viewport_h).max(compact_h).min(max_card_h);
         let max_scroll_y = (full_body_h - viewport_h).max(0) as f64;
         return BubbleMetrics {
-            card_width: expanded_w,
+            card_width: card_w,
             card_height: card_h,
             is_truncated: true,
             expanded: true,
@@ -1156,7 +1155,7 @@ pub fn measure_bubble_metrics_bounded(
     }
 
     BubbleMetrics {
-        card_width: BUBBLE_CARD_WIDTH,
+        card_width: card_w,
         card_height: compact_h,
         is_truncated,
         expanded: false,
@@ -3217,7 +3216,12 @@ mod tests {
                     .map(|(_, m)| m.card_height + BUBBLE_STACK_GAP)
                     .sum();
                 let exp_cap = (max_stack_usable - other_h).clamp(160, full_cap);
+                let compact_m = metrics[hidx];
                 metrics[hidx] = measure_bubble_metrics_bounded(&area, &bubbles[hidx], true, work_area, exp_cap);
+                if metrics[hidx].expanded {
+                    assert_eq!(metrics[hidx].card_width, compact_m.card_width);
+                    assert!(metrics[hidx].card_height > compact_m.card_height);
+                }
             }
             let sizes: Vec<BubbleCardSize> = metrics
                 .iter()
