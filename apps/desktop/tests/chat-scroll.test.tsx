@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { previewImageKey } from "../../../packages/agent/src/protocol";
 import { createChatScrollController, type ChatScrollMetrics } from "../ui/features/chat/chat-scroll";
 
 const desktop = { width: 1280, height: 800, platform: "linux" } as const;
@@ -205,4 +206,178 @@ test("long-history chat pins to bottom on switch, stays anchored when scrolled u
   await app.waitFor("id:chat-jump-to-bottom");
   await app.press("id:chat-jump-to-bottom");
   await app.waitFor("id:chat-jump-to-bottom", { state: "gone" });
+});
+
+const TALL_PNG_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAWgAAALQCAIAAAAy9n0HAAADCUlEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC+DeD1AAF/RkK+AAAAAElFTkSuQmCC";
+
+function doneWork(id: string) {
+  return {
+    id,
+    ownerBotId: "xiaocai",
+    threadId: "dm:xiaocai",
+    title: id,
+    goal: id,
+    criteria: [],
+    scope: "当前目录",
+    state: "ended" as const,
+    phase: "done" as const,
+    outcome: "done" as const,
+    revision: 1,
+    artifactIds: [],
+    createdAt: 1,
+    updatedAt: 1,
+    reviewAttempts: 0,
+    sourceMessageIds: [],
+    cwd: "/tmp/deepbot-project",
+  };
+}
+
+test("keeps reading position anchored when pending Markdown images above the viewport finish loading", async () => {
+  const imageIndices = [1, 3, 5, 7, 9, 11, 13, 15];
+  const inlineImages: Record<string, { pending: boolean; name: string }> = {};
+  for (const idx of imageIndices) {
+    const path = `/tmp/deepbot-project/async-above-${idx}.png`;
+    inlineImages[await previewImageKey(path)] = { pending: true, name: `async-above-${idx}.png` };
+  }
+  const messages = Array.from({ length: 48 }, (_, i) => {
+    const isBot = i % 2 === 1;
+    if (i === 16) {
+      return {
+        id: `img-msg-${String(i).padStart(2, "0")}`,
+        threadId: "dm:xiaocai",
+        author: { kind: "bot" as const, id: "xiaocai" },
+        kind: "result" as const,
+        workId: "w-above-images",
+        text: "上方结果信标消息 #16",
+        createdAt: 1000 + i * 10,
+        requestId: `img-req-${i}`,
+      };
+    }
+    const text = imageIndices.includes(i)
+      ? `上方图片消息 #${i}\n\n![图片 ${i}](/tmp/deepbot-project/async-above-${i}.png)\n\n说明 #${i}`
+      : `普通消息 #${String(i).padStart(2, "0")}：用于检查异步图片加载时阅读位置不跳动。`;
+    return {
+      id: `img-msg-${String(i).padStart(2, "0")}`,
+      threadId: "dm:xiaocai",
+      author: isBot ? { kind: "bot" as const, id: "xiaocai" } : { kind: "person" as const, id: "me" },
+      kind: "text" as const,
+      text,
+      createdAt: 1000 + i * 10,
+      requestId: `img-req-${i}`,
+    };
+  });
+
+  const app = await open("../FixtureApp.tsx", {
+    ...desktop,
+    storage: { workSeen: JSON.stringify({ xiaocai: { seen: [] } }) },
+    host: {
+      params: {
+        previewImage: TALL_PNG_DATA_URL,
+        works: [doneWork("w-above-images")],
+        messages,
+        inlineImages,
+      },
+    },
+  });
+  await app.waitFor("id:message-img-msg-47");
+  await app.waitFor("id:message-img-msg-01 >> id:markdown-image-loading");
+
+  // Scroll up moderately so we are reading around #28-#38 while #16 stays well above the viewport.
+  await app.scroll("id:chat-scroll", -600);
+  await app.waitFor("id:chat-jump-to-bottom");
+  await app.wait(120);
+  expect(app.storage().workSeen?.includes("w-above-images") ?? false).toBe(false);
+
+  // Release all pending tall images above the viewport in waves so they expand in height.
+  for (let wave = 0; wave < 3; wave++) {
+    await app.host.send("release-pending-inline-images", {});
+    await app.wait(80);
+  }
+  await app.waitFor("id:message-img-msg-01 >> id:markdown-image-img");
+  await app.waitFor("id:message-img-msg-15 >> id:markdown-image-img");
+  await app.wait(200);
+
+  // Viewport must remain anchored around #28-#38 and must NOT jump up onto #16.
+  expect(app.storage().workSeen?.includes("w-above-images") ?? false).toBe(false);
+
+  // Manually scrolling up into #16 proves the visibility beacon works.
+  await app.scroll("id:chat-scroll", -1600);
+  await app.waitUntil(() => app.storage().workSeen?.includes("w-above-images") === true);
+});
+
+test("keeps reading position anchored across load-more history prepends containing async Markdown images", async () => {
+  const archivedImageIndices = [11, 15, 19, 23, 27, 31, 35];
+  const inlineImages: Record<string, { pending: boolean; name: string }> = {};
+  for (const idx of archivedImageIndices) {
+    const path = `/tmp/deepbot-project/archived-img-${idx}.png`;
+    inlineImages[await previewImageKey(path)] = { pending: true, name: `archived-img-${idx}.png` };
+  }
+  const makeMsg = (i: number) => {
+    const isBot = i % 2 === 1;
+    if (i === 30) {
+      return {
+        id: `hist-msg-${String(i).padStart(2, "0")}`,
+        threadId: "dm:xiaocai",
+        author: { kind: "bot" as const, id: "xiaocai" },
+        kind: "result" as const,
+        workId: "w-archived-above",
+        text: "历史高位信标消息 #30",
+        createdAt: 1000 + i * 10,
+        requestId: `hist-req-${i}`,
+      };
+    }
+    const text = archivedImageIndices.includes(i)
+      ? `历史带图消息 #${i}\n\n![历史图 ${i}](/tmp/deepbot-project/archived-img-${i}.png)\n\n历史说明 #${i}`
+      : `历史文本消息 #${String(i).padStart(2, "0")}：用于验证向上翻页并加载图片时不跳到很上面。`;
+    return {
+      id: `hist-msg-${String(i).padStart(2, "0")}`,
+      threadId: "dm:xiaocai",
+      author: isBot ? { kind: "bot" as const, id: "xiaocai" } : { kind: "person" as const, id: "me" },
+      kind: "text" as const,
+      text,
+      createdAt: 1000 + i * 10,
+      requestId: `hist-req-${i}`,
+    };
+  };
+  const archived = Array.from({ length: 40 }, (_, i) => makeMsg(i));
+  const recent = Array.from({ length: 25 }, (_, i) => makeMsg(40 + i));
+
+  const app = await open("../FixtureApp.tsx", {
+    ...desktop,
+    storage: { workSeen: JSON.stringify({ xiaocai: { seen: [] } }) },
+    host: {
+      params: {
+        previewImage: TALL_PNG_DATA_URL,
+        works: [doneWork("w-archived-above")],
+        messages: recent,
+        archivedMessages: { "dm:xiaocai": archived },
+        inlineImages,
+      },
+    },
+  });
+  await app.waitFor("id:message-hist-msg-64");
+  await app.scroll("id:chat-scroll", -2400);
+  await app.waitFor("id:chat-load-more");
+
+  // Load older history while viewing hist-msg-40 at top of the recent window.
+  await app.press("id:chat-load-more");
+  await app.waitFor("id:message-hist-msg-39");
+  await app.waitFor("id:message-hist-msg-35 >> id:markdown-image-loading");
+
+  // Release all prepended tall images across concurrency waves.
+  for (let wave = 0; wave < 3; wave++) {
+    await app.host.send("release-pending-inline-images", {});
+    await app.wait(80);
+  }
+  await app.waitFor("id:message-hist-msg-35 >> id:markdown-image-img");
+  await app.waitFor("id:message-hist-msg-11 >> id:markdown-image-img");
+  await app.wait(200);
+
+  // Reading position must remain near hist-msg-40 and must NOT jump way up onto hist-msg-22.
+  expect(app.storage().workSeen?.includes("w-archived-above") ?? false).toBe(false);
+
+  // Manually scrolling up into the loaded history reaches hist-msg-22.
+  await app.scroll("id:chat-scroll", -1800);
+  await app.waitUntil(() => app.storage().workSeen?.includes("w-archived-above") === true);
 });

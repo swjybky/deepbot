@@ -243,6 +243,12 @@ if (Array.isArray(host.params.messages)) {
   messages: host.params.messages as Snapshot["messages"],
  };
 }
+if (Array.isArray(host.params.works)) {
+ snapshot = {
+  ...snapshot,
+  works: host.params.works as Snapshot["works"],
+ };
+}
 if (host.params.singleModel) snapshot = { ...snapshot, modelConfigs: snapshot.modelConfigs.slice(0, 1) };
 if (typeof host.params.modelInUse === "boolean" && host.params.modelInUse) snapshot = { ...snapshot, assignments: snapshot.assignments.map(a => ({ ...a, brief: { ...a.brief, modelConfigId: "second" } })) };
 if (Array.isArray(host.params.skills)) snapshot = { ...snapshot, skills: host.params.skills as SkillEntry[] };
@@ -374,6 +380,21 @@ setImageSizeReader(async (src) => {
  return { width: 1, height: 1 };
 });
 const archivedByThread = new Map<string, Snapshot["messages"][number][]>();
+if (isRecord(host.params.archivedMessages)) {
+  const threadHistory: NonNullable<Snapshot["threadHistory"]> = { ...(snapshot.threadHistory ?? {}) };
+  for (const [tid, list] of Object.entries(host.params.archivedMessages)) {
+    if (!Array.isArray(list)) continue;
+    const msgs = list as Snapshot["messages"][number][];
+    archivedByThread.set(tid, msgs);
+    const liveFirst = snapshot.messages.find((m) => m.threadId === tid)?.id;
+    threadHistory[tid] = {
+      hasMore: msgs.length > 0,
+      archivedCount: msgs.length,
+      ...(liveFirst ? { oldestMessageId: liveFirst } : {}),
+    };
+  }
+  snapshot = { ...snapshot, threadHistory };
+}
 if (host.params.longHistory) {
   const makeMsg = (tid: string, bid: string, i: number, extra: Partial<Snapshot["messages"][number]> = {}): Snapshot["messages"][number] => ({
     id: `long-${bid}-${String(i).padStart(3, "0")}`,
@@ -429,7 +450,24 @@ let failImageSendCount = 0;
 let herdrOpenFail: boolean | string = host.params.herdrOpenFail === true || typeof host.params.herdrOpenFail === "string" ? host.params.herdrOpenFail : false;
 const failedInlineOnce = new Set<string>();
 const pendingFixturePreviews = new Set<string>();
+const pendingInlinePreviewMeta = new Map<string, { imageKey: string; content: string; name: string }>();
 const pendingFixtureDownloads = new Map<string, ReturnType<typeof setTimeout>>();
+host.on("release-pending-inline-images", (value) => {
+ const opts = isRecord(value) ? value : {};
+ const targetKey = typeof opts.imageKey === "string" ? opts.imageKey : undefined;
+ const err = typeof opts.error === "string" ? opts.error : undefined;
+ for (const [reqId, meta] of [...pendingInlinePreviewMeta.entries()]) {
+  if (targetKey && meta.imageKey !== targetKey) continue;
+  pendingInlinePreviewMeta.delete(reqId);
+  pendingFixturePreviews.delete(reqId);
+  if (err) {
+   push({ type: "error", requestId: reqId, message: err });
+  } else {
+   const content = typeof opts.content === "string" ? opts.content : meta.content;
+   push({ type: "preview.ready", requestId: reqId, file: { content, meta: { kind: "image", mime: "image/png", name: meta.name, originalBytes: content.length, bytes: content.length, truncated: false, version: "fixture" } } });
+  }
+ }
+});
 host.on("info-panel", (open) => setInfoPanel(Boolean(open)));
 host.on("fail-model", () => { failModel = true; });
 host.on("fail-history-next", () => { failHistory = true; });
@@ -581,6 +619,7 @@ setAgentTransport({
    return;
   }
   if (command.type === "preview.release") {
+   pendingInlinePreviewMeta.delete(command.readId);
    if (pendingFixturePreviews.delete(command.readId)) {
     push({ type: "error", requestId: command.readId, message: "预览已关闭" });
    }
@@ -623,7 +662,14 @@ setAgentTransport({
    if (source.kind === "messageImage" || source.kind === "markdownImage") {
     const override = inlineImages?.[source.imageKey];
     if (isRecord(override) && override.pending === true) {
+     const content = typeof override.content === "string"
+      ? override.content
+      : typeof host.params.previewImage === "string"
+       ? host.params.previewImage
+       : fixturePngDataUrl;
+     const name = typeof override.name === "string" ? override.name : "inline.png";
      pendingFixturePreviews.add(command.requestId);
+     pendingInlinePreviewMeta.set(command.requestId, { imageKey: source.imageKey, content, name });
      return;
     }
     if (isRecord(override) && override.failOnce && !failedInlineOnce.has(source.imageKey)) {
