@@ -9,6 +9,7 @@ const overview = "id:work-overview";
 const running = (botId: string) => `id:work-overview-running-bot-${botId}`;
 const done = (botId: string) => `id:work-overview-done-bot-${botId}`;
 const badge = (botId: string) => `id:work-overview-done-unseen-${botId}`;
+const clearAll = "id:work-overview-clear-unseen";
 const total = (kind: "running" | "unseen", value: number | "–") => `id:work-overview-${kind}-total >> text:${value}`;
 
 function work(id: string, phase: WorkPhase, ownerBotId = "xiaocai"): Work {
@@ -63,7 +64,7 @@ test("overview updates both sections in place, including a hidden Bot and a Bot 
   await app.waitFor(done("xiaocai"));
   await app.waitFor(`${badge("xiaocai")} >> text:1`);
   await app.waitFor(total("unseen", 1));
-  expect(app.texts().slice(-15)).toEqual(["正在执行", "3 件", "另一个 Bot", "1", "件", "小菜", "2", "件", "已完成", "1 未看", "小菜", "1", "件", "1", "未看"]);
+  expect(app.texts().slice(-16)).toEqual(["正在执行", "3 件", "另一个 Bot", "1", "件", "小菜", "2", "件", "已完成", "1 未看", "清空未看", "小菜", "1", "件", "1", "未看"]);
 
   for (const phase of ["waiting", "running", "review"] as const) await update(work("second", phase));
   await app.waitFor(`${running("xiaocai")} >> text:1`);
@@ -276,4 +277,84 @@ test("synced seenDoneWorkIds keeps desktop unseen count aligned across devices a
   await app.press("id:bot-other");
   await app.waitFor(total("unseen", 0));
   expect(commands().some(c => c.type === "bot.read" && c.botId === "other" && Array.isArray(c.seenDoneWorkIds) && c.seenDoneWorkIds.includes("lw-2"))).toBe(true);
+});
+
+test("done section clears unseen per bot and all at once without losing history or hijacking row navigation", async () => {
+  const app = await openManual();
+  const commands = () => JSON.parse(app.storage().commands ?? "[]") as Record<string, unknown>[];
+  const alpha = bot("alpha", { name: "助手甲", homeHostId: "local", createdAt: 1, seenDoneWorkIds: [] });
+  const beta = bot("beta", { name: "助手乙", homeHostId: "local", createdAt: 2, seenDoneWorkIds: ["b-old"] });
+  const baselineWorks = [work("b-old", "done", "beta")];
+
+  // With only seen completed works, the clear-unseen button stays hidden.
+  await sync(app, { bots: [local, alpha, beta], works: baselineWorks });
+  await app.waitFor(total("unseen", 0));
+  await app.press(trigger);
+  await app.waitFor(done("beta"));
+  expect(app.shows(clearAll)).toBe(false);
+  expect(app.shows(badge("beta"))).toBe(false);
+
+  // New unseen completed works arrive for two bots (2 for alpha, 1 for beta -> 3 total).
+  const allWorks = [...baselineWorks, work("a-1", "done", "alpha"), work("a-2", "done", "alpha"), work("b-new", "done", "beta")];
+  await sync(app, { bots: [local, alpha, beta], works: allWorks });
+  await app.waitFor(total("unseen", 3));
+  await app.waitFor(clearAll);
+  await app.waitFor("id:work-overview-done >> text:3 未看");
+  await app.waitFor(`${badge("alpha")} >> text:2`);
+  await app.waitFor(`${badge("beta")} >> text:1`);
+
+  // Clicking alpha's unseen pill clears only alpha, keeps popover open & active bot unchanged, and preserves count.
+  await app.press(badge("alpha"));
+  await app.waitFor(badge("alpha"), { state: "gone" });
+  await app.waitFor(total("unseen", 1));
+  await app.waitFor("id:work-overview-done >> text:1 未看");
+  expect(app.shows(overview)).toBe(true);
+  expect(app.shows(clearAll)).toBe(true);
+  expect(app.shows(`${done("alpha")} >> text:2`)).toBe(true);
+  expect(app.shows("label:查看 xiaocai 的信息")).toBe(true);
+  expect(commands().some(c => c.type === "bot.read" && c.botId === "alpha" &&
+    Array.isArray(c.seenDoneWorkIds) && c.seenDoneWorkIds.includes("a-1") && c.seenDoneWorkIds.includes("a-2"))).toBe(true);
+
+  // Clicking the header clear button clears remaining unseen across all bots and hides itself.
+  await app.press(clearAll);
+  await app.waitFor(clearAll, { state: "gone" });
+  await app.waitFor(badge("beta"), { state: "gone" });
+  await app.waitFor(total("unseen", 0));
+  await app.waitFor("id:work-overview-done >> text:4 件");
+  expect(app.shows(overview)).toBe(true);
+  expect(app.shows(`${done("alpha")} >> text:2`)).toBe(true);
+  expect(app.shows(`${done("beta")} >> text:2`)).toBe(true);
+  expect(commands().some(c => c.type === "bot.read" && c.botId === "beta" &&
+    Array.isArray(c.seenDoneWorkIds) && c.seenDoneWorkIds.includes("b-new"))).toBe(true);
+
+  // After a synced snapshot confirms seenDoneWorkIds, state stays cleared and row click still navigates to that bot.
+  await sync(app, {
+    bots: [
+      local,
+      { ...alpha, seenDoneWorkIds: ["a-1", "a-2"] },
+      { ...beta, seenDoneWorkIds: ["b-old", "b-new"] },
+    ],
+    works: allWorks,
+  });
+  expect(app.shows(total("unseen", 0))).toBe(true);
+  expect(app.shows(clearAll)).toBe(false);
+  await app.press(done("alpha"));
+  await app.waitFor(overview, { state: "gone" });
+  await app.waitFor("label:查看 助手甲 的信息");
+});
+
+test("clear-unseen also persists for local-storage bots without synced seenDoneWorkIds", async () => {
+  const app = await openManual();
+  await sync(app, { bots: [local, bot("other", { name: "另一个" })], works: [] });
+  await app.waitUntil(() => app.storage().workSeen?.includes("other") === true);
+
+  await sync(app, { bots: [local, bot("other", { name: "另一个" })], works: [work("local-done", "done", "other")] });
+  await app.waitFor(total("unseen", 1));
+  await app.press(trigger);
+  await app.waitFor(clearAll);
+  await app.press(clearAll);
+  await app.waitFor(clearAll, { state: "gone" });
+  await app.waitFor(total("unseen", 0));
+  await app.waitUntil(() => app.storage().workSeen?.includes("local-done") === true);
+  expect(app.shows(`${done("other")} >> text:1`)).toBe(true);
 });

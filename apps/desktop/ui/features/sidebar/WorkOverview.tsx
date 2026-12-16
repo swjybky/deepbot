@@ -2,6 +2,7 @@ import { cleanup, computed, effect, keymap, Scroll, signal, Text, token, untrack
 import { Popover, Tooltip, type Placement } from "nsh/base";
 import { BotAvatar, Icon, MOTION_MS, popoverAnchorStyle, popoverEdgeStyle, Pressable, StaggerRow } from "../../components";
 import { useWorkOverview, type WorkOverviewRow } from "../../state/work-overview";
+import { markAllDoneWorksSeen, markDoneWorksSeen, unseenDoneWorkIds } from "../../state/work-seen";
 import { modalCoversChat, openBot, workOverviewRequest, type OverviewWorkList, type WorkOverviewKind } from "../../state/ui";
 
 const shortcut = "mod+shift+o";
@@ -90,8 +91,17 @@ export function createWorkOverview() {
     openTarget.set(null);
     openBot(id, kind);
   };
+  const clearAllUnseen = () => {
+    markAllDoneWorksSeen();
+  };
+  const clearBotUnseen = (botId: string) => {
+    untracked(() => {
+      const ids = unseenDoneWorkIds(botId);
+      if (ids.size > 0) markDoneWorksSeen(botId, new Set(ids.keys()));
+    });
+  };
 
-  return { openTarget, openedByKey, overview, running, unseen, label, selectBot };
+  return { openTarget, openedByKey, overview, running, unseen, label, selectBot, clearAllUnseen, clearBotUnseen };
 }
 
 export function WorkOverviewButton(props: { controller: WorkOverviewController; kind: WorkOverviewKind }) {
@@ -154,7 +164,8 @@ export function WorkOverviewButton(props: { controller: WorkOverviewController; 
             emptyLabel={controller.overview().available ? "暂无正在执行的事项" : "暂无法读取运行状态"} />
           <If when={controller.overview().available}>
             <OverviewSection kind="done" rows={controller.overview().done} total={controller.overview().doneTotal} unseen={controller.overview().unseenTotal}
-              listHeight={listHeights().doneHeight} onSelect={controller.selectBot} emptyLabel="暂无已完成的事项" />
+              listHeight={listHeights().doneHeight} onSelect={controller.selectBot}
+              onClearAll={controller.clearAllUnseen} onClearBot={controller.clearBotUnseen} emptyLabel="暂无已完成的事项" />
           </If>
           <If when={controller.overview().partial}>
             <Text class="px-2 py-1 text-caption text-muted-foreground">部分 Bot 状态暂不可用</Text>
@@ -188,6 +199,7 @@ function CountCircle(props: { testID: string; icon: "activity" | "check"; label:
 function OverviewSection(props: {
   kind: OverviewWorkList; rows: WorkOverviewRow[]; total: number; unseen?: number; listHeight: number;
   emptyLabel: string; onSelect: (id: string, kind: OverviewWorkList) => void;
+  onClearAll?: () => void; onClearBot?: (id: string) => void;
 }) {
   const title = props.kind === "running" ? "正在执行" : "已完成";
   const hasRows = computed(() => props.rows.length > 0);
@@ -197,9 +209,23 @@ function OverviewSection(props: {
       <View class="h-9 flex-row items-center justify-between gap-2 px-2">
         <Text role="header" class="text-body font-semibold text-popover-foreground">{title}</Text>
         <If when={hasRows()}>
-          <Text class="rounded-full bg-chip px-2 py-0.5 text-caption font-medium text-foreground">
-            {hasUnseen() ? `${props.unseen} 未看` : `${props.total} 件`}
-          </Text>
+          <View class="flex-row items-center gap-1.5">
+            <Text class="rounded-full bg-chip px-2 py-0.5 text-caption font-medium text-foreground">
+              {hasUnseen() ? `${props.unseen} 未看` : `${props.total} 件`}
+            </Text>
+            <If when={props.kind === "done" && hasUnseen() && !!props.onClearAll}>
+              <Pressable
+                testID="work-overview-clear-unseen"
+                accessibilityLabel="清空全部已完成未看"
+                tooltip="将全部已完成未看标为已看"
+                onPress={() => props.onClearAll?.()}
+                class="h-6 flex-row items-center gap-1 rounded-full border border-edge bg-card px-2 transition-colors duration-100 motion-reduce:transition-none hover:bg-chip active:bg-nav-active"
+              >
+                <Icon name="check" size={11} strokeWidth={2.2} color={token("foreground")} />
+                <Text class="text-caption font-medium text-foreground">清空未看</Text>
+              </Pressable>
+            </If>
+          </View>
         </If>
       </View>
       <If when={hasRows()} else={
@@ -211,29 +237,36 @@ function OverviewSection(props: {
           <Each of={props.rows} key={bot => bot.id}>
             {(bot, index) => (
               <StaggerRow index={index()} baseDelay={75}>
-                <Pressable testID={`work-overview-${props.kind}-bot-${bot().id}`}
-                  onPress={() => props.onSelect(bot().id, props.kind)}
-                  class="h-11 flex-row items-center gap-2.5 rounded-control px-2 transition-colors duration-100 motion-reduce:transition-none hover:bg-chip active:bg-nav-active">
-                  <BotAvatar size={30} shape={bot().shape} color={bot().color} />
-                  <View class="min-w-0 flex-1">
-                    <Text class="line-clamp-1 text-body text-popover-foreground">{bot().name}</Text>
-                    <If when={!!bot().hostLabel}>
-                      <Text class="line-clamp-1 text-caption text-muted-foreground">{bot().hostLabel}</Text>
-                    </If>
-                  </View>
-                  <View class="shrink-0 flex-row items-center">
-                    <View class="flex-row items-baseline gap-1">
+                <View class="h-11 flex-row items-center gap-1">
+                  <Pressable testID={`work-overview-${props.kind}-bot-${bot().id}`}
+                    onPress={() => props.onSelect(bot().id, props.kind)}
+                    class="h-11 min-w-0 flex-1 flex-row items-center gap-2.5 rounded-control px-2 transition-colors duration-100 motion-reduce:transition-none hover:bg-chip active:bg-nav-active">
+                    <BotAvatar size={30} shape={bot().shape} color={bot().color} />
+                    <View class="min-w-0 flex-1">
+                      <Text class="line-clamp-1 text-body text-popover-foreground">{bot().name}</Text>
+                      <If when={!!bot().hostLabel}>
+                        <Text class="line-clamp-1 text-caption text-muted-foreground">{bot().hostLabel}</Text>
+                      </If>
+                    </View>
+                    <View class="shrink-0 flex-row items-baseline gap-1">
                       <Text class="text-heading font-semibold text-popover-foreground" style={tabular}>{String(bot().count)}</Text>
                       <Text class="text-caption text-muted-foreground">件</Text>
                     </View>
-                    <If when={bot().unseen > 0}>
-                      <View testID={`work-overview-done-unseen-${bot().id}`} class="ml-2 h-5 flex-row items-center gap-0.5 rounded-full bg-chip px-[7px]">
-                        <Text style={tabular} class="text-caption font-medium text-foreground">{String(bot().unseen)}</Text>
-                        <Text class="text-caption text-muted-foreground">未看</Text>
-                      </View>
-                    </If>
-                  </View>
-                </Pressable>
+                  </Pressable>
+                  <If when={props.kind === "done" && bot().unseen > 0}>
+                    <Pressable
+                      testID={`work-overview-done-unseen-${bot().id}`}
+                      accessibilityLabel={`将 ${bot().name} 的 ${bot().unseen} 件已完成未看标为已看`}
+                      tooltip="点击标为已看"
+                      onPress={() => props.onClearBot?.(bot().id)}
+                      class="mr-1 h-6 shrink-0 flex-row items-center gap-1 rounded-full border border-edge bg-chip px-2 transition-colors duration-100 motion-reduce:transition-none hover:bg-nav-active active:bg-track"
+                    >
+                      <Text style={tabular} class="text-caption font-medium text-foreground">{String(bot().unseen)}</Text>
+                      <Text class="text-caption text-muted-foreground">未看</Text>
+                      <Icon name="check" size={11} strokeWidth={2.2} color={token("muted-foreground")} />
+                    </Pressable>
+                  </If>
+                </View>
               </StaggerRow>
             )}
           </Each>
