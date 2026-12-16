@@ -1076,7 +1076,6 @@ fn bubble_full_body_text(bubble: &PetBubbleRenderState) -> &str {
 fn task_reminder_kind(kind: &str) -> Option<PetWorkStatusKind> {
     match kind {
         "task_reminder_running" => Some(PetWorkStatusKind::Running),
-        "task_reminder_unseen" => Some(PetWorkStatusKind::Unseen),
         _ => None,
     }
 }
@@ -3234,7 +3233,7 @@ mod tests {
             cr.restore().ok();
         };
 
-        // 1. Clean pet + periodic task reminder bubble (unseen tasks)
+        // 1. Clean pet + hover-triggered running task bubble
         {
             let view_x = work_area.right() - 400;
             let view_y = 400;
@@ -3244,13 +3243,13 @@ mod tests {
             paint_pet(&cr, view_x, view_y);
 
             let reminder = PetBubbleRenderState {
-                id: "task_reminder:unseen:1".into(),
-                kind: "task_reminder_unseen".into(),
+                id: "task_reminder:running:1".into(),
+                kind: "task_reminder_running".into(),
                 bot_id: "__task_reminder__".into(),
-                bot_name: "已完成未看".into(),
-                bot_color: "#10B981".into(),
-                badge_label: Some("已完成未看".into()),
-                body: "有 2 个任务已完成未看".into(),
+                bot_name: "进行中".into(),
+                bot_color: "#6A2CF0".into(),
+                badge_label: Some("进行中".into()),
+                body: "正在进行 2 个任务".into(),
                 full_body: None,
                 count: 1,
                 more_summary: None,

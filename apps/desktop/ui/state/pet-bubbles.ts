@@ -10,6 +10,7 @@ export const BUBBLE_HOVER_LEAVE_MS = 2_000;
 export const TASK_REMINDER_INTERVAL_MS = 11_000;
 export const TASK_REMINDER_DURATION_MS = 7_000;
 export const TASK_REMINDER_HOVER_LEAVE_MS = 2_000;
+export const RUNNING_HOVER_BUBBLE_DURATION_MS = 3_000;
 const MAX_OVERFLOW_BUBBLES = 50;
 const MAX_DISMISSED_IDS = 200;
 
@@ -21,7 +22,6 @@ const PRIORITY: Record<PetBubbleKind, number> = {
   message: 1,
   voice_toast: 0,
   task_reminder_running: 0,
-  task_reminder_unseen: 0,
 };
 
 const TTL_MS: Record<PetBubbleKind, number | null> = {
@@ -31,8 +31,7 @@ const TTL_MS: Record<PetBubbleKind, number | null> = {
   ask: 10_000,
   message: 8_000,
   voice_toast: 4_000,
-  task_reminder_running: TASK_REMINDER_DURATION_MS,
-  task_reminder_unseen: TASK_REMINDER_DURATION_MS,
+  task_reminder_running: RUNNING_HOVER_BUBBLE_DURATION_MS,
 };
 
 export interface PetBubbleReconcileContext {
@@ -557,6 +556,18 @@ export class PetBubbleQueue {
     return this.visible[0] ?? null;
   }
 
+  findEntry(bubbleId: string): Readonly<BubbleEntry> | undefined {
+    return (
+      this.visible.find((item) => item.id === bubbleId) ??
+      this.overflow.find((item) => item.id === bubbleId)
+    );
+  }
+
+  hasBotBubble(botId: string): boolean {
+    const matches = (item: BubbleEntry) => item.kind !== "voice_toast" && item.botId === botId;
+    return this.visible.some(matches) || this.overflow.some(matches);
+  }
+
   renderStack(): PetBubbleStackRenderState {
     const bubbles = this.visible.map(toRenderState);
     const { count, summary } = formatOverflowSummary(this.overflow);
@@ -593,112 +604,159 @@ export class PetBubbleQueue {
   }
 }
 
-export type PetTaskReminderKind = "running" | "unseen";
+export interface PetUnseenReminderItem {
+  id: string;
+  kind: "work_done" | "ask" | "message";
+  botId: string;
+  botName: string;
+  botColor: string;
+  badgeLabel?: string;
+  body: string;
+  fullBody?: string;
+  workId?: string;
+  attentionId?: string;
+  sortAt: number;
+}
 
-export interface PetTaskReminderSyncInput {
+export interface PetUnseenReminderSyncInput {
   active: boolean;
   dnd: boolean;
-  /** True while real notifications, voice capture, or the pet task list are already open. */
+  /** True while real-time notifications, voice capture, or the pet task list are already open. */
+  suppressed: boolean;
+  /** Live unseen completed works + unread Bot messages/asks, ordered newest-first (bottom to top). */
+  items: readonly PetUnseenReminderItem[];
+}
+
+export interface PetRunningHoverSyncInput {
+  active: boolean;
+  dnd: boolean;
+  /** True while voice capture or the pet task list panel is open. */
   suppressed: boolean;
   runningCount: number;
-  unseenCount: number;
 }
 
-export function isTaskReminderBubbleId(bubbleId: string): boolean {
-  return bubbleId.startsWith("task_reminder:");
+export function isUnseenReminderBubbleId(bubbleId: string): boolean {
+  return bubbleId.startsWith("reminder:");
 }
 
-export function taskReminderKindFromBubbleId(bubbleId: string): PetTaskReminderKind | null {
-  if (bubbleId.startsWith("task_reminder:running:")) return "running";
-  if (bubbleId.startsWith("task_reminder:unseen:")) return "unseen";
-  return null;
+export function isRunningHoverBubbleId(bubbleId: string): boolean {
+  return bubbleId.startsWith("task_reminder:running:");
 }
 
-export function formatTaskReminderBody(kind: PetTaskReminderKind, count: number): string {
+export function formatRunningTaskBubbleBody(count: number): string {
   const n = Math.max(0, Math.floor(count));
-  return kind === "running"
-    ? `正在进行 ${n} 个任务`
-    : `有 ${n} 个任务已完成未看`;
+  return `正在进行 ${n} 个任务`;
+}
+
+function reminderToRenderState(item: PetUnseenReminderItem): PetBubbleRenderState {
+  return {
+    id: item.id,
+    kind: item.kind,
+    botId: item.botId,
+    botName: item.botName,
+    botColor: item.botColor,
+    ...(item.badgeLabel ? { badgeLabel: item.badgeLabel } : {}),
+    body: item.body,
+    ...(item.fullBody ? { fullBody: item.fullBody } : {}),
+    count: 1,
+    ...(item.workId ? { workId: item.workId } : {}),
+    ...(item.attentionId ? { attentionId: item.attentionId } : {}),
+    persistent: false,
+  };
+}
+
+function formatReminderOverflowSummary(overflow: readonly PetUnseenReminderItem[]): {
+  count: number;
+  summary?: string;
+} {
+  const count = overflow.length;
+  if (count <= 0) return { count: 0 };
+  const botNames: string[] = [];
+  const seen = new Set<string>();
+  for (const item of overflow) {
+    const name = item.botName.trim();
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      botNames.push(name);
+    }
+  }
+  if (botNames.length === 0) return { count, summary: `还有 ${count} 条未看提醒` };
+  if (botNames.length <= 2) {
+    return { count, summary: `还有 ${count} 条未看提醒 · 来自 ${botNames.join("、")}` };
+  }
+  return { count, summary: `还有 ${count} 条未看提醒 · 来自 ${botNames.slice(0, 2).join("、")} 等` };
 }
 
 /**
- * Pure, clock-driven state machine for periodic proactive desktop pet task reminders:
- * - Shows a lightweight clickable bubble for `durationMs` (default 7s), then waits `intervalMs`
- *   (default 11s) quietly before the next reminder so the cadence stays calm and clickable.
- * - Pauses auto-dismiss while hovered and resumes cleanly after the pointer leaves.
- * - Alternates between "running" and "unseen" when both are non-zero.
- * - Stays completely silent (and immediately withdraws any active reminder) when both counts are 0,
- *   or while DND / voice / higher-priority notifications / pet task list are active.
+ * Pure, clock-driven state machine for periodic desktop pet unseen reminders:
+ * - Covers ONLY unseen completed tasks and unread Bot messages/questions (never running tasks).
+ * - Stacks multiple unseen items from bottom to top simultaneously (up to `maxVisible`, default 4)
+ *   instead of rotating one-by-one.
+ * - Auto-collapses after `durationMs` (default 7s) without marking anything seen, then repeats after
+ *   `intervalMs` (default 11s) until the user clicks or explicitly dismisses (×) the bubbles.
+ * - Pauses auto-dismiss while any visible reminder card is hovered and resumes cleanly on leave.
  */
-export class PetTaskReminderController {
+export class PetUnseenReminderController {
   private readonly intervalMs: number;
   private readonly durationMs: number;
+  private readonly maxVisible: number;
   private phase: "quiet" | "showing" = "quiet";
-  private activeKind: PetTaskReminderKind | null = null;
-  private activeId: string | null = null;
-  private lastShownKind: PetTaskReminderKind | null = null;
-  private runningCount = 0;
-  private unseenCount = 0;
+  private items: PetUnseenReminderItem[] = [];
+  private dismissedInWave = new Set<string>();
   private eligible = false;
   private hideAt: number | null = null;
   private nextTriggerAt: number | null = null;
-  private hovered = false;
+  private hoveredIds = new Set<string>();
   private pausedRemainingMs: number | null = null;
-  private seq = 0;
 
-  constructor(options?: { intervalMs?: number; durationMs?: number }) {
+  constructor(options?: { intervalMs?: number; durationMs?: number; maxVisible?: number }) {
     this.intervalMs = Math.max(1_000, options?.intervalMs ?? TASK_REMINDER_INTERVAL_MS);
     this.durationMs = Math.max(500, options?.durationMs ?? TASK_REMINDER_DURATION_MS);
+    const rawMax = options?.maxVisible ?? MAX_VISIBLE_BUBBLES;
+    this.maxVisible = Math.max(1, Math.min(MAX_VISIBLE_BUBBLES, Math.floor(rawMax)));
   }
 
-  private countFor(kind: PetTaskReminderKind): number {
-    return kind === "running" ? this.runningCount : this.unseenCount;
-  }
-
-  private pickNextKind(): PetTaskReminderKind | null {
-    const hasRunning = this.runningCount > 0;
-    const hasUnseen = this.unseenCount > 0;
-    if (hasRunning && hasUnseen) {
-      return this.lastShownKind === "running" ? "unseen" : "running";
-    }
-    if (hasRunning) return "running";
-    if (hasUnseen) return "unseen";
-    return null;
+  private activeWaveItems(): PetUnseenReminderItem[] {
+    if (this.phase !== "showing") return [];
+    return this.items.filter((item) => !this.dismissedInWave.has(item.id));
   }
 
   private hideToQuiet(nextTriggerAt: number | null): boolean {
     const wasShowing = this.phase === "showing";
     this.phase = "quiet";
-    this.activeKind = null;
-    this.activeId = null;
+    this.dismissedInWave.clear();
     this.hideAt = null;
-    this.hovered = false;
+    this.hoveredIds.clear();
     this.pausedRemainingMs = null;
     this.nextTriggerAt = nextTriggerAt;
     return wasShowing;
   }
 
-  sync(input: PetTaskReminderSyncInput, now: number): boolean {
+  sync(input: PetUnseenReminderSyncInput, now: number): boolean {
     const prevKey = this.snapshotKey();
-    this.runningCount = Math.max(0, Math.floor(input.runningCount));
-    this.unseenCount = Math.max(0, Math.floor(input.unseenCount));
-    const hasAny = this.runningCount > 0 || this.unseenCount > 0;
+    this.items = [...input.items];
+    const hasAny = this.items.length > 0;
     this.eligible = input.active && !input.dnd && !input.suppressed && hasAny;
 
-    if (!input.active || input.dnd || !hasAny) {
-      this.hideToQuiet(null);
-      if (!hasAny) this.lastShownKind = null;
-      return this.snapshotKey() !== prevKey;
-    }
-
-    if (input.suppressed) {
+    if (!input.active || input.dnd || !hasAny || input.suppressed) {
       this.hideToQuiet(null);
       return this.snapshotKey() !== prevKey;
     }
 
     if (this.phase === "showing") {
-      if (!this.activeKind || this.countFor(this.activeKind) <= 0) {
+      const visible = this.activeWaveItems().slice(0, this.maxVisible);
+      if (visible.length === 0) {
         this.hideToQuiet(now + this.intervalMs);
+        return this.snapshotKey() !== prevKey;
+      }
+      const visibleIds = new Set(visible.map((item) => item.id));
+      for (const id of [...this.hoveredIds]) {
+        if (!visibleIds.has(id)) this.hoveredIds.delete(id);
+      }
+      if (this.hoveredIds.size === 0 && this.hideAt === null) {
+        const base = this.pausedRemainingMs ?? 0;
+        this.pausedRemainingMs = null;
+        this.hideAt = now + Math.max(base, TASK_REMINDER_HOVER_LEAVE_MS);
       }
       return this.snapshotKey() !== prevKey;
     }
@@ -712,101 +770,305 @@ export class PetTaskReminderController {
   tick(now: number): boolean {
     if (!this.eligible) return false;
     if (this.phase === "showing") {
-      if (!this.hovered && this.hideAt !== null && now >= this.hideAt) {
+      if (this.hoveredIds.size === 0 && this.hideAt !== null && now >= this.hideAt) {
         return this.hideToQuiet(now + this.intervalMs);
       }
       return false;
     }
 
     if (this.nextTriggerAt !== null && now >= this.nextTriggerAt) {
-      const nextKind = this.pickNextKind();
-      if (!nextKind) {
+      if (this.items.length === 0) {
         this.nextTriggerAt = null;
         return false;
       }
-      this.seq += 1;
       this.phase = "showing";
-      this.activeKind = nextKind;
-      this.activeId = `task_reminder:${nextKind}:${this.seq}`;
-      this.lastShownKind = nextKind;
+      this.dismissedInWave.clear();
+      this.hoveredIds.clear();
+      this.pausedRemainingMs = null;
       this.hideAt = now + this.durationMs;
       this.nextTriggerAt = null;
-      this.hovered = false;
-      this.pausedRemainingMs = null;
       return true;
     }
     return false;
   }
 
   setHovered(hovered: boolean, now: number, bubbleId?: string): boolean {
-    if (this.phase !== "showing" || !this.activeId) return false;
+    if (this.phase !== "showing") return false;
+    const visible = this.activeWaveItems().slice(0, this.maxVisible);
+    if (visible.length === 0) return false;
+
+    const wasHovered = this.hoveredIds.size > 0;
+    if (hovered) {
+      if (bubbleId) {
+        if (!visible.some((item) => item.id === bubbleId)) return false;
+        const alreadyOnly = this.hoveredIds.size === 1 && this.hoveredIds.has(bubbleId);
+        if (alreadyOnly) return false;
+        this.hoveredIds.clear();
+        this.hoveredIds.add(bubbleId);
+      } else {
+        let added = false;
+        for (const item of visible) {
+          if (!this.hoveredIds.has(item.id)) {
+            this.hoveredIds.add(item.id);
+            added = true;
+          }
+        }
+        if (!added) return false;
+      }
+      if (!wasHovered && this.hideAt !== null) {
+        this.pausedRemainingMs = Math.max(0, this.hideAt - now);
+        this.hideAt = null;
+      }
+      return true;
+    }
+
+    if (bubbleId) {
+      if (!this.hoveredIds.delete(bubbleId)) return false;
+    } else {
+      if (this.hoveredIds.size === 0) return false;
+      this.hoveredIds.clear();
+    }
+
+    if (wasHovered && this.hoveredIds.size === 0) {
+      const base = this.pausedRemainingMs ?? 0;
+      this.pausedRemainingMs = null;
+      this.hideAt = now + Math.max(base, TASK_REMINDER_HOVER_LEAVE_MS);
+    }
+    return true;
+  }
+
+  findItem(bubbleId: string): Readonly<PetUnseenReminderItem> | undefined {
+    return this.items.find((item) => item.id === bubbleId);
+  }
+
+  hasItem(bubbleId: string): boolean {
+    return this.items.some((item) => item.id === bubbleId && !this.dismissedInWave.has(item.id));
+  }
+
+  dismiss(bubbleId?: string, now = Date.now()): boolean {
+    if (this.phase !== "showing") return false;
+    if (!bubbleId) {
+      return this.hideToQuiet(this.eligible ? now + this.intervalMs : null);
+    }
+    const active = this.activeWaveItems();
+    if (!active.some((item) => item.id === bubbleId)) return false;
+    this.dismissedInWave.add(bubbleId);
+    this.hoveredIds.delete(bubbleId);
+    if (this.activeWaveItems().length === 0) {
+      return this.hideToQuiet(this.eligible ? now + this.intervalMs : null);
+    }
+    if (this.hoveredIds.size === 0 && this.hideAt === null) {
+      const base = this.pausedRemainingMs ?? 0;
+      this.pausedRemainingMs = null;
+      this.hideAt = now + Math.max(base, TASK_REMINDER_HOVER_LEAVE_MS);
+    }
+    return true;
+  }
+
+  nextTickAt(): number | null {
+    if (!this.eligible) return null;
+    if (this.phase === "showing") {
+      return this.hoveredIds.size > 0 ? null : this.hideAt;
+    }
+    return this.nextTriggerAt;
+  }
+
+  renderStack(): PetBubbleStackRenderState {
+    if (this.phase !== "showing") {
+      return { bubbles: [], overflowCount: 0 };
+    }
+    const active = this.activeWaveItems();
+    if (active.length === 0) {
+      return { bubbles: [], overflowCount: 0 };
+    }
+    const visible = active.slice(0, this.maxVisible).map(reminderToRenderState);
+    const { count, summary } = formatReminderOverflowSummary(active.slice(this.maxVisible));
+    return {
+      bubbles: visible,
+      overflowCount: count,
+      ...(summary ? { overflowSummary: summary } : {}),
+    };
+  }
+
+  clear() {
+    this.phase = "quiet";
+    this.items = [];
+    this.dismissedInWave.clear();
+    this.eligible = false;
+    this.hideAt = null;
+    this.nextTriggerAt = null;
+    this.hoveredIds.clear();
+    this.pausedRemainingMs = null;
+  }
+
+  private snapshotKey(): string {
+    const stack = this.renderStack();
+    const parts = stack.bubbles.map((b) =>
+      [b.id, b.kind, b.botId, b.botName, b.badgeLabel ?? "", b.body, b.workId ?? "", b.attentionId ?? ""].join(
+        "\u001f",
+      ),
+    );
+    return `${stack.overflowCount}|${stack.overflowSummary ?? ""}|${parts.join("\u001e")}`;
+  }
+}
+
+/**
+ * Pure, clock-driven state machine for the hover-triggered running-task bubble:
+ * - Never auto-pops on an interval; stays quiet until the pointer hovers the pet body.
+ * - Shows for `durationMs` (default 3s) then auto-collapses cleanly.
+ * - Pauses auto-collapse while hovering the bubble card itself so the user can click "查看 ›" or ×.
+ * - Resets re-trigger eligibility once the pointer leaves the pet body.
+ */
+export class PetRunningHoverBubbleController {
+  private readonly durationMs: number;
+  private activeId: string | null = null;
+  private runningCount = 0;
+  private eligible = false;
+  private petHovered = false;
+  private bubbleHovered = false;
+  private hideAt: number | null = null;
+  private pausedRemainingMs: number | null = null;
+  private seq = 0;
+
+  constructor(options?: { durationMs?: number }) {
+    this.durationMs = Math.max(500, options?.durationMs ?? RUNNING_HOVER_BUBBLE_DURATION_MS);
+  }
+
+  private hide(): boolean {
+    const wasShowing = this.activeId !== null;
+    this.activeId = null;
+    this.bubbleHovered = false;
+    this.hideAt = null;
+    this.pausedRemainingMs = null;
+    return wasShowing;
+  }
+
+  sync(input: PetRunningHoverSyncInput, _now: number): boolean {
+    const prevKey = this.snapshotKey();
+    this.runningCount = Math.max(0, Math.floor(input.runningCount));
+    this.eligible = input.active && !input.dnd && !input.suppressed && this.runningCount > 0;
+    if (!this.eligible) {
+      this.hide();
+    }
+    return this.snapshotKey() !== prevKey;
+  }
+
+  onPetHovered(hovered: boolean, now: number): boolean {
+    if (!hovered) {
+      this.petHovered = false;
+      return false;
+    }
+    const wasPetHovered = this.petHovered;
+    this.petHovered = true;
+    if (!this.eligible || this.activeId !== null || wasPetHovered) {
+      return false;
+    }
+    this.seq += 1;
+    this.activeId = `task_reminder:running:${this.seq}`;
+    this.bubbleHovered = false;
+    this.pausedRemainingMs = null;
+    this.hideAt = now + this.durationMs;
+    return true;
+  }
+
+  setBubbleHovered(hovered: boolean, now: number, bubbleId?: string): boolean {
+    if (!this.activeId) return false;
     if (bubbleId && bubbleId !== this.activeId) return false;
     if (hovered) {
-      if (this.hovered) return false;
-      this.hovered = true;
+      if (this.bubbleHovered) return false;
+      this.bubbleHovered = true;
       if (this.hideAt !== null) {
         this.pausedRemainingMs = Math.max(0, this.hideAt - now);
         this.hideAt = null;
       }
       return true;
     }
-    if (!this.hovered) return false;
-    this.hovered = false;
+    if (!this.bubbleHovered) return false;
+    this.bubbleHovered = false;
     const base = this.pausedRemainingMs ?? 0;
     this.pausedRemainingMs = null;
     this.hideAt = now + Math.max(base, TASK_REMINDER_HOVER_LEAVE_MS);
     return true;
   }
 
-  dismiss(bubbleId?: string, now = Date.now()): boolean {
-    if (this.phase !== "showing" || !this.activeId) return false;
+  tick(now: number): boolean {
+    if (!this.activeId || this.bubbleHovered || this.hideAt === null) return false;
+    if (now >= this.hideAt) {
+      return this.hide();
+    }
+    return false;
+  }
+
+  dismiss(bubbleId?: string): boolean {
+    if (!this.activeId) return false;
     if (bubbleId && bubbleId !== this.activeId) return false;
-    const nextAt = this.eligible ? now + this.intervalMs : null;
-    return this.hideToQuiet(nextAt);
+    return this.hide();
   }
 
   nextTickAt(): number | null {
-    if (!this.eligible) return null;
-    if (this.phase === "showing") {
-      return this.hovered ? null : this.hideAt;
-    }
-    return this.nextTriggerAt;
+    if (!this.eligible || !this.activeId || this.bubbleHovered) return null;
+    return this.hideAt;
   }
 
   renderBubble(): PetBubbleRenderState | undefined {
-    if (this.phase !== "showing" || !this.activeKind || !this.activeId) return undefined;
-    const count = this.countFor(this.activeKind);
-    if (count <= 0) return undefined;
-    const isRunning = this.activeKind === "running";
+    if (!this.activeId || !this.eligible || this.runningCount <= 0) return undefined;
     return {
       id: this.activeId,
-      kind: isRunning ? "task_reminder_running" : "task_reminder_unseen",
+      kind: "task_reminder_running",
       botId: "__task_reminder__",
-      botName: isRunning ? "进行中" : "已完成未看",
-      botColor: isRunning ? "#6A2CF0" : "#10B981",
-      badgeLabel: isRunning ? "进行中" : "已完成未看",
-      body: formatTaskReminderBody(this.activeKind, count),
+      botName: "进行中",
+      botColor: "#6A2CF0",
+      badgeLabel: "进行中",
+      body: formatRunningTaskBubbleBody(this.runningCount),
       count: 1,
       persistent: false,
     };
   }
 
   clear() {
-    this.phase = "quiet";
-    this.activeKind = null;
     this.activeId = null;
-    this.lastShownKind = null;
     this.runningCount = 0;
-    this.unseenCount = 0;
     this.eligible = false;
+    this.petHovered = false;
+    this.bubbleHovered = false;
     this.hideAt = null;
-    this.nextTriggerAt = null;
-    this.hovered = false;
     this.pausedRemainingMs = null;
   }
 
   private snapshotKey(): string {
     const b = this.renderBubble();
-    return b ? `${b.id}|${b.kind}|${b.body}` : "";
+    return b ? `${b.id}|${b.body}` : "";
   }
+}
+
+/**
+ * Composes the active notification/unseen-reminder stack with an optional hover-triggered
+ * running-task pill so both coexist cleanly without overlapping or exceeding `maxVisible`.
+ */
+export function composePetBubbleStack(
+  base: PetBubbleStackRenderState,
+  runningBubble: PetBubbleRenderState | undefined,
+  maxVisible = MAX_VISIBLE_BUBBLES,
+): PetBubbleStackRenderState {
+  if (!runningBubble) return base;
+  if (base.bubbles.length === 0) {
+    return { bubbles: [runningBubble], overflowCount: 0 };
+  }
+  const cap = Math.max(1, Math.min(MAX_VISIBLE_BUBBLES, Math.floor(maxVisible)));
+  if (base.bubbles.length < cap) {
+    return {
+      bubbles: [...base.bubbles, runningBubble],
+      overflowCount: base.overflowCount,
+      ...(base.overflowSummary ? { overflowSummary: base.overflowSummary } : {}),
+    };
+  }
+  const kept = base.bubbles.slice(0, cap - 1);
+  const folded = base.bubbles.slice(cap - 1);
+  const extraCount = folded.reduce((sum, item) => sum + item.count, 0);
+  const totalOverflow = base.overflowCount + extraCount;
+  return {
+    bubbles: [...kept, runningBubble],
+    overflowCount: totalOverflow,
+    overflowSummary: `还有 ${totalOverflow} 条未看提醒`,
+  };
 }

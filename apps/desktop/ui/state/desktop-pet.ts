@@ -1,4 +1,4 @@
-import { computed, effect, lifecycle, signal, untracked } from "nsh";
+import { batch, computed, effect, lifecycle, signal, untracked } from "nsh";
 import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { guestViewerMayAnswer } from "../../../../packages/agent/src/wire-values";
 import {
@@ -44,8 +44,13 @@ import {
 } from "./desktop-voice";
 import {
   PetBubbleQueue,
-  PetTaskReminderController,
-  isTaskReminderBubbleId,
+  PetRunningHoverBubbleController,
+  PetUnseenReminderController,
+  composePetBubbleStack,
+  isRunningHoverBubbleId,
+  isUnseenReminderBubbleId,
+  type PetBubbleStackRenderState,
+  type PetUnseenReminderItem,
 } from "./pet-bubbles";
 import {
   FOCUS_DND_ALWAYS,
@@ -62,10 +67,12 @@ import {
   rtAttentions,
   rtBots,
   rtChatActivity,
+  rtMessagesByThread,
   rtTyping,
   rtWorks,
   subscribeRuntimeTransitions,
   type Attention,
+  type Message,
   type RuntimeBot,
   type RuntimeTransition,
   type Work,
@@ -82,7 +89,8 @@ import {
   setInfoPanel,
   settingsSection,
 } from "./ui";
-import { isUnread } from "./unread";
+import { isUnread, markRead } from "./unread";
+import type { Bot } from "./types";
 import { workOverview, type WorkOverviewRow } from "./work-overview";
 import { excludedOwnership, markAllDoneWorksSeen, markDoneWorksSeen, unseenDoneWorkIds } from "./work-seen";
 
@@ -158,7 +166,8 @@ const capability = signal<PetCapability>({ supported: false, reason: "native_una
 const capabilityProbed = signal(false);
 const transientMood = signal<"error" | "celebrate" | null>(null);
 const bubbleRevision = signal(0);
-const taskReminderRevision = signal(0);
+const unseenReminderRevision = signal(0);
+const runningHoverRevision = signal(0);
 const workPanelOpen = signal(false);
 const fullscreenActive = signal(false);
 const manualHideState = signal<{ active: boolean; until?: number }>({ active: false });
@@ -166,13 +175,15 @@ const runtimeFailure = signal<{ reason: PetUnavailableReason; detail?: string } 
 const focusDndRevision = signal(0);
 
 const bubbleQueue = new PetBubbleQueue();
-const taskReminder = new PetTaskReminderController();
+const unseenReminder = new PetUnseenReminderController();
+const runningHoverBubble = new PetRunningHoverBubbleController();
 let stopEventLoop: (() => void) | null = null;
 let eventLoopTransport: DesktopPetTransport | null = null;
 let stopRuntimeSub: (() => void) | null = null;
 let transientTimer: ReturnType<typeof setTimeout> | null = null;
 let bubbleExpiryTimer: ReturnType<typeof setTimeout> | null = null;
-let taskReminderTimer: ReturnType<typeof setTimeout> | null = null;
+let unseenReminderTimer: ReturnType<typeof setTimeout> | null = null;
+let runningHoverTimer: ReturnType<typeof setTimeout> | null = null;
 let focusDndTimer: ReturnType<typeof setTimeout> | null = null;
 let manualHideTimer: ReturnType<typeof setTimeout> | null = null;
 let connected = false;
@@ -200,19 +211,25 @@ export function isPetActive(
   return state.status === "active";
 }
 
-export function currentPetBubble(): PetBubbleRenderState | undefined {
+function currentEffectiveBubbleStack(): PetBubbleStackRenderState {
   bubbleRevision();
-  return bubbleQueue.renderState();
+  unseenReminderRevision();
+  runningHoverRevision();
+  const queueStack = bubbleQueue.renderStack();
+  const baseStack = queueStack.bubbles.length > 0 ? queueStack : unseenReminder.renderStack();
+  return composePetBubbleStack(baseStack, runningHoverBubble.renderBubble());
+}
+
+export function currentPetBubble(): PetBubbleRenderState | undefined {
+  return currentEffectiveBubbleStack().bubbles[0];
 }
 
 export function currentPetBubbles(): PetBubbleRenderState[] {
-  bubbleRevision();
-  return bubbleQueue.renderStack().bubbles;
+  return currentEffectiveBubbleStack().bubbles;
 }
 
 export function currentPetBubbleOverflow(): { count: number; summary?: string } {
-  bubbleRevision();
-  const stack = bubbleQueue.renderStack();
+  const stack = currentEffectiveBubbleStack();
   return {
     count: stack.overflowCount,
     ...(stack.overflowSummary ? { summary: stack.overflowSummary } : {}),
@@ -465,25 +482,47 @@ function clearBubbleExpiryTimer() {
   }
 }
 
-function clearTaskReminderTimer() {
-  if (taskReminderTimer) {
-    clearTimeout(taskReminderTimer);
-    taskReminderTimer = null;
+function clearUnseenReminderTimer() {
+  if (unseenReminderTimer) {
+    clearTimeout(unseenReminderTimer);
+    unseenReminderTimer = null;
   }
 }
 
-function scheduleTaskReminderTimer(now = Date.now()) {
-  clearTaskReminderTimer();
-  const nextAt = taskReminder.nextTickAt();
+function clearRunningHoverTimer() {
+  if (runningHoverTimer) {
+    clearTimeout(runningHoverTimer);
+    runningHoverTimer = null;
+  }
+}
+
+function scheduleUnseenReminderTimer(now = Date.now()) {
+  clearUnseenReminderTimer();
+  const nextAt = unseenReminder.nextTickAt();
   if (nextAt === null) return;
   const delayMs = Math.max(0, Math.min(nextAt - now, MAX_TIMER_DELAY_MS));
-  taskReminderTimer = setTimeout(() => {
-    taskReminderTimer = null;
+  unseenReminderTimer = setTimeout(() => {
+    unseenReminderTimer = null;
     const tickNow = Date.now();
-    if (taskReminder.tick(tickNow)) {
-      taskReminderRevision.set(untracked(taskReminderRevision) + 1);
+    if (unseenReminder.tick(tickNow)) {
+      unseenReminderRevision.set(untracked(unseenReminderRevision) + 1);
     }
-    scheduleTaskReminderTimer(tickNow);
+    scheduleUnseenReminderTimer(tickNow);
+  }, delayMs);
+}
+
+function scheduleRunningHoverTimer(now = Date.now()) {
+  clearRunningHoverTimer();
+  const nextAt = runningHoverBubble.nextTickAt();
+  if (nextAt === null) return;
+  const delayMs = Math.max(0, Math.min(nextAt - now, MAX_TIMER_DELAY_MS));
+  runningHoverTimer = setTimeout(() => {
+    runningHoverTimer = null;
+    const tickNow = Date.now();
+    if (runningHoverBubble.tick(tickNow)) {
+      runningHoverRevision.set(untracked(runningHoverRevision) + 1);
+    }
+    scheduleRunningHoverTimer(tickNow);
   }, delayMs);
 }
 
@@ -542,9 +581,11 @@ export function reportDesktopPetRuntimeFailure(detail?: string) {
   windowShown = false;
   lastSentStateKey = "";
   clearBubbleExpiryTimer();
-  clearTaskReminderTimer();
+  clearUnseenReminderTimer();
+  clearRunningHoverTimer();
   bubbleQueue.clear();
-  taskReminder.clear();
+  unseenReminder.clear();
+  runningHoverBubble.clear();
   workPanelOpen.set(false);
   runtimeFailure.set({ reason: "window_init_failed", ...(detail ? { detail } : {}) });
   markDesktopPetUnavailable("window_init_failed", detail);
@@ -788,6 +829,181 @@ export function buildPetWorkItems(
   };
 }
 
+const WORK_REMINDER_COALESCE_MS = 10_000;
+
+function stripMarkdownForReminder(raw: string): string {
+  return raw
+    .replace(/```[^\n]*\n?([\s\S]*?)```/g, "$1")
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, (_, alt: string) => alt.trim() || "[图片]")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/(^|\n)\s{0,3}#{1,6}\s+/g, "$1")
+    .replace(/(\*\*|__|\*|~~)/g, "");
+}
+
+function summarizeReminderMessage(message: Message | undefined, previewText?: string): { body: string; fullBody?: string } {
+  if (message) {
+    const cleaned = stripMarkdownForReminder(message.text);
+    const body = compactWorkText(cleaned, 140);
+    if (body) {
+      const fullLines = cleaned
+        .replace(/\r\n?/g, "\n")
+        .split("\n")
+        .map((line) => line.replace(/[ \t]+/g, " ").trim())
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+      const full = compactWorkText(fullLines, 1600);
+      return full && full !== body ? { body, fullBody: full } : { body };
+    }
+    const imageCount = message.images?.length ?? 0;
+    const fileCount = message.files?.length ?? 0;
+    if (imageCount > 0 && fileCount > 0) return { body: `发来了 ${imageCount} 张图片和 ${fileCount} 个文件` };
+    if (imageCount > 0) return { body: imageCount === 1 ? "发来了一张图片" : `发来了 ${imageCount} 张图片` };
+    if (fileCount > 0) {
+      const first = message.files?.[0]?.name?.trim();
+      return { body: fileCount === 1 && first ? `发来了文件：${compactWorkText(first, 60)}` : `发来了 ${fileCount} 个文件` };
+    }
+  }
+  const preview = previewText ? compactWorkText(stripMarkdownForReminder(previewText), 140) : "";
+  return { body: preview || "有未读消息" };
+}
+
+function latestIncomingMessageForBot(
+  bot: Pick<Bot, "id" | "threadId">,
+  messagesByThread: ReadonlyMap<string, readonly Message[]>,
+): Message | undefined {
+  const list = bot.threadId ? messagesByThread.get(bot.threadId) : undefined;
+  if (!list || list.length === 0) return undefined;
+  let best: Message | undefined;
+  for (const msg of list) {
+    if (msg.author.kind === "person") continue;
+    if (msg.collaboration && msg.collaboration.fromBotId !== bot.id) continue;
+    if (!best || msg.createdAt >= best.createdAt) best = msg;
+  }
+  return best;
+}
+
+export interface BuildPetUnseenReminderInputs {
+  activeBots: readonly Bot[];
+  unseenWorkItems: readonly PetWorkItem[];
+  works: readonly Work[];
+  messagesByThread: ReadonlyMap<string, readonly Message[]>;
+  attentions: readonly Attention[];
+  unreadBotIds: ReadonlySet<string>;
+  mutedBotIds: ReadonlySet<string>;
+  focusedBotId?: string | undefined;
+  accountId?: string | undefined;
+}
+
+/**
+ * Pure builder for periodic desktop pet unseen reminders:
+ * - Includes every unseen completed work (non-muted Bots) and every unread Bot message/ask
+ *   (non-muted, non-focused Bots).
+ * - Deduplicates a Bot's unread status when it only reflects a recent completed work delivery
+ *   already shown as an unseen work card.
+ * - Sorts newest-first so stacked cards grow cleanly from bottom (near the pet) upward.
+ */
+export function buildPetUnseenReminderItems(inputs: BuildPetUnseenReminderInputs): PetUnseenReminderItem[] {
+  const workById = new Map<string, Work>(inputs.works.map((w) => [w.id, w]));
+  const items: PetUnseenReminderItem[] = [];
+  const latestUnseenWorkAtByBot = new Map<string, number>();
+
+  for (const workItem of inputs.unseenWorkItems) {
+    if (inputs.mutedBotIds.has(workItem.botId)) continue;
+    const work = workItem.workId ? workById.get(workItem.workId) : undefined;
+    const sortAt = work?.updatedAt || work?.createdAt || 0;
+    const prevAt = latestUnseenWorkAtByBot.get(workItem.botId) ?? -1;
+    if (sortAt > prevAt) latestUnseenWorkAtByBot.set(workItem.botId, sortAt);
+
+    const body = workItem.subtitle
+      ? `「${workItem.title}」已完成 · ${workItem.subtitle}`
+      : `「${workItem.title}」已完成`;
+    items.push({
+      id: `reminder:work:${workItem.botId}:${workItem.workId ?? workItem.id}`,
+      kind: "work_done",
+      botId: workItem.botId,
+      botName: workItem.botName,
+      botColor: workItem.botColor,
+      badgeLabel: "事项完成",
+      body,
+      ...(workItem.workId ? { workId: workItem.workId } : {}),
+      sortAt,
+    });
+  }
+
+  const openAskByBot = new Map<string, Attention>();
+  for (const att of inputs.attentions) {
+    if (att.state !== "open" || isApprovalAttentionRecord(att)) continue;
+    const existing = openAskByBot.get(att.botId);
+    if (!existing || att.createdAt >= existing.createdAt) {
+      openAskByBot.set(att.botId, att);
+    }
+  }
+
+  for (const bot of inputs.activeBots) {
+    if (bot.hidden || excludedOwnership(bot)) continue;
+    if (inputs.mutedBotIds.has(bot.id)) continue;
+    if (!inputs.unreadBotIds.has(bot.id)) continue;
+    if (inputs.focusedBotId && inputs.focusedBotId === bot.id) continue;
+
+    const latestMsg = latestIncomingMessageForBot(bot, inputs.messagesByThread);
+    const ask = openAskByBot.get(bot.id);
+    const validAsk =
+      ask && !(bot.share?.role === "guest" && !guestViewerMayAnswer(inputs.accountId, ask))
+        ? ask
+        : undefined;
+
+    const latestWorkAt = latestUnseenWorkAtByBot.get(bot.id);
+    if (latestWorkAt !== undefined && !validAsk && !bot.markedUnread) {
+      const isWorkDeliveryMsg =
+        Boolean(latestMsg?.workId) && (latestMsg?.kind === "result" || latestMsg?.kind === "notice");
+      const msgAt = latestMsg?.createdAt ?? bot.lastReplyAt ?? 0;
+      const withinCoalesce =
+        msgAt === 0 || (latestWorkAt > 0 && Math.abs(msgAt - latestWorkAt) <= WORK_REMINDER_COALESCE_MS);
+      if (isWorkDeliveryMsg || withinCoalesce) {
+        continue;
+      }
+    }
+
+    if (validAsk) {
+      const cleaned = stripMarkdownForReminder(validAsk.question);
+      const body = compactWorkText(cleaned, 140) || "需要你确认";
+      const full = compactWorkText(cleaned, 1600);
+      items.push({
+        id: `reminder:unread:${bot.id}`,
+        kind: "ask",
+        botId: bot.id,
+        botName: bot.name,
+        botColor: bot.color,
+        badgeLabel: "需要确认",
+        body,
+        ...(full && full !== body ? { fullBody: full } : {}),
+        attentionId: validAsk.id,
+        ...(validAsk.workId ? { workId: validAsk.workId } : {}),
+        sortAt: Math.max(validAsk.createdAt || 0, latestMsg?.createdAt || 0, bot.lastReplyAt || 0, bot.createdAt || 0),
+      });
+      continue;
+    }
+
+    const { body, fullBody } = summarizeReminderMessage(latestMsg, bot.preview?.text);
+    items.push({
+      id: `reminder:unread:${bot.id}`,
+      kind: "message",
+      botId: bot.id,
+      botName: bot.name,
+      botColor: bot.color,
+      badgeLabel: "未读消息",
+      body,
+      ...(fullBody ? { fullBody } : {}),
+      sortAt: Math.max(latestMsg?.createdAt || 0, bot.lastReplyAt || 0, bot.createdAt || 0),
+    });
+  }
+
+  items.sort((a, b) => b.sortAt - a.sortAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return items;
+}
+
 function currentFocusedBotId(): string {
   const active = typeof lifecycle === "function" ? lifecycle() === "active" : true;
   if (!active || modalCoversChat()) return "";
@@ -796,7 +1012,8 @@ function currentFocusedBotId(): string {
 
 function computeCurrentRenderState(now = Date.now()): PetRenderState {
   bubbleRevision();
-  taskReminderRevision();
+  unseenReminderRevision();
+  runningHoverRevision();
   focusDndRevision();
   const prefs = preferences();
   const dnd = !prefs.desktopNotifications || isFocusDndActive(prefs.focusDndUntil, now);
@@ -806,6 +1023,7 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
   const botById = new Map<string, RuntimeBot>(activeRuntimeBots.map((b) => [b.id, b]));
   const accountId = rtAccount()?.accountId;
   const attentions = rtAttentions();
+  const focusedBotId = currentFocusedBotId();
 
   const badges = computePetBadgeCounts(uiBots, attentions, mutedBotIds, isUnread, accountId);
 
@@ -816,7 +1034,7 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
         unreadBotIds: badges.unreadBotIds,
         openApprovalAttentionIds: badges.openApprovalAttentionIds,
         mutedBotIds,
-        focusedBotId: currentFocusedBotId(),
+        focusedBotId,
         hydrated: hydrated(),
         dnd,
       },
@@ -866,25 +1084,42 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
 
   const isActivePet = untracked(availability).status === "active";
   const panelOpen = workPanelOpen();
-  taskReminder.sync(
+  const unseenReminderItems = buildPetUnseenReminderItems({
+    activeBots: uiBots,
+    unseenWorkItems: unseenItems,
+    works,
+    messagesByThread: rtMessagesByThread(),
+    attentions,
+    unreadBotIds: badges.unreadBotIds,
+    mutedBotIds,
+    focusedBotId,
+    accountId,
+  });
+
+  unseenReminder.sync(
     {
       active: isActivePet,
       dnd,
       suppressed: bubbleStack.bubbles.length > 0 || Boolean(voice) || panelOpen,
-      runningCount: workStatus.runningCount,
-      unseenCount: workStatus.unseenCount,
+      items: unseenReminderItems,
     },
     now,
   );
-  scheduleTaskReminderTimer(now);
+  scheduleUnseenReminderTimer(now);
 
-  const reminderBubble = bubbleStack.bubbles.length === 0 ? taskReminder.renderBubble() : undefined;
-  const effectiveBubbles =
-    bubbleStack.bubbles.length > 0
-      ? bubbleStack.bubbles
-      : reminderBubble
-        ? [reminderBubble]
-        : [];
+  runningHoverBubble.sync(
+    {
+      active: isActivePet,
+      dnd,
+      suppressed: Boolean(voice) || panelOpen,
+      runningCount: workStatus.runningCount,
+    },
+    now,
+  );
+  scheduleRunningHoverTimer(now);
+
+  const baseStack = bubbleStack.bubbles.length > 0 ? bubbleStack : unseenReminder.renderStack();
+  const finalStack = composePetBubbleStack(baseStack, runningHoverBubble.renderBubble());
 
   return {
     mood,
@@ -894,9 +1129,9 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
     badgeCount: badges.unreadBotCount,
     approvalBadgeCount: badges.pendingApprovalCount,
     workStatus,
-    ...(effectiveBubbles.length > 0 ? { bubbles: effectiveBubbles } : {}),
-    ...(bubbleStack.overflowCount > 0 ? { bubbleOverflowCount: bubbleStack.overflowCount } : {}),
-    ...(bubbleStack.overflowSummary ? { bubbleOverflowSummary: bubbleStack.overflowSummary } : {}),
+    ...(finalStack.bubbles.length > 0 ? { bubbles: finalStack.bubbles } : {}),
+    ...(finalStack.overflowCount > 0 ? { bubbleOverflowCount: finalStack.overflowCount } : {}),
+    ...(finalStack.overflowSummary ? { bubbleOverflowSummary: finalStack.overflowSummary } : {}),
     ...(voice ? { voice } : {}),
   };
 }
@@ -941,33 +1176,103 @@ function renderStateKey(state: PetRenderState): string {
 }
 
 export function dismissPetBubble(bubbleId?: string, now = Date.now()) {
-  if (bubbleId && isTaskReminderBubbleId(bubbleId)) {
-    if (!taskReminder.dismiss(bubbleId, now)) return;
-    scheduleTaskReminderTimer(now);
-    taskReminderRevision.set(untracked(taskReminderRevision) + 1);
+  if (bubbleId && isRunningHoverBubbleId(bubbleId)) {
+    if (!runningHoverBubble.dismiss(bubbleId)) return;
+    scheduleRunningHoverTimer(now);
+    runningHoverRevision.set(untracked(runningHoverRevision) + 1);
     return;
   }
-  const dismissedReminder = !bubbleId && taskReminder.dismiss(undefined, now);
-  if (dismissedReminder) {
-    scheduleTaskReminderTimer(now);
-    taskReminderRevision.set(untracked(taskReminderRevision) + 1);
+
+  if (bubbleId && isUnseenReminderBubbleId(bubbleId)) {
+    const item = unseenReminder.findItem(bubbleId);
+    const hasSeparateUnread = item ? unseenReminder.hasItem(`reminder:unread:${item.botId}`) : false;
+    const dismissed = unseenReminder.dismiss(bubbleId, now);
+    batch(() => {
+      if (item) {
+        if (item.workId) {
+          markDoneWorksSeen(item.botId, new Set([item.workId]));
+          const hasMoreUnseenWork = untracked(() => unseenDoneWorkIds(item.botId).size > 0);
+          if (!hasMoreUnseenWork && !hasSeparateUnread) {
+            markRead(item.botId);
+          }
+        } else {
+          markRead(item.botId);
+        }
+      }
+      if (dismissed) {
+        scheduleUnseenReminderTimer(now);
+        unseenReminderRevision.set(untracked(unseenReminderRevision) + 1);
+      }
+    });
+    return;
   }
+
+  if (!bubbleId) {
+    batch(() => {
+      if (runningHoverBubble.dismiss()) {
+        scheduleRunningHoverTimer(now);
+        runningHoverRevision.set(untracked(runningHoverRevision) + 1);
+      }
+      if (unseenReminder.dismiss(undefined, now)) {
+        scheduleUnseenReminderTimer(now);
+        unseenReminderRevision.set(untracked(unseenReminderRevision) + 1);
+      }
+      if (bubbleQueue.dismiss(undefined, now)) {
+        scheduleBubbleExpiryTimer(now);
+        bubbleRevision.set(untracked(bubbleRevision) + 1);
+      }
+    });
+    return;
+  }
+
+  const entry = bubbleQueue.findEntry(bubbleId);
   if (!bubbleQueue.dismiss(bubbleId, now)) return;
-  scheduleBubbleExpiryTimer(now);
-  bubbleRevision.set(untracked(bubbleRevision) + 1);
+  batch(() => {
+    scheduleBubbleExpiryTimer(now);
+    bubbleRevision.set(untracked(bubbleRevision) + 1);
+
+    if (entry && entry.kind !== "voice_toast") {
+      if (entry.workId) {
+        markDoneWorksSeen(entry.botId, new Set([entry.workId]));
+      }
+      if (!bubbleQueue.hasBotBubble(entry.botId)) {
+        const hasMoreUnseenWork =
+          entry.kind === "work_done" && untracked(() => unseenDoneWorkIds(entry.botId).size > 0);
+        if (!hasMoreUnseenWork) {
+          markRead(entry.botId);
+        }
+      }
+    }
+  });
 }
 
 export function setPetBubbleHovered(hovered: boolean, now = Date.now(), bubbleId?: string) {
-  if (bubbleId && isTaskReminderBubbleId(bubbleId)) {
-    if (!taskReminder.setHovered(hovered, now, bubbleId)) return;
-    scheduleTaskReminderTimer(now);
+  if (bubbleId && isRunningHoverBubbleId(bubbleId)) {
+    if (!runningHoverBubble.setBubbleHovered(hovered, now, bubbleId)) return;
+    scheduleRunningHoverTimer(now);
     return;
   }
-  if (!bubbleId && taskReminder.setHovered(hovered, now)) {
-    scheduleTaskReminderTimer(now);
+  if (bubbleId && isUnseenReminderBubbleId(bubbleId)) {
+    if (!unseenReminder.setHovered(hovered, now, bubbleId)) return;
+    scheduleUnseenReminderTimer(now);
+    return;
+  }
+  if (!bubbleId) {
+    if (runningHoverBubble.setBubbleHovered(hovered, now)) {
+      scheduleRunningHoverTimer(now);
+    }
+    if (unseenReminder.setHovered(hovered, now)) {
+      scheduleUnseenReminderTimer(now);
+    }
   }
   if (!bubbleQueue.setHovered(hovered, now, bubbleId)) return;
   scheduleBubbleExpiryTimer(now);
+}
+
+export function setPetBodyHovered(hovered: boolean, now = Date.now()) {
+  if (!runningHoverBubble.onPetHovered(hovered, now)) return;
+  scheduleRunningHoverTimer(now);
+  runningHoverRevision.set(untracked(runningHoverRevision) + 1);
 }
 
 /**
@@ -1042,10 +1347,14 @@ export function handlePetBubbleClick(event: {
   workId?: string;
   attentionId?: string;
 }) {
-  dismissPetBubble(event.bubbleId);
-  if (isTaskReminderBubbleId(event.bubbleId)) {
+  if (isRunningHoverBubbleId(event.bubbleId)) {
+    dismissPetBubble(event.bubbleId);
     return;
   }
+  if (event.workId && event.botId) {
+    markDoneWorksSeen(event.botId, new Set([event.workId]));
+  }
+  dismissPetBubble(event.bubbleId);
   if (event.bubbleId.startsWith("voice:settings:")) {
     bringMainWindowToFront();
     settingsSection.set("general");
@@ -1185,6 +1494,10 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
   }
   if (event.type === "bubble_hover_changed") {
     setPetBubbleHovered(event.hovered, Date.now(), event.bubbleId);
+    return;
+  }
+  if (event.type === "pet_hover_changed") {
+    setPetBodyHovered(event.hovered, Date.now());
     return;
   }
   if (event.type === "target_bot_selected") {
@@ -1359,9 +1672,11 @@ export function connectDesktopPet() {
       syncGeneration += 1;
       lastSentStateKey = "";
       clearBubbleExpiryTimer();
-      clearTaskReminderTimer();
+      clearUnseenReminderTimer();
+      clearRunningHoverTimer();
       bubbleQueue.clear();
-      taskReminder.clear();
+      unseenReminder.clear();
+      runningHoverBubble.clear();
       workPanelOpen.set(false);
       if (windowShown) {
         cancelPetVoiceSession();
@@ -1422,11 +1737,13 @@ export function resetDesktopPetState() {
     transientTimer = null;
   }
   clearBubbleExpiryTimer();
-  clearTaskReminderTimer();
+  clearUnseenReminderTimer();
+  clearRunningHoverTimer();
   clearFocusDndTimer();
   clearManualHideTimer();
   bubbleQueue.clear();
-  taskReminder.clear();
+  unseenReminder.clear();
+  runningHoverBubble.clear();
   connected = false;
   windowShown = false;
   lastHideOnClose = null;
@@ -1435,7 +1752,8 @@ export function resetDesktopPetState() {
   syncGeneration += 1;
   transientMood.set(null);
   bubbleRevision.set(0);
-  taskReminderRevision.set(0);
+  unseenReminderRevision.set(0);
+  runningHoverRevision.set(0);
   workPanelOpen.set(false);
   fullscreenActive.set(false);
   manualHideState.set({ active: false });

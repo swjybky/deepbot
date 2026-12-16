@@ -18,8 +18,9 @@ use super::geometry::{
     BUBBLE_ARROW_SIZE, BUBBLE_CARD_WIDTH, BUBBLE_HOVER_LEAVE_DEBOUNCE_MS, BUBBLE_SHADOW_PAD,
     BUBBLE_STACK_GAP, BUBBLE_STACK_MAX_CANVAS_HEIGHT, BubbleCardSize, BubbleStackHit,
     BubbleStackLayout, MenuPanel, MonitorInfo, PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS,
-    PET_LONG_PRESS_MS, PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, PetPressAction, PetPressState,
-    PetWorkStatusKind, RADIAL_AUTO_CLOSE_MS, RadialMenuHit, RadialMenuLayout, RadialMenuState,
+    PET_LONG_PRESS_MS, PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, PetPressAction, PetPressMode,
+    PetPressState, PetWorkStatusKind, RADIAL_AUTO_CLOSE_MS, RadialMenuHit, RadialMenuLayout,
+    RadialMenuState,
     RadialSlot, Rect, bubble_expanded_max_card_height, bubble_stack_hover_bounds,
     bubble_stack_input_rects, bubble_vertical_budgets, choose_radial_side, circular_input_rects,
     compute_bubble_stack_layout, compute_radial_menu_layout, compute_work_area, default_position,
@@ -1755,16 +1756,11 @@ impl LinuxPetHost {
                     }
                     BubbleStackHit::Card(idx) => {
                         if let Some(bubble) = bubbles.get(idx) {
-                            let reminder_kind = match bubble.kind.as_str() {
-                                "task_reminder_running" => Some(PetWorkStatusKind::Running),
-                                "task_reminder_unseen" => Some(PetWorkStatusKind::Unseen),
-                                _ => None,
-                            };
-                            if let Some(kind) = reminder_kind {
-                                // Periodic task reminder bubbles open the pet-side task list right beside
-                                // the pet without jumping to or raising the main window.
+                            if bubble.kind == "task_reminder_running" {
+                                // Hover-triggered running-task bubble opens the pet-side task list
+                                // right beside the pet without jumping to or raising the main window.
                                 push_event(PetNativeEvent::bubble_dismissed(bubble.id.clone()));
-                                rt.open_work_list_panel(kind);
+                                rt.open_work_list_panel(PetWorkStatusKind::Running);
                             } else {
                                 focus_main_gtk_window();
                                 push_event(PetNativeEvent::bubble_clicked(
@@ -2527,16 +2523,23 @@ impl LinuxPetHost {
             drawing_area.add_controller(rclick);
         }
 
-        // Hover eye-tracking.
+        // Hover eye-tracking & hover-triggered running-task bubble notification.
         {
             let motion = gtk4::EventControllerMotion::new();
             let weak_enter = Rc::downgrade(&runtime);
             motion.connect_enter(move |_, x, y| {
                 if let Some(rt) = weak_enter.upgrade() {
+                    let was_inside = *rt.pet_pointer_inside.borrow();
                     *rt.pet_pointer_inside.borrow_mut() = true;
                     rt.cancel_menu_leave_timer();
                     if rt.bubble_hovered_id.borrow().is_some() {
                         rt.end_bubble_hover();
+                    }
+                    if !was_inside
+                        && rt.drag.borrow().press.mode == PetPressMode::Idle
+                        && !rt.menu_state.borrow().is_open_or_opening()
+                    {
+                        push_event(PetNativeEvent::pet_hover_changed(true));
                     }
                     rt.anim.borrow_mut().hover_local = Some((x, y));
                     rt.sync_timers();
@@ -2552,7 +2555,11 @@ impl LinuxPetHost {
             let weak_leave = Rc::downgrade(&runtime);
             motion.connect_leave(move |_| {
                 if let Some(rt) = weak_leave.upgrade() {
+                    let was_inside = *rt.pet_pointer_inside.borrow();
                     *rt.pet_pointer_inside.borrow_mut() = false;
+                    if was_inside {
+                        push_event(PetNativeEvent::pet_hover_changed(false));
+                    }
                     rt.anim.borrow_mut().hover_local = None;
                     rt.sync_timers();
                     rt.schedule_menu_auto_close();

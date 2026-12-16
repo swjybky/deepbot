@@ -44,8 +44,7 @@ export type PetMood =
 export type PetBubbleKind =
   | PetNotificationKind
   | "voice_toast"
-  | "task_reminder_running"
-  | "task_reminder_unseen";
+  | "task_reminder_running";
 
 export interface PetBubbleRenderState {
   id: string;
@@ -176,6 +175,7 @@ export type PetNativeWindowEvent =
     }
   | { type: "bubble_dismissed"; bubbleId: string }
   | { type: "bubble_hover_changed"; hovered: boolean; bubbleId?: string }
+  | { type: "pet_hover_changed"; hovered: boolean }
   | { type: "quick_input_requested"; botId?: string; wasMainHidden: boolean }
   | { type: "target_bot_selected"; botId: string }
   | { type: "voice_hold_start"; botId?: string }
@@ -289,6 +289,9 @@ function normalizeNativeEvent(raw: NativePetEvent): PetNativeWindowEvent | null 
       hovered: raw.hovered,
       ...(raw.bubbleId ? { bubbleId: raw.bubbleId } : {}),
     };
+  }
+  if (raw.kind === "pet_hover_changed" && typeof raw.hovered === "boolean") {
+    return { type: "pet_hover_changed", hovered: raw.hovered };
   }
   if (raw.kind === "quick_input_requested") {
     return {

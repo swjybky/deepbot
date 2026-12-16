@@ -261,6 +261,14 @@ impl PetNativeEvent {
     }
 
     #[cfg(target_os = "linux")]
+    pub fn pet_hover_changed(hovered: bool) -> Self {
+        Self {
+            hovered: Some(hovered),
+            ..Self::empty("pet_hover_changed")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn quick_input_requested(bot_id: Option<String>, was_main_hidden: bool) -> Self {
         Self {
             bot_id,
