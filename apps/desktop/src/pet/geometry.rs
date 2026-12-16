@@ -45,6 +45,14 @@ pub const PICKER_ROW_HEIGHT: i32 = 34;
 pub const PICKER_FOOTER_PAD: i32 = 6;
 pub const PICKER_MAX_VISIBLE_ROWS: usize = 6;
 pub const PICKER_GAP: i32 = 12;
+pub const WORK_LIST_WIDTH: i32 = 286;
+pub const WORK_LIST_HEADER_HEIGHT: i32 = 36;
+pub const WORK_LIST_ROW_HEIGHT: i32 = 48;
+pub const WORK_LIST_FOOTER_PAD: i32 = 6;
+pub const WORK_LIST_MAX_VISIBLE_ROWS: usize = 5;
+pub const WORK_LIST_CLEAR_BTN_W: i32 = 68;
+pub const WORK_LIST_CLEAR_BTN_H: i32 = 22;
+pub const WORK_LIST_DISMISS_BTN_SIZE: i32 = 22;
 pub const MENU_SHADOW_PAD: i32 = 12;
 const TOOLTIP_EXTRA_WIDTH: i32 = 196;
 
@@ -107,6 +115,30 @@ pub struct RadialSlotLayout {
     pub cy: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuPanel {
+    None,
+    BotPicker,
+    WorkList(PetWorkStatusKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkListRowLayout {
+    pub index: usize,
+    pub row_rect: Rect,
+    pub dismiss_rect: Option<Rect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkListLayout {
+    pub kind: PetWorkStatusKind,
+    pub card_rect: Rect,
+    pub clear_all_rect: Option<Rect>,
+    pub rows: Vec<WorkListRowLayout>,
+    pub scroll: usize,
+    pub total_items: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RadialMenuLayout {
     pub win_x: i32,
@@ -121,6 +153,7 @@ pub struct RadialMenuLayout {
     pub picker_rows: Vec<(usize, Rect)>,
     pub picker_scroll: usize,
     pub total_bots: usize,
+    pub work_list: Option<WorkListLayout>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +161,10 @@ pub enum RadialMenuHit {
     Slot(RadialSlot),
     BotRow(usize),
     PickerChrome,
+    WorkRow(usize),
+    WorkDismiss(usize),
+    WorkClearAll,
+    WorkListChrome,
     None,
 }
 
@@ -136,10 +173,14 @@ pub struct RadialMenuState {
     pub phase: RadialMenuPhase,
     pub progress: f64,
     pub side: RadialSide,
-    pub picker_open: bool,
+    pub panel: MenuPanel,
     pub picker_scroll: usize,
+    pub work_list_scroll: usize,
     pub hovered_slot: Option<RadialSlot>,
     pub hovered_bot_index: Option<usize>,
+    pub hovered_work_index: Option<usize>,
+    pub hovered_work_dismiss: Option<usize>,
+    pub hovered_clear_all: bool,
 }
 
 impl Default for RadialMenuState {
@@ -148,10 +189,14 @@ impl Default for RadialMenuState {
             phase: RadialMenuPhase::Closed,
             progress: 0.0,
             side: RadialSide::Right,
-            picker_open: false,
+            panel: MenuPanel::None,
             picker_scroll: 0,
+            work_list_scroll: 0,
             hovered_slot: None,
             hovered_bot_index: None,
+            hovered_work_index: None,
+            hovered_work_dismiss: None,
+            hovered_clear_all: false,
         }
     }
 }
@@ -165,6 +210,21 @@ impl RadialMenuState {
         self.phase != RadialMenuPhase::Closed
     }
 
+    pub fn is_picker_open(&self) -> bool {
+        self.panel == MenuPanel::BotPicker
+    }
+
+    pub fn work_list_kind(&self) -> Option<PetWorkStatusKind> {
+        match self.panel {
+            MenuPanel::WorkList(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
+    pub fn has_panel_open(&self) -> bool {
+        self.panel != MenuPanel::None
+    }
+
     pub fn needs_anim_timer(&self) -> bool {
         matches!(self.phase, RadialMenuPhase::Opening | RadialMenuPhase::Closing)
     }
@@ -174,15 +234,42 @@ impl RadialMenuState {
         1.0 - (1.0 - t).powi(3)
     }
 
+    fn clear_panel_hover(&mut self) {
+        self.hovered_bot_index = None;
+        self.hovered_work_index = None;
+        self.hovered_work_dismiss = None;
+        self.hovered_clear_all = false;
+    }
+
     pub fn open(&mut self, side: RadialSide) {
         self.side = side;
         self.phase = RadialMenuPhase::Opening;
     }
 
+    /// Opens the radial menu directly with the given task list panel expanded (e.g. from clicking a task reminder bubble).
+    pub fn open_with_work_list(&mut self, side: RadialSide, kind: PetWorkStatusKind) {
+        self.side = side;
+        self.phase = RadialMenuPhase::Open;
+        self.progress = 1.0;
+        self.panel = MenuPanel::WorkList(kind);
+        self.work_list_scroll = 0;
+        self.clear_panel_hover();
+    }
+
+    pub fn close_panel(&mut self) -> bool {
+        if self.panel == MenuPanel::None {
+            return false;
+        }
+        self.panel = MenuPanel::None;
+        self.work_list_scroll = 0;
+        self.clear_panel_hover();
+        true
+    }
+
     pub fn close(&mut self) {
-        self.picker_open = false;
+        self.panel = MenuPanel::None;
         self.hovered_slot = None;
-        self.hovered_bot_index = None;
+        self.clear_panel_hover();
         if self.phase != RadialMenuPhase::Closed {
             self.phase = RadialMenuPhase::Closing;
         }
@@ -191,10 +278,11 @@ impl RadialMenuState {
     pub fn close_immediately(&mut self) {
         self.phase = RadialMenuPhase::Closed;
         self.progress = 0.0;
-        self.picker_open = false;
+        self.panel = MenuPanel::None;
         self.picker_scroll = 0;
+        self.work_list_scroll = 0;
         self.hovered_slot = None;
-        self.hovered_bot_index = None;
+        self.clear_panel_hover();
     }
 
     pub fn toggle(&mut self, side: RadialSide) -> bool {
@@ -211,15 +299,33 @@ impl RadialMenuState {
         if !self.is_open_or_opening() {
             return false;
         }
-        self.picker_open = !self.picker_open;
-        if !self.picker_open {
-            self.hovered_bot_index = None;
+        self.clear_panel_hover();
+        if self.panel == MenuPanel::BotPicker {
+            self.panel = MenuPanel::None;
+            false
+        } else {
+            self.panel = MenuPanel::BotPicker;
+            true
         }
-        self.picker_open
+    }
+
+    pub fn toggle_work_list(&mut self, kind: PetWorkStatusKind) -> Option<PetWorkStatusKind> {
+        if !self.is_open_or_opening() {
+            return None;
+        }
+        self.clear_panel_hover();
+        self.work_list_scroll = 0;
+        if self.panel == MenuPanel::WorkList(kind) {
+            self.panel = MenuPanel::None;
+            None
+        } else {
+            self.panel = MenuPanel::WorkList(kind);
+            Some(kind)
+        }
     }
 
     pub fn scroll_picker(&mut self, delta: i32, total_bots: usize) -> bool {
-        if !self.picker_open {
+        if self.panel != MenuPanel::BotPicker {
             return false;
         }
         let max_scroll = total_bots.saturating_sub(PICKER_MAX_VISIBLE_ROWS);
@@ -236,10 +342,32 @@ impl RadialMenuState {
         }
     }
 
-    pub fn clamp_scroll(&mut self, total_bots: usize) {
-        let max_scroll = total_bots.saturating_sub(PICKER_MAX_VISIBLE_ROWS);
-        if self.picker_scroll > max_scroll {
-            self.picker_scroll = max_scroll;
+    pub fn scroll_work_list(&mut self, delta: i32, total_items: usize) -> bool {
+        if !matches!(self.panel, MenuPanel::WorkList(_)) {
+            return false;
+        }
+        let max_scroll = total_items.saturating_sub(WORK_LIST_MAX_VISIBLE_ROWS);
+        let next = if delta > 0 {
+            self.work_list_scroll.saturating_add(delta as usize).min(max_scroll)
+        } else {
+            self.work_list_scroll.saturating_sub((-delta) as usize)
+        };
+        if next != self.work_list_scroll {
+            self.work_list_scroll = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clamp_scroll(&mut self, total_bots: usize, total_work_items: usize) {
+        let max_picker = total_bots.saturating_sub(PICKER_MAX_VISIBLE_ROWS);
+        if self.picker_scroll > max_picker {
+            self.picker_scroll = max_picker;
+        }
+        let max_work = total_work_items.saturating_sub(WORK_LIST_MAX_VISIBLE_ROWS);
+        if self.work_list_scroll > max_work {
+            self.work_list_scroll = max_work;
         }
     }
 
@@ -260,8 +388,9 @@ impl RadialMenuState {
                 self.progress = (self.progress - step).max(0.0);
                 if self.progress <= 0.0 {
                     self.phase = RadialMenuPhase::Closed;
-                    self.picker_open = false;
+                    self.panel = MenuPanel::None;
                     self.picker_scroll = 0;
+                    self.work_list_scroll = 0;
                     false
                 } else {
                     true
@@ -745,16 +874,6 @@ pub fn circular_input_rects(cx: f64, cy: f64, radius: f64, band_height: i32) -> 
     rects
 }
 
-/// Bounding rectangle for the top-right unread/approval badge pill so XShape input covers it.
-pub fn pet_badge_rect() -> Rect {
-    Rect::new(
-        (PET_ANCHOR_X + 7.0).floor() as i32,
-        (PET_ANCHOR_Y - 42.0).floor() as i32,
-        42,
-        28,
-    )
-}
-
 /// Computes the expanded card width for hover-to-read-full-text bubbles, bounded cleanly inside `work_area`.
 pub fn bubble_expanded_card_width(work_area: Rect) -> i32 {
     let max_card_w = (work_area.width - 2 * BUBBLE_EDGE_MARGIN).max(BUBBLE_CARD_WIDTH);
@@ -810,7 +929,7 @@ pub fn compute_bubble_stack_layout(
         if i > 0 {
             needed_h += BUBBLE_STACK_GAP;
         }
-        needed_h += sz.height.max(56);
+        needed_h += sz.height.max(44);
     }
     if has_external_overflow && !card_sizes.is_empty() {
         needed_h += BUBBLE_OVERFLOW_PILL_GAP + BUBBLE_OVERFLOW_PILL_HEIGHT;
@@ -854,7 +973,7 @@ pub fn compute_bubble_stack_layout(
 
     for (idx, sz) in card_sizes.iter().enumerate() {
         let cw = sz.width.clamp(160, canvas_card_w);
-        let ch = sz.height.max(56);
+        let ch = sz.height.max(44);
         let is_last = idx + 1 == card_sizes.len();
         let need_pill_after_this = has_external_overflow || !is_last;
         let reserve = if need_pill_after_this { pill_space } else { 0 };
@@ -867,7 +986,7 @@ pub fn compute_bubble_stack_layout(
                 } else {
                     0
                 })
-            .max(56)
+            .max(44)
             .min(avail_stack_h);
             let final_h = ch.min(max_first_h);
             placed_sizes.push((idx, cw, final_h));
@@ -909,7 +1028,12 @@ pub fn compute_bubble_stack_layout(
                 let cx = card_local_x_for(*cw);
                 let cy = (cursor_bottom - *ch).max(BUBBLE_SHADOW_PAD);
                 let card_rect = Rect::new(cx, cy, *cw, *ch);
-                let close_rect = Rect::new(card_rect.right() - 30, card_rect.y + 6, 24, 24);
+                let close_y = if *ch <= 54 {
+                    card_rect.y + ((*ch - 24) / 2).max(4)
+                } else {
+                    card_rect.y + 6
+                };
+                let close_rect = Rect::new(card_rect.right() - 30, close_y, 24, 24);
                 let arrow_min = (card_rect.x + 22) as f64;
                 let arrow_max = (card_rect.right() - 22).max(card_rect.x + 22) as f64;
                 let arrow_x = (pet_cx - win_x as f64).clamp(arrow_min, arrow_max);
@@ -936,7 +1060,12 @@ pub fn compute_bubble_stack_layout(
             for (pos, (orig_idx, cw, ch)) in placed_sizes.iter().enumerate() {
                 let cx = card_local_x_for(*cw);
                 let card_rect = Rect::new(cx, cursor_top, *cw, *ch);
-                let close_rect = Rect::new(card_rect.right() - 30, card_rect.y + 6, 24, 24);
+                let close_y = if *ch <= 54 {
+                    card_rect.y + ((*ch - 24) / 2).max(4)
+                } else {
+                    card_rect.y + 6
+                };
+                let close_rect = Rect::new(card_rect.right() - 30, close_y, 24, 24);
                 let arrow_min = (card_rect.x + 22) as f64;
                 let arrow_max = (card_rect.right() - 22).max(card_rect.x + 22) as f64;
                 let arrow_x = (pet_cx - win_x as f64).clamp(arrow_min, arrow_max);
@@ -1110,15 +1239,18 @@ fn compute_radial_slot_angles_deg(
 }
 
 /// Computes the companion transparent overlay window geometry, 5 radial button positions,
-/// and optional Bot picker card/rows inside the active monitor work area.
+/// and optional Bot picker or Task List card/rows inside the active monitor work area.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_radial_menu_layout(
     pet_cx: f64,
     pet_cy: f64,
     work_area: Rect,
     side: RadialSide,
-    picker_open: bool,
+    panel: MenuPanel,
     bot_count: usize,
     picker_scroll: usize,
+    work_item_count: usize,
+    work_scroll: usize,
 ) -> RadialMenuLayout {
     let sign = match side {
         RadialSide::Right => 1.0,
@@ -1139,34 +1271,56 @@ pub fn compute_radial_menu_layout(
         global_slots[idx] = (*slot, gx, gy);
     }
 
-    let max_scroll = bot_count.saturating_sub(PICKER_MAX_VISIBLE_ROWS);
-    let clamped_scroll = picker_scroll.min(max_scroll);
+    let max_picker_scroll = bot_count.saturating_sub(PICKER_MAX_VISIBLE_ROWS);
+    let clamped_picker_scroll = picker_scroll.min(max_picker_scroll);
+    let max_work_scroll = work_item_count.saturating_sub(WORK_LIST_MAX_VISIBLE_ROWS);
+    let clamped_work_scroll = work_scroll.min(max_work_scroll);
 
-    let bot_switch_gy = global_slots
-        .iter()
-        .find(|(slot, _, _)| *slot == RadialSlot::BotSwitch)
-        .map(|(_, _, gy)| *gy)
-        .unwrap_or(pet_cy);
+    let slot_gy = |target: RadialSlot| {
+        global_slots
+            .iter()
+            .find(|(slot, _, _)| *slot == target)
+            .map(|(_, _, gy)| *gy)
+            .unwrap_or(pet_cy)
+    };
 
-    let global_picker = if picker_open {
-        let visible_rows = bot_count.clamp(1, PICKER_MAX_VISIBLE_ROWS) as i32;
-        let picker_h = PICKER_HEADER_HEIGHT + visible_rows * PICKER_ROW_HEIGHT + PICKER_FOOTER_PAD;
+    let place_side_card = |card_w: i32, card_h: i32, anchor_gy: f64| -> Rect {
+        let clamped_w = card_w.min((work_area.width - 16).max(160));
         let min_x = work_area.x + 8;
-        let max_x = (work_area.right() - 8 - PICKER_WIDTH).max(min_x);
+        let max_x = (work_area.right() - 8 - clamped_w).max(min_x);
         let ideal_x = match side {
             RadialSide::Right => (pet_cx + RADIAL_RADIUS + RADIAL_BUTTON_RADIUS + PICKER_GAP as f64).round() as i32,
             RadialSide::Left => {
-                (pet_cx - RADIAL_RADIUS - RADIAL_BUTTON_RADIUS - PICKER_GAP as f64).round() as i32 - PICKER_WIDTH
+                (pet_cx - RADIAL_RADIUS - RADIAL_BUTTON_RADIUS - PICKER_GAP as f64).round() as i32 - clamped_w
             }
         };
         let px = ideal_x.clamp(min_x, max_x);
         let min_y = work_area.y + 8;
-        let max_y = (work_area.bottom() - 8 - picker_h).max(min_y);
-        let ideal_y = (bot_switch_gy - picker_h as f64 * 0.5).round() as i32;
+        let max_y = (work_area.bottom() - 8 - card_h).max(min_y);
+        let ideal_y = (anchor_gy - card_h as f64 * 0.5).round() as i32;
         let py = ideal_y.clamp(min_y, max_y);
-        Some(Rect::new(px, py, PICKER_WIDTH, picker_h))
+        Rect::new(px, py, clamped_w, card_h)
+    };
+
+    let global_picker = if panel == MenuPanel::BotPicker {
+        let visible_rows = bot_count.clamp(1, PICKER_MAX_VISIBLE_ROWS) as i32;
+        let picker_h = PICKER_HEADER_HEIGHT + visible_rows * PICKER_ROW_HEIGHT + PICKER_FOOTER_PAD;
+        Some(place_side_card(PICKER_WIDTH, picker_h, slot_gy(RadialSlot::BotSwitch)))
     } else {
         None
+    };
+
+    let global_work_list = match panel {
+        MenuPanel::WorkList(kind) => {
+            let visible_rows = work_item_count.clamp(1, WORK_LIST_MAX_VISIBLE_ROWS) as i32;
+            let card_h = WORK_LIST_HEADER_HEIGHT + visible_rows * WORK_LIST_ROW_HEIGHT + WORK_LIST_FOOTER_PAD;
+            let anchor_slot = match kind {
+                PetWorkStatusKind::Running => RadialSlot::WorkRunning,
+                PetWorkStatusKind::Unseen => RadialSlot::WorkUnseen,
+            };
+            Some((kind, place_side_card(WORK_LIST_WIDTH, card_h, slot_gy(anchor_slot))))
+        }
+        _ => None,
     };
 
     let btn_pad = RADIAL_HIT_RADIUS + MENU_SHADOW_PAD as f64;
@@ -1187,6 +1341,11 @@ pub fn compute_radial_menu_layout(
         max_x = max_x.max(p.right() + MENU_SHADOW_PAD);
         min_y = min_y.min(p.y - MENU_SHADOW_PAD);
         max_y = max_y.max(p.bottom() + MENU_SHADOW_PAD);
+    } else if let Some((_, w)) = global_work_list {
+        min_x = min_x.min(w.x - MENU_SHADOW_PAD);
+        max_x = max_x.max(w.right() + MENU_SHADOW_PAD);
+        min_y = min_y.min(w.y - MENU_SHADOW_PAD);
+        max_y = max_y.max(w.bottom() + MENU_SHADOW_PAD);
     } else {
         // Extra transparent room for hover tooltip pills (excluded from XShape so always click-through).
         match side {
@@ -1214,13 +1373,61 @@ pub fn compute_radial_menu_layout(
     let picker_rect = global_picker.map(|p| Rect::new(p.x - win_x, p.y - win_y, p.width, p.height));
     let mut picker_rows = Vec::new();
     if let Some(pr) = picker_rect {
-        let visible_count = bot_count.saturating_sub(clamped_scroll).min(PICKER_MAX_VISIBLE_ROWS);
+        let visible_count = bot_count
+            .saturating_sub(clamped_picker_scroll)
+            .min(PICKER_MAX_VISIBLE_ROWS);
         for row in 0..visible_count {
-            let bot_index = clamped_scroll + row;
+            let bot_index = clamped_picker_scroll + row;
             let ry = pr.y + PICKER_HEADER_HEIGHT + (row as i32) * PICKER_ROW_HEIGHT;
             picker_rows.push((bot_index, Rect::new(pr.x + 6, ry, pr.width - 12, PICKER_ROW_HEIGHT)));
         }
     }
+
+    let work_list = global_work_list.map(|(kind, wr)| {
+        let card_rect = Rect::new(wr.x - win_x, wr.y - win_y, wr.width, wr.height);
+        let clear_all_rect = if kind == PetWorkStatusKind::Unseen && work_item_count > 0 {
+            Some(Rect::new(
+                card_rect.right() - WORK_LIST_CLEAR_BTN_W - 10,
+                card_rect.y + (WORK_LIST_HEADER_HEIGHT - WORK_LIST_CLEAR_BTN_H) / 2,
+                WORK_LIST_CLEAR_BTN_W,
+                WORK_LIST_CLEAR_BTN_H,
+            ))
+        } else {
+            None
+        };
+        let visible_count = work_item_count
+            .saturating_sub(clamped_work_scroll)
+            .min(WORK_LIST_MAX_VISIBLE_ROWS);
+        let mut rows = Vec::with_capacity(visible_count);
+        for row in 0..visible_count {
+            let index = clamped_work_scroll + row;
+            let ry = card_rect.y + WORK_LIST_HEADER_HEIGHT + (row as i32) * WORK_LIST_ROW_HEIGHT;
+            let row_rect = Rect::new(card_rect.x + 6, ry, card_rect.width - 12, WORK_LIST_ROW_HEIGHT);
+            let dismiss_rect = if kind == PetWorkStatusKind::Unseen {
+                Some(Rect::new(
+                    row_rect.right() - WORK_LIST_DISMISS_BTN_SIZE - 6,
+                    row_rect.y + (row_rect.height - WORK_LIST_DISMISS_BTN_SIZE) / 2,
+                    WORK_LIST_DISMISS_BTN_SIZE,
+                    WORK_LIST_DISMISS_BTN_SIZE,
+                ))
+            } else {
+                None
+            };
+            rows.push(WorkListRowLayout {
+                index,
+                row_rect,
+                dismiss_rect,
+            });
+        }
+        WorkListLayout {
+            kind,
+            card_rect,
+            clear_all_rect,
+            rows,
+            scroll: clamped_work_scroll,
+            total_items: work_item_count,
+        }
+    });
 
     RadialMenuLayout {
         win_x,
@@ -1233,8 +1440,9 @@ pub fn compute_radial_menu_layout(
         slots,
         picker_rect,
         picker_rows,
-        picker_scroll: clamped_scroll,
+        picker_scroll: clamped_picker_scroll,
         total_bots: bot_count,
+        work_list,
     }
 }
 
@@ -1265,15 +1473,18 @@ pub fn radial_menu_input_rects(layout: &RadialMenuLayout, eased: f64) -> Vec<Rec
         let (sx, sy) = radial_slot_position(layout, slot, eased);
         rects.extend(circular_input_rects(sx, sy, hit_r, 4));
     }
-    if eased >= 0.4
-        && let Some(pr) = layout.picker_rect
-    {
-        rects.push(pr);
+    if eased >= 0.4 {
+        if let Some(pr) = layout.picker_rect {
+            rects.push(pr);
+        }
+        if let Some(wl) = &layout.work_list {
+            rects.push(wl.card_rect);
+        }
     }
     rects
 }
 
-/// Hit-tests a local pointer coordinate `(px, py)` against the Bot picker and 5 radial buttons.
+/// Hit-tests a local pointer coordinate `(px, py)` against the Bot picker, Task list, and 5 radial buttons.
 pub fn hit_test_radial_menu(layout: &RadialMenuLayout, eased: f64, px: f64, py: f64) -> RadialMenuHit {
     if eased <= 0.25 {
         return RadialMenuHit::None;
@@ -1288,6 +1499,23 @@ pub fn hit_test_radial_menu(layout: &RadialMenuLayout, eased: f64, px: f64, py: 
             }
         }
         return RadialMenuHit::PickerChrome;
+    }
+    if eased >= 0.4
+        && let Some(wl) = &layout.work_list
+        && wl.card_rect.contains_point(px, py)
+    {
+        if wl.clear_all_rect.is_some_and(|r| r.contains_point(px, py)) {
+            return RadialMenuHit::WorkClearAll;
+        }
+        for row in &wl.rows {
+            if row.dismiss_rect.is_some_and(|r| r.contains_point(px, py)) {
+                return RadialMenuHit::WorkDismiss(row.index);
+            }
+            if row.row_rect.contains_point(px, py) {
+                return RadialMenuHit::WorkRow(row.index);
+            }
+        }
+        return RadialMenuHit::WorkListChrome;
     }
     let hit_r_sq = RADIAL_HIT_RADIUS * RADIAL_HIT_RADIUS;
     for slot in RadialSlot::ALL {
@@ -1489,7 +1717,7 @@ mod tests {
         let work_area = Rect::new(0, 32, 1280, 720);
 
         // Free center position -> right-side 5-slot fan (-76°, -38°, 0°, +38°, +76°).
-        let right = compute_radial_menu_layout(500.0, 400.0, work_area, RadialSide::Right, false, 3, 0);
+        let right = compute_radial_menu_layout(500.0, 400.0, work_area, RadialSide::Right, MenuPanel::None, 3, 0, 0, 0);
         assert_eq!(right.side, RadialSide::Right);
         let (vx, vy) = radial_slot_position(&right, RadialSlot::Voice, 1.0);
         let (qx, qy) = radial_slot_position(&right, RadialSlot::QuickInput, 1.0);
@@ -1515,7 +1743,7 @@ mod tests {
         assert!(!input.iter().any(|r| r.contains_point((right.win_w - 2) as f64, 2.0)));
 
         // Right-snapped pet -> mirrored left 5-slot fan + Bot picker stays inside work_area.
-        let mirrored = compute_radial_menu_layout(1222.0, 580.0, work_area, RadialSide::Left, true, 8, 2);
+        let mirrored = compute_radial_menu_layout(1222.0, 580.0, work_area, RadialSide::Left, MenuPanel::BotPicker, 8, 2, 0, 0);
         let (mbx, mby) = radial_slot_position(&mirrored, RadialSlot::BotSwitch, 1.0);
         assert!(mbx < mirrored.anchor_x && (mby - mirrored.anchor_y).abs() < 0.5);
         assert!(mirrored.win_x >= work_area.x);
@@ -1560,7 +1788,7 @@ mod tests {
 
         for (label, pet_cx, pet_cy) in positions {
             let side = choose_radial_side(pet_cx, work_area);
-            let layout = compute_radial_menu_layout(pet_cx, pet_cy, work_area, side, false, 4, 0);
+            let layout = compute_radial_menu_layout(pet_cx, pet_cy, work_area, side, MenuPanel::None, 4, 0, 0, 0);
 
             assert!(layout.win_x >= work_area.x, "{label}: win_x clipped");
             assert!(layout.win_x + layout.win_w <= work_area.right(), "{label}: win right clipped");
@@ -1651,12 +1879,87 @@ mod tests {
 
         // Toggling again closes picker and animates smoothly back to Closed across frames.
         assert!(!state.toggle(RadialSide::Right));
-        assert!(!state.picker_open);
+        assert!(!state.is_picker_open());
         assert_eq!(state.phase, RadialMenuPhase::Closing);
         assert!(state.advance(80.0));
         assert!(!state.advance(90.0));
         assert_eq!(state.phase, RadialMenuPhase::Closed);
         assert_eq!(state.progress, 0.0);
+    }
+
+    #[test]
+    fn radial_work_list_layout_supports_clear_all_single_dismiss_scrolling_and_xshape() {
+        let work_area = Rect::new(0, 32, 1280, 720);
+        // Unseen panel with 7 items scrolled by 1: shows 5 rows, clear-all button, and per-row dismiss buttons.
+        let unseen = compute_radial_menu_layout(
+            1222.0,
+            560.0,
+            work_area,
+            RadialSide::Left,
+            MenuPanel::WorkList(PetWorkStatusKind::Unseen),
+            3,
+            0,
+            7,
+            1,
+        );
+        let wl = unseen.work_list.as_ref().expect("unseen work list present");
+        assert_eq!(wl.kind, PetWorkStatusKind::Unseen);
+        assert_eq!(wl.rows.len(), WORK_LIST_MAX_VISIBLE_ROWS);
+        assert_eq!(wl.rows[0].index, 1);
+        assert_eq!(wl.rows[4].index, 5);
+        assert!(unseen.win_x >= work_area.x && unseen.win_x + unseen.win_w <= work_area.right());
+        assert!(unseen.win_y >= work_area.y && unseen.win_y + unseen.win_h <= work_area.bottom());
+
+        let clear_rect = wl.clear_all_rect.expect("clear-all button present for non-empty unseen");
+        assert_eq!(
+            hit_test_radial_menu(&unseen, 1.0, (clear_rect.x + 10) as f64, (clear_rect.y + 8) as f64),
+            RadialMenuHit::WorkClearAll
+        );
+        let row0 = wl.rows[0];
+        let dismiss0 = row0.dismiss_rect.expect("unseen row has dismiss button");
+        assert_eq!(
+            hit_test_radial_menu(&unseen, 1.0, (dismiss0.x + 6) as f64, (dismiss0.y + 6) as f64),
+            RadialMenuHit::WorkDismiss(1)
+        );
+        assert_eq!(
+            hit_test_radial_menu(&unseen, 1.0, (row0.row_rect.x + 20) as f64, (row0.row_rect.y + 20) as f64),
+            RadialMenuHit::WorkRow(1)
+        );
+        let input = radial_menu_input_rects(&unseen, 1.0);
+        assert!(input.iter().any(|r| r.contains_point((wl.card_rect.x + 12) as f64, (wl.card_rect.y + 12) as f64)));
+
+        // Running panel has no clear-all button and no per-row dismiss button.
+        let running = compute_radial_menu_layout(
+            500.0,
+            400.0,
+            work_area,
+            RadialSide::Right,
+            MenuPanel::WorkList(PetWorkStatusKind::Running),
+            3,
+            0,
+            2,
+            0,
+        );
+        let rwl = running.work_list.as_ref().expect("running work list present");
+        assert!(rwl.clear_all_rect.is_none());
+        assert_eq!(rwl.rows.len(), 2);
+        assert!(rwl.rows[0].dismiss_rect.is_none());
+
+        // Empty unseen panel hides clear-all button cleanly.
+        let empty_unseen = compute_radial_menu_layout(
+            500.0,
+            400.0,
+            work_area,
+            RadialSide::Right,
+            MenuPanel::WorkList(PetWorkStatusKind::Unseen),
+            3,
+            0,
+            0,
+            0,
+        );
+        let ewl = empty_unseen.work_list.as_ref().expect("empty unseen work list present");
+        assert!(ewl.clear_all_rect.is_none());
+        assert!(ewl.rows.is_empty());
     }
 
     #[test]

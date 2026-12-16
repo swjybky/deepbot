@@ -14,13 +14,14 @@ use gtk4::{cairo, pango, prelude::*};
 
 use super::geometry::{
     BUBBLE_ARROW_SIZE, BUBBLE_CARD_WIDTH, BUBBLE_ENTER_ANIM_MS, BUBBLE_EXIT_ANIM_MS,
-    BubbleDirection, BubbleStackLayout, PET_ANCHOR_X, PET_ANCHOR_Y,
+    BubbleDirection, BubbleStackLayout, MenuPanel, PET_ANCHOR_X, PET_ANCHOR_Y,
     PICKER_HEADER_HEIGHT, PICKER_MAX_VISIBLE_ROWS, PetWorkStatusKind, RADIAL_BUTTON_RADIUS,
-    RadialMenuLayout, RadialMenuState, RadialSide, RadialSlot, Rect, bubble_expanded_card_width,
-    bubble_expanded_max_card_height, radial_slot_position,
+    RadialMenuLayout, RadialMenuState, RadialSide, RadialSlot, Rect, WORK_LIST_HEADER_HEIGHT,
+    WORK_LIST_MAX_VISIBLE_ROWS, bubble_expanded_card_width, bubble_expanded_max_card_height,
+    radial_slot_position,
 };
 #[cfg(target_os = "linux")]
-use super::{PetBubbleRenderState, PetVoiceRenderState};
+use super::{PetBubbleRenderState, PetVoiceRenderState, PetWorkItem};
 
 const BRAND_PURPLE: (f64, f64, f64) = (0x6A as f64 / 255.0, 0x2C as f64 / 255.0, 0xF0 as f64 / 255.0);
 const CLASSIC_JELLY: &str = concat!(
@@ -246,10 +247,6 @@ impl PetAnimState {
         }
     }
 
-    pub fn has_badge(&self) -> bool {
-        self.approval_badge_count > 0 || self.badge_count > 0
-    }
-
     pub fn eye_target(&self) -> (f64, f64) {
         if self.mood == PetMood::Working {
             let t = (self.elapsed_ms / 1000.0) * 2.1;
@@ -332,26 +329,6 @@ impl PetAnimState {
         let norm = (t / BLINK_DURATION_MS).clamp(0.0, 1.0);
         (norm * PI).sin()
     }
-}
-
-pub fn format_badge_text(badge_count: u32, approval_badge_count: u32) -> Option<(String, bool)> {
-    if approval_badge_count > 0 {
-        let label = if approval_badge_count > 9 {
-            "!9+".to_owned()
-        } else {
-            format!("!{approval_badge_count}")
-        };
-        return Some((label, true));
-    }
-    if badge_count > 0 {
-        let label = if badge_count > 99 {
-            "99+".to_owned()
-        } else {
-            badge_count.to_string()
-        };
-        return Some((label, false));
-    }
-    None
 }
 
 pub fn parse_hex_rgb(hex: &str) -> Option<(f64, f64, f64)> {
@@ -662,27 +639,6 @@ pub fn draw_pet(
             let _ = cr.fill();
         }
     }
-
-    // 7. Subtle target-bot color dot at bottom-left of pet body (Section 2.1).
-    if mood != PetMood::Recording
-        && let Some((r, g, b)) = anim.target_bot_rgb
-    {
-        let dot_x = cx - 22.0;
-        let dot_y = cy + 25.0;
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.92 * opacity);
-        cr.arc(dot_x, dot_y, 5.4, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-        cr.set_source_rgba(r, g, b, opacity);
-        cr.arc(dot_x, dot_y, 3.8, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-    }
-
-    // 8. Top-right unread / approval badge pill (hidden while listening so the top listening pill stays clean).
-    if mood != PetMood::Recording
-        && let Some((label, urgent)) = format_badge_text(anim.badge_count, anim.approval_badge_count)
-    {
-        draw_badge(widget, cr, width, height, cx + 23.0, cy - 28.0, &label, urgent, sec, opacity);
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -891,72 +847,6 @@ fn draw_rounded_rect_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r
     cr.arc(x + radius, y + h - radius, radius, PI * 0.5, PI);
     cr.arc(x + radius, y + radius, radius, PI, PI * 1.5);
     cr.close_path();
-}
-
-#[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
-fn draw_badge(
-    widget: &gtk4::DrawingArea,
-    cr: &cairo::Context,
-    width: i32,
-    height: i32,
-    center_x: f64,
-    center_y: f64,
-    label: &str,
-    urgent: bool,
-    sec: f64,
-    opacity: f64,
-) {
-    let layout = widget.create_pango_layout(Some(label));
-    let mut font = pango::FontDescription::from_string("Sans Bold 9");
-    font.set_absolute_size(11.0 * pango::SCALE as f64);
-    layout.set_font_description(Some(&font));
-    let (text_w, text_h) = layout.pixel_size();
-
-    let h = 21.0;
-    let w = (text_w as f64 + 11.0).max(h);
-    let max_w = if width > 0 { width as f64 } else { widget.width() as f64 };
-    let max_h = if height > 0 { height as f64 } else { widget.height() as f64 };
-    let x = (center_x - w * 0.5).clamp(4.0, (max_w - w - 3.0).max(4.0));
-    let y = (center_y - h * 0.5).clamp(3.0, (max_h - h - 3.0).max(3.0));
-    let r = h * 0.5;
-
-    // Urgent approval badge gets a soft amber pulse halo so it reads immediately.
-    if urgent {
-        let pulse = 0.5 + 0.5 * (sec * 4.5).sin();
-        draw_rounded_rect_path(cr, x - 2.5 - pulse * 1.5, y - 2.5 - pulse * 1.5, w + 5.0 + pulse * 3.0, h + 5.0 + pulse * 3.0, r + 3.0);
-        cr.set_source_rgba(0.96, 0.62, 0.04, (0.36 - pulse * 0.14) * opacity);
-        let _ = cr.fill();
-    }
-
-    // Subtle drop shadow.
-    draw_rounded_rect_path(cr, x, y + 1.4, w, h, r);
-    cr.set_source_rgba(0.08, 0.04, 0.14, 0.24 * opacity);
-    let _ = cr.fill();
-
-    // Badge pill fill.
-    draw_rounded_rect_path(cr, x, y, w, h, r);
-    if urgent {
-        let grad = cairo::LinearGradient::new(x, y, x + w, y + h);
-        grad.add_color_stop_rgba(0.0, 0.92, 0.34, 0.05, opacity);
-        grad.add_color_stop_rgba(1.0, 0.86, 0.15, 0.15, opacity);
-        let _ = cr.set_source(&grad);
-    } else {
-        cr.set_source_rgba(0.90, 0.22, 0.21, opacity);
-    }
-    let _ = cr.fill_preserve();
-
-    // Crisp white ring separating the badge from the purple shark body.
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.96 * opacity);
-    cr.set_line_width(1.8);
-    let _ = cr.stroke();
-
-    // Centered bold white counter text.
-    let tx = x + (w - text_w as f64) * 0.5;
-    let ty = y + (h - text_h as f64) * 0.5 - 0.5;
-    cr.set_source_rgba(1.0, 1.0, 1.0, opacity);
-    cr.move_to(tx, ty);
-    pangocairo::functions::show_layout(cr, &layout);
 }
 
 #[cfg(target_os = "linux")]
@@ -1182,6 +1072,15 @@ fn bubble_full_body_text(bubble: &PetBubbleRenderState) -> &str {
         .unwrap_or(&bubble.body)
 }
 
+#[cfg(target_os = "linux")]
+fn task_reminder_kind(kind: &str) -> Option<PetWorkStatusKind> {
+    match kind {
+        "task_reminder_running" => Some(PetWorkStatusKind::Running),
+        "task_reminder_unseen" => Some(PetWorkStatusKind::Unseen),
+        _ => None,
+    }
+}
+
 /// Measures compact or hover-expanded bubble dimensions, truncation status, and scroll bounds,
 /// capping expanded height to `max_expanded_height` so stacked bubbles stay strictly inside the screen.
 #[cfg(target_os = "linux")]
@@ -1192,6 +1091,23 @@ pub fn measure_bubble_metrics_bounded(
     work_area: Rect,
     max_expanded_height: i32,
 ) -> BubbleMetrics {
+    if task_reminder_kind(&bubble.kind).is_some() {
+        let text_layout = make_pango_layout(widget, &bubble.body, "Sans Bold", 12.2);
+        let (tw, _) = text_layout.pixel_size();
+        let cue_layout = make_pango_layout(widget, "查看 ›", "Sans", 11.0);
+        let (cw, _) = cue_layout.pixel_size();
+        let card_w = (12 + 24 + 8 + tw + 10 + cw + 34).clamp(216, BUBBLE_CARD_WIDTH);
+        return BubbleMetrics {
+            card_width: card_w,
+            card_height: 46,
+            is_truncated: false,
+            expanded: false,
+            body_viewport_h: 22,
+            body_content_h: 22,
+            max_scroll_y: 0.0,
+        };
+    }
+
     let pad_left = if bubble.kind == "approval" { 16 } else { 14 };
     let pad_right = 14;
     let header_h = 22;
@@ -1353,6 +1269,23 @@ fn draw_bubble_card(
 ) {
     let opacity = opacity.clamp(0.0, 1.0);
     if opacity <= 0.01 {
+        return;
+    }
+
+    if let Some(rem_kind) = task_reminder_kind(&bubble.kind) {
+        draw_task_reminder_bubble_card(
+            widget,
+            cr,
+            bubble,
+            rem_kind,
+            card_rect,
+            close_rect,
+            direction,
+            has_arrow,
+            arrow_x,
+            close_hovered,
+            opacity,
+        );
         return;
     }
 
@@ -1559,6 +1492,99 @@ fn draw_bubble_card(
         cr.move_to(body_x, div_y + 5.0);
         pangocairo::functions::show_layout(cr, &foot_layout);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn draw_task_reminder_bubble_card(
+    widget: &gtk4::DrawingArea,
+    cr: &cairo::Context,
+    bubble: &PetBubbleRenderState,
+    kind: PetWorkStatusKind,
+    card_rect: Rect,
+    close_rect: Rect,
+    direction: BubbleDirection,
+    has_arrow: bool,
+    arrow_x: f64,
+    close_hovered: bool,
+    opacity: f64,
+) {
+    let radius = 14.0;
+    let is_running = kind == PetWorkStatusKind::Running;
+    let accent = if is_running {
+        BRAND_PURPLE
+    } else {
+        (0.063, 0.588, 0.408)
+    };
+
+    // Soft drop shadow.
+    for (dy, alpha) in [(3.0, 0.08), (1.4, 0.10)] {
+        cr.save().ok();
+        cr.translate(0.0, dy);
+        build_card_bubble_path(cr, card_rect, direction, has_arrow, arrow_x, radius);
+        cr.set_source_rgba(0.06, 0.05, 0.12, alpha * opacity);
+        let _ = cr.fill();
+        cr.restore().ok();
+    }
+
+    // Crisp frosted light pill background + subtle accent border.
+    build_card_bubble_path(cr, card_rect, direction, has_arrow, arrow_x, radius);
+    if is_running {
+        cr.set_source_rgba(0.992, 0.988, 1.0, 0.98 * opacity);
+    } else {
+        cr.set_source_rgba(0.980, 0.998, 0.990, 0.98 * opacity);
+    }
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(accent.0, accent.1, accent.2, 0.32 * opacity);
+    cr.set_line_width(1.2);
+    let _ = cr.stroke();
+
+    let card_x = card_rect.x as f64;
+    let card_cy = card_rect.y as f64 + card_rect.height as f64 * 0.5;
+
+    // Left circular icon badge.
+    let icon_cx = card_x + 22.0;
+    cr.set_source_rgba(accent.0, accent.1, accent.2, 0.13 * opacity);
+    cr.arc(icon_cx, card_cy, 11.5, 0.0, 2.0 * PI);
+    let _ = cr.fill();
+    draw_work_status_icon(cr, kind, icon_cx, card_cy, 1.0, accent, opacity);
+
+    // Close × button on far right.
+    let close_cx = close_rect.x as f64 + close_rect.width as f64 * 0.5;
+    let close_cy = close_rect.y as f64 + close_rect.height as f64 * 0.5;
+    if close_hovered {
+        cr.set_source_rgba(0.10, 0.10, 0.16, 0.08 * opacity);
+        cr.arc(close_cx, close_cy, 9.5, 0.0, 2.0 * PI);
+        let _ = cr.fill();
+    }
+    cr.set_source_rgba(0.45, 0.45, 0.52, if close_hovered { 0.95 } else { 0.68 } * opacity);
+    cr.set_line_width(1.45);
+    cr.set_line_cap(cairo::LineCap::Round);
+    let d = 3.5;
+    cr.move_to(close_cx - d, close_cy - d);
+    cr.line_to(close_cx + d, close_cy + d);
+    cr.move_to(close_cx + d, close_cy - d);
+    cr.line_to(close_cx - d, close_cy + d);
+    let _ = cr.stroke();
+
+    // Subtle "查看 ›" clickable cue.
+    let cue_layout = make_pango_layout(widget, "查看 ›", "Sans", 11.0);
+    let (cw, ch) = cue_layout.pixel_size();
+    let cue_x = close_rect.x as f64 - cw as f64 - 4.0;
+    cr.set_source_rgba(accent.0, accent.1, accent.2, 0.92 * opacity);
+    cr.move_to(cue_x, card_cy - ch as f64 * 0.5 - 0.5);
+    pangocairo::functions::show_layout(cr, &cue_layout);
+
+    // Concise bold reminder text.
+    let text_x = icon_cx + 18.0;
+    let max_text_w = (cue_x - text_x - 6.0).max(60.0) as i32;
+    let text_layout = make_pango_layout(widget, &bubble.body, "Sans Bold", 12.2);
+    text_layout.set_width(max_text_w * pango::SCALE);
+    text_layout.set_ellipsize(pango::EllipsizeMode::End);
+    let (_, th) = text_layout.pixel_size();
+    cr.set_source_rgba(0.11, 0.11, 0.16, opacity);
+    cr.move_to(text_x, card_cy - th as f64 * 0.5 - 0.5);
+    pangocairo::functions::show_layout(cr, &text_layout);
 }
 
 #[cfg(target_os = "linux")]
@@ -1879,7 +1905,7 @@ pub fn format_voice_elapsed(elapsed_ms: u32) -> String {
 
 /// Draws the floating radial menu (5 slots: Hold-to-Talk Voice, Quick Input, Bot Switch,
 /// Running Work Overview, Unseen Done Work Overview), hover/recording status pill,
-/// and optional scrollable Bot picker card in the companion overlay window.
+/// and optional scrollable Bot picker or Task List card in the companion overlay window.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn draw_radial_menu(
@@ -1894,6 +1920,8 @@ pub fn draw_radial_menu(
     target_bot_color: Option<&str>,
     bot_options: &[PetBotOption],
     work_status: PetWorkStatus,
+    work_running_items: &[PetWorkItem],
+    work_unseen_items: &[PetWorkItem],
     voice: Option<&PetVoiceRenderState>,
 ) {
     // 1. Clear full RGBA frame to transparent.
@@ -1921,7 +1949,12 @@ pub fn draw_radial_menu(
         let (sx, sy) = radial_slot_position(layout, slot, eased);
         let r = RADIAL_BUTTON_RADIUS * scale;
         let hovered = state.hovered_slot == Some(slot);
-        let active_ring = slot == RadialSlot::BotSwitch && state.picker_open;
+        let active_ring = match slot {
+            RadialSlot::BotSwitch => state.panel == MenuPanel::BotPicker,
+            RadialSlot::WorkRunning => state.panel == MenuPanel::WorkList(PetWorkStatusKind::Running),
+            RadialSlot::WorkUnseen => state.panel == MenuPanel::WorkList(PetWorkStatusKind::Unseen),
+            _ => false,
+        };
         let voice_active = slot == RadialSlot::Voice && (voice_recording || voice_recognizing);
 
         // Soft drop shadow.
@@ -1994,7 +2027,7 @@ pub fn draw_radial_menu(
 
     // 3. Draw Bot picker card when open.
     if eased >= 0.4
-        && state.picker_open
+        && state.is_picker_open()
         && let Some(pr) = layout.picker_rect
     {
         let card_opacity = ((eased - 0.4) / 0.6).clamp(0.0, 1.0);
@@ -2133,8 +2166,208 @@ pub fn draw_radial_menu(
         }
     }
 
-    // 4. Live voice status pill or hover tooltip pill when picker is closed.
-    if !state.picker_open && eased >= 0.85 {
+    // 3b. Draw pet-side task list card ("进行中" / "已完成未看") when open.
+    if eased >= 0.4
+        && let Some(wl) = &layout.work_list
+    {
+        let card_opacity = ((eased - 0.4) / 0.6).clamp(0.0, 1.0);
+        let items = match wl.kind {
+            PetWorkStatusKind::Running => work_running_items,
+            PetWorkStatusKind::Unseen => work_unseen_items,
+        };
+        let is_running = wl.kind == PetWorkStatusKind::Running;
+        let accent = if is_running {
+            BRAND_PURPLE
+        } else {
+            (0.063, 0.588, 0.408)
+        };
+        let x = wl.card_rect.x as f64;
+        let y = wl.card_rect.y as f64;
+        let w = wl.card_rect.width as f64;
+        let h = wl.card_rect.height as f64;
+        let radius = 14.0;
+
+        for (dy, alpha) in [(3.5, 0.10), (1.5, 0.11)] {
+            draw_rounded_rect_path(cr, x, y + dy, w, h, radius);
+            cr.set_source_rgba(0.06, 0.05, 0.14, alpha * card_opacity);
+            let _ = cr.fill();
+        }
+
+        draw_rounded_rect_path(cr, x, y, w, h, radius);
+        cr.set_source_rgba(0.996, 0.996, 0.998, 0.985 * card_opacity);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(0.10, 0.10, 0.18, 0.14 * card_opacity);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+
+        // Header: status icon + title + optional pagination hint + "一键清空" button (for unseen).
+        let hdr_cy = y + WORK_LIST_HEADER_HEIGHT as f64 * 0.5;
+        draw_work_status_icon(cr, wl.kind, x + 17.0, hdr_cy, 1.0, accent, card_opacity);
+        let title_text = if is_running {
+            format!("正在进行中 · {}", items.len())
+        } else {
+            format!("已完成未看 · {}", items.len())
+        };
+        let hdr = make_pango_layout(widget, &title_text, "Sans Bold", 11.8);
+        let (_, hh) = hdr.pixel_size();
+        cr.set_source_rgba(0.14, 0.14, 0.20, card_opacity);
+        cr.move_to(x + 28.0, hdr_cy - hh as f64 * 0.5 - 0.5);
+        pangocairo::functions::show_layout(cr, &hdr);
+
+        let mut header_right_limit = x + w - 12.0;
+        if let Some(clear_rect) = wl.clear_all_rect {
+            let cx = clear_rect.x as f64;
+            let cy = clear_rect.y as f64;
+            let cw = clear_rect.width as f64;
+            let ch = clear_rect.height as f64;
+            draw_rounded_rect_path(cr, cx, cy, cw, ch, ch * 0.5);
+            if state.hovered_clear_all {
+                cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, 0.15 * card_opacity);
+            } else {
+                cr.set_source_rgba(0.10, 0.10, 0.18, 0.06 * card_opacity);
+            }
+            let _ = cr.fill_preserve();
+            cr.set_source_rgba(
+                if state.hovered_clear_all { BRAND_PURPLE.0 } else { 0.10 },
+                if state.hovered_clear_all { BRAND_PURPLE.1 } else { 0.10 },
+                if state.hovered_clear_all { BRAND_PURPLE.2 } else { 0.18 },
+                if state.hovered_clear_all { 0.45 } else { 0.12 } * card_opacity,
+            );
+            cr.set_line_width(0.9);
+            let _ = cr.stroke();
+
+            let clear_lbl = make_pango_layout(widget, "一键清空", "Sans Bold", 10.5);
+            let (lw, lh) = clear_lbl.pixel_size();
+            if state.hovered_clear_all {
+                cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, card_opacity);
+            } else {
+                cr.set_source_rgba(0.30, 0.30, 0.38, card_opacity);
+            }
+            cr.move_to(cx + (cw - lw as f64) * 0.5, cy + (ch - lh as f64) * 0.5 - 0.5);
+            pangocairo::functions::show_layout(cr, &clear_lbl);
+            header_right_limit = cx - 6.0;
+        }
+
+        if items.len() > WORK_LIST_MAX_VISIBLE_ROWS {
+            let start = wl.scroll + 1;
+            let end = (wl.scroll + wl.rows.len()).min(items.len());
+            let hint_text = format!("{start}–{end}/{}", items.len());
+            let hint = make_pango_layout(widget, &hint_text, "Sans", 10.0);
+            let (hw, hth) = hint.pixel_size();
+            cr.set_source_rgba(0.54, 0.54, 0.62, card_opacity);
+            cr.move_to(header_right_limit - hw as f64, hdr_cy - hth as f64 * 0.5 - 0.5);
+            pangocairo::functions::show_layout(cr, &hint);
+        }
+
+        // Header divider.
+        let div_y = y + WORK_LIST_HEADER_HEIGHT as f64 - 0.5;
+        cr.set_source_rgba(0.10, 0.10, 0.18, 0.08 * card_opacity);
+        cr.set_line_width(1.0);
+        cr.move_to(x + 10.0, div_y);
+        cr.line_to(x + w - 10.0, div_y);
+        let _ = cr.stroke();
+
+        if wl.rows.is_empty() {
+            let empty_text = if is_running {
+                "暂无正在进行中的任务"
+            } else {
+                "暂无已完成未看的任务"
+            };
+            let empty = make_pango_layout(widget, empty_text, "Sans", 11.5);
+            let (ew, eh) = empty.pixel_size();
+            cr.set_source_rgba(0.52, 0.52, 0.58, card_opacity);
+            cr.move_to(
+                x + (w - ew as f64) * 0.5,
+                y + WORK_LIST_HEADER_HEIGHT as f64 + (48.0 - eh as f64) * 0.5,
+            );
+            pangocairo::functions::show_layout(cr, &empty);
+        } else {
+            for row in &wl.rows {
+                let Some(item) = items.get(row.index) else {
+                    continue;
+                };
+                let row_hovered = state.hovered_work_index == Some(row.index);
+                let dismiss_hovered = state.hovered_work_dismiss == Some(row.index);
+                let rx = row.row_rect.x as f64;
+                let ry = row.row_rect.y as f64;
+                let rw = row.row_rect.width as f64;
+                let rh = row.row_rect.height as f64;
+                let row_cy = ry + rh * 0.5;
+
+                if row_hovered || dismiss_hovered {
+                    draw_rounded_rect_path(cr, rx, ry + 2.0, rw, rh - 4.0, 9.0);
+                    cr.set_source_rgba(
+                        BRAND_PURPLE.0,
+                        BRAND_PURPLE.1,
+                        BRAND_PURPLE.2,
+                        if row_hovered { 0.095 } else { 0.045 } * card_opacity,
+                    );
+                    let _ = cr.fill();
+                }
+
+                // Bot color dot.
+                let (br, bg, bb) = parse_hex_rgb(&item.bot_color).unwrap_or(BRAND_PURPLE);
+                cr.set_source_rgba(br, bg, bb, card_opacity);
+                cr.arc(rx + 12.0, row_cy, 4.5, 0.0, 2.0 * PI);
+                let _ = cr.fill();
+
+                let mut right_edge = rx + rw - 8.0;
+
+                // Single-item dismiss button (×) for unseen completed works.
+                if let Some(dr) = row.dismiss_rect {
+                    let dcx = dr.x as f64 + dr.width as f64 * 0.5;
+                    let dcy = dr.y as f64 + dr.height as f64 * 0.5;
+                    if dismiss_hovered {
+                        cr.set_source_rgba(0.10, 0.10, 0.16, 0.10 * card_opacity);
+                        cr.arc(dcx, dcy, 9.5, 0.0, 2.0 * PI);
+                        let _ = cr.fill();
+                    }
+                    cr.set_source_rgba(
+                        0.42,
+                        0.42,
+                        0.50,
+                        if dismiss_hovered { 0.96 } else { 0.65 } * card_opacity,
+                    );
+                    cr.set_line_width(1.45);
+                    cr.set_line_cap(cairo::LineCap::Round);
+                    let d = 3.4;
+                    cr.move_to(dcx - d, dcy - d);
+                    cr.line_to(dcx + d, dcy + d);
+                    cr.move_to(dcx + d, dcy - d);
+                    cr.line_to(dcx - d, dcy + d);
+                    let _ = cr.stroke();
+                    right_edge = dr.x as f64 - 6.0;
+                }
+
+                let text_x = rx + 24.0;
+                let max_text_w = (right_edge - text_x).max(40.0) as i32;
+
+                // Line 1: Task title.
+                let title_layout = make_pango_layout(widget, &item.title, "Sans Bold", 12.0);
+                title_layout.set_width(max_text_w * pango::SCALE);
+                title_layout.set_ellipsize(pango::EllipsizeMode::End);
+                let (_, th) = title_layout.pixel_size();
+                cr.set_source_rgba(0.11, 0.11, 0.16, card_opacity);
+                cr.move_to(text_x, ry + 7.5 + (16.0 - th as f64).max(0.0) * 0.5);
+                pangocairo::functions::show_layout(cr, &title_layout);
+
+                // Line 2: Owning Bot name (+ optional progress/host subtitle).
+                let meta_text = match item.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(sub) => format!("{} · {}", item.bot_name, sub),
+                    None => item.bot_name.clone(),
+                };
+                let meta_layout = make_pango_layout(widget, &meta_text, "Sans", 10.5);
+                meta_layout.set_width(max_text_w * pango::SCALE);
+                meta_layout.set_ellipsize(pango::EllipsizeMode::End);
+                cr.set_source_rgba(0.46, 0.46, 0.54, card_opacity);
+                cr.move_to(text_x, ry + 26.5);
+                pangocairo::functions::show_layout(cr, &meta_layout);
+            }
+        }
+    }
+
+    // 4. Live voice status pill or hover tooltip pill when side panels are closed.
+    if !state.has_panel_open() && eased >= 0.85 {
         if voice_recording || voice_recognizing {
             let (sx, sy) = radial_slot_position(layout, RadialSlot::Voice, eased);
             let (tip, bg) = if voice_cancelling {
@@ -2397,16 +2630,51 @@ mod tests {
         assert_eq!(pixel(&anim, 24, 24), classic);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn formats_unread_and_approval_badge_priority_and_caps() {
-        assert_eq!(format_badge_text(0, 0), None);
-        assert_eq!(format_badge_text(3, 0), Some(("3".into(), false)));
-        assert_eq!(format_badge_text(99, 0), Some(("99".into(), false)));
-        assert_eq!(format_badge_text(105, 0), Some(("99+".into(), false)));
-        // Approval badge always takes precedence over ordinary unread count.
-        assert_eq!(format_badge_text(5, 1), Some(("!1".into(), true)));
-        assert_eq!(format_badge_text(0, 9), Some(("!9".into(), true)));
-        assert_eq!(format_badge_text(12, 14), Some(("!9+".into(), true)));
+    fn pet_body_has_no_bottom_left_dot_or_top_right_static_badge() {
+        let mut surface = cairo::ImageSurface::create(
+            cairo::Format::ARgb32,
+            super::super::geometry::PET_WINDOW_WIDTH,
+            super::super::geometry::PET_WINDOW_HEIGHT,
+        )
+        .unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        let mut anim = PetAnimState::default();
+        anim.set_state(&PetRenderState {
+            target_bot_id: Some("xiaocai".into()),
+            target_bot_color: Some("#E8A65D".into()),
+            badge_count: 5,
+            approval_badge_count: 2,
+            bot_options: vec![PetBotOption {
+                id: "xiaocai".into(),
+                name: "小菜".into(),
+                color: "#E8A65D".into(),
+                avatar: None,
+                unread: true,
+                disabled_reason: None,
+            }],
+            ..Default::default()
+        });
+        // Render only shark body + eyes directly without widget-dependent badges: verify the
+        // old bottom-left dot center (cx-22, cy+25) = (28, 87) stays free of the opaque white ring.
+        let body_size = 70.0;
+        let unit = body_size / 48.0;
+        cr.translate(PET_ANCHOR_X, PET_ANCHOR_Y);
+        cr.scale(unit, unit);
+        cr.translate(-24.0, -25.0);
+        draw_shark_body(&cr, &anim, 1.0);
+        drop(cr);
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let px = |x: usize, y: usize| {
+            let i = y * stride + x * 4;
+            u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()).to_be_bytes()
+        };
+        // Bottom-left old dot outer ring (23, 87) and top-right old badge center (73, 34) have alpha == 0.
+        assert_eq!(px(23, 87)[0], 0, "old bottom-left dot area must remain transparent");
+        assert_eq!(px(73, 34)[0], 0, "old top-right badge area must remain transparent");
     }
 
     #[test]
@@ -2471,6 +2739,8 @@ mod tests {
                 available: true,
                 running_count: 3,
                 unseen_count: 5,
+                running_items: Vec::new(),
+                unseen_items: Vec::new(),
             }),
             ..Default::default()
         });
@@ -2869,6 +3139,263 @@ mod tests {
             None,
             true,
         );
+
+        win.close();
+    }
+
+    #[test]
+    #[ignore = "renders native GTK4 pet task-reminder & work-list screenshots into DEEPBOT_PET_SHOT_DIR"]
+    fn capture_after_pet_work_list_gtk_screenshots() {
+        use super::super::geometry::{
+            BubbleCardSize, MenuPanel, PET_ANCHOR_X, PET_ANCHOR_Y, PET_WINDOW_HEIGHT,
+            PET_WINDOW_WIDTH, RadialSide, RadialMenuState, compute_bubble_stack_layout,
+            compute_radial_menu_layout,
+        };
+        use super::super::{PetBotOption, PetWorkItem};
+        use super::{PetWorkStatus, PetWorkStatusKind};
+
+        let out_dir = std::env::var("DEEPBOT_PET_SHOT_DIR")
+            .unwrap_or_else(|_| "/var/tmp/deepbot-verify-1000/evidence/pet-after-1215".into());
+        gtk4::init().expect("gtk4::init on isolated headless wayland display");
+
+        let win = gtk4::Window::builder().default_width(560).default_height(380).build();
+        let area = gtk4::DrawingArea::new();
+        area.set_content_width(560);
+        area.set_content_height(380);
+        win.set_child(Some(&area));
+        win.set_visible(true);
+        let ctx = gtk4::glib::MainContext::default();
+        for _ in 0..10 {
+            ctx.iteration(false);
+        }
+
+        let work_area = Rect::new(0, 32, 1280, 720);
+        let pet_win_x = work_area.right() - PET_WINDOW_WIDTH;
+        let pet_win_y = 500;
+        let pet_cx = pet_win_x as f64 + PET_ANCHOR_X;
+        let pet_cy = pet_win_y as f64 + PET_ANCHOR_Y;
+
+        let save_png = |filename: &str, surf: &mut cairo::ImageSurface| {
+            surf.flush();
+            let stride = surf.stride() as usize;
+            let w_px = surf.width();
+            let h_px = surf.height();
+            let data = surf.data().expect("surface data");
+            let bytes = gtk4::glib::Bytes::from(&*data);
+            let tex = gtk4::gdk::MemoryTexture::new(
+                w_px,
+                h_px,
+                gtk4::gdk::MemoryFormat::B8g8r8a8Premultiplied,
+                &bytes,
+                stride,
+            );
+            std::fs::create_dir_all(&out_dir).expect("create shot dir");
+            let path = std::path::Path::new(&out_dir).join(filename);
+            tex.save_to_png(&path).expect("save png");
+        };
+
+        let make_canvas = |view_w: i32, view_h: i32| -> (cairo::ImageSurface, cairo::Context) {
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, view_w * 2, view_h * 2).unwrap();
+            let cr = cairo::Context::new(&surf).unwrap();
+            cr.scale(2.0, 2.0);
+            let bg = cairo::LinearGradient::new(0.0, 0.0, 0.0, view_h as f64);
+            bg.add_color_stop_rgb(0.0, 0.94, 0.95, 0.97);
+            bg.add_color_stop_rgb(1.0, 0.89, 0.91, 0.95);
+            let _ = cr.set_source(&bg);
+            cr.rectangle(0.0, 0.0, view_w as f64, view_h as f64);
+            let _ = cr.fill();
+            (surf, cr)
+        };
+
+        let paint_pet = |cr: &cairo::Context, view_x: i32, view_y: i32| {
+            let pet_surf = cairo::ImageSurface::create(
+                cairo::Format::ARgb32,
+                PET_WINDOW_WIDTH * 2,
+                PET_WINDOW_HEIGHT * 2,
+            )
+            .unwrap();
+            let pet_cr = cairo::Context::new(&pet_surf).unwrap();
+            pet_cr.scale(2.0, 2.0);
+            let mut pet_anim = PetAnimState::default();
+            pet_anim.set_state(&PetRenderState {
+                badge_count: 3,
+                approval_badge_count: 1,
+                target_bot_id: Some("xiaobo".into()),
+                target_bot_name: Some("小波".into()),
+                target_bot_color: Some("#6A2CF0".into()),
+                ..Default::default()
+            });
+            draw_pet(&area, &pet_cr, PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT, &pet_anim);
+            cr.save().ok();
+            cr.translate((pet_win_x - view_x) as f64, (pet_win_y - view_y) as f64);
+            cr.scale(0.5, 0.5);
+            let _ = cr.set_source_surface(&pet_surf, 0.0, 0.0);
+            let _ = cr.paint();
+            cr.restore().ok();
+        };
+
+        // 1. Clean pet + periodic task reminder bubble (unseen tasks)
+        {
+            let view_x = work_area.right() - 400;
+            let view_y = 400;
+            let view_w = 400;
+            let view_h = 240;
+            let (mut surf, cr) = make_canvas(view_w, view_h);
+            paint_pet(&cr, view_x, view_y);
+
+            let reminder = PetBubbleRenderState {
+                id: "task_reminder:unseen:1".into(),
+                kind: "task_reminder_unseen".into(),
+                bot_id: "__task_reminder__".into(),
+                bot_name: "已完成未看".into(),
+                bot_color: "#10B981".into(),
+                badge_label: Some("已完成未看".into()),
+                body: "有 2 个任务已完成未看".into(),
+                full_body: None,
+                count: 1,
+                more_summary: None,
+                work_id: None,
+                attention_id: None,
+                persistent: false,
+            };
+            let m = measure_bubble_metrics_bounded(&area, &reminder, false, work_area, 260);
+            let layout = compute_bubble_stack_layout(
+                pet_cx,
+                pet_cy,
+                &[BubbleCardSize { width: m.card_width, height: m.card_height }],
+                false,
+                work_area,
+            );
+            let mut anim = BubbleStackAnimState::default();
+            anim.sync_targets(&[reminder], Some(&layout), &[m]);
+            for _ in 0..15 {
+                anim.advance(20.0);
+            }
+
+            let bub_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, layout.win_w * 2, layout.win_h * 2).unwrap();
+            let bub_cr = cairo::Context::new(&bub_surf).unwrap();
+            bub_cr.scale(2.0, 2.0);
+            draw_bubble_stack(&area, &bub_cr, layout.win_w, layout.win_h, &anim, Some(&layout), None, None, 0.0, 0, None);
+            cr.save().ok();
+            cr.translate((layout.win_x - view_x) as f64, (layout.win_y - view_y) as f64);
+            cr.scale(0.5, 0.5);
+            let _ = cr.set_source_surface(&bub_surf, 0.0, 0.0);
+            let _ = cr.paint();
+            cr.restore().ok();
+
+            drop(cr);
+            save_png("after-pet-reminder-scene.png", &mut surf);
+        }
+
+        let bots = vec![
+            PetBotOption { id: "xiaocai".into(), name: "小菜".into(), color: "#10B981".into(), avatar: None, unread: true, disabled_reason: None },
+            PetBotOption { id: "xiaobo".into(), name: "小波".into(), color: "#6A2CF0".into(), avatar: None, unread: false, disabled_reason: None },
+            PetBotOption { id: "xiaoan".into(), name: "小安".into(), color: "#F59E0B".into(), avatar: None, unread: false, disabled_reason: None },
+        ];
+        let unseen_two = vec![
+            PetWorkItem {
+                id: "w1".into(),
+                work_id: Some("w1".into()),
+                bot_id: "xiaocai".into(),
+                bot_name: "小菜".into(),
+                bot_color: "#10B981".into(),
+                title: "代码审查报告".into(),
+                subtitle: None,
+            },
+            PetWorkItem {
+                id: "w2".into(),
+                work_id: Some("w2".into()),
+                bot_id: "xiaobo".into(),
+                bot_name: "小波".into(),
+                bot_color: "#6A2CF0".into(),
+                title: "接口压测汇总".into(),
+                subtitle: None,
+            },
+        ];
+        let running_one = vec![PetWorkItem {
+            id: "w3".into(),
+            work_id: Some("w3".into()),
+            bot_id: "xiaoan".into(),
+            bot_name: "小安".into(),
+            bot_color: "#F59E0B".into(),
+            title: "后台构建任务".into(),
+            subtitle: Some("执行中".into()),
+        }];
+
+        let render_work_scene = |filename: &str,
+                                 kind: PetWorkStatusKind,
+                                 running_items: &[PetWorkItem],
+                                 unseen_items: &[PetWorkItem],
+                                 hovered_clear: bool| {
+            let view_x = work_area.right() - 520;
+            let view_y = 410;
+            let view_w = 520;
+            let view_h = 310;
+            let (mut surf, cr) = make_canvas(view_w, view_h);
+            paint_pet(&cr, view_x, view_y);
+
+            let mut menu_state = RadialMenuState::default();
+            menu_state.open_with_work_list(RadialSide::Left, kind);
+            menu_state.hovered_clear_all = hovered_clear;
+            let active_items = match kind {
+                PetWorkStatusKind::Running => running_items,
+                PetWorkStatusKind::Unseen => unseen_items,
+            };
+            let layout = compute_radial_menu_layout(
+                pet_cx,
+                pet_cy,
+                work_area,
+                RadialSide::Left,
+                MenuPanel::WorkList(kind),
+                bots.len(),
+                0,
+                active_items.len(),
+                0,
+            );
+            let work_status = PetWorkStatus {
+                available: true,
+                running_count: running_items.len() as u32,
+                unseen_count: unseen_items.len() as u32,
+            };
+
+            let menu_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, layout.win_w * 2, layout.win_h * 2).unwrap();
+            let menu_cr = cairo::Context::new(&menu_surf).unwrap();
+            menu_cr.scale(2.0, 2.0);
+            draw_radial_menu(
+                &area,
+                &menu_cr,
+                layout.win_w,
+                layout.win_h,
+                &layout,
+                &menu_state,
+                Some("xiaobo"),
+                Some("小波"),
+                Some("#6A2CF0"),
+                &bots,
+                work_status,
+                running_items,
+                unseen_items,
+                None,
+            );
+            cr.save().ok();
+            cr.translate((layout.win_x - view_x) as f64, (layout.win_y - view_y) as f64);
+            cr.scale(0.5, 0.5);
+            let _ = cr.set_source_surface(&menu_surf, 0.0, 0.0);
+            let _ = cr.paint();
+            cr.restore().ok();
+
+            drop(cr);
+            save_png(filename, &mut surf);
+        };
+
+        // 2. Expanded "已完成未看" task list right beside pet (2 items, per-row ×, 一键清空)
+        render_work_scene("after-pet-work-list-unseen.png", PetWorkStatusKind::Unseen, &running_one, &unseen_two, true);
+
+        // 3. Expanded "已完成未看" task list after clicking 一键清空 (0 items, empty state)
+        render_work_scene("after-pet-work-list-cleared.png", PetWorkStatusKind::Unseen, &running_one, &[], false);
+
+        // 4. Expanded "正在进行中" task list right beside pet
+        render_work_scene("after-pet-work-list-running.png", PetWorkStatusKind::Running, &running_one, &unseen_two, false);
 
         win.close();
     }

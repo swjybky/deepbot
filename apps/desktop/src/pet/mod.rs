@@ -100,10 +100,23 @@ pub struct PetVoiceRenderState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct PetWorkItem {
+    pub id: String,
+    pub work_id: Option<String>,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub bot_color: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct PetWorkStatusState {
     pub available: bool,
     pub running_count: u32,
     pub unseen_count: u32,
+    pub running_items: Vec<PetWorkItem>,
+    pub unseen_items: Vec<PetWorkItem>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
@@ -289,11 +302,43 @@ impl PetNativeEvent {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn work_overview_clicked(kind: geometry::PetWorkStatusKind) -> Self {
+    pub fn work_panel_changed(open: bool, kind: Option<geometry::PetWorkStatusKind>) -> Self {
+        Self {
+            active: Some(open),
+            action: kind.map(|k| k.as_str().into()),
+            ..Self::empty("work_panel_changed")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn work_item_clicked(
+        kind: geometry::PetWorkStatusKind,
+        bot_id: impl Into<String>,
+        work_id: Option<String>,
+    ) -> Self {
         Self {
             action: Some(kind.as_str().into()),
-            ..Self::empty("work_overview_clicked")
+            bot_id: Some(bot_id.into()),
+            work_id,
+            ..Self::empty("work_item_clicked")
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn work_unseen_dismissed(
+        bot_id: impl Into<String>,
+        work_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            bot_id: Some(bot_id.into()),
+            work_id: Some(work_id.into()),
+            ..Self::empty("work_unseen_dismissed")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn work_unseen_clear_all() -> Self {
+        Self::empty("work_unseen_clear_all")
     }
 }
 

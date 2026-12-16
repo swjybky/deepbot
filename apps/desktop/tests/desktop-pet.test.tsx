@@ -12,6 +12,7 @@ import {
 } from "../ui/services/desktop-pet";
 import {
   buildPetBotOptions,
+  buildPetWorkItems,
   connectDesktopPet,
   connectDesktopPetEvents,
   currentPetBubble,
@@ -19,7 +20,9 @@ import {
   derivePetMood,
   handleDesktopPetWindowEvent,
   handlePetQuickInput,
-  handlePetWorkOverviewClick,
+  handlePetWorkItemClick,
+  handlePetWorkUnseenClearAll,
+  handlePetWorkUnseenDismiss,
   petAvailability,
   petCapability,
   petStatusSummary,
@@ -41,10 +44,11 @@ import {
   clearComposerReturnToHidden,
   closeModal,
   composerFocusRequest,
+  infoPanelOpen,
   modal,
   openModal,
   settingsSection,
-  workOverviewRequest,
+  workDetailId,
 } from "../ui/state/ui";
 import { isUnread, markRead, markUnread } from "../ui/state/unread";
 
@@ -418,7 +422,7 @@ test("native adapter normalizes events, delivers every avatar and preserves the 
       cancelled: true,
     },
     {
-      kind: "work_overview_clicked",
+      kind: "work_panel_changed",
       position: null,
       action: "running",
       reason: null,
@@ -430,11 +434,42 @@ test("native adapter normalizes events, delivers every avatar and preserves the 
       wasMainHidden: null,
       cancelling: null,
       cancelled: null,
+      active: true,
     },
     {
-      kind: "work_overview_clicked",
+      kind: "work_item_clicked",
       position: null,
       action: "unseen",
+      reason: null,
+      bubbleId: null,
+      botId: "xiaobo",
+      workId: "w-done-9",
+      attentionId: null,
+      hovered: null,
+      wasMainHidden: null,
+      cancelling: null,
+      cancelled: null,
+      active: null,
+    },
+    {
+      kind: "work_unseen_dismissed",
+      position: null,
+      action: null,
+      reason: null,
+      bubbleId: null,
+      botId: "xiaobo",
+      workId: "w-done-9",
+      attentionId: null,
+      hovered: null,
+      wasMainHidden: null,
+      cancelling: null,
+      cancelled: null,
+      active: null,
+    },
+    {
+      kind: "work_unseen_clear_all",
+      position: null,
+      action: null,
       reason: null,
       bubbleId: null,
       botId: null,
@@ -444,6 +479,7 @@ test("native adapter normalizes events, delivers every avatar and preserves the 
       wasMainHidden: null,
       cancelling: null,
       cancelled: null,
+      active: null,
     },
     {
       kind: "bubble_hover_changed",
@@ -506,8 +542,19 @@ test("native adapter normalizes events, delivers every avatar and preserves the 
   expect(await adapted.nextEvent!()).toEqual({ type: "voice_hold_start", botId: "xiaobo" });
   expect(await adapted.nextEvent!()).toEqual({ type: "voice_hold_cancel_zone", cancelling: true });
   expect(await adapted.nextEvent!()).toEqual({ type: "voice_hold_end", cancelled: true });
-  expect(await adapted.nextEvent!()).toEqual({ type: "work_overview_clicked", kind: "running" });
-  expect(await adapted.nextEvent!()).toEqual({ type: "work_overview_clicked", kind: "unseen" });
+  expect(await adapted.nextEvent!()).toEqual({ type: "work_panel_changed", open: true, kind: "running" });
+  expect(await adapted.nextEvent!()).toEqual({
+    type: "work_item_clicked",
+    kind: "unseen",
+    botId: "xiaobo",
+    workId: "w-done-9",
+  });
+  expect(await adapted.nextEvent!()).toEqual({
+    type: "work_unseen_dismissed",
+    botId: "xiaobo",
+    workId: "w-done-9",
+  });
+  expect(await adapted.nextEvent!()).toEqual({ type: "work_unseen_clear_all" });
   expect(await adapted.nextEvent!()).toEqual({
     type: "bubble_hover_changed",
     hovered: true,
@@ -830,8 +877,8 @@ test("Composer quick input sends directly to switched target Bot and returns hid
   // Main window starts on 小菜 ("xiaocai"); switch pet target Bot to "other" ("另一个 Bot").
   await app.host.send("pet-event", { type: "target_bot_selected", botId: "other" });
   await app.wait(100);
-  // Main window stays on 小菜 (independent from pet target Bot): header still shows "小菜".
-  expect(app.texts().at(-1)).toBe("小菜");
+  // Main window stays on 小菜 (independent from pet target Bot): header pill still shows "小菜".
+  expect(app.shows("id:bot-pill >> text:小菜")).toBe(true);
 
   // Trigger Quick Input with wasMainHidden = true -> main window switches to "other" and focuses composer.
   await app.host.send("pet-event", {
@@ -839,7 +886,7 @@ test("Composer quick input sends directly to switched target Bot and returns hid
     botId: "other",
     wasMainHidden: true,
   });
-  await app.waitUntil(() => app.texts().at(-1) === "另一个 Bot", { timeout: 5000 });
+  await app.waitFor("id:bot-pill >> text:另一个 Bot", { timeout: 5000 });
 
   // Type and send a message directly to "other".
   await app.type("id:composer-input", "快捷发送给目标Bot");
@@ -870,7 +917,7 @@ test("Composer quick input sends directly to switched target Bot and returns hid
   expect(app.storage()["fixture:pet-hide-main-calls"]).toBe("1");
 });
 
-test("pet radial menu work status entries stay synced with sidebar counts and open the matching work overview popover", async () => {
+test("pet work list stays synced with running/unseen tasks, supports single dismiss and clear-all without focusing main window, and jumps on item click", async () => {
   const app = await open("../FixtureApp.tsx", {
     width: 1280,
     height: 900,
@@ -880,7 +927,7 @@ test("pet radial menu work status entries stay synced with sidebar counts and op
   await app.waitFor("id:work-overview-running-total >> text:1");
   await app.waitUntil(() => app.storage().workSeen?.includes("xiaocai") === true);
 
-  // Enable desktop pet so it receives initial and real-time workStatus updates.
+  // Enable desktop pet so it receives initial and real-time workStatus + item updates.
   await app.press("id:sidebar-account");
   await app.waitFor("id:settings-pet-enabled");
   await app.press("id:settings-pet-enabled");
@@ -888,22 +935,28 @@ test("pet radial menu work status entries stay synced with sidebar counts and op
   const stats = () => JSON.parse(app.storage()["fixture:pet-stats"] ?? "{}") as {
     shows?: number;
     focusCalls?: number;
-    lastWorkStatus?: { available: boolean; runningCount: number; unseenCount: number } | null;
+    lastWorkStatus?: {
+      available: boolean;
+      runningCount: number;
+      unseenCount: number;
+      runningItems?: { id: string; workId?: string; botId: string; botName: string; title: string }[];
+      unseenItems?: { id: string; workId?: string; botId: string; botName: string; title: string }[];
+    } | null;
   };
   await app.waitUntil(
     () => {
       const ws = stats().lastWorkStatus;
-      return ws?.available === true && ws.runningCount === 1 && ws.unseenCount === 0;
+      return ws?.available === true && ws.runningCount === 1 && ws.runningItems?.[0]?.id === "w1";
     },
     { timeout: 5000 },
   );
 
-  // Start a second running work and finish one unseen work on "other" -> pet counts track sidebar immediately.
-  const makeWork = (id: string, phase: "running" | "done", ownerBotId: string) => ({
+  // Add a second running work and two unseen completed works across two bots.
+  const makeWork = (id: string, title: string, phase: "running" | "done", ownerBotId: string, updatedAt: number) => ({
     id,
     ownerBotId,
     threadId: `dm:${ownerBotId}`,
-    title: id,
+    title,
     goal: "测试事项",
     criteria: [],
     scope: "",
@@ -912,66 +965,171 @@ test("pet radial menu work status entries stay synced with sidebar counts and op
     ...(phase === "done" ? { outcome: "done" } : {}),
     revision: 1,
     artifactIds: [],
-    progress: "",
+    progress: phase === "running" ? "正在分析数据" : "已完成",
     createdAt: 1,
-    updatedAt: 2,
+    updatedAt,
     reviewAttempts: 0,
     sourceMessageIds: [],
     cwd: "/tmp",
   });
-  await app.host.send("agent", { type: "work.updated", work: makeWork("w-run-2", "running", "other") });
-  await app.host.send("agent", { type: "work.updated", work: makeWork("w-done-1", "done", "other") });
+  await app.host.send("agent", { type: "work.updated", work: makeWork("w-run-2", "分析季度报表", "running", "other", 10) });
+  await app.host.send("agent", { type: "work.updated", work: makeWork("w-done-1", "导出会议纪要", "done", "other", 20) });
+  await app.host.send("agent", { type: "work.updated", work: makeWork("w-done-2", "核对接口文档", "done", "xiaocai", 30) });
+
   await app.waitFor("id:work-overview-running-total >> text:2");
-  await app.waitFor("id:work-overview-unseen-total >> text:1");
+  await app.waitFor("id:work-overview-unseen-total >> text:2");
   await app.waitUntil(
     () => {
       const ws = stats().lastWorkStatus;
-      return ws?.available === true && ws.runningCount === 2 && ws.unseenCount === 1;
+      return (
+        ws?.runningCount === 2 &&
+        ws?.unseenCount === 2 &&
+        ws?.runningItems?.length === 2 &&
+        ws?.unseenItems?.map((i) => i.id).join(",") === "w-done-2,w-done-1"
+      );
     },
     { timeout: 5000 },
   );
 
-  // Clicking the pet's "进行中" icon while Settings modal is covering chat must focus main window,
-  // dismiss Settings, and open the sidebar WorkOverview popover showing live rows.
-  const focusBefore = stats().focusCalls ?? 0;
-  await app.host.send("pet-event", { type: "work_overview_clicked", kind: "running" });
-  await app.waitFor("id:settings", { state: "gone" });
-  await app.waitFor("id:work-overview");
-  await app.waitFor("id:work-overview-running >> text:2 件");
-  await app.waitFor("id:work-overview-done >> text:1 未看");
-  await app.waitUntil(() => (stats().focusCalls ?? 0) > focusBefore, { timeout: 5000 });
+  // Single-item unseen dismiss removes ONLY w-done-2 without focusing main window or closing Settings!
+  const focusBeforeDismiss = stats().focusCalls ?? 0;
+  await app.host.send("pet-event", { type: "work_unseen_dismissed", botId: "xiaocai", workId: "w-done-2" });
+  await app.waitFor("id:work-overview-unseen-total >> text:1");
+  await app.waitUntil(
+    () => stats().lastWorkStatus?.unseenItems?.map((i) => i.id).join(",") === "w-done-1",
+    { timeout: 5000 },
+  );
+  expect(stats().focusCalls ?? 0).toBe(focusBeforeDismiss);
+  expect(app.shows("id:settings")).toBe(true);
 
-  // Clicking the pet's "已完成" icon focuses main window and opens the overview anchored to unseen,
-  // and selecting a Bot inside the popover navigates identically to clicking the sidebar button.
-  await app.keyboard.press("Escape");
-  await app.waitFor("id:work-overview", { state: "gone" });
-  const focusBeforeUnseen = stats().focusCalls ?? 0;
-  await app.host.send("pet-event", { type: "work_overview_clicked", kind: "unseen" });
-  await app.waitFor("id:work-overview");
-  await app.waitUntil(() => (stats().focusCalls ?? 0) > focusBeforeUnseen, { timeout: 5000 });
-  await app.press("id:work-overview-done-bot-other");
-  await app.waitFor("id:work-overview", { state: "gone" });
+  // Add another unseen work and trigger one-click clear all: unseen drops to 0 WITHOUT focusing main window!
+  await app.host.send("agent", { type: "work.updated", work: makeWork("w-done-3", "补齐回归用例", "done", "xiaocai", 40) });
+  await app.waitFor("id:work-overview-unseen-total >> text:2");
+  await app.host.send("pet-event", { type: "work_unseen_clear_all" });
+  await app.waitFor("id:work-overview-unseen-total >> text:0");
+  await app.waitUntil(
+    () => stats().lastWorkStatus?.unseenCount === 0 && (stats().lastWorkStatus?.unseenItems?.length ?? 0) === 0,
+    { timeout: 5000 },
+  );
+  expect(stats().focusCalls ?? 0).toBe(focusBeforeDismiss);
+
+  // Clicking a concrete task row inside the pet list focuses main window, closes Settings,
+  // switches to owning Bot ("other"), and opens that work's detail!
+  await app.host.send("pet-event", {
+    type: "work_item_clicked",
+    kind: "running",
+    botId: "other",
+    workId: "w-run-2",
+  });
+  await app.waitFor("id:settings", { state: "gone" });
   await app.waitFor("label:查看 另一个 Bot 的信息");
+  await app.waitFor("text:分析季度报表");
+  await app.waitUntil(() => (stats().focusCalls ?? 0) > focusBeforeDismiss, { timeout: 5000 });
 });
 
-test("handlePetWorkOverviewClick focuses main window, closes covering modal, and dispatches request", () => {
+test("buildPetWorkItems and handlePetWorkItemClick build accurate task metadata and navigate cleanly", () => {
+  const { runningItems, unseenItems } = buildPetWorkItems(
+    {
+      available: true,
+      running: [
+        { id: "xiaocai", name: "小菜", shape: avatarShapes[0]!.id, color: "#9EC5A7", createdAt: 1, count: 1, unseen: 0 },
+        { id: "remote-1", name: "远端助手", shape: avatarShapes[0]!.id, color: "#5C7CFA", createdAt: 2, hostLabel: "办公机", count: 2, unseen: 0 },
+      ],
+      done: [
+        { id: "xiaobo", name: "小波", shape: avatarShapes[0]!.id, color: "#E85D75", createdAt: 3, count: 2, unseen: 1 },
+      ],
+    },
+    [
+      {
+        id: "w-local-run",
+        ownerBotId: "xiaocai",
+        threadId: "dm:xiaocai",
+        title: "整理周报\n含指标",
+        goal: "整理周报",
+        criteria: [],
+        scope: "",
+        state: "open",
+        phase: "running",
+        revision: 1,
+        artifactIds: [],
+        progress: "正在汇总数据",
+        createdAt: 10,
+        updatedAt: 100,
+        reviewAttempts: 0,
+        sourceMessageIds: [],
+        cwd: "/tmp",
+      },
+      {
+        id: "w-done-unseen",
+        ownerBotId: "xiaobo",
+        threadId: "dm:xiaobo",
+        title: "修复宠物提醒",
+        goal: "修复宠物提醒",
+        criteria: [],
+        scope: "",
+        state: "ended",
+        outcome: "done",
+        phase: "done",
+        revision: 2,
+        artifactIds: [],
+        progress: "已完成",
+        createdAt: 20,
+        updatedAt: 200,
+        reviewAttempts: 0,
+        sourceMessageIds: [],
+        cwd: "/tmp",
+      },
+    ],
+    (botId) => (botId === "xiaobo" ? new Map([["w-done-unseen", 200]]) : new Map()),
+  );
+
+  expect(runningItems).toEqual([
+    {
+      id: "w-local-run",
+      workId: "w-local-run",
+      botId: "xiaocai",
+      botName: "小菜",
+      botColor: "#9EC5A7",
+      title: "整理周报 含指标",
+      subtitle: "正在汇总数据",
+    },
+    {
+      id: "remote-running:remote-1",
+      botId: "remote-1",
+      botName: "远端助手",
+      botColor: "#5C7CFA",
+      title: "正在进行 2 个任务",
+      subtitle: "办公机",
+    },
+  ]);
+  expect(unseenItems).toEqual([
+    {
+      id: "w-done-unseen",
+      workId: "w-done-unseen",
+      botId: "xiaobo",
+      botName: "小波",
+      botColor: "#E85D75",
+      title: "修复宠物提醒",
+    },
+  ]);
+
+  // Helper smoke: calling dismiss/clear-all handlers never throws or focuses main window.
   resetDesktopPetState();
   resetDesktopPetTransport();
   resetPrefs();
   const stub = createDesktopPetStubTransport();
   setDesktopPetTransport(stub.transport);
-
   try {
-    openModal("settings");
-    const seqBefore = workOverviewRequest().seq;
-    handlePetWorkOverviewClick("unseen");
-    expect(stub.focusCalls).toBe(1);
-    expect(modal()).toBeNull();
-    expect(workOverviewRequest()).toEqual({ seq: seqBefore + 1, kind: "unseen" });
+    handlePetWorkUnseenDismiss({ botId: "xiaobo", workId: "w-done-unseen" });
+    handlePetWorkUnseenClearAll();
+    expect(stub.focusCalls).toBe(0);
 
-    handleDesktopPetWindowEvent({ type: "work_overview_clicked", kind: "running" });
-    expect(stub.focusCalls).toBe(2);
-    expect(workOverviewRequest()).toEqual({ seq: seqBefore + 2, kind: "running" });
+    // Missing bot still safely brings main window to front without crashing.
+    openModal("settings");
+    expect(handlePetWorkItemClick({ kind: "running", botId: "missing-bot" })).toBe(false);
+    expect(stub.focusCalls).toBe(1);
+    expect(infoPanelOpen()).toBe(false);
+    expect(workDetailId()).toBeNull();
   } finally {
     resetDesktopPetState();
     resetDesktopPetTransport();

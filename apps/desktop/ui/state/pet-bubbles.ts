@@ -7,6 +7,9 @@ import type {
 
 export const MAX_VISIBLE_BUBBLES = 4;
 export const BUBBLE_HOVER_LEAVE_MS = 2_000;
+export const TASK_REMINDER_INTERVAL_MS = 11_000;
+export const TASK_REMINDER_DURATION_MS = 7_000;
+export const TASK_REMINDER_HOVER_LEAVE_MS = 2_000;
 const MAX_OVERFLOW_BUBBLES = 50;
 const MAX_DISMISSED_IDS = 200;
 
@@ -17,15 +20,19 @@ const PRIORITY: Record<PetBubbleKind, number> = {
   ask: 2,
   message: 1,
   voice_toast: 0,
+  task_reminder_running: 0,
+  task_reminder_unseen: 0,
 };
 
 const TTL_MS: Record<PetBubbleKind, number | null> = {
   approval: null,
   work_failed: 10_000,
-  work_done: 6_000,
+  work_done: 8_000,
   ask: 10_000,
-  message: 6_000,
-  voice_toast: 2_500,
+  message: 8_000,
+  voice_toast: 4_000,
+  task_reminder_running: TASK_REMINDER_DURATION_MS,
+  task_reminder_unseen: TASK_REMINDER_DURATION_MS,
 };
 
 export interface PetBubbleReconcileContext {
@@ -583,5 +590,223 @@ export class PetBubbleQueue {
       ].join("\u001f"),
     );
     return `${stack.overflowCount}|${stack.overflowSummary ?? ""}|${parts.join("\u001e")}`;
+  }
+}
+
+export type PetTaskReminderKind = "running" | "unseen";
+
+export interface PetTaskReminderSyncInput {
+  active: boolean;
+  dnd: boolean;
+  /** True while real notifications, voice capture, or the pet task list are already open. */
+  suppressed: boolean;
+  runningCount: number;
+  unseenCount: number;
+}
+
+export function isTaskReminderBubbleId(bubbleId: string): boolean {
+  return bubbleId.startsWith("task_reminder:");
+}
+
+export function taskReminderKindFromBubbleId(bubbleId: string): PetTaskReminderKind | null {
+  if (bubbleId.startsWith("task_reminder:running:")) return "running";
+  if (bubbleId.startsWith("task_reminder:unseen:")) return "unseen";
+  return null;
+}
+
+export function formatTaskReminderBody(kind: PetTaskReminderKind, count: number): string {
+  const n = Math.max(0, Math.floor(count));
+  return kind === "running"
+    ? `正在进行 ${n} 个任务`
+    : `有 ${n} 个任务已完成未看`;
+}
+
+/**
+ * Pure, clock-driven state machine for periodic proactive desktop pet task reminders:
+ * - Shows a lightweight clickable bubble for `durationMs` (default 7s), then waits `intervalMs`
+ *   (default 11s) quietly before the next reminder so the cadence stays calm and clickable.
+ * - Pauses auto-dismiss while hovered and resumes cleanly after the pointer leaves.
+ * - Alternates between "running" and "unseen" when both are non-zero.
+ * - Stays completely silent (and immediately withdraws any active reminder) when both counts are 0,
+ *   or while DND / voice / higher-priority notifications / pet task list are active.
+ */
+export class PetTaskReminderController {
+  private readonly intervalMs: number;
+  private readonly durationMs: number;
+  private phase: "quiet" | "showing" = "quiet";
+  private activeKind: PetTaskReminderKind | null = null;
+  private activeId: string | null = null;
+  private lastShownKind: PetTaskReminderKind | null = null;
+  private runningCount = 0;
+  private unseenCount = 0;
+  private eligible = false;
+  private hideAt: number | null = null;
+  private nextTriggerAt: number | null = null;
+  private hovered = false;
+  private pausedRemainingMs: number | null = null;
+  private seq = 0;
+
+  constructor(options?: { intervalMs?: number; durationMs?: number }) {
+    this.intervalMs = Math.max(1_000, options?.intervalMs ?? TASK_REMINDER_INTERVAL_MS);
+    this.durationMs = Math.max(500, options?.durationMs ?? TASK_REMINDER_DURATION_MS);
+  }
+
+  private countFor(kind: PetTaskReminderKind): number {
+    return kind === "running" ? this.runningCount : this.unseenCount;
+  }
+
+  private pickNextKind(): PetTaskReminderKind | null {
+    const hasRunning = this.runningCount > 0;
+    const hasUnseen = this.unseenCount > 0;
+    if (hasRunning && hasUnseen) {
+      return this.lastShownKind === "running" ? "unseen" : "running";
+    }
+    if (hasRunning) return "running";
+    if (hasUnseen) return "unseen";
+    return null;
+  }
+
+  private hideToQuiet(nextTriggerAt: number | null): boolean {
+    const wasShowing = this.phase === "showing";
+    this.phase = "quiet";
+    this.activeKind = null;
+    this.activeId = null;
+    this.hideAt = null;
+    this.hovered = false;
+    this.pausedRemainingMs = null;
+    this.nextTriggerAt = nextTriggerAt;
+    return wasShowing;
+  }
+
+  sync(input: PetTaskReminderSyncInput, now: number): boolean {
+    const prevKey = this.snapshotKey();
+    this.runningCount = Math.max(0, Math.floor(input.runningCount));
+    this.unseenCount = Math.max(0, Math.floor(input.unseenCount));
+    const hasAny = this.runningCount > 0 || this.unseenCount > 0;
+    this.eligible = input.active && !input.dnd && !input.suppressed && hasAny;
+
+    if (!input.active || input.dnd || !hasAny) {
+      this.hideToQuiet(null);
+      if (!hasAny) this.lastShownKind = null;
+      return this.snapshotKey() !== prevKey;
+    }
+
+    if (input.suppressed) {
+      this.hideToQuiet(null);
+      return this.snapshotKey() !== prevKey;
+    }
+
+    if (this.phase === "showing") {
+      if (!this.activeKind || this.countFor(this.activeKind) <= 0) {
+        this.hideToQuiet(now + this.intervalMs);
+      }
+      return this.snapshotKey() !== prevKey;
+    }
+
+    if (this.nextTriggerAt === null) {
+      this.nextTriggerAt = now + this.intervalMs;
+    }
+    return this.snapshotKey() !== prevKey;
+  }
+
+  tick(now: number): boolean {
+    if (!this.eligible) return false;
+    if (this.phase === "showing") {
+      if (!this.hovered && this.hideAt !== null && now >= this.hideAt) {
+        return this.hideToQuiet(now + this.intervalMs);
+      }
+      return false;
+    }
+
+    if (this.nextTriggerAt !== null && now >= this.nextTriggerAt) {
+      const nextKind = this.pickNextKind();
+      if (!nextKind) {
+        this.nextTriggerAt = null;
+        return false;
+      }
+      this.seq += 1;
+      this.phase = "showing";
+      this.activeKind = nextKind;
+      this.activeId = `task_reminder:${nextKind}:${this.seq}`;
+      this.lastShownKind = nextKind;
+      this.hideAt = now + this.durationMs;
+      this.nextTriggerAt = null;
+      this.hovered = false;
+      this.pausedRemainingMs = null;
+      return true;
+    }
+    return false;
+  }
+
+  setHovered(hovered: boolean, now: number, bubbleId?: string): boolean {
+    if (this.phase !== "showing" || !this.activeId) return false;
+    if (bubbleId && bubbleId !== this.activeId) return false;
+    if (hovered) {
+      if (this.hovered) return false;
+      this.hovered = true;
+      if (this.hideAt !== null) {
+        this.pausedRemainingMs = Math.max(0, this.hideAt - now);
+        this.hideAt = null;
+      }
+      return true;
+    }
+    if (!this.hovered) return false;
+    this.hovered = false;
+    const base = this.pausedRemainingMs ?? 0;
+    this.pausedRemainingMs = null;
+    this.hideAt = now + Math.max(base, TASK_REMINDER_HOVER_LEAVE_MS);
+    return true;
+  }
+
+  dismiss(bubbleId?: string, now = Date.now()): boolean {
+    if (this.phase !== "showing" || !this.activeId) return false;
+    if (bubbleId && bubbleId !== this.activeId) return false;
+    const nextAt = this.eligible ? now + this.intervalMs : null;
+    return this.hideToQuiet(nextAt);
+  }
+
+  nextTickAt(): number | null {
+    if (!this.eligible) return null;
+    if (this.phase === "showing") {
+      return this.hovered ? null : this.hideAt;
+    }
+    return this.nextTriggerAt;
+  }
+
+  renderBubble(): PetBubbleRenderState | undefined {
+    if (this.phase !== "showing" || !this.activeKind || !this.activeId) return undefined;
+    const count = this.countFor(this.activeKind);
+    if (count <= 0) return undefined;
+    const isRunning = this.activeKind === "running";
+    return {
+      id: this.activeId,
+      kind: isRunning ? "task_reminder_running" : "task_reminder_unseen",
+      botId: "__task_reminder__",
+      botName: isRunning ? "进行中" : "已完成未看",
+      botColor: isRunning ? "#6A2CF0" : "#10B981",
+      badgeLabel: isRunning ? "进行中" : "已完成未看",
+      body: formatTaskReminderBody(this.activeKind, count),
+      count: 1,
+      persistent: false,
+    };
+  }
+
+  clear() {
+    this.phase = "quiet";
+    this.activeKind = null;
+    this.activeId = null;
+    this.lastShownKind = null;
+    this.runningCount = 0;
+    this.unseenCount = 0;
+    this.eligible = false;
+    this.hideAt = null;
+    this.nextTriggerAt = null;
+    this.hovered = false;
+    this.pausedRemainingMs = null;
+  }
+
+  private snapshotKey(): string {
+    const b = this.renderBubble();
+    return b ? `${b.id}|${b.kind}|${b.body}` : "";
   }
 }

@@ -26,6 +26,7 @@ import {
   type PetRenderState,
   type PetSavedPosition,
   type PetUnavailableReason,
+  type PetWorkItem,
   type PetWorkOverviewKind,
   type PetWorkStatusState,
 } from "../services/desktop-pet";
@@ -41,7 +42,11 @@ import {
   setPetVoiceFeedbackHandler,
   voicePhase,
 } from "./desktop-voice";
-import { PetBubbleQueue } from "./pet-bubbles";
+import {
+  PetBubbleQueue,
+  PetTaskReminderController,
+  isTaskReminderBubbleId,
+} from "./pet-bubbles";
 import {
   FOCUS_DND_ALWAYS,
   clearFocusDnd,
@@ -71,14 +76,15 @@ import {
   modalCoversChat,
   openBot,
   openModal,
+  openWorkDetail,
   requestChatScrollToBottom,
   requestComposerFocus,
-  requestWorkOverview,
+  setInfoPanel,
   settingsSection,
 } from "./ui";
 import { isUnread } from "./unread";
-import { workOverview } from "./work-overview";
-import { excludedOwnership } from "./work-seen";
+import { workOverview, type WorkOverviewRow } from "./work-overview";
+import { excludedOwnership, markAllDoneWorksSeen, markDoneWorksSeen, unseenDoneWorkIds } from "./work-seen";
 
 export type {
   PetBackend,
@@ -89,6 +95,7 @@ export type {
   PetRenderState,
   PetSavedPosition,
   PetUnavailableReason,
+  PetWorkItem,
   PetWorkOverviewKind,
   PetWorkStatusState,
 } from "../services/desktop-pet";
@@ -151,17 +158,21 @@ const capability = signal<PetCapability>({ supported: false, reason: "native_una
 const capabilityProbed = signal(false);
 const transientMood = signal<"error" | "celebrate" | null>(null);
 const bubbleRevision = signal(0);
+const taskReminderRevision = signal(0);
+const workPanelOpen = signal(false);
 const fullscreenActive = signal(false);
 const manualHideState = signal<{ active: boolean; until?: number }>({ active: false });
 const runtimeFailure = signal<{ reason: PetUnavailableReason; detail?: string } | null>(null);
 const focusDndRevision = signal(0);
 
 const bubbleQueue = new PetBubbleQueue();
+const taskReminder = new PetTaskReminderController();
 let stopEventLoop: (() => void) | null = null;
 let eventLoopTransport: DesktopPetTransport | null = null;
 let stopRuntimeSub: (() => void) | null = null;
 let transientTimer: ReturnType<typeof setTimeout> | null = null;
 let bubbleExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+let taskReminderTimer: ReturnType<typeof setTimeout> | null = null;
 let focusDndTimer: ReturnType<typeof setTimeout> | null = null;
 let manualHideTimer: ReturnType<typeof setTimeout> | null = null;
 let connected = false;
@@ -454,6 +465,28 @@ function clearBubbleExpiryTimer() {
   }
 }
 
+function clearTaskReminderTimer() {
+  if (taskReminderTimer) {
+    clearTimeout(taskReminderTimer);
+    taskReminderTimer = null;
+  }
+}
+
+function scheduleTaskReminderTimer(now = Date.now()) {
+  clearTaskReminderTimer();
+  const nextAt = taskReminder.nextTickAt();
+  if (nextAt === null) return;
+  const delayMs = Math.max(0, Math.min(nextAt - now, MAX_TIMER_DELAY_MS));
+  taskReminderTimer = setTimeout(() => {
+    taskReminderTimer = null;
+    const tickNow = Date.now();
+    if (taskReminder.tick(tickNow)) {
+      taskReminderRevision.set(untracked(taskReminderRevision) + 1);
+    }
+    scheduleTaskReminderTimer(tickNow);
+  }, delayMs);
+}
+
 function scheduleBubbleExpiryTimer(now = Date.now()) {
   clearBubbleExpiryTimer();
   const nextAt = bubbleQueue.nextExpiryAt();
@@ -509,7 +542,10 @@ export function reportDesktopPetRuntimeFailure(detail?: string) {
   windowShown = false;
   lastSentStateKey = "";
   clearBubbleExpiryTimer();
+  clearTaskReminderTimer();
   bubbleQueue.clear();
+  taskReminder.clear();
+  workPanelOpen.set(false);
   runtimeFailure.set({ reason: "window_init_failed", ...(detail ? { detail } : {}) });
   markDesktopPetUnavailable("window_init_failed", detail);
 }
@@ -651,6 +687,107 @@ export function computePetBadgeCounts<T extends PetBadgeBotLike>(
   };
 }
 
+const MAX_PET_WORK_ITEMS = 50;
+
+function compactWorkText(raw: string | undefined, maxChars: number): string {
+  const cleaned = (raw ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  const chars = Array.from(cleaned);
+  if (chars.length <= maxChars) return cleaned;
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join("").trimEnd()}…`;
+}
+
+/**
+ * Pure task list builder for the desktop pet's floating "进行中" & "已完成未看" popups.
+ * Aligns 100% with `workOverview()` visibility/ownership rules and `unseenDoneWorkIds()`.
+ */
+export function buildPetWorkItems(
+  overview: { available: boolean; running: readonly WorkOverviewRow[]; done: readonly WorkOverviewRow[] },
+  works: readonly Work[],
+  unseenIdsForBot: (botId: string) => ReadonlyMap<string, number>,
+): { runningItems: PetWorkItem[]; unseenItems: PetWorkItem[] } {
+  if (!overview.available) return { runningItems: [], unseenItems: [] };
+
+  const workById = new Map<string, Work>();
+  const localRunningByBot = new Map<string, Work[]>();
+  for (const work of works) {
+    workById.set(work.id, work);
+    if (work.state === "open" && work.phase === "running") {
+      const list = localRunningByBot.get(work.ownerBotId) ?? [];
+      list.push(work);
+      localRunningByBot.set(work.ownerBotId, list);
+    }
+  }
+
+  const runningEntries: { item: PetWorkItem; sortAt: number }[] = [];
+  for (const row of overview.running) {
+    const localWorks = localRunningByBot.get(row.id) ?? [];
+    if (localWorks.length > 0) {
+      for (const work of localWorks) {
+        const title = compactWorkText(work.title, 48) || compactWorkText(work.goal, 48) || "后台任务";
+        const progress = compactWorkText(work.progress, 48);
+        const subtitle = row.hostLabel
+          ? (progress && progress !== title ? `${row.hostLabel} · ${progress}` : row.hostLabel)
+          : (progress && progress !== title ? progress : undefined);
+        runningEntries.push({
+          sortAt: work.updatedAt || work.createdAt || 0,
+          item: {
+            id: work.id,
+            workId: work.id,
+            botId: row.id,
+            botName: row.name,
+            botColor: row.color,
+            title,
+            ...(subtitle ? { subtitle } : {}),
+          },
+        });
+      }
+    } else if (row.count > 0) {
+      runningEntries.push({
+        sortAt: row.createdAt || 0,
+        item: {
+          id: `remote-running:${row.id}`,
+          botId: row.id,
+          botName: row.name,
+          botColor: row.color,
+          title: `正在进行 ${row.count} 个任务`,
+          ...(row.hostLabel ? { subtitle: row.hostLabel } : {}),
+        },
+      });
+    }
+  }
+  runningEntries.sort((a, b) => b.sortAt - a.sortAt || (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0));
+
+  const unseenEntries: { item: PetWorkItem; sortAt: number }[] = [];
+  for (const row of overview.done) {
+    if (row.unseen <= 0) continue;
+    const unseenMap = unseenIdsForBot(row.id);
+    for (const [workId, at] of unseenMap) {
+      const work = workById.get(workId);
+      const title = compactWorkText(work?.title, 48) || compactWorkText(work?.goal, 48) || "已完成任务";
+      const subtitle = row.hostLabel || undefined;
+      unseenEntries.push({
+        sortAt: work?.updatedAt || at || 0,
+        item: {
+          id: workId,
+          workId,
+          botId: row.id,
+          botName: row.name,
+          botColor: row.color,
+          title,
+          ...(subtitle ? { subtitle } : {}),
+        },
+      });
+    }
+  }
+  unseenEntries.sort((a, b) => b.sortAt - a.sortAt || (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0));
+
+  return {
+    runningItems: runningEntries.slice(0, MAX_PET_WORK_ITEMS).map((e) => e.item),
+    unseenItems: unseenEntries.slice(0, MAX_PET_WORK_ITEMS).map((e) => e.item),
+  };
+}
+
 function currentFocusedBotId(): string {
   const active = typeof lifecycle === "function" ? lifecycle() === "active" : true;
   if (!active || modalCoversChat()) return "";
@@ -659,6 +796,7 @@ function currentFocusedBotId(): string {
 
 function computeCurrentRenderState(now = Date.now()): PetRenderState {
   bubbleRevision();
+  taskReminderRevision();
   focusDndRevision();
   const prefs = preferences();
   const dnd = !prefs.desktopNotifications || isFocusDndActive(prefs.focusDndUntil, now);
@@ -694,7 +832,8 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
     if (chatActivity && chatActivity[bot.threadId]) return true;
     return Boolean(typing[bot.threadId]);
   });
-  const hasWorkingWork = rtWorks().some(
+  const works = rtWorks();
+  const hasWorkingWork = works.some(
     (work: Work) =>
       work.state === "open" &&
       (work.phase === "queued" || work.phase === "running" || work.phase === "review") &&
@@ -713,14 +852,40 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
   });
 
   const overview = workOverview();
+  const { runningItems, unseenItems } = buildPetWorkItems(overview, works, unseenDoneWorkIds);
   const workStatus: PetWorkStatusState = {
     available: overview.available,
     runningCount: overview.runningTotal,
     unseenCount: overview.unseenTotal,
+    runningItems,
+    unseenItems,
   };
   const botOptions = petBotOptions();
   const target = petTargetBot();
   const bubbleStack = bubbleQueue.renderStack();
+
+  const isActivePet = untracked(availability).status === "active";
+  const panelOpen = workPanelOpen();
+  taskReminder.sync(
+    {
+      active: isActivePet,
+      dnd,
+      suppressed: bubbleStack.bubbles.length > 0 || Boolean(voice) || panelOpen,
+      runningCount: workStatus.runningCount,
+      unseenCount: workStatus.unseenCount,
+    },
+    now,
+  );
+  scheduleTaskReminderTimer(now);
+
+  const reminderBubble = bubbleStack.bubbles.length === 0 ? taskReminder.renderBubble() : undefined;
+  const effectiveBubbles =
+    bubbleStack.bubbles.length > 0
+      ? bubbleStack.bubbles
+      : reminderBubble
+        ? [reminderBubble]
+        : [];
+
   return {
     mood,
     dnd,
@@ -729,7 +894,7 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
     badgeCount: badges.unreadBotCount,
     approvalBadgeCount: badges.pendingApprovalCount,
     workStatus,
-    ...(bubbleStack.bubbles.length > 0 ? { bubbles: bubbleStack.bubbles } : {}),
+    ...(effectiveBubbles.length > 0 ? { bubbles: effectiveBubbles } : {}),
     ...(bubbleStack.overflowCount > 0 ? { bubbleOverflowCount: bubbleStack.overflowCount } : {}),
     ...(bubbleStack.overflowSummary ? { bubbleOverflowSummary: bubbleStack.overflowSummary } : {}),
     ...(voice ? { voice } : {}),
@@ -765,17 +930,42 @@ function renderStateKey(state: PetRenderState): string {
     ? `${v.phase}\u001f${Math.floor(v.elapsedMs / 250)}\u001f${Math.round(v.level * 20)}\u001f${v.cancelling ? 1 : 0}`
     : "";
   const ws = state.workStatus;
-  const workKey = ws ? `${ws.available ? 1 : 0}:${ws.runningCount}:${ws.unseenCount}` : "";
+  const workItemKey = (items?: readonly PetWorkItem[]) =>
+    (items ?? [])
+      .map((item) => `${item.id}\u001f${item.workId ?? ""}\u001f${item.botId}\u001f${item.botName}\u001f${item.botColor}\u001f${item.title}\u001f${item.subtitle ?? ""}`)
+      .join("\u001e");
+  const workKey = ws
+    ? `${ws.available ? 1 : 0}:${ws.runningCount}:${ws.unseenCount}:${workItemKey(ws.runningItems)}|${workItemKey(ws.unseenItems)}`
+    : "";
   return `${state.mood}|${state.dnd ? 1 : 0}|${state.targetBotId ?? ""}|${state.targetBotName ?? ""}|${state.targetBotColor ?? ""}|${optionsKey}|${state.badgeCount}|${state.approvalBadgeCount}|${workKey}|${overflowKey}|${bubbleKey}|${voiceKey}`;
 }
 
-export function dismissPetBubble(bubbleId?: string) {
-  if (!bubbleQueue.dismiss(bubbleId)) return;
-  scheduleBubbleExpiryTimer();
+export function dismissPetBubble(bubbleId?: string, now = Date.now()) {
+  if (bubbleId && isTaskReminderBubbleId(bubbleId)) {
+    if (!taskReminder.dismiss(bubbleId, now)) return;
+    scheduleTaskReminderTimer(now);
+    taskReminderRevision.set(untracked(taskReminderRevision) + 1);
+    return;
+  }
+  const dismissedReminder = !bubbleId && taskReminder.dismiss(undefined, now);
+  if (dismissedReminder) {
+    scheduleTaskReminderTimer(now);
+    taskReminderRevision.set(untracked(taskReminderRevision) + 1);
+  }
+  if (!bubbleQueue.dismiss(bubbleId, now)) return;
+  scheduleBubbleExpiryTimer(now);
   bubbleRevision.set(untracked(bubbleRevision) + 1);
 }
 
 export function setPetBubbleHovered(hovered: boolean, now = Date.now(), bubbleId?: string) {
+  if (bubbleId && isTaskReminderBubbleId(bubbleId)) {
+    if (!taskReminder.setHovered(hovered, now, bubbleId)) return;
+    scheduleTaskReminderTimer(now);
+    return;
+  }
+  if (!bubbleId && taskReminder.setHovered(hovered, now)) {
+    scheduleTaskReminderTimer(now);
+  }
   if (!bubbleQueue.setHovered(hovered, now, bubbleId)) return;
   scheduleBubbleExpiryTimer(now);
 }
@@ -810,18 +1000,27 @@ export async function deliverPetNotification(
   };
 }
 
+function bringMainWindowToFront() {
+  void focusDesktopMainWindow();
+  // On Linux Wayland+Xwayland, native `focusMainWindow()` broadcasts an X11 startup notification
+  // and activates the main Wayland window via `set_startup_id`; calling `Window.orderFront()` here
+  // would emit a redundant `_TIME0` present on Wayland that can override that activation token.
+  const avail = untracked(availability);
+  const handledByLinuxNative = avail.status === "active" && avail.backend.startsWith("linux-");
+  if (desktopAvailable && !handledByLinuxNative) {
+    try {
+      Window.orderFront();
+    } catch {}
+  }
+}
+
 /**
  * Shared notification click-to-chat navigation used by both desktop pet bubbles and OS notifications:
  * restores/focuses the main window, closes any covering modal (such as settings or work detail),
  * switches directly to the notifying Bot's chat thread (marking it read), and scrolls to bottom.
  */
 export function openBotChatFromNotification(botId?: string | null): boolean {
-  void focusDesktopMainWindow();
-  if (desktopAvailable) {
-    try {
-      Window.orderFront();
-    } catch {}
-  }
+  bringMainWindowToFront();
   const targetId = botId?.trim();
   if (!targetId) return false;
   const exists = untracked(() => bots().some((b) => b.id === targetId));
@@ -844,13 +1043,11 @@ export function handlePetBubbleClick(event: {
   attentionId?: string;
 }) {
   dismissPetBubble(event.bubbleId);
+  if (isTaskReminderBubbleId(event.bubbleId)) {
+    return;
+  }
   if (event.bubbleId.startsWith("voice:settings:")) {
-    void focusDesktopMainWindow();
-    if (desktopAvailable) {
-      try {
-        Window.orderFront();
-      } catch {}
-    }
+    bringMainWindowToFront();
     settingsSection.set("general");
     openModal("settings");
     return;
@@ -881,12 +1078,7 @@ export function handlePetQuickInput(event?: {
   botId?: string;
   wasMainHidden?: boolean;
 }): string | null {
-  void focusDesktopMainWindow();
-  if (desktopAvailable) {
-    try {
-      Window.orderFront();
-    } catch {}
-  }
+  bringMainWindowToFront();
   const target = untracked(() => petTargetBot(event?.botId));
   if (!target || target.disabledReason) return null;
   if (untracked(modal) !== null) closeModal();
@@ -897,19 +1089,49 @@ export function handlePetQuickInput(event?: {
 }
 
 /**
- * Click handler for the pet's right-side "进行中" / "已完成" status icons:
- * brings the main window to front, dismisses any covering modal, and opens the exact
- * sidebar WorkOverview popover matching the clicked icon.
+ * Click handler for one concrete task row inside the pet-side "进行中" / "已完成未看" task list:
+ * brings the main window to front, closes any covering modal, marks an unseen item seen,
+ * switches to the owning Bot, and opens that specific local work's detail dialog when available.
  */
-export function handlePetWorkOverviewClick(kind: PetWorkOverviewKind): void {
-  void focusDesktopMainWindow();
-  if (desktopAvailable) {
-    try {
-      Window.orderFront();
-    } catch {}
+export function handlePetWorkItemClick(event: {
+  kind: PetWorkOverviewKind;
+  botId: string;
+  workId?: string;
+}): boolean {
+  workPanelOpen.set(false);
+  bringMainWindowToFront();
+  const targetBotId = event.botId.trim();
+  if (!targetBotId) return false;
+  const exists = untracked(() => bots().some((b) => b.id === targetBotId));
+  if (!exists) return false;
+  const targetWorkId = event.workId?.trim();
+  if (event.kind === "unseen" && targetWorkId) {
+    markDoneWorksSeen(targetBotId, new Set([targetWorkId]));
   }
   if (untracked(modal) !== null) closeModal();
-  requestWorkOverview(kind);
+  const hasLocalWork = Boolean(
+    targetWorkId && untracked(() => rtWorks().some((w) => w.id === targetWorkId)),
+  );
+  openBot(targetBotId, hasLocalWork ? undefined : event.kind === "running" ? "running" : "done");
+  requestChatScrollToBottom();
+  if (hasLocalWork && targetWorkId) {
+    setInfoPanel(true);
+    openWorkDetail(targetWorkId);
+  }
+  return true;
+}
+
+/** Dismisses one unseen completed work directly from the pet's task list without focusing the main window. */
+export function handlePetWorkUnseenDismiss(event: { botId: string; workId: string }): void {
+  const botId = event.botId.trim();
+  const workId = event.workId.trim();
+  if (!botId || !workId) return;
+  markDoneWorksSeen(botId, new Set([workId]));
+}
+
+/** Clears every unseen completed work directly from the pet's task list without focusing the main window. */
+export function handlePetWorkUnseenClearAll(): number {
+  return markAllDoneWorksSeen();
 }
 
 /**
@@ -950,7 +1172,7 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
     return;
   }
   if (event.type === "pet_double_clicked") {
-    void focusDesktopMainWindow();
+    bringMainWindowToFront();
     return;
   }
   if (event.type === "bubble_clicked") {
@@ -985,13 +1207,25 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
     void handlePetVoiceHoldEnd(event.cancelled);
     return;
   }
-  if (event.type === "work_overview_clicked") {
-    handlePetWorkOverviewClick(event.kind);
+  if (event.type === "work_panel_changed") {
+    workPanelOpen.set(event.open);
+    return;
+  }
+  if (event.type === "work_item_clicked") {
+    handlePetWorkItemClick(event);
+    return;
+  }
+  if (event.type === "work_unseen_dismissed") {
+    handlePetWorkUnseenDismiss(event);
+    return;
+  }
+  if (event.type === "work_unseen_clear_all") {
+    handlePetWorkUnseenClearAll();
     return;
   }
   if (event.type === "context_action") {
     if (event.action === "show_main") {
-      void focusDesktopMainWindow();
+      bringMainWindowToFront();
     } else if (event.action === "pause_30m") {
       pauseDesktopPetTemporarily(MANUAL_HIDE_30M_MS);
     } else if (event.action === "pause_1h") {
@@ -999,7 +1233,7 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
     } else if (event.action === "pause_manual") {
       pauseDesktopPetTemporarily();
     } else if (event.action === "open_settings") {
-      void focusDesktopMainWindow();
+      bringMainWindowToFront();
       settingsSection.set("general");
       openModal("settings");
     } else if (event.action === "quit") {
@@ -1125,7 +1359,10 @@ export function connectDesktopPet() {
       syncGeneration += 1;
       lastSentStateKey = "";
       clearBubbleExpiryTimer();
+      clearTaskReminderTimer();
       bubbleQueue.clear();
+      taskReminder.clear();
+      workPanelOpen.set(false);
       if (windowShown) {
         cancelPetVoiceSession();
         windowShown = false;
@@ -1185,9 +1422,11 @@ export function resetDesktopPetState() {
     transientTimer = null;
   }
   clearBubbleExpiryTimer();
+  clearTaskReminderTimer();
   clearFocusDndTimer();
   clearManualHideTimer();
   bubbleQueue.clear();
+  taskReminder.clear();
   connected = false;
   windowShown = false;
   lastHideOnClose = null;
@@ -1196,6 +1435,8 @@ export function resetDesktopPetState() {
   syncGeneration += 1;
   transientMood.set(null);
   bubbleRevision.set(0);
+  taskReminderRevision.set(0);
+  workPanelOpen.set(false);
   fullscreenActive.set(false);
   manualHideState.set({ active: false });
   runtimeFailure.set(null);

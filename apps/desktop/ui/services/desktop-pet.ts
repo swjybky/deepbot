@@ -41,7 +41,11 @@ export type PetMood =
   | "dnd"
   | "idle";
 
-export type PetBubbleKind = PetNotificationKind | "voice_toast";
+export type PetBubbleKind =
+  | PetNotificationKind
+  | "voice_toast"
+  | "task_reminder_running"
+  | "task_reminder_unseen";
 
 export interface PetBubbleRenderState {
   id: string;
@@ -79,10 +83,22 @@ export interface PetVoiceRenderState {
 
 export type PetWorkOverviewKind = "running" | "unseen";
 
+export interface PetWorkItem {
+  id: string;
+  workId?: string;
+  botId: string;
+  botName: string;
+  botColor: string;
+  title: string;
+  subtitle?: string;
+}
+
 export interface PetWorkStatusState {
   available: boolean;
   runningCount: number;
   unseenCount: number;
+  runningItems?: PetWorkItem[];
+  unseenItems?: PetWorkItem[];
 }
 
 export interface PetRenderState {
@@ -165,7 +181,10 @@ export type PetNativeWindowEvent =
   | { type: "voice_hold_start"; botId?: string }
   | { type: "voice_hold_cancel_zone"; cancelling: boolean }
   | { type: "voice_hold_end"; cancelled: boolean }
-  | { type: "work_overview_clicked"; kind: PetWorkOverviewKind };
+  | { type: "work_panel_changed"; open: boolean; kind?: PetWorkOverviewKind }
+  | { type: "work_item_clicked"; kind: PetWorkOverviewKind; botId: string; workId?: string }
+  | { type: "work_unseen_dismissed"; botId: string; workId: string }
+  | { type: "work_unseen_clear_all" };
 
 export interface DesktopPetTransport {
   probe(): Promise<PetCapability>;
@@ -293,8 +312,36 @@ function normalizeNativeEvent(raw: NativePetEvent): PetNativeWindowEvent | null 
   if (raw.kind === "voice_hold_end") {
     return { type: "voice_hold_end", cancelled: raw.cancelled === true };
   }
-  if (raw.kind === "work_overview_clicked" && (raw.action === "running" || raw.action === "unseen")) {
-    return { type: "work_overview_clicked", kind: raw.action };
+  if (raw.kind === "work_panel_changed" && typeof raw.active === "boolean") {
+    const kind =
+      raw.action === "running" || raw.action === "unseen" ? raw.action : undefined;
+    return {
+      type: "work_panel_changed",
+      open: raw.active,
+      ...(kind ? { kind } : {}),
+    };
+  }
+  if (
+    raw.kind === "work_item_clicked" &&
+    (raw.action === "running" || raw.action === "unseen") &&
+    raw.botId
+  ) {
+    return {
+      type: "work_item_clicked",
+      kind: raw.action,
+      botId: raw.botId,
+      ...(raw.workId ? { workId: raw.workId } : {}),
+    };
+  }
+  if (raw.kind === "work_unseen_dismissed" && raw.botId && raw.workId) {
+    return {
+      type: "work_unseen_dismissed",
+      botId: raw.botId,
+      workId: raw.workId,
+    };
+  }
+  if (raw.kind === "work_unseen_clear_all") {
+    return { type: "work_unseen_clear_all" };
   }
   return null;
 }
@@ -321,6 +368,24 @@ function toNativeRenderState(state: PetRenderState) {
           available: state.workStatus.available,
           runningCount: state.workStatus.runningCount,
           unseenCount: state.workStatus.unseenCount,
+          runningItems: (state.workStatus.runningItems ?? []).map((item) => ({
+            id: item.id,
+            workId: item.workId ?? null,
+            botId: item.botId,
+            botName: item.botName,
+            botColor: item.botColor,
+            title: item.title,
+            subtitle: item.subtitle ?? null,
+          })),
+          unseenItems: (state.workStatus.unseenItems ?? []).map((item) => ({
+            id: item.id,
+            workId: item.workId ?? null,
+            botId: item.botId,
+            botName: item.botName,
+            botColor: item.botColor,
+            title: item.title,
+            subtitle: item.subtitle ?? null,
+          })),
         }
       : null,
     bubbles: (state.bubbles ?? []).map((b) => ({

@@ -21,11 +21,19 @@ const PROP_MODE_REPLACE: c_int = 0;
 const CLIENT_MESSAGE: c_int = 33;
 const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
 const SUBSTRUCTURE_REDIRECT_MASK: c_long = 1 << 20;
+const PROPERTY_CHANGE_MASK: c_long = 1 << 22;
 const NET_WM_STATE_ADD: c_long = 1;
+const NET_ACTIVE_SOURCE_PAGER: c_long = 2;
 
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+#[repr(C)]
+union XClientMessageData {
+    b: [u8; 20],
+    l: [c_long; 5],
 }
 
 #[repr(C)]
@@ -37,7 +45,7 @@ struct XClientMessageEvent {
     window: c_ulong,
     message_type: c_ulong,
     format: c_int,
-    data: [c_long; 5],
+    data: XClientMessageData,
 }
 
 #[repr(C)]
@@ -50,6 +58,7 @@ struct GdkX11Symbols {
     display_get_type: unsafe extern "C" fn() -> glib::ffi::GType,
     display_get_xdisplay: unsafe extern "C" fn(*mut gdk::ffi::GdkDisplay) -> *mut c_void,
     surface_get_xid: unsafe extern "C" fn(*mut gdk::ffi::GdkSurface) -> c_ulong,
+    get_server_time: Option<unsafe extern "C" fn(*mut gdk::ffi::GdkSurface) -> u32>,
     error_trap_push: Option<unsafe extern "C" fn(*mut gdk::ffi::GdkDisplay)>,
     error_trap_pop_ignored: Option<unsafe extern "C" fn(*mut gdk::ffi::GdkDisplay)>,
 }
@@ -72,6 +81,8 @@ struct X11Symbols {
     ) -> c_int,
     send_event: unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_long, *mut XEvent) -> c_int,
     move_window: unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int) -> c_int,
+    raise_window: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int,
+    map_raised: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int,
     translate_coordinates: unsafe extern "C" fn(
         *mut c_void,
         c_ulong,
@@ -109,6 +120,7 @@ struct X11Symbols {
     ) -> c_int,
     free: unsafe extern "C" fn(*mut c_void) -> c_int,
     flush: unsafe extern "C" fn(*mut c_void) -> c_int,
+    sync: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
 }
 
 // SAFETY: loaded dynamic library symbols are immutable process-wide function pointers.
@@ -135,6 +147,7 @@ fn gdk_x11() -> Option<&'static GdkX11Symbols> {
                 display_get_type: load_sym(RTLD_DEFAULT, b"gdk_x11_display_get_type\0")?,
                 display_get_xdisplay: load_sym(RTLD_DEFAULT, b"gdk_x11_display_get_xdisplay\0")?,
                 surface_get_xid: load_sym(RTLD_DEFAULT, b"gdk_x11_surface_get_xid\0")?,
+                get_server_time: load_sym(RTLD_DEFAULT, b"gdk_x11_get_server_time\0"),
                 error_trap_push: load_sym(RTLD_DEFAULT, b"gdk_x11_display_error_trap_push\0"),
                 error_trap_pop_ignored: load_sym(
                     RTLD_DEFAULT,
@@ -165,11 +178,14 @@ fn x11() -> Option<&'static X11Symbols> {
             change_property: load_sym(lib, b"XChangeProperty\0")?,
             send_event: load_sym(lib, b"XSendEvent\0")?,
             move_window: load_sym(lib, b"XMoveWindow\0")?,
+            raise_window: load_sym(lib, b"XRaiseWindow\0")?,
+            map_raised: load_sym(lib, b"XMapRaised\0")?,
             translate_coordinates: load_sym(lib, b"XTranslateCoordinates\0")?,
             query_pointer: load_sym(lib, b"XQueryPointer\0")?,
             get_window_property: load_sym(lib, b"XGetWindowProperty\0")?,
             free: load_sym(lib, b"XFree\0")?,
             flush: load_sym(lib, b"XFlush\0")?,
+            sync: load_sym(lib, b"XSync\0")?,
         })
     })
     .as_ref()
@@ -245,7 +261,9 @@ fn send_wm_state_add(xlib: &X11Symbols, xdisp: *mut c_void, root: c_ulong, xid: 
             window: xid,
             message_type: wm_state,
             format: 32,
-            data: [NET_WM_STATE_ADD, a1 as c_long, a2 as c_long, 1, 0],
+            data: XClientMessageData {
+                l: [NET_WM_STATE_ADD, a1 as c_long, a2 as c_long, 1, 0],
+            },
         }),
     };
     unsafe {
@@ -330,6 +348,127 @@ pub fn move_window(display: &gdk::Display, xid: u64, x_px: i32, y_px: i32) {
     };
     unsafe {
         (xlib.move_window)(xdisp, xid as c_ulong, x_px, y_px);
+        (xlib.flush)(xdisp);
+    }
+}
+
+/// Fetches the current X11 server timestamp from a realized X11 surface.
+pub fn server_time(display: &gdk::Display, surface: &gdk::Surface) -> u32 {
+    if !is_x11_display(display) {
+        return 0;
+    }
+    let Some(syms) = gdk_x11() else {
+        return 0;
+    };
+    let Some(get_time) = syms.get_server_time else {
+        return 0;
+    };
+    unsafe { get_time(surface.to_glib_none().0) }
+}
+
+/// Formats a Freedesktop Startup Notification `new:` payload into 20-byte NUL-padded chunks
+/// for `_NET_STARTUP_INFO_BEGIN` / `_NET_STARTUP_INFO` X11 client messages.
+pub(crate) fn format_startup_notification_chunks(startup_id: &str, timestamp: u32) -> Vec<[u8; 20]> {
+    let sanitized_id: String = startup_id
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\' | '\0' | '\r' | '\n'))
+        .collect();
+    let mut payload = format!(
+        "new: ID=\"{sanitized_id}\" NAME=\"DeepBot\" SCREEN=0 TIMESTAMP={timestamp}"
+    )
+    .into_bytes();
+    payload.push(0);
+
+    let mut chunks = Vec::with_capacity(payload.len().div_ceil(20));
+    for slice in payload.chunks(20) {
+        let mut buf = [0u8; 20];
+        buf[..slice.len()].copy_from_slice(slice);
+        chunks.push(buf);
+    }
+    chunks
+}
+
+/// Broadcasts a Freedesktop `_NET_STARTUP_INFO_BEGIN` / `_NET_STARTUP_INFO` sequence on the
+/// companion Xwayland display so a Wayland compositor (e.g. GNOME Mutter) honors the matching
+/// `xdg_activation_v1` token passed via `gtk4::Window::set_startup_id`.
+pub fn broadcast_startup_notification(
+    display: &gdk::Display,
+    sender_xid: u64,
+    startup_id: &str,
+    timestamp: u32,
+) -> bool {
+    let (Some(xlib), Some(xdisp)) = (x11(), raw_xdisplay(display)) else {
+        return false;
+    };
+    let Some(begin_atom) = intern_atom(xlib, xdisp, "_NET_STARTUP_INFO_BEGIN") else {
+        return false;
+    };
+    let Some(cont_atom) = intern_atom(xlib, xdisp, "_NET_STARTUP_INFO") else {
+        return false;
+    };
+    let root = unsafe { (xlib.default_root_window)(xdisp) };
+    let chunks = format_startup_notification_chunks(startup_id, timestamp);
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let mut ev = XEvent {
+            client: std::mem::ManuallyDrop::new(XClientMessageEvent {
+                type_: CLIENT_MESSAGE,
+                serial: 0,
+                send_event: 1,
+                display: xdisp,
+                window: sender_xid as c_ulong,
+                message_type: if idx == 0 { begin_atom } else { cont_atom },
+                format: 8,
+                data: XClientMessageData { b: chunk },
+            }),
+        };
+        unsafe {
+            (xlib.send_event)(xdisp, root, 0, PROPERTY_CHANGE_MASK, &mut ev);
+        }
+    }
+    unsafe {
+        (xlib.sync)(xdisp, 0);
+    }
+    true
+}
+
+/// Raises and activates an X11 toplevel window using EWMH `_NET_ACTIVE_WINDOW` with pager source
+/// indication (`2`) plus `XMapRaised` / `XRaiseWindow` so window managers bring it above others.
+pub fn activate_x11_window(display: &gdk::Display, xid: u64, timestamp: u32) {
+    let (Some(xlib), Some(xdisp)) = (x11(), raw_xdisplay(display)) else {
+        return;
+    };
+    let root = unsafe { (xlib.default_root_window)(xdisp) };
+    let xid_ul = xid as c_ulong;
+    unsafe {
+        (xlib.map_raised)(xdisp, xid_ul);
+        (xlib.raise_window)(xdisp, xid_ul);
+    }
+    if let Some(active_atom) = intern_atom(xlib, xdisp, "_NET_ACTIVE_WINDOW") {
+        let mut ev = XEvent {
+            client: std::mem::ManuallyDrop::new(XClientMessageEvent {
+                type_: CLIENT_MESSAGE,
+                serial: 0,
+                send_event: 1,
+                display: xdisp,
+                window: xid_ul,
+                message_type: active_atom,
+                format: 32,
+                data: XClientMessageData {
+                    l: [NET_ACTIVE_SOURCE_PAGER, timestamp as c_long, 0, 0, 0],
+                },
+            }),
+        };
+        unsafe {
+            (xlib.send_event)(
+                xdisp,
+                root,
+                0,
+                SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+                &mut ev,
+            );
+        }
+    }
+    unsafe {
         (xlib.flush)(xdisp);
     }
 }
@@ -552,5 +691,19 @@ mod tests {
         assert!(atoms_contain(&[10, 42, 77], 42));
         assert!(!atoms_contain(&[10, 77], 42));
         assert!(!atoms_contain(&[0, 10], 0));
+    }
+
+    #[test]
+    fn formats_startup_notification_into_nul_terminated_20_byte_chunks() {
+        let chunks = format_startup_notification_chunks("deepbot/focus/1-2_TIME999", 999);
+        assert!(chunks.len() >= 3);
+        let joined: Vec<u8> = chunks.into_iter().flatten().collect();
+        let end = joined.iter().position(|&b| b == 0).expect("NUL terminator");
+        let text = std::str::from_utf8(&joined[..end]).expect("valid utf-8");
+        assert_eq!(
+            text,
+            "new: ID=\"deepbot/focus/1-2_TIME999\" NAME=\"DeepBot\" SCREEN=0 TIMESTAMP=999"
+        );
+        assert!(joined[end..].iter().all(|&b| b == 0));
     }
 }

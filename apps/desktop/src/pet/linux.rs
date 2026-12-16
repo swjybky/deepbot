@@ -17,18 +17,18 @@ use super::draw::{
 use super::geometry::{
     BUBBLE_ARROW_SIZE, BUBBLE_CARD_WIDTH, BUBBLE_HOVER_LEAVE_DEBOUNCE_MS, BUBBLE_SHADOW_PAD,
     BUBBLE_STACK_GAP, BUBBLE_STACK_MAX_CANVAS_HEIGHT, BubbleCardSize, BubbleStackHit,
-    BubbleStackLayout, MonitorInfo, PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS, PET_LONG_PRESS_MS,
-    PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, PetPressAction, PetPressState, RADIAL_AUTO_CLOSE_MS,
-    RadialMenuHit, RadialMenuLayout, RadialMenuState, RadialSlot, Rect,
-    bubble_expanded_max_card_height, bubble_stack_hover_bounds, bubble_stack_input_rects,
-    bubble_vertical_budgets, choose_radial_side, circular_input_rects, compute_bubble_stack_layout,
-    compute_radial_menu_layout, compute_work_area, default_position, hit_test_radial_menu,
-    hit_test_bubble_stack, is_voice_hold_cancelled, pet_badge_rect, radial_menu_input_rects,
+    BubbleStackLayout, MenuPanel, MonitorInfo, PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS,
+    PET_LONG_PRESS_MS, PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, PetPressAction, PetPressState,
+    PetWorkStatusKind, RADIAL_AUTO_CLOSE_MS, RadialMenuHit, RadialMenuLayout, RadialMenuState,
+    RadialSlot, Rect, bubble_expanded_max_card_height, bubble_stack_hover_bounds,
+    bubble_stack_input_rects, bubble_vertical_budgets, choose_radial_side, circular_input_rects,
+    compute_bubble_stack_layout, compute_radial_menu_layout, compute_work_area, default_position,
+    hit_test_bubble_stack, hit_test_radial_menu, is_voice_hold_cancelled, radial_menu_input_rects,
     resolve_saved_position, snap_and_clamp,
 };
 use super::{
     PetBotOption, PetBubbleRenderState, PetCapability, PetNativeEvent, PetOpResult,
-    PetPlatformBackend, PetPosition, PetRenderState, PetVoiceRenderState, push_event,
+    PetPlatformBackend, PetPosition, PetRenderState, PetVoiceRenderState, PetWorkItem, push_event,
 };
 use super::x11;
 
@@ -66,10 +66,75 @@ pub(crate) fn focus_main_gtk_window() -> bool {
     let Some(window) = find_main_gtk_window() else {
         return false;
     };
-    if !window.is_visible() {
-        window.set_visible(true);
+    window.unminimize();
+
+    let main_display = gtk4::prelude::WidgetExt::display(&window);
+    if x11::is_x11_display(&main_display) {
+        if !window.is_visible() {
+            window.set_visible(true);
+        }
+        window.present();
+        if let Some(surface) = window.surface()
+            && let Some(xid) = x11::surface_xid(&main_display, &surface)
+        {
+            let ts = x11::server_time(&main_display, &surface);
+            x11::activate_x11_window(&main_display, xid, ts);
+        }
+        return true;
     }
-    window.present();
+
+    // Wayland main window + Xwayland pet: broadcast a fresh Freedesktop startup sequence on
+    // the companion Xwayland display so Mutter honors `xdg_activation_v1.activate(sid, surface)`
+    // instead of rejecting a serial-0 `window.present()` behind another focused window.
+    let activated_via_xwayland = HOST.with(|slot| {
+        let mut host = slot.borrow_mut();
+        if let Some(prev) = host.pending_focus_timer.take() {
+            prev.remove();
+        }
+        let Some(rt) = host.runtime.clone() else {
+            return false;
+        };
+        let Some(pet_xid) = *rt.xid.borrow() else {
+            return false;
+        };
+        let Some(pet_surface) = rt.window.surface() else {
+            return false;
+        };
+        let ts = x11::server_time(&rt.display, &pet_surface);
+        host.focus_seq = host.focus_seq.wrapping_add(1);
+        let sid = format!("deepbot/focus/{}-{}_TIME{ts}", std::process::id(), host.focus_seq);
+        if !x11::broadcast_startup_notification(&rt.display, pet_xid, &sid, ts) {
+            return false;
+        }
+        let weak_win = window.downgrade();
+        let timer = glib::timeout_add_local_once(std::time::Duration::from_millis(40), move || {
+            HOST.with(|s| {
+                s.borrow_mut().pending_focus_timer = None;
+            });
+            let Some(win) = weak_win.upgrade() else {
+                return;
+            };
+            win.unminimize();
+            if !win.is_visible() {
+                win.set_startup_id(&sid);
+                win.set_visible(true);
+                win.present();
+            } else {
+                // On an already-visible Wayland window, calling `present()` immediately after
+                // `set_startup_id` triggers a second `_TIME0` activation that can override `sid`.
+                win.set_startup_id(&sid);
+            }
+        });
+        host.pending_focus_timer = Some(timer);
+        true
+    });
+
+    if !activated_via_xwayland {
+        if !window.is_visible() {
+            window.set_visible(true);
+        }
+        window.present();
+    }
     true
 }
 
@@ -88,11 +153,8 @@ pub(crate) fn hide_main_gtk_window() -> bool {
     true
 }
 
-fn apply_pet_input_region(surface: &gdk::Surface, has_badge: bool) {
-    let mut rects = circular_input_rects(PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS, 2);
-    if has_badge {
-        rects.push(pet_badge_rect());
-    }
+fn apply_pet_input_region(surface: &gdk::Surface) {
+    let rects = circular_input_rects(PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS, 2);
     let region = cairo::Region::create();
     for rect in rects {
         let _ = region.union_rectangle(&cairo::RectangleInt::new(
@@ -247,6 +309,9 @@ struct PetWindowRuntime {
     target_bot_name: RefCell<Option<String>>,
     target_bot_color: RefCell<Option<String>>,
     bot_options: RefCell<Vec<PetBotOption>>,
+    work_running_items: RefCell<Vec<PetWorkItem>>,
+    work_unseen_items: RefCell<Vec<PetWorkItem>>,
+    last_reported_work_panel: RefCell<Option<PetWorkStatusKind>>,
     popover: gtk4::PopoverMenu,
     xid: RefCell<Option<u64>>,
     logical_origin: RefCell<(i32, i32)>,
@@ -431,6 +496,19 @@ impl PetWindowRuntime {
         }
     }
 
+    fn is_pointer_outside_bubble_x11(&self) -> Option<bool> {
+        let xid = (*self.bubble_xid.borrow())?;
+        let (px, py) = x11::query_pointer_root(&self.display, xid)?;
+        let (wx, wy) = x11::query_window_origin(&self.display, xid)?;
+        let layout = self.bubble_layout.borrow();
+        let bounds = layout.as_ref().and_then(bubble_stack_hover_bounds)?;
+        let (_, _, _, scale) = self.active_work_area_and_scale();
+        let s = scale.max(1) as f64;
+        let lx = (px - wx) as f64 / s;
+        let ly = (py - wy) as f64 / s;
+        Some(!bounds.contains_point(lx, ly))
+    }
+
     fn start_bubble_hover_guard(self: &Rc<Self>, motion: &gtk4::EventControllerMotion) {
         if self.bubble_hover_guard_timer.borrow().is_some() {
             return;
@@ -445,19 +523,9 @@ impl PetWindowRuntime {
                 *rt.bubble_hover_guard_timer.borrow_mut() = None;
                 return glib::ControlFlow::Break;
             }
-            let pointer_outside_x11 = rt.bubble_xid.borrow().and_then(|xid| {
-                let (px, py) = x11::query_pointer_root(&rt.display, xid)?;
-                let (wx, wy) = x11::query_window_origin(&rt.display, xid)?;
-                let layout = rt.bubble_layout.borrow();
-                let bounds = layout.as_ref().and_then(bubble_stack_hover_bounds)?;
-                let (_, _, _, scale) = rt.active_work_area_and_scale();
-                let s = scale.max(1) as f64;
-                let lx = (px - wx) as f64 / s;
-                let ly = (py - wy) as f64 / s;
-                Some(!bounds.contains_point(lx, ly))
-            });
             let motion_left = motion_weak.upgrade().is_some_and(|m| !m.contains_pointer());
-            if pointer_outside_x11 == Some(true) || motion_left {
+            // Trust X11 server pointer coordinates over GTK motion state so XShape updates cannot drop hover prematurely.
+            if rt.is_pointer_outside_bubble_x11().unwrap_or(motion_left) {
                 *rt.bubble_hover_guard_timer.borrow_mut() = None;
                 rt.end_bubble_hover();
                 return glib::ControlFlow::Break;
@@ -503,13 +571,31 @@ impl PetWindowRuntime {
 
     fn sync_pet_input_region(&self) {
         if let Some(surface) = self.window.surface() {
-            let has_badge = self.anim.borrow().has_badge();
-            apply_pet_input_region(&surface, has_badge);
+            apply_pet_input_region(&surface);
+        }
+    }
+
+    fn work_items_len_for(&self, kind: Option<PetWorkStatusKind>) -> usize {
+        match kind {
+            Some(PetWorkStatusKind::Running) => self.work_running_items.borrow().len(),
+            Some(PetWorkStatusKind::Unseen) => self.work_unseen_items.borrow().len(),
+            None => 0,
+        }
+    }
+
+    fn sync_work_panel_event(&self) {
+        let current = {
+            let st = self.menu_state.borrow();
+            if st.is_visible() { st.work_list_kind() } else { None }
+        };
+        let mut last = self.last_reported_work_panel.borrow_mut();
+        if *last != current {
+            *last = current;
+            push_event(PetNativeEvent::work_panel_changed(current.is_some(), current));
         }
     }
 
     fn apply_state(&self, state: &PetRenderState) {
-        let had_badge = self.anim.borrow().has_badge();
         {
             let mut anim = self.anim.borrow_mut();
             anim.set_state(state);
@@ -528,16 +614,20 @@ impl PetWindowRuntime {
                 anim.set_voice(0.0, 0, keep_cancelling);
             }
         }
-        let has_badge = self.anim.borrow().has_badge();
-        if had_badge != has_badge {
-            self.sync_pet_input_region();
-        }
         *self.target_bot_id.borrow_mut() = state.target_bot_id.clone();
         *self.target_bot_name.borrow_mut() = state.target_bot_name.clone();
         *self.target_bot_color.borrow_mut() = state.target_bot_color.clone();
         *self.bot_options.borrow_mut() = state.bot_options.clone();
+        if let Some(ws) = state.work_status.as_ref() {
+            *self.work_running_items.borrow_mut() = ws.running_items.clone();
+            *self.work_unseen_items.borrow_mut() = ws.unseen_items.clone();
+        } else {
+            self.work_running_items.borrow_mut().clear();
+            self.work_unseen_items.borrow_mut().clear();
+        }
         *self.voice_state.borrow_mut() = state.voice.clone();
-        self.menu_state.borrow_mut().clamp_scroll(state.bot_options.len());
+        let active_work_len = self.work_items_len_for(self.menu_state.borrow().work_list_kind());
+        self.menu_state.borrow_mut().clamp_scroll(state.bot_options.len(), active_work_len);
         *self.bubble_states.borrow_mut() = state.bubbles.clone();
         *self.bubble_overflow_count.borrow_mut() = state.bubble_overflow_count;
         *self.bubble_overflow_summary.borrow_mut() = state.bubble_overflow_summary.clone();
@@ -574,6 +664,7 @@ impl PetWindowRuntime {
     }
 
     fn sync_menu_window(&self) {
+        self.sync_work_panel_event();
         let state = self.menu_state.borrow().clone();
         if !state.is_visible() {
             *self.menu_layout.borrow_mut() = None;
@@ -587,14 +678,17 @@ impl PetWindowRuntime {
 
         let (pet_cx, pet_cy, work_area, scale) = self.active_work_area_and_scale();
         let bot_count = self.bot_options.borrow().len();
+        let work_item_count = self.work_items_len_for(state.work_list_kind());
         let layout = compute_radial_menu_layout(
             pet_cx,
             pet_cy,
             work_area,
             state.side,
-            state.picker_open,
+            state.panel,
             bot_count,
             state.picker_scroll,
+            work_item_count,
+            state.work_list_scroll,
         );
         let prev_size = self.menu_layout.borrow().as_ref().map(|l| (l.win_w, l.win_h));
         *self.menu_layout.borrow_mut() = Some(layout.clone());
@@ -703,6 +797,16 @@ impl PetWindowRuntime {
         }
         self.sync_menu_window();
         self.sync_menu_anim_timer();
+    }
+
+    fn open_work_list_panel(self: &Rc<Self>, kind: PetWorkStatusKind) {
+        let (pet_cx, _, work_area, _) = self.active_work_area_and_scale();
+        let side = choose_radial_side(pet_cx, work_area);
+        self.cancel_menu_anim_timer();
+        self.cancel_menu_leave_timer();
+        self.menu_state.borrow_mut().open_with_work_list(side, kind);
+        self.sync_menu_window();
+        self.schedule_menu_auto_close();
     }
 
     fn close_radial_menu(self: &Rc<Self>) {
@@ -995,6 +1099,8 @@ struct LinuxPetHost {
     last_fullscreen_active: bool,
     main_fullscreen_signal: Option<(gtk4::Window, glib::SignalHandlerId)>,
     x11_fullscreen_timer: Option<glib::SourceId>,
+    pending_focus_timer: Option<glib::SourceId>,
+    focus_seq: u64,
     runtime: Option<Rc<PetWindowRuntime>>,
 }
 
@@ -1008,6 +1114,8 @@ impl Default for LinuxPetHost {
             last_fullscreen_active: false,
             main_fullscreen_signal: None,
             x11_fullscreen_timer: None,
+            pending_focus_timer: None,
+            focus_seq: 0,
             runtime: None,
         }
     }
@@ -1180,6 +1288,9 @@ impl LinuxPetHost {
             HOST.with(|slot| {
                 let mut host = slot.borrow_mut();
                 host.stop_fullscreen_watch();
+                if let Some(id) = host.pending_focus_timer.take() {
+                    id.remove();
+                }
                 if let Some(rt) = host.runtime.take() {
                     rt.destroy();
                 }
@@ -1325,6 +1436,21 @@ impl LinuxPetHost {
             target_bot_name: RefCell::new(state.target_bot_name.clone()),
             target_bot_color: RefCell::new(state.target_bot_color.clone()),
             bot_options: RefCell::new(state.bot_options.clone()),
+            work_running_items: RefCell::new(
+                state
+                    .work_status
+                    .as_ref()
+                    .map(|ws| ws.running_items.clone())
+                    .unwrap_or_default(),
+            ),
+            work_unseen_items: RefCell::new(
+                state
+                    .work_status
+                    .as_ref()
+                    .map(|ws| ws.unseen_items.clone())
+                    .unwrap_or_default(),
+            ),
+            last_reported_work_panel: RefCell::new(None),
             popover: popover.clone(),
             xid: RefCell::new(None),
             logical_origin: RefCell::new((init_x, init_y)),
@@ -1453,6 +1579,8 @@ impl LinuxPetHost {
                     let target_color = rt.target_bot_color.borrow();
                     let options = rt.bot_options.borrow();
                     let work_status = rt.anim.borrow().work_status;
+                    let running_items = rt.work_running_items.borrow();
+                    let unseen_items = rt.work_unseen_items.borrow();
                     let voice = rt.voice_state.borrow();
                     draw_radial_menu(
                         area,
@@ -1466,6 +1594,8 @@ impl LinuxPetHost {
                         target_color.as_deref(),
                         &options,
                         work_status,
+                        &running_items,
+                        &unseen_items,
                         voice.as_ref(),
                     );
                 }
@@ -1480,19 +1610,13 @@ impl LinuxPetHost {
                     return;
                 };
                 if let Some(surface) = win.surface() {
-                    let has_badge = rt.anim.borrow().has_badge();
-                    apply_pet_input_region(&surface, has_badge);
-                    let weak_layout = Rc::downgrade(&rt);
+                    apply_pet_input_region(&surface);
                     // Must run AFTER GTK 4's default layout handler, which resets ShapeInput to the full box.
                     surface.connect_closure(
                         "layout",
                         true,
                         glib::closure_local!(move |surf: gdk::Surface, _w: i32, _h: i32| {
-                            let badge = weak_layout
-                                .upgrade()
-                                .map(|r| r.anim.borrow().has_badge())
-                                .unwrap_or(false);
-                            apply_pet_input_region(&surf, badge);
+                            apply_pet_input_region(&surf);
                         }),
                     );
                     if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
@@ -1631,13 +1755,25 @@ impl LinuxPetHost {
                     }
                     BubbleStackHit::Card(idx) => {
                         if let Some(bubble) = bubbles.get(idx) {
-                            focus_main_gtk_window();
-                            push_event(PetNativeEvent::bubble_clicked(
-                                bubble.id.clone(),
-                                bubble.bot_id.clone(),
-                                bubble.work_id.clone(),
-                                bubble.attention_id.clone(),
-                            ));
+                            let reminder_kind = match bubble.kind.as_str() {
+                                "task_reminder_running" => Some(PetWorkStatusKind::Running),
+                                "task_reminder_unseen" => Some(PetWorkStatusKind::Unseen),
+                                _ => None,
+                            };
+                            if let Some(kind) = reminder_kind {
+                                // Periodic task reminder bubbles open the pet-side task list right beside
+                                // the pet without jumping to or raising the main window.
+                                push_event(PetNativeEvent::bubble_dismissed(bubble.id.clone()));
+                                rt.open_work_list_panel(kind);
+                            } else {
+                                focus_main_gtk_window();
+                                push_event(PetNativeEvent::bubble_clicked(
+                                    bubble.id.clone(),
+                                    bubble.bot_id.clone(),
+                                    bubble.work_id.clone(),
+                                    bubble.attention_id.clone(),
+                                ));
+                            }
                         }
                     }
                     BubbleStackHit::None => {}
@@ -1678,6 +1814,10 @@ impl LinuxPetHost {
                                 return;
                             };
                             *rt.bubble_leave_timer.borrow_mut() = None;
+                            // Ignore synthetic X11 leave events while pointer is still physically over a bubble card.
+                            if rt.is_pointer_outside_bubble_x11() == Some(false) {
+                                return;
+                            }
                             rt.end_bubble_hover();
                         },
                     );
@@ -1802,17 +1942,8 @@ impl LinuxPetHost {
                         rt.close_radial_menu();
                         return glib::Propagation::Stop;
                     }
-                    let picker_was_open = {
-                        let mut st = rt.menu_state.borrow_mut();
-                        if st.picker_open {
-                            st.picker_open = false;
-                            st.hovered_bot_index = None;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if picker_was_open {
+                    let panel_was_open = rt.menu_state.borrow_mut().close_panel();
+                    if panel_was_open {
                         rt.sync_menu_window();
                         return glib::Propagation::Stop;
                     }
@@ -1855,13 +1986,7 @@ impl LinuxPetHost {
                         press.start_y = start_y;
                     }
                     rt.cancel_menu_leave_timer();
-                    {
-                        let mut st = rt.menu_state.borrow_mut();
-                        if st.picker_open {
-                            st.picker_open = false;
-                            st.hovered_bot_index = None;
-                        }
-                    }
+                    rt.menu_state.borrow_mut().close_panel();
                     let bot_id = rt.target_bot_id.borrow().clone();
                     push_event(PetNativeEvent::voice_hold_start(bot_id));
                     rt.sync_menu_window();
@@ -1939,9 +2064,46 @@ impl LinuxPetHost {
                     }
                     RadialMenuHit::Slot(slot @ (RadialSlot::WorkRunning | RadialSlot::WorkUnseen)) => {
                         if let Some(kind) = slot.work_status_kind() {
-                            rt.close_radial_menu_immediately();
-                            focus_main_gtk_window();
-                            push_event(PetNativeEvent::work_overview_clicked(kind));
+                            rt.cancel_menu_leave_timer();
+                            rt.menu_state.borrow_mut().toggle_work_list(kind);
+                            rt.sync_menu_window();
+                        }
+                    }
+                    RadialMenuHit::WorkRow(idx) => {
+                        if let Some(kind) = rt.menu_state.borrow().work_list_kind() {
+                            let chosen = match kind {
+                                PetWorkStatusKind::Running => rt.work_running_items.borrow().get(idx).cloned(),
+                                PetWorkStatusKind::Unseen => rt.work_unseen_items.borrow().get(idx).cloned(),
+                            };
+                            if let Some(item) = chosen {
+                                rt.close_radial_menu_immediately();
+                                focus_main_gtk_window();
+                                push_event(PetNativeEvent::work_item_clicked(
+                                    kind,
+                                    item.bot_id,
+                                    item.work_id,
+                                ));
+                            }
+                        }
+                    }
+                    RadialMenuHit::WorkDismiss(idx) => {
+                        if rt.menu_state.borrow().work_list_kind() == Some(PetWorkStatusKind::Unseen) {
+                            let chosen = rt.work_unseen_items.borrow().get(idx).cloned();
+                            if let Some(item) = chosen
+                                && let Some(work_id) = item.work_id
+                            {
+                                rt.cancel_menu_leave_timer();
+                                push_event(PetNativeEvent::work_unseen_dismissed(
+                                    item.bot_id,
+                                    work_id,
+                                ));
+                            }
+                        }
+                    }
+                    RadialMenuHit::WorkClearAll => {
+                        if rt.menu_state.borrow().work_list_kind() == Some(PetWorkStatusKind::Unseen) {
+                            rt.cancel_menu_leave_timer();
+                            push_event(PetNativeEvent::work_unseen_clear_all());
                         }
                     }
                     RadialMenuHit::BotRow(idx) => {
@@ -1953,11 +2115,7 @@ impl LinuxPetHost {
                             *rt.target_bot_name.borrow_mut() = Some(opt.name.clone());
                             *rt.target_bot_color.borrow_mut() = Some(opt.color.clone());
                             rt.anim.borrow_mut().set_target(Some(&opt));
-                            {
-                                let mut st = rt.menu_state.borrow_mut();
-                                st.picker_open = false;
-                                st.hovered_bot_index = None;
-                            }
+                            rt.menu_state.borrow_mut().close_panel();
                             rt.sync_menu_window();
                             rt.drawing_area.queue_draw();
                             push_event(PetNativeEvent::target_bot_selected(opt.id));
@@ -1965,6 +2123,7 @@ impl LinuxPetHost {
                     }
                     RadialMenuHit::Slot(RadialSlot::Voice)
                     | RadialMenuHit::PickerChrome
+                    | RadialMenuHit::WorkListChrome
                     | RadialMenuHit::None => {}
                 }
             });
@@ -2004,8 +2163,19 @@ impl LinuxPetHost {
                     0
                 };
                 if delta != 0 {
-                    let total = rt.bot_options.borrow().len();
-                    if rt.menu_state.borrow_mut().scroll_picker(delta, total) {
+                    let panel = rt.menu_state.borrow().panel;
+                    let scrolled = match panel {
+                        MenuPanel::BotPicker => {
+                            let total = rt.bot_options.borrow().len();
+                            rt.menu_state.borrow_mut().scroll_picker(delta, total)
+                        }
+                        MenuPanel::WorkList(kind) => {
+                            let total = rt.work_items_len_for(Some(kind));
+                            rt.menu_state.borrow_mut().scroll_work_list(delta, total)
+                        }
+                        MenuPanel::None => false,
+                    };
+                    if scrolled {
                         rt.sync_menu_window();
                     }
                     return glib::Propagation::Stop;
@@ -2017,71 +2187,68 @@ impl LinuxPetHost {
 
         // Radial menu hover tracking + 4s auto-close timer on pointer leave.
         {
+            let update_menu_hover = |rt: &Rc<PetWindowRuntime>, x: f64, y: f64| {
+                if let Some(layout) = rt.menu_layout.borrow().as_ref() {
+                    let eased = rt.menu_state.borrow().eased_progress();
+                    let hit = hit_test_radial_menu(layout, eased, x, y);
+                    let mut st = rt.menu_state.borrow_mut();
+                    let next_slot = match hit {
+                        RadialMenuHit::Slot(s) => Some(s),
+                        _ => None,
+                    };
+                    let next_bot = match hit {
+                        RadialMenuHit::BotRow(i) => Some(i),
+                        _ => None,
+                    };
+                    let next_work = match hit {
+                        RadialMenuHit::WorkRow(i) => Some(i),
+                        _ => None,
+                    };
+                    let next_dismiss = match hit {
+                        RadialMenuHit::WorkDismiss(i) => Some(i),
+                        _ => None,
+                    };
+                    let next_clear = hit == RadialMenuHit::WorkClearAll;
+                    if st.hovered_slot != next_slot
+                        || st.hovered_bot_index != next_bot
+                        || st.hovered_work_index != next_work
+                        || st.hovered_work_dismiss != next_dismiss
+                        || st.hovered_clear_all != next_clear
+                    {
+                        st.hovered_slot = next_slot;
+                        st.hovered_bot_index = next_bot;
+                        st.hovered_work_index = next_work;
+                        st.hovered_work_dismiss = next_dismiss;
+                        st.hovered_clear_all = next_clear;
+                        let interactive = next_slot.is_some()
+                            || next_work.is_some()
+                            || next_dismiss.is_some()
+                            || next_clear
+                            || next_bot.is_some_and(|idx| {
+                                rt.bot_options
+                                    .borrow()
+                                    .get(idx)
+                                    .is_some_and(|opt| opt.disabled_reason.is_none())
+                            });
+                        rt.menu_drawing_area
+                            .set_cursor_from_name(interactive.then_some("pointer"));
+                        rt.menu_drawing_area.queue_draw();
+                    }
+                }
+            };
             let mmotion = gtk4::EventControllerMotion::new();
             let weak_enter = Rc::downgrade(&runtime);
             mmotion.connect_enter(move |_, x, y| {
                 if let Some(rt) = weak_enter.upgrade() {
                     *rt.menu_pointer_inside.borrow_mut() = true;
                     rt.cancel_menu_leave_timer();
-                    if let Some(layout) = rt.menu_layout.borrow().as_ref() {
-                        let eased = rt.menu_state.borrow().eased_progress();
-                        let hit = hit_test_radial_menu(layout, eased, x, y);
-                        let mut st = rt.menu_state.borrow_mut();
-                        let next_slot = match hit {
-                            RadialMenuHit::Slot(s) => Some(s),
-                            _ => None,
-                        };
-                        let next_bot = match hit {
-                            RadialMenuHit::BotRow(i) => Some(i),
-                            _ => None,
-                        };
-                        if st.hovered_slot != next_slot || st.hovered_bot_index != next_bot {
-                            st.hovered_slot = next_slot;
-                            st.hovered_bot_index = next_bot;
-                            let interactive = next_slot.is_some()
-                                || next_bot.is_some_and(|idx| {
-                                    rt.bot_options
-                                        .borrow()
-                                        .get(idx)
-                                        .is_some_and(|opt| opt.disabled_reason.is_none())
-                                });
-                            rt.menu_drawing_area
-                                .set_cursor_from_name(interactive.then_some("pointer"));
-                            rt.menu_drawing_area.queue_draw();
-                        }
-                    }
+                    update_menu_hover(&rt, x, y);
                 }
             });
             let weak_move = Rc::downgrade(&runtime);
             mmotion.connect_motion(move |_, x, y| {
                 if let Some(rt) = weak_move.upgrade() {
-                    if let Some(layout) = rt.menu_layout.borrow().as_ref() {
-                        let eased = rt.menu_state.borrow().eased_progress();
-                        let hit = hit_test_radial_menu(layout, eased, x, y);
-                        let mut st = rt.menu_state.borrow_mut();
-                        let next_slot = match hit {
-                            RadialMenuHit::Slot(s) => Some(s),
-                            _ => None,
-                        };
-                        let next_bot = match hit {
-                            RadialMenuHit::BotRow(i) => Some(i),
-                            _ => None,
-                        };
-                        if st.hovered_slot != next_slot || st.hovered_bot_index != next_bot {
-                            st.hovered_slot = next_slot;
-                            st.hovered_bot_index = next_bot;
-                            let interactive = next_slot.is_some()
-                                || next_bot.is_some_and(|idx| {
-                                    rt.bot_options
-                                        .borrow()
-                                        .get(idx)
-                                        .is_some_and(|opt| opt.disabled_reason.is_none())
-                                });
-                            rt.menu_drawing_area
-                                .set_cursor_from_name(interactive.then_some("pointer"));
-                            rt.menu_drawing_area.queue_draw();
-                        }
-                    }
+                    update_menu_hover(&rt, x, y);
                 }
             });
             let weak_leave = Rc::downgrade(&runtime);
@@ -2090,9 +2257,16 @@ impl LinuxPetHost {
                     *rt.menu_pointer_inside.borrow_mut() = false;
                     let changed = {
                         let mut st = rt.menu_state.borrow_mut();
-                        let was = st.hovered_slot.is_some() || st.hovered_bot_index.is_some();
+                        let was = st.hovered_slot.is_some()
+                            || st.hovered_bot_index.is_some()
+                            || st.hovered_work_index.is_some()
+                            || st.hovered_work_dismiss.is_some()
+                            || st.hovered_clear_all;
                         st.hovered_slot = None;
                         st.hovered_bot_index = None;
+                        st.hovered_work_index = None;
+                        st.hovered_work_dismiss = None;
+                        st.hovered_clear_all = false;
                         was
                     };
                     if changed {
@@ -2399,6 +2573,9 @@ fn quit_app_on_main_thread() {
     HOST.with(|slot| {
         let mut host = slot.borrow_mut();
         host.stop_fullscreen_watch();
+        if let Some(id) = host.pending_focus_timer.take() {
+            id.remove();
+        }
         if let Some(rt) = host.runtime.take() {
             rt.destroy();
         }
@@ -2537,4 +2714,65 @@ where
         let _ = tx.try_send(result);
     });
     rx.recv().await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "verifies focus_main_gtk_window raises a covered GTK4 Wayland window in isolated Mutter + Xwayland"]
+    fn verify_focus_main_gtk_window_raises_above_covering_window_on_wayland() {
+        gtk4::init().expect("gtk4::init on isolated Wayland + Xwayland Mutter session");
+        let main_win = gtk4::Window::builder()
+            .title("DeepBot")
+            .default_width(720)
+            .default_height(520)
+            .build();
+        main_win.present();
+
+        let ctx = glib::MainContext::default();
+        let pump = |ms: u64| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < deadline {
+                while ctx.iteration(false) {}
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        pump(300);
+
+        let mut backend = LinuxPetBackend;
+        let res = backend.show(&PetRenderState::default(), None);
+        assert!(res.ok, "expected pet window to open on Xwayland: {:?}", res.detail);
+        pump(250);
+
+        // Spawn a separate Wayland process that opens a covering GTK4 window and takes Mutter focus.
+        let mut cover = std::process::Command::new("/usr/bin/python3")
+            .arg("-c")
+            .arg(
+                "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk; \
+                 app = Gtk.Application(application_id='com.deepbot.test.cover'); \
+                 app.connect('activate', lambda a: (w := Gtk.ApplicationWindow(application=a, title='CoveringWindow'), w.set_default_size(640, 480), w.present())); \
+                 app.run(None)",
+            )
+            .env("GDK_BACKEND", "wayland")
+            .spawn()
+            .expect("spawn CoveringWindow");
+        pump(1000);
+
+        // Exercise the exact production focus_main_gtk_window() path used by "显示主窗口" / double-click / task click.
+        focus_main_gtk_window();
+        pump(400);
+
+        // Also test raising from hidden (hide-on-close) state!
+        hide_main_gtk_window();
+        pump(300);
+        focus_main_gtk_window();
+        pump(400);
+
+        let _ = backend.hide();
+        main_win.close();
+        let _ = cover.kill();
+        let _ = cover.wait();
+    }
 }

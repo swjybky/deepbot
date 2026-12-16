@@ -32,9 +32,15 @@ import {
   BUBBLE_HOVER_LEAVE_MS,
   MAX_VISIBLE_BUBBLES,
   PetBubbleQueue,
+  PetTaskReminderController,
+  TASK_REMINDER_DURATION_MS,
+  TASK_REMINDER_HOVER_LEAVE_MS,
+  TASK_REMINDER_INTERVAL_MS,
   bubbleBadgeLabel,
   bubblePriority,
   bubbleTtlMs,
+  isTaskReminderBubbleId,
+  taskReminderKindFromBubbleId,
 } from "../ui/state/pet-bubbles";
 import { preferences, setPreference } from "../ui/state/preferences";
 import { currentBotId } from "../ui/state/bots";
@@ -105,9 +111,9 @@ test("multiple notifications stack without overwriting each other and keep persi
   expect(bubbleTtlMs("approval")).toBeNull();
   expect(bubbleTtlMs("work_failed")).toBe(10_000);
   expect(bubbleTtlMs("ask")).toBe(10_000);
-  expect(bubbleTtlMs("work_done")).toBe(6_000);
-  expect(bubbleTtlMs("message")).toBe(6_000);
-  expect(bubbleTtlMs("voice_toast")).toBe(2_500);
+  expect(bubbleTtlMs("work_done")).toBe(8_000);
+  expect(bubbleTtlMs("message")).toBe(8_000);
+  expect(bubbleTtlMs("voice_toast")).toBe(4_000);
 
   // Voice toast is immediately replaced by an ordinary business notification.
   queue.enqueueVoiceToast({ id: "xiaobo", name: "小波", color: "#6A2CF0" }, "已发送给小波", 1_000);
@@ -168,10 +174,11 @@ test("multiple notifications stack without overwriting each other and keep persi
   // Voice toast never competes with active business/approval bubbles.
   expect(queue.enqueueVoiceToast({ id: "xiaobo", name: "小波", color: "#6A2CF0" }, "已发送", 1_600)).toBe(false);
 
-  // Ordinary notifications expire on their own independent timers while approval never expires.
-  expect(queue.tick(7_100)).toBe(true); // msg:1 (1_100 + 6_000) expires first
+  // Ordinary notifications expire on their own independent 8s timers while approval never expires.
+  expect(queue.tick(9_099)).toBe(false);
+  expect(queue.tick(9_100)).toBe(true); // msg:1 (1_100 + 8_000) expires first
   expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["approval:att1", "work:w2"]);
-  expect(queue.tick(7_500)).toBe(true); // work:w2 (1_500 + 6_000) expires independently
+  expect(queue.tick(9_500)).toBe(true); // work:w2 (1_500 + 8_000) expires independently
   expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["approval:att1"]);
 
   // Approval never expires even after 10 minutes.
@@ -189,7 +196,7 @@ test("stack caps at 4 visible bubbles, folds earliest non-persistent entries int
   // 4 notifications stack cleanly newest-first from the pet upward with zero overflow.
   expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["msg:4", "msg:3", "msg:2", "msg:1"]);
   expect(queue.renderStack().overflowCount).toBe(0);
-  expect(queue.nextExpiryAt()).toBe(7_000); // earliest expiry belongs to msg:1 (1_000 + 6_000)
+  expect(queue.nextExpiryAt()).toBe(9_000); // earliest expiry belongs to msg:1 (1_000 + 8_000)
 
   // 5th notification smoothly folds the oldest visible bubble (msg:1) into overflow.
   queue.enqueue(makeEvent({ id: "msg:5", kind: "message", botId: "ops", botName: "运维助手", body: "第五条" }), 4_500);
@@ -235,17 +242,17 @@ test("stack caps at 4 visible bubbles, folds earliest non-persistent entries int
 
 test("independent per-bubble expiry and per-bubble hover pause keep other stacked bubbles running smoothly", () => {
   const queue = new PetBubbleQueue();
-  queue.enqueue(makeEvent({ id: "msg:h1", kind: "message", botId: "xiaocai", botName: "小菜", body: "先到 6s" }), 10_000);
+  queue.enqueue(makeEvent({ id: "msg:h1", kind: "message", botId: "xiaocai", botName: "小菜", body: "先到 8s" }), 10_000);
   queue.enqueue(makeEvent({ id: "ask:h2", kind: "ask", botId: "xiaobo", botName: "小波", body: "后到 10s" }), 11_000);
   expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["ask:h2", "msg:h1"]);
-  expect(queue.nextExpiryAt()).toBe(16_000);
+  expect(queue.nextExpiryAt()).toBe(18_000);
 
-  // Hovering only ask:h2 pauses ask:h2 while msg:h1 still expires independently at 16_000!
+  // Hovering only ask:h2 pauses ask:h2 while msg:h1 still expires independently at 18_000!
   expect(queue.setHovered(true, 15_000, "ask:h2")).toBe(true);
   expect(queue.isHovered("ask:h2")).toBe(true);
   expect(queue.isHovered("msg:h1")).toBe(false);
-  expect(queue.nextExpiryAt()).toBe(16_000);
-  expect(queue.tick(16_000)).toBe(true);
+  expect(queue.nextExpiryAt()).toBe(18_000);
+  expect(queue.tick(18_000)).toBe(true);
   expect(queue.renderStack().bubbles.map((b) => b.id)).toEqual(["ask:h2"]);
   expect(queue.nextExpiryAt()).toBeNull();
   expect(queue.tick(50_000)).toBe(false);
@@ -259,7 +266,7 @@ test("independent per-bubble expiry and per-bubble hover pause keep other stacke
 
   // Single-bubble hover near expiry grants the full BUBBLE_HOVER_LEAVE_MS (2s) grace window on leave.
   queue.enqueue(makeEvent({ id: "msg:h3", kind: "message", body: "悬停测试" }), 60_000);
-  expect(queue.setHovered(true, 65_000)).toBe(true);
+  expect(queue.setHovered(true, 67_000)).toBe(true);
   expect(queue.nextExpiryAt()).toBeNull();
   expect(queue.setHovered(false, 80_000)).toBe(true);
   expect(queue.nextExpiryAt()).toBe(80_000 + BUBBLE_HOVER_LEAVE_MS);
@@ -763,4 +770,95 @@ test("long notifications preserve untruncated fullBody for hover expansion while
   expect(stacked[0]?.fullBody).toBeUndefined();
   expect(stacked[1]?.body).toBe(longEvent.payload.body);
   expect(stacked[1]?.fullBody).toBe(fullFormatted);
+});
+
+test("periodic task reminder alternates running and unseen on a calm 11s interval for 7s, pauses on hover, and stays silent when empty", () => {
+  expect(TASK_REMINDER_INTERVAL_MS).toBeGreaterThanOrEqual(10_000);
+  expect(TASK_REMINDER_INTERVAL_MS).toBeLessThanOrEqual(12_000);
+  expect(TASK_REMINDER_DURATION_MS).toBeGreaterThanOrEqual(6_000);
+  expect(TASK_REMINDER_DURATION_MS).toBeLessThanOrEqual(8_000);
+  expect(TASK_REMINDER_DURATION_MS).toBe(7_000);
+  expect(TASK_REMINDER_INTERVAL_MS).toBe(11_000);
+
+  const ctrl = new PetTaskReminderController();
+
+  // Empty state (0 running, 0 unseen): completely silent with no scheduled timer.
+  ctrl.sync({ active: true, dnd: false, suppressed: false, runningCount: 0, unseenCount: 0 }, 1_000);
+  expect(ctrl.renderBubble()).toBeUndefined();
+  expect(ctrl.nextTickAt()).toBeNull();
+  expect(ctrl.tick(20_000)).toBe(false);
+  expect(ctrl.renderBubble()).toBeUndefined();
+
+  // Both running (2) and unseen (3) active: first pops at t0 + 11s with running, stays visible 7s,
+  // hides and waits 11s quietly, then alternates to unseen!
+  ctrl.sync({ active: true, dnd: false, suppressed: false, runningCount: 2, unseenCount: 3 }, 10_000);
+  expect(ctrl.renderBubble()).toBeUndefined();
+  expect(ctrl.nextTickAt()).toBe(21_000);
+
+  expect(ctrl.tick(20_999)).toBe(false);
+  expect(ctrl.tick(21_000)).toBe(true);
+  const first = ctrl.renderBubble()!;
+  expect(first.kind).toBe("task_reminder_running");
+  expect(first.body).toBe("正在进行 2 个任务");
+  expect(isTaskReminderBubbleId(first.id)).toBe(true);
+  expect(taskReminderKindFromBubbleId(first.id)).toBe("running");
+  expect(ctrl.nextTickAt()).toBe(28_000);
+
+  // Stays visible until full 7s duration elapses, then hides cleanly and schedules an 11s quiet gap.
+  expect(ctrl.tick(27_999)).toBe(false);
+  expect(ctrl.tick(28_000)).toBe(true);
+  expect(ctrl.renderBubble()).toBeUndefined();
+  expect(ctrl.nextTickAt()).toBe(39_000);
+
+  // Second round alternates to unseen.
+  expect(ctrl.tick(39_000)).toBe(true);
+  const second = ctrl.renderBubble()!;
+  expect(second.kind).toBe("task_reminder_unseen");
+  expect(second.body).toBe("有 3 个任务已完成未看");
+  expect(taskReminderKindFromBubbleId(second.id)).toBe("unseen");
+
+  // Hovering pauses the 7s hide timer indefinitely; leaving resumes with remaining countdown (or 2s floor).
+  expect(ctrl.setHovered(true, 45_500, second.id)).toBe(true);
+  expect(ctrl.nextTickAt()).toBeNull();
+  expect(ctrl.tick(70_000)).toBe(false);
+  expect(ctrl.renderBubble()?.id).toBe(second.id);
+  expect(ctrl.setHovered(false, 70_000, second.id)).toBe(true);
+  expect(ctrl.nextTickAt()).toBe(70_000 + TASK_REMINDER_HOVER_LEAVE_MS);
+  expect(ctrl.tick(70_000 + TASK_REMINDER_HOVER_LEAVE_MS)).toBe(true);
+  expect(ctrl.renderBubble()).toBeUndefined();
+  expect(ctrl.nextTickAt()).toBe(70_000 + TASK_REMINDER_HOVER_LEAVE_MS + TASK_REMINDER_INTERVAL_MS);
+
+  // Hovering early (e.g. after 2s, 5s remaining) preserves the full 5s remaining on leave.
+  ctrl.sync({ active: true, dnd: false, suppressed: false, runningCount: 1, unseenCount: 0 }, 72_500);
+  const nextAt = ctrl.nextTickAt()!;
+  expect(ctrl.tick(nextAt)).toBe(true);
+  const earlyHover = ctrl.renderBubble()!;
+  expect(earlyHover.body).toBe("正在进行 1 个任务");
+  expect(ctrl.setHovered(true, nextAt + 2_000, earlyHover.id)).toBe(true);
+  expect(ctrl.nextTickAt()).toBeNull();
+  expect(ctrl.tick(nextAt + 20_000)).toBe(false);
+  expect(ctrl.setHovered(false, nextAt + 20_000, earlyHover.id)).toBe(true);
+  expect(ctrl.nextTickAt()).toBe(nextAt + 25_000);
+  expect(ctrl.tick(nextAt + 24_999)).toBe(false);
+
+  // Live clearing to 0/0 withdraws the currently visible bubble immediately and stays quiet!
+  expect(ctrl.sync({ active: true, dnd: false, suppressed: false, runningCount: 0, unseenCount: 0 }, nextAt + 24_999)).toBe(true);
+  expect(ctrl.renderBubble()).toBeUndefined();
+  expect(ctrl.nextTickAt()).toBeNull();
+
+  // Only unseen > 0 -> reminds unseen; dismissing via × hides immediately and schedules next cycle.
+  ctrl.sync({ active: true, dnd: false, suppressed: false, runningCount: 0, unseenCount: 4 }, 120_000);
+  expect(ctrl.tick(131_000)).toBe(true);
+  const third = ctrl.renderBubble()!;
+  expect(third.body).toBe("有 4 个任务已完成未看");
+  expect(ctrl.dismiss(third.id, 131_500)).toBe(true);
+  expect(ctrl.renderBubble()).toBeUndefined();
+  expect(ctrl.nextTickAt()).toBe(131_500 + TASK_REMINDER_INTERVAL_MS);
+
+  // Suppressed while real notifications or pet task list are open, or in DND.
+  expect(ctrl.tick(131_500 + TASK_REMINDER_INTERVAL_MS)).toBe(true);
+  expect(ctrl.renderBubble()).toBeDefined();
+  expect(ctrl.sync({ active: true, dnd: false, suppressed: true, runningCount: 0, unseenCount: 4 }, 145_000)).toBe(true);
+  expect(ctrl.renderBubble()).toBeUndefined();
+  expect(ctrl.nextTickAt()).toBeNull();
 });

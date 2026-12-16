@@ -142,3 +142,18 @@ export function markDoneWorksSeen(botId: string, ids: ReadonlySet<string>) {
     if (newlySeen.length) save({ ...state, [botId]: { ...entry, seen: [...entry.seen, ...newlySeen] } });
   });
 }
+
+/** Marks every currently unseen completed work across all bots as seen (synced & local). */
+export function markAllDoneWorksSeen(): number {
+  let cleared = 0;
+  untracked(() => {
+    const lists = doneWorkByBot();
+    for (const botId of lists.keys()) {
+      const unseen = unseenDoneWorkIds(botId);
+      if (unseen.size === 0) continue;
+      cleared += unseen.size;
+      markDoneWorksSeen(botId, new Set(unseen.keys()));
+    }
+  });
+  return cleared;
+}

@@ -66,7 +66,7 @@ interface ActiveVoiceSession {
 const DEFAULT_BOT_FALLBACK = { id: "", name: "DeepBot", color: "#6A2CF0" };
 const TICK_INTERVAL_MS = 150;
 const ERROR_TOAST_TTL_MS = 4_000;
-const RECEIPT_TOAST_TTL_MS = 2_500;
+const RECEIPT_TOAST_TTL_MS = 4_000;
 
 const phase = signal<PetVoicePhase>("idle");
 const holdReleasedWhileStarting = signal(false);
