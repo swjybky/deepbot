@@ -381,3 +381,113 @@ test("keeps reading position anchored across load-more history prepends containi
   await app.scroll("id:chat-scroll", -1800);
   await app.waitUntil(() => app.storage().workSeen?.includes("w-archived-above") === true);
 });
+
+test("row anchor compensates height growth and shrink above viewport while ignoring changes below anchor", () => {
+  const ctrl = createChatScrollController();
+  const ids = ["m1", "m2", "m3", "m4", "m5"];
+
+  ctrl.setContentOriginY(76);
+  ctrl.setListOriginY(46);
+  ctrl.onRowLayout("m1", 0, 200);
+  ctrl.onRowLayout("m2", 210, 200);
+  ctrl.onRowLayout("m3", 420, 200);
+  ctrl.onRowLayout("m4", 630, 200);
+  ctrl.onRowLayout("m5", 840, 200);
+
+  // Settle at bottom first (contentHeight = 1200, viewport = 600, maxY = 600), then scroll up to y = 500.
+  ctrl.onScroll(metrics(600, 1200, 600), ids);
+  expect(ctrl.onScroll(metrics(500, 1200, 600), ids)).toEqual({
+    scrollToEnd: false,
+    followBottom: false,
+    showJumpToBottom: true,
+  });
+  // First row starting at or below y=500 is m3: contentY = 76 + 46 + 420 = 542 -> relY = 42.
+  expect(ctrl.currentAnchor()).toEqual({ id: "m3", relY: 42 });
+
+  // Image in m1 (above m3) loads and expands by +300px: m3 shifts from 420 -> 720.
+  expect(ctrl.onRowLayout("m1", 0, 500)).toBeNull();
+  expect(ctrl.onRowLayout("m2", 510, 200)).toBeNull();
+  expect(ctrl.onRowLayout("m3", 720, 200)).toBe(800);
+
+  // Stale pre-scrollTo onScroll (500) must not corrupt the anchor or drop subsequent deltas.
+  expect(ctrl.onScroll(metrics(500, 1500, 600), ids)).toEqual({
+    scrollToEnd: false,
+    followBottom: false,
+    showJumpToBottom: true,
+  });
+  expect(ctrl.currentAnchor()).toEqual({ id: "m3", relY: 42 });
+
+  // Second image in m2 expands by +160px BEFORE native reports 800: m3 shifts 720 -> 880 -> targetY = 960.
+  expect(ctrl.onRowLayout("m2", 510, 360)).toBeNull();
+  expect(ctrl.onRowLayout("m3", 880, 200)).toBe(960);
+
+  // Stale 500 and intermediate 800 are both ignored until 960 lands.
+  ctrl.onScroll(metrics(800, 1660, 600), ids);
+  expect(ctrl.currentAnchor()).toEqual({ id: "m3", relY: 42 });
+  ctrl.onScroll(metrics(960, 1660, 600), ids);
+  expect(ctrl.lastOffsetY()).toBe(960);
+
+  // Image BELOW anchor (m4) expands by +300px: m3 does not move -> no scroll compensation!
+  expect(ctrl.onRowLayout("m4", 1090, 500)).toBeNull();
+  expect(ctrl.onRowLayout("m5", 1600, 200)).toBeNull();
+  expect(ctrl.lastOffsetY()).toBe(960);
+
+  // Image above anchor (m2) fails and shrinks by -120px: m3 shifts 880 -> 760 -> targetY = 840.
+  expect(ctrl.onRowLayout("m3", 760, 200)).toBe(840);
+  ctrl.onScroll(metrics(840, 1840, 600), ids);
+  expect(ctrl.lastOffsetY()).toBe(840);
+});
+
+test("row anchor handles listOriginY drop plus prepend in one pass and never fights user drag", () => {
+  const ctrl = createChatScrollController();
+  const initialIds = ["m40", "m41"];
+
+  ctrl.setContentOriginY(76);
+  ctrl.setListOriginY(46);
+  ctrl.onRowLayout("m40", 0, 80);
+  ctrl.onRowLayout("m41", 90, 80);
+  ctrl.onScroll(metrics(600, 1200, 600), initialIds);
+  ctrl.onScroll(metrics(100, 1200, 600), initialIds);
+  // m40 contentY = 122 >= 100 -> anchor is m40 with relY = 22.
+  expect(ctrl.currentAnchor()).toEqual({ id: "m40", relY: 22 });
+
+  // Last history page loads: chat-history-bar disappears (listOriginY 46 -> 0) and 2000px prepends above m40.
+  expect(ctrl.setListOriginY(0)).toBe(54);
+  expect(ctrl.onRowLayout("m40", 2000, 80)).toBe(2054);
+  expect(ctrl.currentAnchor()).toEqual({ id: "m40", relY: 22 });
+
+  // Active user drag cancels pending anchor compensation and updates anchor as user scrolls.
+  ctrl.onDragStart();
+  expect(ctrl.onRowLayout("m40", 2200, 80)).toBeNull();
+  ctrl.onScroll(metrics(1500, 4000, 600), ["m00", "m40", "m41"]);
+  ctrl.onScrollEnd();
+  expect(ctrl.lastOffsetY()).toBe(1500);
+});
+
+test("short-thread loadMore captures anchor from followBottom state and adjusts relY cleanly when clamped", () => {
+  const ctrl = createChatScrollController();
+  const initialIds = ["m40", "m41"];
+
+  ctrl.setContentOriginY(76);
+  ctrl.setListOriginY(46);
+  ctrl.onRowLayout("m40", 0, 80);
+  ctrl.onRowLayout("m41", 90, 80);
+  ctrl.onScroll(metrics(0, 300, 600), initialIds);
+  expect(ctrl.isFollowingBottom()).toBe(true);
+
+  // User presses loadMore without having scrolled up first.
+  ctrl.onLoadMoreStart(initialIds);
+  expect(ctrl.isFollowingBottom()).toBe(false);
+  expect(ctrl.currentAnchor()).toEqual({ id: "m40", relY: 122 });
+
+  // 2500px prepends above m40; total contentHeight = 2800 -> maxScrollY = 2200, so native clamps 2500 -> 2200.
+  expect(ctrl.onRowLayout("m40", 2500, 80)).toBe(2500);
+  expect(ctrl.onScroll(metrics(2200, 2800, 600), ["m00", "m40", "m41"])).toEqual({
+    scrollToEnd: false,
+    followBottom: false,
+    showJumpToBottom: false,
+  });
+  // After clamping at 2200, relY synced to 2622 - 2200 = 422, so later image expansion (+300) moves to 2500.
+  expect(ctrl.currentAnchor()).toEqual({ id: "m40", relY: 422 });
+  expect(ctrl.onRowLayout("m40", 2800, 80)).toBe(2500);
+});

@@ -7,6 +7,36 @@ export interface ImageBoxSize {
 
 const MAX_DOCUMENT_NODES = 6000;
 const MAX_DOCUMENT_DEPTH = 40;
+const MAX_NATURAL_SIZE_CACHE = 512;
+
+const naturalSizeCache = new Map<string, ImageBoxSize>();
+
+/** Looks up the cached natural pixel dimensions for a previously decoded Markdown image. */
+export function getCachedMarkdownImageSize(key: string): ImageBoxSize | null {
+  if (!key) return null;
+  const hit = naturalSizeCache.get(key);
+  if (!hit) return null;
+  naturalSizeCache.delete(key);
+  naturalSizeCache.set(key, hit);
+  return hit;
+}
+
+/** Caches natural pixel dimensions so remounted/revisited Markdown images reserve their exact height immediately. */
+export function rememberMarkdownImageSize(key: string, size: ImageBoxSize): void {
+  if (!key || !Number.isFinite(size.width) || !Number.isFinite(size.height) || size.width <= 0 || size.height <= 0) {
+    return;
+  }
+  if (naturalSizeCache.has(key)) naturalSizeCache.delete(key);
+  naturalSizeCache.set(key, { width: size.width, height: size.height });
+  if (naturalSizeCache.size > MAX_NATURAL_SIZE_CACHE) {
+    const oldest = naturalSizeCache.keys().next().value;
+    if (oldest !== undefined) naturalSizeCache.delete(oldest);
+  }
+}
+
+export function clearMarkdownImageSizeCache(): void {
+  naturalSizeCache.clear();
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

@@ -2,7 +2,7 @@ import { computed, effect, Image, signal, Text, untracked, View } from "nsh";
 import type { TextViewImage } from "nsh/base";
 import { parseMarkdownImageTarget, previewImageKey, type PreviewState, type PreviewUpdate } from "../../../../packages/agent/src/protocol";
 import { Button } from "./Button";
-import { fitMarkdownImageBox, type ImageBoxSize } from "./markdown-image";
+import { fitMarkdownImageBox, getCachedMarkdownImageSize, rememberMarkdownImageSize, type ImageBoxSize } from "./markdown-image";
 
 export interface MarkdownImageSource {
   readonly scopeKey: string;
@@ -35,11 +35,18 @@ export function MarkdownImage(props: {
   const webAttempt = signal(0);
   const refreshing = signal(false);
   const target = computed(() => parseMarkdownImageTarget(props.image.src));
+  const sizeCacheKey = computed(() => {
+    const parsed = target();
+    if (parsed.kind === "web") return `web::${parsed.url}`;
+    if (parsed.kind === "file") return `${props.source?.scopeKey ?? ""}::${props.image.src}`;
+    return "";
+  });
   let loadedKey = "";
 
   effect(() => {
     const parsed = target();
     const src = props.image.src;
+    const cachedSize = getCachedMarkdownImageSize(untracked(sizeCacheKey));
     if (parsed.kind === "invalid") {
       loadedKey = "";
       untracked(() => {
@@ -54,7 +61,7 @@ export function MarkdownImage(props: {
       webAttempt();
       loadedKey = "";
       untracked(() => {
-        natural.set(null);
+        natural.set(cachedSize);
         webError.set("");
         state.set({ status: "loading" });
         props.onStateChange?.(src, false);
@@ -81,7 +88,7 @@ export function MarkdownImage(props: {
     if (!ready) {
       if (untracked(state).status === "ready") return;
       untracked(() => {
-        natural.set(null);
+        natural.set(cachedSize);
         state.set({ status: "loading" });
         props.onStateChange?.(src, false);
       });
@@ -91,7 +98,7 @@ export function MarkdownImage(props: {
     let stopLoad: (() => void) | undefined;
     untracked(() => {
       loadedKey = "";
-      natural.set(null);
+      natural.set(cachedSize);
       state.set({ status: "loading" });
       props.onStateChange?.(src, false);
       void previewImageKey(src).then(
@@ -243,7 +250,10 @@ export function MarkdownImage(props: {
             accessibilityLabel={readyLabel()}
             testID="markdown-image-img"
             onLoad={(e) => {
-              if (e.size.width > 0 && e.size.height > 0) natural.set(e.size);
+              if (e.size.width > 0 && e.size.height > 0) {
+                rememberMarkdownImageSize(untracked(sizeCacheKey), e.size);
+                natural.set(e.size);
+              }
             }}
             onError={(e) => {
               const parsed = untracked(target);
@@ -258,8 +268,8 @@ export function MarkdownImage(props: {
       </If>
       <If when={!isError() && (!imageSrc() || refreshing())}>
         <View
-          class="max-w-full justify-center gap-1 rounded-control border border-edge bg-secondary px-3 py-2.5"
-          style={{ width: Math.min(Math.max(160, props.maxWidth), 360), minHeight: 56 }}
+          class="max-w-full items-center justify-center gap-1 rounded-control border border-edge bg-secondary px-3 py-2.5"
+          style={{ width: box().width, height: box().height }}
           testID="markdown-image-loading"
         >
           <Text class="text-label text-muted-foreground">{loadingMessage()}</Text>

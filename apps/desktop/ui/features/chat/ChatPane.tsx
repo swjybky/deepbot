@@ -1,4 +1,4 @@
-import { computed, effect, Scroll, signal, Text, untracked, View, type ScrollRef, type ViewRef } from "nsh";
+import { cleanup, computed, effect, Scroll, signal, Text, untracked, View, type ScrollRef, type ViewRef } from "nsh";
 import { titleBar } from "nsh/desktop";
 import { avatarHover, BotAvatar, Button, EmptyState, FloatingHeader, IconButton, measureRect, Pressable, ThinkingIndicator } from "../../components";
 import { bots, conversationItems, currentBot, currentBotId, currentMessages, reverifyBot } from "../../state/bots";
@@ -96,8 +96,10 @@ export function ChatPane() {
   let lastBotWasGuest = false;
   let previousUnsharedBotId = "";
   let lastThreadId = "";
-  let lastContentHeight = 0;
-  let prependAnchor: { threadId: string; prevScrollY: number; prevHeight: number; firstId?: string | undefined } | null = null;
+  const orderedItemIds = () => untracked(conversationItems).map((item) => item.id);
+  const applyAnchorScroll = (targetY: number | null) => {
+    if (targetY !== null) scroll?.scrollTo({ y: targetY, animated: false });
+  };
   const applyScrollDecision = (decision: ChatScrollDecision, threadId = lastThreadId) => {
     showJumpToBottom.set(decision.showJumpToBottom);
     if (threadId) setThreadScrolledUp(threadId, !decision.followBottom);
@@ -121,8 +123,6 @@ export function ChatPane() {
       lastBotWasGuest = bot.share?.role === "guest";
       if (!lastBotWasGuest && bot.id === currentBotId()) previousUnsharedBotId = bot.id;
       lastThreadId = bot.threadId ?? "";
-      lastContentHeight = 0;
-      prependAnchor = null;
       applyScrollDecision(scrollState.onThreadChange(), lastThreadId);
     }
   });
@@ -130,49 +130,22 @@ export function ChatPane() {
     const threadId = currentBot().threadId;
     if (!threadId) return;
     if (remoteThread() && history().error?.request === "recent") { void loadRecentRemoteHistory(threadId); return; }
-    scrollState.onLoadMoreStart();
+    scrollState.onLoadMoreStart(orderedItemIds());
     setThreadScrolledUp(threadId, true);
-    prependAnchor = {
-      threadId,
-      prevScrollY: scrollState.lastOffsetY(),
-      prevHeight: lastContentHeight,
-      firstId: currentMessages()[0]?.id,
-    };
-    void loadMoreHistory(threadId).then(
-      (added) => {
-        if (added === 0 && prependAnchor?.threadId === threadId) prependAnchor = null;
-      },
-      () => {
-        if (prependAnchor?.threadId === threadId) prependAnchor = null;
-      },
-    );
+    void loadMoreHistory(threadId).catch(() => {});
   };
-  const handleContentLayout = (event: { bounds: { size: { width: number; height: number } } }) => {
+  const handleContentLayout = (event: { bounds: { origin: { y: number }; size: { width: number; height: number } } }) => {
     visibleResults.schedule();
     const nextWidth = event.bounds.size.width;
     if (Math.abs(nextWidth - untracked(contentWidth)) >= 1) contentWidth.set(nextWidth);
     const nextHeight = event.bounds.size.height;
-    const threadId = currentBot().threadId ?? "";
-    if (prependAnchor && prependAnchor.threadId === threadId) {
-      const firstId = currentMessages()[0]?.id;
-      if (firstId === prependAnchor.firstId) {
-        lastContentHeight = nextHeight;
-        prependAnchor.prevHeight = nextHeight;
-        return;
-      }
-      const delta = nextHeight - prependAnchor.prevHeight;
-      const targetY = Math.max(0, prependAnchor.prevScrollY + delta);
-      prependAnchor = null;
-      lastContentHeight = nextHeight;
-      scrollState.onPrependScroll(targetY);
-      scroll?.scrollTo({ y: targetY, animated: false });
-      return;
+    applyAnchorScroll(scrollState.setContentOriginY(event.bounds.origin.y));
+    if (!scrollState.isFollowingBottom() && !scrollState.currentAnchor()) {
+      scrollState.captureAnchor(orderedItemIds());
     }
-    lastContentHeight = nextHeight;
     if (scrollState.onContentLayout(nextHeight)) scroll?.scrollToEnd({ animated: false });
   };
   const jumpToBottom = () => {
-    prependAnchor = null;
     applyScrollDecision(scrollState.onJumpToBottom(), lastThreadId);
   };
   let handledScrollSeq = untracked(chatScrollToBottomSeq);
@@ -198,7 +171,7 @@ export function ChatPane() {
             viewportWidth: e.size.width,
             viewportHeight: e.size.height,
             contentHeight: e.contentSize.height,
-          }));
+          }, orderedItemIds()));
         }} class="flex-1" contentClass="px-6 pb-4 pt-[76px]">
           <View onLayout={handleContentLayout}
             class={`w-full min-w-0 gap-2.5 self-center ${sharedThread() ? "max-w-[760px]" : "max-w-[960px]"}`}
@@ -236,16 +209,23 @@ export function ChatPane() {
               </View>
             </If>
             <If when={showEmpty()}><EmptyState text="开始聊天，或把一件事交给 Bot" /></If>
-            <View selectable class={`w-full min-w-0 ${sharedThread() ? "mt-auto gap-3.5" : "gap-2.5"}`}>
+            <View selectable onLayout={(e) => applyAnchorScroll(scrollState.setListOriginY(e.bounds.origin.y))} class={`w-full min-w-0 ${sharedThread() ? "mt-auto gap-3.5" : "gap-2.5"}`}>
               <Each of={conversationItems()} key={(item) => item.id}>
                 {(item) => {
                   // The row key includes its kind. Keep the bubble mounted as snapshots update its props.
-                  if (untracked(() => !!item().attention)) return <AttentionCard attention={item().attention!} />;
-                  if (untracked(() => !!item().placeholder)) return <HeldAttentionCard placeholder={item().placeholder!} />;
+                  const rowId = untracked(() => item().id);
+                  cleanup(() => scrollState.removeRow(rowId));
+                  const onRowLayout = (e: { bounds: { origin: { y: number }; size: { height: number } } }) => {
+                    applyAnchorScroll(scrollState.onRowLayout(rowId, e.bounds.origin.y, e.bounds.size.height));
+                  };
+                  if (untracked(() => !!item().attention)) return <View class="w-full min-w-0" onLayout={onRowLayout}><AttentionCard attention={item().attention!} /></View>;
+                  if (untracked(() => !!item().placeholder)) return <View class="w-full min-w-0" onLayout={onRowLayout}><HeldAttentionCard placeholder={item().placeholder!} /></View>;
                   const hasResult = untracked(() => !!item().message?.resultWorkId);
                   const contentRef = hasResult ? visibleResults.register(() => item().message!.id) : undefined;
-                  return <MessageBubble threadId={currentBot().threadId ?? ""} message={item().message!} maxImageWidth={maxImageWidth()} onImageSettled={onImageSettled}
-                    {...(contentRef ? { contentRef, onGeometryChange: visibleResults.schedule } : {})} />;
+                  return <View class="w-full min-w-0" onLayout={onRowLayout}>
+                    <MessageBubble threadId={currentBot().threadId ?? ""} message={item().message!} maxImageWidth={maxImageWidth()} onImageSettled={onImageSettled}
+                      {...(contentRef ? { contentRef, onGeometryChange: visibleResults.schedule } : {})} />
+                  </View>;
                 }}
               </Each>
               <If when={replyPending()}><ThinkingIndicator color={currentBot().color} label={activityLabel()} /></If>

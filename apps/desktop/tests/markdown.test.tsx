@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import { PREVIEW_OPEN_IN_SYSTEM, previewImageKey, previewLinkKey, type PreviewRef } from "../../../packages/agent/src/protocol";
 import { TextView, type TextViewInline, type TextViewTable } from "nsh/base";
-import { fitMarkdownImageBox, normalizeImageBlocks } from "../ui/components/markdown-image";
+import { clearMarkdownImageSizeCache, fitMarkdownImageBox, getCachedMarkdownImageSize, normalizeImageBlocks, rememberMarkdownImageSize } from "../ui/components/markdown-image";
 import { keepLineBreaks, planTableColumns, prepareMarkdown } from "../ui/components/markdown-table";
 
 const desktop = { width: 1280, height: 800, platform: "linux" } as const;
@@ -820,4 +820,18 @@ test("remote unpreviewable file or folder shows download button in FileViewer er
     "/tmp/saved/app-release.apk",
     "/tmp/saved/bundle.zip",
   ]);
+});
+
+test("markdown image natural size cache remembers decoded sizes and evicts oldest entries", () => {
+  clearMarkdownImageSizeCache();
+  rememberMarkdownImageSize("scope::a.png", { width: 360, height: 720 });
+  rememberMarkdownImageSize("scope::invalid.png", { width: 0, height: 100 });
+  expect(getCachedMarkdownImageSize("scope::a.png")).toEqual({ width: 360, height: 720 });
+  expect(getCachedMarkdownImageSize("scope::invalid.png")).toBeNull();
+  for (let i = 0; i < 520; i++) {
+    rememberMarkdownImageSize(`scope::img-${i}.png`, { width: 400, height: 300 + i });
+  }
+  expect(getCachedMarkdownImageSize("scope::a.png")).toBeNull();
+  expect(getCachedMarkdownImageSize("scope::img-519.png")).toEqual({ width: 400, height: 819 });
+  clearMarkdownImageSizeCache();
 });
