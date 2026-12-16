@@ -60,7 +60,7 @@
 
 | 场景 | 功能文件 |
 | --- | --- |
-| `chat-send`、`chat-attachments`、`chat-image`、`chat-image-gallery`、`chat-file-link-download` | chat.md |
+| `chat-send`、`chat-attachments`、`chat-image`、`chat-image-gallery`、`chat-file-link-download`、`chat-header-activity` | chat.md |
 | `create-bot`、`create-bot-import` | create-bot.md |
 | `bot-configuration`、`bot-rules`、`bot-routines`、`routine-work-relay`、`bot-folders` | bot-configuration.md |
 | `work-start`、`work-overview`、`work-review`、`work-cancel`、`work-supplement` | work.md |

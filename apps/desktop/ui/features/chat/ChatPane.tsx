@@ -13,6 +13,7 @@ import { ShareMarker } from "../../components/ShareMarker";
 import { sharedBotLabel } from "../../state/sharing";
 import { Composer } from "./Composer";
 import { MessageBubble } from "./MessageBubble";
+import { BotActivityBadge } from "./BotActivityPopover";
 import { createChatScrollController, type ChatScrollDecision } from "./chat-scroll";
 import { watchVisibleResults } from "./visible-results";
 
@@ -260,7 +261,10 @@ export function ChatPane() {
 
       <Composer />
       <FloatingHeader>
-        <BotPill />
+        <View class="flex-row items-center gap-2" style={{ pointerEvents: "box-none" }}>
+          <BotPill />
+          <BotActivityBadge />
+        </View>
         <View class="absolute top-3.5" style={{ right: shareInset() }}>
           <If when={disconnected()}><Button label="重连" size="sm" onPress={connectAgent} testID="agent-reconnect" /></If>
         </View>

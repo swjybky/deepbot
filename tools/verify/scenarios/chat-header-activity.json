@@ -1,0 +1,112 @@
+{
+  "feature": "chat",
+  "order": 15,
+  "description": "聊天顶栏 Bot 胶囊右侧显示运行事项圆形计数徽章，点击展开事项与即将进行例行浮层且不打开右侧信息面板",
+  "steps": [
+    {
+      "wait": "id:chat-header-work-badge"
+    },
+    {
+      "wait": "id:chat-header-work-badge >> text:0"
+    },
+    {
+      "press": "id:chat-header-work-badge"
+    },
+    {
+      "wait": "id:chat-header-activity-popover"
+    },
+    {
+      "wait": "id:chat-header-works-empty"
+    },
+    {
+      "wait": "id:chat-header-routines-empty"
+    },
+    {
+      "raw": "if (app.shows(\"id:bot-info\")) throw new Error(\"bot-info should stay closed when opening header popover\");"
+    },
+    {
+      "screenshot": "popover-empty"
+    },
+    {
+      "press": "id:chat-header-work-badge"
+    },
+    {
+      "gone": "id:chat-header-activity-popover"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL routine_set {\"name\":\"顶栏例行{{token}}\",\"prompt\":\"每日巡检汇报\",\"enabled\":true,\"triggerType\":\"schedule\",\"nextRunAt\":\"2099-01-01T09:00:00+08:00\",\"intervalMs\":86400000}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "waitText": "VERIFY_DONE routine_set"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_start {\"reply\":\"已开顶栏事项 {{token}}\",\"title\":\"顶栏事项{{token}}\",\"goal\":\"VERIFY_TOOL bash {\\\"command\\\":\\\"sleep 120\\\"}\",\"criteria\":[\"完成\"],\"assignee\":\"self\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:已开顶栏事项 {{token}}"
+    },
+    {
+      "wait": "id:chat-header-work-badge >> text:1"
+    },
+    {
+      "screenshot": "badge-active"
+    },
+    {
+      "press": "id:chat-header-work-badge"
+    },
+    {
+      "wait": "id:chat-header-activity-popover"
+    },
+    {
+      "wait": "id:chat-header-works-section >> text:顶栏事项{{token}}"
+    },
+    {
+      "wait": "id:chat-header-routines-section >> text:顶栏例行{{token}}"
+    },
+    {
+      "raw": "if (app.shows(\"id:bot-info\")) throw new Error(\"bot-info should stay closed when inspecting active popover\");"
+    },
+    {
+      "screenshot": "popover-active"
+    },
+    {
+      "press": "id:chat-header-works-section >> text:顶栏事项{{token}}"
+    },
+    {
+      "wait": "id:work-detail-dialog"
+    },
+    {
+      "gone": "id:chat-header-activity-popover"
+    },
+    {
+      "wait": "label:停止事项"
+    },
+    {
+      "press": "label:停止事项"
+    },
+    {
+      "gone": "label:停止事项"
+    },
+    {
+      "press": "id:work-detail-dialog >> label:关闭"
+    },
+    {
+      "gone": "id:work-detail-dialog"
+    },
+    {
+      "wait": "id:chat-header-work-badge >> text:0"
+    }
+  ]
+}

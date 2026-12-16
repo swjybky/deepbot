@@ -17,9 +17,11 @@
 - `chat-quote` 鼠标悬停在消息上，点「回复」引用它，输入框上方出现「回复：…」，发出的消息带引用。
 - `chat-copy` 鼠标悬停在 Bot 回复上，点「更多 → 复制」（未写成场景）。
 - `chat-history` 「加载更早的消息」和「回到底部」（未覆盖，见 Gotchas）。
+- `chat-header-activity` 聊天顶栏 Bot 胶囊右侧显示当前 Bot 正在执行事项数量的圆形计数徽章（0 件弱化、>0 高亮、>99 显示 `99+`），点击就地弹出锚定浮层查看「正在执行的事项」与「即将进行的例行」且不打开右侧信息面板。
 
 ## How to get to it (user POV)
 
+- 聊天区顶栏 Bot 头像胶囊（`id:bot-pill`）右侧的圆形计数徽章（`id:chat-header-work-badge`），点击展开浮层（`id:chat-header-activity-popover`），再次点击、按 `Esc` 或点击外部区域收起。
 - 聊天区底部的输入框（占位文字「给 小菜 发消息」）和右侧的「发送」按钮。
 - 在输入框里按回车。
 - 输入框左侧的「+」（`id:composer-add-attachment`）弹出菜单「添加图片」/「添加文件」，打开系统选择器。
@@ -43,6 +45,7 @@ Preconditions:
 - **图片附件。** 运行 `pnpm --silent verify ui run chat-image --run <run>`。在「我的设置 → 模型」里把默认模型的输入能力改成「文本和图片」，回到聊天粘贴图片发送，Bot 回复 `VERIFY_REPLY 图片 <token>`（`input-mode.png`、`image-sent.png`）。这个场景会修改默认模型。
 - **图片查看器左右切换。** 运行 `pnpm --silent verify ui run chat-image-gallery --run <run>`。在新建的独立对话中先发单张图片并打开查看器，验证底部为 `1 / 1` 且上一张/下一张均禁用（`viewer-single.png`）；再补发两张图片，打开首张图片验证 `1 / 3` 首边界禁用上一张（`viewer-first.png`），依次点下一张切换到 `2 / 3`（`viewer-middle.png`）与 `3 / 3` 尾边界禁用下一张（`viewer-last.png`），再点上一张返回并正常关闭弹窗。这个场景也会将默认模型输入能力设为「文本和图片」，须排在 `chat-attachments` 之后、事项场景之前。
 - **文件/文件夹超链接预览与下载菜单。** 运行 `pnpm --silent verify ui run chat-file-link-download --run <run>`。场景让小菜在 workspace 生成 `.json`、`.txt`、`.zip` 与文件夹并通过 `say` 发出 `file://` 超链接：左键点击 JSON 与纯文本链接在 `FileViewer` 显示对应格式标签（`JSON` / `纯文本`）与「下载到本地」（`id:preview-download`），右键 `.zip` 与文件夹链接弹出的菜单包含「下载到本地」（`links-rendered.png`、`preview-json.png`、`preview-text.png`、`menu-zip.png`、`menu-folder.png`）。
+- **顶栏运行事项计数徽章与锚定浮层。** 运行 `pnpm --silent verify ui run chat-header-activity --run <run>`。场景先在 0 件状态点开顶栏计数徽章核对空状态且未打开右侧信息面板（`popover-empty.png`），随后创建定时例行并启动运行中的事项，核对顶栏徽章实时高亮为 `1`（`badge-active.png`），再次点开浮层同时展示「正在执行的事项」与「即将进行的例行」（`popover-active.png`），最后从浮层点击事项直接打开详情并停止事项，核对徽章回落为 `0`。
 - **回车发送（只能在无头引擎上证明）。** 运行 `printf '%s\n' 'await app.waitFor("id:composer-input", { timeout: 20000 });' 'await app.type("id:composer-input", "回车 T1");' 'await app.submit("id:composer-input");' 'await app.waitUntil(() => app.texts().some(t => t.includes("VERIFY_REPLY 回车 T1")), { timeout: 20000 });' | pnpm --silent verify ui steps --run <run> --name chat-enter --headless`（每次把 `T1` 换成新值）。返回 `ok: true`。
 - **模型收到原话。** 运行 `pnpm --silent verify model requests --run <run> --tail 3`。最新一条的 `lastUser` 包含 `"text":"你好 <token>"`，`reply.content` 是 `VERIFY_REPLY 你好 <token>`。
 - **持久化。** 运行 `pnpm --silent verify api snapshot --run <run> --pick messages`。核对这几条：
