@@ -10,7 +10,7 @@ import test from "node:test";
 import { deflateSync } from "node:zlib";
 import { CoordinatorServer } from "../src/server.ts";
 import { DeepBotApp } from "../../agent/src/runtime/app.ts";
-import { previewLinkKey, type AgentMessage, type PreviewRef, type Snapshot } from "../../agent/src/protocol.ts";
+import { previewImageKey, previewLinkKey, type AgentMessage, type PreviewRef, type Snapshot } from "../../agent/src/protocol.ts";
 import { createDeterministicTestModels } from "../../agent/test/multihost-models.ts";
 import { seedPreview } from "../../agent/test/preview-fixture.ts";
 
@@ -441,4 +441,416 @@ test("isolated relay E2E: cold-start outage, hard drop recovery across control &
   });
   await eventually(() => latestViewerSnapshot()?.messages.some((m) => m.text === "旧连接关闭后图片四"), "viewer still receives after stale teardown");
   await fetchRemoteImage("旧连接关闭后图片四", png4Sha);
+});
+
+test("coordinator server heartbeat sweeps half-open zombie control and bulk sockets while keeping live sockets open", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "deepbot-coord-heartbeat-"));
+  const coordDir = join(root, "coord");
+  const peerDir = join(root, "peer");
+  const viewerDir = join(root, "viewer");
+  const peerGuard = join(root, "peer-guard");
+  const viewerGuard = join(root, "viewer-guard");
+  mkdirSync(coordDir, { recursive: true });
+  mkdirSync(peerDir, { recursive: true });
+  mkdirSync(viewerDir, { recursive: true });
+
+  const coord = new CoordinatorServer({
+    dbPath: join(coordDir, "coordinator.sqlite"),
+    singleAccount: true,
+    wsHeartbeatIntervalMs: 120,
+  });
+  await coord.start();
+
+  const links = new Set<ProxyLink>();
+  const zombieUpstreams: Socket[] = [];
+  const gate = createServer((client) => {
+    const upstream = connect(coord.port, "127.0.0.1");
+    const link: ProxyLink = { client, upstream, lane: "http", detached: false, bytesFromUpstreamAfterDetach: 0 };
+    links.add(link);
+    client.on("data", (buf) => {
+      if (link.lane === "http") {
+        const head = buf.subarray(0, 32).toString("utf8");
+        if (head.startsWith("GET /ws/v1/control")) link.lane = "control";
+        else if (head.startsWith("GET /ws/v1/bulk")) link.lane = "bulk";
+      }
+      if (!link.detached && !upstream.destroyed) upstream.write(buf);
+    });
+    upstream.on("data", (buf) => {
+      if (link.detached) return;
+      if (!client.destroyed) client.write(buf);
+    });
+    const onClientClose = () => {
+      if (link.detached) {
+        client.destroy();
+        return;
+      }
+      links.delete(link);
+      client.destroy();
+      upstream.destroy();
+    };
+    const onUpstreamClose = () => {
+      links.delete(link);
+      client.destroy();
+      upstream.destroy();
+    };
+    client.on("error", onClientClose).on("close", onClientClose);
+    upstream.on("error", onUpstreamClose).on("close", onUpstreamClose);
+  });
+  gate.listen(0, "127.0.0.1");
+  await once(gate, "listening");
+  const addr = gate.address();
+  assert.ok(addr && typeof addr !== "string");
+  const proxyUrl = `http://127.0.0.1:${addr.port}`;
+
+  let peer: DeepBotApp | undefined;
+  let viewer: DeepBotApp | undefined;
+  t.after(async () => {
+    for (const s of zombieUpstreams) s.destroy();
+    for (const l of links) { l.client.destroy(); l.upstream.destroy(); }
+    gate.close();
+    await viewer?.close().catch(() => {});
+    await peer?.close().catch(() => {});
+    await coord.close().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const peerEnv = { DEEPBOT_HOST_GUARD_DIR: peerGuard };
+  const viewerEnv = { DEEPBOT_HOST_GUARD_DIR: viewerGuard };
+  peer = await DeepBotApp.open({
+    dataDir: peerDir,
+    models: createDeterministicTestModels("PEER").models,
+    provider: "test",
+    modelId: "test-model",
+    tickMs: 25,
+    debounceMs: 10,
+    hostGuardEnv: peerEnv,
+    multihost: { env: peerEnv },
+    emit: () => {},
+  });
+  viewer = await DeepBotApp.open({
+    dataDir: viewerDir,
+    models: createDeterministicTestModels("VIEWER").models,
+    provider: "test",
+    modelId: "test-model",
+    tickMs: 25,
+    debounceMs: 10,
+    hostGuardEnv: viewerEnv,
+    multihost: { env: viewerEnv },
+    emit: () => {},
+  });
+
+  const email = "zombie@example.test";
+  const password = "strong-zombie-password";
+  const invite = coord.auth.createInvite({ email });
+  await peer.command({
+    type: "account.login",
+    requestId: "p-login",
+    coordinatorUrl: coord.baseUrl,
+    email,
+    password,
+    inviteCode: invite.inviteCode,
+    deviceLabel: "Peer",
+  });
+  await viewer.command({
+    type: "account.login",
+    requestId: "v-login",
+    coordinatorUrl: proxyUrl,
+    email,
+    password,
+    deviceLabel: "Viewer",
+  });
+  await viewer.multihost["relay"]!.ensureBulkConnected();
+  await peer.multihost["relay"]!.ensureBulkConnected();
+  await eventually(
+    () => coord.getMetrics().controlConnections === 2 && coord.getMetrics().bulkConnections === 2,
+    "both control and bulk lanes connected",
+  );
+
+  // Detach viewer's TCP sockets into half-open zombies (upstream stays open, stops answering ws ping/pong) and close viewer so it does not reconnect.
+  for (const l of [...links]) {
+    if (l.lane === "control" || l.lane === "bulk") {
+      l.detached = true;
+      zombieUpstreams.push(l.upstream);
+      l.client.destroy();
+    }
+  }
+  await viewer.close();
+  viewer = undefined;
+
+  // Coordinator server heartbeat must detect and terminate the zombie control + bulk sockets while keeping peer alive!
+  await eventually(
+    () => coord.getMetrics().controlConnections === 1 && coord.getMetrics().bulkConnections === 1,
+    "coordinator swept zombie control and bulk sockets",
+    5_000,
+  );
+  // Wait several more heartbeat cycles to prove live peer sockets reply to server ping and stay connected.
+  await delay(400);
+  assert.equal(coord.getMetrics().controlConnections, 1, "live peer control socket remains open");
+  assert.equal(coord.getMetrics().bulkConnections, 1, "live peer bulk socket remains open");
+  assert.equal(peer.multihost.isConnected, true);
+});
+
+test("throttled relay E2E: concurrent multi-image preview, half-open bulk recovery, and large image send without control heartbeat timeout", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "deepbot-relay-weaknet-"));
+  const coordDir = join(root, "coord");
+  const peerDir = join(root, "peer");
+  const viewerDir = join(root, "viewer");
+  const peerGuard = join(root, "peer-guard");
+  const viewerGuard = join(root, "viewer-guard");
+  mkdirSync(coordDir, { recursive: true });
+  mkdirSync(peerDir, { recursive: true });
+  mkdirSync(viewerDir, { recursive: true });
+
+  const coord = new CoordinatorServer({ dbPath: join(coordDir, "coordinator.sqlite"), singleAccount: true });
+  await coord.start();
+
+  // Bandwidth-throttled TCP proxy between viewer and coordinator (~400 KB/s per direction).
+  const links = new Set<ProxyLink>();
+  let throttleBytesPerChunk = 16 * 1024;
+  let throttleDelayMs = 25;
+  const gate = createServer((client) => {
+    const upstream = connect(coord.port, "127.0.0.1");
+    const link: ProxyLink = { client, upstream, lane: "http", detached: false, bytesFromUpstreamAfterDetach: 0 };
+    links.add(link);
+    const pipeThrottled = (src: Socket, dst: Socket, isClientToUpstream: boolean) => {
+      let queue: Buffer[] = [];
+      let pumping = false;
+      const pump = () => {
+        if (pumping) return;
+        pumping = true;
+        const step = () => {
+          if (link.detached || dst.destroyed || queue.length === 0) {
+            pumping = false;
+            return;
+          }
+          const buf = queue[0]!;
+          if (buf.length <= throttleBytesPerChunk) {
+            queue.shift();
+            dst.write(buf);
+          } else {
+            queue[0] = buf.subarray(throttleBytesPerChunk);
+            dst.write(buf.subarray(0, throttleBytesPerChunk));
+          }
+          setTimeout(step, throttleDelayMs);
+        };
+        step();
+      };
+      src.on("data", (buf) => {
+        if (isClientToUpstream && link.lane === "http") {
+          const head = buf.subarray(0, 32).toString("utf8");
+          if (head.startsWith("GET /ws/v1/control")) link.lane = "control";
+          else if (head.startsWith("GET /ws/v1/bulk")) link.lane = "bulk";
+        }
+        if (link.detached) return;
+        if (link.lane === "http") {
+          if (!dst.destroyed) dst.write(buf);
+          return;
+        }
+        queue.push(buf);
+        pump();
+      });
+    };
+    pipeThrottled(client, upstream, true);
+    pipeThrottled(upstream, client, false);
+    const closeBoth = () => {
+      links.delete(link);
+      client.destroy();
+      upstream.destroy();
+    };
+    client.on("error", closeBoth).on("close", closeBoth);
+    upstream.on("error", closeBoth).on("close", closeBoth);
+  });
+  gate.listen(0, "127.0.0.1");
+  await once(gate, "listening");
+  const addr = gate.address();
+  assert.ok(addr && typeof addr !== "string");
+  const proxyUrl = `http://127.0.0.1:${addr.port}`;
+
+  const peerEnv = { DEEPBOT_HOST_GUARD_DIR: peerGuard };
+  const viewerEnv = { DEEPBOT_HOST_GUARD_DIR: viewerGuard };
+  const viewerEvents: AgentMessage[] = [];
+  let peer: DeepBotApp | undefined;
+  let viewer: DeepBotApp | undefined;
+  t.after(async () => {
+    for (const l of links) { l.client.destroy(); l.upstream.destroy(); }
+    gate.close();
+    await viewer?.close().catch(() => {});
+    await peer?.close().catch(() => {});
+    await coord.close().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  peer = await DeepBotApp.open({
+    dataDir: peerDir,
+    models: createDeterministicTestModels("PEER").models,
+    provider: "test",
+    modelId: "test-model",
+    tickMs: 25,
+    debounceMs: 10,
+    hostGuardEnv: peerEnv,
+    multihost: { env: peerEnv, bulkMaxBytesPerSec: 512 * 1024 },
+    emit: () => {},
+  });
+  viewer = await DeepBotApp.open({
+    dataDir: viewerDir,
+    models: createDeterministicTestModels("VIEWER").models,
+    provider: "test",
+    modelId: "test-model",
+    tickMs: 25,
+    debounceMs: 10,
+    hostGuardEnv: viewerEnv,
+    multihost: { env: viewerEnv, bulkMaxBytesPerSec: 512 * 1024 },
+    emit: (e) => viewerEvents.push(e),
+  });
+
+  const email = "weaknet@example.test";
+  const password = "strong-weaknet-password";
+  const invite = coord.auth.createInvite({ email });
+  await peer.command({
+    type: "account.login",
+    requestId: "wn-p-login",
+    coordinatorUrl: coord.baseUrl,
+    email,
+    password,
+    inviteCode: invite.inviteCode,
+    deviceLabel: "Owner Mac",
+  });
+  await peer.command({ type: "bot.upsert", requestId: "wn-bot", bot: { id: "xiaocai", name: "小波" } });
+  await viewer.command({
+    type: "account.login",
+    requestId: "wn-v-login",
+    coordinatorUrl: proxyUrl,
+    email,
+    password,
+    deviceLabel: "Viewer Linux",
+  });
+
+  const peerHostId = peer.multihost.hostId;
+  const remoteBotId = `peer/${peerHostId}/xiaocai`;
+  const remoteThreadId = `peer/${peerHostId}/dm:xiaocai`;
+  await eventually(() => {
+    const snap = viewerEvents.filter((e) => e.type === "snapshot").at(-1);
+    return snap?.type === "snapshot" && snap.snapshot.bots.some((b) => b.id === remoteBotId);
+  }, "viewer synced xiaobo bot");
+
+  // Seed 6 hosted Markdown images (~60 KB PNG each) on peer.
+  const chatImagesDir = join(peerDir, "chat-images");
+  mkdirSync(chatImagesDir, { recursive: true });
+  const hostedImages: Record<string, { id: string; mimeType: "image/png"; name: string; source: "roots" }> = {};
+  const imageRefs: Array<{ key: string; sha: string }> = [];
+  const mdLines: string[] = [];
+  for (let i = 0; i < 6; i += 1) {
+    // Non-trivial PNG (~100x100 with varying bytes so compressed size is substantial).
+    const png = makeSolidPng(96 + i * 4, 96 + i * 4, [(i * 40) % 255, (i * 70 + 30) % 255, (i * 90 + 60) % 255]);
+    const sha = createHash("sha256").update(png).digest("hex");
+    writeFileSync(join(chatImagesDir, sha), png);
+    const name = `shot-${i}.png`;
+    const key = await previewImageKey(name);
+    hostedImages[key] = { id: sha, mimeType: "image/png", name, source: "roots" };
+    imageRefs.push({ key, sha });
+    mdLines.push(`![图${i}](${name})`);
+  }
+  const multiMsgId = "multi-img-msg";
+  await peer.mutate((l) => {
+    l.data.messages.push({
+      id: multiMsgId,
+      threadId: "dm:xiaocai",
+      author: { kind: "bot", id: "xiaocai" },
+      kind: "text",
+      text: mdLines.join("\n\n"),
+      hostedImages,
+      createdAt: Date.now(),
+      requestId: "multi-img-seed",
+    });
+  });
+
+  const epoch = (await peer.ledgerSnapshot()).data.bots.find((b) => b.id === "xiaocai")!.ownerEpoch ?? 0;
+
+  // 1. Concurrent multi-image remote preview under throttled network: all 6 succeed without timeout or lease error.
+  const resolveInline = async (key: string) => {
+    const requestId = `wn-prv-${randomUUID()}`;
+    await viewer!.command({
+      type: "preview.resolve",
+      requestId,
+      delivery: "data",
+      ref: {
+        ownerHostId: peerHostId,
+        botId: remoteBotId,
+        ownerEpoch: epoch,
+        source: { kind: "messageImage", messageId: `peer/${peerHostId}/${multiMsgId}`, imageKey: key },
+      },
+    });
+    const ready = viewerEvents.find((e) => e.type === "preview.ready" && e.requestId === requestId);
+    assert.ok(ready?.type === "preview.ready", `preview.ready expected for ${requestId}`);
+    const b64 = ready.file.content.split(",")[1] ?? "";
+    return createHash("sha256").update(Buffer.from(b64, "base64")).digest("hex");
+  };
+
+  const results = await Promise.all(imageRefs.map((item) => resolveInline(item.key)));
+  for (let i = 0; i < imageRefs.length; i += 1) {
+    assert.equal(results[i], imageRefs[i]!.sha, `concurrent inline image ${i} SHA mismatch`);
+  }
+
+  // 2. Half-open bulk drop recovery: sever viewer's bulk upstream so Coordinator sees TARGET_BULK_OFFLINE
+  //    while viewer still believes its old bulk socket is open; inline image must recover transparently via single retry.
+  let brokenBulk = 0;
+  for (const l of [...links]) {
+    if (l.lane === "bulk") {
+      l.detached = true;
+      l.upstream.destroy(); // Coordinator removes viewer's bulk socket -> Owner gets TARGET_BULK_OFFLINE!
+      brokenBulk += 1;
+    }
+  }
+  assert.ok(brokenBulk >= 1, "must break viewer's bulk upstream link");
+  await eventually(() => coord.getMetrics().bulkConnections === 1, "coordinator dropped viewer bulk socket");
+
+  const recoveredSha = await resolveInline(imageRefs[0]!.key);
+  assert.equal(recoveredSha, imageRefs[0]!.sha, "inline image transparently rebuilt bulk lane and recovered");
+  assert.equal(viewer.multihost.isConnected, true);
+
+  // 3. Sending a large multi-image message over throttled control channel (~450 KB raw -> ~600 KB base64 -> ~7 control chunks)
+  //    must complete cleanly without triggering control heartbeat timeout.
+  const noisyPng = (seed: number) => {
+    const w = 200, h = 200;
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+    const stride = 1 + w * 3;
+    const raw = Buffer.alloc(stride * h);
+    let x = seed >>> 0;
+    for (let y = 0; y < h; y += 1) {
+      raw[y * stride] = 0;
+      for (let i = 1; i < stride; i += 1) {
+        x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+        raw[y * stride + i] = (x >>> 24) & 0xff;
+      }
+    }
+    return Buffer.concat([
+      Buffer.from("89504e470d0a1a0a", "hex"),
+      pngChunk("IHDR", ihdr),
+      pngChunk("IDAT", deflateSync(raw)),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+  };
+  const bigImgs = [noisyPng(1), noisyPng(2), noisyPng(3)].map((buf, idx) => ({
+    name: `upload-${idx}.png`,
+    data: buf.toString("base64"),
+  }));
+  const totalBase64 = bigImgs.reduce((s, img) => s + img.data.length, 0);
+  assert.ok(totalBase64 > 450_000, `expected chunked control upload (>450KB b64), got ${totalBase64}`);
+
+  throttleBytesPerChunk = 32 * 1024;
+  throttleDelayMs = 20;
+  await viewer.command({
+    type: "message.send-images",
+    requestId: "wn-send-big-images",
+    botId: remoteBotId,
+    threadId: remoteThreadId,
+    text: "弱网发大图测试",
+    images: bigImgs,
+  });
+  assert.equal(viewer.multihost.isConnected, true, "control channel stays connected after large chunked upload");
+  await eventually(async () => {
+    const snap = await peer!.ledgerSnapshot();
+    return snap.data.messages.some((m) => m.text === "弱网发大图测试" && m.images?.length === 3);
+  }, "peer received all 3 uploaded images");
 });

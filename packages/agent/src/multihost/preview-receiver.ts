@@ -1,5 +1,10 @@
 import { PREVIEW_CHUNK, PREVIEW_OPEN_IN_SYSTEM, PREVIEW_WINDOW, previewChunks, SystemPreviewRequired, validMeta, type PreviewMeta, type PreviewPacket, type PreviewRef, type ViewedFile } from "../preview.ts";
 
+export const PREVIEW_RECEIVER_IDLE_MS = 30_000;
+export const PREVIEW_RECEIVER_DOWNLOAD_PREPARE_MS = 60_000;
+export const PREVIEW_RECEIVER_TOTAL_MS = 180_000;
+export const PREVIEW_RECEIVER_DOWNLOAD_TOTAL_MS = 300_000;
+
 export interface PreviewSink {
   append(bytes: Uint8Array): Promise<void>;
   /** Verifies length and incremental SHA before publishing any source. */
@@ -36,18 +41,39 @@ export class PreviewReceiver {
   get isReady() { return this.ready; }
   private isOneShot() { return Boolean(this.hooks.oneShot || this.downloadMode); }
 
+  private startTimer() {
+    if (this.closed || this.timer || (this.ready && this.isOneShot())) return;
+    const now = Date.now();
+    this.last = now;
+    if (!this.meta) this.started = now;
+    this.timer = setInterval(() => {
+      const idleLimit = this.downloadMode && !this.meta ? PREVIEW_RECEIVER_DOWNLOAD_PREPARE_MS : PREVIEW_RECEIVER_IDLE_MS;
+      const totalLimit = this.downloadMode ? PREVIEW_RECEIVER_DOWNLOAD_TOTAL_MS : PREVIEW_RECEIVER_TOTAL_MS;
+      if (Date.now() - this.last > idleLimit || (!this.ready && Date.now() - this.started > totalLimit)) this.close("文件读取超时，请重试");
+      else if (this.ready && !this.isOneShot()) this.send({ kind: "preview.ping", requestId: this.id });
+    }, 3000);
+  }
+
   start(ref: PreviewRef): Promise<ViewedFile> {
     this.videoProfile = ref.videoProfile;
     this.downloadMode = ref.mode === "download";
+    this.started = Date.now();
+    this.last = this.started;
     return new Promise((resolve, reject) => {
       this.resolve = resolve; this.reject = reject;
-      this.timer = setInterval(() => {
-        const idleLimit = this.downloadMode && !this.meta ? 60_000 : 15_000;
-        const totalLimit = this.downloadMode ? 300_000 : 180_000;
-        if (Date.now() - this.last > idleLimit || (!this.ready && Date.now() - this.started > totalLimit)) this.close("文件读取超时，请重试");
-        else if (this.ready && !this.isOneShot()) this.send({ kind: "preview.ping", requestId: this.id });
-      }, 3000);
-      this.send({ kind: "preview.req", requestId: this.id, ref });
+      try {
+        const sending = this.hooks.send(this.peer, { kind: "preview.req", requestId: this.id, ref });
+        if (sending && typeof (sending as PromiseLike<void>).then === "function") {
+          Promise.resolve(sending).then(
+            () => this.startTimer(),
+            () => this.close("归属电脑离线"),
+          );
+        } else {
+          this.startTimer();
+        }
+      } catch {
+        this.close("归属电脑离线");
+      }
     });
   }
   private send(p: PreviewPacket) {

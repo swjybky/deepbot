@@ -715,11 +715,18 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
         : imageHeader(raw);
       if (!dims.width || !dims.height || dims.width * dims.height > 36_000_000) throw new Error("图片尺寸超出预览范围");
       if (mime === "image/webp" && raw.toString("ascii", 12, 16) === "VP8X" && ((raw[20] ?? 0) & 2)) throw new Error("暂不支持动态 WebP");
-      // Request re-encoding for GIF so a small animated input cannot pass through unchanged.
-      const image = await i.images.prepare(Uint8Array.from(raw), mime === "image/gif" ? "application/octet-stream" : mime, { maxWidth: 2048, maxHeight: 2048, maxBytes: PREVIEW_LIMIT.image });
-      if (!image || !["image/png", "image/jpeg", "image/webp"].includes(image.mimeType)) throw new Error("无法安全解码此图片");
-      if (image.resized) meta.scaled = true;
-      data = Buffer.from(image.data, "base64"); meta.kind = "image"; meta.mime = image.mimeType;
+      if (usingHostedSnapshot && (mime === "image/png" || mime === "image/jpeg" || mime === "image/webp") &&
+          dims.width <= 2048 && dims.height <= 2048 && raw.length <= PREVIEW_LIMIT.image) {
+        data = raw;
+        meta.kind = "image";
+        meta.mime = mime;
+      } else {
+        // Request re-encoding for GIF so a small animated input cannot pass through unchanged.
+        const image = await i.images.prepare(Uint8Array.from(raw), mime === "image/gif" ? "application/octet-stream" : mime, { maxWidth: 2048, maxHeight: 2048, maxBytes: PREVIEW_LIMIT.image });
+        if (!image || !["image/png", "image/jpeg", "image/webp"].includes(image.mimeType)) throw new Error("无法安全解码此图片");
+        if (image.resized) meta.scaled = true;
+        data = Buffer.from(image.data, "base64"); meta.kind = "image"; meta.mime = image.mimeType;
+      }
     } else if (imageOnly) {
       throw new Error("目标不是支持的图片格式");
     } else if (!usingHostedSnapshot && (mp4 || (ref.videoProfile === "linux" && await isPreviewWebm(file, head)))) {

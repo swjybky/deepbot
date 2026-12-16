@@ -9,6 +9,7 @@ import { DeepBotApp } from "../src/runtime/app.ts";
 import { createDeterministicTestModels } from "../test/multihost-models.ts";
 import { seedPreview } from "../test/preview-fixture.ts";
 import { FilePreviews } from "../src/multihost/file-previews.ts";
+import { PreviewOwner } from "../src/multihost/preview-owner.ts";
 import { PreviewReceiver } from "../src/multihost/preview-receiver.ts";
 import { PreviewCache } from "../src/runtime/preview-cache.ts";
 import { checkPreviewMp4 } from "../src/runtime/preview-mp4.ts";
@@ -576,4 +577,289 @@ test("preview.release suppresses active-cancel errors, blocks overtaken preview.
   const revokedTask = remotePreviews.resolve("remote-inline-ui", remoteInlineRef, () => {}, () => {});
   remotePreviews.revoke("owner-host");
   await assert.rejects(revokedTask, /共享查看授权已结束/);
+});
+
+test("PreviewOwner distinguishes peer read timeout from lease revocation and staggers timeout beyond PreviewReceiver", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: 1000 });
+  const dir = await mkdtemp(join(tmpdir(), "preview-timeouts-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cache = new PreviewCache(dir);
+
+  // 1. Owner timeout reports "对端读取超时" (not "预览租约已失效") and stays alive past 30s (Receiver idle).
+  const owner = new PreviewOwner();
+  t.after(() => owner.clear());
+  const ownerErrors: string[] = [];
+  const reqId = randomUUID();
+  const ref: PreviewRef = { ownerHostId: "owner", botId: "bot-1", ownerEpoch: 0, source: { kind: "artifact", artifactId: "a-1" } };
+  owner.control("viewer", { kind: "preview.req", requestId: reqId, ref }, {
+    authorized: () => true,
+    open: async () => ({
+      meta: { name: "img.png", kind: "image", mime: "image/png", bytes: 4, originalBytes: 4, truncated: false, version: "v1" },
+      read: async () => Buffer.from("1234"),
+      check: async () => {},
+      close: async () => {},
+    }),
+    send: (pkt) => { if (pkt.kind === "preview.error") ownerErrors.push(pkt.message); },
+    chunk: async () => {},
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  t.mock.timers.tick(35_000);
+  assert.deepEqual(ownerErrors, [], "Owner idle timeout must be strictly longer than Receiver's 30s idle window");
+  t.mock.timers.tick(15_000);
+  assert.equal(ownerErrors.length, 1);
+  assert.match(ownerErrors[0]!, /对端读取超时/);
+  assert.doesNotMatch(ownerErrors[0]!, /租约已失效/);
+
+  // 1b. Owner reports "预览租约已失效" ONLY when !authorized().
+  const unauthOwner = new PreviewOwner();
+  t.after(() => unauthOwner.clear());
+  let auth = true;
+  const unauthErrors: string[] = [];
+  let unauthClosed = false;
+  unauthOwner.control("viewer", { kind: "preview.req", requestId: randomUUID(), ref }, {
+    authorized: () => auth,
+    open: async () => ({
+      meta: { name: "img.png", kind: "image", mime: "image/png", bytes: 4, originalBytes: 4, truncated: false, version: "v1" },
+      read: async () => Buffer.from("1234"),
+      check: async () => {},
+      close: async () => { unauthClosed = true; },
+    }),
+    send: (pkt) => { if (pkt.kind === "preview.error") unauthErrors.push(pkt.message); },
+    chunk: async () => {},
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  auth = false;
+  t.mock.timers.tick(2_000);
+  assert.equal(unauthClosed, true, "Owner closes session immediately when authorization becomes false");
+  assert.deepEqual(unauthErrors, [], "revoked session does not transmit preview.error over unauthorized peer");
+
+  // 2. Receiver survives >15s idle pause and times out at 30s; bulk pre-connect time is excluded from idle timer.
+  let releaseConnect!: () => void;
+  const connectGate = new Promise<void>((resolve) => { releaseConnect = resolve; });
+  const preconnectReceiver = new PreviewReceiver("owner", randomUUID(), {
+    oneShot: true,
+    sink: (m) => cache.begin(m, "data"),
+    progress: () => {},
+    invalidated: () => {},
+    send: async (_peer, pkt) => {
+      if (pkt.kind === "preview.req") await connectGate;
+    },
+  });
+  const pending = preconnectReceiver.start(ref);
+  t.mock.timers.tick(20_000); // Bulk connect takes 20s before preview.req is sent.
+  releaseConnect();
+  await Promise.resolve();
+  await Promise.resolve();
+  t.mock.timers.tick(20_000); // 20s after preview.req (< 30s receiver idle): must still be alive.
+  assert.equal(preconnectReceiver.closed, false, "Receiver must exclude pre-connect time and survive 20s idle");
+  t.mock.timers.tick(15_000); // Past 30s idle: must time out cleanly.
+  await assert.rejects(pending, /文件读取超时/);
+});
+
+test("hosted image snapshots skip redundant images.prepare decode while workspace images still invoke images.prepare", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "preview-hosted-skip-"));
+  const env = { DEEPBOT_HOST_GUARD_DIR: join(dir, "guard") };
+  const app = await DeepBotApp.open({
+    dataDir: dir, provider: "test", modelId: "test-model", models: createDeterministicTestModels("local").models,
+    hostGuardEnv: env, multihost: { env },
+  });
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }); });
+  const f = await seedPreview(app);
+  const pngBytes = f.docs[2]!;
+  const hostedId = createHash("sha256").update(pngBytes).digest("hex");
+  await mkdir(join(dir, "chat-images"), { recursive: true });
+  await writeFile(join(dir, "chat-images", hostedId), pngBytes);
+
+  const wsShot = join(f.cwd, "ws-shot.png");
+  await writeFile(wsShot, pngBytes);
+  const wsHref = encodeURI(wsShot);
+  const hostedKey = await previewImageKey("hosted-shot.png");
+  const wsKey = await previewImageKey(wsHref);
+  await app.mutate((l) => {
+    const m = l.data.messages.find((msg) => msg.id === "preview-msg")!;
+    m.images = [{ id: hostedId, mimeType: "image/png", name: "chat.png" }];
+    m.text = `${m.text}\n\n![托管图](hosted-shot.png)\n\n![工作区图](${wsHref})`;
+    m.hostedImages = { [hostedKey]: { id: hostedId, mimeType: "image/png", name: "hosted-shot.png", source: "roots" } };
+  });
+
+  const realImages = await createNodePhotonImages();
+  let prepareCalls = 0;
+  const spyImages = {
+    prepare: async (...args: Parameters<typeof realImages.prepare>) => {
+      prepareCalls += 1;
+      return realImages.prepare(...args);
+    },
+  };
+  const base = { ownerHostId: app.multihost.hostId, botId: f.bot.id, ownerEpoch: f.bot.ownerEpoch ?? 0 };
+  const openSource = (source: PreviewRef["source"]) => openPreviewSource({
+    ref: { ...base, source }, hostId: app.multihost.hostId, dataDir: dir, images: spyImages, active: () => true,
+    ledger: () => app.ledgerSnapshot(), message: (id, thread) => app.findMessage(id, thread),
+    roots: (b, l) => app.rootsOf(b, l), assertOwner: (b) => app.multihost.assertBotExecutable(b),
+  });
+
+  // 1. Hosted chatImage skips images.prepare.
+  const chatReader = await openSource({ kind: "chatImage", messageId: "preview-msg", imageId: hostedId });
+  assert.equal(prepareCalls, 0, "hosted chatImage must skip redundant decode/resize");
+  assert.deepEqual(await chatReader.read(0, chatReader.meta.bytes), pngBytes);
+  await chatReader.close();
+
+  // 2. Hosted messageImage snapshot skips images.prepare.
+  const hostedReader = await openSource({ kind: "messageImage", messageId: "preview-msg", imageKey: hostedKey });
+  assert.equal(prepareCalls, 0, "hosted messageImage snapshot must skip redundant decode/resize");
+  assert.deepEqual(await hostedReader.read(0, hostedReader.meta.bytes), pngBytes);
+  await hostedReader.close();
+
+  // 3. Unhosted workspace messageImage still runs images.prepare.
+  const wsReader = await openSource({ kind: "messageImage", messageId: "preview-msg", imageKey: wsKey });
+  assert.equal(prepareCalls, 1, "unhosted workspace image must still run images.prepare");
+  await wsReader.close();
+});
+
+test("FilePreviews bounds concurrent remote inline loads per peer and excludes pre-connect from receiver idle timer", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "preview-peer-cap-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const sentReqs: string[] = [];
+  const mockRelay = {
+    shareHostId: () => undefined,
+    ensureBulkConnected: async () => {},
+    sendControlPacket: (_peer: string, pkt: import("../src/multihost/types.ts").ControlPacket) => {
+      if (pkt.kind === "preview.req") sentReqs.push(pkt.requestId);
+    },
+  } as unknown as import("../src/multihost/relay-client.ts").RelayClient;
+  const previews = new FilePreviews({
+    host: "viewer-host",
+    dataDir: dir,
+    relay: () => mockRelay,
+    online: () => true,
+    visible: () => true,
+    open: async () => { throw new Error("unused"); },
+    inspect: async () => { throw new Error("unused"); },
+  });
+  previews.capable.add("owner-host");
+  t.after(() => previews.clear());
+
+  const makeRef = (idx: number): PreviewRef => ({
+    ownerHostId: "owner-host",
+    botId: "bot-1",
+    ownerEpoch: 0,
+    source: { kind: "messageImage", messageId: "m-1", imageKey: String(idx).padStart(64, "0") },
+  });
+
+  const tasks = [0, 1, 2, 3].map((idx) => previews.resolve(`ui-${idx}`, makeRef(idx), () => {}, () => {}, "data"));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(sentReqs.length, 2, "remote inline previews to the same peer must be capped at 2 concurrent streams");
+
+  // Releasing a queued item immediately cancels it without ever hitting the wire.
+  previews.release("ui-3");
+  await assert.rejects(tasks[3]!, /预览已关闭/);
+  previews.clear();
+  await Promise.allSettled(tasks);
+});
+
+test("FilePreviews fast-fails viewer on bulk error/disconnect and transparently retries inline image once with bulk reset", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "preview-bulk-retry-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const payload = Buffer.from("89504e470d0a1a0a", "hex");
+  const sha = createHash("sha256").update(payload).digest("hex");
+  const meta: PreviewMeta = {
+    name: "retry.png",
+    kind: "image",
+    mime: "image/png",
+    version: "v1",
+    bytes: payload.length,
+    originalBytes: payload.length,
+    truncated: false,
+  };
+
+  let bulkGen = 1;
+  let resetCalls = 0;
+  let connectCalls = 0;
+  let attemptSeen = 0;
+  let viewerReqId = "";
+
+  const mockRelay = {
+    get currentBulkGeneration() { return bulkGen; },
+    shareHostId: () => undefined,
+    ensureBulkConnected: async () => { connectCalls += 1; },
+    resetBulk: (_reason?: string, expectedGen?: number) => {
+      if (expectedGen === undefined || expectedGen === bulkGen) {
+        resetCalls += 1;
+        bulkGen += 1;
+      }
+    },
+    sendControlPacket: (_peer: string, pkt: import("../src/multihost/types.ts").ControlPacket) => {
+      if (pkt.kind === "preview.req") {
+        if (pkt.ref.source.kind === "artifact") {
+          viewerReqId = pkt.requestId;
+          return;
+        }
+        attemptSeen += 1;
+        if (attemptSeen === 1) {
+          // Simulate Owner receiving TARGET_BULK_OFFLINE and failing the stream immediately.
+          queueMicrotask(() => previews.receive("owner-host", { kind: "preview.error", requestId: pkt.requestId, message: "数据通道已断开，请重试" }));
+        } else if (attemptSeen === 2) {
+          // Second attempt after bulk reset succeeds.
+          queueMicrotask(() => previews.receive("owner-host", { kind: "preview.meta", requestId: pkt.requestId, meta }));
+        } else {
+          // For exhausted-retry test, fail every attempt.
+          queueMicrotask(() => previews.bulkError("TARGET_BULK_OFFLINE", pkt.requestId));
+        }
+      } else if (pkt.kind === "preview.credit") {
+        if (pkt.next === 0) {
+          queueMicrotask(() => previews.chunk("owner-host", pkt.requestId, 0, 1, payload));
+        } else if (pkt.next === 1) {
+          queueMicrotask(() => previews.receive("owner-host", { kind: "preview.done", requestId: pkt.requestId, sha256: sha }));
+        }
+      }
+    },
+  } as unknown as import("../src/multihost/relay-client.ts").RelayClient;
+
+  const previews = new FilePreviews({
+    host: "viewer-host",
+    dataDir: dir,
+    relay: () => mockRelay,
+    online: () => true,
+    visible: () => true,
+    open: async () => { throw new Error("unused"); },
+    inspect: async () => { throw new Error("unused"); },
+  });
+  previews.capable.add("owner-host");
+  t.after(() => previews.clear());
+
+  // 1. Inline image recovers transparently on first bulk failure via resetBulk + single retry.
+  const inlineRef: PreviewRef = {
+    ownerHostId: "owner-host",
+    botId: "bot-1",
+    ownerEpoch: 0,
+    source: { kind: "messageImage", messageId: "m-1", imageKey: "c".repeat(64) },
+  };
+  const recovered = await previews.resolve("inline-retry-ok", inlineRef, () => {}, () => {}, "data");
+  assert.equal(recovered.meta.name, "retry.png");
+  assert.equal(attemptSeen, 2, "inline image retried once");
+  assert.equal(resetCalls, 1, "stale bulk generation was reset once before retry");
+  assert.equal(connectCalls, 2, "ensureBulkConnected called for initial attempt and retry");
+
+  // 2. Inline image that fails on BOTH attempts surfaces the error fast without infinite loop.
+  await assert.rejects(
+    previews.resolve("inline-retry-fail", inlineRef, () => {}, () => {}, "data"),
+    /数据通道已断开/,
+  );
+  assert.equal(attemptSeen, 4, "exactly 2 attempts for failed inline retry");
+
+  // 3. Non-inline viewer fails fast on bulkError / bulkDisconnected without waiting for idle timeout.
+  const viewerRef: PreviewRef = {
+    ownerHostId: "owner-host",
+    botId: "bot-1",
+    ownerEpoch: 0,
+    source: { kind: "artifact", artifactId: "art-1" },
+  };
+  const viewerTask = previews.resolve("viewer-fast-fail", viewerRef, () => {}, () => {}, "data");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(viewerReqId);
+  previews.bulkDisconnected("数据通道心跳超时");
+  await assert.rejects(viewerTask, /数据通道已断开/);
 });

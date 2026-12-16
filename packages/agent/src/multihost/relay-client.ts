@@ -20,6 +20,10 @@ import type {
 const CONTROL_PING_INTERVAL_MS = 15_000;
 const CONTROL_PONG_TIMEOUT_MS = CONTROL_PING_INTERVAL_MS * 3;
 const CONTROL_OPEN_TIMEOUT_MS = 6_000;
+const CONTROL_LOW_WATER_BYTES = 128 * 1024;
+const CONTROL_BACKPRESSURE_POLL_MS = 15;
+const BULK_LIVENESS_FRESH_MS = 10_000;
+const BULK_PROBE_TIMEOUT_MS = 3_000;
 const RECONNECT_MIN_DELAY_MS = 350;
 const RECONNECT_MAX_DELAY_MS = 8_000;
 const DEFAULT_BULK_RATE_BYTES_PER_SEC = 4 * 1024 * 1024;
@@ -58,9 +62,20 @@ export type RelayClientCallbacks = {
     chunk: Buffer;
   }) => void;
   onBulkError?: (payload: { code: string; streamId?: string; message?: string }) => void;
+  onBulkDisconnected?: (reason: string) => void;
 };
 
 type ShareEndpoint = ShareDeviceKey & { grantId: string; accountId: string; online: boolean; epoch: number };
+
+type ControlChunkJob = {
+  ws: WebSocket;
+  toHostId: string;
+  target: { hostId: string; boxPubKey: string };
+  share?: ShareEndpoint;
+  requestId?: string;
+  chunks: Generator<Extract<ControlPacket, { kind: "control.chunk" }>>;
+  nextChunk?: Extract<ControlPacket, { kind: "control.chunk" }>;
+};
 
 class TokenBucket {
   private readonly rateBytesPerSec: number;
@@ -120,10 +135,21 @@ export class RelayClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private reconnectAttempt = 0;
   private controlConnectPromise: Promise<void> | undefined;
-  private lastPongAt = 0;
-  private lastBulkPongAt = 0;
+  private lastControlActivityAt = 0;
+  private lastBulkActivityAt = 0;
   private bulkGeneration = 0;
   private abortBulkConnect: ((err: Error) => void) | undefined;
+  private bulkProbeState: {
+    ws: WebSocket;
+    promise: Promise<boolean>;
+    resolve: (alive: boolean) => void;
+    timer: ReturnType<typeof setTimeout>;
+  } | undefined;
+  private controlChunkQueue: ControlChunkJob[] = [];
+  private controlPumpRunning = false;
+  private controlPumpTimer: ReturnType<typeof setTimeout> | undefined;
+  private controlPumpWake: (() => void) | undefined;
+  private lastControlChunkTxAt = 0;
   private stopped = false;
   private revoked = false;
   private txSeq = 0;
@@ -153,6 +179,10 @@ export class RelayClient {
 
   get bulkConnected(): boolean {
     return this.bulkWs?.readyState === WebSocket.OPEN;
+  }
+
+  get currentBulkGeneration(): number {
+    return this.bulkGeneration;
   }
 
   get bulkThrottleCount(): number {
@@ -255,16 +285,83 @@ export class RelayClient {
     return !this.stopped && !this.revoked && !this.controlConnected;
   }
 
-  private dropBulk(): void {
+  private clearControlSendQueue(): void {
+    this.controlChunkQueue.length = 0;
+    this.lastControlChunkTxAt = 0;
+    if (this.controlPumpTimer) {
+      clearTimeout(this.controlPumpTimer);
+      this.controlPumpTimer = undefined;
+    }
+    const wake = this.controlPumpWake;
+    this.controlPumpWake = undefined;
+    wake?.();
+  }
+
+  private isControlChunkDraining(now: number): boolean {
+    return this.controlChunkQueue.length > 0 && now - this.lastControlChunkTxAt < CONTROL_PONG_TIMEOUT_MS;
+  }
+
+  private touchBulkActivity(ws: WebSocket): void {
+    if (this.bulkWs !== ws) return;
+    this.lastBulkActivityAt = Date.now();
+    if (this.bulkProbeState?.ws === ws) {
+      const probe = this.bulkProbeState;
+      this.bulkProbeState = undefined;
+      clearTimeout(probe.timer);
+      probe.resolve(true);
+    }
+  }
+
+  private cancelBulkProbe(ws?: WebSocket): void {
+    if (!this.bulkProbeState || (ws && this.bulkProbeState.ws !== ws)) return;
+    const probe = this.bulkProbeState;
+    this.bulkProbeState = undefined;
+    clearTimeout(probe.timer);
+    probe.resolve(false);
+  }
+
+  private probeBulk(ws: WebSocket): Promise<boolean> {
+    if (this.bulkWs !== ws || ws.readyState !== WebSocket.OPEN) return Promise.resolve(false);
+    if (this.bulkProbeState?.ws === ws) return this.bulkProbeState.promise;
+    this.cancelBulkProbe();
+    let resolveFn!: (alive: boolean) => void;
+    const promise = new Promise<boolean>((resolve) => { resolveFn = resolve; });
+    const timer = setTimeout(() => {
+      if (this.bulkProbeState?.ws === ws) {
+        this.bulkProbeState = undefined;
+        resolveFn(false);
+      }
+    }, BULK_PROBE_TIMEOUT_MS);
+    timer.unref();
+    this.bulkProbeState = { ws, promise, resolve: resolveFn, timer };
+    try {
+      ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+    } catch {
+      this.cancelBulkProbe(ws);
+      return Promise.resolve(false);
+    }
+    return promise;
+  }
+
+  resetBulk(reason = "数据通道已重置", expectedGeneration?: number): void {
+    if (expectedGeneration !== undefined && this.bulkGeneration !== expectedGeneration) return;
+    this.dropBulk(reason, false);
+  }
+
+  private dropBulk(reason = "数据通道已断开", notify = true): void {
     this.bulkGeneration += 1;
     clearInterval(this.bulkTimer);
     this.bulkTimer = undefined;
     const ws = this.bulkWs;
     this.bulkWs = undefined;
     this.bulkConnectPromise = undefined;
-    this.abortBulkConnect?.(new Error("数据通道已重置"));
+    this.cancelBulkProbe();
+    this.abortBulkConnect?.(new Error(reason));
     if (ws) {
       try { ws.close(); } catch {}
+      if (notify && !this.stopped) {
+        this.callbacks.onBulkDisconnected?.(reason);
+      }
     }
   }
 
@@ -299,13 +396,14 @@ export class RelayClient {
         if (!opened) reject(new Error(reason || `控制通道已关闭（${code}）`));
         if (this.controlWs !== ws) return;
         this.controlWs = undefined;
+        this.clearControlSendQueue();
         this.partialPackets.clear();
         this.chunkPeers.clear();
         this.shareEndpoints.clear();
         delete this.lastShareDirectory;
         clearInterval(this.controlTimer);
         this.controlTimer = undefined;
-        this.dropBulk();
+        this.dropBulk("控制通道已断开", false);
         if (this.stopped) return;
         if (code === 4401 || reason === "TOKEN_REVOKED") {
           this.revoked = true;
@@ -331,13 +429,17 @@ export class RelayClient {
         }
         opened = true;
         this.reconnectAttempt = 0;
-        this.lastPongAt = Date.now();
+        this.lastControlActivityAt = Date.now();
         clearInterval(this.controlTimer);
         this.controlTimer = setInterval(() => {
-          if (Date.now() - this.lastPongAt >= CONTROL_PONG_TIMEOUT_MS) {
+          const now = Date.now();
+          const heartbeatLimit = this.isControlChunkDraining(now)
+            ? CONTROL_PONG_TIMEOUT_MS * 2
+            : CONTROL_PONG_TIMEOUT_MS;
+          if (now - this.lastControlActivityAt >= heartbeatLimit) {
             abandon("控制通道心跳超时");
           } else if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+            ws.send(JSON.stringify({ type: "ping", ts: now }));
           }
         }, CONTROL_PING_INTERVAL_MS);
         this.controlTimer.unref();
@@ -373,10 +475,11 @@ export class RelayClient {
       return;
     }
     if (parsed.type === "pong") {
-      this.lastPongAt = Date.now();
+      this.lastControlActivityAt = Date.now();
       return;
     }
     if (parsed.type === "directory.state" && Array.isArray(parsed.devices) && Array.isArray(parsed.leases)) {
+      this.lastControlActivityAt = Date.now();
       const devices = parsed.devices as DeviceDirectoryEntry[];
       const leases = parsed.leases as BotLeaseInfo[];
       this.updateDevices(devices);
@@ -384,6 +487,7 @@ export class RelayClient {
       return;
     }
     if (parsed.type === "lease.changed" && typeof parsed.botId === "string" && parsed.lease && typeof parsed.lease === "object") {
+      this.lastControlActivityAt = Date.now();
       this.callbacks.onLeaseChanged?.({
         botId: parsed.botId,
         lease: parsed.lease as BotLeaseInfo,
@@ -391,10 +495,12 @@ export class RelayClient {
       return;
     }
     if (parsed.type === "share.directory" && Array.isArray(parsed.owned) && Array.isArray(parsed.received)) {
+      this.lastControlActivityAt = Date.now();
       this.updateShareDirectory({ owned: parsed.owned as RelayShareDirectory["owned"], received: parsed.received as RelayShareDirectory["received"] });
       return;
     }
     if (parsed.type === "share.revoked" && parsed.grant && typeof parsed.grant === "object") {
+      this.lastControlActivityAt = Date.now();
       const grant = parsed.grant as ShareGrant;
       if (typeof grant.grantId !== "string" || (grant.ownerAccountId !== this.credentials.accountId && grant.guestAccountId !== this.credentials.accountId)) return;
       this.forgetShare(grant.grantId);
@@ -404,11 +510,13 @@ export class RelayClient {
       return;
     }
     if (parsed.type === "relay.error" && typeof parsed.requestId === "string" && typeof parsed.code === "string") {
+      this.lastControlActivityAt = Date.now();
       const message = typeof parsed.message === "string" ? parsed.message : "远端设备当前不可用";
       this.callbacks.onRelayError?.(parsed.requestId, new CoordinatorHttpError(403, parsed.code, message));
       return;
     }
     if (parsed.type === "bulk.error" && typeof parsed.code === "string") {
+      this.lastControlActivityAt = Date.now();
       this.callbacks.onBulkError?.({
         code: parsed.code,
         ...(typeof parsed.streamId === "string" ? { streamId: parsed.streamId } : {}),
@@ -434,6 +542,7 @@ export class RelayClient {
           recipientBoxPrivKey: this.identity.boxPrivKey,
           replayGuard: this.replayGuard,
         });
+        this.lastControlActivityAt = Date.now();
         if (packet.kind === "control.chunk") {
           const assembled = this.partialPackets.receive(peer, packet);
           if (!assembled) return;
@@ -463,8 +572,21 @@ export class RelayClient {
     if (this.stopped || this.revoked) {
       throw new Error("设备通道已停用");
     }
-    if (this.bulkWs && this.bulkWs.readyState === WebSocket.OPEN) {
-      return this.bulkWs;
+    const existing = this.bulkWs;
+    if (existing && existing.readyState === WebSocket.OPEN) {
+      if (Date.now() - this.lastBulkActivityAt < BULK_LIVENESS_FRESH_MS) {
+        return existing;
+      }
+      const alive = await this.probeBulk(existing);
+      if (this.stopped || this.revoked) {
+        throw new Error("设备通道已停用");
+      }
+      if (alive && this.bulkWs === existing && existing.readyState === WebSocket.OPEN) {
+        return existing;
+      }
+      if (this.bulkWs === existing) {
+        this.dropBulk("数据通道探活超时", false);
+      }
     }
     if (this.bulkConnectPromise) return this.bulkConnectPromise;
 
@@ -518,15 +640,15 @@ export class RelayClient {
           }
           settled = true;
           this.bulkWs = sock;
-          this.lastBulkPongAt = Date.now();
+          this.lastBulkActivityAt = Date.now();
           clearInterval(this.bulkTimer);
           this.bulkTimer = setInterval(() => {
             if (this.bulkWs !== sock) {
               clearInterval(this.bulkTimer);
               return;
             }
-            if (Date.now() - this.lastBulkPongAt >= CONTROL_PONG_TIMEOUT_MS) {
-              this.dropBulk();
+            if (Date.now() - this.lastBulkActivityAt >= CONTROL_PONG_TIMEOUT_MS) {
+              this.dropBulk("数据通道心跳超时", true);
             } else if (sock.readyState === WebSocket.OPEN) {
               sock.send(JSON.stringify({ type: "ping", ts: Date.now() }));
             }
@@ -540,10 +662,13 @@ export class RelayClient {
         sock.addEventListener("close", (event: CloseEvent) => {
           clearTimeout(openDeadline);
           if (this.abortBulkConnect === fail) this.abortBulkConnect = undefined;
-          if (this.bulkWs === sock) {
+          const wasActive = this.bulkWs === sock;
+          if (wasActive) {
             this.bulkWs = undefined;
+            this.bulkGeneration += 1;
             clearInterval(this.bulkTimer);
             this.bulkTimer = undefined;
+            this.cancelBulkProbe(sock);
           }
           if (!this.stopped && (event.code === 4401 || event.reason === "TOKEN_REVOKED")) {
             this.revoked = true;
@@ -552,6 +677,8 @@ export class RelayClient {
           if (!settled) {
             settled = true;
             reject(new Error(`数据通道关闭（${event.code}）`));
+          } else if (wasActive && !this.stopped) {
+            this.callbacks.onBulkDisconnected?.(event.reason || "数据通道已断开");
           }
         });
         sock.addEventListener("message", (event: MessageEvent) => {
@@ -560,7 +687,7 @@ export class RelayClient {
             try {
               const parsed = JSON.parse(event.data) as Record<string, unknown>;
               if (parsed.type === "pong") {
-                this.lastBulkPongAt = Date.now();
+                this.touchBulkActivity(sock);
               }
             } catch {}
             return;
@@ -584,6 +711,7 @@ export class RelayClient {
               recipientBoxPrivKey: this.identity.boxPrivKey,
               replayGuard: this.replayGuard,
             });
+            this.touchBulkActivity(sock);
             this.callbacks.onBulkChunk?.({
               fromHostId: share?.peer ?? header.fromHostId,
               streamId: header.streamId,
@@ -616,20 +744,12 @@ export class RelayClient {
     }
   }
 
-  sendControlPacket(toHostId: string, packet: ControlPacket, requestId?: string): void {
-    const ws = this.controlWs;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      throw new Error("当前未连接到协调服务");
-    }
-    const share = this.shareEndpoints.get(toHostId);
-    const target = share ?? this.devices.get(toHostId);
-    if (!target) {
-      throw new Error("目标设备不可用或已撤销");
-    }
-    if (chunkAttachmentPacket(packet)) {
-      this.sendControlChunks(toHostId, packet, requestId);
-      return;
-    }
+  private sealControlFrame(
+    target: { hostId: string; boxPubKey: string },
+    share: ShareEndpoint | undefined,
+    packet: ControlPacket,
+    requestId?: string,
+  ): string {
     this.txSeq += 1;
     const envelope = sealJsonEnvelope({
       payload: packet,
@@ -642,27 +762,113 @@ export class RelayClient {
       senderSignPrivKey: this.identity.signPrivKey,
       recipientBoxPubKey: target.boxPubKey,
     });
-    const frame = controlFrame(envelope, requestId);
+    return controlFrame(envelope, requestId);
+  }
+
+  sendControlPacket(toHostId: string, packet: ControlPacket, requestId?: string): void {
+    const ws = this.controlWs;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      throw new Error("当前未连接到协调服务");
+    }
+    const share = this.shareEndpoints.get(toHostId);
+    const target = share ?? this.devices.get(toHostId);
+    if (!target) {
+      throw new Error("目标设备不可用或已撤销");
+    }
+    if (chunkAttachmentPacket(packet)) {
+      this.enqueueControlChunks(ws, toHostId, target, share, packet, requestId);
+      return;
+    }
+    const frame = this.sealControlFrame(target, share, packet, requestId);
     if (Buffer.byteLength(frame) <= CONTROL_FRAME_BYTES) {
       ws.send(frame);
       return;
     }
-    this.sendControlChunks(toHostId, packet, requestId);
+    this.enqueueControlChunks(ws, toHostId, target, share, packet, requestId);
   }
 
-  private sendControlChunks(toHostId: string, packet: ControlPacket, requestId?: string) {
-    if (!this.shareEndpoints.has(toHostId) && !this.chunkPeers.has(toHostId)) throw new Error("对端版本不支持大消息分块，请更新对端应用");
-    for (const chunk of splitControl(packet)) this.sendControlPacket(toHostId, chunk, requestId);
+  private enqueueControlChunks(
+    ws: WebSocket,
+    toHostId: string,
+    target: { hostId: string; boxPubKey: string },
+    share: ShareEndpoint | undefined,
+    packet: ControlPacket,
+    requestId?: string,
+  ): void {
+    if (!this.shareEndpoints.has(toHostId) && !this.chunkPeers.has(toHostId)) {
+      throw new Error("对端版本不支持大消息分块，请更新对端应用");
+    }
+    const chunks = splitControl(packet);
+    const first = chunks.next();
+    if (first.done) return;
+    this.controlChunkQueue.push({
+      ws,
+      toHostId,
+      target: { hostId: target.hostId, boxPubKey: target.boxPubKey },
+      ...(share ? { share } : {}),
+      ...(requestId ? { requestId } : {}),
+      chunks,
+      nextChunk: first.value,
+    });
+    void this.pumpControlChunks(ws);
+  }
+
+  private async pumpControlChunks(ws: WebSocket): Promise<void> {
+    if (this.controlPumpRunning) return;
+    this.controlPumpRunning = true;
+    try {
+      while (this.controlWs === ws && ws.readyState === WebSocket.OPEN && this.controlChunkQueue.length > 0) {
+        const job = this.controlChunkQueue[0]!;
+        if (job.ws !== ws || (job.share ? !this.sameShareEndpoint(job.toHostId, job.share) : !this.devices.has(job.toHostId))) {
+          this.controlChunkQueue.shift();
+          continue;
+        }
+        if ((ws.bufferedAmount ?? 0) > CONTROL_LOW_WATER_BYTES) {
+          await new Promise<void>((resolve) => {
+            this.controlPumpWake = resolve;
+            this.controlPumpTimer = setTimeout(() => {
+              this.controlPumpTimer = undefined;
+              this.controlPumpWake = undefined;
+              resolve();
+            }, CONTROL_BACKPRESSURE_POLL_MS);
+            this.controlPumpTimer.unref();
+          });
+          continue;
+        }
+        const chunk = job.nextChunk ?? job.chunks.next().value;
+        delete job.nextChunk;
+        if (!chunk) {
+          this.controlChunkQueue.shift();
+          continue;
+        }
+        const frame = this.sealControlFrame(job.target, job.share, chunk, job.requestId);
+        ws.send(frame);
+        this.lastControlChunkTxAt = Date.now();
+        // Yield to the event loop between chunks so heartbeat timers and inbound frames interleave.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    } finally {
+      this.controlPumpRunning = false;
+      if (this.controlWs && this.controlWs.readyState === WebSocket.OPEN && this.controlChunkQueue.length > 0) {
+        void this.pumpControlChunks(this.controlWs);
+      }
+    }
   }
 
   async sendPreviewChunk(toHostId: string, streamId: string, chunkIndex: number, totalChunks: number, chunk: Buffer, authorized: () => boolean) {
     const ws = await this.ensureBulkConnected(), share = this.shareEndpoints.get(toHostId), peer = share ?? this.devices.get(toHostId);
     if (!peer || !authorized()) throw new Error("设备查看授权已变化");
+    while ((ws.bufferedAmount ?? 0) > BULK_LOW_WATER_BYTES) {
+      if (!authorized() || ws !== this.bulkWs || ws.readyState !== WebSocket.OPEN || (share && !this.sameShareEndpoint(toHostId, share))) {
+        throw new Error("文件连接已断开");
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
     const frame = sealBinaryChunk({ chunk, accountId: this.credentials.accountId, fromHostId: this.identity.hostId,
       toHostId: peer.hostId, ...(share ? { grantId: share.grantId } : {}), streamId, channel: "preview", seq: ++this.txSeq, chunkIndex, totalChunks,
       senderSignPrivKey: this.identity.signPrivKey, recipientBoxPubKey: peer.boxPubKey });
     await this.bucket.acquire(frame.length);
-    if (!authorized() || ws.readyState !== WebSocket.OPEN || (share && !this.sameShareEndpoint(toHostId, share))) throw new Error("文件连接已断开");
+    if (!authorized() || ws !== this.bulkWs || ws.readyState !== WebSocket.OPEN || (share && !this.sameShareEndpoint(toHostId, share))) throw new Error("文件连接已断开");
     ws.send(frame);
   }
 
@@ -697,7 +903,7 @@ export class RelayClient {
         if (params.signal?.aborted) {
           throw new Error("TRANSFER_ABORTED");
         }
-        if (ws.readyState !== WebSocket.OPEN) {
+        if (ws !== this.bulkWs || ws.readyState !== WebSocket.OPEN) {
           throw new Error("数据通道已断开");
         }
         if (params.useCreditWindow) {
@@ -712,9 +918,9 @@ export class RelayClient {
             });
           }
         }
-        while (ws.bufferedAmount > BULK_LOW_WATER_BYTES) {
+        while ((ws.bufferedAmount ?? 0) > BULK_LOW_WATER_BYTES) {
           if (params.signal?.aborted) throw new Error("TRANSFER_ABORTED");
-          if (ws.readyState !== WebSocket.OPEN) throw new Error("数据通道已断开");
+          if (ws !== this.bulkWs || ws.readyState !== WebSocket.OPEN) throw new Error("数据通道已断开");
           await new Promise((r) => setTimeout(r, 15));
         }
 
@@ -764,6 +970,8 @@ export class RelayClient {
 
   close(): void {
     this.stopped = true;
+    this.clearControlSendQueue();
+    this.cancelBulkProbe();
     this.bulkGeneration += 1;
     this.abortBulkConnect?.(new Error("设备通道已停用"));
     if (this.controlTimer) {

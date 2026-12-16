@@ -11,7 +11,11 @@ type Hooks = {
   authorized(): boolean;
 };
 const MAX_SESSIONS_PER_PEER = 32;
-type OwnerSession = { id: string; credit(next: number): void; stop(): void; ping(): void };
+export const PREVIEW_OWNER_IDLE_MS = 45_000;
+export const PREVIEW_OWNER_DOWNLOAD_PREPARE_MS = 90_000;
+export const PREVIEW_OWNER_TOTAL_MS = 240_000;
+export const PREVIEW_OWNER_DOWNLOAD_TOTAL_MS = 360_000;
+type OwnerSession = { id: string; credit(next: number): void; stop(): void; fail(e: unknown): void; ping(): void };
 
 function formatOwnerError(e: unknown): string {
   return e instanceof Error
@@ -72,6 +76,22 @@ export class PreviewOwner {
   clearPeer(peer: string) {
     for (const session of this.sessions.get(peer)?.values() ?? []) session.stop();
   }
+  failStream(streamId: string, message: string): boolean {
+    for (const peerMap of this.sessions.values()) {
+      const session = peerMap.get(streamId);
+      if (session) {
+        session.fail(new Error(message));
+        return true;
+      }
+    }
+    return false;
+  }
+  failRemote(localHostId: string, message: string) {
+    for (const [peer, peerMap] of [...this.sessions.entries()]) {
+      if (peer === localHostId) continue;
+      for (const session of [...peerMap.values()]) session.fail(new Error(message));
+    }
+  }
   private serve(peer: string, p: Extract<PreviewPacket, { kind: "preview.req" }>, h: Hooks) {
     const id = p.requestId, started = Date.now(), downloadMode = p.ref.mode === "download";
     let closed = false, done = false, last = started, sent = 0, ack = -1, wake: (() => void) | undefined;
@@ -101,10 +121,13 @@ export class PreviewOwner {
     const guard = () => { if (closed || !h.authorized()) throw new Error("设备查看授权已变化"); };
     const check = async () => { guard(); await reader!.check(); guard(); };
     const timer = setInterval(() => {
-      const idleTimeoutMs = downloadMode && !reader ? 60_000 : 15_000;
-      const totalTimeoutMs = downloadMode ? 300_000 : 180_000;
-      if (!h.authorized() || Date.now() - last > idleTimeoutMs || (!done && Date.now() - started > totalTimeoutMs)) fail(new Error("预览租约已失效"));
-      else if (done && !checking) {
+      const idleTimeoutMs = downloadMode && !reader ? PREVIEW_OWNER_DOWNLOAD_PREPARE_MS : PREVIEW_OWNER_IDLE_MS;
+      const totalTimeoutMs = downloadMode ? PREVIEW_OWNER_DOWNLOAD_TOTAL_MS : PREVIEW_OWNER_TOTAL_MS;
+      if (!h.authorized()) {
+        fail(new Error("预览租约已失效"));
+      } else if (Date.now() - last > idleTimeoutMs || (!done && Date.now() - started > totalTimeoutMs)) {
+        fail(new Error("对端读取超时，请重试"));
+      } else if (done && !checking) {
         checking = true;
         void check().then(() => h.send({ kind: "preview.lease", requestId: id })).catch(fail).finally(() => { checking = false; });
       }
@@ -114,6 +137,7 @@ export class PreviewOwner {
     peerMap.set(id, {
       id,
       stop,
+      fail,
       credit: next => {
         if (!reader || done || !Number.isInteger(next) || next !== ack + 1 || next > sent) { fail(new Error("文件接收额度无效")); return; }
         ack = next; last = Date.now(); wake?.();

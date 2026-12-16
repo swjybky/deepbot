@@ -56,15 +56,31 @@ export class ReplayGuard {
 }
 
 export const CONTROL_FRAME_BYTES = 256 * 1024;
+export const CONTROL_CHUNK_TIMEOUT_MS = 90_000;
 const CHUNK_BYTES = 96 * 1024;
 const MAX_CHUNKS = 512;
 
+type NodeBufferCtor = {
+  from(input: ArrayBufferLike, byteOffset?: number, length?: number): { toString(encoding: "base64"): string };
+  from(input: string, encoding: "base64"): Uint8Array;
+};
+const nodeBuffer = (globalThis as { Buffer?: NodeBufferCtor }).Buffer;
+
 export function base64(bytes: Uint8Array): string {
+  if (nodeBuffer) {
+    return nodeBuffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
   let text = "";
   for (let i = 0; i < bytes.length; i += 4096) text += String.fromCharCode(...bytes.subarray(i, i + 4096));
   return btoa(text);
 }
 export function unbase64(value: string): Uint8Array<ArrayBuffer> {
+  if (nodeBuffer) {
+    const buf = nodeBuffer.from(value, "base64");
+    const out = new Uint8Array(buf.length);
+    out.set(buf);
+    return out;
+  }
   return Uint8Array.from(atob(value), ch => ch.charCodeAt(0));
 }
 
@@ -104,7 +120,7 @@ export class ControlChunks {
     if (!Number.isInteger(chunk.count) || chunk.count < 1 || chunk.count > MAX_CHUNKS || typeof chunk.data !== "string" || chunk.data.length > CHUNK_BYTES * 4 / 3) return;
     if (chunk.index === 0) this.packets.set(host, { id: chunk.streamId, count: chunk.count, parts: [], size: 0, started: Date.now() });
     const p = this.packets.get(host);
-    if (!p || p.id !== chunk.streamId || p.count !== chunk.count || chunk.index !== p.parts.length || Date.now() - p.started > 60_000) {
+    if (!p || p.id !== chunk.streamId || p.count !== chunk.count || chunk.index !== p.parts.length || Date.now() - p.started > CONTROL_CHUNK_TIMEOUT_MS) {
       this.packets.delete(host);
       return;
     }

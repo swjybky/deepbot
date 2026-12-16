@@ -23,10 +23,22 @@ type GuestPreview = {
   inspect(ref: PreviewRef, active: () => boolean): Promise<FileInspectResult>;
 };
 const MAX_INLINE_RECEIVERS = 64;
+const MAX_REMOTE_INLINE_PER_PEER = 2;
 const MAX_DOWNLOAD_RECEIVERS = 8;
 const INSPECT_TIMEOUT_MS = 18_000;
 const PRE_RELEASED_TTL_MS = 30_000;
 const MAX_PRE_RELEASED = 512;
+
+class BulkChannelError extends Error {
+  constructor(message = "数据通道已断开，请重试") {
+    super(message);
+    this.name = "BulkChannelError";
+  }
+}
+
+type PeerInlineWaiter = { grant: () => void; reject: (err: Error) => void };
+type PeerInlineLimit = { active: number; queue: PeerInlineWaiter[] };
+type ActiveCancel = { peer: string; cancel: (err: Error) => void };
 
 function isInlineSource(source: PreviewSource): boolean {
   return source.kind === "messageImage" || source.kind === "markdownImage";
@@ -49,10 +61,14 @@ export class FilePreviews {
   readonly capable = new Set<string>();
   readonly downloadCapable = new Set<string>();
   private viewer?: { receiver: PreviewReceiver; ui: string };
+  private activeViewerCancel?: { ui: string; peer: string; cancel: (err: Error) => void };
   private inlineReceivers = new Map<string, { receiver: PreviewReceiver; ui: string; peer: string }>();
   private inlineByUi = new Map<string, string>();
+  private activeInlineRequests = new Map<string, ActiveCancel>();
+  private remoteInlineLimits = new Map<string, PeerInlineLimit>();
   private downloadReceivers = new Map<string, { receiver: PreviewReceiver; ui: string; peer: string }>();
   private downloadByUi = new Map<string, string>();
+  private activeDownloadRequests = new Map<string, ActiveCancel>();
   private pendingInspects = new Map<string, { peer: string; resolve: (info: FileInspectResult) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private preReleased = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -84,9 +100,23 @@ export class FilePreviews {
   }
 
   clear() {
+    if (this.activeViewerCancel) {
+      const cancel = this.activeViewerCancel.cancel;
+      delete this.activeViewerCancel;
+      cancel(new Error("预览连接已结束"));
+    }
     this.viewer?.receiver.close("预览连接已结束"); delete this.viewer;
+    for (const [ui, active] of [...this.activeInlineRequests.entries()]) {
+      this.activeInlineRequests.delete(ui);
+      active.cancel(new Error("预览连接已结束"));
+    }
     for (const entry of [...this.inlineReceivers.values()]) entry.receiver.close("预览连接已结束");
     this.inlineReceivers.clear(); this.inlineByUi.clear();
+    this.remoteInlineLimits.clear();
+    for (const [ui, active] of [...this.activeDownloadRequests.entries()]) {
+      this.activeDownloadRequests.delete(ui);
+      active.cancel(new Error("下载连接已结束"));
+    }
     for (const entry of [...this.downloadReceivers.values()]) entry.receiver.close("下载连接已结束");
     this.downloadReceivers.clear(); this.downloadByUi.clear();
     for (const [id, pending] of this.pendingInspects) {
@@ -103,15 +133,30 @@ export class FilePreviews {
     this.capable.delete(peer);
     this.downloadCapable.delete(peer);
     this.owner.clearPeer(peer);
+    if (this.activeViewerCancel?.peer === peer) {
+      const cancel = this.activeViewerCancel.cancel;
+      delete this.activeViewerCancel;
+      cancel(new Error("共享查看授权已结束"));
+    }
     if (this.viewer?.receiver.peer === peer) {
       this.viewer.receiver.close("共享查看授权已结束");
       delete this.viewer;
+    }
+    for (const [ui, active] of [...this.activeInlineRequests.entries()]) {
+      if (active.peer !== peer) continue;
+      this.activeInlineRequests.delete(ui);
+      active.cancel(new Error("共享查看授权已结束"));
     }
     for (const [streamId, entry] of [...this.inlineReceivers.entries()]) {
       if (entry.peer !== peer) continue;
       this.inlineReceivers.delete(streamId);
       if (this.inlineByUi.get(entry.ui) === streamId) this.inlineByUi.delete(entry.ui);
       entry.receiver.close("共享查看授权已结束");
+    }
+    for (const [ui, active] of [...this.activeDownloadRequests.entries()]) {
+      if (active.peer !== peer) continue;
+      this.activeDownloadRequests.delete(ui);
+      active.cancel(new Error("共享查看授权已结束"));
     }
     for (const [streamId, entry] of [...this.downloadReceivers.entries()]) {
       if (entry.peer !== peer) continue;
@@ -129,9 +174,21 @@ export class FilePreviews {
 
   private releaseActive(ui: string): boolean {
     let released = false;
+    if (this.activeViewerCancel?.ui === ui) {
+      const cancel = this.activeViewerCancel.cancel;
+      delete this.activeViewerCancel;
+      cancel(new PreviewReleasedError());
+      released = true;
+    }
     if (this.viewer?.ui === ui) {
       this.viewer.receiver.close(new PreviewReleasedError());
       delete this.viewer;
+      released = true;
+    }
+    const activeInline = this.activeInlineRequests.get(ui);
+    if (activeInline) {
+      this.activeInlineRequests.delete(ui);
+      activeInline.cancel(new PreviewReleasedError());
       released = true;
     }
     const streamId = this.inlineByUi.get(ui);
@@ -152,6 +209,11 @@ export class FilePreviews {
   }
 
   cancelDownload(ui: string) {
+    const active = this.activeDownloadRequests.get(ui);
+    if (active) {
+      this.activeDownloadRequests.delete(ui);
+      active.cancel(new Error("下载已取消"));
+    }
     const streamId = this.downloadByUi.get(ui);
     if (!streamId) return;
     this.downloadByUi.delete(ui);
@@ -165,13 +227,30 @@ export class FilePreviews {
   directory() {
     for (const peer of this.capable) if (!this.h.online(peer)) this.capable.delete(peer);
     for (const peer of this.downloadCapable) if (!this.h.online(peer)) this.downloadCapable.delete(peer);
+    if (this.activeViewerCancel && this.activeViewerCancel.peer !== this.h.host && !this.h.online(this.activeViewerCancel.peer)) {
+      const cancel = this.activeViewerCancel.cancel;
+      delete this.activeViewerCancel;
+      cancel(new Error("归属电脑离线"));
+    }
     const r = this.viewer?.receiver;
     if (r && r.peer !== this.h.host && !this.h.online(r.peer)) r.close("归属电脑离线");
+    for (const [ui, active] of [...this.activeInlineRequests.entries()]) {
+      if (active.peer !== this.h.host && !this.h.online(active.peer)) {
+        this.activeInlineRequests.delete(ui);
+        active.cancel(new Error("归属电脑离线"));
+      }
+    }
     for (const [streamId, entry] of [...this.inlineReceivers.entries()]) {
       if (!entry.receiver.isReady && entry.peer !== this.h.host && !this.h.online(entry.peer)) {
         this.inlineReceivers.delete(streamId);
         if (this.inlineByUi.get(entry.ui) === streamId) this.inlineByUi.delete(entry.ui);
         entry.receiver.close("归属电脑离线");
+      }
+    }
+    for (const [ui, active] of [...this.activeDownloadRequests.entries()]) {
+      if (active.peer !== this.h.host && !this.h.online(active.peer)) {
+        this.activeDownloadRequests.delete(ui);
+        active.cancel(new Error("归属电脑离线"));
       }
     }
     for (const [streamId, entry] of [...this.downloadReceivers.entries()]) {
@@ -187,6 +266,164 @@ export class FilePreviews {
         this.pendingInspects.delete(id);
         pending.reject(new Error("归属电脑离线"));
       }
+    }
+  }
+
+  bulkError(code: string, streamId?: string, message?: string) {
+    if (!streamId) return;
+    const reason = code === "TARGET_BULK_OFFLINE"
+      ? "数据通道已断开，请重试"
+      : (message ?? `文件传输失败：${code}`);
+    this.owner.failStream(streamId, reason);
+    const err = code === "TARGET_BULK_OFFLINE" ? new BulkChannelError(reason) : new Error(reason);
+    if (this.viewer?.receiver.id === streamId && !this.viewer.receiver.isReady) {
+      const receiver = this.viewer.receiver;
+      delete this.viewer;
+      receiver.close(err);
+      return;
+    }
+    const inline = this.inlineReceivers.get(streamId);
+    if (inline && !inline.receiver.isReady) {
+      this.inlineReceivers.delete(streamId);
+      if (this.inlineByUi.get(inline.ui) === streamId) this.inlineByUi.delete(inline.ui);
+      inline.receiver.close(err);
+      return;
+    }
+    const download = this.downloadReceivers.get(streamId);
+    if (download && !download.receiver.isReady) {
+      this.downloadReceivers.delete(streamId);
+      if (this.downloadByUi.get(download.ui) === streamId) this.downloadByUi.delete(download.ui);
+      download.receiver.close(err);
+    }
+  }
+
+  bulkDisconnected(_reason = "数据通道已断开") {
+    const msg = "数据通道已断开，请重试";
+    this.owner.failRemote(this.h.host, msg);
+    if (this.viewer && this.viewer.receiver.peer !== this.h.host && !this.viewer.receiver.isReady) {
+      const receiver = this.viewer.receiver;
+      delete this.viewer;
+      receiver.close(new BulkChannelError(msg));
+    }
+    for (const [streamId, entry] of [...this.inlineReceivers.entries()]) {
+      if (entry.peer === this.h.host || entry.receiver.isReady) continue;
+      this.inlineReceivers.delete(streamId);
+      if (this.inlineByUi.get(entry.ui) === streamId) this.inlineByUi.delete(entry.ui);
+      entry.receiver.close(new BulkChannelError(msg));
+    }
+    for (const [streamId, entry] of [...this.downloadReceivers.entries()]) {
+      if (entry.peer === this.h.host || entry.receiver.isReady) continue;
+      this.downloadReceivers.delete(streamId);
+      if (this.downloadByUi.get(entry.ui) === streamId) this.downloadByUi.delete(entry.ui);
+      entry.receiver.close(new BulkChannelError(msg));
+    }
+  }
+
+  private isRetryableBulkError(err: unknown): boolean {
+    if (err instanceof BulkChannelError) return true;
+    const msg = err instanceof Error ? err.message : String(err);
+    return msg.includes("数据通道已断开") || msg.includes("文件连接已断开") || msg.includes("TARGET_BULK_OFFLINE");
+  }
+
+  private raceCancel<T>(
+    promise: Promise<T>,
+    getCancelled: () => Error | undefined,
+    setWake: (cb: ((err: Error) => void) | undefined) => void,
+  ): Promise<T> {
+    const existing = getCancelled();
+    if (existing) {
+      promise.catch(() => {});
+      return Promise.reject(existing);
+    }
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        setWake(undefined);
+        fn();
+      };
+      setWake((err) => done(() => reject(err)));
+      promise.then(
+        (value) => done(() => resolve(value)),
+        (err) => done(() => reject(err)),
+      );
+    });
+  }
+
+  private acquireRemoteInlineSlot(
+    peer: string,
+    getCancelled: () => Error | undefined,
+    setWake: (cb: ((err: Error) => void) | undefined) => void,
+  ): Promise<() => void> {
+    const existing = getCancelled();
+    if (existing) return Promise.reject(existing);
+    let limit = this.remoteInlineLimits.get(peer);
+    if (!limit) {
+      limit = { active: 0, queue: [] };
+      this.remoteInlineLimits.set(peer, limit);
+    }
+    const makeRelease = (): (() => void) => {
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        const current = this.remoteInlineLimits.get(peer);
+        if (!current) return;
+        current.active = Math.max(0, current.active - 1);
+        const next = current.queue.shift();
+        if (next) {
+          current.active += 1;
+          next.grant();
+        } else if (current.active === 0) {
+          this.remoteInlineLimits.delete(peer);
+        }
+      };
+    };
+    if (limit.active < MAX_REMOTE_INLINE_PER_PEER) {
+      limit.active += 1;
+      return Promise.resolve(makeRelease());
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      const waiter: PeerInlineWaiter = {
+        grant: () => {
+          setWake(undefined);
+          const cancelled = getCancelled();
+          if (cancelled) {
+            makeRelease()();
+            reject(cancelled);
+            return;
+          }
+          resolve(makeRelease());
+        },
+        reject: (err) => {
+          setWake(undefined);
+          reject(err);
+        },
+      };
+      limit!.queue.push(waiter);
+      setWake((err) => {
+        const idx = limit!.queue.indexOf(waiter);
+        if (idx >= 0) limit!.queue.splice(idx, 1);
+        if (limit!.active === 0 && limit!.queue.length === 0 && this.remoteInlineLimits.get(peer) === limit) {
+          this.remoteInlineLimits.delete(peer);
+        }
+        waiter.reject(err);
+      });
+    });
+  }
+
+  private evictInlineCapacity() {
+    while (this.inlineReceivers.size >= MAX_INLINE_RECEIVERS) {
+      let victim: [string, { receiver: PreviewReceiver; ui: string; peer: string }] | undefined;
+      for (const entry of this.inlineReceivers.entries()) {
+        if (entry[1].receiver.isReady) { victim = entry; break; }
+      }
+      victim ??= this.inlineReceivers.entries().next().value;
+      if (!victim) break;
+      this.inlineReceivers.delete(victim[0]);
+      if (this.inlineByUi.get(victim[1].ui) === victim[0]) this.inlineByUi.delete(victim[1].ui);
+      victim[1].receiver.close();
     }
   }
 
@@ -288,33 +525,49 @@ export class FilePreviews {
       throw new Error("保存路径无效");
     }
     const { peer, local, relay, ref } = this.prepareRef(input, true);
-    if (this.downloadByUi.has(ui)) this.cancelDownload(ui);
-    if (this.downloadReceivers.size >= MAX_DOWNLOAD_RECEIVERS) {
+    if (this.downloadByUi.has(ui) || this.activeDownloadRequests.has(ui)) this.cancelDownload(ui);
+    if (this.activeDownloadRequests.size >= MAX_DOWNLOAD_RECEIVERS) {
       throw new Error("同时下载的文件过多，请稍后重试");
     }
-    let lastProgress = 0;
+    let cancelledError: Error | undefined;
+    let wakeCancel: ((err: Error) => void) | undefined;
+    let receiver: PreviewReceiver | undefined;
+    const cancel = (err: Error) => {
+      if (cancelledError) return;
+      cancelledError = err;
+      wakeCancel?.(err);
+      receiver?.close(err);
+    };
+    this.activeDownloadRequests.set(ui, { peer, cancel });
     const id = randomUUID();
-    const downloadRef: PreviewRef = { ...ref, mode: "download" };
-    const receiver = new PreviewReceiver(peer, id, {
-      oneShot: true,
-      sink: m => this.cache.beginFileTarget(m, destinationPath),
-      invalidated: () => {},
-      progress: (n, total) => { if (!n || n === total || Date.now() - lastProgress >= 100) { lastProgress = Date.now(); progress(n, total); } },
-      send: async (_, p) => {
-        if (local) { this.receive(peer, p); return; }
-        if (p.kind === "preview.req") { await relay!.ensureBulkConnected(); if (receiver.closed) return; }
-        if (this.h.relay() !== relay || !this.h.online(peer)) throw new Error("设备查看授权已变化");
-        relay!.sendControlPacket(peer, p, p.requestId);
-      },
-    });
-    this.downloadReceivers.set(id, { receiver, ui, peer });
-    this.downloadByUi.set(ui, id);
     try {
+      if (!local) {
+        await this.raceCancel(relay!.ensureBulkConnected(), () => cancelledError, (cb) => { wakeCancel = cb; });
+        if (cancelledError) throw cancelledError;
+        if (this.h.relay() !== relay || !this.h.online(peer)) throw new Error("设备查看授权已变化");
+      }
+      let lastProgress = 0;
+      const downloadRef: PreviewRef = { ...ref, mode: "download" };
+      receiver = new PreviewReceiver(peer, id, {
+        oneShot: true,
+        sink: m => this.cache.beginFileTarget(m, destinationPath),
+        invalidated: () => {},
+        progress: (n, total) => { if (!n || n === total || Date.now() - lastProgress >= 100) { lastProgress = Date.now(); progress(n, total); } },
+        send: (_, p) => {
+          if (local) { this.receive(peer, p); return; }
+          if (this.h.relay() !== relay || !this.h.online(peer)) throw new Error("设备查看授权已变化");
+          relay!.sendControlPacket(peer, p, p.requestId);
+        },
+      });
+      this.downloadReceivers.set(id, { receiver, ui, peer });
+      this.downloadByUi.set(ui, id);
       return await receiver.start(downloadRef);
     } finally {
+      wakeCancel = undefined;
+      if (this.activeDownloadRequests.get(ui)?.cancel === cancel) this.activeDownloadRequests.delete(ui);
       this.downloadReceivers.delete(id);
       if (this.downloadByUi.get(ui) === id) this.downloadByUi.delete(ui);
-      receiver.close();
+      receiver?.close();
     }
   }
 
@@ -326,51 +579,128 @@ export class FilePreviews {
     const inline = isInlineSource(input.source);
     if (inline) {
       this.releaseActive(ui);
-      while (this.inlineReceivers.size >= MAX_INLINE_RECEIVERS) {
-        let victim: [string, { receiver: PreviewReceiver; ui: string; peer: string }] | undefined;
-        for (const entry of this.inlineReceivers.entries()) {
-          if (entry[1].receiver.isReady) { victim = entry; break; }
+      let cancelledError: Error | undefined;
+      let currentReceiver: PreviewReceiver | undefined;
+      let wakeCancel: ((err: Error) => void) | undefined;
+      const cancel = (err: Error) => {
+        if (cancelledError) return;
+        cancelledError = err;
+        wakeCancel?.(err);
+        currentReceiver?.close(err);
+      };
+      this.activeInlineRequests.set(ui, { peer, cancel });
+      let releaseSlot: (() => void) | undefined;
+      try {
+        if (!local) {
+          releaseSlot = await this.acquireRemoteInlineSlot(peer, () => cancelledError, (cb) => { wakeCancel = cb; });
+          if (cancelledError) throw cancelledError;
         }
-        victim ??= this.inlineReceivers.entries().next().value;
-        if (!victim) break;
-        this.inlineReceivers.delete(victim[0]);
-        if (this.inlineByUi.get(victim[1].ui) === victim[0]) this.inlineByUi.delete(victim[1].ui);
-        victim[1].receiver.close();
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (cancelledError) throw cancelledError;
+          if (!local) {
+            if (this.h.relay() !== relay || !this.h.online(peer)) throw new Error("归属电脑离线");
+            await this.raceCancel(relay!.ensureBulkConnected(), () => cancelledError, (cb) => { wakeCancel = cb; });
+            if (cancelledError) throw cancelledError;
+            if (this.h.relay() !== relay || !this.h.online(peer)) throw new Error("设备查看授权已变化");
+          }
+          const bulkGen = relay?.currentBulkGeneration;
+          this.evictInlineCapacity();
+          let lastProgress = 0;
+          const id = randomUUID();
+          const receiver = new PreviewReceiver(peer, id, {
+            oneShot: true,
+            localFileLink: false,
+            sink: m => shareHostId && m.kind !== "video" ? this.cache.beginMemory(m) : this.cache.begin(m, delivery),
+            invalidated,
+            progress: (n, total) => { if (!n || n === total || Date.now() - lastProgress >= 100) { lastProgress = Date.now(); progress(n, total); } },
+            send: (_, p) => {
+              if (local) { this.receive(peer, p); return; }
+              if (this.h.relay() !== relay || !this.h.online(peer)) throw new Error("设备查看授权已变化");
+              relay!.sendControlPacket(peer, p);
+            },
+          });
+          currentReceiver = receiver;
+          this.inlineReceivers.set(id, { receiver, ui, peer });
+          this.inlineByUi.set(ui, id);
+          try {
+            const result = await receiver.start(ref);
+            if (delivery === "data") {
+              this.inlineReceivers.delete(id);
+              if (this.inlineByUi.get(ui) === id) this.inlineByUi.delete(ui);
+            }
+            return result;
+          } catch (err) {
+            this.inlineReceivers.delete(id);
+            if (this.inlineByUi.get(ui) === id) this.inlineByUi.delete(ui);
+            currentReceiver = undefined;
+            if (
+              !local &&
+              attempt === 0 &&
+              !cancelledError &&
+              this.isRetryableBulkError(err) &&
+              this.h.relay() === relay &&
+              this.h.online(peer) &&
+              this.h.visible(input)
+            ) {
+              relay!.resetBulk?.("内嵌图片重试重建数据通道", bulkGen);
+              continue;
+            }
+            throw err;
+          }
+        }
+        throw new Error("图片加载失败，请重试");
+      } finally {
+        wakeCancel = undefined;
+        if (this.activeInlineRequests.get(ui)?.cancel === cancel) {
+          this.activeInlineRequests.delete(ui);
+        }
+        releaseSlot?.();
       }
-    } else {
-      this.viewer?.receiver.close(new PreviewReleasedError());
     }
+
+    if (this.activeViewerCancel) {
+      const prevCancel = this.activeViewerCancel.cancel;
+      delete this.activeViewerCancel;
+      prevCancel(new PreviewReleasedError());
+    }
+    this.viewer?.receiver.close(new PreviewReleasedError());
+    delete this.viewer;
+
+    let cancelledError: Error | undefined;
+    let wakeCancel: ((err: Error) => void) | undefined;
+    const cancel = (err: Error) => {
+      if (cancelledError) return;
+      cancelledError = err;
+      wakeCancel?.(err);
+    };
+    this.activeViewerCancel = { ui, peer, cancel };
+    try {
+      if (!local) {
+        await this.raceCancel(relay!.ensureBulkConnected(), () => cancelledError, (cb) => { wakeCancel = cb; });
+        if (cancelledError) throw cancelledError;
+        if (this.h.relay() !== relay || !this.h.online(peer)) throw new Error("设备查看授权已变化");
+      }
+    } finally {
+      wakeCancel = undefined;
+      if (this.activeViewerCancel?.cancel === cancel) delete this.activeViewerCancel;
+    }
+    if (cancelledError) throw cancelledError;
+
     let lastProgress = 0;
     const id = randomUUID();
     const receiver = new PreviewReceiver(peer, id, {
-      oneShot: inline,
+      oneShot: false,
       localFileLink: local && ref.source.kind === "messageLink",
       sink: m => shareHostId && m.kind !== "video" ? this.cache.beginMemory(m) : this.cache.begin(m, delivery),
       invalidated,
       progress: (n, total) => { if (!n || n === total || Date.now() - lastProgress >= 100) { lastProgress = Date.now(); progress(n, total); } },
-      send: async (_, p) => {
+      send: (_, p) => {
         if (local) { this.receive(peer, p); return; }
-        if (p.kind === "preview.req") { await relay!.ensureBulkConnected(); if (receiver.closed) return; }
         if (this.h.relay() !== relay || !this.h.online(peer)) throw new Error("设备查看授权已变化");
         relay!.sendControlPacket(peer, p);
       },
     });
-    if (inline) {
-      this.inlineReceivers.set(id, { receiver, ui, peer });
-      this.inlineByUi.set(ui, id);
-      try {
-        const result = await receiver.start(ref);
-        if (delivery === "data") {
-          this.inlineReceivers.delete(id);
-          if (this.inlineByUi.get(ui) === id) this.inlineByUi.delete(ui);
-        }
-        return result;
-      } catch (e) {
-        this.inlineReceivers.delete(id);
-        if (this.inlineByUi.get(ui) === id) this.inlineByUi.delete(ui);
-        throw e;
-      }
-    }
-    this.viewer = { ui, receiver }; return receiver.start(ref);
+    this.viewer = { ui, receiver };
+    return receiver.start(ref);
   }
 }

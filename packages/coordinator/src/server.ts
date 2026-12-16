@@ -17,6 +17,7 @@ const MAX_HTTP_BODY_BYTES = 256 * 1024;
 const CONTROL_MAX_FRAME_BYTES = 256 * 1024;
 const BULK_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 const BULK_HIGH_WATER_BYTES = 2 * 1024 * 1024;
+const DEFAULT_WS_HEARTBEAT_INTERVAL_MS = 30_000;
 const BINARY_MAGIC_0 = 0x44; // 'D'
 const BINARY_MAGIC_1 = 0x42; // 'B'
 const BINARY_VERSION = 1;
@@ -26,6 +27,7 @@ export type CoordinatorServerOptions = {
   host?: string;
   port?: number;
   singleAccount?: boolean;
+  wsHeartbeatIntervalMs?: number;
 };
 
 type ClientConn = {
@@ -35,6 +37,7 @@ type ClientConn = {
   deviceId: string;
   lane: LaneName;
   socket: WebSocket;
+  alive: boolean;
 };
 
 type BulkRouteHeader = {
@@ -168,9 +171,11 @@ export class CoordinatorServer {
   readonly shares: ShareService;
   private readonly host: string;
   private readonly requestedPort: number;
+  private readonly wsHeartbeatIntervalMs: number;
   private readonly httpServer: Server;
   private readonly controlWss: WebSocketServer;
   private readonly bulkWss: WebSocketServer;
+  private wsHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
   private readonly controlSockets = new Map<string, Set<ClientConn>>();
   private readonly controlByAccount = new Map<string, Set<ClientConn>>();
   private readonly bulkSockets = new Map<string, Set<ClientConn>>();
@@ -197,6 +202,7 @@ export class CoordinatorServer {
     this.shares = new ShareService(this.db, this.auth, this.leases, options.singleAccount ?? true);
     this.host = options.host ?? "127.0.0.1";
     this.requestedPort = options.port ?? 0;
+    this.wsHeartbeatIntervalMs = options.wsHeartbeatIntervalMs ?? DEFAULT_WS_HEARTBEAT_INTERVAL_MS;
 
     this.controlWss = new WebSocketServer({
       noServer: true,
@@ -239,10 +245,19 @@ export class CoordinatorServer {
         resolve();
       });
     });
+    if (this.wsHeartbeatIntervalMs > 0) {
+      clearInterval(this.wsHeartbeatTimer);
+      this.wsHeartbeatTimer = setInterval(() => this.sweepDeadSockets(), this.wsHeartbeatIntervalMs);
+      this.wsHeartbeatTimer.unref();
+    }
     return { host: this.host, port: this.listeningPort, baseUrl: this.baseUrl };
   }
 
   async close(): Promise<void> {
+    if (this.wsHeartbeatTimer) {
+      clearInterval(this.wsHeartbeatTimer);
+      this.wsHeartbeatTimer = undefined;
+    }
     const httpClosed = new Promise<void>((resolve) => {
       this.httpServer.close(() => resolve());
     });
@@ -600,6 +615,7 @@ export class CoordinatorServer {
           deviceId: entry.deviceId,
           lane,
           socket: ws,
+          alive: true,
         });
       });
     } catch (error) {
@@ -630,7 +646,12 @@ export class CoordinatorServer {
       if (this.shares.singleAccount) this.sendShareDirectory(conn);
     }
 
+    conn.socket.on("pong", () => {
+      conn.alive = true;
+    });
+
     conn.socket.on("message", (raw, isBinary) => {
+      conn.alive = true;
       if (conn.lane === "control") {
         this.onControlMessage(conn, raw, isBinary);
       } else {
@@ -942,6 +963,30 @@ export class CoordinatorServer {
     }
     this.broadcastShareDirectory(grant.ownerAccountId);
     this.broadcastShareDirectory(grant.guestAccountId);
+  }
+
+  private sweepDeadSockets() {
+    for (const map of [this.controlSockets, this.bulkSockets]) {
+      for (const set of [...map.values()]) {
+        for (const conn of [...set]) {
+          if (conn.socket.readyState !== WebSocket.OPEN) continue;
+          if (!conn.alive) {
+            try {
+              conn.socket.terminate();
+            } catch {}
+            continue;
+          }
+          conn.alive = false;
+          try {
+            conn.socket.ping();
+          } catch {
+            try {
+              conn.socket.terminate();
+            } catch {}
+          }
+        }
+      }
+    }
   }
 
   private disconnectHost(hostId: string, code: number, reason: string, tokenHash?: string) {

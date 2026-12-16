@@ -488,6 +488,8 @@ export class MultiHostManager {
             void this.migrations.handleIncomingBulkChunk({ ...chunkEvent, channel: chunkEvent.channel }).catch(() => {});
         },
         onBulkError: ({ streamId, code, message }) => {
+          if (this.credentials !== session || this.closing) return;
+          this.filePreviews.bulkError(code, streamId, message);
           if (streamId) {
             const pendingImg = this.pendingImages.get(streamId);
             if (pendingImg) {
@@ -495,6 +497,16 @@ export class MultiHostManager {
               this.pendingImages.delete(streamId);
               pendingImg.reject(new Error(message ?? `图片传输失败：${code}`));
             }
+          }
+        },
+        onBulkDisconnected: (reason) => {
+          if (this.credentials !== session || this.closing) return;
+          this.filePreviews.bulkDisconnected(reason);
+          for (const [streamId, waiter] of this.pendingImages) {
+            clearTimeout(waiter.timer);
+            this.pendingImages.delete(streamId);
+            this.migrations.deleteBulkBuffer(streamId);
+            waiter.reject(new Error(reason || "数据通道已断开"));
           }
         },
       },
