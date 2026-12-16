@@ -177,23 +177,17 @@ export function BotActivityBadge() {
       testID="chat-header-work-badge"
       role="button"
       accessibilityLabel={badgeLabel()}
-      class={`size-10 cursor-pointer select-none items-center justify-center rounded-full border shadow-float transition-colors duration-150 motion-reduce:transition-none ${
-        isActive()
-          ? "border-primary bg-primary hover:opacity-90 active:opacity-80"
-          : open()
-            ? "border-input bg-secondary"
-            : "border-edge bg-card hover:bg-secondary active:bg-chip"
-      }`}
+      class="size-10 cursor-pointer select-none items-center justify-center rounded-full border border-edge bg-card shadow-float transition-colors duration-150 motion-reduce:transition-none hover:bg-secondary active:bg-chip"
     >
       <Text
         testID="chat-header-work-badge-count"
         style={tabular}
         class={`leading-none ${badge().text.length >= 3 ? "text-caption" : "text-label"} ${
           isActive()
-            ? "font-semibold text-primary-foreground"
+            ? "font-semibold text-foreground"
             : open()
               ? "font-medium text-foreground"
-              : "font-medium text-faint-foreground"
+              : "font-medium text-muted-foreground"
         }`}
       >
         {badge().text}
