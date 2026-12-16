@@ -229,7 +229,7 @@ function approvalSubtitle(attention: Attention): string {
     case "t3":
       return "T3 Code 需要审批";
     case "opencode":
-      return "OpenCode Rune 需要审批";
+      return "OpenCode Dev 需要审批";
     case "herdr":
       return "Herdr 需要审批";
     case "acp":

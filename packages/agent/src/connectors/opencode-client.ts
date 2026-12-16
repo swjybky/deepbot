@@ -151,12 +151,12 @@ export class OpenCodeHttpError extends Error {
 /** Normalize and enforce local-only loopback HTTP URLs for OpenCode desktop. */
 export function normalizeOpenCodeUrl(raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed) throw new Error("OpenCode Rune 连接地址不能为空");
+  if (!trimmed) throw new Error("OpenCode Dev 连接地址不能为空");
   let candidate = trimmed;
   if (/^\d{1,5}$/.test(candidate)) {
     const port = Number(candidate);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error("OpenCode Rune 端口号无效（应为 1–65535）");
+      throw new Error("OpenCode Dev 端口号无效（应为 1–65535）");
     }
     candidate = `http://127.0.0.1:${port}`;
   } else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
@@ -166,19 +166,19 @@ export function normalizeOpenCodeUrl(raw: string): string {
   try {
     parsed = new URL(candidate);
   } catch {
-    throw new Error("OpenCode Rune 连接地址格式无效，请填写如 http://127.0.0.1:49374");
+    throw new Error("OpenCode Dev 连接地址格式无效，请填写如 http://127.0.0.1:49374");
   }
   if (parsed.protocol !== "http:") {
-    throw new Error("OpenCode Rune 执行器仅支持本机 HTTP 地址（http://127.0.0.1:端口）");
+    throw new Error("OpenCode Dev 执行器仅支持本机 HTTP 地址（http://127.0.0.1:端口）");
   }
   if (parsed.username || parsed.password) {
-    throw new Error("OpenCode Rune 连接地址不能内嵌用户名或密码，请使用密码输入框或自动发现");
+    throw new Error("OpenCode Dev 连接地址不能内嵌用户名或密码，请使用密码输入框或自动发现");
   }
   if (!isLoopbackHost(parsed.hostname)) {
-    throw new Error("OpenCode Rune 执行器仅支持本机连接（127.0.0.1 / localhost），不支持远端地址");
+    throw new Error("OpenCode Dev 执行器仅支持本机连接（127.0.0.1 / localhost），不支持远端地址");
   }
   if (parsed.pathname && parsed.pathname !== "/" || parsed.search || parsed.hash) {
-    throw new Error("OpenCode Rune 连接地址只应填写主机和端口，例如 http://127.0.0.1:49374");
+    throw new Error("OpenCode Dev 连接地址只应填写主机和端口，例如 http://127.0.0.1:49374");
   }
   return parsed.origin;
 }
@@ -435,13 +435,13 @@ export class OpenCodeClient {
         options?.timeoutMs ?? 15_000,
       );
     } catch (error) {
-      throw new Error(`无法连接本机 OpenCode Rune 服务（${this.url}）：${errorMessage(error)}`);
+      throw new Error(`无法连接本机 OpenCode Dev 服务（${this.url}）：${errorMessage(error)}`);
     }
     if (response.status === 204) {
       await response.body?.cancel().catch(() => {});
       return undefined as T;
     }
-    const text = await readHttpText(response, 8 * 1024 * 1024, "OpenCode Rune 响应体过大");
+    const text = await readHttpText(response, 8 * 1024 * 1024, "OpenCode Dev 响应体过大");
     if (!response.ok) {
       let detail = text.trim();
       try {
@@ -451,24 +451,24 @@ export class OpenCodeClient {
         }
       } catch {}
       if (response.status === 401 || response.status === 403) {
-        throw new OpenCodeHttpError(response.status, "OpenCode Rune 认证失败，请核对本机 service.json 或访问密码");
+        throw new OpenCodeHttpError(response.status, "OpenCode Dev 认证失败，请核对本机 service.json 或访问密码");
       }
       throw new OpenCodeHttpError(
         response.status,
-        `OpenCode Rune 接口 ${method} ${path} 返回 HTTP ${response.status}${detail ? `：${detail.slice(0, 300)}` : ""}`,
+        `OpenCode Dev 接口 ${method} ${path} 返回 HTTP ${response.status}${detail ? `：${detail.slice(0, 300)}` : ""}`,
       );
     }
     if (!text.trim()) return undefined as T;
     try {
       return JSON.parse(text) as T;
     } catch {
-      throw new Error(`OpenCode Rune 接口 ${method} ${path} 返回了非 JSON 响应`);
+      throw new Error(`OpenCode Dev 接口 ${method} ${path} 返回了非 JSON 响应`);
     }
   }
 
   async info(signal?: AbortSignal): Promise<OpenCodeServerInfo> {
     const raw = await this.requestJson<unknown>("GET", "/api/info", { signal, timeoutMs: 4000 });
-    if (!isRecord(raw)) throw new Error("OpenCode Rune /api/info 返回格式无效");
+    if (!isRecord(raw)) throw new Error("OpenCode Dev /api/info 返回格式无效");
     return {
       ...(typeof raw.version === "string" ? { version: raw.version } : {}),
       ...(typeof raw.pid === "number" ? { pid: raw.pid } : {}),
@@ -525,7 +525,7 @@ export class OpenCodeClient {
   ): Promise<OpenCodeSessionInfo> {
     const raw = await this.requestJson<unknown>("POST", "/api/session", { body, signal });
     if (!isRecord(raw) || !isRecord(raw.data) || typeof raw.data.id !== "string") {
-      throw new Error("OpenCode Rune 创建会话未返回有效 sessionID");
+      throw new Error("OpenCode Dev 创建会话未返回有效 sessionID");
     }
     return raw.data as unknown as OpenCodeSessionInfo;
   }
@@ -533,7 +533,7 @@ export class OpenCodeClient {
   async getSession(sessionID: string, signal?: AbortSignal): Promise<OpenCodeSessionInfo> {
     const raw = await this.requestJson<unknown>("GET", `/api/session/${encodeURIComponent(sessionID)}`, { signal });
     if (!isRecord(raw) || !isRecord(raw.data) || typeof raw.data.id !== "string") {
-      throw new Error("OpenCode Rune 未返回有效的会话信息");
+      throw new Error("OpenCode Dev 未返回有效的会话信息");
     }
     return raw.data as unknown as OpenCodeSessionInfo;
   }
@@ -564,7 +564,7 @@ export class OpenCodeClient {
       signal,
     });
     if (!isRecord(raw) || !isRecord(raw.data) || typeof raw.data.id !== "string") {
-      throw new Error("OpenCode Rune 发送消息未返回有效确认");
+      throw new Error("OpenCode Dev 发送消息未返回有效确认");
     }
     return raw.data as unknown as OpenCodeInboxItem;
   }
@@ -649,7 +649,7 @@ export class OpenCodeClient {
     });
     if (!response.ok || !response.body) {
       await response.body?.cancel().catch(() => {});
-      throw new OpenCodeHttpError(response.status, `OpenCode Rune 事件流连接失败（HTTP ${response.status}）`);
+      throw new OpenCodeHttpError(response.status, `OpenCode Dev 事件流连接失败（HTTP ${response.status}）`);
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -739,7 +739,7 @@ export function resolveOpenCodeModelRequest(input: {
   if (input.explicitSelection) {
     const { providerID, modelID, variant } = input.explicitSelection;
     if (!providerID.trim() || !modelID.trim()) {
-      throw new Error("OpenCode Rune 模型配置缺少有效的 providerID 或 modelID");
+      throw new Error("OpenCode Dev 模型配置缺少有效的 providerID 或 modelID");
     }
     return {
       providerID: providerID.trim(),
@@ -767,7 +767,7 @@ export function resolveOpenCodeModelRequest(input: {
     });
     if (candidates.length === 0) {
       const target = [req!.provider, req!.model].filter(Boolean).join("/");
-      throw new Error(`OpenCode Rune 未找到可用模型「${target}」，请参考派活对象的 opencodeModels 列表`);
+      throw new Error(`OpenCode Dev 未找到可用模型「${target}」，请参考派活对象的 opencodeModels 列表`);
     }
     if (candidates.length > 1 && !providerQuery && modelQuery) {
       const defMatch = input.defaultModel
@@ -786,7 +786,7 @@ export function resolveOpenCodeModelRequest(input: {
         providerID: input.defaultModel.providerID,
       };
   } else {
-    throw new Error("无法确定 OpenCode Rune 默认模型，请同时指定 opencodeModel");
+    throw new Error("无法确定 OpenCode Dev 默认模型，请同时指定 opencodeModel");
   }
 
   let variant: string | undefined;
@@ -796,7 +796,7 @@ export function resolveOpenCodeModelRequest(input: {
       const exact = supported.find((v) => v.toLowerCase() === thinkingQuery.toLowerCase());
       if (!exact) {
         throw new Error(
-          `OpenCode Rune 模型 ${matched.providerID}/${matched.id} 不支持思考等级「${thinkingQuery}」（支持：${supported.join("、")}）`,
+          `OpenCode Dev 模型 ${matched.providerID}/${matched.id} 不支持思考等级「${thinkingQuery}」（支持：${supported.join("、")}）`,
         );
       }
       variant = exact;

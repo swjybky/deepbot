@@ -49,7 +49,7 @@ export const permissionList: { id: PermissionId; label: string; description: str
 export const herdrApprovalPermission: { id: "herdrBotApproval"; label: string; description: string } = {
   id: "herdrBotApproval",
   label: "允许 Bot 自主代审执行器权限",
-  description: "开启后，本机 Herdr、T3 Code 与 OpenCode Rune 发起权限审批时由负责事项的 Bot 结合上下文自主决定同意、选择选项或拒绝；高风险或拿不准时仍转交你处理",
+  description: "开启后，本机 Herdr、T3 Code 与 OpenCode Dev 发起权限审批时由负责事项的 Bot 结合上下文自主决定同意、选择选项或拒绝；高风险或拿不准时仍转交你处理",
 };
 
 const defaults: Preferences = {

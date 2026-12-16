@@ -209,7 +209,7 @@ test("dispatch assignee priority is user-named -> explicit requested -> rules ->
 
     const genericMsg = await sendPerson("msg-generic", "拍一个活去测试一下");
 
-    // 1. Explicit opencode beats catch-all rules and actually dispatches to OpenCode Rune.
+    // 1. Explicit opencode beats catch-all rules and actually dispatches to OpenCode Dev.
     const ocWork = await app.createWork("xiaocai", {
       title: "指定 OpenCode 测试",
       goal: "运行测试",
@@ -364,7 +364,7 @@ test("dispatch assignee priority is user-named -> explicit requested -> rules ->
         opencodeModel: "google-ai-plan/gemini-4-neon",
         sourceMessageIds: [namedT3Msg],
       }, "user-named-model-conflict"),
-      /实际派活对象与指定 OpenCode Rune 模型所属执行器不同/,
+      /实际派活对象与指定 OpenCode Dev 模型所属执行器不同/,
     );
 
     // 7. With no naming, no explicit assignee, and no enabled rule, fallback is self.

@@ -50,7 +50,7 @@ export function answerSourceLabel(a: Attention): string {
     case "herdr":
       return "Herdr 终端";
     case "opencode":
-      return "OpenCode Rune 界面";
+      return "OpenCode Dev 界面";
     case "bot":
       return "Bot 代选";
     case "bot_policy":
@@ -1129,7 +1129,7 @@ export async function respondOpenCodePermissionAsBot(
     app.dispatchers.get(assignee) instanceof OpenCodeConnector ||
     l.data.connectors.some((c) => c.id === assignee && Boolean(c.opencode));
   if (!isOpenCodeConnector(pre, preAssignment.assignee)) {
-    throw new Error("仅支持处理 OpenCode Rune 事项的权限审批");
+    throw new Error("仅支持处理 OpenCode Dev 事项的权限审批");
   }
 
   const openApprovalCards = pre.data.attentions.filter(
@@ -1145,27 +1145,27 @@ export async function respondOpenCodePermissionAsBot(
     const found = pre.data.attentions.find(
       (item) => item.id === requestedId && item.workId === preWork.id && item.botId === preBot.id,
     );
-    if (!found) throw new Error(`未找到对应的 OpenCode Rune 审批卡片：${requestedId}`);
-    if (found.state !== "open") throw new Error("该 OpenCode Rune 审批卡片已处理");
+    if (!found) throw new Error(`未找到对应的 OpenCode Dev 审批卡片：${requestedId}`);
+    if (found.state !== "open") throw new Error("该 OpenCode Dev 审批卡片已处理");
     if (found.assignmentId !== preAssignment.id) throw new Error("该卡片不属于当前运行中的派工");
     if (found.remoteRequest?.kind !== "approval") {
-      throw new Error("仅支持处理 OpenCode Rune 权限审批卡片；普通提问请用 question_answer");
+      throw new Error("仅支持处理 OpenCode Dev 权限审批卡片；普通提问请用 question_answer");
     }
     targetAttention = found;
   } else if (openApprovalCards.length === 1) {
     targetAttention = openApprovalCards[0];
   } else if (openApprovalCards.length > 1) {
-    throw new Error("当前事项存在多张未决的 OpenCode Rune 审批卡片，请指定 attentionId");
+    throw new Error("当前事项存在多张未决的 OpenCode Dev 审批卡片，请指定 attentionId");
   } else if (args.decision !== "escalate") {
-    throw new Error("当前事项没有待处理的 OpenCode Rune 权限审批卡片");
+    throw new Error("当前事项没有待处理的 OpenCode Dev 权限审批卡片");
   }
 
   if (args.decision !== "escalate") {
     if (pre.data.settings.permissions.herdrBotApproval !== true) {
-      throw new Error("「允许 Bot 自主代审执行器权限」开关已关闭，OpenCode Rune 权限审批必须由用户本人处理");
+      throw new Error("「允许 Bot 自主代审执行器权限」开关已关闭，OpenCode Dev 权限审批必须由用户本人处理");
     }
     if (preWork.opencodeRequireApproval === true) {
-      throw new Error("该事项要求全部 OpenCode Rune 操作由用户本人审批，禁止 Bot 代审");
+      throw new Error("该事项要求全部 OpenCode Dev 操作由用户本人审批，禁止 Bot 代审");
     }
     if ((preWork.requestedBy ?? "me") !== "me" || preWork.guestTouched === true) {
       throw new Error("共享访客发起或参与的事项禁止 Bot 代审权限，必须由主人本人在卡片上确认");
@@ -1176,7 +1176,7 @@ export async function respondOpenCodePermissionAsBot(
       isHighRiskT3Approval(targetAttention.remoteRequest.risk)
     ) {
       const reasons = targetAttention.remoteRequest.risk?.reasons?.join("；") || "高风险或无法验证安全边界";
-      throw new Error(`该 OpenCode Rune 权限请求属于高风险操作（${reasons}），禁止 Bot 自动批准，请调用 decision="escalate" 转交用户本人处理`);
+      throw new Error(`该 OpenCode Dev 权限请求属于高风险操作（${reasons}），禁止 Bot 自动批准，请调用 decision="escalate" 转交用户本人处理`);
     }
   }
 
@@ -1192,9 +1192,9 @@ export async function respondOpenCodePermissionAsBot(
         (a) => a.id === work.assignmentId && a.workId === work.id && a.state === "running",
       );
       if (!assignment) throw new Error("事项当前没有运行中的活动派工");
-      if (!isOpenCodeConnector(l, assignment.assignee)) throw new Error("仅支持处理 OpenCode Rune 事项的权限审批");
+      if (!isOpenCodeConnector(l, assignment.assignee)) throw new Error("仅支持处理 OpenCode Dev 事项的权限审批");
       work.phase = "waiting";
-      work.progress = `等待你处理 OpenCode Rune 权限：${reason}`;
+      work.progress = `等待你处理 OpenCode Dev 权限：${reason}`;
       touchWork(l, work.id);
 
       const hasOpenCard = l.data.attentions.some(
@@ -1204,11 +1204,11 @@ export async function respondOpenCodePermissionAsBot(
           a.state === "open" &&
           a.remoteRequest?.kind === "approval",
       );
-      const whereHint = hasOpenCard ? "聊天中的审批卡片或 OpenCode Rune 桌面端" : "OpenCode Rune 桌面端";
+      const whereHint = hasOpenCard ? "聊天中的审批卡片或 OpenCode Dev 桌面端" : "OpenCode Dev 桌面端";
       const extra = args.message?.trim();
       const summary = extra
-        ? `「${work.title}」的 OpenCode Rune 权限请求需要你处理（原因：${reason}）。${extra} 请在${whereHint}处理。`
-        : `「${work.title}」的 OpenCode Rune 权限请求需要你处理（原因：${reason}），请在${whereHint}处理。`;
+        ? `「${work.title}」的 OpenCode Dev 权限请求需要你处理（原因：${reason}）。${extra} 请在${whereHint}处理。`
+        : `「${work.title}」的 OpenCode Dev 权限请求需要你处理（原因：${reason}），请在${whereHint}处理。`;
 
       addMessage(l, {
         threadId: work.threadId,
@@ -1232,10 +1232,10 @@ export async function respondOpenCodePermissionAsBot(
   }
 
   const dispatcher = app.dispatchers.get(preAssignment.assignee);
-  if (!dispatcher?.respondRequest) throw new Error("OpenCode Rune 执行器当前不支持权限回传");
-  if (!preAssignment.sessionRef) throw new Error("OpenCode Rune 派工缺少会话引用");
+  if (!dispatcher?.respondRequest) throw new Error("OpenCode Dev 执行器当前不支持权限回传");
+  if (!preAssignment.sessionRef) throw new Error("OpenCode Dev 派工缺少会话引用");
   if (!targetAttention?.remoteRequest || targetAttention.remoteRequest.kind !== "approval") {
-    throw new Error("当前事项没有待处理的 OpenCode Rune 权限审批卡片");
+    throw new Error("当前事项没有待处理的 OpenCode Dev 权限审批卡片");
   }
   if (targetAttention.replyPending) throw new Error("该卡片答复正在提交中");
 
@@ -1244,7 +1244,7 @@ export async function respondOpenCodePermissionAsBot(
     : targetAttention.id;
   const value: "批准" | "拒绝" = args.decision === "approve" ? "批准" : "拒绝";
   if (!targetAttention.remoteRequest.options.includes(value)) {
-    throw new Error(`OpenCode Rune 审批卡未提供「${value}」选项`);
+    throw new Error(`OpenCode Dev 审批卡未提供「${value}」选项`);
   }
 
   const res = await dispatcher.respondRequest(preAssignment.sessionRef, reportId, {
@@ -1254,7 +1254,7 @@ export async function respondOpenCodePermissionAsBot(
   if ("error" in res) {
     throw new Error(res.error);
   }
-  const auditText = `Bot 代审 OpenCode Rune 权限（${res.value}）：${reason}`;
+  const auditText = `Bot 代审 OpenCode Dev 权限（${res.value}）：${reason}`;
   return app.mutateState((l) => {
     if (l.requests[taskKey]) return parseCachedT3PermResult(l.requests[taskKey]!, args);
     const card = l.data.attentions.find((item) => item.id === targetAttention!.id);

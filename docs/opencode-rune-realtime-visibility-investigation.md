@@ -1,23 +1,23 @@
-# OpenCode Rune 派工会话未实时显示排查报告与修复方案
+# OpenCode Dev 派工会话未实时显示排查报告与修复方案
 
 ## 概览
 
-**现象**：DeepBot 通过 `OpenCode Rune` 执行器向 `/home/swj/project/deepbot` 派工后，用户在 OpenCode Rune 桌面端的 DeepBot 项目下看不到新会话或消息实时出现，需要手动切换刷新或稍后自行找到。
+**现象**：DeepBot 通过 `OpenCode Dev` 执行器向 `/home/swj/project/deepbot` 派工后，用户在 OpenCode Dev 桌面端的 DeepBot 项目下看不到新会话或消息实时出现，需要手动切换刷新或稍后自行找到。
 
-**根因结论**：属于 **OpenCode Rune 桌面端 UI 交互模型为主、DeepBot 对接缺少桌面端打开通道为辅** 的共同问题。不是连错服务端实例，也不是服务端 SSE 推送失效（均已实测排除）。
+**根因结论**：属于 **OpenCode Dev 桌面端 UI 交互模型为主、DeepBot 对接缺少桌面端打开通道为辅** 的共同问题。不是连错服务端实例，也不是服务端 SSE 推送失效（均已实测排除）。
 
-1. **主因（OpenCode Rune 桌面端，实测）**：用户当前桌面端启用了「垂直标签页 + 按项目分组」模式（`tabLayout: "vertical"`、`navigation.mode: "tabs"`、`tabs.groups.mode: "project"`）。该模式下左侧项目分组列表展示的是**当前窗口本地已打开的标签页**，不是服务端实时会话列表。OpenCode Rune 桌面端确实通过 SSE 实时收到了 `session.created` 并重拉了 `/api/session`，但不会自动把外部 API 创建的会话打开为新标签页。
-2. **次因一（首次接入项目可见性，实测）**：若项目此前未在 OpenCode Rune 主页打开或登记进本地状态（`usedProjectIDs`），仅通过 `POST /api/session` 创建会话不会把主页当前选中项目切过去。本次两次连通测试前 2ms 该项目才首次写入 `opencode.db`。
+1. **主因（OpenCode Dev 桌面端，实测）**：用户当前桌面端启用了「垂直标签页 + 按项目分组」模式（`tabLayout: "vertical"`、`navigation.mode: "tabs"`、`tabs.groups.mode: "project"`）。该模式下左侧项目分组列表展示的是**当前窗口本地已打开的标签页**，不是服务端实时会话列表。OpenCode Dev 桌面端确实通过 SSE 实时收到了 `session.created` 并重拉了 `/api/session`，但不会自动把外部 API 创建的会话打开为新标签页。
+2. **次因一（首次接入项目可见性，实测）**：若项目此前未在 OpenCode Dev 主页打开或登记进本地状态（`usedProjectIDs`），仅通过 `POST /api/session` 创建会话不会把主页当前选中项目切过去。本次两次连通测试前 2ms 该项目才首次写入 `opencode.db`。
 3. **次因二（DeepBot 对接缺口，实测）**：DeepBot 目前只调了服务端 HTTP API（`POST /api/session` 与 `POST /api/session/:id/prompt`），未调用桌面端深链打开会话标签页，也没有像 T3 Code / Herdr 那样在事项详情提供「一键在桌面端打开」入口。
 
-**已落地修复**：按用户确认范围，已在 [opencode-client.ts](file:///home/swj/project/deepbot/packages/agent/src/connectors/opencode-client.ts) 与 [opencode.ts](file:///home/swj/project/deepbot/packages/agent/src/connectors/opencode.ts) 实现派工自动打开本机 OpenCode Rune 会话标签页（`start()` 创建会话并发送首条 prompt 后，对匹配本机存活 `service.json` 的端点仅触发一次 `opencode-rune opencode-rune://session?id=<sessionID>`，不阻断派工且支持 `DEEPBOT_OPENCODE_AUTO_OPEN=0` 关闭）。
+**已落地修复**：按用户确认范围，已在 [opencode-client.ts](file:///home/swj/project/deepbot/packages/agent/src/connectors/opencode-client.ts) 与 [opencode.ts](file:///home/swj/project/deepbot/packages/agent/src/connectors/opencode.ts) 实现派工自动打开本机 OpenCode Dev 会话标签页（`start()` 创建会话并发送首条 prompt 后，对匹配本机存活 `service.json` 的端点仅触发一次 `opencode-rune opencode-rune://session?id=<sessionID>`，不阻断派工且支持 `DEEPBOT_OPENCODE_AUTO_OPEN=0` 关闭）。
 
 ---
 
 ## 关键概念
 
-- **opencode-cli 服务进程**：OpenCode Rune 桌面端拉起的本地后端服务，提供 `/api/session`、`/api/event` 等 HTTP 与 SSE 接口，监听信息写入 `service.json`。
-- **OpenCode Rune 桌面壳（`opencode-rune`）**：Rust/Rune 原生界面进程，一方面订阅后端 `GET /api/event` 更新内部会话目录，另一方面在本地 `opencode.sqlite` 维护每个窗口已打开的 `tabs` 与 `tabs.groups`。
+- **opencode-cli 服务进程**：OpenCode Dev 桌面端拉起的本地后端服务，提供 `/api/session`、`/api/event` 等 HTTP 与 SSE 接口，监听信息写入 `service.json`。
+- **OpenCode Dev 桌面壳（`opencode-rune`）**：Rust/Rune 原生界面进程，一方面订阅后端 `GET /api/event` 更新内部会话目录，另一方面在本地 `opencode.sqlite` 维护每个窗口已打开的 `tabs` 与 `tabs.groups`。
 - **垂直标签页项目分组（`tab_groups`）**：左侧栏按项目折叠展示**已打开的标签页**（节点 ID 形如 `tg-tab-<sessionId>`），与主页（`Home`）里的服务端项目会话列表是两套视图。
 - **单实例深链（`opencode-rune://session?id=<sessionID>`）**：桌面端通过本地单实例 socket 接收 URL 参数，直接将指定会话在对应项目分组下打开为标签页。
 
@@ -75,7 +75,7 @@ opencode-rune "opencode-rune://session?id=<sessionID>"
 - 事项详情打开入口现状：[WorkDetail.tsx](file:///home/swj/project/deepbot/apps/desktop/ui/features/bot-info/WorkDetail.tsx#L67-L73) 目前仅为 T3 Code（`showOpenT3`）和 Herdr（`showOpenHerdr`）提供打开桌面端按钮，未覆盖 `opencode`。
 - 执行器设置页现状：[ExecutorPage.tsx](file:///home/swj/project/deepbot/apps/desktop/ui/features/settings/sections/ExecutorPage.tsx#L150-L185) 目前只配置连接地址与密码。
 
-### OpenCode Rune 侧（只读检查）
+### OpenCode Dev 侧（只读检查）
 
 - 启动入口包装脚本：[opencode-rune](file:///home/swj/.local/bin/opencode-rune)，将命令行参数 `"$@"` 转发给 AppImage，桌面端经单实例 socket 交由 `deep_links/parse.rs` 与 `deep_links/session.rs` 处理 `opencode-rune://session?id=<sessionID>`。
 - 后端路由检查（`opencode-cli`）：所有 `/api/*` 路由均面向数据与运行态，不存在「命令桌面壳打开标签页」的 HTTP 接口。
@@ -94,9 +94,9 @@ opencode-rune "opencode-rune://session?id=<sessionID>"
 
 ## 修复方案与取舍
 
-| 维度 | 方案 A（推荐）：DeepBot 侧一键打开 + 可选自动唤起标签页 | 方案 B：仅 UI 提示/复制 ID + 推动上游 OpenCode Rune 改造 |
+| 维度 | 方案 A（推荐）：DeepBot 侧一键打开 + 可选自动唤起标签页 | 方案 B：仅 UI 提示/复制 ID + 推动上游 OpenCode Dev 改造 |
 | --- | --- | --- |
-| **核心做法** | 1. 在 [WorkDetail.tsx](file:///home/swj/project/deepbot/apps/desktop/ui/features/bot-info/WorkDetail.tsx) 补齐「在 OpenCode Rune 打开」按钮，调用 `opencode-rune opencode-rune://session?id=<sessionId>`（对齐 T3 Code / Herdr 体验）。<br>2. 在 [ExecutorPage.tsx](file:///home/swj/project/deepbot/apps/desktop/ui/features/settings/sections/ExecutorPage.tsx) 增加开关「派工时自动在 OpenCode Rune 打开标签页」（默认关闭，仅对本机桌面端生效）。<br>3. 在执行器说明补充垂直标签页模式的行为提示。 | 1. DeepBot 不拉起任何进程或深链，仅在事项详情展示 `sessionId`、一键复制与指引（提示切到 OpenCode Rune「主页 -> 对应项目」查看实时列表）。<br>2. 向上游 OpenCode Rune 提需求，支持在项目分组下实时展示「未打开的活跃会话」，或提供不抢焦点的后台打开标签页接口。 |
+| **核心做法** | 1. 在 [WorkDetail.tsx](file:///home/swj/project/deepbot/apps/desktop/ui/features/bot-info/WorkDetail.tsx) 补齐「在 OpenCode Dev 打开」按钮，调用 `opencode-rune opencode-rune://session?id=<sessionId>`（对齐 T3 Code / Herdr 体验）。<br>2. 在 [ExecutorPage.tsx](file:///home/swj/project/deepbot/apps/desktop/ui/features/settings/sections/ExecutorPage.tsx) 增加开关「派工时自动在 OpenCode Dev 打开标签页」（默认关闭，仅对本机桌面端生效）。<br>3. 在执行器说明补充垂直标签页模式的行为提示。 | 1. DeepBot 不拉起任何进程或深链，仅在事项详情展示 `sessionId`、一键复制与指引（提示切到 OpenCode Dev「主页 -> 对应项目」查看实时列表）。<br>2. 向上游 OpenCode Dev 提需求，支持在项目分组下实时展示「未打开的活跃会话」，或提供不抢焦点的后台打开标签页接口。 |
 | **解决实时可见性** | **立即可解**。开启自动打开后，派工即在对应项目分组出现标签页并实时刷流；不开时点一次按钮直达并开始实时同步。 | **短期无解**。停留在垂直标签页工作区时仍看不到新派工会话，必须手动切去主页找。 |
 | **焦点打扰风险** | 低且可控。默认不抢焦点（按需点按钮），用户主动开启自动打开才切标签页。 | 零打扰。 |
 | **跨平台与外部耦合** | 需兼容 Linux/macOS 的 `opencode-rune` 可执行路径发现，耦合 `opencode-rune://session?id=...` 深链格式（若上游改动需适配）。 | 几乎零耦合，实现成本最低。 |
@@ -104,6 +104,6 @@ opencode-rune "opencode-rune://session?id=<sessionID>"
 
 ### 推荐项
 
-**推荐采用方案 A**，并顺手向 OpenCode Rune 上游反馈方案 B 中的「后台静默打开标签页 / 项目分组下展示未打开活跃会话」需求。
+**推荐采用方案 A**，并顺手向 OpenCode Dev 上游反馈方案 B 中的「后台静默打开标签页 / 项目分组下展示未打开活跃会话」需求。
 
 - **为什么选方案 A**：它直接打通了本次排查定位的唯一缺口（服务端已有会话与 SSE，只差把会话放进桌面端标签栏），且深链路径已在隔离环境实测通过。默认按需按钮 + 可选自动打开开关的设计，既对齐 DeepBot 对 T3 Code / Herdr 的既有交互，又避免强制抢占用户桌面焦点。

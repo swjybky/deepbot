@@ -1067,7 +1067,7 @@ setAgentTransport({
   }
   if (command.type === "connector.opencode.configure") {
    if (command.url && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/.test(command.url)) {
-    push({ type: "error", requestId: command.requestId, message: "OpenCode Rune 执行器仅支持本机连接（127.0.0.1 / localhost）" });
+    push({ type: "error", requestId: command.requestId, message: "OpenCode Dev 执行器仅支持本机连接（127.0.0.1 / localhost）" });
     return;
    }
    const activeUrl = command.url?.trim() || "http://127.0.0.1:49374";
@@ -1321,12 +1321,12 @@ if (host.params.executorPage) {
   { id: "herdr", name: "Herdr", transport: "mcp", builtin: true, available: false, description: "", herdr: { controlExisting: false, agents: [] } },
   ...(host.params.opencodeConnector ? [{
    id: "opencode",
-   name: "OpenCode Rune",
+   name: "OpenCode Dev",
    transport: "http" as const,
    builtin: true,
    available: false,
-   reason: "未检测到运行中的本机 OpenCode Rune 桌面端",
-   description: "在已安装的本机 OpenCode Rune 桌面端里派活执行",
+   reason: "未检测到运行中的本机 OpenCode Dev 桌面端",
+   description: "在已安装的本机 OpenCode Dev 桌面端里派活执行",
    dispatch: { steer: true, cancel: true, reattach: true, permissionRelay: true, stream: true },
    opencode: { hasPassword: false },
   }] : []),

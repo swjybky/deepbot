@@ -128,7 +128,7 @@ function latestProgressSnippet(messages: readonly OpenCodeMessage[]): string | u
       const part = msg.content[i]!;
       if (part.type === "tool") {
         if (part.state.status === "running" || part.state.status === "streaming") {
-          return `OpenCode Rune：正在调用 ${part.name}`;
+          return `OpenCode Dev：正在调用 ${part.name}`;
         }
       } else if (part.type === "text" && part.text.trim()) {
         return part.text.trim().slice(-1000);
@@ -140,7 +140,7 @@ function latestProgressSnippet(messages: readonly OpenCodeMessage[]): string | u
 
 export class OpenCodeConnector implements Connector, DispatchPort {
   readonly id = "opencode";
-  readonly name = "OpenCode Rune";
+  readonly name = "OpenCode Dev";
   readonly dispatch: DispatchPort = this;
   private readonly records: DurableRecords<OpenCodeRecord>;
   private readonly serial = new KeyedSerial();
@@ -204,7 +204,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
   private client(): { client: OpenCodeClient; endpoint: OpenCodeEndpoint } {
     const endpoint = this.resolveEndpoint();
     if (!endpoint) {
-      throw new Error("未检测到运行中的 OpenCode Rune 桌面端，请先启动或点「配置连接」填写本机地址");
+      throw new Error("未检测到运行中的 OpenCode Dev 桌面端，请先启动或点「配置连接」填写本机地址");
     }
     return { client: new OpenCodeClient(endpoint), endpoint };
   }
@@ -288,7 +288,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
         reason = errorMessage(error);
       }
     } else if (!reason) {
-      reason = "未检测到运行中的 OpenCode Rune 桌面端，请先启动或点「配置连接」填写本机地址";
+      reason = "未检测到运行中的 OpenCode Dev 桌面端，请先启动或点「配置连接」填写本机地址";
     }
 
     return {
@@ -296,7 +296,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
       name: this.name,
       transport: "http",
       builtin: true,
-      description: "在已安装的本机 OpenCode Rune 桌面端里派活执行，实时查看会话、进度与权限审批",
+      description: "在已安装的本机 OpenCode Dev 桌面端里派活执行，实时查看会话、进度与权限审批",
       available,
       ...(reason ? { reason } : {}),
       dispatch: { ...CAPABILITIES },
@@ -342,7 +342,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
         this.configuredPassword = nextPassword;
         writeOpenCodeSettings(this.options.dataDir, { url: nextUrl, password: nextPassword });
       }
-      throw new Error("未检测到运行中的本机 OpenCode Rune 桌面端，请先启动 OpenCode Rune 或填写本机连接地址（如 http://127.0.0.1:49374）");
+      throw new Error("未检测到运行中的本机 OpenCode Dev 桌面端，请先启动 OpenCode Dev 或填写本机连接地址（如 http://127.0.0.1:49374）");
     }
 
     const probe = new OpenCodeClient(candidateEndpoint);
@@ -410,9 +410,9 @@ export class OpenCodeConnector implements Connector, DispatchPort {
     // Wake the next events() poll immediately for this assignment.
     this.lastPoll.delete(assignmentId);
     if (event.type === "session.tool.called" && typeof data.name === "string") {
-      this.liveHints.set(sessionID, `OpenCode Rune：正在调用 ${data.name}`);
+      this.liveHints.set(sessionID, `OpenCode Dev：正在调用 ${data.name}`);
     } else if (event.type === "session.execution.started") {
-      this.liveHints.set(sessionID, "OpenCode Rune：正在执行");
+      this.liveHints.set(sessionID, "OpenCode Dev：正在执行");
     } else if (
       event.type === "session.execution.succeeded" ||
       event.type === "session.execution.failed" ||
@@ -486,7 +486,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
         record.initialPromptSent = true;
         record.initialMessageId = sent.id;
         record.lastSentMessageId = sent.id;
-        this.records.report(record, { kind: "progress", text: "OpenCode Rune 桌面端已接收派工" }, "started");
+        this.records.report(record, { kind: "progress", text: "OpenCode Dev 桌面端已接收派工" }, "started");
         this.records.put(record);
       }
 
@@ -544,8 +544,8 @@ export class OpenCodeConnector implements Connector, DispatchPort {
 
       const progressText =
         entry.actualDelivery === "steer"
-          ? "补充已立即送达 OpenCode Rune 桌面端"
-          : "补充已提交 OpenCode Rune 桌面端排队处理";
+          ? "补充已立即送达 OpenCode Dev 桌面端"
+          : "补充已提交 OpenCode Dev 桌面端排队处理";
       this.records.report(record, { kind: "progress", text: progressText }, `sent:${inputId}`);
       this.records.put(record);
       return undefined;
@@ -686,7 +686,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
         if (selfReply) return { value: selfReply.resolvedRequests?.[0]?.value ?? input.value, resolvedBy: "self" };
         const priorResolved = record.reports.find((entry) => entry.resolvedRequests?.some((r) => r.reportId === reportId));
         return {
-          value: priorResolved?.resolvedRequests?.find((r) => r.reportId === reportId)?.value ?? "OpenCode Rune 已处理",
+          value: priorResolved?.resolvedRequests?.find((r) => r.reportId === reportId)?.value ?? "OpenCode Dev 已处理",
           resolvedBy: "opencode",
         };
       }
@@ -700,11 +700,11 @@ export class OpenCodeConnector implements Connector, DispatchPort {
             this.removePending(record, reportId);
             this.records.report(
               record,
-              { kind: "progress", text: "OpenCode Rune 权限请求已处理", resolvedRequests: [{ reportId, value: "OpenCode Rune 已处理" }] },
+              { kind: "progress", text: "OpenCode Dev 权限请求已处理", resolvedRequests: [{ reportId, value: "OpenCode Dev 已处理" }] },
               `opencode-resolved:${reportId}`,
             );
             this.records.put(record);
-            return { value: "OpenCode Rune 已处理", resolvedBy: "opencode" };
+            return { value: "OpenCode Dev 已处理", resolvedBy: "opencode" };
           }
           const decision = input.value === "批准" ? "once" : "reject";
           await client.replyPermission(sessionID, pending.requestId, { decision }, AbortSignal.timeout(6000));
@@ -714,11 +714,11 @@ export class OpenCodeConnector implements Connector, DispatchPort {
             this.removePending(record, reportId);
             this.records.report(
               record,
-              { kind: "progress", text: "OpenCode Rune 提问已处理", resolvedRequests: [{ reportId, value: "OpenCode Rune 已处理" }] },
+              { kind: "progress", text: "OpenCode Dev 提问已处理", resolvedRequests: [{ reportId, value: "OpenCode Dev 已处理" }] },
               `opencode-resolved:${reportId}`,
             );
             this.records.put(record);
-            return { value: "OpenCode Rune 已处理", resolvedBy: "opencode" };
+            return { value: "OpenCode Dev 已处理", resolvedBy: "opencode" };
           }
           const answer = toOpenCodeFormAnswer(pending.form, input.answers ?? {});
           await client.replyForm(sessionID, pending.requestId, { answer }, AbortSignal.timeout(6000));
@@ -727,7 +727,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
         if (error instanceof OpenCodeHttpError && error.status === 404) {
           this.removePending(record, reportId);
           this.records.put(record);
-          return { value: "OpenCode Rune 已处理", resolvedBy: "opencode" };
+          return { value: "OpenCode Dev 已处理", resolvedBy: "opencode" };
         }
         return { error: errorMessage(error) };
       }
@@ -737,7 +737,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
         record,
         {
           kind: "progress",
-          text: pending.kind === "approval" ? `已向 OpenCode Rune 回传审批：${input.value}` : `已向 OpenCode Rune 提交答复：${input.value}`,
+          text: pending.kind === "approval" ? `已向 OpenCode Dev 回传审批：${input.value}` : `已向 OpenCode Dev 提交答复：${input.value}`,
           resolvedRequests: [{ reportId, value: input.value }],
         },
         `reply:${reportId}`,
@@ -793,7 +793,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
             this.liveHints.delete(sessionID);
             const finalText = extractAssistantText(messages, latestIdleIndex);
             if (latestIdle.outcome === "succeeded") {
-              const text = finalText || "OpenCode Rune 桌面端已完成执行";
+              const text = finalText || "OpenCode Dev 桌面端已完成执行";
               this.records.report(
                 current,
                 {
@@ -809,7 +809,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
                 current,
                 {
                   kind: "failed",
-                  text: `OpenCode Rune 桌面端执行失败：${detail}`,
+                  text: `OpenCode Dev 桌面端执行失败：${detail}`,
                 },
                 `failed:${latestIdle.id}`,
               );
@@ -818,7 +818,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
                 current,
                 {
                   kind: "failed",
-                  text: finalText ? `OpenCode Rune 桌面端执行已中断\n${finalText}` : "OpenCode Rune 桌面端执行已中断",
+                  text: finalText ? `OpenCode Dev 桌面端执行已中断\n${finalText}` : "OpenCode Dev 桌面端执行已中断",
                 },
                 `interrupted:${latestIdle.id}`,
               );
@@ -826,7 +826,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
           } else {
             const hint = this.liveHints.get(sessionID);
             const snippet = latestProgressSnippet(messages);
-            const progress = snippet ?? hint ?? (isActive ? "OpenCode Rune 桌面端：正在执行" : hasQueued ? "OpenCode Rune 桌面端：排队处理中" : statusProgressFallback(info));
+            const progress = snippet ?? hint ?? (isActive ? "OpenCode Dev 桌面端：正在执行" : hasQueued ? "OpenCode Dev 桌面端：排队处理中" : statusProgressFallback(info));
             if (progress) {
               this.records.report(
                 current,
@@ -875,7 +875,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
         record,
         {
           kind: "permission",
-          text: `OpenCode Rune 请求${action.description}`,
+          text: `OpenCode Dev 请求${action.description}`,
           action,
           remoteRequest: {
             kind: "approval",
@@ -902,7 +902,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
         record,
         {
           kind: "question",
-          text: questions.length === 1 ? questions[0]!.question : (form.title || "OpenCode Rune 有问题需要确认"),
+          text: questions.length === 1 ? questions[0]!.question : (form.title || "OpenCode Dev 有问题需要确认"),
           remoteRequest: { kind: "question", questions, executor },
         },
         `opencode-form:${form.id}`,
@@ -915,13 +915,13 @@ export class OpenCodeConnector implements Connector, DispatchPort {
     if (disappeared.length) {
       const resolvedItems = disappeared.map((entry) => ({
         reportId: entry.reportId,
-        value: "OpenCode Rune 已处理",
+        value: "OpenCode Dev 已处理",
       }));
       this.records.report(
         record,
         {
           kind: "progress",
-          text: "OpenCode Rune 桌面端已处理待回复请求",
+          text: "OpenCode Dev 桌面端已处理待回复请求",
           resolvedRequests: resolvedItems,
         },
         `opencode-resolved:${fingerprint(disappeared.map((d) => d.reportId), 24)}`,
@@ -938,7 +938,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
     if (session.assignee !== this.id) throw new Error("派活对象不匹配");
     const record = this.records.get(session.id);
     if (!record?.ref || record.ref.conversationId !== session.conversationId) {
-      throw new Error("OpenCode Rune 派工记录不存在");
+      throw new Error("OpenCode Dev 派工记录不存在");
     }
     return record;
   }
@@ -952,7 +952,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
 }
 
 function statusProgressFallback(info: OpenCodeSessionInfo): string {
-  if (info.outcome === "succeeded") return "OpenCode Rune 桌面端：等待结果汇总";
-  if (info.outcome === "failed") return "OpenCode Rune 桌面端：执行异常";
-  return "OpenCode Rune 桌面端：等待执行";
+  if (info.outcome === "succeeded") return "OpenCode Dev 桌面端：等待结果汇总";
+  if (info.outcome === "failed") return "OpenCode Dev 桌面端：执行异常";
+  return "OpenCode Dev 桌面端：等待执行";
 }

@@ -409,7 +409,7 @@ export function buildFrontStateSlices(
       "可协作 Bot（可通过 bot_message 发消息）",
       collaborators.length ? JSON.stringify(collaborators) : "",
     ),
-    makeFrontStateSlice("herdrApproval", "Herdr 权限代审", `${approvalStatus}（共用开关，T3 Code 与 OpenCode Rune 权限代审：${approvalStatus}）`),
+    makeFrontStateSlice("herdrApproval", "Herdr 权限代审", `${approvalStatus}（共用开关，T3 Code 与 OpenCode Dev 权限代审：${approvalStatus}）`),
     makeFrontStateSlice("recentEnded", "近期已结束事项", recentEnded.length ? JSON.stringify(recentEnded) : ""),
   ];
 }
@@ -461,7 +461,7 @@ export function renderFrontDynamicState(app: DeepBotApp, l: Readonly<Ledger>, b:
     )}`,
     `Herdr 权限代审：${l.data.settings.permissions.herdrBotApproval === true ? "已开启" : "已关闭"}`,
     `T3 Code 权限代审：${l.data.settings.permissions.herdrBotApproval === true ? "已开启" : "已关闭"}`,
-    `OpenCode Rune 权限代审：${l.data.settings.permissions.herdrBotApproval === true ? "已开启" : "已关闭"}`,
+    `OpenCode Dev 权限代审：${l.data.settings.permissions.herdrBotApproval === true ? "已开启" : "已关闭"}`,
     ...(myTeams.length ? [`所属团队：${JSON.stringify(myTeams)}`] : []),
     ...(collaborators.length ? [`可协作 Bot（可通过 bot_message 发消息）：${JSON.stringify(collaborators)}`] : []),
   ].join("\n");
@@ -575,10 +575,10 @@ export function buildFrontToolSet(app: DeepBotApp) {
             ),
           ),
           t3RequireApproval: opt(bool({ description: "仅在用户明确要求此事项的 T3 操作都由本人审批时设为 true" })),
-          opencodeProvider: opt(str({ description: "可选：派给 OpenCode Rune（assignee 为 opencode）时指定提供商 ID（如 google-ai-plan、opencode-go、opencode），省略时按 opencodeModel 或 OpenCode Rune 默认" })),
-          opencodeModel: opt(str({ description: "可选：派给 OpenCode Rune 时指定模型 ID 或 providerID/modelID（参考派活对象的 opencodeModels），省略时沿用 OpenCode Rune 默认" })),
-          opencodeThinkingLevel: opt(str({ description: "可选：派给 OpenCode Rune 时指定思考等级/variant（如 low、medium、high、xhigh、max，按目标模型支持的列表校验），省略时沿用默认" })),
-          opencodeRequireApproval: opt(bool({ description: "仅在用户明确要求此事项的 OpenCode Rune 操作都由本人审批时设为 true" })),
+          opencodeProvider: opt(str({ description: "可选：派给 OpenCode Dev（assignee 为 opencode）时指定提供商 ID（如 google-ai-plan、opencode-go、opencode），省略时按 opencodeModel 或 OpenCode Dev 默认" })),
+          opencodeModel: opt(str({ description: "可选：派给 OpenCode Dev 时指定模型 ID 或 providerID/modelID（参考派活对象的 opencodeModels），省略时沿用 OpenCode Dev 默认" })),
+          opencodeThinkingLevel: opt(str({ description: "可选：派给 OpenCode Dev 时指定思考等级/variant（如 low、medium、high、xhigh、max，按目标模型支持的列表校验），省略时沿用默认" })),
+          opencodeRequireApproval: opt(bool({ description: "仅在用户明确要求此事项的 OpenCode Dev 操作都由本人审批时设为 true" })),
           herdrAgent: opt(str({ description: "交给 Herdr（本机 herdr 或远端 herdr:<machine>）时启动的智能体 ID。用对应派活对象的 herdrAgents 查 ID。用户明确点名的 ID 即使未列出也照填，由 Herdr 尝试启动并回报结果。填了 herdrAgent 或 herdrModel 且未指定远端机器时可省略 assignee" })),
           herdrModel: opt(str({ description: "交给 Herdr（本机或远端）时智能体使用的模型，用户指定模型时照原样填写（如 gpt-6.2-sol）；省略用规矩或智能体的默认模型。派给 Herdr 后 DeepBot 在后台跟踪终端、完成时取回结果，事项显示在动态里，你不需要另开跟进事项或在前台等待" })),
           folder: opt(str()),
@@ -609,7 +609,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
       }),
       defineTool({
         name: "work_detail",
-        description: "读取事项派工、实时进度（T3 Code / OpenCode Rune 事项附带会话状态、运行中活动、排队消息与模型配置）、汇报和实际产物证据，查进度或验收前必读",
+        description: "读取事项派工、实时进度（T3 Code / OpenCode Dev 事项附带会话状态、运行中活动、排队消息与模型配置）、汇报和实际产物证据，查进度或验收前必读",
         parameters: obj({ workId: str() }),
         replay: "safe",
         execute: async (args, api) => {
@@ -646,7 +646,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
           workId: str(),
           text: str(),
           delivery: opt(oneOf(WORK_INPUT_DELIVERIES, {
-            description: "给 Herdr Antigravity、T3 Code 或 OpenCode Rune 的进行中事项追加消息时，默认 queue 排队稍后处理；用户明确要求立即发送或现在插话时用 immediate（若当前执行器不支持该方式会自动降级并告知用户）。其他执行器沿用自身投递方式。",
+            description: "给 Herdr Antigravity、T3 Code 或 OpenCode Dev 的进行中事项追加消息时，默认 queue 排队稍后处理；用户明确要求立即发送或现在插话时用 immediate（若当前执行器不支持该方式会自动降级并告知用户）。其他执行器沿用自身投递方式。",
             default: "queue",
           })),
           reply: opt(
@@ -741,9 +741,9 @@ export function buildFrontToolSet(app: DeepBotApp) {
               options: opt(arr(obj({ id: str(), value: union([str(), bool()]) }))),
             }),
           ),
-          opencodeProvider: opt(str({ description: "可选：改派到 OpenCode Rune 时指定提供商 ID" })),
-          opencodeModel: opt(str({ description: "可选：改派到 OpenCode Rune 时指定模型 ID 或 providerID/modelID" })),
-          opencodeThinkingLevel: opt(str({ description: "可选：改派到 OpenCode Rune 时指定思考等级/variant" })),
+          opencodeProvider: opt(str({ description: "可选：改派到 OpenCode Dev 时指定提供商 ID" })),
+          opencodeModel: opt(str({ description: "可选：改派到 OpenCode Dev 时指定模型 ID 或 providerID/modelID" })),
+          opencodeThinkingLevel: opt(str({ description: "可选：改派到 OpenCode Dev 时指定思考等级/variant" })),
           herdrAgent: opt(str({ description: "可选：改派到 Herdr（本机 herdr 或远端 herdr:<machine>）时默认保留原事项的 herdrAgent，仅需更换智能体时填写" })),
           herdrModel: opt(str({ description: "可选：改派到 Herdr 时默认保留原事项的 herdrModel，仅需更换模型时填写" })),
           reply: opt(
@@ -1011,12 +1011,12 @@ export function buildFrontToolSet(app: DeepBotApp) {
       defineTool({
         name: "opencode_permission_respond",
         description:
-          "处理运行中本机 OpenCode Rune 事项的权限审批卡片。仅当系统动态状态中「OpenCode Rune 权限代审」为「已开启」、卡片带 canBotApproveOpenCode: true 且不属于高风险操作时，才可自主执行 approve（批准）或 reject（拒绝）；高风险操作（服务端会硬拦截 approve）、要求全人工审批的事项或拿不准时调用 decision=\"escalate\" 转交用户在聊天卡片上处理。reason 必填，用于记录审计理由。",
+          "处理运行中本机 OpenCode Dev 事项的权限审批卡片。仅当系统动态状态中「OpenCode Dev 权限代审」为「已开启」、卡片带 canBotApproveOpenCode: true 且不属于高风险操作时，才可自主执行 approve（批准）或 reject（拒绝）；高风险操作（服务端会硬拦截 approve）、要求全人工审批的事项或拿不准时调用 decision=\"escalate\" 转交用户在聊天卡片上处理。reason 必填，用于记录审计理由。",
         parameters: obj({
-          workId: str({ description: "目标 OpenCode Rune 事项 ID" }),
+          workId: str({ description: "目标 OpenCode Dev 事项 ID" }),
           decision: str({ description: '处理决定："approve"（批准）、"reject"（拒绝）或 "escalate"（高风险或拿不准时转交用户处理）' }),
           reason: str({ description: "必填：本次代审或转交用户的简明理由（写入审计记录）" }),
-          attentionId: opt(str({ description: "可选：目标 OpenCode Rune 审批卡片的 attentionId" })),
+          attentionId: opt(str({ description: "可选：目标 OpenCode Dev 审批卡片的 attentionId" })),
           message: opt(str({ description: "可选：仅 decision=\"escalate\" 时附带给用户的补充说明" })),
         }),
         replay: "safe",

@@ -957,7 +957,7 @@ export async function processEffect(app: DeepBotApp, effectId: string): Promise<
             const text = result.resolvedBy === "t3"
               ? `该提问已先在 T3 Code 处理（${result.value}），未重复提交。`
               : result.resolvedBy === "opencode"
-                ? `该提问已先在 OpenCode Rune 处理（${result.value}），未重复提交。`
+                ? `该提问已先在 OpenCode Dev 处理（${result.value}），未重复提交。`
                 : formatBotAnswerReceipt(effect.botAnswer.confirmedAt, result.value, effect.botAnswer.reply);
             addMessage(l, {
               threadId: current.threadId,

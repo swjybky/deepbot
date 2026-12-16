@@ -119,14 +119,14 @@ function ExecutorTiles(props: { onEditRemote: (id: string) => void; deleteAction
     const id = ocRequest();
     if (requestStatus(id)?.status === "succeeded") untracked(() => {
       closeOcEditor();
-      notify("success", "OpenCode Rune 配置已保存并连接", id);
+      notify("success", "OpenCode Dev 配置已保存并连接", id);
     });
   });
   effect(() => {
     const id = ocTestRequest();
     if (requestStatus(id)?.status === "succeeded") untracked(() => {
       ocTestRequest.set("");
-      notify("success", "OpenCode Rune 桌面端连接正常", id);
+      notify("success", "OpenCode Dev 桌面端连接正常", id);
     });
   });
   const ocInfo = () => {
@@ -154,7 +154,7 @@ function ExecutorTiles(props: { onEditRemote: (id: string) => void; deleteAction
   };
   const renderOpenCode = () => (
     <TileCard
-      icon="terminal" title={opencode()?.name ?? "OpenCode Rune"} subtitle="桌面执行器" testID="connector-opencode"
+      icon="terminal" title={opencode()?.name ?? "OpenCode Dev"} subtitle="桌面执行器" testID="connector-opencode"
       status={{ online: !!opencode()?.available, label: opencode()?.available ? "可用" : "未连接" }}
       description={opencode()?.available ? undefined : opencode()?.reason}
       info={ocEditing() ? undefined : ocInfo()}
@@ -171,12 +171,12 @@ function ExecutorTiles(props: { onEditRemote: (id: string) => void; deleteAction
       {ocEditing() ? <View class="w-full min-w-0 gap-3" testID="opencode-editor">
         <FormField label="本机连接地址（留空自动发现）">
           <TextField value={ocUrl()} onChange={value => ocUrl.set(value)} onSubmit={saveOc}
-            accessibilityLabel="OpenCode Rune 连接地址" placeholder="留空自动发现，或填 http://127.0.0.1:端口"
+            accessibilityLabel="OpenCode Dev 连接地址" placeholder="留空自动发现，或填 http://127.0.0.1:端口"
             readonly={ocSaving()} autoFocus testID="opencode-url" />
         </FormField>
         <FormField label="访问密码（可选）">
           <TextField value={ocPassword()} onChange={value => ocPassword.set(value)} onSubmit={saveOc}
-            accessibilityLabel="OpenCode Rune 访问密码"
+            accessibilityLabel="OpenCode Dev 访问密码"
             placeholder={ocSettings()?.hasPassword ? "已保存密码，留空保留原密码" : "留空自动读取本机 service.json"}
             masked readonly={ocSaving()} testID="opencode-password" />
         </FormField>
