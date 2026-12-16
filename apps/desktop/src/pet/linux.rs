@@ -823,8 +823,15 @@ impl PetWindowRuntime {
     fn close_radial_menu_immediately(&self) {
         self.cancel_menu_anim_timer();
         self.cancel_menu_leave_timer();
-        if self.menu_state.borrow().is_visible() {
-            self.menu_state.borrow_mut().close_immediately();
+        let was_visible = {
+            let mut state = self.menu_state.borrow_mut();
+            let visible = state.is_visible();
+            if visible {
+                state.close_immediately();
+            }
+            visible
+        };
+        if was_visible {
             self.sync_menu_window();
         }
     }
@@ -2066,20 +2073,19 @@ impl LinuxPetHost {
                         }
                     }
                     RadialMenuHit::WorkRow(idx) => {
-                        if let Some(kind) = rt.menu_state.borrow().work_list_kind() {
-                            let chosen = match kind {
-                                PetWorkStatusKind::Running => rt.work_running_items.borrow().get(idx).cloned(),
-                                PetWorkStatusKind::Unseen => rt.work_unseen_items.borrow().get(idx).cloned(),
-                            };
-                            if let Some(item) = chosen {
-                                rt.close_radial_menu_immediately();
-                                focus_main_gtk_window();
-                                push_event(PetNativeEvent::work_item_clicked(
-                                    kind,
-                                    item.bot_id,
-                                    item.work_id,
-                                ));
-                            }
+                        if let Some((kind, item)) = select_work_row_and_close(
+                            &rt.menu_state,
+                            &rt.work_running_items,
+                            &rt.work_unseen_items,
+                            idx,
+                            || rt.close_radial_menu_immediately(),
+                        ) {
+                            focus_main_gtk_window();
+                            push_event(PetNativeEvent::work_item_clicked(
+                                kind,
+                                item.bot_id,
+                                item.work_id,
+                            ));
                         }
                     }
                     RadialMenuHit::WorkDismiss(idx) => {
@@ -2576,6 +2582,23 @@ impl LinuxPetHost {
     }
 }
 
+fn select_work_row_and_close(
+    menu_state: &RefCell<RadialMenuState>,
+    running_items: &RefCell<Vec<PetWorkItem>>,
+    unseen_items: &RefCell<Vec<PetWorkItem>>,
+    idx: usize,
+    close_menu: impl FnOnce(),
+) -> Option<(PetWorkStatusKind, PetWorkItem)> {
+    // Release `menu_state` borrow before `close_menu` mutably borrows `menu_state`.
+    let kind = menu_state.borrow().work_list_kind()?;
+    let item = match kind {
+        PetWorkStatusKind::Running => running_items.borrow().get(idx).cloned(),
+        PetWorkStatusKind::Unseen => unseen_items.borrow().get(idx).cloned(),
+    }?;
+    close_menu();
+    Some((kind, item))
+}
+
 fn quit_app_on_main_thread() {
     HOST.with(|slot| {
         let mut host = slot.borrow_mut();
@@ -2726,6 +2749,56 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pet::geometry::RadialSide;
+
+    fn sample_work_item(id: &str, bot_id: &str, title: &str) -> PetWorkItem {
+        PetWorkItem {
+            id: id.into(),
+            work_id: Some(id.into()),
+            bot_id: bot_id.into(),
+            bot_name: "小菜".into(),
+            bot_color: "#f97316".into(),
+            title: title.into(),
+            subtitle: Some("正在执行".into()),
+        }
+    }
+
+    #[test]
+    fn clicking_work_row_releases_menu_state_borrow_before_closing_menu() {
+        let menu_state = RefCell::new(RadialMenuState::default());
+        let running = RefCell::new(vec![sample_work_item("w-run-1", "xiaocai", "运行中的任务")]);
+        let unseen = RefCell::new(vec![sample_work_item("w-done-1", "hailan", "已完成的任务")]);
+
+        menu_state
+            .borrow_mut()
+            .open_with_work_list(RadialSide::Left, PetWorkStatusKind::Running);
+        let clicked = select_work_row_and_close(&menu_state, &running, &unseen, 0, || {
+            menu_state.borrow_mut().close_immediately();
+        });
+        assert!(matches!(
+            clicked,
+            Some((PetWorkStatusKind::Running, ref item)) if item.work_id.as_deref() == Some("w-run-1")
+        ));
+        assert!(!menu_state.borrow().is_visible());
+
+        menu_state
+            .borrow_mut()
+            .open_with_work_list(RadialSide::Left, PetWorkStatusKind::Unseen);
+        let out_of_bounds = select_work_row_and_close(&menu_state, &running, &unseen, 5, || {
+            panic!("close_menu must not run for an out-of-bounds row");
+        });
+        assert!(out_of_bounds.is_none());
+        assert!(menu_state.borrow().is_visible());
+
+        let clicked_unseen = select_work_row_and_close(&menu_state, &running, &unseen, 0, || {
+            menu_state.borrow_mut().close_immediately();
+        });
+        assert!(matches!(
+            clicked_unseen,
+            Some((PetWorkStatusKind::Unseen, ref item)) if item.work_id.as_deref() == Some("w-done-1")
+        ));
+        assert!(!menu_state.borrow().is_visible());
+    }
 
     #[test]
     #[ignore = "verifies focus_main_gtk_window raises a covered GTK4 Wayland window in isolated Mutter + Xwayland"]
