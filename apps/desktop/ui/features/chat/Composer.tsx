@@ -1,9 +1,9 @@
-import { cleanup, computed, effect, Image, keymap, Picker, signal, Text, untracked, View, type InputRef } from "nsh";
+import { cleanup, computed, effect, Image, keymap, Picker, reduceMotion, signal, Text, token, untracked, View, type InputRef } from "nsh";
 import { Tooltip } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { CHAT_FILE_BYTES, CHAT_FILE_LIMIT, CHAT_IMAGE_BYTES, CHAT_IMAGE_LIMIT, CHAT_IMAGE_PIXELS, CHAT_IMAGE_TOTAL_BYTES, type ChatImageUpload } from "../../../../../packages/agent/src/protocol";
 import { errorMessage } from "../../../../../packages/agent/src/wire-values";
-import { Button, IconButton, MessageInput } from "../../components";
+import { Button, IconButton, MessageInput, Pressable, PulsingDots } from "../../components";
 import { pickChatFiles, readPastedChatFiles } from "../../services/chat-file-picker";
 import { accentColor, currentBot } from "../../state/bots";
 import { readImageSize } from "../../state/chat-images";
@@ -16,9 +16,32 @@ import { clearComposerReturnToHidden, composerDraftAppend, composerFocusRequest,
 import { hideDesktopMainWindow } from "../../services/desktop-pet";
 import { extractHtmlDataImageFiles, sniffSupportedImageMime, type InputImageFile } from "./pasted-images";
 import { ChatFileRow } from "./ChatFileRow";
+import {
+  cancelComposerVoiceSession,
+  COMPOSER_VOICE_WAVE_BARS,
+  composerVoiceElapsedMs,
+  composerVoiceLevels,
+  composerVoicePhase,
+  composerVoiceTargetBotId,
+  formatVoiceDuration,
+  toggleComposerVoice,
+} from "./composer-voice";
 
 type DraftImage = ChatImageUpload & { key: number; id: string; mimeType: string; size: number; src: string };
 const addAttachmentLabel = "添加附件";
+const voiceInputLabel = "语音输入";
+const voiceStopLabel = "停止录音并识别";
+const waveBarIndexes = Array.from({ length: COMPOSER_VOICE_WAVE_BARS }, (_, i) => i);
+const idleWaveHeights = [3, 5, 7, 5, 3] as const;
+
+function waveBarHeight(index: number, level: number, elapsedMs: number, reduced: boolean): number {
+  if (level > 0.02) {
+    return Math.round(4 + Math.min(1, level) * 10);
+  }
+  if (reduced) return idleWaveHeights[index] ?? 4;
+  const phase = Math.floor(elapsedMs / 180);
+  return idleWaveHeights[(index + phase) % idleWaveHeights.length] ?? 4;
+}
 
 async function loadImage(file: InputImageFile, key: number): Promise<DraftImage> {
   if (file.size > CHAT_IMAGE_BYTES) throw new Error("单张图片不能超过 6 MiB，请缩小后重试");
@@ -80,7 +103,45 @@ export function Composer() {
   const hasReply = computed(() => !!reply());
   const readOnlyReason = () => currentBot().readOnlyReason;
   const isBusy = () => !!importing()[currentBot().id];
-  const sendable = () => canSend() && !readOnlyReason() && !isBusy() && (!!draft().trim() || hasAttachments());
+  const voicePhase = computed(() => composerVoicePhase());
+  const voiceActive = computed(() => voicePhase() !== "idle");
+  const voiceRecognizing = computed(() => voicePhase() === "recognizing");
+  const voiceRecording = computed(() => voicePhase() === "starting" || voicePhase() === "recording");
+  const voiceDisabled = () => Boolean(readOnlyReason()) || isBusy() || !currentBot().threadId;
+  const sendable = () => canSend() && !readOnlyReason() && !isBusy() && !voiceActive() && (!!draft().trim() || hasAttachments());
+
+  let lastVoiceBotId = untracked(() => currentBot().id);
+  effect(() => {
+    const nextBotId = currentBot().id;
+    if (lastVoiceBotId && nextBotId !== lastVoiceBotId) {
+      const activePhase = untracked(composerVoicePhase);
+      if ((activePhase === "starting" || activePhase === "recording") && untracked(composerVoiceTargetBotId) === lastVoiceBotId) {
+        cancelComposerVoiceSession("已切换对话，已取消录音");
+      }
+    }
+    lastVoiceBotId = nextBotId;
+  });
+
+  effect(() => {
+    if (!voiceRecording()) return;
+    cleanup(keymap.bind("escape", () => {
+      if (modal() !== null) return;
+      cancelComposerVoiceSession("已取消录音");
+    }, { when: "always" }));
+  });
+
+  cleanup(() => {
+    const activePhase = untracked(composerVoicePhase);
+    if (activePhase === "starting" || activePhase === "recording") {
+      cancelComposerVoiceSession();
+    }
+  });
+
+  const handleVoicePress = () => {
+    const bot = currentBot();
+    const disabledReason = readOnlyReason() ?? (!bot.threadId ? "当前对话暂不可输入" : undefined);
+    void toggleComposerVoice(bot.id ? { id: bot.id, ...(disabledReason ? { disabledReason } : {}) } : undefined);
+  };
 
   effect(() => {
     const req = composerDraftAppend();
@@ -213,7 +274,7 @@ export function Composer() {
           </Tooltip>
         }>
           <IconButton icon="plus" label={addAttachmentLabel} variant="soft" testID="composer-add-attachment"
-            disabled={Boolean(readOnlyReason()) || isBusy() || !currentBot().threadId || (images().length >= CHAT_IMAGE_LIMIT && files().length >= CHAT_FILE_LIMIT)}
+            disabled={Boolean(readOnlyReason()) || isBusy() || voiceActive() || !currentBot().threadId || (images().length >= CHAT_IMAGE_LIMIT && files().length >= CHAT_FILE_LIMIT)}
             onPress={selectAttachments} />
         </View>
         <View class="min-w-0" style={{ gridColumn: hasAttachments() ? "1 / 4" : 2, gridRow: 1 }}>
@@ -229,9 +290,68 @@ export function Composer() {
               const failed = (await Promise.allSettled(imports)).find(result => result.status === "rejected");
               if (failed) throw failed.reason;
             });
-          }} placeholder={readOnlyReason() ? "当前仅可只读查看" : `给 ${currentBot().name} 发消息`} />
+          }} placeholder={readOnlyReason() ? "当前仅可只读查看" : voiceActive() ? "正在识别..." : `给 ${currentBot().name} 发消息`} />
         </View>
-        <View class="h-10 justify-center self-end" style={{ gridColumn: 3, gridRow: actionRow() }}>
+        <View class="h-10 flex-row items-center gap-2 self-end" style={{ gridColumn: 3, gridRow: actionRow() }}>
+          <If when={voiceActive()} else={
+            <View tooltip={
+              <Tooltip class="rounded-control border border-edge bg-card px-2 py-1 shadow-popover">
+                <Text class="text-caption text-foreground">{voiceInputLabel}</Text>
+              </Tooltip>
+            }>
+              <IconButton
+                icon="mic"
+                label={voiceInputLabel}
+                variant="soft"
+                testID="composer-voice"
+                disabled={voiceDisabled()}
+                onPress={handleVoicePress}
+              />
+            </View>
+          }>
+            <View tooltip={
+              <Tooltip class="rounded-control border border-edge bg-card px-2 py-1 shadow-popover">
+                <Text class="text-caption text-foreground">{voiceRecognizing() ? "正在识别语音" : voiceStopLabel}</Text>
+              </Tooltip>
+            }>
+              <Pressable
+                onPress={handleVoicePress}
+                disabled={voiceRecognizing()}
+                accessibilityLabel={voiceRecognizing() ? "正在识别语音" : voiceStopLabel}
+                testID="composer-voice"
+                class="h-8 flex-row items-center gap-2 rounded-full bg-chip px-3 hover:bg-nav-active active:bg-track disabled:opacity-70"
+              >
+                <If when={voiceRecognizing()} else={
+                  <View testID="composer-voice-capsule" class="flex-row items-center gap-2">
+                    <View class="size-2.5 shrink-0 rounded-[2px] bg-foreground" />
+                    <Text testID="composer-voice-timer" class="min-w-[28px] text-center text-caption font-medium text-foreground">
+                      {formatVoiceDuration(composerVoiceElapsedMs())}
+                    </Text>
+                    <View testID="composer-voice-wave" class="h-4 flex-row items-center gap-[3px]">
+                      <Each of={waveBarIndexes} key={i => String(i)}>{i =>
+                        <View
+                          class="w-[3px] rounded-full bg-icon-foreground"
+                          style={{
+                            height: waveBarHeight(
+                              i(),
+                              composerVoiceLevels()[i()] ?? 0,
+                              composerVoiceElapsedMs(),
+                              reduceMotion(),
+                            ),
+                          }}
+                        />
+                      }</Each>
+                    </View>
+                  </View>
+                }>
+                  <View testID="composer-voice-capsule" class="flex-row items-center gap-2">
+                    <PulsingDots color={token("icon-foreground")} testID="composer-voice-recognizing" />
+                    <Text class="text-caption font-medium text-muted-foreground">识别中</Text>
+                  </View>
+                </If>
+              </Pressable>
+            </View>
+          </If>
           <Button label="发送" variant="primary" size="sm" color={accentColor()} disabled={!sendable()} onPress={send} testID="composer-send" />
         </View>
       </View>

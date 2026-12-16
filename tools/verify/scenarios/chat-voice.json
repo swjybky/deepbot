@@ -1,0 +1,49 @@
+{
+  "feature": "chat",
+  "order": 16,
+  "description": "聊天输入框发送按钮左侧显示语音输入按钮，未配置语音识别服务时点击弹出引导提示并可一键打开通用设置",
+  "steps": [
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "wait": "id:composer-voice"
+    },
+    {
+      "wait": "id:composer-send"
+    },
+    {
+      "screenshot": "voice-idle"
+    },
+    {
+      "press": "id:composer-voice"
+    },
+    {
+      "wait": "id:composer-voice-open-settings"
+    },
+    {
+      "waitText": "尚未配置语音识别服务"
+    },
+    {
+      "screenshot": "voice-unconfigured"
+    },
+    {
+      "press": "id:composer-voice-open-settings"
+    },
+    {
+      "wait": "id:settings"
+    },
+    {
+      "wait": "id:settings-focus-dnd"
+    },
+    {
+      "screenshot": "voice-settings-opened"
+    },
+    {
+      "press": "label:关闭设置"
+    },
+    {
+      "gone": "id:settings"
+    }
+  ]
+}

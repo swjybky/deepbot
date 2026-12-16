@@ -16,6 +16,7 @@ import { classifyTextFormat, sanitizeDownloadName, type EventPayload, type FileI
 import {
   defaultVoiceConfig,
   desktopProviderLabel,
+  silentWav,
   summarizeVoiceConfig,
   VOICE_PROVIDERS,
 } from "../shared/voice-config";
@@ -1127,6 +1128,16 @@ setAgentTransport({
    push({ type: "voice.result", requestId: command.requestId, ok: true, message: `${desktopProviderLabel(command.config.provider)} 连接成功` });
    return;
   }
+  if (command.type === "voice.transcribe") {
+   const failMsg = typeof host.params.voiceTranscribeError === "string" ? host.params.voiceTranscribeError : "";
+   const text = typeof host.params.voiceTranscript === "string" ? host.params.voiceTranscript : "语音转文字测试内容";
+   if (failMsg) {
+    push({ type: "voice.transcribed", requestId: command.requestId, ok: false, message: failMsg });
+   } else {
+    push({ type: "voice.transcribed", requestId: command.requestId, ok: true, text });
+   }
+   return;
+  }
   if (command.type === "rule.upsert") snapshot = { ...snapshot, rules: [...snapshot.rules.filter(r => r.id !== command.rule.id), command.rule] };
   if (command.type === "routine.upsert") snapshot = { ...snapshot, routines: [...snapshot.routines.filter(r => r.id !== command.routine.id), command.routine] };
   if (command.type === "routine.delete") snapshot = { ...snapshot, routines: snapshot.routines.filter(r => r.id !== command.routineId || r.botId !== command.botId) };
@@ -1631,6 +1642,44 @@ if (host.params.petStub) {
   if (isRecord(data) && typeof data.type === "string") {
    petStub.emitEvent(data as unknown as PetNativeWindowEvent);
   }
+ });
+}
+if (host.params.composerVoiceStub) {
+ const startError = typeof host.params.voiceStartError === "string" ? host.params.voiceStartError : null;
+ const durationMs = typeof host.params.voiceDurationMs === "number" ? host.params.voiceDurationMs : 1500;
+ const voiceStub = createDesktopVoiceStubTransport({
+  startError,
+  recording: { wavBase64: silentWav(Math.max(200, durationMs)), durationMs },
+  localTranscribe: async () => ({
+   ok: true,
+   text: typeof host.params.voiceTranscript === "string" ? host.params.voiceTranscript : "本地离线识别结果",
+  }),
+ });
+ setDesktopVoiceTransport(voiceStub.transport);
+ if (host.params.voiceConfigured === "xiaomi" || host.params.voiceConfigured === "local") {
+  const provider = host.params.voiceConfigured;
+  snapshot = {
+   ...snapshot,
+   voiceConfig: {
+    provider,
+    language: "zh",
+    providers: {
+     xiaomi: { model: "mimo-v2.5-asr", endpoint: "https://api.xiaomimimo.com/v1", hasApiKey: provider === "xiaomi" },
+     aliyun: { model: "qwen3-asr-flash", endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1", hasApiKey: false },
+     deepseek: { model: "", endpoint: "https://api.deepseek.com/v1", hasApiKey: false },
+    },
+    ...(provider === "local" ? { local: { modelPath: "/models/SenseVoiceSmall-Q8_0.gguf" } } : {}),
+   },
+  };
+ }
+ host.on("voice-level", (value) => {
+  voiceStub.emitEvent({ type: "level", level: typeof value === "number" ? value : 0.6 });
+ });
+ host.on("voice-limit", () => {
+  voiceStub.emitEvent({ type: "limit_reached" });
+ });
+ host.on("voice-interrupted", (reason) => {
+  voiceStub.emitEvent({ type: "interrupted", ...(typeof reason === "string" ? { reason } : {}) });
  });
 }
 if (host.params.localVoiceMode) {

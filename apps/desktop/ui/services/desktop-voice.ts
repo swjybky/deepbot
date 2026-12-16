@@ -227,8 +227,14 @@ export const noopDesktopVoiceTransport: DesktopVoiceTransport = {
   }),
 };
 
+type DesktopVoiceEventListener = (event: DesktopVoiceNativeEvent) => void;
+
 let transport: DesktopVoiceTransport = noopDesktopVoiceTransport;
 let eventLoopGeneration = 0;
+let eventLoopTransport: DesktopVoiceTransport | null = null;
+let eventLoopRunning = false;
+let legacyEventListener: DesktopVoiceEventListener | null = null;
+const eventListeners = new Set<DesktopVoiceEventListener>();
 
 export function getDesktopVoiceTransport(): DesktopVoiceTransport {
   return transport;
@@ -237,6 +243,8 @@ export function getDesktopVoiceTransport(): DesktopVoiceTransport {
 export function setDesktopVoiceTransport(next: DesktopVoiceTransport) {
   transport = next;
   eventLoopGeneration += 1;
+  eventLoopTransport = null;
+  eventLoopRunning = false;
 }
 
 export function resetDesktopVoiceTransport() {
@@ -338,29 +346,56 @@ export async function transcribeLocalVoice(
   }
 }
 
-export function startDesktopVoiceEventLoop(
-  onEvent: (event: DesktopVoiceNativeEvent) => void,
-): () => void {
+function ensureDesktopVoiceEventPump() {
   const current = transport;
   const nextEvent = current.nextEvent;
-  if (!nextEvent) return () => {};
+  if (!nextEvent) return;
+  if (eventLoopRunning && eventLoopTransport === current) return;
+  if (!legacyEventListener && eventListeners.size === 0) return;
   const generation = ++eventLoopGeneration;
-  let active = true;
+  eventLoopTransport = current;
+  eventLoopRunning = true;
 
   void (async () => {
-    while (active && generation === eventLoopGeneration) {
-      try {
+    try {
+      while (generation === eventLoopGeneration) {
+        if (!legacyEventListener && eventListeners.size === 0) break;
         const event = await nextEvent();
-        if (!active || generation !== eventLoopGeneration || !event) break;
-        onEvent(event);
-      } catch {
-        break;
+        if (generation !== eventLoopGeneration || !event) break;
+        legacyEventListener?.(event);
+        for (const listener of [...eventListeners]) {
+          listener(event);
+        }
+      }
+    } catch {
+      // Transport stream closed or errored.
+    } finally {
+      if (generation === eventLoopGeneration) {
+        eventLoopRunning = false;
       }
     }
   })();
+}
 
+export function startDesktopVoiceEventLoop(
+  onEvent: DesktopVoiceEventListener,
+): () => void {
+  legacyEventListener = onEvent;
+  ensureDesktopVoiceEventPump();
   return () => {
-    active = false;
+    if (legacyEventListener === onEvent) {
+      legacyEventListener = null;
+    }
+  };
+}
+
+export function subscribeDesktopVoiceEvents(
+  onEvent: DesktopVoiceEventListener,
+): () => void {
+  eventListeners.add(onEvent);
+  ensureDesktopVoiceEventPump();
+  return () => {
+    eventListeners.delete(onEvent);
   };
 }
 

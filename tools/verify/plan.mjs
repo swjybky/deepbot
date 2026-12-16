@@ -123,7 +123,7 @@ export const COVERAGE = {
   'apps/desktop/src/voice.rs': ['desktop-pet'],
   'apps/desktop/ui/services/desktop-notifications.ts': ['settings', 'sidebar', 'chat', 'work', 'desktop-pet'],
   'apps/desktop/ui/services/desktop-pet.ts': ['desktop-pet', 'settings'],
-  'apps/desktop/ui/services/desktop-voice.ts': ['desktop-pet'],
+  'apps/desktop/ui/services/desktop-voice.ts': ['desktop-pet', 'chat'],
   'apps/desktop/ui/state/desktop-notifications.ts': ['settings', 'sidebar', 'chat', 'work', 'desktop-pet'],
   'apps/desktop/ui/state/desktop-pet.ts': ['desktop-pet', 'settings'],
   'apps/desktop/ui/state/pet-bubbles.ts': ['desktop-pet'],

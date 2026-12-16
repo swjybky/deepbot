@@ -1,6 +1,7 @@
 import { cleanup, Overlay, Text, type ViewRef } from "nsh";
 import { Toast, ToastStack } from "nsh/base";
-import { dismissFeedback, feedbackEntries, pauseFeedback, type Feedback, type FeedbackLevel } from "../state/feedback";
+import { dismissFeedback, feedbackActionFor, feedbackEntries, pauseFeedback, type Feedback, type FeedbackLevel } from "../state/feedback";
+import { Button } from "./Button";
 import { IconButton } from "./IconButton";
 
 const labels: Record<FeedbackLevel, string> = { success: "成功", info: "信息", warning: "警告", error: "错误" };
@@ -22,8 +23,22 @@ export function FeedbackHost(props: { anchor?: ViewRef | null; width?: number })
       placement="topCenter" onExpandedChange={({ expanded }) => pauseFeedback(expanded)} closeOnEscape={false}>
       <Each of={feedbackEntries()} key={entry => entry.id}>{(entry) => {
         const value = () => entry().value as Feedback;
+        const action = () => feedbackActionFor(entry().id);
         return <Toast transitionStatus={entry().status} accessibilityLabel={`${labels[value().level]}：${value().message}`} onDismissRequest={() => dismissFeedback(entry().id)} testID={`feedback-${value().level}`} class={`w-full flex-row items-center rounded-card border shadow-popover ${props.anchor ? "gap-1 py-[7px] pl-4 pr-2" : "gap-3 px-4 py-3"} ${colors[value().level]}`}>
           <Text class={`min-w-0 flex-1 text-body text-feedback-${value().level}`} testID="feedback-message">{labels[value().level]}：{value().message}</Text>
+          <If when={!!action()}>
+            <Button
+              label={action()!.label}
+              variant="secondary"
+              size="sm"
+              testID={action()!.testID}
+              onPress={() => {
+                const current = action();
+                dismissFeedback(entry().id);
+                current?.onPress();
+              }}
+            />
+          </If>
           <IconButton icon="close" variant="ghost" label="关闭提示" onPress={() => dismissFeedback(entry().id)} />
         </Toast>;
       }}</Each>
