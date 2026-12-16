@@ -131,9 +131,12 @@ if (windows) {
   run("bash", [installer], { env });
   run("bash", [installer], { env });
   installed = join(env.HOME, ".local", "opt", "DeepBot", version);
+  const current = join(env.HOME, ".local", "opt", "DeepBot", "current");
+  assert.equal(realpathSync(current), realpathSync(installed));
   const entry = join(env.XDG_DATA_HOME, "applications", `${config.id}.desktop`);
   run("desktop-file-validate", [entry]);
-  assert(readFileSync(entry, "utf8").includes(`Exec="${join(installed, exeName)}"\n`));
+  assert(readFileSync(entry, "utf8").includes(`Exec="${join(current, exeName)}"\n`));
+  assert(readFileSync(entry, "utf8").includes(`Icon=${join(current, `${config.id}.png`)}\n`));
   const libraries = capture("ldd", [join(installed, exeName)]);
   assert(!libraries.includes("not found"), libraries);
   checks.push("Linux archive, desktop entry, repeat installation and shared libraries");
