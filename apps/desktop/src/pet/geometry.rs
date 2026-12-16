@@ -56,6 +56,14 @@ pub const WORK_LIST_DISMISS_BTN_SIZE: i32 = 22;
 pub const MENU_SHADOW_PAD: i32 = 12;
 const TOOLTIP_EXTRA_WIDTH: i32 = 196;
 
+pub const CONTEXT_MENU_WIDTH: i32 = 168;
+pub const CONTEXT_SUBMENU_WIDTH: i32 = 136;
+pub const CONTEXT_MENU_PAD_X: i32 = 6;
+pub const CONTEXT_MENU_PAD_Y: i32 = 8;
+pub const CONTEXT_MENU_ROW_HEIGHT: i32 = 34;
+pub const CONTEXT_MENU_DIVIDER_HEIGHT: i32 = 9;
+pub const CONTEXT_SUBMENU_GAP: i32 = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RadialSide {
     Right,
@@ -1529,6 +1537,455 @@ pub fn hit_test_radial_menu(layout: &RadialMenuLayout, eased: f64, px: f64, py: 
     RadialMenuHit::None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    ShowMain,
+    ResetPosition,
+    Pause30m,
+    Pause1h,
+    PauseManual,
+    OpenSettings,
+    Quit,
+}
+
+impl ContextMenuAction {
+    pub const PAUSE_OPTIONS: [ContextMenuAction; 3] = [
+        ContextMenuAction::Pause30m,
+        ContextMenuAction::Pause1h,
+        ContextMenuAction::PauseManual,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ContextMenuAction::ShowMain => "显示主窗口",
+            ContextMenuAction::ResetPosition => "重置位置",
+            ContextMenuAction::Pause30m => "30 分钟",
+            ContextMenuAction::Pause1h => "1 小时",
+            ContextMenuAction::PauseManual => "直到手动恢复",
+            ContextMenuAction::OpenSettings => "打开设置",
+            ContextMenuAction::Quit => "退出 DeepBot",
+        }
+    }
+
+    pub const fn is_danger(self) -> bool {
+        matches!(self, ContextMenuAction::Quit)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuEntry {
+    Action(ContextMenuAction),
+    PauseSubmenu,
+}
+
+impl ContextMenuEntry {
+    pub const MAIN_TOP_SECTION: [ContextMenuEntry; 4] = [
+        ContextMenuEntry::Action(ContextMenuAction::ShowMain),
+        ContextMenuEntry::Action(ContextMenuAction::ResetPosition),
+        ContextMenuEntry::PauseSubmenu,
+        ContextMenuEntry::Action(ContextMenuAction::OpenSettings),
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ContextMenuEntry::Action(action) => action.label(),
+            ContextMenuEntry::PauseSubmenu => "暂时隐藏",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuPlacement {
+    Above,
+    Below,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextMenuRowLayout {
+    pub entry: ContextMenuEntry,
+    pub rect: Rect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextSubmenuRowLayout {
+    pub action: ContextMenuAction,
+    pub rect: Rect,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextMenuLayout {
+    pub win_x: i32,
+    pub win_y: i32,
+    pub win_w: i32,
+    pub win_h: i32,
+    pub placement: ContextMenuPlacement,
+    pub arrow_pos: f64,
+    pub main_card_rect: Rect,
+    pub divider_y: i32,
+    pub main_rows: Vec<ContextMenuRowLayout>,
+    pub submenu_side: RadialSide,
+    pub submenu_card_rect: Rect,
+    pub submenu_bridge_rect: Rect,
+    pub submenu_rows: Vec<ContextSubmenuRowLayout>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuHit {
+    MainRow(ContextMenuEntry),
+    SubmenuRow(ContextMenuAction),
+    MainChrome,
+    SubmenuChrome,
+    SubmenuBridge,
+    None,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextMenuState {
+    pub open: bool,
+    pub submenu_open: bool,
+    pub hovered_main: Option<ContextMenuEntry>,
+    pub hovered_submenu: Option<ContextMenuAction>,
+}
+
+impl ContextMenuState {
+    pub fn open_fresh(&mut self) {
+        self.open = true;
+        self.submenu_open = false;
+        self.hovered_main = None;
+        self.hovered_submenu = None;
+    }
+
+    pub fn close(&mut self) -> bool {
+        let was_open = self.open;
+        self.open = false;
+        self.submenu_open = false;
+        self.hovered_main = None;
+        self.hovered_submenu = None;
+        was_open
+    }
+
+    /// Applies pointer hover updates and returns `(visual_changed, submenu_changed)`.
+    pub fn apply_hover(&mut self, hit: ContextMenuHit) -> (bool, bool) {
+        let prev = self.clone();
+        match hit {
+            ContextMenuHit::MainRow(ContextMenuEntry::PauseSubmenu) => {
+                self.hovered_main = Some(ContextMenuEntry::PauseSubmenu);
+                self.hovered_submenu = None;
+                self.submenu_open = true;
+            }
+            ContextMenuHit::MainRow(entry) => {
+                self.hovered_main = Some(entry);
+                self.hovered_submenu = None;
+                self.submenu_open = false;
+            }
+            ContextMenuHit::SubmenuRow(action) if self.submenu_open => {
+                self.hovered_main = Some(ContextMenuEntry::PauseSubmenu);
+                self.hovered_submenu = Some(action);
+            }
+            ContextMenuHit::SubmenuChrome | ContextMenuHit::SubmenuBridge if self.submenu_open => {
+                self.hovered_main = Some(ContextMenuEntry::PauseSubmenu);
+                self.hovered_submenu = None;
+            }
+            ContextMenuHit::MainChrome => {
+                self.hovered_main = if self.submenu_open {
+                    Some(ContextMenuEntry::PauseSubmenu)
+                } else {
+                    None
+                };
+                self.hovered_submenu = None;
+            }
+            _ => {
+                self.hovered_main = if self.submenu_open {
+                    Some(ContextMenuEntry::PauseSubmenu)
+                } else {
+                    None
+                };
+                self.hovered_submenu = None;
+            }
+        }
+        (self != &prev, self.submenu_open != prev.submenu_open)
+    }
+
+    pub fn clear_hover_on_leave(&mut self) -> bool {
+        let prev = self.clone();
+        self.hovered_submenu = None;
+        if !self.submenu_open {
+            self.hovered_main = None;
+        } else {
+            self.hovered_main = Some(ContextMenuEntry::PauseSubmenu);
+        }
+        self != &prev
+    }
+}
+
+/// Computes bubble-style right-click context menu geometry strictly clear of the pet body:
+/// - Defaults to `Above` centered over `pet_cx` with a downward speech tail pointing at the pet.
+/// - Flips `Below` when the pet is near the top of `work_area` and bottom room fits.
+/// - Falls back to `Left`/`Right` on ultra-short viewports where neither vertical side fits.
+/// - Reserves transparent canvas room for the side submenu so opening/closing `"暂时隐藏"` never
+///   resizes or repositions the X11 window.
+pub fn compute_context_menu_layout(pet_cx: f64, pet_cy: f64, work_area: Rect) -> ContextMenuLayout {
+    let main_w = CONTEXT_MENU_WIDTH;
+    let main_h = CONTEXT_MENU_PAD_Y * 2
+        + (ContextMenuEntry::MAIN_TOP_SECTION.len() as i32 + 1) * CONTEXT_MENU_ROW_HEIGHT
+        + CONTEXT_MENU_DIVIDER_HEIGHT;
+    let sub_w = CONTEXT_SUBMENU_WIDTH;
+    let sub_h = CONTEXT_MENU_PAD_Y * 2
+        + (ContextMenuAction::PAUSE_OPTIONS.len() as i32) * CONTEXT_MENU_ROW_HEIGHT;
+
+    let above_arrow_tip_y = (pet_cy - PET_BODY_RADIUS).round() as i32 - BUBBLE_GAP;
+    let below_arrow_tip_y = (pet_cy + PET_BODY_RADIUS).round() as i32 + BUBBLE_GAP;
+    let left_arrow_tip_x = (pet_cx - PET_BODY_RADIUS).round() as i32 - BUBBLE_GAP;
+    let right_arrow_tip_x = (pet_cx + PET_BODY_RADIUS).round() as i32 + BUBBLE_GAP;
+
+    let avail_above = (above_arrow_tip_y - BUBBLE_ARROW_SIZE - BUBBLE_SHADOW_PAD - work_area.y).max(0);
+    let avail_below = (work_area.bottom() - (below_arrow_tip_y + BUBBLE_ARROW_SIZE + BUBBLE_SHADOW_PAD)).max(0);
+    let avail_left = (left_arrow_tip_x - BUBBLE_ARROW_SIZE - BUBBLE_SHADOW_PAD - work_area.x).max(0);
+    let avail_right = (work_area.right() - (right_arrow_tip_x + BUBBLE_ARROW_SIZE + BUBBLE_SHADOW_PAD)).max(0);
+
+    let placement = if avail_above >= main_h {
+        ContextMenuPlacement::Above
+    } else if avail_below >= main_h {
+        ContextMenuPlacement::Below
+    } else if avail_left >= main_w || avail_right >= main_w {
+        if avail_left >= avail_right {
+            ContextMenuPlacement::Left
+        } else {
+            ContextMenuPlacement::Right
+        }
+    } else if avail_above >= avail_below {
+        ContextMenuPlacement::Above
+    } else {
+        ContextMenuPlacement::Below
+    };
+
+    let (main_gx, main_gy, global_arrow) = match placement {
+        ContextMenuPlacement::Above => {
+            let min_x = work_area.x + BUBBLE_EDGE_MARGIN;
+            let max_x = (work_area.right() - BUBBLE_EDGE_MARGIN - main_w).max(min_x);
+            let gx = ((pet_cx - main_w as f64 * 0.5).round() as i32).clamp(min_x, max_x);
+            let gy = (above_arrow_tip_y - BUBBLE_ARROW_SIZE - main_h)
+                .max(work_area.y + BUBBLE_SHADOW_PAD);
+            let arrow = pet_cx.clamp((gx + 22) as f64, (gx + main_w - 22).max(gx + 22) as f64);
+            (gx, gy, arrow)
+        }
+        ContextMenuPlacement::Below => {
+            let min_x = work_area.x + BUBBLE_EDGE_MARGIN;
+            let max_x = (work_area.right() - BUBBLE_EDGE_MARGIN - main_w).max(min_x);
+            let gx = ((pet_cx - main_w as f64 * 0.5).round() as i32).clamp(min_x, max_x);
+            let max_y = (work_area.bottom() - BUBBLE_SHADOW_PAD - main_h).max(work_area.y + BUBBLE_SHADOW_PAD);
+            let gy = (below_arrow_tip_y + BUBBLE_ARROW_SIZE).min(max_y);
+            let arrow = pet_cx.clamp((gx + 22) as f64, (gx + main_w - 22).max(gx + 22) as f64);
+            (gx, gy, arrow)
+        }
+        ContextMenuPlacement::Left => {
+            let gx = (left_arrow_tip_x - BUBBLE_ARROW_SIZE - main_w)
+                .max(work_area.x + BUBBLE_SHADOW_PAD);
+            let min_y = work_area.y + BUBBLE_EDGE_MARGIN;
+            let max_y = (work_area.bottom() - BUBBLE_EDGE_MARGIN - main_h).max(min_y);
+            let gy = ((pet_cy - main_h as f64 * 0.5).round() as i32).clamp(min_y, max_y);
+            let arrow = pet_cy.clamp((gy + 22) as f64, (gy + main_h - 22).max(gy + 22) as f64);
+            (gx, gy, arrow)
+        }
+        ContextMenuPlacement::Right => {
+            let max_x = (work_area.right() - BUBBLE_SHADOW_PAD - main_w).max(work_area.x + BUBBLE_SHADOW_PAD);
+            let gx = (right_arrow_tip_x + BUBBLE_ARROW_SIZE).min(max_x);
+            let min_y = work_area.y + BUBBLE_EDGE_MARGIN;
+            let max_y = (work_area.bottom() - BUBBLE_EDGE_MARGIN - main_h).max(min_y);
+            let gy = ((pet_cy - main_h as f64 * 0.5).round() as i32).clamp(min_y, max_y);
+            let arrow = pet_cy.clamp((gy + 22) as f64, (gy + main_h - 22).max(gy + 22) as f64);
+            (gx, gy, arrow)
+        }
+    };
+
+    let room_left = main_gx - CONTEXT_SUBMENU_GAP - sub_w - (work_area.x + BUBBLE_SHADOW_PAD);
+    let room_right = (work_area.right() - BUBBLE_SHADOW_PAD) - (main_gx + main_w + CONTEXT_SUBMENU_GAP + sub_w);
+    let submenu_side = match placement {
+        ContextMenuPlacement::Left => {
+            if room_left >= 0 || room_left >= room_right {
+                RadialSide::Left
+            } else {
+                RadialSide::Right
+            }
+        }
+        ContextMenuPlacement::Right => {
+            if room_right >= 0 || room_right >= room_left {
+                RadialSide::Right
+            } else {
+                RadialSide::Left
+            }
+        }
+        ContextMenuPlacement::Above | ContextMenuPlacement::Below => {
+            let prefer_left = pet_cx > work_area.x as f64 + work_area.width as f64 * 0.5;
+            if prefer_left {
+                if room_left >= 0 || room_left >= room_right {
+                    RadialSide::Left
+                } else {
+                    RadialSide::Right
+                }
+            } else if room_right >= 0 || room_right >= room_left {
+                RadialSide::Right
+            } else {
+                RadialSide::Left
+            }
+        }
+    };
+
+    let sub_gx = match submenu_side {
+        RadialSide::Left => (main_gx - CONTEXT_SUBMENU_GAP - sub_w).max(work_area.x + BUBBLE_SHADOW_PAD),
+        RadialSide::Right => (main_gx + main_w + CONTEXT_SUBMENU_GAP)
+            .min((work_area.right() - BUBBLE_SHADOW_PAD - sub_w).max(work_area.x + BUBBLE_SHADOW_PAD)),
+    };
+    let pause_row_gy = main_gy + CONTEXT_MENU_PAD_Y + 2 * CONTEXT_MENU_ROW_HEIGHT;
+    let sub_gy = (pause_row_gy - CONTEXT_MENU_PAD_Y).clamp(
+        main_gy,
+        (main_gy + main_h - sub_h).max(main_gy),
+    );
+
+    let main_left = main_gx
+        - if placement == ContextMenuPlacement::Right {
+            BUBBLE_ARROW_SIZE
+        } else {
+            0
+        };
+    let main_right = main_gx
+        + main_w
+        + if placement == ContextMenuPlacement::Left {
+            BUBBLE_ARROW_SIZE
+        } else {
+            0
+        };
+    let main_top = main_gy
+        - if placement == ContextMenuPlacement::Below {
+            BUBBLE_ARROW_SIZE
+        } else {
+            0
+        };
+    let main_bottom = main_gy
+        + main_h
+        + if placement == ContextMenuPlacement::Above {
+            BUBBLE_ARROW_SIZE
+        } else {
+            0
+        };
+
+    let win_x = (main_left.min(sub_gx) - BUBBLE_SHADOW_PAD).max(work_area.x);
+    let win_y = (main_top.min(sub_gy) - BUBBLE_SHADOW_PAD).max(work_area.y);
+    let win_right = (main_right.max(sub_gx + sub_w) + BUBBLE_SHADOW_PAD).min(work_area.right());
+    let win_bottom = (main_bottom.max(sub_gy + sub_h) + BUBBLE_SHADOW_PAD).min(work_area.bottom());
+    let win_w = (win_right - win_x).max(main_w + BUBBLE_SHADOW_PAD * 2);
+    let win_h = (win_bottom - win_y).max(main_h + BUBBLE_SHADOW_PAD * 2);
+
+    let main_card_rect = Rect::new(main_gx - win_x, main_gy - win_y, main_w, main_h);
+    let submenu_card_rect = Rect::new(sub_gx - win_x, sub_gy - win_y, sub_w, sub_h);
+    let arrow_pos = match placement {
+        ContextMenuPlacement::Above | ContextMenuPlacement::Below => global_arrow - win_x as f64,
+        ContextMenuPlacement::Left | ContextMenuPlacement::Right => global_arrow - win_y as f64,
+    };
+
+    let mut main_rows = Vec::with_capacity(ContextMenuEntry::MAIN_TOP_SECTION.len() + 1);
+    let mut cursor_y = main_card_rect.y + CONTEXT_MENU_PAD_Y;
+    for entry in ContextMenuEntry::MAIN_TOP_SECTION {
+        main_rows.push(ContextMenuRowLayout {
+            entry,
+            rect: Rect::new(
+                main_card_rect.x + CONTEXT_MENU_PAD_X,
+                cursor_y,
+                main_card_rect.width - CONTEXT_MENU_PAD_X * 2,
+                CONTEXT_MENU_ROW_HEIGHT,
+            ),
+        });
+        cursor_y += CONTEXT_MENU_ROW_HEIGHT;
+    }
+    let divider_y = cursor_y + CONTEXT_MENU_DIVIDER_HEIGHT / 2;
+    cursor_y += CONTEXT_MENU_DIVIDER_HEIGHT;
+    main_rows.push(ContextMenuRowLayout {
+        entry: ContextMenuEntry::Action(ContextMenuAction::Quit),
+        rect: Rect::new(
+            main_card_rect.x + CONTEXT_MENU_PAD_X,
+            cursor_y,
+            main_card_rect.width - CONTEXT_MENU_PAD_X * 2,
+            CONTEXT_MENU_ROW_HEIGHT,
+        ),
+    });
+
+    let mut submenu_rows = Vec::with_capacity(ContextMenuAction::PAUSE_OPTIONS.len());
+    let mut sub_y = submenu_card_rect.y + CONTEXT_MENU_PAD_Y;
+    for action in ContextMenuAction::PAUSE_OPTIONS {
+        submenu_rows.push(ContextSubmenuRowLayout {
+            action,
+            rect: Rect::new(
+                submenu_card_rect.x + CONTEXT_MENU_PAD_X,
+                sub_y,
+                submenu_card_rect.width - CONTEXT_MENU_PAD_X * 2,
+                CONTEXT_MENU_ROW_HEIGHT,
+            ),
+        });
+        sub_y += CONTEXT_MENU_ROW_HEIGHT;
+    }
+
+    let bridge_x = match submenu_side {
+        RadialSide::Left => submenu_card_rect.right(),
+        RadialSide::Right => main_card_rect.right(),
+    };
+    let bridge_w = match submenu_side {
+        RadialSide::Left => (main_card_rect.x - submenu_card_rect.right()).max(0),
+        RadialSide::Right => (submenu_card_rect.x - main_card_rect.right()).max(0),
+    };
+    let pause_rect = main_rows[2].rect;
+    let bridge_top = pause_rect.y.min(submenu_card_rect.y);
+    let bridge_bottom = pause_rect.bottom().max(submenu_card_rect.bottom());
+    let submenu_bridge_rect = Rect::new(bridge_x, bridge_top, bridge_w, (bridge_bottom - bridge_top).max(0));
+
+    ContextMenuLayout {
+        win_x,
+        win_y,
+        win_w,
+        win_h,
+        placement,
+        arrow_pos,
+        main_card_rect,
+        divider_y,
+        main_rows,
+        submenu_side,
+        submenu_card_rect,
+        submenu_bridge_rect,
+        submenu_rows,
+    }
+}
+
+pub fn hit_test_context_menu(
+    layout: &ContextMenuLayout,
+    submenu_open: bool,
+    px: f64,
+    py: f64,
+) -> ContextMenuHit {
+    if submenu_open {
+        for row in &layout.submenu_rows {
+            if row.rect.contains_point(px, py) {
+                return ContextMenuHit::SubmenuRow(row.action);
+            }
+        }
+        if layout.submenu_card_rect.contains_point(px, py) {
+            return ContextMenuHit::SubmenuChrome;
+        }
+        if layout.submenu_bridge_rect.contains_point(px, py) {
+            return ContextMenuHit::SubmenuBridge;
+        }
+    }
+    for row in &layout.main_rows {
+        if row.rect.contains_point(px, py) {
+            return ContextMenuHit::MainRow(row.entry);
+        }
+    }
+    if layout.main_card_rect.contains_point(px, py) {
+        return ContextMenuHit::MainChrome;
+    }
+    ContextMenuHit::None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2196,5 +2653,126 @@ mod tests {
             assert!(gy >= tiny_wa.y);
             assert!(gy + card.card_rect.height <= tiny_wa.bottom());
         }
+    }
+
+    #[test]
+    fn context_menu_places_above_pet_without_overlap_and_flips_when_near_top_or_short_screen() {
+        let work_area = Rect::new(0, 32, 1280, 720);
+
+        let pet_box = |cx: f64, cy: f64| {
+            let r = PET_BODY_RADIUS.ceil() as i32;
+            Rect::new(cx.round() as i32 - r, cy.round() as i32 - r, r * 2, r * 2)
+        };
+        let to_global = |l: &ContextMenuLayout, r: Rect| Rect::new(l.win_x + r.x, l.win_y + r.y, r.width, r.height);
+
+        // 1. Default bottom-right edge: Above pet, zero overlap with pet body, submenu opens Left.
+        let (pet_cx, pet_cy) = (1222.0, 560.0);
+        let above = compute_context_menu_layout(pet_cx, pet_cy, work_area);
+        assert_eq!(above.placement, ContextMenuPlacement::Above);
+        assert_eq!(above.submenu_side, RadialSide::Left);
+        assert_eq!(above.main_rows.len(), 5);
+        assert_eq!(above.submenu_rows.len(), 3);
+        let main_g = to_global(&above, above.main_card_rect);
+        let sub_g = to_global(&above, above.submenu_card_rect);
+        let pet_g = pet_box(pet_cx, pet_cy);
+        assert!(main_g.intersect(pet_g).is_none(), "main menu must never overlap pet");
+        assert!(sub_g.intersect(pet_g).is_none(), "submenu must never overlap pet");
+        assert!(main_g.bottom() + BUBBLE_ARROW_SIZE + BUBBLE_GAP <= pet_g.y + 1);
+        assert!(sub_g.bottom() <= main_g.bottom());
+        assert!(main_g.right() <= work_area.right() - BUBBLE_EDGE_MARGIN);
+        assert!(sub_g.x >= work_area.x + BUBBLE_SHADOW_PAD);
+
+        // 2. Near top-right edge: not enough space above -> flips Below pet, zero overlap.
+        let (top_cx, top_cy) = (1222.0, 96.0);
+        let below = compute_context_menu_layout(top_cx, top_cy, work_area);
+        assert_eq!(below.placement, ContextMenuPlacement::Below);
+        assert_eq!(below.submenu_side, RadialSide::Left);
+        let below_main_g = to_global(&below, below.main_card_rect);
+        let below_sub_g = to_global(&below, below.submenu_card_rect);
+        let top_pet_g = pet_box(top_cx, top_cy);
+        assert!(below_main_g.intersect(top_pet_g).is_none());
+        assert!(below_sub_g.intersect(top_pet_g).is_none());
+        assert!(below_main_g.y >= top_pet_g.bottom() + BUBBLE_GAP + BUBBLE_ARROW_SIZE - 1);
+        assert!(below_sub_g.y >= below_main_g.y);
+        assert!(below_main_g.bottom() <= work_area.bottom());
+
+        // 3. Left edge: Above pet, submenu opens Right inside work_area.
+        let left_edge = compute_context_menu_layout(50.0, 560.0, work_area);
+        assert_eq!(left_edge.placement, ContextMenuPlacement::Above);
+        assert_eq!(left_edge.submenu_side, RadialSide::Right);
+        let left_sub_g = to_global(&left_edge, left_edge.submenu_card_rect);
+        let left_main_g = to_global(&left_edge, left_edge.main_card_rect);
+        assert!(left_sub_g.x >= left_main_g.right());
+        assert!(left_sub_g.right() <= work_area.right() - BUBBLE_SHADOW_PAD);
+
+        // 4. Ultra-short monitor where neither Above nor Below fits -> places to the side clear of pet.
+        let short_wa = Rect::new(0, 0, 1024, 300);
+        let side = compute_context_menu_layout(700.0, 150.0, short_wa);
+        assert_eq!(side.placement, ContextMenuPlacement::Left);
+        let side_main_g = to_global(&side, side.main_card_rect);
+        let side_sub_g = to_global(&side, side.submenu_card_rect);
+        let short_pet_g = pet_box(700.0, 150.0);
+        assert!(side_main_g.intersect(short_pet_g).is_none());
+        assert!(side_sub_g.intersect(short_pet_g).is_none());
+        assert!(side_main_g.right() + BUBBLE_ARROW_SIZE + BUBBLE_GAP <= short_pet_g.x + 1);
+    }
+
+    #[test]
+    fn context_menu_hit_test_and_hover_state_machine() {
+        let work_area = Rect::new(0, 0, 1280, 680);
+        let layout = compute_context_menu_layout(1222.0, 530.0, work_area);
+
+        // Closed submenu ignores submenu coordinates in hit testing.
+        let first_sub = layout.submenu_rows[0].rect;
+        let sub_pt = (first_sub.x as f64 + 10.0, first_sub.y as f64 + 10.0);
+        assert_eq!(hit_test_context_menu(&layout, false, sub_pt.0, sub_pt.1), ContextMenuHit::None);
+
+        // Hovering "暂时隐藏" opens submenu and enables submenu hit testing.
+        let pause_row = layout.main_rows[2].rect;
+        let pause_hit = hit_test_context_menu(
+            &layout,
+            false,
+            pause_row.x as f64 + 10.0,
+            pause_row.y as f64 + 10.0,
+        );
+        assert_eq!(pause_hit, ContextMenuHit::MainRow(ContextMenuEntry::PauseSubmenu));
+
+        let mut state = ContextMenuState::default();
+        state.open_fresh();
+        let (changed, sub_changed) = state.apply_hover(pause_hit);
+        assert!(changed && sub_changed);
+        assert!(state.submenu_open);
+
+        assert_eq!(
+            hit_test_context_menu(&layout, true, sub_pt.0, sub_pt.1),
+            ContextMenuHit::SubmenuRow(ContextMenuAction::Pause30m)
+        );
+
+        // Crossing the bridge keeps submenu open.
+        let bridge_pt = (
+            layout.submenu_bridge_rect.x as f64 + 2.0,
+            layout.submenu_bridge_rect.y as f64 + 10.0,
+        );
+        let bridge_hit = hit_test_context_menu(&layout, true, bridge_pt.0, bridge_pt.1);
+        assert_eq!(bridge_hit, ContextMenuHit::SubmenuBridge);
+        let (_, sub_changed2) = state.apply_hover(bridge_hit);
+        assert!(!sub_changed2);
+        assert!(state.submenu_open);
+
+        // Hovering another main row ("打开设置") closes submenu cleanly.
+        let settings_row = layout.main_rows[3].rect;
+        let settings_hit = hit_test_context_menu(
+            &layout,
+            true,
+            settings_row.x as f64 + 10.0,
+            settings_row.y as f64 + 10.0,
+        );
+        assert_eq!(
+            settings_hit,
+            ContextMenuHit::MainRow(ContextMenuEntry::Action(ContextMenuAction::OpenSettings))
+        );
+        let (changed3, sub_changed3) = state.apply_hover(settings_hit);
+        assert!(changed3 && sub_changed3);
+        assert!(!state.submenu_open);
     }
 }

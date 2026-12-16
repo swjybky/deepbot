@@ -12,20 +12,21 @@ use gtk4::{cairo, gdk, gio, glib, prelude::*};
 
 use super::draw::{
     BubbleMetrics, BubbleStackAnimState, PetAnimState, PetMood, draw_bubble_stack,
-    draw_pet, draw_radial_menu, measure_bubble_metrics_bounded,
+    draw_context_menu, draw_pet, draw_radial_menu, measure_bubble_metrics_bounded,
 };
 use super::geometry::{
     BUBBLE_ARROW_SIZE, BUBBLE_CARD_WIDTH, BUBBLE_HOVER_LEAVE_DEBOUNCE_MS, BUBBLE_SHADOW_PAD,
     BUBBLE_STACK_GAP, BUBBLE_STACK_MAX_CANVAS_HEIGHT, BubbleCardSize, BubbleStackHit,
-    BubbleStackLayout, MenuPanel, MonitorInfo, PET_ANCHOR_X, PET_ANCHOR_Y, PET_BODY_RADIUS,
-    PET_LONG_PRESS_MS, PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, PetPressAction, PetPressMode,
-    PetPressState, PetWorkStatusKind, RADIAL_AUTO_CLOSE_MS, RadialMenuHit, RadialMenuLayout,
-    RadialMenuState,
-    RadialSlot, Rect, bubble_expanded_max_card_height, bubble_stack_hover_bounds,
-    bubble_stack_input_rects, bubble_vertical_budgets, choose_radial_side, circular_input_rects,
-    compute_bubble_stack_layout, compute_radial_menu_layout, compute_work_area, default_position,
-    hit_test_bubble_stack, hit_test_radial_menu, is_voice_hold_cancelled, radial_menu_input_rects,
-    resolve_saved_position, snap_and_clamp,
+    BubbleStackLayout, ContextMenuAction, ContextMenuEntry, ContextMenuHit, ContextMenuLayout,
+    ContextMenuPlacement, ContextMenuState, MenuPanel, MonitorInfo, PET_ANCHOR_X, PET_ANCHOR_Y,
+    PET_BODY_RADIUS, PET_LONG_PRESS_MS, PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, PetPressAction,
+    PetPressMode, PetPressState, PetWorkStatusKind, RADIAL_AUTO_CLOSE_MS, RadialMenuHit,
+    RadialMenuLayout, RadialMenuState, RadialSlot, Rect, bubble_expanded_max_card_height,
+    bubble_stack_hover_bounds, bubble_stack_input_rects, bubble_vertical_budgets,
+    choose_radial_side, circular_input_rects, compute_bubble_stack_layout,
+    compute_context_menu_layout, compute_radial_menu_layout, compute_work_area, default_position,
+    hit_test_bubble_stack, hit_test_context_menu, hit_test_radial_menu, is_voice_hold_cancelled,
+    radial_menu_input_rects, resolve_saved_position, snap_and_clamp,
 };
 use super::{
     PetBotOption, PetBubbleRenderState, PetCapability, PetNativeEvent, PetOpResult,
@@ -34,6 +35,7 @@ use super::{
 use super::x11;
 
 const PET_WINDOW_CLASS: &str = "deepbot-pet-window";
+const PET_CONTEXT_POPOVER_CLASS: &str = "deepbot-pet-context-popover";
 const MAIN_WINDOW_CLASS: &str = "nsh-main-window";
 const HIDE_ON_CLOSE_CLASS: &str = "nsh-hide-on-close";
 const SNAP_DURATION_MS: f64 = 180.0;
@@ -46,6 +48,18 @@ window.deepbot-pet-window > * {
   background-image: none;
   box-shadow: none;
   border: none;
+}
+popover.deepbot-pet-context-popover,
+popover.deepbot-pet-context-popover > contents,
+popover.deepbot-pet-context-popover > arrow {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  min-height: 0;
 }
 "#;
 
@@ -313,7 +327,9 @@ struct PetWindowRuntime {
     work_running_items: RefCell<Vec<PetWorkItem>>,
     work_unseen_items: RefCell<Vec<PetWorkItem>>,
     last_reported_work_panel: RefCell<Option<PetWorkStatusKind>>,
-    popover: gtk4::PopoverMenu,
+    context_menu_popover: RefCell<Option<gtk4::Popover>>,
+    context_menu_state: RefCell<ContextMenuState>,
+    context_menu_layout: RefCell<Option<ContextMenuLayout>>,
     xid: RefCell<Option<u64>>,
     logical_origin: RefCell<(i32, i32)>,
     saved_position: RefCell<PetPosition>,
@@ -789,7 +805,261 @@ impl PetWindowRuntime {
         *self.menu_leave_timer.borrow_mut() = Some(id);
     }
 
+    fn open_context_menu(self: &Rc<Self>) {
+        self.close_radial_menu_immediately();
+        self.close_context_menu();
+
+        let (pet_cx, pet_cy, work_area, _) = self.active_work_area_and_scale();
+        let layout = compute_context_menu_layout(pet_cx, pet_cy, work_area);
+        self.context_menu_state.borrow_mut().open_fresh();
+
+        // Create a fresh Popover per open so GTK4 X11 always allocates a clean GdkPopup and
+        // autohide XInput2 grab (reusing a Popover after Escape-while-hovered leaves a stale grab).
+        let area = gtk4::DrawingArea::new();
+        area.set_content_width(layout.win_w);
+        area.set_content_height(layout.win_h);
+        area.set_focusable(false);
+
+        {
+            let weak = Rc::downgrade(self);
+            area.set_draw_func(move |widget, cr, w, h| {
+                if let Some(rt) = weak.upgrade()
+                    && let Some(cur_layout) = rt.context_menu_layout.borrow().as_ref()
+                {
+                    let state = rt.context_menu_state.borrow();
+                    draw_context_menu(widget, cr, w, h, cur_layout, &state);
+                }
+            });
+        }
+
+        {
+            let cclick = gtk4::GestureClick::new();
+            cclick.set_button(1);
+            cclick.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            cclick.connect_pressed(|gesture, _, _, _| {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+            });
+            let weak = Rc::downgrade(self);
+            let area_weak = area.downgrade();
+            cclick.connect_released(move |_, _, x, y| {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                let submenu_open = rt.context_menu_state.borrow().submenu_open;
+                let hit = rt
+                    .context_menu_layout
+                    .borrow()
+                    .as_ref()
+                    .map(|l| hit_test_context_menu(l, submenu_open, x, y))
+                    .unwrap_or(ContextMenuHit::None);
+                match hit {
+                    ContextMenuHit::MainRow(ContextMenuEntry::Action(action))
+                    | ContextMenuHit::SubmenuRow(action) => {
+                        rt.trigger_context_action(action);
+                    }
+                    ContextMenuHit::MainRow(ContextMenuEntry::PauseSubmenu) => {
+                        rt.context_menu_state
+                            .borrow_mut()
+                            .apply_hover(ContextMenuHit::MainRow(ContextMenuEntry::PauseSubmenu));
+                        if let Some(a) = area_weak.upgrade() {
+                            a.queue_draw();
+                        }
+                    }
+                    ContextMenuHit::None => {
+                        rt.close_context_menu();
+                    }
+                    ContextMenuHit::MainChrome
+                    | ContextMenuHit::SubmenuChrome
+                    | ContextMenuHit::SubmenuBridge => {}
+                }
+            });
+            area.add_controller(cclick);
+        }
+
+        {
+            let update_ctx_hover = |rt: &Rc<PetWindowRuntime>, area: &gtk4::DrawingArea, x: f64, y: f64| {
+                let submenu_open = rt.context_menu_state.borrow().submenu_open;
+                let hit = rt
+                    .context_menu_layout
+                    .borrow()
+                    .as_ref()
+                    .map(|l| hit_test_context_menu(l, submenu_open, x, y))
+                    .unwrap_or(ContextMenuHit::None);
+                let (changed, _) = rt.context_menu_state.borrow_mut().apply_hover(hit);
+                if changed {
+                    let interactive = matches!(
+                        hit,
+                        ContextMenuHit::MainRow(_) | ContextMenuHit::SubmenuRow(_)
+                    );
+                    area.set_cursor_from_name(interactive.then_some("pointer"));
+                    area.queue_draw();
+                }
+            };
+            let cmotion = gtk4::EventControllerMotion::new();
+            let weak_enter = Rc::downgrade(self);
+            let area_enter = area.downgrade();
+            cmotion.connect_enter(move |_, x, y| {
+                if let (Some(rt), Some(a)) = (weak_enter.upgrade(), area_enter.upgrade()) {
+                    update_ctx_hover(&rt, &a, x, y);
+                }
+            });
+            let weak_move = Rc::downgrade(self);
+            let area_move = area.downgrade();
+            cmotion.connect_motion(move |_, x, y| {
+                if let (Some(rt), Some(a)) = (weak_move.upgrade(), area_move.upgrade()) {
+                    update_ctx_hover(&rt, &a, x, y);
+                }
+            });
+            let weak_leave = Rc::downgrade(self);
+            let area_leave = area.downgrade();
+            cmotion.connect_leave(move |_| {
+                if let (Some(rt), Some(a)) = (weak_leave.upgrade(), area_leave.upgrade())
+                    && rt.context_menu_state.borrow_mut().clear_hover_on_leave()
+                {
+                    a.set_cursor_from_name(None);
+                    a.queue_draw();
+                }
+            });
+            area.add_controller(cmotion);
+        }
+
+        let popover = gtk4::Popover::new();
+        popover.set_parent(&self.drawing_area);
+        popover.add_css_class(PET_CONTEXT_POPOVER_CLASS);
+        popover.set_has_arrow(false);
+        popover.set_autohide(true);
+        popover.set_cascade_popdown(true);
+        popover.set_child(Some(&area));
+
+        // Anchor to the circular pet body (inset by 2px so arrow tip clears the pet by BUBBLE_GAP=10px).
+        let anchor_x = (PET_ANCHOR_X - PET_BODY_RADIUS).round() as i32;
+        let anchor_y = (PET_ANCHOR_Y - PET_BODY_RADIUS).round() as i32 - 2;
+        let anchor_w = (PET_BODY_RADIUS * 2.0).round() as i32;
+        let anchor_h = (PET_BODY_RADIUS * 2.0).round() as i32 + 4;
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(anchor_x, anchor_y, anchor_w, anchor_h)));
+
+        let (pos_type, x_off, y_off) = match layout.placement {
+            ContextMenuPlacement::Above => (
+                gtk4::PositionType::Top,
+                (layout.win_x + layout.win_w / 2) - pet_cx.round() as i32,
+                0,
+            ),
+            ContextMenuPlacement::Below => (
+                gtk4::PositionType::Bottom,
+                (layout.win_x + layout.win_w / 2) - pet_cx.round() as i32,
+                0,
+            ),
+            ContextMenuPlacement::Left => (
+                gtk4::PositionType::Left,
+                0,
+                (layout.win_y + layout.win_h / 2) - pet_cy.round() as i32,
+            ),
+            ContextMenuPlacement::Right => (
+                gtk4::PositionType::Right,
+                0,
+                (layout.win_y + layout.win_h / 2) - pet_cy.round() as i32,
+            ),
+        };
+        popover.set_position(pos_type);
+        popover.set_offset(x_off, y_off);
+
+        {
+            let weak = Rc::downgrade(self);
+            let pop_weak = popover.downgrade();
+            popover.connect_closed(move |_| {
+                if let Some(rt) = weak.upgrade() {
+                    let is_current = rt
+                        .context_menu_popover
+                        .borrow()
+                        .as_ref()
+                        .zip(pop_weak.upgrade())
+                        .is_some_and(|(cur, closed)| cur == &closed);
+                    if is_current {
+                        rt.context_menu_state.borrow_mut().close();
+                    }
+                    // Defer unparenting until after GTK finishes dispatching `closed`.
+                    let weak_cleanup = Rc::downgrade(&rt);
+                    let pop_cleanup = pop_weak.clone();
+                    glib::idle_add_local_once(move || {
+                        if let (Some(rt), Some(closed)) = (weak_cleanup.upgrade(), pop_cleanup.upgrade()) {
+                            let should_take = rt
+                                .context_menu_popover
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|cur| cur == &closed);
+                            if should_take {
+                                rt.context_menu_popover.borrow_mut().take();
+                            }
+                            if closed.parent().is_some() {
+                                closed.unparent();
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        *self.context_menu_layout.borrow_mut() = Some(layout);
+        *self.context_menu_popover.borrow_mut() = Some(popover.clone());
+        popover.popup();
+    }
+
+    fn close_context_menu(&self) -> bool {
+        let was_open = self.context_menu_state.borrow_mut().close();
+        let popover = self.context_menu_popover.borrow_mut().take();
+        if let Some(popover) = popover {
+            if popover.is_visible() {
+                popover.popdown();
+            }
+            // Defer unparenting until after GTK finishes dispatching any active click gesture
+            // on the Popover's child DrawingArea.
+            let pop_weak = popover.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(pop) = pop_weak.upgrade()
+                    && pop.parent().is_some()
+                {
+                    pop.unparent();
+                }
+            });
+        }
+        was_open
+    }
+
+    fn trigger_context_action(self: &Rc<Self>, action: ContextMenuAction) {
+        self.close_context_menu();
+        match action {
+            ContextMenuAction::ShowMain => {
+                focus_main_gtk_window();
+                push_event(PetNativeEvent::context_action("show_main"));
+            }
+            ContextMenuAction::ResetPosition => {
+                let monitors = collect_monitors(&self.display);
+                let (tx, ty, pos) = default_position(&monitors);
+                let cur = *self.logical_origin.borrow();
+                self.animate_to_logical(cur, (tx, ty), pos);
+            }
+            ContextMenuAction::Pause30m => {
+                push_event(PetNativeEvent::context_action("pause_30m"));
+            }
+            ContextMenuAction::Pause1h => {
+                push_event(PetNativeEvent::context_action("pause_1h"));
+            }
+            ContextMenuAction::PauseManual => {
+                push_event(PetNativeEvent::context_action("pause_manual"));
+            }
+            ContextMenuAction::OpenSettings => {
+                focus_main_gtk_window();
+                push_event(PetNativeEvent::context_action("open_settings"));
+            }
+            ContextMenuAction::Quit => {
+                push_event(PetNativeEvent::context_action("quit"));
+                quit_app_on_main_thread();
+            }
+        }
+    }
+
     fn toggle_radial_menu(self: &Rc<Self>) {
+        self.close_context_menu();
         let (pet_cx, _, work_area, _) = self.active_work_area_and_scale();
         let side = choose_radial_side(pet_cx, work_area);
         let opened = self.menu_state.borrow_mut().toggle(side);
@@ -801,6 +1071,7 @@ impl PetWindowRuntime {
     }
 
     fn open_work_list_panel(self: &Rc<Self>, kind: PetWorkStatusKind) {
+        self.close_context_menu();
         let (pet_cx, _, work_area, _) = self.active_work_area_and_scale();
         let side = choose_radial_side(pet_cx, work_area);
         self.cancel_menu_anim_timer();
@@ -1089,7 +1360,16 @@ impl PetWindowRuntime {
         if let Some((model, handler_id)) = self.monitors_signal.borrow_mut().take() {
             model.disconnect(handler_id);
         }
-        self.popover.unparent();
+        self.context_menu_state.borrow_mut().close();
+        let popover = self.context_menu_popover.borrow_mut().take();
+        if let Some(popover) = popover {
+            if popover.is_visible() {
+                popover.popdown();
+            }
+            if popover.parent().is_some() {
+                popover.unparent();
+            }
+        }
         self.menu_window.close();
         self.menu_window.destroy();
         self.bubble_window.close();
@@ -1382,24 +1662,6 @@ impl LinuxPetHost {
         menu_drawing_area.set_focusable(false);
         menu_window.set_child(Some(&menu_drawing_area));
 
-        // Build right-click context menu.
-        let menu_model = gio::Menu::new();
-        menu_model.append(Some("显示主窗口"), Some("pet.show_main"));
-        menu_model.append(Some("重置位置"), Some("pet.reset_position"));
-        let pause_submenu = gio::Menu::new();
-        pause_submenu.append(Some("30 分钟"), Some("pet.pause_30m"));
-        pause_submenu.append(Some("1 小时"), Some("pet.pause_1h"));
-        pause_submenu.append(Some("直到手动恢复"), Some("pet.pause_manual"));
-        menu_model.append_submenu(Some("暂时隐藏"), &pause_submenu);
-        menu_model.append(Some("打开设置"), Some("pet.open_settings"));
-        let quit_section = gio::Menu::new();
-        quit_section.append(Some("退出 DeepBot"), Some("pet.quit"));
-        menu_model.append_section(None, &quit_section);
-
-        let popover = gtk4::PopoverMenu::from_model(Some(&menu_model));
-        popover.set_parent(&drawing_area);
-        popover.set_has_arrow(false);
-
         let mut initial_anim = PetAnimState::default();
         initial_anim.set_state(state);
         if let Some(voice) = state.voice.as_ref() {
@@ -1459,7 +1721,9 @@ impl LinuxPetHost {
                     .unwrap_or_default(),
             ),
             last_reported_work_panel: RefCell::new(None),
-            popover: popover.clone(),
+            context_menu_popover: RefCell::new(None),
+            context_menu_state: RefCell::new(ContextMenuState::default()),
+            context_menu_layout: RefCell::new(None),
             xid: RefCell::new(None),
             logical_origin: RefCell::new((init_x, init_y)),
             saved_position: RefCell::new(init_pos),
@@ -1472,68 +1736,6 @@ impl LinuxPetHost {
             last_frame_at: RefCell::new(None),
             monitors_signal: RefCell::new(None),
         });
-
-        // Menu actions.
-        let actions = gio::SimpleActionGroup::new();
-        {
-            let action = gio::SimpleAction::new("show_main", None);
-            action.connect_activate(|_, _| {
-                focus_main_gtk_window();
-                push_event(PetNativeEvent::context_action("show_main"));
-            });
-            actions.add_action(&action);
-        }
-        {
-            let weak = Rc::downgrade(&runtime);
-            let action = gio::SimpleAction::new("reset_position", None);
-            action.connect_activate(move |_, _| {
-                if let Some(rt) = weak.upgrade() {
-                    let monitors = collect_monitors(&rt.display);
-                    let (tx, ty, pos) = default_position(&monitors);
-                    let cur = *rt.logical_origin.borrow();
-                    rt.animate_to_logical(cur, (tx, ty), pos);
-                }
-            });
-            actions.add_action(&action);
-        }
-        {
-            let action = gio::SimpleAction::new("pause_30m", None);
-            action.connect_activate(|_, _| {
-                push_event(PetNativeEvent::context_action("pause_30m"));
-            });
-            actions.add_action(&action);
-        }
-        {
-            let action = gio::SimpleAction::new("pause_1h", None);
-            action.connect_activate(|_, _| {
-                push_event(PetNativeEvent::context_action("pause_1h"));
-            });
-            actions.add_action(&action);
-        }
-        {
-            let action = gio::SimpleAction::new("pause_manual", None);
-            action.connect_activate(|_, _| {
-                push_event(PetNativeEvent::context_action("pause_manual"));
-            });
-            actions.add_action(&action);
-        }
-        {
-            let action = gio::SimpleAction::new("open_settings", None);
-            action.connect_activate(|_, _| {
-                focus_main_gtk_window();
-                push_event(PetNativeEvent::context_action("open_settings"));
-            });
-            actions.add_action(&action);
-        }
-        {
-            let action = gio::SimpleAction::new("quit", None);
-            action.connect_activate(|_, _| {
-                push_event(PetNativeEvent::context_action("quit"));
-                quit_app_on_main_thread();
-            });
-            actions.add_action(&action);
-        }
-        drawing_area.insert_action_group("pet", Some(&actions));
 
         // Cairo render callback for pet body & badge.
         {
@@ -1747,6 +1949,7 @@ impl LinuxPetHost {
                 let Some(rt) = weak.upgrade() else {
                     return;
                 };
+                rt.close_context_menu();
                 let hit = {
                     let layout = rt.bubble_layout.borrow();
                     layout.as_ref().map(|l| hit_test_bubble_stack(l, x, y))
@@ -2331,6 +2534,7 @@ impl LinuxPetHost {
                 };
                 rt.cancel_snap_timer();
                 rt.cancel_long_press_timer();
+                rt.close_context_menu();
                 let Some(xid) = *rt.xid.borrow() else {
                     return;
                 };
@@ -2512,19 +2716,26 @@ impl LinuxPetHost {
             drawing_area.add_controller(click);
         }
 
-        // Right-click -> open native PopoverMenu.
+        // Right-click -> open speech-bubble context menu above the pet.
+        // Pop up on release after X11 clears the implicit Button3 grab so GTK4's Popover autohide
+        // XInput2 grab succeeds reliably for outside-click dismissal.
         {
             let rclick = gtk4::GestureClick::new();
             rclick.set_button(3);
+            let weak_press = Rc::downgrade(&runtime);
+            rclick.connect_pressed(move |gesture, _, _, _| {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                if let Some(rt) = weak_press.upgrade() {
+                    rt.cancel_long_press_timer();
+                }
+            });
             let weak = Rc::downgrade(&runtime);
-            rclick.connect_pressed(move |_, _, x, y| {
+            rclick.connect_released(move |_, _, _, _| {
                 let Some(rt) = weak.upgrade() else {
                     return;
                 };
                 rt.cancel_long_press_timer();
-                rt.close_radial_menu_immediately();
-                rt.popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-                rt.popover.popup();
+                rt.open_context_menu();
             });
             drawing_area.add_controller(rclick);
         }
@@ -2544,6 +2755,7 @@ impl LinuxPetHost {
                     if !was_inside
                         && rt.drag.borrow().press.mode == PetPressMode::Idle
                         && !rt.menu_state.borrow().is_open_or_opening()
+                        && !rt.context_menu_state.borrow().open
                     {
                         push_event(PetNativeEvent::pet_hover_changed(true));
                     }

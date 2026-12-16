@@ -14,7 +14,8 @@ use gtk4::{cairo, pango, prelude::*};
 
 use super::geometry::{
     BUBBLE_ARROW_SIZE, BUBBLE_CARD_WIDTH, BUBBLE_ENTER_ANIM_MS, BUBBLE_EXIT_ANIM_MS,
-    BubbleDirection, BubbleStackLayout, MenuPanel, PET_ANCHOR_X, PET_ANCHOR_Y,
+    BubbleDirection, BubbleStackLayout, ContextMenuAction, ContextMenuEntry, ContextMenuLayout,
+    ContextMenuPlacement, ContextMenuState, MenuPanel, PET_ANCHOR_X, PET_ANCHOR_Y,
     PICKER_HEADER_HEIGHT, PICKER_MAX_VISIBLE_ROWS, PetWorkStatusKind, RADIAL_BUTTON_RADIUS,
     RadialMenuLayout, RadialMenuState, RadialSide, RadialSlot, Rect, WORK_LIST_HEADER_HEIGHT,
     WORK_LIST_MAX_VISIBLE_ROWS, bubble_expanded_card_width, bubble_expanded_max_card_height,
@@ -2402,6 +2403,311 @@ pub fn draw_radial_menu(
                 }
             };
             draw_radial_tooltip(widget, cr, width, height, layout.side, sx, sy, &tip, (0.11, 0.11, 0.16), opacity);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_context_bubble_path(
+    cr: &cairo::Context,
+    card_rect: Rect,
+    placement: ContextMenuPlacement,
+    arrow_pos: f64,
+    radius: f64,
+) {
+    match placement {
+        ContextMenuPlacement::Above => {
+            build_card_bubble_path(cr, card_rect, BubbleDirection::Above, true, arrow_pos, radius);
+        }
+        ContextMenuPlacement::Below => {
+            build_card_bubble_path(cr, card_rect, BubbleDirection::Below, true, arrow_pos, radius);
+        }
+        ContextMenuPlacement::Left | ContextMenuPlacement::Right => {
+            let r = radius
+                .min(card_rect.width as f64 * 0.5)
+                .min(card_rect.height as f64 * 0.5);
+            let x = card_rect.x as f64;
+            let y = card_rect.y as f64;
+            let w = card_rect.width as f64;
+            let h = card_rect.height as f64;
+            let right = x + w;
+            let bottom = y + h;
+            let arrow_h = BUBBLE_ARROW_SIZE as f64;
+            let arrow_half = 7.5;
+            let ay = arrow_pos.clamp(y + r + arrow_half + 2.0, bottom - r - arrow_half - 2.0);
+
+            cr.new_path();
+            cr.move_to(x + r, y);
+            cr.line_to(right - r, y);
+            cr.arc(right - r, y + r, r, -PI * 0.5, 0.0);
+            if placement == ContextMenuPlacement::Left {
+                cr.line_to(right, ay - arrow_half);
+                cr.line_to(right + arrow_h, ay);
+                cr.line_to(right, ay + arrow_half);
+            }
+            cr.line_to(right, bottom - r);
+            cr.arc(right - r, bottom - r, r, 0.0, PI * 0.5);
+            cr.line_to(x + r, bottom);
+            cr.arc(x + r, bottom - r, r, PI * 0.5, PI);
+            if placement == ContextMenuPlacement::Right {
+                cr.line_to(x, ay + arrow_half);
+                cr.line_to(x - arrow_h, ay);
+                cr.line_to(x, ay - arrow_half);
+            }
+            cr.line_to(x, y + r);
+            cr.arc(x + r, y + r, r, PI, PI * 1.5);
+            cr.close_path();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn draw_context_menu_icon(
+    cr: &cairo::Context,
+    entry: ContextMenuEntry,
+    cx: f64,
+    cy: f64,
+    color: (f64, f64, f64),
+    alpha: f64,
+) {
+    cr.save().ok();
+    cr.set_source_rgba(color.0, color.1, color.2, alpha);
+    cr.set_line_width(1.4);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    match entry {
+        ContextMenuEntry::Action(ContextMenuAction::ShowMain) => {
+            draw_rounded_rect_path(cr, cx - 5.5, cy - 4.5, 11.0, 9.0, 2.0);
+            let _ = cr.stroke();
+            cr.new_path();
+            cr.move_to(cx - 5.2, cy - 1.6);
+            cr.line_to(cx + 5.2, cy - 1.6);
+            let _ = cr.stroke();
+        }
+        ContextMenuEntry::Action(ContextMenuAction::ResetPosition) => {
+            cr.new_path();
+            cr.arc(cx, cy, 4.0, 0.0, 2.0 * PI);
+            let _ = cr.stroke();
+            cr.new_path();
+            cr.arc(cx, cy, 1.1, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+            for (dx1, dy1, dx2, dy2) in [
+                (0.0, -6.2, 0.0, -4.3),
+                (0.0, 4.3, 0.0, 6.2),
+                (-6.2, 0.0, -4.3, 0.0),
+                (4.3, 0.0, 6.2, 0.0),
+            ] {
+                cr.new_path();
+                cr.move_to(cx + dx1, cy + dy1);
+                cr.line_to(cx + dx2, cy + dy2);
+                let _ = cr.stroke();
+            }
+        }
+        ContextMenuEntry::PauseSubmenu => {
+            // Crescent moon icon representing temporary hide / snooze.
+            cr.new_path();
+            cr.arc(cx + 0.5, cy, 5.0, 0.35 * PI, 1.72 * PI);
+            cr.curve_to(cx - 0.8, cy - 1.4, cx - 0.6, cy + 2.4, cx + 2.8, cy + 4.3);
+            let _ = cr.stroke();
+        }
+        ContextMenuEntry::Action(ContextMenuAction::OpenSettings) => {
+            // Clean two-slider settings glyph.
+            cr.new_path();
+            cr.move_to(cx - 5.5, cy - 2.6);
+            cr.line_to(cx + 5.5, cy - 2.6);
+            cr.move_to(cx - 5.5, cy + 2.6);
+            cr.line_to(cx + 5.5, cy + 2.6);
+            let _ = cr.stroke();
+            cr.set_source_rgba(0.996, 0.996, 0.998, 1.0);
+            cr.arc(cx - 1.8, cy - 2.6, 1.8, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+            cr.arc(cx + 2.0, cy + 2.6, 1.8, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+            cr.set_source_rgba(color.0, color.1, color.2, alpha);
+            cr.arc(cx - 1.8, cy - 2.6, 1.8, 0.0, 2.0 * PI);
+            let _ = cr.stroke();
+            cr.arc(cx + 2.0, cy + 2.6, 1.8, 0.0, 2.0 * PI);
+            let _ = cr.stroke();
+        }
+        ContextMenuEntry::Action(ContextMenuAction::Quit) => {
+            cr.new_path();
+            cr.arc(cx, cy + 0.4, 4.6, -0.28 * PI, 1.28 * PI);
+            let _ = cr.stroke();
+            cr.new_path();
+            cr.move_to(cx, cy - 5.4);
+            cr.line_to(cx, cy - 0.6);
+            let _ = cr.stroke();
+        }
+        ContextMenuEntry::Action(_) => {}
+    }
+    cr.restore().ok();
+}
+
+/// Draws the speech-bubble right-click context menu (matching notification bubble visuals)
+/// and its optional side submenu for "暂时隐藏" on the companion transparent overlay window.
+#[cfg(target_os = "linux")]
+pub fn draw_context_menu(
+    widget: &gtk4::DrawingArea,
+    cr: &cairo::Context,
+    width: i32,
+    height: i32,
+    layout: &ContextMenuLayout,
+    state: &ContextMenuState,
+) {
+    cr.save().ok();
+    cr.set_operator(cairo::Operator::Source);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+    cr.rectangle(0.0, 0.0, width as f64, height as f64);
+    let _ = cr.fill();
+    cr.restore().ok();
+
+    if !state.open {
+        return;
+    }
+
+    let radius = 14.0;
+
+    // 1. Main speech-bubble card shadow, frosted surface, and crisp border.
+    for (dy, alpha) in [(3.5, 0.09), (1.8, 0.11)] {
+        cr.save().ok();
+        cr.translate(0.0, dy);
+        build_context_bubble_path(cr, layout.main_card_rect, layout.placement, layout.arrow_pos, radius);
+        cr.set_source_rgba(0.06, 0.05, 0.12, alpha);
+        let _ = cr.fill();
+        cr.restore().ok();
+    }
+
+    build_context_bubble_path(cr, layout.main_card_rect, layout.placement, layout.arrow_pos, radius);
+    cr.set_source_rgba(0.996, 0.996, 0.998, 0.985);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(0.10, 0.10, 0.16, 0.13);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    // 2. Thin divider separating "退出 DeepBot" from upper actions.
+    let div_y = layout.divider_y as f64 + 0.5;
+    cr.set_source_rgba(0.10, 0.10, 0.18, 0.08);
+    cr.set_line_width(1.0);
+    cr.new_path();
+    cr.move_to(layout.main_card_rect.x as f64 + 12.0, div_y);
+    cr.line_to(layout.main_card_rect.right() as f64 - 12.0, div_y);
+    let _ = cr.stroke();
+
+    // 3. Main menu rows.
+    for row in &layout.main_rows {
+        let is_danger = matches!(row.entry, ContextMenuEntry::Action(a) if a.is_danger());
+        let is_hovered = state.hovered_main == Some(row.entry);
+        let is_sub_active = row.entry == ContextMenuEntry::PauseSubmenu && state.submenu_open;
+        let rx = row.rect.x as f64;
+        let ry = row.rect.y as f64;
+        let rw = row.rect.width as f64;
+        let rh = row.rect.height as f64;
+        let row_cy = ry + rh * 0.5;
+
+        if is_hovered || is_sub_active {
+            draw_rounded_rect_path(cr, rx, ry + 2.0, rw, rh - 4.0, 8.0);
+            if is_danger {
+                cr.set_source_rgba(0.863, 0.149, 0.149, 0.10);
+            } else {
+                let alpha = if is_hovered { 0.11 } else { 0.07 };
+                cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, alpha);
+            }
+            let _ = cr.fill();
+        }
+
+        let icon_color = if is_danger {
+            if is_hovered { (0.84, 0.12, 0.12) } else { (0.78, 0.18, 0.18) }
+        } else if is_hovered || is_sub_active {
+            BRAND_PURPLE
+        } else {
+            (0.38, 0.38, 0.46)
+        };
+        draw_context_menu_icon(cr, row.entry, rx + 15.0, row_cy, icon_color, 0.95);
+
+        let lbl = make_pango_layout(widget, row.entry.label(), "Sans", 12.2);
+        let (_, lh) = lbl.pixel_size();
+        if is_danger {
+            if is_hovered {
+                cr.set_source_rgba(0.82, 0.11, 0.11, 1.0);
+            } else {
+                cr.set_source_rgba(0.76, 0.16, 0.16, 0.96);
+            }
+        } else if is_hovered || is_sub_active {
+            cr.set_source_rgba(BRAND_PURPLE.0 * 0.78, BRAND_PURPLE.1 * 0.78, BRAND_PURPLE.2 * 0.85, 1.0);
+        } else {
+            cr.set_source_rgba(0.12, 0.12, 0.16, 0.98);
+        }
+        cr.move_to(rx + 30.0, row_cy - lh as f64 * 0.5 - 0.5);
+        pangocairo::functions::show_layout(cr, &lbl);
+
+        if row.entry == ContextMenuEntry::PauseSubmenu {
+            let cx = rx + rw - 11.0;
+            let chev_color = if is_hovered || is_sub_active {
+                BRAND_PURPLE
+            } else {
+                (0.48, 0.48, 0.56)
+            };
+            cr.set_source_rgba(chev_color.0, chev_color.1, chev_color.2, 0.92);
+            cr.set_line_width(1.5);
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.new_path();
+            if layout.submenu_side == RadialSide::Left {
+                cr.move_to(cx + 2.2, row_cy - 3.6);
+                cr.line_to(cx - 1.8, row_cy);
+                cr.line_to(cx + 2.2, row_cy + 3.6);
+            } else {
+                cr.move_to(cx - 2.2, row_cy - 3.6);
+                cr.line_to(cx + 1.8, row_cy);
+                cr.line_to(cx - 2.2, row_cy + 3.6);
+            }
+            let _ = cr.stroke();
+        }
+    }
+
+    // 4. Optional floating side submenu bubble card for "暂时隐藏".
+    if state.submenu_open {
+        let sr = layout.submenu_card_rect;
+        let sx = sr.x as f64;
+        let sy = sr.y as f64;
+        let sw = sr.width as f64;
+        let sh = sr.height as f64;
+
+        for (dy, alpha) in [(3.5, 0.09), (1.8, 0.11)] {
+            draw_rounded_rect_path(cr, sx, sy + dy, sw, sh, radius);
+            cr.set_source_rgba(0.06, 0.05, 0.12, alpha);
+            let _ = cr.fill();
+        }
+        draw_rounded_rect_path(cr, sx, sy, sw, sh, radius);
+        cr.set_source_rgba(0.996, 0.996, 0.998, 0.985);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(0.10, 0.10, 0.16, 0.13);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+
+        for row in &layout.submenu_rows {
+            let is_hovered = state.hovered_submenu == Some(row.action);
+            let rx = row.rect.x as f64;
+            let ry = row.rect.y as f64;
+            let rw = row.rect.width as f64;
+            let rh = row.rect.height as f64;
+            let row_cy = ry + rh * 0.5;
+
+            if is_hovered {
+                draw_rounded_rect_path(cr, rx, ry + 2.0, rw, rh - 4.0, 8.0);
+                cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, 0.11);
+                let _ = cr.fill();
+            }
+
+            let lbl = make_pango_layout(widget, row.action.label(), "Sans", 12.2);
+            let (_, lh) = lbl.pixel_size();
+            if is_hovered {
+                cr.set_source_rgba(BRAND_PURPLE.0 * 0.78, BRAND_PURPLE.1 * 0.78, BRAND_PURPLE.2 * 0.85, 1.0);
+            } else {
+                cr.set_source_rgba(0.12, 0.12, 0.16, 0.98);
+            }
+            cr.move_to(rx + 12.0, row_cy - lh as f64 * 0.5 - 0.5);
+            pangocairo::functions::show_layout(cr, &lbl);
         }
     }
 }
