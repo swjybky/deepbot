@@ -1209,3 +1209,40 @@ test("connectDesktopPet serializes in-flight show/hide transitions without dupli
     resetPrefs();
   }
 });
+
+test("connectDesktopPet degrades cleanly without retry loop when another instance holds the pet single-instance lock", async () => {
+  resetDesktopPetState();
+  resetDesktopPetTransport();
+  resetPrefs();
+
+  const stub = createDesktopPetStubTransport({
+    capability: { supported: true, backend: "linux-xwayland" },
+    mode: "fail",
+    failReason: "already_running",
+  });
+  setDesktopPetTransport(stub.transport);
+
+  try {
+    connectDesktopPet();
+    await flushMicrotasks();
+    setPreference("desktopPetEnabled", true);
+    await flushMicrotasks(20);
+
+    expect(stub.showCalls.length).toBe(1);
+    expect(petAvailability()).toEqual({
+      status: "unavailable",
+      reason: "already_running",
+    });
+    expect(petStatusSummary(petAvailability(), petCapability())).toContain("另一个 DeepBot 实例");
+    expect(stub.hideOnCloseValues.at(-1) ?? false).toBe(false);
+
+    // Subsequent unrelated preference refreshes must not retry creating a duplicate pet.
+    setPreference("desktopPetTargetBotId", "xiaobo");
+    await flushMicrotasks(20);
+    expect(stub.showCalls.length).toBe(1);
+  } finally {
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetPrefs();
+  }
+});

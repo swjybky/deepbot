@@ -69,6 +69,7 @@ struct X11Symbols {
     default_screen: unsafe extern "C" fn(*mut c_void) -> c_int,
     default_root_window: unsafe extern "C" fn(*mut c_void) -> c_ulong,
     get_selection_owner: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_ulong,
+    set_selection_owner: unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong, c_ulong) -> c_int,
     change_property: unsafe extern "C" fn(
         *mut c_void,
         c_ulong,
@@ -175,6 +176,7 @@ fn x11() -> Option<&'static X11Symbols> {
             default_screen: load_sym(lib, b"XDefaultScreen\0")?,
             default_root_window: load_sym(lib, b"XDefaultRootWindow\0")?,
             get_selection_owner: load_sym(lib, b"XGetSelectionOwner\0")?,
+            set_selection_owner: load_sym(lib, b"XSetSelectionOwner\0")?,
             change_property: load_sym(lib, b"XChangeProperty\0")?,
             send_event: load_sym(lib, b"XSendEvent\0")?,
             move_window: load_sym(lib, b"XMoveWindow\0")?,
@@ -223,6 +225,65 @@ fn intern_atom(xlib: &X11Symbols, xdisp: *mut c_void, name: &str) -> Option<c_ul
     let cname = CString::new(name).ok()?;
     let atom = unsafe { (xlib.intern_atom)(xdisp, cname.as_ptr(), 0) };
     if atom == 0 { None } else { Some(atom) }
+}
+
+const PET_SINGLETON_SELECTION: &str = "_DEEPBOT_PET_SINGLETON";
+
+pub(crate) fn is_foreign_singleton_owner(owner_xid: u64, own_xids: &[u64]) -> bool {
+    owner_xid != 0 && !own_xids.contains(&owner_xid)
+}
+
+/// Checks whether another X11 window (not owned by this process) already holds the
+/// `_DEEPBOT_PET_SINGLETON` selection on `display`.
+pub fn has_foreign_pet_singleton(display: &gdk::Display, own_xids: &[u64]) -> bool {
+    let (Some(xlib), Some(xdisp)) = (x11(), raw_xdisplay(display)) else {
+        return false;
+    };
+    let Some(atom) = intern_atom(xlib, xdisp, PET_SINGLETON_SELECTION) else {
+        return false;
+    };
+    let owner = unsafe { (xlib.get_selection_owner)(xdisp, atom) } as u64;
+    is_foreign_singleton_owner(owner, own_xids)
+}
+
+/// Claims `_DEEPBOT_PET_SINGLETON` selection ownership for `xid` on `display` so any
+/// duplicate DeepBot process sharing the same X11/Xwayland server detects the live pet.
+pub fn claim_pet_singleton(display: &gdk::Display, xid: u64) -> bool {
+    if xid == 0 {
+        return false;
+    }
+    let (Some(xlib), Some(xdisp)) = (x11(), raw_xdisplay(display)) else {
+        return false;
+    };
+    let Some(atom) = intern_atom(xlib, xdisp, PET_SINGLETON_SELECTION) else {
+        return false;
+    };
+    let xid_ul = xid as c_ulong;
+    unsafe {
+        (xlib.set_selection_owner)(xdisp, atom, xid_ul, 0);
+        (xlib.flush)(xdisp);
+        (xlib.get_selection_owner)(xdisp, atom) == xid_ul
+    }
+}
+
+/// Releases `_DEEPBOT_PET_SINGLETON` selection ownership when this pet window closes.
+pub fn release_pet_singleton(display: &gdk::Display, xid: u64) {
+    if xid == 0 {
+        return;
+    }
+    let (Some(xlib), Some(xdisp)) = (x11(), raw_xdisplay(display)) else {
+        return;
+    };
+    let Some(atom) = intern_atom(xlib, xdisp, PET_SINGLETON_SELECTION) else {
+        return;
+    };
+    let xid_ul = xid as c_ulong;
+    unsafe {
+        if (xlib.get_selection_owner)(xdisp, atom) == xid_ul {
+            (xlib.set_selection_owner)(xdisp, atom, 0, 0);
+            (xlib.flush)(xdisp);
+        }
+    }
 }
 
 /// Checks `_NET_WM_CM_S<screen>` selection owner on pure X11 sessions to confirm an active
@@ -684,6 +745,14 @@ mod tests {
         assert!(should_ignore_active_xid(0, &[101, 102]));
         assert!(should_ignore_active_xid(101, &[101, 102]));
         assert!(!should_ignore_active_xid(999, &[101, 102]));
+    }
+
+    #[test]
+    fn identifies_foreign_pet_singleton_owner() {
+        assert!(!is_foreign_singleton_owner(0, &[]));
+        assert!(!is_foreign_singleton_owner(101, &[101, 102]));
+        assert!(is_foreign_singleton_owner(999, &[101, 102]));
+        assert!(is_foreign_singleton_owner(999, &[]));
     }
 
     #[test]

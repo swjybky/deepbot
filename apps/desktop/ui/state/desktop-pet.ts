@@ -197,11 +197,16 @@ let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let focusDndTimer: ReturnType<typeof setTimeout> | null = null;
 let manualHideTimer: ReturnType<typeof setTimeout> | null = null;
 let connected = false;
-let windowShown = false;
+let windowPhase: "closed" | "showing" | "shown" = "closed";
+let windowOpChain: Promise<void> = Promise.resolve();
 let lastHideOnClose: boolean | null = null;
 let lastFullscreenWatch: boolean | null = null;
 let lastSentStateKey = "";
 let syncGeneration = 0;
+
+function enqueueWindowOp(op: () => Promise<void>): void {
+  windowOpChain = windowOpChain.then(op, op);
+}
 
 export function petAvailability(): PetAvailability {
   return availability();
@@ -352,6 +357,8 @@ export function petUnavailableDescription(reason: PetUnavailableReason, detail?:
       return "当前平台暂不支持桌面宠物，已自动降级为系统通知";
     case "window_init_failed":
       return "宠物窗口初始化或运行异常，已自动降级为系统通知";
+    case "already_running":
+      return "已有另一个 DeepBot 实例正在显示桌面宠物，当前窗口已自动降级为系统通知";
     case "native_unavailable":
       return "当前运行环境无原生桌面窗口能力，已自动降级为系统通知";
   }
@@ -628,7 +635,9 @@ export function markDesktopPetUnavailable(reason: PetUnavailableReason, detail?:
 export function reportDesktopPetRuntimeFailure(detail?: string) {
   const current = availability();
   if (current.status === "disabled") return;
-  windowShown = false;
+  const shouldHide = windowPhase !== "closed";
+  syncGeneration += 1;
+  windowPhase = "closed";
   lastSentStateKey = "";
   clearBubbleExpiryTimer();
   clearUnseenReminderTimer();
@@ -639,6 +648,11 @@ export function reportDesktopPetRuntimeFailure(detail?: string) {
   runningHoverBubble.clear();
   idleController.clear();
   workPanelOpen.set(false);
+  if (shouldHide) {
+    enqueueWindowOp(async () => {
+      await hideDesktopPetWindow();
+    });
+  }
   runtimeFailure.set({ reason: "window_init_failed", ...(detail ? { detail } : {}) });
   markDesktopPetUnavailable("window_init_failed", detail);
 }
@@ -1784,30 +1798,40 @@ export function connectDesktopPet() {
       runningHoverBubble.clear();
       idleController.clear();
       workPanelOpen.set(false);
-      if (windowShown) {
+      if (windowPhase !== "closed") {
         cancelPetVoiceSession();
-        windowShown = false;
-        void hideDesktopPetWindow();
+        windowPhase = "closed";
+        enqueueWindowOp(async () => {
+          await hideDesktopPetWindow();
+        });
       }
       setPetAvailability(desired);
       return;
     }
 
-    if (windowShown && untracked(availability).status === "active") {
+    if (windowPhase === "showing" || (windowPhase === "shown" && untracked(availability).status === "active")) {
       return;
     }
 
     const gen = ++syncGeneration;
-    const initialRender = untracked(computeCurrentRenderState);
-    const savedPos = untracked(() => preferences().desktopPetPosition);
-    void showDesktopPetWindow(initialRender, savedPos).then((res) => {
-      if (gen !== syncGeneration) return;
+    windowPhase = "showing";
+    enqueueWindowOp(async () => {
+      if (gen !== syncGeneration) {
+        if (windowPhase === "showing") windowPhase = "closed";
+        return;
+      }
+      const initialRender = untracked(computeCurrentRenderState);
+      const savedPos = untracked(() => preferences().desktopPetPosition);
+      const res = await showDesktopPetWindow(initialRender, savedPos);
+      if (gen !== syncGeneration) {
+        return;
+      }
       if (res.ok) {
-        windowShown = true;
+        windowPhase = "shown";
         lastSentStateKey = renderStateKey(initialRender);
         activateDesktopPet(desired.backend);
       } else {
-        windowShown = false;
+        windowPhase = "closed";
         lastSentStateKey = "";
         const failReason = (res.reason as PetUnavailableReason | undefined) ?? "window_init_failed";
         runtimeFailure.set({ reason: failReason, ...(res.detail ? { detail: res.detail } : {}) });
@@ -1854,7 +1878,8 @@ export function resetDesktopPetState() {
   idleController.clear();
   idleController.resetConfig();
   connected = false;
-  windowShown = false;
+  windowPhase = "closed";
+  windowOpChain = Promise.resolve();
   lastHideOnClose = null;
   lastFullscreenWatch = null;
   lastSentStateKey = "";

@@ -18,6 +18,7 @@ export type PetUnavailableReason =
   | "x11_no_compositor"
   | "unsupported_platform"
   | "window_init_failed"
+  | "already_running"
   | "native_unavailable";
 
 export type PetEdge = "left" | "right" | "free";
@@ -224,6 +225,7 @@ const VALID_UNAVAILABLE_REASONS = new Set<PetUnavailableReason>([
   "x11_no_compositor",
   "unsupported_platform",
   "window_init_failed",
+  "already_running",
   "native_unavailable",
 ]);
 
