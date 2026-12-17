@@ -1137,6 +1137,168 @@ test("buildPetWorkItems and handlePetWorkItemClick build accurate task metadata 
   }
 });
 
+test("buildPetWorkItems keeps running task order fixed by createdAt and id across alternating progress and updatedAt refreshes", () => {
+  const overview = {
+    available: true,
+    running: [
+      { id: "xiaocai", name: "小菜", shape: avatarShapes[0]!.id, color: "#9EC5A7", createdAt: 1, count: 2, unseen: 0 },
+      { id: "xiaobo", name: "小波", shape: avatarShapes[0]!.id, color: "#E85D75", createdAt: 2, count: 2, unseen: 0 },
+      { id: "remote-1", name: "远端助手", shape: avatarShapes[0]!.id, color: "#5C7CFA", createdAt: 5, hostLabel: "办公机", count: 1, unseen: 0 },
+    ],
+    done: [],
+  };
+  const makeRunning = (id: string, ownerBotId: string, title: string, createdAt: number, updatedAt: number, progress: string) => ({
+    id,
+    ownerBotId,
+    threadId: `dm:${ownerBotId}`,
+    title,
+    goal: title,
+    criteria: [],
+    scope: "",
+    state: "open" as const,
+    phase: "running" as const,
+    revision: 1,
+    artifactIds: [],
+    progress,
+    createdAt,
+    updatedAt,
+    reviewAttempts: 0,
+    sourceMessageIds: [],
+    cwd: "/tmp",
+  });
+
+  const expectedOrder = ["w-newest", "w-tie-a", "w-tie-b", "remote-running:remote-1", "w-zero-created"];
+  const emptyUnseen = () => new Map<string, number>();
+
+  // Round 1: initial snapshot with older tasks having larger updatedAt than newer ones.
+  const round1 = buildPetWorkItems(
+    overview,
+    [
+      makeRunning("w-tie-b", "xiaocai", "同毫秒任务 B", 20, 500, "步骤 1"),
+      makeRunning("w-zero-created", "xiaobo", "旧数据无创建时间", 0, 900, "初始化"),
+      makeRunning("w-newest", "xiaobo", "最新发起任务", 30, 30, "准备中"),
+      makeRunning("w-tie-a", "xiaocai", "同毫秒任务 A", 20, 100, "读取文件"),
+    ],
+    emptyUnseen,
+  );
+  expect(round1.runningItems.map((i) => i.id)).toEqual(expectedOrder);
+
+  // Round 2: older task refreshes progress + updatedAt; order must remain fixed while subtitle updates.
+  const round2 = buildPetWorkItems(
+    overview,
+    [
+      makeRunning("w-tie-a", "xiaocai", "同毫秒任务 A", 20, 1000, "正在编译模块"),
+      makeRunning("w-newest", "xiaobo", "最新发起任务", 30, 30, "准备中"),
+      makeRunning("w-tie-b", "xiaocai", "同毫秒任务 B", 20, 500, "步骤 1"),
+      makeRunning("w-zero-created", "xiaobo", "旧数据无创建时间", 0, 900, "初始化"),
+    ],
+    emptyUnseen,
+  );
+  expect(round2.runningItems.map((i) => i.id)).toEqual(expectedOrder);
+  expect(round2.runningItems.find((i) => i.id === "w-tie-a")?.subtitle).toBe("正在编译模块");
+
+  // Round 3: tie-b and zero-created refresh progress + updatedAt even later; order still must not jump.
+  const round3 = buildPetWorkItems(
+    overview,
+    [
+      makeRunning("w-zero-created", "xiaobo", "旧数据无创建时间", 0, 5000, "刷新进度"),
+      makeRunning("w-tie-b", "xiaocai", "同毫秒任务 B", 20, 4000, "步骤 2/3"),
+      makeRunning("w-tie-a", "xiaocai", "同毫秒任务 A", 20, 1000, "正在编译模块"),
+      makeRunning("w-newest", "xiaobo", "最新发起任务", 30, 35, "等待子任务"),
+    ],
+    emptyUnseen,
+  );
+  expect(round3.runningItems.map((i) => i.id)).toEqual(expectedOrder);
+  expect(round3.runningItems.find((i) => i.id === "w-tie-b")?.subtitle).toBe("步骤 2/3");
+  expect(round3.runningItems.find((i) => i.id === "w-zero-created")?.subtitle).toBe("刷新进度");
+});
+
+test("pet running task list keeps fixed order when multiple running works alternately refresh progress", async () => {
+  const app = await open("../FixtureApp.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "linux",
+    host: { params: { petStub: true } },
+  });
+  await app.waitFor("id:work-overview-running-total >> text:1");
+
+  await app.press("id:sidebar-account");
+  await app.waitFor("id:settings-pet-enabled");
+  await app.press("id:settings-pet-enabled");
+
+  const stats = () => JSON.parse(app.storage()["fixture:pet-stats"] ?? "{}") as {
+    lastWorkStatus?: {
+      available: boolean;
+      runningCount: number;
+      runningItems?: { id: string; subtitle?: string }[];
+    } | null;
+  };
+  await app.waitUntil(
+    () => stats().lastWorkStatus?.runningItems?.map((i) => i.id).join(",") === "w1",
+    { timeout: 5000 },
+  );
+
+  const makeRunningWork = (
+    id: string,
+    title: string,
+    ownerBotId: string,
+    createdAt: number,
+    updatedAt: number,
+    progress: string,
+    revision = 1,
+  ) => ({
+    id,
+    ownerBotId,
+    threadId: `dm:${ownerBotId}`,
+    title,
+    goal: title,
+    criteria: [],
+    scope: "",
+    state: "open",
+    phase: "running",
+    revision,
+    artifactIds: [],
+    progress,
+    createdAt,
+    updatedAt,
+    reviewAttempts: 0,
+    sourceMessageIds: [],
+    cwd: "/tmp",
+  });
+
+  // Add two newer running works alongside fixture w1 (createdAt: 1).
+  await app.host.send("agent", { type: "work.updated", work: makeRunningWork("w-run-2", "分析日志", "other", 10, 10, "扫描第 1 批") });
+  await app.host.send("agent", { type: "work.updated", work: makeRunningWork("w-run-3", "生成报告", "xiaocai", 20, 20, "收集指标") });
+
+  await app.waitFor("id:work-overview-running-total >> text:3");
+  await app.waitUntil(
+    () => stats().lastWorkStatus?.runningItems?.map((i) => i.id).join(",") === "w-run-3,w-run-2,w1",
+    { timeout: 5000 },
+  );
+
+  // Alternately bump progress and updatedAt on oldest (w1) and middle (w-run-2) tasks.
+  await app.host.send("agent", { type: "work.updated", work: makeRunningWork("w1", "整理资料", "xiaocai", 1, 100, "进度 30%", 2) });
+  await app.waitUntil(
+    () => stats().lastWorkStatus?.runningItems?.find((i) => i.id === "w1")?.subtitle === "进度 30%",
+    { timeout: 5000 },
+  );
+  expect(stats().lastWorkStatus?.runningItems?.map((i) => i.id)).toEqual(["w-run-3", "w-run-2", "w1"]);
+
+  await app.host.send("agent", { type: "work.updated", work: makeRunningWork("w-run-2", "分析日志", "other", 10, 200, "扫描第 2 批", 2) });
+  await app.waitUntil(
+    () => stats().lastWorkStatus?.runningItems?.find((i) => i.id === "w-run-2")?.subtitle === "扫描第 2 批",
+    { timeout: 5000 },
+  );
+  expect(stats().lastWorkStatus?.runningItems?.map((i) => i.id)).toEqual(["w-run-3", "w-run-2", "w1"]);
+
+  await app.host.send("agent", { type: "work.updated", work: makeRunningWork("w1", "整理资料", "xiaocai", 1, 300, "进度 80%", 3) });
+  await app.waitUntil(
+    () => stats().lastWorkStatus?.runningItems?.find((i) => i.id === "w1")?.subtitle === "进度 80%",
+    { timeout: 5000 },
+  );
+  expect(stats().lastWorkStatus?.runningItems?.map((i) => i.id)).toEqual(["w-run-3", "w-run-2", "w1"]);
+});
+
 test("connectDesktopPet serializes in-flight show/hide transitions without duplicate show calls or leaked windows", async () => {
   resetDesktopPetState();
   resetDesktopPetTransport();
