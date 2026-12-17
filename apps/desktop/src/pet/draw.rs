@@ -50,12 +50,132 @@ impl PetIdleAction {
         }
     }
 
-    /// Low-power frame interval tailored to each idle routine's visual pace.
+    /// Smooth 30 fps cadence matching `PetMood::Recording` so idle motion stays fluid.
     pub const fn continuous_interval_ms(self) -> u32 {
         match self {
-            PetIdleAction::Sleeping => 80,
-            PetIdleAction::Listening => 50,
+            PetIdleAction::Sleeping | PetIdleAction::Listening => 33,
         }
+    }
+}
+
+/// Body-level transform offsets for idle animations (window px for `dx`/`dy`, radians for tilt).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IdleBodyPose {
+    pub dx: f64,
+    pub dy: f64,
+    pub tilt_rad: f64,
+    pub scale_x: f64,
+    pub scale_y: f64,
+}
+
+/// Unified kinematic sample for `PetIdleAction::Listening` so body, eyes, headphones, and beat
+/// arcs stay rhythmically locked at ~30 fps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ListeningMotion {
+    pub pose: IdleBodyPose,
+    pub beat_pulse: f64,
+    pub sway: f64,
+    pub headphone_lift: f64,
+}
+
+/// Unified asymmetric snoring-breath sample for `PetIdleAction::Sleeping` so chest heave, sleepy
+/// nod, snore bubble inflation, and floating `Zzz` stay naturally synchronized.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SleepingMotion {
+    pub pose: IdleBodyPose,
+    pub inhale_level: f64,
+    pub snore_puff: f64,
+    pub snore_tremor: f64,
+    pub breath_cycles: f64,
+}
+
+pub const SLEEP_BREATH_PERIOD_SEC: f64 = 3.2;
+
+pub fn listening_motion(sec: f64) -> ListeningMotion {
+    let t = sec.max(0.0);
+    // Multi-frequency groove modeled after `PetMood::Recording` so motion feels organic, not mechanical.
+    let sway = (t * 3.8).sin();
+    let lilt = (t * 5.1).sin();
+    let hop = (t * 3.8).cos().abs();
+    let beat_pulse = 0.5 + 0.5 * (t * 7.6 + 0.25).sin();
+    let stretch = (hop - 0.5) * 0.088 + (t * 6.4).sin() * 0.014;
+
+    let pose = IdleBodyPose {
+        dx: sway * 2.9 + lilt * 0.55,
+        dy: -hop * 3.2 - 0.6 + (t * 5.1).cos() * 0.7,
+        tilt_rad: (t * 3.8 - 0.28).sin() * 0.135 + lilt * 0.024,
+        scale_x: 1.0 - stretch * 0.85,
+        scale_y: 1.0 + stretch * 0.95,
+    };
+    let headphone_lift = -(t * 7.6 - 0.45).sin() * 0.65;
+
+    ListeningMotion {
+        pose,
+        beat_pulse,
+        sway,
+        headphone_lift,
+    }
+}
+
+pub fn sleeping_motion(sec: f64) -> SleepingMotion {
+    let t = sec.max(0.0);
+    let breath_cycles = t / SLEEP_BREATH_PERIOD_SEC;
+    let p = breath_cycles.fract();
+
+    // Asymmetric breath: smooth deep inhale (0..0.46), brief peak hold (0.46..0.56),
+    // relaxed snore exhale (0.56..0.90), soft bottom rest (0.90..1.00).
+    let inhale_level = if p < 0.46 {
+        let u = p / 0.46;
+        0.5 - 0.5 * (u * PI).cos()
+    } else if p < 0.56 {
+        let u = (p - 0.46) / 0.10;
+        1.0 - 0.04 * u
+    } else if p < 0.90 {
+        let u = (p - 0.56) / 0.34;
+        0.96 * (0.5 + 0.5 * (u * PI).cos())
+    } else {
+        0.0
+    };
+
+    // Snore bubble pulls inward during inhale and inflates plumply during the exhale sigh.
+    let snore_puff = if p < 0.46 {
+        let u = p / 0.46;
+        let ease = 0.5 - 0.5 * (u * PI).cos();
+        0.24 - 0.16 * ease
+    } else if p < 0.56 {
+        let u = (p - 0.46) / 0.10;
+        0.08 + 0.14 * u
+    } else if p < 0.88 {
+        let u = (p - 0.56) / 0.32;
+        0.22 + 0.78 * (u * PI * 0.5).sin().powf(0.85)
+    } else {
+        let u = (p - 0.88) / 0.12;
+        let ease = 0.5 - 0.5 * (u * PI).cos();
+        1.0 - 0.76 * ease
+    };
+
+    // Gentle soft snoring vibration around the exhale puff peak.
+    let snore_tremor = if (0.58..0.88).contains(&p) {
+        let env = (((p - 0.58) / 0.30) * PI).sin();
+        (t * 24.0).sin() * env
+    } else {
+        0.0
+    };
+
+    let pose = IdleBodyPose {
+        dx: -0.4 + (1.0 - inhale_level) * 0.9,
+        dy: 3.5 - inhale_level * 4.5,
+        tilt_rad: 0.035 + (1.0 - inhale_level) * 0.080 + snore_tremor * 0.008,
+        scale_x: 1.050 - inhale_level * 0.015 + snore_puff * 0.012,
+        scale_y: 0.925 + inhale_level * 0.135,
+    };
+
+    SleepingMotion {
+        pose,
+        inhale_level,
+        snore_puff,
+        snore_tremor,
+        breath_cycles,
     }
 }
 
@@ -578,19 +698,20 @@ pub fn draw_pet(
         PetMood::Dnd => {}
         PetMood::Idle => match idle_action {
             Some(PetIdleAction::Listening) => {
-                let beat = idle_sec * 3.2;
-                tilt_rad = beat.sin() * 0.085;
-                dy = -beat.sin().abs() * 2.4;
-                let groove = 1.0 + 0.018 * (beat * 2.0).sin();
-                scale_x = groove;
-                scale_y = groove;
+                let pose = listening_motion(idle_sec).pose;
+                dx = pose.dx;
+                dy = pose.dy;
+                tilt_rad = pose.tilt_rad;
+                scale_x = pose.scale_x;
+                scale_y = pose.scale_y;
             }
             Some(PetIdleAction::Sleeping) => {
-                let breath = (idle_sec * 2.0).sin();
-                dy = 2.4 - breath * 1.1;
-                tilt_rad = 0.068 + breath * 0.014;
-                scale_x = 1.0 + 0.034 * breath;
-                scale_y = 1.0 - 0.028 * breath;
+                let pose = sleeping_motion(idle_sec).pose;
+                dx = pose.dx;
+                dy = pose.dy;
+                tilt_rad = pose.tilt_rad;
+                scale_x = pose.scale_x;
+                scale_y = pose.scale_y;
             }
             None => {}
         },
@@ -679,15 +800,36 @@ pub fn draw_pet(
             cr.arc(cx, cy + 28.0, 30.0, 0.0, 2.0 * PI);
             let _ = cr.fill();
         }
+        PetMood::Idle if idle_action == Some(PetIdleAction::Listening) => {
+            let motion = listening_motion(idle_sec);
+            let aura_r = 41.0 + motion.beat_pulse * 4.5;
+            cr.save().ok();
+            let aura = cairo::RadialGradient::new(cx, cy, 16.0, cx, cy, aura_r);
+            aura.add_color_stop_rgba(0.0, 0.36, 0.78, 1.0, (0.14 + motion.beat_pulse * 0.10) * opacity);
+            aura.add_color_stop_rgba(0.65, 0.62, 0.48, 0.98, (0.08 + motion.beat_pulse * 0.07) * opacity);
+            aura.add_color_stop_rgba(1.0, 0.62, 0.48, 0.98, 0.0);
+            let _ = cr.set_source(&aura);
+            cr.arc(cx, cy, aura_r, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+            cr.restore().ok();
+        }
         _ => {}
     }
 
-    // 3. Soft contact shadow underneath the jelly shark.
+    // 3. Soft contact shadow underneath the jelly shark (grounds idle bounce & breathing squash).
+    let (shadow_dx, shadow_scale_x, shadow_alpha) = if mood == PetMood::Idle && idle_action.is_some() {
+        let lift = (-dy).clamp(-4.5, 5.0);
+        let sx = (1.0 - lift * 0.032) * (0.5 + 0.5 * scale_x);
+        let alpha = (0.30 - lift * 0.018).clamp(0.18, 0.38);
+        (dx * 0.45, sx.clamp(0.82, 1.16), alpha)
+    } else {
+        (0.0, 1.0, 0.30)
+    };
     cr.save().ok();
-    cr.translate(PET_ANCHOR_X, PET_ANCHOR_Y + 34.0);
-    cr.scale(1.0, 0.32);
+    cr.translate(PET_ANCHOR_X + shadow_dx, PET_ANCHOR_Y + 34.0);
+    cr.scale(shadow_scale_x, 0.32);
     let shadow = cairo::RadialGradient::new(0.0, 0.0, 2.0, 0.0, 0.0, 28.0);
-    shadow.add_color_stop_rgba(0.0, 0.08, 0.03, 0.22, 0.30 * opacity);
+    shadow.add_color_stop_rgba(0.0, 0.08, 0.03, 0.22, shadow_alpha * opacity);
     shadow.add_color_stop_rgba(1.0, 0.08, 0.03, 0.22, 0.0);
     let _ = cr.set_source(&shadow);
     cr.arc(0.0, 0.0, 28.0, 0.0, 2.0 * PI);
@@ -711,20 +853,26 @@ pub fn draw_pet(
     // 5. Eyes & mood / idle-routine facial expressions (in the 48x48 body coordinate space).
     draw_eyes(cr, anim, opacity);
 
-    // Over-ear headphones anchored to the body so they sway naturally with the music beat.
-    if idle_action == Some(PetIdleAction::Listening) {
-        draw_headphones(cr, idle_sec, opacity);
+    // Body-anchored idle accessories move and tilt seamlessly with the shark silhouette.
+    match idle_action {
+        Some(PetIdleAction::Listening) => {
+            draw_headphones(cr, listening_motion(idle_sec), opacity);
+        }
+        Some(PetIdleAction::Sleeping) => {
+            draw_sleeping_snore_bubble(cr, sleeping_motion(idle_sec), opacity);
+        }
+        None => {}
     }
 
     cr.restore().ok();
 
-    // 5b. Idle-routine foreground props & floating particles (in window coordinates).
+    // 5b. Idle-routine floating particles (in window coordinates).
     match idle_action {
         Some(PetIdleAction::Listening) => {
             draw_music_notes(cr, cx, cy, idle_sec, opacity);
         }
         Some(PetIdleAction::Sleeping) => {
-            draw_sleeping_zzz(cr, cx, cy, idle_sec, opacity);
+            draw_sleeping_zzz(cr, cx, cy, sleeping_motion(idle_sec), opacity);
         }
         None => {}
     }
@@ -2815,64 +2963,99 @@ pub fn draw_context_menu(
 }
 
 #[cfg(target_os = "linux")]
-fn draw_headphones(cr: &cairo::Context, sec: f64, opacity: f64) {
-    let beat = 0.5 + 0.5 * (sec * 6.4).sin();
+fn draw_headphones(cr: &cairo::Context, motion: ListeningMotion, opacity: f64) {
+    let beat = motion.beat_pulse;
     cr.save().ok();
     cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
 
-    // Over-head padded band arching snugly above the pet body (in 48x48 space).
-    cr.save().ok();
-    cr.translate(24.0, 22.0);
-    cr.scale(1.0, 0.84);
-    // Subtle outer light rim so dark band remains clear on dark themes.
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.34 * opacity);
-    cr.set_line_width(6.0);
-    cr.arc(0.0, 0.0, 21.8, PI * 1.04, PI * 1.96);
-    let _ = cr.stroke();
-
-    cr.set_source_rgba(0.16, 0.18, 0.25, 0.97 * opacity);
-    cr.set_line_width(4.3);
-    cr.arc(0.0, 0.0, 21.8, PI * 1.04, PI * 1.96);
-    let _ = cr.stroke();
-
-    // Soft top cushion highlight.
-    cr.set_source_rgba(0.54, 0.62, 0.78, 0.58 * opacity);
-    cr.set_line_width(1.6);
-    cr.arc(0.0, -0.4, 21.5, PI * 1.24, PI * 1.76);
-    let _ = cr.stroke();
-    cr.restore().ok();
-
-    // Cushioned left & right earcups.
+    // Two compact, bright side earcups hugging left and right temples without obscuring the dorsal fin.
     for side in [-1.0_f64, 1.0_f64] {
-        let ex = 24.0 + side * 21.6;
-        let ey = 23.5;
+        let ex = 24.0 + side * (20.4 + beat * 0.45);
+        let ey = 24.0 + motion.headphone_lift;
 
-        // Inner soft foam cushion.
         cr.save().ok();
-        cr.translate(ex - side * 1.6, ey);
-        cr.scale(0.65, 1.0);
-        cr.set_source_rgba(0.24, 0.27, 0.36, 0.96 * opacity);
+        cr.translate(ex, ey);
+        cr.rotate(side * (0.08 + motion.sway * 0.04));
+
+        // Subtle contact shadow tucked under the inner cushion so the cup feels seated on the cheek.
+        cr.save().ok();
+        cr.translate(-side * 1.4, 0.5);
+        cr.scale(0.56, 1.0);
+        cr.set_source_rgba(0.10, 0.12, 0.22, 0.28 * opacity);
         cr.arc(0.0, 0.0, 6.2, 0.0, 2.0 * PI);
         let _ = cr.fill();
         cr.restore().ok();
 
-        // Outer metallic shell.
-        cr.save().ok();
-        cr.translate(ex + side * 0.6, ey);
-        cr.scale(0.72, 1.0);
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.35 * opacity);
-        cr.arc(0.0, 0.0, 6.9, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-
-        cr.set_source_rgba(0.14, 0.16, 0.23, 0.98 * opacity);
-        cr.arc(0.0, 0.0, 6.0, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-
-        // Pulsing cyan-violet LED ring on the earcup.
-        cr.set_source_rgba(0.32, 0.86, 0.98, (0.62 + 0.34 * beat) * opacity);
-        cr.set_line_width(1.5);
-        cr.arc(0.0, 0.0, 3.6, 0.0, 2.0 * PI);
+        // Tiny sleek clip-on earhook nub at the upper temple edge (keeps the top silhouette clean).
+        cr.set_source_rgba(0.24, 0.28, 0.40, 0.56 * opacity);
+        cr.set_line_width(2.2);
+        cr.new_path();
+        cr.move_to(0.0, -5.0);
+        cr.curve_to(-side * 0.3, -7.2, -side * 1.6, -7.8, -side * 2.6, -7.0);
         let _ = cr.stroke();
+        cr.set_source_rgba(0.95, 0.97, 1.0, 0.96 * opacity);
+        cr.set_line_width(1.25);
+        cr.new_path();
+        cr.move_to(0.0, -5.0);
+        cr.curve_to(-side * 0.3, -7.2, -side * 1.6, -7.8, -side * 2.6, -7.0);
+        let _ = cr.stroke();
+
+        // Soft inner foam cushion pad.
+        cr.save().ok();
+        cr.translate(-side * 1.6, 0.0);
+        cr.scale(0.54, 1.0);
+        cr.set_source_rgba(0.84, 0.88, 0.95, 0.98 * opacity);
+        cr.arc(0.0, 0.0, 5.4, 0.0, 2.0 * PI);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(0.25, 0.30, 0.42, 0.45 * opacity);
+        cr.set_line_width(1.1);
+        let _ = cr.stroke();
+        cr.restore().ok();
+
+        // Glossy pearl-white outer earcup capsule with crisp cool contour for dark & light desktops.
+        cr.save().ok();
+        cr.translate(side * 0.7, 0.0);
+        cr.scale(0.66, 1.0);
+        let shell = cairo::LinearGradient::new(-5.0, -6.0, 5.0, 6.0);
+        shell.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.99 * opacity);
+        shell.add_color_stop_rgba(0.65, 0.92, 0.95, 0.99, 0.99 * opacity);
+        shell.add_color_stop_rgba(1.0, 0.78, 0.84, 0.94, 0.99 * opacity);
+        let _ = cr.set_source(&shell);
+        cr.arc(0.0, 0.0, 5.8, 0.0, 2.0 * PI);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(0.24, 0.28, 0.40, 0.56 * opacity);
+        cr.set_line_width(1.15);
+        let _ = cr.stroke();
+
+        // Pulsing cyan-sky musical core pill on the outer shell.
+        let core_scale = 0.92 + beat * 0.16;
+        cr.save().ok();
+        cr.scale(core_scale, core_scale);
+        let core = cairo::LinearGradient::new(0.0, -3.2, 0.0, 3.2);
+        core.add_color_stop_rgba(0.0, 0.36, 0.88, 1.0, (0.86 + beat * 0.14) * opacity);
+        core.add_color_stop_rgba(1.0, 0.48, 0.40, 0.98, (0.84 + beat * 0.16) * opacity);
+        let _ = cr.set_source(&core);
+        cr.arc(0.0, 0.0, 2.9, 0.0, 2.0 * PI);
+        let _ = cr.fill();
+
+        // Crisp inner white specular gleam matching the 3D jelly lighting.
+        cr.set_source_rgba(1.0, 1.0, 1.0, (0.65 + beat * 0.25) * opacity);
+        cr.arc(-0.8, -1.1, 0.95, 0.0, 2.0 * PI);
+        let _ = cr.fill();
+        cr.restore().ok();
+        cr.restore().ok();
+
+        // Delicate rhythmic sound-pulse arc flanking each earcup, echoing Recording's acoustic feel.
+        let base_angle = if side > 0.0 { 0.0 } else { PI };
+        let arc_r = 5.4 + beat * 2.2;
+        let arc_alpha = (0.34 + beat * 0.48) * opacity;
+        cr.set_source_rgba(0.36, 0.88, 1.0, arc_alpha);
+        cr.set_line_width(1.35);
+        cr.new_path();
+        cr.arc(side * 1.4, 0.0, arc_r, base_angle - 0.52, base_angle + 0.52);
+        let _ = cr.stroke();
+
         cr.restore().ok();
     }
 
@@ -2885,55 +3068,55 @@ fn draw_single_music_note(
     x: f64,
     y: f64,
     scale: f64,
+    tilt: f64,
     double_beam: bool,
     rgb: (f64, f64, f64),
     alpha: f64,
 ) {
     cr.save().ok();
     cr.translate(x, y);
+    cr.rotate(tilt);
     cr.scale(scale, scale);
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
 
     let draw_shape = |is_halo: bool| {
         if is_halo {
-            cr.set_source_rgba(0.08, 0.08, 0.14, alpha * 0.65);
+            cr.set_source_rgba(0.14, 0.16, 0.28, alpha * 0.48);
         } else {
             cr.set_source_rgba(rgb.0, rgb.1, rgb.2, alpha);
         }
-        let extra = if is_halo { 2.0 } else { 0.0 };
+        let extra = if is_halo { 1.3 } else { 0.0 };
 
         if double_beam {
-            // Two tilted note heads + stems + connecting beam.
-            for (nx, ny) in [(-4.2, 4.0), (4.2, 2.2)] {
+            for (nx, ny) in [(-3.8, 3.6), (3.8, 2.0)] {
                 cr.save().ok();
                 cr.translate(nx, ny);
-                cr.rotate(-0.32);
-                cr.scale(1.0, 0.74);
-                cr.arc(0.0, 0.0, 3.0 + extra * 0.55, 0.0, 2.0 * PI);
+                cr.rotate(-0.30);
+                cr.scale(1.0, 0.76);
+                cr.arc(0.0, 0.0, 2.6 + extra * 0.5, 0.0, 2.0 * PI);
                 let _ = cr.fill();
                 cr.restore().ok();
             }
-            cr.set_line_width(1.9 + extra);
-            cr.move_to(-1.7, 3.4);
-            cr.line_to(-1.7, -6.5);
-            cr.line_to(6.6, -8.3);
-            cr.line_to(6.6, 1.6);
+            cr.set_line_width(1.7 + extra);
+            cr.move_to(-1.6, 3.0);
+            cr.line_to(-1.6, -5.8);
+            cr.line_to(5.9, -7.4);
+            cr.line_to(5.9, 1.4);
             let _ = cr.stroke();
         } else {
-            // Single eighth note.
             cr.save().ok();
-            cr.translate(-1.5, 4.0);
-            cr.rotate(-0.32);
-            cr.scale(1.0, 0.74);
-            cr.arc(0.0, 0.0, 3.2 + extra * 0.55, 0.0, 2.0 * PI);
+            cr.translate(-1.3, 3.6);
+            cr.rotate(-0.30);
+            cr.scale(1.0, 0.76);
+            cr.arc(0.0, 0.0, 2.8 + extra * 0.5, 0.0, 2.0 * PI);
             let _ = cr.fill();
             cr.restore().ok();
 
-            cr.set_line_width(2.0 + extra);
-            cr.move_to(1.2, 3.3);
-            cr.line_to(1.2, -7.2);
-            cr.curve_to(4.6, -6.2, 6.2, -3.5, 4.8, -0.6);
+            cr.set_line_width(1.8 + extra);
+            cr.move_to(1.1, 2.9);
+            cr.line_to(1.1, -6.6);
+            cr.curve_to(4.2, -5.7, 5.6, -3.2, 4.3, -0.5);
             let _ = cr.stroke();
         }
     };
@@ -2945,46 +3128,116 @@ fn draw_single_music_note(
 
 #[cfg(target_os = "linux")]
 fn draw_music_notes(cr: &cairo::Context, cx: f64, cy: f64, sec: f64, opacity: f64) {
-    let specs: [(f64, f64, f64, bool, (f64, f64, f64)); 3] = [
-        (0.00, 28.0, 1.0, false, (0.34, 0.88, 1.0)),
-        (0.36, -26.0, 0.88, true, (0.76, 0.56, 1.0)),
-        (0.70, 34.0, 0.82, true, (1.0, 0.80, 0.34)),
+    // Two restrained, bright floating notes well clear of the dorsal fin and earcups.
+    let specs: [(f64, f64, f64, bool, (f64, f64, f64)); 2] = [
+        (0.00, 29.0, 0.90, false, (0.40, 0.90, 1.0)),
+        (0.50, -28.0, 0.80, true, (1.0, 0.84, 0.42)),
     ];
     for (offset, base_dx, base_scale, double_beam, rgb) in specs {
-        let phase = (sec * 0.42 + offset).fract();
-        let alpha = (phase * 4.5).min(1.0) * ((1.0 - phase) * 2.2).min(1.0) * opacity;
+        let phase = (sec * 0.46 + offset).fract();
+        let fade_in = (phase * 4.5).min(1.0);
+        let fade_out = ((1.0 - phase) * 2.4).min(1.0);
+        let alpha = fade_in * fade_in * (3.0 - 2.0 * fade_in) * fade_out * opacity;
         if alpha <= 0.02 {
             continue;
         }
-        let drift_x = (phase * 2.0 * PI).sin() * 4.5;
+        let drift_x = (phase * 2.0 * PI).sin() * 4.0;
         let nx = (cx + base_dx + drift_x).clamp(11.0, 97.0);
-        let ny = (cy - 18.0 - phase * 31.0).clamp(11.0, 56.0);
-        let sc = base_scale * (0.78 + 0.30 * phase);
-        draw_single_music_note(cr, nx, ny, sc, double_beam, rgb, alpha);
+        let ny = (cy - 22.0 - phase * 26.0).clamp(10.0, 48.0);
+        let sc = base_scale * (0.78 + 0.26 * phase);
+        let tilt = (phase * 2.0 * PI).sin() * 0.18;
+        draw_single_music_note(cr, nx, ny, sc, tilt, double_beam, rgb, alpha);
     }
 }
 
 #[cfg(target_os = "linux")]
-fn draw_vector_z(cr: &cairo::Context, x: f64, y: f64, size: f64, alpha: f64) {
-    let hw = size * 0.44;
-    let hh = size * 0.50;
+fn draw_sleeping_snore_bubble(cr: &cairo::Context, motion: SleepingMotion, opacity: f64) {
+    let puff = motion.snore_puff;
+    let tremor = motion.snore_tremor;
+
+    cr.save().ok();
+
+    // Cute tiny sleeping "o" mouth tucked softly below the closed eyes.
+    let mx = 24.0;
+    let my = 31.4 - motion.inhale_level * 0.4;
+    let mouth_r = 0.90 + puff * 0.85;
+    cr.set_source_rgba(0.18, 0.14, 0.28, (0.30 + puff * 0.24) * opacity);
+    cr.arc(mx, my, mouth_r, 0.0, 2.0 * PI);
+    let _ = cr.fill();
+    cr.set_source_rgba(1.0, 1.0, 1.0, (0.50 + puff * 0.30) * opacity);
+    cr.set_line_width(0.65);
+    cr.arc(mx, my, mouth_r + 0.25, 0.0, 2.0 * PI);
+    let _ = cr.stroke();
+
+    // Translucent 3D glass snore bubble inflating diagonally out from the mouth on exhale.
+    let r = 2.0 + puff * 5.1;
+    let bx = mx + 2.2 + puff * 4.4;
+    let by = my + 0.5 + puff * 1.4;
+
+    cr.translate(bx, by);
+    cr.rotate(0.24 + tremor * 0.04);
+    cr.scale(1.04 + tremor * 0.055, 0.95 - tremor * 0.045);
+
+    // Subtle soft contour behind the bubble so it stays readable on bright white wallpapers.
+    cr.set_source_rgba(0.28, 0.46, 0.72, (0.22 + puff * 0.14) * opacity);
+    cr.set_line_width(1.7);
+    cr.arc(0.0, 0.0, r + 0.35, 0.0, 2.0 * PI);
+    let _ = cr.stroke();
+
+    // Translucent soap-bubble radial fill.
+    let fill = cairo::RadialGradient::new(-r * 0.28, -r * 0.28, r * 0.12, 0.0, 0.0, r);
+    fill.add_color_stop_rgba(0.0, 0.96, 0.99, 1.0, (0.36 + puff * 0.14) * opacity);
+    fill.add_color_stop_rgba(0.65, 0.76, 0.92, 1.0, (0.28 + puff * 0.18) * opacity);
+    fill.add_color_stop_rgba(1.0, 0.62, 0.85, 1.0, (0.56 + puff * 0.20) * opacity);
+    let _ = cr.set_source(&fill);
+    cr.arc(0.0, 0.0, r, 0.0, 2.0 * PI);
+    let _ = cr.fill();
+
+    // Crisp luminous glass rim.
+    cr.set_source_rgba(1.0, 1.0, 1.0, (0.82 + puff * 0.14) * opacity);
+    cr.set_line_width(0.85);
+    cr.arc(0.0, 0.0, r, 0.0, 2.0 * PI);
+    let _ = cr.stroke();
+
+    // Curved specular crescent at top-left + pinpoint sparkle at bottom-right.
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_source_rgba(1.0, 1.0, 1.0, (0.86 + puff * 0.12) * opacity);
+    cr.set_line_width((r * 0.20).clamp(0.65, 1.35));
+    cr.new_path();
+    cr.arc(0.0, 0.0, r * 0.66, PI * 1.08, PI * 1.44);
+    let _ = cr.stroke();
+
+    if r > 3.2 {
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.76 * opacity);
+        cr.arc(r * 0.36, r * 0.36, (r * 0.12).clamp(0.45, 0.85), 0.0, 2.0 * PI);
+        let _ = cr.fill();
+    }
+
+    cr.restore().ok();
+}
+
+#[cfg(target_os = "linux")]
+fn draw_vector_z(cr: &cairo::Context, x: f64, y: f64, size: f64, tilt: f64, alpha: f64) {
+    let hw = size * 0.42;
+    let hh = size * 0.46;
     cr.save().ok();
     cr.translate(x, y);
+    cr.rotate(tilt);
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
 
-    // Crisp dark halo for high legibility over both light and dark wallpapers.
-    cr.set_source_rgba(0.10, 0.10, 0.20, alpha * 0.72);
-    cr.set_line_width((size * 0.25).clamp(2.4, 4.4));
+    // Soft dreamy lavender-indigo outer glow (clean on both light & dark wallpapers, never muddy).
+    cr.set_source_rgba(0.48, 0.56, 0.90, alpha * 0.48);
+    cr.set_line_width((size * 0.24).clamp(2.0, 3.4));
     cr.move_to(-hw, -hh);
     cr.line_to(hw, -hh);
     cr.line_to(-hw, hh);
     cr.line_to(hw, hh);
     let _ = cr.stroke();
 
-    // Soft glowing moonlight-white core.
-    cr.set_source_rgba(0.88, 0.94, 1.0, alpha * 0.98);
-    cr.set_line_width((size * 0.14).clamp(1.4, 2.6));
+    // Luminous moonlight-white core.
+    cr.set_source_rgba(0.96, 0.98, 1.0, alpha * 0.97);
+    cr.set_line_width((size * 0.14).clamp(1.3, 2.2));
     cr.move_to(-hw, -hh);
     cr.line_to(hw, -hh);
     cr.line_to(-hw, hh);
@@ -2994,35 +3247,24 @@ fn draw_vector_z(cr: &cairo::Context, x: f64, y: f64, size: f64, alpha: f64) {
 }
 
 #[cfg(target_os = "linux")]
-fn draw_sleeping_zzz(cr: &cairo::Context, cx: f64, cy: f64, sec: f64, opacity: f64) {
+fn draw_sleeping_zzz(cr: &cairo::Context, cx: f64, cy: f64, motion: SleepingMotion, opacity: f64) {
+    // Three softly drifting Zs synchronized to the snoring breath cycles.
     for i in 0..3 {
-        let phase = (sec * 0.34 + i as f64 / 3.0).fract();
-        let alpha = (phase * 4.0).min(1.0) * ((1.0 - phase) * 2.1).min(1.0) * opacity;
-        if alpha <= 0.02 {
+        let phase = (motion.breath_cycles * 0.68 + i as f64 / 3.0).fract();
+        let fade_in = (phase * 4.0).min(1.0);
+        let fade_out = ((1.0 - phase) * 2.4).min(1.0);
+        let smooth_in = fade_in * fade_in * (3.0 - 2.0 * fade_in);
+        let smooth_out = fade_out * fade_out * (3.0 - 2.0 * fade_out);
+        let alpha = smooth_in * smooth_out * opacity;
+        if alpha <= 0.03 {
             continue;
         }
-        let zx = (cx + 18.0 + phase * 22.0 + (phase * 4.5).sin() * 2.5).clamp(64.0, 99.0);
-        let zy = (cy - 14.0 - phase * 36.0).clamp(9.0, 52.0);
-        let size = 7.5 + phase * 7.5;
-        draw_vector_z(cr, zx, zy, size, alpha);
+        let zx = (cx + 19.0 + phase * 22.0 + (phase * 2.0 * PI).sin() * 2.5).clamp(64.0, 99.0);
+        let zy = (cy - 20.0 - phase * 33.0).clamp(8.0, 46.0);
+        let size = 6.2 + phase * 6.2;
+        let tilt = (phase * 2.0 * PI + i as f64).sin() * 0.14;
+        draw_vector_z(cr, zx, zy, size, tilt, alpha);
     }
-
-    // Tiny translucent sleepy snot/breath bubble near lower-right of mouth, pulsing with breath.
-    let breath = 0.5 + 0.5 * (sec * 2.0).sin();
-    let r = 2.6 + breath * 3.0;
-    let bx = cx + 6.5 + breath * 1.4;
-    let by = cy + 12.0;
-    cr.save().ok();
-    cr.set_source_rgba(0.76, 0.92, 1.0, 0.42 * opacity);
-    cr.arc(bx, by, r, 0.0, 2.0 * PI);
-    let _ = cr.fill_preserve();
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.85 * opacity);
-    cr.set_line_width(1.1);
-    let _ = cr.stroke();
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.90 * opacity);
-    cr.arc(bx - r * 0.32, by - r * 0.32, r * 0.24, 0.0, 2.0 * PI);
-    let _ = cr.fill();
-    cr.restore().ok();
 }
 
 #[cfg(target_os = "linux")]
@@ -3041,41 +3283,67 @@ fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
     {
         match action {
             PetIdleAction::Listening => {
-                // Relaxed vibing upturned arcs gently swaying with the beat.
-                let sway = ((anim.idle_elapsed_ms / 1000.0) * 3.2).sin() * 0.6;
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.97 * opacity);
-                cr.set_line_width(3.0);
+                // Keep the classic glowing white capsule eyes, gently pulsing & swaying with the beat.
+                let motion = listening_motion(anim.idle_elapsed_ms / 1000.0);
+                let eye_x_shift = motion.sway * 1.5;
+                let eye_cy = base_cy - motion.beat_pulse * 0.7;
+                let length = 4.3 + motion.beat_pulse * 0.85;
+                let top = eye_cy - length * 0.5;
+                let bottom = eye_cy + length * 0.5;
+
+                // Soft cheerful cheek blush.
+                cr.set_source_rgba(1.0, 0.54, 0.68, (0.22 + motion.beat_pulse * 0.10) * opacity);
                 for side in [-1.0_f64, 1.0_f64] {
-                    let x = 24.0 + side * gap + sway;
+                    cr.arc(24.0 + eye_x_shift * 0.5 + side * 10.6, eye_cy + 4.4, 2.2, 0.0, 2.0 * PI);
+                    let _ = cr.fill();
+                }
+
+                for side in [-1.0_f64, 1.0_f64] {
+                    let x = 24.0 + eye_x_shift + side * 6.2;
+                    cr.set_source_rgba(1.0, 1.0, 1.0, (0.34 + motion.beat_pulse * 0.16) * opacity);
+                    cr.set_line_width(6.9);
                     cr.new_path();
-                    cr.move_to(x - 3.2, base_cy + 0.8);
-                    cr.curve_to(x - 1.0, base_cy - 2.2, x + 1.0, base_cy - 2.2, x + 3.2, base_cy + 0.8);
+                    cr.move_to(x, top);
+                    cr.line_to(x, bottom);
+                    let _ = cr.stroke();
+
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.99 * opacity);
+                    cr.set_line_width(4.9);
+                    cr.new_path();
+                    cr.move_to(x, top);
+                    cr.line_to(x, bottom);
                     let _ = cr.stroke();
                 }
-                // Cute relaxed smile curve.
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.88 * opacity);
-                cr.set_line_width(2.1);
-                cr.new_path();
-                cr.arc(24.0 + sway * 0.5, base_cy + 5.2, 2.6, PI * 0.18, PI * 0.82);
-                let _ = cr.stroke();
                 return;
             }
             PetIdleAction::Sleeping => {
-                // Deep peaceful closed downward-curving sleeping eyes (u u).
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.92 * opacity);
-                cr.set_line_width(2.9);
+                // Peaceful closed downward-curving sleeping eyes rising gently with each breath.
+                let motion = sleeping_motion(anim.idle_elapsed_ms / 1000.0);
+                let eye_cy = base_cy + 0.3 - motion.inhale_level * 0.7;
+
+                // Soft warm sleeping blush pulsing gently with the breath.
+                cr.set_source_rgba(1.0, 0.54, 0.68, (0.28 + motion.inhale_level * 0.12) * opacity);
+                for side in [-1.0_f64, 1.0_f64] {
+                    cr.arc(24.0 + side * 10.6, eye_cy + 4.2, 2.5, 0.0, 2.0 * PI);
+                    let _ = cr.fill();
+                }
+
                 for side in [-1.0_f64, 1.0_f64] {
                     let x = 24.0 + side * gap;
+                    // Subtle outer luminous halo so closed eyes match the classic glowing finish.
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.28 * opacity);
+                    cr.set_line_width(4.6);
                     cr.new_path();
-                    cr.move_to(x - 3.4, base_cy - 0.2);
-                    cr.curve_to(x - 1.2, base_cy + 2.8, x + 1.2, base_cy + 2.8, x + 3.4, base_cy - 0.2);
+                    cr.move_to(x - 3.4, eye_cy - 0.2);
+                    cr.curve_to(x - 1.2, eye_cy + 2.7, x + 1.2, eye_cy + 2.7, x + 3.4, eye_cy - 0.2);
                     let _ = cr.stroke();
-                }
-                // Soft warm sleeping blush.
-                cr.set_source_rgba(1.0, 0.56, 0.68, 0.34 * opacity);
-                for side in [-1.0_f64, 1.0_f64] {
-                    cr.arc(24.0 + side * 10.8, base_cy + 4.4, 2.4, 0.0, 2.0 * PI);
-                    let _ = cr.fill();
+
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.96 * opacity);
+                    cr.set_line_width(2.9);
+                    cr.new_path();
+                    cr.move_to(x - 3.4, eye_cy - 0.2);
+                    cr.curve_to(x - 1.2, eye_cy + 2.7, x + 1.2, eye_cy + 2.7, x + 3.4, eye_cy - 0.2);
+                    let _ = cr.stroke();
                 }
                 return;
             }
@@ -3426,14 +3694,14 @@ mod tests {
         assert_eq!(anim.active_idle_action(), None);
         assert_eq!(anim.frame_interval_ms(), None);
 
-        // Sleeping uses low-power 80ms interval.
+        // Sleeping uses smooth 33ms cadence matching Recording while still returning to 0fps on clear.
         anim.set_state(&PetRenderState {
             mood: "idle".into(),
             idle_action: Some("sleeping".into()),
             ..Default::default()
         });
         assert_eq!(anim.active_idle_action(), Some(PetIdleAction::Sleeping));
-        assert_eq!(anim.frame_interval_ms(), Some(80));
+        assert_eq!(anim.frame_interval_ms(), Some(33));
         assert!(anim.needs_frame_timer());
 
         // Switching to a non-idle mood (e.g. working) or DND immediately suppresses idle actions.
@@ -3454,17 +3722,85 @@ mod tests {
         assert_eq!(anim.active_idle_action(), None);
         assert_eq!(anim.frame_interval_ms(), None);
 
-        // Listening uses 50ms interval and clear_idle_action returns immediately to 0fps standby.
+        // Listening uses 33ms interval and clear_idle_action returns immediately to 0fps standby.
         anim.set_state(&PetRenderState {
             mood: "idle".into(),
             idle_action: Some("listening".into()),
             ..Default::default()
         });
         assert_eq!(anim.active_idle_action(), Some(PetIdleAction::Listening));
-        assert_eq!(anim.frame_interval_ms(), Some(50));
+        assert_eq!(anim.frame_interval_ms(), Some(33));
         assert!(anim.clear_idle_action());
         assert_eq!(anim.active_idle_action(), None);
         assert!(!anim.needs_frame_timer());
+    }
+
+    #[test]
+    fn listening_motion_sways_bounces_and_squashes_within_window_bounds() {
+        let mut min_dx = f64::INFINITY;
+        let mut max_dx = f64::NEG_INFINITY;
+        let mut min_dy = f64::INFINITY;
+        let mut max_dy = f64::NEG_INFINITY;
+        let mut min_tilt = f64::INFINITY;
+        let mut max_tilt = f64::NEG_INFINITY;
+        let mut saw_stretch = false;
+        let mut saw_squash = false;
+
+        for step in 0..120 {
+            let m = listening_motion(step as f64 * 0.033);
+            min_dx = min_dx.min(m.pose.dx);
+            max_dx = max_dx.max(m.pose.dx);
+            min_dy = min_dy.min(m.pose.dy);
+            max_dy = max_dy.max(m.pose.dy);
+            min_tilt = min_tilt.min(m.pose.tilt_rad);
+            max_tilt = max_tilt.max(m.pose.tilt_rad);
+            assert!((0.0..=1.0).contains(&m.beat_pulse));
+            assert!(m.pose.dx.abs() < 4.5, "horizontal sway must stay inside pet canvas");
+            assert!(m.pose.dy > -6.0 && m.pose.dy < 2.0, "bounce must stay inside pet canvas");
+            if m.pose.scale_y > 1.02 && m.pose.scale_x < 0.99 {
+                saw_stretch = true;
+            }
+            if m.pose.scale_x > 1.02 && m.pose.scale_y < 0.99 {
+                saw_squash = true;
+            }
+        }
+        assert!(min_dx < -2.2 && max_dx > 2.2, "listening should sway clearly left and right");
+        assert!(max_dy - min_dy > 2.5, "listening should bounce rhythmically");
+        assert!(min_tilt < -0.10 && max_tilt > 0.10, "listening should rock playfully");
+        assert!(saw_stretch && saw_squash, "listening should have elastic squash-and-stretch");
+    }
+
+    #[test]
+    fn sleeping_motion_breathes_asymmetrically_and_puffs_snore_bubble_on_exhale() {
+        let inhale_peak = sleeping_motion(SLEEP_BREATH_PERIOD_SEC * 0.46);
+        let exhale_snore = sleeping_motion(SLEEP_BREATH_PERIOD_SEC * 0.85);
+        let rest_trough = sleeping_motion(SLEEP_BREATH_PERIOD_SEC * 0.96);
+
+        assert!(inhale_peak.inhale_level > 0.95);
+        assert!(inhale_peak.snore_puff < 0.15, "bubble should shrink inward at end of inhale");
+        assert!(
+            exhale_snore.snore_puff > 0.90,
+            "bubble should inflate plumply during exhale snore"
+        );
+        assert!(
+            inhale_peak.pose.scale_y - rest_trough.pose.scale_y > 0.10,
+            "breathing heave should visibly expand and compress the body"
+        );
+        assert!(
+            rest_trough.pose.dy - inhale_peak.pose.dy > 3.5,
+            "body should visibly rise on inhale and settle on exhale"
+        );
+
+        let mut saw_tremor = false;
+        for step in 0..100 {
+            let m = sleeping_motion(step as f64 * 0.033);
+            assert!((0.0..=1.0).contains(&m.inhale_level));
+            assert!((0.0..=1.0).contains(&m.snore_puff));
+            if m.snore_tremor.abs() > 0.3 {
+                saw_tremor = true;
+            }
+        }
+        assert!(saw_tremor, "snoring exhale should include subtle organic tremor");
     }
 
     #[test]
