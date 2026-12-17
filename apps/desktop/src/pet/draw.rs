@@ -13,13 +13,14 @@ use super::{PetAvatar, PetBotOption, PetRenderState};
 use gtk4::{cairo, pango, prelude::*};
 
 use super::geometry::{
-    BUBBLE_ARROW_SIZE, BUBBLE_CARD_WIDTH, BUBBLE_ENTER_ANIM_MS, BUBBLE_EXIT_ANIM_MS,
-    BubbleDirection, BubbleStackLayout, ContextMenuAction, ContextMenuEntry, ContextMenuLayout,
+    BUBBLE_ARROW_SIZE, BUBBLE_CARD_WIDTH, BUBBLE_COLLAPSE_ANIM_MS, BUBBLE_ENTER_ANIM_MS,
+    BUBBLE_EXIT_ANIM_MS, BUBBLE_EXPAND_ANIM_MS, BUBBLE_REFLOW_ANIM_MS, BubbleDirection,
+    BubbleStackHit, BubbleStackLayout, ContextMenuAction, ContextMenuEntry, ContextMenuLayout,
     ContextMenuPlacement, ContextMenuState, MenuPanel, PET_ANCHOR_X, PET_ANCHOR_Y,
     PICKER_HEADER_HEIGHT, PICKER_MAX_VISIBLE_ROWS, PetWorkStatusKind, RADIAL_BUTTON_RADIUS,
     RadialMenuLayout, RadialMenuState, RadialSide, RadialSlot, Rect, WORK_LIST_HEADER_HEIGHT,
-    WORK_LIST_MAX_VISIBLE_ROWS, bubble_card_width, bubble_expanded_max_card_height,
-    radial_slot_position,
+    WORK_LIST_MAX_VISIBLE_ROWS, bubble_card_width, bubble_close_rect_for_card,
+    bubble_ease_out_cubic, bubble_expanded_max_card_height, radial_slot_position,
 };
 #[cfg(target_os = "linux")]
 use super::{PetBubbleRenderState, PetVoiceRenderState, PetWorkItem};
@@ -1132,6 +1133,159 @@ pub struct BubbleMetrics {
     pub max_scroll_y: f64,
 }
 
+/// Floating-point rectangle for subpixel-smooth bubble geometry interpolation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BubbleRectF {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl BubbleRectF {
+    pub fn from_rect(r: Rect) -> Self {
+        Self {
+            x: r.x as f64,
+            y: r.y as f64,
+            width: r.width as f64,
+            height: r.height as f64,
+        }
+    }
+
+    pub fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    pub fn bottom(self) -> f64 {
+        self.y + self.height
+    }
+
+    pub fn lerp(self, to: Self, t: f64) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        Self {
+            x: self.x + (to.x - self.x) * t,
+            y: self.y + (to.y - self.y) * t,
+            width: self.width + (to.width - self.width) * t,
+            height: self.height + (to.height - self.height) * t,
+        }
+    }
+
+    pub fn to_rect(self) -> Rect {
+        Rect::new(
+            self.x.round() as i32,
+            self.y.round() as i32,
+            self.width.round().max(1.0) as i32,
+            self.height.round().max(1.0) as i32,
+        )
+    }
+
+    pub fn approx_eq(self, other: Self, eps: f64) -> bool {
+        (self.x - other.x).abs() <= eps
+            && (self.y - other.y).abs() <= eps
+            && (self.width - other.width).abs() <= eps
+            && (self.height - other.height).abs() <= eps
+    }
+}
+
+/// Pure cubic ease-out transition state machine for a single bubble card (or overflow pill).
+/// Guarantees continuous mid-flight reversal and exact convergence to target with 0 fps idle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BubbleGeomTransition {
+    pub from_rect: BubbleRectF,
+    pub to_rect: BubbleRectF,
+    pub from_expand: f64,
+    pub to_expand: f64,
+    pub elapsed_ms: f64,
+    pub duration_ms: f64,
+}
+
+impl BubbleGeomTransition {
+    pub fn settled(rect: BubbleRectF, expand: f64) -> Self {
+        let expand = expand.clamp(0.0, 1.0);
+        Self {
+            from_rect: rect,
+            to_rect: rect,
+            from_expand: expand,
+            to_expand: expand,
+            elapsed_ms: 0.0,
+            duration_ms: 0.0,
+        }
+    }
+
+    pub fn start(
+        from_rect: BubbleRectF,
+        to_rect: BubbleRectF,
+        from_expand: f64,
+        to_expand: f64,
+        duration_ms: f64,
+    ) -> Self {
+        let from_expand = from_expand.clamp(0.0, 1.0);
+        let to_expand = to_expand.clamp(0.0, 1.0);
+        let dur = duration_ms.max(0.0);
+        if dur <= 0.0 || (from_rect.approx_eq(to_rect, 0.25) && (from_expand - to_expand).abs() < 0.001) {
+            return Self::settled(to_rect, to_expand);
+        }
+        Self {
+            from_rect,
+            to_rect,
+            from_expand,
+            to_expand,
+            elapsed_ms: 0.0,
+            duration_ms: dur,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.duration_ms > 0.0 && self.elapsed_ms < self.duration_ms
+    }
+
+    pub fn raw_progress(&self) -> f64 {
+        if self.duration_ms <= 0.0 {
+            1.0
+        } else {
+            (self.elapsed_ms / self.duration_ms).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn eased_progress(&self) -> f64 {
+        bubble_ease_out_cubic(self.raw_progress())
+    }
+
+    pub fn current_rect(&self) -> BubbleRectF {
+        if !self.is_active() {
+            self.to_rect
+        } else {
+            self.from_rect.lerp(self.to_rect, self.eased_progress())
+        }
+    }
+
+    pub fn current_expand(&self) -> f64 {
+        if !self.is_active() {
+            self.to_expand
+        } else {
+            let e = self.eased_progress();
+            (self.from_expand + (self.to_expand - self.from_expand) * e).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Advances the transition by `dt_ms`. Returns `true` if still animating.
+    pub fn advance(&mut self, dt_ms: f64) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        self.elapsed_ms = (self.elapsed_ms + dt_ms.max(0.0)).min(self.duration_ms);
+        if self.elapsed_ms >= self.duration_ms {
+            self.from_rect = self.to_rect;
+            self.from_expand = self.to_expand;
+            self.elapsed_ms = 0.0;
+            self.duration_ms = 0.0;
+            false
+        } else {
+            true
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BubbleVisualItem {
     pub id: String,
@@ -1145,23 +1299,107 @@ pub struct BubbleVisualItem {
     pub has_arrow: bool,
     pub arrow_x: f64,
     pub metrics: BubbleMetrics,
+    pub geom: BubbleGeomTransition,
+    pub collapse_scroll_y: f64,
     pub exiting: bool,
 }
 
+impl BubbleVisualItem {
+    pub fn rendered_rect_f(&self) -> BubbleRectF {
+        self.geom.current_rect()
+    }
+
+    pub fn rendered_rect(&self) -> Rect {
+        self.geom.current_rect().to_rect()
+    }
+
+    pub fn rendered_close_rect(&self) -> Rect {
+        bubble_close_rect_for_card(self.rendered_rect())
+    }
+
+    pub fn expand_progress(&self) -> f64 {
+        self.geom.current_expand()
+    }
+}
+
 /// Demand-driven animation controller for the stacked notification bubbles:
-/// - Smoothly fades in newly arrived bubbles (`150ms`) and glides existing bubbles upward when
-///   new ones enter underneath (`exp` damping).
+/// - Smoothly fades in newly arrived bubbles (`150ms`) and eases existing bubbles + overflow pill
+///   into their new layout slots in exact lockstep (`220ms`).
+/// - Smoothly eases card height, anchor-locked position, border highlight, and body reveal on
+///   expand (`280ms`) and collapse (`220ms`), seamlessly reversing from the live frame if interrupted.
 /// - Smoothly fades out removed/expired/folded bubbles (`180ms`) without snapping siblings.
 /// - Stops frame scheduling (`needs_anim_timer() == false`) immediately once settled (0 fps idle).
 #[derive(Debug, Clone, Default)]
 pub struct BubbleStackAnimState {
     pub items: Vec<BubbleVisualItem>,
     pub direction: Option<BubbleDirection>,
+    pub overflow_pill_geom: Option<BubbleGeomTransition>,
 }
 
 impl BubbleStackAnimState {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Snapshots an expanded bubble's current scroll offset right before collapse so the body
+    /// smoothly glides back to the top instead of snapping scroll to 0 on frame 1.
+    pub fn capture_scroll_for_collapse(&mut self, bubble_id: &str, scroll_y: f64) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == bubble_id && !i.exiting) {
+            item.collapse_scroll_y = scroll_y.max(0.0);
+        }
+    }
+
+    pub fn rendered_overflow_pill_rect(&self, layout: &BubbleStackLayout) -> Option<BubbleRectF> {
+        self.overflow_pill_geom
+            .map(|g| g.current_rect())
+            .or_else(|| layout.overflow_pill_rect.map(BubbleRectF::from_rect))
+    }
+
+    /// Hit-tests against the currently rendered card/close rects (checking the hovered/topmost card
+    /// first) so clicks during expand/collapse match what is visibly drawn on screen.
+    #[cfg(target_os = "linux")]
+    pub fn hit_test_rendered(
+        &self,
+        layout: &BubbleStackLayout,
+        bubbles: &[PetBubbleRenderState],
+        hovered_bubble_id: Option<&str>,
+        px: f64,
+        py: f64,
+    ) -> BubbleStackHit {
+        let test_item = |item: &BubbleVisualItem| -> Option<BubbleStackHit> {
+            let idx = layout
+                .cards
+                .iter()
+                .find(|c| bubbles.get(c.index).is_some_and(|b| b.id == item.id))
+                .map(|c| c.index)?;
+            let rect = item.rendered_rect();
+            let close_rect = item.rendered_close_rect();
+            if close_rect.contains_point(px, py) {
+                return Some(BubbleStackHit::Close(idx));
+            }
+            if rect.contains_point(px, py) {
+                return Some(BubbleStackHit::Card(idx));
+            }
+            None
+        };
+
+        if let Some(hid) = hovered_bubble_id {
+            for item in self.items.iter().filter(|i| !i.exiting && i.id == hid) {
+                if let Some(hit) = test_item(item) {
+                    return hit;
+                }
+            }
+        }
+        for item in self
+            .items
+            .iter()
+            .filter(|i| !i.exiting && hovered_bubble_id != Some(i.id.as_str()))
+        {
+            if let Some(hit) = test_item(item) {
+                return hit;
+            }
+        }
+        BubbleStackHit::None
     }
 
     #[cfg(target_os = "linux")]
@@ -1177,10 +1415,25 @@ impl BubbleStackAnimState {
                 BubbleDirection::Above => -10.0,
                 BubbleDirection::Below => 10.0,
             };
+            self.overflow_pill_geom = None;
             for item in &mut self.items {
                 if !item.exiting {
+                    let cur_rect = item.geom.current_rect();
+                    let cur_expand = item.geom.current_expand();
+                    let exit_rect = BubbleRectF {
+                        y: cur_rect.y + exit_drift,
+                        ..cur_rect
+                    };
                     item.exiting = true;
-                    item.target_y = item.current_y + exit_drift;
+                    item.geom = BubbleGeomTransition::start(
+                        cur_rect,
+                        exit_rect,
+                        cur_expand,
+                        cur_expand,
+                        BUBBLE_EXIT_ANIM_MS,
+                    );
+                    item.current_y = cur_rect.y;
+                    item.target_y = exit_rect.y;
                 }
             }
             self.items.retain(|item| item.alpha > 0.01);
@@ -1196,6 +1449,38 @@ impl BubbleStackAnimState {
         };
         let exit_drift = -enter_drift * 0.85;
 
+        // Pick one shared transition duration across this layout batch so an expanding/collapsing
+        // card, every sibling card above it, and the overflow pill glide in exact 1:1 lockstep.
+        let mut max_expand_gain = 0.0_f64;
+        let mut max_collapse_drop = 0.0_f64;
+        for card in &layout.cards {
+            let Some(bubble) = bubbles.get(card.index) else {
+                continue;
+            };
+            let target_expand = if metrics_by_index.get(card.index).is_some_and(|m| m.expanded) {
+                1.0
+            } else {
+                0.0
+            };
+            if let Some(existing) = self.items.iter().find(|item| item.id == bubble.id) {
+                let cur_expand = existing.geom.current_expand();
+                let delta = target_expand - cur_expand;
+                if delta > max_expand_gain {
+                    max_expand_gain = delta;
+                } else if -delta > max_collapse_drop {
+                    max_collapse_drop = -delta;
+                }
+            }
+        }
+        let batch_duration_ms = if max_expand_gain > 0.001 {
+            (BUBBLE_EXPAND_ANIM_MS * (0.45 + 0.55 * max_expand_gain)).clamp(120.0, BUBBLE_EXPAND_ANIM_MS)
+        } else if max_collapse_drop > 0.001 {
+            (BUBBLE_COLLAPSE_ANIM_MS * (0.45 + 0.55 * max_collapse_drop))
+                .clamp(110.0, BUBBLE_COLLAPSE_ANIM_MS)
+        } else {
+            BUBBLE_REFLOW_ANIM_MS
+        };
+
         let mut next_active_ids = Vec::with_capacity(layout.cards.len());
         for card in &layout.cards {
             let Some(bubble) = bubbles.get(card.index) else {
@@ -1210,33 +1495,65 @@ impl BubbleStackAnimState {
                 body_content_h: 24,
                 max_scroll_y: 0.0,
             });
+            let target_rect = BubbleRectF::from_rect(card.card_rect);
+            let target_expand = if metrics.expanded { 1.0 } else { 0.0 };
             next_active_ids.push(bubble.id.clone());
 
             if let Some(existing) = self.items.iter_mut().find(|item| item.id == bubble.id) {
+                let was_exiting = existing.exiting;
+                let target_changed = !existing.geom.to_rect.approx_eq(target_rect, 0.25)
+                    || (existing.geom.to_expand - target_expand).abs() >= 0.001;
+                if direction_flipped {
+                    existing.geom = BubbleGeomTransition::settled(target_rect, target_expand);
+                    existing.collapse_scroll_y = 0.0;
+                } else if target_changed || was_exiting {
+                    let cur_rect = existing.geom.current_rect();
+                    let cur_expand = existing.geom.current_expand();
+                    if target_expand > cur_expand {
+                        existing.collapse_scroll_y = 0.0;
+                    }
+                    existing.geom = BubbleGeomTransition::start(
+                        cur_rect,
+                        target_rect,
+                        cur_expand,
+                        target_expand,
+                        batch_duration_ms,
+                    );
+                }
                 existing.bubble = bubble.clone();
                 existing.exiting = false;
-                existing.target_y = card.card_rect.y as f64;
-                if direction_flipped {
-                    existing.current_y = existing.target_y;
-                }
+                existing.current_y = existing.geom.current_rect().y;
+                existing.target_y = target_rect.y;
                 existing.card_rect = card.card_rect;
                 existing.close_rect = card.close_rect;
                 existing.has_arrow = card.has_arrow;
                 existing.arrow_x = card.arrow_x;
                 existing.metrics = metrics;
             } else {
-                let target_y = card.card_rect.y as f64;
+                let from_rect = BubbleRectF {
+                    y: target_rect.y + enter_drift,
+                    ..target_rect
+                };
+                let geom = BubbleGeomTransition::start(
+                    from_rect,
+                    target_rect,
+                    target_expand,
+                    target_expand,
+                    BUBBLE_ENTER_ANIM_MS,
+                );
                 self.items.push(BubbleVisualItem {
                     id: bubble.id.clone(),
                     bubble: bubble.clone(),
                     alpha: 0.0,
-                    current_y: target_y + enter_drift,
-                    target_y,
+                    current_y: from_rect.y,
+                    target_y: target_rect.y,
                     card_rect: card.card_rect,
                     close_rect: card.close_rect,
                     has_arrow: card.has_arrow,
                     arrow_x: card.arrow_x,
                     metrics,
+                    geom,
+                    collapse_scroll_y: 0.0,
                     exiting: false,
                 });
             }
@@ -1248,11 +1565,49 @@ impl BubbleStackAnimState {
                     item.alpha = 0.0;
                     item.exiting = true;
                 } else if !item.exiting {
+                    let cur_rect = item.geom.current_rect();
+                    let cur_expand = item.geom.current_expand();
+                    let exit_rect = BubbleRectF {
+                        y: cur_rect.y + exit_drift,
+                        ..cur_rect
+                    };
                     item.exiting = true;
-                    item.target_y = item.current_y + exit_drift;
+                    item.geom = BubbleGeomTransition::start(
+                        cur_rect,
+                        exit_rect,
+                        cur_expand,
+                        cur_expand,
+                        BUBBLE_EXIT_ANIM_MS,
+                    );
+                    item.current_y = cur_rect.y;
+                    item.target_y = exit_rect.y;
                 }
             }
         }
+
+        // Sync overflow pill transition in lockstep with the stack.
+        self.overflow_pill_geom = match layout.overflow_pill_rect {
+            Some(pill_rect) => {
+                let target_pill = BubbleRectF::from_rect(pill_rect);
+                match self.overflow_pill_geom {
+                    Some(prev) if !direction_flipped => {
+                        if prev.to_rect.approx_eq(target_pill, 0.25) {
+                            Some(prev)
+                        } else {
+                            Some(BubbleGeomTransition::start(
+                                prev.current_rect(),
+                                target_pill,
+                                0.0,
+                                0.0,
+                                batch_duration_ms,
+                            ))
+                        }
+                    }
+                    _ => Some(BubbleGeomTransition::settled(target_pill, 0.0)),
+                }
+            }
+            None => None,
+        };
 
         // Keep at most 4 exiting ghosts so bursts stay bounded and light.
         let mut exiting_seen = 0usize;
@@ -1269,20 +1624,18 @@ impl BubbleStackAnimState {
     }
 
     pub fn needs_anim_timer(&self) -> bool {
-        self.items.iter().any(|item| {
-            item.exiting
-                || item.alpha < 0.999
-                || (item.target_y - item.current_y).abs() >= 0.35
-        })
+        self.items
+            .iter()
+            .any(|item| item.exiting || item.alpha < 0.999 || item.geom.is_active())
+            || self.overflow_pill_geom.is_some_and(|g| g.is_active())
     }
 
-    /// Advances active enter/glide and exiting fade-out animations by `dt_ms`.
+    /// Advances active enter/expand/collapse/glide and exiting fade-out animations by `dt_ms`.
     /// Returns `true` when additional animation frames are required.
     pub fn advance(&mut self, dt_ms: f64) -> bool {
         let dt = dt_ms.clamp(0.0, 64.0);
         let alpha_in_step = dt / BUBBLE_ENTER_ANIM_MS;
         let alpha_out_step = dt / BUBBLE_EXIT_ANIM_MS;
-        let y_factor = 1.0 - (-dt / 42.0).exp();
 
         for item in &mut self.items {
             if item.exiting {
@@ -1290,12 +1643,15 @@ impl BubbleStackAnimState {
             } else {
                 item.alpha = (item.alpha + alpha_in_step).min(1.0);
             }
-            let dy = item.target_y - item.current_y;
-            if dy.abs() < 0.35 {
-                item.current_y = item.target_y;
-            } else {
-                item.current_y += dy * y_factor;
+            item.geom.advance(dt);
+            item.current_y = item.geom.current_rect().y;
+            if !item.geom.is_active() && item.geom.to_expand <= 0.001 {
+                item.collapse_scroll_y = 0.0;
             }
+        }
+
+        if let Some(pill) = self.overflow_pill_geom.as_mut() {
+            pill.advance(dt);
         }
 
         self.items.retain(|item| !item.exiting || item.alpha > 0.01);
@@ -1425,17 +1781,17 @@ pub fn measure_bubble_metrics_bounded(
 #[cfg(target_os = "linux")]
 fn build_card_bubble_path(
     cr: &cairo::Context,
-    card_rect: Rect,
+    card_rect: BubbleRectF,
     direction: BubbleDirection,
     has_arrow: bool,
     arrow_x: f64,
     radius: f64,
 ) {
-    let r = radius.min(card_rect.width as f64 * 0.5).min(card_rect.height as f64 * 0.5);
-    let x = card_rect.x as f64;
-    let y = card_rect.y as f64;
-    let w = card_rect.width as f64;
-    let h = card_rect.height as f64;
+    let r = radius.min(card_rect.width * 0.5).min(card_rect.height * 0.5);
+    let x = card_rect.x;
+    let y = card_rect.y;
+    let w = card_rect.width;
+    let h = card_rect.height;
     if !has_arrow {
         draw_rounded_rect_path(cr, x, y, w, h, r);
         return;
@@ -1505,20 +1861,20 @@ fn kind_pill_palette(kind: &str) -> ((f64, f64, f64), (f64, f64, f64), (f64, f64
     }
 }
 
-/// Draws a single notification bubble card (with optional speech-tail arrow and opacity)
-/// without clearing the underlying canvas so multiple cards can be composed into a stack.
+/// Draws a single notification bubble card (with optional speech-tail arrow, expand progress, and
+/// opacity) directly at its subpixel `BubbleRectF` without clearing the underlying canvas.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn draw_bubble_card(
     widget: &gtk4::DrawingArea,
     cr: &cairo::Context,
     bubble: &PetBubbleRenderState,
-    card_rect: Rect,
-    close_rect: Rect,
+    card_rect: BubbleRectF,
     direction: BubbleDirection,
     has_arrow: bool,
     arrow_x: f64,
     metrics: &BubbleMetrics,
+    expand_t: f64,
     close_hovered: bool,
     scroll_y: f64,
     opacity: f64,
@@ -1527,6 +1883,15 @@ fn draw_bubble_card(
     if opacity <= 0.01 {
         return;
     }
+    let expand_t = expand_t.clamp(0.0, 1.0);
+    let close_x = card_rect.right() - 30.0;
+    let close_y = if card_rect.height <= 54.0 {
+        card_rect.y + ((card_rect.height - 24.0) * 0.5).max(4.0)
+    } else {
+        card_rect.y + 6.0
+    };
+    let close_cx = close_x + 12.0;
+    let close_cy = close_y + 12.0;
 
     if let Some(rem_kind) = task_reminder_kind(&bubble.kind) {
         draw_task_reminder_bubble_card(
@@ -1535,7 +1900,9 @@ fn draw_bubble_card(
             bubble,
             rem_kind,
             card_rect,
-            close_rect,
+            close_x,
+            close_cx,
+            close_cy,
             direction,
             has_arrow,
             arrow_x,
@@ -1548,16 +1915,23 @@ fn draw_bubble_card(
     let is_approval = bubble.kind == "approval";
     let is_failed = bubble.kind == "work_failed";
     let radius = 14.0;
+    let card_bg = if is_approval {
+        (0.998, 0.986, 0.952)
+    } else {
+        (0.996, 0.996, 0.998)
+    };
 
-    // 1. Soft layered drop shadow underneath the card contour.
+    // 1. Soft layered drop shadow underneath the card contour (gently deepens as card expands).
+    let shadow_lift = 1.0 + 0.22 * expand_t;
+    let shadow_boost = 1.0 + 0.18 * expand_t;
     for (dy, alpha) in [(3.5, 0.09), (1.8, 0.11)] {
         cr.save().ok();
-        cr.translate(0.0, dy);
+        cr.translate(0.0, dy * shadow_lift);
         build_card_bubble_path(cr, card_rect, direction, has_arrow, arrow_x, radius);
         if is_approval {
-            cr.set_source_rgba(0.45, 0.20, 0.02, alpha * 1.2 * opacity);
+            cr.set_source_rgba(0.45, 0.20, 0.02, alpha * 1.2 * shadow_boost * opacity);
         } else {
-            cr.set_source_rgba(0.06, 0.05, 0.12, alpha * opacity);
+            cr.set_source_rgba(0.06, 0.05, 0.12, alpha * shadow_boost * opacity);
         }
         let _ = cr.fill();
         cr.restore().ok();
@@ -1566,9 +1940,9 @@ fn draw_bubble_card(
     // 2. Card fill + optional left accent stripe for approval bubbles.
     build_card_bubble_path(cr, card_rect, direction, has_arrow, arrow_x, radius);
     if is_approval {
-        cr.set_source_rgba(0.998, 0.986, 0.952, 0.985 * opacity);
+        cr.set_source_rgba(card_bg.0, card_bg.1, card_bg.2, 0.985 * opacity);
     } else {
-        cr.set_source_rgba(0.996, 0.996, 0.998, 0.975 * opacity);
+        cr.set_source_rgba(card_bg.0, card_bg.1, card_bg.2, 0.975 * opacity);
     }
     let _ = cr.fill();
 
@@ -1577,47 +1951,33 @@ fn draw_bubble_card(
         build_card_bubble_path(cr, card_rect, direction, has_arrow, arrow_x, radius);
         cr.clip();
         cr.set_source_rgba(0.92, 0.42, 0.06, 0.95 * opacity);
-        cr.rectangle(
-            card_rect.x as f64,
-            card_rect.y as f64,
-            4.5,
-            card_rect.height as f64,
-        );
+        cr.rectangle(card_rect.x, card_rect.y, 4.5, card_rect.height);
         let _ = cr.fill();
         cr.restore().ok();
     }
 
-    // Crisp outer border (bold amber-orange for approvals, subtle red for failure, brand highlight on hover-expand).
+    // Crisp outer border smoothly easing into expanded highlight.
     build_card_bubble_path(cr, card_rect, direction, has_arrow, arrow_x, radius);
     if is_approval {
-        cr.set_source_rgba(
-            0.918,
-            0.420,
-            0.060,
-            if metrics.expanded { 0.98 } else { 0.90 } * opacity,
-        );
-        cr.set_line_width(if metrics.expanded { 2.0 } else { 1.8 });
+        cr.set_source_rgba(0.918, 0.420, 0.060, (0.90 + 0.08 * expand_t) * opacity);
+        cr.set_line_width(1.8 + 0.2 * expand_t);
     } else if is_failed {
-        cr.set_source_rgba(
-            0.863,
-            0.180,
-            0.180,
-            if metrics.expanded { 0.72 } else { 0.50 } * opacity,
-        );
-        cr.set_line_width(if metrics.expanded { 1.5 } else { 1.2 });
-    } else if metrics.expanded {
-        cr.set_source_rgba(BRAND_PURPLE.0, BRAND_PURPLE.1, BRAND_PURPLE.2, 0.36 * opacity);
-        cr.set_line_width(1.4);
+        cr.set_source_rgba(0.863, 0.180, 0.180, (0.50 + 0.22 * expand_t) * opacity);
+        cr.set_line_width(1.2 + 0.3 * expand_t);
     } else {
-        cr.set_source_rgba(0.10, 0.10, 0.16, 0.13 * opacity);
-        cr.set_line_width(1.0);
+        let br = 0.10 + (BRAND_PURPLE.0 - 0.10) * expand_t;
+        let bg = 0.10 + (BRAND_PURPLE.1 - 0.10) * expand_t;
+        let bb = 0.16 + (BRAND_PURPLE.2 - 0.16) * expand_t;
+        let ba = 0.13 + (0.36 - 0.13) * expand_t;
+        cr.set_source_rgba(br, bg, bb, ba * opacity);
+        cr.set_line_width(1.0 + 0.4 * expand_t);
     }
     let _ = cr.stroke();
 
     // 3. Header row: Bot color dot + Bot name (+k) + category pill + close × button.
-    let card_x = card_rect.x as f64;
-    let card_y = card_rect.y as f64;
-    let card_w = card_rect.width as f64;
+    let card_x = card_rect.x;
+    let card_y = card_rect.y;
+    let card_w = card_rect.width;
     let pad_left = if is_approval { 16.0 } else { 14.0 };
     let header_cy = card_y + 21.0;
 
@@ -1626,8 +1986,6 @@ fn draw_bubble_card(
     cr.arc(card_x + pad_left + 4.0, header_cy, 4.2, 0.0, 2.0 * PI);
     let _ = cr.fill();
 
-    let close_cx = close_rect.x as f64 + close_rect.width as f64 * 0.5;
-    let close_cy = close_rect.y as f64 + close_rect.height as f64 * 0.5;
     if close_hovered {
         cr.set_source_rgba(0.10, 0.10, 0.16, 0.08 * opacity);
         cr.arc(close_cx, close_cy, 10.0, 0.0, 2.0 * PI);
@@ -1643,7 +2001,7 @@ fn draw_bubble_card(
     cr.line_to(close_cx - d, close_cy + d);
     let _ = cr.stroke();
 
-    let mut right_limit = close_rect.x as f64 - 6.0;
+    let mut right_limit = close_x - 6.0;
 
     if let Some(tag) = bubble.badge_label.as_deref().filter(|s| !s.is_empty()) {
         let tag_layout = make_pango_layout(widget, tag, "Sans Bold", 10.5);
@@ -1691,12 +2049,34 @@ fn draw_bubble_card(
     cr.move_to(name_x, header_cy - name_h as f64 * 0.5 - 0.5);
     pangocairo::functions::show_layout(cr, &name_layout);
 
-    // 4. Body text: compact 2-line ellipsized view by default, or full wrapped text when hover-expanded.
+    // 4. Body text: smooth clipped viewport reveal & crossfade between compact 2-line and full wrapped text.
     let body_x = card_x + pad_left;
     let body_y = card_y + 37.0;
     let body_w = (card_w - pad_left - 14.0).max(80.0) as i32;
+    let footer_h = if bubble.more_summary.as_deref().is_some_and(|s| !s.is_empty()) {
+        28.0
+    } else {
+        0.0
+    };
+    let chrome_h = 11.0 + 22.0 + 6.0 + footer_h + 12.0;
+    let live_viewport_h = (card_rect.height - chrome_h).max(16.0);
+    let body_rgb = (
+        0.22 + (0.16 - 0.22) * expand_t,
+        0.22 + (0.16 - 0.22) * expand_t,
+        0.27 + (0.21 - 0.27) * expand_t,
+    );
+    let body_alpha = (0.96 + (0.98 - 0.96) * expand_t) * opacity;
+
     let body_h_for_footer: f64;
-    if metrics.expanded {
+    if expand_t <= 0.001 {
+        let body_layout = make_pango_layout(widget, &bubble.body, "Sans", 12.5);
+        configure_body_layout(&body_layout, body_w);
+        let (_, body_h) = body_layout.pixel_size();
+        cr.set_source_rgba(body_rgb.0, body_rgb.1, body_rgb.2, body_alpha);
+        cr.move_to(body_x, body_y);
+        pangocairo::functions::show_layout(cr, &body_layout);
+        body_h_for_footer = body_h.clamp(16, 42) as f64;
+    } else if expand_t >= 0.999 {
         let full_text = bubble_full_body_text(bubble);
         let body_layout = make_pango_layout(widget, full_text, "Sans", 12.5);
         configure_expanded_body_layout(&body_layout, body_w);
@@ -1706,7 +2086,7 @@ fn draw_bubble_card(
         cr.save().ok();
         cr.rectangle(body_x - 1.0, body_y - 1.0, body_w as f64 + 2.0, viewport_h + 2.0);
         cr.clip();
-        cr.set_source_rgba(0.16, 0.16, 0.21, 0.98 * opacity);
+        cr.set_source_rgba(body_rgb.0, body_rgb.1, body_rgb.2, body_alpha);
         cr.move_to(body_x, body_y - clamped_scroll);
         pangocairo::functions::show_layout(cr, &body_layout);
         cr.restore().ok();
@@ -1722,19 +2102,71 @@ fn draw_bubble_card(
         }
         body_h_for_footer = viewport_h;
     } else {
-        let body_layout = make_pango_layout(widget, &bubble.body, "Sans", 12.5);
-        configure_body_layout(&body_layout, body_w);
-        let (_, body_h) = body_layout.pixel_size();
-        cr.set_source_rgba(0.22, 0.22, 0.27, 0.96 * opacity);
-        cr.move_to(body_x, body_y);
-        pangocairo::functions::show_layout(cr, &body_layout);
-        body_h_for_footer = body_h.clamp(16, 42) as f64;
+        // Brief sequential handoff avoids double-text ghosting when compact summary wording differs
+        // from full_body, while keeping the growing/shrinking viewport smooth and legible.
+        let compact_alpha = (1.0 - (expand_t / 0.16).clamp(0.0, 1.0)) * body_alpha;
+        let full_factor = ((expand_t - 0.12) / 0.22).clamp(0.0, 1.0);
+        let full_alpha = full_factor * body_alpha;
+        let full_text = bubble_full_body_text(bubble);
+        let full_layout = make_pango_layout(widget, full_text, "Sans", 12.5);
+        configure_expanded_body_layout(&full_layout, body_w);
+        let (_, full_body_h) = full_layout.pixel_size();
+        let max_live_scroll = (full_body_h as f64 - live_viewport_h).max(0.0);
+        let clamped_scroll = scroll_y.clamp(0.0, max_live_scroll);
+
+        cr.save().ok();
+        cr.rectangle(body_x - 1.0, body_y - 1.0, body_w as f64 + 2.0, live_viewport_h + 2.0);
+        cr.clip();
+
+        if compact_alpha > 0.01 {
+            let compact_layout = make_pango_layout(widget, &bubble.body, "Sans", 12.5);
+            configure_body_layout(&compact_layout, body_w);
+            cr.set_source_rgba(body_rgb.0, body_rgb.1, body_rgb.2, compact_alpha);
+            cr.move_to(body_x, body_y);
+            pangocairo::functions::show_layout(cr, &compact_layout);
+        }
+
+        if full_alpha > 0.01 {
+            cr.set_source_rgba(body_rgb.0, body_rgb.1, body_rgb.2, full_alpha);
+            cr.move_to(body_x, body_y - clamped_scroll);
+            pangocairo::functions::show_layout(cr, &full_layout);
+
+            // Soft bottom reveal veil while height is still growing/retracting so newly exposed lines
+            // glide in cleanly instead of hard-clipping mid-glyph.
+            if (full_body_h as f64 - clamped_scroll) > live_viewport_h + 1.0 && live_viewport_h > 22.0 {
+                let veil_strength = ((1.0 - expand_t) / 0.22).clamp(0.0, 1.0) * full_factor * opacity;
+                if veil_strength > 0.02 {
+                    let veil_h = 14.0_f64.min(live_viewport_h * 0.35);
+                    let veil_top = body_y + live_viewport_h - veil_h;
+                    let grad = cairo::LinearGradient::new(0.0, veil_top, 0.0, body_y + live_viewport_h + 1.0);
+                    grad.add_color_stop_rgba(0.0, card_bg.0, card_bg.1, card_bg.2, 0.0);
+                    grad.add_color_stop_rgba(1.0, card_bg.0, card_bg.1, card_bg.2, 0.90 * veil_strength);
+                    let _ = cr.set_source(&grad);
+                    cr.rectangle(body_x - 1.0, veil_top, body_w as f64 + 2.0, veil_h + 2.0);
+                    let _ = cr.fill();
+                }
+            }
+        }
+        cr.restore().ok();
+
+        let scrollbar_fade = ((expand_t - 0.55) / 0.45).clamp(0.0, 1.0);
+        if scrollbar_fade > 0.01 && metrics.max_scroll_y > 0.5 && metrics.body_content_h > 0 {
+            let track_x = card_x + card_w - 7.5;
+            let track_h = live_viewport_h.max(24.0);
+            let thumb_h = ((live_viewport_h / metrics.body_content_h as f64) * track_h).clamp(20.0, track_h);
+            let scroll_ratio = (clamped_scroll / metrics.max_scroll_y).clamp(0.0, 1.0);
+            let thumb_y = body_y + scroll_ratio * (track_h - thumb_h);
+            draw_rounded_rect_path(cr, track_x, thumb_y, 3.0, thumb_h, 1.5);
+            cr.set_source_rgba(0.32, 0.30, 0.42, 0.32 * scrollbar_fade * opacity);
+            let _ = cr.fill();
+        }
+        body_h_for_footer = live_viewport_h;
     }
 
     // 5. Optional legacy footer if present on a single card.
     if let Some(summary) = bubble.more_summary.as_deref().filter(|s| !s.is_empty()) {
         let div_y = (body_y + body_h_for_footer + 8.0)
-            .min(card_y + card_rect.height as f64 - 24.0);
+            .min(card_rect.bottom() - 24.0);
         cr.set_source_rgba(0.10, 0.10, 0.16, 0.08 * opacity);
         cr.set_line_width(1.0);
         cr.move_to(body_x, div_y);
@@ -1757,8 +2189,10 @@ fn draw_task_reminder_bubble_card(
     cr: &cairo::Context,
     bubble: &PetBubbleRenderState,
     kind: PetWorkStatusKind,
-    card_rect: Rect,
-    close_rect: Rect,
+    card_rect: BubbleRectF,
+    close_x: f64,
+    close_cx: f64,
+    close_cy: f64,
     direction: BubbleDirection,
     has_arrow: bool,
     arrow_x: f64,
@@ -1795,8 +2229,8 @@ fn draw_task_reminder_bubble_card(
     cr.set_line_width(1.2);
     let _ = cr.stroke();
 
-    let card_x = card_rect.x as f64;
-    let card_cy = card_rect.y as f64 + card_rect.height as f64 * 0.5;
+    let card_x = card_rect.x;
+    let card_cy = card_rect.y + card_rect.height * 0.5;
 
     // Left circular icon badge.
     let icon_cx = card_x + 22.0;
@@ -1806,8 +2240,6 @@ fn draw_task_reminder_bubble_card(
     draw_work_status_icon(cr, kind, icon_cx, card_cy, 1.0, accent, opacity);
 
     // Close × button on far right.
-    let close_cx = close_rect.x as f64 + close_rect.width as f64 * 0.5;
-    let close_cy = close_rect.y as f64 + close_rect.height as f64 * 0.5;
     if close_hovered {
         cr.set_source_rgba(0.10, 0.10, 0.16, 0.08 * opacity);
         cr.arc(close_cx, close_cy, 9.5, 0.0, 2.0 * PI);
@@ -1826,7 +2258,7 @@ fn draw_task_reminder_bubble_card(
     // Subtle "查看 ›" clickable cue.
     let cue_layout = make_pango_layout(widget, "查看 ›", "Sans", 11.0);
     let (cw, ch) = cue_layout.pixel_size();
-    let cue_x = close_rect.x as f64 - cw as f64 - 4.0;
+    let cue_x = close_x - cw as f64 - 4.0;
     cr.set_source_rgba(accent.0, accent.1, accent.2, 0.92 * opacity);
     cr.move_to(cue_x, card_cy - ch as f64 * 0.5 - 0.5);
     pangocairo::functions::show_layout(cr, &cue_layout);
@@ -1847,7 +2279,7 @@ fn draw_task_reminder_bubble_card(
 fn draw_overflow_pill(
     widget: &gtk4::DrawingArea,
     cr: &cairo::Context,
-    pill_rect: Rect,
+    pill_rect: BubbleRectF,
     text: &str,
     opacity: f64,
 ) {
@@ -1855,10 +2287,10 @@ fn draw_overflow_pill(
     if opacity <= 0.01 {
         return;
     }
-    let x = pill_rect.x as f64;
-    let y = pill_rect.y as f64;
-    let w = pill_rect.width as f64;
-    let h = pill_rect.height as f64;
+    let x = pill_rect.x;
+    let y = pill_rect.y;
+    let w = pill_rect.width;
+    let h = pill_rect.height;
     let r = h * 0.5;
 
     // Subtle stacked shadow.
@@ -1941,49 +2373,48 @@ pub fn draw_bubble_stack(
 
     // 2. Draw fading-out exiting ghosts underneath active cards.
     for item in anim.items.iter().filter(|i| i.exiting) {
-        let dy = item.current_y - item.card_rect.y as f64;
-        cr.save().ok();
-        cr.translate(0.0, dy);
+        let render_rect = item.rendered_rect_f();
         draw_bubble_card(
             widget,
             cr,
             &item.bubble,
-            item.card_rect,
-            item.close_rect,
+            render_rect,
             direction,
             item.has_arrow,
             item.arrow_x,
             &item.metrics,
+            item.expand_progress(),
             false,
-            0.0,
+            item.collapse_scroll_y * item.expand_progress(),
             item.alpha,
         );
-        cr.restore().ok();
     }
 
     // 3. Draw active stacked cards (non-hovered first, hovered/expanded last so its shadow & border sit crisply on top).
     let draw_active_item = |item: &BubbleVisualItem| {
-        let dy = item.current_y - item.card_rect.y as f64;
+        let render_rect = item.rendered_rect_f();
+        let expand_t = item.expand_progress();
         let is_hovered = hovered_bubble_id.is_some_and(|id| id == item.id);
         let close_hovered = hovered_close_bubble_id.is_some_and(|id| id == item.id);
-        let scroll = if is_hovered { hovered_scroll_y } else { 0.0 };
-        cr.save().ok();
-        cr.translate(0.0, dy);
+        let scroll = if is_hovered {
+            hovered_scroll_y
+        } else {
+            item.collapse_scroll_y * expand_t
+        };
         draw_bubble_card(
             widget,
             cr,
             &item.bubble,
-            item.card_rect,
-            item.close_rect,
+            render_rect,
             direction,
             item.has_arrow,
             item.arrow_x,
             &item.metrics,
+            expand_t,
             close_hovered,
             scroll,
             item.alpha,
         );
-        cr.restore().ok();
     };
 
     for item in anim
@@ -2003,7 +2434,7 @@ pub fn draw_bubble_stack(
 
     // 4. Draw compact folded overflow pill at the outer end of the stack when earlier items are collapsed.
     if let Some(layout) = layout
-        && let Some(pill_rect) = layout.overflow_pill_rect
+        && let Some(pill_rect) = anim.rendered_overflow_pill_rect(layout)
         && let Some(pill_text) =
             format_stack_overflow_pill_text(overflow_count, overflow_summary, layout.clipped_hidden_count)
     {
@@ -2673,10 +3104,24 @@ fn build_context_bubble_path(
 ) {
     match placement {
         ContextMenuPlacement::Above => {
-            build_card_bubble_path(cr, card_rect, BubbleDirection::Above, true, arrow_pos, radius);
+            build_card_bubble_path(
+                cr,
+                BubbleRectF::from_rect(card_rect),
+                BubbleDirection::Above,
+                true,
+                arrow_pos,
+                radius,
+            );
         }
         ContextMenuPlacement::Below => {
-            build_card_bubble_path(cr, card_rect, BubbleDirection::Below, true, arrow_pos, radius);
+            build_card_bubble_path(
+                cr,
+                BubbleRectF::from_rect(card_rect),
+                BubbleDirection::Below,
+                true,
+                arrow_pos,
+                radius,
+            );
         }
         ContextMenuPlacement::Left | ContextMenuPlacement::Right => {
             let r = radius
@@ -4008,6 +4453,249 @@ mod tests {
             assert_eq!(anim.items.len(), 1);
             assert_eq!(anim.items[0].id, "m2");
         }
+    }
+
+    #[test]
+    fn bubble_geom_transition_eases_out_smoothly_and_converges_to_exact_target() {
+        assert_eq!(bubble_ease_out_cubic(-0.5), 0.0);
+        assert_eq!(bubble_ease_out_cubic(0.0), 0.0);
+        assert_eq!(bubble_ease_out_cubic(1.0), 1.0);
+        assert_eq!(bubble_ease_out_cubic(2.0), 1.0);
+        // Concave ease-out: first quarter covers more distance than last quarter.
+        let q1 = bubble_ease_out_cubic(0.25);
+        let q2 = bubble_ease_out_cubic(0.50);
+        let q3 = bubble_ease_out_cubic(0.75);
+        assert!(q1 > 0.5 && q1 < q2 && q2 < q3 && q3 < 1.0);
+        assert!((q1 - 0.0) > (1.0 - q3));
+
+        let compact = BubbleRectF { x: 8.0, y: 420.0, width: 286.0, height: 84.0 };
+        let expanded = BubbleRectF { x: 8.0, y: 184.0, width: 286.0, height: 320.0 };
+        let mut tr = BubbleGeomTransition::start(compact, expanded, 0.0, 1.0, BUBBLE_EXPAND_ANIM_MS);
+        assert!(tr.is_active());
+        assert_eq!(tr.current_rect(), compact);
+        assert_eq!(tr.current_expand(), 0.0);
+
+        let mut prev_h = compact.height;
+        let mut prev_exp = 0.0;
+        let mut ticks = 0;
+        while tr.advance(16.0) {
+            ticks += 1;
+            let r = tr.current_rect();
+            let e = tr.current_expand();
+            // Monotonic growth & anchor-locked bottom edge on every intermediate frame.
+            assert!(r.height > prev_h, "height should grow monotonically on tick {ticks}");
+            assert!(e > prev_exp, "expand progress should increase monotonically on tick {ticks}");
+            assert!((r.bottom() - compact.bottom()).abs() < 1e-6);
+            prev_h = r.height;
+            prev_exp = e;
+            assert!(ticks < 40, "transition must settle within bounded frames");
+        }
+        assert!(ticks >= 15, "expand should animate smoothly over ~280ms rather than snapping");
+        assert!(!tr.is_active());
+        assert_eq!(tr.current_rect(), expanded);
+        assert_eq!(tr.current_expand(), 1.0);
+        // Extra advance calls after settling remain a 0-fps no-op.
+        assert!(!tr.advance(16.0));
+        assert_eq!(tr.current_rect(), expanded);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bubble_expand_and_collapse_preserve_anchor_sibling_gap_and_reverse_smoothly() {
+        use super::super::geometry::{
+            BUBBLE_OVERFLOW_PILL_GAP, BUBBLE_STACK_GAP, BubbleCardSize, BubbleStackHit,
+            compute_bubble_stack_layout,
+        };
+
+        let work_area = Rect::new(0, 32, 1280, 720);
+        let make_bubble = |id: &str, body: &str, full: Option<&str>| PetBubbleRenderState {
+            id: id.into(),
+            kind: "work_done".into(),
+            bot_id: "xiaobo".into(),
+            bot_name: "小波".into(),
+            bot_color: "#6A2CF0".into(),
+            badge_label: Some("事项完成".into()),
+            body: body.into(),
+            full_body: full.map(str::to_owned),
+            count: 1,
+            more_summary: None,
+            work_id: None,
+            attention_id: None,
+            persistent: false,
+        };
+        let compact_m = BubbleMetrics {
+            card_width: BUBBLE_CARD_WIDTH,
+            card_height: 84,
+            is_truncated: true,
+            expanded: false,
+            body_viewport_h: 33,
+            body_content_h: 33,
+            max_scroll_y: 0.0,
+        };
+        let expanded_m = BubbleMetrics {
+            card_width: BUBBLE_CARD_WIDTH,
+            card_height: 296,
+            is_truncated: true,
+            expanded: true,
+            body_viewport_h: 245,
+            body_content_h: 360,
+            max_scroll_y: 115.0,
+        };
+        let sibling_m = BubbleMetrics {
+            card_width: BUBBLE_CARD_WIDTH,
+            card_height: 82,
+            is_truncated: false,
+            expanded: false,
+            body_viewport_h: 31,
+            body_content_h: 31,
+            max_scroll_y: 0.0,
+        };
+
+        let b0 = make_bubble("b0", "摘要…", Some("很长的正文内容"));
+        let b1 = make_bubble("b1", "上方堆叠卡片", None);
+        let bubbles = vec![b0, b1];
+
+        let compact_layout = compute_bubble_stack_layout(
+            1222.0,
+            602.0,
+            &[
+                BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: compact_m.card_height },
+                BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: sibling_m.card_height },
+            ],
+            true,
+            work_area,
+        );
+        let expanded_layout = compute_bubble_stack_layout(
+            1222.0,
+            602.0,
+            &[
+                BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: expanded_m.card_height },
+                BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: sibling_m.card_height },
+            ],
+            true,
+            work_area,
+        );
+
+        let mut anim = BubbleStackAnimState::default();
+        anim.sync_targets(&bubbles, Some(&compact_layout), &[compact_m, sibling_m]);
+        for _ in 0..30 {
+            if !anim.advance(16.0) {
+                break;
+            }
+        }
+        assert!(!anim.needs_anim_timer());
+        let anchor_bottom = anim.items.iter().find(|i| i.id == "b0").unwrap().rendered_rect_f().bottom();
+
+        // Trigger expand on bottom anchor card b0.
+        anim.sync_targets(&bubbles, Some(&expanded_layout), &[expanded_m, sibling_m]);
+        assert!(anim.needs_anim_timer());
+        assert_eq!(anim.items.iter().find(|i| i.id == "b0").unwrap().expand_progress(), 0.0);
+
+        // Step midway through expand (~112ms) and verify invariants on every frame.
+        for _ in 0..7 {
+            assert!(anim.advance(16.0));
+            let r0 = anim.items.iter().find(|i| i.id == "b0").unwrap().rendered_rect_f();
+            let r1 = anim.items.iter().find(|i| i.id == "b1").unwrap().rendered_rect_f();
+            let pill = anim.rendered_overflow_pill_rect(&expanded_layout).unwrap();
+            assert!((r0.bottom() - anchor_bottom).abs() < 0.01, "speech arrow anchor must stay pinned");
+            assert!(
+                ((r0.y - r1.bottom()) - BUBBLE_STACK_GAP as f64).abs() < 0.01,
+                "sibling gap must stay exact 8px during expand"
+            );
+            assert!(
+                ((r1.y - pill.bottom()) - BUBBLE_OVERFLOW_PILL_GAP as f64).abs() < 0.01,
+                "overflow pill gap must stay exact 6px during expand"
+            );
+        }
+
+        // Idempotency: re-syncing identical targets mid-flight must not reset progress or jump geometry.
+        let mid_rect = anim.items.iter().find(|i| i.id == "b0").unwrap().rendered_rect_f();
+        let mid_expand = anim.items.iter().find(|i| i.id == "b0").unwrap().expand_progress();
+        assert!(mid_expand > 0.25 && mid_expand < 0.95);
+        assert!(mid_rect.height > compact_m.card_height as f64 && mid_rect.height < expanded_m.card_height as f64);
+        anim.sync_targets(&bubbles, Some(&expanded_layout), &[expanded_m, sibling_m]);
+        assert_eq!(anim.items.iter().find(|i| i.id == "b0").unwrap().rendered_rect_f(), mid_rect);
+        assert_eq!(anim.items.iter().find(|i| i.id == "b0").unwrap().expand_progress(), mid_expand);
+
+        // Mid-flight rendered hit test hits the live rendered close button & card body.
+        let mid_close = anim.items.iter().find(|i| i.id == "b0").unwrap().rendered_close_rect();
+        assert_eq!(
+            anim.hit_test_rendered(
+                &expanded_layout,
+                &bubbles,
+                Some("b0"),
+                mid_close.x as f64 + 12.0,
+                mid_close.y as f64 + 12.0,
+            ),
+            BubbleStackHit::Close(0)
+        );
+
+        // Interrupt midway -> collapse! Must start from exact live geometry with zero jump.
+        anim.capture_scroll_for_collapse("b0", 72.0);
+        anim.sync_targets(&bubbles, Some(&compact_layout), &[compact_m, sibling_m]);
+        assert!(anim.needs_anim_timer());
+        assert_eq!(anim.items.iter().find(|i| i.id == "b0").unwrap().rendered_rect_f(), mid_rect);
+        assert_eq!(anim.items.iter().find(|i| i.id == "b0").unwrap().expand_progress(), mid_expand);
+
+        // Collapse converges smoothly to compact state and stops the timer (0 fps idle).
+        let mut prev_h = mid_rect.height;
+        let mut collapse_ticks = 0;
+        while anim.advance(16.0) {
+            collapse_ticks += 1;
+            let r0 = anim.items.iter().find(|i| i.id == "b0").unwrap().rendered_rect_f();
+            let r1 = anim.items.iter().find(|i| i.id == "b1").unwrap().rendered_rect_f();
+            assert!(r0.height <= prev_h + 1e-6);
+            assert!((r0.bottom() - anchor_bottom).abs() < 0.01);
+            assert!(((r0.y - r1.bottom()) - BUBBLE_STACK_GAP as f64).abs() < 0.01);
+            prev_h = r0.height;
+            assert!(collapse_ticks < 30);
+        }
+        assert!(!anim.needs_anim_timer());
+        let final_b0 = anim.items.iter().find(|i| i.id == "b0").unwrap();
+        assert_eq!(final_b0.rendered_rect(), compact_layout.cards[0].card_rect);
+        assert_eq!(final_b0.expand_progress(), 0.0);
+        assert_eq!(final_b0.collapse_scroll_y, 0.0);
+
+        // Below-pet direction (pet near top edge): expanding anchors TOP edge and grows downward.
+        let compact_below = compute_bubble_stack_layout(
+            1222.0,
+            80.0,
+            &[
+                BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: compact_m.card_height },
+                BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: sibling_m.card_height },
+            ],
+            false,
+            work_area,
+        );
+        let expanded_below = compute_bubble_stack_layout(
+            1222.0,
+            80.0,
+            &[
+                BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: expanded_m.card_height },
+                BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: sibling_m.card_height },
+            ],
+            false,
+            work_area,
+        );
+        assert_eq!(compact_below.direction, BubbleDirection::Below);
+        assert_eq!(expanded_below.direction, BubbleDirection::Below);
+        anim.sync_targets(&bubbles, Some(&compact_below), &[compact_m, sibling_m]);
+        assert!(!anim.needs_anim_timer(), "direction flip snaps cleanly without flying over pet");
+        let top_anchor = anim.items.iter().find(|i| i.id == "b0").unwrap().rendered_rect_f().y;
+
+        anim.sync_targets(&bubbles, Some(&expanded_below), &[expanded_m, sibling_m]);
+        assert!(anim.needs_anim_timer());
+        while anim.advance(16.0) {
+            let r0 = anim.items.iter().find(|i| i.id == "b0").unwrap().rendered_rect_f();
+            let r1 = anim.items.iter().find(|i| i.id == "b1").unwrap().rendered_rect_f();
+            assert!((r0.y - top_anchor).abs() < 0.01, "Below mode anchors top edge");
+            assert!(((r1.y - r0.bottom()) - BUBBLE_STACK_GAP as f64).abs() < 0.01);
+        }
+        assert!(!anim.needs_anim_timer());
+        assert_eq!(
+            anim.items.iter().find(|i| i.id == "b0").unwrap().rendered_rect(),
+            expanded_below.cards[0].card_rect
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -551,8 +551,18 @@ impl PetWindowRuntime {
         self.cancel_bubble_hover_guard_timer();
         let prev = self.bubble_hovered_id.borrow_mut().take();
         *self.bubble_close_hovered_id.borrow_mut() = None;
-        *self.bubble_scroll_y.borrow_mut() = 0.0;
-        if prev.is_some() {
+        let prev_scroll = {
+            let mut scroll = self.bubble_scroll_y.borrow_mut();
+            let s = *scroll;
+            *scroll = 0.0;
+            s
+        };
+        if let Some(prev_id) = prev {
+            if prev_scroll > 0.5 {
+                self.bubble_anim
+                    .borrow_mut()
+                    .capture_scroll_for_collapse(&prev_id, prev_scroll);
+            }
             push_event(PetNativeEvent::bubble_hover_changed(false, None));
             self.sync_bubble_window();
             self.sync_bubble_anim_timer();
@@ -590,17 +600,28 @@ impl PetWindowRuntime {
 
         // Keep current hovered card steady while pointer briefly crosses the thin 8px gap between cards.
         if let Some(id) = target_id {
-            let hover_changed = {
+            let prev_hovered = {
                 let mut cur = self.bubble_hovered_id.borrow_mut();
                 if cur.as_deref() != Some(id.as_str()) {
-                    *cur = Some(id.clone());
-                    true
+                    Some(cur.replace(id.clone()))
                 } else {
-                    false
+                    None
                 }
             };
-            if hover_changed {
-                *self.bubble_scroll_y.borrow_mut() = 0.0;
+            if let Some(prev_id) = prev_hovered {
+                let prev_scroll = {
+                    let mut scroll = self.bubble_scroll_y.borrow_mut();
+                    let s = *scroll;
+                    *scroll = 0.0;
+                    s
+                };
+                if let Some(prev_id) = prev_id
+                    && prev_scroll > 0.5
+                {
+                    self.bubble_anim
+                        .borrow_mut()
+                        .capture_scroll_for_collapse(&prev_id, prev_scroll);
+                }
                 push_event(PetNativeEvent::bubble_hover_changed(true, Some(id)));
                 self.sync_bubble_window();
                 self.sync_bubble_anim_timer();
@@ -2197,14 +2218,29 @@ impl LinuxPetHost {
                     return;
                 };
                 rt.close_context_menu();
+                let bubbles = rt.bubble_states.borrow().clone();
                 let hit = {
                     let layout = rt.bubble_layout.borrow();
-                    layout.as_ref().map(|l| hit_test_bubble_stack(l, x, y))
+                    let anim = rt.bubble_anim.borrow();
+                    let hovered_id = rt.bubble_hovered_id.borrow();
+                    layout.as_ref().map(|l| {
+                        let rendered_hit = anim.hit_test_rendered(
+                            l,
+                            &bubbles,
+                            hovered_id.as_deref(),
+                            x,
+                            y,
+                        );
+                        if rendered_hit != BubbleStackHit::None {
+                            rendered_hit
+                        } else {
+                            hit_test_bubble_stack(l, x, y)
+                        }
+                    })
                 };
                 let Some(hit) = hit else {
                     return;
                 };
-                let bubbles = rt.bubble_states.borrow().clone();
                 match hit {
                     BubbleStackHit::Close(idx) => {
                         if let Some(bubble) = bubbles.get(idx) {

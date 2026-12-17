@@ -28,6 +28,9 @@ pub const BUBBLE_OVERFLOW_PILL_GAP: i32 = 6;
 pub const BUBBLE_STACK_MAX_CANVAS_HEIGHT: i32 = 540;
 pub const BUBBLE_ENTER_ANIM_MS: f64 = 150.0;
 pub const BUBBLE_EXIT_ANIM_MS: f64 = 180.0;
+pub const BUBBLE_EXPAND_ANIM_MS: f64 = 280.0;
+pub const BUBBLE_COLLAPSE_ANIM_MS: f64 = 220.0;
+pub const BUBBLE_REFLOW_ANIM_MS: f64 = 220.0;
 
 pub const RADIAL_RADIUS: f64 = 76.0;
 pub const RADIAL_BUTTON_RADIUS: f64 = 18.5;
@@ -893,6 +896,22 @@ pub fn bubble_expanded_max_card_height(work_area: Rect) -> i32 {
     (work_area.height - 140).clamp(160, BUBBLE_EXPANDED_MAX_HEIGHT)
 }
 
+/// Computes the close button rect for a bubble card of any height (compact, expanded, or mid-transition).
+pub fn bubble_close_rect_for_card(card_rect: Rect) -> Rect {
+    let close_y = if card_rect.height <= 54 {
+        card_rect.y + ((card_rect.height - 24) / 2).max(4)
+    } else {
+        card_rect.y + 6
+    };
+    Rect::new(card_rect.right() - 30, close_y, 24, 24)
+}
+
+/// Smooth cubic ease-out curve (`1 - (1 - t)^3`) clamped to `0.0..=1.0`.
+pub fn bubble_ease_out_cubic(t: f64) -> f64 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
 /// Computes available net vertical card-stack height above and below the pet strictly inside
 /// `work_area` without overlapping the pet body.
 pub fn bubble_vertical_budgets(pet_cy: f64, work_area: Rect) -> (i32, i32) {
@@ -1035,12 +1054,7 @@ pub fn compute_bubble_stack_layout(
                 let cx = card_local_x_for(*cw);
                 let cy = (cursor_bottom - *ch).max(BUBBLE_SHADOW_PAD);
                 let card_rect = Rect::new(cx, cy, *cw, *ch);
-                let close_y = if *ch <= 54 {
-                    card_rect.y + ((*ch - 24) / 2).max(4)
-                } else {
-                    card_rect.y + 6
-                };
-                let close_rect = Rect::new(card_rect.right() - 30, close_y, 24, 24);
+                let close_rect = bubble_close_rect_for_card(card_rect);
                 let arrow_min = (card_rect.x + 22) as f64;
                 let arrow_max = (card_rect.right() - 22).max(card_rect.x + 22) as f64;
                 let arrow_x = (pet_cx - win_x as f64).clamp(arrow_min, arrow_max);
@@ -1067,12 +1081,7 @@ pub fn compute_bubble_stack_layout(
             for (pos, (orig_idx, cw, ch)) in placed_sizes.iter().enumerate() {
                 let cx = card_local_x_for(*cw);
                 let card_rect = Rect::new(cx, cursor_top, *cw, *ch);
-                let close_y = if *ch <= 54 {
-                    card_rect.y + ((*ch - 24) / 2).max(4)
-                } else {
-                    card_rect.y + 6
-                };
-                let close_rect = Rect::new(card_rect.right() - 30, close_y, 24, 24);
+                let close_rect = bubble_close_rect_for_card(card_rect);
                 let arrow_min = (card_rect.x + 22) as f64;
                 let arrow_max = (card_rect.right() - 22).max(card_rect.x + 22) as f64;
                 let arrow_x = (pet_cx - win_x as f64).clamp(arrow_min, arrow_max);
