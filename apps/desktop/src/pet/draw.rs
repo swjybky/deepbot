@@ -1,7 +1,8 @@
 //! DeepBot avatar shark Cairo renderer, 8-mood expression animations, and critically
 //! damped spring eye tracking.
 //!
-//! Frame scheduling is strictly demand-driven so `idle` and `dnd` moods wake up at ~0 fps.
+//! Frame scheduling is demand-driven: awake standby idles softly at ~24 fps while `dnd` and
+//! hidden/locked states sleep at 0 fps.
 
 use std::f64::consts::PI;
 
@@ -90,7 +91,96 @@ pub struct SleepingMotion {
     pub breath_cycles: f64,
 }
 
+/// Unified kinematic sample for default awake standby (`PetMood::Idle`, `idle_action == None`,
+/// `!dnd`) so gentle breathing, occasional playful head-tilt/sway, ambient glance, natural
+/// blinks, and contact shadow stay organically coordinated without visual clutter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StandbyMotion {
+    pub pose: IdleBodyPose,
+    pub gaze_x: f64,
+    pub gaze_y: f64,
+    pub blink: f64,
+    pub perk: f64,
+}
+
+pub const STANDBY_FRAME_INTERVAL_MS: u32 = 42;
+pub const STANDBY_CYCLE_SEC: f64 = 10.0;
+pub const STANDBY_BREATH_PERIOD_SEC: f64 = 2.5;
 pub const SLEEP_BREATH_PERIOD_SEC: f64 = 3.2;
+
+fn smooth_window_pulse(t: f64, start: f64, end: f64) -> f64 {
+    if t <= start || t >= end || end <= start {
+        return 0.0;
+    }
+    let u = (t - start) / (end - start);
+    0.5 - 0.5 * (2.0 * PI * u).cos()
+}
+
+fn standby_blink_pulse(t: f64, center: f64, duration: f64) -> f64 {
+    let half = duration * 0.5;
+    if t <= center - half || t >= center + half || duration <= 0.0 {
+        return 0.0;
+    }
+    let u = (t - (center - half)) / duration;
+    (u * PI).sin()
+}
+
+pub fn standby_motion(sec: f64) -> StandbyMotion {
+    let t = sec.max(0.0);
+    let t_cyc = t.rem_euclid(STANDBY_CYCLE_SEC);
+
+    // Gentle asymmetric breathing (4 cycles per 10s loop so the loop seam is C1-continuous).
+    let bp = (t_cyc / STANDBY_BREATH_PERIOD_SEC).fract();
+    let breath = if bp < 0.46 {
+        let u = bp / 0.46;
+        0.5 - 0.5 * (u * PI).cos()
+    } else {
+        let u = (bp - 0.46) / 0.54;
+        0.5 + 0.5 * (u * PI).cos()
+    };
+
+    let slow_phase = t_cyc * (2.0 * PI / STANDBY_CYCLE_SEC);
+    let drift_y = slow_phase.sin() * 0.45;
+    let ambient_sway = slow_phase.sin();
+    let ambient_tilt = (slow_phase - 0.35).sin();
+
+    // Two restrained, organic micro-gestures separated by calm breathing rests:
+    // 1) Curious slight rightward head-tilt & upward-right glance (1.0s..4.0s).
+    let right_curious = smooth_window_pulse(t_cyc, 1.0, 4.0);
+    // 2) Gentle left-then-right playful sway with soft glance (5.4s..9.1s).
+    let left_sway = smooth_window_pulse(t_cyc, 5.4, 7.6);
+    let right_echo = smooth_window_pulse(t_cyc, 7.1, 9.1);
+
+    let perk = right_curious
+        .max(left_sway * 0.72 + right_echo * 0.35)
+        .clamp(0.0, 1.0);
+    let stretch = (breath - 0.5) * 0.046 + perk * 0.012;
+
+    let pose = IdleBodyPose {
+        dx: ambient_sway * 0.22 + right_curious * 1.65 - left_sway * 1.55 + right_echo * 0.85,
+        dy: 0.85 - breath * 1.95 + drift_y - right_curious * 0.95 - left_sway * 0.60 - right_echo * 0.35,
+        tilt_rad: ambient_tilt * 0.010 + right_curious * 0.072 - left_sway * 0.068 + right_echo * 0.040,
+        scale_x: 1.0 - stretch * 0.82,
+        scale_y: 1.0 + stretch * 1.02,
+    };
+
+    let gaze_x = (right_curious * 0.42 - left_sway * 0.38 + right_echo * 0.24).clamp(-0.6, 0.6);
+    let gaze_y = (-right_curious * 0.16 + left_sway * 0.08 - right_echo * 0.08).clamp(-0.3, 0.3);
+
+    // Natural blinks: one soft single blink as the curious tilt settles, plus a light double blink.
+    let blink = standby_blink_pulse(t_cyc, 4.15, 0.18)
+        .max(standby_blink_pulse(t_cyc, 8.95, 0.16))
+        .max(standby_blink_pulse(t_cyc, 9.28, 0.16))
+        .clamp(0.0, 1.0);
+
+    StandbyMotion {
+        pose,
+        gaze_x,
+        gaze_y,
+        blink,
+        perk,
+    }
+}
 
 pub fn listening_motion(sec: f64) -> ListeningMotion {
     let t = sec.max(0.0);
@@ -206,8 +296,8 @@ impl PetMood {
         }
     }
 
-    /// Target frame interval in milliseconds for continuous mood animations, or `None` when the
-    /// mood is static / event-driven (`Idle` uses one-shot blink + hover spring; `Dnd` is 0 fps).
+    /// Target frame interval in milliseconds for mood-level animations, or `None` when scheduling
+    /// depends on `dnd` / idle sub-state (`Dnd` stays 0 fps; `Idle` is resolved by `PetAnimState`).
     pub const fn continuous_interval_ms(self) -> Option<u32> {
         match self {
             PetMood::Recording | PetMood::Error | PetMood::Celebrate => Some(33),
@@ -358,6 +448,9 @@ impl PetAnimState {
             self.idle_elapsed_ms = 0.0;
         }
         self.dnd = state.dnd;
+        if state.dnd || mood == PetMood::Dnd {
+            self.blink_ms = None;
+        }
         self.badge_count = state.badge_count;
         self.approval_badge_count = state.approval_badge_count;
         self.work_status = state.work_status.as_ref().map_or_else(PetWorkStatus::default, |ws| PetWorkStatus {
@@ -414,6 +507,11 @@ impl PetAnimState {
         }
     }
 
+    /// True during default awake standby (`PetMood::Idle`, not `dnd`, and neither listening nor sleeping).
+    pub fn is_standby_idle(&self) -> bool {
+        self.effective_mood() == PetMood::Idle && !self.dnd && self.idle_action.is_none()
+    }
+
     pub fn clear_idle_action(&mut self) -> bool {
         let changed = self.idle_action.is_some();
         self.idle_action = None;
@@ -428,6 +526,13 @@ impl PetAnimState {
         if let Some(action) = self.active_idle_action() {
             return Some(action.continuous_interval_ms());
         }
+        if self.is_standby_idle() {
+            return Some(if self.hover_local.is_some() {
+                33
+            } else {
+                STANDBY_FRAME_INTERVAL_MS
+            });
+        }
         None
     }
 
@@ -436,21 +541,25 @@ impl PetAnimState {
             let t = (self.elapsed_ms / 1000.0) * 2.1;
             return (t.sin() * 0.72, (t * 0.5).cos() * 0.14);
         }
-        let Some((lx, ly)) = self.hover_local else {
-            return (0.0, 0.0);
-        };
-        let dx = lx - PET_ANCHOR_X;
-        let dy = ly - PET_ANCHOR_Y;
-        let dist = dx.hypot(dy);
-        if dist < 1e-3 {
-            return (0.0, 0.0);
+        if let Some((lx, ly)) = self.hover_local {
+            let dx = lx - PET_ANCHOR_X;
+            let dy = ly - PET_ANCHOR_Y;
+            let dist = dx.hypot(dy);
+            if dist < 1e-3 {
+                return (0.0, 0.0);
+            }
+            let mag = (dist / 36.0).min(1.0);
+            return ((dx / dist) * mag, (dy / dist) * mag);
         }
-        let mag = (dist / 36.0).min(1.0);
-        ((dx / dist) * mag, (dy / dist) * mag)
+        if self.is_standby_idle() {
+            let motion = standby_motion(self.elapsed_ms / 1000.0);
+            return (motion.gaze_x, motion.gaze_y);
+        }
+        (0.0, 0.0)
     }
 
     pub fn start_blink(&mut self) {
-        if self.mood == PetMood::Idle && !self.dnd && self.active_idle_action().is_none() {
+        if self.is_standby_idle() {
             self.blink_ms = Some(0.0);
         }
     }
@@ -714,6 +823,14 @@ pub fn draw_pet(
                 scale_x = pose.scale_x;
                 scale_y = pose.scale_y;
             }
+            None if !anim.dnd => {
+                let pose = standby_motion(sec).pose;
+                dx = pose.dx;
+                dy = pose.dy;
+                tilt_rad = pose.tilt_rad;
+                scale_x = pose.scale_x;
+                scale_y = pose.scale_y;
+            }
             None => {}
         },
     }
@@ -817,8 +934,8 @@ pub fn draw_pet(
         _ => {}
     }
 
-    // 3. Soft contact shadow underneath the jelly shark (grounds idle bounce & breathing squash).
-    let (shadow_dx, shadow_scale_x, shadow_alpha) = if mood == PetMood::Idle && idle_action.is_some() {
+    // 3. Soft contact shadow underneath the jelly shark (grounds idle bounce, sway & breathing squash).
+    let (shadow_dx, shadow_scale_x, shadow_alpha) = if mood == PetMood::Idle && !anim.dnd {
         let lift = (-dy).clamp(-4.5, 5.0);
         let sx = (1.0 - lift * 0.032) * (0.5 + 0.5 * scale_x);
         let alpha = (0.30 - lift * 0.018).clamp(0.18, 0.38);
@@ -3886,22 +4003,50 @@ fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
         }
         _ => {
             // Classic glowing white capsule eyes (matching BotAvatar.tsx).
+            let standby = anim
+                .is_standby_idle()
+                .then(|| standby_motion(anim.elapsed_ms / 1000.0));
+            let perk = standby.map_or(0.0, |m| m.perk);
             let mut length = 4.2 * (1.0 - 0.2 * look_y.abs());
             if anim.mood == PetMood::Approval {
                 length *= 1.35;
             } else if anim.mood == PetMood::Recognizing {
                 length *= 0.6;
+            } else if standby.is_some() && anim.hover_local.is_none() {
+                length *= 1.0 + perk * 0.06;
             }
-            let blink = anim.blink_closeness();
+            let blink = anim
+                .blink_closeness()
+                .max(standby.map_or(0.0, |m| m.blink));
             length *= (1.0 - blink * 0.92).max(0.08);
 
+            // Whisper-soft cheek warmth during curious standby head-tilt moments.
+            if standby.is_some() && anim.hover_local.is_none() && perk > 0.08 {
+                cr.set_source_rgba(1.0, 0.54, 0.68, perk * 0.14 * opacity);
+                for side in [-1.0_f64, 1.0_f64] {
+                    cr.arc(
+                        24.0 + look_x * 2.0 + side * 10.5,
+                        base_cy + 4.3,
+                        1.9,
+                        0.0,
+                        2.0 * PI,
+                    );
+                    let _ = cr.fill();
+                }
+            }
+
+            let halo_alpha = if standby.is_some() {
+                0.30 + perk * 0.09
+            } else {
+                0.30
+            };
             let top = base_cy - length * 0.5;
             let bottom = base_cy + length * 0.5;
             for side in [-1.0_f64, 1.0_f64] {
                 let x = 24.0 + look_x * 4.4 + side * gap;
                 let w = 4.8 * (1.0 - 0.28 * (side * look_x).max(0.0));
                 // Soft outer white halo.
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.30 * opacity);
+                cr.set_source_rgba(1.0, 1.0, 1.0, halo_alpha * opacity);
                 cr.set_line_width(w + 2.0);
                 cr.new_path();
                 cr.move_to(x, top);
@@ -3925,24 +4070,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idle_and_dnd_moods_require_no_continuous_frame_timer() {
+    fn standby_runs_gentle_frame_cadence_while_dnd_stays_0fps() {
         assert_eq!(PetMood::Idle.continuous_interval_ms(), None);
         assert_eq!(PetMood::Dnd.continuous_interval_ms(), None);
         assert_eq!(PetMood::Working.continuous_interval_ms(), Some(50));
         assert_eq!(PetMood::Approval.continuous_interval_ms(), Some(42));
         assert_eq!(PetMood::Recording.continuous_interval_ms(), Some(33));
 
+        // Default awake standby animates gently at ~24fps (42ms) and boosts to 30fps (33ms) while hovered.
         let mut anim = PetAnimState::default();
-        assert!(!anim.needs_frame_timer());
-
-        // Hover starts eye tracking, leaving settles back to 0fps idle.
-        anim.hover_local = Some((PET_ANCHOR_X + 20.0, PET_ANCHOR_Y));
+        assert!(anim.is_standby_idle());
         assert!(anim.needs_frame_timer());
+        assert_eq!(anim.frame_interval_ms(), Some(STANDBY_FRAME_INTERVAL_MS));
+
+        anim.hover_local = Some((PET_ANCHOR_X + 20.0, PET_ANCHOR_Y));
+        assert_eq!(anim.frame_interval_ms(), Some(33));
         for _ in 0..40 {
             anim.advance(33.0);
         }
-        assert!(anim.eyes.x > 0.4);
+        assert!(anim.eyes.x > 0.4, "hover pointer should take priority over standby ambient gaze");
         anim.hover_local = None;
+        assert_eq!(anim.frame_interval_ms(), Some(STANDBY_FRAME_INTERVAL_MS));
+        assert!(anim.needs_frame_timer());
+
+        // Switching to DND (either via `mood: "dnd"` or `dnd: true`) settles eyes back to 0fps static.
+        anim.set_state(&PetRenderState {
+            mood: "dnd".into(),
+            dnd: true,
+            ..Default::default()
+        });
+        assert!(!anim.is_standby_idle());
+        assert_eq!(anim.frame_interval_ms(), None);
         let mut still_running = true;
         for _ in 0..80 {
             still_running = anim.advance(33.0);
@@ -3950,11 +4108,11 @@ mod tests {
                 break;
             }
         }
-        assert!(!still_running, "eye spring should settle back to 0fps idle");
+        assert!(!still_running, "DND mood should settle back to 0fps static power-saving");
     }
 
     #[test]
-    fn blink_finishes_within_duration_and_returns_to_0fps() {
+    fn blink_finishes_within_duration_and_is_suppressed_in_dnd() {
         let mut anim = PetAnimState::default();
         anim.start_blink();
         assert!(anim.needs_frame_timer());
@@ -3962,6 +4120,15 @@ mod tests {
         assert!(anim.blink_closeness() > 0.9);
         anim.advance(100.0);
         assert_eq!(anim.blink_closeness(), 0.0);
+        assert!(anim.blink_ms.is_none());
+
+        anim.set_state(&PetRenderState {
+            mood: "dnd".into(),
+            dnd: true,
+            ..Default::default()
+        });
+        anim.start_blink();
+        assert!(anim.blink_ms.is_none());
         assert!(!anim.needs_frame_timer());
     }
 
@@ -4097,12 +4264,12 @@ mod tests {
     fn direct_voice_pending_drives_recording_mood_and_continuous_animation() {
         let mut anim = PetAnimState::default();
         assert_eq!(anim.effective_mood(), PetMood::Idle);
-        assert!(!anim.needs_frame_timer());
+        assert_eq!(anim.frame_interval_ms(), Some(STANDBY_FRAME_INTERVAL_MS));
 
         anim.set_direct_voice_pending(true, false);
         assert_eq!(anim.effective_mood(), PetMood::Recording);
         assert!(anim.needs_frame_timer());
-        assert_eq!(anim.effective_mood().continuous_interval_ms(), Some(33));
+        assert_eq!(anim.frame_interval_ms(), Some(33));
 
         // Transition into real Recording state from TSX takes over seamlessly.
         anim.set_state(&PetRenderState { mood: "recording".into(), ..Default::default() });
@@ -4111,11 +4278,11 @@ mod tests {
         assert_eq!(anim.effective_mood(), PetMood::Recording);
         assert_eq!(anim.voice_elapsed_ms, 1_800);
 
-        // Ending recording returns cleanly to 0fps idle.
+        // Ending recording returns cleanly to gentle standby cadence.
         anim.set_state(&PetRenderState::default());
         anim.set_voice(0.0, 0, false);
         assert_eq!(anim.effective_mood(), PetMood::Idle);
-        assert!(!anim.needs_frame_timer());
+        assert_eq!(anim.frame_interval_ms(), Some(STANDBY_FRAME_INTERVAL_MS));
     }
 
     #[test]
@@ -4153,9 +4320,9 @@ mod tests {
 
         let mut anim = PetAnimState::default();
         assert_eq!(anim.active_idle_action(), None);
-        assert_eq!(anim.frame_interval_ms(), None);
+        assert_eq!(anim.frame_interval_ms(), Some(STANDBY_FRAME_INTERVAL_MS));
 
-        // Sleeping uses smooth 33ms cadence matching Recording while still returning to 0fps on clear.
+        // Sleeping uses smooth 33ms cadence matching Recording while still returning to standby on clear.
         anim.set_state(&PetRenderState {
             mood: "idle".into(),
             idle_action: Some("sleeping".into()),
@@ -4182,8 +4349,9 @@ mod tests {
         });
         assert_eq!(anim.active_idle_action(), None);
         assert_eq!(anim.frame_interval_ms(), None);
+        assert!(!anim.needs_frame_timer());
 
-        // Listening uses 33ms interval and clear_idle_action returns immediately to 0fps standby.
+        // Listening uses 33ms interval and clear_idle_action returns smoothly to gentle standby.
         anim.set_state(&PetRenderState {
             mood: "idle".into(),
             idle_action: Some("listening".into()),
@@ -4193,7 +4361,81 @@ mod tests {
         assert_eq!(anim.frame_interval_ms(), Some(33));
         assert!(anim.clear_idle_action());
         assert_eq!(anim.active_idle_action(), None);
-        assert!(!anim.needs_frame_timer());
+        assert_eq!(anim.frame_interval_ms(), Some(STANDBY_FRAME_INTERVAL_MS));
+        assert!(anim.needs_frame_timer());
+    }
+
+    #[test]
+    fn standby_motion_breathes_sways_glances_and_blinks_gently_within_bounds() {
+        let start = standby_motion(0.0);
+        let seam = standby_motion(STANDBY_CYCLE_SEC);
+        assert!((start.pose.dx - seam.pose.dx).abs() < 1e-6);
+        assert!((start.pose.dy - seam.pose.dy).abs() < 1e-6);
+        assert!((start.pose.tilt_rad - seam.pose.tilt_rad).abs() < 1e-6);
+        assert!((start.gaze_x - seam.gaze_x).abs() < 1e-6);
+
+        let mut min_dx = f64::INFINITY;
+        let mut max_dx = f64::NEG_INFINITY;
+        let mut min_dy = f64::INFINITY;
+        let mut max_dy = f64::NEG_INFINITY;
+        let mut min_tilt = f64::INFINITY;
+        let mut max_tilt = f64::NEG_INFINITY;
+        let mut min_gaze_x = f64::INFINITY;
+        let mut max_gaze_x = f64::NEG_INFINITY;
+        let mut saw_stretch = false;
+        let mut saw_squash = false;
+
+        for step in 0..250 {
+            let m = standby_motion(step as f64 * 0.04);
+            min_dx = min_dx.min(m.pose.dx);
+            max_dx = max_dx.max(m.pose.dx);
+            min_dy = min_dy.min(m.pose.dy);
+            max_dy = max_dy.max(m.pose.dy);
+            min_tilt = min_tilt.min(m.pose.tilt_rad);
+            max_tilt = max_tilt.max(m.pose.tilt_rad);
+            min_gaze_x = min_gaze_x.min(m.gaze_x);
+            max_gaze_x = max_gaze_x.max(m.gaze_x);
+
+            // Stay noticeably subtler than Listening/Sleeping and safely inside the 108x112 canvas.
+            assert!(m.pose.dx.abs() < 2.3, "standby sway must stay restrained");
+            assert!(m.pose.dy > -3.0 && m.pose.dy < 2.0, "standby breath lift must stay gentle");
+            assert!(m.pose.tilt_rad.abs() < 0.095, "standby head tilt must stay subtle");
+            assert!((0.0..=1.0).contains(&m.blink));
+            assert!((0.0..=1.0).contains(&m.perk));
+            if m.pose.scale_y > 1.015 && m.pose.scale_x < 0.992 {
+                saw_stretch = true;
+            }
+            if m.pose.scale_x > 1.012 && m.pose.scale_y < 0.988 {
+                saw_squash = true;
+            }
+        }
+
+        assert!(min_dx < -1.0 && max_dx > 1.2, "standby should gently sway left and right");
+        assert!(max_dy - min_dy > 2.0, "standby should have visible soft breathing lift");
+        assert!(min_tilt < -0.05 && max_tilt > 0.05, "standby should occasionally tilt playfully");
+        assert!(min_gaze_x < -0.25 && max_gaze_x > 0.25, "standby should include soft ambient glances");
+        assert!(saw_stretch && saw_squash, "standby breathing should preserve soft jelly elasticity");
+
+        // Verify natural single blink and double blink windows exist while t=0 stays open.
+        assert_eq!(standby_motion(0.0).blink, 0.0);
+        assert!(standby_motion(4.15).blink > 0.9, "single blink peak after curious tilt");
+        assert!(standby_motion(8.95).blink > 0.9, "first blink of light double blink");
+        assert_eq!(standby_motion(9.12).blink, 0.0, "open gap between double blink");
+        assert!(standby_motion(9.28).blink > 0.9, "second blink of light double blink");
+
+        // Verify ambient gaze yields immediately to pointer hover and suppresses cleanly in DND.
+        let mut anim = PetAnimState::default();
+        anim.elapsed_ms = 2500.0;
+        assert!(anim.eye_target().0 > 0.3, "standby curious moment glances right when unhovered");
+        anim.hover_local = Some((PET_ANCHOR_X - 30.0, PET_ANCHOR_Y));
+        assert!(anim.eye_target().0 < -0.7, "pointer hover must override ambient standby gaze");
+        anim.hover_local = None;
+        anim.set_state(&PetRenderState {
+            mood: "idle".into(),
+            dnd: true,
+            ..Default::default()
+        });
+        assert_eq!(anim.eye_target(), (0.0, 0.0), "DND must keep eyes centered and still");
     }
 
     #[test]

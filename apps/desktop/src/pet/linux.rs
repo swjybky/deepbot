@@ -14,7 +14,7 @@ use std::time::Instant;
 use gtk4::{cairo, gdk, gio, glib, prelude::*};
 
 use super::draw::{
-    BubbleMetrics, BubbleStackAnimState, PetAnimState, PetMood, draw_bubble_stack,
+    BubbleMetrics, BubbleStackAnimState, PetAnimState, draw_bubble_stack,
     draw_context_menu, draw_pet, draw_radial_menu, measure_bubble_metrics_bounded,
 };
 use super::geometry::{
@@ -42,7 +42,6 @@ const PET_CONTEXT_POPOVER_CLASS: &str = "deepbot-pet-context-popover";
 const MAIN_WINDOW_CLASS: &str = "nsh-main-window";
 const HIDE_ON_CLOSE_CLASS: &str = "nsh-hide-on-close";
 const SNAP_DURATION_MS: f64 = 180.0;
-const BLINK_INTERVAL_MS: u64 = 5300;
 const PET_ALREADY_RUNNING_DETAIL: &str = "已有另一个 DeepBot 实例正在显示桌面宠物，当前窗口不重复创建";
 
 #[derive(Debug)]
@@ -436,7 +435,6 @@ struct PetWindowRuntime {
     drag: RefCell<DragState>,
     long_press_timer: RefCell<Option<glib::SourceId>>,
     frame_timer: RefCell<Option<(u32, glib::SourceId)>>,
-    blink_timer: RefCell<Option<glib::SourceId>>,
     snap_timer: RefCell<Option<glib::SourceId>>,
     last_frame_at: RefCell<Option<Instant>>,
     monitors_signal: RefCell<Option<(gio::ListModel, glib::SignalHandlerId)>>,
@@ -445,9 +443,6 @@ struct PetWindowRuntime {
 impl PetWindowRuntime {
     fn cancel_timers(&self) {
         if let Some((_, id)) = self.frame_timer.borrow_mut().take() {
-            id.remove();
-        }
-        if let Some(id) = self.blink_timer.borrow_mut().take() {
             id.remove();
         }
         if let Some(id) = self.snap_timer.borrow_mut().take() {
@@ -1447,25 +1442,16 @@ impl PetWindowRuntime {
             if let Some((_, old)) = self.frame_timer.borrow_mut().take() {
                 old.remove();
             }
-            if let Some(id) = self.blink_timer.borrow_mut().take() {
-                id.remove();
-            }
             *self.last_frame_at.borrow_mut() = None;
             return;
         }
 
         let anim = self.anim.borrow();
         let needs_frame = anim.needs_frame_timer();
-        let eff_mood = anim.effective_mood();
         let interval = anim.frame_interval_ms().unwrap_or(33);
-        let should_schedule_blink =
-            !needs_frame && eff_mood == PetMood::Idle && !anim.dnd && anim.active_idle_action().is_none();
         drop(anim);
 
         if needs_frame {
-            if let Some(id) = self.blink_timer.borrow_mut().take() {
-                id.remove();
-            }
             let restart = match *self.frame_timer.borrow() {
                 Some((cur, _)) => cur != interval,
                 None => true,
@@ -1513,26 +1499,6 @@ impl PetWindowRuntime {
                 old.remove();
             }
             *self.last_frame_at.borrow_mut() = None;
-            if should_schedule_blink && self.blink_timer.borrow().is_none() {
-                let weak = Rc::downgrade(self);
-                let id = glib::timeout_add_local_once(
-                    std::time::Duration::from_millis(BLINK_INTERVAL_MS),
-                    move || {
-                        let Some(rt) = weak.upgrade() else {
-                            return;
-                        };
-                        *rt.blink_timer.borrow_mut() = None;
-                        rt.anim.borrow_mut().start_blink();
-                        rt.drawing_area.queue_draw();
-                        rt.sync_timers();
-                    },
-                );
-                *self.blink_timer.borrow_mut() = Some(id);
-            } else if !should_schedule_blink
-                && let Some(id) = self.blink_timer.borrow_mut().take()
-            {
-                id.remove();
-            }
         }
     }
 
@@ -1976,7 +1942,6 @@ impl LinuxPetHost {
             drag: RefCell::new(DragState::default()),
             long_press_timer: RefCell::new(None),
             frame_timer: RefCell::new(None),
-            blink_timer: RefCell::new(None),
             snap_timer: RefCell::new(None),
             last_frame_at: RefCell::new(None),
             monitors_signal: RefCell::new(None),
