@@ -37,21 +37,15 @@ const BLINK_DURATION_MS: f64 = 160.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PetIdleAction {
-    Eating,
     Listening,
     Sleeping,
-    Stretching,
-    Strolling,
 }
 
 impl PetIdleAction {
     pub fn parse(raw: Option<&str>) -> Option<Self> {
         match raw? {
-            "eating" => Some(PetIdleAction::Eating),
             "listening" => Some(PetIdleAction::Listening),
             "sleeping" => Some(PetIdleAction::Sleeping),
-            "stretching" => Some(PetIdleAction::Stretching),
-            "strolling" => Some(PetIdleAction::Strolling),
             _ => None,
         }
     }
@@ -60,8 +54,7 @@ impl PetIdleAction {
     pub const fn continuous_interval_ms(self) -> u32 {
         match self {
             PetIdleAction::Sleeping => 80,
-            PetIdleAction::Eating | PetIdleAction::Listening | PetIdleAction::Stretching => 50,
-            PetIdleAction::Strolling => 33,
+            PetIdleAction::Listening => 50,
         }
     }
 }
@@ -187,9 +180,6 @@ pub struct PetAnimState {
     pub mood: PetMood,
     pub idle_action: Option<PetIdleAction>,
     pub idle_elapsed_ms: f64,
-    pub patrol_leg_progress: f64,
-    pub patrol_stride_phase: f64,
-    pub patrol_facing: f64,
     pub dnd: bool,
     target_bot_rgb: Option<(f64, f64, f64)>,
     shape: SharkShape,
@@ -212,9 +202,6 @@ impl Default for PetAnimState {
             mood: PetMood::Idle,
             idle_action: None,
             idle_elapsed_ms: 0.0,
-            patrol_leg_progress: 0.0,
-            patrol_stride_phase: 0.0,
-            patrol_facing: -1.0,
             dnd: false,
             target_bot_rgb: None,
             shape: SharkShape::new(None),
@@ -248,10 +235,6 @@ impl PetAnimState {
         if self.idle_action != next_idle {
             self.idle_action = next_idle;
             self.idle_elapsed_ms = 0.0;
-            if next_idle != Some(PetIdleAction::Strolling) {
-                self.patrol_leg_progress = 0.0;
-                self.patrol_stride_phase = 0.0;
-            }
         }
         self.dnd = state.dnd;
         self.badge_count = state.badge_count;
@@ -311,18 +294,10 @@ impl PetAnimState {
     }
 
     pub fn clear_idle_action(&mut self) -> bool {
-        let changed = self.idle_action.is_some() || self.patrol_leg_progress > 0.0;
+        let changed = self.idle_action.is_some();
         self.idle_action = None;
         self.idle_elapsed_ms = 0.0;
-        self.patrol_leg_progress = 0.0;
-        self.patrol_stride_phase = 0.0;
         changed
-    }
-
-    pub fn set_patrol_pose(&mut self, leg_progress: f64, stride_phase: f64, facing: f64) {
-        self.patrol_leg_progress = leg_progress.clamp(0.0, 1.0);
-        self.patrol_stride_phase = stride_phase;
-        self.patrol_facing = if facing >= 0.0 { 1.0 } else { -1.0 };
     }
 
     pub fn frame_interval_ms(&self) -> Option<u32> {
@@ -339,12 +314,6 @@ impl PetAnimState {
         if self.mood == PetMood::Working {
             let t = (self.elapsed_ms / 1000.0) * 2.1;
             return (t.sin() * 0.72, (t * 0.5).cos() * 0.14);
-        }
-        if let Some(PetIdleAction::Strolling) = self.active_idle_action()
-            && self.hover_local.is_none()
-        {
-            let glance = (self.idle_elapsed_ms / 1000.0 * 1.4).sin() * 0.18;
-            return (self.patrol_facing * 0.48, -0.06 + glance);
         }
         let Some((lx, ly)) = self.hover_local else {
             return (0.0, 0.0);
@@ -574,8 +543,6 @@ pub fn draw_pet(
 
     // Mood & idle-routine motion offsets (body bounce / shake / tilt / non-uniform breathing scale).
     let (mut dx, mut dy, mut tilt_rad, mut scale_x, mut scale_y) = (0.0, 0.0, 0.0, 1.0, 1.0);
-    let mut stretch_phase_factor = 0.0_f64;
-    let mut yawn_phase_factor = 0.0_f64;
     match mood {
         PetMood::Recording => {
             let lvl = anim.voice_level.clamp(0.0, 1.0);
@@ -610,13 +577,6 @@ pub fn draw_pet(
         }
         PetMood::Dnd => {}
         PetMood::Idle => match idle_action {
-            Some(PetIdleAction::Eating) => {
-                let chew = (idle_sec * 5.8).sin();
-                dy = -chew.abs() * 2.2;
-                tilt_rad = (idle_sec * 2.9).sin() * 0.042;
-                scale_x = 1.0 + 0.032 * chew;
-                scale_y = 1.0 - 0.032 * chew;
-            }
             Some(PetIdleAction::Listening) => {
                 let beat = idle_sec * 3.2;
                 tilt_rad = beat.sin() * 0.085;
@@ -631,30 +591,6 @@ pub fn draw_pet(
                 tilt_rad = 0.068 + breath * 0.014;
                 scale_x = 1.0 + 0.034 * breath;
                 scale_y = 1.0 - 0.028 * breath;
-            }
-            Some(PetIdleAction::Stretching) => {
-                let cycle = (idle_sec % 4.4) / 4.4;
-                if cycle < 0.48 {
-                    let t = cycle / 0.48;
-                    stretch_phase_factor = (t * PI).sin();
-                    scale_y = 1.0 + 0.14 * stretch_phase_factor;
-                    scale_x = 1.0 - 0.10 * stretch_phase_factor;
-                    dy = -5.6 * stretch_phase_factor;
-                    tilt_rad = (t * 2.0 * PI).sin() * 0.035;
-                } else if cycle < 0.90 {
-                    let t = (cycle - 0.48) / 0.42;
-                    yawn_phase_factor = (t * PI).sin();
-                    scale_y = 1.0 - 0.045 * yawn_phase_factor;
-                    scale_x = 1.0 + 0.045 * yawn_phase_factor;
-                    dy = 1.6 * yawn_phase_factor;
-                    tilt_rad = -0.055 * yawn_phase_factor;
-                }
-            }
-            Some(PetIdleAction::Strolling) => {
-                let lp = anim.patrol_leg_progress.clamp(0.0, 1.0);
-                let stride = anim.patrol_stride_phase;
-                dy = -7.5 * lp - stride.sin().abs() * 2.4 * lp;
-                tilt_rad = stride.sin() * 0.068 * lp;
             }
             None => {}
         },
@@ -748,30 +684,15 @@ pub fn draw_pet(
 
     // 3. Soft contact shadow underneath the jelly shark.
     cr.save().ok();
-    let shadow_y = if idle_action == Some(PetIdleAction::Strolling) {
-        PET_ANCHOR_Y + 34.0 + anim.patrol_leg_progress * 8.0
-    } else {
-        PET_ANCHOR_Y + 34.0
-    };
-    let shadow_r = if idle_action == Some(PetIdleAction::Strolling) {
-        28.0 - anim.patrol_leg_progress * 4.5
-    } else {
-        28.0
-    };
-    cr.translate(PET_ANCHOR_X, shadow_y);
+    cr.translate(PET_ANCHOR_X, PET_ANCHOR_Y + 34.0);
     cr.scale(1.0, 0.32);
-    let shadow = cairo::RadialGradient::new(0.0, 0.0, 2.0, 0.0, 0.0, shadow_r);
+    let shadow = cairo::RadialGradient::new(0.0, 0.0, 2.0, 0.0, 0.0, 28.0);
     shadow.add_color_stop_rgba(0.0, 0.08, 0.03, 0.22, 0.30 * opacity);
     shadow.add_color_stop_rgba(1.0, 0.08, 0.03, 0.22, 0.0);
     let _ = cr.set_source(&shadow);
-    cr.arc(0.0, 0.0, shadow_r, 0.0, 2.0 * PI);
+    cr.arc(0.0, 0.0, 28.0, 0.0, 2.0 * PI);
     let _ = cr.fill();
     cr.restore().ok();
-
-    // 3b. Walking legs rendered behind the lower body when strolling.
-    if idle_action == Some(PetIdleAction::Strolling) && anim.patrol_leg_progress > 0.01 {
-        draw_strolling_legs(cr, cx, cy, anim, opacity);
-    }
 
     // 4. Selected Bot’s shark body (48x48 grid scaled to ~70x70 centered on anchor).
     let body_size = 70.0;
@@ -785,15 +706,10 @@ pub fn draw_pet(
     cr.scale(unit * scale_x, unit * scale_y);
     cr.translate(-24.0, -25.0);
 
-    // Stretching arms behind/around the body shoulders.
-    if idle_action == Some(PetIdleAction::Stretching) && stretch_phase_factor > 0.04 {
-        draw_stretching_arms(cr, anim, stretch_phase_factor, opacity);
-    }
-
     draw_shark_body(cr, anim, opacity);
 
     // 5. Eyes & mood / idle-routine facial expressions (in the 48x48 body coordinate space).
-    draw_eyes(cr, anim, opacity, stretch_phase_factor, yawn_phase_factor);
+    draw_eyes(cr, anim, opacity);
 
     // Over-ear headphones anchored to the body so they sway naturally with the music beat.
     if idle_action == Some(PetIdleAction::Listening) {
@@ -804,19 +720,13 @@ pub fn draw_pet(
 
     // 5b. Idle-routine foreground props & floating particles (in window coordinates).
     match idle_action {
-        Some(PetIdleAction::Eating) => {
-            draw_eating_props(cr, cx, cy, idle_sec, opacity);
-        }
         Some(PetIdleAction::Listening) => {
             draw_music_notes(cr, cx, cy, idle_sec, opacity);
         }
         Some(PetIdleAction::Sleeping) => {
             draw_sleeping_zzz(cr, cx, cy, idle_sec, opacity);
         }
-        Some(PetIdleAction::Stretching) => {
-            draw_stretching_fx(cr, cx, cy, stretch_phase_factor, yawn_phase_factor, opacity);
-        }
-        _ => {}
+        None => {}
     }
 
     // 6. Recording / listening foreground indicators: top status pill + bottom animated EQ bars.
@@ -2905,118 +2815,6 @@ pub fn draw_context_menu(
 }
 
 #[cfg(target_os = "linux")]
-fn draw_strolling_legs(
-    cr: &cairo::Context,
-    cx: f64,
-    cy: f64,
-    anim: &PetAnimState,
-    opacity: f64,
-) {
-    let lp = anim.patrol_leg_progress.clamp(0.0, 1.0);
-    let stride = anim.patrol_stride_phase;
-    let facing = if anim.patrol_facing >= 0.0 { 1.0 } else { -1.0 };
-    let (r, g, b) = anim.target_bot_rgb.unwrap_or(BRAND_PURPLE);
-    let leg_r = (r * 0.76).clamp(0.0, 1.0);
-    let leg_g = (g * 0.76).clamp(0.0, 1.0);
-    let leg_b = (b * 0.76).clamp(0.0, 1.0);
-
-    let hip_y = cy + 23.0;
-    let leg_len = 16.5 * lp;
-
-    // Draw back leg first, then front leg for natural depth.
-    for (idx, side) in [(-1.0_f64), 1.0_f64].into_iter().enumerate() {
-        let phase = stride + if idx == 0 { 0.0 } else { PI };
-        let swing_x = phase.sin() * 6.8 * lp;
-        let lift_y = phase.cos().max(0.0) * 4.8 * lp;
-
-        let hip_x = cx + side * 10.5;
-        let foot_x = hip_x + swing_x;
-        let foot_y = hip_y + leg_len - lift_y;
-
-        cr.save().ok();
-        cr.set_line_cap(cairo::LineCap::Round);
-        cr.set_line_join(cairo::LineJoin::Round);
-
-        // Crisp subtle dark-outline / light-rim leg stalk so legs pop on both light & dark wallpapers.
-        cr.set_source_rgba(0.10, 0.09, 0.16, 0.45 * opacity);
-        cr.set_line_width(7.6);
-        cr.move_to(hip_x, hip_y);
-        cr.line_to(foot_x, foot_y);
-        let _ = cr.stroke();
-
-        cr.set_source_rgba(leg_r, leg_g, leg_b, 0.98 * opacity);
-        cr.set_line_width(5.6);
-        cr.move_to(hip_x, hip_y);
-        cr.line_to(foot_x, foot_y);
-        let _ = cr.stroke();
-
-        // Cute rounded little foot pointing toward walking direction.
-        let shoe_cx = foot_x + facing * 3.0 * lp;
-        let shoe_cy = foot_y + 1.2 * lp;
-        cr.save().ok();
-        cr.translate(shoe_cx, shoe_cy);
-        cr.scale(1.0, 0.68);
-        cr.set_source_rgba(0.10, 0.09, 0.16, 0.45 * opacity);
-        cr.arc(0.0, 0.0, 5.4 * lp.max(0.2), 0.0, 2.0 * PI);
-        let _ = cr.fill();
-        cr.set_source_rgba(
-            (r * 0.62).clamp(0.0, 1.0),
-            (g * 0.62).clamp(0.0, 1.0),
-            (b * 0.62).clamp(0.0, 1.0),
-            0.98 * opacity,
-        );
-        cr.arc(0.0, 0.0, 4.3 * lp.max(0.2), 0.0, 2.0 * PI);
-        let _ = cr.fill();
-        // Tiny shoe specular dot.
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.48 * opacity);
-        cr.arc(facing * 1.1, -1.2, 1.3 * lp, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-        cr.restore().ok();
-
-        cr.restore().ok();
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn draw_stretching_arms(
-    cr: &cairo::Context,
-    anim: &PetAnimState,
-    stretch: f64,
-    opacity: f64,
-) {
-    let (r, g, b) = anim.target_bot_rgb.unwrap_or(BRAND_PURPLE);
-    let arm_r = (r * 0.92).clamp(0.0, 1.0);
-    let arm_g = (g * 0.92).clamp(0.0, 1.0);
-    let arm_b = (b * 0.92).clamp(0.0, 1.0);
-
-    cr.save().ok();
-    cr.set_line_cap(cairo::LineCap::Round);
-    for side in [-1.0_f64, 1.0_f64] {
-        let sx = 24.0 + side * 14.0;
-        let sy = 20.5;
-        let ex = 24.0 + side * (17.5 + 3.2 * stretch);
-        let ey = 20.5 - 15.5 * stretch;
-        let ctrl_x = 24.0 + side * (18.5 + 1.5 * stretch);
-        let ctrl_y = 20.5 - 6.0 * stretch;
-
-        // Soft rim for contrast.
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.34 * opacity);
-        cr.set_line_width(7.4);
-        cr.move_to(sx, sy);
-        cr.curve_to(ctrl_x, ctrl_y, ctrl_x, ey + 2.0, ex, ey);
-        let _ = cr.stroke();
-
-        // Rounded jelly arm fill.
-        cr.set_source_rgba(arm_r, arm_g, arm_b, 0.98 * opacity);
-        cr.set_line_width(5.6);
-        cr.move_to(sx, sy);
-        cr.curve_to(ctrl_x, ctrl_y, ctrl_x, ey + 2.0, ex, ey);
-        let _ = cr.stroke();
-    }
-    cr.restore().ok();
-}
-
-#[cfg(target_os = "linux")]
 fn draw_headphones(cr: &cairo::Context, sec: f64, opacity: f64) {
     let beat = 0.5 + 0.5 * (sec * 6.4).sin();
     cr.save().ok();
@@ -3167,105 +2965,6 @@ fn draw_music_notes(cr: &cairo::Context, cx: f64, cy: f64, sec: f64, opacity: f6
 }
 
 #[cfg(target_os = "linux")]
-fn draw_eating_props(cr: &cairo::Context, cx: f64, cy: f64, sec: f64, opacity: f64) {
-    let chew = (sec * 5.8).sin();
-    let bowl_x = (cx + 16.5).clamp(52.0, 82.0);
-    let bowl_y = (cy + 20.5 - chew.abs() * 1.4).clamp(64.0, 92.0);
-
-    cr.save().ok();
-    cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_line_join(cairo::LineJoin::Round);
-
-    // Rising gentle warm steam curls above the bowl.
-    for i in 0..2 {
-        let phase = (sec * 0.65 + i as f64 * 0.5).fract();
-        let alpha = (phase * 4.0).min(1.0) * (1.0 - phase) * 0.72 * opacity;
-        if alpha > 0.02 {
-            let sx = bowl_x - 4.0 + i as f64 * 8.0 + (phase * 5.0).sin() * 1.8;
-            let sy = bowl_y - 10.0 - phase * 11.0;
-            cr.set_source_rgba(1.0, 0.98, 0.94, alpha);
-            cr.set_line_width(1.6);
-            cr.move_to(sx, sy + 4.5);
-            cr.curve_to(sx - 2.2, sy + 2.2, sx + 2.2, sy - 1.0, sx, sy - 3.5);
-            let _ = cr.stroke();
-        }
-    }
-
-    // Fluffy steamed rice mound inside the bowl.
-    cr.set_source_rgba(0.16, 0.14, 0.20, 0.42 * opacity);
-    cr.arc(bowl_x, bowl_y - 3.2, 10.2, PI, 2.0 * PI);
-    let _ = cr.fill();
-
-    cr.set_source_rgba(0.99, 0.98, 0.96, 0.98 * opacity);
-    cr.arc(bowl_x, bowl_y - 3.0, 9.2, PI, 2.0 * PI);
-    let _ = cr.fill();
-
-    // Two tiny sesame / topping dots on the rice mound.
-    cr.set_source_rgba(0.32, 0.26, 0.22, 0.75 * opacity);
-    cr.arc(bowl_x - 2.8, bowl_y - 7.5, 0.9, 0.0, 2.0 * PI);
-    cr.arc(bowl_x + 2.2, bowl_y - 8.4, 0.9, 0.0, 2.0 * PI);
-    let _ = cr.fill();
-
-    // Cute ceramic bowl body (half-ellipse cup with coral rim stripe).
-    cr.save().ok();
-    cr.translate(bowl_x, bowl_y - 3.0);
-    // Subtle dark outer contour.
-    cr.new_path();
-    cr.move_to(-12.2, 0.0);
-    cr.curve_to(-12.2, 11.5, -6.5, 13.8, 0.0, 13.8);
-    cr.curve_to(6.5, 13.8, 12.2, 11.5, 12.2, 0.0);
-    cr.close_path();
-    cr.set_source_rgba(0.98, 0.95, 0.90, 0.98 * opacity);
-    let _ = cr.fill_preserve();
-    cr.set_source_rgba(0.20, 0.16, 0.24, 0.52 * opacity);
-    cr.set_line_width(1.4);
-    let _ = cr.stroke();
-
-    // Warm terracotta decorative band across bowl.
-    cr.set_source_rgba(0.92, 0.42, 0.28, 0.92 * opacity);
-    cr.set_line_width(2.8);
-    cr.move_to(-10.3, 4.2);
-    cr.curve_to(-4.0, 6.2, 4.0, 6.2, 10.3, 4.2);
-    let _ = cr.stroke();
-    cr.restore().ok();
-
-    // Animated warm wooden chopsticks dipping toward the pet's mouth.
-    let dip = (sec * 5.8).sin() * 2.2;
-    for idx in 0..2 {
-        let spread = idx as f64 * 3.0;
-        let x1 = bowl_x - 6.0 - dip * 0.4;
-        let y1 = bowl_y - 8.0 - spread * 0.35 + dip * 0.5;
-        let x2 = bowl_x + 15.5;
-        let y2 = bowl_y - 16.5 + spread * 1.15 - dip * 0.35;
-
-        cr.set_source_rgba(0.14, 0.09, 0.06, 0.55 * opacity);
-        cr.set_line_width(3.2);
-        cr.move_to(x1, y1);
-        cr.line_to(x2, y2);
-        let _ = cr.stroke();
-
-        cr.set_source_rgba(0.84, 0.58, 0.32, 0.98 * opacity);
-        cr.set_line_width(1.9);
-        cr.move_to(x1, y1);
-        cr.line_to(x2, y2);
-        let _ = cr.stroke();
-    }
-
-    // Playful tiny floating golden crumb / joy sparkles near cheek.
-    for i in 0..2 {
-        let p = (sec * 1.1 + i as f64 * 0.52).fract();
-        let a = (1.0 - p) * 0.85 * opacity;
-        let sx = bowl_x - 16.0 - p * 8.0 + i as f64 * 4.0;
-        let sy = bowl_y - 14.0 - p * 7.0 + i as f64 * 5.0;
-        cr.set_source_rgba(1.0, 0.86, 0.42, a);
-        cr.arc(sx, sy, 1.7 * (1.0 - p * 0.4), 0.0, 2.0 * PI);
-        let _ = cr.fill();
-    }
-
-    cr.restore().ok();
-}
-
-#[cfg(target_os = "linux")]
 fn draw_vector_z(cr: &cairo::Context, x: f64, y: f64, size: f64, alpha: f64) {
     let hw = size * 0.44;
     let hh = size * 0.50;
@@ -3327,65 +3026,7 @@ fn draw_sleeping_zzz(cr: &cairo::Context, cx: f64, cy: f64, sec: f64, opacity: f
 }
 
 #[cfg(target_os = "linux")]
-fn draw_stretching_fx(
-    cr: &cairo::Context,
-    cx: f64,
-    cy: f64,
-    stretch: f64,
-    yawn: f64,
-    opacity: f64,
-) {
-    cr.save().ok();
-    cr.set_line_cap(cairo::LineCap::Round);
-
-    // Radiant upward stretch motion arcs above the head during the stretch peak.
-    if stretch > 0.12 {
-        let a = (stretch * 0.92).min(0.95) * opacity;
-        for side in [-1.0_f64, 0.0_f64, 1.0_f64] {
-            let angle = -PI * 0.5 + side * 0.42;
-            let r1 = 36.0 + stretch * 3.0;
-            let r2 = 43.0 + stretch * 4.5;
-            let x1 = (cx + angle.cos() * r1).clamp(8.0, 100.0);
-            let y1 = (cy + angle.sin() * r1).clamp(6.0, 56.0);
-            let x2 = (cx + angle.cos() * r2).clamp(8.0, 100.0);
-            let y2 = (cy + angle.sin() * r2).clamp(4.0, 52.0);
-
-            cr.set_source_rgba(0.14, 0.12, 0.20, a * 0.55);
-            cr.set_line_width(3.6);
-            cr.move_to(x1, y1);
-            cr.line_to(x2, y2);
-            let _ = cr.stroke();
-
-            cr.set_source_rgba(1.0, 0.88, 0.44, a);
-            cr.set_line_width(2.1);
-            cr.move_to(x1, y1);
-            cr.line_to(x2, y2);
-            let _ = cr.stroke();
-        }
-    }
-
-    // Soft misty sigh puff drifting to the right during the yawn phase.
-    if yawn > 0.18 {
-        let a = (yawn * 0.72).min(0.75) * opacity;
-        let px = (cx + 18.0 + yawn * 10.0).clamp(64.0, 98.0);
-        let py = cy + 6.0 - yawn * 3.0;
-        cr.set_source_rgba(1.0, 1.0, 1.0, a * 0.85);
-        cr.arc(px, py, 3.2 + yawn * 1.4, 0.0, 2.0 * PI);
-        cr.arc(px + 4.5, py - 1.5, 2.2 + yawn * 0.9, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-    }
-
-    cr.restore().ok();
-}
-
-#[cfg(target_os = "linux")]
-fn draw_eyes(
-    cr: &cairo::Context,
-    anim: &PetAnimState,
-    opacity: f64,
-    stretch_factor: f64,
-    yawn_factor: f64,
-) {
+fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
     let look_x = anim.eyes.x;
     let look_y = anim.eyes.y;
     let gap = 6.2 * (1.0 - 0.18 * look_x.abs());
@@ -3399,34 +3040,6 @@ fn draw_eyes(
         && let Some(action) = anim.active_idle_action()
     {
         match action {
-            PetIdleAction::Eating => {
-                // Blissful happy smiling crescent eyes (^ ^).
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.98 * opacity);
-                cr.set_line_width(3.1);
-                for side in [-1.0_f64, 1.0_f64] {
-                    let x = 24.0 + side * gap;
-                    cr.new_path();
-                    cr.arc(x, base_cy + 1.4, 3.5, PI * 1.12, PI * 1.88);
-                    let _ = cr.stroke();
-                }
-                // Warm rosy cheeks.
-                cr.set_source_rgba(1.0, 0.48, 0.56, 0.45 * opacity);
-                for side in [-1.0_f64, 1.0_f64] {
-                    cr.arc(24.0 + side * 11.0, base_cy + 4.2, 2.6, 0.0, 2.0 * PI);
-                    let _ = cr.fill();
-                }
-                // Animated munching mouth below eyes.
-                let open = 0.5 + 0.5 * ((anim.idle_elapsed_ms / 1000.0) * 5.8).sin();
-                let mh = 1.1 + open * 2.4;
-                cr.save().ok();
-                cr.translate(24.0, base_cy + 6.4);
-                cr.scale(1.25, mh / 2.6);
-                cr.set_source_rgba(0.28, 0.12, 0.18, 0.85 * opacity);
-                cr.arc(0.0, 0.0, 2.4, 0.0, 2.0 * PI);
-                let _ = cr.fill();
-                cr.restore().ok();
-                return;
-            }
             PetIdleAction::Listening => {
                 // Relaxed vibing upturned arcs gently swaying with the beat.
                 let sway = ((anim.idle_elapsed_ms / 1000.0) * 3.2).sin() * 0.6;
@@ -3465,62 +3078,6 @@ fn draw_eyes(
                     let _ = cr.fill();
                 }
                 return;
-            }
-            PetIdleAction::Stretching => {
-                if stretch_factor > 0.12 {
-                    // Tightly squinted joyful stretch eyes (> <).
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.98 * opacity);
-                    cr.set_line_width(3.0);
-                    for side in [-1.0_f64, 1.0_f64] {
-                        let x = 24.0 + side * gap;
-                        cr.new_path();
-                        cr.move_to(x + side * 2.6, base_cy - 2.0);
-                        cr.line_to(x - side * 2.2, base_cy + 0.1);
-                        cr.line_to(x + side * 2.6, base_cy + 2.2);
-                        let _ = cr.stroke();
-                    }
-                    // Tiny pleased open-stretch smile.
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.88 * opacity);
-                    cr.set_line_width(2.0);
-                    cr.new_path();
-                    cr.arc(24.0, base_cy + 5.6, 2.4, PI * 0.15, PI * 0.85);
-                    let _ = cr.stroke();
-                    return;
-                }
-                if yawn_factor > 0.08 {
-                    // Tightly closed sleepy yawn eyes.
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.96 * opacity);
-                    cr.set_line_width(3.0);
-                    for side in [-1.0_f64, 1.0_f64] {
-                        let x = 24.0 + side * gap;
-                        cr.new_path();
-                        cr.move_to(x - 3.2, base_cy + 0.3);
-                        cr.curve_to(x - 1.0, base_cy - 1.8, x + 1.0, base_cy - 1.8, x + 3.2, base_cy + 0.3);
-                        let _ = cr.stroke();
-                    }
-                    // Expressive round yawning 'O' mouth with cute tongue accent.
-                    let rx = 2.6 + yawn_factor * 2.4;
-                    let ry = 2.2 + yawn_factor * 3.8;
-                    cr.save().ok();
-                    cr.translate(24.0, base_cy + 7.2);
-                    cr.scale(rx, ry);
-                    cr.set_source_rgba(0.24, 0.10, 0.18, 0.90 * opacity);
-                    cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * PI);
-                    let _ = cr.fill();
-                    cr.set_source_rgba(0.96, 0.48, 0.56, 0.88 * opacity);
-                    cr.arc(0.0, 0.45, 0.52, PI * 1.05, PI * 1.95);
-                    let _ = cr.fill();
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.80 * opacity);
-                    cr.set_line_width(0.26);
-                    cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * PI);
-                    let _ = cr.stroke();
-                    cr.restore().ok();
-                    return;
-                }
-                // Brief neutral settle between stretch & yawn falls through to classic eyes.
-            }
-            PetIdleAction::Strolling => {
-                // Falls through to bright curious classic eyes tracking walking direction.
             }
         }
     }
@@ -3857,11 +3414,11 @@ mod tests {
 
     #[test]
     fn idle_actions_parse_gate_on_idle_mood_and_select_low_power_intervals() {
-        assert_eq!(PetIdleAction::parse(Some("eating")), Some(PetIdleAction::Eating));
         assert_eq!(PetIdleAction::parse(Some("listening")), Some(PetIdleAction::Listening));
         assert_eq!(PetIdleAction::parse(Some("sleeping")), Some(PetIdleAction::Sleeping));
-        assert_eq!(PetIdleAction::parse(Some("stretching")), Some(PetIdleAction::Stretching));
-        assert_eq!(PetIdleAction::parse(Some("strolling")), Some(PetIdleAction::Strolling));
+        assert_eq!(PetIdleAction::parse(Some("eating")), None);
+        assert_eq!(PetIdleAction::parse(Some("stretching")), None);
+        assert_eq!(PetIdleAction::parse(Some("strolling")), None);
         assert_eq!(PetIdleAction::parse(Some("unknown")), None);
         assert_eq!(PetIdleAction::parse(None), None);
 
@@ -3897,17 +3454,16 @@ mod tests {
         assert_eq!(anim.active_idle_action(), None);
         assert_eq!(anim.frame_interval_ms(), None);
 
-        // Strolling uses 33ms smooth interval and clear_idle_action resets legs immediately.
+        // Listening uses 50ms interval and clear_idle_action returns immediately to 0fps standby.
         anim.set_state(&PetRenderState {
             mood: "idle".into(),
-            idle_action: Some("strolling".into()),
+            idle_action: Some("listening".into()),
             ..Default::default()
         });
-        anim.set_patrol_pose(0.85, 2.4, -1.0);
-        assert_eq!(anim.frame_interval_ms(), Some(33));
+        assert_eq!(anim.active_idle_action(), Some(PetIdleAction::Listening));
+        assert_eq!(anim.frame_interval_ms(), Some(50));
         assert!(anim.clear_idle_action());
         assert_eq!(anim.active_idle_action(), None);
-        assert_eq!(anim.patrol_leg_progress, 0.0);
         assert!(!anim.needs_frame_timer());
     }
 

@@ -22,10 +22,9 @@ import {
 } from "../ui/state/desktop-pet";
 import {
   DEFAULT_PET_IDLE_TIMINGS,
+  PET_IDLE_ACTIONS,
   PetIdleController,
-  petIdleWeightsForBand,
-  pickWeightedIdleAction,
-  resolvePetIdleTimeBand,
+  isPetLateNight,
   type PetIdleSyncInputs,
 } from "../ui/state/pet-idle";
 import { preferences, setPreference } from "../ui/state/preferences";
@@ -163,124 +162,89 @@ function resetAll() {
   setPreference("focusDndUntil", null);
 }
 
-test("resolvePetIdleTimeBand and weights reflect meal times, afternoon tea, post-lunch, regular daytime, and late night", () => {
-  expect(resolvePetIdleTimeBand(7, 30)).toBe("meal");
-  expect(resolvePetIdleTimeBand(12, 15)).toBe("meal");
-  expect(resolvePetIdleTimeBand(18, 45)).toBe("meal");
-  expect(resolvePetIdleTimeBand(15, 30)).toBe("afternoon_tea");
-  expect(resolvePetIdleTimeBand(13, 45)).toBe("post_lunch");
-  expect(resolvePetIdleTimeBand(10, 0)).toBe("regular");
-  expect(resolvePetIdleTimeBand(21, 15)).toBe("regular");
-  expect(resolvePetIdleTimeBand(23, 0)).toBe("late_night");
-  expect(resolvePetIdleTimeBand(3, 20)).toBe("late_night");
+test("idle action catalog keeps only listening and sleeping with 2m/15m defaults and 23:00-07:00 late-night window", () => {
+  expect(PET_IDLE_ACTIONS).toEqual(["listening", "sleeping"]);
+  expect(DEFAULT_PET_IDLE_TIMINGS).toEqual({
+    listeningAfterMs: 2 * 60_000,
+    sleepingAfterMs: 15 * 60_000,
+  });
 
-  const mealW = petIdleWeightsForBand("meal");
-  const regularW = petIdleWeightsForBand("regular");
-  expect(mealW.eating).toBeGreaterThan(regularW.eating * 3);
-  expect(mealW.eating).toBeGreaterThan(mealW.listening);
-  expect(mealW.eating).toBeGreaterThan(mealW.strolling);
-
-  const lateW = petIdleWeightsForBand("late_night");
-  expect(lateW.sleeping).toBe(100);
-  expect(lateW.eating + lateW.listening + lateW.stretching + lateW.strolling).toBe(0);
-
-  // Consecutive deduplication avoids picking the exact same daytime action twice in a row.
-  const first = pickWeightedIdleAction("meal", null, 0.05);
-  expect(first).toBe("eating");
-  const second = pickWeightedIdleAction("meal", "eating", 0.05);
-  expect(second).not.toBe("eating");
+  expect(isPetLateNight(22, 59)).toBe(false);
+  expect(isPetLateNight(23, 0)).toBe(true);
+  expect(isPetLateNight(23, 45)).toBe(true);
+  expect(isPetLateNight(0, 0)).toBe(true);
+  expect(isPetLateNight(3, 20)).toBe(true);
+  expect(isPetLateNight(6, 59)).toBe(true);
+  expect(isPetLateNight(7, 0)).toBe(false);
+  expect(isPetLateNight(12, 15)).toBe(false);
 });
 
-test("PetIdleController enforces standby grace period, moderate routine rotation with breathers, deep idle sleep, and late-night sleep", () => {
-  let hour = 12;
-  let minute = 15;
-  let randIdx = 0;
-  const randSeq = [0.05, 0.5, 0.2, 0.5, 0.85, 0.5, 0.4, 0.5];
+test("PetIdleController enforces 2m standby -> listening -> 15m sleeping, and direct late-night sleeping", () => {
+  let hour = 14;
+  let minute = 0;
   const ctrl = new PetIdleController({
     localClock: () => ({ hour, minute }),
-    random: () => randSeq[randIdx++ % randSeq.length]!,
   });
 
   const t0 = 1_000_000;
-  // Tier 1: Short idle (< 90s) remains calm standby.
+  // Tier 1: Under 2 minutes remains calm standby (classic blink / eye-tracking).
   expect(ctrl.sync(makeBaseInputs(), t0)).toBe(false);
   expect(ctrl.currentStage()).toBe("standby");
   expect(ctrl.currentAction()).toBeNull();
-  expect(ctrl.nextTickAt()).toBe(t0 + DEFAULT_PET_IDLE_TIMINGS.standbyMs);
+  expect(ctrl.nextTickAt()).toBe(t0 + 2 * 60_000);
 
-  expect(ctrl.tick(t0 + 60_000)).toBe(false);
-  expect(ctrl.currentAction()).toBeNull();
-
-  // Tier 2: Crossing 90s at lunch (12:15) triggers eating first.
-  const tRoutine = t0 + DEFAULT_PET_IDLE_TIMINGS.standbyMs;
-  expect(ctrl.tick(tRoutine)).toBe(true);
-  expect(ctrl.currentStage()).toBe("routine");
-  expect(ctrl.currentAction()).toBe("eating");
-
-  // Once eating duration ends, pet returns to a calm standby breather before next action.
-  const breatherStart = ctrl.nextTickAt()!;
-  expect(breatherStart).toBeGreaterThan(tRoutine);
-  expect(ctrl.tick(breatherStart)).toBe(true);
+  expect(ctrl.tick(t0 + 119_999)).toBe(false);
   expect(ctrl.currentStage()).toBe("standby");
   expect(ctrl.currentAction()).toBeNull();
 
-  // After breather ends, next routine action rotates to a different action.
-  const secondActionAt = ctrl.nextTickAt()!;
-  expect(ctrl.tick(secondActionAt)).toBe(true);
-  expect(ctrl.currentStage()).toBe("routine");
-  expect(ctrl.currentAction()).not.toBeNull();
-  expect(ctrl.currentAction()).not.toBe("eating");
+  // Tier 2: Crossing 2 minutes during daytime enters listening.
+  const tListen = t0 + 2 * 60_000;
+  expect(ctrl.tick(tListen)).toBe(true);
+  expect(ctrl.currentStage()).toBe("listening");
+  expect(ctrl.currentAction()).toBe("listening");
 
-  // Tier 3: Sustained long idle (>= 20m) transitions automatically into sleeping.
-  const tDeep = t0 + DEFAULT_PET_IDLE_TIMINGS.deepIdleMs;
-  expect(ctrl.tick(tDeep)).toBe(true);
-  expect(ctrl.currentStage()).toBe("deep_idle");
+  // Still listening at 14m59s during daytime.
+  expect(ctrl.tick(t0 + 15 * 60_000 - 1)).toBe(false);
+  expect(ctrl.currentAction()).toBe("listening");
+
+  // Tier 3: Crossing 15 minutes transitions automatically into sleeping with no further wakeups.
+  const tSleep = t0 + 15 * 60_000;
+  expect(ctrl.tick(tSleep)).toBe(true);
+  expect(ctrl.currentStage()).toBe("sleeping");
   expect(ctrl.currentAction()).toBe("sleeping");
+  expect(ctrl.nextTickAt()).toBeNull();
 
-  // Interrupting wakes immediately and restarts the 90s standby grace period.
-  expect(ctrl.interrupt(tDeep + 5_000)).toBe(true);
+  // Interrupting immediately wakes to standby and restarts the 2-minute standby window.
+  const tResume = tSleep + 5_000;
+  expect(ctrl.interrupt(tResume)).toBe(true);
   expect(ctrl.currentStage()).toBe("standby");
   expect(ctrl.currentAction()).toBeNull();
-  expect(ctrl.nextTickAt()).toBe(tDeep + 5_000 + DEFAULT_PET_IDLE_TIMINGS.standbyMs);
+  expect(ctrl.nextTickAt()).toBe(tResume + 2 * 60_000);
 
-  // Late night (23:30): after short standby, pet goes straight to sleeping.
+  // Late night (23:00-07:00): after 2-minute standby, pet goes directly to sleeping.
   hour = 23;
-  minute = 30;
-  expect(ctrl.tick(tDeep + 5_000 + DEFAULT_PET_IDLE_TIMINGS.standbyMs)).toBe(true);
-  expect(ctrl.currentStage()).toBe("deep_idle");
+  minute = 0;
+  expect(ctrl.tick(tResume + 2 * 60_000)).toBe(true);
+  expect(ctrl.currentStage()).toBe("sleeping");
   expect(ctrl.currentAction()).toBe("sleeping");
 
-  // When morning arrives (08:00) while still under deepIdle threshold, pet wakes into standby breather.
-  hour = 8;
+  // Morning boundary (07:00) while still under 15m transitions from late-night sleep to listening.
+  hour = 7;
   minute = 0;
-  expect(ctrl.tick(tDeep + 5_000 + DEFAULT_PET_IDLE_TIMINGS.standbyMs + 60_000)).toBe(true);
-  expect(ctrl.currentStage()).toBe("standby");
-  expect(ctrl.currentAction()).toBeNull();
+  expect(ctrl.tick(tResume + 3 * 60_000)).toBe(true);
+  expect(ctrl.currentStage()).toBe("listening");
+  expect(ctrl.currentAction()).toBe("listening");
+
+  // Crossing 23:00 while listening transitions directly into sleeping before 15m.
+  hour = 23;
+  minute = 0;
+  expect(ctrl.tick(tResume + 4 * 60_000)).toBe(true);
+  expect(ctrl.currentStage()).toBe("sleeping");
+  expect(ctrl.currentAction()).toBe("sleeping");
 });
 
 test("PetIdleController immediately blocks on toggle off, bubbles, running tasks, voice, overlay, DND, or invisible/locked window", () => {
-  const ctrl = new PetIdleController({
-    localClock: () => ({ hour: 10, minute: 0 }),
-    random: () => 0.1,
-  });
-
   const t0 = 500_000;
-  ctrl.sync(makeBaseInputs(), t0);
-  ctrl.tick(t0 + DEFAULT_PET_IDLE_TIMINGS.standbyMs);
-  expect(ctrl.currentAction()).not.toBeNull();
-
-  // Natural early completion of strolling enters breather cleanly.
-  const ctrlStroll = new PetIdleController({
-    localClock: () => ({ hour: 10, minute: 0 }),
-    random: () => 0.95,
-  });
-  ctrlStroll.sync(makeBaseInputs(), t0);
-  ctrlStroll.tick(t0 + DEFAULT_PET_IDLE_TIMINGS.standbyMs);
-  expect(ctrlStroll.currentAction()).toBe("strolling");
-  expect(ctrlStroll.notifyActionFinished("strolling", t0 + 95_000)).toBe(true);
-  expect(ctrlStroll.currentAction()).toBeNull();
-  expect(ctrlStroll.currentStage()).toBe("standby");
-
   const blockers: Array<[string, Partial<PetIdleSyncInputs>]> = [
     ["setting disabled", { enabled: false }],
     ["window invisible / locked", { windowVisible: false }],
@@ -296,13 +260,12 @@ test("PetIdleController immediately blocks on toggle off, bubbles, running tasks
   for (const [, override] of blockers) {
     const c = new PetIdleController({
       localClock: () => ({ hour: 10, minute: 0 }),
-      random: () => 0.3,
     });
     c.sync(makeBaseInputs(), t0);
-    c.tick(t0 + DEFAULT_PET_IDLE_TIMINGS.standbyMs);
-    expect(c.currentAction()).not.toBeNull();
+    c.tick(t0 + DEFAULT_PET_IDLE_TIMINGS.listeningAfterMs);
+    expect(c.currentAction()).toBe("listening");
 
-    const changed = c.sync(makeBaseInputs(override), t0 + 100_000);
+    const changed = c.sync(makeBaseInputs(override), t0 + DEFAULT_PET_IDLE_TIMINGS.listeningAfterMs + 10_000);
     expect(changed).toBe(true);
     expect(c.currentAction()).toBeNull();
     expect(c.currentStage()).toBe("blocked");
@@ -310,7 +273,7 @@ test("PetIdleController immediately blocks on toggle off, bubbles, running tasks
   }
 });
 
-test("desktop-pet integration wires idle actions, instant interruption (click/bubble/task/visibility/toggle), and native bridge normalization", async () => {
+test("desktop-pet integration wires listening/sleeping progression, instant interruption, toggle off, and native bridge", async () => {
   resetAll();
   const stub = createDesktopPetStubTransport({ capability: { supported: true, backend: "linux-xwayland" } });
   setDesktopPetTransport(stub.transport);
@@ -319,22 +282,13 @@ test("desktop-pet integration wires idle actions, instant interruption (click/bu
   connectDesktopPet();
   await refreshDesktopPetCapability();
 
-  let fakeHour = 12;
+  let fakeHour = 14;
   configurePetIdleSchedule({
     timings: {
-      standbyMs: 25,
-      deepIdleMs: 60_000,
-      breatherMs: [25, 25],
-      durationsMs: {
-        eating: [4_000, 4_000],
-        listening: [4_000, 4_000],
-        stretching: [4_000, 4_000],
-        strolling: [4_000, 4_000],
-        sleeping: [4_000, 4_000],
-      },
+      listeningAfterMs: 30,
+      sleepingAfterMs: 90,
     },
     localClock: () => ({ hour: fakeHour, minute: 0 }),
-    random: () => 0.05,
   });
 
   // Enable desktop pet (idle actions toggle defaults to true).
@@ -344,24 +298,48 @@ test("desktop-pet integration wires idle actions, instant interruption (click/bu
   expect(stub.showCalls.length).toBe(1);
   expect(stub.showCalls[0]?.state.idleAction).toBeUndefined();
 
-  // Wait past 25ms standby -> enters eating (12:00 meal time).
+  // Wait past 30ms listening threshold -> enters listening during daytime.
+  await new Promise((r) => setTimeout(r, 50));
+  await flushMicrotasks();
+  expect(currentPetIdleAction()).toBe("listening");
+  expect(stub.updateCalls.at(-1)?.idleAction).toBe("listening");
+
+  // Wait past 90ms sleeping threshold -> progresses automatically to sleeping.
   await new Promise((r) => setTimeout(r, 60));
   await flushMicrotasks();
-  expect(currentPetIdleAction()).toBe("eating");
-  expect(stub.updateCalls.at(-1)?.idleAction).toBe("eating");
+  expect(currentPetIdleAction()).toBe("sleeping");
+  expect(stub.updateCalls.at(-1)?.idleAction).toBe("sleeping");
 
-  // 1. User click / drag interaction event interrupts immediately.
+  // 1. Click / context-menu / drag / voice-hold events interrupt immediately.
   handleDesktopPetWindowEvent({ type: "pet_interacted", reason: "press" });
   await flushMicrotasks();
   expect(currentPetIdleAction()).toBeNull();
   expect(stub.updateCalls.at(-1)?.idleAction).toBeUndefined();
 
-  // Re-enter routine after standby -> avoids repeating "eating" consecutively, picks "listening".
-  await new Promise((r) => setTimeout(r, 60));
+  await new Promise((r) => setTimeout(r, 50));
   await flushMicrotasks();
   expect(currentPetIdleAction()).toBe("listening");
 
+  handleDesktopPetWindowEvent({
+    type: "position_changed",
+    position: { monitorKey: "eDP-1", edge: "right", relX: 1, relY: 0.7, absX: 1200, absY: 500 },
+  });
+  await flushMicrotasks();
+  expect(currentPetIdleAction()).toBeNull();
+
+  await new Promise((r) => setTimeout(r, 50));
+  await flushMicrotasks();
+  expect(currentPetIdleAction()).toBe("listening");
+
+  handleDesktopPetWindowEvent({ type: "pet_interacted", reason: "context_menu" });
+  await flushMicrotasks();
+  expect(currentPetIdleAction()).toBeNull();
+
   // 2. Notification bubble arrival interrupts immediately and shows the bubble cleanly.
+  await new Promise((r) => setTimeout(r, 50));
+  await flushMicrotasks();
+  expect(currentPetIdleAction()).toBe("listening");
+
   await deliverPetNotification({
     id: "n-1",
     kind: "message",
@@ -379,9 +357,9 @@ test("desktop-pet integration wires idle actions, instant interruption (click/bu
   handleDesktopPetWindowEvent({ type: "bubble_dismissed", bubbleId: "n-1" });
   await flushMicrotasks();
 
-  // 3. Re-enter sleeping at late night (23:30) and prove running task interrupts immediately.
+  // 3. Late night (23:30) goes straight to sleeping after standby; running task interrupts immediately.
   fakeHour = 23;
-  await new Promise((r) => setTimeout(r, 60));
+  await new Promise((r) => setTimeout(r, 50));
   await flushMicrotasks();
   expect(currentPetIdleAction()).toBe("sleeping");
   expect(stub.updateCalls.at(-1)?.idleAction).toBe("sleeping");
@@ -395,7 +373,7 @@ test("desktop-pet integration wires idle actions, instant interruption (click/bu
   // Clear running task and re-enter sleeping.
   agent.pushSnapshot(makeBotSnapshot(false));
   await flushMicrotasks(15);
-  await new Promise((r) => setTimeout(r, 60));
+  await new Promise((r) => setTimeout(r, 50));
   await flushMicrotasks();
   expect(currentPetIdleAction()).toBe("sleeping");
 
@@ -403,11 +381,11 @@ test("desktop-pet integration wires idle actions, instant interruption (click/bu
   handleDesktopPetWindowEvent({ type: "pet_visibility_changed", visible: false });
   await flushMicrotasks();
   expect(currentPetIdleAction()).toBeNull();
-  await new Promise((r) => setTimeout(r, 60));
+  await new Promise((r) => setTimeout(r, 50));
   await flushMicrotasks();
   expect(currentPetIdleAction()).toBeNull();
   handleDesktopPetWindowEvent({ type: "pet_visibility_changed", visible: true });
-  await new Promise((r) => setTimeout(r, 60));
+  await new Promise((r) => setTimeout(r, 50));
   await flushMicrotasks();
   expect(currentPetIdleAction()).toBe("sleeping");
 
@@ -416,15 +394,14 @@ test("desktop-pet integration wires idle actions, instant interruption (click/bu
   await flushMicrotasks();
   expect(currentPetIdleAction()).toBeNull();
   expect(stub.updateCalls.at(-1)?.idleAction).toBeUndefined();
-  await new Promise((r) => setTimeout(r, 60));
+  await new Promise((r) => setTimeout(r, 50));
   await flushMicrotasks();
   expect(currentPetIdleAction()).toBeNull();
 
-  // 6. Native transport adapter serializes idleAction & parses pet_interacted / idle_action_finished / pet_visibility_changed.
+  // 6. Native transport adapter serializes listening/sleeping & parses pet_interacted / pet_visibility_changed.
   const sentStates: Array<{ idleAction?: string | null }> = [];
   const rawEvents = [
     { kind: "pet_interacted", reason: "press" },
-    { kind: "idle_action_finished", action: "strolling" },
     { kind: "pet_visibility_changed", active: false },
     null,
   ];
@@ -451,14 +428,13 @@ test("desktop-pet integration wires idle actions, instant interruption (click/bu
   const adapted = createNativeDesktopPetTransport(fakeNative);
   await adapted.update?.({
     mood: "idle",
-    idleAction: "strolling" as PetIdleAction,
+    idleAction: "listening" as PetIdleAction,
     dnd: false,
     badgeCount: 0,
     approvalBadgeCount: 0,
   });
-  expect(sentStates.at(-1)?.idleAction).toBe("strolling");
+  expect(sentStates.at(-1)?.idleAction).toBe("listening");
   expect(await adapted.nextEvent?.()).toEqual({ type: "pet_interacted", reason: "press" });
-  expect(await adapted.nextEvent?.()).toEqual({ type: "idle_action_finished", action: "strolling" });
   expect(await adapted.nextEvent?.()).toEqual({ type: "pet_visibility_changed", visible: false });
 
   resetAll();

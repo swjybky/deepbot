@@ -29,7 +29,7 @@ export interface Preferences {
   desktopPetHideOnFullscreen: boolean;
   /** 桌面宠物按住说话识别成功后是否自动直接发送（关闭时填入主窗口输入框草稿） */
   desktopPetVoiceAutoSend: boolean;
-  /** 空闲时自动播放桌面宠物日常小动作（吃饭、听歌、睡觉、伸懒腰、巡视晃悠） */
+  /** 空闲时自动播放桌面宠物日常小动作（戴耳机听歌、睡觉） */
   desktopPetIdleActionsEnabled: boolean;
   /** 桌面宠物独立选定的发信目标 Bot ID（为空或目标已删除时选取列表首个可用 Bot） */
   desktopPetTargetBotId: string;

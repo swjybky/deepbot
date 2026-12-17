@@ -14,7 +14,7 @@ use std::time::Instant;
 use gtk4::{cairo, gdk, gio, glib, prelude::*};
 
 use super::draw::{
-    BubbleMetrics, BubbleStackAnimState, PetAnimState, PetIdleAction, PetMood, draw_bubble_stack,
+    BubbleMetrics, BubbleStackAnimState, PetAnimState, PetMood, draw_bubble_stack,
     draw_context_menu, draw_pet, draw_radial_menu, measure_bubble_metrics_bounded,
 };
 use super::geometry::{
@@ -22,14 +22,14 @@ use super::geometry::{
     BUBBLE_STACK_GAP, BUBBLE_STACK_MAX_CANVAS_HEIGHT, BubbleCardSize, BubbleStackHit,
     BubbleStackLayout, ContextMenuAction, ContextMenuEntry, ContextMenuHit, ContextMenuLayout,
     ContextMenuPlacement, ContextMenuState, MenuPanel, MonitorInfo, PET_ANCHOR_X, PET_ANCHOR_Y,
-    PET_BODY_RADIUS, PET_LONG_PRESS_MS, PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, PetPatrolState,
-    PetPressAction, PetPressMode, PetPressState, PetWorkStatusKind, RADIAL_AUTO_CLOSE_MS,
-    RadialMenuHit, RadialMenuLayout, RadialMenuState, RadialSlot, Rect,
-    bubble_expanded_max_card_height, bubble_stack_hover_bounds, bubble_stack_input_rects,
-    bubble_vertical_budgets, choose_radial_side, circular_input_rects, compute_bubble_stack_layout,
+    PET_BODY_RADIUS, PET_LONG_PRESS_MS, PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH, PetPressAction,
+    PetPressMode, PetPressState, PetWorkStatusKind, RADIAL_AUTO_CLOSE_MS, RadialMenuHit,
+    RadialMenuLayout, RadialMenuState, RadialSlot, Rect, bubble_expanded_max_card_height,
+    bubble_stack_hover_bounds, bubble_stack_input_rects, bubble_vertical_budgets,
+    choose_radial_side, circular_input_rects, compute_bubble_stack_layout,
     compute_context_menu_layout, compute_radial_menu_layout, compute_work_area, default_position,
     hit_test_bubble_stack, hit_test_context_menu, hit_test_radial_menu, is_voice_hold_cancelled,
-    position_from_logical_origin, radial_menu_input_rects, resolve_saved_position, snap_and_clamp,
+    radial_menu_input_rects, resolve_saved_position, snap_and_clamp,
 };
 use super::{
     PetBotOption, PetBubbleRenderState, PetCapability, PetNativeEvent, PetOpResult,
@@ -430,8 +430,6 @@ struct PetWindowRuntime {
     logical_origin: RefCell<(i32, i32)>,
     saved_position: RefCell<PetPosition>,
     anim: RefCell<PetAnimState>,
-    patrol: RefCell<PetPatrolState>,
-    patrol_seed: RefCell<u64>,
     screen_locked: RefCell<bool>,
     last_reported_visible: RefCell<bool>,
     screensaver_subs: RefCell<Vec<gio::SignalSubscription>>,
@@ -717,33 +715,7 @@ impl PetWindowRuntime {
         self.window.is_visible() && self.window.is_mapped() && !*self.screen_locked.borrow()
     }
 
-    fn ensure_patrol_state(&self) {
-        let active_idle = self.anim.borrow().active_idle_action();
-        if active_idle == Some(PetIdleAction::Strolling) && self.is_render_visible() {
-            let need_start = !self.patrol.borrow().is_active();
-            if need_start {
-                let (lx, ly) = *self.logical_origin.borrow();
-                let (_, _, work_area, _) = self.active_work_area_and_scale();
-                let seed = {
-                    let mut s = self.patrol_seed.borrow_mut();
-                    *s = s.wrapping_add(1);
-                    *s
-                };
-                let (leg, stride, facing) = {
-                    let mut patrol = self.patrol.borrow_mut();
-                    patrol.start(lx as f64, ly as f64, work_area, seed);
-                    (patrol.leg_progress, patrol.stride_phase, patrol.facing)
-                };
-                self.anim.borrow_mut().set_patrol_pose(leg, stride, facing);
-            }
-        } else if self.patrol.borrow().is_active() {
-            self.patrol.borrow_mut().stop_immediately();
-            self.anim.borrow_mut().set_patrol_pose(0.0, 0.0, -1.0);
-        }
-    }
-
     fn interrupt_idle_action_locally(self: &Rc<Self>, reason: &str) {
-        self.patrol.borrow_mut().stop_immediately();
         let cleared = self.anim.borrow_mut().clear_idle_action();
         push_event(PetNativeEvent::pet_interacted(reason));
         if cleared {
@@ -764,10 +736,7 @@ impl PetWindowRuntime {
             }
         };
         if !visible {
-            self.patrol.borrow_mut().stop_immediately();
             self.anim.borrow_mut().clear_idle_action();
-        } else {
-            self.ensure_patrol_state();
         }
         if changed {
             push_event(PetNativeEvent::pet_visibility_changed(visible));
@@ -830,7 +799,6 @@ impl PetWindowRuntime {
                 anim.set_voice(0.0, 0, keep_cancelling);
             }
         }
-        self.ensure_patrol_state();
         *self.target_bot_id.borrow_mut() = state.target_bot_id.clone();
         *self.target_bot_name.borrow_mut() = state.target_bot_name.clone();
         *self.target_bot_color.borrow_mut() = state.target_bot_color.clone();
@@ -1506,33 +1474,6 @@ impl PetWindowRuntime {
                             .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1000.0)
                             .unwrap_or(interval as f64);
 
-                        if rt.patrol.borrow().is_active() {
-                            let (_, _, work_area, _) = rt.active_work_area_and_scale();
-                            let paused_by_hover = *rt.pet_pointer_inside.borrow()
-                                || rt.menu_state.borrow().is_visible()
-                                || rt.context_menu_state.borrow().open;
-                            let step = rt.patrol.borrow_mut().step(dt_ms, work_area, paused_by_hover);
-                            rt.anim.borrow_mut().set_patrol_pose(
-                                step.leg_progress,
-                                step.stride_phase,
-                                step.facing,
-                            );
-                            let cur_origin = *rt.logical_origin.borrow();
-                            if (step.origin_x, step.origin_y) != cur_origin {
-                                let monitors = collect_monitors(&rt.display);
-                                *rt.saved_position.borrow_mut() = position_from_logical_origin(
-                                    step.origin_x as f64,
-                                    step.origin_y as f64,
-                                    &monitors,
-                                );
-                                rt.move_to_logical(step.origin_x, step.origin_y);
-                            }
-                            if step.finished {
-                                rt.anim.borrow_mut().clear_idle_action();
-                                push_event(PetNativeEvent::idle_action_finished("strolling"));
-                            }
-                        }
-
                         let keep_going = rt.anim.borrow_mut().advance(dt_ms);
                         rt.drawing_area.queue_draw();
                         if !keep_going {
@@ -1606,7 +1547,6 @@ impl PetWindowRuntime {
 
     fn destroy(&self) {
         self.cancel_timers();
-        self.patrol.borrow_mut().stop_immediately();
         self.screensaver_subs.borrow_mut().clear();
         if let Some((model, handler_id)) = self.monitors_signal.borrow_mut().take() {
             model.disconnect(handler_id);
@@ -2009,8 +1949,6 @@ impl LinuxPetHost {
             logical_origin: RefCell::new((init_x, init_y)),
             saved_position: RefCell::new(init_pos),
             anim: RefCell::new(initial_anim),
-            patrol: RefCell::new(PetPatrolState::default()),
-            patrol_seed: RefCell::new(0),
             screen_locked: RefCell::new(false),
             last_reported_visible: RefCell::new(true),
             screensaver_subs: RefCell::new(Vec::new()),

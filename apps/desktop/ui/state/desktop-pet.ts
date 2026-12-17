@@ -1560,13 +1560,6 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
     interruptPetIdleAction();
     return;
   }
-  if (event.type === "idle_action_finished") {
-    if (idleController.notifyActionFinished(event.action)) {
-      scheduleIdleTimer();
-      idleRevision.set(untracked(idleRevision) + 1);
-    }
-    return;
-  }
   if (event.type === "pet_visibility_changed") {
     petNativeVisible.set(event.visible);
     if (!event.visible) {

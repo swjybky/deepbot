@@ -43,11 +43,8 @@ export type PetMood =
   | "idle";
 
 export type PetIdleAction =
-  | "eating"
   | "listening"
-  | "sleeping"
-  | "stretching"
-  | "strolling";
+  | "sleeping";
 
 export type PetBubbleKind =
   | PetNotificationKind
@@ -195,7 +192,6 @@ export type PetNativeWindowEvent =
   | { type: "work_unseen_dismissed"; botId: string; workId: string }
   | { type: "work_unseen_clear_all" }
   | { type: "pet_interacted"; reason?: string }
-  | { type: "idle_action_finished"; action: PetIdleAction }
   | { type: "pet_visibility_changed"; visible: boolean };
 
 export interface DesktopPetTransport {
@@ -228,21 +224,6 @@ const VALID_UNAVAILABLE_REASONS = new Set<PetUnavailableReason>([
   "already_running",
   "native_unavailable",
 ]);
-
-const VALID_IDLE_ACTIONS = new Set<PetIdleAction>([
-  "eating",
-  "listening",
-  "sleeping",
-  "stretching",
-  "strolling",
-]);
-
-function normalizeIdleAction(raw: string | null | undefined): PetIdleAction | null {
-  if (raw && VALID_IDLE_ACTIONS.has(raw as PetIdleAction)) {
-    return raw as PetIdleAction;
-  }
-  return null;
-}
 
 function normalizeEdge(raw: string): PetEdge {
   if (raw === "left" || raw === "right") return raw;
@@ -379,10 +360,6 @@ function normalizeNativeEvent(raw: NativePetEvent): PetNativeWindowEvent | null 
       type: "pet_interacted",
       ...(raw.reason ? { reason: raw.reason } : {}),
     };
-  }
-  if (raw.kind === "idle_action_finished") {
-    const action = normalizeIdleAction(raw.action);
-    if (action) return { type: "idle_action_finished", action };
   }
   if (raw.kind === "pet_visibility_changed" && typeof raw.active === "boolean") {
     return { type: "pet_visibility_changed", visible: raw.active };

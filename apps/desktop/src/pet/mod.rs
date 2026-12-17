@@ -359,14 +359,6 @@ impl PetNativeEvent {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn idle_action_finished(action: impl Into<String>) -> Self {
-        Self {
-            action: Some(action.into()),
-            ..Self::empty("idle_action_finished")
-        }
-    }
-
-    #[cfg(target_os = "linux")]
     pub fn pet_visibility_changed(visible: bool) -> Self {
         Self {
             active: Some(visible),
