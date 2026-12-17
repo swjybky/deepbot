@@ -839,6 +839,11 @@ pub fn draw_pet(
     // 4. Selected Bot’s shark body (48x48 grid scaled to ~70x70 centered on anchor).
     let body_size = 70.0;
     let unit = body_size / 48.0;
+    let listening = if idle_action == Some(PetIdleAction::Listening) {
+        Some(listening_motion(idle_sec))
+    } else {
+        None
+    };
 
     cr.save().ok();
     cr.translate(cx, cy);
@@ -848,20 +853,21 @@ pub fn draw_pet(
     cr.scale(unit * scale_x, unit * scale_y);
     cr.translate(-24.0, -25.0);
 
+    // Draw the slim headband arch behind the body & dorsal fin so the top silhouette stays crisp.
+    if let Some(motion) = listening {
+        draw_headphone_band(cr, motion, opacity);
+    }
+
     draw_shark_body(cr, anim, opacity);
 
     // 5. Eyes & mood / idle-routine facial expressions (in the 48x48 body coordinate space).
     draw_eyes(cr, anim, opacity);
 
     // Body-anchored idle accessories move and tilt seamlessly with the shark silhouette.
-    match idle_action {
-        Some(PetIdleAction::Listening) => {
-            draw_headphones(cr, listening_motion(idle_sec), opacity);
-        }
-        Some(PetIdleAction::Sleeping) => {
-            draw_sleeping_snore_bubble(cr, sleeping_motion(idle_sec), opacity);
-        }
-        None => {}
+    if let Some(motion) = listening {
+        draw_headphones(cr, motion, opacity);
+    } else if idle_action == Some(PetIdleAction::Sleeping) {
+        draw_sleeping_snore_bubble(cr, sleeping_motion(idle_sec), opacity);
     }
 
     cr.restore().ok();
@@ -2962,98 +2968,162 @@ pub fn draw_context_menu(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn draw_headphones(cr: &cairo::Context, motion: ListeningMotion, opacity: f64) {
+/// Shared 48×48 body-space geometry linking the rear headband arch and side-profile earcups
+/// so both halves stay tightly aligned across every listening animation frame.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HeadphoneGeometry {
+    ear_offset_x: f64,
+    ear_y: f64,
+    band_anchor_x_offset: f64,
+    band_anchor_y: f64,
+    crown_y: f64,
+    cup_inner_u: f64,
+    cup_outer_u: f64,
+    cup_half_height: f64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn headphone_geometry(motion: ListeningMotion) -> HeadphoneGeometry {
     let beat = motion.beat_pulse;
+    let lift = motion.headphone_lift * 0.55;
+    let ear_offset_x = 20.1 + beat * 0.24;
+    let ear_y = 24.2 + lift;
+    HeadphoneGeometry {
+        ear_offset_x,
+        ear_y,
+        band_anchor_x_offset: ear_offset_x + 1.15,
+        band_anchor_y: ear_y - 3.4,
+        crown_y: 2.5 + lift * 0.8,
+        cup_inner_u: -1.15,
+        cup_outer_u: 3.65,
+        cup_half_height: 5.3,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn trace_headband_path(cr: &cairo::Context, geom: HeadphoneGeometry) {
+    let lx = 24.0 - geom.band_anchor_x_offset;
+    let rx = 24.0 + geom.band_anchor_x_offset;
+    let ay = geom.band_anchor_y;
+    let cy = geom.crown_y;
+    let shoulder_y = cy + 6.2;
+
+    cr.new_path();
+    cr.move_to(lx, ay);
+    cr.curve_to(lx + 0.45, shoulder_y, 12.2, cy, 24.0, cy);
+    cr.curve_to(35.8, cy, rx - 0.45, shoulder_y, rx, ay);
+}
+
+#[cfg(target_os = "linux")]
+fn draw_headphone_band(cr: &cairo::Context, motion: ListeningMotion, opacity: f64) {
+    let geom = headphone_geometry(motion);
     cr.save().ok();
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
 
-    // Two compact, bright side earcups hugging left and right temples without obscuring the dorsal fin.
+    // Restrained luminous outer rim keeps the dark satin arch crisp on dark desktops, echoing Recording.
+    cr.set_source_rgba(0.88, 0.94, 1.0, 0.44 * opacity);
+    cr.set_line_width(2.75);
+    trace_headband_path(cr, geom);
+    let _ = cr.stroke_preserve();
+
+    // Slim deep indigo-slate band hugging the upper contour behind the dorsal fin.
+    let band = cairo::LinearGradient::new(24.0, geom.crown_y - 1.0, 24.0, geom.band_anchor_y);
+    band.add_color_stop_rgba(0.0, 0.30, 0.28, 0.46, 0.98 * opacity);
+    band.add_color_stop_rgba(0.55, 0.19, 0.18, 0.32, 0.98 * opacity);
+    band.add_color_stop_rgba(1.0, 0.14, 0.13, 0.24, 0.98 * opacity);
+    let _ = cr.set_source(&band);
+    cr.set_line_width(1.95);
+    let _ = cr.stroke();
+
+    cr.restore().ok();
+}
+
+#[cfg(target_os = "linux")]
+fn draw_headphones(cr: &cairo::Context, motion: ListeningMotion, opacity: f64) {
+    let beat = motion.beat_pulse;
+    let geom = headphone_geometry(motion);
+    cr.save().ok();
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+
+    // Side-profile over-ear cups hugging left and right cheeks (edge-on D-silhouette, never front-facing discs).
     for side in [-1.0_f64, 1.0_f64] {
-        let ex = 24.0 + side * (20.4 + beat * 0.45);
-        let ey = 24.0 + motion.headphone_lift;
+        let ex = 24.0 + side * geom.ear_offset_x;
+        let ey = geom.ear_y;
 
         cr.save().ok();
         cr.translate(ex, ey);
-        cr.rotate(side * (0.08 + motion.sway * 0.04));
+        cr.rotate(side * (0.04 + motion.sway * 0.025));
+        // Mirror local X so +u always points outward away from the pet body.
+        cr.scale(side, 1.0);
 
-        // Subtle contact shadow tucked under the inner cushion so the cup feels seated on the cheek.
+        // Soft cheek contact shadow grounding the ear cushion onto the jelly silhouette.
         cr.save().ok();
-        cr.translate(-side * 1.4, 0.5);
-        cr.scale(0.56, 1.0);
-        cr.set_source_rgba(0.10, 0.12, 0.22, 0.28 * opacity);
-        cr.arc(0.0, 0.0, 6.2, 0.0, 2.0 * PI);
+        cr.translate(-0.75, 0.35);
+        cr.scale(0.32, 1.0);
+        cr.set_source_rgba(0.08, 0.06, 0.18, 0.26 * opacity);
+        cr.arc(0.0, 0.0, geom.cup_half_height + 0.45, 0.0, 2.0 * PI);
         let _ = cr.fill();
         cr.restore().ok();
 
-        // Tiny sleek clip-on earhook nub at the upper temple edge (keeps the top silhouette clean).
-        cr.set_source_rgba(0.24, 0.28, 0.40, 0.56 * opacity);
-        cr.set_line_width(2.2);
-        cr.new_path();
-        cr.move_to(0.0, -5.0);
-        cr.curve_to(-side * 0.3, -7.2, -side * 1.6, -7.8, -side * 2.6, -7.0);
-        let _ = cr.stroke();
-        cr.set_source_rgba(0.95, 0.97, 1.0, 0.96 * opacity);
-        cr.set_line_width(1.25);
-        cr.new_path();
-        cr.move_to(0.0, -5.0);
-        cr.curve_to(-side * 0.3, -7.2, -side * 1.6, -7.8, -side * 2.6, -7.0);
-        let _ = cr.stroke();
+        // Slim plush ear cushion seated flush against the side of the body (no internal bright seam).
+        draw_rounded_rect_path(
+            cr,
+            geom.cup_inner_u,
+            -geom.cup_half_height,
+            1.85,
+            geom.cup_half_height * 2.0,
+            0.92,
+        );
+        cr.set_source_rgba(0.11, 0.10, 0.19, 0.96 * opacity);
+        let _ = cr.fill();
 
-        // Soft inner foam cushion pad.
-        cr.save().ok();
-        cr.translate(-side * 1.6, 0.0);
-        cr.scale(0.54, 1.0);
-        cr.set_source_rgba(0.84, 0.88, 0.95, 0.98 * opacity);
-        cr.arc(0.0, 0.0, 5.4, 0.0, 2.0 * PI);
-        let _ = cr.fill_preserve();
-        cr.set_source_rgba(0.25, 0.30, 0.42, 0.45 * opacity);
-        cr.set_line_width(1.1);
-        let _ = cr.stroke();
-        cr.restore().ok();
+        // Contoured side-view outer acoustic shell (slim D-dome, ~1:2.2 side proportion).
+        let outer = geom.cup_outer_u;
+        let sh = geom.cup_half_height - 0.35;
+        cr.new_path();
+        cr.move_to(0.45, -sh);
+        cr.curve_to(outer * 0.74, -sh * 0.98, outer, -sh * 0.56, outer, 0.0);
+        cr.curve_to(outer, sh * 0.56, outer * 0.74, sh * 0.98, 0.45, sh);
+        cr.close_path();
 
-        // Glossy pearl-white outer earcup capsule with crisp cool contour for dark & light desktops.
-        cr.save().ok();
-        cr.translate(side * 0.7, 0.0);
-        cr.scale(0.66, 1.0);
-        let shell = cairo::LinearGradient::new(-5.0, -6.0, 5.0, 6.0);
-        shell.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.99 * opacity);
-        shell.add_color_stop_rgba(0.65, 0.92, 0.95, 0.99, 0.99 * opacity);
-        shell.add_color_stop_rgba(1.0, 0.78, 0.84, 0.94, 0.99 * opacity);
+        let shell = cairo::LinearGradient::new(0.45, -sh, outer, sh);
+        shell.add_color_stop_rgba(0.0, 0.34, 0.32, 0.52, 0.99 * opacity);
+        shell.add_color_stop_rgba(0.48, 0.20, 0.19, 0.33, 0.99 * opacity);
+        shell.add_color_stop_rgba(1.0, 0.13, 0.12, 0.22, 0.99 * opacity);
         let _ = cr.set_source(&shell);
-        cr.arc(0.0, 0.0, 5.8, 0.0, 2.0 * PI);
-        let _ = cr.fill_preserve();
-        cr.set_source_rgba(0.24, 0.28, 0.40, 0.56 * opacity);
-        cr.set_line_width(1.15);
+        let _ = cr.fill();
+
+        // Crisp luminous rim along the outer dome arc only (no inner dividing line against the cushion).
+        cr.new_path();
+        cr.move_to(0.55, -sh);
+        cr.curve_to(outer * 0.74, -sh * 0.98, outer, -sh * 0.56, outer, 0.0);
+        cr.curve_to(outer, sh * 0.56, outer * 0.74, sh * 0.98, 0.55, sh);
+        cr.set_source_rgba(0.90, 0.95, 1.0, 0.58 * opacity);
+        cr.set_line_width(0.68);
         let _ = cr.stroke();
 
-        // Pulsing cyan-sky musical core pill on the outer shell.
-        let core_scale = 0.92 + beat * 0.16;
-        cr.save().ok();
-        cr.scale(core_scale, core_scale);
-        let core = cairo::LinearGradient::new(0.0, -3.2, 0.0, 3.2);
-        core.add_color_stop_rgba(0.0, 0.36, 0.88, 1.0, (0.86 + beat * 0.14) * opacity);
-        core.add_color_stop_rgba(1.0, 0.48, 0.40, 0.98, (0.84 + beat * 0.16) * opacity);
-        let _ = cr.set_source(&core);
-        cr.arc(0.0, 0.0, 2.9, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-
-        // Crisp inner white specular gleam matching the 3D jelly lighting.
-        cr.set_source_rgba(1.0, 1.0, 1.0, (0.65 + beat * 0.25) * opacity);
-        cr.arc(-0.8, -1.1, 0.95, 0.0, 2.0 * PI);
-        let _ = cr.fill();
-        cr.restore().ok();
-        cr.restore().ok();
-
-        // Delicate rhythmic sound-pulse arc flanking each earcup, echoing Recording's acoustic feel.
-        let base_angle = if side > 0.0 { 0.0 } else { PI };
-        let arc_r = 5.4 + beat * 2.2;
-        let arc_alpha = (0.34 + beat * 0.48) * opacity;
-        cr.set_source_rgba(0.36, 0.88, 1.0, arc_alpha);
-        cr.set_line_width(1.35);
+        // Subtle curved cyan-ice edge accent pulsing with the beat along the outer profile.
         cr.new_path();
-        cr.arc(side * 1.4, 0.0, arc_r, base_angle - 0.52, base_angle + 0.52);
+        cr.move_to(2.15, -2.15);
+        cr.curve_to(2.78, -0.95, 2.78, 0.95, 2.15, 2.15);
+        cr.set_source_rgba(0.36, 0.88, 1.0, (0.18 + beat * 0.20) * opacity);
+        cr.set_line_width(1.45);
+        let _ = cr.stroke_preserve();
+
+        cr.set_source_rgba(0.64, 0.96, 1.0, (0.72 + beat * 0.26) * opacity);
+        cr.set_line_width(0.75);
+        let _ = cr.stroke();
+
+        // Delicate outer rhythmic sound-pulse arc echoing Recording's acoustic arcs `(( ))`.
+        let arc_r = 4.4 + beat * 1.4;
+        let arc_alpha = (0.28 + beat * 0.44) * opacity;
+        cr.set_source_rgba(0.36, 0.88, 1.0, arc_alpha);
+        cr.set_line_width(1.15);
+        cr.new_path();
+        cr.arc(1.1, 0.0, arc_r, -0.46, 0.46);
         let _ = cr.stroke();
 
         cr.restore().ok();
@@ -3768,6 +3838,36 @@ mod tests {
         assert!(max_dy - min_dy > 2.5, "listening should bounce rhythmically");
         assert!(min_tilt < -0.10 && max_tilt > 0.10, "listening should rock playfully");
         assert!(saw_stretch && saw_squash, "listening should have elastic squash-and-stretch");
+    }
+
+    #[test]
+    fn headphone_geometry_keeps_slim_side_profile_and_aligned_band_within_canvas() {
+        for step in 0..80 {
+            let m = listening_motion(step as f64 * 0.033);
+            let g = headphone_geometry(m);
+            let cup_width = g.cup_outer_u - g.cup_inner_u;
+            let cup_height = g.cup_half_height * 2.0;
+            // Side-profile earcups stay slim (height at least 2x thickness), never front-facing discs.
+            assert!(
+                cup_height / cup_width > 2.0,
+                "side-profile earcup should stay slender, got {cup_width:.2}x{cup_height:.2}"
+            );
+            // Headband side endpoints tuck cleanly inside the upper earcup vertical span.
+            assert!(
+                g.band_anchor_y > g.ear_y - g.cup_half_height
+                    && g.band_anchor_y < g.ear_y,
+                "headband anchor must join cleanly into the upper earcup"
+            );
+            // Both outer earcup apex and headband crown stay well inside the 108x112 pet canvas.
+            let outer_half_span = (g.ear_offset_x + g.cup_outer_u) * (70.0 / 48.0) * m.pose.scale_x;
+            assert!(
+                PET_ANCHOR_X + m.pose.dx - outer_half_span > 4.0
+                    && PET_ANCHOR_X + m.pose.dx + outer_half_span < 104.0
+            );
+            let crown_win_y =
+                PET_ANCHOR_Y + m.pose.dy + (g.crown_y - 25.0) * (70.0 / 48.0) * m.pose.scale_y;
+            assert!(crown_win_y > 12.0 && crown_win_y < 40.0);
+        }
     }
 
     #[test]
