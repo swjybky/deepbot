@@ -840,12 +840,6 @@ pub fn draw_pet(
     // 4. Selected Bot’s shark body (48x48 grid scaled to ~70x70 centered on anchor).
     let body_size = 70.0;
     let unit = body_size / 48.0;
-    let listening = if idle_action == Some(PetIdleAction::Listening) {
-        Some(listening_motion(idle_sec))
-    } else {
-        None
-    };
-
     cr.save().ok();
     cr.translate(cx, cy);
     if tilt_rad.abs() > 1e-4 {
@@ -854,21 +848,20 @@ pub fn draw_pet(
     cr.scale(unit * scale_x, unit * scale_y);
     cr.translate(-24.0, -25.0);
 
-    // Draw the slim headband arch behind the body & dorsal fin so the top silhouette stays crisp.
-    if let Some(motion) = listening {
-        draw_headphone_band(cr, motion, opacity);
-    }
-
     draw_shark_body(cr, anim, opacity);
 
     // 5. Eyes & mood / idle-routine facial expressions (in the 48x48 body coordinate space).
     draw_eyes(cr, anim, opacity);
 
     // Body-anchored idle accessories move and tilt seamlessly with the shark silhouette.
-    if let Some(motion) = listening {
-        draw_headphones(cr, motion, opacity);
-    } else if idle_action == Some(PetIdleAction::Sleeping) {
-        draw_sleeping_snore_bubble(cr, sleeping_motion(idle_sec), opacity);
+    match idle_action {
+        Some(PetIdleAction::Listening) => {
+            draw_headphones(cr, listening_motion(idle_sec), opacity);
+        }
+        Some(PetIdleAction::Sleeping) => {
+            draw_sleeping_snore_bubble(cr, sleeping_motion(idle_sec), opacity);
+        }
+        None => {}
     }
 
     cr.restore().ok();
@@ -3413,16 +3406,13 @@ pub fn draw_context_menu(
     }
 }
 
-/// Shared 48×48 body-space geometry linking the rear headband arch and side-profile earcups
-/// so both halves stay tightly aligned across every listening animation frame.
+/// 48×48 body-space geometry for the side-profile earcups hugging the pet silhouette
+/// across every listening animation frame (no rear headband arch).
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct HeadphoneGeometry {
     ear_offset_x: f64,
     ear_y: f64,
-    band_anchor_x_offset: f64,
-    band_anchor_y: f64,
-    crown_y: f64,
     cup_inner_u: f64,
     cup_outer_u: f64,
     cup_half_height: f64,
@@ -3432,57 +3422,13 @@ struct HeadphoneGeometry {
 fn headphone_geometry(motion: ListeningMotion) -> HeadphoneGeometry {
     let beat = motion.beat_pulse;
     let lift = motion.headphone_lift * 0.55;
-    let ear_offset_x = 20.1 + beat * 0.24;
-    let ear_y = 24.2 + lift;
     HeadphoneGeometry {
-        ear_offset_x,
-        ear_y,
-        band_anchor_x_offset: ear_offset_x + 1.15,
-        band_anchor_y: ear_y - 3.4,
-        crown_y: 2.5 + lift * 0.8,
+        ear_offset_x: 20.1 + beat * 0.24,
+        ear_y: 24.2 + lift,
         cup_inner_u: -1.15,
         cup_outer_u: 3.65,
         cup_half_height: 5.3,
     }
-}
-
-#[cfg(target_os = "linux")]
-fn trace_headband_path(cr: &cairo::Context, geom: HeadphoneGeometry) {
-    let lx = 24.0 - geom.band_anchor_x_offset;
-    let rx = 24.0 + geom.band_anchor_x_offset;
-    let ay = geom.band_anchor_y;
-    let cy = geom.crown_y;
-    let shoulder_y = cy + 6.2;
-
-    cr.new_path();
-    cr.move_to(lx, ay);
-    cr.curve_to(lx + 0.45, shoulder_y, 12.2, cy, 24.0, cy);
-    cr.curve_to(35.8, cy, rx - 0.45, shoulder_y, rx, ay);
-}
-
-#[cfg(target_os = "linux")]
-fn draw_headphone_band(cr: &cairo::Context, motion: ListeningMotion, opacity: f64) {
-    let geom = headphone_geometry(motion);
-    cr.save().ok();
-    cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_line_join(cairo::LineJoin::Round);
-
-    // Restrained luminous outer rim keeps the dark satin arch crisp on dark desktops, echoing Recording.
-    cr.set_source_rgba(0.88, 0.94, 1.0, 0.44 * opacity);
-    cr.set_line_width(2.75);
-    trace_headband_path(cr, geom);
-    let _ = cr.stroke_preserve();
-
-    // Slim deep indigo-slate band hugging the upper contour behind the dorsal fin.
-    let band = cairo::LinearGradient::new(24.0, geom.crown_y - 1.0, 24.0, geom.band_anchor_y);
-    band.add_color_stop_rgba(0.0, 0.30, 0.28, 0.46, 0.98 * opacity);
-    band.add_color_stop_rgba(0.55, 0.19, 0.18, 0.32, 0.98 * opacity);
-    band.add_color_stop_rgba(1.0, 0.14, 0.13, 0.24, 0.98 * opacity);
-    let _ = cr.set_source(&band);
-    cr.set_line_width(1.95);
-    let _ = cr.stroke();
-
-    cr.restore().ok();
 }
 
 #[cfg(target_os = "linux")]
@@ -4286,7 +4232,7 @@ mod tests {
     }
 
     #[test]
-    fn headphone_geometry_keeps_slim_side_profile_and_aligned_band_within_canvas() {
+    fn headphone_geometry_keeps_slim_side_profile_within_canvas() {
         for step in 0..80 {
             let m = listening_motion(step as f64 * 0.033);
             let g = headphone_geometry(m);
@@ -4297,21 +4243,20 @@ mod tests {
                 cup_height / cup_width > 2.0,
                 "side-profile earcup should stay slender, got {cup_width:.2}x{cup_height:.2}"
             );
-            // Headband side endpoints tuck cleanly inside the upper earcup vertical span.
-            assert!(
-                g.band_anchor_y > g.ear_y - g.cup_half_height
-                    && g.band_anchor_y < g.ear_y,
-                "headband anchor must join cleanly into the upper earcup"
-            );
-            // Both outer earcup apex and headband crown stay well inside the 108x112 pet canvas.
+            // Earcups hug the body silhouette closely and stay inside the 108x112 pet canvas.
+            assert!(g.cup_inner_u < 0.0, "inner cushion should seat flush against the body contour");
             let outer_half_span = (g.ear_offset_x + g.cup_outer_u) * (70.0 / 48.0) * m.pose.scale_x;
             assert!(
                 PET_ANCHOR_X + m.pose.dx - outer_half_span > 4.0
                     && PET_ANCHOR_X + m.pose.dx + outer_half_span < 104.0
             );
-            let crown_win_y =
-                PET_ANCHOR_Y + m.pose.dy + (g.crown_y - 25.0) * (70.0 / 48.0) * m.pose.scale_y;
-            assert!(crown_win_y > 12.0 && crown_win_y < 40.0);
+            let top_win_y = PET_ANCHOR_Y
+                + m.pose.dy
+                + (g.ear_y - g.cup_half_height - 25.0) * (70.0 / 48.0) * m.pose.scale_y;
+            let bottom_win_y = PET_ANCHOR_Y
+                + m.pose.dy
+                + (g.ear_y + g.cup_half_height - 25.0) * (70.0 / 48.0) * m.pose.scale_y;
+            assert!(top_win_y > 20.0 && bottom_win_y < 96.0);
         }
     }
 
