@@ -837,7 +837,8 @@ export function buildPetWorkItems(
           ? (progress && progress !== title ? `${row.hostLabel} · ${progress}` : row.hostLabel)
           : (progress && progress !== title ? progress : undefined);
         runningEntries.push({
-          sortAt: work.updatedAt || work.createdAt || 0,
+          // Fix order by creation time (with id tie-break) so progress/updatedAt refreshes never reorder running rows.
+          sortAt: Number.isFinite(work.createdAt) ? work.createdAt : 0,
           item: {
             id: work.id,
             workId: work.id,
@@ -851,7 +852,7 @@ export function buildPetWorkItems(
       }
     } else if (row.count > 0) {
       runningEntries.push({
-        sortAt: row.createdAt || 0,
+        sortAt: Number.isFinite(row.createdAt) ? row.createdAt : 0,
         item: {
           id: `remote-running:${row.id}`,
           botId: row.id,
