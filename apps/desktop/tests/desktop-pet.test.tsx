@@ -1136,3 +1136,76 @@ test("buildPetWorkItems and handlePetWorkItemClick build accurate task metadata 
     resetPrefs();
   }
 });
+
+test("connectDesktopPet serializes in-flight show/hide transitions without duplicate show calls or leaked windows", async () => {
+  resetDesktopPetState();
+  resetDesktopPetTransport();
+  resetPrefs();
+
+  const pendingShows: Array<(res: { ok: boolean; reason?: string; detail?: string }) => void> = [];
+  let showCalls = 0;
+  let hideCalls = 0;
+  let openWindows = 0;
+  let maxOpenWindows = 0;
+
+  setDesktopPetTransport({
+    probe: async () => ({ supported: true, backend: "linux-xwayland" }),
+    notify: async () => ({ delivered: true }),
+    show: async () => {
+      showCalls += 1;
+      return await new Promise((resolve) => {
+        pendingShows.push((res) => {
+          if (res.ok) {
+            openWindows += 1;
+            if (openWindows > maxOpenWindows) maxOpenWindows = openWindows;
+          }
+          resolve(res);
+        });
+      });
+    },
+    hide: async () => {
+      hideCalls += 1;
+      openWindows = Math.max(0, openWindows - 1);
+      return { ok: true };
+    },
+    update: async () => ({ ok: true }),
+    setHideOnClose: async () => {},
+    setFullscreenWatch: async () => {},
+  });
+
+  try {
+    connectDesktopPet();
+    await flushMicrotasks();
+
+    // Enabling the pet dispatches exactly one show while preference signals churn before show resolves.
+    setPreference("desktopPetEnabled", true);
+    await flushMicrotasks();
+    setPreference("desktopPetTargetBotId", "xiaobo");
+    setPreference("desktopPetHideOnFullscreen", false);
+    await flushMicrotasks();
+    expect(showCalls).toBe(1);
+
+    // Disabling while the first show is still in flight must hide the window once show resolves.
+    setPreference("desktopPetEnabled", false);
+    await flushMicrotasks();
+    pendingShows.shift()?.({ ok: true });
+    await flushMicrotasks(20);
+    expect(hideCalls).toBe(1);
+    expect(openWindows).toBe(0);
+    expect(petAvailability()).toEqual({ status: "disabled" });
+
+    // Re-enabling cleanly opens a single window again without exceeding 1 open window at any point.
+    setPreference("desktopPetEnabled", true);
+    await flushMicrotasks();
+    expect(showCalls).toBe(2);
+    pendingShows.shift()?.({ ok: true });
+    await flushMicrotasks(20);
+    expect(openWindows).toBe(1);
+    expect(maxOpenWindows).toBe(1);
+    expect(petAvailability()).toEqual({ status: "active", backend: "linux-xwayland" });
+  } finally {
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetPrefs();
+  }
+});
