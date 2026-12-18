@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as http from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
 import {
   VOICE_MAX_MS,
@@ -319,5 +321,176 @@ test("VoiceSettings persists local offline model path, preserves cloud keys on s
     assert.equal(backCloud.local?.modelPath, modelPath);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sidecar main.ts accepts >1 MB voice.transcribe up to 4 MiB WAV while keeping 1 MB cap for regular commands", async () => {
+  const root = makeTempDir();
+  const dataDir = join(root, "data");
+  const homeDir = join(root, "home");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+
+  const fake = await startFakeAsrServer((req, body) => {
+    if (req.url === "/v1/chat/completions") {
+      const parsed = JSON.parse(body.toString("utf8"));
+      const dataUrl: string = parsed?.messages?.[0]?.content?.[0]?.input_audio?.data ?? "";
+      const b64 = dataUrl.replace(/^data:audio\/wav;base64,/, "");
+      const wavBytes = Buffer.from(b64, "base64");
+      const ms = wavDurationMs(new Uint8Array(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength));
+      return { status: 200, json: { choices: [{ message: { content: `识别成功:${ms}ms:${wavBytes.byteLength}` } }] } };
+    }
+    return { status: 404, json: { error: { code: "NotFound" } } };
+  });
+
+  const mainPath = resolve(import.meta.dirname, "../src/main.ts");
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) if (key.startsWith("DEEPBOT_")) delete env[key];
+  Object.assign(env, {
+    HOME: homeDir,
+    XDG_CONFIG_HOME: homeDir,
+    DEEPBOT_DATA_DIR: dataDir,
+    DEEPBOT_PROVIDER: "openai",
+    DEEPBOT_API: "openai-completions",
+    DEEPBOT_MODEL: "test-model",
+    DEEPBOT_BASE_URL: fake.baseUrl,
+    DEEPBOT_API_KEY: "sk-test-model",
+  });
+
+  const child = spawn(process.execPath, [mainPath], {
+    cwd: resolve(import.meta.dirname, "../../.."),
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk.toString(); });
+
+  const events: Record<string, unknown>[] = [];
+  const waiters: { match: (e: Record<string, unknown>) => boolean; resolve: (e: Record<string, unknown>) => void }[] = [];
+  createInterface({ input: child.stdout }).on("line", line => {
+    try {
+      const ev = JSON.parse(line) as Record<string, unknown>;
+      events.push(ev);
+      for (const w of [...waiters]) {
+        if (w.match(ev)) {
+          waiters.splice(waiters.indexOf(w), 1);
+          w.resolve(ev);
+        }
+      }
+    } catch {}
+  });
+
+  const waitFor = (match: (e: Record<string, unknown>) => boolean, label: string, timeoutMs = 15_000) => {
+    const existing = events.find(match);
+    if (existing) return Promise.resolve(existing);
+    return new Promise<Record<string, unknown>>((resolveEv, rejectEv) => {
+      const waiter = {
+        match,
+        resolve: (e: Record<string, unknown>) => {
+          clearTimeout(timer);
+          resolveEv(e);
+        },
+      };
+      const timer = setTimeout(() => {
+        const idx = waiters.indexOf(waiter);
+        if (idx >= 0) waiters.splice(idx, 1);
+        rejectEv(new Error(`timeout waiting for ${label}; stderr=${stderr.slice(-1000)}`));
+      }, timeoutMs);
+      waiters.push(waiter);
+    });
+  };
+
+  const send = (cmd: Record<string, unknown>) => {
+    child.stdin.write(JSON.stringify(cmd) + "\n");
+  };
+
+  try {
+    await waitFor(e => e.type === "ready" || e.type === "fatal", "ready");
+    assert.equal(events.some(e => e.type === "fatal"), false, stderr);
+
+    send({
+      type: "voice.config.save",
+      requestId: "cfg-1",
+      config: {
+        provider: "xiaomi",
+        language: "zh",
+        providers: { xiaomi: { apiKey: "sk-mimo-long", model: "mimo-v2.5-asr", endpoint: fake.baseUrl } },
+      },
+    });
+    const cfgRes = await waitFor(e => e.requestId === "cfg-1" && e.type === "voice.result", "voice.config.save");
+    assert.equal(cfgRes.ok, true);
+
+    // 1. Short recording (< 1 MB) continues to work.
+    const shortWav = silentWav(1200);
+    assert.ok(shortWav.length < 1024 * 1024);
+    send({ type: "voice.transcribe", requestId: "tx-short", wavBase64: shortWav, durationMs: 1200 });
+    const shortRes = await waitFor(
+      e => e.requestId === "tx-short" && (e.type === "voice.transcribed" || e.type === "error"),
+      "short voice.transcribe",
+    );
+    assert.equal(shortRes.type, "voice.transcribed");
+    assert.equal(shortRes.ok, true);
+    assert.match(String(shortRes.text), /^识别成功:1200ms:/);
+
+    // 2. Full 60s recording (~1.83 MiB raw WAV, ~2.44 MiB base64, well over 1 MB) must succeed.
+    const longWav = silentWav(VOICE_MAX_MS);
+    assert.ok(longWav.length > 2 * 1024 * 1024, "60s WAV base64 must exceed 2 MiB");
+    send({ type: "voice.transcribe", requestId: "tx-long", wavBase64: longWav, durationMs: VOICE_MAX_MS });
+    const longRes = await waitFor(
+      e => e.requestId === "tx-long" && (e.type === "voice.transcribed" || e.type === "error"),
+      "60s voice.transcribe",
+    );
+    assert.equal(longRes.type, "voice.transcribed", `unexpected response: ${JSON.stringify(longRes)}`);
+    assert.equal(longRes.ok, true);
+    assert.equal(longRes.text, `识别成功:60000ms:${44 + 16000 * 2 * 60}`);
+
+    // 3. Oversized voice (> 4 MiB WAV) is still rejected with the 4 MiB limit error, not "命令超过 1 MB".
+    const overVoiceLimit = Buffer.alloc(VOICE_MAX_WAV_BYTES + 512 * 1024);
+    overVoiceLimit.write("RIFF", 0);
+    overVoiceLimit.write("WAVE", 8);
+    send({
+      type: "voice.transcribe",
+      requestId: "tx-too-big",
+      wavBase64: overVoiceLimit.toString("base64"),
+      durationMs: VOICE_MAX_MS,
+    });
+    const overVoiceRes = await waitFor(
+      e => e.requestId === "tx-too-big" && (e.type === "voice.transcribed" || e.type === "error"),
+      "oversized voice.transcribe",
+    );
+    assert.match(String(overVoiceRes.message ?? ""), /4 MiB/);
+    assert.doesNotMatch(String(overVoiceRes.message ?? ""), /1 MB/);
+
+    // 4. Ordinary non-audio commands over 1 MB must still be blocked by the 1 MB safety limit.
+    send({
+      type: "message.send",
+      requestId: "msg-too-big",
+      botId: "xiaocai",
+      threadId: "dm:xiaocai",
+      text: "a".repeat(1024 * 1024 + 1024),
+    });
+    const oversizedCmdRes = await waitFor(
+      e => e.requestId === "msg-too-big" && e.type === "error",
+      "oversized message.send",
+    );
+    assert.equal(oversizedCmdRes.message, "命令超过 1 MB");
+
+    // 5. Sidecar remains healthy after rejecting oversized commands.
+    send({ type: "voice.transcribe", requestId: "tx-after", wavBase64: shortWav, durationMs: 1200 });
+    const afterRes = await waitFor(
+      e => e.requestId === "tx-after" && (e.type === "voice.transcribed" || e.type === "error"),
+      "post-error voice.transcribe",
+    );
+    assert.equal(afterRes.type, "voice.transcribed");
+    assert.equal(afterRes.ok, true);
+  } finally {
+    child.stdin.end();
+    await new Promise<void>(resolveExit => {
+      if (child.exitCode !== null) { resolveExit(); return; }
+      const killer = setTimeout(() => child.kill("SIGTERM"), 5000);
+      child.once("exit", () => { clearTimeout(killer); resolveExit(); });
+    });
+    await fake.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
