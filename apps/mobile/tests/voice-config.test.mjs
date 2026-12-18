@@ -6,7 +6,7 @@ import { readMobileAppSource } from "./app-source.mjs";
 import { fileURLToPath } from "node:url";
 import {
   asrErrorMessage, buildAsrRequest, defaultVoiceConfig, isVoiceCancelSlide, joinTranscript, normalizeVoiceConfig,
-  parseAsrResponse, recorderErrorMessage, validateEndpoint, VOICE_CANCEL_SLIDE_PT, voiceReady,
+  parseAsrResponse, recorderErrorMessage, silentWav, validateEndpoint, VOICE_CANCEL_SLIDE_PT, VOICE_MAX_MS, voiceReady,
   wavDurationMs,
 } from "../ui/voice-config.ts";
 
@@ -118,6 +118,20 @@ test("WAV durations read from the header the Android recorder writes", () => {
   header.write("RIFF", 0); header.write("WAVE", 8); header.writeUInt32LE(32000, 28); header.writeUInt32LE(48000, 40);
   assert.equal(wavDurationMs(new Uint8Array(header)), 1500);
   assert.equal(wavDurationMs(new Uint8Array(10)), 0);
+});
+
+test("60s WAV (>1 MB raw and >2 MiB base64) builds complete MiMo JSON and DeepSeek upload requests on mobile", async () => {
+  const wav60s = silentWav(VOICE_MAX_MS);
+  const expectedBytes = 44 + 16000 * 2 * (VOICE_MAX_MS / 1000);
+  assert.ok(wav60s.length > 2 * 1024 * 1024);
+
+  const mimo = buildAsrRequest(configured("xiaomi"), wav60s);
+  assert.equal(JSON.parse(mimo.body).messages[0].content[0].input_audio.data, "data:audio/wav;base64," + wav60s);
+
+  const deepseek = buildAsrRequest(configured("deepseek"), wav60s);
+  const uploaded = deepseek.body.get("file");
+  assert.equal(uploaded.size, expectedBytes);
+  assert.equal(wavDurationMs(new Uint8Array(await uploaded.arrayBuffer())), VOICE_MAX_MS);
 });
 
 test("voice input is wired end to end and keys stay out of logs", () => {

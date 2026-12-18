@@ -19,6 +19,7 @@ import { ACPConnector } from "./connectors/acp.ts";
 import { HerdrConnector } from "./connectors/herdr.ts";
 import { readConnectorsConfig } from "./connectors/config.ts";
 import { CHAT_FILE_BYTES, CHAT_IMAGE_TOTAL_BYTES, isAttachmentSend, type AgentMessage } from "./protocol.ts";
+import { VOICE_MAX_WAV_BYTES } from "./voice-config.ts";
 import { errorMessage, isRecord } from "./wire-values.ts";
 import { staleProcessLock } from "./runtime/process-id.ts";
 import { CoordinatorHttpError } from "./multihost/http-client.ts";
@@ -149,11 +150,20 @@ async function main() {
       let raw: unknown;
       try {
         const commandLimit = 1024 * 1024;
-        if (line.length > commandLimit + Math.ceil((CHAT_FILE_BYTES + CHAT_IMAGE_TOTAL_BYTES) / 3) * 4 + 32)
+        const attachmentCommandLimit = commandLimit + Math.ceil((CHAT_FILE_BYTES + CHAT_IMAGE_TOTAL_BYTES) / 3) * 4 + 32;
+        const voiceCommandLimit = Math.ceil(VOICE_MAX_WAV_BYTES / 3) * 4 + 4096;
+        if (line.length > Math.max(attachmentCommandLimit, voiceCommandLimit))
           throw new Error("附件消息超过大小上限");
         raw = JSON.parse(line);
-        if (line.length > commandLimit && (!isRecord(raw) || !isAttachmentSend(raw.type)))
-          throw new Error("命令超过 1 MB");
+        if (line.length > commandLimit) {
+          const type = isRecord(raw) ? raw.type : undefined;
+          if (type === "voice.transcribe") {
+            if (line.length > voiceCommandLimit)
+              throw new Error("录音体积超出 4 MiB 上限，请缩短后重试");
+          } else if (!isAttachmentSend(type)) {
+            throw new Error("命令超过 1 MB");
+          }
+        }
       } catch (error) {
         emit({
           type: "error",
