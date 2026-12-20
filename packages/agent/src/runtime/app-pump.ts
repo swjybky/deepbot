@@ -499,9 +499,10 @@ export async function runTick(app: DeepBotApp) {
       ),
     );
     const isAgyBot = app.isAntigravityBot(bot);
+    const isLocalAgent = app.isLocalAgentBot(bot);
     const interrupted =
       input.id.startsWith("batch:") &&
-      (isAgyBot
+      (isLocalAgent
         ? await app.agyRuntime.interruptFrontAnswer(thread.id)
         : await interruptAnswer(app, Number(thread.conversationId) as ConversationId));
     if (isAgyBot) {
@@ -526,7 +527,7 @@ export async function runTick(app: DeepBotApp) {
         if (app.closing || currentInput.due > Date.now() || currentInput.text !== input.text ||
             JSON.stringify(currentInput.messageIds) !== JSON.stringify(input.messageIds) || !app.isBotExecutableQuiet(bot)) return undefined;
         if (!isUserBatch) {
-          if (isAgyBot) {
+          if (isLocalAgent) {
             if (app.agyRuntime.hasActiveFrontTurn(thread.id)) return undefined;
           } else {
             const live = await tx.doc(LiveDoc, Number(thread.conversationId) as ConversationId);
@@ -652,8 +653,8 @@ export async function runTick(app: DeepBotApp) {
         const text = `${interrupted ? "（你上一轮的回答被这批新消息打断，没有发给用户。把此前未答复的用户消息和本批放在一起理解：后一句可能取消、修正或补充前一句，也可能是另一件事，各自处理。）\n" : ""}当前时间：${new Date().toISOString()}\n本批事件：\n${currentInput.text}\n\n当前事项看板：${JSON.stringify(board)}${openAttentions.length ? `\n待答复提问：${JSON.stringify(openAttentions)}` : ""}${recentEnded.length ? `\n近期已结束事项：${JSON.stringify(recentEnded)}` : ""}`;
         const messageIds = [...currentInput.messageIds];
         const currentBot = l.data.bots.find((x) => x.id === bot.id) ?? bot;
-        const agyModelId = app.antigravityModelForBot(currentBot);
-        if (agyModelId !== undefined) {
+        const localAgent = app.localAgentModelForBot(currentBot);
+        if (localAgent !== undefined) {
           const agyTurnText = `${interrupted ? "（你上一轮的回答被这批新消息打断，没有发给用户。把此前未答复的用户消息和本批放在一起理解：后一句可能取消、修正或补充前一句，也可能是另一件事，各自处理。）\n" : ""}当前时间：${formatCompactMinuteIso()}\n本批事件：\n${currentInput.text}`;
           agyDispatch = {
             botId: currentBot.id,
@@ -661,7 +662,8 @@ export async function runTick(app: DeepBotApp) {
             conversationId: thread.conversationId,
             workspace: currentBot.workspace,
             additionalDirectories: [],
-            modelId: agyModelId,
+            modelId: localAgent.model,
+            agentId: localAgent.agentId,
             requestId: input.id,
             userMessageIds: messageIds,
             stateSlices: buildFrontStateSlices(app, l, currentBot, thread.id),
@@ -1150,7 +1152,7 @@ export async function projectForeground(app: DeepBotApp): Promise<boolean> {
   const activePi = new Set<string>();
   for (const t of l.data.threads) {
     const botForThread = l.data.bots.find((b) => b.threadId === t.id);
-    if (botForThread && app.isAntigravityBot(botForThread)) continue;
+    if (botForThread && app.isLocalAgentBot(botForThread)) continue;
     const cid = Number(t.conversationId) as ConversationId;
     const conv = await app.harness.conversation(cid, ctx);
     if (!conv) continue;

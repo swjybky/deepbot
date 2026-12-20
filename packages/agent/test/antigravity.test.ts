@@ -233,6 +233,36 @@ test("localAgents auto-detects agy, loads model catalog via agent.refresh, tests
   }
 });
 
+test("Codex ACP transport drives the shared foreground session without Antigravity-specific argv", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "deepbot-codex-acp-test-"));
+  const stateFile = join(dataDir, "state.json");
+  const transport = { command: fixtureCli, args: ["acp"] };
+  const session = new AgyAcpSession(async () => false, {
+    role: "front",
+    agentId: "codex",
+    transport,
+  });
+  try {
+    const opened = await session.ensureOpen({
+      env: { ...process.env, DEEPBOT_AGY_MOCK_STATE: stateFile },
+      cwd: dataDir,
+      modelId: "default",
+      skipAdvertisedCheck: true,
+    });
+    assert.equal(opened.openMode, "created_fresh");
+    let reply = "";
+    await session.prompt([{ type: "text", text: "Reply with OK only." }], {
+      onThought: () => {},
+      onToolUpdate: () => {},
+      onReplyChunk: chunk => { reply += chunk; },
+    });
+    assert.equal(reply, "OK");
+  } finally {
+    session.kill({ byHost: true });
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("antigravity Bot syncs AGENTS.md bidirectionally, accepts images unconditionally, runs foreground chat + Bridge MCP tools, and switches cleanly to custom model + thinkingLevel", async () => {
   const ctx = await openAgyTestApp();
   try {

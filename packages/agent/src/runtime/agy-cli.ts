@@ -11,6 +11,10 @@ const ENV_KEYS = [
   "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
   "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
   "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+  // Local subscription CLIs may use either their on-disk login or these
+  // standard environment overrides. Keep them inside the child process only.
+  "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR",
+  "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CODEX_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL",
   "SystemRoot", "ComSpec", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
   "DEEPBOT_AGY_MOCK_STATE", "DEEPBOT_AGY_MOCK_AUTH", "DEEPBOT_AGY_MOCK_MODELS",
   "DEEPBOT_AGY_ROLE",
@@ -188,15 +192,16 @@ export function parseAdvertisedAgyModels(result: unknown): AgyAdvertisedModels {
 
 export function classifyAgyFailure(
   raw: string,
-  context?: { method?: string; code?: number; modelId?: string },
+  context?: { method?: string; code?: number; modelId?: string; agentName?: string },
 ): string {
   const kind = classifyAgyFailureKind({
     message: raw,
     ...(context?.method ? { method: context.method } : {}),
     ...(context?.code !== undefined ? { code: context.code } : {}),
   });
+  const agentName = context?.agentName ?? "反重力";
   if (kind === "auth_error") {
-    return "本机反重力尚未登录或登录已过期，请在终端运行 agy 完成登录";
+    return `本机${agentName}尚未登录或登录已过期，请在终端完成登录`;
   }
   if (kind === "model_not_found") {
     const model = context?.modelId?.trim();
@@ -204,7 +209,7 @@ export function classifyAgyFailure(
     return `所选模型${label}当前不可用或已下线，请点击「刷新模型」后切换其他模型或改用默认模型`;
   }
   const clean = raw.replace(ANSI_ESCAPE_RE, "").trim().split("\n").map(line => line.trim()).filter(Boolean).at(-1);
-  return clean ? `反重力连接失败：${clean.slice(0, 200)}` : "连接失败，请确认本机 agy 已安装并完成登录";
+  return clean ? `${agentName}连接失败：${clean.slice(0, 200)}` : `连接失败，请确认本机${agentName}已安装并完成登录`;
 }
 
 export async function listAgyModels(env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string[]> {

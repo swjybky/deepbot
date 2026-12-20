@@ -51,8 +51,8 @@ const initial: Snapshot = {
  connectors: [{ id: "t3code", name: "T3 Code", transport: "mcp", builtin: true, description: "本机 T3 Code", available: false, reason: "T3 Code MCP HTTP 401，密钥无效或缺失", dispatch: { steer: false, cancel: true, reattach: true, permissionRelay: false, stream: false } }, { id: "github", name: "GitHub", transport: "mcp", builtin: false, removable: true, description: "", available: true, tools: 42, mcp: { kind: "http", enabled: true, hasCredential: false, botIds: ["xiaocai"], allowNewBots: false } }],
  localAgents: [
   { id: "antigravity", name: "反重力", command: "agy", description: "本机反重力 CLI 订阅智能体，原生支持文件、图片与工具执行", supported: true, installed: true, commandPath: "/usr/local/bin/agy", models: ["default", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh", "claude-opus-5-5-medium", "claude-opus-5-5-high"] },
-  { id: "claude", name: "Claude Code", command: "claude", description: "本机 Claude Code CLI 订阅智能体", supported: false, installed: true, commandPath: "/usr/local/bin/claude", models: [], reason: "已检测到本机安装，即将支持直接驱动" },
-  { id: "codex", name: "Codex", command: "codex", description: "本机 Codex CLI 订阅智能体", supported: false, installed: false, models: [], reason: "未在本机检测到 codex" },
+  { id: "claude", name: "Claude Code", command: "claude", description: "本机 Claude Code CLI 订阅智能体，复用本机登录", supported: true, installed: true, commandPath: "/home/swj/.deepbot/tools/claude-code-acp/node_modules/.bin/claude-agent-acp", models: ["default", "claude-sonnet-5-5", "claude-opus-5-5"] },
+  { id: "codex", name: "Codex", command: "codex", description: "本机 Codex CLI 订阅智能体，复用本机登录", supported: true, installed: true, commandPath: "/home/swj/.deepbot/tools/codex-acp/node_modules/.bin/codex-acp", models: ["default", "gpt-5.4-codex", "gpt-5.3-codex"] },
  ],
  sharedFolder: "/tmp/deepbot-data/shared",
  skills: [],
@@ -875,13 +875,14 @@ setAgentTransport({
     };
    }
    const target = (snapshot.localAgents ?? []).find((a) => a.id === agentId);
+   const agentName = target?.name ?? agentId;
    push({ type: "snapshot", snapshot });
    push({
     type: "local-agent.result",
     requestId: command.requestId,
     agentId,
     ok: true,
-    message: command.type === "agent.test" ? "已连接到本机反重力（default）" : `已加载反重力 ${(target?.models.filter((m) => m !== "default").length ?? 0)} 个模型`,
+    message: command.type === "agent.test" ? `已连接到本机${agentName}（default）` : `已加载${agentName} ${(target?.models.filter((m) => m !== "default").length ?? 0)} 个模型`,
     ...(target?.models ? { models: target.models } : {}),
    });
    push({ type: "ack", requestId: command.requestId });

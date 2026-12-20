@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { fingerprint } from "../runtime/fingerprint.ts";
 import { emptySnapshot } from "../defaults.ts";
 export { fingerprint } from "../runtime/fingerprint.ts";
-import type { Action, Assignment, McpAccess, Message, MessageWorkRole, RemoteAnswers, Report, Snapshot, Work, WorkInputDelivery } from "../protocol.ts";
+import type { Action, Assignment, LocalAgentId, McpAccess, Message, MessageWorkRole, RemoteAnswers, Report, Snapshot, Work, WorkInputDelivery } from "../protocol.ts";
 import type { BotRelayContext, BotRelayRecord } from "../bot/team.ts";
 import type { PendingShareDeletion } from "../multihost/types.ts";
 
@@ -125,6 +125,8 @@ export type FrontHandoffPacket = {
 
 export type CliFrontSessionRecord = {
   engine: "antigravity-cli";
+  /** Local ACP agent that owns this session. Missing on legacy Antigravity records. */
+  agentId?: LocalAgentId;
   sessionId: string;
   model: string;
   turnCount: number;

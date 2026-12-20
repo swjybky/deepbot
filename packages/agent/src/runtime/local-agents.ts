@@ -3,14 +3,19 @@ import { findAgentCommand } from "../connectors/herdr-agents.ts";
 import { errorMessage } from "../wire-values.ts";
 import { readJson, writePrivateJson } from "./private-json.ts";
 import { listAgyModels, resolveAgyCommand, testAgyConnection } from "./agy-cli.ts";
+import { AgyAcpSession } from "./agy-acp-session.ts";
+import { localAgentAdapterName, resolveLocalAgentTransport } from "./local-agent-cli.ts";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 type LocalAgentSpec = {
   id: LocalAgentId;
   name: string;
   command: string;
   description: string;
-  supported: boolean;
-  detect: (env: NodeJS.ProcessEnv) => string | undefined;
+  supported: true;
+  detect: (env: NodeJS.ProcessEnv, dataDir: string | undefined) => string | undefined;
 };
 
 const SPECS: readonly LocalAgentSpec[] = [
@@ -32,17 +37,17 @@ const SPECS: readonly LocalAgentSpec[] = [
     id: "claude",
     name: "Claude Code",
     command: "claude",
-    description: "本机 Claude Code CLI 订阅智能体",
-    supported: false,
-    detect: () => findAgentCommand("claude"),
+    description: "本机 Claude Code CLI 订阅智能体，复用本机登录",
+    supported: true,
+    detect: (env, dataDir) => resolveLocalAgentTransport("claude", env, dataDir)?.command,
   },
   {
     id: "codex",
     name: "Codex",
     command: "codex",
-    description: "本机 Codex CLI 订阅智能体",
-    supported: false,
-    detect: () => findAgentCommand("codex"),
+    description: "本机 Codex CLI 订阅智能体，复用本机登录",
+    supported: true,
+    detect: (env, dataDir) => resolveLocalAgentTransport("codex", env, dataDir)?.command,
   },
 ];
 
@@ -72,11 +77,13 @@ export class LocalAgentRegistry {
   private readonly cache = new Map<LocalAgentId, LocalAgentStatus>();
   private readonly envProvider: () => NodeJS.ProcessEnv;
   private readonly catalogPath: string | undefined;
+  private readonly dataDir: string | undefined;
   private readonly stored: StoredCatalogs["catalogs"];
 
-  constructor(envProvider: () => NodeJS.ProcessEnv, catalogPath?: string) {
+  constructor(envProvider: () => NodeJS.ProcessEnv, catalogPath?: string, dataDir?: string) {
     this.envProvider = envProvider;
     this.catalogPath = catalogPath;
+    this.dataDir = dataDir;
     this.stored = readStoredCatalogs(catalogPath);
   }
 
@@ -95,16 +102,17 @@ export class LocalAgentRegistry {
     const env = this.envProvider();
     return SPECS.map((spec) => {
       const prev: Partial<LocalAgentStatus> | undefined = this.cache.get(spec.id) ?? this.stored[spec.id];
-      const commandPath = spec.detect(env);
+      const commandPath = spec.detect(env, this.dataDir);
       const installed = Boolean(commandPath);
       const models = installed && spec.supported
         ? (prev?.models?.length ? [...prev.models] : ["default"])
         : [];
+      const baseInstalled = spec.id === "antigravity" ? installed : Boolean(findAgentCommand(spec.command));
       const reason = !installed
-        ? `未在本机检测到 ${spec.command}`
-        : !spec.supported
-          ? "已检测到本机安装，即将支持直接驱动"
-          : prev?.catalogDegraded
+        ? baseInstalled
+          ? `已检测到 ${spec.name} CLI，但缺少 ${localAgentAdapterName(spec.id)} ACP 适配器`
+          : `未在本机检测到 ${spec.command}`
+        : prev?.catalogDegraded
             ? prev.reason
             : undefined;
       const status: LocalAgentStatus = {
@@ -112,7 +120,7 @@ export class LocalAgentRegistry {
         name: spec.name,
         command: spec.command,
         description: spec.description,
-        supported: spec.supported,
+        supported: true,
         installed,
         ...(commandPath ? { commandPath } : {}),
         models,
@@ -214,16 +222,10 @@ export class LocalAgentRegistry {
 
     for (const spec of targets) {
       const current = this.cache.get(spec.id)!;
-      if (!spec.supported) {
-        if (agentId === spec.id) {
-          message = current.installed ? `${spec.name} 已检测到，即将支持` : `未在本机检测到 ${spec.name}（${spec.command}）`;
-        }
-        continue;
-      }
       if (!current.installed) {
         if (agentId === spec.id) {
           ok = false;
-          message = `本机未安装${spec.name} CLI（${spec.command}），请先安装并在终端完成登录`;
+          message = current.reason ?? `本机未安装${spec.name} CLI（${spec.command}），请先安装并在终端完成登录`;
         }
         continue;
       }
@@ -269,6 +271,41 @@ export class LocalAgentRegistry {
             message = errText;
           }
         }
+      } else {
+        try {
+          const loaded = await this.loadAcpModels(spec.id, signal);
+          const concrete = loaded.filter(id => id !== "default");
+          const existingConcrete = current.models.filter(id => id !== "default");
+          if (concrete.length === 0) {
+            const retained = existingConcrete.length > 0 ? [...current.models] : ["default"];
+            const degradedReason = existingConcrete.length > 0
+              ? `本次刷新未获取到 ${spec.name} 的具体模型，暂时沿用上次可用列表`
+              : `本次刷新未获取到 ${spec.name} 的可用模型，请确认本机登录与网络状态`;
+            this.cache.set(spec.id, { ...current, models: retained, catalogDegraded: true, reason: degradedReason });
+            models = retained;
+            if (agentId === spec.id) {
+              ok = false;
+              message = degradedReason;
+            }
+            continue;
+          }
+          this.applyHealthyCatalog(spec.id, current, loaded, concrete);
+          models = loaded;
+          message = `已加载${spec.name} ${concrete.length} 个模型`;
+        } catch (err) {
+          const errText = errorMessage(err);
+          const next: LocalAgentStatus = {
+            ...current,
+            models: current.models.length ? [...current.models] : ["default"],
+            catalogDegraded: true,
+            reason: errText,
+          };
+          this.cache.set(spec.id, next);
+          if (agentId === spec.id) {
+            ok = false;
+            message = errText;
+          }
+        }
       }
     }
     return { statuses: this.statuses(), message, ...(models ? { models } : {}), ok };
@@ -282,11 +319,8 @@ export class LocalAgentRegistry {
     this.detect();
     const current = this.cache.get(agentId);
     if (!current) return { ok: false, message: `未知本机智能体：${agentId}` };
-    if (!current.supported) {
-      return { ok: false, message: `${current.name} 即将支持，敬请期待` };
-    }
     if (!current.installed) {
-      return { ok: false, message: `本机未安装${current.name} CLI（${current.command}），请先安装并在终端完成登录` };
+      return { ok: false, message: current.reason ?? `本机未安装${current.name} CLI（${current.command}），请先安装并在终端完成登录` };
     }
     if (agentId === "antigravity") {
       try {
@@ -297,6 +331,55 @@ export class LocalAgentRegistry {
         return { ok: false, message: errorMessage(err) };
       }
     }
-    return { ok: false, message: `${current.name} 暂不支持测试连接` };
+    try {
+      const modelId = model?.trim() || "default";
+      const folder = await mkdtemp(join(tmpdir(), `deepbot-${agentId}-`));
+      const transport = resolveLocalAgentTransport(agentId, this.envProvider(), this.dataDir);
+      const session = new AgyAcpSession(async () => false, {
+        role: "front",
+        agentId,
+        ...(transport ? { transport } : {}),
+      });
+      const onAbort = () => session.kill({ byHost: true, message: `${current.name} 测试已取消` });
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        const opened = await session.ensureOpen({ env: this.envProvider(), cwd: folder, modelId });
+        let reply = "";
+        await session.prompt([{ type: "text", text: "请只回复：连接成功" }], { onReplyChunk: chunk => { reply += chunk; }, onThought: () => {}, onToolUpdate: () => {} });
+        const refreshed = await this.refresh(agentId, signal);
+        return {
+          ok: true,
+          message: `${current.name} 连接成功（${opened.currentModel ?? modelId}）${reply.trim() ? `：${reply.trim().slice(0, 80)}` : ""}`,
+          ...(refreshed.models ? { models: refreshed.models } : {}),
+        };
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+        session.kill({ byHost: true });
+        await rm(folder, { recursive: true, force: true }).catch(() => {});
+      }
+    } catch (err) {
+      return { ok: false, message: errorMessage(err) };
+    }
+  }
+
+  private async loadAcpModels(agentId: LocalAgentId, signal?: AbortSignal): Promise<string[]> {
+    const folder = await mkdtemp(join(tmpdir(), `deepbot-${agentId}-`));
+    const transport = resolveLocalAgentTransport(agentId, this.envProvider(), this.dataDir);
+    const session = new AgyAcpSession(async () => false, {
+      role: "front",
+      agentId,
+      ...(transport ? { transport } : {}),
+    });
+    const onAbort = () => session.kill({ byHost: true, message: `${agentId} 模型刷新已取消` });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const opened = await session.ensureOpen({ env: this.envProvider(), cwd: folder, modelId: "default", skipAdvertisedCheck: true });
+      return ["default", ...(opened.advertisedModels ?? []), ...(opened.currentModel ? [opened.currentModel] : [])]
+        .filter((id, index, all) => id && all.indexOf(id) === index);
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      session.kill({ byHost: true });
+      await rm(folder, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }

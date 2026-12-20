@@ -3,16 +3,16 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { CHAT_TOOL_STEP_LIMIT, type ChatToolProgress, type ChatToolStep } from "../protocol.ts";
+import { CHAT_TOOL_STEP_LIMIT, type ChatToolProgress, type ChatToolStep, type LocalAgentId } from "../protocol.ts";
 import { errorMessage, isArray, isRecord, number, string } from "../wire-values.ts";
 import {
   AgyRpcError,
   parseAdvertisedAgyModels,
-  resolveAgyCommand,
   spawnAgyProcess,
   type AgyAdvertisedModels,
   type AgyFailureKind,
 } from "./agy-cli.ts";
+import { resolveLocalAgentTransport, type LocalAgentTransport } from "./local-agent-cli.ts";
 
 export type AgyOpenMode = "reused_live" | "resumed_persisted" | "created_fresh";
 export type AgySessionHealth = "idle_unspawned" | "opening" | "healthy" | "poisoned" | "closed";
@@ -238,9 +238,10 @@ function parseAgyProtocolCapabilities(result: unknown): AgyProtocolCapabilities 
       : undefined;
   const meta = isRecord(caps._meta) ? caps._meta : undefined;
   const agyMeta = meta && isRecord(meta.antigravity) ? meta.antigravity : undefined;
+  const genericMeta = meta && isRecord(meta.systemPrompt) ? meta.systemPrompt : undefined;
   const sysPromptMeta = agyMeta && isRecord(agyMeta.systemPrompt) ? agyMeta.systemPrompt : undefined;
   return {
-    supportsSystemPromptAppend: sysPromptMeta?.append === true,
+    supportsSystemPromptAppend: sysPromptMeta?.append === true || genericMeta?.append === true,
     supportsSessionResume: Boolean(sessionCaps && isRecord(sessionCaps.resume)),
     supportsSessionClose: Boolean(sessionCaps && isRecord(sessionCaps.close)),
   };
@@ -291,10 +292,18 @@ export class AgyAcpSession {
   activeCallbacks: ActivePromptCallbacks | undefined;
   private readonly checkPermission: PermissionChecker;
   private readonly role: AgySessionRole | undefined;
+  private readonly agentId: LocalAgentId;
+  private readonly transport: LocalAgentTransport | undefined;
 
-  constructor(checkPermission: PermissionChecker, options?: { role?: AgySessionRole }) {
+  constructor(checkPermission: PermissionChecker, options?: {
+    role?: AgySessionRole;
+    agentId?: LocalAgentId;
+    transport?: LocalAgentTransport;
+  }) {
     this.checkPermission = checkPermission;
     this.role = options?.role;
+    this.agentId = options?.agentId ?? "antigravity";
+    this.transport = options?.transport;
   }
 
   get health(): AgySessionHealth {
@@ -367,12 +376,7 @@ export class AgyAcpSession {
         // agy 1.5.22 rejects "default" in session/set_model (-32602); switch to the advertised default or respawn.
         if (this.serverDefaultModelId) {
           if (this.appliedModel !== this.serverDefaultModelId) {
-            await this.request(
-              "session/set_model",
-              { sessionId: this.sessionId, modelId: this.serverDefaultModelId },
-              20_000,
-              this.serverDefaultModelId,
-            );
+            await this.setModel(this.serverDefaultModelId);
           }
           this.appliedModel = "";
           return this.buildOpenResult("reused_live");
@@ -381,12 +385,7 @@ export class AgyAcpSession {
       } else {
         if (!options.skipAdvertisedCheck) this.assertModelAdvertised(targetModel, false);
         if (targetModel !== "default" && this.appliedModel !== targetModel) {
-          await this.request(
-            "session/set_model",
-            { sessionId: this.sessionId, modelId: targetModel },
-            20_000,
-            targetModel,
-          );
+          await this.setModel(targetModel);
           this.appliedModel = targetModel;
         }
         return this.buildOpenResult("reused_live");
@@ -472,12 +471,7 @@ export class AgyAcpSession {
       if (!options.skipAdvertisedCheck) this.assertModelAdvertised(targetModel, true);
 
       if (targetModel !== "default") {
-        await this.request(
-          "session/set_model",
-          { sessionId: this.sessionId, modelId: targetModel },
-          20_000,
-          targetModel,
-        );
+        await this.setModel(targetModel);
         this.appliedModel = targetModel;
       } else {
         this.appliedModel = "";
@@ -545,12 +539,7 @@ export class AgyAcpSession {
       this.assertModelAdvertised(targetModel, false);
 
       if (targetModel !== "default") {
-        await this.request(
-          "session/set_model",
-          { sessionId: this.sessionId, modelId: targetModel },
-          20_000,
-          targetModel,
-        );
+        await this.setModel(targetModel);
         this.appliedModel = targetModel;
       } else {
         this.appliedModel = "";
@@ -576,11 +565,33 @@ export class AgyAcpSession {
 
   private buildSystemPromptMeta(
     append?: string,
-  ): { _meta?: { antigravity: { systemPrompt: { append: string } } } } {
+  ): { _meta?: { antigravity: { systemPrompt: { append: string } }; systemPrompt: { append: string } } } {
     if (!this._capabilities.supportsSystemPromptAppend || !append || !append.trim()) {
       return {};
     }
-    return { _meta: { antigravity: { systemPrompt: { append } } } };
+    return { _meta: { antigravity: { systemPrompt: { append } }, systemPrompt: { append } } };
+  }
+
+  private async setModel(modelId: string): Promise<void> {
+    if (!this.sessionId) throw new Error("ACP 会话尚未建立");
+    try {
+      await this.request(
+        "session/set_model",
+        { sessionId: this.sessionId, modelId },
+        20_000,
+        modelId,
+      );
+    } catch (err) {
+      // Claude Code ACP and Codex ACP expose the pre-standard extension while
+      // older Antigravity versions implement the standardized method.
+      if (!(err instanceof AgyRpcError) || err.code !== -32601) throw err;
+      await this.request(
+        "unstable_setSessionModel",
+        { sessionId: this.sessionId, modelId },
+        20_000,
+        modelId,
+      );
+    }
   }
 
   private applyAdvertisedModels(
@@ -732,9 +743,12 @@ export class AgyAcpSession {
         // Best-effort: fallback permission gate still protects foreground sessions if workspace is read-only.
       }
     }
-    const command = resolveAgyCommand(env);
+    const transport = this.transport ?? resolveLocalAgentTransport(this.agentId, env);
+    if (!transport) {
+      throw new Error(`本机未安装 ${this.agentId} 的 ACP 适配器，请先安装并完成登录`);
+    }
     const spawnEnv: NodeJS.ProcessEnv = this.role ? { ...env, DEEPBOT_AGY_ROLE: this.role } : env;
-    const child = spawnAgyProcess(command, ["acp", "--include-default-customizations=false"], {
+    const child = spawnAgyProcess(transport.command, transport.args, {
       cwd,
       env: spawnEnv,
     });

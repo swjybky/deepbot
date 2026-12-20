@@ -65,6 +65,7 @@ import {
   type AgySessionHealth,
   type AgyUsageUpdate,
 } from "./agy-acp-session.ts";
+import { localAgentDisplayName, type LocalAgentTransport } from "./local-agent-cli.ts";
 import { AgyWorkerRunner, type AgyWorkerToolLog } from "./agy-worker.ts";
 
 export {
@@ -153,6 +154,7 @@ export interface AgyRuntimeHost {
   clearFrontSessionState?: (threadId: string) => Promise<void>;
   resolveBotAntigravityModel?: (botId: string) => Promise<string | undefined>;
   requestCatalogRefresh?: (agentId: LocalAgentId) => void;
+  localAgentTransport?: (agentId: LocalAgentId) => LocalAgentTransport | undefined;
   onUnavailableModelsChanged?: (agentId: LocalAgentId, unavailable: readonly string[]) => void;
   projectFrontLive(
     threadId: string,
@@ -173,7 +175,7 @@ export interface AgyRuntimeHost {
     },
   ): Promise<void>;
   onFrontTurnIdle?: (threadId: string) => void;
-  onAdvertisedModels?: (models: readonly string[]) => void;
+  onAdvertisedModels?: (models: readonly string[], agentId?: LocalAgentId) => void;
   syncWorkerProgress(assignmentId: string, progress: string): Promise<void>;
   isWorkerWaiting(assignmentId: string, workId: string): Promise<boolean>;
   workerArtifacts(workId: string): Promise<Report["evidence"]>;
@@ -187,6 +189,7 @@ type FrontSessionSlot = {
   threadId: string;
   botId: string;
   conversationId: string;
+  agentId: LocalAgentId;
   acp: AgyAcpSession;
   bridge: Awaited<ReturnType<BridgeMcpServer["openSession"]>>;
   activeTurn?: {
@@ -236,7 +239,7 @@ export class AgyRuntime {
       workerRecoveryBackoffMs: () => this.workerRecoveryBackoffMs(),
       syncUnavailableModels: agentId => this.syncUnavailableModels(agentId),
       recordModelConfirmedFailure: (modelId, reason, immediateOpen) =>
-        this.recordModelConfirmedFailure(modelId, reason, immediateOpen),
+        this.recordModelConfirmedFailure("antigravity", modelId, reason, immediateOpen),
       triggerCatalogRefresh: agentId => this.triggerCatalogRefresh(agentId),
       formatActionableModelError: (modelId, error) => this.formatActionableModelError(modelId, error),
     });
@@ -295,13 +298,13 @@ export class AgyRuntime {
     this.host.onUnavailableModelsChanged?.(agentId, this.breaker.unavailableModels(agentId));
   }
 
-  private recordModelConfirmedFailure(modelId: string, reason: string, immediateOpen = false): void {
-    const recorded = this.breaker.recordConfirmedFailure("antigravity", modelId, {
+  private recordModelConfirmedFailure(agentId: LocalAgentId, modelId: string, reason: string, immediateOpen = false): void {
+    const recorded = this.breaker.recordConfirmedFailure(agentId, modelId, {
       reason,
       immediateOpen,
     });
-    if (recorded.unavailableChanged) this.syncUnavailableModels("antigravity");
-    this.triggerCatalogRefresh("antigravity");
+    if (recorded.unavailableChanged) this.syncUnavailableModels(agentId);
+    this.triggerCatalogRefresh(agentId);
   }
 
   private triggerCatalogRefresh(agentId: LocalAgentId = "antigravity"): void {
@@ -313,18 +316,20 @@ export class AgyRuntime {
     this.host.requestCatalogRefresh(agentId);
   }
 
-  private formatActionableModelError(modelId: string, error?: unknown): string {
+  private formatActionableModelError(modelId: string, error?: unknown, agentId: LocalAgentId = "antigravity"): string {
     if (error instanceof AgyRpcError) {
       return classifyAgyFailure(error.message, {
         method: error.method,
         ...(error.code !== undefined ? { code: error.code } : {}),
         modelId,
+        agentName: localAgentDisplayName(agentId),
       });
     }
     return classifyAgyFailure(`Unknown model ID: ${modelId}`, {
       method: "session/set_model",
       code: -32602,
       modelId,
+      agentName: localAgentDisplayName(agentId),
     });
   }
 
@@ -493,9 +498,12 @@ export class AgyRuntime {
     workspace: string;
     additionalDirectories: string[];
     modelId: string;
+    agentId?: LocalAgentId;
   }): void {
     if (this.closing) return;
-    if (this.breaker.isOpen("antigravity", input.modelId)) return;
+    const agentId = input.agentId ?? "antigravity";
+    const normalizedInput = { ...input, agentId };
+    if (this.breaker.isOpen(agentId, input.modelId)) return;
     this.cancelWarmTimer(input.threadId);
     const scheduledEpoch = this.currentFrontEpoch(input.threadId);
     const debounceMs = this.warmDebounceMs();
@@ -505,7 +513,7 @@ export class AgyRuntime {
         this.closing ||
         this.currentFrontEpoch(input.threadId) !== scheduledEpoch ||
         this.hasActiveFrontTurn(input.threadId) ||
-        this.breaker.isOpen("antigravity", input.modelId)
+        this.breaker.isOpen(agentId, input.modelId)
       ) {
         return;
       }
@@ -514,11 +522,11 @@ export class AgyRuntime {
           this.closing ||
           this.currentFrontEpoch(input.threadId) !== scheduledEpoch ||
           this.hasActiveFrontTurn(input.threadId) ||
-          this.breaker.isOpen("antigravity", input.modelId)
+          this.breaker.isOpen(agentId, input.modelId)
         ) {
           return;
         }
-        const slot = await this.ensureFrontSlot(input);
+        const slot = await this.ensureFrontSlot(normalizedInput);
         if (this.closing || this.currentFrontEpoch(input.threadId) !== scheduledEpoch || this.hasActiveFrontTurn(input.threadId)) {
           if (!slot.acp.isHealthy()) this.disposeFrontSlot(input.threadId, slot, true);
           return;
@@ -547,7 +555,7 @@ export class AgyRuntime {
                 mcpServer: slot.bridge.mcpServer,
                 modelId: input.modelId,
                 systemPromptAppend: systemContract.text,
-                onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+                onAdvertisedModels: models => this.host.onAdvertisedModels?.(models, agentId),
               });
               this.logContextRotateEvent({
                 scope: "front",
@@ -572,7 +580,7 @@ export class AgyRuntime {
                 mcpServer: slot.bridge.mcpServer,
                 systemPromptAppend: systemContract.text,
                 modelId: input.modelId,
-                onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+                onAdvertisedModels: models => this.host.onAdvertisedModels?.(models, agentId),
               });
               this.logContextRotateEvent({
                 scope: "front",
@@ -597,7 +605,7 @@ export class AgyRuntime {
               ...(canResume ? { resumeSessionId: canResume } : {}),
               systemPromptAppend: systemContract.text,
               modelId: input.modelId,
-              onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+              onAdvertisedModels: models => this.host.onAdvertisedModels?.(models, agentId),
               onResumeFallback: () => {
                 void this.host.clearFrontSessionState?.(input.threadId).catch(() => {});
               },
@@ -667,6 +675,7 @@ export class AgyRuntime {
     workspace: string;
     additionalDirectories: string[];
     modelId: string;
+    agentId: LocalAgentId;
     requestId: string;
     userMessageIds: string[];
     stateSlices: FrontStateSlice[];
@@ -696,9 +705,9 @@ export class AgyRuntime {
         return;
       }
 
-      const breakerDecision = this.breaker.beforeAttempt("antigravity", input.modelId);
+      const breakerDecision = this.breaker.beforeAttempt(input.agentId, input.modelId);
       if (!breakerDecision.allowed) {
-        this.triggerCatalogRefresh("antigravity");
+        this.triggerCatalogRefresh(input.agentId);
         logAgyRecoveryEvent({
           scope: "front",
           threadOrAssignmentId: input.threadId,
@@ -717,7 +726,7 @@ export class AgyRuntime {
           finalText: "",
           calls: [],
           aborted: false,
-          error: this.formatActionableModelError(input.modelId),
+          error: this.formatActionableModelError(input.modelId, undefined, input.agentId),
         });
         const nextCount = finishPendingCount();
         resolveSettled();
@@ -886,7 +895,7 @@ export class AgyRuntime {
                   mcpServer: slot.bridge.mcpServer,
                   modelId: input.modelId,
                   systemPromptAppend: systemContract.text,
-                  onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+                  onAdvertisedModels: models => this.host.onAdvertisedModels?.(models, input.agentId),
                 });
                 this.logContextRotateEvent({
                   scope: "front",
@@ -912,7 +921,7 @@ export class AgyRuntime {
                   mcpServer: slot.bridge.mcpServer,
                   systemPromptAppend: systemContract.text,
                   modelId: input.modelId,
-                  onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+                  onAdvertisedModels: models => this.host.onAdvertisedModels?.(models, input.agentId),
                 });
                 this.logContextRotateEvent({
                   scope: "front",
@@ -937,7 +946,7 @@ export class AgyRuntime {
                 ...(canResume ? { resumeSessionId: canResume } : {}),
                 systemPromptAppend: systemContract.text,
                 modelId: input.modelId,
-                onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+                onAdvertisedModels: models => this.host.onAdvertisedModels?.(models, input.agentId),
                 onResumeFallback: () => {
                   resumeFallbackTriggered = true;
                   void this.host.clearFrontSessionState?.(input.threadId).catch(() => {});
@@ -1032,7 +1041,7 @@ export class AgyRuntime {
 
             if (turn.aborted || isHostCancelled()) {
               turn.aborted = true;
-              this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+              this.breaker.releaseHalfOpenProbe(input.agentId, input.modelId);
               await liveChain;
               const calls = slot.bridge.drainCalls();
               await this.host.commitFrontTurn(input.threadId, {
@@ -1047,8 +1056,8 @@ export class AgyRuntime {
             }
 
             if (recoveryAttempts > 0) {
-              const changed = this.breaker.recordPoisonRecovered("antigravity", input.modelId);
-              if (changed) this.syncUnavailableModels("antigravity");
+              const changed = this.breaker.recordPoisonRecovered(input.agentId, input.modelId);
+              if (changed) this.syncUnavailableModels(input.agentId);
               logAgyRecoveryEvent({
                 scope: "front",
                 threadOrAssignmentId: input.threadId,
@@ -1061,8 +1070,8 @@ export class AgyRuntime {
                 outcome: "recovered",
               });
             } else {
-              const changed = this.breaker.recordSuccess("antigravity", input.modelId);
-              if (changed) this.syncUnavailableModels("antigravity");
+              const changed = this.breaker.recordSuccess(input.agentId, input.modelId);
+              if (changed) this.syncUnavailableModels(input.agentId);
             }
 
             await liveChain;
@@ -1119,7 +1128,7 @@ export class AgyRuntime {
                 !this.closing &&
                 !isHostCancelled() &&
                 slot.acp.isHealthy() &&
-                !this.breaker.isOpen("antigravity", input.modelId)
+                !this.breaker.isOpen(input.agentId, input.modelId)
               ) {
                 const postState = await this.host.getFrontSessionState(input.threadId);
                 const postGuardActive = Boolean(postState.hasOpenAttentions || postState.pendingStopConfirmation);
@@ -1138,7 +1147,7 @@ export class AgyRuntime {
                         mcpServer: slot.bridge.mcpServer,
                         modelId: input.modelId,
                         systemPromptAppend: nextContract.text,
-                        onAdvertisedModels: models => this.host.onAdvertisedModels?.(models),
+                        onAdvertisedModels: models => this.host.onAdvertisedModels?.(models, input.agentId),
                       });
                       if (isHostCancelled()) {
                         this.disposeFrontSlot(input.threadId, slot, true);
@@ -1182,7 +1191,7 @@ export class AgyRuntime {
 
             if (failureKind === "cancelled_by_host") {
               turn.aborted = true;
-              this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+              this.breaker.releaseHalfOpenProbe(input.agentId, input.modelId);
               await liveChain;
               const calls = slot.bridge.drainCalls();
               await this.host.commitFrontTurn(input.threadId, {
@@ -1197,7 +1206,7 @@ export class AgyRuntime {
             }
 
             if (!recoverable) {
-              this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+              this.breaker.releaseHalfOpenProbe(input.agentId, input.modelId);
               await liveChain;
               const calls = slot.bridge.drainCalls();
               await this.host.commitFrontTurn(input.threadId, {
@@ -1208,7 +1217,7 @@ export class AgyRuntime {
                 calls,
                 aborted: false,
                 error: failureKind === "auth_error"
-                  ? classifyAgyFailure(errorMessage(error), { modelId: input.modelId })
+                  ? classifyAgyFailure(errorMessage(error), { modelId: input.modelId, agentName: localAgentDisplayName(input.agentId) })
                   : errorMessage(error),
               });
               break;
@@ -1230,7 +1239,7 @@ export class AgyRuntime {
             activeSlot = undefined;
 
             if (terminatedByTool) {
-              this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+              this.breaker.releaseHalfOpenProbe(input.agentId, input.modelId);
               logAgyRecoveryEvent({
                 scope: "front",
                 threadOrAssignmentId: input.threadId,
@@ -1256,7 +1265,7 @@ export class AgyRuntime {
 
             if (hasSideEffects) {
               // Never replay a prompt after external side effects (e.g. work_start) have already run.
-              this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+              this.breaker.releaseHalfOpenProbe(input.agentId, input.modelId);
               logAgyRecoveryEvent({
                 scope: "front",
                 threadOrAssignmentId: input.threadId,
@@ -1308,7 +1317,7 @@ export class AgyRuntime {
                 this.disposeFrontSlot(input.threadId, activeSlot, true);
                 activeSlot = undefined;
                 turn.aborted = true;
-                this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+                this.breaker.releaseHalfOpenProbe(input.agentId, input.modelId);
                 await liveChain;
                 await this.host.commitFrontTurn(input.threadId, {
                   botId: input.botId,
@@ -1326,9 +1335,9 @@ export class AgyRuntime {
 
             // Rebuild exhausted or fresh process directly confirmed model_not_found.
             if (failureKind === "model_not_found") {
-              this.recordModelConfirmedFailure(input.modelId, errorMessage(error), decision.rejectedByCatalog);
+              this.recordModelConfirmedFailure(input.agentId, input.modelId, errorMessage(error), decision.rejectedByCatalog);
             } else {
-              this.breaker.releaseHalfOpenProbe("antigravity", input.modelId);
+              this.breaker.releaseHalfOpenProbe(input.agentId, input.modelId);
             }
             logAgyRecoveryEvent({
               scope: "front",
@@ -1338,7 +1347,7 @@ export class AgyRuntime {
               processAgeMs: errAge,
               failureKind,
               hasSideEffects: false,
-              action: this.breaker.isOpen("antigravity", input.modelId) ? "breaker_open" : recoveryAction,
+              action: this.breaker.isOpen(input.agentId, input.modelId) ? "breaker_open" : recoveryAction,
               outcome: "failed",
             });
             await liveChain;
@@ -1350,7 +1359,7 @@ export class AgyRuntime {
               calls: drainedCalls,
               aborted: false,
               error: failureKind === "model_not_found"
-                ? this.formatActionableModelError(input.modelId, error)
+                ? this.formatActionableModelError(input.modelId, error, input.agentId)
                 : errorMessage(error),
             });
             break;
@@ -1400,9 +1409,11 @@ export class AgyRuntime {
     botId: string;
     threadId: string;
     conversationId: string;
+    agentId: LocalAgentId;
   }): Promise<FrontSessionSlot> {
     const existing = this.frontSlots.get(input.threadId);
-    if (existing) return existing;
+    if (existing && existing.agentId === input.agentId) return existing;
+    if (existing) this.disposeFrontSlot(input.threadId, existing, true);
     let slotRef: FrontSessionSlot | undefined;
     const bridge = await this.host.bridgeMcp.openSession({
       paginateOutput: true,
@@ -1412,6 +1423,7 @@ export class AgyRuntime {
           () => slotRef?.activeTurn?.taskId ?? `agy-front-${randomUUID()}`,
         ),
     });
+    const transport = this.host.localAgentTransport?.(input.agentId);
     const acp = new AgyAcpSession(
       async ({ name, rawInput }) => {
         if (isDeepBotMcpTool(name, rawInput)) return true;
@@ -1421,12 +1433,17 @@ export class AgyRuntime {
         // native file/shell/subagent tools are blocked here and by the PreToolUse hook.
         return false;
       },
-      { role: "front" },
+      {
+        role: "front",
+        agentId: input.agentId,
+        ...(transport ? { transport } : {}),
+      },
     );
     const slot: FrontSessionSlot = {
       threadId: input.threadId,
       botId: input.botId,
       conversationId: input.conversationId,
+      agentId: input.agentId,
       acp,
       bridge,
     };

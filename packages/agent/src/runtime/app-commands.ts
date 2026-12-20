@@ -710,10 +710,10 @@ export async function executeLocalCommand(
         try {
           if (cmd.type === "agent.refresh") {
             const res = await app.localAgents.refresh(cmd.agentId, signal);
-            const refreshedAgy = res.statuses.find(a => a.id === "antigravity");
-            if (refreshedAgy && !refreshedAgy.catalogDegraded) {
-              const concrete = refreshedAgy.models.filter(id => id !== "default");
-              if (concrete.length > 0) app.agyRuntime.onCatalogRefreshed("antigravity", concrete);
+            const refreshedAgent = res.statuses.find(a => a.id === (cmd.agentId ?? "antigravity"));
+            if (refreshedAgent && !refreshedAgent.catalogDegraded) {
+              const concrete = refreshedAgent.models.filter(id => id !== "default");
+              if (concrete.length > 0) app.agyRuntime.onCatalogRefreshed(refreshedAgent.id, concrete);
             }
             return {
               type: "local-agent.result",
@@ -725,10 +725,10 @@ export async function executeLocalCommand(
             };
           }
           const res = await app.localAgents.test(cmd.agentId, cmd.model, signal);
-          if (res.ok && cmd.agentId === "antigravity") {
-            app.agyRuntime.onModelTestSucceeded("antigravity", cmd.model?.trim() || "default");
+          if (res.ok) {
+            app.agyRuntime.onModelTestSucceeded(cmd.agentId, cmd.model?.trim() || "default");
             const concrete = (res.models ?? []).filter(id => id !== "default");
-            if (concrete.length > 0) app.agyRuntime.onCatalogRefreshed("antigravity", concrete);
+            if (concrete.length > 0) app.agyRuntime.onCatalogRefreshed(cmd.agentId, concrete);
           }
           return {
             type: "local-agent.result",
@@ -992,7 +992,10 @@ export async function executeLocalCommand(
           delete b.agentConfig;
         } else if (rawAgentConfig !== undefined) {
           if (!LOCAL_AGENT_IDS.includes(rawAgentConfig.agentId)) throw new Error("本机智能体无效");
-          if (rawAgentConfig.agentId !== "antigravity") throw new Error("该本机智能体即将支持，暂不可选");
+          const localAgent = app.localAgents.statuses().find(a => a.id === rawAgentConfig.agentId);
+          if (!localAgent?.supported || !localAgent.installed) {
+            throw new Error(`${rawAgentConfig.agentId} 尚未安装可用的 ACP 适配器，暂不可选`);
+          }
           const nextModel = rawAgentConfig.model?.trim() || "default";
           const modelChanged =
             old?.agentConfig?.agentId !== rawAgentConfig.agentId ||
@@ -1059,6 +1062,8 @@ export async function executeLocalCommand(
         mkdirSync(b.workspace, { recursive: true });
         const wasAntigravity = old ? app.isAntigravityBot(old) : false;
         const nowAntigravity = app.isAntigravityBot(b);
+        const wasLocalAgent = old ? app.isLocalAgentBot(old) : false;
+        const nowLocalAgent = app.isLocalAgentBot(b);
         if (nowAntigravity) {
           if (!wasAntigravity && cmd.bot.instructions === undefined) {
             b.instructions = app.agentsFiles.reconcile(b.workspace, b.instructions, true);
@@ -1069,11 +1074,12 @@ export async function executeLocalCommand(
         const removedSkill = old?.skillIds?.some((id) => !(b.skillIds ?? []).includes(id)) ?? false;
         if (
           old &&
-          (wasAntigravity !== nowAntigravity ||
+          (wasLocalAgent !== nowLocalAgent ||
+            old?.agentConfig?.agentId !== b.agentConfig?.agentId ||
             old.agentConfig?.model !== b.agentConfig?.model ||
             (nowAntigravity && removedSkill))
         ) {
-          if (nowAntigravity && removedSkill && l.cliSessions) {
+          if (nowLocalAgent && l.cliSessions) {
             delete l.cliSessions[b.threadId];
           }
           app.agyRuntime.dropBot(b.threadId);

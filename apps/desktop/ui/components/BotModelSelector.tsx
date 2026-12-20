@@ -129,7 +129,7 @@ export interface BotModelSelectionPatch {
 
 /**
  * Layered model/agent + thinking selector shared by Bot Configuration and Create Bot.
- * Layer 1: Custom models vs each supported local CLI agent (Antigravity, future Claude/Codex) as peers.
+ * Layer 1: Custom models vs each supported local CLI agent (Antigravity, Claude Code, Codex) as peers.
  * Layer 2: Model list (custom API models or auto-loaded CLI agent model families).
  * Layer 3: Thinking level (per-Bot override for custom models, or model-supported levels for CLI agents).
  */

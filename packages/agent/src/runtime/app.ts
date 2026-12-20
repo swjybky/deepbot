@@ -47,6 +47,7 @@ import type {
   ExecutorSettings,
   HostMessage,
   HostedMessageImage,
+  LocalAgentId,
   Memory,
   Message,
   MessageWorkRole,
@@ -328,7 +329,11 @@ export class DeepBotApp {
   constructor(options: AppOptions) {
     this.options = options;
     this.mcp = new ManagedMcp(options.dataDir, this, this.connectorShutdown.signal, () => this.installConnectorTools());
-    this.localAgents = new LocalAgentRegistry(() => this.options.modelSettings?.runtimeEnv() ?? process.env, join(options.dataDir, "local-agents.json"));
+    this.localAgents = new LocalAgentRegistry(
+      () => this.options.modelSettings?.runtimeEnv() ?? process.env,
+      join(options.dataDir, "local-agents.json"),
+      options.dataDir,
+    );
     this.skills = new SkillRegistry(options.dataDir);
     this.voiceSettings = VoiceSettings.open(options.dataDir);
     this.agyRuntime = new AgyRuntime(this.createAgyHost());
@@ -1628,6 +1633,10 @@ export class DeepBotApp {
   }
   isAntigravityBot(bot: Pick<Bot, "agentConfig">): boolean {
     return bot.agentConfig?.agentId === "antigravity";
+  }
+  localAgentModelForBot(bot: Pick<Bot, "agentConfig">): { agentId: LocalAgentId; model: string } | undefined {
+    const agentId = bot.agentConfig?.agentId;
+    return agentId ? { agentId, model: bot.agentConfig?.model?.trim() || "default" } : undefined;
   }
   antigravityModelForBot(bot: Pick<Bot, "agentConfig">): string | undefined {
     return bot.agentConfig?.agentId === "antigravity" ? (bot.agentConfig.model?.trim() || "default") : undefined;

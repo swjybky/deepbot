@@ -695,6 +695,18 @@ test("local agents live in dedicated 智能体 settings and Bot selector separat
  expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({
   bot: { id: "xiaocai", agentConfig: { agentId: "antigravity", model: "claude-opus-5-5-medium" } },
  });
+
+ // Claude Code and Codex are peers in the same local-agent selector.
+ await app.press("id:bot-config-engine");
+ await app.press("text:Claude Code");
+ expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({
+  bot: { id: "xiaocai", agentConfig: { agentId: "claude" } },
+ });
+ await app.press("id:bot-config-engine");
+ await app.press("text:Codex");
+ expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({
+  bot: { id: "xiaocai", agentConfig: { agentId: "codex" } },
+ });
 });
 
 test("unavailable local agent models show explicit warning and refresh action without overwriting selection", async () => {
