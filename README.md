@@ -114,6 +114,7 @@ T3 Code 的查询工具进 code mode。开线程、补充、停止和回传请�
 ```
 
 安装在个人数据目录，重启 DeepBot 后在「设置 → 智能体」自动发现，不需要手工写 `connectors.json`。适配器只读取各自 CLI 的已有登录状态。ACP 会话使用 DeepBot 自己的权限门与 Bridge MCP，不启用绕过审批的模式。
+Claude 适配器由官方 Claude Agent SDK 驱动，并显式调用本机已有的 `claude` 可执行文件。DeepBot 只传递 `HOME`、`CLAUDE_CONFIG_DIR` 和 `CLAUDE_CODE_EXECUTABLE` 这类路径或环境选择，不复制登录令牌。
 
 ### 权限与恢复边界
 

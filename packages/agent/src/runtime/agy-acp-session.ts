@@ -12,7 +12,7 @@ import {
   type AgyAdvertisedModels,
   type AgyFailureKind,
 } from "./agy-cli.ts";
-import { resolveLocalAgentTransport, type LocalAgentTransport } from "./local-agent-cli.ts";
+import { buildLocalAgentEnv, resolveLocalAgentTransport, type LocalAgentTransport } from "./local-agent-cli.ts";
 
 export type AgyOpenMode = "reused_live" | "resumed_persisted" | "created_fresh";
 export type AgySessionHealth = "idle_unspawned" | "opening" | "healthy" | "poisoned" | "closed";
@@ -747,7 +747,8 @@ export class AgyAcpSession {
     if (!transport) {
       throw new Error(`本机未安装 ${this.agentId} 的 ACP 适配器，请先安装并完成登录`);
     }
-    const spawnEnv: NodeJS.ProcessEnv = this.role ? { ...env, DEEPBOT_AGY_ROLE: this.role } : env;
+    const localEnv = buildLocalAgentEnv(this.agentId, env);
+    const spawnEnv: NodeJS.ProcessEnv = this.role ? { ...localEnv, DEEPBOT_AGY_ROLE: this.role } : localEnv;
     const child = spawnAgyProcess(transport.command, transport.args, {
       cwd,
       env: spawnEnv,

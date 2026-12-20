@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { LocalAgentId } from "../protocol.ts";
 import { findAgentCommand } from "../connectors/herdr-agents.ts";
@@ -49,7 +50,7 @@ function resolveAdapter(env: NodeJS.ProcessEnv, dataDir: string | undefined, age
     }
   }
   for (const packageName of packageNames) {
-    const resolved = findAgentCommand(packageName);
+    const resolved = findAgentCommand(packageName, { env });
     if (resolved) return resolved;
   }
   return undefined;
@@ -75,6 +76,43 @@ export function resolveLocalAgentTransport(
 export function localAgentAdapterName(agentId: LocalAgentId): string {
   if (agentId === "antigravity") return "agy";
   return agentId === "claude" ? "claude-agent-acp" : "codex-acp";
+}
+
+/**
+ * Returns the Claude Code executable that the SDK-backed ACP adapter should
+ * launch. Pointing the adapter at the user's existing CLI keeps its normal
+ * Claude Code auth/profile resolution instead of silently switching to the
+ * SDK package's bundled binary.
+ */
+export function resolveClaudeCodeExecutable(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const configured = env.CLAUDE_CODE_EXECUTABLE?.trim();
+  if (configured) {
+    return findAgentCommand(configured, { env });
+  }
+  return findAgentCommand("claude", { env });
+}
+
+/**
+ * Child-process environment for local agents. Claude Code reads its existing
+ * subscription/API profile from the normal HOME/.claude location. We only
+ * pass paths and environment selectors, never credential contents.
+ */
+export function buildLocalAgentEnv(
+  agentId: LocalAgentId,
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  if (agentId !== "claude") return env;
+  const executable = resolveClaudeCodeExecutable(env);
+  const configuredProfile = env.CLAUDE_CONFIG_DIR?.trim();
+  const home = env.HOME?.trim() || homedir();
+  const defaultProfile = join(home, ".claude");
+  return {
+    ...env,
+    ...(executable ? { CLAUDE_CODE_EXECUTABLE: executable } : {}),
+    ...(configuredProfile || !existsSync(defaultProfile)
+      ? {}
+      : { CLAUDE_CONFIG_DIR: defaultProfile }),
+  };
 }
 
 export function localAgentDisplayName(agentId: LocalAgentId): string {
