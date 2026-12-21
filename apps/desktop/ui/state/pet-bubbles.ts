@@ -621,8 +621,10 @@ export interface PetUnseenReminderItem {
 export interface PetUnseenReminderSyncInput {
   active: boolean;
   dnd: boolean;
-  /** True while real-time notifications, voice capture, or the pet task list are already open. */
+  /** True while voice capture or the pet task list are open (suppresses both periodic and hover reminders). */
   suppressed: boolean;
+  /** True while real-time notifications are visible (suppresses periodic auto-pop without blocking pet hover). */
+  periodicSuppressed?: boolean;
   /** Live unseen completed works + unread Bot messages/asks, ordered newest-first (bottom to top). */
   items: readonly PetUnseenReminderItem[];
 }
@@ -688,22 +690,25 @@ function formatReminderOverflowSummary(overflow: readonly PetUnseenReminderItem[
 }
 
 /**
- * Pure, clock-driven state machine for periodic desktop pet unseen reminders:
- * - Covers ONLY unseen completed tasks and unread Bot messages/questions (never running tasks).
- * - Stacks multiple unseen items from bottom to top simultaneously (up to `maxVisible`, default 4)
- *   instead of rotating one-by-one.
- * - Auto-collapses after `durationMs` (default 7s) without marking anything seen, then repeats after
- *   `intervalMs` (default 11s) until the user clicks or explicitly dismisses (×) the bubbles.
- * - Pauses auto-dismiss while any visible reminder card is hovered and resumes cleanly on leave.
+ * Pure, clock-driven state machine for periodic & pet-hover unseen reminders:
+ * - Covers unseen completed tasks and unread Bot messages/questions (composed with running tasks).
+ * - Stacks multiple unseen items from bottom to top simultaneously (up to `maxVisible`, default 4).
+ * - Periodic mode: auto-collapses after `durationMs` (default 7s) without marking anything seen,
+ *   then repeats after `intervalMs` (default 11s) until the user clicks or dismisses (×) the bubbles.
+ * - Hover mode: hovering the pet body immediately displays all unseen items even during the quiet
+ *   interval or alongside live notifications, holds while the pointer stays on the pet or any bubble
+ *   card, and auto-collapses `TASK_REMINDER_HOVER_LEAVE_MS` (2s) after the pointer leaves.
  */
 export class PetUnseenReminderController {
   private readonly intervalMs: number;
   private readonly durationMs: number;
   private readonly maxVisible: number;
-  private phase: "quiet" | "showing" = "quiet";
+  private phase: "quiet" | "periodic" | "hover" = "quiet";
   private items: PetUnseenReminderItem[] = [];
   private dismissedInWave = new Set<string>();
-  private eligible = false;
+  private hoverEligible = false;
+  private periodicEligible = false;
+  private petHovered = false;
   private hideAt: number | null = null;
   private nextTriggerAt: number | null = null;
   private hoveredIds = new Set<string>();
@@ -716,13 +721,21 @@ export class PetUnseenReminderController {
     this.maxVisible = Math.max(1, Math.min(MAX_VISIBLE_BUBBLES, Math.floor(rawMax)));
   }
 
+  private isShowing(): boolean {
+    return this.phase !== "quiet";
+  }
+
+  private isAnyHovered(): boolean {
+    return this.petHovered || this.hoveredIds.size > 0;
+  }
+
   private activeWaveItems(): PetUnseenReminderItem[] {
-    if (this.phase !== "showing") return [];
+    if (!this.isShowing()) return [];
     return this.items.filter((item) => !this.dismissedInWave.has(item.id));
   }
 
   private hideToQuiet(nextTriggerAt: number | null): boolean {
-    const wasShowing = this.phase === "showing";
+    const wasShowing = this.isShowing();
     this.phase = "quiet";
     this.dismissedInWave.clear();
     this.hideAt = null;
@@ -736,24 +749,37 @@ export class PetUnseenReminderController {
     const prevKey = this.snapshotKey();
     this.items = [...input.items];
     const hasAny = this.items.length > 0;
-    this.eligible = input.active && !input.dnd && !input.suppressed && hasAny;
+    const periodicSuppressed = input.periodicSuppressed === true;
+    this.hoverEligible = input.active && !input.dnd && !input.suppressed && hasAny;
+    this.periodicEligible = this.hoverEligible && !periodicSuppressed;
 
-    if (!input.active || input.dnd || !hasAny || input.suppressed) {
+    if (!this.hoverEligible) {
       this.hideToQuiet(null);
       return this.snapshotKey() !== prevKey;
     }
 
-    if (this.phase === "showing") {
+    if (this.phase === "periodic" && periodicSuppressed) {
+      if (this.petHovered) {
+        this.phase = "hover";
+        this.pausedRemainingMs = 0;
+        this.hideAt = null;
+      } else {
+        this.hideToQuiet(null);
+        return this.snapshotKey() !== prevKey;
+      }
+    }
+
+    if (this.isShowing()) {
       const visible = this.activeWaveItems().slice(0, this.maxVisible);
       if (visible.length === 0) {
-        this.hideToQuiet(now + this.intervalMs);
+        this.hideToQuiet(this.periodicEligible ? now + this.intervalMs : null);
         return this.snapshotKey() !== prevKey;
       }
       const visibleIds = new Set(visible.map((item) => item.id));
       for (const id of [...this.hoveredIds]) {
         if (!visibleIds.has(id)) this.hoveredIds.delete(id);
       }
-      if (this.hoveredIds.size === 0 && this.hideAt === null) {
+      if (!this.isAnyHovered() && this.hideAt === null) {
         const base = this.pausedRemainingMs ?? 0;
         this.pausedRemainingMs = null;
         this.hideAt = now + Math.max(base, TASK_REMINDER_HOVER_LEAVE_MS);
@@ -761,31 +787,73 @@ export class PetUnseenReminderController {
       return this.snapshotKey() !== prevKey;
     }
 
-    if (this.nextTriggerAt === null) {
-      this.nextTriggerAt = now + this.intervalMs;
+    if (this.periodicEligible) {
+      if (this.nextTriggerAt === null) {
+        this.nextTriggerAt = now + this.intervalMs;
+      }
+    } else {
+      this.nextTriggerAt = null;
     }
     return this.snapshotKey() !== prevKey;
   }
 
-  tick(now: number): boolean {
-    if (!this.eligible) return false;
-    if (this.phase === "showing") {
-      if (this.hoveredIds.size === 0 && this.hideAt !== null && now >= this.hideAt) {
-        return this.hideToQuiet(now + this.intervalMs);
+  onPetHovered(hovered: boolean, now: number): boolean {
+    if (hovered) {
+      const wasPetHovered = this.petHovered;
+      this.petHovered = true;
+      if (!this.hoverEligible) return false;
+      if (this.phase === "quiet") {
+        if (wasPetHovered) return false;
+        this.phase = "hover";
+        this.dismissedInWave.clear();
+        this.hoveredIds.clear();
+        this.pausedRemainingMs = 0;
+        this.hideAt = null;
+        this.nextTriggerAt = null;
+        return true;
+      }
+      if (this.hideAt !== null) {
+        this.pausedRemainingMs = this.phase === "periodic" ? Math.max(0, this.hideAt - now) : 0;
+        this.hideAt = null;
+        return true;
       }
       return false;
     }
 
+    if (!this.petHovered) return false;
+    this.petHovered = false;
+    if (!this.isShowing()) return false;
+    if (this.hoveredIds.size === 0 && this.hideAt === null) {
+      const base = this.pausedRemainingMs ?? 0;
+      this.pausedRemainingMs = null;
+      this.hideAt = now + Math.max(base, TASK_REMINDER_HOVER_LEAVE_MS);
+      return true;
+    }
+    return false;
+  }
+
+  tick(now: number): boolean {
+    if (this.isShowing()) {
+      if (!this.hoverEligible) {
+        return this.hideToQuiet(null);
+      }
+      if (!this.isAnyHovered() && this.hideAt !== null && now >= this.hideAt) {
+        return this.hideToQuiet(this.periodicEligible ? now + this.intervalMs : null);
+      }
+      return false;
+    }
+
+    if (!this.periodicEligible) return false;
     if (this.nextTriggerAt !== null && now >= this.nextTriggerAt) {
       if (this.items.length === 0) {
         this.nextTriggerAt = null;
         return false;
       }
-      this.phase = "showing";
+      this.phase = "periodic";
       this.dismissedInWave.clear();
       this.hoveredIds.clear();
-      this.pausedRemainingMs = null;
-      this.hideAt = now + this.durationMs;
+      this.pausedRemainingMs = this.petHovered ? this.durationMs : null;
+      this.hideAt = this.petHovered ? null : now + this.durationMs;
       this.nextTriggerAt = null;
       return true;
     }
@@ -793,11 +861,11 @@ export class PetUnseenReminderController {
   }
 
   setHovered(hovered: boolean, now: number, bubbleId?: string): boolean {
-    if (this.phase !== "showing") return false;
+    if (!this.isShowing()) return false;
     const visible = this.activeWaveItems().slice(0, this.maxVisible);
     if (visible.length === 0) return false;
 
-    const wasHovered = this.hoveredIds.size > 0;
+    const wasAnyHovered = this.isAnyHovered();
     if (hovered) {
       if (bubbleId) {
         if (!visible.some((item) => item.id === bubbleId)) return false;
@@ -815,7 +883,7 @@ export class PetUnseenReminderController {
         }
         if (!added) return false;
       }
-      if (!wasHovered && this.hideAt !== null) {
+      if (!wasAnyHovered && this.hideAt !== null) {
         this.pausedRemainingMs = Math.max(0, this.hideAt - now);
         this.hideAt = null;
       }
@@ -829,7 +897,7 @@ export class PetUnseenReminderController {
       this.hoveredIds.clear();
     }
 
-    if (wasHovered && this.hoveredIds.size === 0) {
+    if (wasAnyHovered && !this.isAnyHovered() && this.hideAt === null) {
       const base = this.pausedRemainingMs ?? 0;
       this.pausedRemainingMs = null;
       this.hideAt = now + Math.max(base, TASK_REMINDER_HOVER_LEAVE_MS);
@@ -846,18 +914,18 @@ export class PetUnseenReminderController {
   }
 
   dismiss(bubbleId?: string, now = Date.now()): boolean {
-    if (this.phase !== "showing") return false;
+    if (!this.isShowing()) return false;
     if (!bubbleId) {
-      return this.hideToQuiet(this.eligible ? now + this.intervalMs : null);
+      return this.hideToQuiet(this.periodicEligible ? now + this.intervalMs : null);
     }
     const active = this.activeWaveItems();
     if (!active.some((item) => item.id === bubbleId)) return false;
     this.dismissedInWave.add(bubbleId);
     this.hoveredIds.delete(bubbleId);
     if (this.activeWaveItems().length === 0) {
-      return this.hideToQuiet(this.eligible ? now + this.intervalMs : null);
+      return this.hideToQuiet(this.periodicEligible ? now + this.intervalMs : null);
     }
-    if (this.hoveredIds.size === 0 && this.hideAt === null) {
+    if (!this.isAnyHovered() && this.hideAt === null) {
       const base = this.pausedRemainingMs ?? 0;
       this.pausedRemainingMs = null;
       this.hideAt = now + Math.max(base, TASK_REMINDER_HOVER_LEAVE_MS);
@@ -866,15 +934,16 @@ export class PetUnseenReminderController {
   }
 
   nextTickAt(): number | null {
-    if (!this.eligible) return null;
-    if (this.phase === "showing") {
-      return this.hoveredIds.size > 0 ? null : this.hideAt;
+    if (this.isShowing()) {
+      if (!this.hoverEligible) return null;
+      return this.isAnyHovered() ? null : this.hideAt;
     }
+    if (!this.periodicEligible) return null;
     return this.nextTriggerAt;
   }
 
   renderStack(): PetBubbleStackRenderState {
-    if (this.phase !== "showing") {
+    if (!this.isShowing()) {
       return { bubbles: [], overflowCount: 0 };
     }
     const active = this.activeWaveItems();
@@ -894,7 +963,9 @@ export class PetUnseenReminderController {
     this.phase = "quiet";
     this.items = [];
     this.dismissedInWave.clear();
-    this.eligible = false;
+    this.hoverEligible = false;
+    this.periodicEligible = false;
+    this.petHovered = false;
     this.hideAt = null;
     this.nextTriggerAt = null;
     this.hoveredIds.clear();
@@ -1039,6 +1110,53 @@ export class PetRunningHoverBubbleController {
     const b = this.renderBubble();
     return b ? `${b.id}|${b.body}` : "";
   }
+}
+
+function isReminderCoveredByQueue(
+  reminder: PetBubbleRenderState,
+  queueBubbles: readonly PetBubbleRenderState[],
+): boolean {
+  return queueBubbles.some((q) => {
+    if (q.kind === "voice_toast") return false;
+    if (reminder.kind === "work_done" && reminder.workId) {
+      return q.botId === reminder.botId && q.workId === reminder.workId;
+    }
+    if (reminder.kind === "ask" && reminder.attentionId) {
+      return q.attentionId === reminder.attentionId;
+    }
+    if (reminder.kind === "message") {
+      return q.kind === "message" && q.botId === reminder.botId;
+    }
+    return false;
+  });
+}
+
+/**
+ * Merges active real-time notifications with hover-shown unseen reminders without duplicating
+ * items already visible in the live notification queue, keeping persistent approvals at the anchor.
+ */
+export function mergePetBubbleStacks(
+  primary: PetBubbleStackRenderState,
+  secondary: PetBubbleStackRenderState,
+  maxVisible = MAX_VISIBLE_BUBBLES,
+): PetBubbleStackRenderState {
+  if (primary.bubbles.length === 0) return secondary;
+  if (secondary.bubbles.length === 0) return primary;
+
+  const extra = secondary.bubbles.filter((item) => !isReminderCoveredByQueue(item, primary.bubbles));
+  if (extra.length === 0 && secondary.overflowCount === 0) return primary;
+
+  const cap = Math.max(1, Math.min(MAX_VISIBLE_BUBBLES, Math.floor(maxVisible)));
+  const combined = [...primary.bubbles, ...extra];
+  const visible = combined.slice(0, cap);
+  const folded = combined.slice(cap);
+  const foldedCount = folded.reduce((sum, item) => sum + item.count, 0);
+  const totalOverflow = primary.overflowCount + secondary.overflowCount + foldedCount;
+  return {
+    bubbles: visible,
+    overflowCount: totalOverflow,
+    ...(totalOverflow > 0 ? { overflowSummary: `还有 ${totalOverflow} 条未看提醒` } : {}),
+  };
 }
 
 /**

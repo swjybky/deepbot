@@ -55,6 +55,7 @@ import {
   composePetBubbleStack,
   isRunningHoverBubbleId,
   isUnseenReminderBubbleId,
+  mergePetBubbleStacks,
   type PetUnseenReminderItem,
 } from "../ui/state/pet-bubbles";
 import { preferences, setPreference } from "../ui/state/preferences";
@@ -1081,7 +1082,120 @@ test("buildPetUnseenReminderItems combines unseen completed works and unread mes
   ]);
 });
 
-test("pet hover triggers running-task bubble without affecting running badge/mood, and dismissing work_done bubble clears unseen work and unread dot", async () => {
+test("pet hover immediately stacks unseen reminders during quiet phase, auto-collapses after leave, preserves periodic reminders, and merges without duplicating live notifications", () => {
+  const ctrl = new PetUnseenReminderController();
+  const items: PetUnseenReminderItem[] = [
+    {
+      id: "reminder:unread:xiaoan",
+      kind: "message",
+      botId: "xiaoan",
+      botName: "小安",
+      botColor: "#E85D75",
+      badgeLabel: "未读消息",
+      body: "周报已整理完毕",
+      sortAt: 500,
+    },
+    {
+      id: "reminder:work:xiaobo:w1",
+      kind: "work_done",
+      botId: "xiaobo",
+      botName: "小波",
+      botColor: "#5C7CFA",
+      badgeLabel: "事项完成",
+      body: "「发布清单」已完成",
+      workId: "w1",
+      sortAt: 400,
+    },
+  ];
+
+  ctrl.sync({ active: true, dnd: false, suppressed: false, periodicSuppressed: false, items }, 10_000);
+  expect(ctrl.renderStack().bubbles).toEqual([]);
+  expect(ctrl.nextTickAt()).toBe(21_000);
+
+  // Hovering pet body during quiet phase immediately reveals all unseen reminders bottom-to-top!
+  expect(ctrl.onPetHovered(true, 12_000)).toBe(true);
+  expect(ctrl.renderStack().bubbles.map((b) => b.id)).toEqual([
+    "reminder:unread:xiaoan",
+    "reminder:work:xiaobo:w1",
+  ]);
+  // Stays open while pointer remains on pet body.
+  expect(ctrl.nextTickAt()).toBeNull();
+  expect(ctrl.tick(25_000)).toBe(false);
+  expect(ctrl.renderStack().bubbles).toHaveLength(2);
+
+  // Moving pointer away starts the existing TASK_REMINDER_HOVER_LEAVE_MS (2s) auto-collapse timer.
+  expect(ctrl.onPetHovered(false, 25_000)).toBe(true);
+  expect(ctrl.nextTickAt()).toBe(25_000 + TASK_REMINDER_HOVER_LEAVE_MS);
+  // Moving onto a bubble card within that grace window pauses auto-collapse seamlessly.
+  expect(ctrl.setHovered(true, 25_500, "reminder:unread:xiaoan")).toBe(true);
+  expect(ctrl.nextTickAt()).toBeNull();
+  expect(ctrl.tick(40_000)).toBe(false);
+
+  // Leaving the bubble card resumes 2s auto-collapse; after collapsing, periodic reminders resume in 11s!
+  expect(ctrl.setHovered(false, 40_000, "reminder:unread:xiaoan")).toBe(true);
+  expect(ctrl.nextTickAt()).toBe(40_000 + TASK_REMINDER_HOVER_LEAVE_MS);
+  expect(ctrl.tick(40_000 + TASK_REMINDER_HOVER_LEAVE_MS - 1)).toBe(false);
+  expect(ctrl.tick(40_000 + TASK_REMINDER_HOVER_LEAVE_MS)).toBe(true);
+  expect(ctrl.renderStack().bubbles).toEqual([]);
+  expect(ctrl.nextTickAt()).toBe(40_000 + TASK_REMINDER_HOVER_LEAVE_MS + TASK_REMINDER_INTERVAL_MS);
+
+  // Original periodic reminder fires normally after 11s and auto-collapses after 7s.
+  const periodicAt = 40_000 + TASK_REMINDER_HOVER_LEAVE_MS + TASK_REMINDER_INTERVAL_MS;
+  expect(ctrl.tick(periodicAt)).toBe(true);
+  expect(ctrl.renderStack().bubbles.map((b) => b.id)).toEqual([
+    "reminder:unread:xiaoan",
+    "reminder:work:xiaobo:w1",
+  ]);
+  expect(ctrl.nextTickAt()).toBe(periodicAt + TASK_REMINDER_DURATION_MS);
+  expect(ctrl.tick(periodicAt + TASK_REMINDER_DURATION_MS)).toBe(true);
+  expect(ctrl.renderStack().bubbles).toEqual([]);
+
+  // When live notifications exist (`periodicSuppressed: true`), periodic auto-pop stays quiet,
+  // but hovering the pet STILL shows unseen reminders and merges without duplicating live bubbles.
+  ctrl.sync({ active: true, dnd: false, suppressed: false, periodicSuppressed: true, items }, 100_000);
+  expect(ctrl.nextTickAt()).toBeNull();
+  expect(ctrl.tick(150_000)).toBe(false);
+  expect(ctrl.onPetHovered(true, 151_000)).toBe(true);
+
+  const liveStack = {
+    bubbles: [
+      {
+        id: "approval:att9",
+        kind: "approval" as const,
+        botId: "ops",
+        botName: "运维",
+        botColor: "#F59E0B",
+        badgeLabel: "需要审批",
+        body: "允许执行发布脚本",
+        attentionId: "att9",
+        count: 1,
+        persistent: true,
+      },
+      {
+        id: "msg:live-xiaoan",
+        kind: "message" as const,
+        botId: "xiaoan",
+        botName: "小安",
+        botColor: "#E85D75",
+        body: "周报已整理完毕",
+        count: 1,
+        persistent: false,
+      },
+    ],
+    overflowCount: 0,
+  };
+  const merged = mergePetBubbleStacks(liveStack, ctrl.renderStack());
+  // Persistent approval stays pinned at slot 0; xiaoan's live message deduplicates reminder:unread:xiaoan;
+  // xiaobo's unseen completed work stacks cleanly above them!
+  expect(merged.bubbles.map((b) => b.id)).toEqual([
+    "approval:att9",
+    "msg:live-xiaoan",
+    "reminder:work:xiaobo:w1",
+  ]);
+  expect(merged.overflowCount).toBe(0);
+});
+
+test("pet hover stacks unread messages, unseen completed works, and running tasks together, supports click-to-chat and dismiss-to-read, and leaves periodic reminders intact", async () => {
   resetDesktopPetState();
   resetDesktopPetTransport();
 
@@ -1111,10 +1225,21 @@ test("pet hover triggers running-task bubble without affecting running badge/moo
     lastReplyAt: 200,
     seenDoneWorkIds: [] as string[],
   };
+  const xiaoanBot = {
+    ...baseBot,
+    id: "xiaoan",
+    threadId: "dm:xiaoan",
+    name: "小安",
+    color: "#E85D75",
+    pinned: false,
+    readAt: 100,
+    lastReplyAt: 300,
+    seenDoneWorkIds: [] as string[],
+  };
   const seedSnapshot: Snapshot = {
     ...emptySnapshot(),
     localHost: { hostId: "host-local", label: "本机", platform: "linux" },
-    bots: [baseBot, xiaoboBot],
+    bots: [baseBot, xiaoboBot, xiaoanBot],
     messages: [
       {
         id: "m-bo-res",
@@ -1125,6 +1250,15 @@ test("pet hover triggers running-task bubble without affecting running badge/moo
         workId: "w-done-bo",
         text: "发布清单已完成",
         createdAt: 200,
+      },
+      {
+        id: "m-an-msg",
+        requestId: "r-an",
+        threadId: "dm:xiaoan",
+        author: { kind: "bot", id: "xiaoan" },
+        kind: "text",
+        text: "周报进度已经发你啦",
+        createdAt: 300,
       },
     ],
     works: [
@@ -1192,7 +1326,12 @@ test("pet hover triggers running-task bubble without affecting running badge/moo
     rtBots.set(seedSnapshot.bots);
     rtWorks.set(seedSnapshot.works);
     rtMessages.set(seedSnapshot.messages);
-    rtMessagesByThread.set(new Map([["dm:xiaobo", seedSnapshot.messages]]));
+    rtMessagesByThread.set(
+      new Map([
+        ["dm:xiaobo", [seedSnapshot.messages[0]!]],
+        ["dm:xiaoan", [seedSnapshot.messages[1]!]],
+      ]),
+    );
     connectDesktopPet();
     setPreference("desktopNotifications", true);
     setPreference("desktopPetEnabled", true);
@@ -1205,33 +1344,57 @@ test("pet hover triggers running-task bubble without affecting running badge/moo
     const latestState = () => stub.updateCalls.at(-1) ?? stub.showCalls.at(-1)?.state;
     expect(latestState()?.mood).toBe("working");
     expect(latestState()?.workStatus?.runningCount).toBe(1);
+    expect(latestState()?.badgeCount).toBe(2);
     expect(currentPetBubbles()).toEqual([]);
 
-    // Hovering pet body immediately displays the running-task bubble!
+    // Hovering pet body immediately displays unread message + unseen completed work + running-task bubble bottom-to-top!
     handleDesktopPetWindowEvent({ type: "pet_hover_changed", hovered: true });
     await flushMicrotasks(8);
-    expect(currentPetBubbles()).toHaveLength(1);
-    expect(currentPetBubble()?.kind).toBe("task_reminder_running");
-    expect(currentPetBubble()?.body).toBe("正在进行 1 个任务");
+    expect(currentPetBubbles().map((b) => ({ id: b.id, kind: b.kind, botName: b.botName }))).toEqual([
+      { id: "reminder:unread:xiaoan", kind: "message", botName: "小安" },
+      { id: "reminder:work:xiaobo:w-done-bo", kind: "work_done", botName: "小波" },
+      { id: currentPetBubbles()[2]!.id, kind: "task_reminder_running", botName: "进行中" },
+    ]);
+    expect(currentPetBubbles()[0]?.body).toBe("周报进度已经发你啦");
+    expect(currentPetBubbles()[2]?.body).toBe("正在进行 1 个任务");
 
-    // Dismissing the running-task bubble hides it cleanly without touching unread or unseen works.
-    const runningBubbleId = currentPetBubble()!.id;
+    // Clicking × on the hover-shown unread message bubble closes it and clears 小安's unread dot without moving focus!
+    const focusBeforeDismiss = stub.focusCalls;
+    handleDesktopPetWindowEvent({ type: "bubble_dismissed", bubbleId: "reminder:unread:xiaoan" });
+    await flushMicrotasks(8);
+    expect(stub.focusCalls).toBe(focusBeforeDismiss);
+    expect(currentBotId()).toBe("xiaocai");
+    expect(isUnread(bots().find((b) => b.id === "xiaoan")!)).toBe(false);
+    expect(isUnread(bots().find((b) => b.id === "xiaobo")!)).toBe(true);
+    expect(stub.updateCalls.at(-1)?.badgeCount).toBe(1);
+    expect(currentPetBubbles().map((b) => b.kind)).toEqual(["work_done", "task_reminder_running"]);
+
+    // Dismissing the running-task bubble hides it cleanly without touching 小波's unseen work or unread dot.
+    const runningBubbleId = currentPetBubbles().find((b) => b.kind === "task_reminder_running")!.id;
     handleDesktopPetWindowEvent({ type: "bubble_dismissed", bubbleId: runningBubbleId });
     await flushMicrotasks(8);
-    expect(currentPetBubbles()).toEqual([]);
+    expect(currentPetBubbles().map((b) => b.id)).toEqual(["reminder:work:xiaobo:w-done-bo"]);
     expect(unseenDoneWorkIds("xiaobo").has("w-done-bo")).toBe(true);
     expect(isUnread(bots().find((b) => b.id === "xiaobo")!)).toBe(true);
 
-    // Dismissing a periodic unseen-work reminder bubble via × must clear BOTH unseen work AND sidebar unread dot
-    // even when reactive effects run synchronously inside markDoneWorksSeen!
-    handleDesktopPetWindowEvent({ type: "bubble_dismissed", bubbleId: "reminder:work:xiaobo:w-done-bo" });
+    // Clicking the hover-shown unseen work bubble jumps to 小波's chat and clears unseen work & unread dot!
+    handleDesktopPetWindowEvent({
+      type: "bubble_clicked",
+      bubbleId: "reminder:work:xiaobo:w-done-bo",
+      botId: "xiaobo",
+      workId: "w-done-bo",
+    });
     await flushMicrotasks(8);
+    expect(currentBotId()).toBe("xiaobo");
+    expect(stub.focusCalls).toBe(focusBeforeDismiss + 1);
     expect(currentPetBubbles()).toEqual([]);
     expect(unseenDoneWorkIds("xiaobo").size).toBe(0);
     expect(isUnread(bots().find((b) => b.id === "xiaobo")!)).toBe(false);
     expect(stub.updateCalls.at(-1)?.badgeCount).toBe(0);
 
     // Re-add a second completed work and deliver a live work_done bubble, then dismiss via ×.
+    currentBotId.set("xiaocai");
+    await flushMicrotasks(4);
     const secondDoneWork = {
       ...seedSnapshot.works[1]!,
       id: "w-done-bo-2",

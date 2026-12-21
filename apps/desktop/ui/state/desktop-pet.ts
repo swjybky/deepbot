@@ -50,6 +50,7 @@ import {
   composePetBubbleStack,
   isRunningHoverBubbleId,
   isUnseenReminderBubbleId,
+  mergePetBubbleStacks,
   type PetBubbleStackRenderState,
   type PetUnseenReminderItem,
 } from "./pet-bubbles";
@@ -230,8 +231,7 @@ function currentEffectiveBubbleStack(): PetBubbleStackRenderState {
   bubbleRevision();
   unseenReminderRevision();
   runningHoverRevision();
-  const queueStack = bubbleQueue.renderStack();
-  const baseStack = queueStack.bubbles.length > 0 ? queueStack : unseenReminder.renderStack();
+  const baseStack = mergePetBubbleStacks(bubbleQueue.renderStack(), unseenReminder.renderStack());
   return composePetBubbleStack(baseStack, runningHoverBubble.renderBubble());
 }
 
@@ -1169,7 +1169,8 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
     {
       active: isActivePet,
       dnd,
-      suppressed: bubbleStack.bubbles.length > 0 || Boolean(voice) || panelOpen,
+      suppressed: Boolean(voice) || panelOpen,
+      periodicSuppressed: bubbleStack.bubbles.length > 0,
       items: unseenReminderItems,
     },
     now,
@@ -1187,7 +1188,7 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
   );
   scheduleRunningHoverTimer(now);
 
-  const baseStack = bubbleStack.bubbles.length > 0 ? bubbleStack : unseenReminder.renderStack();
+  const baseStack = mergePetBubbleStacks(bubbleStack, unseenReminder.renderStack());
   const finalStack = composePetBubbleStack(baseStack, runningHoverBubble.renderBubble());
 
   idleController.sync(
@@ -1356,9 +1357,19 @@ export function setPetBubbleHovered(hovered: boolean, now = Date.now(), bubbleId
 }
 
 export function setPetBodyHovered(hovered: boolean, now = Date.now()) {
-  if (!runningHoverBubble.onPetHovered(hovered, now)) return;
-  scheduleRunningHoverTimer(now);
-  runningHoverRevision.set(untracked(runningHoverRevision) + 1);
+  const runningChanged = runningHoverBubble.onPetHovered(hovered, now);
+  const reminderChanged = unseenReminder.onPetHovered(hovered, now);
+  if (!runningChanged && !reminderChanged) return;
+  batch(() => {
+    if (runningChanged) {
+      scheduleRunningHoverTimer(now);
+      runningHoverRevision.set(untracked(runningHoverRevision) + 1);
+    }
+    if (reminderChanged) {
+      scheduleUnseenReminderTimer(now);
+      unseenReminderRevision.set(untracked(unseenReminderRevision) + 1);
+    }
+  });
 }
 
 /**
