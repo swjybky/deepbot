@@ -10,7 +10,7 @@
 - `desktop-pet-focus-dnd` 在「通用 → 通知与免打扰」切换「专注免打扰」（关闭 / 30 分钟 / 1 小时 / 持续开启），即时显示免打扰状态并静默系统通知与宠物气泡；定时到期自动恢复。
 - `desktop-pet-toggles` 切换「全屏与专注时自动隐藏」「语音识别后直接发送」「空闲小动作」并持久化。
 - `desktop-pet-idle-actions` 桌面宠物空闲无任务和提醒时，按时长递进与深夜规则自动播放 2 种小动作（空闲 2 分钟内保持眨眼/转眼待命，超过 2 分钟进入戴耳机听歌，超过 15 分钟或 23:00–07:00 深夜自动睡觉），点击、拖拽、长按说话、右键菜单、通知气泡、后台任务或关闭开关时立即打断恢复待命，窗口不可见或锁屏时零帧暂停；跨进程 `flock` + X11 selection 单实例锁与进程内窗口去重确保桌面上始终最多一个宠物。
-- `desktop-pet-voice-config` 在「通用 → 语音识别」切换小米 MiMo / 阿里云百炼 / DeepSeek / 本地模型（DeepSeek 自动隐藏模型与识别语言；本地模型自动扫描 Voice Space 本地 GGUF 模型并支持手动选择模型文件/目录与路径校验，识别全程离线不联网），保存后后端写入 `0600` `voice.json`，快照仅暴露脱敏 `hasApiKey: true` 或本地 `local.modelPath`、不含明文密钥。
+- `desktop-pet-voice-config` 在「通用 → 语音识别」切换小米 MiMo / 阿里云百炼 / DeepSeek / 本地模型（DeepSeek 自动隐藏模型与识别语言；本地模型自动扫描 Voice Space 本地 GGUF 模型，复用 Voice Space 或 T3 Code 自带的 transcribe.cpp 引擎并支持手动选择模型文件/目录与路径校验，识别全程离线不联网），保存后后端写入 `0600` `voice.json`，快照仅暴露脱敏 `hasApiKey: true` 或本地 `local.modelPath`、不含明文密钥。
 - `desktop-pet-paused-restore` 宠物处于手动暂时隐藏或专注免打扰隐藏时，侧栏底部显示恢复胶囊，点击一键恢复（仅在支持悬浮窗的桌面环境或带桩单测中触发悬浮窗激活）。
 
 ## How to get to it (user POV)

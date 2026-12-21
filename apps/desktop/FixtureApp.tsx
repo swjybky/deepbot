@@ -1752,7 +1752,9 @@ if (host.params.localVoiceMode) {
    : {
     models: [],
     runtimeAvailable: mode !== "runtime_missing",
-    ...(mode === "runtime_missing" ? { runtimeDetail: "未检测到本地识别引擎（libtranscribe.so）" } : { runtimePath: "/usr/lib/voice-space/local-asr" }),
+    ...(mode === "runtime_missing"
+     ? { runtimeDetail: "未检测到本地识别引擎（libtranscribe.so），请确认已安装 Voice Space 或 T3 Code，或通过 VOICE_SPACE_LOCAL_ASR_RUNTIME 指定引擎目录" }
+     : { runtimePath: "/usr/lib/voice-space/local-asr" }),
     searchedDirs: ["/home/user/.local/share/com.voicespace.desktop/models"],
    },
   localInspect: (rawPath) => {
@@ -1767,7 +1769,7 @@ if (host.params.localVoiceMode) {
     return { valid: false, runtimeAvailable: true, errorCode: "unsupported_format", message: "不支持的模型格式：仅支持 GGUF 语音识别模型" };
    }
    if (mode === "runtime_missing") {
-    return { valid: false, resolvedPath: trimmed, runtimeAvailable: false, errorCode: "runtime_missing", message: "未检测到本地识别引擎（libtranscribe.so）" };
+    return { valid: false, resolvedPath: trimmed, runtimeAvailable: false, errorCode: "runtime_missing", message: "未检测到本地识别引擎（libtranscribe.so），请确认已安装 Voice Space 或 T3 Code，或通过 VOICE_SPACE_LOCAL_ASR_RUNTIME 指定引擎目录" };
    }
    const resolved = trimmed.endsWith(".gguf") ? trimmed : `${trimmed.replace(/\/+$/, "")}/SenseVoiceSmall-Q8_0.gguf`;
    return {
@@ -1788,7 +1790,7 @@ if (host.params.localVoiceMode) {
     return { ok: false, message: "本地模型校验失败，请检查模型路径" };
    }
    if (mode === "runtime_missing") {
-    return { ok: false, message: "未检测到本地识别引擎（libtranscribe.so）" };
+    return { ok: false, message: "未检测到本地识别引擎（libtranscribe.so），请确认已安装 Voice Space 或 T3 Code，或通过 VOICE_SPACE_LOCAL_ASR_RUNTIME 指定引擎目录" };
    }
    return {
     ok: true,

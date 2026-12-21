@@ -2,7 +2,8 @@
 //!
 //! Discovers Voice Space's locally downloaded GGUF models (e.g. `SenseVoiceSmall-Q8_0.gguf`),
 //! validates manually chosen `.gguf` files or directories, and runs offline inference via
-//! `transcribe.cpp` (`libtranscribe.so` / `.dylib` / `.dll`) dynamically loaded with `libloading`.
+//! `transcribe.cpp` (`libtranscribe.so` / `.dylib` / `.dll`) dynamically loaded with `libloading`
+//! from Voice Space or T3 Code's bundled `@transcribe-cpp` runtime.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::{self, File};
@@ -22,7 +23,7 @@ const MAX_GGUF_KV_COUNT: u64 = 4096;
 const MAX_GGUF_STR_LEN: u64 = 1024 * 1024;
 const MAX_GGUF_ARRAY_LEN: u64 = 2_000_000;
 const SUPPORTED_ASR_ARCHS: &[&str] = &["sensevoice", "whisper", "parakeet", "moonshine", "canary"];
-const EXPECTED_TRANSCRIBE_VERSION: &[u8] = b"0.4.1";
+const RUN_PARAMS_LEGACY_SIZE: usize = 104;
 
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct LocalVoiceModelCandidate {
@@ -105,6 +106,124 @@ fn is_supported_arch(arch: &str) -> bool {
 fn push_unique_path(list: &mut Vec<PathBuf>, candidate: PathBuf) {
     if !candidate.as_os_str().is_empty() && !list.iter().any(|existing| existing == &candidate) {
         list.push(candidate);
+    }
+}
+
+fn parse_transcribe_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = raw.trim().split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn supports_transcribe_version(raw: &str) -> bool {
+    matches!(
+        parse_transcribe_version(raw),
+        Some((0, minor @ 4..=6, patch)) if minor > 4 || patch >= 1
+    )
+}
+
+fn t3code_resources_dir(install_root: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        install_root.join("Contents").join("Resources")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        install_root.join("resources")
+    }
+}
+
+fn t3code_install_roots_in(parent: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut roots = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .filter(|path| {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            let lower = name.to_ascii_lowercase();
+            #[cfg(target_os = "macos")]
+            {
+                (lower.starts_with("t3 code") || lower == "t3code" || lower == "t3-code")
+                    && lower.ends_with(".app")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                lower.starts_with("t3 code") || lower == "t3code" || lower == "t3-code"
+            }
+        })
+        .collect::<Vec<_>>();
+    roots.sort();
+    roots
+}
+
+fn push_t3code_runtime_dirs(dirs: &mut Vec<PathBuf>, install_roots: &[PathBuf]) {
+    for root in install_roots {
+        let packages = t3code_resources_dir(root)
+            .join("app.asar.unpacked")
+            .join("node_modules")
+            .join("@transcribe-cpp");
+        let Ok(entries) = fs::read_dir(&packages) else {
+            continue;
+        };
+        let mut lanes = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir() && path.join(runtime_lib_name()).is_file())
+            .collect::<Vec<_>>();
+        lanes.sort();
+        for lane in lanes {
+            push_unique_path(dirs, lane);
+        }
+    }
+}
+
+fn push_default_t3code_runtime_dirs(dirs: &mut Vec<PathBuf>) {
+    #[cfg(target_os = "linux")]
+    {
+        let roots = t3code_install_roots_in(Path::new("/opt"));
+        push_t3code_runtime_dirs(dirs, &roots);
+        if let Some(home) = std::env::var_os("HOME") {
+            let roots = t3code_install_roots_in(&PathBuf::from(home).join(".local").join("opt"));
+            push_t3code_runtime_dirs(dirs, &roots);
+        }
+        let system_root = PathBuf::from("/usr/lib/t3code");
+        if system_root.is_dir() {
+            push_t3code_runtime_dirs(dirs, &[system_root]);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let roots = t3code_install_roots_in(Path::new("/Applications"));
+        push_t3code_runtime_dirs(dirs, &roots);
+        if let Some(home) = std::env::var_os("HOME") {
+            let roots = t3code_install_roots_in(&PathBuf::from(home).join("Applications"));
+            push_t3code_runtime_dirs(dirs, &roots);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+            let roots = t3code_install_roots_in(&PathBuf::from(local_appdata).join("Programs"));
+            push_t3code_runtime_dirs(dirs, &roots);
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            let roots = t3code_install_roots_in(&PathBuf::from(pf));
+            push_t3code_runtime_dirs(dirs, &roots);
+        }
+        if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+            let roots = t3code_install_roots_in(&PathBuf::from(pf86));
+            push_t3code_runtime_dirs(dirs, &roots);
+        }
     }
 }
 
@@ -213,6 +332,7 @@ fn default_runtime_dirs(model_file: Option<&Path>) -> Vec<PathBuf> {
             push_unique_path(&mut dirs, PathBuf::from(pf).join("Voice Space").join("local-asr"));
         }
     }
+    push_default_t3code_runtime_dirs(&mut dirs);
     dirs
 }
 
@@ -232,7 +352,7 @@ fn resolve_runtime_dir_from(candidates: &[PathBuf]) -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "未检测到本地识别引擎（{lib_name}），请确认已安装 Voice Space 或通过 VOICE_SPACE_LOCAL_ASR_RUNTIME 指定引擎目录"
+        "未检测到本地识别引擎（{lib_name}），请确认已安装 Voice Space 或 T3 Code，或通过 VOICE_SPACE_LOCAL_ASR_RUNTIME 指定引擎目录"
     ))
 }
 
@@ -814,6 +934,8 @@ struct RunParams {
     n_vocabulary: i32,
     prompt: *const c_char,
     prefix: *const c_char,
+    // Appended by transcribe.cpp 0.6.0; 0.4.x/0.5.x read only the 104-byte prefix.
+    transcript_style: c_int,
 }
 
 type SessionPtr = *mut c_void;
@@ -854,9 +976,17 @@ impl Transcriber {
                 .get(b"transcribe_version\0")
                 .map_err(|_| "本地识别引擎接口不兼容".to_owned())?;
             let version_ptr = version_fn();
-            if version_ptr.is_null() || CStr::from_ptr(version_ptr).to_bytes() != EXPECTED_TRANSCRIBE_VERSION {
-                return Err("本地识别引擎版本不兼容（需要 transcribe.cpp 0.4.1）".to_owned());
+            let raw_version = if version_ptr.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(version_ptr).to_string_lossy().into_owned()
+            };
+            if !supports_transcribe_version(&raw_version) {
+                return Err(format!(
+                    "本地识别引擎版本不兼容（当前 {raw_version}，需要 transcribe.cpp 0.4.1–0.6.x）"
+                ));
             }
+            let (_, minor, _) = parse_transcribe_version(&raw_version).expect("supported version parses");
 
             let abi_size: libloading::Symbol<unsafe extern "C" fn(c_int) -> usize> = library
                 .get(b"transcribe_abi_struct_size\0")
@@ -864,7 +994,12 @@ impl Transcriber {
             let abi_align: libloading::Symbol<unsafe extern "C" fn(c_int) -> usize> = library
                 .get(b"transcribe_abi_struct_align\0")
                 .map_err(|_| "本地识别引擎接口不兼容".to_owned())?;
-            if abi_size(2) != size_of::<RunParams>() || abi_align(2) != align_of::<RunParams>() {
+            let expected_size = if minor >= 6 {
+                size_of::<RunParams>()
+            } else {
+                RUN_PARAMS_LEGACY_SIZE
+            };
+            if abi_size(2) != expected_size || abi_align(2) != align_of::<RunParams>() {
                 return Err("本地识别引擎 ABI 布局不兼容".to_owned());
             }
 
@@ -933,7 +1068,7 @@ impl Transcriber {
             "en" => Some(CString::new("en").unwrap()),
             _ => None,
         };
-        let mut params = MaybeUninit::<RunParams>::uninit();
+        let mut params = MaybeUninit::<RunParams>::zeroed();
         unsafe {
             (self.init_params)(params.as_mut_ptr());
             let mut params = params.assume_init();
@@ -1235,6 +1370,47 @@ mod tests {
         wav.extend_from_slice(&(body.len() as u32).to_le_bytes());
         wav.extend_from_slice(&body);
         wav
+    }
+
+    #[test]
+    fn accepts_transcribe_041_through_06_and_checks_run_params_size() {
+        assert!(supports_transcribe_version("0.4.1"));
+        assert!(supports_transcribe_version("0.5.2"));
+        assert!(supports_transcribe_version("0.6.0"));
+        assert!(!supports_transcribe_version("0.4.0"));
+        assert!(!supports_transcribe_version("0.7.0"));
+        assert!(!supports_transcribe_version("0.6.0-dev"));
+        assert!(!supports_transcribe_version(""));
+        assert_eq!(RUN_PARAMS_LEGACY_SIZE, 104);
+        assert_eq!(size_of::<RunParams>(), 112);
+        assert_eq!(align_of::<RunParams>(), 8);
+    }
+
+    #[test]
+    fn discovers_t3code_bundled_runtime_lanes() {
+        let dir = make_temp_dir("t3-runtime");
+        let root = dir.join(if cfg!(target_os = "macos") {
+            "T3 Code (Nightly).app"
+        } else {
+            "T3 Code (Nightly)"
+        });
+        let lane = t3code_resources_dir(&root)
+            .join("app.asar.unpacked")
+            .join("node_modules")
+            .join("@transcribe-cpp")
+            .join("linux-x64-cpu-vulkan");
+        fs::create_dir_all(&lane).unwrap();
+        fs::write(lane.join(runtime_lib_name()), b"stub").unwrap();
+        fs::create_dir_all(dir.join("Unrelated App")).unwrap();
+
+        let roots = t3code_install_roots_in(&dir);
+        assert_eq!(roots, vec![root]);
+        let mut runtime_dirs = Vec::new();
+        push_t3code_runtime_dirs(&mut runtime_dirs, &roots);
+        assert_eq!(runtime_dirs, vec![lane.clone()]);
+        assert_eq!(resolve_runtime_dir_from(&runtime_dirs).unwrap(), lane);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
