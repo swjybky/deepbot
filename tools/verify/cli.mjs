@@ -583,8 +583,28 @@ function jobCount(value, fallback) {
   return n;
 }
 
+const DEFAULT_JOB_TIMEOUT_MS = 180_000;
+
+function resolveJobTimeoutMs(flagValue) {
+  const raw = flagValue ?? process.env.DEEPBOT_VERIFY_JOB_TIMEOUT_MS;
+  if (raw === undefined || raw === '') return DEFAULT_JOB_TIMEOUT_MS;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1000) throw new VerifyError('TIMEOUT_INVALID', `任务超时必须是 >= 1000 的整数毫秒：${raw}`, '例如 --job-timeout 120000');
+  return n;
+}
+
+function killJobGroup(child, signal) {
+  if (!child.pid) return;
+  try {
+    if (process.platform !== 'win32') process.kill(-child.pid, signal);
+    else child.kill(signal);
+  } catch {
+    try { child.kill(signal); } catch {}
+  }
+}
+
 /** Runs independent jobs, `concurrency` at a time, longest (by past runs) first. Logs one file per job. */
-async function runPool(jobs, { concurrency, dir }) {
+async function runPool(jobs, { concurrency, dir, jobTimeoutMs = DEFAULT_JOB_TIMEOUT_MS }) {
   mkdirSync(dir, { recursive: true });
   const past = readDurations();
   const queue = jobs.map((job, index) => ({ ...job, index })).sort((a, b) => (past[b.key] ?? 5000) - (past[a.key] ?? 5000));
@@ -596,10 +616,36 @@ async function runPool(jobs, { concurrency, dir }) {
       const file = join(dir, `${String(job.index + 1).padStart(3, '0')}-${job.key.replace(/[^a-zA-Z0-9.#-]+/g, '_')}.log`);
       const started = Date.now();
       const fd = openSync(file, 'w');
-      const status = await new Promise(r => spawn(job.command, job.args, { cwd: job.cwd ?? repo, stdio: ['ignore', fd, fd] })
-        .on('exit', code => r(code)).on('error', () => r(127)));
+      let timedOut = false;
+      const status = await new Promise(r => {
+        const child = spawn(job.command, job.args, { cwd: job.cwd ?? repo, detached: process.platform !== 'win32', stdio: ['ignore', fd, fd] });
+        let killTimer;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          killJobGroup(child, 'SIGTERM');
+          killTimer = setTimeout(() => killJobGroup(child, 'SIGKILL'), 2000);
+          killTimer.unref?.();
+        }, jobTimeoutMs);
+        timer.unref?.();
+        const done = code => {
+          clearTimeout(timer);
+          if (killTimer) clearTimeout(killTimer);
+          r(code);
+        };
+        child.on('exit', (code, sig) => done(timedOut ? 124 : (code ?? (sig ? 1 : 0))));
+        child.on('error', () => done(127));
+      });
       closeSync(fd);
-      const entry = { key: job.key, suite: job.suite, command: `${job.command} ${job.args.join(' ')}`, passed: status === 0, exitCode: status, durationMs: Date.now() - started, log: file };
+      const entry = {
+        key: job.key,
+        suite: job.suite,
+        command: `${job.command} ${job.args.join(' ')}`,
+        passed: !timedOut && status === 0,
+        exitCode: status,
+        durationMs: Date.now() - started,
+        log: file,
+        ...(timedOut ? { error: `任务超时（${jobTimeoutMs} ms），疑似测试未释放子进程或句柄` } : {}),
+      };
       // A split job must prove that its filter really ran every test it was given.
       if (entry.passed && job.names) {
         const missing = missingTests(readFileSync(file, 'utf8'), job.names, job.kind);
@@ -607,7 +653,7 @@ async function runPool(jobs, { concurrency, dir }) {
       }
       if (!entry.passed) entry.tail = tail(file, 25);
       results.push(entry);
-      if (!entry.passed) log(`失败 ${job.key}（${entry.durationMs} ms）`);
+      if (!entry.passed) log(`失败 ${job.key}（${entry.durationMs} ms${timedOut ? '，超时终止' : ''}）`);
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker));
@@ -616,14 +662,14 @@ async function runPool(jobs, { concurrency, dir }) {
 }
 
 /** Plans and runs offline suites in parallel. `desktopFiles` narrows the desktop suite to those test files. */
-async function testSuites(names, { concurrency, desktopFiles } = {}) {
+async function testSuites(names, { concurrency, desktopFiles, jobTimeoutMs } = {}) {
   const jobs = names.flatMap(name => name === 'desktop' && desktopFiles
     ? [{ key: 'desktop:check', suite: 'desktop', command: 'nsh', args: ['check', 'apps/desktop'] }, ...desktopFiles.flatMap(desktopFileJobs)]
     : suiteJobs(name));
   const dir = join(root, 'tests', new Date().toISOString().replace(/[:.]/g, '-'));
   log(`离线测试：${names.join(' ')}，${jobs.length} 个任务，并行 ${concurrency}`);
   const started = Date.now();
-  const results = await runPool(jobs, { concurrency, dir });
+  const results = await runPool(jobs, { concurrency, dir, jobTimeoutMs: jobTimeoutMs ?? resolveJobTimeoutMs() });
   const suites = names.map(suite => {
     const mine = results.filter(r => r.suite === suite);
     const failed = mine.filter(r => !r.passed).map(({ key, command, exitCode, error, log: file, tail: lines }) => ({ key, command, exitCode, ...(error ? { error } : {}), log: file, tail: lines }));
@@ -635,7 +681,7 @@ async function testSuites(names, { concurrency, desktopFiles } = {}) {
 async function runTests(positional, flags) {
   const names = positional.length === 0 || positional.includes('all') ? SUITES : positional;
   for (const name of names) if (!SUITES.includes(name)) throw new VerifyError('SUITE_UNKNOWN', `未知测试套件 ${name}`, `可选：${SUITES.join('、')}、all`);
-  const result = await testSuites(names, { concurrency: jobCount(flags.jobs, defaultJobs()) });
+  const result = await testSuites(names, { concurrency: jobCount(flags.jobs, defaultJobs()), jobTimeoutMs: resolveJobTimeoutMs(flags['job-timeout']) });
   out(result, result.ok ? 0 : 1);
 }
 
@@ -751,7 +797,7 @@ async function quick(flags) {
   log(`改动 ${files.length} 个文件（对比 ${since}）；离线：${plan.suites.join(' ') || '无'}；原生场景：${plan.scenarios.join(' ') || '无'}（${bins.length} 个实例）`);
   const prefix = `quick-${new Date().toISOString().replace(/[-:T]/g, '').slice(4, 14)}-${randomBytes(2).toString('hex')}`;
   const [tests, ui] = await Promise.all([
-    plan.suites.length ? testSuites(plan.suites, { concurrency: jobCount(flags.jobs, defaultJobs()), desktopFiles: plan.desktopFiles }) : undefined,
+    plan.suites.length ? testSuites(plan.suites, { concurrency: jobCount(flags.jobs, defaultJobs()), desktopFiles: plan.desktopFiles, jobTimeoutMs: resolveJobTimeoutMs(flags['job-timeout']) }) : undefined,
     bins.length ? (async () => {
       const at = Date.now();
       const { runs, records } = await driveBins(bins, { main, headless, prefix });

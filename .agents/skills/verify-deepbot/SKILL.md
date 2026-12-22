@@ -128,7 +128,9 @@ pnpm --silent verify test desktop verify  # 只跑指定套件
 pnpm --silent verify test --jobs 1        # 串行，排查疑似并行干扰时用
 ```
 
-每个测试文件是一个任务，有 16 个以上测试的桌面端文件按测试拆（`nsh test <文件> --filter <测试名>`），有 10 个以上测试的 agent 文件按 6 个一组拆（`--test-name-pattern`）。用了 `describe` 或测试名读不出来的文件不拆。拆开的任务要在输出里看到自己的每个测试，否则判失败。桌面端 crate 里出现 Rust 测试时，额外并行跑一条 `desktop:rust`（`cargo test --manifest-path apps/desktop/Cargo.toml --lib`），不拖慢桌面端 TSX 测试并行拆分。默认并行数为核数减 2，历史最慢的先跑，耗时记在 `durations.json`。返回每个套件的通过与否和失败任务的日志末尾。CLI 自己的测试在 `tools/verify/verify.test.mjs`。
+每个测试文件是一个任务，有 16 个以上测试的桌面端文件按测试拆（`nsh test <文件> --filter <测试名>`），有 10 个以上测试的 agent 文件按 6 个一组拆（`--test-name-pattern`）。用了 `describe` 或测试名读不出来的文件不拆。拆开的任务要在输出里看到自己的每个测试，否则判失败。桌面端 crate 里出现 Rust 测试时，额外并行跑一条 `desktop:rust`（`cargo test --manifest-path apps/desktop/Cargo.toml --lib`），不拖慢桌面端 TSX 测试并行拆分。默认并行数为核数减 2，历史最慢的先跑，耗时记在 `durations.json`。每个离线任务默认带 180 秒硬超时（可用 `--job-timeout <毫秒>` 或 `DEEPBOT_VERIFY_JOB_TIMEOUT_MS` 调整），超时会强杀整个进程组并报错，避免测试泄漏子进程或句柄导致永久卡死。返回每个套件的通过与否和失败任务的日志末尾。CLI 自己的测试在 `tools/verify/verify.test.mjs`。
+
+手动直接执行测试命令（例如临时单跑 `node --test …`）时，必须加命令层超时（如 `timeout 60 …`）并设置后台任务的超时提醒（`NotificationTimeoutSeconds`），禁止无超时裸等后台测试进程。任何会派生子进程的测试（如 ACP / mock CLI 会话）必须在 `finally` 中释放子进程，防止断言失败后残留子进程阻塞退出。
 
 ## Evidence
 

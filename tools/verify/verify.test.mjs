@@ -203,3 +203,9 @@ test('scenario bins balance past durations and keep suite order inside each bin'
   assert.deepEqual(binScenarios(['a'], 4), [['a']]);
   assert.deepEqual(binScenarios([], 4), []);
 });
+
+test('verify test validates --job-timeout bounds', () => {
+  const bad = spawnSync(process.execPath, ['tools/verify/cli.mjs', 'test', 'verify', '--job-timeout', '500'], { cwd: repo, encoding: 'utf8' });
+  assert.equal(bad.status, 1);
+  assert.equal(JSON.parse(bad.stdout).error.code, 'TIMEOUT_INVALID');
+});
