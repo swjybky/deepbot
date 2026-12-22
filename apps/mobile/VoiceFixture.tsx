@@ -55,6 +55,7 @@ function Composer() {
     <Pressable testID="tap-while-starting" accessibilityLabel="tap-while-starting" onPress={() => { void v.holdStart(200); v.holdRelease(); }}><Text class="text-body text-foreground">tap-while-starting</Text></Pressable>
     <Pressable testID="slide-while-starting" accessibilityLabel="slide-while-starting" onPress={() => { void v.holdStart(200); v.holdMove(100); v.holdRelease(); }}><Text class="text-body text-foreground">slide-while-starting</Text></Pressable>
     <Pressable testID="terminate-while-starting" accessibilityLabel="terminate-while-starting" onPress={() => { void v.holdStart(200); v.holdTerminate(); }}><Text class="text-body text-foreground">terminate-while-starting</Text></Pressable>
+    <Pressable testID="cancel-while-starting" accessibilityLabel="cancel-while-starting" onPress={() => { void v.tapRecord(); v.cancel("已取消"); }}><Text class="text-body text-foreground">cancel-while-starting</Text></Pressable>
     <Pressable testID="cancel" accessibilityLabel="cancel" onPress={() => v.cancel("已取消")}><Text class="text-body text-foreground">cancel</Text></Pressable>
   </View>;
 }

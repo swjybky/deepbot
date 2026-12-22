@@ -135,16 +135,19 @@ test("hold-to-talk keeps existing text and quotes in the draft and fills when th
 test("cancelling a tap recording keeps the draft and ignores a pending start response", async () => {
   let attempts = 0;
   const { app, calls, shows } = await start({
-    onStart: () => ++attempts === 1 ? new Promise(resolve => setTimeout(() => resolve(true), 350)) : true,
+    onStart: () => ++attempts === 1 ? new Promise(resolve => setTimeout(() => resolve(true), 80)) : true,
   });
   await app.press("xiaomi"); await app.press("type-a");
-  await app.press("tap-record");
-  expect(shows("phase:starting")).toBe(true);
-  await app.press("cancel");
-  await app.press("tap-record");
-  await app.waitFor("text:phase:recording");
-  await app.wait(400);
+  // Cancelled in the same press: a separate step would only run once voice.start has been answered.
+  await app.press("cancel-while-starting");
+  await app.wait(100);
+  expect(calls("voice.start")).toBe(1);
   expect(calls("voice.cancel")).toBe(1);
+  expect(shows("phase:idle")).toBe(true);
+
+  await app.press("tap-record");
+  expect(calls("voice.start")).toBe(2);
+  expect(shows("phase:recording")).toBe(true);
   await app.press("cancel");
   expect(calls("voice.cancel")).toBe(2);
   expect(calls("voice.stop")).toBe(0);
