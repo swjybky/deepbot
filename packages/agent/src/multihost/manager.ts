@@ -172,6 +172,8 @@ export class MultiHostManager {
   private relay: RelayClient | undefined;
   private lastAccountError: string | undefined;
   private directoryDevices: DeviceDirectoryEntry[] = [];
+  /** When this process first saw each connected host. */
+  private readonly onlineSince = new Map<string, number>();
   private peerViews = new Map<string, PeerBotView>();
   private readonly filePreviews: FilePreviews;
   private readonly panels = new PanelHub();
@@ -1778,6 +1780,17 @@ export class MultiHostManager {
       });
   }
 
+  /** A connected host keeps one time. Moving it with every heartbeat would make unchanged snapshots differ. */
+  private seenAt(hostId: string, online: boolean, lastSeenAt: number): number {
+    if (!online) {
+      this.onlineSince.delete(hostId);
+      return lastSeenAt;
+    }
+    const since = this.onlineSince.get(hostId) ?? lastSeenAt;
+    this.onlineSince.set(hostId, since);
+    return since;
+  }
+
   private nextEmitSeq(localSeq: number): number {
     this.lastLocalSeq = Math.max(this.lastLocalSeq, localSeq);
     return this.currentSeq(localSeq);
@@ -1803,7 +1816,7 @@ export class MultiHostManager {
       platform: this.identity.platform,
       online: true,
       transport: "local",
-      lastSeenAt: Date.now(),
+      lastSeenAt: this.seenAt(this.identity.hostId, true, Date.now()),
       self: true,
       botCount: localBots.length,
       shareVersion: 1,
@@ -1901,7 +1914,7 @@ export class MultiHostManager {
           platform: d.platform,
           online: d.online && this.isConnected,
           transport: "relay",
-          lastSeenAt: d.lastSeenAt,
+          lastSeenAt: this.seenAt(d.hostId, d.online && this.isConnected, d.lastSeenAt),
           self: false,
           botCount: this.peerViews.get(d.hostId)?.bots.length ?? 0,
           ...(d.shareVersion ? { shareVersion: d.shareVersion } : {}),

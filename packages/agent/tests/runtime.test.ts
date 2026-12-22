@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { mkdir, mkdtemp, readdir, readFile, writeFile, rm, realpath, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import type { AssistantMessage, Message as ModelMessage, Model, Api, TranscriptContext, StreamOptions, ToolCall } from "@earendil-works/pi-ai";
@@ -5453,4 +5454,64 @@ test("work lifecycle messages carry workId, workTitle and workRole across start,
  } finally {
   await f.cleanup();
  }
+});
+
+test("a quiet assignment keeps polling without writing, then still delivers its report", async () => {
+ let polls = 0;
+ const connector = new (class extends FixtureConnector {
+  override async reattach(ref: SessionRef) { polls++; return super.reattach(ref); }
+ })();
+ const f = await fixture({ persistent: true, connectors: [connector] });
+ let app = f.app;
+ const poller = async () => (await app["harness"].inspect(ctx)).tasks.map(t => t.record)
+  .find(t => t.kind === "deepbot.assignment" && t.state.status !== "terminal");
+ const quietPolls = async () => {
+  // Another connection sees a new data_version after every commit.
+  const db = new DatabaseSync(join(f.dataDir, "session.sqlite"), { readOnly: true });
+  try {
+   const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
+   const from = polls;
+   await eventually(() => polls >= from + 2, "assignment settles");
+   const before = version(), start = polls;
+   await eventually(() => polls >= start + 3, "assignment keeps polling");
+   assert.equal(version(), before, "an idle poll wrote to the database");
+  } finally { db.close(); }
+ };
+ try {
+  await openWork(app, "quiet");
+  await eventually(() => connector.records.size === 1, "assignment starts");
+  await quietPolls();
+
+  // A normal restart continues the same assignment and counts no crash against it.
+  await app.close();
+  app = await f.open();
+  await quietPolls();
+  assert.equal((await poller())?.restarts, undefined);
+
+  const [id, record] = [...connector.records][0]!;
+  record.reports.push({ id: "quiet-done", assignmentId: id, kind: "ready", text: "安静之后完成", createdAt: Date.now() });
+  await eventually(async () => (await app.ledger()).data.assignments.find(a => a.id === id)?.cursor === "quiet-done", "report after quiet polls");
+ } finally {
+  await app.close();
+  await rm(f.dataDir, { recursive: true, force: true });
+ }
+});
+
+test("cancelling a quiet assignment stops its poll at once", async () => {
+ let polls = 0;
+ const connector = new (class extends FixtureConnector {
+  override async reattach(ref: SessionRef) { polls++; return super.reattach(ref); }
+ })();
+ const f = await fixture({ connectors: [connector] });
+ try {
+  const work = await openWork(f.app, "cancelled");
+  await eventually(() => polls >= 3, "assignment polls");
+  await f.app.command({ type: "work.cancel", requestId: "cancel-quiet", workId: work.id });
+  await eventually(() => [...connector.records.values()][0]!.cancelled, "executor is told");
+  await eventually(async () => !(await f.app["harness"].inspect(ctx)).tasks.some(t =>
+   t.record.kind === "deepbot.assignment" && t.record.state.status !== "terminal"), "poll task ends");
+  const stopped = polls;
+  await sleep(1000);
+  assert.equal(polls, stopped);
+ } finally { await f.cleanup(); }
 });

@@ -13,6 +13,7 @@ import { createInterface } from "node:readline";
 import { DeepBotApp } from "./runtime/app.ts";
 import { createConfiguredModelRuntime } from "./runtime/model-config.ts";
 import { dataDirectory, prepareDataDirectory } from "./runtime/data-directory.ts";
+import { EventWriter } from "./runtime/event-writer.ts";
 import { resolveExplicitT3ConnectorModel, T3CodeConnector } from "./connectors/t3code.ts";
 import { OpenCodeConnector } from "./connectors/opencode.ts";
 import { ACPConnector } from "./connectors/acp.ts";
@@ -27,9 +28,8 @@ import { PREVIEW_OPEN_IN_SYSTEM, SystemPreviewRequired } from "./preview.ts";
 import { SkillError } from "./runtime/skills.ts";
 
 const dataDir = dataDirectory();
-function emit(event: AgentMessage) {
-  process.stdout.write(JSON.stringify(event) + "\n");
-}
+const events = new EventWriter((chunk) => process.stdout.write(chunk));
+const emit = (event: AgentMessage) => events.emit(event);
 function lock() {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const path = join(dataDir, "agent.lock");
@@ -147,6 +147,7 @@ async function main() {
     };
     for await (const line of lines) {
       if (!line.trim()) continue;
+      events.commandReceived();
       let raw: unknown;
       try {
         const commandLimit = 1024 * 1024;

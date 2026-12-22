@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import {
   defineTask,
   LiveDoc,
@@ -36,6 +37,8 @@ import { guestMayAnswer } from "../multihost/share-access.ts";
 import { formatBotAnswerReceipt } from "./app-attentions.ts";
 import type { DeepBotApp } from "./app.ts";
 
+const POLL_MS = 750;
+
 class ReportRejected extends Error {}
 
 export function createAppTasks(app: DeepBotApp) {
@@ -63,6 +66,9 @@ export function createAppTasks(app: DeepBotApp) {
         context,
       ),
   });
+  // Assignments whose poll has committed since this process started. One commit clears the count of
+  // crashes that cut the task off. Later polls wait in memory, so a quiet assignment writes nothing.
+  const settled = new Set<TaskId>();
   const assignmentTask = defineTask<
     { assignmentId: string },
     { phase: "start" | "poll" },
@@ -191,36 +197,11 @@ export function createAppTasks(app: DeepBotApp) {
         }
       },
       poll: async (task, runtime, context) => {
-        const a = app.board ? await app.board.pollBinding(app.harness, ctx, task.input.assignmentId) :
-          (await app.ledgerSnapshot()).data.assignments.find(a => a.id === task.input.assignmentId);
-        const dispatcher = a && app.dispatchers.get(a.assignee);
-        if (!a || a.state === "ended" || !dispatcher) {
-          await runtime.commit(
-            () => ({
-              status: "terminal",
-              outcome: { status: "completed", result: null },
-            }),
-            context,
-          );
-          return;
-        }
-        try {
-          if (!a.sessionRef) throw new Error("派工缺少会话引用");
-          const ref = a.sessionRef;
-          let expectedCursor = a.cursor;
-          const consume = async (report: Report) => {
-            try {
-              expectedCursor = await app.acceptReport(report, { assignmentId: a.id, taskId: String(task.id), ref, expectedCursor });
-            } catch (error) {
-              throw new ReportRejected(`${a.id} ${report?.id}: ${errorMessage(error)}`, { cause: error });
-            }
-          };
-          if (dispatcher instanceof T3CodeConnector) for (const report of await dispatcher.buffered(ref, expectedCursor)) {
-            if (app.closing) throw new Error("sidecar closing");
-            await consume(report);
-          }
-          if ((await dispatcher.reattach(ref)) === "lost") {
-            await app.recoverAssignment(a.id);
+        while (true) {
+          const a = app.board ? await app.board.pollBinding(app.harness, ctx, task.input.assignmentId) :
+            (await app.ledgerSnapshot()).data.assignments.find(a => a.id === task.input.assignmentId);
+          const dispatcher = a && app.dispatchers.get(a.assignee);
+          if (!a || a.state === "ended" || !dispatcher) {
             await runtime.commit(
               () => ({
                 status: "terminal",
@@ -230,26 +211,55 @@ export function createAppTasks(app: DeepBotApp) {
             );
             return;
           }
-          for await (const report of dispatcher.events(ref, expectedCursor)) {
-            if (app.closing) break;
-            await consume(report);
+          try {
+            if (!a.sessionRef) throw new Error("派工缺少会话引用");
+            const ref = a.sessionRef;
+            let expectedCursor = a.cursor;
+            const consume = async (report: Report) => {
+              try {
+                expectedCursor = await app.acceptReport(report, { assignmentId: a.id, taskId: String(task.id), ref, expectedCursor });
+              } catch (error) {
+                throw new ReportRejected(`${a.id} ${report?.id}: ${errorMessage(error)}`, { cause: error });
+              }
+            };
+            if (dispatcher instanceof T3CodeConnector) for (const report of await dispatcher.buffered(ref, expectedCursor)) {
+              if (app.closing) throw new Error("sidecar closing");
+              await consume(report);
+            }
+            if ((await dispatcher.reattach(ref)) === "lost") {
+              await app.recoverAssignment(a.id);
+              await runtime.commit(
+                () => ({
+                  status: "terminal",
+                  outcome: { status: "completed", result: null },
+                }),
+                context,
+              );
+              return;
+            }
+            for await (const report of dispatcher.events(ref, expectedCursor)) {
+              if (app.closing) break;
+              await consume(report);
+            }
+          } catch (error) {
+            if (app.closing) throw error;
+            if (error instanceof ReportRejected) console.error("deepbot report:", error.message);
+            else if (app.dispatchers.has(a.assignee)) await app.acceptReport({
+              id: `poll-error:${a.id}:${Math.floor(Date.now() / 60000)}`,
+              assignmentId: a.id,
+              kind: "blocked",
+              text: errorMessage(error),
+              createdAt: Date.now(),
+            });
           }
-        } catch (error) {
-          if (app.closing) throw error;
-          if (error instanceof ReportRejected) console.error("deepbot report:", error.message);
-          else if (app.dispatchers.has(a.assignee)) await app.acceptReport({
-            id: `poll-error:${a.id}:${Math.floor(Date.now() / 60000)}`,
-            assignmentId: a.id,
-            kind: "blocked",
-            text: errorMessage(error),
-            createdAt: Date.now(),
-          });
+          if (!settled.has(task.id)) {
+            settled.add(task.id);
+            await runtime.sleepUntil(Date.now() + POLL_MS, { phase: "poll" }, context);
+            return;
+          }
+          // Rejects when the task is cancelled or the app closes.
+          await delay(POLL_MS, undefined, { signal: runtime.signal });
         }
-        await runtime.sleepUntil(
-          Date.now() + 750,
-          { phase: "poll" },
-          context,
-        );
       },
     },
     abort: (_task, runtime, context) =>
