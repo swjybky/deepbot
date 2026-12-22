@@ -1,0 +1,19 @@
+{
+  "feature": "settings",
+  "description": "在「通用」检查更新，从假的发布服务下载、校验并安装新版本，最后提示重启",
+  "steps": [
+    { "wait": "id:sidebar-account" },
+    { "press": "id:sidebar-account" },
+    { "wait": "id:settings-update" },
+    { "wait": "text:DeepBot 1.0.0" },
+    { "screenshot": "update-idle" },
+    { "press": "id:settings-update-action" },
+    { "waitText": "可以更新到 1.1.0" },
+    { "wait": "id:settings-update-notes" },
+    { "screenshot": "update-available" },
+    { "press": "id:settings-update-action" },
+    { "wait": "text:1.1.0 已装好，重启后生效" },
+    { "enabled": "id:settings-update-action" },
+    { "screenshot": "update-installed" }
+  ]
+}

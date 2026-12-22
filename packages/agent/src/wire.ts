@@ -1,10 +1,10 @@
 import type {
   AccountPersonId, AccountState, Action, AgentMessage, ApprovalAuditActor, ApprovalAuditOutcome, ApprovalAuditRecord, ApprovalExecutorMeta, ApprovalRiskAssessment, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotApprovalPolicy, BotCollaborationMeta, BotPreview, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
   EventPayload, ExecutorSettings, FileInspectResult, FilePreview, HostInfo, HostMessage, HostedMessageImage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
-  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3CatalogModel, T3CatalogOption, T3CatalogProvider, T3ModelOption, T3ModelRequest, T3ModelSelection, OpenCodeConnectorDetails, OpenCodeModelEntry, OpenCodeModelRequest, OpenCodeModelSelection, Thread, LocalVoiceDraft, LocalVoiceSummary, VoiceConfigDraft, VoiceConfigSummary, VoiceProviderDraft, VoiceProviderSummary, Work,
+  Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3CatalogModel, T3CatalogOption, T3CatalogProvider, T3ModelOption, T3ModelRequest, T3ModelSelection, OpenCodeConnectorDetails, OpenCodeModelEntry, OpenCodeModelRequest, OpenCodeModelSelection, Thread, UpdateState, LocalVoiceDraft, LocalVoiceSummary, VoiceConfigDraft, VoiceConfigSummary, VoiceProviderDraft, VoiceProviderSummary, Work,
 } from "./protocol.ts";
 import {
-  APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, DESKTOP_VOICE_PROVIDERS, LOCAL_AGENT_IDS, MESSAGE_WORK_ROLES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS, VOICE_LANGUAGES, VOICE_PROVIDERS,
+  APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, DESKTOP_VOICE_PROVIDERS, LOCAL_AGENT_IDS, MESSAGE_WORK_ROLES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS, UPDATE_PHASES, VOICE_LANGUAGES, VOICE_PROVIDERS,
 } from "./protocol.ts";
 import { validFileInspectResult } from "./preview.ts";
 import { arrayOf, boolean, hasKey, isRecord, nullable, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
@@ -515,11 +515,19 @@ const commandFields = {
   "voice.config.save": shape({ config: voiceConfigDraft }),
   "voice.config.test": shape({ config: voiceConfigDraft }),
   "voice.transcribe": shape({ wavBase64: string, durationMs: nonNegativeTime }),
+  "update.check": shape({}),
+  "update.install": shape({}),
+  "update.restart": shape({}),
   sync: shape({}, { threadId: string, afterSeq: number }),
 } satisfies TaggedFields<Command>;
 export const HOST_COMMAND_TYPES = Object.keys(commandFields) as Command["type"][];
 
+const updateState: Guard<UpdateState> = shape({ phase: oneOf(...UPDATE_PHASES) }, {
+  currentVersion: string, latestVersion: string, method: oneOf("install", "download"), downloadUrl: string, notesUrl: string,
+  bytes: number, received: number, message: string,
+});
 const eventFields = {
+  "update.state": shape({ update: updateState }),
   "model.result": shape({ requestId: string, ok: boolean, message: string }, { models: strings }),
   "voice.result": shape({ requestId: string, ok: boolean, message: string }),
   "voice.transcribed": shape({ requestId: string, ok: boolean }, { text: string, message: string }),

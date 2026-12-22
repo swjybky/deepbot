@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startModelServer } from './model.mjs';
 import { runPaths } from './paths.mjs';
+import { prepareRelease } from './release.mjs';
 
 const paths = runPaths(process.argv[2]);
 const noDisplay = process.argv.includes('--no-display');
@@ -39,7 +40,7 @@ process.on('SIGTERM', () => stop(0));
 process.on('SIGINT', () => stop(0));
 
 try {
-  server = await startModelServer({ requestLog: join(paths.logs, 'model-requests.jsonl'), runId: paths.id });
+  server = await startModelServer({ requestLog: join(paths.logs, 'model-requests.jsonl'), runId: paths.id, respond: prepareRelease(paths.dir) });
   const modelPort = server.address().port;
   let display;
   if (!noDisplay) {

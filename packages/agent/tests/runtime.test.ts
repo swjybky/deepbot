@@ -5515,3 +5515,13 @@ test("cancelling a quiet assignment stops its poll at once", async () => {
   assert.equal(polls, stopped);
  } finally { await f.cleanup(); }
 });
+
+test("another device cannot check, install or restart an update", async () => {
+ const f = await fixture();
+ try {
+  for (const type of ["update.check", "update.install", "update.restart"] as const) {
+   await assert.rejects(f.app.executeLocalCommand({ type, requestId: `remote-${type}` }, true), /只能在运行 DeepBot 的电脑上操作/);
+  }
+  assert(!f.events.some(event => event.type === "update.state"));
+ } finally { await f.cleanup(); }
+});

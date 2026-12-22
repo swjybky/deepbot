@@ -11,6 +11,7 @@ import {
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { DeepBotApp } from "./runtime/app.ts";
+import { AppUpdater } from "./runtime/app-update.ts";
 import { createConfiguredModelRuntime } from "./runtime/model-config.ts";
 import { dataDirectory, prepareDataDirectory } from "./runtime/data-directory.ts";
 import { EventWriter } from "./runtime/event-writer.ts";
@@ -21,6 +22,7 @@ import { HerdrConnector } from "./connectors/herdr.ts";
 import { readConnectorsConfig } from "./connectors/config.ts";
 import { CHAT_FILE_BYTES, CHAT_IMAGE_TOTAL_BYTES, isAttachmentSend, type AgentMessage } from "./protocol.ts";
 import { VOICE_MAX_WAV_BYTES } from "./voice-config.ts";
+import { decodeHostMessage } from "./wire.ts";
 import { errorMessage, isRecord } from "./wire-values.ts";
 import { staleProcessLock } from "./runtime/process-id.ts";
 import { CoordinatorHttpError } from "./multihost/http-client.ts";
@@ -57,6 +59,7 @@ async function main() {
   prepareDataDirectory();
   const unlock = lock();
   let app: DeepBotApp | undefined;
+  const updater = new AppUpdater({ dataDir, emit: (update) => emit({ type: "update.state", update, seq: 0 }) });
   try {
     const runtime = await createConfiguredModelRuntime();
     const config = readConnectorsConfig(dataDir);
@@ -129,6 +132,15 @@ async function main() {
     const inFlight = new Set<Promise<void>>();
     const runCommand = async (raw: unknown) => {
       try {
+        if (isRecord(raw) && typeof raw.type === "string" && raw.type.startsWith("update.")) {
+          const update = decodeHostMessage(raw);
+          emit({ type: "ack", requestId: update.requestId, seq: 0 });
+          if (update.type === "update.check" || update.type === "update.install" || update.type === "update.restart")
+            void updater.command(update.type);
+          return;
+        }
+        // Every connection starts with a sync, so a reconnected window shows the current update state.
+        if (isRecord(raw) && raw.type === "sync") updater.report();
         await app!.command(raw);
       } catch (error) {
         emit({
@@ -191,6 +203,7 @@ async function main() {
     }
     await Promise.allSettled(inFlight);
   } finally {
+    updater.close();
     await app?.close();
     unlock();
   }

@@ -502,6 +502,8 @@ export async function executeLocalCommand(
     if (guest && (event.type === "ack" || event.type === "error")) return;
     app.emitAgentEvent(event);
   };
+  // main.ts answers these from its own stdin. Here they can only come from another device or a guest.
+  if (cmd.type.startsWith("update.")) throw new Error("更新只能在运行 DeepBot 的电脑上操作");
   if (cmd.type === "sync") {
     const l = await app.ledgerSnapshot();
     const exposedSeq = app.multihost.currentSeq(l.seq);

@@ -168,9 +168,11 @@ function sendJson(response, status, value) {
   response.end(JSON.stringify(value));
 }
 
-export function startModelServer({ requestLog, runId }) {
+/** `respond(request, response)` may answer a request first and returns true when it did. */
+export function startModelServer({ requestLog, runId, respond = () => false }) {
   const server = createServer(async (request, response) => {
     const url = request.url ?? '';
+    if (respond(request, response)) return;
     if (request.method === 'GET' && url === '/v1/models') {
       return sendJson(response, 200, { object: 'list', data: [{ id: MODEL_ID, object: 'model', owned_by: 'deepbot-verify' }] });
     }

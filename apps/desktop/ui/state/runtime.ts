@@ -7,6 +7,7 @@ import { sendCommand, startAgent, subscribeAgent, openArtifactFile, openMessageF
 import { reconcileHistorySnapshot } from "./history";
 import { clearPendingThreadSends, failPendingSend, failSendingOnDisconnect, reconcilePendingSends } from "./pending-sends";
 import { clearThreadImages } from "./chat-images";
+import { receiveAppUpdate } from "./app-update";
 import { recordLocalAgentRefreshResult, syncLocalAgentsFromSnapshot } from "./local-agents";
 export { viewFile, inspectFile, downloadFile, openMessageFile, readPeerPanel, readMessageHistory, readMessageImage, requestId, forgetCommand, type DownloadedFile } from "../services/agent";
 export { requestShare, ShareRequestError } from "../services/agent";
@@ -154,6 +155,7 @@ function receiveAgentEvent(event: AgentMessage) {
     silentRequests.delete(event.requestId);
     if (requestPending(event.requestId)) finishRequest(event.requestId, { status: "succeeded" });
   }
+  if (event.type === "update.state") receiveAppUpdate(event.update);
   if (event.type === "connector.t3.project-list")
     finishRequest(event.requestId, { status: "succeeded", projects: event.projects });
   if (event.type === "model.result") {

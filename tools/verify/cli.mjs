@@ -13,6 +13,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MODEL_ID } from './model.mjs';
 import { alive, cmdline, readState, repo, root, runPaths, validRunId, VerifyError } from './paths.mjs';
+import { releasePaths } from './release.mjs';
 import { binScenarios, desktopFileJobs, missingTests, selectWork, suiteJobs, SUITES } from './plan.mjs';
 import { compileSteps, loadScenario, scenarioDir, withVars } from './scenario.mjs';
 
@@ -146,6 +147,7 @@ function agentEnv(paths, state) {
     DEEPBOT_NODE: paths.nodeWrapper,
     DEEPBOT_PROVIDER: 'openai', DEEPBOT_API: 'openai-completions', DEEPBOT_MODEL: MODEL_ID,
     DEEPBOT_BASE_URL: state.modelUrl, DEEPBOT_API_KEY: 'deepbot-verify-fixture',
+    DEEPBOT_BUILD_INFO: releasePaths(paths.dir).buildInfo, DEEPBOT_RELEASE_API: state.modelUrl.replace(/\/v1$/, '/verify/release'),
   });
   return env;
 }

@@ -13,6 +13,7 @@ import {
 } from "../../../state/preferences";
 import { command, runtime } from "../../../state/runtime";
 import { DesktopPetSettings } from "./DesktopPetSettings";
+import { UpdateSettings } from "./UpdateSettings";
 import { VoiceSettings } from "./VoiceSettings";
 
 const turnRange = `1–${FOREGROUND_MAX_TURNS_LIMIT}`;
@@ -58,6 +59,7 @@ export function GeneralSettings() {
           }
         />
       </Group>
+      <UpdateSettings />
       <SectionLabel title="对话" />
       <Group>
         <ListRow

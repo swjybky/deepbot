@@ -130,6 +130,7 @@ export const COVERAGE = {
   'apps/desktop/ui/state/pet-bubbles.ts': ['desktop-pet'],
   'apps/desktop/ui/state/desktop-voice.ts': ['desktop-pet'],
   'apps/desktop/ui/services/folder-picker.ts': ['skills', 'chat', 'desktop-pet'],
+  'apps/desktop/ui/state/app-update.ts': ['settings'],
   'apps/desktop/ui/features/create-bot/': ['create-bot'],
   'apps/desktop/ui/features/bot-sharing/': ['create-bot'],
   'apps/desktop/ui/features/bot-info/': ['bot-configuration'],
@@ -164,6 +165,7 @@ export const COVERAGE = {
   'packages/agent/src/work/routine.ts': ['bot-configuration', 'work'],
   'packages/agent/src/memory/': ['library'],
   'packages/agent/src/im/': ['chat'],
+  'packages/agent/src/runtime/app-update.ts': ['settings'],
   'packages/agent/src/runtime/models.ts': ['model-settings'],
   'packages/agent/src/runtime/model-config.ts': ['model-settings'],
   'packages/agent/src/runtime/chat-images.ts': ['chat'],
@@ -182,7 +184,7 @@ export const SHARED = [
 ];
 const PROTOCOL = ['packages/agent/src/protocol.ts', 'packages/agent/src/wire.ts', 'packages/agent/src/wire-values.ts'];
 const EVERYTHING = ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'rust-toolchain.toml', 'packages/agent/package.json', 'packages/agent/tsconfig.json'];
-const IGNORED = /(^|\/)([^/]*\.md|\.gitignore)$|^docs\/|^reports\/|^\.agents\/|^\.claude\/|^\.github\/|^scripts\/release\/|(^|\/)__pycache__\//;
+const IGNORED = /(^|\/)([^/]*\.md|\.gitignore)$|^docs\/|^reports\/|^\.agents\/|^\.claude\/|^\.github\/|(^|\/)__pycache__\//;
 // Test-only files of the desktop app: they change what `nsh test` runs, not what the user sees.
 const DESKTOP_TEST_ONLY = /^apps\/desktop\/(tests\/|[^/]*Fixture[^/]*\.tsx$)/;
 
@@ -217,6 +219,8 @@ export function selectWork(changed, scenarios) {
   for (const file of changed) {
     // Shared skills: the verify suite checks every tool can still discover them (skills.test.mjs).
     if (/^\.agents\/skills\/|^\.claude\/skills(\/|$)/.test(file)) { note('verify', file); continue; }
+    // The verify suite also covers the packaging scripts.
+    if (/^scripts\/release\/[^/]+$/.test(file)) { note('verify', file); continue; }
     if (IGNORED.test(file)) { ignored.push(file); continue; }
     if (EVERYTHING.includes(file)) { for (const s of SUITES) note(s, file); all = true; continue; }
     if (PROTOCOL.includes(file)) for (const s of ['agent-types', 'agent', 'desktop', 'mobile']) note(s, file);
@@ -232,7 +236,7 @@ export function selectWork(changed, scenarios) {
       note('verify', file);
       const scenario = /^tools\/verify\/scenarios\/([^/]+)\.json$/.exec(file)?.[1];
       if (scenario) extraScenarios.add(scenario);
-      else if (/^tools\/verify\/(cli|scenario|model|daemon|paths)\.mjs$/.test(file)) extraScenarios.add('chat-send');
+      else if (/^tools\/verify\/(cli|scenario|model|daemon|paths|release)\.mjs$/.test(file)) extraScenarios.add('chat-send');
       continue;
     } else { unmapped.push(file); continue; }
     // Which native scenarios prove the change.

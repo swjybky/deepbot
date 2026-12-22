@@ -1123,9 +1123,28 @@ export type Command =
   | { type: "voice.config.save"; config: VoiceConfigDraft }
   | { type: "voice.config.test"; config: VoiceConfigDraft }
   | { type: "voice.transcribe"; wavBase64: string; durationMs: number }
+  | { type: "update.check" }
+  | { type: "update.install" }
+  | { type: "update.restart" }
   | { type: "sync"; threadId?: string; afterSeq?: number };
 export type HostMessage = Command & { requestId: string };
+export const UPDATE_PHASES = ["idle", "checking", "latest", "available", "downloading", "installing", "installed", "restarting", "error"] as const;
+/** Progress of a manual update from GitHub Releases. Lives in the sidecar's memory and is never part of a snapshot. */
+export type UpdateState = {
+  phase: (typeof UPDATE_PHASES)[number];
+  /** Missing when DeepBot runs from source, which cannot update itself. */
+  currentVersion?: string;
+  latestVersion?: string;
+  /** `install`: DeepBot installs the package. `download`: the user opens `downloadUrl` and installs it. */
+  method?: "install" | "download";
+  downloadUrl?: string;
+  notesUrl?: string;
+  bytes?: number;
+  received?: number;
+  message?: string;
+};
 export type EventPayload =
+  | { type: "update.state"; update: UpdateState }
   | ({ type: "model.result"; requestId: string } & ModelResult)
   | { type: "voice.result"; requestId: string; ok: boolean; message: string }
   | { type: "voice.transcribed"; requestId: string; ok: boolean; text?: string; message?: string }
