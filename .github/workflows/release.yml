@@ -127,10 +127,30 @@ jobs:
         run: |
           cargo --version
           node scripts/release/toolchain.mjs
-      - name: Prepare production Agent
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm --filter @deepbot/agent deploy --prod --legacy --config.node-linker=hoisted dist/release-agent
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Name the runner image
+        id: runner
+        shell: bash
+        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      # Compiled dependencies link against the runner's SDK, so the key includes its image.
+      # The key also covers every source file whose time the next step resets.
+      - name: Restore compiled native code
+        id: native
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            apps/desktop/.nsh/rust
+            apps/desktop/target/release
+          key: native-${{ matrix.target }}-${{ steps.runner.outputs.image }}-${{ hashFiles('.cargo/**', 'rust-toolchain.toml', 'scripts/release/toolchain.mjs', 'apps/desktop/Cargo.toml', 'apps/desktop/Cargo.lock', 'apps/desktop/src/**', 'vendor/**') }}
+          restore-keys: native-${{ matrix.target }}-${{ steps.runner.outputs.image }}-
+      # Checkout gives every file a new time and Cargo rebuilds what looks new.
+      - name: Keep unchanged native code
+        if: steps.native.outputs.cache-hit == 'true'
+        shell: bash
+        run: git ls-files -z .cargo vendor apps/desktop/src apps/desktop/Cargo.toml apps/desktop/Cargo.lock | xargs -0 touch -t 202001010000
       - name: Package and verify (Linux)
         if: runner.os == 'Linux'
         env:

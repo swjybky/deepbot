@@ -1,6 +1,6 @@
 //! The Node sidecar process and its stdio.
 //!
-//! Installed apps resolve the Agent and Node relative to their executable.
+//! Installed apps resolve the bundled Agent and Node relative to their executable.
 //! The development fallback uses the checkout and Node from PATH.
 
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -23,6 +23,7 @@ fn lines() -> &'static (async_channel::Sender<String>, async_channel::Receiver<S
     LINES.get_or_init(async_channel::unbounded)
 }
 
+/// The Agent folder and Node of an installed app.
 fn installed_runtime() -> Option<(PathBuf, PathBuf)> {
     let exe = std::env::current_exe().ok()?;
     let bin = exe.parent()?;
@@ -58,14 +59,15 @@ pub fn start() -> Result<(), String> {
         while lines().1.try_recv().is_ok() {}
     }
 
-    let (agent, default_node, default_cwd) = if let Some((agent, node)) = installed_runtime() {
-        (agent.clone(), node, agent)
+    let (default_script, default_node, default_cwd) = if let Some((agent, node)) = installed_runtime() {
+        // Written by scripts/release/bundle-agent.mjs.
+        (agent.join("dist/app/main.js"), node, agent)
     } else {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        (root.join("packages/agent"), PathBuf::from("node"), root)
+        (root.join("packages/agent/src/main.ts"), PathBuf::from("node"), root)
     };
     let setting = |key, default| std::env::var_os(key).map(PathBuf::from).unwrap_or(default);
-    let script = setting("DEEPBOT_AGENT", agent.join("src/main.ts"));
+    let script = setting("DEEPBOT_AGENT", default_script);
     let node = setting("DEEPBOT_NODE", default_node);
     let cwd = setting("DEEPBOT_AGENT_CWD", default_cwd);
     let mut command = Command::new(&node);

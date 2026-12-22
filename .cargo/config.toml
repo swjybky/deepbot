@@ -4,3 +4,24 @@ nsh-platform-windows = { path = "vendor/nsh-platform-windows" }
 nsh-base = { path = "vendor/nsh-base" }
 nsh-platform-macos = { path = "vendor/nsh-platform-macos" }
 nsh-platform-linux = { path = "vendor/nsh-platform-linux" }
+
+# Release builds only. `nsh run` and `nsh test` use the dev profile.
+# Whole-program optimization roughly halves the executable.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+opt-level = "s"
+
+# Code that runs on every frame or every script call stays optimized for speed.
+[profile.release.package]
+nsh-app-deepbot = { opt-level = 3 }
+nsh-base = { opt-level = 3 }
+nsh-core = { opt-level = 3 }
+nsh-engine = { opt-level = 3 }
+nsh-js = { opt-level = 3 }
+quickjs-jit = { opt-level = 3 }
+quickjs-jit-core = { opt-level = 3 }
+quickjs-jit-stdlib = { opt-level = 3 }
+quickjs-jit-sys = { opt-level = 3 }
+taffy = { opt-level = 3 }

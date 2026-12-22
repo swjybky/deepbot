@@ -2,20 +2,20 @@ import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import {
-  accessSync, chmodSync, closeSync, constants, copyFileSync, cpSync, existsSync,
-  mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  accessSync, chmodSync, closeSync, constants, copyFileSync, existsSync,
+  mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { agentEntry, bundleAgent } from "./bundle-agent.mjs";
 import { artifactName, capture, json, releaseVersion, run, sha256, sourceFingerprint } from "./common.mjs";
 import { nativeTarget, nodeVersion, nshVersion, unpackNode } from "./toolchain.mjs";
 
 const version = releaseVersion(process.argv[2]);
-const deploy = resolve(process.argv[3] || "dist/release-agent");
-const output = resolve(process.argv[4] || "dist/release");
-const mode = process.argv[5];
-assert(mode === undefined || (mode === "--local" && process.argv.length === 6), "Expected --local after the output directory");
+const output = resolve(process.argv[3] || "dist/release");
+const mode = process.argv[4];
+assert(mode === undefined || (mode === "--local" && process.argv.length === 5), "Expected <version> [output directory] [--local]");
 const commit = capture("git", ["rev-parse", "HEAD"]);
 assert(!process.env.BUILD_COMMIT || commit === process.env.BUILD_COMMIT, "Unexpected source commit");
 const local = mode === "--local";
@@ -27,16 +27,15 @@ if (local) {
 const sourceVersion = local ? sourceFingerprint() : undefined;
 assert(nativeTarget, `Unsupported build host ${process.platform}/${process.arch}`);
 assert(!existsSync(output), `Output already exists: ${output}`);
-assert.equal(json(join(deploy, "package.json")).name, "@deepbot/agent");
 const nsh = capture("nsh", ["--version"]);
 assert(nsh.startsWith(`nsh ${nshVersion} (`), `Unexpected NSH version: ${nsh}`);
 
 const target = nativeTarget.split("-")[0];
-// /tmp is often RAM-backed on Linux, and one package run stages about 1.5 GB.
+// /tmp is often RAM-backed on Linux, and one package run stages several hundred MB.
 const work = mkdtempSync(join(process.env.RUNNER_TEMP || (process.platform === "linux" ? "/var/tmp" : tmpdir()), "deepbot package "));
 // Keep the staging folder only when packaging fails, so its logs can be read.
 process.on("exit", (code) => {
-  if (code === 0) rmSync(work, { recursive: true, force: true });
+  if (code === 0) rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   else console.error(`Packaging failed. Build and smoke logs kept in ${work}`);
 });
 const native = join(work, "native");
@@ -70,13 +69,23 @@ function layout(app) {
 }
 
 const staged = layout(app);
-mkdirSync(staged.agent, { recursive: true });
-for (const entry of ["src", "package.json", "node_modules"]) {
-  cpSync(join(deploy, entry), join(staged.agent, entry), { recursive: true, verbatimSymlinks: true });
-}
+mkdirSync(staged.runtime, { recursive: true });
+await bundleAgent(staged.agent);
 const nodeDist = await unpackNode(work);
 copyFileSync(windows ? join(nodeDist, nodeName) : join(nodeDist, "bin", nodeName), staged.node);
-if (!windows) chmodSync(staged.node, 0o755);
+if (!windows) {
+  chmodSync(staged.node, 0o755);
+  // Drops names used only by debuggers. Symbols that native modules link against stay.
+  if (mac) {
+    const entitlements = join(work, "node-entitlements.plist");
+    writeFileSync(entitlements, capture("codesign", ["-d", "--entitlements", "-", "--xml", staged.node]));
+    assert(readFileSync(entitlements, "utf8").includes("com.apple.security.cs.allow-jit"), "Unexpected Node entitlements");
+    run("strip", ["-x", staged.node]);
+    run("codesign", ["--force", "--sign", "-", "--timestamp=none", "--entitlements", entitlements, staged.node]);
+  } else {
+    run("strip", ["--strip-unneeded", staged.node]);
+  }
+}
 copyFileSync(join(nodeDist, "LICENSE"), join(staged.runtime, "LICENSE-Node"));
 copyFileSync("LICENSE", join(staged.runtime, "LICENSE-DeepBot"));
 writeFileSync(join(staged.runtime, "build-info.json"), JSON.stringify(build, null, 2) + "\n");
@@ -106,10 +115,31 @@ if (windows) {
   assert(statSync(join(installed, "unins000.exe")).isFile());
   checks.push("Windows installer version and per-user installation");
 } else if (mac) {
-  run("codesign", ["--force", "--sign", "-", "--timestamp=none", "--preserve-metadata=entitlements", staged.node]);
   run("codesign", ["--force", "--sign", "-", "--timestamp=none", app]);
-  run("ditto", ["-c", "-k", "--keepParent", app, artifact]);
-  run("ditto", ["-x", "-k", artifact, install]);
+  const volume = join(work, "volume");
+  mkdirSync(volume);
+  renameSync(app, join(volume, "DeepBot.app"));
+  symlinkSync("/Applications", join(volume, "Applications"));
+  // hdiutil sometimes reports "Resource busy" on shared runners.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      run("hdiutil", ["create", "-ov", "-fs", "HFS+", "-format", "ULMO", "-volname", "DeepBot", "-srcfolder", volume, artifact]);
+      break;
+    } catch (error) {
+      if (attempt === 3) throw error;
+      await delay(5_000);
+    }
+  }
+  run("hdiutil", ["verify", artifact]);
+  const mount = join(work, "mounted");
+  mkdirSync(mount);
+  run("hdiutil", ["attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount, artifact]);
+  try {
+    assert.deepEqual(readdirSync(mount).filter((name) => !name.startsWith(".")).sort(), ["Applications", "DeepBot.app"]);
+    run("ditto", [join(mount, "DeepBot.app"), join(install, "DeepBot.app")]);
+  } finally {
+    run("hdiutil", ["detach", mount]);
+  }
   installed = join(install, "DeepBot.app");
   run("codesign", ["--verify", "--deep", "--strict", installed]);
   const plist = join(installed, "Contents", "Info.plist");
@@ -117,7 +147,7 @@ if (windows) {
   assert.equal(capture("plutil", ["-extract", "CFBundleExecutable", "raw", plist]), exeName);
   assert.equal(capture("plutil", ["-extract", "CFBundleIdentifier", "raw", plist]), config.id);
   assert.equal(capture("lipo", ["-archs", layout(installed).executable]), "arm64");
-  checks.push("macOS app bundle version, arm64 and ad hoc signature");
+  checks.push("macOS disk image contents, app bundle version, arm64 and ad hoc signature");
 } else {
   const folder = `DeepBot-${version}-${nativeTarget}`;
   const packageDir = join(work, folder);
@@ -125,8 +155,8 @@ if (windows) {
   renameSync(app, join(packageDir, "app"));
   copyFileSync("scripts/release/install-linux.sh", join(packageDir, "install.sh"));
   chmodSync(join(packageDir, "install.sh"), 0o755);
-  run("tar", ["-czf", artifact, "-C", work, folder]);
-  run("tar", ["-xzf", artifact, "-C", install]);
+  run("tar", ["-cJf", artifact, "-C", work, folder], { env: { ...process.env, XZ_OPT: "-9" } });
+  run("tar", ["-xJf", artifact, "-C", install]);
   const installer = join(install, folder, "install.sh");
   run("bash", [installer], { env });
   run("bash", [installer], { env });
@@ -156,12 +186,8 @@ checks.push("Installed NSH bundle, build metadata and bundled Node version and a
 const agent = json(join(actual.agent, "package.json"));
 const dependencies = json("packages/agent/package.json").dependencies;
 assert.deepEqual(agent.dependencies, dependencies);
-for (const [dependency, expected] of Object.entries(dependencies)) {
-  assert.equal(json(join(actual.agent, "node_modules", dependency, "package.json")).version, expected);
-}
-assert(existsSync(join(actual.agent, "src", "runtime", "chat-tools.ts")), "Missing chat-tools.ts in bundled Agent");
-assert(existsSync(join(actual.agent, "src", "multihost", "relay-client.ts")), "Missing relay-client.ts in bundled Agent");
-const stdout = capture(actual.node, [join(actual.agent, "src", "main.ts")], {
+assert(statSync(join(actual.agent, "LICENSES-THIRD-PARTY.txt")).size > 0);
+const stdout = capture(actual.node, [join(actual.agent, agentEntry)], {
   cwd: actual.agent, env: { ...env, DEEPBOT_DATA_DIR: join(work, "protocol-data") }, timeout: 30_000,
   input: '{"type":"sync","requestId":"package-smoke"}\n', stdio: ["pipe", "pipe", "inherit"],
 });
@@ -169,7 +195,7 @@ const events = stdout.split(/\r?\n/).map(JSON.parse);
 assert(events.some((event) => event.type === "ready" && event.version === 2));
 assert(events.filter((event) => event.type === "snapshot").length >= 2, "Agent did not respond to sync");
 assert(!events.some((event) => ["error", "fatal"].includes(event.type)));
-checks.push("Bundled Agent production dependencies and JSON-lines ready and sync");
+checks.push("Bundled Agent dependency versions and JSON-lines ready and sync");
 
 const data = join(work, "desktop-data");
 const lock = join(data, "agent.lock");
@@ -182,6 +208,10 @@ closeSync(fd);
 const exited = once(runner, "exit");
 // Attach a handler immediately so spawn errors can surface through the startup race.
 void exited.catch(() => {});
+let agentPid;
+const agentRunning = () => {
+  try { return agentPid !== undefined && process.kill(agentPid, 0); } catch { return false; }
+};
 try {
   const deadline = Date.now() + 45_000;
   const database = join(data, "session.sqlite");
@@ -195,6 +225,7 @@ try {
   const pid = Number(readFileSync(lock, "utf8"));
   assert(Number.isSafeInteger(pid) && pid > 0);
   process.kill(pid, 0);
+  agentPid = pid;
   const node = realpathSync(actual.node);
   if (windows) {
     const executable = capture("pwsh", ["-NoProfile", "-Command",
@@ -209,12 +240,15 @@ try {
 } finally {
   if (runner.pid && runner.exitCode === null && runner.signalCode === null) runner.kill();
   await exited;
+  // The Agent saves its data after the window has closed.
+  for (let i = 0; i < 100 && agentRunning(); i++) await delay(100);
 }
+assert(!agentRunning(), "Agent kept running after the desktop closed");
 checks.push("Installed native executable starts its Agent with bundled Node and isolated data");
 
 if (local) assert.equal(sourceFingerprint(), sourceVersion, "Working tree changed during packaging");
 mkdirSync(output, { recursive: true });
 copyFileSync(artifact, join(output, name));
-const result = { ...build, name, checks, sha256: await sha256(artifact) };
+const result = { ...build, name, bytes: statSync(artifact).size, checks, sha256: await sha256(artifact) };
 writeFileSync(join(output, "build.json"), JSON.stringify(result, null, 2) + "\n");
 console.log(JSON.stringify(result, null, 2));

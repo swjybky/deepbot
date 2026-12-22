@@ -3,9 +3,9 @@ import { createHash } from "node:crypto";
 import { createReadStream, readFileSync } from "node:fs";
 
 export const targets = {
-  "linux-x64": { os: "linux", arch: "x64", extension: ".tar.gz" },
+  "linux-x64": { os: "linux", arch: "x64", extension: ".tar.xz" },
   "windows-x64": { os: "win32", arch: "x64", extension: "-setup.exe" },
-  "macos-arm64": { os: "darwin", arch: "arm64", extension: ".zip" },
+  "macos-arm64": { os: "darwin", arch: "arm64", extension: ".dmg" },
 };
 
 export function releaseVersion(version) {

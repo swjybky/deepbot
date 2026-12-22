@@ -12,7 +12,7 @@ ArchitecturesInstallIn64BitMode=x64os
 DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\DeepBot.exe
 OutputBaseFilename={#SetupName}
-Compression=lzma2
+Compression=lzma2/ultra64
 SolidCompression=yes
 
 [Files]

@@ -3,5 +3,7 @@ packages:
 
 # Transitive deps of @earendil-works/pi-ai; their install scripts aren't needed.
 allowBuilds:
+  # The platform binary comes from an optional dependency; the install script only speeds up the CLI.
+  esbuild: false
   "@google/genai": false
   protobufjs: false

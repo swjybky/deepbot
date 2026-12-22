@@ -134,12 +134,8 @@ def check_app(app, version, node_reference):
     require((resources / "nsh/bundle.nshc").stat().st_size > 0, "Missing NSH bytecode")
     agent = runtime / "agent"
     manifest = read_json(agent / "package.json")
-    require(manifest["name"] == "@deepbot/agent" and (agent / "src/main.ts").is_file(), "Missing DeepBot Agent")
-    require((agent / "src/runtime/chat-tools.ts").is_file(), "Missing DeepBot Agent chat-tools.ts")
-    require((agent / "src/multihost/relay-client.ts").is_file(), "Missing DeepBot Agent relay-client.ts")
-    for name, expected in manifest["dependencies"].items():
-        require(read_json(agent / "node_modules" / name / "package.json")["version"] == expected,
-                f"Bundled Agent dependency version differs: {name}")
+    require(manifest["name"] == "@deepbot/agent" and (agent / "dist/app/main.js").is_file() and
+            (agent / "LICENSES-THIRD-PARTY.txt").is_file(), "Missing bundled DeepBot Agent")
 
     executable, node = contents / "MacOS/DeepBot", contents / "MacOS/node"
     for binary in (executable, node):
@@ -180,16 +176,12 @@ def check_app(app, version, node_reference):
           f"Node retains its CMS signature{' and matches upstream binary' if node_reference else ''}", flush=True)
 
 
-def assemble(app, version, deploy, node_dist, signer):
+def assemble(app, version, bundle, node_dist, signer):
     contents = app / "Contents"
     runtime = contents / "Resources/deepbot-runtime"
     node = contents / "MacOS/node"
     require(not runtime.exists() and not node.exists(), "--agent expects an NSH bundle without an embedded runtime")
-    agent = runtime / "agent"
-    agent.mkdir(parents=True)
-    for entry in ("src", "node_modules"):
-        shutil.copytree(deploy / entry, agent / entry, symlinks=True)
-    shutil.copy2(deploy / "package.json", agent / "package.json")
+    shutil.copytree(bundle, runtime / "agent")
     shutil.copy2(node_dist / "bin/node", node)
     shutil.copy2(node_dist / "LICENSE", runtime / "LICENSE-Node")
     shutil.copy2(Path(__file__).resolve().parents[2] / "LICENSE", runtime / "LICENSE-DeepBot")
@@ -217,7 +209,7 @@ def check_app_copy(app, expected):
 
 def build_and_check(work, staged, image, expected, mkdmg):
     if sys.platform == "darwin":
-        run("/usr/bin/hdiutil", "create", "-fs", "HFS+", "-format", "UDZO", "-volname", VOLUME,
+        run("/usr/bin/hdiutil", "create", "-fs", "HFS+", "-format", "ULMO", "-volname", VOLUME,
             "-srcfolder", staged, image)
         run("/usr/bin/hdiutil", "verify", image)
         mount = work / "mounted"
@@ -257,7 +249,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path, help="packaged or freshly built NSH DeepBot.app")
     parser.add_argument("--output", required=True, type=Path, help="directory for the checked DMG")
-    parser.add_argument("--agent", type=Path, help="assemble and sign using this production pnpm deploy directory")
+    parser.add_argument("--agent", type=Path, help="assemble and sign using this folder from bundle-agent.mjs")
     parser.add_argument("--node-dist", type=Path, help="verified upstream Darwin arm64 Node directory")
     parser.add_argument("--rcodesign", default="rcodesign", help="Linux ad hoc signer for --agent")
     parser.add_argument("--mkdmg", default="mkdmg", help="JetBrains go-dmg-writer examples/mkdmg on Linux")

@@ -1,6 +1,6 @@
 // This entry point runs only in the release job, after the three artifact checks.
 import { strict as assert } from "node:assert";
-import { appendFileSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { artifactName, capture, json, releaseVersion, sha256, targets } from "./common.mjs";
@@ -37,10 +37,11 @@ for (const target of Object.keys(targets)) {
   assert.equal(manifest.name, name);
   assert(Array.isArray(manifest.checks) && manifest.checks.length > 0);
   const path = join(folder, name);
+  assert.equal(statSync(path).size, manifest.bytes);
   const digest = await sha256(path);
   assert.equal(digest, manifest.sha256, `Invalid SHA-256 for ${name}`);
   files.set(name, { path, digest });
-  notes.push(`## ${name}`, "", `Node ${manifest.node}, ${manifest.nsh}`, "",
+  notes.push(`## ${name}`, "", `${(manifest.bytes / 1e6).toFixed(1)} MB, Node ${manifest.node}, ${manifest.nsh}`, "",
     ...manifest.checks.map((check) => `- ${check}`), "");
 }
 const checksums = [...files].map(([name, { digest }]) => `${digest}  ${name}`).join("\n") + "\n";

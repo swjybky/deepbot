@@ -1,5 +1,7 @@
 # 本地 macOS Apple Silicon 打包
 
+正式的 Mac 安装包由 GitHub 上的 Mac runner 构建，见[发布指南](release.md)。本文用于没有推送代码时在本机出一个测试包。
+
 ## 安装
 
 在 macOS 14 Sonoma 或更新版本的 Apple Silicon Mac 上双击 DMG，将 `DeepBot.app` 拖到同一窗口里的 `Applications`，再从「应用程序」打开 DeepBot。
@@ -23,7 +25,7 @@ python3 scripts/release/package-local-macos.py /path/to/DeepBot.app \
 
 成品命名为 `DeepBot-<版本>-macos-arm64.dmg`。脚本检查 App 三处版本和最低系统版本、两个 Mach-O 的架构、可执行位、签名及资源封印，再从成品镜像核对 App 文件和 `Applications -> /Applications`，通过后输出 DMG 路径及打包端 SHA-256。同名成品已存在时，可另选输出目录。可用 `--node-dist /path/to/node-v26.13.1-darwin-arm64` 增加与官方 Node 二进制的逐字节对照。
 
-Linux 输出只读 UDRO/HFSX 并使用 7-Zip 验证容器和 HFS 目录。macOS 输出压缩只读 UDZO，并在临时目录只读挂载、验签和卸载。挂载检查不涉及 Finder、安装或启动。
+Linux 输出只读 UDRO/HFSX 并使用 7-Zip 验证容器和 HFS 目录。UDRO 不压缩，所以 Linux 上打的 DMG 有 200 MB 左右。macOS 输出 LZMA 压缩的 ULMO，并在临时目录只读挂载、验签和卸载。挂载检查不涉及 Finder、安装或启动。
 
 ## 用新的 NSH App 打包
 
@@ -31,7 +33,7 @@ Linux 输出只读 UDRO/HFSX 并使用 7-Zip 验证容器和 HFS 目录。macOS 
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm --filter @deepbot/agent deploy --prod --legacy --config.node-linker=hoisted dist/local-macos-agent
+node scripts/release/bundle-agent.mjs dist/local-macos-agent
 nsh package apps/desktop --target macos --app-version 1.0.1 --icon apps/desktop/assets/deepbot-macos.png -o dist/local-macos-nsh
 ```
 

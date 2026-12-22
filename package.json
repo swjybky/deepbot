@@ -13,5 +13,8 @@
     "verify": "node tools/verify/cli.mjs",
     "test": "pnpm --filter @deepbot/agent test && nsh test apps/desktop",
     "test:ui": "nsh test apps/desktop"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
   }
 }
