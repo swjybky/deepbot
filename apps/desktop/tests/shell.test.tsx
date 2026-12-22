@@ -756,7 +756,7 @@ test("unavailable local agent models show explicit warning and refresh action wi
  expect(degraded.shows("text:已加载 6 个模型（沿用缓存）")).toBe(true);
 });
 
-test("local agent auto-refresh policy honors failure retry backoff, success TTL, degraded retry, and model availability checks", () => {
+test("local agent cache policy disables automatic background refreshes while keeping model availability checks", () => {
  const now = 1_000_000;
  const baseAgent = {
   id: "antigravity" as const,
@@ -768,31 +768,24 @@ test("local agent auto-refresh policy honors failure retry backoff, success TTL,
   models: ["default", "gemini-4-neon-high"],
   modelsUpdatedAt: now,
  };
+ const emptyAgent = { ...baseAgent, models: ["default"] };
 
- // Fresh concrete catalog within 10-minute TTL does not auto-refresh
+ // Trust-cache policy: never auto-refresh regardless of TTL, failure backoff, empty catalog, or degraded flag
  expect(shouldAutoRefreshLocalAgent(baseAgent, { at: now, ok: true, pending: false }, now + 5_000)).toBe(false);
- // Past 10-minute success TTL triggers silent refresh
  expect(
   shouldAutoRefreshLocalAgent(baseAgent, { at: now, ok: true, pending: false }, now + LOCAL_AGENT_REFRESH_SUCCESS_TTL_MS),
- ).toBe(true);
- // Failed refresh waits 15s backoff, then retries automatically
- const emptyAgent = { ...baseAgent, models: ["default"] };
- expect(
-  shouldAutoRefreshLocalAgent(emptyAgent, { at: now, ok: false, pending: false }, now + LOCAL_AGENT_REFRESH_FAILURE_RETRY_MS - 1),
  ).toBe(false);
  expect(
   shouldAutoRefreshLocalAgent(emptyAgent, { at: now, ok: false, pending: false }, now + LOCAL_AGENT_REFRESH_FAILURE_RETRY_MS),
- ).toBe(true);
- // In-flight request is deduplicated
+ ).toBe(false);
  expect(shouldAutoRefreshLocalAgent(emptyAgent, { at: now, ok: false, pending: true }, now + 5_000)).toBe(false);
- // Degraded catalog retries after failure backoff
  expect(
   shouldAutoRefreshLocalAgent(
    { ...baseAgent, catalogDegraded: true },
    { at: now, ok: false, pending: false },
    now + LOCAL_AGENT_REFRESH_FAILURE_RETRY_MS,
   ),
- ).toBe(true);
+ ).toBe(false);
 
  // Availability checks: default is always available; missing or breaker-listed concrete models are unavailable
  expect(isAgentModelUnavailable(baseAgent, "default")).toBe(false);

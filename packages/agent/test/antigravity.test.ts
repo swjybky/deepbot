@@ -674,15 +674,17 @@ test("antigravity foreground injects enabled skills, reads via Bridge MCP skill_
   }
 });
 
-test("model catalog survives a restart even when the startup agy refresh fails", async () => {
+test("full local-agent cache survives a restart without auto-rescanning, and preserves models if manual refresh fails", async () => {
   const first = await openAgyTestApp({ assignAntigravity: false });
   const expected = ["default", "gemini-4-carbon-high", "claude-sonnet-5-5-high", "claude-opus-5-5-high"];
+  let spawnsBeforeRestart = 0;
   try {
     await first.app.command({ type: "agent.refresh", requestId: "persist-refresh", agentId: "antigravity" });
     await eventually(
       () => first.events.some(ev => ev.type === "local-agent.result" && ev.requestId === "persist-refresh"),
       "refresh completes",
     );
+    spawnsBeforeRestart = (first.readMockState().spawns ?? []).length;
   } finally {
     await first.app.close();
   }
@@ -696,13 +698,23 @@ test("model catalog survives a restart even when the startup agy refresh fails",
     const snap = second.events.find(ev => ev.type === "snapshot");
     assert.ok(snap && snap.type === "snapshot");
     const restored = snap.snapshot.localAgents?.find(a => a.id === "antigravity");
+    assert.equal(restored?.installed, true);
+    assert.equal(restored?.commandPath, fixtureCli);
     assert.deepEqual(restored?.models, expected, "first snapshot after restart already carries the stored catalog");
     assert.ok(typeof restored?.modelsUpdatedAt === "number");
 
+    // Restart must trust cache without triggering an automatic startup refresh
+    await sleep(150);
+    assert.equal(second.app.localAgents.statuses().find(a => a.id === "antigravity")?.catalogDegraded, false);
+    assert.equal((second.readMockState().spawns ?? []).length, spawnsBeforeRestart, "restart with persisted cache spawns 0 additional agy processes");
+
+    // Explicit manual refresh when unauthenticated degrades gracefully while preserving cached models
+    await second.app.command({ type: "agent.refresh", requestId: "manual-refresh-unauth", agentId: "antigravity" });
     await eventually(
-      () => second.app.localAgents.statuses().find(a => a.id === "antigravity")?.catalogDegraded === true,
-      "startup refresh fails",
+      () => second.events.some(ev => ev.type === "local-agent.result" && ev.requestId === "manual-refresh-unauth"),
+      "manual refresh completes with degraded error",
     );
+    assert.equal(second.app.localAgents.statuses().find(a => a.id === "antigravity")?.catalogDegraded, true);
     assert.deepEqual(second.app.localAgents.statuses().find(a => a.id === "antigravity")?.models, expected);
   } finally {
     await second.cleanup();
@@ -1477,12 +1489,19 @@ test("Phase 3: retired model caps rebuilds, trips circuit breaker to 0-spawn fas
     await eventually(
       () => {
         const agy = ctx.app.localAgents.statuses().find(a => a.id === "antigravity");
-        return Boolean(agy?.unavailableModels?.includes("gemini-4-carbon-high")) &&
-          Boolean(agy?.models.includes("claude-sonnet-5-5-high")) &&
-          !agy?.models.includes("gemini-4-carbon-high");
+        return Boolean(agy?.unavailableModels?.includes("gemini-4-carbon-high"));
       },
-      "breaker syncs unavailableModels and catalog refresh updates localAgents",
+      "breaker syncs unavailableModels without triggering automatic catalog rescan",
     );
+    // Manual refresh updates the cached model list on user demand
+    await ctx.app.command({ type: "agent.refresh", requestId: "p3-manual-refresh", agentId: "antigravity" });
+    await eventually(
+      () => ctx.events.some(ev => ev.type === "local-agent.result" && ev.requestId === "p3-manual-refresh"),
+      "manual refresh updates cached models",
+    );
+    const agyAfterManual = ctx.app.localAgents.statuses().find(a => a.id === "antigravity");
+    assert.ok(agyAfterManual?.models.includes("claude-sonnet-5-5-high"));
+    assert.ok(!agyAfterManual?.models.includes("gemini-4-carbon-high"));
 
     // Round 3: breaker is OPEN -> 0 new ACP spawns, fast-fails immediately
     const spawnsBeforeR3 = (ctx.readMockState().spawns ?? []).filter(s => s.mode === "acp").length;
@@ -1780,6 +1799,7 @@ test("Front Context Phase 1: capability negotiation, systemPrompt.append, sessio
     extraEnv: { DEEPBOT_AGY_WARM_DEBOUNCE_MS: "5000" },
   });
   const bridgeMcp = new BridgeMcpServer();
+  const session = new AgyAcpSession(async () => true);
   try {
     ctx.patchMockState({
       modernCapabilities: true,
@@ -1810,8 +1830,6 @@ test("Front Context Phase 1: capability negotiation, systemPrompt.append, sessio
         },
       ],
     });
-    const session = new AgyAcpSession(async () => true);
-
     // 1a. Open modern session with _meta.antigravity.systemPrompt.append
     const open1 = await session.ensureOpen({
       env,
@@ -1828,6 +1846,7 @@ test("Front Context Phase 1: capability negotiation, systemPrompt.append, sessio
       supportsSystemPromptAppend: true,
       supportsSessionResume: true,
       supportsSessionClose: true,
+      supportsSessionOptions: false,
     });
 
     const usages1: AgyUsageUpdate[] = [];
@@ -1930,6 +1949,7 @@ test("Front Context Phase 1: capability negotiation, systemPrompt.append, sessio
     assert.equal(session.isAlive(), false);
     bridge.revoke();
   } finally {
+    session.kill({ byHost: true });
     await bridgeMcp.close();
     await ctx.cleanup();
   }

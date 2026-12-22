@@ -2,7 +2,7 @@ import type { LocalAgentId, LocalAgentStatus } from "../protocol.ts";
 import { findAgentCommand } from "../connectors/herdr-agents.ts";
 import { errorMessage } from "../wire-values.ts";
 import { readJson, writePrivateJson } from "./private-json.ts";
-import { listAgyModels, resolveAgyCommand, testAgyConnection } from "./agy-cli.ts";
+import { listAgyModels, resolveAgyCommand, splitAcpModelSelection, testAgyConnection } from "./agy-cli.ts";
 import { AgyAcpSession } from "./agy-acp-session.ts";
 import { localAgentAdapterName, resolveLocalAgentTransport } from "./local-agent-cli.ts";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -51,99 +51,261 @@ const SPECS: readonly LocalAgentSpec[] = [
   },
 ];
 
-/** Last healthy model catalog per agent, persisted so a restart doesn't wait on (or lose to) a failed `agy models`. */
-type StoredCatalogs = { version: 1; catalogs: Partial<Record<LocalAgentId, { models: string[]; modelsUpdatedAt: number }>> };
+/** Legacy v1 format persisted only model catalogs; migrated to v2 on the next detection. */
+type StoredCatalogEntry = { models: string[]; modelsUpdatedAt: number };
+type StoredCatalogsV1 = { version: 1; catalogs: Partial<Record<LocalAgentId, StoredCatalogEntry>> };
 
-function readStoredCatalogs(path: string | undefined): StoredCatalogs["catalogs"] {
-  if (!path) return {};
+/** Full persisted local-agent detection snapshot (v2), trusted across restarts until manual refresh. */
+type StoredLocalAgentEntry = {
+  installed: boolean;
+  commandPath?: string;
+  models: string[];
+  reason?: string;
+  modelsUpdatedAt?: number;
+  catalogDegraded?: boolean;
+};
+type StoredLocalAgentsV2 = {
+  version: 2;
+  detectedAt: number;
+  agents: Partial<Record<LocalAgentId, StoredLocalAgentEntry>>;
+};
+
+type LoadedLocalAgentCache =
+  | { version: 2; detectedAt: number; agents: Partial<Record<LocalAgentId, StoredLocalAgentEntry>> }
+  | { version: 1; catalogs: Partial<Record<LocalAgentId, StoredCatalogEntry>> };
+
+function cleanModelIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function readStoredCache(path: string | undefined): LoadedLocalAgentCache | undefined {
+  if (!path) return undefined;
   try {
-    const raw = readJson(path) as Partial<StoredCatalogs>;
-    if (raw?.version !== 1 || !raw.catalogs || typeof raw.catalogs !== "object") return {};
-    const catalogs: StoredCatalogs["catalogs"] = {};
-    for (const spec of SPECS) {
-      const entry = raw.catalogs[spec.id];
-      if (!entry || !Array.isArray(entry.models) || typeof entry.modelsUpdatedAt !== "number") continue;
-      const models = entry.models.filter((id): id is string => typeof id === "string" && id.trim() !== "");
-      if (models.some(id => id !== "default")) catalogs[spec.id] = { models, modelsUpdatedAt: entry.modelsUpdatedAt };
+    const raw = readJson(path) as Partial<StoredLocalAgentsV2> | Partial<StoredCatalogsV1> | null;
+    if (!raw || typeof raw !== "object") return undefined;
+    if (raw.version === 2 && "agents" in raw && raw.agents && typeof raw.agents === "object") {
+      const agents: Partial<Record<LocalAgentId, StoredLocalAgentEntry>> = {};
+      let count = 0;
+      for (const spec of SPECS) {
+        const entry = raw.agents[spec.id];
+        if (!entry || typeof entry !== "object" || typeof entry.installed !== "boolean") continue;
+        const cleanedModels = cleanModelIds(entry.models);
+        const installed = entry.installed;
+        const models = installed ? (cleanedModels.length > 0 ? cleanedModels : ["default"]) : [];
+        const commandPath = installed && typeof entry.commandPath === "string" && entry.commandPath.trim()
+          ? entry.commandPath.trim()
+          : undefined;
+        const reason = typeof entry.reason === "string" && entry.reason.trim() ? entry.reason.trim() : undefined;
+        const modelsUpdatedAt = installed && typeof entry.modelsUpdatedAt === "number" && Number.isFinite(entry.modelsUpdatedAt)
+          ? entry.modelsUpdatedAt
+          : undefined;
+        const catalogDegraded = installed && typeof entry.catalogDegraded === "boolean"
+          ? entry.catalogDegraded
+          : undefined;
+        agents[spec.id] = {
+          installed,
+          ...(commandPath ? { commandPath } : {}),
+          models,
+          ...(reason ? { reason } : {}),
+          ...(modelsUpdatedAt !== undefined ? { modelsUpdatedAt } : {}),
+          ...(catalogDegraded !== undefined ? { catalogDegraded } : {}),
+        };
+        count += 1;
+      }
+      if (count > 0) {
+        const detectedAt = typeof raw.detectedAt === "number" && Number.isFinite(raw.detectedAt) ? raw.detectedAt : Date.now();
+        return { version: 2, detectedAt, agents };
+      }
+      return undefined;
     }
-    return catalogs;
+    if (raw.version === 1 && "catalogs" in raw && raw.catalogs && typeof raw.catalogs === "object") {
+      const catalogs: Partial<Record<LocalAgentId, StoredCatalogEntry>> = {};
+      for (const spec of SPECS) {
+        const entry = raw.catalogs[spec.id];
+        if (!entry || !Array.isArray(entry.models) || typeof entry.modelsUpdatedAt !== "number") continue;
+        const models = cleanModelIds(entry.models);
+        if (models.some(id => id !== "default")) catalogs[spec.id] = { models, modelsUpdatedAt: entry.modelsUpdatedAt };
+      }
+      return { version: 1, catalogs };
+    }
+    return undefined;
   } catch {
-    return {};
+    return undefined;
   }
 }
 
-/** Auto-detects installed local CLI agents and loads their available model catalogs on demand. */
+/** Counts concrete models for status messages: deduplicates bracketed effort combos to base models, while keeping Antigravity counts unchanged. */
+function countDisplayModels(concrete: readonly string[]): number {
+  if (!concrete.some((id) => id.includes("["))) return concrete.length;
+  const families = new Set<string>();
+  for (const id of concrete) {
+    const { baseModel } = splitAcpModelSelection(id);
+    if (baseModel && baseModel !== "default") families.add(baseModel);
+  }
+  return families.size || concrete.length;
+}
+
+function statusFromStoredEntry(spec: LocalAgentSpec, entry: StoredLocalAgentEntry | undefined): LocalAgentStatus {
+  if (!entry) {
+    return {
+      id: spec.id,
+      name: spec.name,
+      command: spec.command,
+      description: spec.description,
+      supported: true,
+      installed: false,
+      models: [],
+      reason: "尚未检测，请点击「刷新检测」",
+    };
+  }
+  return {
+    id: spec.id,
+    name: spec.name,
+    command: spec.command,
+    description: spec.description,
+    supported: true,
+    installed: entry.installed,
+    ...(entry.installed && entry.commandPath ? { commandPath: entry.commandPath } : {}),
+    models: entry.installed ? (entry.models.length ? [...entry.models] : ["default"]) : [],
+    ...(entry.reason ? { reason: entry.reason } : {}),
+    ...(entry.installed && entry.modelsUpdatedAt !== undefined ? { modelsUpdatedAt: entry.modelsUpdatedAt } : {}),
+    ...(entry.installed && entry.catalogDegraded !== undefined ? { catalogDegraded: entry.catalogDegraded } : {}),
+  };
+}
+
+/**
+ * Local CLI agent detection & model catalog registry backed by a persistent cache.
+ * Trust-cache policy: restarts restore the full cached snapshot without rescanning;
+ * detection runs only on first launch (no v2 cache) or explicit user refresh.
+ */
 export class LocalAgentRegistry {
   private readonly cache = new Map<LocalAgentId, LocalAgentStatus>();
   private readonly envProvider: () => NodeJS.ProcessEnv;
   private readonly catalogPath: string | undefined;
   private readonly dataDir: string | undefined;
-  private readonly stored: StoredCatalogs["catalogs"];
+  private readonly legacyCatalogs: Partial<Record<LocalAgentId, StoredCatalogEntry>> = {};
+  private persistedCache = false;
+  private detectedAt: number | undefined;
 
   constructor(envProvider: () => NodeJS.ProcessEnv, catalogPath?: string, dataDir?: string) {
     this.envProvider = envProvider;
     this.catalogPath = catalogPath;
     this.dataDir = dataDir;
-    this.stored = readStoredCatalogs(catalogPath);
-  }
-
-  private persistCatalog(agentId: LocalAgentId, models: string[], modelsUpdatedAt: number) {
-    const catalogs = { ...this.stored, [agentId]: { models: [...models], modelsUpdatedAt } };
-    try {
-      if (this.catalogPath) writePrivateJson(this.catalogPath, { version: 1, catalogs } satisfies StoredCatalogs);
-    } catch {
-      return; // In-memory catalog stays valid; leaving `stored` stale makes the next healthy refresh retry the write.
+    const loaded = readStoredCache(catalogPath);
+    if (loaded?.version === 2) {
+      this.persistedCache = true;
+      this.detectedAt = loaded.detectedAt;
+      for (const spec of SPECS) {
+        this.cache.set(spec.id, statusFromStoredEntry(spec, loaded.agents[spec.id]));
+      }
+    } else if (loaded?.version === 1) {
+      Object.assign(this.legacyCatalogs, loaded.catalogs);
     }
-    Object.assign(this.stored, catalogs);
   }
 
-  /** Fast synchronous binary detection across known local CLI agents. */
-  detect(): LocalAgentStatus[] {
-    const env = this.envProvider();
-    return SPECS.map((spec) => {
-      const prev: Partial<LocalAgentStatus> | undefined = this.cache.get(spec.id) ?? this.stored[spec.id];
-      const commandPath = spec.detect(env, this.dataDir);
-      const installed = Boolean(commandPath);
-      const models = installed && spec.supported
-        ? (prev?.models?.length ? [...prev.models] : ["default"])
-        : [];
-      const baseInstalled = spec.id === "antigravity" ? installed : Boolean(findAgentCommand(spec.command));
-      const reason = !installed
-        ? baseInstalled
-          ? `已检测到 ${spec.name} CLI，但缺少 ${localAgentAdapterName(spec.id)} ACP 适配器`
-          : `未在本机检测到 ${spec.command}`
-        : prev?.catalogDegraded
-            ? prev.reason
-            : undefined;
-      const status: LocalAgentStatus = {
-        id: spec.id,
-        name: spec.name,
-        command: spec.command,
-        description: spec.description,
-        supported: true,
-        installed,
-        ...(commandPath ? { commandPath } : {}),
-        models,
-        ...(reason ? { reason } : {}),
-        ...(installed && spec.supported && prev?.modelsUpdatedAt !== undefined
-          ? { modelsUpdatedAt: prev.modelsUpdatedAt }
-          : {}),
-        ...(installed && spec.supported && prev?.catalogDegraded !== undefined
-          ? { catalogDegraded: prev.catalogDegraded }
-          : {}),
-        ...(installed && spec.supported && prev?.unavailableModels?.length
-          ? { unavailableModels: [...prev.unavailableModels] }
-          : {}),
+  /** Whether a full v2 detection cache was loaded from disk (no startup rescan needed). */
+  hasPersistedCache(): boolean {
+    return this.persistedCache;
+  }
+
+  private persistCache() {
+    if (!this.catalogPath) return;
+    const agents: Partial<Record<LocalAgentId, StoredLocalAgentEntry>> = {};
+    for (const spec of SPECS) {
+      const current = this.cache.get(spec.id);
+      if (!current) continue;
+      agents[spec.id] = {
+        installed: current.installed,
+        ...(current.installed && current.commandPath ? { commandPath: current.commandPath } : {}),
+        models: current.installed ? (current.models.length ? [...current.models] : ["default"]) : [],
+        ...(current.reason ? { reason: current.reason } : {}),
+        ...(current.installed && current.modelsUpdatedAt !== undefined ? { modelsUpdatedAt: current.modelsUpdatedAt } : {}),
+        ...(current.installed && current.catalogDegraded !== undefined ? { catalogDegraded: current.catalogDegraded } : {}),
       };
-      this.cache.set(spec.id, status);
-      return status;
-    });
+    }
+    const payload: StoredLocalAgentsV2 = {
+      version: 2,
+      detectedAt: this.detectedAt ?? Date.now(),
+      agents,
+    };
+    try {
+      writePrivateJson(this.catalogPath, payload);
+      this.persistedCache = true;
+    } catch {
+      // Keep in-memory cache intact; the next manual refresh will retry persisting.
+    }
+  }
+
+  private detectSpec(spec: LocalAgentSpec, env: NodeJS.ProcessEnv): LocalAgentStatus {
+    const prev: Partial<LocalAgentStatus> | undefined = this.cache.get(spec.id) ?? this.legacyCatalogs[spec.id];
+    const commandPath = spec.detect(env, this.dataDir);
+    const installed = Boolean(commandPath);
+    const models = installed && spec.supported
+      ? (prev?.models?.length ? [...prev.models] : ["default"])
+      : [];
+    const baseInstalled = spec.id === "antigravity" ? installed : Boolean(findAgentCommand(spec.command, { env }));
+    const reason = !installed
+      ? baseInstalled
+        ? `已检测到 ${spec.name} CLI，但缺少 ${localAgentAdapterName(spec.id)} ACP 适配器`
+        : `未在本机检测到 ${spec.command}`
+      : prev?.catalogDegraded
+        ? prev.reason
+        : undefined;
+    const status: LocalAgentStatus = {
+      id: spec.id,
+      name: spec.name,
+      command: spec.command,
+      description: spec.description,
+      supported: true,
+      installed,
+      ...(commandPath ? { commandPath } : {}),
+      models,
+      ...(reason ? { reason } : {}),
+      ...(installed && spec.supported && prev?.modelsUpdatedAt !== undefined
+        ? { modelsUpdatedAt: prev.modelsUpdatedAt }
+        : {}),
+      ...(installed && spec.supported && prev?.catalogDegraded !== undefined
+        ? { catalogDegraded: prev.catalogDegraded }
+        : {}),
+      ...(installed && spec.supported && prev?.unavailableModels?.length
+        ? { unavailableModels: [...prev.unavailableModels] }
+        : {}),
+    };
+    this.cache.set(spec.id, status);
+    return status;
+  }
+
+  /** Synchronous binary detection across all known local CLI agents (or one specific agent) and persist cache. */
+  detect(agentId?: LocalAgentId): LocalAgentStatus[] {
+    const env = this.envProvider();
+    if (agentId) {
+      const target = SPECS.find((s) => s.id === agentId);
+      if (target) this.detectSpec(target, env);
+      for (const spec of SPECS) {
+        if (!this.cache.has(spec.id)) this.cache.set(spec.id, statusFromStoredEntry(spec, undefined));
+      }
+    } else {
+      for (const spec of SPECS) this.detectSpec(spec, env);
+    }
+    this.detectedAt = Date.now();
+    this.persistCache();
+    return this.statuses();
   }
 
   statuses(): LocalAgentStatus[] {
     if (this.cache.size === 0) return this.detect();
     return SPECS.map((spec) => {
-      const current = this.cache.get(spec.id)!;
+      const current = this.cache.get(spec.id) ?? statusFromStoredEntry(spec, undefined);
       return {
         ...current,
         models: [...current.models],
@@ -170,30 +332,28 @@ export class LocalAgentRegistry {
       modelsUpdatedAt: Date.now(),
       catalogDegraded: false,
     };
-    if (modelsChanged || this.stored[agentId] === undefined) this.persistCatalog(agentId, nextModels, next.modelsUpdatedAt!);
     delete next.reason;
     if (nextUnavailable?.length) next.unavailableModels = nextUnavailable;
     else delete next.unavailableModels;
     this.cache.set(agentId, next);
+    this.persistCache();
     return modelsChanged || unavailableChanged || current.catalogDegraded === true;
   }
 
   /**
    * Synchronizes concrete model IDs advertised by a live ACP session (`session/new` / `session/load`)
-   * into the cached catalog without ever overwriting last-known-good models with an empty list.
+   * into the cached catalog without triggering detection or overwriting last-known-good models with an empty list.
    */
   observeLiveCatalog(agentId: LocalAgentId, advertisedModels: readonly string[]): boolean {
     const concrete = [...new Set(advertisedModels.map(id => id.trim()).filter(id => id && id !== "default"))];
     if (concrete.length === 0) return false;
-    if (this.cache.size === 0) this.detect();
     const current = this.cache.get(agentId);
     if (!current || !current.supported || !current.installed) return false;
     return this.applyHealthyCatalog(agentId, current, ["default", ...concrete], concrete);
   }
 
-  /** Synchronizes circuit-breaker unavailable concrete model IDs for UI hinting. */
+  /** Synchronizes in-memory circuit-breaker unavailable concrete model IDs for UI hinting. */
   setUnavailableModels(agentId: LocalAgentId, unavailable: readonly string[]): boolean {
-    if (this.cache.size === 0) this.detect();
     const current = this.cache.get(agentId);
     if (!current || !current.supported || !current.installed) return false;
     const normalized = [...new Set(unavailable.map(id => id.trim()).filter(id => id && id !== "default"))].sort();
@@ -208,12 +368,12 @@ export class LocalAgentRegistry {
     return true;
   }
 
-  /** Re-detect local CLI binaries and fetch available model catalogs for installed supported agents. */
+  /** Re-detect local CLI binaries and fetch available model catalogs for installed supported agents, persisting full cache. */
   async refresh(
     agentId?: LocalAgentId,
     signal?: AbortSignal,
   ): Promise<{ statuses: LocalAgentStatus[]; message: string; models?: string[]; ok: boolean }> {
-    this.detect();
+    this.detect(agentId);
     const env = this.envProvider();
     const targets = agentId ? SPECS.filter((s) => s.id === agentId) : SPECS;
     let message = "已刷新本机智能体检测状态";
@@ -247,6 +407,7 @@ export class LocalAgentRegistry {
               reason: degradedReason,
             };
             this.cache.set(spec.id, next);
+            this.persistCache();
             models = retained;
             if (agentId === spec.id) {
               ok = false;
@@ -256,7 +417,7 @@ export class LocalAgentRegistry {
           }
           this.applyHealthyCatalog(spec.id, current, loaded, concrete);
           models = loaded;
-          message = `已加载${spec.name} ${concrete.length} 个模型`;
+          message = `已加载${spec.name} ${countDisplayModels(concrete)} 个模型`;
         } catch (err) {
           const errText = errorMessage(err);
           const next: LocalAgentStatus = {
@@ -266,6 +427,7 @@ export class LocalAgentRegistry {
             reason: errText,
           };
           this.cache.set(spec.id, next);
+          this.persistCache();
           if (agentId === spec.id) {
             ok = false;
             message = errText;
@@ -282,6 +444,7 @@ export class LocalAgentRegistry {
               ? `本次刷新未获取到 ${spec.name} 的具体模型，暂时沿用上次可用列表`
               : `本次刷新未获取到 ${spec.name} 的可用模型，请确认本机登录与网络状态`;
             this.cache.set(spec.id, { ...current, models: retained, catalogDegraded: true, reason: degradedReason });
+            this.persistCache();
             models = retained;
             if (agentId === spec.id) {
               ok = false;
@@ -291,7 +454,7 @@ export class LocalAgentRegistry {
           }
           this.applyHealthyCatalog(spec.id, current, loaded, concrete);
           models = loaded;
-          message = `已加载${spec.name} ${concrete.length} 个模型`;
+          message = `已加载${spec.name} ${countDisplayModels(concrete)} 个模型`;
         } catch (err) {
           const errText = errorMessage(err);
           const next: LocalAgentStatus = {
@@ -301,6 +464,7 @@ export class LocalAgentRegistry {
             reason: errText,
           };
           this.cache.set(spec.id, next);
+          this.persistCache();
           if (agentId === spec.id) {
             ok = false;
             message = errText;
@@ -311,34 +475,42 @@ export class LocalAgentRegistry {
     return { statuses: this.statuses(), message, ...(models ? { models } : {}), ok };
   }
 
+  /** Tests connectivity against the cached agent without triggering automatic re-detection or cache overwrites. */
   async test(
     agentId: LocalAgentId,
     model?: string,
     signal?: AbortSignal,
   ): Promise<{ ok: boolean; message: string; models?: string[] }> {
-    this.detect();
-    const current = this.cache.get(agentId);
+    const current = this.statuses().find((a) => a.id === agentId);
     if (!current) return { ok: false, message: `未知本机智能体：${agentId}` };
     if (!current.installed) {
-      return { ok: false, message: current.reason ?? `本机未安装${current.name} CLI（${current.command}），请先安装并在终端完成登录` };
+      return {
+        ok: false,
+        message: `${current.reason ?? `本机未安装${current.name} CLI（${current.command}）`}；如已安装请先点击「刷新检测」`,
+      };
     }
     if (agentId === "antigravity") {
       try {
         const res = await testAgyConnection(this.envProvider(), model?.trim() || "default", signal);
-        const refreshed = await this.refresh("antigravity", signal);
-        return { ok: true, message: res.message, ...(refreshed.models ? { models: refreshed.models } : {}) };
+        return { ok: true, message: res.message, models: [...current.models] };
       } catch (err) {
         return { ok: false, message: errorMessage(err) };
       }
     }
     try {
       const modelId = model?.trim() || "default";
-      const folder = await mkdtemp(join(tmpdir(), `deepbot-${agentId}-`));
       const transport = resolveLocalAgentTransport(agentId, this.envProvider(), this.dataDir);
+      if (!transport) {
+        return {
+          ok: false,
+          message: `未找到可用的 ${current.name}（${localAgentAdapterName(agentId)}）适配器，可能因本机环境变化已失效；请点击「刷新检测」更新缓存`,
+        };
+      }
+      const folder = await mkdtemp(join(tmpdir(), `deepbot-${agentId}-`));
       const session = new AgyAcpSession(async () => false, {
         role: "front",
         agentId,
-        ...(transport ? { transport } : {}),
+        transport,
       });
       const onAbort = () => session.kill({ byHost: true, message: `${current.name} 测试已取消` });
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -346,11 +518,10 @@ export class LocalAgentRegistry {
         const opened = await session.ensureOpen({ env: this.envProvider(), cwd: folder, modelId });
         let reply = "";
         await session.prompt([{ type: "text", text: "请只回复：连接成功" }], { onReplyChunk: chunk => { reply += chunk; }, onThought: () => {}, onToolUpdate: () => {} });
-        const refreshed = await this.refresh(agentId, signal);
         return {
           ok: true,
           message: `${current.name} 连接成功（${opened.currentModel ?? modelId}）${reply.trim() ? `：${reply.trim().slice(0, 80)}` : ""}`,
-          ...(refreshed.models ? { models: refreshed.models } : {}),
+          models: [...current.models],
         };
       } finally {
         signal?.removeEventListener("abort", onAbort);
@@ -373,8 +544,12 @@ export class LocalAgentRegistry {
     const onAbort = () => session.kill({ byHost: true, message: `${agentId} 模型刷新已取消` });
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      const opened = await session.ensureOpen({ env: this.envProvider(), cwd: folder, modelId: "default", skipAdvertisedCheck: true });
-      return ["default", ...(opened.advertisedModels ?? []), ...(opened.currentModel ? [opened.currentModel] : [])]
+      const discovered = await session.discoverModels({
+        env: this.envProvider(),
+        cwd: folder,
+        preferSessionOptions: agentId === "claude",
+      });
+      return ["default", ...(discovered.models ?? []), ...(discovered.currentModel ? [discovered.currentModel] : [])]
         .filter((id, index, all) => id && all.indexOf(id) === index);
     } finally {
       signal?.removeEventListener("abort", onAbort);

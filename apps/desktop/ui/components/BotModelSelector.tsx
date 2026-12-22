@@ -1,4 +1,4 @@
-import { effect, Text, untracked, View } from "nsh";
+import { Text, View } from "nsh";
 import type { BotAgentConfig, ExecutorSettings, LocalAgentId, LocalAgentStatus, ModelConfig, ReadonlyDeep } from "../../../../packages/agent/src/protocol";
 import { Button } from "./Button";
 import { FormField } from "./FormField";
@@ -6,11 +6,12 @@ import { Group, ListRow } from "./List";
 import { SelectField, type SelectOption } from "./SelectField";
 
 type ThinkingLevel = ExecutorSettings["thinkingLevel"];
-const AGENT_THINKING_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
-type AgentThinkingLevel = typeof AGENT_THINKING_ORDER[number];
+const AGENT_THINKING_ORDER = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type AgentThinkingLevel = typeof AGENT_THINKING_ORDER[number];
 
 const AGENT_THINKING_SET = new Set<string>(AGENT_THINKING_ORDER);
-const THINKING_TITLE: Record<ThinkingLevel, string> = {
+const AGENT_THINKING_TITLE: Record<AgentThinkingLevel, string> = {
+  none: "关闭",
   off: "关闭",
   minimal: "最低",
   low: "低",
@@ -34,24 +35,43 @@ export interface AgentModelFamily {
   id: string;
   title: string;
   levels: AgentThinkingLevel[];
+  /** Exact concrete model ID per thinking level (preserves `-level` vs `[level]` syntax). */
+  variants: Partial<Record<AgentThinkingLevel, string>>;
+  /** Exact model ID when no thinking level is applied (e.g. `"default"` or bare `"opus"`). */
+  baseModelId?: string;
 }
 
-export function parseAgentModelId(modelId: string): { familyId: string; level?: AgentThinkingLevel } {
+export function parseAgentModelId(modelId: string): {
+  familyId: string;
+  level?: AgentThinkingLevel;
+  format?: "dash" | "bracket";
+} {
   const trimmed = modelId.trim();
   if (!trimmed || trimmed === "default") return { familyId: "default" };
+  const bracketMatch = /^(.+)\[([A-Za-z0-9_-]+)\]$/.exec(trimmed);
+  if (bracketMatch && bracketMatch[1] && bracketMatch[2] && AGENT_THINKING_SET.has(bracketMatch[2])) {
+    return {
+      familyId: bracketMatch[1],
+      level: bracketMatch[2] as AgentThinkingLevel,
+      format: "bracket",
+    };
+  }
   const lastDash = trimmed.lastIndexOf("-");
   if (lastDash > 0) {
     const suffix = trimmed.slice(lastDash + 1);
     if (AGENT_THINKING_SET.has(suffix)) {
-      return { familyId: trimmed.slice(0, lastDash), level: suffix as AgentThinkingLevel };
+      return {
+        familyId: trimmed.slice(0, lastDash),
+        level: suffix as AgentThinkingLevel,
+        format: "dash",
+      };
     }
   }
   return { familyId: trimmed };
 }
 
-function formatFamilyTitle(familyId: string): string {
-  if (familyId === "default") return "默认（跟随本机）";
-  const parts = familyId.split("-");
+function formatFamilySegment(segment: string): string {
+  const parts = segment.split("-");
   const out: string[] = [];
   for (let i = 0; i < parts.length; i++) {
     const token = parts[i]!;
@@ -60,7 +80,9 @@ function formatFamilyTitle(familyId: string): string {
       i++;
       continue;
     }
-    if (/^[a-z]/.test(token)) {
+    if (/^gpt$/i.test(token)) {
+      out.push("GPT");
+    } else if (/^[a-z]/.test(token)) {
       out.push(token[0]!.toUpperCase() + token.slice(1));
     } else {
       out.push(token);
@@ -69,26 +91,52 @@ function formatFamilyTitle(familyId: string): string {
   return out.join(" ");
 }
 
+function formatFamilyTitle(familyId: string): string {
+  if (familyId === "default") return "默认（跟随本机）";
+  if (familyId.includes("/")) {
+    const slash = familyId.indexOf("/");
+    return `${familyId.slice(0, slash)} / ${formatFamilySegment(familyId.slice(slash + 1))}`;
+  }
+  return formatFamilySegment(familyId);
+}
+
 export function groupAgentModels(models: readonly string[], currentModel?: string): AgentModelFamily[] {
   const all = [...models];
   if (!all.includes("default")) all.unshift("default");
   if (currentModel?.trim() && !all.includes(currentModel.trim())) all.push(currentModel.trim());
 
-  const byFamily = new Map<string, { id: string; levels: Set<AgentThinkingLevel> }>();
+  const byFamily = new Map<
+    string,
+    {
+      id: string;
+      levels: Set<AgentThinkingLevel>;
+      variants: Partial<Record<AgentThinkingLevel, string>>;
+      baseModelId?: string;
+    }
+  >();
   for (const raw of all) {
-    const { familyId, level } = parseAgentModelId(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const { familyId, level } = parseAgentModelId(trimmed);
     let entry = byFamily.get(familyId);
     if (!entry) {
-      entry = { id: familyId, levels: new Set<AgentThinkingLevel>() };
+      entry = { id: familyId, levels: new Set<AgentThinkingLevel>(), variants: {} };
       byFamily.set(familyId, entry);
     }
-    if (level) entry.levels.add(level);
+    if (level) {
+      entry.levels.add(level);
+      entry.variants[level] ??= trimmed;
+    } else {
+      entry.baseModelId ??= trimmed;
+    }
   }
 
   return [...byFamily.values()].map((entry) => ({
     id: entry.id,
     title: formatFamilyTitle(entry.id),
     levels: AGENT_THINKING_ORDER.filter((lvl) => entry.levels.has(lvl)),
+    variants: entry.variants,
+    ...(entry.baseModelId !== undefined ? { baseModelId: entry.baseModelId } : {}),
   }));
 }
 
@@ -98,6 +146,10 @@ function preferredLevel(levels: readonly AgentThinkingLevel[], current?: AgentTh
   if (levels.includes("high")) return "high";
   if (levels.includes("medium")) return "medium";
   return levels[0];
+}
+
+function resolveFamilyVariantId(family: AgentModelFamily, level: AgentThinkingLevel): string {
+  return family.variants[level] ?? `${family.id}-${level}`;
 }
 
 export function isAgentModelUnavailable(
@@ -117,8 +169,11 @@ function isFamilyFullyUnavailable(
   family: AgentModelFamily,
 ): boolean {
   if (!agent || family.id === "default") return false;
-  if (family.levels.length === 0) return isAgentModelUnavailable(agent, family.id);
-  return family.levels.every((lvl) => isAgentModelUnavailable(agent, `${family.id}-${lvl}`));
+  const candidates: string[] = [];
+  if (family.baseModelId) candidates.push(family.baseModelId);
+  for (const lvl of family.levels) candidates.push(resolveFamilyVariantId(family, lvl));
+  if (candidates.length === 0) return isAgentModelUnavailable(agent, family.id);
+  return candidates.every((id) => isAgentModelUnavailable(agent, id));
 }
 
 export interface BotModelSelectionPatch {
@@ -156,13 +211,6 @@ export function BotModelSelector(props: {
     return id ? props.localAgents.find((a) => a.id === id) : undefined;
   };
   const engineValue = () => (activeAgentId() ? `agent:${activeAgentId()}` : "custom");
-
-  effect(() => {
-    const id = activeAgentId();
-    if (id && props.onAutoRefresh) {
-      untracked(() => props.onAutoRefresh?.(id));
-    }
-  });
 
   const engineOptions = (): SelectOption[] => {
     const list: SelectOption[] = [{ value: "custom", title: "自定义模型" }];
@@ -224,15 +272,25 @@ export function BotModelSelector(props: {
   const thinkingOptions = (): SelectOption[] => {
     if (activeAgentId()) {
       const agent = activeAgent();
-      const familyId = currentAgentFamily()?.id ?? "default";
-      const levels = currentAgentFamily()?.levels ?? [];
-      return levels.map((lvl) => {
-        const unavailable = familyId !== "default" && isAgentModelUnavailable(agent, `${familyId}-${lvl}`);
-        return {
+      const family = currentAgentFamily();
+      if (!family) return [];
+      const opts: SelectOption[] = [];
+      if (family.baseModelId !== undefined && family.levels.length > 0) {
+        const baseUnavailable = family.baseModelId !== "default" && isAgentModelUnavailable(agent, family.baseModelId);
+        opts.push({
+          value: "",
+          title: baseUnavailable ? "默认（当前不可用）" : "默认（跟随本机）",
+        });
+      }
+      for (const lvl of family.levels) {
+        const variantId = resolveFamilyVariantId(family, lvl);
+        const unavailable = isAgentModelUnavailable(agent, variantId);
+        opts.push({
           value: lvl,
-          title: unavailable ? `${THINKING_TITLE[lvl]}（当前不可用）` : THINKING_TITLE[lvl],
-        };
-      });
+          title: unavailable ? `${AGENT_THINKING_TITLE[lvl]}（当前不可用）` : AGENT_THINKING_TITLE[lvl],
+        });
+      }
+      return opts;
     }
     return CUSTOM_THINKING_OPTIONS;
   };
@@ -240,7 +298,9 @@ export function BotModelSelector(props: {
   const thinkingValue = () => {
     if (activeAgentId()) {
       const parsed = parsedCurrentAgentModel();
-      const levels = currentAgentFamily()?.levels ?? [];
+      const family = currentAgentFamily();
+      const levels = family?.levels ?? [];
+      if (!parsed.level && family?.baseModelId !== undefined) return "";
       return preferredLevel(levels, parsed.level) ?? "";
     }
     return props.thinkingLevel ?? "";
@@ -261,9 +321,10 @@ export function BotModelSelector(props: {
       let nextModel = "default";
       if (firstConcrete) {
         const lvl = preferredLevel(firstConcrete.levels);
-        nextModel = lvl ? `${firstConcrete.id}-${lvl}` : firstConcrete.id;
+        nextModel = lvl
+          ? resolveFamilyVariantId(firstConcrete, lvl)
+          : (firstConcrete.baseModelId ?? firstConcrete.id);
       }
-      props.onAutoRefresh?.(agentId);
       props.onChange({ agentConfig: { agentId, model: nextModel } });
     }
   };
@@ -275,8 +336,21 @@ export function BotModelSelector(props: {
       return;
     }
     const family = agentFamilies().find((f) => f.id === next);
-    const lvl = preferredLevel(family?.levels ?? [], parsedCurrentAgentModel().level);
-    const resolved = lvl ? `${next}-${lvl}` : next;
+    if (!family) {
+      props.onChange({ agentConfig: { agentId, model: next } });
+      return;
+    }
+    const currentLevel = parsedCurrentAgentModel().level;
+    if (currentLevel && family.variants[currentLevel]) {
+      props.onChange({ agentConfig: { agentId, model: family.variants[currentLevel]! } });
+      return;
+    }
+    if (family.id === "default" && family.baseModelId !== undefined) {
+      props.onChange({ agentConfig: { agentId, model: family.baseModelId } });
+      return;
+    }
+    const lvl = preferredLevel(family.levels, currentLevel);
+    const resolved = lvl ? resolveFamilyVariantId(family, lvl) : (family.baseModelId ?? family.id);
     props.onChange({ agentConfig: { agentId, model: resolved } });
   };
 
@@ -286,9 +360,16 @@ export function BotModelSelector(props: {
       props.onChange({ thinkingLevel: next ? (next as ThinkingLevel) : null });
       return;
     }
-    const familyId = currentAgentFamily()?.id ?? "default";
-    if (familyId === "default" || !next) return;
-    props.onChange({ agentConfig: { agentId, model: `${familyId}-${next}` } });
+    const family = currentAgentFamily();
+    if (!family) return;
+    if (!next) {
+      if (family.baseModelId !== undefined) {
+        props.onChange({ agentConfig: { agentId, model: family.baseModelId } });
+      }
+      return;
+    }
+    const resolved = resolveFamilyVariantId(family, next as AgentThinkingLevel);
+    props.onChange({ agentConfig: { agentId, model: resolved } });
   };
 
   const renderRefreshButton = () => (

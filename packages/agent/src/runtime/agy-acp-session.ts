@@ -7,12 +7,15 @@ import { CHAT_TOOL_STEP_LIMIT, type ChatToolProgress, type ChatToolStep, type Lo
 import { errorMessage, isArray, isRecord, number, string } from "../wire-values.ts";
 import {
   AgyRpcError,
+  parseAcpConfigOptions,
   parseAdvertisedAgyModels,
   spawnAgyProcess,
+  splitAcpModelSelection,
   type AgyAdvertisedModels,
   type AgyFailureKind,
+  type AgySessionConfigMeta,
 } from "./agy-cli.ts";
-import { buildLocalAgentEnv, resolveLocalAgentTransport, type LocalAgentTransport } from "./local-agent-cli.ts";
+import { buildLocalAgentEnv, localAgentAdapterName, localAgentDisplayName, resolveLocalAgentTransport, type LocalAgentTransport } from "./local-agent-cli.ts";
 
 export type AgyOpenMode = "reused_live" | "resumed_persisted" | "created_fresh";
 export type AgySessionHealth = "idle_unspawned" | "opening" | "healthy" | "poisoned" | "closed";
@@ -20,6 +23,7 @@ export type AgyProtocolCapabilities = {
   supportsSystemPromptAppend: boolean;
   supportsSessionResume: boolean;
   supportsSessionClose: boolean;
+  supportsSessionOptions: boolean;
 };
 export type AgyUsageUpdate = {
   used: number;
@@ -224,6 +228,7 @@ const DEFAULT_PROTOCOL_CAPABILITIES: AgyProtocolCapabilities = {
   supportsSystemPromptAppend: false,
   supportsSessionResume: false,
   supportsSessionClose: false,
+  supportsSessionOptions: false,
 };
 
 function parseAgyProtocolCapabilities(result: unknown): AgyProtocolCapabilities {
@@ -244,6 +249,7 @@ function parseAgyProtocolCapabilities(result: unknown): AgyProtocolCapabilities 
     supportsSystemPromptAppend: sysPromptMeta?.append === true || genericMeta?.append === true,
     supportsSessionResume: Boolean(sessionCaps && isRecord(sessionCaps.resume)),
     supportsSessionClose: Boolean(sessionCaps && isRecord(sessionCaps.close)),
+    supportsSessionOptions: Boolean(sessionCaps && (isRecord(sessionCaps.options) || sessionCaps.options === true)),
   };
 }
 
@@ -287,6 +293,8 @@ export class AgyAcpSession {
   private stderrTail = "";
   private advertisedModels: readonly string[] | undefined;
   private serverDefaultModelId: string | undefined;
+  private configMeta: AgySessionConfigMeta | undefined;
+  private hasLegacyModelsField = false;
   sessionId: string | undefined;
   appliedModel = "";
   activeCallbacks: ActivePromptCallbacks | undefined;
@@ -373,8 +381,13 @@ export class AgyAcpSession {
 
     if (this.isHealthy() && this.sessionId) {
       if (targetModel === "default" && this.appliedModel !== "") {
+        if (this.shouldUseConfigOptions("default") && this.configMeta?.modelValues?.includes("default")) {
+          await this.setModel("default");
+          this.appliedModel = "";
+          return this.buildOpenResult("reused_live");
+        }
         // agy 1.5.22 rejects "default" in session/set_model (-32602); switch to the advertised default or respawn.
-        if (this.serverDefaultModelId) {
+        if (this.serverDefaultModelId && this.serverDefaultModelId !== "default") {
           if (this.appliedModel !== this.serverDefaultModelId) {
             await this.setModel(this.serverDefaultModelId);
           }
@@ -427,6 +440,7 @@ export class AgyAcpSession {
           } else {
             loaded = await this.request("session/load", resumeParams, 30_000, targetModel);
           }
+          this.updateSessionCatalogMeta(loaded);
           advertised = parseAdvertisedAgyModels(loaded);
           this.sessionId = options.resumeSessionId;
           openMode = "resumed_persisted";
@@ -461,6 +475,7 @@ export class AgyAcpSession {
             modelId: targetModel,
           });
         }
+        this.updateSessionCatalogMeta(created);
         advertised = parseAdvertisedAgyModels(created);
         this.sessionId = created.sessionId;
         this._systemPromptApplied = Boolean(sysMeta._meta);
@@ -532,6 +547,7 @@ export class AgyAcpSession {
           modelId: targetModel,
         });
       }
+      this.updateSessionCatalogMeta(created);
       const advertised = parseAdvertisedAgyModels(created);
       this.sessionId = created.sessionId;
       this._systemPromptApplied = Boolean(sysMeta._meta);
@@ -572,7 +588,157 @@ export class AgyAcpSession {
     return { _meta: { antigravity: { systemPrompt: { append } }, systemPrompt: { append } } };
   }
 
-  private async setModel(modelId: string): Promise<void> {
+  /**
+   * Read-only model catalog discovery. Uses `session/options` (non-persisting) when preferred and
+   * advertised by the adapter, falling back to a temporary `session/new` closed immediately after.
+   */
+  async discoverModels(options: {
+    env: NodeJS.ProcessEnv;
+    cwd: string;
+    preferSessionOptions?: boolean;
+  }): Promise<AgyAdvertisedModels> {
+    if (this.child) {
+      this.kill({ byHost: false });
+    }
+    this._health = "opening";
+    this._closedByHost = false;
+    try {
+      await this.spawnProcess(options.env, options.cwd, "default");
+      const resolvedCwd = resolve(options.cwd);
+      if (options.preferSessionOptions && this._capabilities.supportsSessionOptions) {
+        try {
+          const optsResult = await this.request("session/options", { cwd: resolvedCwd }, 25_000, "default");
+          this.updateSessionCatalogMeta(optsResult);
+          const advertised = parseAdvertisedAgyModels(optsResult);
+          if ((advertised.models && advertised.models.length > 0) || advertised.currentModel) {
+            return advertised;
+          }
+        } catch (err) {
+          if (this.isFatalOpenError(err)) throw err;
+          if (!(err instanceof AgyRpcError && err.code === -32601)) {
+            // Fall through to session/new only when session/options is unsupported; rethrow auth/other errors.
+            throw err;
+          }
+        }
+      }
+
+      const created = await this.request(
+        "session/new",
+        { cwd: resolvedCwd, mcpServers: [] },
+        30_000,
+        "default",
+      );
+      this.updateSessionCatalogMeta(created);
+      const advertised = parseAdvertisedAgyModels(created);
+      if (isRecord(created) && string(created.sessionId) && this._capabilities.supportsSessionClose) {
+        await this.request("session/close", { sessionId: created.sessionId }, 5_000, "default").catch(() => {});
+      }
+      return advertised;
+    } finally {
+      this.kill({ byHost: true });
+    }
+  }
+
+  private updateSessionCatalogMeta(result: unknown): void {
+    if (isRecord(result) && isRecord(result.models) && isArray(result.models.availableModels) && result.models.availableModels.length > 0) {
+      this.hasLegacyModelsField = true;
+    }
+    const parsed = parseAcpConfigOptions(result);
+    if (!parsed) return;
+    if (!this.configMeta) {
+      this.configMeta = parsed;
+      return;
+    }
+    this.configMeta = {
+      ...this.configMeta,
+      ...parsed,
+    };
+  }
+
+  private shouldUseConfigOptions(baseModel: string, thoughtLevel?: string): boolean {
+    const meta = this.configMeta;
+    if (!meta) return false;
+    if (thoughtLevel !== undefined) {
+      const modelOk = baseModel === "default" || Boolean(meta.modelConfigId);
+      return modelOk && Boolean(meta.thoughtConfigId);
+    }
+    if (!this.hasLegacyModelsField) {
+      return Boolean(meta.modelConfigId);
+    }
+    if (meta.modelConfigId && meta.modelValues?.includes(baseModel)) {
+      return true;
+    }
+    return false;
+  }
+
+  private async applyConfigOptionsModel(modelId: string, baseModel: string, thoughtLevel?: string): Promise<void> {
+    if (!this.sessionId) throw new Error("ACP 会话尚未建立");
+    const meta = this.configMeta;
+    if (!meta) {
+      throw this.makeRpcError({
+        message: "ACP 会话未声明可用的配置项",
+        method: "session/set_config_option",
+        code: -32601,
+        modelId,
+      });
+    }
+
+    if (meta.modelConfigId) {
+      if (baseModel !== "default") {
+        const res = await this.request(
+          "session/set_config_option",
+          { sessionId: this.sessionId, configId: meta.modelConfigId, value: baseModel },
+          20_000,
+          modelId,
+        );
+        this.updateSessionCatalogMeta(res);
+      } else if (meta.modelValues?.includes("default") && meta.currentModelValue !== "default") {
+        const res = await this.request(
+          "session/set_config_option",
+          { sessionId: this.sessionId, configId: meta.modelConfigId, value: "default" },
+          20_000,
+          modelId,
+        );
+        this.updateSessionCatalogMeta(res);
+      }
+    }
+
+    const latestMeta = this.configMeta;
+    if (thoughtLevel !== undefined && latestMeta?.thoughtConfigId) {
+      if (latestMeta.thoughtValues?.length && !latestMeta.thoughtValues.includes(thoughtLevel)) {
+        throw this.makeRpcError({
+          message: `Unsupported reasoning effort ${thoughtLevel} for model ${baseModel}`,
+          method: "session/set_config_option",
+          code: -32602,
+          modelId,
+          failureKind: "model_not_found",
+        });
+      }
+      const res = await this.request(
+        "session/set_config_option",
+        { sessionId: this.sessionId, configId: latestMeta.thoughtConfigId, value: thoughtLevel },
+        20_000,
+        modelId,
+      );
+      this.updateSessionCatalogMeta(res);
+    } else if (
+      thoughtLevel === undefined &&
+      latestMeta?.thoughtConfigId &&
+      latestMeta.thoughtValues?.includes("default") &&
+      latestMeta.currentThoughtValue &&
+      latestMeta.currentThoughtValue !== "default"
+    ) {
+      const res = await this.request(
+        "session/set_config_option",
+        { sessionId: this.sessionId, configId: latestMeta.thoughtConfigId, value: "default" },
+        20_000,
+        modelId,
+      );
+      this.updateSessionCatalogMeta(res);
+    }
+  }
+
+  private async setLegacyModel(modelId: string): Promise<void> {
     if (!this.sessionId) throw new Error("ACP 会话尚未建立");
     try {
       await this.request(
@@ -582,8 +748,7 @@ export class AgyAcpSession {
         modelId,
       );
     } catch (err) {
-      // Claude Code ACP and Codex ACP expose the pre-standard extension while
-      // older Antigravity versions implement the standardized method.
+      // Older adapters expose the pre-standard extension while others implement session/set_model.
       if (!(err instanceof AgyRpcError) || err.code !== -32601) throw err;
       await this.request(
         "unstable_setSessionModel",
@@ -591,6 +756,29 @@ export class AgyAcpSession {
         20_000,
         modelId,
       );
+    }
+  }
+
+  private async setModel(modelId: string): Promise<void> {
+    if (!this.sessionId) throw new Error("ACP 会话尚未建立");
+    const { baseModel, thoughtLevel } = splitAcpModelSelection(modelId);
+    if (this.shouldUseConfigOptions(baseModel, thoughtLevel)) {
+      try {
+        await this.applyConfigOptionsModel(modelId, baseModel, thoughtLevel);
+        return;
+      } catch (err) {
+        if (!(err instanceof AgyRpcError) || err.code !== -32601) throw err;
+        await this.setLegacyModel(modelId);
+        return;
+      }
+    }
+    try {
+      await this.setLegacyModel(modelId);
+    } catch (err) {
+      if (!(err instanceof AgyRpcError) || err.code !== -32601 || !this.configMeta?.modelConfigId) {
+        throw err;
+      }
+      await this.applyConfigOptionsModel(modelId, baseModel, thoughtLevel);
     }
   }
 
@@ -636,13 +824,26 @@ export class AgyAcpSession {
     });
   }
 
+  private isModelKnownByCatalog(targetModel: string): boolean {
+    if (targetModel === "default") return true;
+    if (!this.advertisedModels || this.advertisedModels.length === 0) return true;
+    if (this.advertisedModels.includes(targetModel)) return true;
+    const { baseModel, thoughtLevel } = splitAcpModelSelection(targetModel);
+    const meta = this.configMeta;
+    if (meta?.modelValues?.length) {
+      const baseOk = baseModel === "default" ? meta.modelValues.includes("default") : meta.modelValues.includes(baseModel);
+      if (baseOk) {
+        if (thoughtLevel === undefined) return true;
+        if (!this.hasLegacyModelsField && (!meta.thoughtValues?.length || meta.thoughtValues.includes(thoughtLevel))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private assertModelAdvertised(targetModel: string, isFreshProcess: boolean): void {
-    if (
-      targetModel !== "default" &&
-      this.advertisedModels &&
-      this.advertisedModels.length > 0 &&
-      !this.advertisedModels.includes(targetModel)
-    ) {
+    if (!this.isModelKnownByCatalog(targetModel)) {
       throw this.makeRpcError({
         message: `Unknown model ID: ${targetModel}`,
         method: "session/set_model",
@@ -711,6 +912,8 @@ export class AgyAcpSession {
     this.appliedModel = "";
     this.advertisedModels = undefined;
     this.serverDefaultModelId = undefined;
+    this.configMeta = undefined;
+    this.hasLegacyModelsField = false;
     this._catalogSuspect = false;
     this._capabilities = { ...DEFAULT_PROTOCOL_CAPABILITIES };
     this._systemPromptApplied = false;
@@ -745,7 +948,7 @@ export class AgyAcpSession {
     }
     const transport = this.transport ?? resolveLocalAgentTransport(this.agentId, env);
     if (!transport) {
-      throw new Error(`本机未安装 ${this.agentId} 的 ACP 适配器，请先安装并完成登录`);
+      throw new Error(`未找到可用的 ${localAgentDisplayName(this.agentId)} 适配器（${localAgentAdapterName(this.agentId)}），可能因本机环境变化已失效；请前往「我的设置 → 智能体」点击「刷新检测」更新缓存`);
     }
     const localEnv = buildLocalAgentEnv(this.agentId, env);
     const spawnEnv: NodeJS.ProcessEnv = this.role ? { ...localEnv, DEEPBOT_AGY_ROLE: this.role } : localEnv;
@@ -760,6 +963,8 @@ export class AgyAcpSession {
     this.appliedModel = "";
     this.advertisedModels = undefined;
     this.serverDefaultModelId = undefined;
+    this.configMeta = undefined;
+    this.hasLegacyModelsField = false;
     this._catalogSuspect = false;
     this._capabilities = { ...DEFAULT_PROTOCOL_CAPABILITIES };
     this._systemPromptApplied = false;
@@ -902,6 +1107,7 @@ export class AgyAcpSession {
       if (!update || !string(update.sessionUpdate)) return;
       const kind = update.sessionUpdate;
       if (kind === "config_option_update" && isArray(update.configOptions)) {
+        this.updateSessionCatalogMeta(update);
         const modelOpt = update.configOptions.find(
           opt => isRecord(opt) && (opt.id === "model" || opt.category === "model"),
         );

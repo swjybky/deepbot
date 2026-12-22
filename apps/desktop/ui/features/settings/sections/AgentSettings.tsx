@@ -1,5 +1,6 @@
 import { signal, Text, View } from "nsh";
 import { Button, EmptyState, TileCard, TileGrid } from "../../../components";
+import { groupAgentModels } from "../../../components/BotModelSelector";
 import { canSend, command, requestPending, runtime, type LocalAgentStatus } from "../../../state/runtime";
 import type { LocalAgentId } from "../../../../../../packages/agent/src/protocol";
 
@@ -11,12 +12,15 @@ function agentStatusBadge(agent?: LocalAgentStatus): { online: boolean; label: s
 }
 
 function modelCatalogSummary(agent: LocalAgentStatus): string {
-  if (!agent.installed) return "安装后自动加载";
-  const concrete = agent.models.filter((id) => id !== "default").length;
+  if (!agent.installed) return "安装后点击刷新检测";
+  const concrete = agent.models.filter((id) => id !== "default");
+  const displayCount = concrete.some((id) => id.includes("["))
+    ? groupAgentModels(agent.models).filter((f) => f.id !== "default").length || concrete.length
+    : concrete.length;
   if (agent.catalogDegraded) {
-    return concrete > 0 ? `已加载 ${concrete} 个模型（沿用缓存）` : "模型列表刷新异常";
+    return displayCount > 0 ? `已加载 ${displayCount} 个模型（沿用缓存）` : "模型列表刷新异常";
   }
-  return concrete > 0 ? `已加载 ${concrete} 个模型` : "跟随本机默认";
+  return displayCount > 0 ? `已加载 ${displayCount} 个模型` : "跟随本机默认";
 }
 
 /** Auto-detected local CLI agents (separate from API model configurations). */
@@ -103,7 +107,7 @@ export function AgentSettings() {
   return (
     <View class="gap-4" testID="agent-settings">
       <Text class="text-label text-muted-foreground">
-        自动识别本机已安装的智能体 CLI，仅作检测加载，无需配置密钥或图片能力；在 Bot 配置中选中对应智能体即可自动加载其模型列表
+        检测并缓存本机已安装的智能体 CLI 与模型列表，重启后直接读取本地缓存；环境变化或调用失败时，请点击「刷新检测」或「刷新模型」手动更新
       </Text>
       <View class="flex-row items-center justify-between gap-3">
         <Text class="min-w-0 flex-1 text-caption text-muted-foreground" testID="agent-summary">

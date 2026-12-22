@@ -1,5 +1,6 @@
 import { errorMessage, isRecord } from "../wire-values.ts";
 import type { ModelSettings } from "./model-config.ts";
+import { resolveEffectiveProxyEnv } from "./system-proxy.ts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, realpath, rm, stat } from "node:fs/promises";
@@ -330,7 +331,7 @@ export class DeepBotApp {
     this.options = options;
     this.mcp = new ManagedMcp(options.dataDir, this, this.connectorShutdown.signal, () => this.installConnectorTools());
     this.localAgents = new LocalAgentRegistry(
-      () => this.options.modelSettings?.runtimeEnv() ?? process.env,
+      () => this.options.modelSettings?.runtimeEnv() ?? resolveEffectiveProxyEnv(process.env),
       join(options.dataDir, "local-agents.json"),
       options.dataDir,
     );
@@ -589,9 +590,10 @@ export class DeepBotApp {
       storage: sessionDatabasePath(this.options.dataDir),
       seq: watch.value.seq,
     });
-    this.localAgents.detect();
+    const needsInitialLocalAgentScan = !this.localAgents.hasPersistedCache();
+    if (needsInitialLocalAgentScan) this.localAgents.detect();
     this.publish(this.board ? await this.ledgerSnapshot() : watch.value as Ledger);
-    if (this.options.modelSettings && this.localAgents.statuses().some(a => a.supported && a.installed)) {
+    if (needsInitialLocalAgentScan && this.options.modelSettings && this.localAgents.statuses().some(a => a.supported && a.installed)) {
       void this.localAgents.refresh(undefined, this.connectorShutdown.signal)
         .then(async () => {
           if (!this.closing) this.publish(await this.ledgerSnapshot());

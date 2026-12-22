@@ -734,10 +734,14 @@ export async function executeLocalCommand(
         try {
           if (cmd.type === "agent.refresh") {
             const res = await app.localAgents.refresh(cmd.agentId, signal);
-            const refreshedAgent = res.statuses.find(a => a.id === (cmd.agentId ?? "antigravity"));
-            if (refreshedAgent && !refreshedAgent.catalogDegraded) {
-              const concrete = refreshedAgent.models.filter(id => id !== "default");
-              if (concrete.length > 0) app.agyRuntime.onCatalogRefreshed(refreshedAgent.id, concrete);
+            const refreshedTargets = cmd.agentId
+              ? res.statuses.filter(a => a.id === cmd.agentId)
+              : res.statuses;
+            for (const refreshedAgent of refreshedTargets) {
+              if (!refreshedAgent.catalogDegraded) {
+                const concrete = refreshedAgent.models.filter(id => id !== "default");
+                if (concrete.length > 0) app.agyRuntime.onCatalogRefreshed(refreshedAgent.id, concrete);
+              }
             }
             return {
               type: "local-agent.result",

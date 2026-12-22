@@ -119,6 +119,7 @@ export function createMultihostBridge(app: DeepBotApp): AppMultihostBridge {
         seq: l.seq,
         snapshot: {
           ...copy(l.data),
+          localAgents: app.localAgents.statuses(),
           skills: app.skills.entries(),
           skillsFolder: app.skills.root,
         },

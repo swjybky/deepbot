@@ -26,26 +26,16 @@ export type LocalAgentRefreshRecord = {
 const autoRefreshedAgents = new Map<string, LocalAgentRefreshRecord>();
 const refreshRequestIds = signal<Record<string, string>>({});
 
+/**
+ * Trust-cache policy: never trigger automatic background scans or TTL/retry refreshes.
+ * Cached local-agent status and models are trusted until the user explicitly clicks refresh.
+ */
 export function shouldAutoRefreshLocalAgent(
-  agent: ReadonlyDeep<LocalAgentStatus>,
-  record: Readonly<LocalAgentRefreshRecord> | undefined,
-  now = Date.now(),
+  _agent: ReadonlyDeep<LocalAgentStatus>,
+  _record: Readonly<LocalAgentRefreshRecord> | undefined,
+  _now = Date.now(),
 ): boolean {
-  if (!agent.supported || !agent.installed) return false;
-  if (record?.pending && now - record.at < LOCAL_AGENT_REFRESH_INFLIGHT_MS) return false;
-  if (record && !record.pending && !record.ok) {
-    return now - record.at >= LOCAL_AGENT_REFRESH_FAILURE_RETRY_MS;
-  }
-  const hasConcrete = agent.models.some((id) => id !== "default");
-  if (!hasConcrete) {
-    return !record || now - record.at >= LOCAL_AGENT_REFRESH_FAILURE_RETRY_MS;
-  }
-  if (agent.catalogDegraded) {
-    return !record || now - record.at >= LOCAL_AGENT_REFRESH_FAILURE_RETRY_MS;
-  }
-  const updatedAt = agent.modelsUpdatedAt ?? (record?.ok ? record.at : undefined);
-  if (updatedAt === undefined) return false;
-  return now - updatedAt >= LOCAL_AGENT_REFRESH_SUCCESS_TTL_MS;
+  return false;
 }
 
 export function localAgentRefreshing(agentId: LocalAgentId | undefined): boolean {
@@ -88,16 +78,16 @@ export function syncLocalAgentsFromSnapshot(
   }
 }
 
-/** Triggers a TTL-aware background model catalog fetch with failure retry backoff. */
+/** Sends `agent.refresh` only when explicitly forced by a manual user action. */
 export function ensureLocalAgentModelsLoaded(
   agentId: LocalAgentId,
   options?: { force?: boolean; now?: number },
 ): string | undefined {
+  if (!options?.force) return undefined;
   const agent = (runtime().localAgents ?? []).find((a) => a.id === agentId);
   if (!agent || !agent.supported || !agent.installed || !canSend()) return undefined;
   const now = options?.now ?? Date.now();
   const prev = autoRefreshedAgents.get(agentId);
-  if (!options?.force && !shouldAutoRefreshLocalAgent(agent, prev, now)) return undefined;
   const reqId = command({ type: "agent.refresh", agentId });
   autoRefreshedAgents.set(agentId, { at: now, ok: prev?.ok ?? false, pending: true, requestId: reqId });
   refreshRequestIds.set({ ...refreshRequestIds(), [agentId]: reqId });
