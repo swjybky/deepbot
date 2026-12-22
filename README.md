@@ -23,7 +23,7 @@ JSON-lines 通信，协议定义见 `packages/agent/src/protocol.ts`。会话、
 Linux 上还需要 GTK 4.14+ 和 WebKitGTK 6.0：
 
 ```bash
-sudo apt install libgtk-4-dev libwebkitgtk-6.0-dev clang fonts-noto-cjk
+sudo apt install libgtk-4-dev libwebkitgtk-6.0-dev libasound2-dev clang fonts-noto-cjk
 ```
 
 一键启动（检查依赖、按需 `pnpm install`、启动桌面端）：

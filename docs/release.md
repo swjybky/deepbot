@@ -28,7 +28,7 @@ Rust 编译产物按平台缓存，键包含 runner 镜像版本、`.cargo/`、`
 
 | 制品 | 安装方式 | 适用范围与依赖 |
 | --- | --- | --- |
-| `DeepBot-X.Y.Z-linux-x64.tar.xz` | 解压后执行 `./install.sh`，在应用菜单打开 DeepBot。安装目录为 `~/.local/opt/DeepBot/X.Y.Z/`，活动入口通过 `~/.local/opt/DeepBot/current` 符号链接指向最新版本。 | runner 使用 Ubuntu 24.04 x64。桌面运行时需要 GTK 4.14+、WebKitGTK 6.0 和图形会话。Ubuntu 安装相应运行库 `libgtk-4-1`（部分版本为 `libgtk-4-1t64`）和 `libwebkitgtk-6.0-4`。 |
+| `DeepBot-X.Y.Z-linux-x64.tar.xz` | 解压后执行 `./install.sh`，在应用菜单打开 DeepBot。安装目录为 `~/.local/opt/DeepBot/X.Y.Z/`，活动入口通过 `~/.local/opt/DeepBot/current` 符号链接指向最新版本。 | runner 使用 Ubuntu 24.04 x64。桌面运行时需要 GTK 4.14+、WebKitGTK 6.0、ALSA 和图形会话。Ubuntu 安装相应运行库 `libgtk-4-1`（部分版本为 `libgtk-4-1t64`）、`libwebkitgtk-6.0-4` 和 `libasound2t64`。 |
 | `DeepBot-X.Y.Z-windows-x64-setup.exe` | 运行 Inno Setup 安装程序，从开始菜单打开 DeepBot。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\DeepBot`。 | runner 使用 Windows Server 2025 x64，面向受支持的 Windows 10/11 x64。建立可信发布者需要 Authenticode 代码签名证书及签名、时间戳步骤。当前程序和安装包为无签名构建，Windows SmartScreen 可能提示或阻止运行。 |
 | `DeepBot-X.Y.Z-macos-arm64.dmg` | 打开后将 `DeepBot.app` 拖入同一窗口里的 `Applications`。 | runner 使用 macOS 15 Apple Silicon，构建目标 macOS 14+ Apple Silicon。当前使用 ad hoc 签名，适用于本机或受控环境验证。给下载用户常规分发需要 Developer ID Application 签名、Hardened Runtime、Apple 公证并装订票据，GitHub 下载内容可能被 Gatekeeper 阻止。 |
 
@@ -57,7 +57,7 @@ Windows 使用固定版本的 Inno Setup 6.7.3。个人非商业构建可直接�
 
 ## 本地 Linux 只构建
 
-在干净的 x64 源码检出中执行。准备 Node 26.13.1、仓库指定的 pnpm 和 Rust，以及 `clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev xvfb xauth dbus-x11 desktop-file-utils`。已安装 NSH 0.4.0 时可直接使用。
+在干净的 x64 源码检出中执行。准备 Node 26.13.1、仓库指定的 pnpm 和 Rust，以及 `clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev libasound2-dev xvfb xauth dbus-x11 desktop-file-utils`。已安装 NSH 0.4.0 时可直接使用。
 
 ```bash
 # 首次安装固定版本的 NSH 后，按输出将 bin 目录加入 PATH。

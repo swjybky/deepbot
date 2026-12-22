@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | P2 Agent 单文件化 | 完成 | 12,362 个文件变成 74 个，启动 390 毫秒降到 220 毫秒 |
 | P3 原生程序 | 完成 | 70.7 MB 降到 38.7 MB |
-| P4 强压缩 | 完成 | Linux 包 91.6 MB 降到 41.5 MB。Mac 改用系统的 ULMO，Windows 改用 lzma2/ultra64，两者的大小以 GitHub 构建为准 |
+| P4 强压缩 | 完成 | Linux 包 91.6 MB 降到 41.5 MB。GitHub 构建的 1.3.21：Mac 用系统的 ULMO，42.7 MB。Windows 用 lzma2/ultra64，41.9 MB |
 | Node 去符号 | 完成 | Linux 压缩后 31.7 MB 降到 27.3 MB |
 | 打包缓存 | 完成，待 GitHub 上实测 | 按平台缓存 Rust 编译产物 |
 | R1 空轮询不落盘 | 完成 | 没有新汇报时不再写数据库，有测试覆盖 |
