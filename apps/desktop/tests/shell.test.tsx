@@ -230,24 +230,29 @@ test("shows a single-line quote summary above sent quoted replies and keeps ordi
  expect(app.value("id:composer-input")).toBe("草稿保持");
 });
 
-test("copies only the selected Bot reply's unrendered body from its More menu", async () => {
+test("copies only the selected Bot reply's unrendered body directly from its Copy button", async () => {
  const app = await open("../FixtureApp.tsx", desktop);
  await app.waitFor("id:message-m1");
  const text = "**资料已整理**\n\n保留原文与 `Markdown`。";
+ const now = Date.now();
  await app.host.send("agent", { type: "thread.delta", threadId: "dm:xiaocai", typing: false, messages: [
-  { id: "copy-me", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" }, kind: "text", text, createdAt: 2, requestId: "fixture-copy-me" },
-  { id: "later", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" }, kind: "text", text: "另一条回复", createdAt: 3, requestId: "fixture-later" },
+  { id: "copy-me", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" }, kind: "text", text, createdAt: now, requestId: "fixture-copy-me" },
+  { id: "later", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" }, kind: "text", text: "另一条回复", createdAt: now + 1000, requestId: "fixture-later" },
  ] });
  await app.waitFor("id:message-copy-me");
  await app.hover("id:message-content-m1");
+ expect(app.shows("id:message-copy-m1")).toBe(false);
  expect(app.shows("id:message-more-m1")).toBe(false);
+ expect(app.shows("id:message-time-m1")).toBe(true);
  await app.hover("id:message-content-copy-me");
  expect(app.shows("id:reply-copy-me")).toBe(true);
- expect(app.shows("id:message-more-later")).toBe(false);
+ expect(app.shows("id:message-copy-copy-me")).toBe(true);
+ expect(app.shows("id:message-more-copy-me")).toBe(false);
+ expect(app.shows("id:message-copy-later")).toBe(false);
+ expect(app.shows("id:message-time-copy-me")).toBe(true);
  expect(app.shows("text:复制")).toBe(false);
- await app.press("id:message-more-copy-me");
- expect(app.menu()?.map((item) => item.label)).toEqual(["复制"]);
- await app.chooseMenuItem("复制");
+ await app.press("id:message-copy-copy-me");
+ expect(app.menu()).toBeFalsy();
  await app.waitFor("text:成功：已复制回复");
  expect(app.clipboard()).toBe(text);
 });

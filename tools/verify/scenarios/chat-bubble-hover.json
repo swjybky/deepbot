@@ -1,0 +1,100 @@
+{
+  "feature": "chat",
+  "order": 12,
+  "description": "悬停 Bot 和用户消息气泡时显示操作按钮与消息时间，点击 Bot 复制按钮直接复制原文并提示，无单项菜单且不引起气泡跳动",
+  "steps": [
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "悬浮短消息 {{token}}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:悬浮短消息 {{token}}"
+    },
+    {
+      "waitText": "VERIFY_REPLY 悬浮短消息 {{token}}"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "这是一条用于验收长消息气泡悬浮操作区与时间排版的测试内容，验证左右两侧和长短文本在悬浮显隐时无跳动或截断 {{token}}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "waitText": "VERIFY_REPLY 这是一条用于验收长消息气泡悬浮操作区与时间排版的测试内容"
+    },
+    {
+      "hover": "text:/VERIFY_REPLY 悬浮短消息 {{token}}/"
+    },
+    {
+      "wait": "label:回复"
+    },
+    {
+      "wait": "label:复制"
+    },
+    {
+      "raw": "if (app.shows('label:更多')) throw new Error('unexpected 更多 button on Bot message'); if (!app.texts().some(t => /^\\d{2}:\\d{2}$/.test(t))) throw new Error('expected HH:mm hover timestamp on Bot message');"
+    },
+    {
+      "screenshot": "bot-short-hover"
+    },
+    {
+      "press": "label:复制"
+    },
+    {
+      "waitText": "成功：已复制回复"
+    },
+    {
+      "raw": "if (app.menu()) throw new Error('unexpected popup menu after clicking copy');"
+    },
+    {
+      "screenshot": "bot-copied"
+    },
+    {
+      "hover": "text:/VERIFY_REPLY 这是一条用于验收长消息气泡悬浮操作区与时间排版的测试内容/"
+    },
+    {
+      "wait": "label:复制"
+    },
+    {
+      "raw": "if (!app.texts().some(t => /^\\d{2}:\\d{2}$/.test(t))) throw new Error('expected HH:mm hover timestamp on long Bot message');"
+    },
+    {
+      "screenshot": "bot-long-hover"
+    },
+    {
+      "hover": "text:悬浮短消息 {{token}}"
+    },
+    {
+      "wait": "label:回复"
+    },
+    {
+      "raw": "if (app.shows('label:复制')) throw new Error('unexpected 复制 button on user message'); if (!app.texts().some(t => /^\\d{2}:\\d{2}$/.test(t))) throw new Error('expected HH:mm hover timestamp on user message');"
+    },
+    {
+      "screenshot": "user-short-hover"
+    },
+    {
+      "hover": "text:/^这是一条用于验收长消息气泡悬浮操作区与时间排版的测试内容/"
+    },
+    {
+      "wait": "label:回复"
+    },
+    {
+      "raw": "if (!app.texts().some(t => /^\\d{2}:\\d{2}$/.test(t))) throw new Error('expected HH:mm hover timestamp on long user message');"
+    },
+    {
+      "screenshot": "user-long-hover"
+    }
+  ]
+}

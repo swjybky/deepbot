@@ -15,7 +15,7 @@
 - `chat-file-link-download` 点击工作区文本/JSON 超链接在 FileViewer 中显示格式标签与「下载到本地」按钮；右键工作区文件/文件夹超链接弹出菜单含「下载到本地」。
 - `chat-send-failed` 附件发送失败的气泡显示错误、「重试」和「移除」，按「移除」后气泡消失。
 - `chat-quote` 鼠标悬停在消息上，点「回复」引用它，输入框上方出现「回复：…」，发出的消息带引用。
-- `chat-copy` 鼠标悬停在 Bot 回复上，点「更多 → 复制」（未写成场景）。
+- `chat-copy` 鼠标悬停在 Bot 回复上，直接点「复制」图标按钮一键复制原文并提示「成功：已复制回复」，操作按钮后方同时显示发送/回复时间。
 - `chat-history` 「加载更早的消息」和「回到底部」（未覆盖，见 Gotchas）。
 - `chat-header-activity` 聊天顶栏 Bot 胶囊右侧显示当前 Bot 正在执行事项数量的圆形计数徽章（0 件弱化、>0 高亮、>99 显示 `99+`），点击就地弹出锚定浮层查看「正在执行的事项」与「即将进行的例行」且不打开右侧信息面板。
 
@@ -27,7 +27,7 @@
 - 输入框左侧的「+」（`id:composer-add-attachment`）弹出菜单「添加图片」/「添加文件」，打开系统选择器。
 - 往输入框粘贴文件或图片。
 - 点击对话气泡中的图片打开图片查看器，底部控制栏左侧有「上一张」（`id:preview-image-prev`）、位置计数（`id:preview-image-position`）和「下一张」（`id:preview-image-next`）。
-- 鼠标悬停在消息气泡上，出现「回复」（`label:回复`），Bot 回复上还有「更多」。
+- 鼠标悬停在消息气泡上，出现「回复」（`label:回复`）与消息时间，Bot 回复上还有「复制」（`label:复制`）。
 
 ## Driving it with verify CLI
 
@@ -42,6 +42,7 @@ Preconditions:
   - 粘贴 `apps/desktop/tests/fixtures/paste-no-mime.bin` 后发送。气泡里有文件行 `paste-no-mime.bin`，Bot 回复 `VERIFY_REPLY 附件 <token>`（`file-sent.png`）。
   - 粘贴 `paste-sample.png` 后发送。气泡显示「无法识别当前 Bot 模型的图片能力…」以及「重试」「移除」（`image-failed.png`）；按「移除」后这条气泡消失。
   - 悬停在附件消息上点「回复」，输入框上方出现「回复：附件 <token>」，再发 `引用 <token>`，Bot 回复它（`quoting.png`、`quoted-sent.png`）。
+- **气泡悬浮操作区与时间显示。** 运行 `pnpm --silent verify ui run chat-bubble-hover --run <run>`。悬停 Bot 长短回复核对「回复」「复制」按钮与 `HH:mm` 时间且无「更多」按钮，点「复制」直接复制并弹出「成功：已复制回复」（不弹出菜单），再悬停用户长短消息核对「回复」与时间显示（`bot-short-hover.png`、`bot-copied.png`、`bot-long-hover.png`、`user-short-hover.png`、`user-long-hover.png`）。
 - **图片附件。** 运行 `pnpm --silent verify ui run chat-image --run <run>`。在「我的设置 → 模型」里把默认模型的输入能力改成「文本和图片」，回到聊天粘贴图片发送，Bot 回复 `VERIFY_REPLY 图片 <token>`（`input-mode.png`、`image-sent.png`）。这个场景会修改默认模型。
 - **图片查看器左右切换。** 运行 `pnpm --silent verify ui run chat-image-gallery --run <run>`。在新建的独立对话中先发单张图片并打开查看器，验证底部为 `1 / 1` 且上一张/下一张均禁用（`viewer-single.png`）；再补发两张图片，打开首张图片验证 `1 / 3` 首边界禁用上一张（`viewer-first.png`），依次点下一张切换到 `2 / 3`（`viewer-middle.png`）与 `3 / 3` 尾边界禁用下一张（`viewer-last.png`），再点上一张返回并正常关闭弹窗。这个场景也会将默认模型输入能力设为「文本和图片」，须排在 `chat-attachments` 之后、事项场景之前。
 - **文件/文件夹超链接预览与下载菜单。** 运行 `pnpm --silent verify ui run chat-file-link-download --run <run>`。场景让小菜在 workspace 生成 `.json`、`.txt`、`.zip` 与文件夹并通过 `say` 发出 `file://` 超链接：左键点击 JSON 与纯文本链接在 `FileViewer` 显示对应格式标签（`JSON` / `纯文本`）与「下载到本地」（`id:preview-download`），右键 `.zip` 与文件夹链接弹出的菜单包含「下载到本地」（`links-rendered.png`、`preview-json.png`、`preview-text.png`、`menu-zip.png`、`menu-folder.png`）。
