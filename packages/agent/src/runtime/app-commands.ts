@@ -59,7 +59,8 @@ import {
 import { updateMcpBotAccess } from "../connectors/managed-mcp.ts";
 import { createConnectorTools } from "../connectors/mcp-tools.ts";
 import { T3CodeConnector } from "../connectors/t3code.ts";
-import { OpenCodeConnector } from "../connectors/opencode.ts";
+import type { Connector } from "../connectors/port.ts";
+import { parseT3Link, redeemT3Code } from "../connectors/t3-pairing.ts";
 import { HerdrConnector } from "../connectors/herdr.ts";
 import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
 import { remoteT3Candidate, remoteT3Connector, type RemoteT3Command } from "../connectors/t3-remote.ts";
@@ -77,58 +78,79 @@ import {
 import { THINKING_LEVELS } from "./app-setup.ts";
 import type { DeepBotApp } from "./app.ts";
 
-async function configureT3Token(
+type LocalExecutorCommand = Extract<HostMessage, { type: "connector.local.connect" | "connector.t3.link" | "connector.t3.save" }>;
+
+/** `problem` reports what failed while the listed executors still need their status refreshed. */
+type LocalUpdate = { executors: Connector[]; problem?: string };
+
+async function updateLocalExecutors(
   app: DeepBotApp,
-  cmd: Extract<HostMessage, { type: "connector.t3.configure" }>,
+  cmd: LocalExecutorCommand,
   digest: string,
+  update: (signal: AbortSignal) => Promise<LocalUpdate>,
 ) {
   const previous = (await app.ledgerSnapshot()).requests[cmd.requestId];
   if (previous === digest) return;
   if (previous) throw new Error("requestId 已被其他内容使用");
 
-  const connector = app.dispatchers.get("t3code");
-  if (!(connector instanceof T3CodeConnector)) throw new Error("T3 Code 连接器不可用");
-  await connector.configure(cmd, AbortSignal.any([app.connectorShutdown.signal, AbortSignal.timeout(10_000)]));
-  const tools = await createConnectorTools(connector);
-  if (tools) {
-    app.connectorToolGroups.set(connector.id, tools);
-    app.installConnectorTools();
-  }
-  const status = await connector.status();
+  const { executors, problem } = await update(AbortSignal.any([app.connectorShutdown.signal, AbortSignal.timeout(30_000)]));
+  const statuses = await Promise.all(executors.map(async connector => {
+    const status = await connector.status();
+    const tools = status.available ? await createConnectorTools(connector) : undefined;
+    if (tools) app.connectorToolGroups.set(connector.id, tools);
+    return status;
+  }));
+  app.installConnectorTools();
   await app.mutateState(l => {
-    l.data.connectors = l.data.connectors.map(c => c.id === status.id ? status : c);
-    l.requests[cmd.requestId] = digest;
+    l.data.connectors = l.data.connectors.map(c => statuses.find(status => status.id === c.id) ?? c);
+    if (!problem) l.requests[cmd.requestId] = digest;
     changed(l);
+  });
+  if (problem) throw new Error(problem);
+}
+
+/** Without an id, an executor that is not running is simply skipped; asking for that one by id reports it. */
+async function connectLocalExecutors(app: DeepBotApp, connectorId: string | undefined, signal: AbortSignal): Promise<LocalUpdate> {
+  const builtin = new Set((await app.ledgerSnapshot()).data.connectors.filter(c => c.builtin).map(c => c.id));
+  const executors = app.connectors.filter(c => c.connectLocal && builtin.has(c.id) && (!connectorId || c.id === connectorId));
+  if (connectorId && !executors.length) throw new Error("这个执行器不支持一键接入");
+  const problems = (await Promise.all(executors.map(async connector => {
+    const name = connector.name ?? connector.id;
+    try {
+      if (await connector.connectLocal!(signal) || !connectorId) return [];
+      return [`没有检测到运行中的 ${name}，请先打开它再接入`];
+    } catch (error) {
+      return [connectorId ? errorMessage(error) : `${name}：${errorMessage(error)}`];
+    }
+  }))).flat();
+  if (!connectorId) await app.refreshHerdrMachines();
+  return { executors, ...(problems.length ? { problem: problems.join("；") } : {}) };
+}
+
+function localT3(app: DeepBotApp) {
+  const connector = app.dispatchers.get("t3code");
+  return connector instanceof T3CodeConnector ? connector : undefined;
+}
+
+async function linkT3(app: DeepBotApp, cmd: Extract<HostMessage, { type: "connector.t3.link" }>, digest: string) {
+  const { endpoint, local, code } = parseT3Link(cmd.link);
+  const connector = localT3(app);
+  if (!local || !connector || !(await connector.serves(endpoint))) return configureRemoteT3(app, cmd, digest);
+  await updateLocalExecutors(app, cmd, digest, async signal => {
+    // The bare MCP address says nothing the running T3 Code does not already tell us.
+    if (!code) return connectLocalExecutors(app, "t3code", signal);
+    await connector.authorize(endpoint, await redeemT3Code(endpoint, code, signal), signal);
+    return { executors: [connector] };
   });
 }
 
-async function configureOpenCode(
-  app: DeepBotApp,
-  cmd: Extract<HostMessage, { type: "connector.opencode.configure" }>,
-  digest: string,
-) {
-  const previous = (await app.ledgerSnapshot()).requests[cmd.requestId];
-  if (previous === digest) return;
-  if (previous) throw new Error("requestId 已被其他内容使用");
-
-  const connector = app.dispatchers.get("opencode");
-  if (!(connector instanceof OpenCodeConnector)) throw new Error("OpenCode Dev 连接器不可用");
-  const signal = AbortSignal.any([app.connectorShutdown.signal, AbortSignal.timeout(10_000)]);
-  let configError: unknown;
-  try {
-    await connector.configure(cmd, signal);
-  } catch (error) {
-    configError = error;
-  }
-  const status = await connector.status();
-  await app.mutateState(l => {
-    l.data.connectors = l.data.connectors.some(c => c.id === status.id)
-      ? l.data.connectors.map(c => c.id === status.id ? status : c)
-      : [...l.data.connectors, status];
-    if (!configError) l.requests[cmd.requestId] = digest;
-    changed(l);
+async function saveT3(app: DeepBotApp, cmd: Extract<HostMessage, { type: "connector.t3.save" }>, digest: string) {
+  const connector = localT3(app);
+  if (cmd.connectorId !== connector?.id) return configureRemoteT3(app, cmd, digest);
+  await updateLocalExecutors(app, cmd, digest, async () => {
+    if (cmd.runtimeMode) connector.setRuntimeMode(cmd.runtimeMode);
+    return { executors: [connector] };
   });
-  if (configError) throw configError;
 }
 
 async function configureRemoteT3(
@@ -862,11 +884,10 @@ export async function executeLocalCommand(
     const seq = await app.sequence();
     return { seq, events: captured };
   }
-  if (cmd.type === "connector.t3.configure" || cmd.type === "connector.t3.save" || cmd.type === "connector.t3.connect" ||
-      cmd.type === "connector.opencode.configure" ||
+  if (cmd.type === "connector.local.connect" || cmd.type === "connector.t3.link" || cmd.type === "connector.t3.save" || cmd.type === "connector.t3.connect" ||
       cmd.type === "connector.herdr.refresh" ||
       cmd.type === "connector.mcp.save" || cmd.type === "connector.mcp.connect" || cmd.type === "connector.delete") {
-    if (guest && (cmd.type === "connector.herdr.refresh" || cmd.type === "connector.opencode.configure")) throw ownerOnly();
+    if (guest) throw ownerOnly();
     // Serialize credential changes while the host continues to handle chat and other commands.
     app.connectorUpdate = app.connectorUpdate.then(async () => {
       if (app.closing) return;
@@ -875,9 +896,11 @@ export async function executeLocalCommand(
         const pendingDeletion = readPendingConnectorDeletion(app.options.dataDir);
         if (pendingDeletion) await completeConnectorDeletion(app, pendingDeletion);
         if (cmd.type === "connector.delete") await deleteConnector(app, cmd, digest);
-        else if (cmd.type === "connector.t3.configure") await configureT3Token(app, cmd, digest);
-        else if (cmd.type === "connector.t3.save" || cmd.type === "connector.t3.connect") await configureRemoteT3(app, cmd, digest);
-        else if (cmd.type === "connector.opencode.configure") await configureOpenCode(app, cmd, digest);
+        else if (cmd.type === "connector.local.connect")
+          await updateLocalExecutors(app, cmd, digest, signal => connectLocalExecutors(app, cmd.connectorId, signal));
+        else if (cmd.type === "connector.t3.link") await linkT3(app, cmd, digest);
+        else if (cmd.type === "connector.t3.save") await saveT3(app, cmd, digest);
+        else if (cmd.type === "connector.t3.connect") await configureRemoteT3(app, cmd, digest);
         else if (cmd.type === "connector.herdr.refresh") await app.refreshHerdrMachines();
         else await app.mcp.configure(cmd, digest);
         result = { type: "ack", requestId: cmd.requestId };

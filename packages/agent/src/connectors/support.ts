@@ -103,6 +103,16 @@ export function startConnectorProcess(command: string, args: string[], options: 
   });
 }
 
+export function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 const durableRecordVersion = new Map<string, number>();
 
 export class DurableRecords<T extends { assignmentId: string; reports: Report[] }> {

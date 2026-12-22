@@ -175,8 +175,9 @@ test("T3 native screen reference and connection status", async () => {
  await before.wait(350);
  await shot(before, "/tmp/deepbot-t3-requests-before.png");
  const settings = await open("../FixtureApp.tsx", { ...desktop, host: { params: { t3Connections: true } } });
- await settings.waitFor("id:t3-mode-status");
- expect(settings.shows("text:/完全访问/")).toBe(true);
+ await settings.waitFor("id:connector-t3code >> text:完全访问 · 在 DeepBot 审批");
+ await settings.press("id:manage-t3code");
+ await settings.waitFor("id:t3-manage");
  expect(settings.shows("id:t3-approval-status >> text:/已连接/")).toBe(true);
  await settings.wait(350);
  await shot(settings, "/tmp/deepbot-t3-connection-modes.png");

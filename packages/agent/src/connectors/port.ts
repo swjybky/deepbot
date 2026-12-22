@@ -57,6 +57,8 @@ export interface Connector {
   callTool?(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
   /** Present when work can be dispatched to it. */
   readonly dispatch?: DispatchPort;
+  /** Attach to this executor's own app on this computer, asking the person for nothing. False when it is not running. */
+  connectLocal?(signal: AbortSignal): Promise<boolean>;
   close?(): Promise<void>;
 }
 

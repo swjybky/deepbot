@@ -15,10 +15,10 @@ import {
 } from "../src/connectors/t3code.ts";
 import { T3ApprovalClient, canAutoApprove, liveApprovals } from "../src/connectors/t3-approvals.ts";
 import { McpClient } from "../src/connectors/mcp.ts";
-import { remoteT3Endpoint } from "../src/connectors/t3-pairing.ts";
+import { parseT3Link, redeemT3Code, remoteT3Endpoint } from "../src/connectors/t3-pairing.ts";
 import { remoteT3Candidate, remoteT3Connector } from "../src/connectors/t3-remote.ts";
 import { McpToolConnector } from "../src/connectors/mcp-tools.ts";
-import { readConnectorsConfig } from "../src/connectors/config.ts";
+import { type RemoteT3Config, readConnectorsConfig } from "../src/connectors/config.ts";
 import { briefText, type DispatchPort } from "../src/connectors/port.ts";
 import { formatBriefPrompt } from "../src/bot/self.ts";
 import { DurableRecords } from "../src/connectors/support.ts";
@@ -48,10 +48,26 @@ test("only remote T3 dispatch allows literal private HTTP IPs", () => {
   assert.throws(() => new McpClient({ url: "http://8.8.8.8/mcp" }, "T3 Code", { allowPrivateHttp: true }), /必须使用 HTTPS/);
 });
 
+test("one T3 Code link carries the address and the code, in every form T3 Code hands out", () => {
+  const code = "ABCD2345WXYZ";
+  for (const [link, expected] of [
+    [` http://localhost:3773/pair#token=${code} `, { endpoint: "http://localhost:3773/mcp", local: true, code }],
+    [`http://10.77.0.2:3773/pair#token=${code}`, { endpoint: "http://10.77.0.2:3773/mcp", local: false, code }],
+    [`https://app.t3.codes/pair?host=https%3A%2F%2Fmac.example%2F#token=${code}`, { endpoint: "https://mac.example/mcp", local: false, code }],
+    [`t3code://pair?pairingUrl=${encodeURIComponent(`https://mac.example/pair#token=${code}`)}`, { endpoint: "https://mac.example/mcp", local: false, code }],
+    [`https://mac.example/mcp?token=${code}`, { endpoint: "https://mac.example/mcp", local: false, code }],
+    ["http://127.0.0.1:3773/mcp", { endpoint: "http://127.0.0.1:3773/mcp", local: true }],
+  ] as const) assert.deepEqual(parseT3Link(link), expected, link);
+  for (const input of ["", "3773", code, "ftp://mac.example/pair", "https://mac.example/settings", `https://user:pw@mac.example/pair#token=${code}`])
+    assert.throws(() => parseT3Link(input), /请粘贴 T3 Code 的配对链接/, input);
+  for (const link of ["https://mac.example/pair", "https://mac.example/pair#token=short", "https://mac.example/mcp#token=not.a.code"])
+    assert.throws(() => parseT3Link(link), /缺少有效配对码/, link);
+  assert.throws(() => parseT3Link(`http://8.8.8.8/pair#token=${code}`), /请使用 HTTPS/);
+});
+
 test("LAN T3 dispatch pairs without an approval credential and checks identity before using its session", async t => {
   const { directory } = setup();
-  const code = "FULL-ABCDEFGHJK23";
-  const fixture = await startT3Fixture({ root: "/isolated/lan-project", pairingCodes: { [code]: "full-access" } });
+  const fixture = await startT3Fixture({ root: "/isolated/lan-project", label: "客厅电脑" });
   t.after(() => fixture.close());
   const url = new URL(fixture.url);
   url.hostname = "10.77.0.2";
@@ -63,19 +79,15 @@ test("LAN T3 dispatch pairs without an approval credential and checks identity b
     target.hostname = "127.0.0.1";
     return fetch(target, init);
   });
-  const cmd = {
-    type: "connector.t3.save", requestId: "lan", name: "局域网 T3", url: url.href,
-    token: `${url.origin}/pair#token=${code}`, runtimeMode: "full-access",
-  } as const;
+  const paths = (from: number) => requests.mock.calls.slice(from).map(({ arguments: [target] }) =>
+    new URL(target instanceof Request ? target.url : target).pathname);
   const signal = AbortSignal.timeout(5000);
-  await assert.rejects(remoteT3Candidate({ ...cmd, approvalCredential: "device-fixture" }, "lan", [], [], signal), /审批连接.*HTTPS/);
-  assert.equal(requests.mock.callCount(), 0);
-  await assert.rejects(remoteT3Candidate({ ...cmd, token: `http://10.77.0.3:${url.port}/pair#token=${code}` }, "lan", [], [], signal),
-    /配对链接与当前 T3 Code 地址不匹配/);
-  assert.equal(requests.mock.callCount(), 1);
-  const config = await remoteT3Candidate(cmd, "lan", [], [], signal);
+  const link = fixture.pairLink().replace("127.0.0.1", "10.77.0.2");
+  const config = await remoteT3Candidate({ type: "connector.t3.link", requestId: "lan", link }, "lan", [], [], signal);
+  assert.equal(config.name, "客厅电脑");
   assert.equal(config.approvalToken, undefined);
   assert.deepEqual(fixture.state.approvals, ["full-access"]);
+  assert.ok(!paths(0).includes("/oauth/token"), "a session that can mint codes must not cross plain HTTP");
   const connector = remoteT3Connector(directory, config);
   await connector.validateRemote(signal);
   const status = await connector.status();
@@ -85,10 +97,30 @@ test("LAN T3 dispatch pairs without an approval credential and checks identity b
   const before = requests.mock.callCount();
   await assert.rejects(connector.validateRemote(signal), /与已配对的电脑不匹配/);
   await connector.close();
-  assert.deepEqual(requests.mock.calls.slice(before).map(({ arguments: [target] }) =>
-    new URL(target instanceof Request ? target.url : target).pathname),
-    ["/.well-known/t3/environment", "/.well-known/t3/environment"]);
+  assert.deepEqual(paths(before), ["/.well-known/t3/environment", "/.well-known/t3/environment"]);
 });
+
+test("a T3 link names a new computer and renews a known one in place", async t => {
+  const fixture = await startT3Fixture({ root: "/isolated/mac", label: "Mac" });
+  t.after(() => fixture.close());
+  const signal = AbortSignal.timeout(5000);
+  const link = (requestId: string, saved: RemoteT3Config[] = [], names: { id: string; name: string }[] = []) =>
+    remoteT3Candidate({ type: "connector.t3.link", requestId, link: fixture.pairLink() }, requestId, saved, names, signal);
+  const first = await link("first", [], [{ id: "acp:mac", name: "mac" }]);
+  assert.equal(first.name, "Mac 2");
+  assert.equal(first.runtimeMode, "approval-required");
+  assert.ok(first.token && first.approvalToken);
+  const renewed = await link("second", [{ ...first, name: "书房", runtimeMode: "auto", enabled: false }]);
+  assert.deepEqual([renewed.id, renewed.name, renewed.runtimeMode, renewed.enabled], [first.id, "书房", "auto", true]);
+  assert.notEqual(renewed.token, first.token);
+
+  const launches = fixture.state.approvals.length;
+  const narrow = fixture.pairLink(["orchestration:read", "orchestration:operate"]);
+  await assert.rejects(remoteT3Candidate({ type: "connector.t3.link", requestId: "narrow", link: narrow }, "narrow", [], [], signal), /权限不够/);
+  await assert.rejects(remoteT3Candidate({ type: "connector.t3.link", requestId: "bare", link: "https://mac.example/mcp" }, "bare", [], [], signal), /没有授权码/);
+  assert.equal(fixture.state.approvals.length, launches);
+});
+
 const acp=(directory:string,args:string[],extra:Partial<ACPOptions>={})=>new ACPConnector({dataDir:directory,id:"acp:test",name:"ACP 测试",command:process.execPath,args,...extra});
 async function reports(port:DispatchPort,ref:SessionRef,cursor?:string){const result:Report[]=[];for await(const report of port.events(ref,cursor))result.push(report);return result;}
 async function waitReport(port:DispatchPort,ref:SessionRef,kind:Report['kind'],timeout=5000){const deadline=Date.now()+timeout;while(Date.now()<deadline){const found=(await reports(port,ref)).findLast(report=>report.kind===kind);if(found)return found;await delay(20);}throw new Error(`timed out waiting ${kind}`);}
@@ -288,103 +320,83 @@ test("T3 retries dedupe within a thread and allow the same local input ID in ano
  }
 });
 
-test("local T3 waits for a confirmed port, preserves legacy credentials and routes each role after restart", async t => {
+test("one click attaches the running T3 Code with separate dispatch and approval sessions", async t => {
   const { directory, brief } = setup();
-  const readCode = "READ-ABCD6789WXYZ";
-  const fixture = await startT3Fixture({ root: directory, pairingCodes: { [readCode]: "read-only" } });
-  t.after(() => fixture.close());
-  const endpoint = new URL(fixture.url);
+  const home = join(directory, "t3-home");
+  const env = { T3CODE_HOME: home, HOME: directory, PATH: "" };
+  const make = () => {
+    const connector = new T3CodeConnector({ dataDir: directory, env, ...readConnectorsConfig(directory, {}).t3 });
+    t.after(() => connector.close());
+    return connector;
+  };
   const file = join(directory, "connectors.json");
-  const legacy = { t3: { savedToken: "secret", approvalToken: "device-fixture", runtimeMode: "approval-required" }, mcp: [] };
-  writeFileSync(file, JSON.stringify(legacy));
-  const connector = new T3CodeConnector({ dataDir: directory, ...readConnectorsConfig(directory, {}).t3 });
-  t.after(() => connector.close());
-  const signal = AbortSignal.timeout(5000);
-  const fetch = globalThis.fetch;
-  const requests = t.mock.method(globalThis, "fetch", (input: string | URL, init?: RequestInit) => {
-    const target = new URL(input);
-    assert.equal(target.origin, endpoint.origin);
-    if (target.pathname === "/api/auth/session") {
-      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer device-fixture");
-      return Promise.resolve(Response.json({ authenticated: true, scopes: ["orchestration:read", "orchestration:operate"] }));
-    }
-    return fetch(target, init);
-  });
-  assert.match((await connector.status()).reason!, /填写本机端口/);
-  const link = endpoint.origin + "/pair#token=" + readCode;
-  await assert.rejects(connector.configure({ token: link }, signal), /填写本机端口/);
-  for (const localPort of ["", "0", "65536", "-1", "1.5", "http://localhost:3773"]) {
-    await assert.rejects(connector.configure({ localPort }, signal), /1–65535/);
-  }
-  await assert.rejects(connector.configure({ localPort: endpoint.port, token: link,
-    approvalCredential: "http://localhost:1/pair#token=ABCD2345WXYZ" }, signal), /地址不匹配/);
-  assert.equal(requests.mock.callCount(), 0);
-  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), legacy);
-  await connector.configure({ localPort: endpoint.port }, signal);
-  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { ...legacy, t3: { ...legacy.t3, savedUrl: fixture.url } });
-  const restored = new T3CodeConnector({ dataDir: directory, ...readConnectorsConfig(directory, { DEEPBOT_T3_ENDPOINT: "http://127.0.0.1:13773/mcp" }).t3 });
-  t.after(() => restored.close());
+  writeFileSync(file, JSON.stringify({ t3: { runtimeMode: "approval-required" }, mcp: [] }));
+  const connector = make();
+  const signal = AbortSignal.timeout(10_000);
+  assert.match((await connector.status()).reason!, /还没有接入/);
+  assert.equal(await connector.connectLocal(signal), false, "T3 Code is not running");
+
+  const fixture = await startT3Fixture({ root: directory });
+  t.after(() => fixture.close());
+  await fixture.installLocal(home);
+  assert.equal(await connector.connectLocal(signal), true);
+  const saved = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual([saved.t3.savedUrl, saved.t3.runtimeMode, saved.mcp], [fixture.url, "approval-required", []]);
+  assert.notEqual(saved.t3.savedToken, saved.t3.approvalToken);
+  assert.equal(await connector.connectLocal(signal), true);
+  assert.equal(fixture.state.cliCodes, 2, "a working connection is not authorized again");
+
+  const restored = make();
   const status = await restored.status();
-  assert.equal(status.t3?.localPort, endpoint.port);
-  assert.ok(status.t3?.approvalAvailable && status.dispatch);
-  assert.deepEqual(await restored.callTool("t3_project_list", {}), { projects: fixture.state.projects, nextCursor: null });
-  await restored.start({ assignmentId: "port-dispatch", brief });
+  assert.equal(status.t3?.localPort, new URL(fixture.url).port);
+  assert.ok(status.available && status.t3?.approvalAvailable && status.dispatch);
+  await restored.start({ assignmentId: "one-click", brief });
   assert.equal(fixture.state.launches, 1);
-  await assert.rejects(restored.configure({ localPort: "1" }, signal), /新端口的派活连接凭据/);
-  await restored.configure({ token: link }, signal);
-  assert.equal((await restored.status()).dispatch, undefined);
-  assert.equal((await restored.projects())[0]?.workspaceRoot, directory);
-  await assert.rejects(restored.start({ assignmentId: "read-only", brief }), /缺少派工权限/);
-  assert.equal(fixture.state.launches, 1);
+  assert.equal(await restored.serves(fixture.url), true);
+  assert.equal(await restored.serves("http://127.0.0.1:1/mcp"), false, "another loopback port is a tunnel to a different T3 Code");
 });
 
-test("editing the port preserves an explicit loopback host, scheme and MCP path", async t => {
+test("one click keeps a working connection to another T3 Code and repairs an expired one", async t => {
   const { directory } = setup();
-  const fixture = await startT3Fixture({ root: directory, host: "127.0.0.2" });
-  t.after(() => fixture.close());
-  const port = new URL(fixture.url).port;
-  const connector = new T3CodeConnector({ dataDir: directory, url: "http://127.0.0.2:13773/custom/mcp" });
-  t.after(() => connector.close());
-  await connector.configure({ localPort: port, token: "secret" }, AbortSignal.timeout(5000));
-  assert.equal(readConnectorsConfig(directory, {}).t3.url, `http://127.0.0.2:${port}/custom/mcp`);
-  assert.deepEqual(await connector.projects(), fixture.state.projects);
-  const nonlocal = new T3CodeConnector({ dataDir: directory, url: "https://remote.example/mcp" });
-  await assert.rejects(nonlocal.configure({ localPort: "3773" }, AbortSignal.timeout(500)), /远端地址/);
-  await nonlocal.close();
+  const home = join(directory, "t3-home");
+  const [chosen, running] = await Promise.all([startT3Fixture({ root: directory }), startT3Fixture({ root: directory })]);
+  t.after(() => Promise.all([chosen.close(), running.close()]));
+  await running.installLocal(home);
+  const make = (token: string) => {
+    const connector = new T3CodeConnector({ dataDir: directory, url: chosen.url, token, env: { T3CODE_HOME: home, HOME: directory, PATH: "" } });
+    t.after(() => connector.close());
+    return connector;
+  };
+  const signal = AbortSignal.timeout(10_000);
+  assert.equal(await make("secret").connectLocal(signal), true);
+  assert.equal(running.state.cliCodes, 0);
+  const expired = make("expired");
+  assert.equal(await expired.connectLocal(signal), true);
+  assert.equal((await expired.status()).t3?.localPort, new URL(running.url).port);
 });
 
 test("T3 without a credential reports the authentication failure",async(t)=>{
  const {directory,fixture}=await t3(t);const a=new T3CodeConnector({dataDir:directory,url:fixture.url});t.after(()=>a.close());
- const status=await a.status();assert.equal(status.available,false);assert.match(status.reason!,/HTTP 401，密钥无效或缺失/);assert.ok(status.dispatch);
+ const status=await a.status();assert.equal(status.available,false);assert.match(status.reason!,/授权已失效（HTTP 401）/);assert.ok(status.dispatch);
 });
 
-test("T3 redeems a local pairing link and an MCP code, preserving the granted access", async (t) => {
+test("T3 redeems a local pairing link once and persists only the sessions", async (t) => {
  const { directory } = setup();
- const plain = "ABCD2345WXYZ";
- const read = "READ-ABCD6789WXYZ";
- const fixture = await startT3Fixture({ root: directory, pairingCodes: { [plain]: "full-access", [read]: "read-only" } });
+ const fixture = await startT3Fixture({ root: directory });
  t.after(() => fixture.close());
  const connector = new T3CodeConnector({ dataDir: directory, url: fixture.url });
  t.after(() => connector.close());
  const signal = AbortSignal.timeout(5000);
- const link = new URL("/pair", fixture.url);
- link.hostname = "localhost";
- link.hash = new URLSearchParams({ token: plain }).toString();
- const other = new URL(link);
- other.hostname = "outside.example";
- await assert.rejects(connector.configureToken(other.href, signal), /地址不匹配/);
- assert.equal(fixture.state.approvals.length, 0);
- await connector.configureToken(link.href, signal);
- assert.equal((await connector.status()).available, true);
- assert.ok((await connector.status()).dispatch);
+ const { endpoint, code } = parseT3Link(fixture.pairLink());
+ await connector.authorize(endpoint, await redeemT3Code(endpoint, code!, signal), signal);
+ const status = await connector.status();
+ assert.ok(status.available && status.dispatch && status.t3?.approvalAvailable);
  const saved = readFileSync(join(directory, "connectors.json"), "utf8");
- assert.ok(!saved.includes(plain), "only the MCP bearer is persisted");
- await assert.rejects(connector.configureToken(link.href, signal), /配对码已失效/);
+ assert.ok(!saved.includes(code!), "only the sessions are persisted");
+ await assert.rejects(redeemT3Code(endpoint, code!, signal), /已失效或已用过/);
+ await assert.rejects(connector.authorize(endpoint, { token: "wrong" }, signal), /HTTP 401/);
  assert.equal(readFileSync(join(directory, "connectors.json"), "utf8"), saved);
- await connector.configureToken(read.toLowerCase(), signal);
  assert.equal((await connector.status()).available, true);
- assert.equal((await connector.status()).dispatch, undefined);
- assert.deepEqual(fixture.state.approvals, ["full-access", "read-only"]);
 });
 
 test("T3 reports the old connection's ceiling and requires a grant for full-access launches", async (t) => {
@@ -611,10 +623,9 @@ test("T3 dispatch sends target project's full defaultModelSelection over exhaust
  assert.deepEqual(fixture.state.threads[0]?.thread.modelSelection, projectDefault);
 
  const config = await remoteT3Candidate({
-  type: "connector.t3.save", requestId: "remote-mac", name: "Mac T3",
-  url: fixture.url, token: "secret", runtimeMode: "full-access",
+  type: "connector.t3.link", requestId: "remote-mac", link: fixture.pairLink(),
  }, "remote-mac", [], [], AbortSignal.timeout(5000));
- const remote = remoteT3Connector(directory, config);
+ const remote = remoteT3Connector(directory, { ...config, runtimeMode: "full-access" });
  t.after(() => remote.close());
  const remoteRef = await remote.start({ assignmentId: "remote-default", brief: { ...botBrief, workId: "w-mac-2" } });
  assert.deepEqual(fixture.state.launchRequests[1]?.modelSelection, projectDefault);
@@ -893,8 +904,7 @@ test("briefText and T3 remote dispatch send concise new/reopen/legacy bodies wit
   });
   t.after(() => fixture.close());
   const config = await remoteT3Candidate({
-    type: "connector.t3.save", requestId: "remote-body", name: "远端 T3",
-    url: fixture.url, token: "secret", runtimeMode: "full-access",
+    type: "connector.t3.link", requestId: "remote-body", link: fixture.pairLink(),
   }, "remote-body", [], [], AbortSignal.timeout(5000));
   const remote = remoteT3Connector(directory, config);
   t.after(() => remote.close());

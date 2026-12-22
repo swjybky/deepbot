@@ -1092,11 +1092,13 @@ export type Command =
   | { type: "model.list" | "model.test"; config: ModelDraft; apiKey?: string }
   | { type: "model.default"; modelConfigId: string }
   | { type: "model.delete"; modelConfigId: string }
-  | { type: "connector.t3.configure"; localPort?: string; token?: string; approvalCredential?: string; runtimeMode?: T3RuntimeMode }
-  | { type: "connector.t3.save"; connectorId?: string; name: string; url?: string; token?: string; approvalCredential?: string; runtimeMode: T3RuntimeMode }
+  /** Attach executors running on this computer without asking for an address or credential; all of them when no id is given. */
+  | { type: "connector.local.connect"; connectorId?: string }
+  /** A T3 Code pairing link, for this computer or another one. */
+  | { type: "connector.t3.link"; link: string }
+  | { type: "connector.t3.save"; connectorId: string; name?: string; runtimeMode?: T3RuntimeMode }
   | { type: "connector.t3.connect"; connectorId: string; enabled: boolean }
   | { type: "connector.t3.projects"; connectorId: string }
-  | { type: "connector.opencode.configure"; url?: string; password?: string; clearPassword?: boolean; testOnly?: boolean }
   | { type: "connector.herdr.refresh" }
   | { type: "connector.mcp.save"; connectorId?: string; name: string; url?: string; token?: string; access: McpAccess }
   | { type: "connector.mcp.connect"; connectorId: string; enabled: boolean }

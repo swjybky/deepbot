@@ -4,7 +4,6 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { readConnectorsConfig } from "../src/connectors/config.ts";
 import {
   OpenCodeConnector,
 } from "../src/connectors/opencode.ts";
@@ -422,11 +421,12 @@ test("OpenCodeConnector full lifecycle: configure, start, progress, permission, 
     assert.equal(initial.name, "OpenCode Dev");
     assert.equal(initial.transport, "http");
 
-    // Configure with mock URL + password and verify persisted in connectors.json
-    await connector.configure({ url: mock.url, password: mock.password });
-    const persisted = readConnectorsConfig(dir, {});
-    assert.equal(persisted.opencode.url, mock.url);
-    assert.equal(persisted.opencode.password, mock.password);
+    // One click reads the address and password from the running app's own service file.
+    assert.equal(await connector.connectLocal(AbortSignal.timeout(5000)), false);
+    const service = join(dir, ".local", "state", "opencode");
+    mkdirSync(service, { recursive: true });
+    writeFileSync(join(service, "service.json"), JSON.stringify({ url: mock.url, password: mock.password, pid: process.pid }));
+    assert.equal(await connector.connectLocal(AbortSignal.timeout(5000)), true);
 
     const readyStatus = await connector.status();
     assert.equal(readyStatus.available, true);

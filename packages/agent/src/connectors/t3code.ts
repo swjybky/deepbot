@@ -24,7 +24,8 @@ import { writeT3Settings } from "./config.ts";
 import { McpClient, McpHttpError } from "./mcp.ts";
 import { T3FileRecords, type T3Records } from "./t3-records.ts";
 import { KeyedSerial } from "./support.ts";
-import { parseT3Credential, resolveT3ApprovalCredential, resolveT3Credential, t3EnvironmentId } from "./t3-pairing.ts";
+import { t3Environment, type T3Credentials } from "./t3-pairing.ts";
+import { findLocalT3, pairLocalT3 } from "./t3-local.ts";
 import { approvalAction, assessT3ApprovalRisk, liveApprovals, T3ApprovalClient } from "./t3-approvals.ts";
 import {
   hasT3ModelRequest,
@@ -70,26 +71,19 @@ export interface T3Options {
   runtimeMode?: T3RuntimeMode | undefined; approvalToken?: string | undefined;
   activePermissions?: (assignmentId: string) => Promise<Permissions | undefined>;
   activeApprovalContext?: (assignmentId: string) => Promise<ActiveApprovalContext | undefined>;
+  env?: NodeJS.ProcessEnv;
 }
 
 /** Tools that start, steer or stop T3 work. Only the dispatch path uses them, so every T3 thread DeepBot opens is a tracked work. */
 export const T3_DISPATCH_TOOLS = ["t3_thread_launch", "t3_thread_send", "t3_thread_interrupt"];
 const PROJECT_TOOL = "t3_project_list";
 const REQUIRED_REMOTE_TOOLS = [...T3_DISPATCH_TOOLS, PROJECT_TOOL, "t3_thread_read"];
-const PORT_REQUIRED = "请在「我的设置 → 执行器 → T3 Code」填写本机端口（1–65535）";
+const NOT_CONNECTED = "T3 Code 还没有接入，请在「我的设置 → 执行器」点「接入」";
 
 function portOf(url: URL) {
   return url.port || (url.protocol === "https:" ? "443" : "80");
 }
 
-function endpointForPort(port: string, existing?: string) {
-  if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error(PORT_REQUIRED);
-  const url = new URL(existing ?? "http://127.0.0.1/mcp");
-  if (!isLoopbackHost(url.hostname)) throw new Error("此连接使用已配置的远端地址，请在对应的执行器中管理");
-  if (existing && Number(port) === Number(portOf(url))) return existing;
-  url.port = String(Number(port));
-  return url.href;
-}
 const DEFAULT_RUNTIME_MODE = "full-access";
 const runtimeModeValue = oneOf("approval-required", "auto-accept-edits", "auto", "full-access");
 const optionalText = nullable(string);
@@ -307,7 +301,7 @@ export class T3CodeConnector implements Connector, DispatchPort {
     this.records = previous?.records ?? new T3FileRecords(options.dataDir, this.id);
   }
   private get client() {
-    if (!this.activeClient) throw new Error(PORT_REQUIRED);
+    if (!this.activeClient) throw new Error(NOT_CONNECTED);
     return this.activeClient;
   }
   private get runtimeMode() { return this.options.runtimeMode ?? DEFAULT_RUNTIME_MODE; }
@@ -332,7 +326,7 @@ export class T3CodeConnector implements Connector, DispatchPort {
         this.remoteIdentityCache.environmentId === environmentId && now - this.remoteIdentityCache.checkedAt < 30_000) {
       return;
     }
-    if (await t3EnvironmentId(url, signal) !== environmentId) {
+    if ((await t3Environment(url, signal)).environmentId !== environmentId) {
       this.remoteIdentityCache = undefined;
       throw new Error("T3 Code 环境与已配对的电脑不匹配");
     }
@@ -347,7 +341,7 @@ export class T3CodeConnector implements Connector, DispatchPort {
       await this.checkEnvironment();
       return this.options.remote.environmentId;
     }
-    return t3EnvironmentId(url, AbortSignal.timeout(3500));
+    return (await t3Environment(url, AbortSignal.timeout(3500))).environmentId;
   }
   private async callJson(tool: string, args: Record<string, unknown>, signal?: AbortSignal) {
     await this.checkEnvironment(signal);
@@ -371,62 +365,55 @@ export class T3CodeConnector implements Connector, DispatchPort {
       return await client.listTools(signal);
     } catch (error) {
       if (error instanceof McpHttpError) {
-        if (error.status === 401) throw new Error("T3 Code MCP HTTP 401，密钥无效或缺失");
+        if (error.status === 401) throw new Error("T3 Code 授权已失效（HTTP 401），请重新接入");
         if (error.status === 403) throw new Error("该密钥无权连接 T3 Code");
         throw error;
       }
       if (signal?.aborted) throw new Error("连接 T3 Code 超时");
       // The remote server's response can contain credential material.
-      throw new Error("无法连接 T3 Code，请核对服务是否启动以及连接设置中的地址和端口");
+      throw new Error("无法连接 T3 Code，请先打开它");
     }
   }
-  async configureToken(value: unknown, signal: AbortSignal) {
-    await this.configure({ token: value }, signal);
+  setRuntimeMode(runtimeMode: T3RuntimeMode) {
+    writeT3Settings(this.options.dataDir, { runtimeMode });
+    this.options.runtimeMode = runtimeMode;
   }
-  async configure(input: { localPort?: string; token?: unknown; approvalCredential?: unknown; runtimeMode?: T3RuntimeMode }, signal: AbortSignal) {
-    if (input.runtimeMode !== undefined && !runtimeModeValue(input.runtimeMode)) throw new Error("T3 Code 执行模式无效");
-    const mode = input.runtimeMode ?? this.runtimeMode;
-    const { localPort, token: credential, approvalCredential } = input;
-    if (localPort === undefined && credential === undefined && approvalCredential === undefined) {
-      if (!input.runtimeMode) throw new Error("请填写 T3 Code 连接配置");
-      writeT3Settings(this.options.dataDir, { runtimeMode: mode });
-      this.options.runtimeMode = mode;
-      return;
-    }
-    const url = localPort === undefined ? this.options.url : endpointForPort(localPort, this.options.url);
-    if (!url) throw new Error(PORT_REQUIRED);
-    const endpoint = new URL(url);
-    const changedOrigin = this.options.url && new URL(this.options.url).origin !== endpoint.origin;
-    if (changedOrigin && this.options.token && credential === undefined) throw new Error("更换端口时，请填写新端口的派活连接凭据");
-    if (changedOrigin && this.options.approvalToken && approvalCredential === undefined) throw new Error("更换端口时，请填写新端口的审批连接凭据");
-    // Validate the second link before consuming the first single-use code.
-    if (approvalCredential !== undefined) parseT3Credential(approvalCredential, endpoint, mode);
-    const token = credential === undefined ? this.options.token : await resolveT3Credential(credential, url, signal, mode);
+  /** Switch to newly issued credentials once the server has accepted all of them. */
+  async authorize(url: string, { token, approvalToken }: T3Credentials, signal: AbortSignal) {
     const client = this.createClient(url, token);
-    const approvalOnly = credential === undefined && (
-      (approvalCredential !== undefined && url === this.options.url) || (!token && !!(approvalCredential || this.options.approvalToken))
-    );
     try {
-      const tools = approvalOnly ? undefined : await this.discover(client, signal);
-      if (tools && new Set(tools.map(tool => tool.name)).size !== tools.length) throw new Error("T3 Code 返回了重复的工具名称");
-      const approvalToken = approvalCredential === undefined ? this.options.approvalToken : await resolveT3ApprovalCredential(approvalCredential, url, signal);
+      const tools = await this.discover(client, signal);
+      if (new Set(tools.map(tool => tool.name)).size !== tools.length) throw new Error("T3 Code 返回了重复的工具名称");
       const approval = approvalToken ? new T3ApprovalClient(url, approvalToken) : undefined;
-      if (approvalCredential !== undefined || localPort !== undefined) await approval?.check(signal);
-      if (signal.aborted) throw new Error("连接 T3 Code 超时");
-      writeT3Settings(this.options.dataDir, { runtimeMode: mode, savedUrl: url,
-        ...(credential !== undefined && token ? { savedToken: token } : {}), ...(approvalCredential !== undefined && approvalToken ? { approvalToken } : {}) });
-      if (tools || url !== this.options.url) {
-        const previous = this.activeClient;
-        this.activeClient = client;
-        this.listed = tools && Promise.resolve(tools);
-        void previous?.close();
-      }
-      this.options = { ...this.options, url, token, approvalToken, runtimeMode: mode };
+      await approval?.check(signal);
+      signal.throwIfAborted();
+      writeT3Settings(this.options.dataDir, { savedUrl: url, savedToken: token, approvalToken });
+      void this.activeClient?.close();
+      this.approval?.close();
+      this.activeClient = client;
       this.approval = approval;
+      this.listed = Promise.resolve(tools);
+      this.capabilitiesCache = undefined;
+      this.options = { ...this.options, url, token, approvalToken };
     } catch (error) {
       void client.close();
+      if (signal.aborted) throw new Error("连接 T3 Code 超时");
       throw error;
     }
+  }
+  /** Whether a loopback address leads to this computer's T3 Code rather than, say, an SSH tunnel to another one. */
+  async serves(endpoint: string): Promise<boolean> {
+    const own = (await findLocalT3(this.options.env))?.endpoint ?? this.options.url;
+    return !own || portOf(new URL(own)) === portOf(new URL(endpoint));
+  }
+  async connectLocal(signal: AbortSignal): Promise<boolean> {
+    const connected = !!this.activeClient && await this.discover(this.activeClient, signal).then(() => true, () => false);
+    if (connected && await this.approval?.check(signal).then(() => true, () => false)) return true;
+    const local = await findLocalT3(this.options.env);
+    // A working connection to another T3 Code instance is the person's choice, so leave it alone.
+    if (!local || (connected && portOf(new URL(this.options.url!)) !== portOf(new URL(local.endpoint)))) return connected;
+    await this.authorize(local.endpoint, await pairLocalT3(local, signal, this.options.env), signal);
+    return true;
   }
   capabilities(): DispatchCapabilities { return { ...CAPABILITIES, permissionRelay: !!this.approval }; }
   private all(): Promise<ConnectorTool[]> {

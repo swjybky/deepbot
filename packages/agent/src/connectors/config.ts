@@ -39,7 +39,7 @@ function readConfigFile(path: string): Record<string, unknown> {
 }
 
 /** Replace the changed T3 settings in one write, preserving other connectors. */
-export function writeT3Settings(dataDir: string, values: { savedUrl?: string; savedToken?: string; approvalToken?: string; runtimeMode?: T3RuntimeMode }) {
+export function writeT3Settings(dataDir: string, values: { savedUrl?: string; savedToken?: string; approvalToken?: string | undefined; runtimeMode?: T3RuntimeMode }) {
   const path = join(dataDir, "connectors.json");
   const raw = readConfigFile(path);
   const updated = { ...raw, t3: { ...(isRecord(raw.t3) ? raw.t3 : {}), ...values } };
@@ -50,21 +50,12 @@ export function writeT3Settings(dataDir: string, values: { savedUrl?: string; sa
   }
 }
 
-export function writeOpenCodeSettings(dataDir: string, values: { url?: string | undefined; password?: string | undefined }) {
+/** Forget a hand-entered address so OpenCode Dev's own service file decides again. */
+export function clearOpenCodeSettings(dataDir: string) {
   const path = join(dataDir, "connectors.json");
-  const raw = readConfigFile(path);
-  const current = isRecord(raw.opencode) ? { ...raw.opencode } : {};
-  if (Object.hasOwn(values, "url")) {
-    if (values.url) current.url = values.url;
-    else delete current.url;
-  }
-  if (Object.hasOwn(values, "password")) {
-    if (values.password) current.password = values.password;
-    else delete current.password;
-  }
-  const updated = { ...raw, opencode: current };
+  const { opencode: _, ...rest } = readConfigFile(path);
   try {
-    writePrivateJson(path, updated);
+    writePrivateJson(path, rest);
   } catch {
     throw new Error("无法保存 OpenCode Dev 配置，请检查数据目录权限");
   }

@@ -19,22 +19,22 @@ export function ExecutorSettings() {
   const executor = () => runtime().settings.executor;
   return (
     <>
-        <ListRow flush
+        <ListRow
           title="思考等级"
           description="越高越仔细，也越慢；模型不支持的等级就近调整"
           trailing={<SelectField accessibilityLabel="思考等级" testID="executor-thinking" value={executor().thinkingLevel} options={thinkingLevels} onChange={(v) => setExecutor("thinkingLevel", v as Executor["thinkingLevel"])} />}
         />
-        <ListRow flush
+        <ListRow
           title="上下文窗口"
           description="接近上限前自动压缩较早的内容；不要超过模型实际支持的长度"
           trailing={<SelectField accessibilityLabel="上下文窗口" testID="executor-context" value={String(executor().contextWindow)} options={contextWindows} onChange={(v) => setExecutor("contextWindow", Number(v))} />}
         />
-        <ListRow flush
+        <ListRow
           title="图片输入"
           description="读取图片时交给模型查看；模型不支持图片时关闭"
           trailing={<Switch label="图片输入" checked={executor().images} onChange={(on) => setExecutor("images", on)} />}
         />
-        <ListRow flush
+        <ListRow
           title="读取项目说明"
           description="读取全局与事项目录层级的 AGENTS.md（或 CLAUDE.md）及可用技能 SKILL.md"
           trailing={<Switch label="读取项目说明" checked={executor().projectInstructions} onChange={(on) => setExecutor("projectInstructions", on)} />}

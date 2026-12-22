@@ -1,35 +1,65 @@
 import { expect, open, test } from "nsh/test";
 
-test("executor page renders OpenCode tile, tests connection, and saves local endpoint", async () => {
-  const app = await open("../FixtureApp.tsx", {
-    width: 1280,
-    height: 800,
-    platform: "linux",
-    host: { params: { executorPage: true, opencodeConnector: true } },
-  });
+const page = (params: Record<string, unknown> = {}) => open("../FixtureApp.tsx", {
+  width: 1280, height: 800, platform: "linux", host: { params: { executorPage: true, opencodeConnector: true, ...params } },
+});
+const sent = (app: { storage(): Record<string, string | undefined> }, type: string) =>
+  JSON.parse(app.storage().commands ?? "[]").filter((command: { type: string }) => command.type === type);
 
-  await app.waitFor("id:connector-opencode");
-  expect(app.shows("id:connector-opencode >> text:OpenCode Dev")).toBe(true);
-  expect(app.shows("id:connector-opencode >> text:桌面执行器")).toBe(true);
-  expect(app.shows("id:connector-opencode >> text:未连接")).toBe(true);
+test("one click attaches every executor on this computer without asking for anything", async () => {
+  const app = await page();
+  await app.waitFor("id:connector-opencode >> text:未接入");
+  expect(app.shows("id:connector-t3code >> text:未接入")).toBe(true);
 
-  await app.press("id:opencode-test");
-  await app.waitFor("id:feedback-success >> text:/OpenCode Dev 桌面端连接正常/");
-  expect(app.shows("id:connector-opencode >> text:可用")).toBe(true);
-  expect(app.shows("id:opencode-url-status >> text:/127\\.0\\.0\\.1:49374/")).toBe(true);
+  await app.press("id:connect-all");
+  await app.waitFor("id:feedback-success >> text:/已接入 T3 Code、OpenCode Dev/");
+  expect(app.shows("id:connector-t3code >> text:可派活")).toBe(true);
+  expect(app.shows("id:connector-opencode >> text:可派活")).toBe(true);
+  expect(app.shows("id:connector-opencode >> text:/gemini-4-neon/")).toBe(true);
+  expect(app.shows("id:connect-t3code")).toBe(false);
+  expect(app.shows("id:connect-opencode")).toBe(false);
+  expect(sent(app, "connector.local.connect").map((command: { connectorId?: string }) => command.connectorId)).toEqual([undefined]);
+});
 
-  await app.press("id:opencode-configure");
-  await app.waitFor("id:opencode-editor");
-  await app.type("id:opencode-url", "http://127.0.0.1:49375");
-  await app.press("id:opencode-save");
-  await app.waitFor("id:feedback-success >> text:/OpenCode Dev 配置已保存并连接/");
-  expect(app.shows("id:opencode-editor")).toBe(false);
-  expect(app.shows("id:opencode-url-status >> text:/49375/")).toBe(true);
+test("one executor can be attached on its own", async () => {
+  const app = await page();
+  await app.waitFor("id:connect-opencode");
+  await app.press("id:connect-opencode");
+  await app.waitFor("id:feedback-success >> text:/已接入 OpenCode Dev/");
+  expect(app.shows("id:connector-t3code >> text:未接入")).toBe(true);
+  expect(sent(app, "connector.local.connect")).toMatchObject([{ connectorId: "opencode" }]);
+});
 
-  const commands = JSON.parse(app.storage().commands ?? "[]").filter(
-    (cmd: { type: string }) => cmd.type === "connector.opencode.configure",
-  );
-  expect(commands).toHaveLength(2);
-  expect(commands[0]).toMatchObject({ testOnly: true });
-  expect(commands[1]).toMatchObject({ url: "http://127.0.0.1:49375" });
+test("one click says what to open when nothing is running", async () => {
+  const app = await page({ noLocalExecutors: true });
+  await app.waitFor("id:connect-all");
+  await app.press("id:connect-all");
+  await app.waitFor("text:/没有检测到运行中的执行器，请先打开 T3 Code 或 OpenCode Dev/");
+  expect(app.shows("id:connector-t3code >> text:未接入")).toBe(true);
+});
+
+test("a connected T3 Code changes its permission and name in place", async () => {
+  const app = await page({ t3RemoteConnector: true });
+  await app.waitFor("id:connect-t3code");
+  await app.press("id:connect-t3code");
+  await app.waitFor("id:manage-t3code");
+  await app.press("id:manage-t3code");
+  await app.waitFor("id:t3-manage");
+  expect(app.shows("id:t3-manage-name")).toBe(false);
+  await app.press("id:t3-manage-mode");
+  await app.press("text:逐次审批");
+  await app.waitFor("id:feedback-success >> text:/已保存/");
+  await app.press("id:t3-manage-close");
+  await app.waitFor("id:connector-t3code >> text:/逐次审批/");
+
+  await app.press("id:manage-t3-remote-test");
+  await app.waitFor("id:t3-manage-name");
+  await app.clear("id:t3-manage-name");
+  await app.type("id:t3-manage-name", "书房电脑");
+  await app.submit("id:t3-manage-name");
+  await app.waitFor("text:管理 书房电脑");
+  expect(sent(app, "connector.t3.save")).toMatchObject([
+    { connectorId: "t3code", runtimeMode: "approval-required" },
+    { connectorId: "t3-remote-test", name: "书房电脑" },
+  ]);
 });

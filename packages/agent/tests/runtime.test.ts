@@ -592,11 +592,9 @@ test("an image sent to a text-only model fails before creating a message", async
  } finally { await f.cleanup(); }
 });
 
-test("the T3 Code credential command validates, refreshes tools and persists across restart", async () => {
+test("a pasted T3 Code link connects, refreshes tools and persists across restart", async () => {
  const dataDir = await mkdtemp(join(tmpdir(), "deepbot-t3-settings-"));
- const token = "valid-t3-fixture-token";
- const wrongToken = "rejected-t3-fixture-token";
- const server = await startT3Fixture({ root: dataDir, token });
+ const server = await startT3Fixture({ root: dataDir });
  const configFile = join(dataDir, "connectors.json");
  const initial = { t3: { url: server.url, token: "legacy-fixture-token" }, acp: [{ id: "peer", command: "peer" }] };
  const env = { DEEPBOT_T3_TOKEN: "expired-env-token" };
@@ -606,7 +604,7 @@ test("the T3 Code credential command validates, refreshes tools and persists acr
   : call("codemode", { code: "const r = await tools.mcp__t3code__t3_project_list({}); text(r.projects[0].id);" }));
  const start = () => DeepBotApp.open({
   dataDir, models: mock.models, provider: "test", modelId: "test-model", debounceMs: 10,
-  connectors: [new T3CodeConnector({ dataDir, ...readConnectorsConfig(dataDir, env).t3 }), new FixtureConnector("acp:peer")],
+  connectors: [new T3CodeConnector({ dataDir, env: { HOME: dataDir }, ...readConnectorsConfig(dataDir, env).t3 }), new FixtureConnector("acp:peer")],
   emit: event => events.push(event),
  });
  let app: DeepBotApp | undefined;
@@ -615,26 +613,33 @@ test("the T3 Code credential command validates, refreshes tools and persists acr
   app = await start();
   const running = app;
   assert.equal((await running.ledger()).data.connectors[0]?.available, false);
-  const configure = (requestId: string, token: string) => running.command({ type: "connector.t3.configure", requestId, token });
-  const rejected = (id: string) => events.some(e => e.type === "error" && e.requestId === id && e.message.includes("HTTP 401"));
-  await configure("bad", wrongToken);
-  await eventually(() => rejected("bad"), "401 for invalid new credential");
+  const link = (requestId: string, value: string) => running.command({ type: "connector.t3.link", requestId, link: value });
+  const rejected = (id: string) => events.some(e => e.type === "error" && e.requestId === id && e.message.includes("已失效或已用过"));
+  const spent = new URL("/pair#token=ABCD2345WXYZ", server.url).href;
+  await link("bad", spent);
+  await eventually(() => rejected("bad"), "an unknown code is refused");
   assert.deepEqual(JSON.parse(await readFile(configFile, "utf8")), initial);
 
-  await Promise.all([configure("save", token), configure("save", token)]);
+  const pairing = server.pairLink();
+  await Promise.all([link("save", pairing), link("save", pairing)]);
   await eventually(() => events.filter(e => e.type === "ack" && e.requestId === "save").length === 2, "save and replay acknowledged");
   assert.equal(server.state.initializes, 1);
   const connected = (await running.ledger()).data.connectors;
   assert.deepEqual(connected.map(c => [c.id, c.available]), [["t3code", true], ["acp:peer", true]]);
   assert.equal(connected[0]?.tools, 4);
+  assert.equal(connected[0]?.t3?.approvalAvailable, true);
   const saved = await readFile(configFile, "utf8");
-  assert.deepEqual(JSON.parse(saved), { ...initial, t3: { ...initial.t3, savedUrl: server.url, savedToken: token, runtimeMode: "full-access" } });
+  const { savedToken, approvalToken, ...rest } = JSON.parse(saved).t3;
+  assert.deepEqual(rest, { ...initial.t3, savedUrl: server.url });
+  assert.deepEqual(JSON.parse(saved).acp, initial.acp);
   assert.equal((await stat(configFile)).mode & 0o777, 0o600);
 
-  await configure("bad-rotation", wrongToken);
-  await eventually(() => rejected("bad-rotation"), "401 for invalid replacement");
+  await link("bad-rotation", spent);
+  await eventually(() => rejected("bad-rotation"), "an unknown replacement is refused");
   assert.equal(await readFile(configFile, "utf8"), saved);
   assert.equal((await running.ledger()).data.connectors[0]?.available, true);
+  await running.command({ type: "connector.t3.save", requestId: "mode", connectorId: "t3code", runtimeMode: "auto" });
+  await eventually(async () => (await running.ledger()).data.connectors[0]?.t3?.runtimeMode === "auto", "permission change applies without a new link");
   await send(running, "query-t3", "查询项目");
   await eventually(async () => (await running.ledger()).data.messages.some(m => m.author.kind === "bot" && m.text.includes("p1")), "authorized T3 query from an existing Bot");
 
@@ -642,10 +647,53 @@ test("the T3 Code credential command validates, refreshes tools and persists acr
   app = undefined;
   app = await start();
   assert.equal((await app.ledger()).data.connectors[0]?.available, true);
-  assert.ok(!JSON.stringify(events).includes(token));
-  assert.ok(!JSON.stringify(events).includes(wrongToken));
+  assert.equal((await app.ledger()).data.connectors[0]?.t3?.runtimeMode, "auto");
+  for (const secret of [savedToken, approvalToken, pairing]) assert.ok(!JSON.stringify(events).includes(secret));
  } finally {
   await app?.close();
+  await server.close();
+  await rm(dataDir, { recursive: true, force: true });
+ }
+});
+
+test("one click connects every executor running on this computer and reports the one that failed", async () => {
+ const dataDir = await mkdtemp(join(tmpdir(), "deepbot-one-click-"));
+ const server = await startT3Fixture({ root: dataDir });
+ const events: AgentMessage[] = [];
+ const connect = (id: string, outcome: () => Promise<boolean>) => {
+  const connector = new FixtureConnector(id);
+  let available = false;
+  return Object.assign(connector, {
+   connectLocal: async () => available = await outcome(),
+   status: async () => ({ id, name: id, transport: "http" as const, builtin: true, description: "", available }),
+  });
+ };
+ let opencode = async () => false;
+ const app = await DeepBotApp.open({
+  dataDir, models: mockModels(() => call("pass")).models, provider: "test", modelId: "test-model", debounceMs: 10,
+  connectors: [new T3CodeConnector({ dataDir, env: { T3CODE_HOME: join(dataDir, "t3"), HOME: dataDir, PATH: "" } }), connect("opencode", () => opencode())],
+  emit: event => events.push(event),
+ });
+ try {
+  const states = async () => (await app.ledger()).data.connectors.map(c => [c.id, c.available]);
+  const run = (requestId: string, connectorId?: string) =>
+   connectorCommand(app, events, { type: "connector.local.connect", requestId, ...(connectorId ? { connectorId } : {}) });
+  assert.equal((await run("nothing-running")).type, "ack");
+  assert.deepEqual(await states(), [["t3code", false], ["opencode", false]]);
+  const absent = await run("absent", "t3code");
+  assert.ok(absent.type === "error" && /没有检测到运行中的 T3 Code/.test(absent.message));
+
+  await server.installLocal(join(dataDir, "t3"));
+  opencode = async () => { throw new Error("服务未响应"); };
+  const partial = await run("partial");
+  assert.ok(partial.type === "error" && partial.message === "opencode：服务未响应");
+  assert.deepEqual(await states(), [["t3code", true], ["opencode", false]], "T3 Code stays connected");
+  opencode = async () => true;
+  assert.equal((await run("all")).type, "ack");
+  assert.deepEqual(await states(), [["t3code", true], ["opencode", true]]);
+  assert.ok((await run("unknown", "acp:peer")).type === "error");
+ } finally {
+  await app.close();
   await server.close();
   await rm(dataDir, { recursive: true, force: true });
  }
@@ -1004,8 +1052,8 @@ test("work_send steers the active T3 run and the work stays open", async t => {
 });
 
 test("remote T3 persists the chosen environment through restart, reply, steering and cancel", async t => {
- const one = await startT3Fixture({ root: "/remote/one" });
- const two = await startT3Fixture({ root: "/remote/two", pairingCodes: { "SUPERVISED-ABCDEFGHJK23": "approval-required" } });
+ const one = await startT3Fixture({ root: "/remote/one", label: "开发机" });
+ const two = await startT3Fixture({ root: "/remote/two", label: "T3 Code 办公机" });
  t.after(async () => { await one.close(); await two.close(); });
  two.state.projects[0]!.id = "two-project";
  const f = await fixture({ persistent: true, script: messages => {
@@ -1016,13 +1064,12 @@ test("remote T3 persists the chosen environment through restart, reply, steering
  } });
  let app = f.app;
  const submit = (cmd: Record<string, unknown> & { requestId: string }) => connectorCommand(app, f.events, cmd);
- const save = (requestId: string, name: string, url: string, token: string) =>
-  ({ type: "connector.t3.save", requestId, name, url, token, runtimeMode: "approval-required" });
+ const pair = (requestId: string, link: string) => ({ type: "connector.t3.link", requestId, link });
  try {
-  assert.equal((await submit(save("bad-credential", "另一台", two.url, "invalid-token"))).type, "error");
+  assert.equal((await submit(pair("bad-credential", new URL("/pair#token=ABCD2345WXYZ", two.url).href))).type, "error");
   assert.equal((await app.ledger()).data.connectors.length, 0);
-  assert.equal((await submit(save("first", "开发机", one.url, "secret"))).type, "ack");
-  const add = save("second", "T3 Code 办公机", two.url, "SUPERVISED-ABCDEFGHJK23");
+  assert.equal((await submit(pair("first", one.pairLink()))).type, "ack");
+  const add = pair("second", two.pairLink());
   assert.equal((await submit(add)).type, "ack");
   assert.equal((await submit(add)).type, "ack");
   const ledger = await app.ledger();
@@ -1034,11 +1081,12 @@ test("remote T3 persists the chosen environment through restart, reply, steering
   await app.command({ type: "connector.t3.projects", requestId: "target-projects", connectorId: second.id });
   await eventually(() => f.events.some(event => event.type === "connector.t3.project-list" &&
     event.requestId === "target-projects" && event.projects[0]?.id === "two-project"), "project query uses selected executor");
-  assert.deepEqual(two.state.approvals, ["approval-required"]);
+  assert.deepEqual(two.state.approvals, ["full-access"]);
+  assert.equal(second.t3?.runtimeMode, "approval-required");
   assert.equal((await stat(join(f.dataDir, "connectors.json"))).mode & 0o777, 0o600);
-  const config = { type: "connector.t3.save", connectorId: second.id, name: "办公机更新", runtimeMode: "approval-required" };
-  const wrong = await submit({ ...config, requestId: "wrong", url: one.url, token: "secret" });
-  assert.ok(wrong.type === "error" && wrong.message.includes("另一台"));
+  const config = { type: "connector.t3.save", connectorId: second.id, name: "办公机更新" };
+  const duplicate = await submit({ ...config, requestId: "duplicate", name: "开发机" });
+  assert.ok(duplicate.type === "error" && duplicate.message.includes("同名"));
   assert.equal((await submit({ ...config, requestId: "rename" })).type, "ack");
   const work = await app.createWork("xiaocai", {
    title: "选择办公机", goal: "WAIT_QUESTION", criteria: ["回答后继续"], assignee: second.id, t3ProjectId: "two-project",
@@ -1084,21 +1132,18 @@ test("remote T3 persists the chosen environment through restart, reply, steering
 
 test("deleting a remote executor revokes its local bindings while retaining work and chat history", async t => {
  const f = await fixture({ persistent: true, connectors: [new FixtureConnector("t3code"), new FixtureConnector("acp:codex")] });
- const service = await startT3Fixture({ root: f.dataDir, token: "test-deleted-t3" });
- const peer = await startT3Fixture({ root: "/isolated/kept", token: "test-kept-t3" });
+ const service = await startT3Fixture({ root: f.dataDir, token: "test-deleted-t3", label: "待删执行器" });
+ const peer = await startT3Fixture({ root: "/isolated/kept", label: "保留执行器" });
  t.after(async () => { await service.close(); await peer.close(); });
  let app = f.app;
  const submit = (cmd: Record<string, unknown> & { requestId: string }) => connectorCommand(app, f.events, cmd);
- const save = (requestId: string, name: string, url: string, token: string) => submit({
-  type: "connector.t3.save", requestId, name, url, token, runtimeMode: "approval-required",
- });
  try {
-  assert.equal((await save("add-deleted", "待删执行器", service.url, "test-deleted-t3")).type, "ack");
-  assert.equal((await save("add-kept", "保留执行器", peer.url, "test-kept-t3")).type, "ack");
+  assert.equal((await submit({ type: "connector.t3.link", requestId: "add-deleted", link: service.pairLink() })).type, "ack");
+  assert.equal((await submit({ type: "connector.t3.link", requestId: "add-kept", link: peer.pairLink() })).type, "ack");
   const [target, kept] = readRemoteT3Settings(f.dataDir);
   assert.ok(target && kept);
   await app.close();
-  writeRemoteT3Settings(f.dataDir, { ...target, approvalToken: "test-deleted-approval" });
+  writeRemoteT3Settings(f.dataDir, { ...target, token: "test-deleted-t3", approvalToken: "test-deleted-approval" });
   app = await f.open();
 
   const history = await openWork(app, "历史事项", target.id);
@@ -3991,15 +4036,11 @@ test("work_start honors T3 project defaultModelSelection even when Bot uses open
 
   try {
     assert.equal((await submit({
-      type: "connector.t3.save",
-      requestId: "save-mac",
-      name: "Mac T3",
-      url: macFixture.url,
-      token: "secret",
-      runtimeMode: "full-access",
+      type: "connector.t3.link", requestId: "link-mac", link: macFixture.pairLink(),
     })).type, "ack");
     const remoteId = (await app.ledger()).data.connectors.find(c => c.remoteT3)?.id!;
     assert.ok(remoteId);
+    assert.equal((await submit({ type: "connector.t3.save", requestId: "save-mac", connectorId: remoteId, runtimeMode: "full-access" })).type, "ack");
 
     // 1. work_start without t3ModelSelection sends project's full defaultModelSelection, ignoring Bot's openai-codex/gpt-6.1-sol.
     await send(app, "default-work", "派活到 Mac 默认模型");

@@ -28,7 +28,7 @@ test("chat attachments reach the Bot owner and are staged before a remote execut
   const project = join(root, "t3-project");
   mkdirSync(project);
   const coordinator = new CoordinatorServer({ dbPath: ":memory:", host: "127.0.0.1", port: 0 });
-  const t3 = await startT3Fixture({ root: project, token: "test-dispatch" });
+  const t3 = await startT3Fixture({ root: project, label: "远端验证" });
   const model = createDeterministicTestModels("attachments");
   const apps: DeepBotApp[] = [];
   t.after(async () => {
@@ -87,7 +87,7 @@ test("chat attachments reach the Bot owner and are staged before a remote execut
   assert.ok(model.requests.some(turn => JSON.stringify(turn).includes("savedFiles")));
   assert.ok(model.requests.every(turn => !JSON.stringify(turn).includes("ATTACHMENT_CONTENT_MUST_STAY_OUT_OF_CHAT")));
 
-  await owner.command({ type: "connector.t3.save", requestId: "pair-executor", name: "远端验证", url: t3.url, token: "test-dispatch", runtimeMode: "full-access" });
+  await owner.command({ type: "connector.t3.link", requestId: "pair-executor", link: t3.pairLink() });
   const remote = await until(async () => (await owner.ledgerSnapshot()).data.connectors.find(c => c.name === "远端验证" && c.available));
   const scope = { assignee: remote.id, t3ProjectId: "p1", sourceMessageIds: [message!.id], criteria: ["收到文件路径"] };
 

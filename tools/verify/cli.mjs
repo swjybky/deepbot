@@ -141,7 +141,8 @@ exec ${q(process.execPath)} "$@" 2>>${q(join(paths.logs, 'agent.log'))}
 
 function agentEnv(paths, state) {
   const env = { ...process.env };
-  for (const key of Object.keys(env)) if (key.startsWith('DEEPBOT_')) delete env[key];
+  // T3CODE_HOME is set in a shell that T3 Code opened, and would point one-click setup at the user's own T3 Code.
+  for (const key of Object.keys(env)) if (/^(DEEPBOT|T3CODE)_/.test(key)) delete env[key];
   Object.assign(env, {
     DEEPBOT_DATA_DIR: paths.data,
     DEEPBOT_NODE: paths.nodeWrapper,

@@ -1,6 +1,8 @@
 // A T3 Code MCP server in miniature: bearer auth, sessions, and the project/thread tools DeepBot uses.
+import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { createHash, randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 export async function startT3Fixture({
   token = 'secret',
@@ -15,7 +17,7 @@ export async function startT3Fixture({
   extraSearchModels = {},
   inheritedSelection = null,
   sendBehavior = {},
-  pairingCodes = {},
+  label = undefined,
   initialAccess = 'full-access',
   omitTools = [],
   host = '127.0.0.1',
@@ -40,10 +42,21 @@ export async function startT3Fixture({
     projects: initialProjects,
     requests: new Map(),
     approvals: [],
+    cliCodes: 0,
     replies: [],
   };
-  const pairing = new Map(Object.entries(pairingCodes));
+  const DISPATCH = ['orchestration:read', 'orchestration:operate'];
+  const FULL = [...DISPATCH, 'settings:write', 'source-control:write'];
+  /** One-time pairing codes and device sessions, each with the scopes it grants. */
+  const pairing = new Map();
+  const devices = new Map();
   const authorizationCodes = new Map();
+  const mintCode = (scopes) => {
+    const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const code = Array.from(randomBytes(12), (byte) => alphabet[byte % 32]).join('');
+    pairing.set(code, scopes);
+    return code;
+  };
   const clientTokens = new Map([[token, initialAccess]]);
   const modes = ['read-only', 'approval-required', 'auto-accept-edits', 'auto', 'full-access'];
   const omitted = new Set(omitTools);
@@ -336,8 +349,33 @@ export async function startT3Fixture({
   const server = createServer(async (req, res) => {
     if (req.url === '/.well-known/t3/environment') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ environmentId: state.environmentId }));
+      res.end(JSON.stringify({ environmentId: state.environmentId, ...(label ? { label } : {}) }));
       return;
+    }
+    if (req.url === '/fixture/pair') {
+      let body = ''; for await (const chunk of req) body += chunk;
+      state.cliCodes++;
+      res.end(JSON.stringify({ credential: mintCode(JSON.parse(body)) }));
+      return;
+    }
+    if (req.url === '/oauth/token' || req.url?.startsWith('/api/auth/')) {
+      const reply = (status, value = {}) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)); };
+      let body = ''; for await (const chunk of req) body += chunk;
+      if (req.url === '/oauth/token') {
+        const form = new URLSearchParams(body);
+        const granted = pairing.get(form.get('subject_token'));
+        if (!granted) return reply(400);
+        pairing.delete(form.get('subject_token'));
+        const scopes = form.get('scope').split(' ').filter((scope) => granted.includes(scope));
+        const access_token = `device-${randomUUID()}`;
+        devices.set(access_token, scopes);
+        return reply(200, { access_token, token_type: 'Bearer', scope: scopes.join(' ') });
+      }
+      const scopes = devices.get(req.headers.authorization?.replace(/^Bearer /, ''));
+      if (req.url === '/api/auth/session') return reply(200, scopes ? { authenticated: true, scopes } : { authenticated: false });
+      const requested = req.url === '/api/auth/pairing-token' ? JSON.parse(body).scopes : undefined;
+      if (!scopes?.includes('access:write') || !requested?.length || !requested.every((scope) => scopes.includes(scope))) return reply(403);
+      return reply(200, { credential: mintCode(requested) });
     }
     if (req.url?.startsWith('/oauth/mcp/')) {
       const json = (value) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };
@@ -351,7 +389,8 @@ export async function startT3Fixture({
       if (req.url === '/oauth/mcp/decision') {
         const { authorization, decision } = JSON.parse(body);
         if (authorization.client_id !== 'deepbot-fixture' || authorization.code_challenge_method !== 'S256' ||
-          decision._tag !== 'pairing-code' || pairing.get(decision.code) !== decision.access) return reject();
+          decision._tag !== 'pairing-code' ||
+          !(decision.access === 'full-access' ? FULL : DISPATCH).every((scope) => pairing.get(decision.code)?.includes(scope))) return reject();
         pairing.delete(decision.code);
         state.approvals.push(decision.access);
         const code = randomUUID();
@@ -482,5 +521,18 @@ export async function startT3Fixture({
     t.items.push({ type: 'assistant_message', runId, text: assistantText });
     Object.assign(t.thread, { status: 'completed', activeRunId: null, latestRunId: runId, itemCount: t.items.length });
   };
-  return { url, state, expireSessions: () => sessions.clear(), answerQuestionInUi: (threadId, requestId, answers) => { const t = thread(threadId); if (!t) throw new Error('thread not found'); resolveQuestion(t, requestId, answers); }, startDelegatedWait, clearBackgroundTasksBeforeWakeup, wakeDelegatedRun, finishDelegatedRun, addManualRun, close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }) };
+  const pairLink = (scopes = [...FULL, 'access:write']) => `${new URL('/pair', url).href}#token=${mintCode(scopes)}`;
+  /** Look like the T3 Code installed under `home`: its runtime file, and a `t3` command that issues codes for this server. */
+  const installLocal = async (home) => {
+    await mkdir(join(home, 'userdata'), { recursive: true });
+    await mkdir(join(home, 'bin'), { recursive: true });
+    await writeFile(join(home, 'userdata', 'server-runtime.json'), JSON.stringify({ version: 1, pid: process.pid, port: server.address().port }));
+    await writeFile(join(home, 'bin', 't3'), `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.slice(0, 5).join(' ') !== ${JSON.stringify(`auth pairing create --base-dir ${home}`)}) process.exit(2);
+fetch(${JSON.stringify(new URL('/fixture/pair', url).href)}, { method: 'POST', body: JSON.stringify(args.filter((_, i) => args[i - 1] === '--scope')) })
+  .then(async (response) => console.log(await response.text()));
+`, { mode: 0o755 });
+  };
+  return { url, state, pairLink, installLocal, expireSessions: () => sessions.clear(), answerQuestionInUi: (threadId, requestId, answers) => { const t = thread(threadId); if (!t) throw new Error('thread not found'); resolveQuestion(t, requestId, answers); }, startDelegatedWait, clearBackgroundTasksBeforeWakeup, wakeDelegatedRun, finishDelegatedRun, addManualRun, close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }) };
 }

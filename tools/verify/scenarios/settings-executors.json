@@ -1,0 +1,66 @@
+{
+  "feature": "settings",
+  "description": "执行器页：没有打开 T3 Code 时点「接入」给出提示，错误的配对链接报错并保留草稿，修改 Bot 自己的上下文窗口",
+  "steps": [
+    {
+      "wait": "id:sidebar-account"
+    },
+    {
+      "press": "id:sidebar-account"
+    },
+    {
+      "wait": "id:settings"
+    },
+    {
+      "press": "id:settings-executors"
+    },
+    {
+      "wait": "id:connector-t3code"
+    },
+    {
+      "wait": "id:connector-opencode"
+    },
+    {
+      "screenshot": "executors"
+    },
+    {
+      "press": "id:connect-t3code"
+    },
+    {
+      "waitText": "没有检测到运行中的 T3 Code"
+    },
+    {
+      "screenshot": "connect-not-running"
+    },
+    {
+      "type": [
+        "id:t3-link",
+        "not a link {{token}}"
+      ]
+    },
+    {
+      "press": "id:t3-link-submit"
+    },
+    {
+      "wait": "id:feedback-error"
+    },
+    {
+      "waitText": "配对链接"
+    },
+    {
+      "screenshot": "link-invalid"
+    },
+    {
+      "press": "id:executor-context"
+    },
+    {
+      "press": "text:1M"
+    },
+    {
+      "wait": "id:connector-self >> text:1M"
+    },
+    {
+      "screenshot": "self-context"
+    }
+  ]
+}

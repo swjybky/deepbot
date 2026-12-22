@@ -16,7 +16,7 @@ import type {
 } from "../protocol.ts";
 import { errorMessage } from "../wire-values.ts";
 import { fingerprint } from "../work/ledger.ts";
-import { writeOpenCodeSettings } from "./config.ts";
+import { clearOpenCodeSettings } from "./config.ts";
 import {
   assessOpenCodeApprovalRisk,
   openCodeApprovalAction,
@@ -27,7 +27,6 @@ import {
   OpenCodeClient,
   OpenCodeHttpError,
   hasOpenCodeModelRequest,
-  normalizeOpenCodeUrl,
   openOpenCodeDesktopSession,
   resolveOpenCodeEndpoint,
   resolveOpenCodeModelRequest,
@@ -72,6 +71,7 @@ export type OpenCodeRecord = {
   reports: Report[];
 };
 
+const NOT_RUNNING = "未检测到运行中的 OpenCode Dev 桌面端，请先打开它";
 const CAPABILITIES: DispatchCapabilities = {
   steer: true,
   cancel: true,
@@ -204,7 +204,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
   private client(): { client: OpenCodeClient; endpoint: OpenCodeEndpoint } {
     const endpoint = this.resolveEndpoint();
     if (!endpoint) {
-      throw new Error("未检测到运行中的 OpenCode Dev 桌面端，请先启动或点「配置连接」填写本机地址");
+      throw new Error(NOT_RUNNING);
     }
     return { client: new OpenCodeClient(endpoint), endpoint };
   }
@@ -288,7 +288,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
         reason = errorMessage(error);
       }
     } else if (!reason) {
-      reason = "未检测到运行中的 OpenCode Dev 桌面端，请先启动或点「配置连接」填写本机地址";
+      reason = NOT_RUNNING;
     }
 
     return {
@@ -311,52 +311,23 @@ export class OpenCodeConnector implements Connector, DispatchPort {
     };
   }
 
-  async configure(
-    input: { url?: string; password?: string; clearPassword?: boolean; testOnly?: boolean },
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const testOnly = input.testOnly === true;
-    const nextUrl = testOnly
-      ? this.configuredUrl
-      : input.url !== undefined
-        ? (input.url.trim() ? normalizeOpenCodeUrl(input.url) : undefined)
-        : this.configuredUrl;
-    const nextPassword = testOnly
-      ? this.configuredPassword
-      : input.clearPassword
-        ? undefined
-        : input.password !== undefined && input.password.trim()
-          ? input.password.trim()
-          : this.configuredPassword;
-
-    const candidateEndpoint = resolveOpenCodeEndpoint(
-      {
-        ...(nextUrl ? { url: nextUrl } : {}),
-        ...(nextPassword ? { password: nextPassword } : {}),
-      },
-      this.env(),
-    );
-    if (!candidateEndpoint) {
-      if (!testOnly) {
-        this.configuredUrl = nextUrl;
-        this.configuredPassword = nextPassword;
-        writeOpenCodeSettings(this.options.dataDir, { url: nextUrl, password: nextPassword });
-      }
-      throw new Error("未检测到运行中的本机 OpenCode Dev 桌面端，请先启动 OpenCode Dev 或填写本机连接地址（如 http://127.0.0.1:49374）");
-    }
-
-    const probe = new OpenCodeClient(candidateEndpoint);
-    await probe.info(signal ?? AbortSignal.timeout(5000));
-
-    if (!testOnly) {
-      this.configuredUrl = nextUrl;
-      this.configuredPassword = nextPassword;
-      writeOpenCodeSettings(this.options.dataDir, { url: nextUrl, password: nextPassword });
-    }
+  /** Keep a saved address while it answers; otherwise follow the service file of the running app. */
+  async connectLocal(signal: AbortSignal): Promise<boolean> {
+    const probe = (endpoint: OpenCodeEndpoint) => new OpenCodeClient(endpoint).info(AbortSignal.any([signal, AbortSignal.timeout(3500)]));
     this.modelsCache = undefined;
-    if (this.sseUrl && this.sseUrl !== candidateEndpoint.url) {
-      this.stopSse();
+    if (this.configuredUrl) {
+      try {
+        await probe(this.resolveEndpoint()!);
+        return true;
+      } catch { /* The saved address is stale; the running app may still be reachable. */ }
     }
+    const running = resolveOpenCodeEndpoint({}, this.env());
+    if (!running || running.serviceFile?.alive === false) return false;
+    await probe(running);
+    if (this.configuredUrl || this.configuredPassword) clearOpenCodeSettings(this.options.dataDir);
+    this.configuredUrl = this.configuredPassword = undefined;
+    if (this.sseUrl && this.sseUrl !== running.url) this.stopSse();
+    return true;
   }
 
   private ensureSse(endpoint: OpenCodeEndpoint) {

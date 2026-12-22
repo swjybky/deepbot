@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { OpenCodeModelEntry, OpenCodeModelRequest, OpenCodeModelSelection } from "../protocol.ts";
 import { isLoopbackHost, readHttpText, requestHttp } from "../runtime/http.ts";
 import { errorMessage, isArray, isRecord } from "../wire-values.ts";
+import { pidAlive } from "./support.ts";
 
 export type OpenCodeServiceFile = {
   id?: string;
@@ -181,16 +182,6 @@ export function normalizeOpenCodeUrl(raw: string): string {
     throw new Error("OpenCode Dev 连接地址只应填写主机和端口，例如 http://127.0.0.1:49374");
   }
   return parsed.origin;
-}
-
-function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
 }
 
 export function defaultOpenCodeServicePaths(env: NodeJS.ProcessEnv = process.env): string[] {

@@ -3,7 +3,7 @@
 侧栏左下角的账号打开「我的设置」模态框，左侧导航有八个分区：通用、模型、智能体、执行器、工具、技能、连接、权限。模型分区见 [模型设置](./model-settings.md)，技能分区见 [技能管理与加载](./skills.md)。本文件覆盖其余六个分区：
 - 通用：前台最大轮数、打开对话时是否展开 Bot 信息、通知与免打扰（含专注免打扰）、软件更新、桌面宠物与语音识别（后两项详见 [桌面宠物与语音识别](./desktop-pet.md)）。
 - 智能体：本机已安装的 CLI 智能体。
-- 执行器：内置执行器的配置，以及 T3 Code 执行器。
+- 执行器：一键接入本机的 T3 Code、OpenCode Dev 和 Herdr，用一条配对链接接入任意一台 T3 Code，以及 Bot 自己执行时的配置。
 - 工具：MCP 工具的添加与管理。
 - 连接：账号登录、设备列表、公共关联文件夹。
 - 权限：文件、浏览器、发布前确认、删除文件四个开关，以及执行器权限审批的「允许 Bot 自主代审执行器权限」开关（默认关闭，对本机 Herdr 与 T3 Code 生效）。
@@ -15,7 +15,10 @@
 - `settings-general-update` 在「通用 → 软件更新」检查 GitHub Release、安装并提示重启。
 - `settings-permissions-toggle` 在「权限」切换开关，例如「允许删除文件」与「允许 Bot 自主代审执行器权限」（均默认关闭）。
 - `settings-agents-list` 「智能体」列出本机检测到的 CLI 智能体。
-- `settings-executors-self` 「执行器」显示内置执行器（`id:connector-self`）。
+- `settings-executors-connect` 「执行器」的「一键接入」（`id:connect-all`）和每行的「接入」（`id:connect-t3code`、`id:connect-opencode`）。
+- `settings-executors-link` 「执行器」里粘贴 T3 Code 配对链接（`id:t3-link`、`id:t3-link-submit`）。
+- `settings-executors-manage` 接入后的「管理」页（`id:manage-<id>` → `id:t3-manage`），改名称和新派工权限，断开和重连。需要真实 T3 Code，见 Gotchas。
+- `settings-executors-self` 「执行器」里 Bot 自己执行时的配置（`id:connector-self`）。
 - `settings-tools-editor` 「工具」里「添加」打开 MCP 编辑器，可以填写后取消。
 - `settings-tools-save` 保存一个 MCP 工具（无法在隔离实例里覆盖，见 Gotchas）。
 - `settings-computer-folder` 「连接」里添加一个公共关联文件夹。
@@ -36,6 +39,7 @@ Preconditions:
 - **系统通知开关。** 运行 `pnpm --silent verify ui run settings-notifications --run <run>`。在「通用」验证 `id:settings-notifications-enabled` 与 `id:settings-notifications-inactive-only` 默认可用（`general-notifications-after.png`），切换仅在窗口未聚焦时提醒（`general-notifications-inactive-only.png`），关闭桌面通知后验证子开关被禁用（`general-notifications-muted.png`），再恢复默认状态。
 - **软件更新。** 运行 `pnpm --silent verify ui run settings-update --run <run>`。实例把自己当成已安装的 1.0.0，`tools/verify/release.mjs` 在本机提供假的 1.1.0 Release。依次截图当前版本（`update-idle.png`）、发现新版本（`update-available.png`）、装好后提示重启（`update-installed.png`）。假安装包只在实例的 HOME 里写一个标记文件。
 - **各分区与 MCP 编辑器、公共文件夹。** 运行 `pnpm --silent verify ui run settings-pages --run <run>`。依次截图「智能体」（`agents.png`）、「执行器」（`executors.png`）、「工具」（`tools.png`）。在「工具」里按 `id:mcp-add` 打开 `id:mcp-editor`，填名称后按 `id:mcp-cancel` 关闭（`mcp-editor.png`）。在「连接」里把实例数据目录添加为公共关联文件夹（`computer.png`）。
+- **执行器接入。** 运行 `pnpm --silent verify ui run settings-executors --run <run>`。依次截图未接入的列表（`executors.png`）、没有打开 T3 Code 时点「接入」的提示（`connect-not-running.png`）、错误链接的报错且草稿还在（`link-invalid.png`）、上下文窗口改成 1M（`self-context.png`）。
 - **持久化。** 运行 `pnpm --silent verify api snapshot --run <run> --pick settings`，核对四项：
   - `permissions.deleteFiles` 为 `true`（默认是 `false`）。
   - `permissions.herdrBotApproval` 为 `true`（默认是 `false`）。
@@ -54,6 +58,7 @@ Preconditions:
 - 「前台最大轮数」是 `AutoField`，用 `submit` 提交；超出范围的值会被恢复。
 - 权限开关没有 testID，用标题文字的无障碍标签定位：「读取和保存本地文件」「使用浏览器」「发布或发送前先问我」「允许删除文件」「允许 Bot 自主代审执行器权限」。前三个默认开，后两个默认关。
 - 「智能体」显示的是本机真实安装的 CLI（`agy`、`claude`、`codex`），所以截图内容因机器而异；「刷新」和「测试」会调用真实的 CLI 和网络，不在隔离范围内。
-- 「执行器」里的 T3 Code 需要真实的 T3 服务，日志里会反复出现「请在「我的设置 → 执行器 → T3 Code」填写本机端口」，这是正常的。
+- 场景只覆盖没有 T3 Code 时的接入。要证明能接入成功，起一个一次性的 T3 Code 服务：`T3CODE_HOME=<临时目录> t3 serve --base-dir <临时目录> --host 127.0.0.1 --port <空闲端口> --no-browser`，再把 `<实例目录>/home/.t3` 链接到这个临时目录，然后按「一键接入」。用完停掉服务。不要对用户自己的 `~/.t3` 签发配对码。
+- Herdr 一行显示的是本机真实安装的智能体，截图内容因机器而异。
 - 左侧导航只能在原生 GTK 上按，无头引擎会报 `no pressable view`。
 - 删除工具的确认框标题是「删除工具」，按钮是「取消」「删除」。

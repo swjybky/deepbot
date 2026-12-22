@@ -55,15 +55,12 @@ for (const reducedMotion of [false, true]) {
     await app.press("id:sidebar-team-mode");
     await app.waitFor("id:sidebar-list-zone");
 
-    // 5. Open SettingsDialog, switch vertical nav sections rapidly, and toggle disclosure.
+    // 5. Open SettingsDialog, switch vertical nav sections rapidly.
     await app.press("id:sidebar-account");
     await app.waitFor("id:settings");
     await app.press("id:settings-models");
     await app.press("id:settings-executors");
-    await app.waitFor("id:connector-self");
-    await app.press("id:self-configure");
-    await app.waitFor("id:executor-thinking");
-    await app.press("id:self-configure");
+    await app.waitFor("id:connector-self >> id:executor-thinking");
     await app.press("label:关闭设置");
     await app.waitFor("id:settings", { state: "gone" });
   });

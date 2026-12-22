@@ -78,18 +78,20 @@ export DEEPBOT_DATA_DIR=/绝对路径/隔离数据目录
 
 ### 执行器与工具
 
-「我的设置 → 执行器」管理 T3 Code、Herdr 和已有的自定义 ACP。「执行偏好」配置 Bot 自己的后台事项。「我的设置 → 工具」管理 MCP 服务和 Bot 授权。
+「我的设置 → 执行器」管理 T3 Code、OpenCode Dev、Herdr 和已有的自定义 ACP。「Bot 自己执行时」配置 Bot 自己的后台事项。「我的设置 → 工具」管理 MCP 服务和 Bot 授权。
 
-在「我的设置 → 执行器 → T3 Code → 配置连接」填写 T3 实际监听的本机端口（1–65535），再配置新派工权限和凭据。例如 T3 监听 `3773`，端口栏就填 `3773`。
+「一键接入」会找到这台电脑上正在运行的 T3 Code、OpenCode Dev 和 Herdr，地址和授权都不用填。T3 Code 的端口从它的数据目录（`~/.t3`，或 `T3CODE_HOME`）读取，授权由它自带的 `t3` 命令签发。
 
-- **派活连接**接受 T3 Code 的 Sharing & access 配对链接、配对码或 MCP 密钥。新派工默认「完全访问」。普通配对链接按所选档位申请，带访问级别的 MCP 码沿用该级别。已配对的低权限连接需要重新授权才能使用完全访问。
-- **审批连接**使用另一个设备配对链接或审批密钥。DeepBot 只申请 `orchestration:read` 和 `orchestration:operate`，并只读写自己派出的事项中的活跃审批。两个配对码各使用一次。本机局域网链接可通过本机回环地址完成配对。
+其他电脑上的 T3 Code，或者本机没有 `t3` 命令时，用一条配对链接接入。在 T3 Code 打开 Settings → Sharing & access，点 Create pairing link，把整条链接粘贴到「用链接接入 T3 Code」。链接只能用一次，约 5 分钟后过期。DeepBot 用它同时换取派活和审批两份授权，不用再单独配置审批。
 
-连接成功后，会话密钥保存到当前数据目录的 `connectors.json`（0600），连接即时生效。留空的凭据字段保留已保存值。内置 T3 Code 卡片仍支持 `DEEPBOT_T3_TOKEN`、配置文件的 `t3.token` 和 `DEEPBOT_T3_ENDPOINT`，以桌面保存的端口和密钥优先。旧配置若只有密钥，首次填写端口并验证成功后沿用原凭据。
+- 本机 T3 Code 的新派工默认「完全访问」，其他电脑默认「逐次审批」。两者都可以在「管理」里改。
+- 授权有效期是 30 天。过期后再接入一次即可，名称、权限和派工记录都会保留。
+- 其他电脑支持 HTTPS 和可信局域网的 HTTP 私有 IP（RFC 1918 IPv4 或 IPv6 ULA），对方需要先在 T3 Code 中开启[网络访问](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md#pair-over-a-lan-or-private-network)。HTTP 会明文传输授权，所以这种连接只用来派活，权限请求要到那台电脑的 T3 Code 里处理。
+- DeepBot 只处理自己派出的事项中的活跃审批。
 
-从「添加执行器」连接另一台 T3 Code 时，派活支持 HTTPS 和可信局域网的 HTTP 私有 IP（RFC 1918 IPv4 或 IPv6 ULA）。HTTP 会明文传输派活配对数据和 MCP 凭据。审批连接选填，使用 HTTPS/WSS 或本机回环，派活可独立使用。使用另一台电脑的局域网地址前，需要在对方的 T3 Code 中开启[网络访问](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md#pair-over-a-lan-or-private-network)。
+授权保存在当前数据目录的 `connectors.json`（0600），连接即时生效。`DEEPBOT_T3_TOKEN`、`DEEPBOT_T3_ENDPOINT` 和配置文件的 `t3.token` 仍然有效，在界面上接入后以界面的为准。
 
-T3 Code 的查询工具进 code mode。开线程、补充、停止和回传请求只走派活，DeepBot 开出的每个 T3 线程都登记为事项。T3 的结构化问题在原聊天中答复，配对审批连接后可直接批准或拒绝。Bot 对能核实的工作区内常规操作单次代批，记录在事项详情。用户明确要求本人审批的事项使用「逐次审批」，收到的权限请求由用户决定。T3 和所选提供方决定实际可用的运行模式和发出的请求。
+T3 Code 的查询工具进 code mode。开线程、补充、停止和回传请求只走派活，DeepBot 开出的每个 T3 线程都登记为事项。T3 的结构化问题在原聊天中答复，权限请求可以直接批准或拒绝。Bot 对能核实的工作区内常规操作单次代批，记录在事项详情。用户明确要求本人审批的事项使用「逐次审批」，收到的权限请求由用户决定。T3 和所选提供方决定实际可用的运行模式和发出的请求。
 
 派给 T3 无需点名。你说了「不要用 T3」的那批消息不会派给它。事项目录要先登记为 T3 项目，Bot 可以用 T3 的 `t3_project_create` 登记。可显式配置 `DEEPBOT_T3_PROVIDER` 和 `DEEPBOT_T3_MODEL` 覆盖连接器默认模型；未显式覆盖时沿用目标 T3 项目保存的完整默认模型与选项，DeepBot 自身使用的模型（含本机 Codex）不会覆盖 T3。
 

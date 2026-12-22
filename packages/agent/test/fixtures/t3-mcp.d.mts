@@ -48,7 +48,7 @@ export function startT3Fixture(options: {
     forceQueueOnAuto?: boolean;
   };
   token?: string;
-  pairingCodes?: Record<string, Access>;
+  label?: string;
   initialAccess?: Access;
   omitTools?: string[];
   host?: string;
@@ -70,8 +70,11 @@ export function startT3Fixture(options: {
     threads: FixtureThread[];
     projects: { id: string; workspaceRoot: string; title?: string; defaultModelSelection?: T3ModelSelection | null }[];
     approvals: Access[];
+    cliCodes: number;
     replies: { action: "respond"; threadId: string; requestId: string; answers: RemoteAnswers }[];
   };
+  pairLink: (scopes?: string[]) => string;
+  installLocal: (home: string) => Promise<void>;
   expireSessions: () => void;
   answerQuestionInUi: (threadId: string, requestId: string, answers: RemoteAnswers) => void;
   startDelegatedWait: (threadId: string, runId: string, options?: { assistantText?: string | null; threadStatus?: Status; blockedOnThreadWait?: boolean; pendingBackgroundTasks?: unknown[]; taskId?: string; childThreadId?: string }) => void;

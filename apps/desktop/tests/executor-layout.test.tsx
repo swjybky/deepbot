@@ -5,10 +5,8 @@ const shot = async (app: { screenshot(path?: string | null): Promise<Uint8Array>
 };
 test("executor page renders self's settings and commits a change", async () => {
  const app = await open("../FixtureApp.tsx", { width: 1280, height: 800, platform: "linux", host: { params: { executorPage: true } } });
- await app.press("id:self-configure");
- await app.waitFor("id:executor-thinking");
+ await app.waitFor("id:connector-self >> id:executor-thinking");
  await app.wait(500);
- expect(app.shows("text:Bot 自己")).toBe(true);
  expect(app.shows("text:/SKILL\\.md/")).toBe(true);
  await shot(app, "/tmp/deepbot-executor-page.png");
  await app.press("id:executor-context"); await app.wait(300);
@@ -18,51 +16,33 @@ test("executor page renders self's settings and commits a change", async () => {
  const updates = JSON.parse(app.storage().commands ?? "[]").filter((c: { type: string }) => c.type === "settings.update");
  expect(updates.slice(-1)[0]).toMatchObject({ settings: { executor: { contextWindow: 1000000, images: false } } });
  await shot(app, "/tmp/deepbot-executor-after.png");
- await app.press("id:self-configure");
  expect(app.shows("id:connector-self >> text:1M")).toBe(true);
- expect(app.shows("id:connector-self >> text:关 · 开")).toBe(true);
 });
 
-test("executor and tool pages keep their own tiles and drafts", async () => {
+test("executor and tool pages keep their own rows and drafts", async () => {
  const app = await open("../FixtureApp.tsx", {
   width: 1280, height: 800, platform: "linux", host: { params: { executorPage: true, emptyMcp: true } },
  });
- await app.waitFor("id:executor-grid-row-0 >> id:connector-t3code");
- expect(app.shows("id:executor-grid-row-0 >> id:connector-herdr")).toBe(true);
- expect(app.shows("id:executor-grid-row-1 >> id:executor-add >> text:远端 T3 Code")).toBe(true);
- expect(app.shows("id:executor-grid >> id:connector-self")).toBe(false);
+ await app.waitFor("id:executor-local >> id:connector-t3code");
+ expect(app.shows("id:executor-local >> id:connector-herdr")).toBe(true);
+ expect(app.shows("id:executor-local >> id:connector-self")).toBe(false);
+ expect(app.shows("id:executor-remote")).toBe(false);
  expect(app.shows("id:connector-acp:codex")).toBe(false);
  expect(app.shows("id:settings-connections")).toBe(false);
  expect(app.shows("id:mcp-grid")).toBe(false);
 
- await app.press("id:self-configure");
- expect(app.shows("id:connector-self >> id:executor-thinking")).toBe(true);
- expect(app.shows("id:executor-grid-row-0 >> id:connector-t3code")).toBe(true);
- expect(app.shows("id:executor-grid-row-0 >> id:connector-herdr")).toBe(true);
- await app.press("id:self-configure");
-
- await app.press("id:t3-configure");
- expect(app.shows("id:executor-grid-row-0 >> id:t3-token-editor")).toBe(true);
- expect(app.shows("id:executor-grid-row-0 >> id:executor-grid-placeholder")).toBe(false);
- expect(app.shows("id:executor-grid-row-1 >> id:connector-herdr")).toBe(true);
- expect(app.shows("id:t3-mode-status")).toBe(false);
- await app.type("id:t3-token", "test-draft");
+ await app.type("id:t3-link", "test-draft");
  await app.host.send("refresh-snapshot", true);
- expect(app.value("id:t3-token")).toBe("test-draft");
- await app.press("id:self-configure");
- expect(app.value("id:t3-token")).toBe("test-draft");
+ expect(app.value("id:t3-link")).toBe("test-draft");
+ // The draft holds a pairing code, so it does not outlive the settings window.
  await app.press("label:关闭设置");
  await app.press("id:sidebar-account");
  await app.press("id:settings-executors");
- expect(app.shows("id:t3-token-editor")).toBe(false);
- expect(app.shows("id:executor-thinking")).toBe(false);
- await app.press("id:executor-add");
- await app.waitFor("id:remote-t3-editor");
- await app.press("id:remote-t3-cancel");
- await app.waitFor("id:executor-add");
+ await app.waitFor("id:t3-link");
+ expect(app.value("id:t3-link")).toBe("");
 
  await app.press("id:settings-tools");
- expect(app.shows("id:executor-grid")).toBe(false);
+ expect(app.shows("id:executor-local")).toBe(false);
  expect(app.shows("id:connector-self")).toBe(false);
  expect(app.shows("id:mcp-grid-row-0 >> id:mcp-grid-placeholder")).toBe(true);
  await app.press("label:暂无工具，添加工具");
@@ -74,7 +54,7 @@ test("executor and tool pages keep their own tiles and drafts", async () => {
  expect(app.value("id:mcp-name")).toBe("待保存工具");
  expect(app.value("id:mcp-url")).toBe("https://example.test/mcp");
  await app.press("id:settings-executors");
- await app.waitFor("id:executor-grid");
+ await app.waitFor("id:executor-local");
  expect(app.shows("id:mcp-editor")).toBe(false);
  await app.press("id:settings-tools");
  await app.waitFor("id:mcp-add >> text:暂无工具");
@@ -90,9 +70,10 @@ test("executor and tool cards confirm deletion with the matching kind", async ()
  const mcp = "id:connection-delete-github";
  const acp = "id:connection-delete-acp:hermes";
  await app.waitFor(executor);
- expect(app.shows("id:executor-grid >> id:connector-acp:hermes")).toBe(true);
+ expect(app.shows("id:executor-local >> id:connector-acp:hermes")).toBe(true);
  expect(app.shows("id:connector-github")).toBe(false);
  expect(app.shows("id:connector-acp:codex")).toBe(false);
+ expect(app.shows("id:executor-remote >> id:connector-t3-remote-test")).toBe(true);
  for (const id of ["self", "t3code", "herdr"]) {
   expect(app.shows(`id:connector-${id}`)).toBe(true);
   expect(app.shows(`id:connection-delete-${id}`)).toBe(false);
@@ -153,7 +134,7 @@ test("work detail renders self two-line live progress summary", async () => {
  await shot(app, "/tmp/deepbot-work-live-progress.png");
 });
 
-test("executor page renders remote Herdr machine cards with status, agents, and refresh", async () => {
+test("executor page renders remote Herdr machine rows with status, agents, and refresh", async () => {
  const app = await open("../FixtureApp.tsx", {
   width: 1280, height: 800, platform: "linux", host: { params: { executorPage: true, herdrRemoteConnectors: true } },
  });
@@ -161,16 +142,15 @@ test("executor page renders remote Herdr machine cards with status, agents, and 
  await app.waitFor("id:connector-herdr:vps");
  await app.waitFor("id:connector-herdr:gpu");
  expect(app.shows("id:connector-herdr:vps >> text:Herdr · vps")).toBe(true);
- expect(app.shows("id:connector-herdr:vps >> text:远端 Herdr · ubuntu@10.0.0.12")).toBe(true);
+ expect(app.shows("id:connector-herdr:vps >> text:/ubuntu@10\\.0\\.0\\.12/")).toBe(true);
  expect(app.shows("id:connector-herdr:vps >> text:可派活")).toBe(true);
- expect(app.shows("id:connector-herdr:vps >> text:Claude Code、Codex")).toBe(true);
- expect(app.shows("id:connector-herdr:vps >> text:人工审批（标注机器名）")).toBe(true);
+ expect(app.shows("id:connector-herdr:vps >> text:/Claude Code、Codex/")).toBe(true);
  expect(app.shows("id:connector-herdr:vps >> text:/\\/srv\\/app/")).toBe(true);
 
  expect(app.shows("id:connector-herdr:gpu >> text:Herdr · gpu")).toBe(true);
  expect(app.shows("id:connector-herdr:gpu >> text:需登录")).toBe(true);
  expect(app.shows("id:connector-herdr:gpu >> text:/hc machine login gpu/")).toBe(true);
- expect(app.shows("id:connector-herdr:gpu >> text:未探测到（可按名尝试）")).toBe(true);
+ expect(app.shows("id:connector-herdr:gpu >> text:/可按名尝试/")).toBe(true);
  expect(app.shows("id:herdr-refresh-gpu")).toBe(true);
 
  await app.press("id:herdr-refresh");

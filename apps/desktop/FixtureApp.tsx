@@ -1103,28 +1103,25 @@ setAgentTransport({
   if (command.type === "model.add-many") snapshot = { ...snapshot, modelConfigs: [...snapshot.modelConfigs, ...command.models.map((model, i) => ({ ...command.config, id: `${command.config.id}-${i + 1}`, name: model, model, hasApiKey: !!command.apiKey }))] };
   if (command.type === "model.delete") snapshot = { ...snapshot, modelConfigs: snapshot.modelConfigs.filter(c => c.id !== command.modelConfigId) };
   if (command.type === "connector.delete") snapshot = { ...snapshot, connectors: snapshot.connectors.filter(c => c.id !== command.connectorId) };
-  if (command.type === "connector.t3.configure") {
-   const localPort = command.localPort;
-   if (localPort !== "3773" || command.token !== "http://localhost:3773/pair#token=ABCD2345WXYZ") {
-    const message = command.token === "old-sidecar" ? "未知的协议命令" : "T3 Code MCP HTTP 401，密钥无效或缺失";
-    push({ type: "error", requestId: command.requestId, message });
+  const attached = command.type === "connector.local.connect" && !host.params.noLocalExecutors;
+  if (command.type === "connector.t3.link" || (attached && command.connectorId !== "opencode")) {
+   if (command.type === "connector.t3.link" && command.link !== "http://localhost:3773/pair#token=ABCD2345WXYZ") {
+    push({ type: "error", requestId: command.requestId, message: command.link === "old-sidecar" ? "未知的协议命令" : "T3 Code 配对链接已失效或已用过，请重新创建一条" });
     return;
    }
-   snapshot = { ...snapshot, connectors: snapshot.connectors.map(c => c.id === "t3code" ? availableConnector(c, { tools: 3, t3: { runtimeMode: "full-access", approvalAvailable: false, localPort } }) : c) };
+   snapshot = { ...snapshot, connectors: snapshot.connectors.map(c => c.id === "t3code" ? availableConnector(c, { tools: 3, t3: { runtimeMode: "full-access", approvalAvailable: true, desktopLocal: true, localPort: "3773" } }) : c) };
   }
-  if (command.type === "connector.opencode.configure") {
-   if (command.url && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/.test(command.url)) {
-    push({ type: "error", requestId: command.requestId, message: "OpenCode Dev 执行器仅支持本机连接（127.0.0.1 / localhost）" });
-    return;
-   }
-   const activeUrl = command.url?.trim() || "http://127.0.0.1:49374";
+  if (command.type === "connector.t3.save") {
+   snapshot = { ...snapshot, connectors: snapshot.connectors.map(c => c.id === command.connectorId && c.t3
+    ? { ...c, name: command.name ?? c.name, t3: { ...c.t3, runtimeMode: command.runtimeMode ?? c.t3.runtimeMode } } : c) };
+  }
+  if (attached && command.connectorId !== "t3code") {
    snapshot = {
     ...snapshot,
     connectors: snapshot.connectors.map(c => c.id === "opencode" ? availableConnector(c, {
      opencode: {
-      ...(command.url?.trim() ? { configuredUrl: command.url.trim() } : {}),
-      activeUrl,
-      hasPassword: Boolean(command.password?.trim() || c.opencode?.hasPassword),
+      activeUrl: "http://127.0.0.1:49374",
+      hasPassword: false,
       version: "0.0.0-dev-1427",
       defaultModel: { providerID: "google-ai-plan", modelID: "gemini-4-neon" },
       models: [{ providerID: "google-ai-plan", id: "gemini-4-neon", name: "Gemini 4 Neon", variants: ["low", "high"] }],

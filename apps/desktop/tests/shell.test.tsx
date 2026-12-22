@@ -412,37 +412,27 @@ test("toggles the executor Bot approval permission switch on and off from defaul
  });
 });
 
-test("configures a T3 Code pairing link and keeps the draft on a backend error", async () => {
+test("connects T3 Code from one pasted link and keeps the draft on a backend error", async () => {
  const app = await open("../FixtureApp.tsx", desktop);
  await app.waitFor("id:message-m1");
  await app.press("id:sidebar-account");
  await app.press("id:settings-executors");
- expect(app.count("id:t3-configure")).toBe(1);
- await app.press("id:t3-configure");
- expect(app.enabled("id:t3-token-save")).toBe(false);
- await app.type("id:t3-token", "unused-key");
- await app.press("id:t3-token-cancel");
- expect(commands(app).filter(c => c.type === "connector.t3.configure")).toHaveLength(0);
- await app.press("id:t3-configure");
- expect(app.enabled("id:t3-token-save")).toBe(false);
- await app.type("id:t3-local-port", "377");
+ expect(app.enabled("id:t3-link-submit")).toBe(false);
+ await app.type("id:t3-link", "old-side");
  await app.host.send("refresh-snapshot");
- await app.keyboard.press("3");
- expect(app.value("id:t3-local-port")).toBe("3773");
- await app.type("id:t3-token", "old-sidecar");
- await app.press("id:t3-token-save");
+ await app.keyboard.press("c"); await app.keyboard.press("a"); await app.keyboard.press("r");
+ expect(app.value("id:t3-link")).toBe("old-sidecar");
+ await app.press("id:t3-link-submit");
  await app.waitFor("text:错误：DeepBot 后台尚未加载此操作，请重启应用后重试");
- expect(app.enabled("id:t3-token-save")).toBe(true);
- await app.clear("id:t3-token");
+ expect(app.value("id:t3-link")).toBe("old-sidecar");
+ await app.clear("id:t3-link");
  const link = "http://localhost:3773/pair#token=ABCD2345WXYZ";
- await app.type("id:t3-token", link);
- await app.submit("id:t3-token");
- await app.waitFor("id:connector-t3code >> text:可用");
- await app.waitFor("id:t3-token-editor", { state: "gone" });
- expect(commands(app).filter(c => c.type === "connector.t3.configure").map(c => c.token)).toEqual(["old-sidecar", link]);
+ await app.type("id:t3-link", `  ${link} `);
+ await app.submit("id:t3-link");
+ await app.waitFor("id:connector-t3code >> text:可派活");
  await app.waitFor("id:feedback-success");
- await app.press("id:t3-configure");
- expect(app.value("id:t3-local-port")).toBe("3773");
+ expect(app.value("id:t3-link")).toBe("");
+ expect(commands(app).filter(c => c.type === "connector.t3.link").map(c => c.link)).toEqual(["old-sidecar", link]);
  await app.press("id:settings-tools");
  expect(app.shows("id:connector-github >> text:已连接")).toBe(true);
 });
@@ -1043,8 +1033,6 @@ test("feedback renders over the native settings surface", async () => {
 test("executor settings show self's defaults and commit each change", async () => {
  const app = await open("../FixtureApp.tsx", desktop);
  await app.waitFor("id:message-m1"); await app.press("id:sidebar-account"); await app.press("id:settings-executors");
- expect(app.shows("text:Bot 自己")).toBe(true);
- await app.press("id:self-configure");
  expect(app.shows("text:中")).toBe(true); expect(app.shows("text:跟随模型")).toBe(true);
  await app.press("id:executor-thinking"); await app.press("text:高");
  expect(commands(app).filter((c) => c.type === "settings.update").slice(-1)[0]).toMatchObject({ settings: { executor: { thinkingLevel: "high", contextWindow: 0, images: true, projectInstructions: true } } });

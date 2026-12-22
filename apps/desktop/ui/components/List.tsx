@@ -45,8 +45,6 @@ export interface ListRowProps {
   leading?: JSX.Element;
   /** The control on the right: a Switch, a SelectField, a Button, a status dot. */
   trailing?: JSX.Element;
-  /** Inset is already supplied by the containing card. */
-  flush?: boolean;
   testID?: string;
 }
 
@@ -54,7 +52,7 @@ export interface ListRowProps {
 export function ListRow(props: ListRowProps) {
   const density = DensityContext();
   return (
-    <View testID={props.testID} class={`flex-row items-center gap-3 ${props.flush ? "py-2.5" : rowPadding[density]}`}>
+    <View testID={props.testID} class={`flex-row items-center gap-3 ${rowPadding[density]}`}>
       {props.icon ? <Icon name={props.icon} size={density === "compact" ? 16 : 20} color={token("muted-foreground")} /> : null}
       {props.leading}
       <View class="min-w-0 flex-1 gap-0.5">
