@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, symlink, rm, readFile, readdir, open, chmod } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
 import { DeepBotApp } from "../src/runtime/app.ts";
 import { createDeterministicTestModels } from "../test/multihost-models.ts";
@@ -862,4 +863,153 @@ test("FilePreviews fast-fails viewer on bulk error/disconnect and transparently 
   assert.ok(viewerReqId);
   previews.bulkDisconnected("数据通道心跳超时");
   await assert.rejects(viewerTask, /数据通道已断开/);
+});
+
+test("local inline static images return direct persistent file URLs without temp cache or images.prepare while preserving GIF, checksum, cancel, and remote boundaries", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "preview-local-direct-"));
+  const env = { DEEPBOT_HOST_GUARD_DIR: join(dir, "guard") };
+  const events: import("../src/protocol.ts").AgentMessage[] = [];
+  const app = await DeepBotApp.open({
+    dataDir: dir,
+    provider: "test",
+    modelId: "test-model",
+    models: createDeterministicTestModels("local").models,
+    hostGuardEnv: env,
+    multihost: { env },
+    emit: (event) => { events.push(event); },
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const f = await seedPreview(app);
+  const pngBytes = f.docs[2]!;
+  const localPng = join(f.cwd, "direct-shot.png");
+  await writeFile(localPng, pngBytes);
+  // Minimal valid 1x1 GIF89a image.
+  const gifBytes = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+  const localGif = join(f.cwd, "anim.gif");
+  await writeFile(localGif, gifBytes);
+
+  const hostedId = createHash("sha256").update(pngBytes).digest("hex");
+  await mkdir(join(dir, "chat-images"), { recursive: true });
+  const hostedPath = join(dir, "chat-images", hostedId);
+  await writeFile(hostedPath, pngBytes);
+
+  const pngKey = await previewImageKey(localPng);
+  const gifKey = await previewImageKey(localGif);
+  const hostedKey = await previewImageKey("hosted-direct.png");
+  const msgId = "local-direct-msg";
+  await app.mutate((l) => {
+    l.data.messages.push({
+      id: msgId,
+      threadId: f.bot.threadId,
+      author: { kind: "bot", id: f.bot.id },
+      kind: "text",
+      text: `![直出图](<${localPng}>)\n\n![托管直出](hosted-direct.png)\n\n![动图](<${localGif}>)`,
+      createdAt: Date.now(),
+      requestId: "local-direct-seed",
+      hostedImages: {
+        [hostedKey]: { id: hostedId, mimeType: "image/png", name: "hosted-direct.png", source: "roots" },
+      },
+    });
+  });
+
+  const base = { ownerHostId: app.multihost.hostId, botId: f.bot.id, ownerEpoch: f.bot.ownerEpoch ?? 0 };
+  const resolveCmd = async (source: PreviewRef["source"], delivery: "file" | "data" = "file") => {
+    const reqId = randomUUID();
+    await app.command({ type: "preview.resolve", requestId: reqId, ref: { ...base, source }, delivery });
+    const ready = events.find((e) => e.type === "preview.ready" && e.requestId === reqId);
+    assert.ok(ready?.type === "preview.ready");
+    return { reqId, file: ready.file };
+  };
+
+  // 1. Local static PNG returns direct file:// URL to original file, leaving cache/file-previews empty.
+  const directPng = await resolveCmd({ kind: "messageImage", messageId: msgId, imageKey: pngKey }, "file");
+  assert.equal(directPng.file.meta.mime, "image/png");
+  assert.equal(fileURLToPath(directPng.file.content), localPng);
+  const cacheEntries = await readdir(join(dir, "cache", "file-previews")).catch(() => []);
+  assert.deepEqual(cacheEntries, [], "direct local inline image must not copy temp .img into PreviewCache");
+
+  // 2. Local hosted snapshot returns direct file:// URL to chat-images/<sha256> and stays valid after preview.release.
+  const directHosted = await resolveCmd({ kind: "messageImage", messageId: msgId, imageKey: hostedKey }, "file");
+  assert.equal(fileURLToPath(directHosted.file.content), hostedPath);
+  await app.command({ type: "preview.release", requestId: randomUUID(), readId: directHosted.reqId });
+  assert.deepEqual(await readFile(hostedPath), pngBytes);
+
+  // 3. Local delivery="data" still returns base64 data URI directly without temp files.
+  const dataPng = await resolveCmd({ kind: "messageImage", messageId: msgId, imageKey: pngKey }, "data");
+  assert.ok(dataPng.file.content.startsWith("data:image/png;base64,"));
+  assert.deepEqual(Buffer.from(dataPng.file.content.split(",")[1]!, "base64"), pngBytes);
+
+  // 4. Local GIF still runs images.prepare conversion (never raw image/gif) and returns static data URI.
+  const staticGif = await resolveCmd({ kind: "messageImage", messageId: msgId, imageKey: gifKey }, "file");
+  assert.notEqual(staticGif.file.meta.mime, "image/gif");
+  assert.ok(staticGif.file.content.startsWith(`data:${staticGif.file.meta.mime};base64,`));
+
+  // 5. Local direct openPreviewSource skips images.prepare while remote (local=false) still invokes it.
+  const realImages = await createNodePhotonImages();
+  let prepareCalls = 0;
+  const spyImages = {
+    prepare: async (...args: Parameters<typeof realImages.prepare>) => {
+      prepareCalls += 1;
+      return realImages.prepare(...args);
+    },
+  };
+  const openWith = (source: PreviewRef["source"], local: boolean) => openPreviewSource({
+    ref: { ...base, source }, local, hostId: app.multihost.hostId, dataDir: dir, images: spyImages, active: () => true,
+    ledger: () => app.ledgerSnapshot(), message: (id, thread) => app.findMessage(id, thread),
+    roots: (b, l) => app.rootsOf(b, l), assertOwner: (b) => app.multihost.assertBotExecutable(b),
+  });
+  const localReader = await openWith({ kind: "messageImage", messageId: msgId, imageKey: pngKey }, true);
+  assert.equal(prepareCalls, 0, "local static inline image must skip images.prepare");
+  assert.equal(localReader.directFilePath, localPng);
+  await localReader.close();
+
+  const remoteReader = await openWith({ kind: "messageImage", messageId: msgId, imageKey: pngKey }, false);
+  assert.equal(prepareCalls, 1, "remote unhosted image must still run images.prepare");
+  assert.equal(remoteReader.directFilePath, undefined);
+  await remoteReader.close();
+
+  // 6. Tampered hosted snapshot is caught even on local direct path (stat version changes -> cache miss -> sha mismatch).
+  const tampered = Buffer.from(pngBytes);
+  tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 0xff;
+  await writeFile(hostedPath, tampered);
+  await assert.rejects(
+    openWith({ kind: "messageImage", messageId: msgId, imageKey: hostedKey }, true),
+    /校验未通过/,
+  );
+
+  // 7. In-flight local inline resolve cancels cleanly on preview.release and closes any late reader.
+  let closeCalled = false;
+  let resolveLateOpen!: (reader: import("../src/runtime/preview-source.ts").PreviewReader) => void;
+  const cancelPreviews = new FilePreviews({
+    host: "local-host",
+    dataDir: join(dir, "fp-cancel"),
+    relay: () => undefined,
+    online: () => true,
+    visible: () => true,
+    open: () => new Promise((resolve) => { resolveLateOpen = resolve; }),
+    inspect: async () => { throw new Error("unused"); },
+  });
+  t.after(() => cancelPreviews.clear());
+  const localRef: PreviewRef = {
+    ownerHostId: "local-host",
+    botId: "b1",
+    ownerEpoch: 0,
+    source: { kind: "messageImage", messageId: "m1", imageKey: "d".repeat(64) },
+  };
+  const pendingLocal = cancelPreviews.resolve("cancel-local-ui", localRef, () => {}, () => {}, "file");
+  cancelPreviews.release("cancel-local-ui");
+  await assert.rejects(pendingLocal, /预览已关闭/);
+  resolveLateOpen({
+    meta: { name: "late.png", kind: "image", mime: "image/png", bytes: 4, originalBytes: 4, truncated: false, version: "1" },
+    directFilePath: localPng,
+    read: async () => Buffer.from("1234"),
+    check: async () => {},
+    close: async () => { closeCalled = true; },
+  });
+  await Promise.resolve();
+  assert.equal(closeCalled, true, "late reader opened after cancellation must be closed immediately");
 });

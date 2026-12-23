@@ -9,11 +9,19 @@ import type { ScreenRect } from "../components/motion";
 import { pickSaveFile } from "../services/folder-picker";
 import { currentBot, currentMessages } from "./bots";
 import { notify } from "./feedback";
-import { runtime, revealMessageFile, openMessageFile, openExternal, viewFile, inspectFile, downloadFile, type MessageLinkAction } from "./runtime";
+import { runtime, rtLocalHost, revealMessageFile, openMessageFile, openExternal, viewFile, inspectFile, downloadFile, type MessageLinkAction } from "./runtime";
 import type { ChatMessage } from "./types";
 import { closeModal, openLibraryPreview, type PreviewGallery, type PreviewGalleryItem } from "./ui";
 
-const inlineImages = createMarkdownImageLoader(viewFile, 4);
+const inlineImages = createMarkdownImageLoader(viewFile, {
+  maxConcurrent: 4,
+  localMaxConcurrent: 8,
+  isLocal: (ref) => {
+    const localHostId = rtLocalHost()?.hostId;
+    return Boolean(localHostId && ref.ownerHostId === localHostId);
+  },
+  deferDrain: true,
+});
 export const enqueueInlineImage = inlineImages.enqueue;
 let previewOpenSeq = 0;
 
@@ -203,7 +211,13 @@ export function viewDirectFile(ref: PreviewRef, update: PreviewUpdate, systemPat
 export function markdownImageSourceForParent(parentRef: PreviewRef): MarkdownImageSource | undefined {
   return inlineImages.sourceForParent(parentRef);
 }
-export function markdownImageSourceForMessage(botId: string, messageId: string, ownerHostId?: string, ownerEpoch?: number): MarkdownImageSource {
+export function markdownImageSourceForMessage(
+  botId: string,
+  messageId: string,
+  ownerHostId?: string,
+  ownerEpoch?: number,
+  priority?: number,
+): MarkdownImageSource {
   const base = ownerHostId !== undefined && ownerEpoch !== undefined
     ? { ownerHostId, botId, ownerEpoch }
     : fileRef({ kind: "messageImage", messageId, imageKey: "" }, botId);
@@ -212,6 +226,7 @@ export function markdownImageSourceForMessage(botId: string, messageId: string, 
     botId: base.botId,
     ownerEpoch: base.ownerEpoch,
     messageId,
+    ...(priority === undefined ? {} : { priority }),
   });
 }
 export async function openMessageImagePreview(messageId: string, href: string, alt?: string) {

@@ -7,6 +7,7 @@ import { sendCommand, startAgent, subscribeAgent, openArtifactFile, openMessageF
 import { reconcileHistorySnapshot } from "./history";
 import { clearPendingThreadSends, failPendingSend, failSendingOnDisconnect, reconcilePendingSends } from "./pending-sends";
 import { clearThreadImages } from "./chat-images";
+import { evictMarkdownImagesByScopePrefix } from "../components/markdown-image";
 import { receiveAppUpdate } from "./app-update";
 import { recordLocalAgentRefreshResult, syncLocalAgentsFromSnapshot } from "./local-agents";
 export { viewFile, inspectFile, downloadFile, openMessageFile, readPeerPanel, readMessageHistory, readMessageImage, requestId, forgetCommand, type DownloadedFile } from "../services/agent";
@@ -146,6 +147,11 @@ function clearGuestThread(previous: SnapshotView, threadId: string) {
   forgetThreadCommands(threadId, ids);
   clearPendingThreadSends(threadId);
   clearThreadImages(threadId);
+  for (const bot of previous.bots) {
+    if (bot.threadId !== threadId) continue;
+    const hostId = bot.homeHostId || previous.localHost?.hostId || "";
+    evictMarkdownImagesByScopePrefix(`${hostId}:${bot.id}:`);
+  }
   if (replyTarget()?.threadId === threadId) replyTarget.set(null);
   dismissFeedback(`thread-error:${threadId}`);
 }

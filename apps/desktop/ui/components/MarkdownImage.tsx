@@ -1,12 +1,28 @@
 import { computed, effect, Image, signal, Text, untracked, View } from "nsh";
 import type { TextViewImage } from "nsh/base";
-import { parseMarkdownImageTarget, previewImageKey, type PreviewState, type PreviewUpdate } from "../../../../packages/agent/src/protocol";
+import { parseMarkdownImageTarget, previewImageKey, type PreviewState, type PreviewUpdate, type ViewedFile } from "../../../../packages/agent/src/protocol";
 import { Button } from "./Button";
-import { fitMarkdownImageBox, getCachedMarkdownImageSize, rememberMarkdownImageSize, type ImageBoxSize } from "./markdown-image";
+import {
+  evictMarkdownImage,
+  fitMarkdownImageBox,
+  getCachedMarkdownImage,
+  getCachedMarkdownImageSize,
+  rememberMarkdownImage,
+  rememberMarkdownImageSize,
+  type ImageBoxSize,
+} from "./markdown-image";
 
 export interface MarkdownImageSource {
   readonly scopeKey: string;
+  /** True when `file://` URLs returned by this source remain valid after unmount/release. */
+  readonly persistentFileUrls?: boolean | undefined;
   load(imageKey: string, update: PreviewUpdate, options?: { delivery?: "file" | "data" }): () => void;
+}
+
+function canCacheViewedImage(file: ViewedFile, source: MarkdownImageSource): boolean {
+  if (file.meta.kind !== "image" || !file.content) return false;
+  if (file.content.startsWith("data:")) return true;
+  return Boolean(source.persistentFileUrls && file.content.startsWith("file://"));
 }
 
 function failureCaption(alt: string | undefined, reason: string): string {
@@ -42,13 +58,16 @@ export function MarkdownImage(props: {
     return "";
   });
   let loadedKey = "";
+  let loadedFromCache = false;
 
   effect(() => {
     const parsed = target();
     const src = props.image.src;
-    const cachedSize = getCachedMarkdownImageSize(untracked(sizeCacheKey));
+    const cacheKey = untracked(sizeCacheKey);
+    const cachedSize = getCachedMarkdownImageSize(cacheKey);
     if (parsed.kind === "invalid") {
       loadedKey = "";
+      loadedFromCache = false;
       untracked(() => {
         natural.set(null);
         webError.set("");
@@ -60,6 +79,7 @@ export function MarkdownImage(props: {
     if (parsed.kind === "web") {
       webAttempt();
       loadedKey = "";
+      loadedFromCache = false;
       untracked(() => {
         natural.set(cachedSize);
         webError.set("");
@@ -78,10 +98,22 @@ export function MarkdownImage(props: {
     const source = untracked(() => props.source);
     if (!source) {
       loadedKey = "";
+      loadedFromCache = false;
       untracked(() => {
         natural.set(null);
         state.set({ status: "error", message: "无法加载内嵌图片" });
         props.onStateChange?.(src, false);
+      });
+      return;
+    }
+    const cachedFile = !useData && scopeKey ? getCachedMarkdownImage(cacheKey) : null;
+    if (cachedFile) {
+      loadedKey = nextKey;
+      loadedFromCache = true;
+      untracked(() => {
+        natural.set(cachedSize);
+        state.set({ status: "ready", file: cachedFile });
+        props.onStateChange?.(src, true);
       });
       return;
     }
@@ -98,6 +130,7 @@ export function MarkdownImage(props: {
     let stopLoad: (() => void) | undefined;
     untracked(() => {
       loadedKey = "";
+      loadedFromCache = false;
       natural.set(cachedSize);
       state.set({ status: "loading" });
       props.onStateChange?.(src, false);
@@ -114,15 +147,21 @@ export function MarkdownImage(props: {
               if (!active) return;
               if (next.status === "ready" && next.file.meta.kind !== "image") {
                 loadedKey = "";
+                loadedFromCache = false;
                 state.set({ status: "error", message: "目标不是支持的图片格式" });
                 props.onStateChange?.(src, false);
                 return;
               }
               if (next.status === "ready") {
                 loadedKey = nextKey;
+                loadedFromCache = false;
+                if (scopeKey && canCacheViewedImage(next.file, source)) {
+                  rememberMarkdownImage(cacheKey, next.file);
+                }
                 props.onStateChange?.(src, true);
               } else if (next.status === "error") {
                 loadedKey = "";
+                loadedFromCache = false;
                 props.onStateChange?.(src, false);
               }
               state.set(next);
@@ -133,6 +172,7 @@ export function MarkdownImage(props: {
         () => {
           if (!active) return;
           loadedKey = "";
+          loadedFromCache = false;
           state.set({ status: "error", message: "无法解析图片引用" });
           props.onStateChange?.(src, false);
         },
@@ -153,13 +193,22 @@ export function MarkdownImage(props: {
       setTimeout(() => refreshing.set(false), 0);
       return;
     }
+    evictMarkdownImage(untracked(sizeCacheKey));
     loadedKey = "";
+    loadedFromCache = false;
     forceData.set(false);
     attempt.set(untracked(attempt) + 1);
   };
 
   const handleFileImageError = (content: string) => {
     const src = untracked(() => props.image.src);
+    evictMarkdownImage(untracked(sizeCacheKey));
+    if (loadedFromCache) {
+      loadedFromCache = false;
+      loadedKey = "";
+      attempt.set(untracked(attempt) + 1);
+      return;
+    }
     if (content.startsWith("file://") && !untracked(forceData)) {
       loadedKey = "";
       forceData.set(true);

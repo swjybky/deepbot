@@ -51,7 +51,7 @@ export function MessageBubble(props: {
   const imageSource = computed(() => {
     if (!markdown() || !text().includes("![")) return undefined;
     const { hostId, botId, epoch } = currentBotOwner();
-    return markdownImageSourceForMessage(botId, props.message.id, hostId, epoch);
+    return markdownImageSourceForMessage(botId, props.message.id, hostId, epoch, props.message.createdAt);
   });
   const maxImageWidth = () => props.maxImageWidth ?? 480;
   const images = () => props.message.images ?? [];
@@ -149,6 +149,7 @@ export function MessageBubble(props: {
                   requestId={props.message.requestId}
                   createdAt={props.message.createdAt}
                   imageIndex={index()}
+                  local={!currentBot().isRemote}
                   localOnly={pendingStatus() !== undefined}
                   onSettled={() => props.onImageSettled?.(props.message.id, index())} />}
               </Each>

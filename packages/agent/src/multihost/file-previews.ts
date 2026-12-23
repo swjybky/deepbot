@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
-import { PreviewReleasedError, validFileInspectResult, type FileInspectResult, type PreviewPacket, type PreviewParentSource, type PreviewRef, type PreviewSource, type ViewedFile } from "../preview.ts";
+import { pathToFileURL } from "node:url";
+import { PREVIEW_CHUNK, PreviewReleasedError, validFileInspectResult, type FileInspectResult, type PreviewPacket, type PreviewParentSource, type PreviewRef, type PreviewSource, type ViewedFile } from "../preview.ts";
 import { PreviewCache } from "../runtime/preview-cache.ts";
 import type { PreviewReader } from "../runtime/preview-source.ts";
 import { PreviewOwner } from "./preview-owner.ts";
@@ -591,18 +592,50 @@ export class FilePreviews {
       this.activeInlineRequests.set(ui, { peer, cancel });
       let releaseSlot: (() => void) | undefined;
       try {
-        if (!local) {
-          releaseSlot = await this.acquireRemoteInlineSlot(peer, () => cancelledError, (cb) => { wakeCancel = cb; });
-          if (cancelledError) throw cancelledError;
+        if (local) {
+          let reader: PreviewReader | undefined;
+          try {
+            const openPromise = this.h.open(ref, () => !cancelledError, true);
+            openPromise.then(
+              (opened) => { if (cancelledError && opened !== reader) void opened.close().catch(() => {}); },
+              () => {},
+            );
+            reader = await this.raceCancel(openPromise, () => cancelledError, (cb) => { wakeCancel = cb; });
+            if (cancelledError) throw cancelledError;
+            if (reader.meta.kind !== "image") throw new Error("目标不是支持的图片格式");
+            if (delivery === "file" && reader.directFilePath) {
+              await reader.check();
+              if (cancelledError) throw cancelledError;
+              return { meta: reader.meta, content: pathToFileURL(reader.directFilePath).href };
+            }
+            const chunks: Buffer[] = [];
+            let totalRead = 0;
+            for (let offset = 0; offset < reader.meta.bytes; offset += PREVIEW_CHUNK) {
+              if (cancelledError) throw cancelledError;
+              const chunk = await reader.read(offset, Math.min(PREVIEW_CHUNK, reader.meta.bytes - offset));
+              chunks.push(chunk);
+              totalRead += chunk.length;
+            }
+            if (totalRead !== reader.meta.bytes) throw new Error("文件读取不完整");
+            await reader.check();
+            if (cancelledError) throw cancelledError;
+            const bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalRead);
+            return {
+              meta: reader.meta,
+              content: `data:${reader.meta.mime};base64,${bytes.toString("base64")}`,
+            };
+          } finally {
+            await reader?.close().catch(() => {});
+          }
         }
+        releaseSlot = await this.acquireRemoteInlineSlot(peer, () => cancelledError, (cb) => { wakeCancel = cb; });
+        if (cancelledError) throw cancelledError;
         for (let attempt = 0; attempt < 2; attempt += 1) {
           if (cancelledError) throw cancelledError;
-          if (!local) {
-            if (this.h.relay() !== relay || !this.h.online(peer)) throw new Error("归属电脑离线");
-            await this.raceCancel(relay!.ensureBulkConnected(), () => cancelledError, (cb) => { wakeCancel = cb; });
-            if (cancelledError) throw cancelledError;
-            if (this.h.relay() !== relay || !this.h.online(peer)) throw new Error("设备查看授权已变化");
-          }
+          if (this.h.relay() !== relay || !this.h.online(peer)) throw new Error("归属电脑离线");
+          await this.raceCancel(relay!.ensureBulkConnected(), () => cancelledError, (cb) => { wakeCancel = cb; });
+          if (cancelledError) throw cancelledError;
+          if (this.h.relay() !== relay || !this.h.online(peer)) throw new Error("设备查看授权已变化");
           const bulkGen = relay?.currentBulkGeneration;
           this.evictInlineCapacity();
           let lastProgress = 0;
@@ -614,7 +647,6 @@ export class FilePreviews {
             invalidated,
             progress: (n, total) => { if (!n || n === total || Date.now() - lastProgress >= 100) { lastProgress = Date.now(); progress(n, total); } },
             send: (_, p) => {
-              if (local) { this.receive(peer, p); return; }
               if (this.h.relay() !== relay || !this.h.online(peer)) throw new Error("设备查看授权已变化");
               relay!.sendControlPacket(peer, p);
             },
@@ -634,7 +666,6 @@ export class FilePreviews {
             if (this.inlineByUi.get(ui) === id) this.inlineByUi.delete(ui);
             currentReceiver = undefined;
             if (
-              !local &&
               attempt === 0 &&
               !cancelledError &&
               this.isRetryableBulkError(err) &&

@@ -1,7 +1,18 @@
 import { expect, open, test } from "nsh/test";
 import { PREVIEW_OPEN_IN_SYSTEM, previewImageKey, previewLinkKey, type PreviewRef } from "../../../packages/agent/src/protocol";
 import { TextView, type TextViewInline, type TextViewTable } from "nsh/base";
-import { clearMarkdownImageSizeCache, fitMarkdownImageBox, getCachedMarkdownImageSize, normalizeImageBlocks, rememberMarkdownImageSize } from "../ui/components/markdown-image";
+import {
+  clearMarkdownImageCache,
+  clearMarkdownImageSizeCache,
+  evictMarkdownImage,
+  evictMarkdownImagesByScopePrefix,
+  fitMarkdownImageBox,
+  getCachedMarkdownImage,
+  getCachedMarkdownImageSize,
+  normalizeImageBlocks,
+  rememberMarkdownImage,
+  rememberMarkdownImageSize,
+} from "../ui/components/markdown-image";
 import { keepLineBreaks, planTableColumns, prepareMarkdown } from "../ui/components/markdown-table";
 
 const desktop = { width: 1280, height: 800, platform: "linux" } as const;
@@ -834,4 +845,129 @@ test("markdown image natural size cache remembers decoded sizes and evicts oldes
   expect(getCachedMarkdownImageSize("scope::a.png")).toBeNull();
   expect(getCachedMarkdownImageSize("scope::img-519.png")).toEqual({ width: 400, height: 819 });
   clearMarkdownImageSizeCache();
+});
+
+test("markdown image result cache hits, refreshes LRU, enforces item and byte bounds, and supports prefix eviction", () => {
+  clearMarkdownImageCache();
+  const makeImage = (content: string) => ({
+    meta: { name: "shot.png", kind: "image" as const, mime: "image/png", bytes: content.length, originalBytes: content.length, truncated: false, version: "v1" },
+    content,
+  });
+
+  // 1. Basic hit, LRU touch, and explicit eviction.
+  const first = makeImage("file:///tmp/first.png");
+  const second = makeImage("file:///tmp/second.png");
+  rememberMarkdownImage("h1:b1:0:message:m1::first.png", first);
+  rememberMarkdownImage("h1:b1:0:message:m1::second.png", second);
+  expect(getCachedMarkdownImage("h1:b1:0:message:m1::first.png")).toEqual(first);
+  evictMarkdownImage("h1:b1:0:message:m1::second.png");
+  expect(getCachedMarkdownImage("h1:b1:0:message:m1::second.png")).toBeNull();
+
+  // 2. Prefix eviction clears only matching bot scope.
+  rememberMarkdownImage("h2:guest:0:message:m2::g.png", makeImage("data:image/png;base64,AAAA"));
+  evictMarkdownImagesByScopePrefix("h2:guest:");
+  expect(getCachedMarkdownImage("h2:guest:0:message:m2::g.png")).toBeNull();
+  expect(getCachedMarkdownImage("h1:b1:0:message:m1::first.png")).toEqual(first);
+
+  // 3. Item cap (256) evicts oldest while keeping touched entry.
+  clearMarkdownImageCache();
+  rememberMarkdownImage("scope::keep.png", first);
+  for (let i = 0; i < 255; i++) {
+    rememberMarkdownImage(`scope::item-${i}.png`, makeImage(`file:///tmp/item-${i}.png`));
+  }
+  // Touch keep.png so item-0.png becomes oldest.
+  expect(getCachedMarkdownImage("scope::keep.png")).toEqual(first);
+  rememberMarkdownImage("scope::overflow.png", makeImage("file:///tmp/overflow.png"));
+  expect(getCachedMarkdownImage("scope::keep.png")).toEqual(first);
+  expect(getCachedMarkdownImage("scope::item-0.png")).toBeNull();
+
+  // 4. Byte budget (24 MiB) evicts old large data URIs and ignores single entries larger than the budget.
+  clearMarkdownImageCache();
+  const chunk9M = "data:image/png;base64," + "A".repeat(9 * 1024 * 1024);
+  rememberMarkdownImage("scope::big-1.png", makeImage(chunk9M));
+  rememberMarkdownImage("scope::big-2.png", makeImage(chunk9M));
+  expect(getCachedMarkdownImage("scope::big-1.png")).not.toBeNull();
+  // Adding a 3rd 9 MiB entry (27 MiB > 24 MiB) must evict big-2 (oldest since big-1 was touched).
+  rememberMarkdownImage("scope::big-3.png", makeImage(chunk9M));
+  expect(getCachedMarkdownImage("scope::big-2.png")).toBeNull();
+  expect(getCachedMarkdownImage("scope::big-1.png")).not.toBeNull();
+  expect(getCachedMarkdownImage("scope::big-3.png")).not.toBeNull();
+  // Oversized single entry (> 24 MiB) is ignored without flushing existing entries.
+  const chunk25M = "data:image/png;base64," + "B".repeat(25 * 1024 * 1024);
+  rememberMarkdownImage("scope::huge.png", makeImage(chunk25M));
+  expect(getCachedMarkdownImage("scope::huge.png")).toBeNull();
+  expect(getCachedMarkdownImage("scope::big-1.png")).not.toBeNull();
+  clearMarkdownImageCache();
+});
+
+test("switching away from a bot and returning reuses cached local file:// Markdown images while re-fetching remote ephemeral file:// previews", async () => {
+  clearMarkdownImageCache();
+  clearMarkdownImageSizeCache();
+  const localShotPath = "/tmp/deepbot-cache-reuse/local-shot.png";
+  const remoteShotPath = "/srv/remote-cache-reuse/remote-shot.png";
+  const [localShotKey, remoteShotKey] = await Promise.all([
+    previewImageKey(localShotPath),
+    previewImageKey(remoteShotPath),
+  ]);
+
+  const app = await open("../FixtureApp.tsx", {
+    ...desktop,
+    platform: "linux",
+    host: {
+      params: {
+        multiMachine: true,
+        inlineImages: {
+          [localShotKey]: { content: `file://${localShotPath}`, name: "local-shot.png" },
+          [remoteShotKey]: { content: "file:///tmp/cache/file-previews/ephemeral-remote.img", name: "remote-shot.png" },
+        },
+        messages: [
+          {
+            id: "local-cache-msg",
+            threadId: "dm:xiaocai",
+            author: { kind: "bot", id: "xiaocai" },
+            kind: "text",
+            text: `本地复用截图\n\n![本地缓存图](${localShotPath})`,
+            createdAt: 100,
+            requestId: "req-cache-local",
+          },
+          {
+            id: "remote-cache-msg",
+            threadId: "dm:remote-b",
+            author: { kind: "bot", id: "remote-b" },
+            kind: "text",
+            text: `远端临时预览\n\n![远端图](${remoteShotPath})`,
+            createdAt: 101,
+            requestId: "req-cache-remote",
+          },
+        ],
+      },
+    },
+  });
+
+  // 1. Local bot loads once and caches persistent file:// URL.
+  await app.waitFor("id:message-markdown-local-cache-msg >> id:markdown-image-img");
+  const countResolves = (messageId: string) => {
+    const commands = JSON.parse(app.storage().commands ?? "[]") as { type: string; ref?: { source?: { kind?: string; messageId?: string } } }[];
+    return commands.filter((c) => c.type === "preview.resolve" && c.ref?.source?.kind === "messageImage" && c.ref.source.messageId === messageId).length;
+  };
+  expect(countResolves("local-cache-msg")).toBe(1);
+
+  // 2. Switch to remote bot: remote ephemeral file:// loads once.
+  await app.press("id:sidebar-column >> text:远端助手 B");
+  await app.waitFor("id:bot-pill >> text:远端助手 B");
+  await app.waitFor("id:message-markdown-remote-cache-msg >> id:markdown-image-img");
+  expect(countResolves("remote-cache-msg")).toBe(1);
+
+  // 3. Switch back to local bot: hits cache immediately without a second preview.resolve.
+  await app.press("id:sidebar-column >> text:小菜");
+  await app.waitFor("id:bot-pill >> text:小菜");
+  await app.waitFor("id:message-markdown-local-cache-msg >> id:markdown-image-img");
+  expect(app.shows("id:message-markdown-local-cache-msg >> id:markdown-image-loading")).toBe(false);
+  expect(countResolves("local-cache-msg")).toBe(1);
+
+  // 4. Switch back to remote bot: ephemeral file:// is NOT cached across unmount, so it re-resolves cleanly.
+  await app.press("id:sidebar-column >> text:远端助手 B");
+  await app.waitFor("id:bot-pill >> text:远端助手 B");
+  await app.waitFor("id:message-markdown-remote-cache-msg >> id:markdown-image-img");
+  expect(countResolves("remote-cache-msg")).toBe(2);
 });

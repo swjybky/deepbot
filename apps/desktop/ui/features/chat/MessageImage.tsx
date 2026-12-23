@@ -13,6 +13,7 @@ export function MessageImage(props: {
   requestId?: string | undefined;
   imageIndex?: number | undefined;
   createdAt?: number | undefined;
+  local?: boolean | undefined;
   localOnly?: boolean | undefined;
 }) {
   const source = signal("");
@@ -72,6 +73,7 @@ export function MessageImage(props: {
       messageId: message,
       imageId: image,
       priority: props.createdAt ?? 0,
+      local: props.local,
       forceData: forceDataFallback,
     }).then(
       (loaded) => {

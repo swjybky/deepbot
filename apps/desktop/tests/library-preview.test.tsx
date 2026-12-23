@@ -167,15 +167,16 @@ test("Markdown preview renders relative, absolute and web images with per-image 
  expect(initialResolves.length).toBe(5);
  expect(initialResolves.every((c) => c.ref?.source.kind === "markdownImage" && c.ref.source.parent.kind === "artifact")).toBe(true);
 
- // Raw view toggle releases active inline leases and re-mounts cleanly when switching back.
+ // Raw view toggle reuses cached loaded inline images on remount while retrying previously failed images.
  await app.press("id:preview-toggle-raw");
  await app.waitFor("id:preview-raw");
  await app.press("id:preview-toggle-raw");
  await app.waitFor("id:preview-markdown");
  await app.waitFor("id:preview-markdown >> label:两端对照");
+ await app.waitFor("id:preview-markdown >> text:损坏图片：找不到文件");
 
  const afterToggleCommands = JSON.parse(app.storage().commands ?? "[]") as { type: string; ref?: PreviewRef }[];
- expect(afterToggleCommands.filter((c) => c.type === "preview.resolve" && c.ref?.source.kind === "markdownImage").length).toBe(10);
+ expect(afterToggleCommands.filter((c) => c.type === "preview.resolve" && c.ref?.source.kind === "markdownImage").length).toBe(6);
 
  await app.press("id:library-preview >> label:关闭");
  await app.waitFor("id:library-preview", { state: "gone" });

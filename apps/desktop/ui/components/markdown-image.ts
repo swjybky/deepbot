@@ -1,4 +1,6 @@
 import { TextView, type TextViewBlock, type TextViewDocument, type TextViewInline } from "nsh/base";
+import type { ViewedFile } from "../../../../packages/agent/src/protocol";
+import { BoundedByteLru } from "../../../../packages/agent/src/shared/priority-lru";
 
 export interface ImageBoxSize {
   width: number;
@@ -8,8 +10,44 @@ export interface ImageBoxSize {
 const MAX_DOCUMENT_NODES = 6000;
 const MAX_DOCUMENT_DEPTH = 40;
 const MAX_NATURAL_SIZE_CACHE = 512;
+const MAX_RESULT_CACHE_ITEMS = 256;
+const MAX_RESULT_CACHE_BYTES = 24 * 1024 * 1024;
 
 const naturalSizeCache = new Map<string, ImageBoxSize>();
+const resultCache = new BoundedByteLru<ViewedFile>(MAX_RESULT_CACHE_ITEMS, MAX_RESULT_CACHE_BYTES);
+
+/** Looks up a cached resolved Markdown image result (refreshes LRU recency). */
+export function getCachedMarkdownImage(key: string): ViewedFile | null {
+  if (!key) return null;
+  return resultCache.get(key) ?? null;
+}
+
+/** Caches a resolved Markdown image result within strict item and byte bounds. */
+export function rememberMarkdownImage(key: string, file: ViewedFile): void {
+  if (!key || file.meta.kind !== "image" || !file.content) return;
+  const bytes = Math.max(1, file.content.length);
+  if (bytes > MAX_RESULT_CACHE_BYTES) return;
+  resultCache.set(key, file, bytes);
+}
+
+/** Evicts a single cached Markdown image result (e.g. on decode error or explicit retry). */
+export function evictMarkdownImage(key: string): void {
+  if (!key) return;
+  resultCache.delete(key);
+}
+
+/** Evicts cached Markdown image results and sizes whose scope key starts with `prefix`. */
+export function evictMarkdownImagesByScopePrefix(prefix: string): void {
+  if (!prefix) return;
+  resultCache.deleteWhere((key) => key.startsWith(prefix));
+  for (const key of [...naturalSizeCache.keys()]) {
+    if (key.startsWith(prefix)) naturalSizeCache.delete(key);
+  }
+}
+
+export function clearMarkdownImageCache(): void {
+  resultCache.clear();
+}
 
 /** Looks up the cached natural pixel dimensions for a previously decoded Markdown image. */
 export function getCachedMarkdownImageSize(key: string): ImageBoxSize | null {

@@ -31,6 +31,25 @@ const digest = (value: string | Buffer) => createHash("sha256").update(value).di
 const changed = () => new Error("文件或读取授权已变化，请重新打开");
 const mismatch = () => new Error("交付后文件已变化，校验未通过");
 const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u;
+const MAX_VERIFIED_SNAPSHOTS = 512;
+const verifiedSnapshots = new Map<string, string>();
+
+function isVerifiedSnapshot(path: string, stamp: string): boolean {
+  const hit = verifiedSnapshots.get(path);
+  if (hit !== stamp) return false;
+  verifiedSnapshots.delete(path);
+  verifiedSnapshots.set(path, stamp);
+  return true;
+}
+
+function rememberVerifiedSnapshot(path: string, stamp: string): void {
+  verifiedSnapshots.delete(path);
+  verifiedSnapshots.set(path, stamp);
+  if (verifiedSnapshots.size > MAX_VERIFIED_SNAPSHOTS) {
+    const oldest = verifiedSnapshots.keys().next().value;
+    if (oldest !== undefined) verifiedSnapshots.delete(oldest);
+  }
+}
 
 const EXTENSION_MIMES: Record<string, string> = {
   ".md": "text/markdown",
@@ -172,6 +191,8 @@ export type PreviewReader = {
   close(): Promise<void>;
   expected?: string;
   oneShot?: boolean;
+  /** Validated local static image path eligible for zero-copy local `file://` delivery. */
+  directFilePath?: string;
 };
 type Inputs = {
   ref: PreviewRef; hostId: string; dataDir: string; images: ImageProcessor;
@@ -705,27 +726,63 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
     const head = await readPrefix(file, 16), mime = imageMime(head);
     const mp4 = head.toString("ascii", 4, 8) === "ftyp";
     let data: Buffer | undefined;
+    let directFilePath: string | undefined;
     const meta: PreviewMeta = { name: name.slice(0, 256), kind: "text", mime: "text/plain", bytes: s.size, originalBytes: s.size, truncated: false, version };
+    const localDirectInline = i.local === true &&
+      (source.kind === "messageImage" || source.kind === "markdownImage") &&
+      (mime === "image/png" || mime === "image/jpeg" || mime === "image/webp");
     if (mime) {
       if (s.size > PREVIEW_LIMIT.image) throw new Error("图片超过 8 MiB");
-      const raw = await readPrefix(file, s.size);
-      if (expected && digest(raw) !== expected) throw mismatch();
-      const dims = mime === "image/gif"
-        ? (raw.length >= 10 ? { width: raw.readUInt16LE(6), height: raw.readUInt16LE(8) } : { width: 0, height: 0 })
-        : imageHeader(raw);
-      if (!dims.width || !dims.height || dims.width * dims.height > 36_000_000) throw new Error("图片尺寸超出预览范围");
-      if (mime === "image/webp" && raw.toString("ascii", 12, 16) === "VP8X" && ((raw[20] ?? 0) & 2)) throw new Error("暂不支持动态 WebP");
-      if (usingHostedSnapshot && (mime === "image/png" || mime === "image/jpeg" || mime === "image/webp") &&
-          dims.width <= 2048 && dims.height <= 2048 && raw.length <= PREVIEW_LIMIT.image) {
-        data = raw;
+      if (localDirectInline) {
+        let fullRaw: Buffer | undefined;
+        if (expected) {
+          const stamp = `${expected}:${versionOf(s)}`;
+          if (!isVerifiedSnapshot(path, stamp)) {
+            fullRaw = await readPrefix(file, s.size);
+            if (fullRaw.length !== s.size || digest(fullRaw) !== expected) throw mismatch();
+            rememberVerifiedSnapshot(path, stamp);
+          }
+        }
+        let headerBytes = fullRaw ?? await readPrefix(file, Math.min(s.size, 64 * 1024));
+        let dims: { width: number; height: number };
+        try {
+          dims = imageHeader(headerBytes);
+        } catch (err) {
+          if (mime === "image/jpeg" && headerBytes.length < s.size) {
+            headerBytes = await readPrefix(file, s.size);
+            dims = imageHeader(headerBytes);
+          } else {
+            throw err;
+          }
+        }
+        if (!dims.width || !dims.height || dims.width * dims.height > 36_000_000) throw new Error("图片尺寸超出预览范围");
+        if (mime === "image/webp" && headerBytes.length >= 21 && headerBytes.toString("ascii", 12, 16) === "VP8X" && ((headerBytes[20] ?? 0) & 2)) {
+          throw new Error("暂不支持动态 WebP");
+        }
         meta.kind = "image";
         meta.mime = mime;
+        meta.bytes = s.size;
+        directFilePath = path;
       } else {
-        // Request re-encoding for GIF so a small animated input cannot pass through unchanged.
-        const image = await i.images.prepare(Uint8Array.from(raw), mime === "image/gif" ? "application/octet-stream" : mime, { maxWidth: 2048, maxHeight: 2048, maxBytes: PREVIEW_LIMIT.image });
-        if (!image || !["image/png", "image/jpeg", "image/webp"].includes(image.mimeType)) throw new Error("无法安全解码此图片");
-        if (image.resized) meta.scaled = true;
-        data = Buffer.from(image.data, "base64"); meta.kind = "image"; meta.mime = image.mimeType;
+        const raw = await readPrefix(file, s.size);
+        if (expected && digest(raw) !== expected) throw mismatch();
+        const dims = mime === "image/gif"
+          ? (raw.length >= 10 ? { width: raw.readUInt16LE(6), height: raw.readUInt16LE(8) } : { width: 0, height: 0 })
+          : imageHeader(raw);
+        if (!dims.width || !dims.height || dims.width * dims.height > 36_000_000) throw new Error("图片尺寸超出预览范围");
+        if (mime === "image/webp" && raw.toString("ascii", 12, 16) === "VP8X" && ((raw[20] ?? 0) & 2)) throw new Error("暂不支持动态 WebP");
+        if (usingHostedSnapshot && (mime === "image/png" || mime === "image/jpeg" || mime === "image/webp") &&
+            dims.width <= 2048 && dims.height <= 2048 && raw.length <= PREVIEW_LIMIT.image) {
+          data = raw;
+          meta.kind = "image";
+          meta.mime = mime;
+        } else {
+          // Request re-encoding for GIF so a small animated input cannot pass through unchanged.
+          const image = await i.images.prepare(Uint8Array.from(raw), mime === "image/gif" ? "application/octet-stream" : mime, { maxWidth: 2048, maxHeight: 2048, maxBytes: PREVIEW_LIMIT.image });
+          if (!image || !["image/png", "image/jpeg", "image/webp"].includes(image.mimeType)) throw new Error("无法安全解码此图片");
+          if (image.resized) meta.scaled = true;
+          data = Buffer.from(image.data, "base64"); meta.kind = "image"; meta.mime = image.mimeType;
+        }
       }
     } else if (imageOnly) {
       throw new Error("目标不是支持的图片格式");
@@ -763,7 +820,10 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
     if (data) meta.bytes = data.length;
     await check();
     return {
-      meta, check, close: () => file.close(), ...(meta.kind === "video" && expected ? { expected } : {}), ...(oneShot ? { oneShot: true } : {}),
+      meta, check, close: () => file.close(),
+      ...(meta.kind === "video" && expected ? { expected } : {}),
+      ...(oneShot ? { oneShot: true } : {}),
+      ...(directFilePath ? { directFilePath } : {}),
       read: async (offset, length) => data ? data.subarray(offset, offset + length) : readAt(file, offset, length),
     };
   } catch (e) { await file.close(); throw e; }
