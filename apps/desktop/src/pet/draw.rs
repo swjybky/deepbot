@@ -4192,6 +4192,102 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn set_state_skips_readonly_duplicate_falls_back_to_top_color_and_preserves_voice_clock() {
+        fn pixel(anim: &PetAnimState, x: usize, y: usize) -> [u8; 4] {
+            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 48, 48).unwrap();
+            draw_shark_body(&cairo::Context::new(&surface).unwrap(), anim, 1.0);
+            let i = y * surface.stride() as usize + x * 4;
+            u32::from_ne_bytes(surface.data().unwrap()[i..i + 4].try_into().unwrap()).to_be_bytes()
+        }
+
+        // 1. Duplicate ID where a read-only entry precedes the active bot must pick the active bot's color & shape.
+        let mut anim = PetAnimState::default();
+        anim.set_state(&PetRenderState {
+            target_bot_id: Some("hailan".into()),
+            target_bot_color: Some("#2183F2".into()),
+            bot_options: vec![
+                PetBotOption {
+                    id: "hailan".into(),
+                    name: "海蓝（旧副本）".into(),
+                    color: "#9A9A9A".into(),
+                    avatar: None,
+                    unread: false,
+                    disabled_reason: Some("离线".into()),
+                },
+                PetBotOption {
+                    id: "hailan".into(),
+                    name: "海蓝".into(),
+                    color: "#0000ff".into(),
+                    avatar: Some(PetAvatar {
+                        d: "M24 16a8 8 0 1 1 0 16a8 8 0 1 1 0-16z".into(),
+                        body: String::new(),
+                        stroke_width: 0,
+                        rotate: 0,
+                    }),
+                    unread: false,
+                    disabled_reason: None,
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(pixel(&anim, 24, 28), [255, 0, 0, 255], "must render active blue bot, not read-only gray duplicate");
+        assert_eq!(pixel(&anim, 12, 24)[0], 0, "must adopt active bot's smaller round silhouette");
+
+        // 2. When bot_options omits the target ID, set_state must fall back to top-level target_bot_color.
+        anim.set_state(&PetRenderState {
+            target_bot_id: Some("missing".into()),
+            target_bot_color: Some("#00ff00".into()),
+            bot_options: Vec::new(),
+            ..Default::default()
+        });
+        assert_eq!(pixel(&anim, 24, 28), [255, 0, 255, 0], "must fall back to top-level target_bot_color instead of purple");
+
+        // 3. In DND (0 fps static mode), switching target Bot must request a brief redraw burst then return to 0 fps.
+        anim.set_state(&PetRenderState {
+            mood: "dnd".into(),
+            dnd: true,
+            target_bot_id: Some("a".into()),
+            target_bot_color: Some("#ff0000".into()),
+            ..Default::default()
+        });
+        while anim.advance(33.0) {}
+        assert!(!anim.needs_frame_timer(), "settled DND should sleep at 0 fps");
+        anim.set_state(&PetRenderState {
+            mood: "dnd".into(),
+            dnd: true,
+            target_bot_id: Some("b".into()),
+            target_bot_color: Some("#00ff00".into()),
+            ..Default::default()
+        });
+        assert!(anim.needs_frame_timer(), "switching target Bot in 0 fps DND must wake briefly to commit redraw");
+        let mut steps = 0;
+        while anim.advance(33.0) {
+            steps += 1;
+            assert!(steps <= 5, "DND redraw burst must converge quickly back to 0 fps");
+        }
+        assert!(!anim.needs_frame_timer());
+
+        // 4. Handoff from direct_voice_pending into real Recording mood must preserve elapsed_ms without jumping back to 0.
+        let mut voice_anim = PetAnimState::default();
+        voice_anim.set_direct_voice_pending(true, false);
+        voice_anim.advance(100.0);
+        voice_anim.advance(100.0);
+        let before_handoff = voice_anim.elapsed_ms;
+        assert!(before_handoff >= 199.0);
+        voice_anim.set_state(&PetRenderState {
+            mood: "recording".into(),
+            ..Default::default()
+        });
+        assert!(
+            voice_anim.elapsed_ms >= before_handoff,
+            "entering real Recording from direct_voice_pending must not reset elapsed_ms ({} < {})",
+            voice_anim.elapsed_ms,
+            before_handoff
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn pet_body_has_no_bottom_left_dot_or_top_right_static_badge() {
         let mut surface = cairo::ImageSurface::create(
             cairo::Format::ARgb32,
@@ -5431,6 +5527,306 @@ mod tests {
 
         // 4. Expanded "正在进行中" task list right beside pet
         render_work_scene("after-pet-work-list-running.png", PetWorkStatusKind::Running, &running_one, &unseen_two, false);
+
+        win.close();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "renders native GTK4 pet bot-switch & voice-hold screenshots into DEEPBOT_PET_SHOT_DIR"]
+    fn capture_pet_avatar_and_voice_gtk_screenshots() {
+        use super::super::geometry::{
+            MenuPanel, PET_ANCHOR_X, PET_ANCHOR_Y, PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH,
+            RadialMenuState, RadialSide, compute_radial_menu_layout,
+        };
+        use super::super::{PetAvatar, PetBotOption, PetBubbleRenderState, PetVoiceRenderState};
+        use super::PetWorkStatus;
+
+        let out_dir = std::env::var("DEEPBOT_PET_SHOT_DIR")
+            .unwrap_or_else(|_| "/var/tmp/deepbot-verify-1000/evidence/pet-fix-verify".into());
+        let prefix = std::env::var("DEEPBOT_PET_SHOT_PREFIX").unwrap_or_else(|_| "after".into());
+        let before_mode = prefix == "before";
+
+        gtk4::init().expect("gtk4::init on isolated headless wayland display");
+
+        let win = gtk4::Window::builder().default_width(560).default_height(320).build();
+        let area = gtk4::DrawingArea::new();
+        area.set_content_width(560);
+        area.set_content_height(320);
+        win.set_child(Some(&area));
+        win.set_visible(true);
+        let ctx = gtk4::glib::MainContext::default();
+        for _ in 0..10 {
+            ctx.iteration(false);
+        }
+
+        let work_area = Rect::new(0, 32, 1280, 720);
+        let pet_win_x = work_area.right() - PET_WINDOW_WIDTH;
+        let pet_win_y = 480;
+        let pet_cx = pet_win_x as f64 + PET_ANCHOR_X;
+        let pet_cy = pet_win_y as f64 + PET_ANCHOR_Y;
+
+        let save_png = |filename: &str, surf: &mut cairo::ImageSurface| {
+            surf.flush();
+            let stride = surf.stride() as usize;
+            let w_px = surf.width();
+            let h_px = surf.height();
+            let data = surf.data().expect("surface data");
+            let bytes = gtk4::glib::Bytes::from(&*data);
+            let tex = gtk4::gdk::MemoryTexture::new(
+                w_px,
+                h_px,
+                gtk4::gdk::MemoryFormat::B8g8r8a8Premultiplied,
+                &bytes,
+                stride,
+            );
+            std::fs::create_dir_all(&out_dir).expect("create shot dir");
+            let path = std::path::Path::new(&out_dir).join(filename);
+            tex.save_to_png(&path).expect("save png");
+        };
+
+        let make_canvas = |view_w: i32, view_h: i32| -> (cairo::ImageSurface, cairo::Context) {
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, view_w * 2, view_h * 2).unwrap();
+            let cr = cairo::Context::new(&surf).unwrap();
+            cr.scale(2.0, 2.0);
+            let bg = cairo::LinearGradient::new(0.0, 0.0, 0.0, view_h as f64);
+            bg.add_color_stop_rgb(0.0, 0.94, 0.95, 0.98);
+            bg.add_color_stop_rgb(1.0, 0.88, 0.90, 0.96);
+            let _ = cr.set_source(&bg);
+            cr.rectangle(0.0, 0.0, view_w as f64, view_h as f64);
+            let _ = cr.fill();
+            (surf, cr)
+        };
+
+        let drop_avatar = PetAvatar {
+            d: "M24 4 C30 12 40 20 40 29 A16 15 0 0 1 8 29 C8 20 18 12 24 4Z M18.5 12 C20 3 24.5 -1.5 29.5 -2 C28 2 27.8 7 29 12 Z".into(),
+            body: "M24 4 C30 12 40 20 40 29 A16 15 0 0 1 8 29 C8 20 18 12 24 4Z".into(),
+            stroke_width: 0,
+            rotate: 0,
+        };
+        let bots = vec![
+            PetBotOption {
+                id: "hailan".into(),
+                name: "海蓝（旧副本）".into(),
+                color: "#9A9A9A".into(),
+                avatar: None,
+                unread: false,
+                disabled_reason: Some("所属电脑当前离线".into()),
+            },
+            PetBotOption {
+                id: "hailan".into(),
+                name: "海蓝".into(),
+                color: "#2183F2".into(),
+                avatar: Some(drop_avatar),
+                unread: false,
+                disabled_reason: None,
+            },
+            PetBotOption {
+                id: "xiaocai".into(),
+                name: "小菜".into(),
+                color: "#1DB863".into(),
+                avatar: None,
+                unread: true,
+                disabled_reason: None,
+            },
+        ];
+
+        // Scene 1: Switching target Bot to "海蓝" (#2183F2 drop shark) while a read-only duplicate precedes it.
+        {
+            let view_x = work_area.right() - 440;
+            let view_y = 400;
+            let view_w = 440;
+            let view_h = 260;
+            let (mut surf, cr) = make_canvas(view_w, view_h);
+
+            let state = PetRenderState {
+                mood: "idle".into(),
+                target_bot_id: Some("hailan".into()),
+                target_bot_name: Some("海蓝".into()),
+                target_bot_color: Some("#2183F2".into()),
+                bot_options: bots.clone(),
+                ..Default::default()
+            };
+            let mut pet_anim = PetAnimState::default();
+            pet_anim.set_state(&state);
+
+            let pet_surf = cairo::ImageSurface::create(
+                cairo::Format::ARgb32,
+                PET_WINDOW_WIDTH * 2,
+                PET_WINDOW_HEIGHT * 2,
+            )
+            .unwrap();
+            let pet_cr = cairo::Context::new(&pet_surf).unwrap();
+            pet_cr.scale(2.0, 2.0);
+            draw_pet(&area, &pet_cr, PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT, &pet_anim);
+            cr.save().ok();
+            cr.translate((pet_win_x - view_x) as f64, (pet_win_y - view_y) as f64);
+            cr.scale(0.5, 0.5);
+            let _ = cr.set_source_surface(&pet_surf, 0.0, 0.0);
+            let _ = cr.paint();
+            cr.restore().ok();
+
+            let mut menu_state = RadialMenuState::default();
+            menu_state.side = RadialSide::Left;
+            menu_state.phase = super::super::geometry::RadialMenuPhase::Open;
+            menu_state.progress = 1.0;
+            menu_state.panel = MenuPanel::BotPicker;
+            let layout = compute_radial_menu_layout(
+                pet_cx,
+                pet_cy,
+                work_area,
+                RadialSide::Left,
+                MenuPanel::BotPicker,
+                bots.len(),
+                0,
+                0,
+                0,
+            );
+            let menu_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, layout.win_w * 2, layout.win_h * 2).unwrap();
+            let menu_cr = cairo::Context::new(&menu_surf).unwrap();
+            menu_cr.scale(2.0, 2.0);
+            draw_radial_menu(
+                &area,
+                &menu_cr,
+                layout.win_w,
+                layout.win_h,
+                &layout,
+                &menu_state,
+                Some("hailan"),
+                Some("海蓝"),
+                Some("#2183F2"),
+                &bots,
+                PetWorkStatus { available: true, running_count: 1, unseen_count: 0 },
+                &[],
+                &[],
+                None,
+            );
+            cr.save().ok();
+            cr.translate((layout.win_x - view_x) as f64, (layout.win_y - view_y) as f64);
+            cr.scale(0.5, 0.5);
+            let _ = cr.set_source_surface(&menu_surf, 0.0, 0.0);
+            let _ = cr.paint();
+            cr.restore().ok();
+
+            drop(cr);
+            save_png(&format!("{prefix}-pet-bot-switch.png"), &mut surf);
+        }
+
+        // Scene 2: Holding radial-menu voice slot with a lingering previous voice:sent toast.
+        {
+            let view_x = work_area.right() - 420;
+            let view_y = 400;
+            let view_w = 420;
+            let view_h = 260;
+            let (mut surf, cr) = make_canvas(view_w, view_h);
+
+            let stale_toast = PetBubbleRenderState {
+                id: "voice:sent:1".into(),
+                kind: "voice_toast".into(),
+                bot_id: "hailan".into(),
+                bot_name: "海蓝".into(),
+                bot_color: "#2183F2".into(),
+                badge_label: Some("语音已发送".into()),
+                body: "已发给 海蓝：上一条语音".into(),
+                full_body: None,
+                count: 1,
+                more_summary: None,
+                work_id: None,
+                attention_id: None,
+                persistent: false,
+            };
+            let state = PetRenderState {
+                mood: "idle".into(),
+                target_bot_id: Some("hailan".into()),
+                target_bot_name: Some("海蓝".into()),
+                target_bot_color: Some("#2183F2".into()),
+                bot_options: bots.clone(),
+                bubbles: vec![stale_toast],
+                voice: None,
+                ..Default::default()
+            };
+            let mut pet_anim = PetAnimState::default();
+            pet_anim.set_state(&state);
+
+            // Simulate radial-menu voice hold start + intermediate update while stale toast is present.
+            let menu_voice_overlay = if before_mode {
+                // Before fix: radial-menu hold never called set_direct_voice_pending and stale toast cleared it.
+                None
+            } else {
+                pet_anim.set_direct_voice_pending(true, false);
+                pet_anim.set_voice(0.68, 0, false);
+                for _ in 0..14 {
+                    pet_anim.advance(33.0);
+                }
+                Some(PetVoiceRenderState {
+                    phase: "recording".into(),
+                    elapsed_ms: 1400,
+                    level: 0.68,
+                    cancelling: false,
+                })
+            };
+
+            let pet_surf = cairo::ImageSurface::create(
+                cairo::Format::ARgb32,
+                PET_WINDOW_WIDTH * 2,
+                PET_WINDOW_HEIGHT * 2,
+            )
+            .unwrap();
+            let pet_cr = cairo::Context::new(&pet_surf).unwrap();
+            pet_cr.scale(2.0, 2.0);
+            draw_pet(&area, &pet_cr, PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT, &pet_anim);
+            cr.save().ok();
+            cr.translate((pet_win_x - view_x) as f64, (pet_win_y - view_y) as f64);
+            cr.scale(0.5, 0.5);
+            let _ = cr.set_source_surface(&pet_surf, 0.0, 0.0);
+            let _ = cr.paint();
+            cr.restore().ok();
+
+            let mut menu_state = RadialMenuState::default();
+            menu_state.side = RadialSide::Left;
+            menu_state.phase = super::super::geometry::RadialMenuPhase::Open;
+            menu_state.progress = 1.0;
+            menu_state.panel = MenuPanel::None;
+            let layout = compute_radial_menu_layout(
+                pet_cx,
+                pet_cy,
+                work_area,
+                RadialSide::Left,
+                MenuPanel::None,
+                bots.len(),
+                0,
+                0,
+                0,
+            );
+            let menu_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, layout.win_w * 2, layout.win_h * 2).unwrap();
+            let menu_cr = cairo::Context::new(&menu_surf).unwrap();
+            menu_cr.scale(2.0, 2.0);
+            draw_radial_menu(
+                &area,
+                &menu_cr,
+                layout.win_w,
+                layout.win_h,
+                &layout,
+                &menu_state,
+                Some("hailan"),
+                Some("海蓝"),
+                Some("#2183F2"),
+                &bots,
+                PetWorkStatus { available: true, running_count: 1, unseen_count: 0 },
+                &[],
+                &[],
+                menu_voice_overlay.as_ref(),
+            );
+            cr.save().ok();
+            cr.translate((layout.win_x - view_x) as f64, (layout.win_y - view_y) as f64);
+            cr.scale(0.5, 0.5);
+            let _ = cr.set_source_surface(&menu_surf, 0.0, 0.0);
+            let _ = cr.paint();
+            cr.restore().ok();
+
+            drop(cr);
+            save_png(&format!("{prefix}-pet-voice-hold.png"), &mut surf);
+        }
 
         win.close();
     }

@@ -8,6 +8,7 @@ import {
   createNativeDesktopPetTransport,
   resetDesktopPetTransport,
   setDesktopPetTransport,
+  startDesktopPetEventLoop,
   type PetSavedPosition,
 } from "../ui/services/desktop-pet";
 import {
@@ -1406,5 +1407,71 @@ test("connectDesktopPet degrades cleanly without retry loop when another instanc
     resetDesktopPetState();
     resetDesktopPetTransport();
     resetPrefs();
+  }
+});
+
+test("buildPetBotOptions deduplicates duplicate bot IDs preferring the active writable entry", () => {
+  const options = buildPetBotOptions(
+    [
+      {
+        id: "hailan",
+        name: "海蓝（旧副本）",
+        color: "#9A9A9A",
+        shape: "jelly",
+        pinned: true,
+        pinnedAt: 1,
+        readOnlyReason: "所属电脑当前离线",
+      },
+      {
+        id: "hailan",
+        name: "海蓝",
+        color: "#2183F2",
+        shape: "drop",
+        createdAt: 20,
+      },
+      {
+        id: "xiaocai",
+        name: "小菜",
+        color: "#1DB863",
+        shape: "flower",
+        createdAt: 10,
+      },
+    ],
+    () => false,
+  );
+
+  expect(options.map((o) => o.id)).toEqual(["hailan", "xiaocai"]);
+  expect(options[0]?.color).toBe("#2183F2");
+  expect(options[0]?.avatar?.id).toBe("drop");
+  expect(options[0]?.disabledReason).toBeUndefined();
+});
+
+test("startDesktopPetEventLoop keeps delivering target_bot_selected and voice_hold_start after a handler error", async () => {
+  resetDesktopPetTransport();
+  const stub = createDesktopPetStubTransport();
+  setDesktopPetTransport(stub.transport);
+
+  const received: string[] = [];
+  const stop = startDesktopPetEventLoop((event) => {
+    received.push(event.type);
+    if (event.type === "pet_hover_changed") {
+      throw new Error("simulated handler failure");
+    }
+  });
+
+  try {
+    stub.emitEvent({ type: "pet_hover_changed", hovered: true });
+    stub.emitEvent({ type: "target_bot_selected", botId: "xiaobo" });
+    stub.emitEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flushMicrotasks(12);
+
+    expect(received).toEqual([
+      "pet_hover_changed",
+      "target_bot_selected",
+      "voice_hold_start",
+    ]);
+  } finally {
+    stop();
+    resetDesktopPetTransport();
   }
 });

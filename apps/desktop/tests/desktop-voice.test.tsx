@@ -655,3 +655,50 @@ test("releasing hold while microphone start is still pending immediately clears 
     resetAllPrefs();
   }
 });
+
+test("starting a new voice hold clears any lingering previous voice_toast bubble immediately", async () => {
+  const agent = ensureSharedAgent();
+  const petStub = createDesktopPetStubTransport();
+  const voiceStub = createDesktopVoiceStubTransport({
+    recording: { wavBase64: silentWav(1200), durationMs: 1200 },
+  });
+  setVoiceTranscriber(async () => ({ ok: true, text: "第一条语音消息" }));
+  setDesktopPetTransport(petStub.transport);
+  setDesktopVoiceTransport(voiceStub.transport);
+  connectDesktopPet();
+  connectDesktopVoiceEvents();
+
+  try {
+    resetAllPrefs();
+    agent.emitSnapshot(makeConfiguredSummary("xiaomi"));
+    setPreference("desktopPetEnabled", true);
+    await refreshDesktopPetCapability();
+    await flush();
+
+    // First hold succeeds and leaves a 4s voice:sent toast bubble visible.
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush();
+    expect(currentPetBubble()?.kind).toBe("voice_toast");
+    expect(currentPetBubble()?.id.startsWith("voice:sent:")).toBe(true);
+
+    // Starting a second hold right away must clear the stale voice_toast and enter recording cleanly.
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    expect(voicePhase()).toBe("recording");
+    expect(currentPetBubble()).toBeUndefined();
+    expect(petStub.updateCalls.at(-1)?.mood).toBe("recording");
+    expect(petStub.updateCalls.at(-1)?.bubbles).toBeUndefined();
+
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: true });
+    await flush();
+  } finally {
+    resetDesktopVoiceStateForTests();
+    resetVoiceTranscriber();
+    resetDesktopVoiceTransport();
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetAllPrefs();
+  }
+});
