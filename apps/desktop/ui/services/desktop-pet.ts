@@ -691,12 +691,17 @@ export function startDesktopPetEventLoop(
 
   void (async () => {
     while (active && generation === eventLoopGeneration) {
+      let event: PetNativeWindowEvent | null;
       try {
-        const event = await nextEvent();
-        if (!active || generation !== eventLoopGeneration || !event) break;
-        onEvent(event);
+        event = await nextEvent();
       } catch {
         break;
+      }
+      if (!active || generation !== eventLoopGeneration || !event) break;
+      try {
+        onEvent(event);
+      } catch {
+        // Keep the native event pump alive if a single event handler throws.
       }
     }
   })();

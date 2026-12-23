@@ -720,7 +720,19 @@ export function buildPetBotOptions<T extends PetSelectableBotLike>(
     .filter((b) => !b.pinned)
     .sort((a, b) => activityAt(b) - activityAt(a));
 
-  return [...pinned, ...others].map((bot) => ({
+  const deduped: T[] = [];
+  const indexById = new Map<string, number>();
+  for (const bot of [...pinned, ...others]) {
+    const existingIdx = indexById.get(bot.id);
+    if (existingIdx === undefined) {
+      indexById.set(bot.id, deduped.length);
+      deduped.push(bot);
+    } else if (deduped[existingIdx]!.readOnlyReason && !bot.readOnlyReason) {
+      deduped[existingIdx] = bot;
+    }
+  }
+
+  return deduped.map((bot) => ({
     id: bot.id,
     name: bot.name,
     color: bot.color,
@@ -1626,6 +1638,10 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
   }
   if (event.type === "voice_hold_start") {
     interruptPetIdleAction();
+    if (bubbleQueue.dismissVoiceToasts()) {
+      scheduleBubbleExpiryTimer();
+      bubbleRevision.set(untracked(bubbleRevision) + 1);
+    }
     void handlePetVoiceHoldStart(untracked(() => petTargetBot(event.botId)));
     return;
   }

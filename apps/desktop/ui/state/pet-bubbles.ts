@@ -533,6 +533,17 @@ export class PetBubbleQueue {
     this.dismissedIds.clear();
   }
 
+  /** Removes any lingering low-priority voice feedback toasts without disturbing business bubbles. */
+  dismissVoiceToasts(): boolean {
+    const before = this.visible.length;
+    this.visible = this.visible.filter((entry) => {
+      if (entry.kind !== "voice_toast") return true;
+      this.hoveredIds.delete(entry.id);
+      return false;
+    });
+    return this.visible.length !== before;
+  }
+
   isHovered(bubbleId?: string): boolean {
     if (bubbleId) return this.hoveredIds.has(bubbleId);
     return this.hoveredIds.size > 0;

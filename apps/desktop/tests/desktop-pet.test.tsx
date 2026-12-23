@@ -729,6 +729,7 @@ test("radial Bot switch stays independent from main chat, quick input focuses ta
   try {
     connectAgent();
     connectDesktopPet();
+    await new Promise((r) => setTimeout(r, 20));
     await flushMicrotasks(16);
     currentBotId.set("xiaocai");
     markRead("xiaocai");

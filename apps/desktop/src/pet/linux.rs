@@ -14,7 +14,7 @@ use std::time::Instant;
 use gtk4::{cairo, gdk, gio, glib, prelude::*};
 
 use super::draw::{
-    BubbleMetrics, BubbleStackAnimState, PetAnimState, draw_bubble_stack,
+    BubbleMetrics, BubbleStackAnimState, PetAnimState, PetMood, draw_bubble_stack,
     draw_context_menu, draw_pet, draw_radial_menu, measure_bubble_metrics_bounded,
 };
 use super::geometry::{
@@ -365,6 +365,47 @@ fn scale_for_logical_point(monitors: &[MonitorInfo], lx: f64, ly: f64) -> i32 {
         .unwrap_or(1)
 }
 
+/// Pure render-visibility gate:
+/// - Normal standby/idle pauses at 0 fps when window is hidden/unmapped or screen is locked.
+/// - Active voice recording (`direct_voice_pending` or `PetMood::Recording`) never lets a
+///   stale `screen_locked` flag starve the animation frame timer while the window is mapped.
+fn is_pet_render_visible(
+    window_visible: bool,
+    window_mapped: bool,
+    screen_locked: bool,
+    voice_active: bool,
+) -> bool {
+    window_visible && window_mapped && (!screen_locked || voice_active)
+}
+
+/// Pure guard deciding whether `apply_state` with `state.voice == None` should clear local
+/// `direct_voice_pending`:
+/// - Cleared whenever neither direct pet long-press nor radial-menu voice hold is active.
+/// - While holding, only a *new* `voice_toast` (not already present when the hold began)
+///   cancels local recording feedback (e.g., unconfigured ASR or recorder error).
+fn should_clear_direct_voice_pending(
+    holding_voice: bool,
+    bubbles: &[PetBubbleRenderState],
+    ignored_toast_ids: &[String],
+) -> bool {
+    if !holding_voice {
+        return true;
+    }
+    bubbles.iter().any(|b| {
+        b.kind == "voice_toast"
+            && b.id.starts_with("voice:")
+            && !ignored_toast_ids.iter().any(|id| id == &b.id)
+    })
+}
+
+fn collect_voice_toast_ids(bubbles: &[PetBubbleRenderState]) -> Vec<String> {
+    bubbles
+        .iter()
+        .filter(|b| b.kind == "voice_toast" && b.id.starts_with("voice:"))
+        .map(|b| b.id.clone())
+        .collect()
+}
+
 #[derive(Default)]
 struct DragState {
     press: PetPressState,
@@ -410,6 +451,7 @@ struct PetWindowRuntime {
     menu_layout: RefCell<Option<RadialMenuLayout>>,
     menu_press: RefCell<MenuPressState>,
     voice_state: RefCell<Option<PetVoiceRenderState>>,
+    voice_hold_ignored_toast_ids: RefCell<Vec<String>>,
     menu_anim_timer: RefCell<Option<glib::SourceId>>,
     menu_leave_timer: RefCell<Option<glib::SourceId>>,
     menu_last_frame_at: RefCell<Option<Instant>>,
@@ -728,10 +770,68 @@ impl PetWindowRuntime {
     }
 
     fn is_render_visible(&self) -> bool {
-        self.window.is_visible() && self.window.is_mapped() && !*self.screen_locked.borrow()
+        let voice_active = {
+            let anim = self.anim.borrow();
+            anim.direct_voice_pending || anim.effective_mood() == PetMood::Recording
+        };
+        is_pet_render_visible(
+            self.window.is_visible(),
+            self.window.is_mapped(),
+            *self.screen_locked.borrow(),
+            voice_active,
+        )
+    }
+
+    /// Any pointer/button interaction proves the desktop session is unlocked, so immediately
+    /// recover from a missed D-Bus screensaver unlock signal and wake frame timers.
+    fn recover_from_user_interaction(self: &Rc<Self>) {
+        if *self.screen_locked.borrow() {
+            *self.screen_locked.borrow_mut() = false;
+            self.sync_render_visibility();
+            self.drawing_area.queue_draw();
+        }
+    }
+
+    fn is_holding_voice(&self) -> bool {
+        self.drag.borrow().press.is_voice_hold() || self.menu_press.borrow().voice_hold_active
+    }
+
+    fn begin_voice_hold_feedback(self: &Rc<Self>, bot_id: Option<String>) {
+        self.recover_from_user_interaction();
+        self.interrupt_idle_action_locally("voice_hold");
+        *self.voice_hold_ignored_toast_ids.borrow_mut() =
+            collect_voice_toast_ids(&self.bubble_states.borrow());
+        self.anim.borrow_mut().set_direct_voice_pending(true, false);
+        self.sync_timers();
+        self.drawing_area.queue_draw();
+        if self.menu_state.borrow().is_visible() {
+            self.menu_drawing_area.queue_draw();
+        }
+        push_event(PetNativeEvent::voice_hold_start(bot_id));
+    }
+
+    fn update_voice_hold_cancel_feedback(&self, cancelling: bool) {
+        self.anim.borrow_mut().voice_cancelling = cancelling;
+        self.drawing_area.queue_draw();
+        if self.menu_state.borrow().is_visible() {
+            self.menu_drawing_area.queue_draw();
+        }
+        push_event(PetNativeEvent::voice_hold_cancel_zone(cancelling));
+    }
+
+    fn end_voice_hold_feedback(self: &Rc<Self>, cancelled: bool) {
+        self.voice_hold_ignored_toast_ids.borrow_mut().clear();
+        self.anim.borrow_mut().set_direct_voice_pending(false, false);
+        self.sync_timers();
+        self.drawing_area.queue_draw();
+        if self.menu_state.borrow().is_visible() {
+            self.menu_drawing_area.queue_draw();
+        }
+        push_event(PetNativeEvent::voice_hold_end(cancelled));
     }
 
     fn interrupt_idle_action_locally(self: &Rc<Self>, reason: &str) {
+        self.recover_from_user_interaction();
         let cleared = self.anim.borrow_mut().clear_idle_action();
         push_event(PetNativeEvent::pet_interacted(reason));
         if cleared {
@@ -775,7 +875,7 @@ impl PetWindowRuntime {
                 for interface in ["org.freedesktop.ScreenSaver", "org.gnome.ScreenSaver"] {
                     let weak_sig = Rc::downgrade(&rt);
                     let sub = conn.subscribe_to_signal(
-                        None,
+                        Some(interface),
                         Some(interface),
                         Some("ActiveChanged"),
                         None,
@@ -801,14 +901,12 @@ impl PetWindowRuntime {
             let mut anim = self.anim.borrow_mut();
             anim.set_state(state);
             if let Some(voice) = state.voice.as_ref() {
+                self.voice_hold_ignored_toast_ids.borrow_mut().clear();
                 anim.set_voice(voice.level, voice.elapsed_ms, voice.cancelling);
             } else {
-                let holding_pet = self.drag.borrow().press.is_voice_hold();
-                let voice_feedback_toast = state
-                    .bubbles
-                    .iter()
-                    .any(|b| b.kind == "voice_toast" && b.id.starts_with("voice:"));
-                if !holding_pet || voice_feedback_toast {
+                let holding_voice = self.is_holding_voice();
+                let ignored = self.voice_hold_ignored_toast_ids.borrow();
+                if should_clear_direct_voice_pending(holding_voice, &state.bubbles, &ignored) {
                     anim.set_direct_voice_pending(false, false);
                 }
                 let keep_cancelling = anim.voice_cancelling && anim.direct_voice_pending;
@@ -1905,6 +2003,7 @@ impl LinuxPetHost {
             menu_layout: RefCell::new(None),
             menu_press: RefCell::new(MenuPressState::default()),
             voice_state: RefCell::new(state.voice.clone()),
+            voice_hold_ignored_toast_ids: RefCell::new(Vec::new()),
             menu_anim_timer: RefCell::new(None),
             menu_leave_timer: RefCell::new(None),
             menu_last_frame_at: RefCell::new(None),
@@ -2002,6 +2101,16 @@ impl LinuxPetHost {
                     let running_items = rt.work_running_items.borrow();
                     let unseen_items = rt.work_unseen_items.borrow();
                     let voice = rt.voice_state.borrow();
+                    let pending_menu_voice = if voice.is_none() && rt.menu_press.borrow().voice_hold_active {
+                        Some(PetVoiceRenderState {
+                            phase: "starting".into(),
+                            elapsed_ms: 0,
+                            level: 0.0,
+                            cancelling: rt.menu_press.borrow().voice_cancelling,
+                        })
+                    } else {
+                        None
+                    };
                     draw_radial_menu(
                         area,
                         cr,
@@ -2016,7 +2125,7 @@ impl LinuxPetHost {
                         work_status,
                         &running_items,
                         &unseen_items,
-                        voice.as_ref(),
+                        voice.as_ref().or(pending_menu_voice.as_ref()),
                     );
                 }
             });
@@ -2392,7 +2501,7 @@ impl LinuxPetHost {
                             press.voice_hold_active = false;
                             press.voice_cancelling = false;
                         }
-                        push_event(PetNativeEvent::voice_hold_end(true));
+                        rt.end_voice_hold_feedback(true);
                         rt.close_radial_menu();
                         return glib::Propagation::Stop;
                     }
@@ -2442,7 +2551,7 @@ impl LinuxPetHost {
                     rt.cancel_menu_leave_timer();
                     rt.menu_state.borrow_mut().close_panel();
                     let bot_id = rt.target_bot_id.borrow().clone();
-                    push_event(PetNativeEvent::voice_hold_start(bot_id));
+                    rt.begin_voice_hold_feedback(bot_id);
                     rt.sync_menu_window();
                 } else {
                     let mut press = rt.menu_press.borrow_mut();
@@ -2473,9 +2582,7 @@ impl LinuxPetHost {
                     }
                 };
                 if let Some(cancelling) = changed_to {
-                    push_event(PetNativeEvent::voice_hold_cancel_zone(cancelling));
-                    rt.menu_drawing_area.queue_draw();
-                    rt.drawing_area.queue_draw();
+                    rt.update_voice_hold_cancel_feedback(cancelling);
                 }
             });
 
@@ -2493,7 +2600,7 @@ impl LinuxPetHost {
                 };
                 if was_voice {
                     let cancelled = was_cancelling || is_voice_hold_cancelled(offset_x, offset_y);
-                    push_event(PetNativeEvent::voice_hold_end(cancelled));
+                    rt.end_voice_hold_feedback(cancelled);
                     rt.close_radial_menu();
                     return;
                 }
@@ -2564,12 +2671,14 @@ impl LinuxPetHost {
                         if let Some(opt) = chosen
                             && opt.disabled_reason.is_none()
                         {
+                            rt.recover_from_user_interaction();
                             *rt.target_bot_id.borrow_mut() = Some(opt.id.clone());
                             *rt.target_bot_name.borrow_mut() = Some(opt.name.clone());
                             *rt.target_bot_color.borrow_mut() = Some(opt.color.clone());
                             rt.anim.borrow_mut().set_target(Some(&opt));
                             rt.menu_state.borrow_mut().close_panel();
                             rt.sync_menu_window();
+                            rt.sync_timers();
                             rt.drawing_area.queue_draw();
                             push_event(PetNativeEvent::target_bot_selected(opt.id));
                         }
@@ -2592,7 +2701,7 @@ impl LinuxPetHost {
                         active
                     };
                     if was_voice {
-                        push_event(PetNativeEvent::voice_hold_end(true));
+                        rt.end_voice_hold_feedback(true);
                         rt.close_radial_menu();
                     }
                 }
@@ -2824,11 +2933,8 @@ impl LinuxPetHost {
                         let action = rt.drag.borrow_mut().press.on_long_press_timeout();
                         if action == PetPressAction::StartVoiceHold {
                             rt.close_radial_menu_immediately();
-                            rt.anim.borrow_mut().set_direct_voice_pending(true, false);
-                            rt.sync_timers();
-                            rt.drawing_area.queue_draw();
                             let bot_id = rt.target_bot_id.borrow().clone();
-                            push_event(PetNativeEvent::voice_hold_start(bot_id));
+                            rt.begin_voice_hold_feedback(bot_id);
                         }
                     },
                 );
@@ -2869,9 +2975,7 @@ impl LinuxPetHost {
                         }
                     }
                     PetPressAction::VoiceCancelZone(cancelling) => {
-                        rt.anim.borrow_mut().voice_cancelling = cancelling;
-                        rt.drawing_area.queue_draw();
-                        push_event(PetNativeEvent::voice_hold_cancel_zone(cancelling));
+                        rt.update_voice_hold_cancel_feedback(cancelling);
                     }
                     _ => {}
                 }
@@ -2897,10 +3001,7 @@ impl LinuxPetHost {
                 let action = rt.drag.borrow_mut().press.on_press_end(dx_logical, dy_logical);
                 match action {
                     PetPressAction::EndVoiceHold { cancelled } => {
-                        rt.anim.borrow_mut().set_direct_voice_pending(false, false);
-                        rt.sync_timers();
-                        rt.drawing_area.queue_draw();
-                        push_event(PetNativeEvent::voice_hold_end(cancelled));
+                        rt.end_voice_hold_feedback(cancelled);
                     }
                     PetPressAction::EndDrag => {
                         let monitors = collect_monitors(&rt.display);
@@ -2929,10 +3030,7 @@ impl LinuxPetHost {
                 let action = rt.drag.borrow_mut().press.on_press_cancel();
                 match action {
                     PetPressAction::EndVoiceHold { .. } => {
-                        rt.anim.borrow_mut().set_direct_voice_pending(false, false);
-                        rt.sync_timers();
-                        rt.drawing_area.queue_draw();
-                        push_event(PetNativeEvent::voice_hold_end(true));
+                        rt.end_voice_hold_feedback(true);
                     }
                     PetPressAction::EndDrag => {
                         let monitors = collect_monitors(&rt.display);
@@ -3010,6 +3108,7 @@ impl LinuxPetHost {
             let weak_enter = Rc::downgrade(&runtime);
             motion.connect_enter(move |_, x, y| {
                 if let Some(rt) = weak_enter.upgrade() {
+                    rt.recover_from_user_interaction();
                     let was_inside = *rt.pet_pointer_inside.borrow();
                     *rt.pet_pointer_inside.borrow_mut() = true;
                     rt.cancel_menu_leave_timer();
@@ -3352,6 +3451,48 @@ mod tests {
         let home_path = build_pet_lock_path(Some(rt), None, Some(Path::new("/home/alice")), Some(":0"));
         let disp_path = build_pet_lock_path(Some(rt), None, None, Some(":0"));
         assert_ne!(home_path, disp_path);
+    }
+
+    #[test]
+    fn render_visibility_gate_pauses_locked_standby_but_never_starves_active_voice() {
+        assert!(is_pet_render_visible(true, true, false, false));
+        assert!(!is_pet_render_visible(false, true, false, false));
+        assert!(!is_pet_render_visible(true, false, false, false));
+        assert!(!is_pet_render_visible(true, true, true, false));
+        // Active hold-to-talk must keep driving animation even if a stale screen_locked flag lingered.
+        assert!(is_pet_render_visible(true, true, true, true));
+        // Still respects an actually hidden/unmapped window.
+        assert!(!is_pet_render_visible(false, true, true, true));
+        assert!(!is_pet_render_visible(true, false, true, true));
+    }
+
+    #[test]
+    fn direct_voice_pending_guard_ignores_stale_toasts_and_clears_on_fresh_feedback_or_release() {
+        let make_toast = |id: &str| PetBubbleRenderState {
+            id: id.into(),
+            kind: "voice_toast".into(),
+            bot_id: "xiaobo".into(),
+            bot_name: "小波".into(),
+            bot_color: "#6A2CF0".into(),
+            badge_label: None,
+            body: "提示".into(),
+            full_body: None,
+            count: 1,
+            more_summary: None,
+            work_id: None,
+            attention_id: None,
+            persistent: false,
+        };
+        let stale = make_toast("voice:sent:xiaobo:1");
+        let fresh_err = make_toast("voice:settings:xiaobo:2");
+        let ignored = collect_voice_toast_ids(&[stale.clone()]);
+
+        // Pre-existing voice:sent toast must NOT cancel a newly started hold.
+        assert!(!should_clear_direct_voice_pending(true, &[stale.clone()], &ignored));
+        // A newly emitted voice error/settings toast MUST cancel local pending state immediately.
+        assert!(should_clear_direct_voice_pending(true, &[stale.clone(), fresh_err], &ignored));
+        // Releasing hold clears pending state even when no toast is present.
+        assert!(should_clear_direct_voice_pending(false, &[], &ignored));
     }
 
     #[test]

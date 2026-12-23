@@ -401,6 +401,7 @@ pub struct PetAnimState {
     pub voice_elapsed_ms: u32,
     pub voice_cancelling: bool,
     pub direct_voice_pending: bool,
+    static_redraw_frames: u8,
     pub elapsed_ms: f64,
     pub blink_ms: Option<f64>,
     pub hover_local: Option<(f64, f64)>,
@@ -423,6 +424,7 @@ impl Default for PetAnimState {
             voice_elapsed_ms: 0,
             voice_cancelling: false,
             direct_voice_pending: false,
+            static_redraw_frames: 0,
             elapsed_ms: 0.0,
             blink_ms: None,
             hover_local: None,
@@ -431,12 +433,39 @@ impl Default for PetAnimState {
     }
 }
 
+/// Resolves the pet's target Bot option consistently with TS `resolvePetTargetBot`:
+/// prefers a writable (`disabled_reason.is_none()`) entry matching `target_bot_id`,
+/// then any entry matching `target_bot_id`, then the first writable option.
+pub fn resolve_target_bot(state: &PetRenderState) -> Option<&PetBotOption> {
+    if let Some(id) = state.target_bot_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(active) = state
+            .bot_options
+            .iter()
+            .find(|b| b.id == id && b.disabled_reason.is_none())
+        {
+            return Some(active);
+        }
+        if let Some(exact) = state.bot_options.iter().find(|b| b.id == id) {
+            return Some(exact);
+        }
+        return None;
+    }
+    state
+        .bot_options
+        .iter()
+        .find(|b| b.disabled_reason.is_none())
+}
+
 impl PetAnimState {
-    pub fn set_state(&mut self, state: &PetRenderState) {
+    pub fn set_state(&mut self, state: &PetRenderState) -> bool {
         let mood = PetMood::parse(&state.mood);
         if self.mood != mood {
+            let preserve_recording_clock =
+                mood == PetMood::Recording && self.direct_voice_pending;
             self.mood = mood;
-            self.elapsed_ms = 0.0;
+            if !preserve_recording_clock {
+                self.elapsed_ms = 0.0;
+            }
         }
         let next_idle = if mood == PetMood::Idle && !state.dnd {
             PetIdleAction::parse(state.idle_action.as_deref())
@@ -458,16 +487,46 @@ impl PetAnimState {
             running_count: ws.running_count,
             unseen_count: ws.unseen_count,
         });
-        let target = state.target_bot_id.as_ref().and_then(|id| state.bot_options.iter().find(|b| b.id == *id));
-        self.set_target(target);
+        let target = resolve_target_bot(state);
+        let fallback_color = state.target_bot_color.as_deref();
+        let changed = self.apply_target(target, fallback_color);
+        if changed && self.frame_interval_ms().is_none() {
+            self.trigger_static_redraw_frames();
+        }
+        changed
     }
 
-    pub fn set_target(&mut self, target: Option<&PetBotOption>) {
-        self.target_bot_rgb = target.and_then(|b| parse_hex_rgb(&b.color));
+    pub fn set_target(&mut self, target: Option<&PetBotOption>) -> bool {
+        let changed = self.apply_target(target, None);
+        if changed && self.frame_interval_ms().is_none() {
+            self.trigger_static_redraw_frames();
+        }
+        changed
+    }
+
+    fn apply_target(
+        &mut self,
+        target: Option<&PetBotOption>,
+        fallback_color: Option<&str>,
+    ) -> bool {
+        let next_rgb = target
+            .and_then(|b| parse_hex_rgb(&b.color))
+            .or_else(|| fallback_color.and_then(parse_hex_rgb));
+        let rgb_changed = self.target_bot_rgb != next_rgb;
+        self.target_bot_rgb = next_rgb;
+
         let avatar = target.and_then(|b| b.avatar.as_ref()).filter(|a| !a.d.is_empty());
-        if self.shape.source.as_ref() != avatar {
+        let shape_changed = self.shape.source.as_ref() != avatar;
+        if shape_changed {
             self.shape = SharkShape::new(avatar);
         }
+        rgb_changed || shape_changed
+    }
+
+    /// Requests a short 2-frame redraw burst when visual appearance changes during a 0 fps
+    /// static state (e.g. DND) so Xwayland/GTK4 reliably commits the new frame before idling.
+    pub fn trigger_static_redraw_frames(&mut self) {
+        self.static_redraw_frames = self.static_redraw_frames.max(2);
     }
 
     pub fn set_voice(&mut self, level: f64, elapsed_ms: u32, cancelling: bool) {
@@ -571,6 +630,9 @@ impl PetAnimState {
         if self.active_idle_action().is_some() {
             self.idle_elapsed_ms += dt;
         }
+        if self.static_redraw_frames > 0 {
+            self.static_redraw_frames -= 1;
+        }
 
         if let Some(blink) = self.blink_ms {
             let next = blink + dt;
@@ -602,6 +664,9 @@ impl PetAnimState {
 
     pub fn needs_frame_timer(&self) -> bool {
         if self.frame_interval_ms().is_some() {
+            return true;
+        }
+        if self.static_redraw_frames > 0 {
             return true;
         }
         if self.blink_ms.is_some() {
@@ -2884,8 +2949,8 @@ pub fn draw_radial_menu(
                 let Some(opt) = bot_options.get(*bot_idx) else {
                     continue;
                 };
-                let is_selected = target_bot_id.is_some_and(|id| id == opt.id);
                 let is_disabled = opt.disabled_reason.is_some();
+                let is_selected = !is_disabled && target_bot_id.is_some_and(|id| id == opt.id);
                 let is_hovered = !is_disabled && state.hovered_bot_index == Some(*bot_idx);
 
                 let rx = row_rect.x as f64;
