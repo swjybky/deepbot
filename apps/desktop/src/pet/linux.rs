@@ -3454,6 +3454,32 @@ mod tests {
     }
 
     #[test]
+    fn build_pet_lock_path_unifies_explicit_default_data_dir_with_home_and_trailing_slash() {
+        let rt = Path::new("/run/user/1000");
+        let implicit_home = build_pet_lock_path(Some(rt), None, Some(Path::new("/home/alice")), Some(":0"));
+        let explicit_default = build_pet_lock_path(
+            Some(rt),
+            Some(Path::new("/home/alice/.deepbot")),
+            Some(Path::new("/home/alice")),
+            Some(":0"),
+        );
+        let trailing_slash = build_pet_lock_path(
+            Some(rt),
+            Some(Path::new("/home/alice/.deepbot/")),
+            Some(Path::new("/home/alice")),
+            Some(":0"),
+        );
+        assert_eq!(
+            implicit_home, explicit_default,
+            "unset DEEPBOT_DATA_DIR and explicit $HOME/.deepbot must share the same single-instance lock"
+        );
+        assert_eq!(
+            explicit_default, trailing_slash,
+            "trailing slash in DEEPBOT_DATA_DIR must not split the single-instance lock"
+        );
+    }
+
+    #[test]
     fn render_visibility_gate_pauses_locked_standby_but_never_starves_active_voice() {
         assert!(is_pet_render_visible(true, true, false, false));
         assert!(!is_pet_render_visible(false, true, false, false));

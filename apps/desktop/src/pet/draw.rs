@@ -5048,6 +5048,87 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn bubble_stack_stays_anchored_to_pet_when_canvas_resizes_during_vertical_drag() {
+        use super::super::geometry::{BubbleCardSize, compute_bubble_stack_layout};
+
+        let work_area = Rect::new(0, 32, 1920, 1000);
+        let bubble = PetBubbleRenderState {
+            id: "msg-drag-1".into(),
+            kind: "message".into(),
+            bot_id: "xiaohong".into(),
+            bot_name: "小红".into(),
+            bot_color: "#ef4444".into(),
+            badge_label: None,
+            body: "测试拖拽期间通知气泡保持紧贴宠物".into(),
+            full_body: None,
+            count: 1,
+            more_summary: None,
+            work_id: None,
+            attention_id: None,
+            persistent: false,
+        };
+        let metrics = BubbleMetrics {
+            card_width: BUBBLE_CARD_WIDTH,
+            card_height: 82,
+            is_truncated: false,
+            expanded: false,
+            body_viewport_h: 34,
+            body_content_h: 34,
+            max_scroll_y: 0.0,
+        };
+        let card_sizes = [BubbleCardSize {
+            width: metrics.card_width,
+            height: metrics.card_height,
+        }];
+
+        let upper_layout = compute_bubble_stack_layout(1682.0, 366.0, &card_sizes, false, work_area);
+        let lower_layout = compute_bubble_stack_layout(1644.0, 632.0, &card_sizes, false, work_area);
+        let mid_up_layout = compute_bubble_stack_layout(1644.0, 480.0, &card_sizes, false, work_area);
+        assert!(lower_layout.win_h > upper_layout.win_h);
+        assert!(mid_up_layout.win_h < lower_layout.win_h);
+
+        let mut anim = BubbleStackAnimState::default();
+        anim.sync_targets(&[bubble.clone()], Some(&upper_layout), &[metrics]);
+        for _ in 0..30 {
+            if !anim.advance(16.0) {
+                break;
+            }
+        }
+        assert!(!anim.needs_anim_timer());
+
+        // Dragging pet downward grows the bubble canvas height; card must immediately stay pinned above pet.
+        anim.sync_targets(&[bubble.clone()], Some(&lower_layout), &[metrics]);
+        let after_down = anim.items[0].rendered_rect_f();
+        assert!(
+            (after_down.y - lower_layout.cards[0].card_rect.y as f64).abs() < 0.5,
+            "bubble must not lag detached at old upper y={} (expected {})",
+            after_down.y,
+            lower_layout.cards[0].card_rect.y
+        );
+        assert!(
+            !anim.needs_anim_timer(),
+            "pure vertical drag canvas resize must not leave a pending reflow animation"
+        );
+
+        // Dragging pet upward shrinks the bubble canvas height; card must stay completely inside canvas bounds.
+        anim.sync_targets(&[bubble], Some(&mid_up_layout), &[metrics]);
+        let after_up = anim.items[0].rendered_rect_f();
+        assert!(
+            (after_up.y - mid_up_layout.cards[0].card_rect.y as f64).abs() < 0.5,
+            "bubble must track upward canvas shrink without vertical clipping (got y={}, expected {})",
+            after_up.y,
+            mid_up_layout.cards[0].card_rect.y
+        );
+        assert!(
+            after_up.bottom() <= mid_up_layout.win_h as f64,
+            "bubble bottom {} must stay within shrunk canvas height {}",
+            after_up.bottom(),
+            mid_up_layout.win_h
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     #[ignore = "renders native GTK4 stacked pet bubble screenshots into DEEPBOT_PET_SHOT_DIR"]
     fn capture_after_stacked_bubbles_gtk_screenshots() {
         use super::super::geometry::{
