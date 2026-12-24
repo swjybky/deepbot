@@ -1,10 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import * as http from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
 import { dataDirectory } from "./data-directory.ts";
+import { resolveEffectiveProxyEnv, syncGlobalProxyFromEnv } from "./system-proxy.ts";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
@@ -67,9 +67,8 @@ export async function createModelRuntime(options: { env?: NodeJS.ProcessEnv; con
     for (const key of ["DEEPBOT_PROVIDER", "DEEPBOT_MODEL", "DEEPBOT_BASE_URL", "DEEPBOT_API", "DEEPBOT_API_KEY", "DEEPBOT_USE_CODEX_AUTH", "DEEPBOT_CODEX_AUTH_FILE"]) delete env[key];
   }
   const cfg = options.config ?? configFile(options.configPath ?? env.DEEPBOT_CONFIG ?? join(dataDirectory(env), "config.json"));
-  // Node fetch ignores proxy variables unless explicitly enabled. Honor the host network setup.
-  if (typeof http.setGlobalProxyFromEnv === "function") http.setGlobalProxyFromEnv(env);
-  else if ((env.HTTP_PROXY || env.HTTPS_PROXY || env.http_proxy || env.https_proxy) && !env.NODE_USE_ENV_PROXY) throw new Error("代理连接需要支持 setGlobalProxyFromEnv 的 Node 版本，请升级 Node 或启用 NODE_USE_ENV_PROXY=1");
+  // Node fetch ignores proxy variables unless explicitly enabled. Honor explicit env or OS system proxy.
+  syncGlobalProxyFromEnv(resolveEffectiveProxyEnv(env));
   const authFile = env.DEEPBOT_CODEX_AUTH_FILE ?? cfg.codexAuthFile ?? join(homedir(), ".codex", "auth.json");
   const canUseCodex = cfg.useCodexAuth !== false && env.DEEPBOT_USE_CODEX_AUTH !== "0" && !!codexAccess(authFile);
   const provider = env.DEEPBOT_PROVIDER ?? cfg.provider ?? (env.ANTHROPIC_API_KEY ? "anthropic" : env.OPENAI_API_KEY ? "openai" : canUseCodex ? "openai-codex" : "anthropic");

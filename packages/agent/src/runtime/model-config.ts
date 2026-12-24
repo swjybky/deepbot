@@ -9,6 +9,7 @@ import { readJson, writePrivateJson } from "./private-json.ts";
 import { readHttpText, requestHttp } from "./http.ts";
 import { arrayOf, boolean, isArray, isRecord, oneOf, recordOf, requireShape, shape, string } from "../wire-values.ts";
 import { createModelRuntime, resolveModelInput, type Config } from "./models.ts";
+import { resolveEffectiveProxyEnv, syncGlobalProxyFromEnv } from "./system-proxy.ts";
 
 type MutableModels = ReturnType<typeof createModels>;
 type StoredConfig = Omit<ModelConfig, "hasApiKey"> & { apiKey?: string; codexAuthFile?: string };
@@ -113,7 +114,11 @@ export class ModelSettings {
     return { modelConfigs: this.state.configs.map(({ apiKey, codexAuthFile: _authFile, ...config }) => ({ ...config, hasApiKey: !!apiKey })), defaultModelConfigId: this.state.defaultId };
   }
   providerId(id: string) { return `deepbot:${id}`; }
-  runtimeEnv() { return this.env; }
+  runtimeEnv() {
+    const effective = resolveEffectiveProxyEnv(this.env);
+    syncGlobalProxyFromEnv(effective);
+    return effective;
+  }
   inputCapability(id: string) {
     const config = this.state.configs.find(c => c.id === id);
     return config ? resolveModelInput(config) : "unknown";
@@ -123,11 +128,29 @@ export class ModelSettings {
     this.state = state;
   }
   private async prepare(config: StoredConfig) {
-    const runtime = await createModelRuntime({ env: this.env, config, loadDotEnv: false });
+    const runtime = await createModelRuntime({ env: this.runtimeEnv(), config, loadDotEnv: false });
     const provider = runtime.models.getProvider(config.provider)!;
     const model = runtime.models.getModel(config.provider, config.model)!;
     const alias = this.providerId(config.id);
-    return { ...provider, id: alias, getModels: () => [{ ...model, provider: alias }], getAllModels: () => [{ ...model, provider: alias }] };
+    const wrappedAuth = provider.auth?.apiKey
+      ? {
+          ...provider.auth,
+          apiKey: {
+            ...provider.auth.apiKey,
+            resolve: async (...args: Parameters<typeof provider.auth.apiKey.resolve>) => {
+              this.runtimeEnv();
+              return provider.auth!.apiKey!.resolve(...args);
+            },
+          },
+        }
+      : provider.auth;
+    return {
+      ...provider,
+      ...(wrappedAuth ? { auth: wrappedAuth } : {}),
+      id: alias,
+      getModels: () => [{ ...model, provider: alias }],
+      getAllModels: () => [{ ...model, provider: alias }],
+    };
   }
   /** Discovery and connection tests use an unsaved draft and never mutate profiles or the ledger. */
   async inspect(mode: "model.list" | "model.test", draft: ModelDraft, apiKey: string | undefined, signal: AbortSignal): Promise<ModelResult> {
@@ -145,7 +168,7 @@ export class ModelSettings {
     input.name = input.name?.trim() || input.model?.trim() || "测试模型";
     if (mode === "model.list") input.model ||= "catalog";
     validate(input);
-    const runtime = await createModelRuntime({ env: this.env, config: input, loadDotEnv: false });
+    const runtime = await createModelRuntime({ env: this.runtimeEnv(), config: input, loadDotEnv: false });
     const model = runtime.models.getModel(input.provider, input.model)!;
     if (mode === "model.test") {
       try {
