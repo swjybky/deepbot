@@ -1443,6 +1443,18 @@ impl BubbleGeomTransition {
         }
     }
 
+    pub fn shift_y(&mut self, dy: f64) {
+        self.from_rect.y += dy;
+        self.to_rect.y += dy;
+    }
+
+    pub fn shift_origin(&mut self, dx: f64, dy: f64) {
+        self.from_rect.x += dx;
+        self.to_rect.x += dx;
+        self.from_rect.y += dy;
+        self.to_rect.y += dy;
+    }
+
     /// Advances the transition by `dt_ms`. Returns `true` if still animating.
     pub fn advance(&mut self, dt_ms: f64) -> bool {
         if !self.is_active() {
@@ -1508,6 +1520,7 @@ impl BubbleVisualItem {
 pub struct BubbleStackAnimState {
     pub items: Vec<BubbleVisualItem>,
     pub direction: Option<BubbleDirection>,
+    pub last_win_h: Option<i32>,
     pub overflow_pill_geom: Option<BubbleGeomTransition>,
 }
 
@@ -1584,12 +1597,37 @@ impl BubbleStackAnimState {
         layout: Option<&BubbleStackLayout>,
         metrics_by_index: &[BubbleMetrics],
     ) {
+        self.sync_targets_inner(bubbles, layout, metrics_by_index, false);
+    }
+
+    /// Syncs bubble animation targets while the pet itself is being dragged or snapped:
+    /// shifts existing card origins directly to the new layout so bubbles track the pet
+    /// frame-for-frame with zero reflow lag while preserving active fade/expand transitions.
+    #[cfg(target_os = "linux")]
+    pub fn sync_targets_for_pet_move(
+        &mut self,
+        bubbles: &[PetBubbleRenderState],
+        layout: Option<&BubbleStackLayout>,
+        metrics_by_index: &[BubbleMetrics],
+    ) {
+        self.sync_targets_inner(bubbles, layout, metrics_by_index, true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_targets_inner(
+        &mut self,
+        bubbles: &[PetBubbleRenderState],
+        layout: Option<&BubbleStackLayout>,
+        metrics_by_index: &[BubbleMetrics],
+        snap_positions: bool,
+    ) {
         let Some(layout) = layout else {
             let dir = self.direction.unwrap_or(BubbleDirection::Above);
             let exit_drift = match dir {
                 BubbleDirection::Above => -10.0,
                 BubbleDirection::Below => 10.0,
             };
+            self.last_win_h = None;
             self.overflow_pill_geom = None;
             for item in &mut self.items {
                 if !item.exiting {
@@ -1616,7 +1654,26 @@ impl BubbleStackAnimState {
         };
 
         let direction_flipped = self.direction.is_some_and(|prev| prev != layout.direction);
+        // When the Above overlay canvas grows/shrinks vertically (e.g. pet dragged up/down near the
+        // top edge), card coordinates shift by the canvas height delta even though stack order did
+        // not change. Compensate immediately so cards stay locked above the pet without lag/clipping.
+        if !direction_flipped
+            && layout.direction == BubbleDirection::Above
+            && let Some(prev_h) = self.last_win_h
+            && prev_h != layout.win_h
+        {
+            let dy = (layout.win_h - prev_h) as f64;
+            for item in &mut self.items {
+                item.geom.shift_y(dy);
+                item.current_y += dy;
+                item.target_y += dy;
+            }
+            if let Some(pill) = self.overflow_pill_geom.as_mut() {
+                pill.shift_y(dy);
+            }
+        }
         self.direction = Some(layout.direction);
+        self.last_win_h = Some(layout.win_h);
 
         let enter_drift = match layout.direction {
             BubbleDirection::Above => 12.0,
@@ -1676,6 +1733,13 @@ impl BubbleStackAnimState {
 
             if let Some(existing) = self.items.iter_mut().find(|item| item.id == bubble.id) {
                 let was_exiting = existing.exiting;
+                if snap_positions && !was_exiting && !direction_flipped {
+                    let dx = target_rect.x - existing.geom.to_rect.x;
+                    let dy = target_rect.y - existing.geom.to_rect.y;
+                    if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                        existing.geom.shift_origin(dx, dy);
+                    }
+                }
                 let target_changed = !existing.geom.to_rect.approx_eq(target_rect, 0.25)
                     || (existing.geom.to_expand - target_expand).abs() >= 0.001;
                 if direction_flipped {
@@ -1765,7 +1829,14 @@ impl BubbleStackAnimState {
             Some(pill_rect) => {
                 let target_pill = BubbleRectF::from_rect(pill_rect);
                 match self.overflow_pill_geom {
-                    Some(prev) if !direction_flipped => {
+                    Some(mut prev) if !direction_flipped => {
+                        if snap_positions {
+                            let dx = target_pill.x - prev.to_rect.x;
+                            let dy = target_pill.y - prev.to_rect.y;
+                            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                                prev.shift_origin(dx, dy);
+                            }
+                        }
                         if prev.to_rect.approx_eq(target_pill, 0.25) {
                             Some(prev)
                         } else {

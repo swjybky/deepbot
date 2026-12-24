@@ -16,7 +16,10 @@ const RTLD_DEFAULT: *mut c_void = ptr::null_mut();
 
 const XA_ATOM: c_ulong = 4;
 const XA_CARDINAL: c_ulong = 6;
+const XA_STRING: c_ulong = 31;
 const XA_WINDOW: c_ulong = 33;
+const WM_NORMAL_STATE: c_long = 1;
+const PET_WINDOW_TITLE: &str = "DeepBot Pet";
 const PROP_MODE_REPLACE: c_int = 0;
 const CLIENT_MESSAGE: c_int = 33;
 const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
@@ -119,6 +122,16 @@ struct X11Symbols {
         *mut c_ulong,
         *mut *mut c_uchar,
     ) -> c_int,
+    query_tree: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            c_ulong,
+            *mut c_ulong,
+            *mut c_ulong,
+            *mut *mut c_ulong,
+            *mut c_uint,
+        ) -> c_int,
+    >,
     free: unsafe extern "C" fn(*mut c_void) -> c_int,
     flush: unsafe extern "C" fn(*mut c_void) -> c_int,
     sync: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
@@ -185,6 +198,7 @@ fn x11() -> Option<&'static X11Symbols> {
             translate_coordinates: load_sym(lib, b"XTranslateCoordinates\0")?,
             query_pointer: load_sym(lib, b"XQueryPointer\0")?,
             get_window_property: load_sym(lib, b"XGetWindowProperty\0")?,
+            query_tree: load_sym(lib, b"XQueryTree\0"),
             free: load_sym(lib, b"XFree\0")?,
             flush: load_sym(lib, b"XFlush\0")?,
             sync: load_sym(lib, b"XSync\0")?,
@@ -246,9 +260,9 @@ pub fn has_foreign_pet_singleton(display: &gdk::Display, own_xids: &[u64]) -> bo
     is_foreign_singleton_owner(owner, own_xids)
 }
 
-/// Claims `_DEEPBOT_PET_SINGLETON` selection ownership for `xid` on `display` so any
-/// duplicate DeepBot process sharing the same X11/Xwayland server detects the live pet.
-pub fn claim_pet_singleton(display: &gdk::Display, xid: u64) -> bool {
+/// Atomically claims `_DEEPBOT_PET_SINGLETON` selection ownership for `xid` without stealing it
+/// from an existing foreign pet window. Returns `false` if another live pet already owns it.
+pub fn try_claim_pet_singleton(display: &gdk::Display, xid: u64, own_xids: &[u64]) -> bool {
     if xid == 0 {
         return false;
     }
@@ -258,12 +272,175 @@ pub fn claim_pet_singleton(display: &gdk::Display, xid: u64) -> bool {
     let Some(atom) = intern_atom(xlib, xdisp, PET_SINGLETON_SELECTION) else {
         return false;
     };
+    let current_owner = unsafe { (xlib.get_selection_owner)(xdisp, atom) } as u64;
+    if is_foreign_singleton_owner(current_owner, own_xids) {
+        return false;
+    }
     let xid_ul = xid as c_ulong;
     unsafe {
         (xlib.set_selection_owner)(xdisp, atom, xid_ul, 0);
-        (xlib.flush)(xdisp);
+        (xlib.sync)(xdisp, 0);
         (xlib.get_selection_owner)(xdisp, atom) == xid_ul
     }
+}
+
+pub(crate) fn matches_pet_window_title(raw: &[u8]) -> bool {
+    let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
+    trimmed == PET_WINDOW_TITLE.as_bytes()
+}
+
+fn read_window_bytes_property(
+    xlib: &X11Symbols,
+    xdisp: *mut c_void,
+    xid: c_ulong,
+    prop_atom: c_ulong,
+    req_type: c_ulong,
+) -> Option<Vec<u8>> {
+    let mut actual_type: c_ulong = 0;
+    let mut actual_format: c_int = 0;
+    let mut nitems: c_ulong = 0;
+    let mut bytes_after: c_ulong = 0;
+    let mut prop: *mut c_uchar = ptr::null_mut();
+    let status = unsafe {
+        (xlib.get_window_property)(
+            xdisp,
+            xid,
+            prop_atom,
+            0,
+            32,
+            0,
+            req_type,
+            &mut actual_type,
+            &mut actual_format,
+            &mut nitems,
+            &mut bytes_after,
+            &mut prop,
+        )
+    };
+    if status != 0 || prop.is_null() {
+        return None;
+    }
+    let bytes = if actual_format == 8 && nitems > 0 {
+        unsafe { std::slice::from_raw_parts(prop, nitems as usize) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    unsafe {
+        (xlib.free)(prop.cast());
+    }
+    if bytes.is_empty() { None } else { Some(bytes) }
+}
+
+fn is_window_normal_state(
+    xlib: &X11Symbols,
+    xdisp: *mut c_void,
+    xid: c_ulong,
+    wm_state_atom: c_ulong,
+) -> bool {
+    let mut actual_type: c_ulong = 0;
+    let mut actual_format: c_int = 0;
+    let mut nitems: c_ulong = 0;
+    let mut bytes_after: c_ulong = 0;
+    let mut prop: *mut c_uchar = ptr::null_mut();
+    let status = unsafe {
+        (xlib.get_window_property)(
+            xdisp,
+            xid,
+            wm_state_atom,
+            0,
+            2,
+            0,
+            0, // AnyPropertyType
+            &mut actual_type,
+            &mut actual_format,
+            &mut nitems,
+            &mut bytes_after,
+            &mut prop,
+        )
+    };
+    if status != 0 || prop.is_null() {
+        return false;
+    }
+    let normal = actual_format == 32
+        && nitems >= 1
+        && unsafe { *prop.cast::<c_long>() == WM_NORMAL_STATE };
+    unsafe {
+        (xlib.free)(prop.cast());
+    }
+    normal
+}
+
+/// Checks whether another live DeepBot Pet window already exists on `display`, either via
+/// `_DEEPBOT_PET_SINGLETON` selection ownership or as a mapped foreign `"DeepBot Pet"` window.
+pub fn has_foreign_pet_window(display: &gdk::Display, own_xids: &[u64]) -> bool {
+    if has_foreign_pet_singleton(display, own_xids) {
+        return true;
+    }
+    let (Some(syms), Some(xlib), Some(xdisp)) = (gdk_x11(), x11(), raw_xdisplay(display)) else {
+        return false;
+    };
+    let Some(query_tree) = xlib.query_tree else {
+        return false;
+    };
+    let root = unsafe { (xlib.default_root_window)(xdisp) };
+    let net_wm_name = intern_atom(xlib, xdisp, "_NET_WM_NAME");
+    let utf8_string = intern_atom(xlib, xdisp, "UTF8_STRING").unwrap_or(0);
+    let wm_name = intern_atom(xlib, xdisp, "WM_NAME");
+    let wm_state = intern_atom(xlib, xdisp, "WM_STATE");
+
+    let gdk_ptr = display.to_glib_none().0;
+    if let Some(push) = syms.error_trap_push {
+        unsafe { push(gdk_ptr) };
+    }
+
+    let mut root_ret: c_ulong = 0;
+    let mut parent_ret: c_ulong = 0;
+    let mut children: *mut c_ulong = ptr::null_mut();
+    let mut nchildren: c_uint = 0;
+    let ok = unsafe {
+        query_tree(
+            xdisp,
+            root,
+            &mut root_ret,
+            &mut parent_ret,
+            &mut children,
+            &mut nchildren,
+        )
+    };
+
+    let mut found_foreign = false;
+    if ok != 0 && !children.is_null() {
+        if nchildren > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(children, nchildren as usize) };
+            for &child in slice {
+                let child_u64 = child as u64;
+                if child_u64 == 0 || own_xids.contains(&child_u64) {
+                    continue;
+                }
+                let title_matches = net_wm_name
+                    .and_then(|a| read_window_bytes_property(xlib, xdisp, child, a, utf8_string))
+                    .is_some_and(|b| matches_pet_window_title(&b))
+                    || wm_name
+                        .and_then(|a| read_window_bytes_property(xlib, xdisp, child, a, XA_STRING))
+                        .is_some_and(|b| matches_pet_window_title(&b));
+                if !title_matches {
+                    continue;
+                }
+                if wm_state.is_none_or(|a| is_window_normal_state(xlib, xdisp, child, a)) {
+                    found_foreign = true;
+                    break;
+                }
+            }
+        }
+        unsafe {
+            (xlib.free)(children.cast());
+        }
+    }
+
+    if let Some(pop) = syms.error_trap_pop_ignored {
+        unsafe { pop(gdk_ptr) };
+    }
+    found_foreign
 }
 
 /// Releases `_DEEPBOT_PET_SINGLETON` selection ownership when this pet window closes.
@@ -753,6 +930,15 @@ mod tests {
         assert!(!is_foreign_singleton_owner(101, &[101, 102]));
         assert!(is_foreign_singleton_owner(999, &[101, 102]));
         assert!(is_foreign_singleton_owner(999, &[]));
+    }
+
+    #[test]
+    fn matches_exact_pet_window_title_only() {
+        assert!(matches_pet_window_title(b"DeepBot Pet"));
+        assert!(matches_pet_window_title(b"DeepBot Pet\0"));
+        assert!(!matches_pet_window_title(b"DeepBot Pet Bubble"));
+        assert!(!matches_pet_window_title(b"DeepBot Pet Menu"));
+        assert!(!matches_pet_window_title(b"DeepBot"));
     }
 
     #[test]

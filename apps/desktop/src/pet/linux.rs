@@ -88,6 +88,28 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn normalize_dir_scope(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() && raw.starts_with('/') {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn normalize_display_scope(display_name: &str) -> String {
+    let trimmed = display_name.trim();
+    if let Some((host_and_num, screen)) = trimmed.rsplit_once('.')
+        && host_and_num.contains(':')
+        && !screen.is_empty()
+        && screen.bytes().all(|b| b.is_ascii_digit())
+    {
+        return host_and_num.to_owned();
+    }
+    trimmed.to_owned()
+}
+
 fn build_pet_lock_path(
     runtime_dir: Option<&Path>,
     data_dir: Option<&Path>,
@@ -99,14 +121,27 @@ fn build_pet_lock_path(
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
     let scope = if let Some(dir) = data_dir.filter(|p| !p.as_os_str().is_empty()) {
-        format!("data:{}", dir.to_string_lossy())
+        format!("dir:{}", normalize_dir_scope(dir))
     } else if let Some(home) = home_dir.filter(|p| !p.as_os_str().is_empty()) {
-        format!("home:{}/.deepbot", home.to_string_lossy())
+        format!("dir:{}/.deepbot", normalize_dir_scope(home))
     } else {
-        format!("display:{}", display_name.unwrap_or("default").trim())
+        format!("display:{}", normalize_display_scope(display_name.unwrap_or("default")))
     };
     let hash = fnv1a_64(scope.as_bytes());
     base.join(format!("deepbot-pet-{hash:016x}.lock"))
+}
+
+fn build_pet_display_lock_path(runtime_dir: Option<&Path>, display_name: &str) -> Option<PathBuf> {
+    let normalized = normalize_display_scope(display_name);
+    if normalized.is_empty() {
+        return None;
+    }
+    let base = runtime_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let hash = fnv1a_64(format!("xdisplay:{normalized}").as_bytes());
+    Some(base.join(format!("deepbot-pet-display-{hash:016x}.lock")))
 }
 
 fn resolve_pet_lock_path() -> PathBuf {
@@ -120,6 +155,11 @@ fn resolve_pet_lock_path() -> PathBuf {
         home_dir.as_deref(),
         display.as_deref(),
     )
+}
+
+fn resolve_pet_display_lock_path(display_name: &str) -> Option<PathBuf> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    build_pet_display_lock_path(runtime_dir.as_deref(), display_name)
 }
 
 fn sweep_orphan_pet_windows(keep: &[&gtk4::Window]) {
@@ -728,7 +768,43 @@ impl PetWindowRuntime {
         }
     }
 
-    fn move_to_logical(&self, lx: i32, ly: i32) {
+    fn own_xids(&self) -> Vec<u64> {
+        let mut xids = Vec::with_capacity(3);
+        if let Some(id) = *self.xid.borrow() {
+            xids.push(id);
+        }
+        if let Some(id) = *self.bubble_xid.borrow() {
+            xids.push(id);
+        }
+        if let Some(id) = *self.menu_xid.borrow() {
+            xids.push(id);
+        }
+        xids
+    }
+
+    fn yield_if_duplicate(self: &Rc<Self>) {
+        self.cancel_timers();
+        self.menu_window.set_visible(false);
+        self.bubble_window.set_visible(false);
+        self.window.set_visible(false);
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            HOST.with(|slot| {
+                let mut host = slot.borrow_mut();
+                let matches_current = host
+                    .runtime
+                    .as_ref()
+                    .zip(weak.upgrade())
+                    .is_some_and(|(cur, dup)| Rc::ptr_eq(cur, &dup));
+                if matches_current {
+                    host.destroy_runtime();
+                }
+            });
+        });
+        push_event(PetNativeEvent::window_lost("already_running"));
+    }
+
+    fn move_to_logical(self: &Rc<Self>, lx: i32, ly: i32) {
         *self.logical_origin.borrow_mut() = (lx, ly);
         if let Some(xid) = *self.xid.borrow() {
             let monitors = collect_monitors(&self.display);
@@ -736,7 +812,8 @@ impl PetWindowRuntime {
             x11::move_window(&self.display, xid, lx * scale, ly * scale);
         }
         if !self.bubble_states.borrow().is_empty() || !self.bubble_anim.borrow().is_empty() {
-            self.sync_bubble_window();
+            self.sync_bubble_window_for_pet_move();
+            self.sync_bubble_anim_timer();
         }
         if self.menu_state.borrow().is_visible() {
             self.sync_menu_window();
@@ -1394,6 +1471,14 @@ impl PetWindowRuntime {
     }
 
     fn sync_bubble_window(&self) {
+        self.sync_bubble_window_mode(false);
+    }
+
+    fn sync_bubble_window_for_pet_move(&self) {
+        self.sync_bubble_window_mode(true);
+    }
+
+    fn sync_bubble_window_mode(&self, snap_positions: bool) {
         let bubbles = self.bubble_states.borrow().clone();
         if bubbles.is_empty() {
             self.cancel_bubble_leave_timer();
@@ -1498,9 +1583,15 @@ impl PetWindowRuntime {
             *scroll = scroll.clamp(0.0, max_scroll);
         }
 
-        self.bubble_anim
-            .borrow_mut()
-            .sync_targets(&bubbles, Some(&layout), &metrics);
+        if snap_positions {
+            self.bubble_anim
+                .borrow_mut()
+                .sync_targets_for_pet_move(&bubbles, Some(&layout), &metrics);
+        } else {
+            self.bubble_anim
+                .borrow_mut()
+                .sync_targets(&bubbles, Some(&layout), &metrics);
+        }
         *self.bubble_metrics.borrow_mut() = metrics;
         *self.bubble_layout.borrow_mut() = Some(layout.clone());
 
@@ -1649,10 +1740,13 @@ impl PetWindowRuntime {
         if let Some(xid) = self.xid.borrow_mut().take() {
             x11::release_pet_singleton(&self.display, xid);
         }
+        self.menu_window.set_visible(false);
         self.menu_window.close();
         self.menu_window.destroy();
+        self.bubble_window.set_visible(false);
         self.bubble_window.close();
         self.bubble_window.destroy();
+        self.window.set_visible(false);
         self.window.close();
         self.window.destroy();
     }
@@ -1669,6 +1763,7 @@ struct LinuxPetHost {
     pending_focus_timer: Option<glib::SourceId>,
     focus_seq: u64,
     instance_lock: Option<PetInstanceLock>,
+    display_lock: Option<PetInstanceLock>,
     runtime: Option<Rc<PetWindowRuntime>>,
 }
 
@@ -1685,6 +1780,7 @@ impl Default for LinuxPetHost {
             pending_focus_timer: None,
             focus_seq: 0,
             instance_lock: None,
+            display_lock: None,
             runtime: None,
         }
     }
@@ -1845,23 +1941,43 @@ impl LinuxPetHost {
         self.sync_fullscreen_state();
     }
 
-    fn ensure_instance_lock(&mut self) -> Result<(), PetOpResult> {
-        if self.instance_lock.is_some() {
-            return Ok(());
-        }
-        let path = resolve_pet_lock_path();
-        match PetInstanceLock::try_acquire(&path) {
-            Ok(lock) => {
-                self.instance_lock = Some(lock);
-                Ok(())
+    fn ensure_instance_lock(&mut self, display_name: Option<&str>) -> Result<(), PetOpResult> {
+        if self.instance_lock.is_none() {
+            let path = resolve_pet_lock_path();
+            match PetInstanceLock::try_acquire(&path) {
+                Ok(lock) => {
+                    self.instance_lock = Some(lock);
+                }
+                Err(PetLockError::AlreadyHeld) => {
+                    return Err(PetOpResult {
+                        ok: false,
+                        reason: Some("already_running".into()),
+                        detail: Some(PET_ALREADY_RUNNING_DETAIL.into()),
+                    });
+                }
+                Err(PetLockError::Io) => {}
             }
-            Err(PetLockError::AlreadyHeld) => Err(PetOpResult {
-                ok: false,
-                reason: Some("already_running".into()),
-                detail: Some(PET_ALREADY_RUNNING_DETAIL.into()),
-            }),
-            Err(PetLockError::Io) => Ok(()),
         }
+        if self.display_lock.is_none()
+            && let Some(dname) = display_name
+            && let Some(dpath) = resolve_pet_display_lock_path(dname)
+        {
+            match PetInstanceLock::try_acquire(&dpath) {
+                Ok(lock) => {
+                    self.display_lock = Some(lock);
+                }
+                Err(PetLockError::AlreadyHeld) => {
+                    self.instance_lock = None;
+                    return Err(PetOpResult {
+                        ok: false,
+                        reason: Some("already_running".into()),
+                        detail: Some(PET_ALREADY_RUNNING_DETAIL.into()),
+                    });
+                }
+                Err(PetLockError::Io) => {}
+            }
+        }
+        Ok(())
     }
 
     fn destroy_runtime(&mut self) {
@@ -1870,6 +1986,7 @@ impl LinuxPetHost {
         }
         sweep_orphan_pet_windows(&[]);
         self.instance_lock = None;
+        self.display_lock = None;
     }
 
     fn ensure_main_destroy_hook(&mut self) {
@@ -2150,7 +2267,10 @@ impl LinuxPetHost {
                     );
                     if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
                         *rt.xid.borrow_mut() = Some(xid);
-                        x11::claim_pet_singleton(&rt.display, xid);
+                        if !x11::try_claim_pet_singleton(&rt.display, xid, &rt.own_xids()) {
+                            rt.yield_if_duplicate();
+                            return;
+                        }
                         let (lx, ly) = *rt.logical_origin.borrow();
                         rt.move_to_logical(lx, ly);
                     }
@@ -2169,7 +2289,10 @@ impl LinuxPetHost {
                     rt.sync_pet_input_region();
                     if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
                         *rt.xid.borrow_mut() = Some(xid);
-                        x11::claim_pet_singleton(&rt.display, xid);
+                        if !x11::try_claim_pet_singleton(&rt.display, xid, &rt.own_xids()) {
+                            rt.yield_if_duplicate();
+                            return;
+                        }
                         let (lx, ly) = *rt.logical_origin.borrow();
                         rt.move_to_logical(lx, ly);
                     }
@@ -2182,7 +2305,10 @@ impl LinuxPetHost {
                         rt.sync_pet_input_region();
                         if let Ok(xid) = x11::configure_pet_window(&rt.display, &surface) {
                             *rt.xid.borrow_mut() = Some(xid);
-                            x11::claim_pet_singleton(&rt.display, xid);
+                            if !x11::try_claim_pet_singleton(&rt.display, xid, &rt.own_xids()) {
+                                rt.yield_if_duplicate();
+                                return;
+                            }
                         }
                         let (lx, ly) = *rt.logical_origin.borrow();
                         rt.move_to_logical(lx, ly);
@@ -2903,6 +3029,11 @@ impl LinuxPetHost {
                 let Some(rt) = weak_begin.upgrade() else {
                     return;
                 };
+                sweep_orphan_pet_windows(&[&rt.window, &rt.bubble_window, &rt.menu_window]);
+                if x11::has_foreign_pet_singleton(&rt.display, &rt.own_xids()) {
+                    rt.yield_if_duplicate();
+                    return;
+                }
                 rt.interrupt_idle_action_locally("press");
                 rt.cancel_snap_timer();
                 rt.cancel_long_press_timer();
@@ -2942,7 +3073,7 @@ impl LinuxPetHost {
             });
 
             let weak_update = Rc::downgrade(&runtime);
-            drag.connect_drag_update(move |_, offset_x, offset_y| {
+            drag.connect_drag_update(move |gesture, offset_x, offset_y| {
                 let Some(rt) = weak_update.upgrade() else {
                     return;
                 };
@@ -2965,13 +3096,16 @@ impl LinuxPetHost {
                 match action {
                     PetPressAction::StartDrag | PetPressAction::MoveDrag => {
                         if action == PetPressAction::StartDrag {
+                            gesture.set_state(gtk4::EventSequenceState::Claimed);
                             rt.cancel_long_press_timer();
+                            rt.end_bubble_hover();
                         }
                         rt.close_radial_menu_immediately();
                         *rt.logical_origin.borrow_mut() = (nx_px / scale, ny_px / scale);
                         x11::move_window(&rt.display, xid, nx_px, ny_px);
                         if !rt.bubble_states.borrow().is_empty() || !rt.bubble_anim.borrow().is_empty() {
-                            rt.sync_bubble_window();
+                            rt.sync_bubble_window_for_pet_move();
+                            rt.sync_bubble_anim_timer();
                         }
                     }
                     PetPressAction::VoiceCancelZone(cancelling) => {
@@ -3229,14 +3363,9 @@ impl PetPlatformBackend for LinuxPetBackend {
                 return PetOpResult::success();
             }
 
-            if let Err(err) = host.ensure_instance_lock() {
-                return err;
-            }
-
             let display = match host.resolve_x11_display() {
                 Ok((display, _)) => display,
                 Err(cap) => {
-                    host.instance_lock = None;
                     return PetOpResult {
                         ok: false,
                         reason: cap.reason,
@@ -3244,8 +3373,13 @@ impl PetPlatformBackend for LinuxPetBackend {
                     };
                 }
             };
-            if x11::has_foreign_pet_singleton(&display, &host.own_pet_xids()) {
+            let display_name = display.name().to_string();
+            if let Err(err) = host.ensure_instance_lock(Some(&display_name)) {
+                return err;
+            }
+            if x11::has_foreign_pet_window(&display, &host.own_pet_xids()) {
                 host.instance_lock = None;
+                host.display_lock = None;
                 return PetOpResult {
                     ok: false,
                     reason: Some("already_running".into()),
@@ -3261,6 +3395,7 @@ impl PetPlatformBackend for LinuxPetBackend {
                 }
                 Err(err) => {
                     host.instance_lock = None;
+                    host.display_lock = None;
                     err
                 }
             }
@@ -3477,6 +3612,17 @@ mod tests {
             explicit_default, trailing_slash,
             "trailing slash in DEEPBOT_DATA_DIR must not split the single-instance lock"
         );
+    }
+
+    #[test]
+    fn build_pet_display_lock_path_normalizes_screen_suffix_and_isolates_distinct_displays() {
+        let rt = Path::new("/run/user/1000");
+        let d0 = build_pet_display_lock_path(Some(rt), ":0").expect("display :0 lock");
+        let d0_screen = build_pet_display_lock_path(Some(rt), ":0.0").expect("display :0.0 lock");
+        let d2 = build_pet_display_lock_path(Some(rt), ":2").expect("display :2 lock");
+        assert_eq!(d0, d0_screen);
+        assert_ne!(d0, d2);
+        assert!(build_pet_display_lock_path(Some(rt), "   ").is_none());
     }
 
     #[test]
