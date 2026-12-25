@@ -2788,4 +2788,226 @@ mod tests {
         assert!(changed3 && sub_changed3);
         assert!(!state.submenu_open);
     }
+
+    #[test]
+    fn work_list_anchors_above_pet_at_bottom_right_and_never_overlaps_pet_across_screen_positions() {
+        let work_area = Rect::new(0, 32, 1280, 720);
+        let pet_box = |cx: f64, cy: f64| {
+            let r = PET_BODY_RADIUS.ceil() as i32;
+            Rect::new(cx.round() as i32 - r, cy.round() as i32 - r, r * 2, r * 2)
+        };
+
+        // 1. Default bottom-right position: both Running and Unseen task lists anchor ABOVE the pet
+        // like notification bubbles, with clear gap above the pet body and disjoint overlay window.
+        let (br_cx, br_cy) = (1222.0, 560.0);
+        let br_pet = pet_box(br_cx, br_cy);
+        for kind in [PetWorkStatusKind::Running, PetWorkStatusKind::Unseen] {
+            let side = choose_radial_side(br_cx, work_area);
+            let layout = compute_radial_menu_layout(
+                br_cx,
+                br_cy,
+                work_area,
+                side,
+                MenuPanel::WorkList(kind),
+                3,
+                0,
+                3,
+                0,
+            );
+            let wl = layout.work_list.as_ref().expect("work_list present");
+            let card_g = Rect::new(
+                layout.win_x + wl.card_rect.x,
+                layout.win_y + wl.card_rect.y,
+                wl.card_rect.width,
+                wl.card_rect.height,
+            );
+            let win_g = Rect::new(layout.win_x, layout.win_y, layout.win_w, layout.win_h);
+            assert!(
+                card_g.bottom() + BUBBLE_ARROW_SIZE + BUBBLE_GAP <= br_pet.y + 1,
+                "{kind:?} at bottom-right must anchor above pet with bubble clearance: card={card_g:?}, pet={br_pet:?}"
+            );
+            assert!(
+                card_g.intersect(br_pet).is_none(),
+                "{kind:?} card must never overlap pet: card={card_g:?}, pet={br_pet:?}"
+            );
+            assert!(
+                win_g.intersect(br_pet).is_none(),
+                "{kind:?} window must not cover pet: win={win_g:?}, pet={br_pet:?}"
+            );
+            assert!(card_g.x >= work_area.x + BUBBLE_EDGE_MARGIN);
+            assert!(card_g.right() <= work_area.right() - BUBBLE_EDGE_MARGIN);
+            assert!(card_g.y >= work_area.y);
+            assert!(card_g.bottom() <= work_area.bottom());
+        }
+
+        // 2. Across all edges, corners, and free-floating near-right threshold positions:
+        // WorkList adapts (Above -> Below -> Left/Right) and NEVER overlaps the pet body.
+        let (min_cx, max_cx, min_cy, max_cy) = center_bounds(work_area);
+        let mid_cx = (min_cx + max_cx) * 0.5;
+        let mid_cy = (min_cy + max_cy) * 0.5;
+        let cases: [(&str, Rect, f64, f64, usize); 12] = [
+            ("bottom-right", work_area, max_cx, max_cy, 3),
+            ("bottom-left", work_area, min_cx, max_cy, 3),
+            ("top-right", work_area, max_cx, min_cy, 3),
+            ("top-left", work_area, min_cx, min_cy, 3),
+            ("top-center", work_area, mid_cx, min_cy, 3),
+            ("bottom-center", work_area, mid_cx, max_cy, 3),
+            ("left-mid", work_area, min_cx, mid_cy, 5),
+            ("right-mid", work_area, max_cx, mid_cy, 5),
+            ("near-right-free", work_area, 1140.0, 500.0, 3),
+            ("near-right-top-free", work_area, 1150.0, min_cy, 3),
+            ("short-screen-right-mid", Rect::new(0, 0, 1280, 440), 1222.0, 220.0, 5),
+            ("short-screen-left-mid", Rect::new(0, 0, 1280, 440), 50.0, 220.0, 5),
+        ];
+
+        for (label, wa, cx, cy, count) in cases {
+            let side = choose_radial_side(cx, wa);
+            let layout = compute_radial_menu_layout(
+                cx,
+                cy,
+                wa,
+                side,
+                MenuPanel::WorkList(PetWorkStatusKind::Running),
+                3,
+                0,
+                count,
+                0,
+            );
+            let wl = layout.work_list.as_ref().expect("work_list present");
+            let card_g = Rect::new(
+                layout.win_x + wl.card_rect.x,
+                layout.win_y + wl.card_rect.y,
+                wl.card_rect.width,
+                wl.card_rect.height,
+            );
+            let win_g = Rect::new(layout.win_x, layout.win_y, layout.win_w, layout.win_h);
+            let pet_g = pet_box(cx, cy);
+            assert!(
+                card_g.intersect(pet_g).is_none(),
+                "{label}: work_list card overlapped pet: card={card_g:?}, pet={pet_g:?}"
+            );
+            assert!(
+                win_g.intersect(pet_g).is_none(),
+                "{label}: work_list window overlapped pet: win={win_g:?}, pet={pet_g:?}"
+            );
+            assert!(card_g.x >= wa.x && card_g.right() <= wa.right(), "{label}: card X clipped {card_g:?}");
+            assert!(card_g.y >= wa.y && card_g.bottom() <= wa.bottom(), "{label}: card Y clipped {card_g:?}");
+        }
+    }
+
+    #[test]
+    fn bot_picker_and_other_pet_overlays_never_overlap_pet_across_screen_edges() {
+        let work_area = Rect::new(0, 32, 1280, 720);
+        let pet_box = |cx: f64, cy: f64| {
+            let r = PET_BODY_RADIUS.ceil() as i32;
+            Rect::new(cx.round() as i32 - r, cy.round() as i32 - r, r * 2, r * 2)
+        };
+        let (min_cx, max_cx, min_cy, max_cy) = center_bounds(work_area);
+        let mid_cx = (min_cx + max_cx) * 0.5;
+        let mid_cy = (min_cy + max_cy) * 0.5;
+
+        let positions = [
+            ("bottom-right", max_cx, max_cy),
+            ("bottom-left", min_cx, max_cy),
+            ("top-right", max_cx, min_cy),
+            ("top-left", min_cx, min_cy),
+            ("center", mid_cx, mid_cy),
+            ("near-right-free-1140", 1140.0, 500.0),
+            ("near-right-free-1165", 1165.0, 300.0),
+        ];
+
+        for (label, cx, cy) in positions {
+            let pet_g = pet_box(cx, cy);
+            let side = choose_radial_side(cx, work_area);
+
+            // 1. BotPicker must never overlap pet body even near the radial mirror threshold.
+            let picker_layout = compute_radial_menu_layout(
+                cx,
+                cy,
+                work_area,
+                side,
+                MenuPanel::BotPicker,
+                6,
+                0,
+                0,
+                0,
+            );
+            let pr = picker_layout.picker_rect.expect("picker present");
+            let picker_g = Rect::new(
+                picker_layout.win_x + pr.x,
+                picker_layout.win_y + pr.y,
+                pr.width,
+                pr.height,
+            );
+            assert!(
+                picker_g.intersect(pet_g).is_none(),
+                "{label}: BotPicker overlapped pet: picker={picker_g:?}, pet={pet_g:?}"
+            );
+            assert!(picker_g.x >= work_area.x && picker_g.right() <= work_area.right());
+            assert!(picker_g.y >= work_area.y && picker_g.bottom() <= work_area.bottom());
+
+            // 2. Notification bubble stack must never overlap pet body.
+            let bubble_layout = compute_bubble_stack_layout(
+                cx,
+                cy,
+                &[
+                    BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 82 },
+                    BubbleCardSize { width: BUBBLE_CARD_WIDTH, height: 82 },
+                ],
+                false,
+                work_area,
+            );
+            for card in &bubble_layout.cards {
+                let cg = Rect::new(
+                    bubble_layout.win_x + card.card_rect.x,
+                    bubble_layout.win_y + card.card_rect.y,
+                    card.card_rect.width,
+                    card.card_rect.height,
+                );
+                assert!(
+                    cg.intersect(pet_g).is_none(),
+                    "{label}: bubble card overlapped pet: card={cg:?}, pet={pet_g:?}"
+                );
+            }
+
+            // 3. Context menu main card and submenu must never overlap pet body.
+            let ctx = compute_context_menu_layout(cx, cy, work_area);
+            let main_g = Rect::new(
+                ctx.win_x + ctx.main_card_rect.x,
+                ctx.win_y + ctx.main_card_rect.y,
+                ctx.main_card_rect.width,
+                ctx.main_card_rect.height,
+            );
+            let sub_g = Rect::new(
+                ctx.win_x + ctx.submenu_card_rect.x,
+                ctx.win_y + ctx.submenu_card_rect.y,
+                ctx.submenu_card_rect.width,
+                ctx.submenu_card_rect.height,
+            );
+            assert!(main_g.intersect(pet_g).is_none(), "{label}: context main overlapped pet");
+            assert!(sub_g.intersect(pet_g).is_none(), "{label}: context submenu overlapped pet");
+        }
+
+        // 4. Short-and-narrow screen context menu fallback (Left/Right placement): submenu must still stay clear of pet.
+        let short_narrow = Rect::new(0, 0, 640, 300);
+        let ctx_sn = compute_context_menu_layout(340.0, 150.0, short_narrow);
+        let sn_pet = pet_box(340.0, 150.0);
+        let sn_main = Rect::new(
+            ctx_sn.win_x + ctx_sn.main_card_rect.x,
+            ctx_sn.win_y + ctx_sn.main_card_rect.y,
+            ctx_sn.main_card_rect.width,
+            ctx_sn.main_card_rect.height,
+        );
+        let sn_sub = Rect::new(
+            ctx_sn.win_x + ctx_sn.submenu_card_rect.x,
+            ctx_sn.win_y + ctx_sn.submenu_card_rect.y,
+            ctx_sn.submenu_card_rect.width,
+            ctx_sn.submenu_card_rect.height,
+        );
+        assert!(sn_main.intersect(sn_pet).is_none(), "short-narrow context main overlapped pet");
+        assert!(
+            sn_sub.intersect(sn_pet).is_none(),
+            "short-narrow context submenu overlapped pet: sub={sn_sub:?}, pet={sn_pet:?}"
+        );
+    }
 }
