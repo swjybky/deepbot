@@ -1073,6 +1073,7 @@ impl PetWindowRuntime {
             self.menu_drawing_area.set_content_width(layout.win_w);
             self.menu_drawing_area.set_content_height(layout.win_h);
             self.menu_window.set_default_size(layout.win_w, layout.win_h);
+            self.menu_window.queue_resize();
         }
 
         if !self.menu_window.is_visible() {
@@ -2570,6 +2571,10 @@ impl LinuxPetHost {
                                 && let Some(layout) = r.menu_layout.borrow().as_ref()
                             {
                                 apply_menu_input_region(&surf, layout, r.menu_state.borrow().eased_progress());
+                                if let Some(xid) = *r.menu_xid.borrow() {
+                                    let (_, _, _, scale) = r.active_work_area_and_scale();
+                                    x11::move_window(&r.display, xid, layout.win_x * scale, layout.win_y * scale);
+                                }
                             }
                         }),
                     );

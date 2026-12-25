@@ -21,7 +21,8 @@ use super::geometry::{
     PICKER_HEADER_HEIGHT, PICKER_MAX_VISIBLE_ROWS, PetWorkStatusKind, RADIAL_BUTTON_RADIUS,
     RadialMenuLayout, RadialMenuState, RadialSide, RadialSlot, Rect, WORK_LIST_HEADER_HEIGHT,
     WORK_LIST_MAX_VISIBLE_ROWS, bubble_card_width, bubble_close_rect_for_card,
-    bubble_ease_out_cubic, bubble_expanded_max_card_height, radial_slot_position,
+    bubble_ease_out_cubic, bubble_expanded_max_card_height, compute_radial_tooltip_rect,
+    radial_slot_position,
 };
 #[cfg(target_os = "linux")]
 use super::{PetBubbleRenderState, PetVoiceRenderState, PetWorkItem};
@@ -2803,9 +2804,7 @@ fn draw_bot_switch_icon(
 fn draw_radial_tooltip(
     widget: &gtk4::DrawingArea,
     cr: &cairo::Context,
-    width: i32,
-    height: i32,
-    side: RadialSide,
+    layout_geom: &RadialMenuLayout,
     slot_x: f64,
     slot_y: f64,
     text: &str,
@@ -2818,13 +2817,9 @@ fn draw_radial_tooltip(
     let pad_y = 5.0;
     let pill_w = tw as f64 + pad_x * 2.0;
     let pill_h = (th as f64 + pad_y * 2.0).max(24.0);
-    let gap = RADIAL_BUTTON_RADIUS + 10.0;
-    let ideal_x = match side {
-        RadialSide::Right => slot_x + gap,
-        RadialSide::Left => slot_x - gap - pill_w,
-    };
-    let px = ideal_x.clamp(4.0, (width as f64 - pill_w - 4.0).max(4.0));
-    let py = (slot_y - pill_h * 0.5).clamp(4.0, (height as f64 - pill_h - 4.0).max(4.0));
+    let pill = compute_radial_tooltip_rect(layout_geom, slot_x, slot_y, pill_w, pill_h);
+    let px = pill.x as f64;
+    let py = pill.y as f64;
 
     draw_rounded_rect_path(cr, px, py + 1.5, pill_w, pill_h, 8.0);
     cr.set_source_rgba(0.05, 0.05, 0.10, 0.18 * opacity);
@@ -2887,8 +2882,9 @@ pub fn draw_radial_menu(
     let voice_recognizing = voice_phase == "recognizing";
     let voice_cancelling = voice.is_some_and(|v| v.cancelling);
 
-    // 2. Draw the 5 radial fan buttons.
-    for slot in RadialSlot::ALL {
+    // 2. Draw the 5 radial fan buttons (hidden while bubble-anchored task list is shown).
+    if layout.show_radial_slots() {
+        for slot in RadialSlot::ALL {
         let (sx, sy) = radial_slot_position(layout, slot, eased);
         let r = RADIAL_BUTTON_RADIUS * scale;
         let hovered = state.hovered_slot == Some(slot);
@@ -2965,6 +2961,7 @@ pub fn draw_radial_menu(
                     opacity,
                 );
             }
+        }
         }
     }
 
@@ -3127,16 +3124,18 @@ pub fn draw_radial_menu(
         let x = wl.card_rect.x as f64;
         let y = wl.card_rect.y as f64;
         let w = wl.card_rect.width as f64;
-        let h = wl.card_rect.height as f64;
         let radius = 14.0;
 
         for (dy, alpha) in [(3.5, 0.10), (1.5, 0.11)] {
-            draw_rounded_rect_path(cr, x, y + dy, w, h, radius);
+            cr.save().ok();
+            cr.translate(0.0, dy);
+            build_context_bubble_path(cr, wl.card_rect, wl.placement, wl.arrow_pos, radius);
             cr.set_source_rgba(0.06, 0.05, 0.14, alpha * card_opacity);
             let _ = cr.fill();
+            cr.restore().ok();
         }
 
-        draw_rounded_rect_path(cr, x, y, w, h, radius);
+        build_context_bubble_path(cr, wl.card_rect, wl.placement, wl.arrow_pos, radius);
         cr.set_source_rgba(0.996, 0.996, 0.998, 0.985 * card_opacity);
         let _ = cr.fill_preserve();
         cr.set_source_rgba(0.10, 0.10, 0.18, 0.14 * card_opacity);
@@ -3323,7 +3322,7 @@ pub fn draw_radial_menu(
             } else {
                 ("正在识别…".to_owned(), (0.18, 0.15, 0.28))
             };
-            draw_radial_tooltip(widget, cr, width, height, layout.side, sx, sy, &tip, bg, opacity);
+            draw_radial_tooltip(widget, cr, layout, sx, sy, &tip, bg, opacity);
         } else if let Some(hovered) = state.hovered_slot {
             let (sx, sy) = radial_slot_position(layout, hovered, eased);
             let tip = match hovered {
@@ -3345,7 +3344,7 @@ pub fn draw_radial_menu(
                     }
                 }
             };
-            draw_radial_tooltip(widget, cr, width, height, layout.side, sx, sy, &tip, (0.11, 0.11, 0.16), opacity);
+            draw_radial_tooltip(widget, cr, layout, sx, sy, &tip, (0.11, 0.11, 0.16), opacity);
         }
     }
 }
