@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { previewImageKey, type PreviewRef } from "../../../packages/agent/src/protocol";
+import { isChatImagePreview, libraryPreviewSize, type LibraryPreviewEntry } from "../ui/features/bot-info/LibraryPreviewDialog";
 
 test("library renders authorized file content, images and links from the whole row", async () => {
  const app = await open("../FixtureApp.tsx", { width: 1280, height: 800, platform: "linux", host: { params: {
@@ -513,4 +514,52 @@ test("closing a preview while inline and primary preview.resolve are in flight d
  const commands = JSON.parse(app.storage().commands ?? "[]") as { type: string }[];
  expect(commands.some((c) => c.type === "preview.release")).toBe(true);
  expect(app.shows("id:feedback-error")).toBe(false);
+});
+
+test("chat image preview modal scales to ~75% of window with safe margins while non-image previews keep default sizes", () => {
+ const chatImageEntry: LibraryPreviewEntry = {
+  kind: "file",
+  name: "shot.png",
+  ref: { botId: "xiaocai", ownerHostId: "h1", ownerEpoch: 0, source: { kind: "chatImage", messageId: "m1", imageId: "img1" } },
+  gallery: {
+   items: [{ name: "shot.png", ref: { botId: "xiaocai", ownerHostId: "h1", ownerEpoch: 0, source: { kind: "chatImage", messageId: "m1", imageId: "img1" } } }],
+   index: 0,
+  },
+ };
+ const markdownImageEntry: LibraryPreviewEntry = {
+  kind: "file",
+  name: "chart.png",
+  ref: { botId: "xiaocai", ownerHostId: "h1", ownerEpoch: 0, source: { kind: "messageImage", messageId: "m2", imageKey: "k1" } },
+ };
+ const textLinkEntry: LibraryPreviewEntry = {
+  kind: "file",
+  name: "notes.txt",
+  ref: { botId: "xiaocai", ownerHostId: "h1", ownerEpoch: 0, source: { kind: "messageLink", messageId: "m3", linkKey: "l1" } },
+ };
+ const memoryEntry: LibraryPreviewEntry = {
+  kind: "memory",
+  item: { id: "mem1", botId: "xiaocai", text: "记住这个", sourceMessageIds: [], revision: 1 },
+ };
+
+ expect(isChatImagePreview(chatImageEntry)).toBe(true);
+ expect(isChatImagePreview(markdownImageEntry)).toBe(true);
+ expect(isChatImagePreview(textLinkEntry)).toBe(false);
+ expect(isChatImagePreview(memoryEntry)).toBe(false);
+
+ // Standard desktop and large monitor sizes: ~75% of main window.
+ expect(libraryPreviewSize(chatImageEntry, { width: 1280, height: 800 })).toEqual({ width: 960, height: 600 });
+ expect(libraryPreviewSize(markdownImageEntry, { width: 1920, height: 1080 })).toEqual({ width: 1440, height: 810 });
+
+ // Medium-small window keeps comfortable minimum size with >= 24px margin per side.
+ expect(libraryPreviewSize(chatImageEntry, { width: 560, height: 420 })).toEqual({ width: 480, height: 360 });
+
+ // Very small window clamps to window - 48px (24px per side) without overflowing or touching edges.
+ expect(libraryPreviewSize(chatImageEntry, { width: 400, height: 300 })).toEqual({ width: 352, height: 252 });
+
+ // Ultra-large viewport respects max cap.
+ expect(libraryPreviewSize(chatImageEntry, { width: 3840, height: 2160 })).toEqual({ width: 1800, height: 1200 });
+
+ // Non-image previews retain existing sizing rules.
+ expect(libraryPreviewSize(textLinkEntry, { width: 1280, height: 800 })).toEqual({ width: 760, height: 560 });
+ expect(libraryPreviewSize(memoryEntry, { width: 1280, height: 800 })).toEqual({ width: 760, height: 320 });
 });

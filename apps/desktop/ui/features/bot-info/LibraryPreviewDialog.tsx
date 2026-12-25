@@ -5,6 +5,49 @@ import { downloadPreviewRef, fileRef, markdownImageSourceForParent, viewDirectFi
 import { command, openExternal, viewFile, type Artifact, type Memory } from "../../state/runtime";
 import { closeModal, libraryPreview, modal, modalSourceRect, stepLibraryPreviewGallery } from "../../state/ui";
 
+const DEFAULT_PREVIEW_WIDTH = 760;
+const DEFAULT_PREVIEW_HEIGHT = 560;
+const MEMORY_PREVIEW_HEIGHT = 320;
+const DEFAULT_PREVIEW_MARGIN = 32;
+
+const CHAT_IMAGE_PREVIEW_RATIO = 0.75;
+const CHAT_IMAGE_PREVIEW_SAFE_MARGIN = 24;
+const CHAT_IMAGE_PREVIEW_MIN_WIDTH = 480;
+const CHAT_IMAGE_PREVIEW_MIN_HEIGHT = 360;
+const CHAT_IMAGE_PREVIEW_MAX_WIDTH = 1800;
+const CHAT_IMAGE_PREVIEW_MAX_HEIGHT = 1200;
+
+export type LibraryPreviewEntry = NonNullable<ReturnType<typeof libraryPreview>>;
+
+export function isChatImagePreview(entry: LibraryPreviewEntry | null | undefined): boolean {
+  if (entry?.kind !== "file") return false;
+  return Boolean(entry.gallery) || entry.ref.source.kind === "chatImage" || entry.ref.source.kind === "messageImage";
+}
+
+function clampChatImageExtent(windowExtent: number, minExtent: number, maxExtent: number): number {
+  const safeMax = windowExtent > CHAT_IMAGE_PREVIEW_SAFE_MARGIN * 2
+    ? windowExtent - CHAT_IMAGE_PREVIEW_SAFE_MARGIN * 2
+    : Math.max(0, windowExtent);
+  const target = Math.round(windowExtent * CHAT_IMAGE_PREVIEW_RATIO);
+  return Math.min(safeMax, maxExtent, Math.max(minExtent, target));
+}
+
+export function libraryPreviewSize(
+  entry: LibraryPreviewEntry | null | undefined,
+  win: { width: number; height: number },
+): { width: number; height: number } {
+  if (isChatImagePreview(entry)) {
+    return {
+      width: clampChatImageExtent(win.width, CHAT_IMAGE_PREVIEW_MIN_WIDTH, CHAT_IMAGE_PREVIEW_MAX_WIDTH),
+      height: clampChatImageExtent(win.height, CHAT_IMAGE_PREVIEW_MIN_HEIGHT, CHAT_IMAGE_PREVIEW_MAX_HEIGHT),
+    };
+  }
+  return {
+    width: Math.min(DEFAULT_PREVIEW_WIDTH, Math.max(0, win.width - DEFAULT_PREVIEW_MARGIN)),
+    height: Math.min(entry?.kind === "memory" ? MEMORY_PREVIEW_HEIGHT : DEFAULT_PREVIEW_HEIGHT, Math.max(0, win.height - DEFAULT_PREVIEW_MARGIN)),
+  };
+}
+
 export function LibraryPreviewDialog() {
   const title = () => {
     const entry = libraryPreview();
@@ -19,11 +62,13 @@ export function LibraryPreviewDialog() {
     const entry = libraryPreview();
     return entry?.kind === "memory" ? entry.item : null;
   };
+  const imagePreview = () => isChatImagePreview(libraryPreview());
+  const size = () => libraryPreviewSize(libraryPreview(), windowSize());
   return <Modal
     open={modal() === "libraryPreview"}
     onClose={closeModal}
-    width={Math.min(760, windowSize().width - 32)}
-    height={Math.min(libraryPreview()?.kind === "memory" ? 320 : 560, windowSize().height - 32)}
+    width={size().width}
+    height={size().height}
     sourceRect={modalSourceRect()}
     testID="library-preview"
   >
@@ -46,7 +91,7 @@ export function LibraryPreviewDialog() {
         const kind = item().ref.source.kind;
         return kind === "messageLink" || kind === "artifact";
       };
-      return <View class="min-h-0 flex-1 px-6 py-5" testID="library-preview-content">
+      return <View class={`min-h-0 flex-1 ${imagePreview() ? "px-5 py-4" : "px-6 py-5"}`} testID="library-preview-content">
         <FileViewer
           fill
           identity={JSON.stringify(item().ref)}
