@@ -32,7 +32,7 @@ export function BotMemberChecklist(props: {
             accessibilityLabel={duty() ? `${candidate().name}，${duty()}` : candidate().name}
             class="group w-full flex-row items-center gap-3 rounded-row px-3 py-2.5 hover:bg-chip active:bg-muted selected:bg-muted"
           >
-            <BotAvatar shape={shapeOf(candidate().shape)} color={candidate().color} size={34} />
+            <BotAvatar shape={shapeOf(candidate().shape)} color={candidate().color} size={34} mood={props.isSelected(candidate().id) ? "awake" : "resting"} seed={candidate().id} />
             <View class="min-w-0 flex-1 gap-0.5">
               <If
                 when={props.showSupervisorBadge}

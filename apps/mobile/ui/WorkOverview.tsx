@@ -85,7 +85,7 @@ function WorkSection(p: { kind: WorkList; rows: WorkOverviewRow[]; total: number
           accessibilityLabel={`${bot().name}，${row().hostLabel}，${row().count} 件${row().unseen ? `，${row().unseen} 未看` : ""}`}
           testID={`mobile-work-overview-${p.kind}-bot-${bot().id}`}
           onPress={() => { p.close(); chat(bot(), p.kind); }}>
-          <BotAvatar shape={avatarShapes.find(shape => shape.id === bot().shape)?.id ?? "jelly"} color={bot().color} size={30}/>
+          <BotAvatar shape={avatarShapes.find(shape => shape.id === bot().shape)?.id ?? "jelly"} color={bot().color} size={30} mood={p.kind === "running" ? "working" : row().unseen > 0 ? "attention" : "awake"} seed={bot().id}/>
           <View class="min-w-0 flex-1">
             <Text class="line-clamp-1 text-body text-popover-foreground">{bot().name}</Text>
             <Text class="line-clamp-1 text-caption text-muted-foreground">{row().hostLabel}</Text>

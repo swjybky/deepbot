@@ -1,7 +1,7 @@
 import { cleanup, computed, effect, Scroll, signal, Text, untracked, View, type ScrollRef, type ViewRef } from "nsh";
 import { titleBar } from "nsh/desktop";
 import { avatarHover, BotAvatar, Button, EmptyState, FloatingHeader, IconButton, measureRect, Pressable, ThinkingIndicator } from "../../components";
-import { bots, conversationItems, currentBot, currentBotId, currentMessages, reverifyBot } from "../../state/bots";
+import { botAvatarMood, bots, conversationItems, currentBot, currentBotId, currentMessages, reverifyBot } from "../../state/bots";
 import { cancelThreadImageQueue, clearPendingImagePreviews } from "../../state/chat-images";
 import { loadMoreHistory, loadRecentRemoteHistory, setThreadScrolledUp, threadHistoryState } from "../../state/history";
 import { pendingSendsForThread } from "../../state/pending-sends";
@@ -276,7 +276,14 @@ function BotPill() {
         testID="bot-pill"
         class="h-10 flex-row items-center gap-2 rounded-full border border-edge bg-card pl-2 pr-4 shadow-float transition-colors duration-150 motion-reduce:transition-none hover:bg-secondary active:bg-chip"
       >
-        <BotAvatar shape={currentBot().shape} color={currentBot().color} size={30} hover={hover} />
+        <BotAvatar
+          shape={currentBot().shape}
+          color={currentBot().color}
+          size={30}
+          mood={botAvatarMood(currentBot(), { selected: true })}
+          seed={currentBot().id}
+          hover={hover}
+        />
         <Text class="text-body font-medium text-foreground">{currentBot().name}</Text>
         <ShareMarker label={sharedBotLabel(currentBot())} testID="bot-pill-share-mark" />
       </Pressable>

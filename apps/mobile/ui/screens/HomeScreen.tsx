@@ -20,6 +20,12 @@ function summary(b: m.BotItem) {
 
 const key = (b: m.BotItem) => b.hostId + "/" + b.id;
 
+const homeMood = (b: m.BotItem, unread: boolean) =>
+  m.homeOwnerOffline(b) ? "offline"
+    : (b.runningWorkCount ?? 0) > 0 ? "working"
+      : unread ? "attention"
+        : "resting";
+
 export function HomeScreen(p: { obscured?: boolean }) {
   const pinned = computed(() => m.homeBots().filter(b => b.pinned).sort((a, b) => a.pinnedAt - b.pinnedAt));
   const others = computed(() => m.homeBots().filter(b => !b.pinned).sort((a, b) => b.time - a.time));
@@ -63,7 +69,7 @@ export function HomeScreen(p: { obscured?: boolean }) {
             <Pressable class="w-full items-center gap-1 rounded-card px-1.5 py-1 active:bg-chip"
               testID={`mobile-pinned-bot-${b().id}`} accessibilityLabel={`打开 ${b().name}${unread() ? "，有未读消息" : ""}`} disabled={b().restored} onPress={() => openBotFrom(b(), itemRef)}>
               <View class="relative">
-                <Avatar bot={b()} size={88}/>
+                <Avatar bot={b()} size={88} mood={homeMood(b(), unread())}/>
                 <If when={unread()}><View class="absolute right-0 top-0 h-3.5 w-3.5 items-center justify-center rounded-full bg-background" style={{ pointerEvents: "none" }}>
                   <View class="h-2.5 w-2.5 rounded-full bg-primary"/>
                 </View></If>
@@ -79,7 +85,7 @@ export function HomeScreen(p: { obscured?: boolean }) {
           <Pressable class="min-h-[84px] flex-row items-center gap-3.5 rounded-card px-1.5 py-3 active:bg-chip"
             accessibilityLabel={`打开 ${b().name}${unread() ? "，有未读消息" : ""}`} disabled={b().restored} onPress={() => openBotFrom(b(), rowRef)}>
             <View class="relative">
-              <Avatar bot={b()} size={56} />
+              <Avatar bot={b()} size={56} mood={homeMood(b(), unread())} />
               <If when={unread()}><View class="absolute right-0 top-0 h-3 w-3 items-center justify-center rounded-full bg-background" style={{ pointerEvents: "none" }}>
                 <View class="h-2 w-2 rounded-full bg-primary"/>
               </View></If>

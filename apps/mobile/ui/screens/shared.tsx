@@ -1,6 +1,6 @@
 import { AnimatedValue, computed, keyboardFrame, safeArea, signal, Text, token, View, type JSX } from "nsh";
 import { Input, Popover, Tab, Tabs, type Placement } from "nsh/base";
-import { BotAvatar } from "../../../desktop/ui/components/BotAvatar";
+import { BotAvatar, type AvatarMood } from "../../../desktop/ui/components/BotAvatar";
 import { Icon } from "../../../desktop/ui/components/Icon";
 import { popoverAnchorStyle, popoverEdgeStyle, StaggerRow } from "../../../desktop/ui/components/motion";
 import { Pressable } from "../../../desktop/ui/components/Pressable";
@@ -37,8 +37,8 @@ export function HeaderBar(p: { children?: JSX.Element; testID?: string }) {
   </View>;
 }
 
-export function Avatar(p: { bot: m.BotItem; size: number }) {
-  return <BotAvatar shape={avatarShapes.find(s => s.id === p.bot.shape)?.id ?? "jelly"} color={p.bot.color} size={p.size} />;
+export function Avatar(p: { bot: m.BotItem; size: number; mood?: AvatarMood }) {
+  return <BotAvatar shape={avatarShapes.find(s => s.id === p.bot.shape)?.id ?? "jelly"} color={p.bot.color} size={p.size} mood={p.mood} seed={p.bot.id} />;
 }
 
 export type CircleIcon = "plus" | "more" | "arrowLeft" | "close" | "waveform" | "keyboard";

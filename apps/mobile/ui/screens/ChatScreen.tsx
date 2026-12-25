@@ -387,7 +387,7 @@ export function ChatScreen() {
                 if (reduceMotion()) { m.detailSourceRect.set(null); m.showDetails("configuration"); return; }
                 void measureRect(pillRef).then(rect => { m.detailSourceRect.set(rect); m.showDetails("configuration"); });
               }}>
-              <Avatar bot={bot()} size={32}/><Text class="min-w-0 shrink line-clamp-1 text-title font-semibold text-foreground">{bot().name}</Text></Pressable>
+              <Avatar bot={bot()} size={32} mood={m.progress().typing || (bot().runningWorkCount ?? 0) > 0 ? "working" : "awake"}/><Text class="min-w-0 shrink line-clamp-1 text-title font-semibold text-foreground">{bot().name}</Text></Pressable>
           </View>
         </View>
         <ActivityMenu bot={bot()} open={activityOpen()} setOpen={value => activityOpen.set(value)}/>

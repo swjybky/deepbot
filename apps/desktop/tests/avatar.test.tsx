@@ -1,5 +1,18 @@
 import { expect, open, test } from "nsh/test";
-import { animeIrisPalette, capsuleEyeLayout, eyeLook, glide, REST_LOOK, type Glide } from "../ui/components/BotAvatar";
+import {
+  animeIrisPalette,
+  avatarMoodPose,
+  capsuleEyeLayout,
+  eyeLook,
+  glide,
+  glide1D,
+  REST_LOOK,
+  seedPhase,
+  workingLook,
+  type Glide,
+  type Spring1D,
+} from "../ui/components/BotAvatar";
+import { resolveBotAvatarMood } from "../ui/state/bots";
 import { botAccentTone, botColors } from "../ui/theme/avatar";
 
 test("avatar eyes rest gazing diagonally up-right and center when the mouse is at the middle", () => {
@@ -89,6 +102,69 @@ test("capsuleEyeLayout keeps vertical capsule proportions, diagonal up-right res
   const [smallLeft] = capsuleEyeLayout(0, 0, 30).eyes;
   expect(smallLeft.w).toBeGreaterThan(leftCenter.w);
   expect(smallLeft.showSecondarySparkle).toBe(false);
+
+  // Working focus softens capsule height and damps eye tilt so busy bots look poised rather than worried.
+  const focused = capsuleEyeLayout(0.55, 0.42, 120, 1, 0.85);
+  const relaxed = capsuleEyeLayout(0.55, 0.42, 120, 1, 0);
+  expect(focused.eyes[0].h).toBeLessThan(relaxed.eyes[0].h);
+  expect(Math.abs(focused.tiltRad)).toBeLessThan(Math.abs(relaxed.tiltRad));
+});
+
+test("avatarMoodPose distinguishes resting, working, attention, awake, offline, and wakes resting bots on hover", () => {
+  const resting = avatarMoodPose("resting", null, 42, 0, 0);
+  expect(resting.openness).toBe(0);
+  expect(resting.blush).toBeGreaterThan(0.5);
+  expect(resting.offline).toBe(false);
+
+  // Hovering a resting bot smoothly opens its eyes and tracks the pointer.
+  const woken = avatarMoodPose("resting", { x: 42, y: 21 }, 42, 0, 0);
+  expect(woken.openness).toBe(1);
+  expect(woken.blush).toBe(0);
+  expect(woken.look.x).toBeGreaterThan(0.9);
+
+  // Working bots look calmly downward and stagger phase across distinct bot ids.
+  const phaseA = seedPhase("bot-alpha");
+  const phaseB = seedPhase("bot-beta");
+  expect(Math.abs(phaseA - phaseB)).toBeGreaterThan(0.2);
+  const workA = avatarMoodPose("working", null, 42, 0, phaseA);
+  expect(workA.openness).toBe(1);
+  expect(workA.focusLid).toBeGreaterThan(0.7);
+  expect(workA.look.y).toBeGreaterThan(0.3);
+  expect(workingLook(0, 0).y).toBeGreaterThan(0.35);
+  expect(workingLook(0, 0).x).not.toBe(workingLook(0.8, 0).x);
+
+  // Offline bots stay peacefully closed even when hovered.
+  const offline = avatarMoodPose("offline", { x: 42, y: 21 }, 42, 0, 0);
+  expect(offline.openness).toBe(0);
+  expect(offline.offline).toBe(true);
+
+  // Attention and awake stay open gazing diagonally up-right without staring dead-center.
+  const attention = avatarMoodPose("attention", null, 42, 0, 0);
+  const awake = avatarMoodPose("awake", null, 42, 0, 0);
+  expect(attention.openness).toBe(1);
+  expect(attention.look.x).toBeGreaterThan(0.5);
+  expect(attention.look.y).toBeLessThan(-0.3);
+  expect(awake.openness).toBe(1);
+  expect(awake.look).toEqual(REST_LOOK);
+});
+
+test("glide1D smoothly opens and closes eyelids without overshooting", () => {
+  let lid: Spring1D = { v: 0, vel: 0 };
+  let peak = 0;
+  for (let t = 16; t <= 1200; t += 16) {
+    lid = glide1D(lid, 1, 16, 14);
+    peak = Math.max(peak, lid.v);
+  }
+  expect(peak).toBeLessThan(1.001);
+  expect(Math.abs(lid.v - 1)).toBeLessThan(1e-3);
+});
+
+test("resolveBotAvatarMood follows offline > working > attention > awake > resting precedence", () => {
+  expect(resolveBotAvatarMood({ offline: true, working: true, attention: true, selected: true })).toBe("offline");
+  expect(resolveBotAvatarMood({ working: true, attention: true, selected: true })).toBe("working");
+  expect(resolveBotAvatarMood({ attention: true, selected: true })).toBe("attention");
+  expect(resolveBotAvatarMood({ selected: true })).toBe("awake");
+  expect(resolveBotAvatarMood({})).toBe("resting");
 });
 
 test("animeIrisPalette produces valid color stops for every bot color including achromatic bots", () => {

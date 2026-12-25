@@ -43,7 +43,7 @@ export function BotConfiguration() {
           <Group density="compact">
             <Each of={members()} key={(member) => member.id}>{(member) =>
               <ListRow testID={`supervisor-member-${member().id}`}
-                leading={<BotAvatar shape={shapeOf(member().shape)} color={member().color} size={30} />}
+                leading={<BotAvatar shape={shapeOf(member().shape)} color={member().color} size={30} mood="resting" seed={member().id} />}
                 title={member().name} description={botDutySummary(member())} singleLineDescription />
             }</Each>
             <Pressable onPress={() => openSupervisorMembers(bot().id)} testID="manage-members"

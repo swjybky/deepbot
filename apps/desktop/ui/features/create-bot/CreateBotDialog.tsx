@@ -86,7 +86,7 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
                     onPress={() => shape.set(s.id)}
                     class="size-[50px] items-center justify-center rounded-full border-[1.5px] border-transparent bg-card hover:bg-secondary selected:border-ring"
                   >
-                    <BotAvatar shape={s.id} color={color()} size={40} hover={hover} />
+                    <BotAvatar shape={s.id} color={color()} size={40} mood={shape() === s.id ? "awake" : "resting"} seed={s.id} hover={hover} />
                   </Pressable>
                 </View>
               );

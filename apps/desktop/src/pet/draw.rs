@@ -611,8 +611,8 @@ impl PetAnimState {
             return (0.0, 0.0);
         }
         if self.mood == PetMood::Working {
-            let t = (self.elapsed_ms / 1000.0) * 2.1;
-            return (t.sin() * 0.72, -0.26 + (t * 0.5).cos() * 0.14);
+            let t = (self.elapsed_ms / 1000.0) * 1.85;
+            return (t.sin() * 0.58, 0.40 + (t * 0.5).cos() * 0.06);
         }
         if let Some((lx, ly)) = self.hover_local {
             let dx = lx - PET_ANCHOR_X;
@@ -4357,7 +4357,12 @@ fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
                 .is_standby_idle()
                 .then(|| standby_motion(anim.elapsed_ms / 1000.0));
             let perk = standby.map_or(0.0, |m| m.perk);
-            let mut full_h = 9.2 * (1.0 - 0.15 * look_y.abs());
+            let working_focus = if anim.mood == PetMood::Working && anim.hover_local.is_none() {
+                0.85
+            } else {
+                0.0
+            };
+            let mut full_h = 9.2 * (1.0 - 0.13 * look_y.abs()) * (1.0 - working_focus * 0.22);
             if anim.mood == PetMood::Approval {
                 full_h *= 1.18;
             } else if anim.mood == PetMood::Recognizing {
@@ -4391,9 +4396,9 @@ fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
             } else {
                 0.18
             };
-            let pair_cx = 24.0 + look_x * 3.8;
-            let pair_cy = 24.1 + look_y * 3.0;
-            let tilt_rad = (look_x * look_y * 0.72).clamp(-0.22, 0.22);
+            let pair_cx = 24.0 + look_x * 3.5;
+            let pair_cy = 24.1 + look_y * 2.7;
+            let tilt_rad = (look_x * look_y * 0.72 * (1.0 - working_focus * 0.65)).clamp(-0.22, 0.22);
             cr.save().ok();
             cr.translate(pair_cx, pair_cy);
             if tilt_rad.abs() > 1e-4 {

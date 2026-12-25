@@ -4,7 +4,7 @@ import { AlertDialog, Tooltip } from "nsh/base";
 import { Menu, titleBar } from "nsh/desktop";
 import { avatarHover, BotAvatar, computeFlip, configureSectionLayout, Icon, IconButton, measureRect, MOTION_MS, MOVE_EASE, Pressable, UserAvatar, type ScreenRect } from "../../components";
 import { ShareMarker } from "../../components/ShareMarker";
-import { bots, currentBotId, deleteBot, hiddenBots, lastLine, otherBots, pinnedBots, setBotHidden, setBotPinned, setBotSupervisor, supervisorOfBot, teams } from "../../state/bots";
+import { botAvatarMood, bots, currentBotId, deleteBot, hiddenBots, lastLine, otherBots, pinnedBots, setBotHidden, setBotPinned, setBotSupervisor, supervisorOfBot, teams } from "../../state/bots";
 import { petAvailability, resumeDesktopPet } from "../../state/desktop-pet";
 import { notify } from "../../state/feedback";
 import { clearFocusDnd, isBotNotificationMuted, preferences, setBotNotificationMuted } from "../../state/preferences";
@@ -378,7 +378,7 @@ export function Sidebar() {
         </Pressable>
       </View>
       <If when={drag()}>{() => <DragPreview testID="sidebar-drag-preview" x={(drag()?.x ?? 0) - 48} y={(drag()?.y ?? 0) - 32}>
-        <BotAvatar shape={drag()!.bot.shape} color={drag()!.bot.color} size={64} />
+        <BotAvatar shape={drag()!.bot.shape} color={drag()!.bot.color} size={64} mood="awake" seed={drag()!.bot.id} />
         <Text class="line-clamp-1 text-label text-sidebar-foreground">{drag()!.bot.name}</Text>
       </DragPreview>}</If>
     </View>
@@ -503,7 +503,14 @@ function PinnedBot(props: { bot: Bot; dragging?: boolean }) {
         class={`h-[92px] w-24 items-center justify-center gap-1.5 rounded-card ${props.dragging ? "" : "hover:bg-sidebar-accent/60 selected:bg-sidebar-accent"}`}
       >
         <View class="size-16">
-          <BotAvatar shape={props.bot.shape} color={props.bot.color} size={64} hover={hover} />
+          <BotAvatar
+            shape={props.bot.shape}
+            color={props.bot.color}
+            size={64}
+            mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: isUnread(props.bot) })}
+            seed={props.bot.id}
+            hover={hover}
+          />
           <View class="absolute -bottom-0.5 -right-1 size-[18px] items-center justify-center rounded-full border-2 border-card bg-pin">
             <Icon name="star" size={10} color={token("primary-foreground")} filled />
           </View>
@@ -532,7 +539,14 @@ function BotRow(props: { bot: Bot; dragging?: boolean; testID?: string }) {
         testID={props.testID ?? `bot-${props.bot.id}`}
         class={`flex-row items-center gap-3 rounded-row px-2.5 py-[9px] ${dimmed() ? "opacity-60 " : ""}${props.dragging ? "" : "hover:bg-sidebar-accent/60 selected:bg-sidebar-accent"}`}
       >
-        <BotAvatar shape={props.bot.shape} color={props.bot.color} size={42} hover={hover} />
+        <BotAvatar
+          shape={props.bot.shape}
+          color={props.bot.color}
+          size={42}
+          mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: isUnread(props.bot) })}
+          seed={props.bot.id}
+          hover={hover}
+        />
         <View class="min-w-0 flex-1 gap-0.5">
           <BotName bot={props.bot} />
           <Text class="line-clamp-1 text-meta text-muted-foreground">

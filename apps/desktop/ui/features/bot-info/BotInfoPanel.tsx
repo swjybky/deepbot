@@ -1,6 +1,6 @@
 import { Animated, AnimatedValue, computed, effect, lifecycle, reduceMotion, signal, Scroll, Text, untracked, View, type ViewRef } from "nsh";
 import { ActionRow, ActivityCard, BotAvatar, configureSectionLayout, CONTINUOUS_EASE, DirectionalPane, DisclosureRow, EmptyState, Group, IconButton, ListRow, measureRect, MOTION_MS, PulsingDots, SectionLabel, SegmentedTabs, Switch, TextField } from "../../components";
-import { currentBot, currentBotId, currentWorks, setTaskEnabled } from "../../state/bots";
+import { botAvatarMood, currentBot, currentBotId, currentWorks, setTaskEnabled } from "../../state/bots";
 import { command, connected, phaseLabels, requestId, runtime, type Work } from "../../state/runtime";
 import { botPillOriginRect, infoPanelOpen, infoTab, modalCoversChat, openBotConfiguration, openLibraryPreview, openWorkDetail, setInfoPanel, sharedWorkList, type InfoTab } from "../../state/ui";
 import { markDoneWorksSeen } from "../../state/work-seen";
@@ -79,7 +79,13 @@ export function BotInfoPanel() {
     <View desktop={{ windowDrag: true }} class="px-4 pt-3.5" testID="bot-info-navigation"><IconButton icon="close" label="关闭 Bot 信息" onPress={() => setInfoPanel(false)} /></View>
     <View class="items-center gap-2.5 px-4 pb-3 pt-1">
       <View class="items-center gap-2.5" style={{ transform: [{ translateX: headerShiftX }, { translateY: headerShiftY }, { scale: headerScale }] }}>
-        <BotAvatar shape={currentBot().shape} color={currentBot().color} size={84} />
+        <BotAvatar
+          shape={currentBot().shape}
+          color={currentBot().color}
+          size={84}
+          mood={botAvatarMood(currentBot(), { selected: true })}
+          seed={currentBot().id}
+        />
         <Text role="header" class="text-heading font-semibold text-foreground">{currentBot().name}</Text>
       </View>
       <If when={!!guest()}>

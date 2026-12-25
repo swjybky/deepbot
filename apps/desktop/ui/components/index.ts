@@ -1,5 +1,5 @@
 // The app's design-system layer: every screen builds from these, not from raw nsh/base controls.
-export { avatarHover, BotAvatar } from "./BotAvatar";
+export { avatarHover, BotAvatar, type AvatarMood } from "./BotAvatar";
 export { Button } from "./Button";
 export { Pressable, pressCursor } from "./Pressable";
 export { Icon } from "./Icon";

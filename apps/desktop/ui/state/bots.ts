@@ -1,6 +1,7 @@
 import { computed, signal } from "nsh";
 import type { ChatFile, ChatImage, MessageWorkRole } from "../../../../packages/agent/src/protocol";
 import { guestViewerOwnsAttention, isViewerMessage } from "../../../../packages/agent/src/wire-values";
+import type { AvatarMood } from "../components/BotAvatar";
 import { avatarShapes, botColors, type AvatarShapeId } from "../theme/avatar";
 import type { Bot, ChatMessage } from "./types";
 import {
@@ -10,10 +11,12 @@ import {
   rtAttentionPlaceholders,
   rtAttentions,
   rtBots,
+  rtChatActivity,
   rtHosts,
   rtLocalHost,
   rtMessagesByThread,
   rtRoutines,
+  rtTyping,
   rtWorks,
   runtime,
   type Attention,
@@ -673,3 +676,52 @@ export const conversationItems = computed(() => {
   prevItemsArray = items;
   return items;
 });
+
+/** Pure precedence mapping from a Bot's live runtime signals to its avatar posture. */
+export function resolveBotAvatarMood(input: {
+  offline?: boolean;
+  working?: boolean;
+  attention?: boolean;
+  selected?: boolean;
+}): AvatarMood {
+  if (input.offline) return "offline";
+  if (input.working) return "working";
+  if (input.attention) return "attention";
+  if (input.selected) return "awake";
+  return "resting";
+}
+
+const OFFLINE_OWNERSHIP: ReadonlySet<string> = new Set([
+  "remote_offline",
+  "offline_unverified",
+  "frozen_migrating",
+  "fenced_out",
+]);
+
+/** Reactive live avatar mood for a desktop Bot based on offline status, active work/typing, unread/open attentions, and selection. */
+export function botAvatarMood(
+  bot: Pick<Bot, "id" | "threadId" | "ownershipStatus">,
+  opts?: { selected?: boolean; unread?: boolean },
+): AvatarMood {
+  const offline = !!bot.ownershipStatus && OFFLINE_OWNERSHIP.has(bot.ownershipStatus);
+  if (offline) return "offline";
+
+  const rtBot = rtBots().find((b) => b.id === bot.id);
+  const tid = bot.threadId;
+  const activity = rtChatActivity();
+  const typing = rtTyping();
+  const activeReply = !!tid && (!!(activity && activity[tid]) || !!typing[tid]);
+  const activeWorks = rtWorks().filter((w) => w.ownerBotId === bot.id && w.state === "open");
+  const runningWork =
+    (rtBot?.runningWorkCount ?? 0) > 0 ||
+    activeWorks.some((w) => w.phase === "queued" || w.phase === "running" || w.phase === "review");
+  const waitingWork = activeWorks.some((w) => w.phase === "waiting");
+
+  const openAttention = !!tid && rtAttentions().some((a) => a.threadId === tid && a.state === "open");
+  return resolveBotAvatarMood({
+    offline: false,
+    working: activeReply || runningWork,
+    attention: openAttention || waitingWork || !!opts?.unread,
+    selected: !!opts?.selected,
+  });
+}
