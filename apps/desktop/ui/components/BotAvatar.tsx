@@ -95,7 +95,7 @@ export function workingLook(timeSec: number, phaseOffset: number): Point {
 
 export interface AvatarPoseTarget {
   look: Point;
-  /** 0 = peacefully closed curve (◡ ◡), 1 = fully open 3D anime capsule eyes. */
+  /** 0 = peacefully closed smiling crescent (◠ ◠) or offline lid, 1 = fully open 3D anime capsule eyes. */
   openness: number;
   /** 0 = relaxed open eyes, 1 = studious half-lidded focus while working. */
   focusLid: number;
@@ -164,6 +164,47 @@ export interface CapsuleEyePair {
   /** Subtle 3D spherical face-pitch tilt in radians (counterclockwise when gazing diagonally up-right). */
   tiltRad: number;
   eyes: [CapsuleEyeGeometry, CapsuleEyeGeometry];
+}
+
+export interface ClosedEyeCurve {
+  gap: number;
+  halfWidth: number;
+  controlOffsetX: number;
+  endpointY: number;
+  /** Control-point Y in 48×48 grid units (< endpointY curves upward into a smiling crescent ◠ ◠). */
+  controlY: number;
+  /** Midpoint (t = 0.5) Y of the symmetric cubic bezier arc. */
+  apexY: number;
+  strokeWidth: number;
+  glowWidth: number;
+  alpha: number;
+}
+
+/**
+ * Computes closed-eye cubic bezier geometry in 48×48 grid units.
+ * Resting bots curve gently upward into smiling crescents (◠ ◠) and flatten smoothly as they open;
+ * offline bots keep a muted, slightly drooping lid.
+ */
+export function closedEyeCurve(size: number, openness: number, offline: boolean): ClosedEyeCurve {
+  const isSmall = size <= 34;
+  const unfold = Math.max(0, Math.min(1, openness / 0.24));
+  const gap = isSmall ? 6.5 : 6.38;
+  const halfWidth = offline ? 3.0 : 3.2;
+  const controlOffsetX = offline ? 1.1 : 1.25;
+  const endpointY = offline ? 24.4 - unfold * 0.4 : 25.8 - unfold * 1.15;
+  const controlOffsetY = (offline ? 0.45 : -2.85) * (1 - unfold);
+  const controlY = endpointY + controlOffsetY;
+  return {
+    gap,
+    halfWidth,
+    controlOffsetX,
+    endpointY,
+    controlY,
+    apexY: endpointY + 0.75 * controlOffsetY,
+    strokeWidth: (offline ? (isSmall ? 2.8 : 2.6) : (isSmall ? 2.5 : 2.35)) + unfold * 0.7,
+    glowWidth: (isSmall ? 4.0 : 3.8) + unfold * 0.5,
+    alpha: offline ? 0.65 : 0.95,
+  };
 }
 
 /** Computes left/right vertical capsule eyes (keeping the signature pill silhouette) with parallax 3D anime pupils and spherical gaze tilt. */
@@ -579,35 +620,31 @@ export function BotAvatar(props: BotAvatarProps) {
             }
           }
 
-          // Resting / offline / mid-blink closed eyes: cozy curved crescent (◡ ◡) that smoothly flattens as it opens.
+          // Resting / offline / mid-blink closed eyes: smiling upward crescent (◠ ◠) while resting, flattening smoothly as they open.
           if (p.openness <= 0.24) {
-            const unfold = p.openness / 0.24;
-            const curveDip = (p.offline ? 0.45 : 2.35) * (1 - unfold);
-            const alpha = p.offline ? 0.65 : 0.95;
-            const cyClosed = 24.4 - unfold * 0.4;
-            const gapClosed = isSmall ? 6.5 : 6.38;
-            cx.save();
-            cx.lineCap = "round";
-            if (!p.offline) {
-              cx.strokeStyle = "rgba(255,255,255,0.28)";
-              cx.lineWidth = (isSmall ? 4.4 : 4.2) + unfold * 0.5;
+            const curve = closedEyeCurve(props.size, p.openness, p.offline);
+            const strokeEyes = (style: string, lineWidth: number) => {
+              cx.strokeStyle = style;
+              cx.lineWidth = lineWidth;
               for (const side of [-1, 1]) {
-                const x = 24 + side * gapClosed;
+                const x = 24 + side * curve.gap;
                 cx.beginPath();
-                cx.moveTo(x - 3.0, cyClosed);
-                cx.bezierCurveTo(x - 1.1, cyClosed + curveDip, x + 1.1, cyClosed + curveDip, x + 3.0, cyClosed);
+                cx.moveTo(x - curve.halfWidth, curve.endpointY);
+                cx.bezierCurveTo(
+                  x - curve.controlOffsetX,
+                  curve.controlY,
+                  x + curve.controlOffsetX,
+                  curve.controlY,
+                  x + curve.halfWidth,
+                  curve.endpointY,
+                );
                 cx.stroke();
               }
-            }
-            cx.strokeStyle = `rgba(255,255,255,${alpha})`;
-            cx.lineWidth = (isSmall ? 2.8 : 2.6) + unfold * 0.7;
-            for (const side of [-1, 1]) {
-              const x = 24 + side * gapClosed;
-              cx.beginPath();
-              cx.moveTo(x - 3.0, cyClosed);
-              cx.bezierCurveTo(x - 1.1, cyClosed + curveDip, x + 1.1, cyClosed + curveDip, x + 3.0, cyClosed);
-              cx.stroke();
-            }
+            };
+            cx.save();
+            cx.lineCap = "round";
+            if (!p.offline) strokeEyes("rgba(255,255,255,0.28)", curve.glowWidth);
+            strokeEyes(`rgba(255,255,255,${curve.alpha})`, curve.strokeWidth);
             cx.restore();
             return;
           }

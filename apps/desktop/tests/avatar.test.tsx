@@ -3,6 +3,7 @@ import {
   animeIrisPalette,
   avatarMoodPose,
   capsuleEyeLayout,
+  closedEyeCurve,
   eyeLook,
   glide,
   glide1D,
@@ -146,6 +147,26 @@ test("avatarMoodPose distinguishes resting, working, attention, awake, offline, 
   expect(attention.look.y).toBeLessThan(-0.3);
   expect(awake.openness).toBe(1);
   expect(awake.look).toEqual(REST_LOOK);
+});
+
+test("closedEyeCurve arcs upward into smiling crescents while resting, flattens as it opens, and stays muted when offline", () => {
+  const resting = closedEyeCurve(64, 0, false);
+  expect(resting.controlY).toBeLessThan(resting.endpointY);
+  expect(resting.apexY).toBeLessThan(resting.endpointY);
+  expect(resting.endpointY - resting.apexY).toBeGreaterThan(1.8);
+  expect(resting.alpha).toBeGreaterThan(0.9);
+
+  // Flattens smoothly at the open-eye handoff (openness = 0.24) near the open capsule vertical center.
+  const handoff = closedEyeCurve(64, 0.24, false);
+  expect(Math.abs(handoff.controlY - handoff.endpointY)).toBeLessThan(1e-9);
+  expect(Math.abs(handoff.apexY - handoff.endpointY)).toBeLessThan(1e-9);
+  const openHandoff = capsuleEyeLayout(0, 0, 64, 0.24);
+  expect(Math.abs(handoff.endpointY - openHandoff.centerY)).toBeLessThan(0.2);
+
+  // Offline bots remain slightly drooping and dimmed rather than smiling.
+  const offline = closedEyeCurve(64, 0, true);
+  expect(offline.controlY).toBeGreaterThan(offline.endpointY);
+  expect(offline.alpha).toBeLessThan(0.7);
 });
 
 test("glide1D smoothly opens and closes eyelids without overshooting", () => {
