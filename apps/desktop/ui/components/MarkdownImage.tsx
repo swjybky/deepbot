@@ -14,15 +14,22 @@ import {
 
 export interface MarkdownImageSource {
   readonly scopeKey: string;
-  /** True when `file://` URLs returned by this source remain valid after unmount/release. */
+  /** True when `file://` or `http(s)://` URLs returned by this source remain valid after unmount/release. */
   readonly persistentFileUrls?: boolean | undefined;
-  load(imageKey: string, update: PreviewUpdate, options?: { delivery?: "file" | "data" }): () => void;
+  load(
+    imageKey: string,
+    update: PreviewUpdate,
+    options?: { delivery?: "file" | "data"; src?: string; path?: string },
+  ): () => void;
 }
 
 function canCacheViewedImage(file: ViewedFile, source: MarkdownImageSource): boolean {
   if (file.meta.kind !== "image" || !file.content) return false;
   if (file.content.startsWith("data:")) return true;
-  return Boolean(source.persistentFileUrls && file.content.startsWith("file://"));
+  return Boolean(
+    source.persistentFileUrls &&
+      (file.content.startsWith("file://") || /^https?:\/\//i.test(file.content)),
+  );
 }
 
 function failureCaption(alt: string | undefined, reason: string): string {
@@ -166,7 +173,7 @@ export function MarkdownImage(props: {
               }
               state.set(next);
             },
-            useData ? { delivery: "data" } : undefined,
+            { ...(useData ? { delivery: "data" as const } : {}), src, path: parsed.path },
           );
         },
         () => {
@@ -209,7 +216,7 @@ export function MarkdownImage(props: {
       attempt.set(untracked(attempt) + 1);
       return;
     }
-    if (content.startsWith("file://") && !untracked(forceData)) {
+    if ((content.startsWith("file://") || /^https?:\/\//i.test(content)) && !untracked(forceData)) {
       loadedKey = "";
       forceData.set(true);
       return;
