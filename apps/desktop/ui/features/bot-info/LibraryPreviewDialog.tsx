@@ -10,12 +10,12 @@ const DEFAULT_PREVIEW_HEIGHT = 560;
 const MEMORY_PREVIEW_HEIGHT = 320;
 const DEFAULT_PREVIEW_MARGIN = 32;
 
-const CHAT_IMAGE_PREVIEW_RATIO = 0.75;
-const CHAT_IMAGE_PREVIEW_SAFE_MARGIN = 24;
-const CHAT_IMAGE_PREVIEW_MIN_WIDTH = 480;
-const CHAT_IMAGE_PREVIEW_MIN_HEIGHT = 360;
-const CHAT_IMAGE_PREVIEW_MAX_WIDTH = 1800;
-const CHAT_IMAGE_PREVIEW_MAX_HEIGHT = 1200;
+const CHAT_IMAGE_PREVIEW_RATIO = 0.9;
+const CHAT_IMAGE_PREVIEW_SAFE_MARGIN = 16;
+const CHAT_IMAGE_PREVIEW_MIN_WIDTH = 640;
+const CHAT_IMAGE_PREVIEW_MIN_HEIGHT = 580;
+const CHAT_IMAGE_PREVIEW_MAX_WIDTH = 2400;
+const CHAT_IMAGE_PREVIEW_MAX_HEIGHT = 1600;
 
 export type LibraryPreviewEntry = NonNullable<ReturnType<typeof libraryPreview>>;
 
@@ -91,9 +91,10 @@ export function LibraryPreviewDialog() {
         const kind = item().ref.source.kind;
         return kind === "messageLink" || kind === "artifact";
       };
-      return <View class={`min-h-0 flex-1 ${imagePreview() ? "px-5 py-4" : "px-6 py-5"}`} testID="library-preview-content">
+      return <View class={`min-h-0 flex-1 ${imagePreview() ? "px-3 pb-3 pt-2.5" : "px-6 py-5"}`} testID="library-preview-content">
         <FileViewer
           fill
+          frameless={imagePreview()}
           identity={JSON.stringify(item().ref)}
           start={update => viewDirectFile(item().ref, update, item().systemPath)}
           markdownImageSource={markdownImageSourceForParent(item().ref)}

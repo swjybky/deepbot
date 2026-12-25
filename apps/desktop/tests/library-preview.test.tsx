@@ -516,7 +516,7 @@ test("closing a preview while inline and primary preview.resolve are in flight d
  expect(app.shows("id:feedback-error")).toBe(false);
 });
 
-test("chat image preview modal scales to ~75% of window with safe margins while non-image previews keep default sizes", () => {
+test("chat image preview modal scales to ~90% of window with safe margins while non-image previews keep default sizes", () => {
  const chatImageEntry: LibraryPreviewEntry = {
   kind: "file",
   name: "shot.png",
@@ -546,18 +546,20 @@ test("chat image preview modal scales to ~75% of window with safe margins while 
  expect(isChatImagePreview(textLinkEntry)).toBe(false);
  expect(isChatImagePreview(memoryEntry)).toBe(false);
 
- // Standard desktop and large monitor sizes: ~75% of main window.
- expect(libraryPreviewSize(chatImageEntry, { width: 1280, height: 800 })).toEqual({ width: 960, height: 600 });
- expect(libraryPreviewSize(markdownImageEntry, { width: 1920, height: 1080 })).toEqual({ width: 1440, height: 810 });
+ // Standard desktop and large monitor sizes: ~90% of main window, with height clearly above 560.
+ expect(libraryPreviewSize(chatImageEntry, { width: 1280, height: 697 })).toEqual({ width: 1152, height: 627 });
+ expect(libraryPreviewSize(chatImageEntry, { width: 1280, height: 800 })).toEqual({ width: 1152, height: 720 });
+ expect(libraryPreviewSize(markdownImageEntry, { width: 1920, height: 1080 })).toEqual({ width: 1728, height: 972 });
+ expect(libraryPreviewSize(markdownImageEntry, { width: 2560, height: 1440 })).toEqual({ width: 2304, height: 1296 });
 
- // Medium-small window keeps comfortable minimum size with >= 24px margin per side.
- expect(libraryPreviewSize(chatImageEntry, { width: 560, height: 420 })).toEqual({ width: 480, height: 360 });
+ // Medium-small window keeps raised minimum size while preserving >= 16px margin per side.
+ expect(libraryPreviewSize(chatImageEntry, { width: 680, height: 620 })).toEqual({ width: 640, height: 580 });
 
- // Very small window clamps to window - 48px (24px per side) without overflowing or touching edges.
- expect(libraryPreviewSize(chatImageEntry, { width: 400, height: 300 })).toEqual({ width: 352, height: 252 });
+ // Smaller window clamps to window - 32px (16px per side) without overflowing or touching edges.
+ expect(libraryPreviewSize(chatImageEntry, { width: 560, height: 420 })).toEqual({ width: 528, height: 388 });
 
- // Ultra-large viewport respects max cap.
- expect(libraryPreviewSize(chatImageEntry, { width: 3840, height: 2160 })).toEqual({ width: 1800, height: 1200 });
+ // Ultra-large viewport respects raised max cap.
+ expect(libraryPreviewSize(chatImageEntry, { width: 3840, height: 2160 })).toEqual({ width: 2400, height: 1600 });
 
  // Non-image previews retain existing sizing rules.
  expect(libraryPreviewSize(textLinkEntry, { width: 1280, height: 800 })).toEqual({ width: 760, height: 560 });

@@ -272,6 +272,7 @@ export function FileViewer(p: {
   start(update: PreviewUpdate): () => void;
   markdownImageSource: MarkdownImageSource | undefined;
   fill?: boolean | undefined;
+  frameless?: boolean | undefined;
   navigation?: FileViewerNavigation | undefined;
   onDownload?: (() => void) | undefined;
 }) {
@@ -300,7 +301,8 @@ export function FileViewer(p: {
   const pct = () => { const s = state(); return s.status === "loading" && s.total ? Math.floor((s.received ?? 0) * 100 / s.total) : 0; };
   const progress = () => { const s = state(); return s.status === "loading" && s.received !== undefined; };
   const maxImageWidth = () => viewerWidth() > 32 ? Math.min(640, Math.max(160, viewerWidth() - 32)) : 320;
-  return <View class={p.fill ? "min-h-0 flex-1 gap-3 rounded-card border border-edge bg-card p-4" : "gap-3 rounded-card border border-edge bg-card p-4"} testID="file-viewer" onLayout={e => viewerWidth.set(e.bounds.size.width)}>
+  const frameClass = p.frameless ? "gap-3" : "gap-3 rounded-card border border-edge bg-card p-4";
+  return <View class={p.fill ? `min-h-0 flex-1 ${frameClass}` : frameClass} testID="file-viewer" onLayout={e => viewerWidth.set(e.bounds.size.width)}>
     <If when={state().status === "loading"}>
       <View class={p.fill ? "min-h-0 flex-1 items-center justify-center gap-3" : "gap-3"}>
         <Text class="text-body text-muted-foreground">{progress() ? `正在接收 · ${pct()}%` : "正在读取文件"}</Text>
