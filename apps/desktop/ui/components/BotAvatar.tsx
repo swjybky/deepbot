@@ -66,45 +66,57 @@ export function animeIrisPalette(hex: string): AnimeIrisPalette {
   return out;
 }
 
+/** Default resting gaze when unhovered: playful diagonal up-right look so rows of avatars never stare straight at the user. */
+export const REST_LOOK: Point = { x: 0.62, y: -0.46 };
+
 /** Exact vertical capsule geometry and dual-layer parallax pupil placement in 48×48 grid coordinates. */
 export interface CapsuleEyeGeometry {
-  x: number;
-  cy: number;
+  /** Local horizontal offset from the eye pair center (before applying `tiltRad`). */
+  offsetX: number;
   w: number;
   h: number;
-  pupilX: number;
-  pupilY: number;
+  pupilOffsetX: number;
+  pupilOffsetY: number;
   pupilRx: number;
   pupilRy: number;
   showSecondarySparkle: boolean;
 }
 
-/** Computes left/right vertical capsule eyes (keeping the signature pill silhouette) with parallax 3D anime pupils. */
-export function capsuleEyeLayout(lookX: number, lookY: number, size: number): [CapsuleEyeGeometry, CapsuleEyeGeometry] {
+export interface CapsuleEyePair {
+  centerX: number;
+  centerY: number;
+  /** Subtle 3D spherical face-pitch tilt in radians (counterclockwise when gazing diagonally up-right). */
+  tiltRad: number;
+  eyes: [CapsuleEyeGeometry, CapsuleEyeGeometry];
+}
+
+/** Computes left/right vertical capsule eyes (keeping the signature pill silhouette) with parallax 3D anime pupils and spherical gaze tilt. */
+export function capsuleEyeLayout(lookX: number, lookY: number, size: number): CapsuleEyePair {
   const isSmall = size <= 34;
   const baseW = isSmall ? 5.8 : 5.4;
   const baseH = isSmall ? 9.4 : 9.2;
   const gap = (isSmall ? 6.55 : 6.35) * (1 - 0.16 * Math.abs(lookX));
-  const cy = 23.8 + lookY * 2.6;
-  const h = baseH * (1 - 0.15 * Math.abs(lookY));
+  const centerX = 24 + lookX * 3.8;
+  const centerY = 23.8 + lookY * 3.0;
+  const h = baseH * (1 - 0.14 * Math.abs(lookY));
+  const tiltRad = Math.max(-0.24, Math.min(0.24, lookX * lookY * 0.75));
   const showSecondarySparkle = size >= 44;
 
   const makeSide = (side: -1 | 1): CapsuleEyeGeometry => {
-    const x = 24 + lookX * 3.2 + side * gap;
-    const w = baseW * (1 - 0.22 * Math.max(0, side * lookX));
+    const offsetX = side * gap;
+    const w = baseW * (1 - 0.24 * Math.max(0, side * lookX));
     return {
-      x,
-      cy,
+      offsetX,
       w,
       h,
-      pupilX: x + lookX * (w * 0.22),
-      pupilY: cy + lookY * (h * 0.17),
+      pupilOffsetX: offsetX + lookX * (w * 0.24),
+      pupilOffsetY: lookY * (h * 0.19),
       pupilRx: w * 0.37,
       pupilRy: h * 0.31,
       showSecondarySparkle,
     };
   };
-  return [makeSide(-1), makeSide(1)];
+  return { centerX, centerY, tiltRad, eyes: [makeSide(-1), makeSide(1)] };
 }
 
 /** The area an avatar's eyes follow the mouse in: the row, tile or button behind it. */
@@ -125,10 +137,11 @@ export function avatarHover(): AvatarHover {
 
 /**
  * Where the eyes look with the mouse at `mouse` (in the avatar's coordinates; null while it is
- * outside the area) for an avatar of `size`: (0, 0) straight ahead, all the way from its edge on.
+ * outside the area) for an avatar of `size`: `REST_LOOK` (diagonally up-right) at rest, or
+ * turning toward the mouse while hovered.
  */
 export function eyeLook(mouse: Point | null, size: number): Point {
-  if (!mouse) return { x: 0, y: 0 };
+  if (!mouse) return REST_LOOK;
   const dx = mouse.x - size / 2;
   const dy = mouse.y - size / 2;
   const d = Math.hypot(dx, dy);
@@ -190,11 +203,10 @@ export function BotAvatar(props: BotAvatarProps) {
     const at = origin();
     return page && at ? { x: page.x - at.x, y: page.y - at.y } : null;
   };
-  // Where the eyes are drawn: they glide toward where they should look, never jump, both as the
-  // mouse comes in and moves and, slower, back to the middle once it leaves (at once with reduced
-  // motion). The spring runs a frame at a time until the eyes are there.
-  const look = signal<Point>({ x: 0, y: 0 });
-  let eyes: Glide = { x: 0, y: 0, vx: 0, vy: 0 };
+  // Where the eyes are drawn: they start at the relaxed up-right rest gaze and glide toward where
+  // they should look, never jump, both as the mouse moves in and back to rest once it leaves.
+  const look = signal<Point>(REST_LOOK);
+  let eyes: Glide = { x: REST_LOOK.x, y: REST_LOOK.y, vx: 0, vy: 0 };
   let frame: number | undefined;
   let last: number | undefined;
   const tick = (time: number) => {
@@ -327,12 +339,16 @@ export function BotAvatar(props: BotAvatarProps) {
           // painted on a separate layer so 60fps hover tracking never repaints the static jelly shading underneath.
           const { x: lookX, y: lookY } = look();
           const palette = animeIrisPalette(props.color);
-          const eyesLayout = capsuleEyeLayout(lookX, lookY, props.size);
+          const pair = capsuleEyeLayout(lookX, lookY, props.size);
           const isSmall = props.size <= 34;
 
-          for (const e of eyesLayout) {
-            const left = e.x - e.w / 2;
-            const top = e.cy - e.h / 2;
+          cx.save();
+          cx.translate(pair.centerX, pair.centerY);
+          if (Math.abs(pair.tiltRad) > 1e-4) cx.rotate(pair.tiltRad);
+
+          for (const e of pair.eyes) {
+            const left = e.offsetX - e.w / 2;
+            const top = -e.h / 2;
             const radius = e.w / 2;
 
             // Soft recessed socket shadow + pearl-white domed capsule sclera.
@@ -340,7 +356,7 @@ export function BotAvatar(props: BotAvatarProps) {
             cx.shadowColor = "rgba(18,6,46,0.32)";
             cx.shadowBlur = 1.9 * unit;
             cx.shadowOffsetY = 0.7 * unit;
-            const sclera = cx.createLinearGradient(e.x, top, e.x, top + e.h);
+            const sclera = cx.createLinearGradient(e.offsetX, top, e.offsetX, top + e.h);
             sclera.addColorStop(0, "#FFFFFF");
             sclera.addColorStop(0.76, "#FFFFFF");
             sclera.addColorStop(1, "#ECE8FA");
@@ -366,8 +382,8 @@ export function BotAvatar(props: BotAvatarProps) {
             // 3D anime iris with deep obsidian-tinted top, luminous lower crescent arc, and dark pupil core.
             cx.save();
             cx.beginPath();
-            cx.ellipse(e.pupilX, e.pupilY, e.pupilRx, e.pupilRy, 0, 0, Math.PI * 2);
-            const irisGrad = cx.createLinearGradient(0, e.pupilY - e.pupilRy, 0, e.pupilY + e.pupilRy);
+            cx.ellipse(e.pupilOffsetX, e.pupilOffsetY, e.pupilRx, e.pupilRy, 0, 0, Math.PI * 2);
+            const irisGrad = cx.createLinearGradient(0, e.pupilOffsetY - e.pupilRy, 0, e.pupilOffsetY + e.pupilRy);
             irisGrad.addColorStop(0, palette.top);
             irisGrad.addColorStop(0.58, palette.mid);
             irisGrad.addColorStop(1, palette.mid);
@@ -376,24 +392,24 @@ export function BotAvatar(props: BotAvatarProps) {
             cx.clip();
 
             // Luminous anime lower crescent glow hugging the bottom curve of the iris.
-            const cresY = e.pupilY + e.pupilRy * 0.62;
-            const cres = cx.createRadialGradient(e.pupilX, cresY, 0, e.pupilX, cresY, e.pupilRy * 0.92);
+            const cresY = e.pupilOffsetY + e.pupilRy * 0.62;
+            const cres = cx.createRadialGradient(e.pupilOffsetX, cresY, 0, e.pupilOffsetX, cresY, e.pupilRy * 0.92);
             cres.addColorStop(0, palette.crescentCore);
             cres.addColorStop(0.46, palette.crescent);
             cres.addColorStop(1, "rgba(0,0,0,0)");
             cx.fillStyle = cres;
-            cx.fillRect(e.pupilX - e.pupilRx - 0.5, e.pupilY - 0.2, e.pupilRx * 2 + 1, e.pupilRy + 1);
+            cx.fillRect(e.pupilOffsetX - e.pupilRx - 0.5, e.pupilOffsetY - 0.2, e.pupilRx * 2 + 1, e.pupilRy + 1);
 
             // Deep inner pupil core for layered 3D anime glass depth.
             cx.fillStyle = "rgba(10,5,28,0.72)";
             cx.beginPath();
-            cx.ellipse(e.pupilX, e.pupilY - e.pupilRy * 0.06, e.pupilRx * 0.54, e.pupilRy * 0.48, 0, 0, Math.PI * 2);
+            cx.ellipse(e.pupilOffsetX, e.pupilOffsetY - e.pupilRy * 0.06, e.pupilRx * 0.54, e.pupilRy * 0.48, 0, 0, Math.PI * 2);
             cx.fill();
             cx.restore();
 
             // Primary crisp tilted anime catchlight (upper-left).
-            const cl1X = e.pupilX - e.pupilRx * 0.32;
-            const cl1Y = e.pupilY - e.pupilRy * 0.34;
+            const cl1X = e.pupilOffsetX - e.pupilRx * 0.32;
+            const cl1Y = e.pupilOffsetY - e.pupilRy * 0.34;
             const cl1Rx = e.pupilRx * (isSmall ? 0.40 : 0.36);
             const cl1Ry = e.pupilRx * (isSmall ? 0.34 : 0.29);
             cx.fillStyle = "#FFFFFF";
@@ -405,12 +421,13 @@ export function BotAvatar(props: BotAvatarProps) {
             if (e.showSecondarySparkle) {
               cx.fillStyle = "rgba(246,242,255,0.88)";
               cx.beginPath();
-              cx.arc(e.pupilX + e.pupilRx * 0.33, e.pupilY + e.pupilRy * 0.39, e.pupilRx * 0.155, 0, Math.PI * 2);
+              cx.arc(e.pupilOffsetX + e.pupilRx * 0.33, e.pupilOffsetY + e.pupilRy * 0.39, e.pupilRx * 0.155, 0, Math.PI * 2);
               cx.fill();
             }
 
             cx.restore();
           }
+          cx.restore();
         }}
       />
     </View>

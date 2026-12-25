@@ -36,6 +36,8 @@ const CLASSIC_JELLY: &str = concat!(
 const EYES_FOLLOW_STIFFNESS: f64 = 18.0;
 const EYES_RETURN_STIFFNESS: f64 = 5.0;
 const BLINK_DURATION_MS: f64 = 160.0;
+const PET_REST_GAZE_X: f64 = 0.60;
+const PET_REST_GAZE_Y: f64 = -0.44;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PetIdleAction {
@@ -164,8 +166,10 @@ pub fn standby_motion(sec: f64) -> StandbyMotion {
         scale_y: 1.0 + stretch * 1.02,
     };
 
-    let gaze_x = (right_curious * 0.42 - left_sway * 0.38 + right_echo * 0.24).clamp(-0.6, 0.6);
-    let gaze_y = (-right_curious * 0.16 + left_sway * 0.08 - right_echo * 0.08).clamp(-0.3, 0.3);
+    let gaze_x = (PET_REST_GAZE_X + right_curious * 0.24 - left_sway * 0.42 + right_echo * 0.16)
+        .clamp(-0.6, 0.88);
+    let gaze_y = (PET_REST_GAZE_Y - right_curious * 0.14 + left_sway * 0.10 - right_echo * 0.06)
+        .clamp(-0.62, 0.3);
 
     // Natural blinks: one soft single blink as the curious tilt settles, plus a light double blink.
     let blink = standby_blink_pulse(t_cyc, 4.15, 0.18)
@@ -428,7 +432,12 @@ impl Default for PetAnimState {
             elapsed_ms: 0.0,
             blink_ms: None,
             hover_local: None,
-            eyes: EyeSpring::default(),
+            eyes: EyeSpring {
+                x: PET_REST_GAZE_X,
+                y: PET_REST_GAZE_Y,
+                vx: 0.0,
+                vy: 0.0,
+            },
         }
     }
 }
@@ -479,6 +488,8 @@ impl PetAnimState {
         self.dnd = state.dnd;
         if state.dnd || mood == PetMood::Dnd {
             self.blink_ms = None;
+            // DND draws closed sleepy eyes and must settle directly to 0 fps power saving.
+            self.eyes = EyeSpring::default();
         }
         self.badge_count = state.badge_count;
         self.approval_badge_count = state.approval_badge_count;
@@ -596,9 +607,12 @@ impl PetAnimState {
     }
 
     pub fn eye_target(&self) -> (f64, f64) {
+        if self.mood == PetMood::Dnd || (self.dnd && self.effective_mood() != PetMood::Recording) {
+            return (0.0, 0.0);
+        }
         if self.mood == PetMood::Working {
             let t = (self.elapsed_ms / 1000.0) * 2.1;
-            return (t.sin() * 0.72, (t * 0.5).cos() * 0.14);
+            return (t.sin() * 0.72, -0.26 + (t * 0.5).cos() * 0.14);
         }
         if let Some((lx, ly)) = self.hover_local {
             let dx = lx - PET_ANCHOR_X;
@@ -614,7 +628,7 @@ impl PetAnimState {
             let motion = standby_motion(self.elapsed_ms / 1000.0);
             return (motion.gaze_x, motion.gaze_y);
         }
-        (0.0, 0.0)
+        (PET_REST_GAZE_X, PET_REST_GAZE_Y)
     }
 
     pub fn start_blink(&mut self) {
@@ -672,12 +686,8 @@ impl PetAnimState {
         if self.blink_ms.is_some() {
             return true;
         }
-        if self.hover_local.is_some() {
-            let (tx, ty) = self.eye_target();
-            if !self.eyes.is_settled(tx, ty) {
-                return true;
-            }
-        } else if !self.eyes.is_settled(0.0, 0.0) {
+        let (tx, ty) = self.eye_target();
+        if !self.eyes.is_settled(tx, ty) {
             return true;
         }
         false
@@ -4188,33 +4198,43 @@ fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
             PetIdleAction::Listening => {
                 // Keep the vertical capsule eyes with 3D anime pupils, gently pulsing & swaying with the beat.
                 let motion = listening_motion(anim.idle_elapsed_ms / 1000.0);
-                let eye_x_shift = motion.sway * 1.4;
-                let eye_cy = base_cy - motion.beat_pulse * 0.65;
+                let gx = (PET_REST_GAZE_X * 0.8 + motion.sway * 0.30).clamp(-0.6, 0.85);
+                let gy = -0.36;
+                let eye_cx = 24.0 + gx * 3.2;
+                let eye_cy = 24.1 + gy * 2.8 - motion.beat_pulse * 0.65;
                 let eye_h = 9.2 + motion.beat_pulse * 0.85;
+                let tilt_rad = (gx * gy * 0.72).clamp(-0.22, 0.22);
 
                 // Soft cheerful cheek blush.
                 cr.set_source_rgba(1.0, 0.54, 0.68, (0.22 + motion.beat_pulse * 0.10) * opacity);
                 for side in [-1.0_f64, 1.0_f64] {
-                    cr.arc(24.0 + eye_x_shift * 0.5 + side * 10.8, eye_cy + 4.4, 2.2, 0.0, 2.0 * PI);
+                    cr.arc(24.0 + motion.sway * 0.8 + side * 10.8, eye_cy + 4.4, 2.2, 0.0, 2.0 * PI);
                     let _ = cr.fill();
                 }
 
+                cr.save().ok();
+                cr.translate(eye_cx, eye_cy);
+                if tilt_rad.abs() > 1e-4 {
+                    cr.rotate(tilt_rad);
+                }
                 for side in [-1.0_f64, 1.0_f64] {
-                    let x = 24.0 + eye_x_shift + side * 6.35;
+                    let local_x = side * (6.35 * (1.0 - 0.16 * gx.abs()));
+                    let w = 5.4 * (1.0 - 0.24 * (side * gx).max(0.0));
                     draw_anime_capsule_eye(
                         cr,
-                        x,
-                        eye_cy,
-                        5.4,
+                        local_x,
+                        0.0,
+                        w,
                         eye_h,
-                        motion.sway * 0.35,
-                        -0.12,
+                        gx,
+                        gy,
                         bot_rgb,
                         1.0,
                         Some((1.0, 1.0, 1.0, 0.24 + motion.beat_pulse * 0.12)),
                         opacity,
                     );
                 }
+                cr.restore().ok();
                 return;
             }
             PetIdleAction::Sleeping => {
@@ -4265,26 +4285,35 @@ fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
                     let _ = cr.stroke();
                 }
             } else {
-                // Attentive bright wide anime capsule eyes looking gently up while actively listening.
+                // Attentive bright wide anime capsule eyes looking diagonally up-right while actively listening.
                 let pulse = 0.5 + 0.5 * ((anim.elapsed_ms / 1000.0) * 6.5).sin();
                 let eye_h = 10.4 + pulse * 0.8 + anim.voice_level.clamp(0.0, 1.0) * 1.0;
-                let cy_eye = 23.4;
+                let gx: f64 = 0.48;
+                let gy: f64 = -0.44;
+                let pair_cx = 24.0 + gx * 3.4;
+                let pair_cy = 23.6 + gy * 2.4;
+                let tilt_rad = (gx * gy * 0.72).clamp(-0.22, 0.22);
+                cr.save().ok();
+                cr.translate(pair_cx, pair_cy);
+                cr.rotate(tilt_rad);
                 for side in [-1.0_f64, 1.0_f64] {
-                    let x = 24.0 + side * 6.4;
+                    let local_x = side * (6.35 * (1.0 - 0.16 * gx.abs()));
+                    let w = 5.6 * (1.0 - 0.22 * (side * gx).max(0.0));
                     draw_anime_capsule_eye(
                         cr,
-                        x,
-                        cy_eye,
-                        5.6,
-                        eye_h,
+                        local_x,
                         0.0,
-                        -0.25,
+                        w,
+                        eye_h,
+                        gx,
+                        gy,
                         bot_rgb,
                         1.0,
                         Some((0.60, 0.95, 1.0, 0.34 + pulse * 0.16)),
                         opacity,
                     );
                 }
+                cr.restore().ok();
             }
         }
         PetMood::Celebrate => {
@@ -4362,13 +4391,21 @@ fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
             } else {
                 0.18
             };
+            let pair_cx = 24.0 + look_x * 3.8;
+            let pair_cy = 24.1 + look_y * 3.0;
+            let tilt_rad = (look_x * look_y * 0.72).clamp(-0.22, 0.22);
+            cr.save().ok();
+            cr.translate(pair_cx, pair_cy);
+            if tilt_rad.abs() > 1e-4 {
+                cr.rotate(tilt_rad);
+            }
             for side in [-1.0_f64, 1.0_f64] {
-                let x = 24.0 + look_x * 3.2 + side * gap;
-                let w = 5.4 * (1.0 - 0.22 * (side * look_x).max(0.0));
+                let local_x = side * gap;
+                let w = 5.4 * (1.0 - 0.24 * (side * look_x).max(0.0));
                 draw_anime_capsule_eye(
                     cr,
-                    x,
-                    base_cy,
+                    local_x,
+                    0.0,
                     w,
                     eye_h,
                     look_x,
@@ -4379,6 +4416,7 @@ fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
                     opacity,
                 );
             }
+            cr.restore().ok();
         }
     }
 }
@@ -4882,7 +4920,14 @@ mod tests {
         assert!(min_dx < -1.0 && max_dx > 1.2, "standby should gently sway left and right");
         assert!(max_dy - min_dy > 2.0, "standby should have visible soft breathing lift");
         assert!(min_tilt < -0.05 && max_tilt > 0.05, "standby should occasionally tilt playfully");
-        assert!(min_gaze_x < -0.25 && max_gaze_x > 0.25, "standby should include soft ambient glances");
+        assert!(
+            start.gaze_x > 0.4 && start.gaze_y < -0.3,
+            "standby default gaze should look diagonally up-right"
+        );
+        assert!(
+            max_gaze_x - min_gaze_x > 0.45,
+            "standby should include soft ambient glances around the resting gaze"
+        );
         assert!(saw_stretch && saw_squash, "standby breathing should preserve soft jelly elasticity");
 
         // Verify natural single blink and double blink windows exist while t=0 stays open.

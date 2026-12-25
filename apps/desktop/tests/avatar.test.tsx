@@ -1,9 +1,11 @@
 import { expect, open, test } from "nsh/test";
-import { animeIrisPalette, capsuleEyeLayout, eyeLook, glide, type Glide } from "../ui/components/BotAvatar";
+import { animeIrisPalette, capsuleEyeLayout, eyeLook, glide, REST_LOOK, type Glide } from "../ui/components/BotAvatar";
 import { botAccentTone, botColors } from "../ui/theme/avatar";
 
-test("avatar eyes look straight ahead unless the mouse is over that avatar", () => {
-  expect(eyeLook(null, 48)).toEqual({ x: 0, y: 0 });
+test("avatar eyes rest gazing diagonally up-right and center when the mouse is at the middle", () => {
+  expect(eyeLook(null, 48)).toEqual(REST_LOOK);
+  expect(REST_LOOK.x).toBeGreaterThan(0.4);
+  expect(REST_LOOK.y).toBeLessThan(-0.3);
   expect(eyeLook({ x: 24, y: 24 }, 48)).toEqual({ x: 0, y: 0 });
 });
 
@@ -61,24 +63,30 @@ test("botAccentTone keeps WCAG AA ink contrast and distinct surfaces for every b
   }
 });
 
-test("capsuleEyeLayout keeps vertical capsule proportions, parallax pupil gaze, and size adaptation", () => {
-  const [leftCenter, rightCenter] = capsuleEyeLayout(0, 0, 120);
+test("capsuleEyeLayout keeps vertical capsule proportions, diagonal up-right rest tilt, parallax pupil gaze, and size adaptation", () => {
+  const center = capsuleEyeLayout(0, 0, 120);
+  const [leftCenter, rightCenter] = center.eyes;
   // Signature vertical pill proportions: noticeably taller than wide, centered pupils when looking straight ahead.
   expect(leftCenter.h / leftCenter.w).toBeGreaterThan(1.55);
   expect(leftCenter.h / leftCenter.w).toBeLessThan(1.85);
-  expect(leftCenter.pupilX).toBe(leftCenter.x);
-  expect(leftCenter.pupilY).toBe(leftCenter.cy);
+  expect(center.tiltRad).toBe(0);
+  expect(leftCenter.pupilOffsetX).toBe(leftCenter.offsetX);
+  expect(leftCenter.pupilOffsetY).toBe(0);
   expect(leftCenter.showSecondarySparkle).toBe(true);
-  expect(rightCenter.x - leftCenter.x).toBeGreaterThan(10);
+  expect(rightCenter.offsetX - leftCenter.offsetX).toBeGreaterThan(10);
 
-  // Looking right-up shifts the pupils further in the gaze direction than the sclera centers (dual-layer parallax).
-  const [leftLook, rightLook] = capsuleEyeLayout(1, -0.5, 120);
-  expect(leftLook.pupilX - leftLook.x).toBeGreaterThan(0.5);
-  expect(rightLook.pupilX - rightLook.x).toBeGreaterThan(0.5);
-  expect(leftLook.pupilY - leftLook.cy).toBeLessThan(-0.5);
+  // Default up-right rest gaze shifts the eye pair upper-right, tilts slightly counterclockwise, and adds parallax pupil offset.
+  const rest = capsuleEyeLayout(REST_LOOK.x, REST_LOOK.y, 120);
+  const [leftRest, rightRest] = rest.eyes;
+  expect(rest.centerX).toBeGreaterThan(24);
+  expect(rest.centerY).toBeLessThan(23.8);
+  expect(rest.tiltRad).toBeLessThan(-0.15);
+  expect(leftRest.pupilOffsetX - leftRest.offsetX).toBeGreaterThan(0.5);
+  expect(rightRest.pupilOffsetX - rightRest.offsetX).toBeGreaterThan(0.5);
+  expect(leftRest.pupilOffsetY).toBeLessThan(-0.5);
 
   // Small 30px header pill adapts slightly wider for legibility and drops the micro secondary sparkle.
-  const [smallLeft] = capsuleEyeLayout(0, 0, 30);
+  const [smallLeft] = capsuleEyeLayout(0, 0, 30).eyes;
   expect(smallLeft.w).toBeGreaterThan(leftCenter.w);
   expect(smallLeft.showSecondarySparkle).toBe(false);
 });
