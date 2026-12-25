@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import { eyeLook, glide, type Glide } from "../ui/components/BotAvatar";
+import { animeIrisPalette, capsuleEyeLayout, eyeLook, glide, type Glide } from "../ui/components/BotAvatar";
 import { botAccentTone, botColors } from "../ui/theme/avatar";
 
 test("avatar eyes look straight ahead unless the mouse is over that avatar", () => {
@@ -59,6 +59,41 @@ test("botAccentTone keeps WCAG AA ink contrast and distinct surfaces for every b
     expect(contrast(tone.ink, tone.surface)).toBeGreaterThanOrEqual(4.5);
     expect(tone.surface.toLowerCase()).not.toBe("#efefed");
   }
+});
+
+test("capsuleEyeLayout keeps vertical capsule proportions, parallax pupil gaze, and size adaptation", () => {
+  const [leftCenter, rightCenter] = capsuleEyeLayout(0, 0, 120);
+  // Signature vertical pill proportions: noticeably taller than wide, centered pupils when looking straight ahead.
+  expect(leftCenter.h / leftCenter.w).toBeGreaterThan(1.55);
+  expect(leftCenter.h / leftCenter.w).toBeLessThan(1.85);
+  expect(leftCenter.pupilX).toBe(leftCenter.x);
+  expect(leftCenter.pupilY).toBe(leftCenter.cy);
+  expect(leftCenter.showSecondarySparkle).toBe(true);
+  expect(rightCenter.x - leftCenter.x).toBeGreaterThan(10);
+
+  // Looking right-up shifts the pupils further in the gaze direction than the sclera centers (dual-layer parallax).
+  const [leftLook, rightLook] = capsuleEyeLayout(1, -0.5, 120);
+  expect(leftLook.pupilX - leftLook.x).toBeGreaterThan(0.5);
+  expect(rightLook.pupilX - rightLook.x).toBeGreaterThan(0.5);
+  expect(leftLook.pupilY - leftLook.cy).toBeLessThan(-0.5);
+
+  // Small 30px header pill adapts slightly wider for legibility and drops the micro secondary sparkle.
+  const [smallLeft] = capsuleEyeLayout(0, 0, 30);
+  expect(smallLeft.w).toBeGreaterThan(leftCenter.w);
+  expect(smallLeft.showSecondarySparkle).toBe(false);
+});
+
+test("animeIrisPalette produces valid color stops for every bot color including achromatic bots", () => {
+  for (const color of botColors) {
+    const p = animeIrisPalette(color.hex);
+    expect(p.top).toMatch(/^rgb\(\d+,\d+,\d+\)$/);
+    expect(p.mid).toMatch(/^rgb\(\d+,\d+,\d+\)$/);
+    expect(p.crescent).toMatch(/^rgb\(\d+,\d+,\d+\)$/);
+    expect(p.crescentCore).toMatch(/^rgb\(\d+,\d+,\d+\)$/);
+    expect(p.lidShadow).toMatch(/^rgba\(\d+,\d+,\d+,[\d.]+\)$/);
+  }
+  // Black bot receives a luminous violet-indigo crystal iris rather than flat dark gray.
+  expect(animeIrisPalette("#141414").crescent).toBe("rgb(156,122,255)");
 });
 
 test("draws every shape, color and size of the 3D avatar", async () => {

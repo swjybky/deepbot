@@ -3981,12 +3981,201 @@ fn draw_sleeping_zzz(cr: &cairo::Context, cx: f64, cy: f64, motion: SleepingMoti
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AnimeIrisColors {
+    top: (f64, f64, f64),
+    mid: (f64, f64, f64),
+    crescent: (f64, f64, f64),
+    crescent_core: (f64, f64, f64),
+    lid_shadow: (f64, f64, f64),
+}
+
+fn anime_iris_colors((r, g, b): (f64, f64, f64)) -> AnimeIrisColors {
+    let chroma = r.max(g).max(b) - r.min(g).min(b);
+    let clamp01 = |v: f64| v.clamp(0.0, 1.0);
+    if chroma < 22.0 / 255.0 {
+        // Achromatic (black/gray) bots use crystal lavender-indigo so the lower crescent still sparkles.
+        AnimeIrisColors {
+            top: (18.0 / 255.0, 10.0 / 255.0, 46.0 / 255.0),
+            mid: (48.0 / 255.0, 26.0 / 255.0, 112.0 / 255.0),
+            crescent: (156.0 / 255.0, 122.0 / 255.0, 1.0),
+            crescent_core: (224.0 / 255.0, 210.0 / 255.0, 1.0),
+            lid_shadow: (74.0 / 255.0, 56.0 / 255.0, 132.0 / 255.0),
+        }
+    } else {
+        let mix_white = |v: f64, w: f64| clamp01(v * (1.0 - w) + w);
+        AnimeIrisColors {
+            top: (
+                clamp01(r * 0.14 + 12.0 / 255.0),
+                clamp01(g * 0.10 + 7.0 / 255.0),
+                clamp01(b * 0.18 + 20.0 / 255.0),
+            ),
+            mid: (
+                clamp01(r * 0.42 + 16.0 / 255.0),
+                clamp01(g * 0.34 + 12.0 / 255.0),
+                clamp01(b * 0.48 + 28.0 / 255.0),
+            ),
+            crescent: (mix_white(r, 0.44), mix_white(g, 0.44), mix_white(b, 0.44)),
+            crescent_core: (mix_white(r, 0.76), mix_white(g, 0.76), mix_white(b, 0.76)),
+            lid_shadow: (
+                clamp01(r * 0.45 + 32.0 / 255.0),
+                clamp01(g * 0.35 + 24.0 / 255.0),
+                clamp01(b * 0.55 + 48.0 / 255.0),
+            ),
+        }
+    }
+}
+
+/// Draws one vertical capsule eye matching `BotAvatar.tsx` (exact pill silhouette + 3D anime pupil,
+/// upper-lid cool shadow, luminous lower iris crescent, and crisp dual catchlights).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn draw_anime_capsule_eye(
+    cr: &cairo::Context,
+    cx: f64,
+    cy: f64,
+    w: f64,
+    h: f64,
+    gaze_x: f64,
+    gaze_y: f64,
+    bot_rgb: (f64, f64, f64),
+    iris_alpha: f64,
+    glow_rgba: Option<(f64, f64, f64, f64)>,
+    opacity: f64,
+) {
+    let left = cx - w * 0.5;
+    let top = cy - h * 0.5;
+    let radius = (w * 0.5).min(h * 0.5);
+
+    // Optional soft outer luminous aura (recording / standby breathing highlight).
+    if let Some((gr, gg, gb, ga)) = glow_rgba {
+        draw_rounded_rect_path(cr, left - 0.9, top - 0.9, w + 1.8, h + 1.8, radius + 0.9);
+        cr.set_source_rgba(gr, gg, gb, ga * opacity);
+        let _ = cr.fill();
+    }
+
+    // Soft recessed socket shadow beneath the capsule.
+    draw_rounded_rect_path(cr, left + 0.25, top + 0.65, w, h, radius);
+    cr.set_source_rgba(0.08, 0.02, 0.20, 0.28 * opacity);
+    let _ = cr.fill();
+
+    // Pearl-white domed capsule sclera.
+    draw_rounded_rect_path(cr, left, top, w, h, radius);
+    let sclera = cairo::LinearGradient::new(cx, top, cx, top + h);
+    sclera.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.99 * opacity);
+    sclera.add_color_stop_rgba(0.76, 1.0, 1.0, 1.0, 0.99 * opacity);
+    sclera.add_color_stop_rgba(1.0, 0.925, 0.910, 0.980, 0.99 * opacity);
+    let _ = cr.set_source(&sclera);
+    let _ = cr.fill();
+
+    let ia = iris_alpha.clamp(0.0, 1.0);
+    if ia <= 0.02 || h <= w * 0.62 {
+        return;
+    }
+
+    let colors = anime_iris_colors(bot_rgb);
+    cr.save().ok();
+    draw_rounded_rect_path(cr, left, top, w, h, radius);
+    cr.clip();
+
+    // Classic 3D anime upper-eyelid cool shadow band along top ~30% of the white capsule.
+    let lid = cairo::LinearGradient::new(0.0, top, 0.0, top + h * 0.34);
+    lid.add_color_stop_rgba(
+        0.0,
+        colors.lid_shadow.0,
+        colors.lid_shadow.1,
+        colors.lid_shadow.2,
+        0.18 * ia * opacity,
+    );
+    lid.add_color_stop_rgba(
+        1.0,
+        colors.lid_shadow.0,
+        colors.lid_shadow.1,
+        colors.lid_shadow.2,
+        0.0,
+    );
+    let _ = cr.set_source(&lid);
+    cr.rectangle(left - 0.5, top - 0.5, w + 1.0, h * 0.38);
+    let _ = cr.fill();
+
+    // Dual-layer parallax 3D anime iris inside the clipped capsule.
+    let px = cx + gaze_x * (w * 0.22);
+    let py = cy + gaze_y * (h * 0.17);
+    let prx = w * 0.37;
+    let pry = (h * 0.31).max(prx * 0.88);
+
+    cr.save().ok();
+    cr.translate(px, py);
+    cr.scale(prx, pry);
+    cr.new_path();
+    cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * PI);
+    let iris_grad = cairo::LinearGradient::new(0.0, -1.0, 0.0, 1.0);
+    iris_grad.add_color_stop_rgba(0.0, colors.top.0, colors.top.1, colors.top.2, ia * opacity);
+    iris_grad.add_color_stop_rgba(0.58, colors.mid.0, colors.mid.1, colors.mid.2, ia * opacity);
+    iris_grad.add_color_stop_rgba(1.0, colors.mid.0, colors.mid.1, colors.mid.2, ia * opacity);
+    let _ = cr.set_source(&iris_grad);
+    let _ = cr.fill_preserve();
+    cr.clip();
+
+    // Luminous anime lower crescent glow hugging the bottom curve of the iris.
+    let cres = cairo::RadialGradient::new(0.0, 0.62, 0.0, 0.0, 0.62, 0.92);
+    cres.add_color_stop_rgba(
+        0.0,
+        colors.crescent_core.0,
+        colors.crescent_core.1,
+        colors.crescent_core.2,
+        0.95 * ia * opacity,
+    );
+    cres.add_color_stop_rgba(
+        0.48,
+        colors.crescent.0,
+        colors.crescent.1,
+        colors.crescent.2,
+        0.82 * ia * opacity,
+    );
+    cres.add_color_stop_rgba(1.0, colors.crescent.0, colors.crescent.1, colors.crescent.2, 0.0);
+    let _ = cr.set_source(&cres);
+    cr.rectangle(-1.1, -0.1, 2.2, 1.2);
+    let _ = cr.fill();
+
+    // Deep inner pupil core for layered 3D anime glass depth.
+    cr.new_path();
+    cr.save().ok();
+    cr.translate(0.0, -0.06);
+    cr.scale(0.54, 0.48);
+    cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * PI);
+    cr.restore().ok();
+    cr.set_source_rgba(0.04, 0.02, 0.11, 0.72 * ia * opacity);
+    let _ = cr.fill();
+    cr.restore().ok();
+
+    // Primary crisp tilted anime catchlight (upper-left).
+    cr.save().ok();
+    cr.translate(px - prx * 0.32, py - pry * 0.34);
+    cr.rotate(-0.38);
+    cr.scale(prx * 0.36, prx * 0.29);
+    cr.new_path();
+    cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * PI);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.99 * ia * opacity);
+    let _ = cr.fill();
+    cr.restore().ok();
+
+    // Delicate lower-right secondary jewel sparkle.
+    cr.new_path();
+    cr.arc(px + prx * 0.33, py + pry * 0.39, prx * 0.155, 0.0, 2.0 * PI);
+    cr.set_source_rgba(0.965, 0.949, 1.0, 0.88 * ia * opacity);
+    let _ = cr.fill();
+
+    cr.restore().ok();
+}
+
 #[cfg(target_os = "linux")]
 fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
     let look_x = anim.eyes.x;
     let look_y = anim.eyes.y;
-    let gap = 6.2 * (1.0 - 0.18 * look_x.abs());
-    let base_cy = 24.5 + look_y * 3.4;
+    let gap = 6.35 * (1.0 - 0.16 * look_x.abs());
+    let base_cy = 24.3 + look_y * 2.6;
+    let bot_rgb = anim.target_bot_rgb.unwrap_or(BRAND_PURPLE);
 
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
@@ -3997,36 +4186,34 @@ fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
     {
         match action {
             PetIdleAction::Listening => {
-                // Keep the classic glowing white capsule eyes, gently pulsing & swaying with the beat.
+                // Keep the vertical capsule eyes with 3D anime pupils, gently pulsing & swaying with the beat.
                 let motion = listening_motion(anim.idle_elapsed_ms / 1000.0);
-                let eye_x_shift = motion.sway * 1.5;
-                let eye_cy = base_cy - motion.beat_pulse * 0.7;
-                let length = 4.3 + motion.beat_pulse * 0.85;
-                let top = eye_cy - length * 0.5;
-                let bottom = eye_cy + length * 0.5;
+                let eye_x_shift = motion.sway * 1.4;
+                let eye_cy = base_cy - motion.beat_pulse * 0.65;
+                let eye_h = 9.2 + motion.beat_pulse * 0.85;
 
                 // Soft cheerful cheek blush.
                 cr.set_source_rgba(1.0, 0.54, 0.68, (0.22 + motion.beat_pulse * 0.10) * opacity);
                 for side in [-1.0_f64, 1.0_f64] {
-                    cr.arc(24.0 + eye_x_shift * 0.5 + side * 10.6, eye_cy + 4.4, 2.2, 0.0, 2.0 * PI);
+                    cr.arc(24.0 + eye_x_shift * 0.5 + side * 10.8, eye_cy + 4.4, 2.2, 0.0, 2.0 * PI);
                     let _ = cr.fill();
                 }
 
                 for side in [-1.0_f64, 1.0_f64] {
-                    let x = 24.0 + eye_x_shift + side * 6.2;
-                    cr.set_source_rgba(1.0, 1.0, 1.0, (0.34 + motion.beat_pulse * 0.16) * opacity);
-                    cr.set_line_width(6.9);
-                    cr.new_path();
-                    cr.move_to(x, top);
-                    cr.line_to(x, bottom);
-                    let _ = cr.stroke();
-
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.99 * opacity);
-                    cr.set_line_width(4.9);
-                    cr.new_path();
-                    cr.move_to(x, top);
-                    cr.line_to(x, bottom);
-                    let _ = cr.stroke();
+                    let x = 24.0 + eye_x_shift + side * 6.35;
+                    draw_anime_capsule_eye(
+                        cr,
+                        x,
+                        eye_cy,
+                        5.4,
+                        eye_h,
+                        motion.sway * 0.35,
+                        -0.12,
+                        bot_rgb,
+                        1.0,
+                        Some((1.0, 1.0, 1.0, 0.24 + motion.beat_pulse * 0.12)),
+                        opacity,
+                    );
                 }
                 return;
             }
@@ -4078,27 +4265,25 @@ fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
                     let _ = cr.stroke();
                 }
             } else {
-                // Attentive bright wide eyes looking slightly up while actively listening.
+                // Attentive bright wide anime capsule eyes looking gently up while actively listening.
                 let pulse = 0.5 + 0.5 * ((anim.elapsed_ms / 1000.0) * 6.5).sin();
-                let length = 5.4 + pulse * 0.8 + anim.voice_level.clamp(0.0, 1.0) * 1.0;
+                let eye_h = 10.4 + pulse * 0.8 + anim.voice_level.clamp(0.0, 1.0) * 1.0;
                 let cy_eye = 23.4;
-                let top = cy_eye - length * 0.5;
-                let bottom = cy_eye + length * 0.5;
                 for side in [-1.0_f64, 1.0_f64] {
-                    let x = 24.0 + side * 6.3;
-                    cr.set_source_rgba(0.60, 0.95, 1.0, (0.42 + pulse * 0.20) * opacity);
-                    cr.set_line_width(7.4);
-                    cr.new_path();
-                    cr.move_to(x, top);
-                    cr.line_to(x, bottom);
-                    let _ = cr.stroke();
-
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.99 * opacity);
-                    cr.set_line_width(5.2);
-                    cr.new_path();
-                    cr.move_to(x, top);
-                    cr.line_to(x, bottom);
-                    let _ = cr.stroke();
+                    let x = 24.0 + side * 6.4;
+                    draw_anime_capsule_eye(
+                        cr,
+                        x,
+                        cy_eye,
+                        5.6,
+                        eye_h,
+                        0.0,
+                        -0.25,
+                        bot_rgb,
+                        1.0,
+                        Some((0.60, 0.95, 1.0, 0.34 + pulse * 0.16)),
+                        opacity,
+                    );
                 }
             }
         }
@@ -4138,30 +4323,31 @@ fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
             }
         }
         _ => {
-            // Classic glowing white capsule eyes (matching BotAvatar.tsx).
+            // Signature vertical capsule eyes with 3D anime pupils (matching BotAvatar.tsx).
             let standby = anim
                 .is_standby_idle()
                 .then(|| standby_motion(anim.elapsed_ms / 1000.0));
             let perk = standby.map_or(0.0, |m| m.perk);
-            let mut length = 4.2 * (1.0 - 0.2 * look_y.abs());
+            let mut full_h = 9.2 * (1.0 - 0.15 * look_y.abs());
             if anim.mood == PetMood::Approval {
-                length *= 1.35;
+                full_h *= 1.18;
             } else if anim.mood == PetMood::Recognizing {
-                length *= 0.6;
+                full_h *= 0.82;
             } else if standby.is_some() && anim.hover_local.is_none() {
-                length *= 1.0 + perk * 0.06;
+                full_h *= 1.0 + perk * 0.04;
             }
             let blink = anim
                 .blink_closeness()
                 .max(standby.map_or(0.0, |m| m.blink));
-            length *= (1.0 - blink * 0.92).max(0.08);
+            let eye_h = (full_h * (1.0 - blink * 0.86)).max(1.4);
+            let iris_alpha = (1.0 - ((blink - 0.50) / 0.32).clamp(0.0, 1.0)).clamp(0.0, 1.0);
 
             // Whisper-soft cheek warmth during curious standby head-tilt moments.
             if standby.is_some() && anim.hover_local.is_none() && perk > 0.08 {
                 cr.set_source_rgba(1.0, 0.54, 0.68, perk * 0.14 * opacity);
                 for side in [-1.0_f64, 1.0_f64] {
                     cr.arc(
-                        24.0 + look_x * 2.0 + side * 10.5,
+                        24.0 + look_x * 2.0 + side * 10.7,
                         base_cy + 4.3,
                         1.9,
                         0.0,
@@ -4171,31 +4357,27 @@ fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
                 }
             }
 
-            let halo_alpha = if standby.is_some() {
-                0.30 + perk * 0.09
+            let glow_alpha = if standby.is_some() {
+                0.18 + perk * 0.08
             } else {
-                0.30
+                0.18
             };
-            let top = base_cy - length * 0.5;
-            let bottom = base_cy + length * 0.5;
             for side in [-1.0_f64, 1.0_f64] {
-                let x = 24.0 + look_x * 4.4 + side * gap;
-                let w = 4.8 * (1.0 - 0.28 * (side * look_x).max(0.0));
-                // Soft outer white halo.
-                cr.set_source_rgba(1.0, 1.0, 1.0, halo_alpha * opacity);
-                cr.set_line_width(w + 2.0);
-                cr.new_path();
-                cr.move_to(x, top);
-                cr.line_to(x, bottom);
-                let _ = cr.stroke();
-
-                // Crisp white capsule core.
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.98 * opacity);
-                cr.set_line_width(w);
-                cr.new_path();
-                cr.move_to(x, top);
-                cr.line_to(x, bottom);
-                let _ = cr.stroke();
+                let x = 24.0 + look_x * 3.2 + side * gap;
+                let w = 5.4 * (1.0 - 0.22 * (side * look_x).max(0.0));
+                draw_anime_capsule_eye(
+                    cr,
+                    x,
+                    base_cy,
+                    w,
+                    eye_h,
+                    look_x,
+                    look_y,
+                    bot_rgb,
+                    iris_alpha,
+                    Some((1.0, 1.0, 1.0, glow_alpha)),
+                    opacity,
+                );
             }
         }
     }
@@ -4275,6 +4457,61 @@ mod tests {
         assert!((g - 0x2C as f64 / 255.0).abs() < 1e-6);
         assert!((b - 0xF0 as f64 / 255.0).abs() < 1e-6);
         assert!(parse_hex_rgb("invalid").is_none());
+    }
+
+    #[test]
+    fn anime_iris_colors_give_luminous_crescents_for_chromatic_and_achromatic_bots() {
+        let purple = anime_iris_colors(BRAND_PURPLE);
+        assert!(purple.crescent.2 > purple.top.2 + 0.35);
+        assert!(purple.crescent_core.0 > purple.crescent.0);
+
+        let black = anime_iris_colors(parse_hex_rgb("#141414").unwrap());
+        assert!(black.crescent.2 > 0.9, "black bot should keep a luminous crystal iris crescent");
+        assert!(black.top.0 < 0.15 && black.top.1 < 0.15);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn anime_capsule_eyes_render_sclera_and_dark_pupil_and_hide_pupil_when_blinking() {
+        let render_eye_pixels = |blink_ms: Option<f64>| {
+            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 192, 192).unwrap();
+            let cr = cairo::Context::new(&surface).unwrap();
+            cr.scale(4.0, 4.0);
+            let mut anim = PetAnimState::default();
+            anim.blink_ms = blink_ms;
+            draw_eyes(&cr, &anim, 1.0);
+            drop(cr);
+            let stride = surface.stride() as usize;
+            let data = surface.data().unwrap();
+            let mut dark_pupil_pixels = 0usize;
+            let mut bright_sclera_pixels = 0usize;
+            for y in 0..192 {
+                for x in 0..192 {
+                    let i = y * stride + x * 4;
+                    let px = u32::from_ne_bytes(data[i..i + 4].try_into().unwrap());
+                    let a = (px >> 24) & 0xff;
+                    let r = (px >> 16) & 0xff;
+                    let g = (px >> 8) & 0xff;
+                    let b = px & 0xff;
+                    if a > 200 {
+                        if r > 220 && g > 220 && b > 220 {
+                            bright_sclera_pixels += 1;
+                        } else if r < 85 && g < 60 && b < 160 {
+                            dark_pupil_pixels += 1;
+                        }
+                    }
+                }
+            }
+            (bright_sclera_pixels, dark_pupil_pixels)
+        };
+
+        let (open_white, open_dark) = render_eye_pixels(None);
+        assert!(open_white > 120, "expected white capsule sclera pixels, got {open_white}");
+        assert!(open_dark > 120, "expected dark anime pupil pixels inside sclera, got {open_dark}");
+
+        // Mid-blink (80ms of 160ms) closes the capsule and hides the pupil cleanly.
+        let (_, closed_dark) = render_eye_pixels(Some(80.0));
+        assert_eq!(closed_dark, 0, "closed blink should not leave dark pupil pixels behind");
     }
 
     #[cfg(target_os = "linux")]

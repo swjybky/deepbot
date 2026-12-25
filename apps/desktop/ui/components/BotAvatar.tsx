@@ -20,6 +20,93 @@ function deepen(hex: string): string {
   return out;
 }
 
+/** 3D anime iris color tokens harmonized to a bot's body color. */
+export interface AnimeIrisPalette {
+  top: string;
+  mid: string;
+  crescent: string;
+  crescentCore: string;
+  lidShadow: string;
+}
+
+const irisPalettes = new Map<string, AnimeIrisPalette>();
+/** Derives deep indigo/hue-tinted iris, luminous anime lower crescent, and upper-lid shadow for any bot hex color. */
+export function animeIrisPalette(hex: string): AnimeIrisPalette {
+  const hit = irisPalettes.get(hex);
+  if (hit) return hit;
+  const raw = /^#[0-9a-f]{6}$/i.test(hex) ? hex : "#8B5CF6";
+  const n = parseInt(raw.slice(1), 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+  const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+
+  let out: AnimeIrisPalette;
+  if (chroma < 22) {
+    // Achromatic (black/gray) bots use a crystal lavender-indigo iris so the lower crescent still sparkles.
+    out = {
+      top: "rgb(18,10,46)",
+      mid: "rgb(48,26,112)",
+      crescent: "rgb(156,122,255)",
+      crescentCore: "rgb(224,210,255)",
+      lidShadow: "rgba(74,56,132,0.16)",
+    };
+  } else {
+    const mixWhite = (v: number, w: number) => clamp(v * (1 - w) + 255 * w);
+    out = {
+      top: `rgb(${clamp(r * 0.14 + 12)},${clamp(g * 0.10 + 7)},${clamp(b * 0.18 + 20)})`,
+      mid: `rgb(${clamp(r * 0.42 + 16)},${clamp(g * 0.34 + 12)},${clamp(b * 0.48 + 28)})`,
+      crescent: `rgb(${mixWhite(r, 0.44)},${mixWhite(g, 0.44)},${mixWhite(b, 0.44)})`,
+      crescentCore: `rgb(${mixWhite(r, 0.76)},${mixWhite(g, 0.76)},${mixWhite(b, 0.76)})`,
+      lidShadow: `rgba(${clamp(r * 0.45 + 32)},${clamp(g * 0.35 + 24)},${clamp(b * 0.55 + 48)},0.16)`,
+    };
+  }
+  irisPalettes.set(hex, out);
+  return out;
+}
+
+/** Exact vertical capsule geometry and dual-layer parallax pupil placement in 48×48 grid coordinates. */
+export interface CapsuleEyeGeometry {
+  x: number;
+  cy: number;
+  w: number;
+  h: number;
+  pupilX: number;
+  pupilY: number;
+  pupilRx: number;
+  pupilRy: number;
+  showSecondarySparkle: boolean;
+}
+
+/** Computes left/right vertical capsule eyes (keeping the signature pill silhouette) with parallax 3D anime pupils. */
+export function capsuleEyeLayout(lookX: number, lookY: number, size: number): [CapsuleEyeGeometry, CapsuleEyeGeometry] {
+  const isSmall = size <= 34;
+  const baseW = isSmall ? 5.8 : 5.4;
+  const baseH = isSmall ? 9.4 : 9.2;
+  const gap = (isSmall ? 6.55 : 6.35) * (1 - 0.16 * Math.abs(lookX));
+  const cy = 23.8 + lookY * 2.6;
+  const h = baseH * (1 - 0.15 * Math.abs(lookY));
+  const showSecondarySparkle = size >= 44;
+
+  const makeSide = (side: -1 | 1): CapsuleEyeGeometry => {
+    const x = 24 + lookX * 3.2 + side * gap;
+    const w = baseW * (1 - 0.22 * Math.max(0, side * lookX));
+    return {
+      x,
+      cy,
+      w,
+      h,
+      pupilX: x + lookX * (w * 0.22),
+      pupilY: cy + lookY * (h * 0.17),
+      pupilRx: w * 0.37,
+      pupilRy: h * 0.31,
+      showSecondarySparkle,
+    };
+  };
+  return [makeSide(-1), makeSide(1)];
+}
+
 /** The area an avatar's eyes follow the mouse in: the row, tile or button behind it. */
 export interface AvatarHover {
   /** The mouse in the root view while it is over the area, else null. */
@@ -84,7 +171,7 @@ export interface BotAvatarProps {
   hover?: AvatarHover;
 }
 
-/** A bot's shark avatar: a 3D jelly body + fin in the bot color, two glowing capsule eyes that follow the mouse over its background. */
+/** A bot's shark avatar: a 3D jelly body + fin in the bot color, two vertical capsule eyes with 3D anime pupils that follow the mouse over its background. */
 export function BotAvatar(props: BotAvatarProps) {
   // Only the avatar whose area has the mouse follows it; the others look straight ahead.
   const own = avatarHover();
@@ -236,29 +323,93 @@ export function BotAvatar(props: BotAvatarProps) {
           const unit = size.width / 48;
           cx.scale(unit, size.height / 48);
           cx.translate(0, 2.5);
-          // Face: two white capsule eyes (5 wide, 9 tall: 1:1.8), painted on a separate layer so
-          // 60fps hover tracking never repaints the static jelly shading and blurred shadows underneath.
+          // Face: two vertical capsule eyes (keeping the signature pill silhouette) with 3D anime pupils,
+          // painted on a separate layer so 60fps hover tracking never repaints the static jelly shading underneath.
           const { x: lookX, y: lookY } = look();
-          const gap = 6.2 * (1 - 0.18 * Math.abs(lookX));
-          const length = 4 * (1 - 0.2 * Math.abs(lookY));
-          const cy = 23.8 + lookY * 3.6;
-          const top = cy - length / 2;
-          const bottom = cy + length / 2;
-          const eye = cx.createLinearGradient(0, top - 2.5, 0, bottom + 2.5);
-          eye.addColorStop(0, "#FFFFFF");
-          eye.addColorStop(0.5, "#FFFFFF");
-          eye.addColorStop(1, "rgba(255,255,255,0.8)");
-          cx.strokeStyle = eye;
-          cx.lineCap = "round";
-          cx.shadowColor = "rgba(255,255,255,0.7)";
-          cx.shadowBlur = 2 * unit;
-          for (const side of [-1, 1]) {
-            const x = 24 + lookX * 4.6 + side * gap;
-            cx.lineWidth = 5 * (1 - 0.3 * Math.max(0, side * lookX));
+          const palette = animeIrisPalette(props.color);
+          const eyesLayout = capsuleEyeLayout(lookX, lookY, props.size);
+          const isSmall = props.size <= 34;
+
+          for (const e of eyesLayout) {
+            const left = e.x - e.w / 2;
+            const top = e.cy - e.h / 2;
+            const radius = e.w / 2;
+
+            // Soft recessed socket shadow + pearl-white domed capsule sclera.
+            cx.save();
+            cx.shadowColor = "rgba(18,6,46,0.32)";
+            cx.shadowBlur = 1.9 * unit;
+            cx.shadowOffsetY = 0.7 * unit;
+            const sclera = cx.createLinearGradient(e.x, top, e.x, top + e.h);
+            sclera.addColorStop(0, "#FFFFFF");
+            sclera.addColorStop(0.76, "#FFFFFF");
+            sclera.addColorStop(1, "#ECE8FA");
+            cx.fillStyle = sclera;
             cx.beginPath();
-            cx.moveTo(x, top);
-            cx.lineTo(x, bottom);
-            cx.stroke();
+            cx.roundRect(left, top, e.w, e.h, radius);
+            cx.fill();
+            cx.restore();
+
+            // Clip upper-lid shadow, anime iris, lower luminous crescent, and catchlights strictly inside the capsule.
+            cx.save();
+            cx.beginPath();
+            cx.roundRect(left, top, e.w, e.h, radius);
+            cx.clip();
+
+            // Classic 3D anime upper-eyelid cool shadow band along top ~30% of the white capsule.
+            const lid = cx.createLinearGradient(0, top, 0, top + e.h * 0.34);
+            lid.addColorStop(0, palette.lidShadow);
+            lid.addColorStop(1, "rgba(74,56,132,0)");
+            cx.fillStyle = lid;
+            cx.fillRect(left - 0.5, top - 0.5, e.w + 1, e.h * 0.38);
+
+            // 3D anime iris with deep obsidian-tinted top, luminous lower crescent arc, and dark pupil core.
+            cx.save();
+            cx.beginPath();
+            cx.ellipse(e.pupilX, e.pupilY, e.pupilRx, e.pupilRy, 0, 0, Math.PI * 2);
+            const irisGrad = cx.createLinearGradient(0, e.pupilY - e.pupilRy, 0, e.pupilY + e.pupilRy);
+            irisGrad.addColorStop(0, palette.top);
+            irisGrad.addColorStop(0.58, palette.mid);
+            irisGrad.addColorStop(1, palette.mid);
+            cx.fillStyle = irisGrad;
+            cx.fill();
+            cx.clip();
+
+            // Luminous anime lower crescent glow hugging the bottom curve of the iris.
+            const cresY = e.pupilY + e.pupilRy * 0.62;
+            const cres = cx.createRadialGradient(e.pupilX, cresY, 0, e.pupilX, cresY, e.pupilRy * 0.92);
+            cres.addColorStop(0, palette.crescentCore);
+            cres.addColorStop(0.46, palette.crescent);
+            cres.addColorStop(1, "rgba(0,0,0,0)");
+            cx.fillStyle = cres;
+            cx.fillRect(e.pupilX - e.pupilRx - 0.5, e.pupilY - 0.2, e.pupilRx * 2 + 1, e.pupilRy + 1);
+
+            // Deep inner pupil core for layered 3D anime glass depth.
+            cx.fillStyle = "rgba(10,5,28,0.72)";
+            cx.beginPath();
+            cx.ellipse(e.pupilX, e.pupilY - e.pupilRy * 0.06, e.pupilRx * 0.54, e.pupilRy * 0.48, 0, 0, Math.PI * 2);
+            cx.fill();
+            cx.restore();
+
+            // Primary crisp tilted anime catchlight (upper-left).
+            const cl1X = e.pupilX - e.pupilRx * 0.32;
+            const cl1Y = e.pupilY - e.pupilRy * 0.34;
+            const cl1Rx = e.pupilRx * (isSmall ? 0.40 : 0.36);
+            const cl1Ry = e.pupilRx * (isSmall ? 0.34 : 0.29);
+            cx.fillStyle = "#FFFFFF";
+            cx.beginPath();
+            cx.ellipse(cl1X, cl1Y, cl1Rx, cl1Ry, -0.38, 0, Math.PI * 2);
+            cx.fill();
+
+            // Delicate lower-right secondary jewel sparkle at medium and large sizes.
+            if (e.showSecondarySparkle) {
+              cx.fillStyle = "rgba(246,242,255,0.88)";
+              cx.beginPath();
+              cx.arc(e.pupilX + e.pupilRx * 0.33, e.pupilY + e.pupilRy * 0.39, e.pupilRx * 0.155, 0, Math.PI * 2);
+              cx.fill();
+            }
+
+            cx.restore();
           }
         }}
       />

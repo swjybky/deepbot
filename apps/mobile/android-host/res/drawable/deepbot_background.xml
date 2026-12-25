@@ -1,3 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Adaptive icon background: flat pure white (#FFFFFF), matching the eyes and the macOS tile (apps/desktop/assets/deepbot-macos.svg). -->
-<color xmlns:android="http://schemas.android.com/apk/res/android" android:color="#FFFFFF"/>
+<!-- Adaptive icon background: subtle 3D pearl-white tile gradient matching apps/desktop/assets/deepbot-macos.svg. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+  <gradient
+      android:type="linear"
+      android:angle="315"
+      android:startColor="#FFFFFF"
+      android:endColor="#EFEBF8"/>
+</shape>
