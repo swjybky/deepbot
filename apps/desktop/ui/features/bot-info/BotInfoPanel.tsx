@@ -10,6 +10,7 @@ import { showFile } from "../../state/file-preview";
 import { ArtifactCard } from "./ArtifactCard";
 import { BotConfiguration } from "./BotConfiguration";
 import { RoutineContextMenu } from "./RoutineContextMenu";
+import { WorkContextMenu } from "./WorkContextMenu";
 
 const tabOrder: readonly InfoTab[] = ["activity", "library", "configuration"];
 
@@ -156,15 +157,17 @@ function Activity() {
 }
 function WorkListCard(props: { work: Work }) {
   let cardRef: ViewRef | undefined;
-  return <View ref={node => { cardRef = node; }}>
-    <ActivityCard
-      title={props.work.title}
-      statusIndicator={infoPanelOpen() && props.work.phase === "running" ? <PulsingDots testID={`work-${props.work.id}-running`} /> : null}
-      onPress={() => { void measureRect(cardRef).then(rect => openWorkDetail(props.work.id, rect)); }}
-      accessibilityLabel={`查看事项 ${props.work.title}，${phaseLabels[props.work.phase]}`}
-      testID={`work-${props.work.id}`}
-    />
-  </View>;
+  return <WorkContextMenu work={props.work}>
+    <View ref={node => { cardRef = node; }}>
+      <ActivityCard
+        title={props.work.title}
+        statusIndicator={infoPanelOpen() && props.work.phase === "running" ? <PulsingDots testID={`work-${props.work.id}-running`} /> : null}
+        onPress={() => { void measureRect(cardRef).then(rect => openWorkDetail(props.work.id, rect)); }}
+        accessibilityLabel={`查看事项 ${props.work.title}，${phaseLabels[props.work.phase]}`}
+        testID={`work-${props.work.id}`}
+      />
+    </View>
+  </WorkContextMenu>;
 }
 function Library() {
   const workIds = computed(() => new Set(currentWorks().map((w) => w.id)));

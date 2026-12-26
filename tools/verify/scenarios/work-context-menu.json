@@ -1,0 +1,88 @@
+{
+  "feature": "work",
+  "order": 65,
+  "description": "聊天消息三点菜单支持复制并按执行器显隐「跳转」；右键点击事项条目仅显示适用的「跳转」与「停止」，可停止正在执行的事项",
+  "steps": [
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_start {\"reply\":\"已开右键事项 {{token}}\",\"title\":\"右键事项{{token}}\",\"goal\":\"VERIFY_TOOL bash {\\\"command\\\":\\\"sleep 120\\\"}\",\"criteria\":[\"完成\"],\"assignee\":\"self\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:已开右键事项 {{token}}"
+    },
+    {
+      "wait": "id:chat-header-work-badge >> text:1"
+    },
+    {
+      "hover": "text:已开右键事项 {{token}}"
+    },
+    {
+      "wait": "id:chat-scroll >> label:更多"
+    },
+    {
+      "screenshot": "message-more-hover"
+    },
+    {
+      "press": "id:chat-scroll >> label:更多"
+    },
+    {
+      "raw": "const msgItems = app.menu()?.map((m) => m.label) ?? []; if (JSON.stringify(msgItems) !== JSON.stringify([\"复制\"])) throw new Error(\"unexpected message more menu: \" + JSON.stringify(msgItems));"
+    },
+    {
+      "chooseMenuItem": "复制"
+    },
+    {
+      "wait": "text:成功：已复制回复"
+    },
+    {
+      "screenshot": "message-more-copied"
+    },
+    {
+      "press": "id:chat-header-work-badge"
+    },
+    {
+      "wait": "id:chat-header-activity-popover"
+    },
+    {
+      "wait": "id:chat-header-works-section >> text:右键事项{{token}}"
+    },
+    {
+      "rightClick": "id:chat-header-works-section >> text:右键事项{{token}}"
+    },
+    {
+      "raw": "const workItems = app.menu()?.map((m) => ({ label: m.label, disabled: m.disabled })) ?? []; if (JSON.stringify(workItems) !== JSON.stringify([{ label: \"停止\", disabled: false }])) throw new Error(\"unexpected work context menu: \" + JSON.stringify(workItems));"
+    },
+    {
+      "pause": 300
+    },
+    {
+      "screenshot": "context-menu-open"
+    },
+    {
+      "chooseMenuItem": "停止"
+    },
+    {
+      "gone": "id:chat-header-works-section >> text:右键事项{{token}}"
+    },
+    {
+      "wait": "id:chat-header-work-badge >> text:0"
+    },
+    {
+      "screenshot": "after-stop"
+    },
+    {
+      "press": "id:chat-header-work-badge"
+    },
+    {
+      "gone": "id:chat-header-activity-popover"
+    }
+  ]
+}

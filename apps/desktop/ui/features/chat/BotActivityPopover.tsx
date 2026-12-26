@@ -6,6 +6,7 @@ import { currentBot, currentBotId, currentRuntimeBot, currentWorks, setTaskEnabl
 import { connected, phaseLabels, readPeerPanel } from "../../state/runtime";
 import { modalCoversChat, openWorkDetail } from "../../state/ui";
 import { botActivityListHeights, formatRunningBadge, selectRunningWorks } from "./bot-activity-model";
+import { WorkContextMenu } from "../bot-info/WorkContextMenu";
 
 const fallbackTopInset = 72;
 const tabular = { fontVariant: "tabular-nums" } as const;
@@ -244,20 +245,22 @@ export function BotActivityBadge() {
                       let rowRef: ViewRef | undefined;
                       return (
                         <StaggerRow index={index()} baseDelay={60}>
-                          <View ref={(node) => { rowRef = node; }}>
-                            <Pressable
-                              testID={`chat-header-work-${work().id}`}
-                              accessibilityLabel={`查看正在执行的事项 ${work().title}`}
-                              onPress={() => openLocalWork(work().id, rowRef)}
-                              class="h-[52px] flex-row items-center gap-2.5 rounded-control px-2.5 transition-colors duration-100 motion-reduce:transition-none hover:bg-chip active:bg-nav-active"
-                            >
-                              <View class="min-w-0 flex-1 gap-0.5">
-                                <Text class="line-clamp-1 text-body font-medium text-popover-foreground">{work().title}</Text>
-                                <Text class="line-clamp-1 text-caption text-muted-foreground">{singleLine(work().progress) || phaseLabels[work().phase]}</Text>
-                              </View>
-                              <PulsingDots testID={`chat-header-work-${work().id}-running`} />
-                            </Pressable>
-                          </View>
+                          <WorkContextMenu work={work()} onBeforeJump={() => open.set(false)}>
+                            <View ref={(node) => { rowRef = node; }}>
+                              <Pressable
+                                testID={`chat-header-work-${work().id}`}
+                                accessibilityLabel={`查看正在执行的事项 ${work().title}`}
+                                onPress={() => openLocalWork(work().id, rowRef)}
+                                class="h-[52px] flex-row items-center gap-2.5 rounded-control px-2.5 transition-colors duration-100 motion-reduce:transition-none hover:bg-chip active:bg-nav-active"
+                              >
+                                <View class="min-w-0 flex-1 gap-0.5">
+                                  <Text class="line-clamp-1 text-body font-medium text-popover-foreground">{work().title}</Text>
+                                  <Text class="line-clamp-1 text-caption text-muted-foreground">{singleLine(work().progress) || phaseLabels[work().phase]}</Text>
+                                </View>
+                                <PulsingDots testID={`chat-header-work-${work().id}-running`} />
+                              </Pressable>
+                            </View>
+                          </WorkContextMenu>
                         </StaggerRow>
                       );
                     }}

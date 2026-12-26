@@ -1,4 +1,5 @@
-import { cleanup, Clipboard, computed, signal, Text, token, View, type ViewRef } from "nsh";
+import { Clipboard, computed, signal, Text, token, View, type ViewRef } from "nsh";
+import { Menu } from "nsh/desktop";
 import { Button, Icon, IconButton, MarkdownText, UserAvatar } from "../../components";
 import { accentColor, currentBot, currentBotOwner } from "../../state/bots";
 import { notify } from "../../state/feedback";
@@ -7,18 +8,17 @@ import { botAccentTone, botFill } from "../../theme/avatar";
 import { markdownImageSourceForMessage, openMessageImagePreview, openMessageLink } from "../../state/file-preview";
 import { canSend, replyTarget } from "../../state/runtime";
 import type { ChatMessage } from "../../state/types";
+import { buildMessageMoreMenuItems, resolveMessageJumpWork } from "../../state/work-context-menu";
 import { MessageImage } from "./MessageImage";
 import { ChatFileRow } from "./ChatFileRow";
 import { formatMessageTime } from "./message-time";
 
-async function copyReply(text: string): Promise<boolean> {
+async function copyReply(text: string): Promise<void> {
   try {
     await Clipboard.writeText(text);
     notify("success", "已复制回复");
-    return true;
   } catch (error) {
     notify("error", `复制失败：${String(error)}`);
-    return false;
   }
 }
 
@@ -31,16 +31,7 @@ export function MessageBubble(props: {
   contentRef?: (node: ViewRef) => void; onGeometryChange?: () => void;
 }) {
   const hovered = signal(false);
-  const copied = signal(false);
-  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
-  const resetCopied = () => {
-    if (copiedTimer !== undefined) {
-      clearTimeout(copiedTimer);
-      copiedTimer = undefined;
-    }
-    copied.set(false);
-  };
-  cleanup(resetCopied);
+  const menuOpen = signal(false);
   // Every snapshot hands the bubble a new message object. Branches switch on these stable values so a refresh
   // updates the mounted texts instead of rebuilding them, which would drop a text selection made across them.
   const mine = computed(() => props.message.role === "user");
@@ -59,7 +50,12 @@ export function MessageBubble(props: {
   const hasFiles = computed(() => files().length > 0);
   const showText = computed(() => !!text() || (!images().length && !hasFiles()));
   const canCopy = computed(() => !mine() && text().length > 0);
-  const actionSlotWidth = () => (canCopy() ? "w-[68px]" : "w-8");
+  const hasMore = computed(() =>
+    !mine() &&
+    (canCopy() ||
+      Boolean(resolveMessageJumpWork(props.message, { threadId: props.threadId, isRemote: currentBot().isRemote }))),
+  );
+  const actionSlotWidth = () => (hasMore() ? "w-[68px]" : "w-8");
   const workTitle = () => !mine() && props.message.workTitle ? singleLine(props.message.workTitle) : undefined;
   const workRole = computed(() => (workTitle() ? (props.message.workRole ?? "receipt") : undefined));
   const isWorkDelivery = computed(() => workRole() === "delivery");
@@ -74,7 +70,7 @@ export function MessageBubble(props: {
   const isFailed = computed(() => pendingStatus() === "failed");
   const pendingError = () => props.message.pendingError ?? "发送失败";
   const requestId = () => props.message.requestId ?? "";
-  const allowHoverActions = computed(() => hovered() && pendingStatus() === undefined);
+  const allowHoverActions = computed(() => (hovered() || menuOpen()) && pendingStatus() === undefined);
   const timeLabel = computed(() => (allowHoverActions() ? formatMessageTime(props.message.createdAt) : ""));
   const retryDisabled = () => !canSend() || !!currentBot().readOnlyReason;
   const reply = () => {
@@ -85,17 +81,20 @@ export function MessageBubble(props: {
       ...(workId === undefined ? {} : { workId }),
     });
   };
-  const copy = () => {
+  const showMore = () => {
     const body = text();
-    void copyReply(body).then((ok) => {
-      if (!ok) return;
-      resetCopied();
-      copied.set(true);
-      copiedTimer = setTimeout(() => {
-        copiedTimer = undefined;
-        copied.set(false);
-      }, 1500);
+    const work = resolveMessageJumpWork(props.message, {
+      threadId: props.threadId,
+      isRemote: currentBot().isRemote,
     });
+    const items = buildMessageMoreMenuItems({
+      canCopy: canCopy(),
+      onCopy: () => { void copyReply(body); },
+      ...(work ? { work } : {}),
+    });
+    if (!items.length) return;
+    menuOpen.set(true);
+    void Menu.popup(items).finally(() => menuOpen.set(false));
   };
   return <View class={`w-full gap-1 ${mine() ? "items-end" : "items-start"}`} testID={`message-${props.message.id}`}>
     <If when={participant()}><View class="flex-row items-center gap-1.5 px-1" testID={`message-author-${props.message.id}`}>
@@ -112,7 +111,7 @@ export function MessageBubble(props: {
       <View
         class={`max-w-[85%] shrink-0 ${mine() ? "flex-row-reverse" : "flex-row"} items-center gap-2`}
         onMouseEnter={() => hovered.set(true)}
-        onMouseLeave={() => { hovered.set(false); resetCopied(); }}
+        onMouseLeave={() => hovered.set(false)}
       >
         <View
           class={`min-w-0 max-w-[640px] shrink rounded-[18px] ${mine() ? "px-[15px] py-2.5" : isWorkDelivery() ? "overflow-hidden border bg-muted" : participant() ? "border border-edge bg-card px-[15px] py-2.5" : "bg-muted px-[15px] py-2.5"}`}
@@ -180,7 +179,7 @@ export function MessageBubble(props: {
         </View>
         <View class={`h-8 shrink-0 flex-row items-center gap-1 ${actionSlotWidth()} ${mine() ? "justify-end" : ""}`}>
           {allowHoverActions() ? <IconButton icon="reply" label="回复" variant="ghost" onPress={reply} testID={`reply-${props.message.id}`} /> : null}
-          {allowHoverActions() && canCopy() ? <IconButton icon={copied() ? "check" : "copy"} label={copied() ? "已复制" : "复制"} variant="ghost" onPress={copy} testID={`message-copy-${props.message.id}`} /> : null}
+          {allowHoverActions() && hasMore() ? <IconButton icon="more" label="更多" variant="ghost" onPress={showMore} testID={`message-more-${props.message.id}`} /> : null}
         </View>
       </View>
       {allowHoverActions() && timeLabel() ? (

@@ -1,6 +1,6 @@
 import { signal } from "nsh";
 import { notify } from "./feedback";
-import { runtime, type Assignment, type Attention, type Work } from "./runtime";
+import { openExternal, runtime, type Assignment, type Attention, type Work } from "./runtime";
 
 let openDesktop: ((url: string) => Promise<boolean>) | undefined;
 export function setT3DesktopOpener(opener: typeof openDesktop) { openDesktop = opener; }
@@ -119,6 +119,55 @@ export async function openT3Thread(attention: Attention): Promise<void> {
   }
   recordAttempt(attention.id, target.browserUrl ? { state: "failed", browserUrl: target.browserUrl } : undefined);
   notify("error", `${reason}。${target.browserUrl ? "可点「在浏览器打开」查看原线程。" : "当前没有可用的线程网页链接。"}`);
+}
+
+export type T3WorkJumpTarget = {
+  browserUrl: string;
+  desktopUrl?: string;
+};
+
+/** Validates a T3 work's session link for direct conversation jump (supports both local desktop and remote browser links). */
+export function resolveT3WorkJumpTarget(work: Work): T3WorkJumpTarget | undefined {
+  const assignment = workAssignment(work);
+  if (!assignment || !isT3Assignee(assignment.assignee)) return undefined;
+  const ref = assignment.sessionRef;
+  if (!ref || ref.assignee !== assignment.assignee) return undefined;
+  const original = webUrl(ref.url);
+  const route = threadRoute(original);
+  if (!original || !route) return undefined;
+  if (ref.conversationId && ref.conversationId !== route.threadId) return undefined;
+  const isLocalDesktop = assignment.assignee === "t3code" &&
+    Boolean(runtime().connectors.find(connector => connector.id === assignment.assignee)?.t3?.desktopLocal);
+  return {
+    browserUrl: original.href,
+    ...(isLocalDesktop
+      ? { desktopUrl: `t3code://threads/${encodeURIComponent(route.environmentId)}/${encodeURIComponent(route.threadId)}` }
+      : {}),
+  };
+}
+
+export async function openWorkT3Conversation(work: Work): Promise<void> {
+  if (workT3SessionOpening(work.id)) return;
+  const target = resolveT3WorkJumpTarget(work);
+  if (!target) {
+    notify("error", "当前事项尚未绑定可打开的 T3 Code 对话链接", `work-t3-jump:${work.id}`);
+    return;
+  }
+  if (target.desktopUrl) {
+    const next = new Set(openingWorks());
+    next.add(work.id);
+    openingWorks.set(next);
+    let reason: string | undefined;
+    try {
+      reason = await launchT3Desktop(target.desktopUrl);
+    } finally {
+      const after = new Set(openingWorks());
+      after.delete(work.id);
+      openingWorks.set(after);
+    }
+    if (!reason) return;
+  }
+  await openExternal(target.browserUrl);
 }
 
 export async function openWorkT3Session(workId: string): Promise<void> {

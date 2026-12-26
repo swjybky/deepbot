@@ -36,23 +36,26 @@ test("hover shows action icons and formatted timestamp beside both user and Bot 
   await app.waitFor("id:message-hover-image-only");
 
   expect(app.shows("id:message-time-hover-bot")).toBe(false);
+  expect(app.shows("id:message-more-hover-bot")).toBe(false);
   expect(app.shows("id:message-copy-hover-bot")).toBe(false);
   expect(app.shows("id:message-time-hover-user")).toBe(false);
 
   await app.hover("id:message-content-hover-bot");
-  await app.waitFor("id:message-copy-hover-bot");
+  await app.waitFor("id:message-more-hover-bot");
   expect(app.shows("id:reply-hover-bot")).toBe(true);
-  expect(app.shows("id:message-more-hover-bot")).toBe(false);
+  expect(app.shows("id:message-copy-hover-bot")).toBe(false);
   expect(app.shows("id:message-time-hover-bot")).toBe(true);
   expect(app.shows(`text:${expectedBotTime}`)).toBe(true);
 
-  await app.press("id:message-copy-hover-bot");
-  expect(app.menu()).toBeFalsy();
+  await app.press("id:message-more-hover-bot");
+  expect(app.menu()?.map((item) => item.label)).toEqual(["复制"]);
+  await app.chooseMenuItem("复制");
   await app.waitFor("text:成功：已复制回复");
   expect(app.clipboard()).toBe("全部完成，详情见下文。");
 
   await app.hover("id:message-content-hover-user");
   await app.waitFor("id:reply-hover-user");
+  expect(app.shows("id:message-more-hover-user")).toBe(false);
   expect(app.shows("id:message-copy-hover-user")).toBe(false);
   expect(app.shows("id:message-time-hover-user")).toBe(true);
   expect(app.shows(`text:${expectedUserTime}`)).toBe(true);
@@ -60,6 +63,7 @@ test("hover shows action icons and formatted timestamp beside both user and Bot 
 
   await app.hover("id:message-content-hover-image-only");
   await app.waitFor("id:reply-hover-image-only");
+  expect(app.shows("id:message-more-hover-image-only")).toBe(false);
   expect(app.shows("id:message-copy-hover-image-only")).toBe(false);
   expect(app.shows("id:message-time-hover-image-only")).toBe(true);
   expect(app.shows(`text:${expectedBotTime}`)).toBe(true);
