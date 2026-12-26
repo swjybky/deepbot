@@ -1,12 +1,14 @@
-import { computed, Scroll, signal, Text, token, View, type Point } from "nsh";
-import { Input } from "nsh/base";
+import { computed, Scroll, signal, Text, token, untracked, View, type Point } from "nsh";
+import { Input, Popover, type Placement } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
-import { Button, Icon, Pressable, UserAvatar } from "../../components";
+import { Button, Icon, Pressable, Switch, UserAvatar } from "../../components";
+import { MOTION_MS, popoverAnchorStyle, popoverEdgeStyle } from "../../components/motion";
 import {
   archiveHerdrPane,
   closeHerdrPane,
   closeHerdrSearch,
-  herdrAllPanes,
+  createHerdrAgentSession,
+  fetchInstalledAgents,
   herdrArchivedChats,
   herdrConnected,
   herdrOfflineReason,
@@ -16,12 +18,11 @@ import {
   herdrSearchQuery,
   herdrStartingCore,
   herdrWorkspaces,
+  installedAgentsForWorkspace,
   interruptHerdrPane,
   matchArchiveToWorkspace,
   paneDisplayTitle,
-  quickCreateHerdrChat,
   refreshHerdr,
-  resolveQuickAgentForWorkspace,
   restartHerdrAgent,
   selectHerdrArchive,
   selectedHerdrArchiveId,
@@ -44,7 +45,9 @@ import {
   formatSidebarTime,
   paneCanRestart,
   paneHasChat,
+  resolveNewChatAgentEntries,
   shortFolderName,
+  type HerdrAgentCatalogEntry,
 } from "./herdr-chat-model";
 import {
   isClosedWorkspaceOpen,
@@ -217,19 +220,177 @@ function HerdrArchivedRow(props: { chat: HerdrArchivedChat }) {
   );
 }
 
+function HerdrNewChatPopoverButton(props: {
+  workspace: HerdrWorkspaceGroup;
+  open: boolean;
+  busy: boolean;
+  onOpenChange: (next: boolean) => void;
+  onContextMenu: (at: Point) => void;
+}) {
+  const worktree = signal(false);
+  const placement = signal<Placement>("right");
+  const ws = () => props.workspace;
+  const wsId = () => ws().workspace_id;
+  const entries = computed(() => resolveNewChatAgentEntries(installedAgentsForWorkspace(wsId())));
+
+  const launchAgent = async (agentId: string) => {
+    if (untracked(herdrQuickCreatingWorkspaceId)) return;
+    const useWorktree = worktree();
+    props.onOpenChange(false);
+    worktree.set(false);
+    herdrQuickCreatingWorkspaceId.set(wsId());
+    try {
+      await createHerdrAgentSession({
+        workspaceId: wsId(),
+        cwd: ws().cwd,
+        agent: agentId,
+        prompt: "",
+        worktree: useWorktree,
+      });
+    } finally {
+      if (untracked(herdrQuickCreatingWorkspaceId) === wsId()) {
+        herdrQuickCreatingWorkspaceId.set("");
+      }
+    }
+  };
+
+  return (
+    <Popover
+      open={!props.busy && props.open}
+      onOpenChange={({ open: next }) => {
+        if (props.busy) return;
+        if (next) void fetchInstalledAgents(wsId());
+        else worktree.set(false);
+        props.onOpenChange(next);
+      }}
+      onPosition={({ placement: side }) => placement.set(side)}
+      placement="right"
+      align="start"
+      offset={6}
+      margin={10}
+      popupClass="w-[236px] gap-1 rounded-row border border-edge bg-popover p-1.5 shadow-popover"
+      popupStyle={popoverAnchorStyle(placement(), "start", MOTION_MS.desktop.popover)}
+      popupStartingStyle={popoverEdgeStyle(placement())}
+      popupEndingStyle={popoverEdgeStyle(placement())}
+      trigger={
+        <View
+          role="button"
+          onContextMenu={(e) => props.onContextMenu(e.pagePosition)}
+          accessibilityLabel={`在 ${ws().name} 新建对话`}
+          tooltip="选择智能体新建对话"
+          testID={`herdr-ws-new-chat-${wsId()}`}
+          class={`size-6 cursor-pointer select-none items-center justify-center rounded-control hover:bg-chip active:bg-chip ${
+            props.open ? "bg-chip" : ""
+          }`}
+        >
+          <Icon name="plus" size={14} color={token("muted-foreground")} strokeWidth={1.9} />
+        </View>
+      }
+    >
+      <If when={props.open}>
+        <View testID="herdr-new-chat-popover" class="gap-0.5 select-none">
+          <Text class="px-2 pb-1 pt-0.5 text-[11px] font-medium text-muted-foreground">
+            {`在「${ws().name}」新建对话`}
+          </Text>
+
+          <Each of={entries()} key={(entry: HerdrAgentCatalogEntry) => entry.id || "terminal"}>
+            {(entry) => {
+              const vis = () => agentVisual(entry().id);
+              const itemId = () => entry().id || "terminal";
+              return (
+                <Pressable
+                  disabled={props.busy}
+                  onPress={() => void launchAgent(entry().id)}
+                  accessibilityLabel={`新建 ${entry().menuLabel} 对话`}
+                  testID={`herdr-new-chat-agent-${itemId()}`}
+                  class="h-8 flex-row items-center gap-2 rounded-control px-2 hover:bg-chip active:bg-muted"
+                >
+                  <Icon
+                    name={entry().id ? vis().icon : "terminalPrompt"}
+                    size={13}
+                    color={entry().id ? vis().color : token("muted-foreground")}
+                    strokeWidth={1.8}
+                  />
+                  <Text class="min-w-0 flex-1 line-clamp-1 text-label text-popover-foreground">
+                    {entry().menuLabel}
+                  </Text>
+                </Pressable>
+              );
+            }}
+          </Each>
+
+          <View class="my-1 h-[1px] bg-divider" />
+
+          <View
+            testID="herdr-new-chat-worktree-row"
+            class="h-8 flex-row items-center justify-between gap-2 rounded-control px-2"
+          >
+            <View class="min-w-0 flex-1 flex-row items-center gap-2">
+              <Icon name="gitBranch" size={13} color={token("muted-foreground")} strokeWidth={1.8} />
+              <Text class="text-label text-popover-foreground">Worktree</Text>
+            </View>
+            <Switch
+              checked={worktree()}
+              onChange={(v) => worktree.set(v)}
+              label="在独立 Git Worktree 中运行"
+              testID="herdr-new-chat-worktree"
+            />
+          </View>
+
+          <View class="my-1 h-[1px] bg-divider" />
+
+          <Pressable
+            onPress={() => {
+              props.onOpenChange(false);
+              worktree.set(false);
+              openNewHerdrAgent(wsId());
+            }}
+            accessibilityLabel="在其他工作区或高级选项中新建对话"
+            testID="herdr-new-chat-more"
+            class="h-8 flex-row items-center gap-2 rounded-control px-2 hover:bg-chip active:bg-muted"
+          >
+            <Icon name="folder" size={13} color={token("muted-foreground")} strokeWidth={1.7} />
+            <Text class="min-w-0 flex-1 line-clamp-1 text-label text-muted-foreground">
+              其他工作区 / 更多选项…
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => {
+              props.onOpenChange(false);
+              worktree.set(false);
+              openModal("newHerdrSpace");
+            }}
+            accessibilityLabel="新建工作区"
+            testID="herdr-new-chat-new-space"
+            class="h-8 flex-row items-center gap-2 rounded-control px-2 hover:bg-chip active:bg-muted"
+          >
+            <Icon name="plus" size={13} color={token("muted-foreground")} strokeWidth={1.8} />
+            <Text class="min-w-0 flex-1 line-clamp-1 text-label text-muted-foreground">
+              新建工作区…
+            </Text>
+          </Pressable>
+        </View>
+      </If>
+    </Popover>
+  );
+}
+
 /** Left sidebar shown when the top oval tab is switched to Herdr: Workspace -> Conversations tree. */
 export function HerdrSidebar() {
   const hoveredWsId = signal("");
+  const newChatMenuWsId = signal("");
   const accountName = () => runtime().account?.email?.split("@", 1)[0] || "deepbot";
 
   const showWorkspaceMenu = (ws: HerdrWorkspaceGroup, at: Point) => {
-    const quickAgent = resolveQuickAgentForWorkspace(ws);
-    const quickLabel = quickAgent ? `快速新建 ${agentDisplayName(quickAgent)} 对话` : "快速新建终端会话";
     void Menu.popup(
       [
         {
-          label: quickLabel,
-          onSelect: () => void quickCreateHerdrChat(ws.workspace_id),
+          label: "选择智能体新建对话…",
+          onSelect: () => {
+            void fetchInstalledAgents(ws.workspace_id);
+            newChatMenuWsId.set(ws.workspace_id);
+          },
         },
         {
           label: "选择智能体 / Worktree 新建对话…",
@@ -477,8 +638,8 @@ export function HerdrSidebar() {
               const visibleItems = () => visibleItemsFor(sec());
               const hiddenCount = () => Math.max(0, sec().items.length - visibleItems().length);
               const isExpandedAll = () => isWorkspaceExpandedMore(wsId());
-              const quickAgent = () => resolveQuickAgentForWorkspace(ws());
               const quickBusy = () => herdrQuickCreatingWorkspaceId() === wsId();
+              const menuOpen = () => newChatMenuWsId() === wsId();
               const extraCount = () => ws().extraDirs?.length ?? 0;
               const wsTooltip = () => {
                 const parts = [abbreviateHome(ws().cwd)];
@@ -489,7 +650,7 @@ export function HerdrSidebar() {
               };
 
               const rowHovered = () => hoveredWsId() === wsId();
-              const showRowActions = () => rowHovered() || quickBusy();
+              const showRowActions = () => rowHovered() || quickBusy() || menuOpen();
 
               return (
                 <View testID={`herdr-ws-group-${wsId()}`} class="gap-0.5">
@@ -542,6 +703,7 @@ export function HerdrSidebar() {
                         <Pressable
                           onPress={() => {
                             hoveredWsId.set("");
+                            newChatMenuWsId.set("");
                             openHerdrSpaceManage(wsId());
                           }}
                           accessibilityLabel={`管理工作区 ${ws().name}`}
@@ -551,22 +713,16 @@ export function HerdrSidebar() {
                         >
                           <Icon name="settings" size={13} color={token("muted-foreground")} strokeWidth={1.7} />
                         </Pressable>
-                        <View onContextMenu={(e) => showWorkspaceMenu(ws(), e.pagePosition)}>
-                          <Pressable
-                            disabled={quickBusy()}
-                            onPress={() => void quickCreateHerdrChat(wsId())}
-                            accessibilityLabel={`在 ${ws().name} 新建对话`}
-                            tooltip={
-                              quickAgent()
-                                ? `新建 ${agentDisplayName(quickAgent())} 对话（右键可切换智能体）`
-                                : "新建终端会话（右键可选择智能体）"
-                            }
-                            testID={`herdr-ws-new-chat-${wsId()}`}
-                            class="size-6 items-center justify-center rounded-control hover:bg-chip active:bg-chip"
-                          >
-                            <Icon name="plus" size={14} color={token("muted-foreground")} strokeWidth={1.9} />
-                          </Pressable>
-                        </View>
+                        <HerdrNewChatPopoverButton
+                          workspace={ws()}
+                          open={menuOpen()}
+                          busy={quickBusy()}
+                          onOpenChange={(next) => {
+                            if (next) newChatMenuWsId.set(wsId());
+                            else if (newChatMenuWsId() === wsId()) newChatMenuWsId.set("");
+                          }}
+                          onContextMenu={(at) => showWorkspaceMenu(ws(), at)}
+                        />
                       </View>
                     </If>
                   </View>

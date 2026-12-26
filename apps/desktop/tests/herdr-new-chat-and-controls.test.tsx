@@ -1,5 +1,10 @@
 import { expect, open, test } from "nsh/test";
 import {
+  resolveHerdrComposerControls,
+  resolveNewChatAgentEntries,
+} from "../ui/features/herdr/herdr-chat-model";
+import {
+  createHerdrAgentSession,
   herdrBridge,
   herdrChat,
   herdrCommands,
@@ -7,8 +12,10 @@ import {
   herdrInstalledAgents,
   herdrModels,
   herdrOnline,
+  herdrPendingPaneAgents,
   herdrWorkspaces,
   loadAndFollowPaneChat,
+  resolvePaneAgent,
   selectHerdrPane,
   selectedHerdrPaneId,
   switchHerdrEffort,
@@ -191,6 +198,7 @@ test("loadAndFollowPaneChat passes agent and cwd to /api/herdr/models and /api/h
     const modelsUrl = new URL(modelsReq!);
     expect(modelsUrl.searchParams.get("agent")).toBe("agy");
     expect(modelsUrl.searchParams.get("cwd")).toBe("/home/swj/project/deepbot");
+    expect(modelsUrl.searchParams.get("fast")).toBe("1");
 
     const commandsUrl = new URL(commandsReq!);
     expect(commandsUrl.searchParams.get("agent")).toBe("agy");
@@ -292,6 +300,155 @@ test("switchHerdrModel and switchHerdrEffort only send compatible slash commands
     globalThis.fetch = origFetch;
     herdrBridge.set(null);
     herdrWorkspaces.set([]);
+    selectedHerdrPaneId.set("");
+  }
+});
+
+test("resolveNewChatAgentEntries lists Terminal plus installed agents in canonical order and falls back to core set when unknown", () => {
+  const unknown = resolveNewChatAgentEntries(null);
+  expect(unknown.map((e) => e.id)).toEqual(["", "claude", "codex", "pi", "opencode", "agy", "grok"]);
+  expect(unknown.map((e) => e.menuLabel)).toEqual([
+    "终端",
+    "Claude Code",
+    "Codex",
+    "pi",
+    "OpenCode",
+    "Antigravity",
+    "Grok Build",
+  ]);
+
+  const installed = resolveNewChatAgentEntries(["grok", "antigravity", "claude", "agy", "custom-bot"]);
+  expect(installed.map((e) => e.id)).toEqual(["", "claude", "agy", "grok", "custom-bot"]);
+  expect(installed.map((e) => e.menuLabel)).toEqual(["终端", "Claude Code", "Antigravity", "Grok Build", "Custom-bot"]);
+});
+
+test("resolveHerdrComposerControls isolates per-agent model/effort display and interactivity across all agents", () => {
+  const emptyChat = { paneId: "hc:p-agy", archiveId: "", settings: null };
+  const staleClaudeCatalog = {
+    paneId: "hc:p-claude",
+    agent: "claude",
+    models: [{ id: "opus", label: "Opus" }],
+    efforts: ["low", "medium", "high"],
+    currentModel: "claude-opus-5-5",
+    currentEffort: "low",
+  };
+
+  // Stale Claude catalog must never bleed into Antigravity pane.
+  const agyWithStale = resolveHerdrComposerControls({
+    paneId: "hc:p-agy",
+    archiveId: "",
+    agent: "agy",
+    readOnly: false,
+    chat: emptyChat,
+    catalog: staleClaudeCatalog,
+  });
+  expect(agyWithStale.agentName).toBe("Antigravity");
+  expect(agyWithStale.showModel).toBe(false);
+  expect(agyWithStale.showEffort).toBe(false);
+  expect(agyWithStale.canSwitchModel).toBe(false);
+  expect(agyWithStale.canSwitchEffort).toBe(false);
+
+  // Antigravity's own catalog displays clean model + effort as read-only (no duplicate "(High)" suffix, no switcher).
+  const agyOwn = resolveHerdrComposerControls({
+    paneId: "hc:p-agy",
+    archiveId: "",
+    agent: "agy",
+    readOnly: false,
+    chat: emptyChat,
+    catalog: {
+      paneId: "hc:p-agy",
+      agent: "agy",
+      models: [{ id: "gemini-4-neon-high", label: "Gemini Neon (High)" }],
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+      currentModel: "gemini-4-neon-high",
+      currentEffort: "high",
+    },
+  });
+  expect(agyOwn.modelLabel).toBe("Gemini Neon");
+  expect(agyOwn.effortLabel).toBe("高");
+  expect(agyOwn.showModel).toBe(true);
+  expect(agyOwn.showEffort).toBe(true);
+  expect(agyOwn.canSwitchModel).toBe(false);
+  expect(agyOwn.canSwitchEffort).toBe(false);
+
+  // pi model with efforts: [] disables effort switching while keeping model switching enabled.
+  const piNoThinking = resolveHerdrComposerControls({
+    paneId: "hc:p-pi",
+    archiveId: "",
+    agent: "pi",
+    readOnly: false,
+    chat: {
+      paneId: "hc:p-pi",
+      archiveId: "",
+      settings: { model: "openai/gpt-4o-mini", effort: "", cwd: "/tmp", gitBranch: "", permissionMode: "", contextTokens: 0 },
+    },
+    catalog: {
+      paneId: "hc:p-pi",
+      agent: "pi",
+      models: [{ id: "openai/gpt-4o-mini", label: "gpt-4o-mini", efforts: [] }],
+      efforts: ["off", "low", "medium", "high"],
+      currentModel: "openai/gpt-4o-mini",
+      currentEffort: "",
+    },
+  });
+  expect(piNoThinking.modelLabel).toBe("gpt-4o-mini");
+  expect(piNoThinking.canSwitchModel).toBe(true);
+  expect(piNoThinking.canSwitchEffort).toBe(false);
+  expect(piNoThinking.showEffort).toBe(false);
+
+  // OpenCode with empty catalog shows nothing instead of Claude fallback.
+  const opencodeEmpty = resolveHerdrComposerControls({
+    paneId: "hc:p-oc",
+    archiveId: "",
+    agent: "opencode",
+    readOnly: false,
+    chat: { paneId: "hc:p-oc", archiveId: "", settings: null },
+    catalog: { paneId: "hc:p-oc", agent: "opencode", models: [], efforts: [], currentModel: "", currentEffort: "" },
+  });
+  expect(opencodeEmpty.showModel).toBe(false);
+  expect(opencodeEmpty.showEffort).toBe(false);
+  expect(opencodeEmpty.canSwitchModel).toBe(false);
+  expect(opencodeEmpty.canSwitchEffort).toBe(false);
+});
+
+test("createHerdrAgentSession launches chosen agent with worktree flag and tracks pending pane agent before snapshot arrives", async () => {
+  const origFetch = globalThis.fetch;
+  const launches: Record<string, unknown>[] = [];
+  try {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/herdr/launch") && typeof init?.body === "string") {
+        launches.push(JSON.parse(init.body) as Record<string, unknown>);
+        return new Response(JSON.stringify({ state: "done", pane_id: "hc:new-agy" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+
+    herdrBridge.set({ url: "http://127.0.0.1:41234", token: "tok-test" });
+    herdrWorkspaces.set([makeWorkspace([])]);
+
+    const ok = await createHerdrAgentSession({
+      workspaceId: "hc:ws1",
+      cwd: "/home/swj/project/deepbot",
+      agent: "agy",
+      prompt: "",
+      worktree: true,
+    });
+    expect(ok).toBe(true);
+    expect(launches).toHaveLength(1);
+    expect(launches[0]?.workspace_id).toBe("hc:ws1");
+    expect(launches[0]?.agent).toBe("agy");
+    expect(launches[0]?.worktree).toBe(true);
+    expect(selectedHerdrPaneId()).toBe("hc:new-agy");
+    expect(resolvePaneAgent(undefined, "hc:new-agy")).toBe("agy");
+  } finally {
+    globalThis.fetch = origFetch;
+    herdrBridge.set(null);
+    herdrWorkspaces.set([]);
+    herdrPendingPaneAgents.set({});
     selectedHerdrPaneId.set("");
   }
 });

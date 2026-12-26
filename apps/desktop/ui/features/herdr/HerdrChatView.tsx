@@ -1,4 +1,4 @@
-import { cleanup, Clipboard, computed, effect, Image, Picker, Scroll, signal, Text, token, untracked, View, type ScrollRef } from "nsh";
+import { cleanup, Clipboard, computed, effect, Image, Picker, Scroll, signal, Text, token, View, type ScrollRef } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { Button, ChoiceCard, EmptyState, Icon, MarkdownText, Pressable, ThinkingIndicator, type MarkdownImageSource } from "../../components";
@@ -22,8 +22,10 @@ import {
   loadEarlierHerdrChat,
   removeHerdrAttachment,
   reopenArchivedHerdrChat,
+  resolvePaneAgent,
   selectedHerdrArchive,
   selectedHerdrPane,
+  selectedHerdrPaneId,
   sendHerdrPrompt,
   setHerdrPermissionMode,
   switchHerdrEffort,
@@ -36,9 +38,7 @@ import {
 } from "../../state/herdr";
 import { openExternal } from "../../state/runtime";
 import {
-  agentDisplayName,
   computeTurnEnds,
-  effectivePaneAgent,
   formatClockTime,
   formatCompactTokens,
   formatEffortLabel,
@@ -49,14 +49,13 @@ import {
   groupHerdrChatItems,
   paneCanSetPermission,
   prettyToolName,
+  resolveHerdrComposerControls,
   summarizeStepGroup,
   toolIconName,
   type HerdrChatGroup,
   type HerdrTurnEnd,
 } from "./herdr-chat-model";
 import { createHerdrMarkdownImageSource } from "./herdr-markdown-images";
-
-const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 
 function HerdrToolDetailRow(props: { item: HerdrChatItem }) {
   const open = signal(false);
@@ -510,33 +509,38 @@ export function HerdrChatView() {
   );
   const markdownImageReady = computed(() => Boolean(herdrBridge()));
 
+  const activePaneId = computed(() => (archive() ? "" : pane()?.pane_id ?? selectedHerdrPaneId()));
+  const chatMatchesActive = computed(() => {
+    const a = archive();
+    if (a) return chat().archiveId === a.id;
+    const pid = activePaneId();
+    return Boolean(pid && chat().paneId === pid && !chat().archiveId);
+  });
+
   const agentKey = computed(() => {
     const a = archive();
     if (a) return a.agent;
-    const p = pane();
-    return p ? effectivePaneAgent(p) : "";
-  });
-  const agentName = computed(() => {
-    const k = agentKey();
-    return k ? agentDisplayName(k) : "Agent";
+    return resolvePaneAgent(pane(), activePaneId());
   });
 
-  const currentModel = computed(() => {
-    const fromSettings = chat().settings?.model;
-    if (fromSettings) return fromSettings;
-    return herdrModels()?.currentModel ?? "";
-  });
-  const currentEffort = computed(() => {
-    const fromSettings = chat().settings?.effort;
-    if (fromSettings) return fromSettings;
-    return herdrModels()?.currentEffort ?? "";
-  });
+  const controls = computed(() =>
+    resolveHerdrComposerControls({
+      paneId: activePaneId(),
+      archiveId: archive()?.id ?? "",
+      agent: agentKey(),
+      readOnly: readOnly(),
+      chat: chat(),
+      catalog: herdrModels(),
+    })
+  );
+
+  const agentName = computed(() => controls().agentName);
   const currentPermMode = computed(() => {
-    const fromSettings = chat().settings?.permissionMode;
+    const fromSettings = chatMatchesActive() ? chat().settings?.permissionMode : "";
     if (fromSettings) return fromSettings;
     return pane()?.permission_mode ?? "";
   });
-  const contextTokens = computed(() => chat().settings?.contextTokens ?? 0);
+  const contextTokens = computed(() => (chatMatchesActive() ? chat().settings?.contextTokens ?? 0 : 0));
 
   const canSend = computed(() => {
     if (readOnly() || herdrSending()) return false;
@@ -634,17 +638,10 @@ export function HerdrChatView() {
   };
 
   const openModelMenu = () => {
-    const catalog = herdrModels();
-    const options =
-      catalog && catalog.models.length > 0
-        ? catalog.models
-        : [
-            { id: "opus", label: "Opus" },
-            { id: "sonnet", label: "Sonnet" },
-            { id: "haiku", label: "Haiku" },
-          ];
+    const ctrl = controls();
+    if (!ctrl.canSwitchModel || ctrl.modelOptions.length === 0) return;
     void Menu.popup(
-      options.map((m) => ({
+      ctrl.modelOptions.map((m) => ({
         label: m.label === m.id ? formatModelDisplayName(m.id) : m.label,
         onSelect: () => void switchHerdrModel(m.id),
       }))
@@ -652,10 +649,10 @@ export function HerdrChatView() {
   };
 
   const openEffortMenu = () => {
-    const catalog = herdrModels();
-    const list = catalog && catalog.efforts.length > 0 ? catalog.efforts : [...DEFAULT_EFFORTS];
+    const ctrl = controls();
+    if (!ctrl.canSwitchEffort || ctrl.effortOptions.length === 0) return;
     void Menu.popup(
-      list.map((lv) => ({
+      ctrl.effortOptions.map((lv) => ({
         label: `${formatEffortLabel(lv)} (${lv})`,
         onSelect: () => void switchHerdrEffort(lv),
       }))
@@ -670,8 +667,8 @@ export function HerdrChatView() {
     ]);
   };
 
-  const showModelChip = computed(() => Boolean(currentModel() || (agentKey() && !readOnly())));
-  const showEffortChip = computed(() => Boolean(currentEffort() || (herdrModels()?.efforts.length ?? 0) > 0));
+  const showModelChip = computed(() => controls().showModel);
+  const showEffortChip = computed(() => controls().showEffort);
   const showPermChip = computed(() => {
     const p = pane();
     return Boolean(currentPermMode() || (p && paneCanSetPermission(p)));
@@ -879,7 +876,7 @@ export function HerdrChatView() {
               value={draft()}
               onChange={({ value }) => draft.set(value)}
               onSubmit={() => void submit()}
-              placeholder={untracked(selectedHerdrPane) ? `给 ${agentName()} 发消息` : "输入消息"}
+              placeholder={pane() || activePaneId() ? `给 ${agentName()} 发消息` : "输入消息"}
               accessibilityLabel={`给 ${agentName()} 发消息`}
               testID="herdr-composer-input"
               class="min-h-[46px] max-h-40 w-full px-4 pb-1 pt-3 text-body leading-[1.55] text-foreground placeholder:text-faint-foreground"
@@ -908,34 +905,67 @@ export function HerdrChatView() {
                 </Pressable>
 
                 <If when={showModelChip()}>
-                  <Pressable
-                    onPress={openModelMenu}
-                    accessibilityLabel="切换模型"
-                    tooltip={currentModel() ? `当前模型：${currentModel()}（点击切换）` : "点击选择模型"}
-                    testID="herdr-composer-model"
-                    class="h-7 shrink flex-row items-center gap-1 rounded-full px-2 hover:bg-secondary active:bg-chip"
+                  <If
+                    when={controls().canSwitchModel}
+                    else={
+                      <View
+                        accessibilityLabel={`当前模型 ${controls().modelLabel}`}
+                        tooltip={`${agentName()} 当前模型：${controls().currentModelId || controls().modelLabel}（该智能体不支持在对话中通过斜杠命令切换，可在终端视图操作）`}
+                        testID="herdr-composer-model"
+                        class="h-7 shrink flex-row items-center gap-1 rounded-full px-2"
+                      >
+                        <Text class="line-clamp-1 text-caption text-muted-foreground">
+                          {controls().modelLabel}
+                        </Text>
+                      </View>
+                    }
                   >
-                    <Text class="line-clamp-1 text-caption text-muted-foreground">
-                      {currentModel() ? formatModelDisplayName(currentModel()) : "模型"}
-                    </Text>
-                    <Icon name="chevronDown" size={10} color={token("faint-foreground")} />
-                  </Pressable>
+                    <Pressable
+                      onPress={openModelMenu}
+                      accessibilityLabel="切换模型"
+                      tooltip={controls().currentModelId ? `当前模型：${controls().currentModelId}（点击切换）` : "点击选择模型"}
+                      testID="herdr-composer-model"
+                      class="h-7 shrink flex-row items-center gap-1 rounded-full px-2 hover:bg-secondary active:bg-chip"
+                    >
+                      <Text class="line-clamp-1 text-caption text-muted-foreground">
+                        {controls().modelLabel || "模型"}
+                      </Text>
+                      <Icon name="chevronDown" size={10} color={token("faint-foreground")} />
+                    </Pressable>
+                  </If>
                 </If>
 
                 <If when={showEffortChip()}>
-                  <Pressable
-                    onPress={openEffortMenu}
-                    accessibilityLabel="切换思考强度"
-                    tooltip="点击切换思考强度"
-                    testID="herdr-composer-effort"
-                    class="h-7 shrink-0 flex-row items-center gap-1 rounded-full px-2 hover:bg-secondary active:bg-chip"
+                  <If
+                    when={controls().canSwitchEffort}
+                    else={
+                      <View
+                        accessibilityLabel={`当前思考强度 ${controls().effortLabel}`}
+                        tooltip={`${agentName()} 当前思考强度：${controls().effortLabel}（该智能体不支持在对话中通过斜杠命令切换思考强度）`}
+                        testID="herdr-composer-effort"
+                        class="h-7 shrink-0 flex-row items-center gap-1 rounded-full px-2"
+                      >
+                        <Icon name="signalBars" size={11} color={token("muted-foreground")} strokeWidth={1.9} />
+                        <Text class="text-caption text-muted-foreground">
+                          {controls().effortLabel}
+                        </Text>
+                      </View>
+                    }
                   >
-                    <Icon name="signalBars" size={11} color={token("muted-foreground")} strokeWidth={1.9} />
-                    <Text class="text-caption text-muted-foreground">
-                      {currentEffort() ? formatEffortLabel(currentEffort()) : "强度"}
-                    </Text>
-                    <Icon name="chevronDown" size={10} color={token("faint-foreground")} />
-                  </Pressable>
+                    <Pressable
+                      onPress={openEffortMenu}
+                      accessibilityLabel="切换思考强度"
+                      tooltip="点击切换思考强度"
+                      testID="herdr-composer-effort"
+                      class="h-7 shrink-0 flex-row items-center gap-1 rounded-full px-2 hover:bg-secondary active:bg-chip"
+                    >
+                      <Icon name="signalBars" size={11} color={token("muted-foreground")} strokeWidth={1.9} />
+                      <Text class="text-caption text-muted-foreground">
+                        {controls().effortLabel || "强度"}
+                      </Text>
+                      <Icon name="chevronDown" size={10} color={token("faint-foreground")} />
+                    </Pressable>
+                  </If>
                 </If>
 
                 <If when={showPermChip()}>
