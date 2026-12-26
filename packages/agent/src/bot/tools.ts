@@ -38,6 +38,7 @@ import { listBotCollaborators, teamsOfBot } from "./team.ts";
 import { isWorkDoneTrigger } from "../work/routine.ts";
 import { formatProjectBotDocs, readProjectBotDocs, readWorkspaceAgents } from "../runtime/front-context.ts";
 import { executeProjectBotMd, PROJECT_BOT_MD_ACTIONS } from "../runtime/project-bot-md.ts";
+import { normalizeFolderKey } from "../connectors/herdr-bridge-client.ts";
 const bot = (app: DeepBotApp, api: { conversationId: string | number }) =>
   app.botForConversation(String(api.conversationId));
 async function ownWork(app: DeepBotApp, api: { conversationId: string | number }, id: string) {
@@ -264,6 +265,32 @@ export async function executeWorkSend(...args: Parameters<typeof workSendResult>
   return textOf((await workSendResult(...args)).output);
 }
 
+function formatFrontHerdrSpaces(app: DeepBotApp, b: Readonly<Bot>) {
+  const spaces = app.herdrSpacesCached();
+  if (!spaces.length) return [];
+  const botFolderKeys = new Set(b.folders.map((dir) => normalizeFolderKey(dir)));
+  return spaces.map((space) => {
+    const spaceFolders = [space.folder, ...space.extraDirs].filter((d): d is string => Boolean(d));
+    const matchesBotFolders = spaceFolders.some((dir) => {
+      const key = normalizeFolderKey(dir);
+      if (botFolderKeys.has(key)) return true;
+      for (const bf of botFolderKeys) {
+        if (key.startsWith(`${bf}/`) || bf.startsWith(`${key}/`)) return true;
+      }
+      return false;
+    });
+    return {
+      id: space.id,
+      name: space.name,
+      ...(space.folder ? { folder: space.folder } : {}),
+      ...(space.extraDirs.length ? { extraDirs: space.extraDirs } : {}),
+      ...(space.machine ? { machine: space.machine } : {}),
+      counts: space.counts,
+      ...(matchesBotFolders ? { matchesBotFolders: true } : {}),
+    };
+  });
+}
+
 function makeFrontStateSlice(key: FrontStateSectionKey, label: string, content: string): FrontStateSlice {
   return { key, label, content, hash: fingerprint(content) };
 }
@@ -305,11 +332,22 @@ function buildFrontDispatchers(app: DeepBotApp, l: Readonly<Ledger>) {
                       ...(c.herdr.defaultFolder ? { defaultFolder: c.herdr.defaultFolder } : {}),
                     }
                   : { localHerdr: true }),
-                herdrAgents: list.map(({ id, name, models, defaultModel }) => ({
+                herdrAgents: list.map(({ id, name, models, defaultModel, efforts, defaultEffort, modelCatalog, supportsModel, supportsThinkingLevel }) => ({
                   id,
                   name,
                   ...(defaultModel ? { defaultModel } : {}),
-                  models,
+                  ...(defaultEffort ? { defaultEffort } : {}),
+                  ...(efforts?.length ? { efforts } : {}),
+                  ...(supportsModel === false ? { supportsModel: false } : {}),
+                  ...(supportsThinkingLevel === false ? { supportsThinkingLevel: false } : {}),
+                  models: modelCatalog?.length
+                    ? modelCatalog.map((m) => ({
+                        id: m.id,
+                        ...(m.label ? { label: m.label } : {}),
+                        ...(m.efforts !== undefined ? { efforts: m.efforts } : {}),
+                        ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+                      }))
+                    : models,
                 })),
               };
             })()
@@ -347,13 +385,16 @@ export function buildFrontStateSlices(
     .map((c) => ({ id: c.id, name: c.name, tools: c.tools }));
   const rules = l.data.rules
     .filter((r) => r.botId === b.id && r.enabled && r.confirmed)
-    .map(({ id, name, match, assignee, herdrAgent, herdrModel, askFirst }) => ({
+    .map(({ id, name, match, assignee, herdrAgent, herdrModel, herdrThinkingLevel, herdrSpace, herdrWorktree, askFirst }) => ({
       id,
       name,
       match,
       assignee,
       ...(herdrAgent ? { herdrAgent } : {}),
       ...(herdrModel ? { herdrModel } : {}),
+      ...(herdrThinkingLevel ? { herdrThinkingLevel } : {}),
+      ...(herdrSpace ? { herdrSpace } : {}),
+      ...(herdrWorktree ? { herdrWorktree: true } : {}),
       askFirst,
     }));
   const myTeams = teamsOfBot(l.data.teams, b.id).map((t) => ({
@@ -383,6 +424,7 @@ export function buildFrontStateSlices(
 
   const approvalStatus = l.data.settings.permissions.herdrBotApproval === true ? "已开启" : "已关闭";
   const projectBriefs = formatProjectBotDocs(readProjectBotDocs(b.folders));
+  const herdrSpaces = formatFrontHerdrSpaces(app, b);
   return [
     makeFrontStateSlice("memories", "essential 记忆", memories.length ? JSON.stringify(memories) : ""),
     makeFrontStateSlice("folders", "关联文件夹", b.folders.length ? JSON.stringify(b.folders) : ""),
@@ -408,6 +450,11 @@ export function buildFrontStateSlices(
       "collaborators",
       "可协作 Bot（可通过 bot_message 发消息）",
       collaborators.length ? JSON.stringify(collaborators) : "",
+    ),
+    makeFrontStateSlice(
+      "herdrSpaces",
+      "Herdr 空间（含主目录、附加文件夹与会话状态；派活传 herdrSpace，查详情调 herdr_space_inspect）",
+      herdrSpaces.length ? JSON.stringify(herdrSpaces) : "",
     ),
     makeFrontStateSlice("herdrApproval", "Herdr 权限代审", `${approvalStatus}（共用开关，T3 Code 与 OpenCode Dev 权限代审：${approvalStatus}）`),
     makeFrontStateSlice("recentEnded", "近期已结束事项", recentEnded.length ? JSON.stringify(recentEnded) : ""),
@@ -440,6 +487,7 @@ export function renderFrontDynamicState(app: DeepBotApp, l: Readonly<Ledger>, b:
   }));
   const workspaceAgents = readWorkspaceAgents(b.workspace, b.instructions);
   const projectBriefs = formatProjectBotDocs(readProjectBotDocs(b.folders));
+  const herdrSpaces = formatFrontHerdrSpaces(app, b);
   return [
     ...(workspaceAgents
       ? [`人设与工作要求（${workspaceAgents.path ?? "Bot 配置"}）：\n${workspaceAgents.content}`]
@@ -449,6 +497,7 @@ export function renderFrontDynamicState(app: DeepBotApp, l: Readonly<Ledger>, b:
     ...(projectBriefs ? [`关联项目简介（BOT.md）：\n${projectBriefs}`] : []),
     `已启用技能（仅可通过 skill_read 读取完整说明与附属资源）：${JSON.stringify(enabledSkills)}`,
     `派活对象：${JSON.stringify(buildFrontDispatchers(app, l))}`,
+    ...(herdrSpaces.length ? [`Herdr 空间：${JSON.stringify(herdrSpaces)}`] : []),
     `工具连接器（codemode / connector_call 可调）：${JSON.stringify(
       l.data.connectors
         .filter((c) => c.tools !== undefined && mcpAllowed(c, b.id))
@@ -579,8 +628,11 @@ export function buildFrontToolSet(app: DeepBotApp) {
           opencodeModel: opt(str({ description: "可选：派给 OpenCode Dev 时指定模型 ID 或 providerID/modelID（参考派活对象的 opencodeModels），省略时沿用 OpenCode Dev 默认" })),
           opencodeThinkingLevel: opt(str({ description: "可选：派给 OpenCode Dev 时指定思考等级/variant（如 low、medium、high、xhigh、max，按目标模型支持的列表校验），省略时沿用默认" })),
           opencodeRequireApproval: opt(bool({ description: "仅在用户明确要求此事项的 OpenCode Dev 操作都由本人审批时设为 true" })),
-          herdrAgent: opt(str({ description: "交给 Herdr（本机 herdr 或远端 herdr:<machine>）时启动的智能体 ID。用对应派活对象的 herdrAgents 查 ID。用户明确点名的 ID 即使未列出也照填，由 Herdr 尝试启动并回报结果。填了 herdrAgent 或 herdrModel 且未指定远端机器时可省略 assignee" })),
-          herdrModel: opt(str({ description: "交给 Herdr（本机或远端）时智能体使用的模型，用户指定模型时照原样填写（如 gpt-6.2-sol）；省略用规矩或智能体的默认模型。派给 Herdr 后 DeepBot 在后台跟踪终端、完成时取回结果，事项显示在动态里，你不需要另开跟进事项或在前台等待" })),
+          herdrAgent: opt(str({ description: "交给 Herdr（本机 herdr 或远端 herdr:<machine>）时启动的智能体 ID。用对应派活对象的 herdrAgents 查 ID。用户明确点名的 ID 即使未列出也照填，由 Herdr 尝试启动并回报结果。填了 herdrAgent、herdrModel、herdrThinkingLevel、herdrSpace 或 herdrWorktree 且未指定远端机器时可省略 assignee" })),
+          herdrModel: opt(str({ description: "交给 Herdr（本机或远端）时智能体使用的模型（参考对应派活对象 herdrAgents 的 models），用户指定模型时照原样填写（如 gemini-4-neon、opus、gpt-6.2-sol）；省略用规矩或智能体的默认模型。派给 Herdr 后 DeepBot 在后台跟踪终端、完成时取回结果，事项显示在动态里，你不需要另开跟进事项或在前台等待" })),
+          herdrThinkingLevel: opt(str({ description: "可选：交给 Herdr 时指定思考等级（如 low、medium、high、xhigh、max，按目标智能体与模型支持的 efforts 校验）；省略时沿用规矩或智能体默认" })),
+          herdrSpace: opt(str({ description: "可选：派给 Herdr 时明确落入的目标空间 ID（如 hc:sp...）或精确空间名称（见动态状态里的「Herdr 空间」）。指定后线程直接落进该空间并自动携带该空间的全部附加文件夹（--add-dir）；省略时按 folder 自动匹配已有空间或新建正规空间" })),
+          herdrWorktree: opt(bool({ description: "可选：派给 Herdr 时是否在独立 Git worktree 中运行（目录须为 Git 仓库），默认 false" })),
           folder: opt(str()),
           parentWorkId: opt(str()),
           sourceMessageIds: opt(arr(str())),
@@ -746,6 +798,9 @@ export function buildFrontToolSet(app: DeepBotApp) {
           opencodeThinkingLevel: opt(str({ description: "可选：改派到 OpenCode Dev 时指定思考等级/variant" })),
           herdrAgent: opt(str({ description: "可选：改派到 Herdr（本机 herdr 或远端 herdr:<machine>）时默认保留原事项的 herdrAgent，仅需更换智能体时填写" })),
           herdrModel: opt(str({ description: "可选：改派到 Herdr 时默认保留原事项的 herdrModel，仅需更换模型时填写" })),
+          herdrThinkingLevel: opt(str({ description: "可选：改派到 Herdr 时指定思考等级（如 low、medium、high、xhigh、max）；同智能体同模型省略时保留原思考等级" })),
+          herdrSpace: opt(str({ description: "可选：改派到 Herdr 时指定目标空间 ID 或名称，省略时保留原事项空间" })),
+          herdrWorktree: opt(bool({ description: "可选：改派到 Herdr 时指定是否使用独立 Git worktree" })),
           reply: opt(
             str({
               description:
@@ -757,6 +812,12 @@ export function buildFrontToolSet(app: DeepBotApp) {
         execute: async (args, api) => {
           const w = await ownWork(app, api, args.workId);
           await app.ensureRemoteHerdrAvailable(args.assignee);
+          if (args.assignee === "herdr" && (args.herdrAgent?.trim() || args.herdrModel?.trim() || args.herdrThinkingLevel?.trim())) {
+            await app.ensureHerdrAgentCatalog(args.assignee, args.herdrAgent, w.cwd);
+          }
+          if ((args.assignee === "herdr" || args.assignee.startsWith("herdr:")) && args.herdrSpace?.trim()) {
+            await app.refreshHerdrSpacesCache(true).catch(() => {});
+          }
           const parsedT3Request = parseT3ModelRequest({
             t3Provider: args.t3Provider,
             t3Model: args.t3Model,
@@ -800,10 +861,13 @@ export function buildFrontToolSet(app: DeepBotApp) {
               args.assignee,
               `reassign:${api.taskId}`,
               args.t3ProjectId,
-              args.herdrAgent !== undefined || args.herdrModel !== undefined
+              args.herdrAgent !== undefined || args.herdrModel !== undefined || args.herdrThinkingLevel !== undefined || args.herdrSpace !== undefined || args.herdrWorktree !== undefined
                 ? {
                     ...(args.herdrAgent !== undefined ? { herdrAgent: args.herdrAgent } : {}),
                     ...(args.herdrModel !== undefined ? { herdrModel: args.herdrModel } : {}),
+                    ...(args.herdrThinkingLevel !== undefined ? { herdrThinkingLevel: args.herdrThinkingLevel } : {}),
+                    ...(args.herdrSpace !== undefined ? { herdrSpace: args.herdrSpace } : {}),
+                    ...(args.herdrWorktree !== undefined ? { herdrWorktree: args.herdrWorktree } : {}),
                   }
                 : undefined,
               resolvedT3?.selection,
@@ -1044,13 +1108,16 @@ export function buildFrontToolSet(app: DeepBotApp) {
       }),
       defineTool({
         name: "route_propose",
-        description: "将用户提出的以后规矩复述为可确认卡片，用户确认后才生效。keywords 填 [\"*\"] 表示所有事项。用户说以后默认用 Herdr（本机 herdr 或远端 herdr:<machine>）的某个智能体或模型时，填对应 assignee 并填 herdrAgent、herdrModel，之后匹配的事项默认用它们启动",
+        description: "将用户提出的以后规矩复述为可确认卡片，用户确认后才生效。keywords 填 [\"*\"] 表示所有事项。用户说以后默认用 Herdr（本机 herdr 或远端 herdr:<machine>）的某个空间、智能体、模型、思考等级或 worktree 时，填对应 assignee 并填 herdrSpace、herdrAgent、herdrModel、herdrThinkingLevel、herdrWorktree，之后匹配的事项默认按它们启动",
         parameters: obj({
           name: str(),
           keywords: arr(str()),
           assignee: str(),
           herdrAgent: opt(str({ description: "assignee 为 herdr 或 herdr:<machine> 时默认启动的智能体 ID，优先取对应派活对象的 herdrAgents。用户明确点名的 ID 可照填" })),
           herdrModel: opt(str({ description: "assignee 为 herdr 或 herdr:<machine> 时默认模型，仅在用户指定时填写" })),
+          herdrThinkingLevel: opt(str({ description: "assignee 为 herdr 或 herdr:<machine> 时默认思考等级（如 low、medium、high、xhigh、max），仅在用户指定时填写" })),
+          herdrSpace: opt(str({ description: "assignee 为 herdr 或 herdr:<machine> 时默认落入的目标空间 ID（如 hc:sp...）或精确空间名称" })),
+          herdrWorktree: opt(bool({ description: "assignee 为 herdr 时是否默认使用独立 Git worktree" })),
           askFirst: bool(),
           directory: opt(str()),
           category: opt(str()),
@@ -1060,6 +1127,9 @@ export function buildFrontToolSet(app: DeepBotApp) {
         execute: async (args, api) => {
           const b = await bot(app, api);
           await app.ensureRemoteHerdrAvailable(args.assignee);
+          if (args.assignee === "herdr" && (args.herdrAgent?.trim() || args.herdrModel?.trim() || args.herdrThinkingLevel?.trim())) {
+            await app.ensureHerdrAgentCatalog(args.assignee, args.herdrAgent, args.directory);
+          }
           await app.mutateState((l) => {
             const sourceMessageId = args.sourceMessageId ?? l.data.messages
               .findLast((m) => m.threadId === b.threadId && m.author.kind === "person")?.id;
@@ -1075,18 +1145,29 @@ export function buildFrontToolSet(app: DeepBotApp) {
               assignee: args.assignee,
               ...(args.herdrAgent?.trim() ? { herdrAgent: args.herdrAgent.trim() } : {}),
               ...(args.herdrModel?.trim() ? { herdrModel: args.herdrModel.trim() } : {}),
+              ...(args.herdrThinkingLevel?.trim() ? { herdrThinkingLevel: args.herdrThinkingLevel.trim() } : {}),
+              ...(args.herdrSpace?.trim() ? { herdrSpace: args.herdrSpace.trim() } : {}),
+              ...(args.herdrWorktree === true ? { herdrWorktree: true } : {}),
               askFirst: args.askFirst,
               enabled: false,
               confirmed: false,
               ...(sourceMessageId !== undefined ? { sourceMessageId } : {}),
             };
             app.validateRule(l, r);
+            const matchedSpace = r.herdrSpace
+              ? app.herdrSpacesCached().find((s) => s.id === r.herdrSpace || s.spaceKey === r.herdrSpace || s.name === r.herdrSpace)
+              : undefined;
+            const spacePart = r.herdrSpace ? `空间「${matchedSpace?.name ?? r.herdrSpace}」` : undefined;
+            const herdrParts = [spacePart, r.herdrAgent, r.herdrModel, r.herdrThinkingLevel, r.herdrWorktree ? "独立 worktree" : undefined]
+              .filter(Boolean)
+              .map((part) => ` · ${part}`)
+              .join("");
             app.openAttention(l, {
               id: `rule-confirm:${api.taskId}`,
               botId: b.id,
               threadId: b.threadId,
               kind: "rule",
-              question: `确认新规矩：${r.name}\n匹配 ${args.keywords.some((k) => k.trim() === "*") ? "所有事项" : args.keywords.join("、")} → ${app.assigneeName(l, r.assignee)}${[r.herdrAgent, r.herdrModel].filter(Boolean).map((part) => ` · ${part}`).join("")}${r.askFirst ? "，每次先问你" : ""}`,
+              question: `确认新规矩：${r.name}\n匹配 ${args.keywords.some((k) => k.trim() === "*") ? "所有事项" : args.keywords.join("、")}${r.match.directory ? `（目录 ${r.match.directory}）` : ""} → ${app.assigneeName(l, r.assignee)}${herdrParts}${r.askFirst ? "，每次先问你" : ""}`,
               options: ["确认", "取消"],
               rule: r,
             });
@@ -1094,6 +1175,56 @@ export function buildFrontToolSet(app: DeepBotApp) {
           });
           return {
             ...receiptOutput("已提出规矩，等用户确认", true),
+            control: { terminate: true },
+          };
+        },
+      }),
+      defineTool({
+        name: "herdr_space_close",
+        description: "响应用户要求，为关闭指定 Herdr 空间发起确认卡片。用户本人在卡片上点击「关闭空间」后才会真正关闭该空间及其内全部终端；不要代答或提前宣称已关闭。只删单个线程时继续用 herdr_agent_close，无需发确认卡。",
+        parameters: obj({
+          space: str({ description: "要关闭的 Herdr 空间 ID（如 hc:sp...）或精确空间名称" }),
+        }),
+        replay: "safe",
+        execute: async (args, api) => {
+          if (!(await runTrigger(app, api)).userMessageBatch) throw new Error("只能响应用户消息请求关闭 Herdr 空间");
+          const b = await bot(app, api);
+          const resolved = await app.resolveHerdrSpace({ space: args.space }, true);
+          if (resolved.ambiguous?.length) {
+            throw new Error(`存在多个同名空间「${args.space}」，请改用空间 ID：${resolved.ambiguous.map((s) => `${s.name}(${s.id})`).join("、")}`);
+          }
+          const target = resolved.matched;
+          if (!target) throw new Error(`找不到 Herdr 空间：${args.space}`);
+          const activeCount = target.counts.working + target.counts.blocked;
+          await app.mutateState((l) => {
+            const idempotencyKey = `herdr-space-close:${api.taskId}`;
+            if (l.data.attentions.some((a) => a.id === idempotencyKey)) return;
+            const owner = l.data.bots.find((candidate) => candidate.id === b.id);
+            if (!owner) throw new Error("Bot 不存在");
+            app.assertBotExecutable(owner);
+            if (l.data.attentions.some((a) => a.state === "open" && a.botId === b.id && a.herdrSpaceClose?.spaceId === target.id)) {
+              return;
+            }
+            app.openAttention(l, {
+              id: idempotencyKey,
+              botId: b.id,
+              threadId: b.threadId,
+              kind: "approval",
+              question: `确认关闭 Herdr 空间「${target.name}」？`,
+              options: ["关闭空间", "取消"],
+              herdrSpaceClose: {
+                spaceId: target.id,
+                name: target.name,
+                ...(target.folder ? { folder: target.folder } : {}),
+                ...(target.extraDirs.length ? { extraDirs: [...target.extraDirs] } : {}),
+                paneCount: target.counts.total,
+                activeCount,
+              },
+            });
+            clearThreadActivity(l, b.threadId);
+          });
+          return {
+            ...receiptOutput("等待用户在卡片上确认，尚未关闭空间", true),
             control: { terminate: true },
           };
         },
@@ -1530,6 +1661,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
     ],
     sections: [
       section("deepbot_state", async (input, context) => {
+        await app.refreshHerdrSpacesCache().catch(() => {});
         const l = await app.readLedger(input.read, context);
         if (!l) return undefined;
         const thread = l.data.threads.find(

@@ -5,16 +5,30 @@ import { HerdrDispatch } from "./herdr-dispatch.ts";
 import { prepareAgyInput, sameHerdrAddress } from "./herdr-input.ts";
 import {
   HERDR_MACHINE_NAME,
+  canonicalHerdrAgentKey,
+  findAgentCommand,
   herdrAgentStatuses,
   herdrProcessPath,
+  mergeHerdrDiscoveredCatalogs,
   readHerdrConfig,
   readHerdrMachineConfig,
   remoteHerdrId,
   resolveHerdrBinary,
   resolveLaunch,
   type HerdrConfig,
+  type HerdrDiscoveredAgentCatalog,
   type HerdrPathContext,
 } from "./herdr-agents.ts";
+import {
+  HerdrBridgeClient,
+  extraDirsForLaunch,
+  resolveSpaceMatch,
+  withAddDirsForHerdr,
+  type HerdrBridgeConfig,
+  type HerdrSpaceFolderAction,
+  type HerdrSpaceInspectResult,
+  type HerdrSpaceView,
+} from "./herdr-bridge-client.ts";
 import { baseEnvironment, KeyedSerial, startConnectorProcess } from "./support.ts";
 import { errorMessage, isRecord } from "../wire-values.ts";
 
@@ -31,6 +45,8 @@ export type HerdrMachineView = {
 };
 
 const MACHINE_LIST_TTL_MS = 4_000;
+const SPACES_CACHE_TTL_MS = 1_500;
+const CATALOG_CACHE_TTL_MS = 5 * 60_000;
 const MACHINE_STATES = new Set<string>(HERDR_MACHINE_STATES);
 
 /** Beyond the base process variables, only what hc and herdr-app need to reach the person's core, SSH agent and window. */
@@ -202,34 +218,190 @@ export type HerdrOptions = {
   launchApp?: (bin: string) => Promise<{ ok: boolean; error?: string }>;
   openTimeoutMs?: number;
   pathContext?: HerdrPathContext;
+  /** When true, always use DeepBot's embedded Herdr (herdr-core) and never probe or launch external herdr-app. */
+  internalOnly?: boolean;
+  /** Embedded Herdr bridge connection for space/workspace management and live snapshots. */
+  bridge?: HerdrBridgeConfig;
+  /** Optional pre-built bridge client (primarily for tests). */
+  bridgeClient?: HerdrBridgeClient;
 };
 
 /**
- * Built-in Herdr tools: list and open spaces in the person's Herdr window, start configured agents there with a chosen
- * model, then talk to them through herdr-core. Everything a Bot starts is visible in the window.
+ * Built-in Herdr tools: manage spaces and coding agents via herdr-core for DeepBot's embedded Herdr view.
  */
 export class HerdrConnector implements Connector {
   readonly id = "herdr";
-  /** Work dispatched to a Herdr agent: launched in the window when it is open, else in the background. */
+  /** Work dispatched to a Herdr agent. */
   readonly dispatch: HerdrDispatch;
+  readonly internalOnly: boolean;
+  readonly bridgeClient: HerdrBridgeClient | undefined;
   private readonly options: HerdrOptions;
   readonly terminalInput = new KeyedSerial();
   private readonly closing = new KeyedSerial();
   private readonly opening = new KeyedSerial();
   private readonly remotePool = new Map<string, RemoteHerdrConnector>();
   private machineCache: { at: number; views: HerdrMachineView[] } | undefined;
+  private spacesCache: { at: number; online: boolean; spaces: HerdrSpaceView[] } | undefined;
+  private readonly agentCatalogCache = new Map<string, { at: number; catalog: HerdrDiscoveredAgentCatalog; loading: boolean }>();
+  private readonly agentCatalogInflight = new Map<string, Promise<HerdrDiscoveredAgentCatalog | undefined>>();
   readonly machineCacheMs: number;
   onMachinesObserved?: (views: HerdrMachineView[]) => void | Promise<void>;
+  onCatalogsUpdated?: () => void | Promise<void>;
   readonly pathContext: HerdrPathContext | undefined;
   readonly run: HerdrRun;
   constructor(options: HerdrOptions) {
     this.options = options;
+    this.internalOnly = options.internalOnly === true;
     this.pathContext = options.pathContext;
+    this.bridgeClient = options.bridgeClient ?? (options.bridge
+      ? new HerdrBridgeClient(options.bridge, {
+          ...(options.pathContext ? { pathContext: options.pathContext } : {}),
+          dataDir: options.dataDir,
+        })
+      : undefined);
     this.machineCacheMs = options.machineCacheMs ?? (options.observeMs === 0 ? 0 : MACHINE_LIST_TTL_MS);
     this.run = options.run ?? createHerdrRun(options.pathContext);
     this.dispatch = new HerdrDispatch(this, options.dataDir, options.observeMs, options.bootMs);
   }
+  invalidateSpacesCache() {
+    this.spacesCache = undefined;
+  }
+  cachedSpaces(): HerdrSpaceView[] {
+    return this.spacesCache?.spaces ?? [];
+  }
+  private cachedSleepingTerminals(): Set<string> {
+    return collectSleepingTerminals(this.cachedSpaces());
+  }
+  async listSpaces(forceRefresh = false): Promise<{ online: boolean; spaces: HerdrSpaceView[]; offlineReason?: string }> {
+    if (!this.bridgeClient) return { online: false, spaces: [] };
+    const now = Date.now();
+    if (!forceRefresh && this.spacesCache && now - this.spacesCache.at < SPACES_CACHE_TTL_MS) {
+      return { online: this.spacesCache.online, spaces: this.spacesCache.spaces };
+    }
+    try {
+      const snap = await this.bridgeClient.snapshot({ refresh: forceRefresh });
+      this.spacesCache = { at: Date.now(), online: snap.online, spaces: snap.spaces };
+      return { online: snap.online, spaces: snap.spaces, ...(snap.offlineReason ? { offlineReason: snap.offlineReason } : {}) };
+    } catch (error) {
+      return {
+        online: false,
+        spaces: this.spacesCache?.spaces ?? [],
+        offlineReason: errorMessage(error),
+      };
+    }
+  }
+  async resolveSpace(
+    query: { space?: string; cwd?: string; machine?: string },
+    forceRefresh = true,
+  ) {
+    const listed = await this.listSpaces(forceRefresh);
+    const homeDir = this.pathContext?.homeDir ?? this.pathContext?.env?.HOME;
+    return {
+      ...listed,
+      ...resolveSpaceMatch(listed.spaces, { ...query, ...(homeDir ? { homeDir } : {}) }),
+    };
+  }
+  async closeSpace(space: string): Promise<{ ok: true; workspaceId: string; name?: string }> {
+    if (!this.bridgeClient) throw new Error("内置 Herdr 桥接服务未连接，无法关闭空间");
+    const result = await this.bridgeClient.closeSpace(space);
+    this.invalidateSpacesCache();
+    return result;
+  }
+  async inspectSpace(space: string, options?: { includeGit?: boolean; includeChatTail?: boolean }): Promise<HerdrSpaceInspectResult> {
+    if (!this.bridgeClient) throw new Error("内置 Herdr 桥接服务未连接，无法查看空间详情");
+    const result = await this.bridgeClient.inspectSpace(space, options);
+    this.invalidateSpacesCache();
+    return result;
+  }
   config(): HerdrConfig { return this.options.config ?? readHerdrConfig(this.options.dataDir, this.pathContext); }
+  effectiveConfig(base?: HerdrConfig): HerdrConfig {
+    const cfg = base ?? this.config();
+    if (!this.agentCatalogCache.size) return cfg;
+    const catalogs = new Map<string, HerdrDiscoveredAgentCatalog>();
+    for (const [key, entry] of this.agentCatalogCache) catalogs.set(key, entry.catalog);
+    return mergeHerdrDiscoveredCatalogs(cfg, catalogs);
+  }
+  private async fetchAgentCatalog(
+    agentKey: string,
+    options: { fast?: boolean; force?: boolean; cwd?: string } = {},
+  ): Promise<HerdrDiscoveredAgentCatalog | undefined> {
+    if (!this.bridgeClient) return undefined;
+    const key = canonicalHerdrAgentKey(agentKey);
+    if (!key) return undefined;
+    const fast = options.fast === true;
+    const cached = this.agentCatalogCache.get(key);
+    const now = Date.now();
+    if (!options.force && cached && now - cached.at < CATALOG_CACHE_TTL_MS && (!cached.loading || fast)) {
+      return cached.catalog;
+    }
+    const inflightKey = `${key}:${fast ? "fast" : "full"}`;
+    const existing = this.agentCatalogInflight.get(inflightKey);
+    if (existing) return existing;
+    const promise = (async (): Promise<HerdrDiscoveredAgentCatalog | undefined> => {
+      try {
+        const res = await this.bridgeClient!.listAgentModels(key, {
+          ...(options.cwd ? { cwd: options.cwd } : {}),
+          fast,
+        });
+        const catalog: HerdrDiscoveredAgentCatalog = {
+          models: res.models,
+          efforts: res.efforts,
+          ...(res.currentModel ? { defaultModel: res.currentModel } : {}),
+          ...(res.currentEffort ? { defaultEffort: res.currentEffort } : {}),
+          supportsModel: res.supportsModel,
+          supportsThinkingLevel: res.supportsThinkingLevel,
+        };
+        const prev = this.agentCatalogCache.get(key);
+        const keepModels = res.loading && res.models.length === 0 && prev?.catalog.models.length
+          ? prev.catalog.models
+          : catalog.models;
+        const mergedCatalog: HerdrDiscoveredAgentCatalog = {
+          ...catalog,
+          models: keepModels,
+        };
+        const changed = JSON.stringify(prev?.catalog) !== JSON.stringify(mergedCatalog);
+        this.agentCatalogCache.set(key, { at: Date.now(), catalog: mergedCatalog, loading: res.loading });
+        if (fast && res.loading) {
+          void this.fetchAgentCatalog(key, { fast: false, force: true, ...(options.cwd ? { cwd: options.cwd } : {}) });
+        } else if (!fast && changed && this.onCatalogsUpdated) {
+          void Promise.resolve(this.onCatalogsUpdated()).catch(() => {});
+        }
+        return mergedCatalog;
+      } catch {
+        return cached?.catalog;
+      }
+    })().finally(() => {
+      if (this.agentCatalogInflight.get(inflightKey) === promise) {
+        this.agentCatalogInflight.delete(inflightKey);
+      }
+    });
+    this.agentCatalogInflight.set(inflightKey, promise);
+    return promise;
+  }
+  async refreshAgentCatalogs(options: { fast?: boolean; force?: boolean; cwd?: string } = {}): Promise<void> {
+    if (!this.bridgeClient) return;
+    let base: HerdrConfig;
+    try { base = this.config(); } catch { return; }
+    const statuses = herdrAgentStatuses(base, this.pathContext);
+    const targets = statuses
+      .filter((agent) => agent.installed && (agent.supportsModel || agent.supportsThinkingLevel))
+      .map((agent) => canonicalHerdrAgentKey(agent.id))
+      .filter((key, idx, arr) => Boolean(key) && arr.indexOf(key) === idx);
+    await Promise.all(targets.map((key) => this.fetchAgentCatalog(key, options)));
+  }
+  async ensureAgentCatalog(agentId: string | undefined, cwd?: string): Promise<void> {
+    if (!this.bridgeClient) return;
+    const key = canonicalHerdrAgentKey(agentId);
+    if (!key) {
+      await this.refreshAgentCatalogs({ fast: true, ...(cwd ? { cwd } : {}) });
+      return;
+    }
+    const cached = this.agentCatalogCache.get(key);
+    if (cached && !cached.loading && Date.now() - cached.at < CATALOG_CACHE_TTL_MS && cached.catalog.models.length > 0) {
+      return;
+    }
+    await this.fetchAgentCatalog(key, { fast: false, force: !cached || cached.loading, ...(cwd ? { cwd } : {}) });
+  }
   resolveHc(config: HerdrConfig): string | undefined { return resolveHerdrBinary(config.hc, "hc", this.pathContext); }
   resolveApp(config: HerdrConfig): string | undefined { return resolveHerdrBinary(config.app, "app", this.pathContext); }
   runHc(config: HerdrConfig, args: string[], timeoutMs: number): Promise<HerdrOutput> {
@@ -299,21 +471,36 @@ export class HerdrConnector implements Connector {
 
   /** Read once at startup, so it spawns nothing: starting hc could start a core. Tool calls report live state. */
   async status(): Promise<ConnectorStatus> {
-    const base = { id: this.id, name: "Herdr", transport: "mcp" as const, builtin: true, description: "在 Herdr 桌面端管理空间并启动智能体" };
+    const base = {
+      id: this.id,
+      name: "Herdr",
+      transport: "mcp" as const,
+      builtin: true,
+      description: this.internalOnly
+        ? "通过内置 Herdr（herdr-core）管理工作区并启动智能体"
+        : "在 Herdr 桌面端管理空间并启动智能体",
+    };
     let config: HerdrConfig;
     try { config = this.config(); }
     catch (error) { return { ...base, available: false, reason: errorMessage(error) }; }
+    if (this.bridgeClient) {
+      await this.refreshAgentCatalogs({ fast: true }).catch(() => {});
+    }
+    const effective = this.effectiveConfig(config);
     const hcBin = this.resolveHc(config);
-    const desktopAvailable = !!this.resolveApp(config);
+    const desktopAvailable = this.internalOnly ? true : !!this.resolveApp(config);
     const herdr = {
       controlExisting: config.controlExisting,
       desktopAvailable,
-      agents: herdrAgentStatuses(config, this.pathContext),
+      agents: herdrAgentStatuses(effective, this.pathContext),
     };
     const dispatch = this.dispatch.capabilities();
     if (!hcBin) return { ...base, available: false, reason: `未找到 ${config.hc}，请先安装 Herdr`, dispatch, herdr };
-    if (!desktopAvailable) return { ...base, available: true, tools: TOOLS.length, reason: `未找到 ${config.app}，只能在后台运行智能体`, dispatch, herdr };
-    return { ...base, available: true, tools: TOOLS.length, dispatch, herdr };
+    const toolCount = this.activeTools().length;
+    if (!this.internalOnly && !desktopAvailable) {
+      return { ...base, available: true, tools: toolCount, reason: `未找到 ${config.app}，只能在后台运行智能体`, dispatch, herdr };
+    }
+    return { ...base, available: true, tools: toolCount, dispatch, herdr };
   }
 
   /** Launch or raise the Herdr desktop app and focus the given live terminal. */
@@ -383,18 +570,76 @@ export class HerdrConnector implements Connector {
     return { ok: true };
   }
 
-  async tools(): Promise<ConnectorTool[]> { return TOOLS; }
+  private activeTools(): ConnectorTool[] {
+    // In embedded Herdr mode, space closing must go through the foreground confirmation-card tool `herdr_space_close`.
+    return this.internalOnly ? TOOLS.filter((tool) => tool.name !== "herdr_space_close") : TOOLS;
+  }
+
+  async tools(): Promise<ConnectorTool[]> { return this.activeTools(); }
 
   async callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
     const config = this.config();
     switch (name) {
       case "herdr_overview": return this.overview(config, args.includeFinished === true);
-      case "herdr_space_new": return this.app(config, "space.new", {
-        name: requireText(args.name, "name", 64),
-        ...optionalText(args, "folder", 1024), ...optionalText(args, "machine", 64),
-        focus: args.focus === true,
-      });
+      case "herdr_space_inspect": {
+        const space = requireSpaceRef(args.space);
+        return this.inspectSpace(space, {
+          includeGit: args.includeGit !== false,
+          includeChatTail: args.includeChatTail === true,
+        });
+      }
+      case "herdr_space_new": {
+        const spaceName = requireText(args.name, "name", 64);
+        const extraDirs = parseOptionalFolderList(args.extraDirs, "extraDirs");
+        if (this.bridgeClient) {
+          const folder = requireText(args.folder, "folder", 1024);
+          const machine = args.machine === undefined ? undefined : requireMachine(args.machine);
+          const created = await this.bridgeClient.createSpace({
+            name: spaceName,
+            folder,
+            ...(extraDirs.length ? { extraDirs } : {}),
+            ...(machine ? { machine } : {}),
+          });
+          this.invalidateSpacesCache();
+          return {
+            space: created.workspaceId,
+            spaceKey: created.spaceKey,
+            name: created.name,
+            folder: created.folder,
+            extraDirs: created.extraDirs,
+            ...(created.terminal ? { terminal: created.terminal } : {}),
+          };
+        }
+        return this.app(config, "space.new", {
+          name: spaceName,
+          ...optionalText(args, "folder", 1024), ...optionalText(args, "machine", 64),
+          focus: args.focus === true,
+        });
+      }
+      case "herdr_space_rename": {
+        if (!this.bridgeClient) throw new Error("内置 Herdr 桥接服务未连接，无法重命名空间");
+        const space = requireSpaceRef(args.space);
+        const nextName = requireText(args.name, "name", 64);
+        const res = await this.bridgeClient.renameSpace(space, nextName);
+        this.invalidateSpacesCache();
+        return res;
+      }
+      case "herdr_space_folders": {
+        if (!this.bridgeClient) throw new Error("内置 Herdr 桥接服务未连接，无法管理空间文件夹");
+        const space = requireSpaceRef(args.space);
+        const action = args.action;
+        if (action !== "add" && action !== "remove" && action !== "set") {
+          throw new Error('action 必须是 "add"、"remove" 或 "set"');
+        }
+        const folders = parseFolderList(args.folders, "folders", action === "set");
+        const res = await this.bridgeClient.setSpaceFolders(space, action as HerdrSpaceFolderAction, folders);
+        this.invalidateSpacesCache();
+        return res;
+      }
       case "herdr_space_close":
+        if (this.internalOnly) {
+          throw new Error("关闭 Herdr 空间必须通过前台工具 herdr_space_close 发起确认卡片，由用户点击确认后执行");
+        }
         // Without `confirmed`, Herdr asks the person in its own window before ending the space's terminals.
         return this.app(config, "space.close", { id: requireId(args.space, "space") });
       case "herdr_agent_start": return this.startAgent(config, args);
@@ -465,24 +710,54 @@ export class HerdrConnector implements Connector {
   }
 
   private async overview(config: HerdrConfig, includeFinished: boolean) {
-    const agents = herdrAgentStatuses(config, this.pathContext);
-    const appBin = this.resolveApp(config);
-    const listed = appBin ? await this.run(appBin, ["ls"], 10_000) : { code: 1, stdout: "", stderr: "" };
-    const window = listed.code === 0 ? parseJson(listed.stdout) : undefined;
+    if (this.bridgeClient) {
+      await this.refreshAgentCatalogs({ fast: true }).catch(() => {});
+    }
+    const agents = herdrAgentStatuses(this.effectiveConfig(config), this.pathContext);
     const terminals = await this.hcJson(config, includeFinished ? ["ls", "--all", "--json"] : ["ls", "--json"]);
     const machines = await this.listMachines(true).catch(() => []);
     if (this.onMachinesObserved) {
       await Promise.resolve(this.onMachinesObserved(machines)).catch(() => {});
     }
+    if (this.bridgeClient) {
+      const snap = await this.listSpaces(true);
+      const sleepingTerminals = collectSleepingTerminals(snap.spaces);
+      const slimmedTerminals = isRecord(terminals) && Array.isArray(terminals.terminals)
+        ? terminals.terminals.map(terminal => slimTerminal(terminal, includeFinished, sleepingTerminals))
+        : terminals;
+      return {
+        agents,
+        ...(machines.length
+          ? { machines: machines.map(machine => ({ ...machine, assignee: remoteHerdrId(machine.name) })) }
+          : {}),
+        bridgeOnline: snap.online,
+        ...(snap.offlineReason ? { bridgeOfflineReason: snap.offlineReason } : {}),
+        spaces: snap.spaces.map((s) => ({
+          id: s.id,
+          spaceKey: s.spaceKey,
+          name: s.name,
+          ...(s.folder ? { folder: s.folder } : {}),
+          extraDirs: s.extraDirs,
+          ...(s.machine ? { machine: s.machine } : {}),
+          counts: s.counts,
+          panes: s.panes,
+        })),
+        terminals: slimmedTerminals,
+      };
+    }
+    const slimmedTerminals = isRecord(terminals) && Array.isArray(terminals.terminals)
+      ? terminals.terminals.map(terminal => slimTerminal(terminal, includeFinished))
+      : terminals;
+    const appBin = this.resolveApp(config);
+    const listed = appBin ? await this.run(appBin, ["ls"], 10_000) : { code: 1, stdout: "", stderr: "" };
+    const window = listed.code === 0 ? parseJson(listed.stdout) : undefined;
     return {
       agents,
       ...(machines.length
         ? { machines: machines.map(machine => ({ ...machine, assignee: remoteHerdrId(machine.name) })) }
         : {}),
       window: window ?? { unavailable: "Herdr 桌面端未打开" },
-      terminals: isRecord(terminals) && Array.isArray(terminals.terminals)
-        ? terminals.terminals.map(terminal => slimTerminal(terminal, includeFinished))
-        : terminals,
+      terminals: slimmedTerminals,
     };
   }
 
@@ -496,14 +771,14 @@ export class HerdrConnector implements Connector {
     if (!isRecord(current)) return { terminal, outcome: "skipped", reason: "unknown_state" };
     // A name can be reused. Require the actual address, which is stable for this terminal on its core.
     if (current.address !== terminal) return { terminal, outcome: "skipped", reason: "address_mismatch" };
-    const status = closeStatus(current);
+    // Explicit user-requested cleanup is authorized for any non-working, non-blocked terminal regardless of
+    // whether DeepBot started it; steering tools (send / interrupt) still enforce controlExisting.
+    const status = closeStatus(current, { sleeping: this.cachedSleepingTerminals().has(terminal) });
     const policy = CLOSE_POLICY[status];
     if (!policy.closable) return { terminal, outcome: "skipped", reason: status };
-    if (!config.controlExisting && !startedByDeepBot(current))
-      return { terminal, outcome: "skipped", reason: "not_authorized" };
 
     // herdr-core's terminal.kill does not accept a state precondition yet, so live non-running terminals
-    // (live_done / idle) rely on the fresh get above, then kill (which also closes the app tab/pane) and rm.
+    // (live_done / idle / sleeping / shell_idle / error) rely on the fresh get above, then kill and rm.
     if (policy.strategy === "kill_then_rm") {
       const killed = await this.runHc(config, ["kill", "--json", "--", terminal], 30_000);
       if (killed.code !== 0) {
@@ -518,7 +793,10 @@ export class HerdrConnector implements Connector {
     const removed = await this.runHc(config, ["rm", "--json", "--", terminal], 15_000);
     if (removed.code === 0) {
       const receipt = parseJson(removed.stdout);
-      if (isRecord(receipt) && receipt.removed === terminal) return { terminal, outcome: "closed", closeStatus: status };
+      if (isRecord(receipt) && receipt.removed === terminal) {
+        this.invalidateSpacesCache();
+        return { terminal, outcome: "closed", closeStatus: status };
+      }
       return { terminal, outcome: "unconfirmed", reason: "invalid_receipt" };
     }
     const kind = hcFailure(removed)?.kind;
@@ -533,30 +811,141 @@ export class HerdrConnector implements Connector {
 
   private async startAgent(config: HerdrConfig, args: Record<string, unknown>) {
     const machine = args.machine === undefined ? undefined : requireMachine(args.machine);
-    const space = args.space === undefined ? undefined : requireId(args.space, "space");
-    const effectiveConfig = machine ? readHerdrMachineConfig(config, machine, this.pathContext) : config;
+    const spaceArg = args.space === undefined
+      ? undefined
+      : this.bridgeClient
+        ? requireSpaceRef(args.space)
+        : requireId(args.space, "space");
+    const agentArg = requireText(args.agent, "agent", 96);
+    const folder = optionalText(args, "folder", 1024);
+    const thinkingLevelArg = typeof args.thinkingLevel === "string" ? args.thinkingLevel : undefined;
+    const worktree = args.worktree === true;
+    if (!machine && this.bridgeClient) {
+      await this.ensureAgentCatalog(agentArg, folder.folder).catch(() => {});
+    }
+    const effectiveConfig = machine
+      ? readHerdrMachineConfig(config, machine, this.pathContext)
+      : this.effectiveConfig(config);
     const launch = resolveLaunch(
       effectiveConfig,
-      requireText(args.agent, "agent", 96),
+      agentArg,
       typeof args.model === "string" ? args.model : undefined,
       Boolean(machine),
       this.pathContext,
       Boolean(machine),
       machine ? config.agents : undefined,
+      thinkingLevelArg,
     );
     const tabName = typeof args.name === "string" && args.name.trim()
       ? args.name.trim().slice(0, 64)
-      : `${launch.name}${launch.model ? ` · ${launch.model}` : ""}`;
-    const folder = optionalText(args, "folder", 1024);
+      : `${launch.name}${launch.model ? ` · ${launch.model}` : ""}${launch.thinkingLevel ? ` · ${launch.thinkingLevel}` : ""}`;
     const task = typeof args.task === "string" && args.task.trim() ? { task: requireText(args.task, "task", MAX_TEXT) } : {};
     const focus = args.focus === true;
 
+    if (this.bridgeClient) {
+      const snap = await this.bridgeClient.ensureOnline();
+      const homeDir = this.pathContext?.homeDir ?? this.pathContext?.env?.HOME;
+      let targetSpace: HerdrSpaceView | undefined;
+      const tempShells: string[] = [];
+      if (spaceArg) {
+        const resolved = resolveSpaceMatch(snap.spaces, {
+          space: spaceArg,
+          ...(machine ? { machine } : {}),
+          ...(homeDir ? { homeDir } : {}),
+        });
+        if (resolved.ambiguous?.length) {
+          throw new Error(`存在多个同名空间「${spaceArg}」，请改用空间 ID：${resolved.ambiguous.map((s) => `${s.name}(${s.id})`).join("、")}`);
+        }
+        if (!resolved.matched) throw new Error(`找不到目标 Herdr 空间：${spaceArg}`);
+        targetSpace = resolved.matched;
+      } else if (folder.folder) {
+        const resolved = resolveSpaceMatch(snap.spaces, {
+          cwd: folder.folder,
+          ...(machine ? { machine } : {}),
+          ...(homeDir ? { homeDir } : {}),
+        });
+        targetSpace = resolved.matched;
+      }
+      if (!targetSpace) {
+        const targetFolder = folder.folder || (machine ? "~" : homeDir || "/tmp");
+        const createdSpace = await this.bridgeClient.createSpace({
+          ...(machine ? { name: `DeepBot · ${machine}`, machine } : {}),
+          folder: targetFolder,
+        });
+        if (createdSpace.terminal) tempShells.push(createdSpace.terminal);
+        targetSpace = {
+          id: createdSpace.workspaceId,
+          spaceKey: createdSpace.spaceKey,
+          name: createdSpace.name,
+          folder: createdSpace.folder,
+          extraDirs: createdSpace.extraDirs,
+          ...(machine ? { machine } : {}),
+          panes: [],
+          counts: { total: 0, working: 0, blocked: 0, done: 0, idle: 0 },
+        };
+      }
+      let launchCwd = folder.folder || targetSpace.folder || "";
+      let worktreeBranch: string | undefined;
+      if (worktree) {
+        const wt = await this.bridgeClient.createWorktreeTab({
+          workspaceId: targetSpace.id,
+          ...(launchCwd ? { cwd: launchCwd } : {}),
+        });
+        if (wt.worktreePath) launchCwd = wt.worktreePath;
+        if (wt.branch) worktreeBranch = wt.branch;
+        if (wt.terminal) tempShells.push(wt.terminal);
+      }
+      const launchExtraDirs = extraDirsForLaunch(targetSpace, launchCwd, homeDir);
+      const { argv: finalArgv } = withAddDirsForHerdr(launch.profile.id, launch.argv, launchExtraDirs);
+      const [program, ...programArgs] = finalArgv;
+      const runArgs = machine
+        ? [
+            "run", "--bg", "--json", "--on", machine, "--no-parent", "--outlive-parent",
+            ...(launchCwd ? ["--cwd", launchCwd] : []),
+            "--label", `${DEEPBOT_LABEL}=1`,
+            "--label", `herdr.space=${targetSpace.spaceKey}`,
+            "--", program, ...programArgs,
+          ]
+        : [
+            "run", "--bg", "--json", "--no-parent", "--outlive-parent",
+            ...(launchCwd ? ["--cwd", launchCwd] : []),
+            "--label", `${DEEPBOT_LABEL}=1`,
+            "--label", `herdr.space=${targetSpace.spaceKey}`,
+            "--", findAgentCommand(program, this.pathContext) ?? program, ...programArgs,
+          ];
+      const started = parseJson(await this.hc(config, runArgs, 30_000));
+      const terminal = isRecord(started) && typeof started.address === "string" ? started.address : undefined;
+      if (!terminal || !ADDRESS.test(terminal)) throw new Error("Herdr 没有返回新终端的地址");
+      for (const tempShell of tempShells) {
+        if (tempShell && tempShell !== terminal) {
+          await this.runHc(config, ["kill", "--json", "--", tempShell], 10_000).catch(() => undefined);
+          await this.runHc(config, ["rm", "--json", "--", tempShell], 10_000).catch(() => undefined);
+        }
+      }
+      if (task.task) {
+        await this.hc(config, ["send", "--", terminal, task.task], 70_000);
+      }
+      this.invalidateSpacesCache();
+      return {
+        terminal,
+        space: targetSpace.id,
+        spaceName: targetSpace.name,
+        ...(launchCwd ? { folder: launchCwd } : {}),
+        ...(launchExtraDirs.length ? { extraDirs: launchExtraDirs } : {}),
+        ...(worktreeBranch ? { worktreeBranch } : {}),
+        agent: launch.profile.id,
+        ...(launch.model ? { model: launch.model } : {}),
+        ...(launch.thinkingLevel ? { thinkingLevel: launch.thinkingLevel } : {}),
+        argv: finalArgv,
+      };
+    }
+
     let created: unknown;
-    if (space) {
+    if (spaceArg) {
       created = await this.app(config, "tab.new", {
         name: tabName,
         argv: launch.argv,
-        space,
+        space: spaceArg,
         ...folder,
         ...task,
         focus,
@@ -584,7 +973,7 @@ export class HerdrConnector implements Connector {
     }
     const terminal = isRecord(created) && typeof created.terminal === "string" ? created.terminal : undefined;
     if (terminal && ADDRESS.test(terminal)) await this.hc(config, ["label", "--", terminal, `${DEEPBOT_LABEL}=1`], 10_000).catch(() => undefined);
-    return { ...(isRecord(created) ? created : {}), agent: launch.profile.id, ...(launch.model ? { model: launch.model } : {}), argv: launch.argv };
+    return { ...(isRecord(created) ? created : {}), agent: launch.profile.id, ...(launch.model ? { model: launch.model } : {}), ...(launch.thinkingLevel ? { thinkingLevel: launch.thinkingLevel } : {}), argv: launch.argv };
   }
 
   /** Bots steer what they started unless the person opted into steering every terminal. */
@@ -656,7 +1045,7 @@ export class RemoteHerdrConnector implements Connector {
     try { config = this.parent.config(); }
     catch (error) { return { ...base, available: false, reason: errorMessage(error) }; }
     const hcBin = this.parent.resolveHc(config);
-    const desktopAvailable = !!this.parent.resolveApp(config);
+    const desktopAvailable = this.parent.internalOnly ? true : !!this.parent.resolveApp(config);
     const machineCfg = config.machines?.[this.machine];
     const machineHerdrConfig = readHerdrMachineConfig(config, this.machine, this.parent.pathContext);
     const agents = herdrAgentStatuses(machineHerdrConfig, this.parent.pathContext, true);
@@ -713,7 +1102,7 @@ export class RemoteHerdrConnector implements Connector {
     }
     const hint = view.keepsRunningAfterLogout === false
       ? `提示：远端机器 ${this.machine} 未开启常驻（linger），退出登录后后台终端可能被系统终止`
-      : !desktopAvailable
+      : !this.parent.internalOnly && !desktopAvailable
         ? `未找到 ${config.app}，只能在远端后台运行智能体`
         : undefined;
     return { ...base, available: true, ...(hint ? { reason: hint } : {}), dispatch, herdr };
@@ -762,7 +1151,29 @@ function parseMachineViews(raw: unknown): HerdrMachineView[] {
   return out;
 }
 
-const SHELLS = new Set(["bash", "zsh", "sh", "dash", "fish", "nu", "ksh", "tcsh", "csh", "pwsh"]);
+const SHELLS = new Set(["bash", "zsh", "sh", "dash", "fish", "nu", "ksh", "tcsh", "csh", "pwsh", "powershell", "cmd"]);
+
+function normalizeShellName(raw: string): string {
+  return (raw.split(/[\\/]/).pop() ?? "")
+    .replace(/^-/, "")
+    .replace(/\.exe$/i, "")
+    .toLowerCase();
+}
+
+function isShellProgram(raw: unknown): boolean {
+  return typeof raw === "string" && raw.trim().length > 0 && SHELLS.has(normalizeShellName(raw));
+}
+
+function collectSleepingTerminals(spaces: readonly HerdrSpaceView[]): Set<string> {
+  const out = new Set<string>();
+  for (const space of spaces) {
+    for (const pane of space.panes) {
+      if (pane.sleeping && pane.terminal) out.add(pane.terminal);
+    }
+  }
+  return out;
+}
+
 /**
  * The shell a terminal is at when no agent runs in it, e.g. "bash"; undefined while an agent (or anything else) is in
  * front. hc names the detected agent in `status.app` (`agent` in `hc ls`) and the front process in `foreground.name`.
@@ -773,9 +1184,12 @@ export function shellInForeground(value: unknown): string | undefined {
   const status = isRecord(value.status) ? value.status : {};
   const foreground = isRecord(value.foreground) ? value.foreground : {};
   const app = typeof status.app === "string" ? status.app : typeof value.agent === "string" ? value.agent : undefined;
-  if (app && !SHELLS.has(app)) return undefined;
-  const front = app ?? (typeof foreground.name === "string" ? foreground.name : undefined);
-  return front && SHELLS.has(front) ? front : undefined;
+  if (app && !SHELLS.has(normalizeShellName(app))) return undefined;
+  const fgArgv0 = Array.isArray(foreground.argv) && typeof foreground.argv[0] === "string" ? foreground.argv[0] : undefined;
+  const front = app ?? (typeof foreground.name === "string" && foreground.name ? foreground.name : fgArgv0);
+  if (!front) return undefined;
+  const normalized = normalizeShellName(front);
+  return SHELLS.has(normalized) ? normalized : undefined;
 }
 
 export function parseJson(value: string): unknown {
@@ -811,7 +1225,7 @@ function startedByDeepBot(value: unknown) {
 
 function terminalStatus(value: Record<string, unknown>) {
   const status = isRecord(value.status) ? value.status.state : value.status;
-  return typeof status === "string" ? status : null;
+  return typeof status === "string" && status.trim() ? status : null;
 }
 
 export type HerdrCloseStatus =
@@ -819,9 +1233,11 @@ export type HerdrCloseStatus =
   | "not_completed"
   | "live_done"
   | "idle"
+  | "sleeping"
+  | "shell_idle"
+  | "error"
   | "working"
   | "blocked"
-  | "error"
   | "unknown_state";
 
 type ClosePolicy =
@@ -833,9 +1249,11 @@ const CLOSE_POLICY: Record<HerdrCloseStatus, ClosePolicy> = {
   not_completed: { closable: true, strategy: "rm" },
   live_done: { closable: true, strategy: "kill_then_rm" },
   idle: { closable: true, strategy: "kill_then_rm" },
+  sleeping: { closable: true, strategy: "kill_then_rm" },
+  shell_idle: { closable: true, strategy: "kill_then_rm" },
+  error: { closable: true, strategy: "kill_then_rm" },
   working: { closable: false, strategy: "skip" },
   blocked: { closable: false, strategy: "skip" },
-  error: { closable: false, strategy: "skip" },
   unknown_state: { closable: false, strategy: "skip" },
 };
 
@@ -855,8 +1273,44 @@ function recordStatuses(value: Record<string, unknown>): string[] {
   return out;
 }
 
-/** Classify whether a terminal is idle/ended enough to clean up, while protecting working, blocked, error and unknown states. */
-export function closeStatus(value: Record<string, unknown>): HerdrCloseStatus {
+function isRunningShellCommand(value: Record<string, unknown>): boolean {
+  const foreground = isRecord(value.foreground) ? value.foreground : undefined;
+  if (!foreground) return false;
+  const fgPid = typeof foreground.pid === "number" ? foreground.pid : undefined;
+  const rootPid = typeof value.pid === "number" ? value.pid : undefined;
+  // When foreground.pid matches the terminal's root shell pid, the shell itself is idle at its prompt.
+  if (fgPid !== undefined && rootPid !== undefined && fgPid === rootPid) return false;
+  const argv = Array.isArray(foreground.argv) ? foreground.argv.filter((a): a is string => typeof a === "string") : [];
+  if (argv.length <= 1) return false;
+  for (const arg of argv.slice(1)) {
+    if (arg === "-c" || arg === "/c" || arg === "-Command" || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg)) return true;
+    if (!arg.startsWith("-")) return true;
+  }
+  return false;
+}
+
+function hasShellRootArgv(value: Record<string, unknown>): boolean {
+  return Array.isArray(value.argv) && value.argv.length > 0 && isShellProgram(value.argv[0]);
+}
+
+function hasForegroundProcess(value: Record<string, unknown>): boolean {
+  const foreground = isRecord(value.foreground) ? value.foreground : undefined;
+  if (!foreground) return false;
+  if (typeof foreground.name === "string" && foreground.name.trim()) return true;
+  return Array.isArray(foreground.argv) && typeof foreground.argv[0] === "string" && foreground.argv[0].trim().length > 0;
+}
+
+function isSleepingLabel(value: Record<string, unknown>): boolean {
+  if (!isRecord(value.labels)) return false;
+  return (
+    (typeof value.labels["alma.session"] === "string" && value.labels["alma.session"].trim().length > 0) ||
+    value.labels["herdr.sleeping"] === "1" ||
+    value.labels["herdr.sleeping"] === "true"
+  );
+}
+
+/** Classify whether a terminal is idle/ended enough to clean up, while strictly protecting working, blocked, and unknown non-shell states. */
+export function closeStatus(value: Record<string, unknown>, options?: { sleeping?: boolean }): HerdrCloseStatus {
   const status = normalizeAgentStatus(terminalStatus(value));
   const subStatuses = value.state === "live" ? recordStatuses(value) : [];
   if (status === "blocked" || subStatuses.includes("blocked")) return "blocked";
@@ -865,6 +1319,14 @@ export function closeStatus(value: Record<string, unknown>): HerdrCloseStatus {
   if (value.state === "live") {
     if (status === "done") return "live_done";
     if (status === "idle") return "idle";
+    if (status === null) {
+      if (shellInForeground(value)) {
+        if (isRunningShellCommand(value)) return "working";
+        return options?.sleeping || isSleepingLabel(value) ? "sleeping" : "shell_idle";
+      }
+      // A shell terminal whose foreground switched to a non-shell process (e.g. sleep, npm, vim) is actively running a command.
+      if (hasShellRootArgv(value) && hasForegroundProcess(value)) return "working";
+    }
     return "unknown_state";
   }
   if (value.state === "finished") {
@@ -875,12 +1337,13 @@ export function closeStatus(value: Record<string, unknown>): HerdrCloseStatus {
 }
 
 /** The parts of a terminal record a Bot needs to follow an agent. */
-function slimTerminal(value: unknown, includeCloseStatus = false) {
+function slimTerminal(value: unknown, includeCloseStatus = false, sleepingTerminals?: ReadonlySet<string>) {
   if (!isRecord(value)) return value;
   const labels = isRecord(value.labels) ? value.labels : {};
   const foreground = isRecord(value.foreground) ? value.foreground : {};
   const status = isRecord(value.status) ? value.status : {};
-  const close = includeCloseStatus ? closeStatus(value) : undefined;
+  const address = typeof value.address === "string" ? value.address : "";
+  const close = includeCloseStatus ? closeStatus(value, { sleeping: sleepingTerminals?.has(address) === true }) : undefined;
   return {
     // `hc get` nests status and labels; `hc ls` flattens them into `status`, `agent` and `where`.
     terminal: value.address, name: value.name ?? null, state: value.state,
@@ -888,7 +1351,7 @@ function slimTerminal(value: unknown, includeCloseStatus = false) {
     app: status.app ?? value.agent ?? foreground.name ?? null,
     where: labels.where ?? value.where ?? null, cwd: foreground.cwd ?? value.cwd ?? null,
     exitCode: value.exit_code ?? null,
-    // The shortened hc list rows omit labels. Cleanup checks ownership with a fresh get.
+    // The shortened hc list rows omit labels; herdr_agent_close rechecks live state with a fresh get.
     ...(close ? { closeStatus: close, closable: CLOSE_POLICY[close].closable } : { startedByDeepBot: startedByDeepBot(value) }),
   };
 }
@@ -908,6 +1371,29 @@ function requireId(value: unknown, field: string) {
   if (typeof value !== "string" || value.includes("..") || !HERDR_ID.test(value)) throw new Error(`${field} 必须是 herdr_overview 返回的 ID`);
   return value;
 }
+function requireSpaceRef(value: unknown) {
+  if (typeof value !== "string") throw new Error("缺少 space（空间 ID 或名称）");
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 128 || trimmed.includes("..") || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error("space 必须是有效的 Herdr 空间 ID 或名称");
+  }
+  return trimmed;
+}
+function parseFolderList(value: unknown, field: string, allowEmpty = false): string[] {
+  if (!Array.isArray(value)) throw new Error(`${field} 必须是文件夹绝对路径数组`);
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || !item.trim()) throw new Error(`${field} 中包含无效路径`);
+    if (item.length > 1024) throw new Error(`${field} 中的路径过长`);
+    out.push(item.trim());
+  }
+  if (!allowEmpty && out.length === 0) throw new Error(`${field} 至少需要提供一个文件夹路径`);
+  return out;
+}
+function parseOptionalFolderList(value: unknown, field: string): string[] {
+  if (value === undefined) return [];
+  return parseFolderList(value, field, true);
+}
 function requireMachine(value: unknown) {
   if (typeof value !== "string" || !HERDR_MACHINE_NAME.test(value.trim())) throw new Error("machine 必须是 hc machine ls 中的有效机器名");
   return value.trim();
@@ -917,23 +1403,41 @@ function boundedInt(value: unknown, fallback: number, min: number, max: number) 
 }
 
 const TOOLS: ConnectorTool[] = [
-  { name: "herdr_overview", description: "列出可启动的 Herdr 智能体、窗口里的空间、标签页和终端，以及 Herdr Core 里的终端地址和状态。清理时传 includeFinished: true。", inputSchema: object({
-    includeFinished: { type: "boolean", description: "同时列出已退出的终端，并附带 closeStatus 与 closable。closable 为 true（closeStatus 为 eligible、not_completed、live_done、idle）表示当前不在执行，可用地址逐个调用 herdr_agent_close 清理，权限以关闭回执为准；working、blocked、error、unknown_state 会被严格保护跳过。" },
+  { name: "herdr_overview", description: "列出可启动的 Herdr 智能体、全部 Herdr 空间（含 ID、名称、主目录、附加文件夹 extraDirs、会话状态统计与会话列表），以及 Herdr Core 里的终端地址和状态。清理终端时传 includeFinished: true。", inputSchema: object({
+    includeFinished: { type: "boolean", description: "同时列出已退出的终端，并附带 closeStatus 与 closable。closable 为 true（closeStatus 为 eligible、not_completed、live_done、idle、sleeping、shell_idle、error）表示当前不在执行，可直接按地址逐个调用 herdr_agent_close 清理（含普通空闲终端、休眠会话与非 DeepBot 启动的空闲会话）；working（含运行中前台命令）、blocked、unknown_state 会被严格保护跳过。" },
   }) },
-  { name: "herdr_space_new", description: "在 Herdr 桌面端新建一个空间。默认不切换用户当前看到的空间。", inputSchema: object({
-    name: text("空间名称"), folder: text("空间内终端的起始目录（绝对路径）"), machine: text("hc machine ls 中的机器名，省略为本机"), focus: { type: "boolean", description: "是否立刻切换过去，默认 false" },
+  { name: "herdr_space_inspect", description: "深入查看单个 Herdr 空间的实时信息：主目录、全部附加文件夹 extraDirs、空间内每条会话/线程的实时状态、Agent、标题、目录，以及各目录的 Git 分支和未提交变更；可选读取会话最近消息摘要。", inputSchema: object({
+    space: text("空间 ID（如 hc:sp...）或精确空间名称"),
+    includeGit: { type: "boolean", description: "是否附带主目录及附加目录的 Git 状态，默认 true" },
+    includeChatTail: { type: "boolean", description: "是否附带空间内各智能体会话最近几条对话摘要，默认 false" },
+  }, ["space"]) },
+  { name: "herdr_space_new", description: "创建一个新的 Herdr 空间，支持设置主目录并同时挂载多个附加文件夹（extraDirs）。创建后立即出现在 Herdr 侧栏中，之后可在该空间内开线程。", inputSchema: object({
+    name: text("空间名称"),
+    folder: text("空间的主目录（绝对路径）"),
+    extraDirs: { type: "array", items: { type: "string" }, description: "可选：同时挂载到该空间的多个附加文件夹绝对路径列表（会在启动支持的智能体时自动通过 --add-dir 传入）" },
+    machine: text("hc machine ls 中的远端机器名，省略为本机"),
+    focus: { type: "boolean", description: "是否立刻切换过去，默认 false" },
   }, ["name"]) },
+  { name: "herdr_space_rename", description: "重命名一个已有的 Herdr 空间。", inputSchema: object({
+    space: text("目标空间 ID 或名称"),
+    name: text("新的空间名称"),
+  }, ["space", "name"]) },
+  { name: "herdr_space_folders", description: "管理已有 Herdr 空间的多个附加文件夹（extraDirs）：支持 add（追加挂载）、remove（移除指定文件夹）、set（整体替换为新列表，传空数组清空附加目录）。可直接挂载本地非敏感目录，之后在该空间新开的线程会自动带上这些目录。", inputSchema: object({
+    space: text("目标空间 ID 或名称"),
+    action: { type: "string", enum: ["add", "remove", "set"], description: "操作类型：add 追加挂载、remove 移除、set 整体覆盖" },
+    folders: { type: "array", items: { type: "string" }, description: "文件夹绝对路径数组（支持多个目录）" },
+  }, ["space", "action", "folders"]) },
   { name: "herdr_space_close", description: "关闭一个 Herdr 空间并结束其中所有终端。Herdr 会在窗口里先请用户确认。", inputSchema: object({ space: text("herdr_overview 返回的空间 ID") }, ["space"]) },
-  { name: "herdr_agent_start", description: "在 Herdr 里新开标签页启动 herdr_overview 列出的一个智能体，可指定机器、模型和第一条任务。返回终端地址，之后用它发送、读取、等待。只用于临时操作：要交给 Herdr 完成的事情用 work_start（本机 assignee 为 herdr，远端机器为 herdr:<machine>，可带 herdrAgent、herdrModel），事项会显示在动态里并由后台跟踪和取回结果。work_start 失败时如实告诉用户，不要用本工具代替。", inputSchema: object({
-    agent: text("herdr_overview 中的智能体 ID"), model: text("模型名，省略时用智能体默认模型"), task: text("启动后发给智能体的第一条任务"),
-    space: text("放入的空间 ID，省略为本机空间"), machine: text("hc machine ls 中的远端机器名，省略为本机"), folder: text("工作目录（绝对路径）"), name: text("标签页名称"), focus: { type: "boolean", description: "是否切到新标签页，默认 false" },
+  { name: "herdr_agent_start", description: "在 Herdr 里新开标签页启动 herdr_overview 列出的一个智能体，可指定空间、机器、模型、思考等级、独立 worktree 和第一条任务。返回终端地址，之后用它发送、读取、等待。只用于临时操作：要交给 Herdr 完成的事情用 work_start（本机 assignee 为 herdr，远端机器为 herdr:<machine>，可带 herdrSpace、herdrAgent、herdrModel、herdrThinkingLevel、herdrWorktree），事项会显示在动态里并由后台跟踪和取回结果。work_start 失败时如实告诉用户，不要用本工具代替。", inputSchema: object({
+    agent: text("herdr_overview 中的智能体 ID"), model: text("模型名，省略时用智能体默认模型"), thinkingLevel: text("可选：思考等级（如 low、medium、high、xhigh、max，按目标智能体与模型支持的列表校验）"), task: text("启动后发给智能体的第一条任务"),
+    space: text("放入的空间 ID 或名称，省略时按目录匹配或自动建空间"), machine: text("hc machine ls 中的远端机器名，省略为本机"), folder: text("工作目录（绝对路径）"), worktree: { type: "boolean", description: "是否在独立 Git worktree 中运行（目录须为 Git 仓库），默认 false" }, name: text("标签页名称"), focus: { type: "boolean", description: "是否切到新标签页，默认 false" },
   }, ["agent"]) },
   { name: "herdr_agent_status", description: "查看一个终端的状态：working、idle、done、blocked、error 或已结束。blocked 表示需要用户处理。", inputSchema: object({ terminal: text("终端地址，例如 t7") }, ["terminal"]) },
   { name: "herdr_agent_read", description: "读取终端屏幕和最近的历史输出，用于查看智能体的进展和结果。", inputSchema: object({ terminal: text("终端地址"), lines: { type: "integer", description: "历史行数，默认 80，最多 400；0 只读当前屏幕" } }, ["terminal"]) },
   { name: "herdr_agent_send", description: "给 DeepBot 启动的智能体发一条消息（粘贴并回车）。智能体处于 blocked 时不会发送，需要用户在 Herdr 里处理。", inputSchema: object({ terminal: text("终端地址"), text: text("要发送的内容"), delivery: { type: "string", enum: WORK_INPUT_DELIVERIES, description: "默认 queue，按终端常规方式发送。immediate 将工作中的 Antigravity 的这条补充送入当前轮。" } }, ["terminal", "text"]) },
   { name: "herdr_agent_wait", description: "等待智能体停止工作或终端结束，超时后返回当前状态（不代表失败，可再次等待）。派给 Herdr 的事项由后台跟踪，不要用它在前台反复等待。", inputSchema: object({ terminal: text("终端地址"), timeoutSeconds: { type: "integer", description: "最长等待秒数，默认 120，最多 600" } }, ["terminal"]) },
   { name: "herdr_agent_interrupt", description: "中断 DeepBot 启动的智能体当前这一轮（不结束进程）。", inputSchema: object({ terminal: text("终端地址") }, ["terminal"]) },
-  { name: "herdr_agent_close", description: "用户明确要求清理不在执行的 Herdr 终端/标签页时，按地址关闭并移除单个终端（自动关闭其桌面标签页/窗格并清除历史）。支持 eligible（正常退出）、not_completed（非正常退出）、live_done（已完成仍在线）和 idle（在线空闲）；关闭前会实时重查状态，严格保护 working（运行中）、blocked（等待审批/提问/登录交互）、error 和 unknown_state 不被误删。在线终端先核验再 kill 后 rm（herdr-core 暂不支持带状态条件的原子 kill）。outcome 为 closed 才计为已关闭，skipped 表示保留或已不存在，unconfirmed 表示关闭结果无法确认。", inputSchema: object({
+  { name: "herdr_agent_close", description: "用户明确要求清理不在执行的 Herdr 终端/标签页时，按地址关闭并移除单个终端（自动关闭其桌面标签页/窗格并清除历史）。支持 eligible（正常退出）、not_completed（非正常退出）、live_done（已完成仍在线）、idle（在线空闲）、sleeping（休眠会话）、shell_idle（普通空闲终端）和 error（报错停止），不限是否由 DeepBot 启动；关闭前会实时重查状态，严格保护 working（运行中，含正在执行前台命令的终端）、blocked（等待审批/提问/登录交互）和 unknown_state 不被误删。在线终端先核验再 kill 后 rm（herdr-core 暂不支持带状态条件的原子 kill）。outcome 为 closed 才计为已关闭，skipped 表示保留或已不存在，unconfirmed 表示关闭结果无法确认。", inputSchema: object({
     terminal: text("herdr_overview 返回的确切终端地址，例如 t7 或 office/t7"),
   }, ["terminal"]) },
 ];

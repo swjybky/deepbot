@@ -6,8 +6,10 @@ import type { HerdrConnector } from "./herdr.ts";
 import { HerdrInputNotWritten, prepareAgyInput, type AgyInput } from "./herdr-input.ts";
 import { ADDRESS, DEEPBOT_LABEL, hcError, hcFailure, isHcUnsettledStartupError, parseJson, selectWindowSpace, shellInForeground } from "./herdr.ts";
 import { findAgentCommand, herdrAgentStatuses, isAgyProgram, readHerdrMachineConfig, remoteHerdrId, resolveLaunch, type HerdrConfig, type HerdrMachineConfig, type HerdrPathContext } from "./herdr-agents.ts";
+import { extraDirsForLaunch, resolveSpaceMatch, withAddDirsForHerdr, type HerdrSpaceView } from "./herdr-bridge-client.ts";
 import { classifyHerdrStartupScreen, type HerdrStartupClassifyOptions, type HerdrStartupScreenClassification } from "./herdr-startup.ts";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { errorMessage, isRecord } from "../wire-values.ts";
 
@@ -28,8 +30,15 @@ type HerdrRecord = {
   ref?: SessionRef;
   agent: string;
   model?: string;
+  thinkingLevel?: string;
   terminal?: string;
   where?: string;
+  spaceId?: string;
+  spaceName?: string;
+  launchCwd?: string;
+  extraDirs?: string[];
+  extraDirsInBrief?: boolean;
+  worktreeBranch?: string;
   /** Each input (the brief, then every send) opens a round; one ready per round. */
   round: number;
   deliveredTurn: number;
@@ -223,8 +232,10 @@ export class HerdrDispatch implements DispatchPort {
     return this.machine ? this.connector.machineDisplayName(this.machine) : "Herdr";
   }
   config(): HerdrConfig {
-    const base = this.connector.config();
-    return this.machine ? readHerdrMachineConfig(base, this.machine, this.connector.pathContext) : base;
+    if (this.machine) {
+      return readHerdrMachineConfig(this.connector.config(), this.machine, this.connector.pathContext);
+    }
+    return this.connector.effectiveConfig();
   }
   get pathContext(): HerdrPathContext | undefined {
     return this.connector.pathContext;
@@ -280,16 +291,30 @@ export class HerdrDispatch implements DispatchPort {
     return this.serial.run(input.assignmentId, async () => {
       const existing = this.records.get(input.assignmentId);
       if (existing?.ref) return existing.ref;
-      const config = this.config();
       const remote = Boolean(this.machine);
+      if (!remote) {
+        await this.connector.ensureAgentCatalog(input.brief.herdrAgent, input.brief.cwd).catch(() => {});
+      }
+      const config = this.config();
       const fallbackProfiles = remote ? this.connector.config().agents : undefined;
-      const launch = resolveLaunch(config, input.brief.herdrAgent, input.brief.herdrModel, true, this.connector.pathContext, remote, fallbackProfiles);
+      const launch = resolveLaunch(
+        config,
+        input.brief.herdrAgent,
+        input.brief.herdrModel,
+        true,
+        this.connector.pathContext,
+        remote,
+        fallbackProfiles,
+        input.brief.herdrThinkingLevel,
+      );
       let record: HerdrRecord = existing ?? {
         assignmentId: input.assignmentId, brief: input.brief, reports: [], agent: launch.profile.id,
-        ...(launch.model ? { model: launch.model } : {}), round: 0, deliveredTurn: 0, sawWorking: false, inputs: [], cancelled: false, ended: false,
+        ...(launch.model ? { model: launch.model } : {}),
+        ...(launch.thinkingLevel ? { thinkingLevel: launch.thinkingLevel } : {}),
+        round: 0, deliveredTurn: 0, sawWorking: false, inputs: [], cancelled: false, ended: false,
       };
       this.records.put(record);
-      const label = `${launch.name}${launch.model ? ` · ${launch.model}` : ""}`;
+      const label = `${launch.name}${launch.model ? ` · ${launch.model}` : ""}${launch.thinkingLevel ? ` · ${launch.thinkingLevel}` : ""}`;
       const preferWindow = !launch.unlisted && (remote || launch.profile.installed !== false);
       const terminal = record.terminal ?? await this.launch(config, record, launch.argv, `${input.brief.botName} · ${label}`.slice(0, 64), preferWindow);
       record = { ...this.records.get(input.assignmentId)!, terminal };
@@ -297,7 +322,10 @@ export class HerdrDispatch implements DispatchPort {
       // Wait for the agent to boot, resolve safe startup prompts (e.g. target folder trust or welcome banner),
       // and leave any initial shell or working state before the first send.
       const startupInputId = `start:${input.assignmentId}`;
-      const startupText = briefText(input.assignmentId, input.brief);
+      const baseStartupText = briefText(input.assignmentId, input.brief);
+      const startupText = record.extraDirsInBrief && record.extraDirs?.length
+        ? `${baseStartupText}\n\n当前空间关联目录：\n${record.extraDirs.map((dir) => `- ${dir}`).join("\n")}`
+        : baseStartupText;
       const requireAgent = launch.unlisted;
       let startupBlocked: HerdrStartupBlocked | undefined;
       try {
@@ -334,18 +362,33 @@ export class HerdrDispatch implements DispatchPort {
       }
       this.records.put(record);
       const targetLabel = this.machine ? `远端 Herdr（${this.machine}）` : "Herdr";
+      const spaceSuffix = record.spaceName ? ` · 空间「${record.spaceName}」` : "";
+      const worktreeSuffix = record.worktreeBranch ? ` · worktree ${record.worktreeBranch}` : "";
       const startedText = startupBlocked
-        ? `已在 ${targetLabel} 启动 ${label}（${terminal}${record.where ? `，${record.where}` : ""}），正在等待处理启动弹窗（${startupBlocked.reason}），处理后将自动发送任务指令`
-        : `已在 ${targetLabel} 启动 ${label}（${terminal}${record.where ? `，${record.where}` : ""}）`;
+        ? `已在 ${targetLabel}${spaceSuffix}${worktreeSuffix} 启动 ${label}（${terminal}${record.where ? `，${record.where}` : ""}），正在等待处理启动弹窗（${startupBlocked.reason}），处理后将自动发送任务指令`
+        : `已在 ${targetLabel}${spaceSuffix}${worktreeSuffix} 启动 ${label}（${terminal}${record.where ? `，${record.where}` : ""}）`;
       this.records.report(record, { kind: "progress", text: startedText }, "started");
       return record.ref;
     });
   }
 
+  /** Stable `herdr.space` label per workspace folder so embedded Herdr groups Bot tasks cleanly by project. */
+  private spaceLabelFor(cwd: string): string {
+    const clean = cwd.replace(/\/+$/, "");
+    const base = (clean ? basename(clean) : this.machine || "workspace")
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24) || "workspace";
+    const key = `${this.machine ?? "local"}:${clean || "~"}`;
+    const hash = createHash("sha256").update(key).digest("hex").slice(0, 8);
+    return `deepbot-${base}-${hash}`;
+  }
+
   /** Unlisted and uninstalled selections go to Core directly, so it can return the actual spawn error. */
   private async launch(config: HerdrConfig, record: HerdrRecord, argv: [string, ...string[]], name: string, preferWindow: boolean): Promise<string> {
     const cwd = record.brief.cwd.trim();
-    const appBin = preferWindow ? this.connector.resolveApp(config) : undefined;
+    const appBin = preferWindow && !this.connector.internalOnly ? this.connector.resolveApp(config) : undefined;
     const window = !!appBin && (await this.connector.run(appBin, ["status"], 10_000)).code === 0;
     let terminal: string | undefined;
     if (window) {
@@ -376,18 +419,136 @@ export class HerdrDispatch implements DispatchPort {
           : await this.connector.app(config, "space.new", { name: "DeepBot", machine: "", tab: name, argv, folder: cwd, focus: false });
         terminal = isRecord(created) && typeof created.terminal === "string" ? created.terminal : undefined;
       }
+    } else if (this.connector.bridgeClient) {
+      // Embedded Herdr mode backed by herdr-bridge: reuse existing spaces or create a real space,
+      // support optional git worktree isolation, and pass mounted extraDirs (--add-dir).
+      const bridge = this.connector.bridgeClient;
+      const snap = await bridge.ensureOnline();
+      const homeDir = this.connector.pathContext?.homeDir ?? this.connector.pathContext?.env?.HOME;
+      let targetSpace: HerdrSpaceView | undefined;
+      const tempShells: string[] = [];
+      const explicitSpace = record.brief.herdrSpace?.trim();
+      if (explicitSpace) {
+        const resolved = resolveSpaceMatch(snap.spaces, {
+          space: explicitSpace,
+          ...(this.machine ? { machine: this.machine } : {}),
+          ...(homeDir ? { homeDir } : {}),
+        });
+        if (resolved.ambiguous?.length) {
+          throw new Error(`存在多个同名 Herdr 空间「${explicitSpace}」，请改用空间 ID：${resolved.ambiguous.map((s) => `${s.name}(${s.id})`).join("、")}`);
+        }
+        if (!resolved.matched) {
+          throw new Error(`指定的 Herdr 空间不存在或不在目标机器上：${explicitSpace}`);
+        }
+        targetSpace = resolved.matched;
+      } else if (cwd) {
+        const resolved = resolveSpaceMatch(snap.spaces, {
+          cwd,
+          ...(this.machine ? { machine: this.machine } : {}),
+          ...(homeDir ? { homeDir } : {}),
+        });
+        targetSpace = resolved.matched;
+      }
+      if (!targetSpace) {
+        const safeBotId = record.brief.botId?.trim().replace(/[^a-zA-Z0-9_-]/g, "_");
+        const botWorkspace = this.dataDir && safeBotId ? join(this.dataDir, "bots", safeBotId, "workspace") : undefined;
+        const isBotWorkspace = Boolean(botWorkspace && cwd && cwd.replace(/\/+$/, "") === botWorkspace.replace(/\/+$/, ""));
+        const spaceName = isBotWorkspace
+          ? record.brief.botName?.trim() || "DeepBot"
+          : cwd
+            ? basename(cwd.replace(/\/+$/, "")) || "workspace"
+            : this.machine
+              ? `DeepBot · ${this.machine}`
+              : record.brief.botName?.trim() || "DeepBot";
+        const createdSpace = await bridge.createSpace({
+          name: spaceName,
+          folder: cwd || (this.machine ? "~" : homeDir || "/tmp"),
+          ...(record.brief.herdrExtraDirs?.length ? { extraDirs: record.brief.herdrExtraDirs } : {}),
+          ...(this.machine ? { machine: this.machine } : {}),
+        });
+        if (createdSpace.terminal) tempShells.push(createdSpace.terminal);
+        targetSpace = {
+          id: createdSpace.workspaceId,
+          spaceKey: createdSpace.spaceKey,
+          name: createdSpace.name,
+          folder: createdSpace.folder,
+          extraDirs: createdSpace.extraDirs,
+          ...(this.machine ? { machine: this.machine } : {}),
+          panes: [],
+          counts: { total: 0, working: 0, blocked: 0, done: 0, idle: 0 },
+        };
+      }
+
+      let launchCwd = cwd || targetSpace.folder || "";
+      let worktreeBranch: string | undefined;
+      if (record.brief.herdrWorktree) {
+        const wt = await bridge.createWorktreeTab({
+          workspaceId: targetSpace.id,
+          ...(launchCwd ? { cwd: launchCwd } : {}),
+        });
+        if (wt.worktreePath) launchCwd = wt.worktreePath;
+        if (wt.branch) worktreeBranch = wt.branch;
+        if (wt.terminal) tempShells.push(wt.terminal);
+      }
+
+      const launchExtraDirs = extraDirsForLaunch(targetSpace, launchCwd, homeDir);
+      const { argv: finalArgv, appliedViaFlag } = withAddDirsForHerdr(record.agent, argv, launchExtraDirs);
+      const [program, ...args] = finalArgv;
+      const spaceLabel = `herdr.space=${targetSpace.spaceKey}`;
+      const runArgs = this.machine
+        ? [
+            "run", "--bg", "--json", "--on", this.machine, "--no-parent", "--outlive-parent",
+            ...(launchCwd ? ["--cwd", launchCwd] : []),
+            "--label", `${DEEPBOT_LABEL}=1`,
+            "--label", spaceLabel,
+            "--", program, ...args,
+          ]
+        : [
+            "run", "--bg", "--json", "--no-parent", "--outlive-parent",
+            ...(launchCwd ? ["--cwd", launchCwd] : []),
+            "--label", `${DEEPBOT_LABEL}=1`,
+            "--label", spaceLabel,
+            "--",
+            findAgentCommand(program, this.connector.pathContext) ?? program, ...args,
+          ];
+      const started = parseJson(await this.connector.hc(config, runArgs, 30_000));
+      terminal = isRecord(started) && typeof started.address === "string" ? started.address : undefined;
+      if (terminal && ADDRESS.test(terminal)) {
+        for (const tempShell of tempShells) {
+          if (tempShell && tempShell !== terminal) {
+            await this.connector.runHc(config, ["kill", "--json", "--", tempShell], 10_000).catch(() => undefined);
+            await this.connector.runHc(config, ["rm", "--json", "--", tempShell], 10_000).catch(() => undefined);
+          }
+        }
+        const saved = this.records.get(record.assignmentId) ?? record;
+        saved.spaceId = targetSpace.id;
+        saved.spaceName = targetSpace.name;
+        saved.launchCwd = launchCwd;
+        if (launchExtraDirs.length) saved.extraDirs = launchExtraDirs;
+        if (!appliedViaFlag && launchExtraDirs.length) saved.extraDirsInBrief = true;
+        if (worktreeBranch) saved.worktreeBranch = worktreeBranch;
+        this.records.put(saved);
+        this.connector.invalidateSpacesCache();
+      }
     } else {
       // Not tied to DeepBot's lifetime: the agent keeps running if the sidecar restarts, and reattaches.
+      // Attach `herdr.space` so DeepBot's embedded Herdr UI (core-snapshot.ts) surfaces it immediately.
       const [program, ...args] = argv;
+      const spaceLabel = `herdr.space=${this.spaceLabelFor(cwd)}`;
       const runArgs = this.machine
         ? [
             "run", "--bg", "--json", "--on", this.machine, "--no-parent", "--outlive-parent",
             ...(cwd ? ["--cwd", cwd] : []),
-            "--label", `${DEEPBOT_LABEL}=1`, "--", program, ...args,
+            "--label", `${DEEPBOT_LABEL}=1`,
+            "--label", spaceLabel,
+            "--", program, ...args,
           ]
         : [
             "run", "--bg", "--json", "--no-parent", "--outlive-parent",
-            "--cwd", cwd, "--label", `${DEEPBOT_LABEL}=1`, "--",
+            "--cwd", cwd,
+            "--label", `${DEEPBOT_LABEL}=1`,
+            "--label", spaceLabel,
+            "--",
             findAgentCommand(program, this.connector.pathContext) ?? program, ...args,
           ];
       const started = parseJson(await this.connector.hc(config, runArgs, 30_000));
@@ -619,7 +780,7 @@ export class HerdrDispatch implements DispatchPort {
         const classification = classifyHerdrStartupScreen(
           observed,
           visibleScreen,
-          record.brief.cwd,
+          record.launchCwd || record.brief.cwd,
           this.startupClassifyOptions(record),
         );
         if (classification.kind === "folder_trust" || classification.kind === "dismissible_banner") {
@@ -742,7 +903,7 @@ export class HerdrDispatch implements DispatchPort {
         const classification = classifyHerdrStartupScreen(
           observed,
           visibleScreen,
-          record.brief.cwd,
+          record.launchCwd || record.brief.cwd,
           this.startupClassifyOptions(record),
         );
         if (classification.kind === "folder_trust" || classification.kind === "dismissible_banner") {

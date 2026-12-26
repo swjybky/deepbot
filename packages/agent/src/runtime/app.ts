@@ -463,6 +463,7 @@ export class DeepBotApp {
         const localHerdr = this.connectors.find((c): c is HerdrConnector => c instanceof HerdrConnector);
         if (localHerdr) {
           localHerdr.onMachinesObserved = () => this.refreshHerdrMachinesIfStale(false, true);
+          localHerdr.onCatalogsUpdated = () => this.refreshHerdrCatalogSnapshot();
           const discovered = await localHerdr.remoteConnectors(true).catch(() => [] as RemoteHerdrConnector[]);
           this.lastHerdrRefreshAt = Date.now();
           const activeRemoteMachines = new Set(
@@ -1050,13 +1051,28 @@ export class DeepBotApp {
       workId: a?.workId ?? `foreground:${b.id}`,
       assignmentId: a?.id ?? `foreground:${b.id}`,
       cwd: a?.brief.cwd ?? b.workspace,
-      roots: this.rootsOf(b, l),
+      roots: a ? this.rootsOf(b, l) : [...this.rootsOf(b, l), ...this.herdrVerificationRoots(b, l)],
       settings: l.data.settings,
     };
   }
   /** Folders a Bot may read and work in: its workspace and folders, the shared folder, the connected folders. */
   rootsOf(bot: Readonly<Bot>, l: Readonly<Ledger>) {
     return [bot.workspace, this.sharedFolder(), ...bot.folders, ...l.data.settings.connectedFolders];
+  }
+  /** Additional read-only verification roots from this Bot's Herdr works (space main/extra folders). */
+  herdrVerificationRoots(bot: Readonly<Bot>, l: Readonly<Ledger>): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const work of l.data.works) {
+      if (work.ownerBotId !== bot.id || !work.herdrLaunch) continue;
+      for (const dir of [work.cwd, ...(work.herdrLaunch.extraDirs ?? [])]) {
+        const clean = dir?.trim();
+        if (!clean || seen.has(clean)) continue;
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
   }
   prepareOutboundHostedImages(input: {
     botId: string;
@@ -1295,6 +1311,9 @@ export class DeepBotApp {
     if (this.closing) return;
     const localHerdr = this.connectors.find((c): c is HerdrConnector => c instanceof HerdrConnector);
     if (!localHerdr) return;
+    if (forceRefresh) {
+      await localHerdr.refreshAgentCatalogs({ fast: false, force: true }).catch(() => {});
+    }
     const discovered = await localHerdr.remoteConnectors(forceRefresh);
     this.lastHerdrRefreshAt = Date.now();
     const snap = await this.ledgerSnapshot();
@@ -1349,6 +1368,49 @@ export class DeepBotApp {
       changed(l);
     });
   }
+  /** Sync updated local Herdr agent model/effort catalogs into the connector snapshot without re-probing remote machines. */
+  async refreshHerdrCatalogSnapshot() {
+    if (this.closing) return;
+    const localHerdr = this.herdrConnector();
+    if (!localHerdr) return;
+    const localStatus = await localHerdr.status().catch(() => undefined);
+    if (!localStatus || this.closing) return;
+    await this.mutateState((l) => {
+      const idx = l.data.connectors.findIndex((c) => c.id === localHerdr.id);
+      if (idx < 0) return;
+      if (JSON.stringify(l.data.connectors[idx]) === JSON.stringify(localStatus)) return;
+      l.data.connectors[idx] = localStatus;
+      changed(l);
+    });
+  }
+  async ensureHerdrAgentCatalog(assignee: string | undefined, agent?: string, cwd?: string) {
+    if (assignee && assignee !== "herdr") return;
+    const localHerdr = this.herdrConnector();
+    if (!localHerdr) return;
+    await localHerdr.ensureAgentCatalog(agent, cwd).catch(() => {});
+  }
+  herdrConnector(): HerdrConnector | undefined {
+    return this.connectors.find((c): c is HerdrConnector => c instanceof HerdrConnector);
+  }
+  herdrSpacesCached() {
+    return this.herdrConnector()?.cachedSpaces() ?? [];
+  }
+  async refreshHerdrSpacesCache(forceRefresh = false) {
+    const herdr = this.herdrConnector();
+    if (!herdr) return [];
+    const listed = await herdr.listSpaces(forceRefresh);
+    return listed.spaces;
+  }
+  async resolveHerdrSpace(query: { space?: string; cwd?: string; machine?: string }, forceRefresh = true) {
+    const herdr = this.herdrConnector();
+    if (!herdr) return { online: false, spaces: [], matched: undefined, matchKind: undefined, ambiguous: undefined };
+    return herdr.resolveSpace(query, forceRefresh);
+  }
+  async closeHerdrSpace(space: string) {
+    const herdr = this.herdrConnector();
+    if (!herdr) throw new Error("Herdr 连接器未启用");
+    return herdr.closeSpace(space);
+  }
   herdrAgents(assignee = "herdr") {
     return herdrAgents(this, assignee);
   }
@@ -1376,8 +1438,8 @@ export class DeepBotApp {
   ) {
     return resolveOpenCodeModelForAssignee(this, assignee, input);
   }
-  /** @internal */ herdrLaunch(assignee: string, agent?: string, model?: string, personTexts?: string[], ruleAgent?: string) {
-    return herdrLaunch(this, assignee, agent, model, personTexts, ruleAgent);
+  /** @internal */ herdrLaunch(assignee: string, agent?: string, model?: string, personTexts?: string[], ruleAgent?: string, thinkingLevel?: string) {
+    return herdrLaunch(this, assignee, agent, model, personTexts, ruleAgent, thinkingLevel);
   }
   createWork(botId: string, input: Parameters<typeof createWork>[2], key: string) {
     return createWork(this, botId, input, key);
@@ -1411,7 +1473,7 @@ export class DeepBotApp {
     assignee: string,
     key: string,
     t3ProjectId?: string,
-    herdrOptions?: { herdrAgent?: string; herdrModel?: string },
+    herdrOptions?: { herdrAgent?: string; herdrModel?: string; herdrThinkingLevel?: string; herdrSpace?: string; herdrWorktree?: boolean },
     t3Selection?: Parameters<typeof reassignWork>[8],
     opencodeSelection?: Parameters<typeof reassignWork>[9],
   ) {

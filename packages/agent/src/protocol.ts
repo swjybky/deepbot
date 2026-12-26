@@ -429,7 +429,16 @@ export type Work = {
   t3Model?: { assignee: string; selection: T3ModelSelection };
   opencodeRequireApproval?: boolean;
   opencodeModel?: { assignee: string; selection: OpenCodeModelSelection };
-  herdrLaunch?: { assignee: string; agent?: string; model?: string };
+  herdrLaunch?: {
+    assignee: string;
+    agent?: string;
+    model?: string;
+    thinkingLevel?: string;
+    space?: string;
+    spaceName?: string;
+    worktree?: boolean;
+    extraDirs?: string[];
+  };
   createdAt: number;
   updatedAt: number;
   reviewAttempts: number;
@@ -479,9 +488,13 @@ export type Brief = {
   opencodeRequireApproval?: boolean;
   opencodeModelSelection?: OpenCodeModelSelection;
   opencodeModelRequest?: OpenCodeModelRequest;
-  /** Herdr dispatch: which configured agent to start, and its model; absent: the configured defaults. */
+  /** Herdr dispatch: which configured agent, model, thinking level, space, and worktree mode to start with; absent: defaults. */
   herdrAgent?: string;
   herdrModel?: string;
+  herdrThinkingLevel?: string;
+  herdrSpace?: string;
+  herdrWorktree?: boolean;
+  herdrExtraDirs?: string[];
   connectedFolders: string[];
   context: string;
   /** Resolved on the executor's host immediately before dispatch. */
@@ -759,6 +772,14 @@ export type Attention = {
   action?: Action;
   rule?: RouteRule;
   routineDeletion?: Pick<Routine, "id" | "name" | "prompt">;
+  herdrSpaceClose?: {
+    spaceId: string;
+    name: string;
+    folder?: string;
+    extraDirs?: string[];
+    paneCount: number;
+    activeCount: number;
+  };
   externalUrl?: string;
   remoteRequest?: RemoteRequest;
   replyPending?: boolean;
@@ -778,9 +799,12 @@ export type RouteRule = {
   name: string;
   match: { keywords?: string[]; directory?: string; category?: string };
   assignee: string;
-  /** Only for a Herdr rule: the agent and model its work launches with unless the Bot names others. */
+  /** Only for a Herdr rule: the agent, model, thinking level, space and worktree mode its work launches with unless the Bot names others. */
   herdrAgent?: string;
   herdrModel?: string;
+  herdrThinkingLevel?: string;
+  herdrSpace?: string;
+  herdrWorktree?: boolean;
   askFirst: boolean;
   enabled: boolean;
   confirmed: boolean;
@@ -917,10 +941,31 @@ export type OpenCodeConnectorDetails = {
 export type McpAccess = { botIds: string[]; allowNewBots: boolean };
 export const HERDR_MACHINE_STATES = ["connecting", "connected", "needs_login", "unreachable"] as const;
 export type HerdrMachineState = typeof HERDR_MACHINE_STATES[number];
+export type HerdrAgentModelEntry = {
+  /** Model ID passed to the agent's model flag (e.g. `gemini-4-neon`, `opus`, `gpt-5.3-codex`). */
+  id: string;
+  /** Human-friendly display label reported by the agent catalog. */
+  label?: string;
+  /** Supported thinking/reasoning levels for this model (`[]` = unsupported; omitted = inherit agent efforts). */
+  efforts?: string[];
+  /** Default thinking/reasoning level advertised for this model. */
+  defaultEffort?: string;
+};
 export type HerdrConnectorDetails = {
   controlExisting: boolean;
   desktopAvailable?: boolean;
-  agents: { id: string; name: string; models: string[]; defaultModel?: string; installed: boolean }[];
+  agents: {
+    id: string;
+    name: string;
+    models: string[];
+    defaultModel?: string;
+    efforts?: string[];
+    defaultEffort?: string;
+    modelCatalog?: HerdrAgentModelEntry[];
+    supportsModel?: boolean;
+    supportsThinkingLevel?: boolean;
+    installed: boolean;
+  }[];
   /** Present for remote Herdr machine executors (`herdr:<machine>`). Absent for the local Herdr executor. */
   machine?: string;
   machineId?: string;
@@ -961,8 +1006,21 @@ export type ConnectorStatus = {
   /** The built-in local OpenCode desktop connector. */
   opencode?: OpenCodeConnectorDetails;
 };
-/** One agent a Bot may start in Herdr: `command args… [modelFlag model]`, as configured in connectors.json. */
-export type HerdrAgentProfile = { id: string; name?: string; command: string; args?: string[]; modelFlag?: string; models?: string[]; defaultModel?: string };
+/** One agent a Bot may start in Herdr: `command args… [modelFlag model] [effortArgs]`, as configured in connectors.json. */
+export type HerdrAgentProfile = {
+  id: string;
+  name?: string;
+  command: string;
+  args?: string[];
+  modelFlag?: string;
+  models?: string[];
+  defaultModel?: string;
+  effortFlag?: string;
+  effortArgs?: string[];
+  efforts?: string[];
+  defaultEffort?: string;
+  modelCatalog?: HerdrAgentModelEntry[];
+};
 export const CHAT_ACTIVITIES = ["processing", "thinking", "tool", "dispatch", "reply"] as const;
 export type ChatActivity = typeof CHAT_ACTIVITIES[number];
 /** What every chat view shows next to the waiting dots, desktop and phone alike. */
@@ -1145,8 +1203,15 @@ export type UpdateState = {
   received?: number;
   message?: string;
 };
+export type HerdrBridgeState = {
+  /** Loopback HTTP base URL (e.g. http://127.0.0.1:41234). Lives in sidecar memory only. */
+  url: string;
+  /** Per-process random auth token required on all bridge HTTP/WS calls. */
+  token: string;
+};
 export type EventPayload =
   | { type: "update.state"; update: UpdateState }
+  | { type: "herdr.bridge"; bridge: HerdrBridgeState }
   | ({ type: "model.result"; requestId: string } & ModelResult)
   | { type: "voice.result"; requestId: string; ok: boolean; message: string }
   | { type: "voice.transcribed"; requestId: string; ok: boolean; text?: string; message?: string }

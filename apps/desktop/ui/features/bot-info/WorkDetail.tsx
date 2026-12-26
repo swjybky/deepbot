@@ -2,12 +2,14 @@ import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } f
 import { ActionRow, ActivityCard, Button, ChoiceCard, DirectionalPane, EmptyState, FormField, Group, IconButton, ListRow, Modal, ModalHeader, MOTION_MS, SectionLabel, SelectField } from "../../components";
 import { T3ThreadButtons } from "../../components/T3ThreadButtons";
 import { currentWorks } from "../../state/bots";
+import { herdrWorkspaces } from "../../state/herdr";
 import { herdrWorkOpenState, openWorkHerdr } from "../../state/herdr-work";
 import { routineDisplay } from "../../state/routine-display";
 import { assigneeOptions, cancelWork, phaseLabels, queryT3Projects, reassignWork, requestPending, requestStatus, runtime, type Artifact, type Work } from "../../state/runtime";
 import { isT3Assignee, openWorkT3Session, workAssignment, workT3SessionOpening } from "../../state/t3-thread";
 import { closeModal, modal, modalSourceRect, openBotConfiguration, workDetailId } from "../../state/ui";
 import { ArtifactCard } from "./ArtifactCard";
+import { formatHerdrWorkAssigneeDetail, isHerdrRuleAssignee } from "./herdr-rule-model";
 import { ArtifactPreview } from "./LibraryPreviewDialog";
 
 export function WorkDetailDialog() {
@@ -77,8 +79,16 @@ function WorkDetail(props: { work: Work }) {
   };
   const assigneeDescription = () => {
     const state = herdrOpen();
-    if ((state.kind === "ready" || state.kind === "opening" || state.kind === "failed") && state.terminal) {
-      return `${assigneeName()} · 终端 ${state.terminal}`;
+    if (isHerdrRuleAssignee(assignment()?.assignee ?? props.work.herdrLaunch?.assignee)) {
+      const terminal = (state.kind === "ready" || state.kind === "opening" || state.kind === "failed") ? state.terminal : undefined;
+      return formatHerdrWorkAssigneeDetail(
+        props.work,
+        assignment(),
+        assigneeName(),
+        runtime().connectors,
+        herdrWorkspaces(),
+        terminal,
+      );
     }
     if (isT3Work()) {
       const sel = props.work.t3Model?.selection ?? assignment()?.brief.t3ModelSelection;
@@ -100,7 +110,7 @@ function WorkDetail(props: { work: Work }) {
   const herdrStatusHint = computed(() => {
     const state = herdrOpen();
     if (state.kind === "failed") return { error: true, text: `打开失败：${state.reason}` };
-    if (state.kind === "opening") return { error: false, text: "正在唤起 Herdr 桌面端…" };
+    if (state.kind === "opening") return { error: false, text: "正在打开内置 Herdr 会话…" };
     if (state.kind === "unbound" || state.kind === "unavailable") return { error: false, text: state.reason };
     return null;
   });

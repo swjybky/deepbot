@@ -114,7 +114,7 @@ function ExecutorList(props: { onManage: (id: string) => void; deleteAction: Con
       else notify("info", "没有检测到运行中的执行器，请先打开 T3 Code 或 OpenCode Dev", id);
     },
   });
-  const refresh = createCommandAction({ successMessage: () => "已刷新 Herdr 远端机器状态" });
+  const refresh = createCommandAction({ successMessage: () => "已刷新 Herdr 智能体目录与远端机器状态" });
   const connect = (connectorId = "") => {
     if (!canSend() || attach.pending()) return;
     target.set(connectorId);

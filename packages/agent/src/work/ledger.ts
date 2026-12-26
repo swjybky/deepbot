@@ -85,6 +85,7 @@ export type FrontStateSectionKey =
   | "rules"
   | "teams"
   | "collaborators"
+  | "herdrSpaces"
   | "herdrApproval"
   | "recentEnded";
 
@@ -114,6 +115,8 @@ export type FrontDispatchAnchor = {
   assignee: string;
   herdrAgent?: string;
   herdrModel?: string;
+  herdrThinkingLevel?: string;
+  herdrSpace?: string;
   folder?: string;
 };
 

@@ -1,6 +1,6 @@
 import type {
   AccountPersonId, AccountState, Action, AgentMessage, ApprovalAuditActor, ApprovalAuditOutcome, ApprovalAuditRecord, ApprovalExecutorMeta, ApprovalRiskAssessment, Artifact, Assignment, Attention, AttentionAnswerSource, Bot, BotAgentConfig, BotApprovalPolicy, BotCollaborationMeta, BotPreview, BotTeam, Brief, BriefArtifact, BriefDispatch, Command, ConnectorStatus, DoneWorkRef,
-  EventPayload, ExecutorSettings, FileInspectResult, FilePreview, HostInfo, HostMessage, HostedMessageImage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
+  EventPayload, ExecutorSettings, FileInspectResult, FilePreview, HerdrBridgeState, HostInfo, HostMessage, HostedMessageImage, LocalAgentStatus, Memory, Message, MigrationJobView, ModelConfig,
   Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3CatalogModel, T3CatalogOption, T3CatalogProvider, T3ModelOption, T3ModelRequest, T3ModelSelection, OpenCodeConnectorDetails, OpenCodeModelEntry, OpenCodeModelRequest, OpenCodeModelSelection, Thread, UpdateState, LocalVoiceDraft, LocalVoiceSummary, VoiceConfigDraft, VoiceConfigSummary, VoiceProviderDraft, VoiceProviderSummary, Work,
 } from "./protocol.ts";
 import {
@@ -262,7 +262,7 @@ const work: Guard<Work> = shape({
   revision: number, artifactIds: strings, progress: string, createdAt: number, updatedAt: number, reviewAttempts: number,
   sourceMessageIds: strings, cwd: string,
 }, { outcome: oneOf("done", "failed", "cancelled"), parentWorkId: string, assignmentId: string, botApprovals: strings, t3RequireApproval: boolean,
-  t3Project: shape({ assignee: string, id: string }), t3Model: shape({ assignee: string, selection: t3ModelSelection }), opencodeRequireApproval: boolean, opencodeModel: shape({ assignee: string, selection: opencodeModelSelection }), herdrLaunch: shape({ assignee: string }, { agent: string, model: string }), context: string,
+  t3Project: shape({ assignee: string, id: string }), t3Model: shape({ assignee: string, selection: t3ModelSelection }), opencodeRequireApproval: boolean, opencodeModel: shape({ assignee: string, selection: opencodeModelSelection }), herdrLaunch: shape({ assignee: string }, { agent: string, model: string, thinkingLevel: string, space: string, spaceName: string, worktree: boolean, extraDirs: strings }), context: string,
   requestedBy: person, requestedByName: string, guestTouched: literalTrue, attachmentMessageIds: strings });
 const briefArtifact: Guard<BriefArtifact> = shape(
   { name: string },
@@ -275,7 +275,7 @@ const briefDispatch: Guard<BriefDispatch> = (value): value is BriefDispatch =>
 const brief: Guard<Brief> = shape({
   workId: string, botId: string, botName: string, threadId: string, goal: string, criteria: strings, scope: string,
   cwd: string, instructions: string, model: string, provider: string, permissions, connectedFolders: strings, context: string,
-}, { modelConfigId: string, agentConfig: botAgentConfig, thinkingLevel, t3RequireApproval: boolean, t3ProjectId: string, t3ModelSelection, t3ModelRequest, opencodeRequireApproval: boolean, opencodeModelSelection, opencodeModelRequest, herdrAgent: string, herdrModel: string, filePaths: strings, dispatch: briefDispatch });
+}, { modelConfigId: string, agentConfig: botAgentConfig, thinkingLevel, t3RequireApproval: boolean, t3ProjectId: string, t3ModelSelection, t3ModelRequest, opencodeRequireApproval: boolean, opencodeModelSelection, opencodeModelRequest, herdrAgent: string, herdrModel: string, herdrThinkingLevel: string, herdrSpace: string, herdrWorktree: boolean, herdrExtraDirs: strings, filePaths: strings, dispatch: briefDispatch });
 const assignment: Guard<Assignment> = shape({
   id: string, workId: string, assignee: string, brief, state: oneOf("pending", "running", "ended"),
   attempt: number, inputIds: strings, createdAt: number,
@@ -323,7 +323,7 @@ export const remoteRequest: Guard<RemoteRequest> = (value): value is RemoteReque
 const rule: Guard<RouteRule> = shape({
   id: string, botId: string, name: string, match: shape({}, { keywords: strings, directory: string, category: string }),
   assignee: string, askFirst: boolean, enabled: boolean, confirmed: boolean,
-}, { sourceMessageId: string, herdrAgent: string, herdrModel: string });
+}, { sourceMessageId: string, herdrAgent: string, herdrModel: string, herdrThinkingLevel: string, herdrSpace: string, herdrWorktree: boolean });
 export const answeredVia: Guard<AttentionAnswerSource> = (value): value is AttentionAnswerSource =>
   shape({ kind: oneOf("bot"), messageIds: strings })(value) ||
   shape({ kind: oneOf("bot_policy"), ruleId: string, riskLevel: approvalRiskLevel })(value) ||
@@ -333,6 +333,7 @@ const attention: Guard<Attention> = shape({
   id: string, botId: string, threadId: string, kind: attentionKind,
   question: string, options: strings, state: attentionState, createdAt: number,
 }, { workId: string, assignmentId: string, value: string, action, rule, routineDeletion: shape({ id: string, name: string, prompt: string }),
+  herdrSpaceClose: shape({ spaceId: string, name: string, paneCount: number, activeCount: number }, { folder: string, extraDirs: strings }),
   externalUrl: string, remoteRequest, replyPending: boolean, answeredVia, requestedBy: person, requestedByName: string, viewerMayAnswer: literalTrue });
 const scheduleTrigger = shape({ kind: oneOf("schedule"), nextRunAt: number }, { intervalMs: number });
 const workDoneTrigger = shape({ kind: oneOf("work_done"), workId: string });
@@ -357,7 +358,14 @@ const connector: Guard<ConnectorStatus> = shape({
   remoteT3: shape({ url: string, enabled: boolean, hasApprovalCredential: boolean }),
   mcp: shape({ ...mcpAccessFields, kind: oneOf("http", "stdio"), enabled: boolean, hasCredential: boolean }),
   herdr: shape({ controlExisting: boolean,
-    agents: arrayOf(shape({ id: string, name: string, models: strings, installed: boolean }, { defaultModel: string })) },
+    agents: arrayOf(shape({ id: string, name: string, models: strings, installed: boolean }, {
+      defaultModel: string,
+      efforts: strings,
+      defaultEffort: string,
+      modelCatalog: arrayOf(shape({ id: string }, { label: string, efforts: strings, defaultEffort: string })),
+      supportsModel: boolean,
+      supportsThinkingLevel: boolean,
+    })) },
   {
     desktopAvailable: boolean,
     machine: string,
@@ -526,8 +534,10 @@ const updateState: Guard<UpdateState> = shape({ phase: oneOf(...UPDATE_PHASES) }
   currentVersion: string, latestVersion: string, method: oneOf("install", "download"), downloadUrl: string, notesUrl: string,
   bytes: number, received: number, message: string,
 });
+const herdrBridgeState: Guard<HerdrBridgeState> = shape({ url: string, token: string });
 const eventFields = {
   "update.state": shape({ update: updateState }),
+  "herdr.bridge": shape({ bridge: herdrBridgeState }),
   "model.result": shape({ requestId: string, ok: boolean, message: string }, { models: strings }),
   "voice.result": shape({ requestId: string, ok: boolean, message: string }),
   "voice.transcribed": shape({ requestId: string, ok: boolean }, { text: string, message: string }),

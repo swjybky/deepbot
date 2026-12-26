@@ -394,7 +394,7 @@ async function sendMessageCommand(
           : undefined;
       const messageText = cmd.text.trim();
       const explicit = /^(同意|批准|确认|拒绝|不同意|取消|yes|no)$/i.test(messageText);
-      const answer = !savedImages && !files && attention && !attention.routineDeletion &&
+      const answer = !savedImages && !files && attention && !attention.routineDeletion && !attention.herdrSpaceClose &&
         (explicit || attention.kind === "decision")
         ? attention
         : undefined;
@@ -917,6 +917,9 @@ export async function executeLocalCommand(
   }
   let preNewBotLease: { migratable: boolean; ownerEpoch: number; homeHostId: string; placement: BotPlacement; ownershipStatus: BotOwnershipStatus } | undefined;
   if (cmd.type === "work.reassign") await app.ensureRemoteHerdrAvailable(cmd.assignee);
+  if (cmd.type === "rule.upsert" && cmd.rule?.assignee === "herdr" && (cmd.rule.herdrAgent || cmd.rule.herdrModel || cmd.rule.herdrThinkingLevel)) {
+    await app.ensureHerdrAgentCatalog(cmd.rule.assignee, cmd.rule.herdrAgent, cmd.rule.match?.directory);
+  }
   if (cmd.type === "skill.access.update") {
     if (guest) throw ownerOnly();
     if (!isValidSkillId(cmd.skillId)) throw new Error("技能 ID 无效");
@@ -1527,12 +1530,18 @@ export function validateRule(app: DeepBotApp, l: Ledger, r: RouteRule) {
     throw new Error("关键词不能为空");
   // Herdr options belong to Herdr (local or remote machine): switching a rule to another executor drops them.
   const isHerdrTarget = r.assignee === "herdr" || app.dispatchers.get(r.assignee) instanceof HerdrDispatch;
-  if (!isHerdrTarget) { delete r.herdrAgent; delete r.herdrModel; }
-  if (r.herdrAgent !== undefined || r.herdrModel !== undefined) {
-    const launch = app.herdrLaunch(r.assignee, r.herdrAgent, r.herdrModel);
+  if (!isHerdrTarget) { delete r.herdrAgent; delete r.herdrModel; delete r.herdrThinkingLevel; delete r.herdrSpace; delete r.herdrWorktree; }
+  if (r.herdrAgent !== undefined || r.herdrModel !== undefined || r.herdrThinkingLevel !== undefined) {
+    const launch = app.herdrLaunch(r.assignee, r.herdrAgent, r.herdrModel, undefined, undefined, r.herdrThinkingLevel);
     if (launch.agent) r.herdrAgent = launch.agent; else delete r.herdrAgent;
     if (launch.model) r.herdrModel = launch.model; else delete r.herdrModel;
+    if (launch.thinkingLevel) r.herdrThinkingLevel = launch.thinkingLevel; else delete r.herdrThinkingLevel;
   }
+  if (r.herdrSpace !== undefined) {
+    const trimmed = r.herdrSpace.trim();
+    if (trimmed) r.herdrSpace = trimmed; else delete r.herdrSpace;
+  }
+  if (r.herdrWorktree !== true) delete r.herdrWorktree;
 }
 
 export function saveRule(l: Ledger, rule: RouteRule) {

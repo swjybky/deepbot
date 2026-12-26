@@ -22,7 +22,7 @@ import type {
   OpenCodeModelSelection,
   Work,
 } from "../protocol.ts";
-import { allowedUrl } from "../policy/gate.ts";
+import { allowedUrl, within } from "../policy/gate.ts";
 import {
   checkArtifactFile,
   hashArtifactFile,
@@ -52,6 +52,8 @@ import { hasT3ModelRequest, parseT3ModelRequest } from "../connectors/t3-models.
 import { isHighRiskT3Approval } from "../connectors/t3-approvals.ts";
 import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
 import { parseHerdrMachine, remoteWithin, resolveHerdrSelection, validateRemoteFolder } from "../connectors/herdr-agents.ts";
+import { resolveSpaceMatch, validateLocalSpaceFolder, type HerdrSpaceView } from "../connectors/herdr-bridge-client.ts";
+import { join } from "node:path";
 import { ctx, textOf } from "./conversation-values.ts";
 import { triggerRequester } from "../multihost/share-access.ts";
 import type { DeepBotApp } from "./app.ts";
@@ -450,13 +452,37 @@ export function resolveHerdrLaunch(
   route: { assignee: string; rule?: RouteRule; texts: string[] },
   agent?: string,
   model?: string,
-) {
+  options?: {
+    thinkingLevel?: string;
+    space?: string;
+    spaceName?: string;
+    worktree?: boolean;
+    extraDirs?: string[];
+  },
+): Work["herdrLaunch"] | undefined {
   const rule = route.rule?.assignee === route.assignee ? route.rule : undefined;
   const chosenAgent = agent?.trim() || herdrAgentNamed(app, route.texts, undefined, route.assignee) || rule?.herdrAgent;
-  const ruleModel = rule?.herdrModel && (rule.herdrAgent ? chosenAgent === rule.herdrAgent : !chosenAgent) ? rule.herdrModel : undefined;
+  const sameRuleAgent = !rule?.herdrAgent || !chosenAgent || chosenAgent.toLowerCase() === rule.herdrAgent.toLowerCase();
+  const ruleModel = rule?.herdrModel && (rule.herdrAgent ? sameRuleAgent : !chosenAgent) ? rule.herdrModel : undefined;
   const chosenModel = model?.trim() || ruleModel;
-  if (!chosenAgent && !chosenModel) return undefined;
-  return herdrLaunch(app, route.assignee, chosenAgent, chosenModel, route.texts, rule?.herdrAgent);
+  const modelChangedFromRule = Boolean(model?.trim() && rule?.herdrModel && model.trim().toLowerCase() !== rule.herdrModel.toLowerCase());
+  const ruleThinkingLevel = rule?.herdrThinkingLevel && sameRuleAgent && !modelChangedFromRule ? rule.herdrThinkingLevel : undefined;
+  const chosenThinkingLevel = options?.thinkingLevel?.trim() || ruleThinkingLevel;
+  const chosenSpace = options?.space?.trim() || rule?.herdrSpace?.trim() || undefined;
+  const chosenSpaceName = options?.spaceName?.trim() || undefined;
+  const chosenWorktree = options?.worktree !== undefined ? options.worktree : rule?.herdrWorktree;
+  const extraDirs = options?.extraDirs?.filter(Boolean);
+  if (!chosenAgent && !chosenModel && !chosenThinkingLevel && !chosenSpace && !chosenWorktree && !extraDirs?.length) return undefined;
+  const base = chosenAgent || chosenModel || chosenThinkingLevel
+    ? herdrLaunch(app, route.assignee, chosenAgent, chosenModel, route.texts, rule?.herdrAgent, chosenThinkingLevel)
+    : { assignee: route.assignee };
+  return {
+    ...base,
+    ...(chosenSpace ? { space: chosenSpace } : {}),
+    ...(chosenSpaceName ? { spaceName: chosenSpaceName } : {}),
+    ...(chosenWorktree ? { worktree: true } : {}),
+    ...(extraDirs?.length ? { extraDirs } : {}),
+  };
 }
 
 export function herdrLaunch(
@@ -466,9 +492,10 @@ export function herdrLaunch(
   model?: string,
   personTexts?: string[],
   ruleAgent?: string,
+  thinkingLevel?: string,
 ) {
   const connector = app.dispatchers.get(assignee);
-  if (!(connector instanceof HerdrDispatch)) throw new Error("herdrAgent 和 herdrModel 只对 Herdr 生效，派活对象须为 Herdr 执行器");
+  if (!(connector instanceof HerdrDispatch)) throw new Error("herdrAgent、herdrModel 和 herdrThinkingLevel 只对 Herdr 生效，派活对象须为 Herdr 执行器");
   const localHerdr = connector.machine ? app.dispatchers.get("herdr") : undefined;
   const fallbackProfiles = localHerdr instanceof HerdrDispatch ? localHerdr.config().agents : undefined;
   const launch = resolveHerdrSelection(
@@ -479,6 +506,7 @@ export function herdrLaunch(
     connector.pathContext,
     Boolean(connector.machine),
     fallbackProfiles,
+    thinkingLevel,
   );
   if (
     agent &&
@@ -489,7 +517,12 @@ export function herdrLaunch(
   ) {
     throw new Error(`请使用 Herdr 公布的智能体，或由用户明确点名要尝试的 ${launch.profile.id}`);
   }
-  return { assignee, ...(agent?.trim() ? { agent: launch.profile.id } : {}), ...(model?.trim() && launch.model ? { model: launch.model } : {}) };
+  return {
+    assignee,
+    ...(agent?.trim() ? { agent: launch.profile.id } : {}),
+    ...(model?.trim() && launch.model ? { model: launch.model } : {}),
+    ...(launch.thinkingLevel ? { thinkingLevel: launch.thinkingLevel } : {}),
+  };
 }
 
 export function assigneeName(l: Ledger, assignee: string) {
@@ -522,6 +555,9 @@ export async function createWork(
     opencodeThinkingLevel?: string;
     herdrAgent?: string;
     herdrModel?: string;
+    herdrThinkingLevel?: string;
+    herdrSpace?: string;
+    herdrWorktree?: boolean;
     folder?: string;
     parentWorkId?: string;
     sourceMessageIds?: string[];
@@ -534,6 +570,18 @@ export async function createWork(
   const requestedSources = input.sourceMessageIds?.filter((id) => id.trim()) ?? [];
   const requestedAssignee = input.assignee?.trim() || undefined;
   await app.ensureRemoteHerdrAvailable(requestedAssignee);
+  const herdrConnector = app.herdrConnector();
+  const herdrBridgeLive = Boolean(herdrConnector?.bridgeClient);
+  if (herdrBridgeLive && (!requestedAssignee || requestedAssignee === "herdr") && (input.herdrAgent?.trim() || input.herdrModel?.trim() || input.herdrThinkingLevel?.trim())) {
+    await app.ensureHerdrAgentCatalog(requestedAssignee, input.herdrAgent, input.folder?.trim());
+  }
+  const preHerdrSpaces: HerdrSpaceView[] = herdrBridgeLive
+    ? await app.refreshHerdrSpacesCache(true).catch(() => app.herdrSpacesCached())
+    : [];
+  const herdrHomeDir = herdrConnector?.pathContext?.homeDir ?? herdrConnector?.pathContext?.env?.HOME;
+  const herdrSafeRoots = app.options.dataDir
+    ? [join(app.options.dataDir, "bots"), join(app.options.dataDir, "shared")]
+    : [];
   const parsedT3Request = parseT3ModelRequest({
     t3Provider: input.t3Provider,
     t3Model: input.t3Model,
@@ -643,7 +691,13 @@ export async function createWork(
       throw new Error("来源消息必须属于当前 Bot 的单聊");
     const sourceMessageIds = [...new Set(rawSourceIds)].filter((id) => resolvedSources.has(id));
     const context = input.context?.trim() || undefined;
-    const herdrRequested = !!(input.herdrAgent?.trim() || input.herdrModel?.trim());
+    const herdrRequested = !!(
+      input.herdrAgent?.trim() ||
+      input.herdrModel?.trim() ||
+      input.herdrThinkingLevel?.trim() ||
+      input.herdrSpace?.trim() ||
+      input.herdrWorktree === true
+    );
     const t3Requested = !!(input.t3ProjectId?.trim() || hasT3ModelRequest(parsedT3Request));
     const opencodeRequested = !!(input.opencodeRequireApproval || hasOpenCodeModelRequest(parsedOpenCodeRequest));
     if ([herdrRequested, t3Requested, opencodeRequested].filter(Boolean).length > 1) {
@@ -659,11 +713,20 @@ export async function createWork(
     const parentSameRequestedRemote = requestedRemote && parent?.assignmentId
       ? l.data.assignments.find(a => a.id === parent.assignmentId)?.assignee === requestedAssignee
       : false;
+    const explicitSpacePreMatch = input.herdrSpace?.trim()
+      ? resolveSpaceMatch(preHerdrSpaces, {
+          space: input.herdrSpace.trim(),
+          ...(requestedRemote ? { machine: requestedRemote } : {}),
+          ...(herdrHomeDir ? { homeDir: herdrHomeDir } : {}),
+        }).matched
+      : undefined;
     const probeCwd = rawFolder
       ? (isExplicitPath ? rawFolder : resolve(bot.workspace, rawFolder))
-      : requestedRemote
-        ? (parent && parentSameRequestedRemote ? parent.cwd : (requestedMachineCfg?.defaultFolder ?? ""))
-        : (parent?.cwd ?? bot.workspace);
+      : explicitSpacePreMatch?.folder
+        ? explicitSpacePreMatch.folder
+        : requestedRemote
+          ? (parent && parentSameRequestedRemote ? parent.cwd : (requestedMachineCfg?.defaultFolder ?? ""))
+          : (parent?.cwd ?? bot.workspace);
     const inferredAssignee = requestedAssignee ?? (herdrRequested ? "herdr" : t3Requested ? "t3code" : opencodeRequested ? "opencode" : undefined);
     let route = routeWork(
       app,
@@ -679,6 +742,42 @@ export async function createWork(
       Boolean(input.skipFallbackSources && !sourceMessageIds.length),
     );
     let remoteMachine = remoteHerdrMachine(app, l, route.assignee);
+    const isInitialHerdr = isHerdrAssignee(app, l, route.assignee);
+    const ruleSpaceRef = route.rule?.assignee === route.assignee ? route.rule.herdrSpace?.trim() : undefined;
+    const requestedSpaceRef = input.herdrSpace?.trim() || ruleSpaceRef || undefined;
+    const resolveTargetHerdrSpace = (
+      spaceRef: string | undefined,
+      candidateCwd: string | undefined,
+      machine: string | undefined,
+    ): HerdrSpaceView | undefined => {
+      if (spaceRef) {
+        const res = resolveSpaceMatch(preHerdrSpaces, {
+          space: spaceRef,
+          ...(machine ? { machine } : {}),
+          ...(herdrHomeDir ? { homeDir: herdrHomeDir } : {}),
+        });
+        if (res.ambiguous?.length) {
+          throw new Error(`存在多个同名 Herdr 空间「${spaceRef}」，请改用空间 ID：${res.ambiguous.map((s) => `${s.name}(${s.id})`).join("、")}`);
+        }
+        if (!res.matched && herdrBridgeLive && preHerdrSpaces.length > 0) {
+          throw new Error(`找不到目标 Herdr 空间：${spaceRef}`);
+        }
+        return res.matched;
+      }
+      if (candidateCwd) {
+        return resolveSpaceMatch(preHerdrSpaces, {
+          cwd: candidateCwd,
+          ...(machine ? { machine } : {}),
+          ...(herdrHomeDir ? { homeDir: herdrHomeDir } : {}),
+        }).matched;
+      }
+      return undefined;
+    };
+    const isFolderInHerdrSpace = (candidatePath: string, space: HerdrSpaceView): boolean => {
+      const roots = [space.folder, ...space.extraDirs].filter((d): d is string => Boolean(d?.trim()));
+      return roots.some((root) => within(resolve(root), candidatePath));
+    };
+    let matchedHerdrSpace = isInitialHerdr ? resolveTargetHerdrSpace(requestedSpaceRef, rawFolder ? probeCwd : undefined, remoteMachine) : undefined;
     let cwd: string;
     if (remoteMachine) {
       // Remote Herdr paths are validated by syntax + per-machine allowedFolders only; never touch local realpath/stat.
@@ -689,15 +788,42 @@ export async function createWork(
         : false;
       if (rawFolder) {
         cwd = validateRemoteFolder(rawFolder, machineCfg?.allowedFolders);
+      } else if (requestedSpaceRef && matchedHerdrSpace?.folder) {
+        cwd = validateRemoteFolder(matchedHerdrSpace.folder, machineCfg?.allowedFolders);
       } else if (parent && parentSameRemote) {
         cwd = parent.cwd;
       } else {
         cwd = machineCfg?.defaultFolder ?? "";
       }
     } else {
-      cwd = rawFolder
-        ? await app.allowedFolder(bot, l, rawFolder)
-        : (parent?.cwd ?? bot.workspace);
+      if (rawFolder) {
+        try {
+          cwd = await app.allowedFolder(bot, l, rawFolder);
+        } catch (folderError) {
+          if (!isInitialHerdr) throw folderError;
+          // Folders mounted in a Herdr space (main or extraDirs) may be dispatched directly without folder_remember.
+          const candidateReal = await validateLocalSpaceFolder(
+            isExplicitPath ? rawFolder : resolve(bot.workspace, rawFolder),
+            {
+              ...(herdrHomeDir ? { homeDir: herdrHomeDir } : {}),
+              allowedSafeRoots: herdrSafeRoots,
+            },
+          );
+          const spaceMatchForReal = matchedHerdrSpace && isFolderInHerdrSpace(candidateReal, matchedHerdrSpace)
+            ? matchedHerdrSpace
+            : preHerdrSpaces.find((s) => !s.machine && isFolderInHerdrSpace(candidateReal, s));
+          if (!spaceMatchForReal) throw folderError;
+          matchedHerdrSpace ??= spaceMatchForReal;
+          cwd = candidateReal;
+        }
+      } else if (isInitialHerdr && requestedSpaceRef && matchedHerdrSpace?.folder) {
+        cwd = await validateLocalSpaceFolder(matchedHerdrSpace.folder, {
+          ...(herdrHomeDir ? { homeDir: herdrHomeDir } : {}),
+          allowedSafeRoots: herdrSafeRoots,
+        });
+      } else {
+        cwd = parent?.cwd ?? bot.workspace;
+      }
       if (cwd !== probeCwd) {
         route = routeWork(
           app,
@@ -730,7 +856,7 @@ export async function createWork(
     const targetIsOpenCode = isOpenCodeAssignee(app, l, route.assignee);
     if (herdrRequested && !targetIsHerdr) {
       const why = route.reason === "named" ? "用户原话点名了它" : route.reason === "rule" ? `规矩「${route.rule!.name}」` : "你指定了它";
-      throw new Error(`本次事项实际派给 ${assigneeName(l, route.assignee)}（${why}），herdrAgent 和 herdrModel 只对 Herdr 生效。用户要用 Herdr 时，请告诉用户这个冲突并先问清楚，不要改用 herdr_agent_start 代替事项`);
+      throw new Error(`本次事项实际派给 ${assigneeName(l, route.assignee)}（${why}），herdrAgent、herdrModel、herdrThinkingLevel、herdrSpace 和 herdrWorktree 只对 Herdr 生效。用户要用 Herdr 时，请告诉用户这个冲突并先问清楚，不要改用 herdr_agent_start 代替事项`);
     }
     if (t3Requested && !targetIsT3) {
       const why = route.reason === "named" ? "用户原话点名了它" : route.reason === "rule" ? `规矩「${route.rule!.name}」` : "你指定了它";
@@ -746,7 +872,23 @@ export async function createWork(
     const resolvedOpenCodeModel = preResolvedOpenCodeModel && preResolvedOpenCodeModel.assignee === route.assignee
       ? preResolvedOpenCodeModel
       : undefined;
-    const launch = targetIsHerdr ? resolveHerdrLaunch(app, route, input.herdrAgent, input.herdrModel) : undefined;
+    const finalSpaceRef = input.herdrSpace?.trim() || (route.rule?.assignee === route.assignee ? route.rule.herdrSpace?.trim() : undefined);
+    const finalHerdrSpace = targetIsHerdr
+      ? (matchedHerdrSpace && (!finalSpaceRef || matchedHerdrSpace.id === finalSpaceRef || matchedHerdrSpace.spaceKey === finalSpaceRef || matchedHerdrSpace.name.toLowerCase() === finalSpaceRef.toLowerCase())
+          ? matchedHerdrSpace
+          : resolveTargetHerdrSpace(finalSpaceRef, cwd || undefined, remoteMachine))
+      : undefined;
+    const spaceFoldersForWork = finalHerdrSpace
+      ? [...new Set([finalHerdrSpace.folder, ...finalHerdrSpace.extraDirs].filter((d): d is string => Boolean(d?.trim())))]
+      : undefined;
+    const launch = targetIsHerdr
+      ? resolveHerdrLaunch(app, route, input.herdrAgent, input.herdrModel, {
+          ...(input.herdrThinkingLevel?.trim() ? { thinkingLevel: input.herdrThinkingLevel.trim() } : {}),
+          ...(finalHerdrSpace ? { space: finalHerdrSpace.id, spaceName: finalHerdrSpace.name } : finalSpaceRef ? { space: finalSpaceRef } : {}),
+          ...(input.herdrWorktree !== undefined ? { worktree: input.herdrWorktree } : {}),
+          ...(spaceFoldersForWork?.length ? { extraDirs: spaceFoldersForWork } : {}),
+        })
+      : undefined;
     const w: Work = {
       id,
       ownerBotId: bot.id,
@@ -945,6 +1087,10 @@ export async function assignWork(
     ...(w.opencodeModel?.assignee === assignee ? { opencodeModelSelection: copy(w.opencodeModel.selection) } : {}),
     ...(w.herdrLaunch?.assignee === assignee && w.herdrLaunch.agent ? { herdrAgent: w.herdrLaunch.agent } : {}),
     ...(w.herdrLaunch?.assignee === assignee && w.herdrLaunch.model ? { herdrModel: w.herdrLaunch.model } : {}),
+    ...(w.herdrLaunch?.assignee === assignee && w.herdrLaunch.thinkingLevel ? { herdrThinkingLevel: w.herdrLaunch.thinkingLevel } : {}),
+    ...(w.herdrLaunch?.assignee === assignee && w.herdrLaunch.space ? { herdrSpace: w.herdrLaunch.space } : {}),
+    ...(w.herdrLaunch?.assignee === assignee && w.herdrLaunch.worktree ? { herdrWorktree: true } : {}),
+    ...(w.herdrLaunch?.assignee === assignee && w.herdrLaunch.extraDirs?.length ? { herdrExtraDirs: copy(w.herdrLaunch.extraDirs) } : {}),
     connectedFolders: copy(l.data.settings.connectedFolders),
     context: reopenGoal !== undefined ? "" : (explicitContext ?? ""),
     dispatch,
@@ -1036,7 +1182,7 @@ export async function reassignWork(
   assignee: string,
   key: string,
   t3ProjectId?: string,
-  herdrOptions?: { herdrAgent?: string; herdrModel?: string },
+  herdrOptions?: { herdrAgent?: string; herdrModel?: string; herdrThinkingLevel?: string; herdrSpace?: string; herdrWorktree?: boolean },
   t3Selection?: T3ModelSelection,
   opencodeSelection?: OpenCodeModelSelection,
 ) {
@@ -1046,9 +1192,12 @@ export async function reassignWork(
   requireDispatcher(app, l, assignee);
   const explicitHerdrAgent = herdrOptions?.herdrAgent?.trim() || undefined;
   const explicitHerdrModel = herdrOptions?.herdrModel?.trim() || undefined;
+  const explicitHerdrThinkingLevel = herdrOptions?.herdrThinkingLevel?.trim() || undefined;
+  const explicitHerdrSpace = herdrOptions?.herdrSpace?.trim() || undefined;
+  const explicitHerdrWorktree = herdrOptions?.herdrWorktree;
   const targetIsHerdr = isHerdrAssignee(app, l, assignee);
-  if ((explicitHerdrAgent || explicitHerdrModel) && !targetIsHerdr) {
-    throw new Error("herdrAgent 和 herdrModel 只对 Herdr 生效，派活对象须为 Herdr 执行器");
+  if ((explicitHerdrAgent || explicitHerdrModel || explicitHerdrThinkingLevel || explicitHerdrSpace || explicitHerdrWorktree !== undefined) && !targetIsHerdr) {
+    throw new Error("herdrAgent、herdrModel、herdrThinkingLevel、herdrSpace 和 herdrWorktree 只对 Herdr 生效，派活对象须为 Herdr 执行器");
   }
   if (t3ProjectId !== undefined) w.t3Project = t3Project(app, assignee, t3ProjectId);
   if (t3Selection !== undefined) w.t3Model = t3Model(app, assignee, t3Selection);
@@ -1058,14 +1207,51 @@ export async function reassignWork(
   if (targetIsHerdr) {
     const previousAgent = w.herdrLaunch?.agent ?? previousAssignment?.brief.herdrAgent;
     const previousModel = w.herdrLaunch?.model ?? previousAssignment?.brief.herdrModel;
+    const previousThinkingLevel = w.herdrLaunch?.thinkingLevel ?? previousAssignment?.brief.herdrThinkingLevel;
+    const previousSpace = w.herdrLaunch?.assignee === assignee ? (w.herdrLaunch.space ?? previousAssignment?.brief.herdrSpace) : undefined;
+    const previousSpaceName = w.herdrLaunch?.assignee === assignee ? w.herdrLaunch.spaceName : undefined;
+    const previousWorktree = w.herdrLaunch?.assignee === assignee ? (w.herdrLaunch.worktree ?? previousAssignment?.brief.herdrWorktree) : undefined;
+    const previousExtraDirs = w.herdrLaunch?.assignee === assignee ? (w.herdrLaunch.extraDirs ?? previousAssignment?.brief.herdrExtraDirs) : undefined;
     const nextAgent = explicitHerdrAgent ?? previousAgent;
     const sameAgent = !explicitHerdrAgent || !previousAgent || explicitHerdrAgent.toLowerCase() === previousAgent.toLowerCase();
     const nextModel = explicitHerdrModel ?? (sameAgent ? previousModel : undefined);
-    if (nextAgent || nextModel) {
+    const sameModel = !explicitHerdrModel || !previousModel || explicitHerdrModel.toLowerCase() === previousModel.toLowerCase();
+    const nextThinkingLevel = explicitHerdrThinkingLevel ?? (sameAgent && sameModel ? previousThinkingLevel : undefined);
+    const targetMachine = remoteHerdrMachine(app, l, assignee);
+    const herdrConnector = app.herdrConnector();
+    const herdrHomeDir = herdrConnector?.pathContext?.homeDir ?? herdrConnector?.pathContext?.env?.HOME;
+    const resolvedExplicitSpace = explicitHerdrSpace
+      ? resolveSpaceMatch(app.herdrSpacesCached(), {
+          space: explicitHerdrSpace,
+          ...(targetMachine ? { machine: targetMachine } : {}),
+          ...(herdrHomeDir ? { homeDir: herdrHomeDir } : {}),
+        })
+      : undefined;
+    if (resolvedExplicitSpace?.ambiguous?.length) {
+      throw new Error(`存在多个同名 Herdr 空间「${explicitHerdrSpace}」，请改用空间 ID：${resolvedExplicitSpace.ambiguous.map((s) => `${s.name}(${s.id})`).join("、")}`);
+    }
+    const nextSpace = resolvedExplicitSpace?.matched?.id ?? explicitHerdrSpace ?? previousSpace;
+    const nextSpaceName = explicitHerdrSpace ? resolvedExplicitSpace?.matched?.name : previousSpaceName;
+    const nextExtraDirs = explicitHerdrSpace
+      ? resolvedExplicitSpace?.matched
+        ? [...new Set([resolvedExplicitSpace.matched.folder, ...resolvedExplicitSpace.matched.extraDirs].filter((d): d is string => Boolean(d?.trim())))]
+        : undefined
+      : previousExtraDirs;
+    const nextWorktree = explicitHerdrWorktree !== undefined ? explicitHerdrWorktree : previousWorktree;
+    if (nextAgent || nextModel || nextThinkingLevel || nextSpace || nextWorktree || nextExtraDirs?.length) {
       const personTexts = explicitHerdrAgent && explicitHerdrAgent.toLowerCase() !== previousAgent?.toLowerCase()
         ? l.data.messages.filter(m => m.threadId === w.threadId && m.author.kind === "person").slice(-6).map(m => m.text)
         : undefined;
-      nextHerdrLaunch = herdrLaunch(app, assignee, nextAgent, nextModel, personTexts, previousAgent);
+      const base = nextAgent || nextModel || nextThinkingLevel
+        ? herdrLaunch(app, assignee, nextAgent, nextModel, personTexts, previousAgent, nextThinkingLevel)
+        : { assignee };
+      nextHerdrLaunch = {
+        ...base,
+        ...(nextSpace ? { space: nextSpace } : {}),
+        ...(nextSpaceName ? { spaceName: nextSpaceName } : {}),
+        ...(nextWorktree ? { worktree: true } : {}),
+        ...(nextExtraDirs?.length ? { extraDirs: copy(nextExtraDirs) } : {}),
+      };
     } else if (w.herdrLaunch) {
       nextHerdrLaunch = null;
     }
@@ -1136,7 +1322,8 @@ export async function recoverAssignment(app: DeepBotApp, assignmentId: string) {
 export function artifactContext(app: DeepBotApp, l: Readonly<Ledger>, w: Work, cwd = w.cwd): ArtifactFileContext {
   const bot = l.data.bots.find(b => b.id === w.ownerBotId);
   if (!bot) throw new Error("产物所属 Bot 不存在");
-  return { cwd, roots: app.rootsOf(bot, l), settings: copy(l.data.settings) };
+  const extra = w.herdrLaunch ? [w.cwd, ...(w.herdrLaunch.extraDirs ?? [])].filter(Boolean) : [];
+  return { cwd, roots: [...app.rootsOf(bot, l), ...extra], settings: copy(l.data.settings) };
 }
 
 export async function artifactCommand(
