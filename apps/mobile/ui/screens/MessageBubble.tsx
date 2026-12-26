@@ -6,13 +6,66 @@ import { Icon } from "../../../desktop/ui/components/Icon";
 import { MarkdownImage } from "../../../desktop/ui/components/MarkdownImage";
 import { measureRect } from "../../../desktop/ui/components/motion";
 import { PulsingDots } from "../../../desktop/ui/components/PulsingDots";
-import { botFill } from "../../../desktop/ui/theme/avatar";
+import { botAccentTone, botFill } from "../../../desktop/ui/theme/avatar";
 import { fitChatImageBox, INLINE_IMAGE_MAX_HEIGHT, inlineImageMaxWidth, type ChatImageState, type ImageDimensions } from "../chat-images";
 import * as m from "../client";
 import { prepareMobileMarkdown } from "../markdown-document";
 import { fileLinkDisplayName, markdownBubbleImageMaxWidth, resolveMessageImagePreview } from "../markdown-preview";
+import { resolveMessageWorkBadge } from "../messages";
 import { hasBlockMarkdown } from "../text";
 import { ChatFileLabel } from "./shared";
+
+function WorkDeliveryHeader(props: {
+  label: string;
+  accent: string;
+  headerTestID?: string;
+  titleTestID?: string;
+}) {
+  const tone = computed(() => botAccentTone(props.accent));
+  return (
+    <View
+      class="min-w-0 flex-row items-center gap-2 border-b px-3.5 py-2"
+      style={{ backgroundColor: tone().surface, borderBottomColor: tone().divider }}
+      testID={props.headerTestID}
+    >
+      <View class="h-4 w-[3.5px] shrink-0 rounded-full" style={{ backgroundColor: tone().bar }} />
+      <View class="shrink-0">
+        <Icon name="check" size={14} strokeWidth={2.4} color={tone().ink} />
+      </View>
+      <Text
+        class="min-w-0 shrink line-clamp-1 text-body font-bold"
+        style={{ color: tone().ink }}
+        testID={props.titleTestID}
+      >
+        {props.label}
+      </Text>
+    </View>
+  );
+}
+
+function WorkReceiptTag(props: {
+  label: string;
+  insetForImages?: boolean;
+  tagTestID?: string;
+  titleTestID?: string;
+}) {
+  return (
+    <View
+      class={`min-w-0 max-w-full flex-row items-center gap-1.5 self-start rounded-full border border-edge bg-card px-2.5 py-0.5 ${props.insetForImages ? "mx-2 mt-0.5" : ""}`}
+      testID={props.tagTestID}
+    >
+      <View class="shrink-0">
+        <Icon name="activity" size={11} strokeWidth={2} color={token("muted-foreground")} />
+      </View>
+      <Text
+        class="min-w-0 shrink line-clamp-1 text-caption font-medium text-muted-foreground"
+        testID={props.titleTestID}
+      >
+        {props.label}
+      </Text>
+    </View>
+  );
+}
 
 function Attachment(p: {
   hostId: string;
@@ -210,9 +263,11 @@ export function MobileMessageBubble(props: {
   const isMine = computed(() => props.msg.mine);
   const isPerson = computed(() => isMine() || !!props.msg.authorName);
   const hasReply = computed(() => !!props.replySummary);
-  const hasWorkTitle = computed(() => !props.msg.mine && !!props.msg.workTitle);
-  const isWorkDelivery = computed(() => hasWorkTitle() && (props.msg.workRole ?? (props.msg.kind === "result" ? "delivery" : "receipt")) === "delivery");
-  const workLabel = computed(() => (hasWorkTitle() ? `${isWorkDelivery() ? "事项交付" : "事项动态"} · ${props.msg.workTitle ?? ""}` : ""));
+  const workBadge = computed(() => resolveMessageWorkBadge(props.msg));
+  const hasWorkTitle = computed(() => workBadge() !== null);
+  const isWorkDelivery = computed(() => workBadge()?.role === "delivery");
+  const isWorkReceipt = computed(() => workBadge()?.role === "receipt");
+  const workTone = computed(() => botAccentTone(props.accent));
   const hasText = computed(() => !!props.msg.text);
   const images = () => props.msg.images ?? [];
   const files = () => props.msg.files ?? [];
@@ -241,11 +296,15 @@ export function MobileMessageBubble(props: {
     if (imageOnly()) {
       return `max-w-[85%] gap-1.5 ${isMine() ? "self-end items-end" : "self-start items-start"}`;
     }
+    if (isWorkDelivery()) {
+      return `max-w-[85%] self-start overflow-hidden rounded-bubble rounded-bl-[6px] border bg-muted ${blockMarkdown() ? "w-[85%]" : ""}`;
+    }
     const padding = hasImages() ? "p-2" : "px-4 py-2.5";
     return `max-w-[85%] gap-2 rounded-bubble ${padding} ${isMine() ? "self-end rounded-br-[6px]" : `self-start rounded-bl-[6px] bg-muted ${blockMarkdown() ? "w-[85%]" : ""}`}`;
   };
   const bubbleStyle = () => ({
     ...(!imageOnly() && isMine() ? { backgroundColor: botFill(props.accent) } : {}),
+    ...(!imageOnly() && isWorkDelivery() ? { borderColor: workTone().border } : {}),
     ...(props.selected ? { opacity: 0 } : {}),
   });
   return <View class={`w-full gap-1 ${isMine() ? "items-end" : "items-start"}`} testID={`mobile-message-row-${props.msg.id}`}>
@@ -259,7 +318,23 @@ export function MobileMessageBubble(props: {
       onLongPress={e => props.onLongPress(props.msg, bubbleRef, e.pagePosition.y)}
       class={bubbleClass()}
       style={bubbleStyle()}>
-      <If when={hasWorkTitle()}><Text class={`${hasImages() ? "mb-0.5 px-2 pt-0.5" : "mb-0.5"} text-caption ${isWorkDelivery() ? "font-bold text-foreground" : "font-medium text-muted-foreground"}`}>{workLabel()}</Text></If>
+      <If when={isWorkDelivery()}>
+        <WorkDeliveryHeader
+          label={workBadge()?.label ?? ""}
+          accent={props.accent}
+          headerTestID={`mobile-message-work-header-${props.msg.id}`}
+          titleTestID={`mobile-message-work-title-${props.msg.id}`}
+        />
+      </If>
+      <View class={isWorkDelivery() ? (hasImages() ? "min-w-0 max-w-full gap-2 p-2" : "min-w-0 max-w-full gap-2 px-4 py-2.5") : imageOnly() ? "min-w-0 max-w-full gap-1.5" : "min-w-0 max-w-full gap-2"}>
+      <If when={isWorkReceipt()}>
+        <WorkReceiptTag
+          label={workBadge()?.label ?? ""}
+          insetForImages={hasImages()}
+          tagTestID={`mobile-message-work-tag-${props.msg.id}`}
+          titleTestID={`mobile-message-work-title-${props.msg.id}`}
+        />
+      </If>
       <If when={hasImages()}><View class="gap-1.5">
         <Each of={images()} key={i => i.id}>{i => <Attachment
           hostId={props.bot.hostId}
@@ -321,6 +396,7 @@ export function MobileMessageBubble(props: {
           paragraph: "text-message font-medium text-foreground", strong: "font-semibold", heading: "text-nav font-semibold text-foreground",
           link: "text-message font-medium text-foreground underline" }} />}>
         <Text class={`text-message font-medium ${isMine() ? "text-white" : "text-foreground"}`}>{props.msg.text}</Text></If></View></If>
+      </View>
     </View>
   </View>;
 }
@@ -336,48 +412,70 @@ export function FloatingMessagePreview(props: {
 }) {
   const isMine = computed(() => props.msg.mine);
   const isPerson = computed(() => isMine() || !!props.msg.authorName);
-  const hasWorkTitle = computed(() => !props.msg.mine && !!props.msg.workTitle);
-  const workLabel = computed(() => {
-    if (!hasWorkTitle()) return "";
-    const delivery = (props.msg.workRole ?? (props.msg.kind === "result" ? "delivery" : "receipt")) === "delivery";
-    return `${delivery ? "事项交付" : "事项动态"} · ${props.msg.workTitle ?? ""}`;
-  });
+  const workBadge = computed(() => resolveMessageWorkBadge(props.msg));
+  const isWorkDelivery = computed(() => workBadge()?.role === "delivery");
+  const isWorkReceipt = computed(() => workBadge()?.role === "receipt");
+  const workTone = computed(() => botAccentTone(props.accent));
   const imageCount = computed(() => props.msg.images?.length ?? 0);
   const hasText = computed(() => !!props.msg.text);
   const isTruncated = computed(() => props.truncated);
   const displayPreview = () => props.previewText || props.msg.text;
+  const previewClass = () => {
+    const widthClass = isTruncated() ? "max-w-[82%]" : "max-w-[85%]";
+    if (isWorkDelivery()) {
+      return `${widthClass} self-start overflow-hidden rounded-bubble rounded-bl-[6px] border bg-muted shadow-popover ${!isTruncated() && hasBlockMarkdown(props.msg.text) ? "w-[85%]" : ""}`;
+    }
+    return `${widthClass} gap-2 rounded-bubble px-4 py-2.5 shadow-popover ${isMine() ? "self-end rounded-br-[6px]" : `self-start rounded-bl-[6px] bg-muted ${!isTruncated() && hasBlockMarkdown(props.msg.text) ? "w-[85%]" : ""}`}`;
+  };
   return <View
     testID="mobile-message-menu-preview"
     onLayout={e => props.onHeight(e.bounds.size.height)}
-    class={`${isTruncated() ? "max-w-[82%]" : "max-w-[85%]"} gap-2 rounded-bubble px-4 py-2.5 shadow-popover ${isMine() ? "self-end rounded-br-[6px]" : `self-start rounded-bl-[6px] bg-muted ${!isTruncated() && hasBlockMarkdown(props.msg.text) ? "w-[85%]" : ""}`}`}
+    class={previewClass()}
     android={{ elevation: 10 }}
     style={{
       maxHeight: props.maxBubbleHeight,
       overflow: "hidden",
       pointerEvents: "none",
       ...(isMine() ? { backgroundColor: botFill(props.accent) } : {}),
+      ...(isWorkDelivery() ? { borderColor: workTone().border } : {}),
     }}
   >
-    <If when={!!props.msg.authorName}><Text class="text-caption font-semibold text-muted-foreground">{props.msg.authorName}</Text></If>
-    <If when={hasWorkTitle()}><Text class="mb-0.5 line-clamp-1 text-caption font-semibold text-muted-foreground">{workLabel()}</Text></If>
-    <If when={imageCount() > 0}><View class="flex-row items-center gap-1.5">
-      <Icon name="image" size={16} color={isMine() ? token("primary-foreground") : token("muted-foreground")} />
-      <Text class={`text-meta font-medium ${isMine() ? "text-white" : "text-muted-foreground"}`}>{imageCount() > 1 ? `${imageCount()} 张图片` : "图片"}</Text>
-    </View></If>
-    <If when={hasText()}><If when={isTruncated()} else={
-      <If when={isPerson()} else={<TextView markdown={props.msg.text} links="report" classes={{ root: "text-message font-medium text-foreground",
-        paragraph: "text-message font-medium text-foreground", strong: "font-semibold", heading: "text-nav font-semibold text-foreground",
-        link: "text-message font-medium text-foreground underline" }} />}>
-        <Text class={`text-message font-medium ${isMine() ? "text-white" : "text-foreground"}`}>{props.msg.text}</Text>
+    <If when={isWorkDelivery()}>
+      <WorkDeliveryHeader
+        label={workBadge()?.label ?? ""}
+        accent={props.accent}
+        headerTestID="mobile-message-menu-work-header"
+        titleTestID="mobile-message-menu-work-title"
+      />
+    </If>
+    <View class={isWorkDelivery() ? "min-w-0 max-w-full gap-2 px-4 py-2.5" : "min-w-0 max-w-full gap-2"}>
+      <If when={!!props.msg.authorName}><Text class="text-caption font-semibold text-muted-foreground">{props.msg.authorName}</Text></If>
+      <If when={isWorkReceipt()}>
+        <WorkReceiptTag
+          label={workBadge()?.label ?? ""}
+          tagTestID="mobile-message-menu-work-tag"
+          titleTestID="mobile-message-menu-work-title"
+        />
       </If>
-    }>
-      <Text
-        testID="mobile-message-menu-preview-text"
-        style={{ numberOfLines: props.maxLines, textOverflow: "ellipsis" }}
-        class={`text-message font-medium ${isMine() ? "text-white" : "text-foreground"}`}
-      >
-        {displayPreview()}
-      </Text>
-    </If></If>
+      <If when={imageCount() > 0}><View class="flex-row items-center gap-1.5">
+        <Icon name="image" size={16} color={isMine() ? token("primary-foreground") : token("muted-foreground")} />
+        <Text class={`text-meta font-medium ${isMine() ? "text-white" : "text-muted-foreground"}`}>{imageCount() > 1 ? `${imageCount()} 张图片` : "图片"}</Text>
+      </View></If>
+      <If when={hasText()}><If when={isTruncated()} else={
+        <If when={isPerson()} else={<TextView markdown={props.msg.text} links="report" classes={{ root: "text-message font-medium text-foreground",
+          paragraph: "text-message font-medium text-foreground", strong: "font-semibold", heading: "text-nav font-semibold text-foreground",
+          link: "text-message font-medium text-foreground underline" }} />}>
+          <Text class={`text-message font-medium ${isMine() ? "text-white" : "text-foreground"}`}>{props.msg.text}</Text>
+        </If>
+      }>
+        <Text
+          testID="mobile-message-menu-preview-text"
+          style={{ numberOfLines: props.maxLines, textOverflow: "ellipsis" }}
+          class={`text-message font-medium ${isMine() ? "text-white" : "text-foreground"}`}
+        >
+          {displayPreview()}
+        </Text>
+      </If></If>
+    </View>
   </View>;
 }

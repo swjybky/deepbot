@@ -11,7 +11,7 @@ import { preview } from "../attachments";
 import { MobileAttentionCard } from "../AttentionCard";
 import { buildMobileTimeline } from "../attentions";
 import * as m from "../client";
-import { computeMessageMenuLayout, copyableText, createReplyDraft, resolveReplySummary, type MessageMenuAnchor } from "../messages";
+import { computeMessageMenuLayout, copyableText, createReplyDraft, resolveMessageWorkBadge, resolveReplySummary, type MessageMenuAnchor } from "../messages";
 import { ReplyProgress } from "../ReplyProgress";
 import * as voice from "../voice";
 import { VOICE_MAX_MS } from "../voice-config";
@@ -135,12 +135,14 @@ export function ChatScreen() {
   const menuLayout = computed(() => {
     const target = menuTarget();
     if (!target) return null;
+    const workBadge = resolveMessageWorkBadge(target);
     return computeMessageMenuLayout({
       anchor: menuAnchor(),
       viewportHeight: windowSize().height,
       topInset: safeTop(),
       bottomInset: bottomInset(),
-      hasWorkTitle: !target.mine && !!target.workTitle,
+      hasWorkTitle: workBadge !== null,
+      ...(workBadge ? { workRole: workBadge.role } : {}),
       imageCount: target.images?.length ?? 0,
       text: target.text || target.files?.map(file => file.name).join("\n") || "",
       markdown: !target.mine,

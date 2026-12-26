@@ -19,6 +19,7 @@ import {
   formatMessagePreviewText,
   projectMessage,
   quotePreview,
+  resolveMessageWorkBadge,
   resolveReplySummary,
 } from "../ui/messages.ts";
 
@@ -79,19 +80,41 @@ test("mobile message quote and copy helpers normalize previews, handle pure imag
     text: "我的原始问题",
   });
 
-  // projectMessage preserves explicit workRole and infers legacy workRole from kind.
+  // projectMessage preserves explicit workRole, infers legacy workRole from kind, normalizes whitespace, and drops blank titles.
   const deliveryLine = projectMessage({
     id: "m-del", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" },
     kind: "result", text: "交付正文", createdAt: 130, requestId: "delivery:1",
-    workId: "w-1", workTitle: "整理清单",
+    workId: "w-1", workTitle: "整理\n清单",
   });
   const receiptLine = projectMessage({
     id: "m-rec", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" },
     kind: "text", text: "已排队", createdAt: 131, requestId: "work-send-ack:1",
     workId: "w-1", workTitle: "整理清单", workRole: "receipt",
   });
+  const blankTitleLine = projectMessage({
+    id: "m-blank", threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" },
+    kind: "result", text: "无有效标题", createdAt: 132, requestId: "delivery:blank",
+    workId: "w-1", workTitle: "   \n\t ",
+  });
   assert.equal(deliveryLine.workRole, "delivery");
+  assert.equal(deliveryLine.workTitle, "整理 清单");
   assert.equal(receiptLine.workRole, "receipt");
+  assert.equal(blankTitleLine.workTitle, undefined);
+  assert.equal(blankTitleLine.workRole, undefined);
+
+  assert.deepEqual(resolveMessageWorkBadge(deliveryLine), {
+    role: "delivery",
+    title: "整理 清单",
+    label: "事项交付 · 整理 清单",
+  });
+  assert.deepEqual(resolveMessageWorkBadge(receiptLine), {
+    role: "receipt",
+    title: "整理清单",
+    label: "事项动态 · 整理清单",
+  });
+  assert.equal(resolveMessageWorkBadge(blankTitleLine), null);
+  assert.equal(resolveMessageWorkBadge({ ...deliveryLine, mine: true }), null);
+  assert.equal(resolveMessageWorkBadge(botLine), null);
 
   // Prefers server-captured replyText, falls back to loaded target message, returns undefined when missing.
   assert.equal(
@@ -166,7 +189,7 @@ test("Android DeviceRelay forwards quotes for both Bot and user messages and syn
     const initial = await forward({ type: "message.history", requestId: watchId, threadId: bot.threadId, limit: 10 });
     assert.equal(initial.ok, true);
 
-    // Seed one user message, one Bot message linked to a work, and one pure-image message.
+    // Seed one user message, one Bot receipt, one Bot delivery, and one pure-image message.
     const work = await pc.createWork("xiaocai", {
       title: "引用验证事项",
       goal: "检查引用字段",
@@ -175,12 +198,14 @@ test("Android DeviceRelay forwards quotes for both Bot and user messages and syn
     }, "seed-work");
     const userMsgId = "msg-seed-user";
     const botMsgId = "msg-seed-bot";
+    const deliveryMsgId = "msg-seed-delivery";
     const imgMsgId = "msg-seed-img";
     await pc.mutate(l => {
       const now = Date.now();
       l.data.messages.push(
         { id: userMsgId, threadId: bot.threadId, author: { kind: "person", id: "me" }, kind: "text", text: "用户原文第一行\n第二行", createdAt: now - 30, requestId: "seed-u" },
-        { id: botMsgId, threadId: bot.threadId, author: { kind: "bot", id: "xiaocai" }, kind: "text", text: "**Bot 回复**\n明细", createdAt: now - 20, requestId: "seed-b", workId: work.id, workTitle: work.title },
+        { id: botMsgId, threadId: bot.threadId, author: { kind: "bot", id: "xiaocai" }, kind: "text", text: "**Bot 回复**\n明细", createdAt: now - 20, requestId: "seed-b", workId: work.id, workTitle: work.title, workRole: "receipt" },
+        { id: deliveryMsgId, threadId: bot.threadId, author: { kind: "bot", id: "xiaocai" }, kind: "result", text: "交付成果正文", createdAt: now - 15, requestId: "seed-d", workId: work.id, workTitle: work.title, workRole: "delivery" },
         { id: imgMsgId, threadId: bot.threadId, author: { kind: "bot", id: "xiaocai" }, kind: "text", text: "", createdAt: now - 10, requestId: "seed-i", images: [{ id: "img-sha", name: "shot.png", mimeType: "image/png" }] },
       );
     });
@@ -249,12 +274,25 @@ test("Android DeviceRelay forwards quotes for both Bot and user messages and syn
     const histBotQuote = reloaded.event.messages.find(m => m.requestId === reqQuoteBot);
     const histUserQuote = reloaded.event.messages.find(m => m.requestId === reqQuoteUser);
     const histImgQuote = reloaded.event.messages.find(m => m.requestId === reqQuoteImg);
+    const histReceipt = reloaded.event.messages.find(m => m.id === botMsgId);
+    const histDelivery = reloaded.event.messages.find(m => m.id === deliveryMsgId);
     assert.equal(histBotQuote?.replyTo, botMsgId);
     assert.equal(histBotQuote?.replyText, "**Bot 回复** 明细");
     assert.equal(histUserQuote?.replyTo, userMsgId);
     assert.equal(histUserQuote?.replyText, "用户原文第一行 第二行");
     assert.equal(histImgQuote?.replyTo, imgMsgId);
     assert.equal(histImgQuote?.replyText, "图片");
+    // Sync preserves desktop workTitle and workRole across DeviceRelay history into mobile projection.
+    assert.deepEqual(resolveMessageWorkBadge(projectMessage(histReceipt)), {
+      role: "receipt",
+      title: "引用验证事项",
+      label: "事项动态 · 引用验证事项",
+    });
+    assert.deepEqual(resolveMessageWorkBadge(projectMessage(histDelivery)), {
+      role: "delivery",
+      title: "引用验证事项",
+      label: "事项交付 · 引用验证事项",
+    });
   } finally {
     link?.stop();
     await pc?.close();
@@ -332,6 +370,7 @@ test("floating long-press preview layout keeps normal bubbles anchored, clamps e
     topInset: 48,
     bottomInset: 24,
     hasWorkTitle: true,
+    workRole: "delivery",
     imageCount: 0,
     text: fullText,
     markdown: true,
@@ -342,6 +381,30 @@ test("floating long-press preview layout keeps normal bubbles anchored, clamps e
   assert.ok(!superLong.previewText.includes("【尾段校验码-LONG-END-999】"));
   assert.ok(!superLong.previewText.includes("**"));
   assert.ok(superLong.top + superLong.maxBubbleHeight + superLong.menuGap + 108 <= 860 - 24 - 16);
+
+  const deliveryPreview = computeMessageMenuLayout({
+    anchor: { top: 120, height: 320 },
+    viewportHeight: 600,
+    topInset: 40,
+    bottomInset: 180,
+    hasWorkTitle: true,
+    workRole: "delivery",
+    imageCount: 0,
+    text: "一\n二\n三\n四\n五\n六",
+    markdown: true,
+  });
+  const receiptPreview = computeMessageMenuLayout({
+    anchor: { top: 120, height: 320 },
+    viewportHeight: 600,
+    topInset: 40,
+    bottomInset: 180,
+    hasWorkTitle: true,
+    workRole: "receipt",
+    imageCount: 0,
+    text: "一\n二\n三\n四\n五\n六",
+    markdown: true,
+  });
+  assert.ok(deliveryPreview.maxLines <= receiptPreview.maxLines);
 
   const longLine = { id: "m-super", mine: false, kind: "text", text: fullText, time: 999, workId: "w-1" };
   assert.equal(copyableText(longLine), fullText);

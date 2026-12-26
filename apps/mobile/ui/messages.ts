@@ -1,9 +1,10 @@
 import type { Line } from "./attentions.ts";
-import type { Message } from "../../../packages/agent/src/protocol.ts";
+import type { Message, MessageWorkRole } from "../../../packages/agent/src/protocol.ts";
 import { isViewerMessage } from "../../../packages/agent/src/wire-values.ts";
 
 export function projectMessage(m: Message, guestAccountId?: string): Line {
   const mine = isViewerMessage(m.author, guestAccountId);
+  const workTitle = m.workTitle ? singleLine(m.workTitle) : "";
   return {
     id: m.id, mine, kind: m.kind, text: m.text, time: m.createdAt, images: m.images,
     ...(m.files?.length ? { files: m.files } : {}),
@@ -12,8 +13,27 @@ export function projectMessage(m: Message, guestAccountId?: string): Line {
     ...(m.replyText ? { replyText: m.replyText } : {}),
     ...(m.attentionId ? { attentionId: m.attentionId } : {}),
     ...(m.workId ? { workId: m.workId } : {}),
-    ...(m.workTitle ? { workTitle: m.workTitle } : {}),
-    ...(m.workTitle ? { workRole: m.workRole ?? (m.kind === "result" ? "delivery" : "receipt") } : {}),
+    ...(workTitle ? { workTitle, workRole: m.workRole ?? (m.kind === "result" ? "delivery" : "receipt") } : {}),
+  };
+}
+
+export type MessageWorkBadge = {
+  role: MessageWorkRole;
+  title: string;
+  label: string;
+};
+
+export function resolveMessageWorkBadge(
+  line: Pick<Line, "mine" | "kind" | "workTitle" | "workRole">,
+): MessageWorkBadge | null {
+  if (line.mine || !line.workTitle) return null;
+  const title = singleLine(line.workTitle);
+  if (!title) return null;
+  const role: MessageWorkRole = line.workRole ?? (line.kind === "result" ? "delivery" : "receipt");
+  return {
+    role,
+    title,
+    label: `${role === "delivery" ? "事项交付" : "事项动态"} · ${title}`,
   };
 }
 
@@ -81,6 +101,7 @@ export type MessageMenuLayoutInput = {
   topInset: number;
   bottomInset: number;
   hasWorkTitle: boolean;
+  workRole?: MessageWorkRole;
   imageCount: number;
   text: string;
   markdown: boolean;
@@ -103,7 +124,8 @@ const MENU_GAP = 10;
 const DEFAULT_MENU_HEIGHT = 108;
 const LINE_HEIGHT = 25;
 const BUBBLE_VERTICAL_PADDING = 20;
-const WORK_TITLE_OVERHEAD = 26;
+const WORK_RECEIPT_OVERHEAD = 30;
+const WORK_DELIVERY_OVERHEAD = 40;
 const IMAGE_BADGE_OVERHEAD = 28;
 const MAX_PREVIEW_CAP = 280;
 
@@ -162,7 +184,11 @@ export function computeMessageMenuLayout(input: MessageMenuLayoutInput): Message
   const maxBubbleHeight = Math.max(72, Math.min(previewCap, roomForBubble));
   const overhead =
     BUBBLE_VERTICAL_PADDING +
-    (input.hasWorkTitle ? WORK_TITLE_OVERHEAD : 0) +
+    (input.hasWorkTitle
+      ? input.workRole === "delivery"
+        ? WORK_DELIVERY_OVERHEAD
+        : WORK_RECEIPT_OVERHEAD
+      : 0) +
     (input.imageCount > 0 ? IMAGE_BADGE_OVERHEAD : 0);
   const maxLines = Math.max(
     2,
