@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import {
+  agentMenuLabel,
   resolveHerdrComposerControls,
   resolveNewChatAgentEntries,
 } from "../ui/features/herdr/herdr-chat-model";
@@ -15,9 +16,12 @@ import {
   herdrPendingPaneAgents,
   herdrWorkspaces,
   loadAndFollowPaneChat,
+  parseHerdrSnapshot,
+  resolveActiveHerdrWorkspace,
   resolvePaneAgent,
   selectHerdrPane,
   selectedHerdrPaneId,
+  setHerdrWorkspaceWorktree,
   switchHerdrEffort,
   switchHerdrModel,
   type HerdrPaneInfo,
@@ -85,6 +89,135 @@ test("clicking workspace new-chat button opens agent selection popover instead o
   await app.waitFor("id:new-herdr-agent-dialog");
   await app.press("id:new-herdr-agent-dialog >> text:取消");
   await app.waitFor("id:new-herdr-agent-dialog", { state: "gone" });
+});
+
+test("clicking Herdr header new button opens full Alma-aligned menu with brand icons, worktree, other spaces, new space, and manage space", async () => {
+  const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: { herdrDemo: true } } });
+  const ws1 = makeWorkspace([makePane("hc:p1", "claude", "主空间对话", "hc:ws1", "/home/swj/project/deepbot")]);
+  const ws2: HerdrWorkspaceGroup = {
+    workspace_id: "hc:ws2",
+    name: "alama",
+    cwd: "/home/swj/project/alama",
+    panes: [makePane("hc:p2", "codex", "跨空间对话", "hc:ws2", "/home/swj/project/alama")],
+  };
+
+  await app.waitFor("id:surface-tab-herdr");
+  await app.host.send("herdr-workspaces", { workspaces: [ws1, ws2] });
+  await app.press("id:surface-tab-herdr");
+  await app.waitFor("id:herdr-new-space");
+
+  // Click top-right big '+' button
+  await app.press("id:herdr-new-space");
+  await app.waitFor("id:herdr-new-chat-popover");
+
+  // Header shows current workspace name; body lists terminal + brand-icon agents + install + worktree
+  expect(app.shows("id:herdr-new-chat-current-space")).toBe(true);
+  expect(app.texts().includes("deepbot")).toBe(true);
+  for (const key of ["terminal", "claude", "codex", "pi", "opencode", "agy", "grok"]) {
+    expect(app.shows(`id:herdr-new-chat-agent-${key}`)).toBe(true);
+    expect(app.shows(`id:herdr-new-chat-icon-${key}`)).toBe(true);
+  }
+  expect(app.shows("id:herdr-new-chat-install-agents")).toBe(true);
+  expect(app.shows("id:herdr-new-chat-worktree")).toBe(true);
+
+  // "在其他工作区" lists the other workspace with its quick-launch agent label
+  expect(app.shows("id:herdr-new-chat-other-spaces-label")).toBe(true);
+  expect(app.shows("id:herdr-new-chat-other-ws-hc:ws2")).toBe(true);
+
+  // Footer keeps "+ 新建空间…" and "管理空间…"
+  expect(app.shows("id:herdr-new-chat-new-space")).toBe(true);
+  expect(app.shows("id:herdr-new-chat-manage-space")).toBe(true);
+
+  // Toggle Worktree switch and verify state persists while menu is open
+  await app.press("id:herdr-new-chat-worktree");
+
+  // "安装更多智能体…" opens Settings -> 智能体
+  await app.press("id:herdr-new-chat-install-agents");
+  await app.waitFor("id:agent-settings");
+  await app.press("label:关闭设置");
+  await app.waitFor("id:agent-settings", { state: "gone" });
+
+  // Reopen menu -> "管理空间…" opens HerdrSpaceManageDialog for current space
+  await app.press("id:herdr-new-space");
+  await app.waitFor("id:herdr-new-chat-popover");
+  await app.press("id:herdr-new-chat-manage-space");
+  await app.waitFor("id:herdr-space-manage-dialog");
+  await app.press("id:herdr-space-manage-dialog >> text:取消");
+  await app.waitFor("id:herdr-space-manage-dialog", { state: "gone" });
+
+  // Reopen menu -> "+ 新建空间…" opens existing NewHerdrSpaceDialog
+  await app.press("id:herdr-new-space");
+  await app.waitFor("id:herdr-new-chat-popover");
+  await app.press("id:herdr-new-chat-new-space");
+  await app.waitFor("id:new-herdr-space-dialog");
+  await app.press("id:new-herdr-space-dialog >> text:取消");
+  await app.waitFor("id:new-herdr-space-dialog", { state: "gone" });
+});
+
+test("parseHerdrSnapshot, resolveActiveHerdrWorkspace, agentMenuLabel, and setHerdrWorkspaceWorktree sync workspace worktree state", async () => {
+  const parsed = parseHerdrSnapshot(
+    {
+      workspaces: [
+        {
+          workspace_id: "hc:ws1",
+          label: "deepbot",
+          folder: "/home/swj/project/deepbot",
+          git_repo: true,
+          worktree_setting: { on: true, base: "main" },
+        },
+        {
+          workspace_id: "hc:ws2",
+          label: "alama",
+          folder: "/home/swj/project/alama",
+          git_repo: true,
+          worktree_setting: { on: false, base: null },
+        },
+      ],
+      panes: [],
+    },
+    []
+  );
+  expect(parsed[0]?.gitRepo).toBe(true);
+  expect(parsed[0]?.worktreeOn).toBe(true);
+  expect(parsed[1]?.gitRepo).toBe(true);
+  expect(parsed[1]?.worktreeOn).toBeUndefined();
+
+  expect(resolveActiveHerdrWorkspace(parsed, makePane("p2", "codex", "t", "hc:ws2"), undefined)?.workspace_id).toBe("hc:ws2");
+  expect(resolveActiveHerdrWorkspace(parsed, undefined, undefined, "hc:ws2")?.workspace_id).toBe("hc:ws2");
+  expect(resolveActiveHerdrWorkspace(parsed, undefined, undefined)?.workspace_id).toBe("hc:ws1");
+
+  expect(agentMenuLabel("")).toBe("终端");
+  expect(agentMenuLabel("claude")).toBe("Claude Code");
+  expect(agentMenuLabel("agy")).toBe("Antigravity");
+  expect(agentMenuLabel("grok")).toBe("Grok Build");
+
+  const origFetch = globalThis.fetch;
+  const requests: { url: string; body: Record<string, unknown> }[] = [];
+  try {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+      requests.push({ url, body });
+      return new Response(JSON.stringify({ workspace: body.workspace, on: body.on, base: null }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    herdrBridge.set({ url: "http://127.0.0.1:41234", token: "tok-test" });
+    herdrWorkspaces.set(parsed);
+
+    const ok = await setHerdrWorkspaceWorktree("hc:ws2", true);
+    expect(ok).toBe(true);
+    expect(herdrWorkspaces().find((w) => w.workspace_id === "hc:ws2")?.worktreeOn).toBe(true);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.url).toContain("/api/herdr/worktree-settings");
+    expect(requests[0]?.body).toEqual({ workspace: "hc:ws2", on: true });
+  } finally {
+    globalThis.fetch = origFetch;
+    herdrBridge.set(null);
+    herdrWorkspaces.set([]);
+  }
 });
 
 test("switching from Claude pane to Antigravity pane clears Claude model/effort instead of leaking them", async () => {

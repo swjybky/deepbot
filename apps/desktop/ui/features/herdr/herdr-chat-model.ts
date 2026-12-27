@@ -179,6 +179,13 @@ export function resolveNewChatAgentEntries(installed: readonly string[] | null |
   return [HERDR_TERMINAL_ENTRY, ...known, ...extras];
 }
 
+export function agentMenuLabel(agent: string | null | undefined): string {
+  const key = normalizeHerdrAgentKey(agent);
+  if (!key) return HERDR_TERMINAL_ENTRY.menuLabel;
+  const found = HERDR_AGENT_CATALOG.find((entry) => entry.id === key);
+  return found ? found.menuLabel : agentDisplayName(key);
+}
+
 export function agentDisplayName(agent: string): string {
   switch (normalizeHerdrAgentKey(agent)) {
     case "claude":

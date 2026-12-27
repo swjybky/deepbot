@@ -1,19 +1,20 @@
-import { computed, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { computed, signal, Text, token, untracked, View, type ViewRef } from "nsh";
 import { Menu, titleBar, type MenuItem } from "nsh/desktop";
-import { IconButton, Pressable } from "../../components";
+import { Icon, IconButton, Pressable } from "../../components";
 import { bots } from "../../state/bots";
 import {
+  activeHerdrWorkspace,
   closeHerdrSearch,
   herdrAttentionCount,
+  herdrQuickCreatingWorkspaceId,
   herdrSearchOpen,
   herdrWorkingCount,
-  herdrWorkspaces,
   openHerdrSearch,
   refreshHerdr,
-  selectedHerdrPane,
 } from "../../state/herdr";
 import { isUnread } from "../../state/unread";
 import { appSurface, openHerdrSpaceManage, openModal, setAppSurface, sidebarMode, type AppSurface } from "../../state/ui";
+import { HerdrNewChatMenu } from "../herdr/HerdrNewChatMenu";
 
 export interface SidebarHeaderProps {
   onTeamModePress?: () => void;
@@ -31,6 +32,7 @@ export interface SidebarHeaderProps {
  */
 export function SidebarHeader(props: SidebarHeaderProps) {
   const toolbarWidth = signal(280);
+  const herdrNewMenuOpen = signal(false);
   const belowChrome = () => titleBar().left > 0 && toolbarWidth() < titleBar().left + 220;
   const surface = () => appSurface();
   const teamMode = () => sidebarMode() === "team";
@@ -38,6 +40,7 @@ export function SidebarHeader(props: SidebarHeaderProps) {
 
   const switchSurface = (next: AppSurface) => {
     if (surface() === next) return;
+    herdrNewMenuOpen.set(false);
     props.onSurfaceChange?.(next);
     setAppSurface(next);
   };
@@ -57,9 +60,8 @@ export function SidebarHeader(props: SidebarHeaderProps) {
     }`;
 
   const openHerdrHeaderMenu = () => {
-    const spaces = untracked(herdrWorkspaces);
-    const activeWsId = untracked(selectedHerdrPane)?.workspace_id || spaces[0]?.workspace_id || "";
-    const activeWs = spaces.find((w) => w.workspace_id === activeWsId);
+    herdrNewMenuOpen.set(false);
+    const activeWs = untracked(activeHerdrWorkspace);
     const searchActive = untracked(herdrSearchOpen);
     const items: MenuItem[] = [
       {
@@ -163,11 +165,26 @@ export function SidebarHeader(props: SidebarHeaderProps) {
             onPress={() => openHerdrHeaderMenu()}
             testID="herdr-header-menu"
           />
-          <IconButton
-            icon="plus"
-            label="新增工作区"
-            onPress={() => openModal("newHerdrSpace")}
-            testID="herdr-new-space"
+          <HerdrNewChatMenu
+            mode="header"
+            open={herdrNewMenuOpen()}
+            busy={Boolean(herdrQuickCreatingWorkspaceId())}
+            onOpenChange={(next) => herdrNewMenuOpen.set(next)}
+            placement="bottom"
+            align="end"
+            trigger={
+              <View
+                role="button"
+                accessibilityLabel="新建对话或空间"
+                tooltip="新建对话或空间"
+                testID="herdr-new-space"
+                class={`size-9 cursor-pointer select-none items-center justify-center rounded-full border border-edge hover:bg-secondary active:bg-chip ${
+                  herdrNewMenuOpen() ? "bg-chip" : "bg-card"
+                }`}
+              >
+                <Icon name="plus" size={18} color={token("foreground")} strokeWidth={1.8} />
+              </View>
+            }
           />
         </If>
       </View>

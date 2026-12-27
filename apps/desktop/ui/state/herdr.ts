@@ -42,6 +42,8 @@ export interface HerdrWorkspaceGroup {
   cwd: string;
   extraDirs?: string[];
   machine_id?: string;
+  gitRepo?: boolean;
+  worktreeOn?: boolean;
   panes: HerdrPaneInfo[];
 }
 
@@ -384,12 +386,17 @@ export function parseHerdrSnapshot(raw: unknown, pinnedTabs: readonly string[]):
     const extraDirs = rawExtra
       .map((item) => str(item))
       .filter((dir, idx, list) => Boolean(dir) && dir !== wsCwd && list.indexOf(dir) === idx);
+    const gitRepo = wsRaw.git_repo === true;
+    const wtSetting = isRecord(wsRaw.worktree_setting) ? wsRaw.worktree_setting : null;
+    const worktreeOn = wtSetting?.on === true;
     const group: HerdrWorkspaceGroup = {
       workspace_id: wsId,
       name: wsName,
       cwd: wsCwd,
       ...(extraDirs.length ? { extraDirs } : {}),
       ...(wsMachine ? { machine_id: wsMachine } : {}),
+      ...(gitRepo ? { gitRepo: true } : {}),
+      ...(worktreeOn ? { worktreeOn: true } : {}),
       panes: [],
     };
     groups.push(group);
@@ -1693,6 +1700,70 @@ export async function renameHerdrWorkspace(workspaceId: string, name: string): P
     return true;
   } catch (err) {
     notify("error", `重命名空间失败：${errorMessage(err)}`);
+    return false;
+  }
+}
+
+export function resolveActiveHerdrWorkspace(
+  workspaces: readonly HerdrWorkspaceGroup[],
+  pane: HerdrPaneInfo | undefined,
+  archive: HerdrArchivedChat | undefined,
+  selectedWorkspaceId = ""
+): HerdrWorkspaceGroup | undefined {
+  if (workspaces.length === 0) return undefined;
+  if (pane?.workspace_id) {
+    const byPane = workspaces.find((w) => w.workspace_id === pane.workspace_id);
+    if (byPane) return byPane;
+  }
+  if (archive) {
+    const matchedId = matchArchiveToWorkspace(archive, workspaces);
+    if (matchedId) {
+      const byArchive = workspaces.find((w) => w.workspace_id === matchedId);
+      if (byArchive) return byArchive;
+    }
+  }
+  if (selectedWorkspaceId) {
+    const bySelected = workspaces.find((w) => w.workspace_id === selectedWorkspaceId);
+    if (bySelected) return bySelected;
+  }
+  return workspaces[0];
+}
+
+export const activeHerdrWorkspace = computed<HerdrWorkspaceGroup | undefined>(() =>
+  resolveActiveHerdrWorkspace(
+    herdrWorkspaces(),
+    selectedHerdrPane(),
+    selectedHerdrArchive(),
+    selectedHerdrWorkspaceId()
+  )
+);
+
+export async function setHerdrWorkspaceWorktree(workspaceId: string, on: boolean): Promise<boolean> {
+  if (!workspaceId) return false;
+  const prev = untracked(herdrWorkspaces).find((w) => w.workspace_id === workspaceId)?.worktreeOn === true;
+  herdrWorkspaces.update((groups) =>
+    groups.map((g) => (g.workspace_id === workspaceId ? { ...g, worktreeOn: on } : g))
+  );
+  if (!untracked(herdrBridge)) return true;
+  try {
+    const res = await bridgeFetchJson("/api/herdr/worktree-settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ workspace: workspaceId, on }),
+    });
+    if (isRecord(res.error)) {
+      throw new Error(str(res.error.message) || "更新 Worktree 设置失败");
+    }
+    const savedOn = typeof res.on === "boolean" ? res.on : on;
+    herdrWorkspaces.update((groups) =>
+      groups.map((g) => (g.workspace_id === workspaceId ? { ...g, worktreeOn: savedOn } : g))
+    );
+    return true;
+  } catch (err) {
+    herdrWorkspaces.update((groups) =>
+      groups.map((g) => (g.workspace_id === workspaceId ? { ...g, worktreeOn: prev } : g))
+    );
+    notify("error", `更新 Worktree 设置失败：${errorMessage(err)}`);
     return false;
   }
 }
