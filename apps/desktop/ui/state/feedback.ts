@@ -4,7 +4,7 @@ import { ToastManager, type ToastEntry } from "nsh/base";
 export type FeedbackLevel = "success" | "info" | "warning" | "error";
 export type FeedbackAction = { label: string; onPress: () => void; testID?: string };
 export type Feedback = { level: FeedbackLevel; message: string };
-const durationMs: Record<FeedbackLevel, number> = {
+export const feedbackDurationMs: Record<FeedbackLevel, number> = {
   success: 1800,
   info: 2000,
   warning: 3000,
@@ -35,7 +35,7 @@ export function notify(
 ) {
   if (options?.action) actions.set(id, options.action);
   else actions.delete(id);
-  manager.push(id, { level, message }, { timeout: durationMs[level] });
+  manager.push(id, { level, message }, { timeout: feedbackDurationMs[level] });
   refresh();
   if (clock === undefined) clock = setInterval(() => {
     if (manager.advance(paused).changed) refresh();

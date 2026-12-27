@@ -10,7 +10,7 @@ const neutralStyle: LevelStyle = {
   container: "bg-popover border-input text-popover-foreground dark:bg-[#2A2A2E] dark:border-[#424248] dark:text-[#F2F2F0]",
   text: "text-popover-foreground dark:text-[#F2F2F0]",
 };
-const levelStyles: Record<FeedbackLevel, LevelStyle> = {
+export const feedbackLevelStyles: Record<FeedbackLevel, LevelStyle> = {
   success: neutralStyle,
   info: neutralStyle,
   warning: {
@@ -35,7 +35,7 @@ export function FeedbackHost(props: { anchor?: ViewRef | null; width?: number })
       <Each of={feedbackEntries()} key={entry => entry.id}>{(entry) => {
         const value = () => entry().value as Feedback;
         const action = () => feedbackActionFor(entry().id);
-        const style = () => levelStyles[value().level];
+        const style = () => feedbackLevelStyles[value().level];
         return <Toast transitionStatus={entry().status} accessibilityLabel={`${labels[value().level]}：${value().message}`} onDismissRequest={() => dismissFeedback(entry().id)} testID={`feedback-${value().level}`} class={`w-full flex-row items-center rounded-card border shadow-popover ${props.anchor ? "gap-1 py-[7px] pl-4 pr-2" : "gap-3 px-4 py-3"} ${style().container}`}>
           <Text class={`min-w-0 flex-1 text-body ${style().text}`} testID="feedback-message">{labels[value().level]}：{value().message}</Text>
           <If when={!!action()}>

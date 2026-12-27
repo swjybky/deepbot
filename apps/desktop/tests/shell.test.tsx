@@ -1,5 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import { isAgentModelUnavailable } from "../ui/components/BotModelSelector";
+import { feedbackLevelStyles } from "../ui/components/FeedbackHost";
+import { feedbackDurationMs } from "../ui/state/feedback";
 import {
   LOCAL_AGENT_REFRESH_FAILURE_RETRY_MS,
   LOCAL_AGENT_REFRESH_SUCCESS_TTL_MS,
@@ -957,22 +959,31 @@ test("model results use a dismissible floating notice in settings", async () => 
 });
 
 test("feedback levels use neutral success/info styles, colored warning/error styles, and expected lifetimes without blocking chat", async () => {
+ expect(feedbackDurationMs).toEqual({ success: 1800, info: 2000, warning: 3000, error: 4000 });
+ expect(feedbackLevelStyles.success).toEqual(feedbackLevelStyles.info);
+ expect(feedbackLevelStyles.success.container).toContain("bg-popover");
+ expect(feedbackLevelStyles.success.container).toContain("dark:bg-");
+ expect(feedbackLevelStyles.success.container).not.toContain("feedback-success");
+ expect(feedbackLevelStyles.info.container).not.toContain("feedback-info");
+ expect(feedbackLevelStyles.warning.container).toContain("bg-feedback-warning-bg");
+ expect(feedbackLevelStyles.error.container).toContain("bg-feedback-error-bg");
+
  const app = await open("../FixtureApp.tsx", { ...desktop, clock: {}, reducedMotion: true });
  await app.waitFor("id:message-m1");
  const colors: Record<string, string> = {};
- for (const [level, timeout] of Object.entries({ success: 1800, info: 2000, warning: 3000, error: 4000 })) {
+ for (const [level, timeout] of Object.entries(feedbackDurationMs)) {
   await app.host.send("feedback", { level, message: "操作反馈" });
   await app.waitFor(`id:feedback-${level}`);
   colors[level] = app.spanStyle("id:feedback-message >> text:/操作反馈/").color;
   expect(app.spanStyle("id:feedback-message >> text:/操作反馈/").fontSize).toBe(14);
   // ToastManager runs enter (400ms) before present timeout, then exit (200ms).
-  await app.wait(timeout + 400);
+  await app.wait(timeout + 500);
   expect(app.shows(`id:feedback-${level}`)).toBe(true);
   if (level === "error") {
    await app.type("id:composer-input", "提示期间继续操作"); await app.submit("id:composer-input");
    expect(commands(app).find(c => c.type === "message.send")).toMatchObject({ text: "提示期间继续操作" });
   }
-  await app.wait(400);
+  await app.wait(200);
   expect(app.shows(`id:feedback-${level}`)).toBe(false);
  }
  expect(colors.success).toBe("#1a1a1aff");
