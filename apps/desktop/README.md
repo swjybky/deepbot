@@ -18,14 +18,16 @@ Keep the `nsh-*` dependencies in `Cargo.toml` at the version of the `nsh` CLI yo
 The Linux/desktop app icon `assets/deepbot.png` (set as `icon` in `nsh.json`) and the macOS icon
 `assets/deepbot-macos.png` (passed with `--icon` for macOS packaging in
 `scripts/release/package.mjs` and [local macOS](../../docs/local-macos.md)) use the same unified
-3D anime peeking Bot design (a 1024×1024 canvas with transparent margins and an 824 px `n=5`
-superellipse pearl-white tile, 3D `#6A2CF0` peeking body, and exact tilted white capsule eyes with
-3D anime pupils so macOS and Linux show it cleanly on light and dark surfaces).
-Vector geometry lives in `assets/deepbot-macos.svg`; re-render the 1024×1024 desktop/macOS PNGs and
-the 192×192 legacy Android PNG together via `python3 scripts/render-app-icon.py`.
-The Android adaptive launcher icon uses the matching 3D anime shading and capsule-eye pupils as
-vector layers in `apps/mobile/android-host/res/` (`drawable-anydpi-v26/deepbot.xml`); keep them in
-step.
+modern 2D "DB" app icon design (a 1024×1024 canvas with transparent margins and an 824 px `n=5`
+superellipse tile in a sky-cobalt to DeepBot violet micro-gradient `#538CFF → #5D57FA → #6F3DF5`
+with a plump geometric white `DB` monogram so macOS, Linux, and Windows show it crisply on both
+light and dark Docks from 16 px to 512 px).
+Vector geometry lives in `assets/deepbot-macos.svg`; re-render the SVG, 1024×1024 desktop/macOS
+PNGs, 192×192 legacy Android PNG, and Android adaptive icon XML layers together via
+`python3 scripts/render-app-icon.py`.
+The Android adaptive launcher icon uses the matching gradient background and geometric `DB`
+foreground/monochrome vector layers in `apps/mobile/android-host/res/`
+(`drawable-anydpi-v26/deepbot.xml`).
 On Linux, run `node scripts/install-desktop.mjs` from the
 repository root to add this checkout to the application launcher with the same icon.
 It starts `start.sh` in development mode; rerun the installer after moving the checkout
