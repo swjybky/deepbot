@@ -38,7 +38,17 @@ export function HeaderBar(p: { children?: JSX.Element; testID?: string }) {
 }
 
 export function Avatar(p: { bot: m.BotItem; size: number; mood?: AvatarMood }) {
-  return <BotAvatar shape={avatarShapes.find(s => s.id === p.bot.shape)?.id ?? "jelly"} color={p.bot.color} size={p.size} mood={p.mood} seed={p.bot.id} />;
+  return (
+    <BotAvatar
+      shape={avatarShapes.find(s => s.id === p.bot.shape)?.id ?? "jelly"}
+      color={p.bot.color}
+      style={p.bot.avatarStyle}
+      image={p.bot.avatarImage}
+      size={p.size}
+      mood={p.mood}
+      seed={p.bot.id}
+    />
+  );
 }
 
 export type CircleIcon = "plus" | "more" | "arrowLeft" | "close" | "waveform" | "keyboard";

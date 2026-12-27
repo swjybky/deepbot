@@ -2,7 +2,7 @@ import { computed, signal } from "nsh";
 import type { ChatFile, ChatImage, MessageWorkRole } from "../../../../packages/agent/src/protocol";
 import { guestViewerOwnsAttention, isViewerMessage } from "../../../../packages/agent/src/wire-values";
 import type { AvatarMood } from "../components/BotAvatar";
-import { avatarShapes, botColors, type AvatarShapeId } from "../theme/avatar";
+import { avatarShapes, avatarStyleOf, botColors, type AvatarShapeId, type AvatarStyleId } from "../theme/avatar";
 import type { Bot, ChatMessage } from "./types";
 import {
   command,
@@ -205,6 +205,8 @@ function sameBot(a: Bot, b: Bot): boolean {
     a.id === b.id &&
     a.name === b.name &&
     a.shape === b.shape &&
+    a.avatarStyle === b.avatarStyle &&
+    a.avatarImage === b.avatarImage &&
     a.color === b.color &&
     a.pinned === b.pinned &&
     a.pinnedAt === b.pinnedAt &&
@@ -265,6 +267,8 @@ export const bots = computed<Bot[]>(() => {
     const candidate: Bot = {
       ...bot,
       shape: shapeOf(bot.shape),
+      avatarStyle: avatarStyleOf(bot.avatarStyle),
+      ...(bot.avatarImage ? { avatarImage: bot.avatarImage } : {}),
       ...(hostLabel ? { hostLabel } : {}),
       isRemote,
       ...(bot.ownershipStatus ? { ownershipStatus: bot.ownershipStatus } : {}),
@@ -408,6 +412,8 @@ export function createBot(input: {
   name: string;
   shape: AvatarShapeId;
   color: string;
+  avatarStyle?: AvatarStyleId;
+  avatarImage?: string;
   instructions?: string;
   modelConfigId?: string;
   agentConfig?: import("../../../../packages/agent/src/protocol").BotAgentConfig | null;

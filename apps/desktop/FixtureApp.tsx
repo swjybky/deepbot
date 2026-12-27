@@ -957,8 +957,12 @@ setAgentTransport({
   }
   if (command.type === "bot.upsert") {
    const old = snapshot.bots.find((b) => b.id === command.bot.id);
-   const { agentConfig: rawAgentConfig, thinkingLevel: rawThinkingLevel, approvalPolicy: rawApprovalPolicy, ...restBot } = command.bot;
+   const { avatarStyle: rawAvatarStyle, avatarImage: rawAvatarImage, agentConfig: rawAgentConfig, thinkingLevel: rawThinkingLevel, approvalPolicy: rawApprovalPolicy, ...restBot } = command.bot;
    const next: Snapshot["bots"][number] = { ...bot, pinned: false, createdAt: Date.now(), ...old, ...restBot, threadId: `dm:${command.bot.id}` };
+   if (rawAvatarStyle === null) delete next.avatarStyle;
+   else if (rawAvatarStyle !== undefined) next.avatarStyle = rawAvatarStyle;
+   if (rawAvatarImage === null) delete next.avatarImage;
+   else if (rawAvatarImage !== undefined) next.avatarImage = rawAvatarImage;
    if (rawAgentConfig === null) delete next.agentConfig;
    else if (rawAgentConfig !== undefined) next.agentConfig = rawAgentConfig;
    if (rawThinkingLevel === null) delete next.thinkingLevel;

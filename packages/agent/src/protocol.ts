@@ -179,12 +179,21 @@ export type ApprovalAuditRecord = {
   settledAt?: number;
 };
 
+export const BOT_AVATAR_STYLES = ["dot", "minimal", "blush", "spark", "visor", "pixel"] as const;
+export type BotAvatarStyle = typeof BOT_AVATAR_STYLES[number];
+export const BOT_AVATAR_IMAGE_MAX_BYTES = 6 * 1024 * 1024;
+export const BOT_AVATAR_IMAGE_STORED_MAX_BYTES = 96 * 1024;
+
 export type Bot = {
   id: string;
   threadId: string;
   name: string;
   shape: string;
   color: string;
+  /** Built-in cute 2D avatar style ID (omitted defaults to "dot"). */
+  avatarStyle?: string;
+  /** Optional custom local avatar stored as a compact validated data:image/... URI. */
+  avatarImage?: string;
   runningWorkCount?: number;
   /** Directory-only summary. Omitted by older owners; IDs stay in the owner's namespace. */
   doneWorkCount?: number;
@@ -1125,9 +1134,11 @@ export type Command =
   | { type: "artifact.open"; artifactId: string }
   | {
       type: "bot.upsert";
-      bot: Omit<Partial<Bot>, "agentConfig" | "thinkingLevel" | "approvalPolicy"> & {
+      bot: Omit<Partial<Bot>, "agentConfig" | "thinkingLevel" | "approvalPolicy" | "avatarStyle" | "avatarImage"> & {
         id: string;
         name: string;
+        avatarStyle?: string | null;
+        avatarImage?: string | null;
         agentConfig?: BotAgentConfig | null;
         thinkingLevel?: ExecutorSettings["thinkingLevel"] | null;
         approvalPolicy?: BotApprovalPolicy | null;

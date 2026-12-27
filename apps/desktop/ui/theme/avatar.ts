@@ -1,5 +1,28 @@
-// Bot avatars: a shark body shape + dorsal fin in the bot's color, two white capsule eyes, no mouth.
+// Bot avatars: crisp cute 2D flat/light-texture silhouettes paired with minimalist no-eye or 2D robot/dot expressions.
 // Shapes and colors come from the 创建新 Bot mockup. Constraints: design/components/avatar.md
+
+export type AvatarStyleId = "dot" | "minimal" | "blush" | "spark" | "visor" | "pixel";
+
+export interface AvatarStyle {
+  id: AvatarStyleId;
+  label: string;
+  group: "no-eye" | "robot";
+  description: string;
+}
+
+export const avatarStyles: readonly [AvatarStyle, ...AvatarStyle[]] = [
+  { id: "dot", label: "光点豆豆", group: "robot", description: "极简 2D 白色光点豆豆眼" },
+  { id: "minimal", label: "纯色极简", group: "no-eye", description: "无眼睛纯色轻质感剪影" },
+  { id: "blush", label: "腮红萌团", group: "no-eye", description: "无眼睛暖萌腮红与浅笑" },
+  { id: "spark", label: "星徽极简", group: "no-eye", description: "无眼睛极简星光徽章" },
+  { id: "visor", label: "萌系屏幕", group: "robot", description: "2D 机器人柔光面罩光点" },
+  { id: "pixel", label: "像素小机", group: "robot", description: "2D 复古像素光点表情" },
+];
+
+export const DEFAULT_AVATAR_STYLE: AvatarStyleId = "dot";
+
+export const avatarStyleOf = (id?: string | null): AvatarStyleId =>
+  avatarStyles.find((s) => s.id === id)?.id ?? DEFAULT_AVATAR_STYLE;
 
 export type AvatarShapeId =
   | "jelly"
@@ -158,6 +181,50 @@ export interface BotAccentTone {
   border: string;
   /** Hairline separator between the notification header band and message body. */
   divider: string;
+}
+
+export interface AvatarBodyPalette {
+  top: string;
+  mid: string;
+  bottom: string;
+  rim: string;
+  cheeks: string;
+  visorBg: string;
+  visorBorder: string;
+}
+
+const bodyPalettes = new Map<string, AvatarBodyPalette>();
+
+/** Derives crisp, friendly 2D flat/light-texture shading tokens from any bot hex color. */
+export function avatarBodyPalette(hex: string): AvatarBodyPalette {
+  const hit = bodyPalettes.get(hex);
+  if (hit) return hit;
+  const rawHex = /^#[0-9a-f]{6}$/i.test(hex) ? hex : "#8B5CF6";
+  const raw = parseRgb(rawHex);
+  const [r, g, b] = raw;
+  const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+  const lum = relativeLuminance(raw);
+  const isDarkNeutral = chroma < 20 && lum < 0.06;
+  const isWarmPinkRed = r > 195 && r - b > 40 && g < 140;
+
+  const top = isDarkNeutral ? "#353947" : formatHex(mixRgb(raw, WHITE, 0.16));
+  const mid = isDarkNeutral ? "#232632" : rawHex;
+  const bottom = isDarkNeutral ? "#171923" : formatHex(mixRgb(raw, [22, 24, 38], 0.11));
+  const cheeks = isWarmPinkRed ? "rgba(255,236,216,0.58)" : "rgba(255,194,218,0.62)";
+  const visorBg = isDarkNeutral ? "rgba(52,58,78,0.92)" : "rgba(26,30,44,0.82)";
+  const visorBorder = isDarkNeutral ? "rgba(255,255,255,0.22)" : "rgba(255,255,255,0.16)";
+
+  const out: AvatarBodyPalette = {
+    top,
+    mid,
+    bottom,
+    rim: "rgba(255,255,255,0.28)",
+    cheeks,
+    visorBg,
+    visorBorder,
+  };
+  bodyPalettes.set(hex, out);
+  return out;
 }
 
 /**

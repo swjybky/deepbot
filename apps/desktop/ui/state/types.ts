@@ -1,10 +1,14 @@
-import type { AvatarShapeId } from "../theme/avatar";
+import type { AvatarShapeId, AvatarStyleId } from "../theme/avatar";
 import type { Bot as ProtocolBot, BotOwnershipStatus, BotPreview, ChatFile, ChatImage, MessageWorkRole } from "../../../../packages/agent/src/protocol";
 
 export interface Bot {
   id: string;
   name: string;
   shape: AvatarShapeId;
+  /** Built-in cute 2D avatar style. */
+  avatarStyle?: AvatarStyleId;
+  /** Optional persisted custom local avatar image data URI. */
+  avatarImage?: string;
   /** A hex from botColors; also the accent color while the bot is open. */
   color: string;
   pinned?: boolean;

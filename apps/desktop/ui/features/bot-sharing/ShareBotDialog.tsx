@@ -77,7 +77,7 @@ function ShareBotContent() {
     <Scroll class="max-h-[570px]">
       <ModalBody>
         <View class="flex-row items-center gap-3.5">
-          <View class="shrink-0"><BotAvatar shape={bot()?.shape ?? "jelly"} color={bot()?.color ?? token("input")} size={56} /></View>
+          <View class="shrink-0"><BotAvatar shape={bot()?.shape ?? "jelly"} color={bot()?.color ?? token("input")} style={bot()?.avatarStyle} image={bot()?.avatarImage} size={56} /></View>
           <View class="min-w-0 flex-1">
             <Text class="text-body font-semibold text-foreground">{bot()?.name}</Text>
             <Text class="text-caption text-muted-foreground">对方可查看聊天历史、动态、资料库和配置，可发消息并确认自己发起的事项。Bot 在这台电脑上按你的权限运行</Text>

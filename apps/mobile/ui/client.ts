@@ -720,8 +720,8 @@ function updateHomeDirectory(rows: BotItem[], c: Session["credentials"] | undefi
   const next = [...rows, ...restored];
   homeBots.set(next);
   if (!connected() || !c) return;
-  const cache: HomePreview[] = next.filter(b => !b.share).map(({ id, threadId, name, shape, color, pinned, pinnedAt, migratable, hostId, epoch, summary, time }) =>
-    ({ id, threadId, name, shape, color, pinned, pinnedAt, migratable, hostId, epoch, summary, time }));
+  const cache: HomePreview[] = next.filter(b => !b.share).map(({ id, threadId, name, shape, color, avatarStyle, avatarImage, pinned, pinnedAt, migratable, hostId, epoch, summary, time }) =>
+    ({ id, threadId, name, shape, color, ...(avatarStyle ? { avatarStyle } : {}), ...(avatarImage ? { avatarImage } : {}), pinned, pinnedAt, migratable, hostId, epoch, summary, time }));
   const snapshot = JSON.stringify(cache);
   if (snapshot === savedHomeDirectory) return;
   savedHomeDirectory = snapshot;
@@ -834,11 +834,11 @@ function receiveSharedBot(id: string, packet: Extract<ControlPacket, { kind: "sh
   if (!current?.online || !directory || !row || bot?.id !== row.id || bot.threadId !== row.threadId ||
     bot.ownerEpoch !== row.epoch || !Number.isSafeInteger(packet.seq) || packet.seq < 0 || packet.seq < directory.seq ||
     typeof bot.name !== "string" || typeof bot.shape !== "string" || typeof bot.color !== "string") return;
-  const { name, color, shape, lastReplyAt } = bot;
+  const { name, color, shape, avatarStyle, avatarImage, lastReplyAt } = bot;
   const createdAt = Number.isFinite(bot.createdAt) ? bot.createdAt : row.createdAt;
   const hasPanel = packet.panelVersion === 1 || packet.panelVersion === 2;
   directory.seq = packet.seq;
-  directory.bots = [{ ...row, name, color, shape, createdAt, ...workCounts(bot, hasPanel),
+  directory.bots = [{ ...row, name, color, shape, ...(avatarStyle ? { avatarStyle } : { avatarStyle: undefined }), ...(avatarImage ? { avatarImage } : { avatarImage: undefined }), createdAt, ...workCounts(bot, hasPanel),
     lastReplyAt, time: Math.max(row.time, lastReplyAt ?? 0) }];
   const next = new Map(sharedHosts()).set(id, {
     ...current,

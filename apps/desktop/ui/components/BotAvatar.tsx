@@ -1,5 +1,7 @@
-import { Canvas, cleanup, effect, Path2D, reduceMotion, signal, untracked, View, type Accessor, type MouseEvent, type Point, type ViewRef } from "nsh";
-import { avatarShape, type AvatarShapeId } from "../theme/avatar";
+import { Canvas, cleanup, effect, Image, Path2D, reduceMotion, signal, untracked, View, type Accessor, type CanvasProps, type MouseEvent, type Point, type ViewRef } from "nsh";
+import { avatarBodyPalette, avatarShape, avatarStyleOf, DEFAULT_AVATAR_STYLE, type AvatarShapeId, type AvatarStyleId } from "../theme/avatar";
+
+type DrawContext = Parameters<CanvasProps["draw"]>[0];
 
 const paths = new Map<string, Path2D>();
 const pathOf = (d: string) => {
@@ -8,72 +10,13 @@ const pathOf = (d: string) => {
   return path;
 };
 
-const deepenedColors = new Map<string, string>();
-/** `hex` (#RRGGBB) deeper and more saturated, as seen through thick jelly: each channel partly multiplied by itself. */
-function deepen(hex: string): string {
-  const hit = deepenedColors.get(hex);
-  if (hit) return hit;
-  const n = parseInt(hex.slice(1), 16);
-  const c = (v: number) => Math.round(v * (0.62 + 0.38 * (v / 255)));
-  const out = `rgb(${c(n >> 16)},${c((n >> 8) & 255)},${c(n & 255)})`;
-  deepenedColors.set(hex, out);
-  return out;
-}
-
-/** 3D anime iris color tokens harmonized to a bot's body color. */
-export interface AnimeIrisPalette {
-  top: string;
-  mid: string;
-  crescent: string;
-  crescentCore: string;
-  lidShadow: string;
-}
-
-const irisPalettes = new Map<string, AnimeIrisPalette>();
-/** Derives deep indigo/hue-tinted iris, luminous anime lower crescent, and upper-lid shadow for any bot hex color. */
-export function animeIrisPalette(hex: string): AnimeIrisPalette {
-  const hit = irisPalettes.get(hex);
-  if (hit) return hit;
-  const raw = /^#[0-9a-f]{6}$/i.test(hex) ? hex : "#8B5CF6";
-  const n = parseInt(raw.slice(1), 16);
-  const r = (n >> 16) & 255;
-  const g = (n >> 8) & 255;
-  const b = n & 255;
-  const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-  const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
-
-  let out: AnimeIrisPalette;
-  if (chroma < 22) {
-    // Achromatic (black/gray) bots use a crystal lavender-indigo iris so the lower crescent still sparkles.
-    out = {
-      top: "rgb(18,10,46)",
-      mid: "rgb(48,26,112)",
-      crescent: "rgb(156,122,255)",
-      crescentCore: "rgb(224,210,255)",
-      lidShadow: "rgba(74,56,132,0.16)",
-    };
-  } else {
-    const mixWhite = (v: number, w: number) => clamp(v * (1 - w) + 255 * w);
-    out = {
-      top: `rgb(${clamp(r * 0.14 + 12)},${clamp(g * 0.10 + 7)},${clamp(b * 0.18 + 20)})`,
-      mid: `rgb(${clamp(r * 0.42 + 16)},${clamp(g * 0.34 + 12)},${clamp(b * 0.48 + 28)})`,
-      crescent: `rgb(${mixWhite(r, 0.44)},${mixWhite(g, 0.44)},${mixWhite(b, 0.44)})`,
-      crescentCore: `rgb(${mixWhite(r, 0.76)},${mixWhite(g, 0.76)},${mixWhite(b, 0.76)})`,
-      lidShadow: `rgba(${clamp(r * 0.45 + 32)},${clamp(g * 0.35 + 24)},${clamp(b * 0.55 + 48)},0.16)`,
-    };
-  }
-  irisPalettes.set(hex, out);
-  return out;
-}
-
-/** Live visual state of a Bot avatar so quiet lists rest calmly instead of all staring at the user. */
+/** Live visual state of a Bot avatar so quiet lists rest calmly while active bots feel lively. */
 export type AvatarMood = "resting" | "awake" | "working" | "attention" | "offline";
 
-/** Default resting gaze for awake open eyes: playful diagonal up-right look, never staring dead-on. */
-export const REST_LOOK: Point = { x: 0.58, y: -0.42 };
-const ATTENTION_LOOK: Point = { x: 0.64, y: -0.44 };
+/** Neutral friendly centered gaze for 2D awake icons (hover glides gently toward the pointer). */
+export const REST_LOOK: Point = { x: 0, y: 0 };
 
-/** Deterministic phase offset in [0, 2π) so sibling working/awake avatars never animate in robotic lockstep. */
+/** Deterministic phase offset in [0, 2π) so sibling working/awake avatars never animate in lockstep. */
 export function seedPhase(seed?: string): number {
   if (!seed) return 0;
   let hash = 2166136261;
@@ -84,27 +27,30 @@ export function seedPhase(seed?: string): number {
   return ((hash >>> 0) % 6283) / 1000;
 }
 
-/** Calm downward reading/scanning gaze while a Bot is actively working on a task or replying. */
+/** Gentle horizontal scanning motion while a Bot is actively working on a task or replying. */
 export function workingLook(timeSec: number, phaseOffset: number): Point {
-  const phase = timeSec * 1.85 + phaseOffset;
+  const phase = timeSec * 1.9 + phaseOffset;
   return {
-    x: Math.sin(phase) * 0.56,
-    y: 0.42 + Math.cos(phase * 0.5) * 0.06,
+    x: Math.sin(phase) * 0.48,
+    y: Math.cos(phase * 2) * 0.08,
   };
 }
 
 export interface AvatarPoseTarget {
   look: Point;
-  /** 0 = peacefully closed smiling crescent (◠ ◠) or offline lid, 1 = fully open 3D anime capsule eyes. */
+  /** 0 = cozy standby resting expression, 1 = lively awake 2D expression. */
   openness: number;
-  /** 0 = relaxed open eyes, 1 = studious half-lidded focus while working. */
-  focusLid: number;
-  /** 0..1 whisper-soft cheek warmth while peacefully resting. */
+  /** 0 = relaxed, 1 = focused working rhythm. */
+  working: number;
+  /** 0..1 warm cheek blush intensity (higher when peacefully resting or on blush style). */
   blush: number;
+  /** 0..1 gentle rhythmic pulse used by working/attention accents. */
+  pulse: number;
+  attention: boolean;
   offline: boolean;
 }
 
-/** Resolves the target facial posture from live Bot mood and pointer hover state. */
+/** Resolves the target 2D facial posture from live Bot mood and pointer hover state. */
 export function avatarMoodPose(
   mood: AvatarMood,
   mouse: Point | null,
@@ -113,141 +59,142 @@ export function avatarMoodPose(
   phaseOffset = 0,
 ): AvatarPoseTarget {
   if (mood === "offline") {
-    return { look: { x: 0, y: 0 }, openness: 0, focusLid: 0, blush: 0, offline: true };
+    return { look: { x: 0, y: 0 }, openness: 0, working: 0, blush: 0, pulse: 0, attention: false, offline: true };
   }
   if (mood === "resting") {
     if (mouse) {
-      return { look: eyeLook(mouse, size), openness: 1, focusLid: 0, blush: 0, offline: false };
+      return { look: eyeLook(mouse, size), openness: 1, working: 0, blush: 0.28, pulse: 0, attention: false, offline: false };
     }
-    return { look: REST_LOOK, openness: 0, focusLid: 0, blush: 0.78, offline: false };
+    return { look: REST_LOOK, openness: 0, working: 0, blush: 0.85, pulse: 0, attention: false, offline: false };
   }
   if (mood === "working") {
+    const pulse = 0.5 + 0.5 * Math.sin(timeSec * 3.2 + phaseOffset);
     if (mouse) {
-      return { look: eyeLook(mouse, size), openness: 1, focusLid: 0.22, blush: 0, offline: false };
+      return { look: eyeLook(mouse, size), openness: 1, working: 0.4, blush: 0.15, pulse, attention: false, offline: false };
     }
-    return { look: workingLook(timeSec, phaseOffset), openness: 1, focusLid: 0.85, blush: 0, offline: false };
+    return { look: workingLook(timeSec, phaseOffset), openness: 1, working: 1, blush: 0.12, pulse, attention: false, offline: false };
   }
   if (mood === "attention") {
     return {
-      look: mouse ? eyeLook(mouse, size) : ATTENTION_LOOK,
+      look: mouse ? eyeLook(mouse, size) : REST_LOOK,
       openness: 1,
-      focusLid: 0,
-      blush: 0,
+      working: 0,
+      blush: 0.24,
+      pulse: 1,
+      attention: true,
       offline: false,
     };
   }
   return {
     look: mouse ? eyeLook(mouse, size) : REST_LOOK,
     openness: 1,
-    focusLid: 0,
-    blush: 0,
+    working: 0,
+    blush: 0.24,
+    pulse: 0,
+    attention: false,
     offline: false,
   };
 }
 
-/** Exact vertical capsule geometry and dual-layer parallax pupil placement in 48×48 grid coordinates. */
-export interface CapsuleEyeGeometry {
-  /** Local horizontal offset from the eye pair center (before applying `tiltRad`). */
-  offsetX: number;
-  w: number;
-  h: number;
-  pupilOffsetX: number;
-  pupilOffsetY: number;
-  pupilRx: number;
-  pupilRy: number;
-  showSecondarySparkle: boolean;
-}
-
-export interface CapsuleEyePair {
+/** Exact 2D flat geometric light-pill eye geometry in 48×48 coordinates (zero eyeballs/irises/pupils). */
+export interface RobotEyeLayout {
   centerX: number;
   centerY: number;
-  /** Subtle 3D spherical face-pitch tilt in radians (counterclockwise when gazing diagonally up-right). */
-  tiltRad: number;
-  eyes: [CapsuleEyeGeometry, CapsuleEyeGeometry];
-}
-
-export interface ClosedEyeCurve {
   gap: number;
-  halfWidth: number;
-  controlOffsetX: number;
-  endpointY: number;
-  /** Control-point Y in 48×48 grid units (< endpointY curves upward into a smiling crescent ◠ ◠). */
-  controlY: number;
-  /** Midpoint (t = 0.5) Y of the symmetric cubic bezier arc. */
-  apexY: number;
-  strokeWidth: number;
-  glowWidth: number;
+  width: number;
+  height: number;
+  radius: number;
   alpha: number;
 }
 
-/**
- * Computes closed-eye cubic bezier geometry in 48×48 grid units.
- * Resting bots curve gently upward into smiling crescents (◠ ◠) and flatten smoothly as they open;
- * offline bots keep a muted, slightly drooping lid.
- */
-export function closedEyeCurve(size: number, openness: number, offline: boolean): ClosedEyeCurve {
-  const isSmall = size <= 34;
-  const unfold = Math.max(0, Math.min(1, openness / 0.24));
-  const gap = isSmall ? 6.5 : 6.38;
-  const halfWidth = offline ? 3.0 : 3.2;
-  const controlOffsetX = offline ? 1.1 : 1.25;
-  const endpointY = offline ? 24.4 - unfold * 0.4 : 25.8 - unfold * 1.15;
-  const controlOffsetY = (offline ? 0.45 : -2.85) * (1 - unfold);
-  const controlY = endpointY + controlOffsetY;
-  return {
-    gap,
-    halfWidth,
-    controlOffsetX,
-    endpointY,
-    controlY,
-    apexY: endpointY + 0.75 * controlOffsetY,
-    strokeWidth: (offline ? (isSmall ? 2.8 : 2.6) : (isSmall ? 2.5 : 2.35)) + unfold * 0.7,
-    glowWidth: (isSmall ? 4.0 : 3.8) + unfold * 0.5,
-    alpha: offline ? 0.65 : 0.95,
-  };
-}
+const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 
-/** Computes left/right vertical capsule eyes (keeping the signature pill silhouette) with parallax 3D anime pupils and spherical gaze tilt. */
-export function capsuleEyeLayout(
+/**
+ * Computes pure 2D geometric eye dimensions for `dot`, `visor`, and `pixel` styles.
+ * Resting smoothly morphs into plump cozy horizontal standby pills (never spooky thin arcs),
+ * while awake opens into clean friendly light dots.
+ */
+export function robotEyeLayout(
+  style: Extract<AvatarStyleId, "dot" | "visor" | "pixel">,
   lookX: number,
   lookY: number,
   size: number,
-  openness = 1,
-  focusLid = 0,
-): CapsuleEyePair {
+  openness: number,
+  working = 0,
+  offline = false,
+): RobotEyeLayout {
   const isSmall = size <= 34;
-  const open = Math.max(0, Math.min(1, openness));
-  const focus = Math.max(0, Math.min(1, focusLid));
-  const baseW = isSmall ? 5.8 : 5.4;
-  const fullH = (isSmall ? 9.4 : 9.2) * (1 - 0.13 * Math.abs(lookY));
-  const h = Math.max(2.4, fullH * open * (1 - focus * 0.23));
-  const gap = (isSmall ? 6.55 : 6.38) * (1 - 0.15 * Math.abs(lookX) * open);
-  const centerX = 24 + lookX * 3.5 * open;
-  const centerY = 23.8 + (1 - open) * 1.1 + lookY * 2.7 * open;
-  // Damp tilt while working so focused eyes stay poised and studious rather than worried.
-  const tiltRad = Math.max(-0.22, Math.min(0.22, lookX * lookY * 0.72 * open * (1 - focus * 0.65)));
-  const showSecondarySparkle = size >= 44;
+  const open = clamp01(openness);
+  const work = clamp01(working);
 
-  const makeSide = (side: -1 | 1): CapsuleEyeGeometry => {
-    const offsetX = side * gap;
-    const w = baseW * (1 - 0.23 * Math.max(0, side * lookX));
-    const pupilRx = w * 0.37;
-    const pupilRy = Math.max(pupilRx * 0.85, fullH * 0.31);
+  if (offline) {
     return {
-      offsetX,
-      w,
-      h,
-      pupilOffsetX: offsetX + lookX * (w * 0.24),
-      pupilOffsetY: lookY * (h * 0.19) + focus * 0.32,
-      pupilRx,
-      pupilRy,
-      showSecondarySparkle,
+      centerX: 24,
+      centerY: 24.8,
+      gap: style === "visor" ? 0 : 6.0,
+      width: style === "visor" ? 6.2 : 2.6,
+      height: style === "visor" ? 1.7 : 2.6,
+      radius: style === "pixel" ? 0.6 : 1.3,
+      alpha: style === "visor" ? 0.36 : 0.46,
     };
+  }
+
+  if (style === "visor") {
+    const shiftX = lookX * 2.2 * open;
+    const shiftY = lookY * 1.1 * open;
+    const awakeW = isSmall ? 4.0 : 3.7;
+    const awakeH = (isSmall ? 5.2 : 5.0) * (1 - work * 0.14);
+    const width = lerp(4.7, awakeW, open);
+    const height = lerp(1.9, awakeH, open);
+    return {
+      centerX: 24 + shiftX,
+      centerY: 24.6 + shiftY + (1 - open) * 0.35,
+      gap: 4.9,
+      width,
+      height,
+      radius: Math.min(width, height) / 2,
+      alpha: lerp(0.80, 0.98, open),
+    };
+  }
+
+  if (style === "pixel") {
+    const shiftX = lookX * 2.5 * open;
+    const shiftY = lookY * 1.6 * open;
+    const awakeW = isSmall ? 5.2 : 4.8;
+    const awakeH = (isSmall ? 5.2 : 4.8) * (1 - work * 0.12);
+    const width = lerp(5.4, awakeW, open);
+    const height = lerp(2.1, awakeH, open);
+    return {
+      centerX: 24 + shiftX,
+      centerY: 24.4 + shiftY + (1 - open) * 0.65,
+      gap: 6.3,
+      width,
+      height,
+      radius: lerp(0.35, 0.45, open),
+      alpha: lerp(0.88, 0.98, open),
+    };
+  }
+
+  // Default "dot": plump flat 2D pure-white bean dots when awake, cozy rounded standby pills when resting.
+  const shiftX = lookX * 2.7 * open;
+  const shiftY = lookY * 1.8 * open;
+  const awakeW = isSmall ? 5.0 : 4.6;
+  const awakeH = (isSmall ? 6.8 : 6.4) * (1 - work * 0.14);
+  const width = lerp(5.0, awakeW, open);
+  const height = lerp(2.2, awakeH, open);
+  return {
+    centerX: 24 + shiftX,
+    centerY: 24.3 + shiftY + (1 - open) * 0.7,
+    gap: isSmall ? 6.1 : 5.9,
+    width,
+    height,
+    radius: Math.min(width, height) / 2,
+    alpha: lerp(0.88, 0.98, open),
   };
-  return { centerX, centerY, tiltRad, eyes: [makeSide(-1), makeSide(1)] };
 }
 
-/** The area an avatar's eyes follow the mouse in: the row, tile or button behind it. */
+/** The area an avatar follows the mouse in: the row, tile or button behind it. */
 export interface AvatarHover {
   /** The mouse in the root view while it is over the area, else null. */
   mouse: Accessor<Point | null>;
@@ -264,9 +211,8 @@ export function avatarHover(): AvatarHover {
 }
 
 /**
- * Where the eyes look with the mouse at `mouse` (in the avatar's coordinates; null while it is
- * outside the area) for an avatar of `size`: `REST_LOOK` (diagonally up-right) at rest, or
- * turning toward the mouse while hovered.
+ * Where the 2D face shifts with the mouse at `mouse` (in the avatar's coordinates; null while
+ * outside the area) for an avatar of `size`: centered at rest, gliding gently toward the pointer on hover.
  */
 export function eyeLook(mouse: Point | null, size: number): Point {
   if (!mouse) return REST_LOOK;
@@ -278,10 +224,10 @@ export function eyeLook(mouse: Point | null, size: number): Point {
   return { x: (dx / d) * t, y: (dy / d) * t };
 }
 
-/** Where the eyes are and how fast they move, in look units (`eyeLook`) per second. */
+/** Where the face offset is and how fast it moves, in look units (`eyeLook`) per second. */
 export interface Glide { x: number; y: number; vx: number; vy: number }
 
-/** Scalar critically damped spring state (used for silky eyelid openness, focus lid, and blush). */
+/** Scalar critically damped spring state (used for smooth resting/awake morphing and blush). */
 export interface Spring1D { v: number; vel: number }
 
 /** Steps a 1D critically damped spring toward `target` without overshooting. */
@@ -296,9 +242,8 @@ export function glide1D(s: Spring1D, target: number, dt: number, stiffness: numb
 }
 
 /**
- * The eyes `dt` ms later, pulled toward `target` by a critically damped spring of `stiffness`
- * (rad/s): from rest they set off gently, speed up, then settle without overshooting; a new
- * target bends the motion instead of jumping.
+ * The face offset `dt` ms later, pulled toward `target` by a critically damped spring of `stiffness`
+ * (rad/s): sets off gently, speeds up, then settles without overshooting.
  */
 export function glide(g: Glide, target: Point, dt: number, stiffness: number): Glide {
   let { x, y, vx, vy } = g;
@@ -312,39 +257,72 @@ export function glide(g: Glide, target: Point, dt: number, stiffness: number): G
   return { x, y, vx, vy };
 }
 
-/** Spring stiffness while the eyes follow the mouse (mostly there in about 0.3 s). */
 const EYES_FOLLOW = 18;
-/** Spring stiffness back to rest once the mouse leaves. */
-const EYES_RETURN = 5.5;
-/** Smooth eyelid opening when waking on hover (~0.26 s). */
-const LID_OPEN = 14;
-/** Gentle eyelid closing when drifting back to rest (~0.52 s). */
-const LID_CLOSE = 7.5;
-const BLINK_DURATION_MS = 160;
+const EYES_RETURN = 6;
+const LID_OPEN = 15;
+const LID_CLOSE = 8.5;
+const BLINK_DURATION_MS = 150;
 
 interface RenderedPose {
   x: number;
   y: number;
   openness: number;
-  focusLid: number;
+  working: number;
   blush: number;
+  pulse: number;
+  attention: boolean;
   offline: boolean;
+}
+
+function drawFourPointStar(cx: DrawContext, x: number, y: number, outerR: number, innerR: number) {
+  cx.beginPath();
+  cx.moveTo(x, y - outerR);
+  cx.quadraticCurveTo(x + innerR * 0.45, y - innerR * 0.45, x + outerR, y);
+  cx.quadraticCurveTo(x + innerR * 0.45, y + innerR * 0.45, x, y + outerR);
+  cx.quadraticCurveTo(x - innerR * 0.45, y + innerR * 0.45, x - outerR, y);
+  cx.quadraticCurveTo(x - innerR * 0.45, y - innerR * 0.45, x, y - outerR);
+  cx.closePath();
+  cx.fill();
+}
+
+function drawCheeks(cx: DrawContext, color: string, alpha: number, centerX: number, y: number, spread: number, pixel = false) {
+  if (alpha <= 0.02) return;
+  cx.save();
+  cx.globalAlpha = clamp01(alpha);
+  cx.fillStyle = color;
+  for (const side of [-1, 1]) {
+    const x = centerX + side * spread;
+    if (pixel) {
+      cx.beginPath();
+      cx.roundRect(x - 1.4, y - 0.9, 2.8, 1.8, 0.45);
+      cx.fill();
+    } else {
+      cx.beginPath();
+      cx.ellipse(x, y, 2.7, 1.55, 0, 0, Math.PI * 2);
+      cx.fill();
+    }
+  }
+  cx.restore();
 }
 
 export interface BotAvatarProps {
   shape: AvatarShapeId;
   color: string;
-  /** Points: 30 header pill, 42 list row, 40 shape picker, 64 pinned tile, 84 info panel, 120 create dialog. */
+  /** Built-in cute 2D avatar style (`dot`, `minimal`, `blush`, `spark`, `visor`, `pixel`). Defaults to `"dot"`. */
+  style?: AvatarStyleId | string | undefined;
+  /** Optional custom local avatar image data URI; when present, replaces the built-in 2D vector avatar. */
+  image?: string | undefined;
+  /** Points: 30 header pill, 42 list row, 40 picker, 64 pinned tile, 84 info panel, 120 create dialog. */
   size: number;
-  /** Live posture (`resting` softly closes eyes until hovered, `working` scans downward calmly, `awake`/`attention` stay open). Defaults to `awake`. */
+  /** Live posture (`resting` uses warm cozy standby expression, `working` scans calmly, `awake`/`attention` stay lively). Defaults to `awake`. */
   mood?: AvatarMood;
-  /** Stable identifier (e.g. bot id) to stagger working scan phases and natural blinks across siblings. */
+  /** Stable identifier (e.g. bot id) to stagger working motion and gentle blinks across siblings. */
   seed?: string;
-  /** The background behind the avatar whose mouse the eyes follow; the avatar itself if left out. */
+  /** The background behind the avatar whose mouse the icon follows; the avatar itself if left out. */
   hover?: AvatarHover;
 }
 
-/** A bot's shark avatar: a 3D jelly body + fin in the bot color, with silky state-aware 3D anime eyes (resting, working, attention, awake, offline). */
+/** A bot's avatar: either a crisp circular custom local image, or a cute 2D flat/light-texture robot/no-eye mascot. */
 export function BotAvatar(props: BotAvatarProps) {
   const own = avatarHover();
   const area = props.hover ?? own;
@@ -362,22 +340,25 @@ export function BotAvatar(props: BotAvatarProps) {
     return page && at ? { x: page.x - at.x, y: page.y - at.y } : null;
   };
   const currentMood = (): AvatarMood => props.mood ?? "awake";
+  const currentStyle = (): AvatarStyleId => avatarStyleOf(props.style ?? DEFAULT_AVATAR_STYLE);
+  const hasCustomImage = () => Boolean(props.image && props.image.trim().length > 0);
   const phaseOffset = () => seedPhase(props.seed);
 
-  // Initialize cleanly at the bot's starting posture so first paint never jumps or stares.
   const initialPose = avatarMoodPose(untracked(currentMood), null, props.size, 0, untracked(phaseOffset));
   const pose = signal<RenderedPose>({
     x: initialPose.look.x,
     y: initialPose.look.y,
     openness: initialPose.openness,
-    focusLid: initialPose.focusLid,
+    working: initialPose.working,
     blush: initialPose.blush,
+    pulse: initialPose.pulse,
+    attention: initialPose.attention,
     offline: initialPose.offline,
   });
 
   let eyes: Glide = { x: initialPose.look.x, y: initialPose.look.y, vx: 0, vy: 0 };
   let openSpring: Spring1D = { v: initialPose.openness, vel: 0 };
-  let focusSpring: Spring1D = { v: initialPose.focusLid, vel: 0 };
+  let workSpring: Spring1D = { v: initialPose.working, vel: 0 };
   let blushSpring: Spring1D = { v: initialPose.blush, vel: 0 };
   let blinkMs: number | undefined;
   let blinkTimer: ReturnType<typeof setTimeout> | undefined;
@@ -389,6 +370,10 @@ export function BotAvatar(props: BotAvatarProps) {
     Math.hypot(target.x - g.x, target.y - g.y) < 1e-3 && Math.hypot(g.vx, g.vy) < 1e-2;
 
   const tick = (time: number) => {
+    if (untracked(hasCustomImage)) {
+      frame = last = undefined;
+      return;
+    }
     const at = untracked(mouse);
     const mood = untracked(currentMood);
     const target = avatarMoodPose(mood, at, props.size, time / 1000, untracked(phaseOffset));
@@ -396,8 +381,8 @@ export function BotAvatar(props: BotAvatarProps) {
 
     eyes = glide(eyes, target.look, dt, at || mood === "working" ? EYES_FOLLOW : EYES_RETURN);
     openSpring = glide1D(openSpring, target.openness, dt, target.openness >= openSpring.v ? LID_OPEN : LID_CLOSE);
-    focusSpring = glide1D(focusSpring, target.focusLid, dt, 12);
-    blushSpring = glide1D(blushSpring, target.blush, dt, 8);
+    workSpring = glide1D(workSpring, target.working, dt, 12);
+    blushSpring = glide1D(blushSpring, target.blush, dt, 9);
 
     let blinkFactor = 0;
     if (blinkMs !== undefined) {
@@ -415,13 +400,13 @@ export function BotAvatar(props: BotAvatarProps) {
       blinkMs === undefined &&
       lookSettled(eyes, target.look) &&
       springSettled(openSpring, target.openness) &&
-      springSettled(focusSpring, target.focusLid) &&
+      springSettled(workSpring, target.working) &&
       springSettled(blushSpring, target.blush);
 
     if (allSettled) {
       eyes = { x: target.look.x, y: target.look.y, vx: 0, vy: 0 };
       openSpring = { v: target.openness, vel: 0 };
-      focusSpring = { v: target.focusLid, vel: 0 };
+      workSpring = { v: target.working, vel: 0 };
       blushSpring = { v: target.blush, vel: 0 };
       frame = last = undefined;
     } else {
@@ -429,29 +414,34 @@ export function BotAvatar(props: BotAvatarProps) {
       frame = requestAnimationFrame(tick);
     }
 
-    const effectiveOpen = Math.max(0, Math.min(1, openSpring.v * (1 - blinkFactor * 0.92)));
+    const effectiveOpen = clamp01(openSpring.v * (1 - blinkFactor * 0.85));
     pose.set({
       x: eyes.x,
       y: eyes.y,
       openness: effectiveOpen,
-      focusLid: Math.max(0, Math.min(1, focusSpring.v)),
-      blush: Math.max(0, Math.min(1, blushSpring.v)),
+      working: clamp01(workSpring.v),
+      blush: clamp01(blushSpring.v),
+      pulse: target.pulse,
+      attention: target.attention,
       offline: target.offline,
     });
   };
 
-  // Schedule occasional gentle natural blinks only for open unhovered awake/attention bots (0 fps between blinks).
+  // Gentle occasional blink only for open unhovered dot/visor/pixel styles (0 fps between blinks).
   effect(() => {
     clearTimeout(blinkTimer);
     blinkTimer = undefined;
+    if (hasCustomImage()) return;
+    const style = currentStyle();
+    if (style === "minimal" || style === "blush" || style === "spark") return;
     const mood = currentMood();
     const hovered = mouse() !== null;
     if (reduceMotion() || hovered || (mood !== "awake" && mood !== "attention")) return;
     const phase = phaseOffset();
-    const nextDelay = () => 4800 + Math.round(((Math.sin(phase + Date.now() * 0.0003) * 0.5 + 0.5)) * 3200);
+    const nextDelay = () => 5200 + Math.round((Math.sin(phase + Date.now() * 0.0003) * 0.5 + 0.5) * 3400);
     const arm = () => {
       blinkTimer = setTimeout(() => {
-        if (reduceMotion() || untracked(mouse) !== null) return;
+        if (reduceMotion() || untracked(hasCustomImage) || untracked(mouse) !== null) return;
         const m = untracked(currentMood);
         if (m !== "awake" && m !== "attention") return;
         blinkMs = 0;
@@ -464,6 +454,12 @@ export function BotAvatar(props: BotAvatarProps) {
   });
 
   effect(() => {
+    if (hasCustomImage()) {
+      cancelAnimationFrame(frame);
+      frame = last = undefined;
+      blinkMs = undefined;
+      return;
+    }
     const mood = currentMood();
     const at = mouse();
     const phase = phaseOffset();
@@ -474,23 +470,26 @@ export function BotAvatar(props: BotAvatarProps) {
       blinkMs = undefined;
       eyes = { x: target.look.x, y: target.look.y, vx: 0, vy: 0 };
       openSpring = { v: target.openness, vel: 0 };
-      focusSpring = { v: target.focusLid, vel: 0 };
+      workSpring = { v: target.working, vel: 0 };
       blushSpring = { v: target.blush, vel: 0 };
       const prev = untracked(pose);
       if (
         prev.x !== target.look.x ||
         prev.y !== target.look.y ||
         prev.openness !== target.openness ||
-        prev.focusLid !== target.focusLid ||
+        prev.working !== target.working ||
         prev.blush !== target.blush ||
+        prev.attention !== target.attention ||
         prev.offline !== target.offline
       ) {
         pose.set({
           x: target.look.x,
           y: target.look.y,
           openness: target.openness,
-          focusLid: target.focusLid,
+          working: target.working,
           blush: target.blush,
+          pulse: target.pulse,
+          attention: target.attention,
           offline: target.offline,
         });
       }
@@ -502,7 +501,7 @@ export function BotAvatar(props: BotAvatarProps) {
       blinkMs === undefined &&
       lookSettled(eyes, target.look) &&
       springSettled(openSpring, target.openness) &&
-      springSettled(focusSpring, target.focusLid) &&
+      springSettled(workSpring, target.working) &&
       springSettled(blushSpring, target.blush);
     if (alreadySettled) return;
     frame ??= requestAnimationFrame(tick);
@@ -520,232 +519,278 @@ export function BotAvatar(props: BotAvatarProps) {
       class="relative shrink-0"
       style={{ width: props.size, height: props.size }}
     >
-      <Canvas
-        style={{ width: props.size, height: props.size }}
-        draw={(cx, size) => {
-          const shape = avatarShape(props.shape);
-          const path = pathOf(shape.d);
-          // One grid unit in points: shadows are not scaled by the transform.
-          const unit = size.width / 48;
-          const body = (dx = 0) => {
-            cx.save();
-            cx.translate(dx, 0);
-            if (shape.rotate) {
-              cx.translate(24, 24);
-              cx.rotate((shape.rotate * Math.PI) / 180);
-              cx.translate(-24, -24);
-            }
-            cx.fill(path);
-            if (shape.strokeWidth) {
-              cx.lineWidth = shape.strokeWidth;
-              cx.lineJoin = "round";
-              cx.stroke(pathOf(shape.body));
-            }
-            cx.restore();
-          };
-          cx.scale(unit, size.height / 48);
+      <If
+        when={hasCustomImage()}
+        else={
+          <>
+            <Canvas
+              style={{ width: props.size, height: props.size }}
+              draw={(cx, size) => {
+                const shape = avatarShape(props.shape);
+                const palette = avatarBodyPalette(props.color);
+                const path = pathOf(shape.d);
+                const unit = size.width / 48;
+                const drawBody = () => {
+                  cx.save();
+                  if (shape.rotate) {
+                    cx.translate(24, 24);
+                    cx.rotate((shape.rotate * Math.PI) / 180);
+                    cx.translate(-24, -24);
+                  }
+                  cx.fill(path);
+                  if (shape.strokeWidth) {
+                    cx.lineWidth = shape.strokeWidth;
+                    cx.lineJoin = "round";
+                    cx.stroke(pathOf(shape.body));
+                  }
+                  cx.restore();
+                };
+                cx.scale(unit, size.height / 48);
+                cx.translate(0, 2.5);
 
-          // Body at full size, nudged down so the fin's tip stays inside: it fills the canvas
-          // (fin top 0.5, lowest edge 48 with hex's rounding stroke). The face shares its frame.
-          cx.translate(0, 2.5);
-          cx.fillStyle = cx.strokeStyle = props.color;
-          body();
+                // Crisp 2D flat/light-texture body gradient (zero heavy 3D rubbery jelly shadows).
+                const fillGrad = cx.createLinearGradient(0, 4, 0, 45);
+                fillGrad.addColorStop(0, palette.top);
+                fillGrad.addColorStop(0.55, palette.mid);
+                fillGrad.addColorStop(1, palette.bottom);
+                cx.fillStyle = fillGrad;
+                cx.strokeStyle = fillGrad;
+                drawBody();
 
-          // 3D jelly shading, painted only over the body (source-atop), lit from the top left.
-          cx.save();
-          cx.globalCompositeOperation = "source-atop";
-          // Silhouettes are drawn off the canvas and only their blurred shadows land back, so they
-          // follow the outline alone, not the seams of the overlapping subpaths.
-          const FAR = 120;
-          const silhouette = (color: string, blur: number, dx: number, dy: number) => {
-            cx.shadowColor = color;
-            cx.shadowBlur = blur * unit;
-            cx.shadowOffsetX = (FAR + dx) * unit;
-            cx.shadowOffsetY = dy * unit;
-            cx.fillStyle = cx.strokeStyle = color;
-            body(-FAR);
-            cx.shadowColor = "transparent";
-            cx.shadowBlur = cx.shadowOffsetX = cx.shadowOffsetY = 0;
-          };
-          // Rim light: the whole body near white, then the body color back over all of it but a
-          // thin bright crescent along the top left edge.
-          cx.fillStyle = "rgba(255,255,255,0.8)";
-          cx.fillRect(-4, -4, 56, 56);
-          silhouette(props.color, 2, 1.3, 1.6);
-          // A translucent shell: lighter all round, the edges glowing...
-          cx.fillStyle = "rgba(255,255,255,0.5)";
-          cx.fillRect(-4, -4, 56, 56);
-          // ...and a deeper, denser core filling it back from inside, a little toward the right.
-          silhouette(deepen(props.color), 8, 0.6, 0.3);
-          // Depth: the middle deeper still.
-          let light = cx.createRadialGradient(25, 27, 0, 25, 27, 17);
-          light.addColorStop(0, "rgba(20,8,50,0.2)");
-          light.addColorStop(1, "rgba(20,8,50,0)");
-          cx.fillStyle = light;
-          cx.fillRect(-4, -4, 56, 56);
-          // Key light: a soft sheen at the top left.
-          light = cx.createRadialGradient(14, 13, 0, 14, 13, 13);
-          light.addColorStop(0, "rgba(255,255,255,0.55)");
-          light.addColorStop(0.45, "rgba(255,255,255,0.16)");
-          light.addColorStop(1, "rgba(255,255,255,0)");
-          cx.fillStyle = light;
-          cx.fillRect(-4, -4, 56, 56);
-          // Bounce light: the bottom edge glows a little through the jelly.
-          light = cx.createLinearGradient(0, 36, 0, 46);
-          light.addColorStop(0, "rgba(255,255,255,0)");
-          light.addColorStop(1, "rgba(255,255,255,0.22)");
-          cx.fillStyle = light;
-          cx.fillRect(-4, -4, 56, 56);
-          cx.restore();
-        }}
-      />
-      <Canvas
-        class="pointer-events-none absolute inset-0"
-        style={{ width: props.size, height: props.size }}
-        draw={(cx, size) => {
-          const unit = size.width / 48;
-          cx.scale(unit, size.height / 48);
-          cx.translate(0, 2.5);
+                // Clean 2D sticker top-edge light band & soft bottom grounding band clipped inside silhouette.
+                cx.save();
+                cx.globalCompositeOperation = "source-atop";
+                const topSheen = cx.createLinearGradient(0, 2, 0, 20);
+                topSheen.addColorStop(0, palette.rim);
+                topSheen.addColorStop(0.6, "rgba(255,255,255,0.06)");
+                topSheen.addColorStop(1, "rgba(255,255,255,0)");
+                cx.fillStyle = topSheen;
+                cx.fillRect(-4, -4, 56, 26);
 
-          const p = pose();
-          const isSmall = props.size <= 34;
+                const bottomShade = cx.createLinearGradient(0, 35, 0, 46);
+                bottomShade.addColorStop(0, "rgba(18,20,36,0)");
+                bottomShade.addColorStop(1, "rgba(18,20,36,0.10)");
+                cx.fillStyle = bottomShade;
+                cx.fillRect(-4, 34, 56, 16);
 
-          // Whisper-soft warm cheek blush while peacefully resting.
-          if (p.blush > 0.02) {
-            cx.fillStyle = `rgba(255,162,192,${(0.22 * p.blush).toFixed(3)})`;
-            for (const side of [-1, 1]) {
-              cx.beginPath();
-              cx.ellipse(24 + side * 10.6, 28.8, 2.3, 1.35, 0, 0, Math.PI * 2);
-              cx.fill();
-            }
-          }
+                if (currentMood() === "offline") {
+                  cx.fillStyle = "rgba(244,245,248,0.24)";
+                  cx.fillRect(-4, -4, 56, 56);
+                }
+                cx.restore();
+              }}
+            />
+            <Canvas
+              class="pointer-events-none absolute inset-0"
+              style={{ width: props.size, height: props.size }}
+              draw={(cx, size) => {
+                const unit = size.width / 48;
+                cx.scale(unit, size.height / 48);
+                cx.translate(0, 2.5);
 
-          // Resting / offline / mid-blink closed eyes: smiling upward crescent (◠ ◠) while resting, flattening smoothly as they open.
-          if (p.openness <= 0.24) {
-            const curve = closedEyeCurve(props.size, p.openness, p.offline);
-            const strokeEyes = (style: string, lineWidth: number) => {
-              cx.strokeStyle = style;
-              cx.lineWidth = lineWidth;
-              for (const side of [-1, 1]) {
-                const x = 24 + side * curve.gap;
-                cx.beginPath();
-                cx.moveTo(x - curve.halfWidth, curve.endpointY);
-                cx.bezierCurveTo(
-                  x - curve.controlOffsetX,
-                  curve.controlY,
-                  x + curve.controlOffsetX,
-                  curve.controlY,
-                  x + curve.halfWidth,
-                  curve.endpointY,
-                );
-                cx.stroke();
-              }
-            };
-            cx.save();
-            cx.lineCap = "round";
-            if (!p.offline) strokeEyes("rgba(255,255,255,0.28)", curve.glowWidth);
-            strokeEyes(`rgba(255,255,255,${curve.alpha})`, curve.strokeWidth);
-            cx.restore();
-            return;
-          }
+                const p = pose();
+                const style = currentStyle();
+                const palette = avatarBodyPalette(props.color);
 
-          // Open / opening 3D anime vertical capsule eyes (with smooth iris fade-in and working focus lid).
-          const palette = animeIrisPalette(props.color);
-          const pair = capsuleEyeLayout(p.x, p.y, props.size, p.openness, p.focusLid);
-          const irisAlpha = Math.max(0, Math.min(1, (p.openness - 0.24) / 0.48));
+                if (style === "minimal") {
+                  // No-eye minimalist 2D enamel gleam.
+                  const alpha = p.offline ? 0.24 : lerp(0.38, 0.58, p.openness);
+                  cx.save();
+                  cx.translate(15.2 + p.x * 0.9, 17.4 + p.y * 0.7);
+                  cx.rotate(-0.55);
+                  cx.fillStyle = `rgba(255,255,255,${alpha.toFixed(3)})`;
+                  cx.beginPath();
+                  cx.roundRect(-2.6, -1.0, 5.2, 2.0, 1.0);
+                  cx.fill();
+                  cx.beginPath();
+                  cx.arc(4.2, 0, 1.05, 0, Math.PI * 2);
+                  cx.fill();
+                  cx.restore();
 
-          cx.save();
-          cx.translate(pair.centerX, pair.centerY);
-          if (Math.abs(pair.tiltRad) > 1e-4) cx.rotate(pair.tiltRad);
+                  if (p.working > 0.15 && !p.offline) {
+                    // Subtle 3-dot working pulse centered cleanly without adding eyes.
+                    cx.save();
+                    for (const idx of [-1, 0, 1]) {
+                      const wave = 0.5 + 0.5 * Math.sin(p.pulse * Math.PI * 2 - idx * 0.9);
+                      cx.fillStyle = `rgba(255,255,255,${(0.35 + 0.55 * wave * p.working).toFixed(3)})`;
+                      cx.beginPath();
+                      cx.arc(24 + idx * 4.4, 26.2 - wave * 0.7 * p.working, 1.35, 0, Math.PI * 2);
+                      cx.fill();
+                    }
+                    cx.restore();
+                  } else if (p.attention && !p.offline) {
+                    cx.fillStyle = "rgba(255,255,255,0.88)";
+                    drawFourPointStar(cx, 32.5, 16.5, 2.8, 0.9);
+                  }
+                  return;
+                }
 
-          for (const e of pair.eyes) {
-            const left = e.offsetX - e.w / 2;
-            const top = -e.h / 2;
-            const radius = Math.min(e.w / 2, e.h / 2);
+                if (style === "blush") {
+                  // No-eye kawaii plushie cheeks + tiny gentle smile dimple.
+                  const shiftX = p.x * 1.9;
+                  const shiftY = p.y * 1.3 + (p.working > 0.1 ? (p.pulse - 0.5) * 1.1 * p.working : 0);
+                  const cheekAlpha = p.offline ? 0.28 : lerp(0.86, 1.0, p.openness);
+                  drawCheeks(cx, palette.cheeks, cheekAlpha, 24 + shiftX, 25.8 + shiftY, 8.2, false);
 
-            // Soft recessed socket shadow + pearl-white domed capsule sclera.
-            cx.save();
-            cx.shadowColor = "rgba(18,6,46,0.30)";
-            cx.shadowBlur = 1.9 * unit;
-            cx.shadowOffsetY = 0.7 * unit;
-            const sclera = cx.createLinearGradient(e.offsetX, top, e.offsetX, top + e.h);
-            sclera.addColorStop(0, "#FFFFFF");
-            sclera.addColorStop(0.76, "#FFFFFF");
-            sclera.addColorStop(1, "#ECE8FA");
-            cx.fillStyle = sclera;
-            cx.beginPath();
-            cx.roundRect(left, top, e.w, e.h, radius);
-            cx.fill();
-            cx.restore();
+                  const smileAlpha = p.offline ? 0.42 : lerp(0.76, 0.94, p.openness);
+                  const dip = p.offline ? 0.5 : lerp(1.35, 2.0, p.openness);
+                  const sy = 25.6 + shiftY + (1 - p.openness) * 0.4;
+                  cx.save();
+                  cx.strokeStyle = `rgba(255,255,255,${smileAlpha.toFixed(3)})`;
+                  cx.lineWidth = props.size <= 34 ? 2.1 : 1.9;
+                  cx.lineCap = "round";
+                  cx.beginPath();
+                  cx.moveTo(24 + shiftX - 2.6, sy);
+                  cx.quadraticCurveTo(24 + shiftX, sy + dip, 24 + shiftX + 2.6, sy);
+                  cx.stroke();
+                  cx.restore();
+                  return;
+                }
 
-            if (irisAlpha <= 0.02) continue;
+                if (style === "spark") {
+                  // No-eye crisp 2D four-point sparkle emblem + companion dot.
+                  const shiftX = p.x * 2.1;
+                  const shiftY = p.y * 1.5;
+                  const scale = p.offline
+                    ? 0.76
+                    : lerp(0.84, 1.0, p.openness) * (1 + (p.pulse - 0.5) * 0.14 * p.working);
+                  const alpha = p.offline ? 0.44 : lerp(0.78, 0.96, p.openness);
+                  cx.save();
+                  cx.fillStyle = `rgba(255,255,255,${alpha.toFixed(3)})`;
+                  drawFourPointStar(cx, 23.4 + shiftX, 25.0 + shiftY, 6.2 * scale, 2.1 * scale);
+                  cx.beginPath();
+                  cx.arc(23.4 + shiftX + 6.4 * scale, 25.0 + shiftY - 5.2 * scale, 1.35 * scale, 0, Math.PI * 2);
+                  cx.fill();
+                  cx.restore();
+                  return;
+                }
 
-            // Clip upper-lid shadow, anime iris, lower luminous crescent, and catchlights strictly inside the capsule.
-            cx.save();
-            cx.beginPath();
-            cx.roundRect(left, top, e.w, e.h, radius);
-            cx.clip();
+                if (style === "visor") {
+                  // Cute 2D rounded robot visor screen + flat glowing pastel LED light pills.
+                  const layout = robotEyeLayout("visor", p.x, p.y, props.size, p.openness, p.working, p.offline);
+                  const visorX = 24 + p.x * 1.1 * p.openness;
+                  const visorY = 24.6 + p.y * 0.8 * p.openness;
+                  const vw = 23.6;
+                  const vh = 11.4;
+                  const vr = vh / 2;
 
-            // Classic 3D anime upper-eyelid cool shadow band (gently deeper when focused in working state).
-            const lidDepth = 0.34 + p.focusLid * 0.14;
-            const lid = cx.createLinearGradient(0, top, 0, top + e.h * lidDepth);
-            lid.addColorStop(0, palette.lidShadow);
-            lid.addColorStop(1, "rgba(74,56,132,0)");
-            cx.fillStyle = lid;
-            cx.fillRect(left - 0.5, top - 0.5, e.w + 1, e.h * (lidDepth + 0.06));
+                  cx.save();
+                  cx.fillStyle = palette.visorBg;
+                  cx.beginPath();
+                  cx.roundRect(visorX - vw / 2, visorY - vh / 2, vw, vh, vr);
+                  cx.fill();
+                  cx.strokeStyle = palette.visorBorder;
+                  cx.lineWidth = 0.75;
+                  cx.stroke();
 
-            // 3D anime iris with deep obsidian-tinted top, luminous lower crescent arc, and dark pupil core.
-            cx.save();
-            cx.globalAlpha = irisAlpha;
-            cx.beginPath();
-            cx.ellipse(e.pupilOffsetX, e.pupilOffsetY, e.pupilRx, e.pupilRy, 0, 0, Math.PI * 2);
-            const irisGrad = cx.createLinearGradient(0, e.pupilOffsetY - e.pupilRy, 0, e.pupilOffsetY + e.pupilRy);
-            irisGrad.addColorStop(0, palette.top);
-            irisGrad.addColorStop(0.58, palette.mid);
-            irisGrad.addColorStop(1, palette.mid);
-            cx.fillStyle = irisGrad;
-            cx.fill();
-            cx.clip();
+                  // Tiny clean 2D glass reflection pill on the visor top-left.
+                  cx.fillStyle = "rgba(255,255,255,0.16)";
+                  cx.beginPath();
+                  cx.roundRect(visorX - vw / 2 + 2.6, visorY - vh / 2 + 1.5, 4.4, 1.2, 0.6);
+                  cx.fill();
 
-            const cresY = e.pupilOffsetY + e.pupilRy * 0.62;
-            const cres = cx.createRadialGradient(e.pupilOffsetX, cresY, 0, e.pupilOffsetX, cresY, e.pupilRy * 0.92);
-            cres.addColorStop(0, palette.crescentCore);
-            cres.addColorStop(0.46, palette.crescent);
-            cres.addColorStop(1, "rgba(0,0,0,0)");
-            cx.fillStyle = cres;
-            cx.fillRect(e.pupilOffsetX - e.pupilRx - 0.5, e.pupilOffsetY - 0.2, e.pupilRx * 2 + 1, e.pupilRy + 1);
+                  // Flat 2D LED eyes inside the visor (zero eyeballs).
+                  cx.fillStyle = `rgba(232,250,255,${layout.alpha.toFixed(3)})`;
+                  if (p.offline) {
+                    cx.beginPath();
+                    cx.roundRect(
+                      layout.centerX - layout.width / 2,
+                      layout.centerY - layout.height / 2,
+                      layout.width,
+                      layout.height,
+                      layout.radius,
+                    );
+                    cx.fill();
+                  } else {
+                    for (const side of [-1, 1]) {
+                      const ex = layout.centerX + side * layout.gap;
+                      cx.beginPath();
+                      cx.roundRect(
+                        ex - layout.width / 2,
+                        layout.centerY - layout.height / 2,
+                        layout.width,
+                        layout.height,
+                        layout.radius,
+                      );
+                      cx.fill();
+                    }
+                  }
+                  cx.restore();
+                  return;
+                }
 
-            cx.fillStyle = "rgba(10,5,28,0.72)";
-            cx.beginPath();
-            cx.ellipse(e.pupilOffsetX, e.pupilOffsetY - e.pupilRy * 0.06, e.pupilRx * 0.54, e.pupilRy * 0.48, 0, 0, Math.PI * 2);
-            cx.fill();
-            cx.restore();
+                if (style === "pixel") {
+                  // Cute 2D retro-pixel light eyes (crisp square blocks + pixel notch) + pixel cheeks.
+                  const layout = robotEyeLayout("pixel", p.x, p.y, props.size, p.openness, p.working, p.offline);
+                  if (!p.offline) {
+                    drawCheeks(cx, palette.cheeks, 0.48 + 0.52 * p.blush, layout.centerX, layout.centerY + 4.3, 9.8, true);
+                  }
+                  cx.save();
+                  cx.fillStyle = `rgba(255,255,255,${layout.alpha.toFixed(3)})`;
+                  for (const side of [-1, 1]) {
+                    const ex = layout.centerX + side * layout.gap;
+                    cx.beginPath();
+                    cx.roundRect(
+                      ex - layout.width / 2,
+                      layout.centerY - layout.height / 2,
+                      layout.width,
+                      layout.height,
+                      layout.radius,
+                    );
+                    cx.fill();
+                    // Tiny contrasting retro pixel corner notch when awake for unmistakable pixel-art charm.
+                    if (!p.offline && p.openness > 0.55) {
+                      cx.fillStyle = palette.mid;
+                      cx.fillRect(ex + layout.width / 2 - 1.5, layout.centerY - layout.height / 2, 1.5, 1.5);
+                      cx.fillStyle = `rgba(255,255,255,${layout.alpha.toFixed(3)})`;
+                    }
+                  }
+                  cx.restore();
+                  return;
+                }
 
-            // Primary crisp tilted anime catchlight (upper-left) + optional micro secondary sparkle.
-            cx.save();
-            cx.globalAlpha = irisAlpha;
-            const cl1X = e.pupilOffsetX - e.pupilRx * 0.32;
-            const cl1Y = e.pupilOffsetY - e.pupilRy * 0.34;
-            const cl1Rx = e.pupilRx * (isSmall ? 0.40 : 0.36);
-            const cl1Ry = e.pupilRx * (isSmall ? 0.34 : 0.29);
-            cx.fillStyle = "#FFFFFF";
-            cx.beginPath();
-            cx.ellipse(cl1X, cl1Y, cl1Rx, cl1Ry, -0.38, 0, Math.PI * 2);
-            cx.fill();
-
-            if (e.showSecondarySparkle) {
-              cx.fillStyle = "rgba(246,242,255,0.88)";
-              cx.beginPath();
-              cx.arc(e.pupilOffsetX + e.pupilRx * 0.33, e.pupilOffsetY + e.pupilRy * 0.39, e.pupilRx * 0.155, 0, Math.PI * 2);
-              cx.fill();
-            }
-            cx.restore();
-
-            cx.restore();
-          }
-          cx.restore();
-        }}
-      />
+                // Default "dot": crisp flat 2D pure-white bean eyes + soft pastel cheeks.
+                const layout = robotEyeLayout("dot", p.x, p.y, props.size, p.openness, p.working, p.offline);
+                if (!p.offline) {
+                  drawCheeks(cx, palette.cheeks, 0.35 + 0.65 * p.blush, layout.centerX, layout.centerY + 4.3, 9.6, false);
+                }
+                cx.save();
+                cx.fillStyle = `rgba(255,255,255,${layout.alpha.toFixed(3)})`;
+                for (const side of [-1, 1]) {
+                  const ex = layout.centerX + side * layout.gap;
+                  cx.beginPath();
+                  cx.roundRect(
+                    ex - layout.width / 2,
+                    layout.centerY - layout.height / 2,
+                    layout.width,
+                    layout.height,
+                    layout.radius,
+                  );
+                  cx.fill();
+                }
+                cx.restore();
+              }}
+            />
+          </>
+        }
+      >
+        <View
+          testID="bot-avatar-custom-image"
+          class="h-full w-full overflow-hidden rounded-full border bg-secondary"
+          style={[
+            { width: props.size, height: props.size, borderRadius: props.size / 2, borderColor: "rgba(0,0,0,0.08)" },
+            currentMood() === "offline" && { opacity: 0.58 },
+            currentMood() === "working" && { borderColor: props.color, borderWidth: 1.5 },
+          ]}
+        >
+          <Image
+            src={props.image ?? ""}
+            accessibilityLabel="自定义 Bot 头像"
+            class="h-full w-full object-cover"
+            style={{ width: props.size, height: props.size }}
+          />
+        </View>
+      </If>
     </View>
   );
 }

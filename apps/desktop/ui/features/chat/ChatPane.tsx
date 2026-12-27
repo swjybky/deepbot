@@ -279,6 +279,8 @@ function BotPill() {
         <BotAvatar
           shape={currentBot().shape}
           color={currentBot().color}
+          style={currentBot().avatarStyle}
+          image={currentBot().avatarImage}
           size={30}
           mood={botAvatarMood(currentBot(), { selected: true })}
           seed={currentBot().id}

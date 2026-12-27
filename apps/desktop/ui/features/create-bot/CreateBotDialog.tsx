@@ -1,12 +1,12 @@
-import { computed, Scroll, signal, token, View, type ViewProps } from "nsh";
+import { computed, Scroll, signal, View, windowSize, type ViewProps } from "nsh";
 import type { BotAgentConfig, ExecutorSettings } from "../../../../../packages/agent/src/protocol";
-import { avatarHover, BotAvatar, BotModelSelector, Button, DirectionalPane, Modal, ModalBody, ModalFooter, ModalHeader, MOTION_MS, Pressable, SegmentedTabs, TextField } from "../../components";
+import { BotAvatar, BotAvatarEditor, BotModelSelector, Button, DirectionalPane, Modal, ModalBody, ModalFooter, ModalHeader, MOTION_MS, SegmentedTabs, TextField, type BotAvatarMode } from "../../components";
 import { runtime } from "../../state/runtime";
 import { createBot } from "../../state/bots";
 import { dismissFeedback } from "../../state/feedback";
 import { ensureLocalAgentModelsLoaded, localAgentRefreshing, refreshLocalAgentModels } from "../../state/local-agents";
 import { closeModal, modal, openBot } from "../../state/ui";
-import { avatarShapes, botColors, type AvatarShapeId } from "../../theme/avatar";
+import { botColors, DEFAULT_AVATAR_STYLE, type AvatarShapeId, type AvatarStyleId } from "../../theme/avatar";
 import { ImportBot } from "./ImportBot";
 
 const tabs = [
@@ -14,7 +14,7 @@ const tabs = [
   { value: "import", label: "导入 Bot", testID: "create-bot-tab-import" },
 ] as const;
 
-/** 创建新 Bot: a name, a shape and a color, previewed as the avatar on top. */
+/** 创建新 Bot: a name, a built-in cute 2D avatar or custom local image, and a theme color. */
 export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
   const tab = signal<"create" | "import">("create");
   const open = computed(() => modal() === "createBot");
@@ -23,8 +23,12 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
   const agentConfig = signal<BotAgentConfig | undefined>(undefined);
   const thinkingLevel = signal<ExecutorSettings["thinkingLevel"] | undefined>(undefined);
   const selectedModel = () => modelConfigId() || runtime().defaultModelConfigId;
+  const avatarMode = signal<BotAvatarMode>("builtin");
   const shape = signal<AvatarShapeId>("jelly");
+  const avatarStyle = signal<AvatarStyleId>(DEFAULT_AVATAR_STYLE);
+  const avatarImage = signal<string | undefined>(undefined);
   const color = signal<string>(botColors[2].hex);
+  const activeImage = () => (avatarMode() === "image" ? avatarImage() : undefined);
   const canCreate = () => name().trim().length > 0 && (Boolean(agentConfig()) || runtime().modelConfigs.some(c => c.id === selectedModel()));
 
   const close = () => {
@@ -34,13 +38,20 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
     modelConfigId.set("");
     agentConfig.set(undefined);
     thinkingLevel.set(undefined);
+    avatarMode.set("builtin");
+    shape.set("jelly");
+    avatarStyle.set(DEFAULT_AVATAR_STYLE);
+    avatarImage.set(undefined);
   };
   const submit = () => {
     if (!canCreate()) return;
+    const customImage = activeImage();
     createBot({
       name: name().trim(),
       shape: shape(),
       color: color(),
+      avatarStyle: avatarStyle(),
+      ...(customImage ? { avatarImage: customImage } : {}),
       modelConfigId: selectedModel(),
       ...(agentConfig() ? { agentConfig: agentConfig()! } : {}),
       ...(thinkingLevel() !== undefined ? { thinkingLevel: thinkingLevel()! } : {}),
@@ -49,7 +60,7 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
   };
 
   return (
-    <Modal open={open()} onClose={close} width={440} height={706} feedbackWithinCard testID="create-bot">
+    <Modal open={open()} onClose={close} width={440} height={Math.min(696, windowSize().height - 28)} feedbackWithinCard testID="create-bot">
       <View class="min-h-0 flex-1" onLayout={props.onLayout}>
       <ModalHeader tabs={<SegmentedTabs items={tabs} value={tab()} align="start" onChange={value => {
         dismissFeedback("import-bot");
@@ -59,8 +70,14 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
       <If when={open() && tab() === "create"}>
       <Scroll class="min-h-0 flex-1">
       <ModalBody>
-        <View class="items-center gap-5">
-          <BotAvatar shape={shape()} color={color()} size={120} />
+        <View class="items-center gap-3.5">
+          <BotAvatar
+            shape={shape()}
+            color={color()}
+            style={avatarStyle()}
+            image={activeImage()}
+            size={96}
+          />
           <TextField
             value={name()}
             onChange={(v) => name.set(v)}
@@ -73,47 +90,33 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
             testID="create-bot-name"
           />
 
-          {/* 形状: a radio grid of avatar previews */}
-          <View role="radiogroup" accessibilityLabel="形状" class="w-[300px] flex-row flex-wrap justify-center gap-1.5">
-            {avatarShapes.map((s) => {
-              const hover = avatarHover();
-              return (
-                <View {...hover.handlers}>
-                  <Pressable
-                    role="radio"
-                    selected={shape() === s.id}
-                    accessibilityLabel={`形状 ${s.label}`}
-                    onPress={() => shape.set(s.id)}
-                    class="size-[50px] items-center justify-center rounded-full border-[1.5px] border-transparent bg-card hover:bg-secondary selected:border-ring"
-                  >
-                    <BotAvatar shape={s.id} color={color()} size={40} mood={shape() === s.id ? "awake" : "resting"} seed={s.id} hover={hover} />
-                  </Pressable>
-                </View>
-              );
-            })}
-          </View>
-
-          {/* 颜色: a radio grid of swatches */}
-          <View
-            role="radiogroup"
-            accessibilityLabel="颜色"
-            class="w-[260px] flex-row flex-wrap justify-center"
-            style={{ rowGap: 12, columnGap: 14 }}
-          >
-            {botColors.map((c) => (
-              <Pressable
-                role="radio"
-                selected={color() === c.hex}
-                accessibilityLabel={c.label}
-                onPress={() => color.set(c.hex)}
-                class="size-[26px] rounded-full hover:opacity-90 active:opacity-80"
-                style={[
-                  { backgroundColor: c.hex },
-                  color() === c.hex && { boxShadow: `0 0 0 2px ${token("card")}, 0 0 0 3.5px ${token("ring")}` },
-                ]}
-              />
-            ))}
-          </View>
+          <BotAvatarEditor
+            layout="dialog"
+            testIdPrefix="create-bot"
+            mode={avatarMode()}
+            onModeChange={(next) => avatarMode.set(next)}
+            shape={shape()}
+            onShapeChange={(next) => {
+              shape.set(next);
+              avatarMode.set("builtin");
+            }}
+            style={avatarStyle()}
+            onStyleChange={(next) => {
+              avatarStyle.set(next);
+              avatarMode.set("builtin");
+            }}
+            color={color()}
+            onColorChange={(next) => color.set(next)}
+            image={avatarImage()}
+            onImageSelect={(dataUri) => {
+              avatarImage.set(dataUri);
+              avatarMode.set("image");
+            }}
+            onResetBuiltin={() => {
+              avatarImage.set(undefined);
+              avatarMode.set("builtin");
+            }}
+          />
         </View>
         <BotModelSelector
           layout="group"

@@ -169,6 +169,8 @@ export const recentDoneWorkIds: Guard<DoneWorkRef[]> = (v): v is DoneWorkRef[] =
   Array.isArray(v) && v.length <= RECENT_DONE_WORK_LIMIT && doneWorkRefs(v);
 export const botPreview: Guard<BotPreview> = shape({ text: string, time: number });
 const botExtras = {
+  avatarStyle: string,
+  avatarImage: string,
   agentConfig: botAgentConfig,
   thinkingLevel,
   pinned: boolean,
@@ -466,6 +468,8 @@ const commandFields = {
       {
         ...botFields,
         ...botExtras,
+        avatarStyle: nullable(string),
+        avatarImage: nullable(string),
         agentConfig: nullable(botAgentConfig),
         thinkingLevel: nullable(thinkingLevel),
         approvalPolicy: nullable(botApprovalPolicy),

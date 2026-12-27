@@ -1,18 +1,21 @@
-import { computed, Scroll, signal, Text, View, windowSize } from "nsh";
+import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { DEFAULT_BOT_MAX_CONCURRENT } from "../../../../../packages/agent/src/defaults";
 import type { BotAgentConfig, ExecutorSettings } from "../../../../../packages/agent/src/protocol";
-import { ActionRow, AutoField, BotAvatar, BotModelSelector, Button, IconButton, Group, ListRow, Modal, ModalHeader, Pressable, SectionLabel, Switch, TextField } from "../../components";
+import { ActionRow, AutoField, BotAvatar, BotAvatarEditor, BotModelSelector, Button, IconButton, Group, ListRow, Modal, ModalHeader, Pressable, SectionLabel, Switch, TextField, type BotAvatarMode } from "../../components";
 import { botDutySummary, currentRuntimeBot, shapeOf } from "../../state/bots";
 import { notify } from "../../state/feedback";
 import { ensureLocalAgentModelsLoaded, localAgentRefreshing, refreshLocalAgentModels } from "../../state/local-agents";
 import { command, runtime, type RuntimeBot } from "../../state/runtime";
 import { botConfiguration, closeModal, modal, openBotConfiguration, openModal, openSupervisorMembers, settingsSection } from "../../state/ui";
+import { avatarStyleOf } from "../../theme/avatar";
 import { RuleConfiguration } from "./RuleConfiguration";
 import { RoutineConfiguration } from "./RoutineConfiguration";
 
 export function BotConfiguration() {
   const update = (
-    patch: Partial<Pick<RuntimeBot, "name" | "instructions" | "modelConfigId" | "maxConcurrent" | "folders">> & {
+    patch: Partial<Pick<RuntimeBot, "name" | "shape" | "color" | "instructions" | "modelConfigId" | "maxConcurrent" | "folders">> & {
+      avatarStyle?: string | null;
+      avatarImage?: string | null;
       agentConfig?: BotAgentConfig | null;
       thinkingLevel?: ExecutorSettings["thinkingLevel"] | null;
     },
@@ -20,6 +23,16 @@ export function BotConfiguration() {
     const bot = currentRuntimeBot();
     if (bot) command({ type: "bot.upsert", bot: { id: bot.id, name: bot.name, ...patch } });
   };
+  const avatarMode = signal<BotAvatarMode>(untracked(currentRuntimeBot)?.avatarImage ? "image" : "builtin");
+  let lastBotId = untracked(currentRuntimeBot)?.id ?? "";
+  effect(() => {
+    const bot = currentRuntimeBot();
+    const id = bot?.id ?? "";
+    if (id !== lastBotId) {
+      lastBotId = id;
+      avatarMode.set(bot?.avatarImage ? "image" : "builtin");
+    }
+  });
   const validateConcurrency = (value: string) => {
     if (/^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value))) return true;
     notify("error", "事项并发上限必须是正整数");
@@ -43,7 +56,7 @@ export function BotConfiguration() {
           <Group density="compact">
             <Each of={members()} key={(member) => member.id}>{(member) =>
               <ListRow testID={`supervisor-member-${member().id}`}
-                leading={<BotAvatar shape={shapeOf(member().shape)} color={member().color} size={30} mood="resting" seed={member().id} />}
+                leading={<BotAvatar shape={shapeOf(member().shape)} color={member().color} style={member().avatarStyle} image={member().avatarImage} size={30} mood="resting" seed={member().id} />}
                 title={member().name} description={botDutySummary(member())} singleLineDescription />
             }</Each>
             <Pressable onPress={() => openSupervisorMembers(bot().id)} testID="manage-members"
@@ -58,6 +71,38 @@ export function BotConfiguration() {
         </View>
       </If>
       <AutoField identity={bot().id} label="名字" value={bot().name} onCommit={(name) => update({ name })} testID="bot-config-name" />
+      <View class="w-full gap-2 pt-1" testID="bot-config-avatar-section">
+        <SectionLabel title="头像与主题色" first />
+        <View class="w-full rounded-card border border-edge bg-card p-3">
+          <BotAvatarEditor
+            layout="panel"
+            testIdPrefix="bot-config"
+            mode={avatarMode()}
+            onModeChange={(next) => avatarMode.set(next)}
+            shape={shapeOf(bot().shape)}
+            onShapeChange={(shape) => {
+              avatarMode.set("builtin");
+              update({ shape, ...(bot().avatarImage ? { avatarImage: null } : {}) });
+            }}
+            style={avatarStyleOf(bot().avatarStyle)}
+            onStyleChange={(avatarStyle) => {
+              avatarMode.set("builtin");
+              update({ avatarStyle, ...(bot().avatarImage ? { avatarImage: null } : {}) });
+            }}
+            color={bot().color}
+            onColorChange={(color) => update({ color })}
+            image={bot().avatarImage}
+            onImageSelect={(avatarImage) => {
+              avatarMode.set("image");
+              update({ avatarImage });
+            }}
+            onResetBuiltin={() => {
+              avatarMode.set("builtin");
+              update({ avatarImage: null });
+            }}
+          />
+        </View>
+      </View>
       <AutoField identity={bot().id} label="人设与工作要求" value={bot().instructions} allowEmpty onCommit={(instructions) => update({ instructions })} testID="bot-config-instructions" />
       <BotModelSelector
         layout="form"

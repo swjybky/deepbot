@@ -378,7 +378,7 @@ export function Sidebar() {
         </Pressable>
       </View>
       <If when={drag()}>{() => <DragPreview testID="sidebar-drag-preview" x={(drag()?.x ?? 0) - 48} y={(drag()?.y ?? 0) - 32}>
-        <BotAvatar shape={drag()!.bot.shape} color={drag()!.bot.color} size={64} mood="awake" seed={drag()!.bot.id} />
+        <BotAvatar shape={drag()!.bot.shape} color={drag()!.bot.color} style={drag()!.bot.avatarStyle} image={drag()!.bot.avatarImage} size={64} mood="awake" seed={drag()!.bot.id} />
         <Text class="line-clamp-1 text-label text-sidebar-foreground">{drag()!.bot.name}</Text>
       </DragPreview>}</If>
     </View>
@@ -506,6 +506,8 @@ function PinnedBot(props: { bot: Bot; dragging?: boolean }) {
           <BotAvatar
             shape={props.bot.shape}
             color={props.bot.color}
+            style={props.bot.avatarStyle}
+            image={props.bot.avatarImage}
             size={64}
             mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: isUnread(props.bot) })}
             seed={props.bot.id}
@@ -542,6 +544,8 @@ function BotRow(props: { bot: Bot; dragging?: boolean; testID?: string }) {
         <BotAvatar
           shape={props.bot.shape}
           color={props.bot.color}
+          style={props.bot.avatarStyle}
+          image={props.bot.avatarImage}
           size={42}
           mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: isUnread(props.bot) })}
           seed={props.bot.id}
