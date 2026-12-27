@@ -489,6 +489,7 @@ async function sendMessageCommand(
         ...(chatTools ? { chatTools: copy(chatTools) } : {}),
         ...(threadHistory ? { threadHistory } : {}),
         ...(bot.lastReplyAt === undefined ? {} : { lastReplyAt: bot.lastReplyAt }),
+        ...(bot.unreadCount === undefined ? {} : { unreadCount: bot.unreadCount }),
       };
       const coveredByDelta = app.recordDeltaCommit(seqBefore, draft.seq);
       if (coveredByDelta) deltaCandidateSeq = draft.seq;
@@ -1116,6 +1117,8 @@ export async function executeLocalCommand(
         b.readAt = old?.readAt ?? 0;
         if (old?.markedUnread) b.markedUnread = true;
         else delete b.markedUnread;
+        if (old?.unreadCount && old.unreadCount > 0) b.unreadCount = old.unreadCount;
+        else delete b.unreadCount;
         b.seenDoneWorkIds = old?.seenDoneWorkIds ? [...old.seenDoneWorkIds] : [];
         b.name = b.name.trim();
         applyBotSupervisor(b, cmd.bot, l.data.bots, new Set(l.knownRemoteBotIds ?? []));
@@ -1477,8 +1480,9 @@ export async function executeLocalCommand(
         if (!bot) throw new Error("Bot 不存在");
         app.assertBotExecutable(bot);
         let updated = false;
+        const prevReadAt = bot.readAt ?? 0;
         if (cmd.readAt !== undefined) {
-          const nextReadAt = Math.max(bot.readAt ?? 0, cmd.readAt);
+          const nextReadAt = Math.max(prevReadAt, cmd.readAt);
           if (bot.readAt !== nextReadAt) {
             bot.readAt = nextReadAt;
             updated = true;
@@ -1486,6 +1490,25 @@ export async function executeLocalCommand(
         } else if (bot.readAt === undefined) {
           bot.readAt = bot.lastReplyAt ?? 0;
           updated = true;
+        }
+        const effectiveReadAt = bot.readAt ?? 0;
+        if (effectiveReadAt >= (bot.lastReplyAt ?? 0)) {
+          if (bot.unreadCount !== undefined) {
+            delete bot.unreadCount;
+            updated = true;
+          }
+        } else if (effectiveReadAt > prevReadAt) {
+          let remaining = 0;
+          for (const m of l.data.messages) {
+            if (m.threadId === bot.threadId && m.author.kind === "bot" && m.createdAt > effectiveReadAt) remaining++;
+          }
+          const nextUnread = bot.unreadCount !== undefined
+            ? Math.min(bot.unreadCount, Math.max(1, remaining))
+            : Math.max(1, remaining);
+          if (bot.unreadCount !== nextUnread) {
+            bot.unreadCount = nextUnread;
+            updated = true;
+          }
         }
         if (cmd.markedUnread !== undefined) {
           const nextMarked = cmd.markedUnread === true;

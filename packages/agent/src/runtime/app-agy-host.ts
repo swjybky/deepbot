@@ -610,6 +610,7 @@ export function createAgyHost(app: DeepBotApp): AgyRuntimeHost {
               ...(nextErr ? { error: nextErr } : {}),
               ...(threadHistory ? { threadHistory } : {}),
               ...(b?.lastReplyAt === undefined ? {} : { lastReplyAt: b.lastReplyAt }),
+              ...(b?.unreadCount === undefined ? {} : { unreadCount: b.unreadCount }),
             },
           };
         });

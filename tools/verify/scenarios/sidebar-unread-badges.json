@@ -1,0 +1,102 @@
+{
+  "feature": "sidebar",
+  "description": "侧栏置顶区与列表区微信风格未读角标：数字圆点、静音小红点切换、已读清除",
+  "steps": [
+    {
+      "wait": "id:sidebar-create"
+    },
+    {
+      "press": "id:sidebar-create"
+    },
+    {
+      "wait": "id:create-bot-name"
+    },
+    {
+      "type": [
+        "id:create-bot-name",
+        "角标{{token}}"
+      ]
+    },
+    {
+      "press": "id:create-bot-submit"
+    },
+    {
+      "gone": "id:create-bot-name"
+    },
+    {
+      "wait": "id:sidebar-column >> text:角标{{token}}"
+    },
+    {
+      "rightClick": "id:bot-xiaocai"
+    },
+    {
+      "chooseMenuItem": "标为未读"
+    },
+    {
+      "wait": "id:unread-xiaocai >> text:1"
+    },
+    {
+      "screenshot": "pinned-unread-count"
+    },
+    {
+      "rightClick": "id:bot-xiaocai"
+    },
+    {
+      "chooseMenuItem": "消息免打扰"
+    },
+    {
+      "wait": "id:bot-muted-xiaocai"
+    },
+    {
+      "wait": "id:unread-xiaocai"
+    },
+    {
+      "screenshot": "pinned-muted-dot"
+    },
+    {
+      "rightClick": "id:bot-xiaocai"
+    },
+    {
+      "chooseMenuItem": "取消消息免打扰"
+    },
+    {
+      "gone": "id:bot-muted-xiaocai"
+    },
+    {
+      "wait": "id:unread-xiaocai >> text:1"
+    },
+    {
+      "press": "id:bot-xiaocai"
+    },
+    {
+      "gone": "id:unread-xiaocai"
+    },
+    {
+      "rightClick": "id:sidebar-column >> text:角标{{token}}"
+    },
+    {
+      "chooseMenuItem": "标为未读"
+    },
+    {
+      "wait": "id:sidebar-column >> text:1"
+    },
+    {
+      "screenshot": "list-unread-count"
+    },
+    {
+      "answerDialog": [
+        "删除 Bot",
+        "删除"
+      ]
+    },
+    {
+      "rightClick": "id:sidebar-column >> text:角标{{token}}"
+    },
+    {
+      "chooseMenuItem": "删除"
+    },
+    {
+      "gone": "id:sidebar-column >> text:角标{{token}}"
+    }
+  ]
+}

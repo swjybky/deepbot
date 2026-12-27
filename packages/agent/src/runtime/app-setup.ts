@@ -156,7 +156,18 @@ export function migrateLedger(l: Ledger, workspaceOf: (botId: string) => string)
   }
   // Ledgers from before cross-device read sync: seed existing history as read/seen so upgrades avoid a false unread storm.
   for (const bot of data.bots) {
-    if (bot.readAt === undefined) bot.readAt = bot.lastReplyAt ?? 0;
+    if (bot.readAt === undefined) {
+      bot.readAt = bot.lastReplyAt ?? 0;
+      delete bot.unreadCount;
+    } else if ((bot.lastReplyAt ?? 0) <= bot.readAt) {
+      if (bot.unreadCount !== undefined) delete bot.unreadCount;
+    } else if (bot.unreadCount === undefined) {
+      let count = 0;
+      for (const m of data.messages) {
+        if (m.threadId === bot.threadId && m.author.kind === "bot" && m.createdAt > bot.readAt) count++;
+      }
+      bot.unreadCount = Math.max(1, count);
+    }
     if (bot.seenDoneWorkIds === undefined) {
       bot.seenDoneWorkIds = data.works
         .filter((w) => w.ownerBotId === bot.id && w.state === "ended" && w.outcome === "done")

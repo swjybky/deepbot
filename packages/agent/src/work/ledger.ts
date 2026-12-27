@@ -241,7 +241,12 @@ export function addMessage(
   ledger.data.messages.push(message);
   if (message.author.kind === "bot") {
     const bot = ledger.data.bots.find((b) => b.threadId === message.threadId);
-    if (bot) bot.lastReplyAt = Math.max(bot.lastReplyAt ?? 0, message.createdAt);
+    if (bot) {
+      bot.lastReplyAt = Math.max(bot.lastReplyAt ?? 0, message.createdAt);
+      if (message.createdAt > (bot.readAt ?? 0)) {
+        bot.unreadCount = (bot.unreadCount ?? 0) + 1;
+      }
+    }
   }
   changed(ledger);
   return message;

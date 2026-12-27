@@ -320,11 +320,11 @@ test("synced readAt and markedUnread work across mobile restart and send bot.rea
   list(relay, [{ ...bot("alpha"), pinned: false, lastReplyAt: 300, readAt: 300 }], 5);
   assert.equal(m.hasUnreadReply(findBot("alpha")), false);
 
-  // HomeScreen renders unread indicator on non-pinned (others) bots as well.
+  // HomeScreen renders WeChat unread badge on non-pinned (others) bots as well.
   const source = readMobileAppSource();
   const othersStart = source.indexOf("<Each of={others()}");
   const othersBlock = source.slice(othersStart, source.indexOf("</Scroll>", othersStart));
-  assert.ok(othersBlock.includes("hasUnreadReply"), "HomeScreen non-pinned bot rows should render unread state");
+  assert.ok(othersBlock.includes("unreadReplyCount") && othersBlock.includes("UnreadBadge"), "HomeScreen non-pinned bot rows should render unread badge");
   await m.logout();
 });
 
@@ -929,5 +929,32 @@ test("fileTransferVersion capability syncs across directory.page, directory.unch
   assert.equal(m.owner(sharePeer)?.fileTransfer, true);
 
   fixture.downloadHostCall = null;
+  await m.logout();
+});
+
+test("unreadReplyCount projects owner unreadCount, falls back to 1 on markedUnread or older owners, and clears on open", async () => {
+  const relay = await setup();
+  list(relay, [
+    { ...bot("alpha"), readAt: 100, lastReplyAt: 200, unreadCount: 12 },
+    { ...bot("beta"), readAt: 100, lastReplyAt: 300, unreadCount: 128 },
+    { ...bot("gamma"), readAt: 200, lastReplyAt: 200, markedUnread: true },
+    { ...bot("legacy"), readAt: 100, lastReplyAt: 250 },
+    { ...bot("clean"), readAt: 200, lastReplyAt: 200 },
+  ], 2);
+
+  assert.equal(m.unreadReplyCount(findBot("alpha")), 12);
+  assert.equal(m.hasUnreadReply(findBot("alpha")), true);
+  assert.equal(m.unreadReplyCount(findBot("beta")), 128);
+  assert.equal(m.unreadReplyCount(findBot("gamma")), 1);
+  assert.equal(m.unreadReplyCount(findBot("legacy")), 1);
+  assert.equal(m.unreadReplyCount(findBot("clean")), 0);
+  assert.equal(m.hasUnreadReply(findBot("clean")), false);
+
+  // Opening alpha optimistically clears unread count immediately.
+  m.chat(findBot("alpha"));
+  assert.equal(m.unreadReplyCount(findBot("alpha")), 0);
+  assert.equal(m.hasUnreadReply(findBot("alpha")), false);
+
+  m.back();
   await m.logout();
 });

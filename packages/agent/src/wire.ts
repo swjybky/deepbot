@@ -163,6 +163,7 @@ const modelExtras = { inputMode: oneOf(...MODEL_INPUT_MODES) };
 const modelConfig: Guard<ModelConfig> = shape({ id: string, ...modelFields, hasApiKey: boolean }, modelExtras);
 const botFields = { threadId: string, shape: string, color: string, instructions: string, modelConfigId: string, folders: strings, workspace: string };
 export const doneWorkCount: Guard<number> = (v): v is number => number(v) && Number.isSafeInteger(v) && v >= 0;
+export const unreadCount: Guard<number> = doneWorkCount;
 export const nonNegativeTime: Guard<number> = (v): v is number => number(v) && v >= 0;
 const doneWorkRefs = arrayOf(shape({ id: string, at: number }));
 export const recentDoneWorkIds: Guard<DoneWorkRef[]> = (v): v is DoneWorkRef[] =>
@@ -180,6 +181,7 @@ const botExtras = {
   lastReplyAt: number,
   readAt: nonNegativeTime,
   markedUnread: boolean,
+  unreadCount,
   seenDoneWorkIds: strings,
   preview: botPreview,
   maxConcurrent: number,
@@ -567,7 +569,7 @@ const eventFields = {
   snapshot: shape({ snapshot }),
   "thread.delta": shape(
     { threadId: string, messages: arrayOf(message), typing: boolean },
-    { error: string, chatActivity, chatTools, threadHistory: threadHistorySummary, attentions: arrayOf(attention), lastReplyAt: number, attentionPlaceholders, runningWorkCount: number },
+    { error: string, chatActivity, chatTools, threadHistory: threadHistorySummary, attentions: arrayOf(attention), lastReplyAt: number, unreadCount, attentionPlaceholders, runningWorkCount: number },
   ),
   "work.updated": shape({ work }),
   "attention.opened": shape({ attention }),

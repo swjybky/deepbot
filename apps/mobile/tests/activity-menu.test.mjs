@@ -144,7 +144,7 @@ test("mobile UI contract keeps floating fade chat, borderless enlarged pinned bo
   const pinnedButton = /<Pressable class="([^"]*)"\s+testID=\{`mobile-pinned-bot-\$\{b\(\)\.id\}`\}[\s\S]*?<\/Pressable>/.exec(appSource);
   const pinnedItem = pinnedButton?.[0] ?? "";
   assert.doesNotMatch(pinnedButton?.[1] ?? "", /\bbg-card\b|\bborder\b/);
-  const pinnedAvatarSize = Number(/<Avatar bot=\{b\(\)\} size=\{(\d+)\}\/>/.exec(pinnedItem)?.[1] ?? "0");
+  const pinnedAvatarSize = Number(/<Avatar bot=\{b\(\)\} size=\{(\d+)\}/.exec(pinnedItem)?.[1] ?? "0");
   const ordinaryBlock = /<Each of=\{others\(\)\}[\s\S]*?<\/Each>/.exec(appSource)?.[0] ?? "";
   const ordinaryAvatarSize = Number(/<Avatar bot=\{b\(\)\} size=\{(\d+)\}/.exec(ordinaryBlock)?.[1] ?? "0");
   assert.ok(pinnedAvatarSize >= 88 && ordinaryAvatarSize >= 56 && pinnedAvatarSize > ordinaryAvatarSize, `${pinnedAvatarSize} vs ${ordinaryAvatarSize}`);

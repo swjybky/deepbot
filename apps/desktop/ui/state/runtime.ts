@@ -292,10 +292,33 @@ function receiveAgentEvent(event: AgentMessage) {
     }
     // Only the owner's reply time moves a Bot up. Replayed or older deltas never lower it.
     const repliedAt = event.lastReplyAt;
-    const replied = repliedAt !== undefined && current.bots.some(b => b.threadId === threadId && (b.lastReplyAt ?? 0) < repliedAt);
+    const nextUnread = event.unreadCount;
+    const botChanged = current.bots.some((b) => {
+      if (b.threadId !== threadId) return false;
+      const raisedReply = repliedAt !== undefined && (b.lastReplyAt ?? 0) < repliedAt;
+      const normalizedUnread = nextUnread !== undefined && nextUnread > 0 ? nextUnread : undefined;
+      const changedUnread = nextUnread !== undefined && b.unreadCount !== normalizedUnread && (raisedReply || repliedAt === undefined || repliedAt >= (b.lastReplyAt ?? 0));
+      return raisedReply || changedUnread;
+    });
     const nextSnapshot: SnapshotView = {
       ...current,
-      ...(replied ? { bots: current.bots.map(b => b.threadId === threadId ? { ...b, lastReplyAt: repliedAt } : b) } : {}),
+      ...(botChanged
+        ? {
+            bots: current.bots.map((b) => {
+              if (b.threadId !== threadId) return b;
+              const raisedReply = repliedAt !== undefined && (b.lastReplyAt ?? 0) < repliedAt;
+              const normalizedUnread = nextUnread !== undefined && nextUnread > 0 ? nextUnread : undefined;
+              const changedUnread = nextUnread !== undefined && b.unreadCount !== normalizedUnread && (raisedReply || repliedAt === undefined || repliedAt >= (b.lastReplyAt ?? 0));
+              if (!raisedReply && !changedUnread) return b;
+              const next = { ...b, ...(raisedReply ? { lastReplyAt: repliedAt } : {}) };
+              if (changedUnread) {
+                if (normalizedUnread !== undefined) next.unreadCount = normalizedUnread;
+                else delete next.unreadCount;
+              }
+              return next;
+            }),
+          }
+        : {}),
       messages: nextMessages,
       ...(event.attentions?.length
         ? { attentions: event.attentions.reduce((all, item) => replace(all, item), [...current.attentions]) }

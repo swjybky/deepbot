@@ -334,17 +334,29 @@ function syncReadReply(c: Session["credentials"], bot: BotItem, replyAt = 0, cle
     sendBotRead(bot, { readAt: targetRead, ...(clearMark ? { markedUnread: false } : {}) });
   }
 }
-export function hasUnreadReply(bot: BotItem) {
+export function unreadReplyCount(bot: BotItem): number {
   const c = session()?.credentials;
-  if (!c) return false;
+  if (!c) return 0;
   const key = threadKey(c, bot);
   if (bot.readAt !== undefined && !bot.share) {
     const effRead = Math.max(bot.readAt, pendingReadAt()[key] ?? 0);
     const effMarked = bot.markedUnread === true && !pendingClearedMark()[key];
-    return effMarked || (bot.lastReplyAt ?? 0) > effRead;
+    if ((bot.lastReplyAt ?? 0) > effRead) {
+      if (effRead <= bot.readAt && typeof bot.unreadCount === "number" && bot.unreadCount > 0) {
+        return bot.unreadCount;
+      }
+      return 1;
+    }
+    return effMarked ? 1 : 0;
   }
   const readAt = readReplyTimes.get(key);
-  return readAt !== undefined && (bot.lastReplyAt ?? 0) > readAt;
+  if (readAt !== undefined && (bot.lastReplyAt ?? 0) > readAt) {
+    return typeof bot.unreadCount === "number" && bot.unreadCount > 0 && !bot.share ? bot.unreadCount : 1;
+  }
+  return 0;
+}
+export function hasUnreadReply(bot: BotItem) {
+  return unreadReplyCount(bot) > 0;
 }
 let panelBack: (() => boolean) | undefined;
 export const registerPanelBack = (back?: () => boolean) => { panelBack = back; };
@@ -1051,7 +1063,7 @@ function receive(host: string, packet: ControlPacket) {
     directories.set(host, { seq, signature, bots: entries.filter(b => !b.hidden).map(b => {
       const epoch = b.ownerEpoch ?? 0, old = previous.get(b.id);
       const legacy = !signature && old?.epoch === epoch && old.threadId === b.threadId ? old : undefined;
-      const { readAt: _rawReadAt, markedUnread: _rawMarked, seenDoneWorkIds: _rawSeen, ...cleanEntry } = b;
+      const { readAt: _rawReadAt, markedUnread: _rawMarked, unreadCount: _rawUnread, seenDoneWorkIds: _rawSeen, ...cleanEntry } = b;
       const { seenDoneWorkIds: _fromRead, ...readFields } = readSummary(b);
       return { ...cleanEntry, ...readFields, ...workCounts(b), hostId: host, epoch, pinnedAt: b.pinnedAt ?? 0,
         summary: b.preview?.text ?? legacy?.summary ?? "", time: b.preview?.time ?? legacy?.time ?? b.createdAt ?? 0 };

@@ -209,6 +209,8 @@ export type Bot = {
   readAt?: number;
   /** Owner manually marked this Bot unread from the sidebar; cleared when marked read. */
   markedUnread?: boolean;
+  /** Count of unread Bot replies since `readAt` on the owning host. Omitted when 0 or on older owners. */
+  unreadCount?: number;
   /** Owner's viewed completed work IDs across all of the owner's devices. Omitted by older owners and shared guest views. */
   seenDoneWorkIds?: string[];
   /** Remote directory-only summary of the latest thread message; omitted for local Bots. */
@@ -1273,6 +1275,8 @@ export type EventPayload =
       runningWorkCount?: number;
       /** The owner's `Bot.lastReplyAt` for this thread after the commit. Older owners omit it. */
       lastReplyAt?: number;
+      /** The owner's `Bot.unreadCount` for this thread after the commit. Older owners omit it. */
+      unreadCount?: number;
     }
   | { type: "work.updated"; work: Work }
   | { type: "attention.opened"; attention: Attention }

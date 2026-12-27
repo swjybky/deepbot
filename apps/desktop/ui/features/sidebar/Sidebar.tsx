@@ -2,13 +2,13 @@ import { Animated, AnimatedValue, cleanup, Clipboard, computed, effect, reduceMo
 import { DragPreview, DragSource } from "../../components/DragSource";
 import { AlertDialog, Tooltip } from "nsh/base";
 import { Menu, titleBar } from "nsh/desktop";
-import { avatarHover, BotAvatar, computeFlip, configureSectionLayout, Icon, IconButton, measureRect, MOTION_MS, MOVE_EASE, Pressable, UserAvatar, type ScreenRect } from "../../components";
+import { avatarHover, BotAvatar, computeFlip, configureSectionLayout, Icon, IconButton, measureRect, MOTION_MS, MOVE_EASE, Pressable, UnreadBadge, UserAvatar, type ScreenRect } from "../../components";
 import { ShareMarker } from "../../components/ShareMarker";
 import { botAvatarMood, bots, currentBotId, deleteBot, hiddenBots, lastLine, otherBots, pinnedBots, setBotHidden, setBotPinned, setBotSupervisor, supervisorOfBot, teams } from "../../state/bots";
 import { petAvailability, resumeDesktopPet } from "../../state/desktop-pet";
 import { notify } from "../../state/feedback";
 import { clearFocusDnd, isBotNotificationMuted, preferences, setBotNotificationMuted } from "../../state/preferences";
-import { isUnread, markRead, markUnread } from "../../state/unread";
+import { isUnread, markRead, markUnread, unreadCount } from "../../state/unread";
 import { requestShare, runtime, type BotTeam } from "../../state/runtime";
 import { canShareBot, sharedBotLabel, shareErrorMessage } from "../../state/sharing";
 import { openBot, openBotConfigurationPanel, openModal, openShareBot, openSupervisorMembers, openTeamManagement, renamingBotId, setSidebarMode, sidebarMode, duringNativeModal } from "../../state/ui";
@@ -193,9 +193,9 @@ export function Sidebar() {
       </View>
 
       <If when={!teamMode()}>
-        <View ref={(node) => { pins = node; }} testID="sidebar-pinned-zone" class={`overflow-hidden rounded-card ${target() === "pin" && !drag()?.bot.pinned ? "bg-sidebar-accent" : drag() ? "bg-sidebar" : ""}`}>
+        <View ref={(node) => { pins = node; }} testID="sidebar-pinned-zone" class={`rounded-card ${target() === "pin" && !drag()?.bot.pinned ? "bg-sidebar-accent" : drag() ? "bg-sidebar" : ""}`}>
           <If when={pinnedBots().length > 0 || !!drag()}>
-            <View class="min-h-[92px] flex-row flex-wrap justify-center gap-1 px-2.5 pb-3.5 pt-1">
+            <View class="min-h-[96px] flex-row flex-wrap justify-center gap-1 px-2.5 pb-3.5 pt-2">
               <Each of={pinnedBots()} key={(b: Bot) => b.id}>
                 {(bot) => <FlipBotSlot botId={bot().id}>{source(bot, <PinnedBot bot={bot()} dragging={drag()?.bot.id === bot().id} />)}</FlipBotSlot>}
               </Each>
@@ -204,7 +204,7 @@ export function Sidebar() {
         </View>
 
         <View ref={(node) => { list = node; }} testID="sidebar-list-zone" class={`min-h-[64px] flex-1 rounded-row ${target() === "list" && drag()?.bot.pinned ? "bg-sidebar-accent/60" : ""}`}>
-        <Scroll class="flex-1" contentClass="gap-0.5 px-2.5 pb-2">
+        <Scroll class="flex-1" contentClass="gap-0.5 px-2.5 pb-2 pt-0.5">
           <Each of={otherBots()} key={(b: Bot) => b.id}>
             {(bot) => <FlipBotSlot botId={bot().id}>{source(bot, <BotRow bot={bot()} dragging={drag()?.bot.id === bot().id} />)}</FlipBotSlot>}
           </Each>
@@ -493,6 +493,8 @@ function BotName(props: { bot: Bot; compact?: boolean }) {
 
 function PinnedBot(props: { bot: Bot; dragging?: boolean }) {
   const hover = avatarHover();
+  const count = () => unreadCount(props.bot);
+  const muted = () => isBotNotificationMuted(props.bot.id);
   return (
     <View onContextMenu={(e) => showBotMenu(props.bot, e.pagePosition)} {...hover.handlers}>
       <Pressable
@@ -500,25 +502,23 @@ function PinnedBot(props: { bot: Bot; dragging?: boolean }) {
         selected={currentBotId() === props.bot.id}
         accessibilityLabel={`打开 ${props.bot.name}`}
         testID={`bot-${props.bot.id}`}
-        class={`h-[92px] w-24 items-center justify-center gap-1.5 rounded-card ${props.dragging ? "" : "hover:bg-sidebar-accent/60 selected:bg-sidebar-accent"}`}
+        class={`h-[96px] w-24 items-center justify-center gap-1.5 rounded-card ${props.dragging ? "" : "hover:bg-sidebar-accent/60 selected:bg-sidebar-accent"}`}
       >
-        <View class="size-16">
+        <View class="relative size-16">
           <BotAvatar
             shape={props.bot.shape}
             color={props.bot.color}
             style={props.bot.avatarStyle}
             image={props.bot.avatarImage}
             size={64}
-            mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: isUnread(props.bot) })}
+            mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: count() > 0 })}
             seed={props.bot.id}
             hover={hover}
           />
           <View class="absolute -bottom-0.5 -right-1 size-[18px] items-center justify-center rounded-full border-2 border-card bg-pin">
             <Icon name="star" size={10} color={token("primary-foreground")} filled />
           </View>
-          <If when={isUnread(props.bot)}>
-            <View accessibilityLabel="未读" testID={`unread-${props.bot.id}`} class="absolute -right-0.5 top-0 size-3.5 rounded-full border-2 border-card bg-primary" />
-          </If>
+          <UnreadBadge count={count()} muted={muted()} size="md" testID={`unread-${props.bot.id}`} />
         </View>
         <BotName bot={props.bot} compact />
       </Pressable>
@@ -528,6 +528,8 @@ function PinnedBot(props: { bot: Bot; dragging?: boolean }) {
 
 function BotRow(props: { bot: Bot; dragging?: boolean; testID?: string }) {
   const hover = avatarHover();
+  const count = () => unreadCount(props.bot);
+  const muted = () => isBotNotificationMuted(props.bot.id);
   const dimmed = () =>
     props.bot.ownershipStatus === "remote_offline" ||
     props.bot.ownershipStatus === "offline_unverified" ||
@@ -541,25 +543,25 @@ function BotRow(props: { bot: Bot; dragging?: boolean; testID?: string }) {
         testID={props.testID ?? `bot-${props.bot.id}`}
         class={`flex-row items-center gap-3 rounded-row px-2.5 py-[9px] ${dimmed() ? "opacity-60 " : ""}${props.dragging ? "" : "hover:bg-sidebar-accent/60 selected:bg-sidebar-accent"}`}
       >
-        <BotAvatar
-          shape={props.bot.shape}
-          color={props.bot.color}
-          style={props.bot.avatarStyle}
-          image={props.bot.avatarImage}
-          size={42}
-          mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: isUnread(props.bot) })}
-          seed={props.bot.id}
-          hover={hover}
-        />
+        <View class="relative size-[42px] shrink-0">
+          <BotAvatar
+            shape={props.bot.shape}
+            color={props.bot.color}
+            style={props.bot.avatarStyle}
+            image={props.bot.avatarImage}
+            size={42}
+            mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: count() > 0 })}
+            seed={props.bot.id}
+            hover={hover}
+          />
+          <UnreadBadge count={count()} muted={muted()} size="sm" testID={`unread-${props.bot.id}`} />
+        </View>
         <View class="min-w-0 flex-1 gap-0.5">
           <BotName bot={props.bot} />
           <Text class="line-clamp-1 text-meta text-muted-foreground">
             {lastLine(props.bot)}
           </Text>
         </View>
-        <If when={isUnread(props.bot)}>
-          <View accessibilityLabel="未读" testID={`unread-${props.bot.id}`} class="size-2 rounded-full bg-primary" />
-        </If>
       </Pressable>
     </View>
   );

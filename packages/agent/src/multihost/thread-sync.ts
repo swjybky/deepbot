@@ -71,12 +71,29 @@ export function mergePlaceholders(
   return [...byId.values()];
 }
 
-/** Raises a Bot's reply time from an owner delta. Older or replayed deltas leave it unchanged. */
-export function applyReplyTime(target: { bots: Bot[] }, threadId: string, at: number | undefined): boolean {
-  if (at === undefined) return false;
+/** Raises a Bot's reply time (and optional unread count) from an owner delta. Older or replayed deltas leave it unchanged. */
+export function applyReplyTime(
+  target: { bots: Bot[] },
+  threadId: string,
+  at: number | undefined,
+  nextUnreadCount?: number,
+): boolean {
   const index = target.bots.findIndex((b) => b.threadId === threadId);
-  if (index < 0 || (target.bots[index]!.lastReplyAt ?? 0) >= at) return false;
-  target.bots = target.bots.map((b, i) => (i === index ? { ...b, lastReplyAt: at } : b));
+  if (index < 0) return false;
+  const current = target.bots[index]!;
+  const raisedReply = at !== undefined && (current.lastReplyAt ?? 0) < at;
+  const normalizedUnread = nextUnreadCount !== undefined && nextUnreadCount > 0 ? nextUnreadCount : undefined;
+  const changedUnread = nextUnreadCount !== undefined && current.unreadCount !== normalizedUnread && (raisedReply || at === undefined || at >= (current.lastReplyAt ?? 0));
+  if (!raisedReply && !changedUnread) return false;
+  target.bots = target.bots.map((b, i) => {
+    if (i !== index) return b;
+    const next = { ...b, ...(raisedReply ? { lastReplyAt: at } : {}) };
+    if (changedUnread) {
+      if (normalizedUnread !== undefined) next.unreadCount = normalizedUnread;
+      else delete next.unreadCount;
+    }
+    return next;
+  });
   return true;
 }
 
@@ -181,6 +198,7 @@ export function computeSnapshotDeltas(
         ...(nextErr ? { error: nextErr } : {}),
         ...(deltaAttentions.length ? { attentions: deltaAttentions } : {}),
         ...(bot?.lastReplyAt === undefined ? {} : { lastReplyAt: bot.lastReplyAt }),
+        ...(bot?.unreadCount === undefined ? {} : { unreadCount: bot.unreadCount }),
       });
     }
   }

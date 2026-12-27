@@ -1271,7 +1271,11 @@ export class MultiHostManager {
             const keepReply = old.lastReplyAt !== undefined && old.lastReplyAt > (b.lastReplyAt ?? 0);
             const keepPreview = old.preview && (!b.preview ? !proof : old.preview.time > b.preview.time);
             return keepReply || keepPreview
-              ? { ...b, ...(keepReply ? { lastReplyAt: old.lastReplyAt } : {}), ...(keepPreview ? { preview: old.preview } : {}) }
+              ? {
+                  ...b,
+                  ...(keepReply ? { lastReplyAt: old.lastReplyAt, ...(old.unreadCount !== undefined ? { unreadCount: old.unreadCount } : {}) } : {}),
+                  ...(keepPreview ? { preview: old.preview } : {}),
+                }
               : b;
           });
         }
@@ -1511,7 +1515,7 @@ export class MultiHostManager {
       const projectionCurrent = this.prevLocalSnapshot && msg.seq >= this.prevLocalSnapshotSeq;
       if (projectionCurrent && msg.type === "thread.delta" && this.prevLocalSnapshot) {
         const nextPrev: Snapshot = { ...this.prevLocalSnapshot };
-        replied = applyReplyTime(nextPrev, msg.threadId, msg.lastReplyAt);
+        replied = applyReplyTime(nextPrev, msg.threadId, msg.lastReplyAt, msg.unreadCount);
         applyThreadDeltaToTarget(nextPrev, msg);
         this.prevLocalSnapshot = nextPrev;
         this.prevLocalSnapshotSeq = msg.seq;
@@ -1565,7 +1569,7 @@ export class MultiHostManager {
                 b.ownershipStatus ?? "",
                 b.migratable ?? false,
                 b.shape, b.color, b.supervisor, b.hidden, b.pinned, b.pinnedAt, b.lastReplyAt,
-                b.readAt, b.markedUnread, b.seenDoneWorkIds,
+                b.readAt, b.markedUnread, b.unreadCount, b.seenDoneWorkIds,
               ]),
               running: [...runningCounts(s.works)],
               done: [...doneCounts(s.works)],
@@ -1735,7 +1739,7 @@ export class MultiHostManager {
     this.lastPeerDelta.set(fromHostId, seq);
     delete window.proof;
     const hadMore = window.threadHistory?.[threadId]?.hasMore;
-    applyReplyTime(view, threadId, delta.lastReplyAt);
+    applyReplyTime(view, threadId, delta.lastReplyAt, delta.unreadCount);
     if (delta.runningWorkCount !== undefined) view.bots = view.bots.map(bot => bot.threadId === threadId ? { ...bot, runningWorkCount: delta.runningWorkCount! } : bot);
     applyThreadDeltaToTarget(window, delta);
     const hasMore = Boolean(hadMore || delta.threadHistory?.hasMore || window.messages.length > REMOTE_HISTORY_PAGE_SIZE);

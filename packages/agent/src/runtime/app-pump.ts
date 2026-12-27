@@ -1325,6 +1325,7 @@ export async function projectForeground(app: DeepBotApp): Promise<boolean> {
           ...(nextError ? { error: nextError } : {}),
           ...(threadHistory ? { threadHistory } : {}),
           ...(bot.lastReplyAt === undefined ? {} : { lastReplyAt: bot.lastReplyAt }),
+          ...(bot.unreadCount === undefined ? {} : { unreadCount: bot.unreadCount }),
         };
         const coveredByDelta = app.recordDeltaCommit(seqBefore, l.seq);
         if (coveredByDelta) projDeltaCandidateSeq = l.seq;

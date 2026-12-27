@@ -1,5 +1,5 @@
 import { RECENT_DONE_WORK_LIMIT, type Attention, type Bot, type DoneWorkRef, type Message, type Snapshot } from "../protocol.ts";
-import { botPreview, doneWorkCount, nonNegativeTime, recentDoneWorkIds } from "../wire.ts";
+import { botPreview, doneWorkCount, nonNegativeTime, recentDoneWorkIds, unreadCount } from "../wire.ts";
 import type { ControlPacket, DirectoryEntry, PeerBotView } from "./types.ts";
 
 // The prefix includes the authenticated host. Ledger IDs stay untouched on the owner.
@@ -25,11 +25,12 @@ export function previewSummary(b: Pick<Bot, "preview">): Pick<Bot, "preview"> {
 }
 
 export function readSummary(
-  b: Pick<Bot, "readAt" | "markedUnread" | "seenDoneWorkIds">,
-): Pick<Bot, "readAt" | "markedUnread" | "seenDoneWorkIds"> {
+  b: Pick<Bot, "readAt" | "markedUnread" | "unreadCount" | "seenDoneWorkIds">,
+): Pick<Bot, "readAt" | "markedUnread" | "unreadCount" | "seenDoneWorkIds"> {
   return {
     ...(nonNegativeTime(b.readAt) ? { readAt: b.readAt } : {}),
     ...(b.markedUnread === true ? { markedUnread: true } : {}),
+    ...(unreadCount(b.unreadCount) && b.unreadCount > 0 ? { unreadCount: b.unreadCount } : {}),
     ...(Array.isArray(b.seenDoneWorkIds) && b.seenDoneWorkIds.every((id) => typeof id === "string")
       ? { seenDoneWorkIds: [...new Set(b.seenDoneWorkIds)] }
       : {}),

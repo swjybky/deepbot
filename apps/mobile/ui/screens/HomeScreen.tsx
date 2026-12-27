@@ -1,6 +1,7 @@
-import { computed, reduceMotion, Scroll, Text, View, type ViewRef } from "nsh";
+import { computed, reduceMotion, Scroll, Text, token, View, type ViewRef } from "nsh";
 import { measureRect } from "../../../desktop/ui/components/motion";
 import { Pressable } from "../../../desktop/ui/components/Pressable";
+import { UnreadBadge } from "../../../desktop/ui/components/UnreadBadge";
 import * as m from "../client";
 import { plainSummary } from "../text";
 import { WorkOverview } from "../WorkOverview";
@@ -61,34 +62,34 @@ export function HomeScreen(p: { obscured?: boolean }) {
     </HeaderBar><Notice />
     <If when={!!m.pending()}><View class="px-4 pb-2"><Action label="查看待确认操作" press={m.resume}/></View></If>
     <Scroll class="flex-1" contentStyle={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight(), paddingBottom: safeBottom() + 24 }}>
-      <If when={pinned().length > 0}><View class="flex-row flex-wrap justify-center pb-[7.5px] pt-2" testID="mobile-pinned-bots">
+      <If when={pinned().length > 0}><View class="flex-row flex-wrap justify-center pb-[7.5px] pt-2.5" testID="mobile-pinned-bots">
         <Each of={pinned()} key={key}>{b => {
-          const unread = computed(() => m.hasUnreadReply(b()));
+          const unreadCount = computed(() => m.unreadReplyCount(b()));
+          const unread = () => unreadCount() > 0;
+          const unreadText = () => unreadCount() > 99 ? "，超过 99 条未读" : unreadCount() > 0 ? `，${unreadCount()} 条未读` : "";
           let itemRef: ViewRef | undefined;
           return <View ref={n => { itemRef = n; }} class="w-[33.333%]">
-            <Pressable class="w-full items-center gap-1 rounded-card px-1.5 py-1 active:bg-chip"
-              testID={`mobile-pinned-bot-${b().id}`} accessibilityLabel={`打开 ${b().name}${unread() ? "，有未读消息" : ""}`} disabled={b().restored} onPress={() => openBotFrom(b(), itemRef)}>
+            <Pressable class="w-full items-center gap-1 rounded-card px-1.5 py-1.5 active:bg-chip"
+              testID={`mobile-pinned-bot-${b().id}`} accessibilityLabel={`打开 ${b().name}${unreadText()}`} disabled={b().restored} onPress={() => openBotFrom(b(), itemRef)}>
               <View class="relative">
                 <Avatar bot={b()} size={88} mood={homeMood(b(), unread())}/>
-                <If when={unread()}><View class="absolute right-0 top-0 h-3.5 w-3.5 items-center justify-center rounded-full bg-background" style={{ pointerEvents: "none" }}>
-                  <View class="h-2.5 w-2.5 rounded-full bg-primary"/>
-                </View></If>
+                <UnreadBadge count={unreadCount()} size="lg" ringColor={token("background")} testID={`mobile-unread-${b().id}`} />
               </View>
               <Text class="w-full line-clamp-1 text-center text-meta font-medium text-foreground">{b().name}</Text>
             </Pressable>
           </View>;
         }}</Each></View></If>
       <Each of={others()} key={key}>{b => {
-        const unread = computed(() => m.hasUnreadReply(b()));
+        const unreadCount = computed(() => m.unreadReplyCount(b()));
+        const unread = () => unreadCount() > 0;
+        const unreadText = () => unreadCount() > 99 ? "，超过 99 条未读" : unreadCount() > 0 ? `，${unreadCount()} 条未读` : "";
         let rowRef: ViewRef | undefined;
         return <View ref={n => { rowRef = n; }}>
           <Pressable class="min-h-[84px] flex-row items-center gap-3.5 rounded-card px-1.5 py-3 active:bg-chip"
-            accessibilityLabel={`打开 ${b().name}${unread() ? "，有未读消息" : ""}`} disabled={b().restored} onPress={() => openBotFrom(b(), rowRef)}>
+            accessibilityLabel={`打开 ${b().name}${unreadText()}`} disabled={b().restored} onPress={() => openBotFrom(b(), rowRef)}>
             <View class="relative">
               <Avatar bot={b()} size={56} mood={homeMood(b(), unread())} />
-              <If when={unread()}><View class="absolute right-0 top-0 h-3 w-3 items-center justify-center rounded-full bg-background" style={{ pointerEvents: "none" }}>
-                <View class="h-2 w-2 rounded-full bg-primary"/>
-              </View></If>
+              <UnreadBadge count={unreadCount()} size="md" ringColor={token("background")} testID={`mobile-unread-${b().id}`} />
             </View><View class="min-w-0 flex-1 gap-1"><View class="flex-row items-center gap-2">
               <Text class="min-w-0 flex-1 line-clamp-1 text-subhead font-semibold text-foreground">{b().name}</Text>
               <If when={!!b().summary}><Text class="shrink-0 text-meta text-muted-foreground">{time(b().time)}</Text></If>

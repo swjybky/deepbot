@@ -553,6 +553,7 @@ export async function sayMessage(
           ...(nextTools ? { chatTools: copy(nextTools) } : {}),
           ...(threadHistory ? { threadHistory } : {}),
           ...(bot?.lastReplyAt === undefined ? {} : { lastReplyAt: bot.lastReplyAt }),
+          ...(bot?.unreadCount === undefined ? {} : { unreadCount: bot.unreadCount }),
         },
       };
     }, false), ctx);

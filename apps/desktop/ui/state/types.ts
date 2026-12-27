@@ -19,6 +19,7 @@ export interface Bot {
   lastReplyAt?: number;
   readAt?: number;
   markedUnread?: boolean;
+  unreadCount?: number;
   preview?: Readonly<BotPreview>;
   supervisor?: boolean;
   memberBotIds?: readonly string[];

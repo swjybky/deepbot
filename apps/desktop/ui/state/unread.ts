@@ -115,10 +115,42 @@ effect(() => {
   if (!sameRecord(readAt, state.readAt) || !sameRecord(marked, state.marked)) save({ readAt, marked });
 });
 
-export function isUnread(bot: Bot) {
-  if (isSynced(bot)) return effectiveSyncedMarked(bot) || latest(bot) > effectiveSyncedReadAt(bot);
+function countIncomingSince(threadId: string | undefined, since: number): number {
+  if (!threadId || !Number.isFinite(since)) return 0;
+  const list = rtMessagesByThread().get(threadId);
+  if (!list?.length) return 0;
+  let count = 0;
+  for (const m of list) {
+    if (m.author.kind !== "person" && m.createdAt > since) count++;
+  }
+  return count;
+}
+
+export function unreadCount(bot: Bot): number {
+  if (isSynced(bot)) {
+    const effRead = effectiveSyncedReadAt(bot);
+    const effMarked = effectiveSyncedMarked(bot);
+    if (latest(bot) <= effRead) return effMarked ? 1 : 0;
+    const loaded = countIncomingSince(bot.threadId, effRead);
+    const ownerCount =
+      effRead <= (bot.readAt ?? 0) && typeof bot.unreadCount === "number" && bot.unreadCount > 0
+        ? bot.unreadCount
+        : 0;
+    return Math.max(ownerCount, loaded, 1);
+  }
   const state = readState();
-  return !!state && (!!state.marked[bot.id] || latest(bot) > (state.readAt[bot.id] ?? Infinity));
+  if (!state) return 0;
+  const localReadAt = state.readAt[bot.id] ?? Infinity;
+  const marked = !!state.marked[bot.id];
+  if (latest(bot) > localReadAt) {
+    const loaded = countIncomingSince(bot.threadId, localReadAt);
+    return Math.max(loaded, 1);
+  }
+  return marked ? 1 : 0;
+}
+
+export function isUnread(bot: Bot) {
+  return unreadCount(bot) > 0;
 }
 export function markUnread(id: string) {
   const bot = bots().find((b) => b.id === id);
