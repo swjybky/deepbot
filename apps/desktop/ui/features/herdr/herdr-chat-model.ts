@@ -3,9 +3,16 @@ import type {
   HerdrChatItem,
   HerdrChatState,
   HerdrChatTool,
+  HerdrModelOption,
   HerdrModelsCatalog,
   HerdrPaneInfo,
 } from "../../state/herdr";
+import {
+  agentCanCompact,
+  agentCanSetPermission,
+  codexModelCommand,
+  normalizeAgyRunningModels,
+} from "./herdr-composer-model";
 
 const GENERIC_LABEL_RE = /^(\d+|tab \d+)$/i;
 const GENERIC_TITLE_RE =
@@ -226,22 +233,30 @@ export function effectivePaneAgent(pane: Pick<HerdrPaneInfo, "agent" | "session_
 
 export interface HerdrLiveSwitchCapabilities {
   /** Slash command builder for live in-session model switch, or null when unsupported. */
-  modelCommand: ((modelId: string) => string) | null;
+  modelCommand: ((modelId: string, currentEffort?: string) => string) | null;
   /** Slash command builder for live in-session effort/thinking switch, or null when unsupported. */
-  effortCommand: ((effort: string) => string) | null;
-  /** Built-in fallback model aliases (only for Claude Code's fixed /model aliases). */
-  fallbackModels: readonly { id: string; label: string }[];
-  /** Built-in fallback effort levels (only for Claude Code's fixed /effort levels). */
+  effortCommand: ((effort: string, currentModelId?: string) => string) | null;
+  /** Built-in fallback model aliases (e.g. Claude Code's fixed /model aliases). */
+  fallbackModels: readonly HerdrModelOption[];
+  /** Built-in fallback effort levels accepted by the agent's live switch command. */
   fallbackEfforts: readonly string[];
 }
 
-const CLAUDE_FALLBACK_MODELS: readonly { id: string; label: string }[] = [
+const CLAUDE_FALLBACK_MODELS: readonly HerdrModelOption[] = [
   { id: "opus", label: "Opus" },
   { id: "sonnet", label: "Sonnet" },
   { id: "haiku", label: "Haiku" },
+  { id: "fable", label: "Fable" },
+  { id: "opusplan", label: "Opus Plan Mode" },
+  { id: "opus[1m]", label: "Opus (1M context)" },
+  { id: "sonnet[1m]", label: "Sonnet (1M context)" },
 ];
 
 const CLAUDE_FALLBACK_EFFORTS: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
+const CODEX_FALLBACK_EFFORTS: readonly string[] = ["low", "medium", "high", "xhigh"];
+const AGY_FALLBACK_EFFORTS: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
+const PI_FALLBACK_EFFORTS: readonly string[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const GROK_FALLBACK_EFFORTS: readonly string[] = ["low", "medium", "high", "xhigh"];
 
 const NO_LIVE_SWITCH: HerdrLiveSwitchCapabilities = {
   modelCommand: null,
@@ -251,9 +266,8 @@ const NO_LIVE_SWITCH: HerdrLiveSwitchCapabilities = {
 };
 
 /**
- * Declares which agents accept live slash-command model/effort switching in chat.
- * Agents like Antigravity (agy), Codex, OpenCode, and Grok do not accept `/effort <level>`
- * or one-shot `/model <id>` arguments in live chat and must show read-only status instead.
+ * Declares which agents accept live slash-command model/effort switching in chat,
+ * aligned with Alma's AgentModelSwitch (desktop-native/internal/herdr/model_switch.go).
  */
 export function agentLiveSwitchCapabilities(agent: string | null | undefined): HerdrLiveSwitchCapabilities {
   switch (normalizeHerdrAgentKey(agent)) {
@@ -264,19 +278,40 @@ export function agentLiveSwitchCapabilities(agent: string | null | undefined): H
         fallbackModels: CLAUDE_FALLBACK_MODELS,
         fallbackEfforts: CLAUDE_FALLBACK_EFFORTS,
       };
+    case "codex":
+      return {
+        modelCommand: (modelId) => codexModelCommand(modelId),
+        effortCommand: (effort, currentModelId) => codexModelCommand(currentModelId ?? "", effort),
+        fallbackModels: [],
+        fallbackEfforts: CODEX_FALLBACK_EFFORTS,
+      };
+    case "agy":
+      return {
+        modelCommand: (modelId) => `/model ${modelId}`,
+        effortCommand: (effort) => `/effort ${effort}`,
+        fallbackModels: [],
+        fallbackEfforts: AGY_FALLBACK_EFFORTS,
+      };
     case "pi":
       return {
         modelCommand: (modelId) => `/model ${modelId}`,
         effortCommand: (effort) => `/thinking ${effort}`,
         fallbackModels: [],
-        fallbackEfforts: [],
+        fallbackEfforts: PI_FALLBACK_EFFORTS,
       };
     case "omp":
       return {
         modelCommand: (modelId) => `/switch ${modelId}`,
-        effortCommand: (effort) => `/thinking ${effort}`,
+        effortCommand: (effort) => `/effort ${effort}`,
         fallbackModels: [],
-        fallbackEfforts: [],
+        fallbackEfforts: PI_FALLBACK_EFFORTS,
+      };
+    case "grok":
+      return {
+        modelCommand: (modelId) => `/model ${modelId}`,
+        effortCommand: (effort) => `/effort ${effort}`,
+        fallbackModels: [],
+        fallbackEfforts: GROK_FALLBACK_EFFORTS,
       };
     default:
       return NO_LIVE_SWITCH;
@@ -287,15 +322,18 @@ export interface HerdrComposerControlsState {
   agent: string;
   agentName: string;
   currentModelId: string;
+  checkedModelId: string;
   modelLabel: string;
   currentEffort: string;
   effortLabel: string;
   showModel: boolean;
   canSwitchModel: boolean;
-  modelOptions: readonly { id: string; label: string }[];
+  loadingModels: boolean;
+  modelOptions: readonly HerdrModelOption[];
   showEffort: boolean;
   canSwitchEffort: boolean;
   effortOptions: readonly string[];
+  canCompact: boolean;
 }
 
 function stripTrailingEffortLabel(label: string, effort: string): string {
@@ -313,9 +351,36 @@ function stripTrailingEffortLabel(label: string, effort: string): string {
   return cleanLabel;
 }
 
+function findMatchingCatalogModel(
+  models: readonly HerdrModelOption[],
+  currentModelId: string,
+  catalogCurrentModel: string
+): HerdrModelOption | undefined {
+  const cur = currentModelId.trim().toLowerCase();
+  if (!cur) return undefined;
+  const direct = models.find(
+    (m) => m.id.toLowerCase() === cur || m.label.toLowerCase() === cur
+  );
+  if (direct) return direct;
+  // pi/omp catalogs use "provider/model"; match bare model ids when unique or matching default provider.
+  const suffix = `/${cur}`;
+  const suffixMatches = models.filter((m) => m.id.toLowerCase().endsWith(suffix));
+  if (suffixMatches.length === 1) return suffixMatches[0];
+  if (suffixMatches.length > 1) {
+    const slashIdx = catalogCurrentModel.indexOf("/");
+    if (slashIdx > 0) {
+      const want = `${catalogCurrentModel.slice(0, slashIdx).toLowerCase()}${suffix}`;
+      const disambiguated = suffixMatches.find((m) => m.id.toLowerCase() === want);
+      if (disambiguated) return disambiguated;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Computes composer model/effort display & interactivity strictly scoped to the active
- * pane/archive and its actual agent, preventing cross-pane or cross-agent leakage.
+ * pane/archive and its actual agent, preventing cross-pane or cross-agent leakage while
+ * keeping live pickers visible across all switch-capable agents (Alma parity).
  */
 export function resolveHerdrComposerControls(input: {
   paneId: string;
@@ -347,13 +412,32 @@ export function resolveHerdrComposerControls(input: {
   const currentModelId = (settings?.model || activeCatalog?.currentModel || "").trim();
   const currentEffort = (settings?.effort || activeCatalog?.currentEffort || "").trim().toLowerCase();
 
-  const matchedCatalogModel = currentModelId && activeCatalog
-    ? activeCatalog.models.find(
-        (m) =>
-          m.id.toLowerCase() === currentModelId.toLowerCase() ||
-          m.label.toLowerCase() === currentModelId.toLowerCase()
-      )
-    : undefined;
+  let modelOptions: readonly HerdrModelOption[] = [];
+  let checkedModelId = currentModelId;
+  let matchedCatalogModel: HerdrModelOption | undefined;
+  let agyLevels: string[] | null = null;
+
+  if (!input.readOnly && caps.modelCommand !== null) {
+    if (agent === "agy" && activeCatalog && activeCatalog.models.length > 0) {
+      const normalized = normalizeAgyRunningModels(activeCatalog.models, currentModelId, currentEffort);
+      modelOptions = normalized.models;
+      if (normalized.checkedId) {
+        checkedModelId = normalized.checkedId;
+        matchedCatalogModel = normalized.models.find((m) => m.id === normalized.checkedId);
+        agyLevels = normalized.levels;
+      }
+    } else if (activeCatalog && activeCatalog.models.length > 0) {
+      modelOptions = activeCatalog.models;
+      matchedCatalogModel = findMatchingCatalogModel(modelOptions, currentModelId, activeCatalog.currentModel);
+      if (matchedCatalogModel) checkedModelId = matchedCatalogModel.id;
+    } else {
+      modelOptions = caps.fallbackModels;
+      matchedCatalogModel = findMatchingCatalogModel(modelOptions, currentModelId, "");
+      if (matchedCatalogModel) checkedModelId = matchedCatalogModel.id;
+    }
+  } else if (activeCatalog && activeCatalog.models.length > 0) {
+    matchedCatalogModel = findMatchingCatalogModel(activeCatalog.models, currentModelId, activeCatalog.currentModel);
+  }
 
   let modelLabel = "";
   if (matchedCatalogModel) {
@@ -370,16 +454,11 @@ export function resolveHerdrComposerControls(input: {
 
   const effortLabel = currentEffort ? formatEffortLabel(currentEffort) : "";
 
-  const modelOptions =
-    !input.readOnly && caps.modelCommand !== null
-      ? activeCatalog && activeCatalog.models.length > 0
-        ? activeCatalog.models
-        : caps.fallbackModels
-      : [];
-
   let effortOptions: readonly string[] = [];
   if (!input.readOnly && caps.effortCommand !== null) {
-    if (matchedCatalogModel?.efforts !== undefined) {
+    if (agyLevels !== null) {
+      effortOptions = agyLevels;
+    } else if (matchedCatalogModel?.efforts !== undefined) {
       effortOptions = matchedCatalogModel.efforts;
     } else if (activeCatalog && activeCatalog.efforts.length > 0) {
       effortOptions = activeCatalog.efforts;
@@ -388,7 +467,7 @@ export function resolveHerdrComposerControls(input: {
     }
   }
 
-  const canSwitchModel = !input.readOnly && caps.modelCommand !== null && modelOptions.length > 0;
+  const canSwitchModel = !input.readOnly && caps.modelCommand !== null;
   const canSwitchEffort = !input.readOnly && caps.effortCommand !== null && effortOptions.length > 0;
   const showModel = Boolean(modelLabel) || canSwitchModel;
   const showEffort = Boolean(effortLabel) || canSwitchEffort;
@@ -397,15 +476,18 @@ export function resolveHerdrComposerControls(input: {
     agent,
     agentName,
     currentModelId,
+    checkedModelId,
     modelLabel,
     currentEffort,
     effortLabel,
     showModel,
     canSwitchModel,
+    loadingModels: Boolean(activeCatalog?.loading),
     modelOptions,
     showEffort,
     canSwitchEffort,
     effortOptions,
+    canCompact: !input.readOnly && agentCanCompact(agent),
   };
 }
 
@@ -446,8 +528,7 @@ export function paneCanRestart(pane: Pick<HerdrPaneInfo, "agent" | "session_agen
 }
 
 export function paneCanSetPermission(pane: Pick<HerdrPaneInfo, "agent" | "session_agent">): boolean {
-  const a = effectivePaneAgent(pane);
-  return a === "claude" || a === "codex" || a === "pi" || a === "omp";
+  return agentCanSetPermission(effectivePaneAgent(pane));
 }
 
 export interface AgentVisual {
@@ -574,6 +655,11 @@ export function formatModelDisplayName(model: string): string {
 
 export function formatEffortLabel(effort: string): string {
   switch (effort.trim().toLowerCase()) {
+    case "off":
+    case "none":
+      return "关闭";
+    case "minimal":
+      return "最低";
     case "low":
       return "低";
     case "medium":
@@ -586,6 +672,8 @@ export function formatEffortLabel(effort: string): string {
       return "最高";
     case "ultra":
       return "极限";
+    case "persistent":
+      return "持续";
     case "auto":
       return "自动";
     default:

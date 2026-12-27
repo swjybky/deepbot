@@ -4,6 +4,7 @@ import { errorMessage, isRecord } from "../../../../packages/agent/src/wire-valu
 import {
   agentDisplayName,
   agentLiveSwitchCapabilities,
+  agentSupportsChat,
   effectivePaneAgent,
   isGenericOrShellTitle,
   normalizeHerdrAgentKey,
@@ -12,6 +13,7 @@ import {
   resolveConversationTitle,
   shortFolderName,
 } from "../features/herdr/herdr-chat-model";
+import { mentionSigilForAgent, type HerdrCommandSource } from "../features/herdr/herdr-composer-model";
 import { setLiveWorkspaceExpanded } from "../features/herdr/workspace-collapse";
 import { notify } from "./feedback";
 
@@ -90,6 +92,8 @@ export interface HerdrAgentSettings {
 export interface HerdrModelOption {
   id: string;
   label: string;
+  group?: string;
+  description?: string;
   efforts?: string[];
   defaultEffort?: string;
 }
@@ -101,12 +105,15 @@ export interface HerdrModelsCatalog {
   efforts: string[];
   currentModel: string;
   currentEffort: string;
+  loading?: boolean;
+  defaultPermissionMode?: string;
 }
 
 export interface HerdrSlashCommand {
   name: string;
   description?: string;
   hint?: string;
+  source?: HerdrCommandSource;
 }
 
 export interface HerdrArchivedChat {
@@ -213,6 +220,8 @@ export const herdrArchivedChats = signal<HerdrArchivedChat[]>([]);
 export const herdrArchiveReopening = signal(false);
 export const herdrModels = signal<HerdrModelsCatalog | null>(null);
 export const herdrCommands = signal<HerdrSlashCommand[]>([]);
+export const herdrMentions = signal<HerdrSlashCommand[]>([]);
+export const herdrComposerDrafts = signal<Record<string, string>>({});
 export const herdrReplyQuote = signal<{ text: string } | null>(null);
 export const herdrAttachments = signal<HerdrUploadAttachment[]>([]);
 export const herdrFirstPromptTitles = signal<Record<string, string>>({});
@@ -781,9 +790,13 @@ async function fetchModelsForPane(paneId: string, agent: string, cwd: string, ge
             ? m.efforts.filter((e): e is string => typeof e === "string" && e.trim().length > 0)
             : undefined;
           const defaultEffort = typeof m.defaultEffort === "string" && m.defaultEffort.trim() ? m.defaultEffort.trim().toLowerCase() : undefined;
+          const group = typeof m.group === "string" && m.group.trim() ? m.group.trim() : undefined;
+          const description = typeof m.description === "string" && m.description.trim() ? m.description.trim() : undefined;
           models.push({
             id: m.id,
             label: typeof m.label === "string" && m.label ? m.label : m.id,
+            ...(group ? { group } : {}),
+            ...(description ? { description } : {}),
             ...(itemEfforts !== undefined ? { efforts: itemEfforts } : {}),
             ...(defaultEffort ? { defaultEffort } : {}),
           });
@@ -794,6 +807,8 @@ async function fetchModelsForPane(paneId: string, agent: string, cwd: string, ge
       ? res.efforts.filter((e): e is string => typeof e === "string" && e.trim().length > 0)
       : [];
     const currentObj = isRecord(res.current) ? res.current : null;
+    const defaultPermissionMode = typeof res.defaultPermissionMode === "string" ? res.defaultPermissionMode.trim() : "";
+    const loading = fast && res.loading === true;
     herdrModels.set({
       paneId,
       agent: normalizedAgent,
@@ -801,8 +816,10 @@ async function fetchModelsForPane(paneId: string, agent: string, cwd: string, ge
       efforts,
       currentModel: currentObj ? str(currentObj.model) : "",
       currentEffort: currentObj ? str(currentObj.effort) : "",
+      ...(loading ? { loading: true } : {}),
+      ...(defaultPermissionMode ? { defaultPermissionMode } : {}),
     });
-    if (fast && res.loading === true) {
+    if (loading) {
       void fetchModelsForPane(paneId, normalizedAgent, cwd, gen, false);
     }
   } catch {
@@ -810,12 +827,43 @@ async function fetchModelsForPane(paneId: string, agent: string, cwd: string, ge
   }
 }
 
+function parseSlashCommandEntries(rawList: unknown): HerdrSlashCommand[] {
+  const list: HerdrSlashCommand[] = [];
+  if (!Array.isArray(rawList)) return list;
+  for (const item of rawList) {
+    if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim()) continue;
+    const src =
+      item.source === "builtin" ||
+      item.source === "command" ||
+      item.source === "skill" ||
+      item.source === "prompt" ||
+      item.source === "agent"
+        ? item.source
+        : undefined;
+    list.push({
+      name: item.name.trim(),
+      ...(typeof item.description === "string" ? { description: item.description.trim() } : {}),
+      ...(typeof item.hint === "string" ? { hint: item.hint.trim() } : {}),
+      ...(src ? { source: src } : {}),
+    });
+  }
+  return list;
+}
+
+let commandsFetchedKey = "";
+let commandsFetchedAt = 0;
+
 async function fetchCommandsForPane(paneId: string, agent: string, cwd: string, gen: number) {
   const normalizedAgent = normalizeHerdrAgentKey(agent);
   if (!paneId || !normalizedAgent || !untracked(herdrBridge)) {
-    if (gen === chatLoadGen) herdrCommands.set([]);
+    if (gen === chatLoadGen) {
+      herdrCommands.set([]);
+      herdrMentions.set([]);
+    }
     return;
   }
+  commandsFetchedKey = `${paneId}:${normalizedAgent}`;
+  commandsFetchedAt = Date.now();
   try {
     const qs = new URLSearchParams({
       agent: normalizedAgent,
@@ -824,21 +872,37 @@ async function fetchCommandsForPane(paneId: string, agent: string, cwd: string, 
     });
     const res = await bridgeFetchJson(`/api/herdr/commands?${qs.toString()}`);
     if (gen !== chatLoadGen) return;
-    const list: HerdrSlashCommand[] = [];
-    const rawList = Array.isArray(res.commands) ? res.commands : [];
-    for (const item of rawList) {
-      if (isRecord(item) && typeof item.name === "string" && item.name.trim()) {
-        list.push({
-          name: item.name.trim(),
-          ...(typeof item.description === "string" ? { description: item.description.trim() } : {}),
-          ...(typeof item.hint === "string" ? { hint: item.hint.trim() } : {}),
-        });
-      }
-    }
-    herdrCommands.set(list);
+    herdrCommands.set(parseSlashCommandEntries(res.commands));
   } catch {
     if (gen === chatLoadGen) herdrCommands.set([]);
   }
+  if (!mentionSigilForAgent(normalizedAgent)) {
+    if (gen === chatLoadGen) herdrMentions.set([]);
+    return;
+  }
+  try {
+    const mq = new URLSearchParams({
+      agent: normalizedAgent,
+      pane: paneId,
+      kind: "mentions",
+      ...(cwd ? { cwd } : {}),
+    });
+    const mRes = await bridgeFetchJson(`/api/herdr/commands?${mq.toString()}`);
+    if (gen !== chatLoadGen) return;
+    herdrMentions.set(parseSlashCommandEntries(mRes.commands));
+  } catch {
+    if (gen === chatLoadGen) herdrMentions.set([]);
+  }
+}
+
+/** Refreshes the active pane's custom slash commands and mentions at most once per minute (Alma SWR cadence). */
+export function refreshHerdrCommandsIfStale(paneId: string, agent: string) {
+  const normalizedAgent = normalizeHerdrAgentKey(agent);
+  if (!paneId || !normalizedAgent || !untracked(herdrBridge)) return;
+  const key = `${paneId}:${normalizedAgent}`;
+  if (commandsFetchedKey === key && Date.now() - commandsFetchedAt < 60_000) return;
+  const paneMeta = untracked(herdrAllPanes).find((p) => p.pane_id === paneId);
+  void fetchCommandsForPane(paneId, normalizedAgent, paneMeta?.cwd ?? "", chatLoadGen);
 }
 
 export async function loadAndFollowPaneChat(paneId: string, opts?: { forceChatMode?: boolean }) {
@@ -849,6 +913,7 @@ export async function loadAndFollowPaneChat(paneId: string, opts?: { forceChatMo
     herdrChat.set(EMPTY_CHAT);
     herdrModels.set(null);
     herdrCommands.set([]);
+    herdrMentions.set([]);
     return;
   }
 
@@ -863,6 +928,7 @@ export async function loadAndFollowPaneChat(paneId: string, opts?: { forceChatMo
   }
   if (!agent || prev.paneId !== paneId || Boolean(prev.archiveId)) {
     herdrCommands.set([]);
+    herdrMentions.set([]);
   }
 
   herdrChat.set({
@@ -880,6 +946,7 @@ export async function loadAndFollowPaneChat(paneId: string, opts?: { forceChatMo
   } else {
     herdrModels.set(null);
     herdrCommands.set([]);
+    herdrMentions.set([]);
   }
 
   try {
@@ -896,7 +963,7 @@ export async function loadAndFollowPaneChat(paneId: string, opts?: { forceChatMo
         code === "no_agent" ||
         code === "unsupported_agent" ||
         message.toLowerCase().includes("no chat transcript");
-      const opensAsChat = paneMeta ? paneOpensAsChat(paneMeta) : false;
+      const opensAsChat = Boolean((paneMeta && paneOpensAsChat(paneMeta)) || agentSupportsChat(agent));
       herdrChat.set({
         ...EMPTY_CHAT,
         paneId,
@@ -1019,6 +1086,7 @@ export async function loadArchivedChatPreview(archiveId: string) {
   herdrPrompt.set(null);
   herdrModels.set(null);
   herdrCommands.set([]);
+  herdrMentions.set([]);
   herdrReplyQuote.set(null);
   if (!archiveId || !untracked(herdrBridge)) {
     herdrChat.set(EMPTY_CHAT);
@@ -1231,6 +1299,7 @@ export function selectHerdrPane(paneId: string) {
     const curChat = untracked(herdrChat);
     if (curChat.paneId !== paneId || curChat.archiveId) {
       herdrCommands.set([]);
+      herdrMentions.set([]);
       herdrPrompt.set(null);
       herdrChat.set({ ...EMPTY_CHAT, paneId });
     }
@@ -1519,19 +1588,25 @@ export async function switchHerdrModel(modelId: string): Promise<boolean> {
   const caps = agentLiveSwitchCapabilities(agent);
   if (!caps.modelCommand) return false;
   const cleanModel = modelId.trim();
-  const cmd = caps.modelCommand(cleanModel);
+  const curChat = untracked(herdrChat);
+  const curModels = untracked(herdrModels);
+  const currentEffort =
+    (curChat.paneId === paneId ? curChat.settings?.effort : "") ||
+    (curModels?.paneId === paneId ? curModels.currentEffort : "");
+  const cmd = caps.modelCommand(cleanModel, currentEffort);
   const ok = await sendHerdrPrompt(cmd);
   if (ok) {
-    herdrChat.update((cur) =>
-      cur.paneId !== paneId
-        ? cur
-        : {
-            ...cur,
-            settings: cur.settings
-              ? { ...cur.settings, model: cleanModel }
-              : { model: cleanModel, effort: "", cwd: pane?.cwd ?? "", gitBranch: "", permissionMode: "", contextTokens: 0 },
-          }
-    );
+    herdrChat.update((cur) => {
+      const samePane = cur.paneId === paneId && !cur.archiveId;
+      const baseSettings = samePane ? cur.settings : null;
+      return {
+        ...(samePane ? cur : EMPTY_CHAT),
+        paneId,
+        settings: baseSettings
+          ? { ...baseSettings, model: cleanModel }
+          : { model: cleanModel, effort: "", cwd: pane?.cwd ?? "", gitBranch: "", permissionMode: "", contextTokens: 0 },
+      };
+    });
     notify("info", `已请求切换模型：${cleanModel}`);
   }
   return ok;
@@ -1545,41 +1620,67 @@ export async function switchHerdrEffort(effort: string): Promise<boolean> {
   const caps = agentLiveSwitchCapabilities(agent);
   if (!caps.effortCommand) return false;
   const cleanEffort = effort.trim().toLowerCase();
-  const cmd = caps.effortCommand(cleanEffort);
+  const curChat = untracked(herdrChat);
+  const curModels = untracked(herdrModels);
+  const currentModelId =
+    (curChat.paneId === paneId ? curChat.settings?.model : "") ||
+    (curModels?.paneId === paneId ? curModels.currentModel : "");
+  const cmd = caps.effortCommand(cleanEffort, currentModelId);
   const ok = await sendHerdrPrompt(cmd);
   if (ok) {
-    herdrChat.update((cur) =>
-      cur.paneId !== paneId
-        ? cur
-        : {
-            ...cur,
-            settings: cur.settings
-              ? { ...cur.settings, effort: cleanEffort }
-              : { model: "", effort: cleanEffort, cwd: pane?.cwd ?? "", gitBranch: "", permissionMode: "", contextTokens: 0 },
-          }
-    );
+    herdrChat.update((cur) => {
+      const samePane = cur.paneId === paneId && !cur.archiveId;
+      const baseSettings = samePane ? cur.settings : null;
+      return {
+        ...(samePane ? cur : EMPTY_CHAT),
+        paneId,
+        settings: baseSettings
+          ? { ...baseSettings, effort: cleanEffort }
+          : { model: currentModelId, effort: cleanEffort, cwd: pane?.cwd ?? "", gitBranch: "", permissionMode: "", contextTokens: 0 },
+      };
+    });
     notify("info", `已请求切换思考强度：${cleanEffort}`);
   }
   return ok;
 }
 
-export async function setHerdrPermissionMode(mode: "ask" | "auto" | "bypass"): Promise<void> {
-  const paneId = untracked(selectedHerdrPaneId);
+export async function setHerdrPermissionMode(mode: "ask" | "bypass"): Promise<void> {
+  const pane = untracked(selectedHerdrPane);
+  const paneId = pane?.pane_id ?? untracked(selectedHerdrPaneId);
   if (!paneId) return;
+  const agent = resolvePaneAgent(pane, paneId);
+  const sessionId = pane?.session_id || (untracked(herdrChat).paneId === paneId ? untracked(herdrChat).sessionId : "");
   try {
     const res = await bridgeFetchJson("/api/herdr/permission-mode", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ pane: paneId, mode }),
+      body: JSON.stringify({
+        pane_id: paneId,
+        mode,
+        ...(agent ? { agent } : {}),
+        ...(sessionId ? { session_id: sessionId } : {}),
+      }),
     });
     if (isRecord(res.error)) {
       throw new Error(str(res.error.message) || "切换权限模式失败");
     }
-    herdrChat.update((cur) => ({
-      ...cur,
-      settings: cur.settings ? { ...cur.settings, permissionMode: mode } : cur.settings,
-    }));
-    notify("success", "已切换权限模式");
+    herdrChat.update((cur) => {
+      if (cur.paneId && cur.paneId !== paneId) return cur;
+      return {
+        ...cur,
+        paneId,
+        settings: cur.settings
+          ? { ...cur.settings, permissionMode: mode }
+          : { model: "", effort: "", cwd: pane?.cwd ?? "", gitBranch: "", permissionMode: mode, contextTokens: 0 },
+      };
+    });
+    herdrWorkspaces.update((groups) =>
+      groups.map((g) => ({
+        ...g,
+        panes: g.panes.map((p) => (p.pane_id === paneId ? { ...p, permission_mode: mode } : p)),
+      }))
+    );
+    notify("success", mode === "bypass" ? "已切换为跳过确认模式" : "已切换为询问模式");
   } catch (err) {
     notify("error", `切换权限模式失败：${errorMessage(err)}`);
   }

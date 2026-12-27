@@ -1,53 +1,34 @@
-import { cleanup, Clipboard, computed, effect, Image, Picker, Scroll, signal, Text, token, View, type ScrollRef } from "nsh";
-import { Input } from "nsh/base";
-import { Menu, type MenuItem } from "nsh/desktop";
+import { cleanup, Clipboard, computed, effect, Image, Scroll, signal, Text, token, View, type ScrollRef } from "nsh";
 import { Button, ChoiceCard, EmptyState, Icon, MarkdownText, Pressable, ThinkingIndicator, type MarkdownImageSource } from "../../components";
-import { pickChatFiles } from "../../services/chat-file-picker";
 import { notify } from "../../state/feedback";
 import {
   answerHerdrPrompt,
-  compactHerdrContext,
   herdrAnswering,
   herdrArchiveReopening,
-  herdrAttachments,
   herdrBridge,
   herdrChat,
-  herdrCommands,
   herdrImageUrl,
   herdrModels,
   herdrPrompt,
   herdrReplyQuote,
-  herdrSending,
-  interruptHerdrPane,
   loadEarlierHerdrChat,
-  removeHerdrAttachment,
   reopenArchivedHerdrChat,
   resolvePaneAgent,
   selectedHerdrArchive,
   selectedHerdrPane,
   selectedHerdrPaneId,
   sendHerdrPrompt,
-  setHerdrPermissionMode,
-  switchHerdrEffort,
-  switchHerdrModel,
   switchHerdrViewMode,
-  uploadHerdrAttachment,
   type HerdrChatItem,
   type HerdrPendingPrompt,
-  type HerdrUploadAttachment,
 } from "../../state/herdr";
 import { openExternal } from "../../state/runtime";
 import {
   computeTurnEnds,
   formatClockTime,
-  formatCompactTokens,
-  formatEffortLabel,
   formatElapsedDuration,
-  formatModelDisplayName,
-  formatPermissionLabel,
   formatToolInputRows,
   groupHerdrChatItems,
-  paneCanSetPermission,
   prettyToolName,
   resolveHerdrComposerControls,
   summarizeStepGroup,
@@ -55,6 +36,7 @@ import {
   type HerdrChatGroup,
   type HerdrTurnEnd,
 } from "./herdr-chat-model";
+import { HerdrComposer } from "./HerdrComposer";
 import { createHerdrMarkdownImageSource } from "./herdr-markdown-images";
 
 function HerdrToolDetailRow(props: { item: HerdrChatItem }) {
@@ -484,7 +466,6 @@ function HerdrPromptBanner(props: { prompt: HerdrPendingPrompt }) {
 
 /** Chat view for a Herdr agent pane: Alma-grade transcript rendering, step folding, turn footers, and Composer card. */
 export function HerdrChatView() {
-  const draft = signal("");
   let scroll: ScrollRef | undefined;
   let lastCount = 0;
   let lastKey = "";
@@ -535,20 +516,9 @@ export function HerdrChatView() {
   );
 
   const agentName = computed(() => controls().agentName);
-  const currentPermMode = computed(() => {
-    const fromSettings = chatMatchesActive() ? chat().settings?.permissionMode : "";
-    if (fromSettings) return fromSettings;
-    return pane()?.permission_mode ?? "";
-  });
+  const settingsPermMode = computed(() => (chatMatchesActive() ? chat().settings?.permissionMode ?? "" : ""));
+  const panePermMode = computed(() => pane()?.permission_mode ?? "");
   const contextTokens = computed(() => (chatMatchesActive() ? chat().settings?.contextTokens ?? 0 : 0));
-
-  const canSend = computed(() => {
-    if (readOnly() || herdrSending()) return false;
-    const hasText = draft().trim().length > 0;
-    const hasReadyAtt = herdrAttachments().some((a) => !a.uploading && !!a.path);
-    const anyUploading = herdrAttachments().some((a) => a.uploading);
-    return !anyUploading && (hasText || hasReadyAtt);
-  });
 
   effect(() => {
     const c = chat();
@@ -559,132 +529,6 @@ export function HerdrChatView() {
       lastCount = len;
       requestAnimationFrame(() => scroll?.scrollToEnd({ animated: false }));
     }
-  });
-
-  const submit = async () => {
-    if (!canSend()) return;
-    const text = draft().trim();
-    draft.set("");
-    const ok = await sendHerdrPrompt(text);
-    if (!ok && text) draft.set(text);
-  };
-
-  const openAttachMenu = () => {
-    void Menu.popup([
-      {
-        label: "添加图片",
-        onSelect: () => {
-          void Picker.pickImages({ multiple: true, limit: 4 }).then(async (picked) => {
-            for (const item of picked) {
-              const bytes = new Uint8Array(await item.file.arrayBuffer());
-              await uploadHerdrAttachment({
-                name: item.file.name || "image.png",
-                bytes,
-                mimeType: item.file.type || "image/png",
-              });
-            }
-          });
-        },
-      },
-      {
-        label: "添加文件",
-        onSelect: () => {
-          void pickChatFiles(4, 24 * 1024 * 1024).then(async (picked) => {
-            for (const f of picked) {
-              const raw =
-                typeof Buffer !== "undefined"
-                  ? new Uint8Array(Buffer.from(f.data, "base64"))
-                  : Uint8Array.from(atob(f.data), (c) => c.charCodeAt(0));
-              await uploadHerdrAttachment({
-                name: f.name,
-                bytes: raw,
-                mimeType: "application/octet-stream",
-              });
-            }
-          });
-        },
-      },
-    ]);
-  };
-
-  const openCommandsMenu = () => {
-    const builtin: { label: string; insert: string }[] = [
-      { label: "/compact · 压缩上下文", insert: "/compact" },
-      { label: "/clear · 清空当前会话", insert: "/clear" },
-      { label: "/status · 查看状态", insert: "/status" },
-    ];
-    const dynamic = herdrCommands().slice(0, 14).map((cmd) => ({
-      label: cmd.description ? `/${cmd.name} · ${cmd.description.slice(0, 32)}` : `/${cmd.name}`,
-      insert: `/${cmd.name} `,
-    }));
-    const seen = new Set<string>();
-    const items: MenuItem[] = [];
-    for (const entry of [...builtin, ...dynamic]) {
-      const cmdKey = entry.insert.trim();
-      if (seen.has(cmdKey)) continue;
-      seen.add(cmdKey);
-      items.push({
-        label: entry.label,
-        onSelect: () => {
-          if (entry.insert === "/compact") {
-            void compactHerdrContext();
-          } else {
-            draft.set(entry.insert);
-          }
-        },
-      });
-    }
-    void Menu.popup(items);
-  };
-
-  const openModelMenu = () => {
-    const ctrl = controls();
-    if (!ctrl.canSwitchModel || ctrl.modelOptions.length === 0) return;
-    void Menu.popup(
-      ctrl.modelOptions.map((m) => ({
-        label: m.label === m.id ? formatModelDisplayName(m.id) : m.label,
-        onSelect: () => void switchHerdrModel(m.id),
-      }))
-    );
-  };
-
-  const openEffortMenu = () => {
-    const ctrl = controls();
-    if (!ctrl.canSwitchEffort || ctrl.effortOptions.length === 0) return;
-    void Menu.popup(
-      ctrl.effortOptions.map((lv) => ({
-        label: `${formatEffortLabel(lv)} (${lv})`,
-        onSelect: () => void switchHerdrEffort(lv),
-      }))
-    );
-  };
-
-  const openPermissionMenu = () => {
-    void Menu.popup([
-      { label: "询问模式（每次操作前确认）", onSelect: () => void setHerdrPermissionMode("ask") },
-      { label: "自动模式（自动批准安全操作）", onSelect: () => void setHerdrPermissionMode("auto") },
-      { label: "跳过确认（完全自动执行）", onSelect: () => void setHerdrPermissionMode("bypass") },
-    ]);
-  };
-
-  const showModelChip = computed(() => controls().showModel);
-  const showEffortChip = computed(() => controls().showEffort);
-  const showPermChip = computed(() => {
-    const p = pane();
-    return Boolean(currentPermMode() || (p && paneCanSetPermission(p)));
-  });
-
-  const permTintClass = computed(() => {
-    const m = currentPermMode();
-    if (m === "auto") return "text-feedback-info";
-    if (m === "bypass" || m === "bypassPermissions" || m === "yolo") return "text-feedback-warning";
-    return "text-muted-foreground";
-  });
-  const permIconColor = computed(() => {
-    const m = currentPermMode();
-    if (m === "auto") return token("feedback-info");
-    if (m === "bypass" || m === "bypassPermissions" || m === "yolo") return token("feedback-warning");
-    return token("muted-foreground");
   });
 
   return (
@@ -828,213 +672,16 @@ export function HerdrChatView() {
       </If>
 
       <If when={!readOnly()}>
-        <View class="px-6 pb-4 pt-1.5">
-          <View
-            testID="herdr-composer-card"
-            class="w-full max-w-[780px] self-center rounded-[16px] border border-input bg-card shadow-composer"
-          >
-            <If when={!!herdrReplyQuote()}>
-              <View class="flex-row items-center justify-between gap-2 border-b border-divider px-3.5 py-2">
-                <Text class="min-w-0 flex-1 line-clamp-1 text-caption text-muted-foreground">
-                  {`引用：${herdrReplyQuote()?.text ?? ""}`}
-                </Text>
-                <Pressable
-                  onPress={() => herdrReplyQuote.set(null)}
-                  accessibilityLabel="取消引用"
-                  class="size-5 items-center justify-center rounded-full hover:bg-secondary"
-                >
-                  <Icon name="close" size={11} color={token("muted-foreground")} />
-                </Pressable>
-              </View>
-            </If>
-
-            <If when={herdrAttachments().length > 0}>
-              <View class="flex-row flex-wrap gap-1.5 px-3.5 pt-2.5">
-                <Each of={herdrAttachments()} key={(a: HerdrUploadAttachment) => a.id}>
-                  {(att) => (
-                    <View class="flex-row items-center gap-1.5 rounded-full border border-edge bg-secondary px-2.5 py-1">
-                      <Icon name="file" size={11} color={token("muted-foreground")} />
-                      <Text class="max-w-[160px] line-clamp-1 text-caption text-foreground">
-                        {att().uploading ? `${att().name} (上传中…)` : att().name}
-                      </Text>
-                      <Pressable
-                        onPress={() => removeHerdrAttachment(att().id)}
-                        accessibilityLabel={`移除 ${att().name}`}
-                        class="size-4 items-center justify-center rounded-full hover:bg-chip"
-                      >
-                        <Icon name="close" size={9} color={token("muted-foreground")} />
-                      </Pressable>
-                    </View>
-                  )}
-                </Each>
-              </View>
-            </If>
-
-            <Input
-              multiline
-              submitBehavior="submit"
-              value={draft()}
-              onChange={({ value }) => draft.set(value)}
-              onSubmit={() => void submit()}
-              placeholder={pane() || activePaneId() ? `给 ${agentName()} 发消息` : "输入消息"}
-              accessibilityLabel={`给 ${agentName()} 发消息`}
-              testID="herdr-composer-input"
-              class="min-h-[46px] max-h-40 w-full px-4 pb-1 pt-3 text-body leading-[1.55] text-foreground placeholder:text-faint-foreground"
-            />
-
-            <View class="flex-row items-center justify-between gap-2 px-2.5 pb-2 pt-1">
-              <View class="min-w-0 flex-1 flex-row items-center gap-0.5">
-                <Pressable
-                  onPress={openAttachMenu}
-                  accessibilityLabel="添加附件"
-                  tooltip="添加图片或文件"
-                  testID="herdr-composer-attach"
-                  class="size-7 shrink-0 items-center justify-center rounded-full hover:bg-secondary active:bg-chip"
-                >
-                  <Icon name="paperclip" size={14} color={token("muted-foreground")} strokeWidth={1.7} />
-                </Pressable>
-
-                <Pressable
-                  onPress={openCommandsMenu}
-                  accessibilityLabel="命令与提及"
-                  tooltip="插入斜杠命令"
-                  testID="herdr-composer-commands"
-                  class="size-7 shrink-0 items-center justify-center rounded-full hover:bg-secondary active:bg-chip"
-                >
-                  <Icon name="atSign" size={14} color={token("muted-foreground")} strokeWidth={1.7} />
-                </Pressable>
-
-                <If when={showModelChip()}>
-                  <If
-                    when={controls().canSwitchModel}
-                    else={
-                      <View
-                        accessibilityLabel={`当前模型 ${controls().modelLabel}`}
-                        tooltip={`${agentName()} 当前模型：${controls().currentModelId || controls().modelLabel}（该智能体不支持在对话中通过斜杠命令切换，可在终端视图操作）`}
-                        testID="herdr-composer-model"
-                        class="h-7 shrink flex-row items-center gap-1 rounded-full px-2"
-                      >
-                        <Text class="line-clamp-1 text-caption text-muted-foreground">
-                          {controls().modelLabel}
-                        </Text>
-                      </View>
-                    }
-                  >
-                    <Pressable
-                      onPress={openModelMenu}
-                      accessibilityLabel="切换模型"
-                      tooltip={controls().currentModelId ? `当前模型：${controls().currentModelId}（点击切换）` : "点击选择模型"}
-                      testID="herdr-composer-model"
-                      class="h-7 shrink flex-row items-center gap-1 rounded-full px-2 hover:bg-secondary active:bg-chip"
-                    >
-                      <Text class="line-clamp-1 text-caption text-muted-foreground">
-                        {controls().modelLabel || "模型"}
-                      </Text>
-                      <Icon name="chevronDown" size={10} color={token("faint-foreground")} />
-                    </Pressable>
-                  </If>
-                </If>
-
-                <If when={showEffortChip()}>
-                  <If
-                    when={controls().canSwitchEffort}
-                    else={
-                      <View
-                        accessibilityLabel={`当前思考强度 ${controls().effortLabel}`}
-                        tooltip={`${agentName()} 当前思考强度：${controls().effortLabel}（该智能体不支持在对话中通过斜杠命令切换思考强度）`}
-                        testID="herdr-composer-effort"
-                        class="h-7 shrink-0 flex-row items-center gap-1 rounded-full px-2"
-                      >
-                        <Icon name="signalBars" size={11} color={token("muted-foreground")} strokeWidth={1.9} />
-                        <Text class="text-caption text-muted-foreground">
-                          {controls().effortLabel}
-                        </Text>
-                      </View>
-                    }
-                  >
-                    <Pressable
-                      onPress={openEffortMenu}
-                      accessibilityLabel="切换思考强度"
-                      tooltip="点击切换思考强度"
-                      testID="herdr-composer-effort"
-                      class="h-7 shrink-0 flex-row items-center gap-1 rounded-full px-2 hover:bg-secondary active:bg-chip"
-                    >
-                      <Icon name="signalBars" size={11} color={token("muted-foreground")} strokeWidth={1.9} />
-                      <Text class="text-caption text-muted-foreground">
-                        {controls().effortLabel || "强度"}
-                      </Text>
-                      <Icon name="chevronDown" size={10} color={token("faint-foreground")} />
-                    </Pressable>
-                  </If>
-                </If>
-
-                <If when={showPermChip()}>
-                  <Pressable
-                    onPress={openPermissionMenu}
-                    accessibilityLabel="切换权限模式"
-                    tooltip="点击切换权限模式"
-                    testID="herdr-composer-permission"
-                    class="h-7 shrink-0 flex-row items-center gap-1 rounded-full px-2 hover:bg-secondary active:bg-chip"
-                  >
-                    <Icon name="shield" size={12} color={permIconColor()} strokeWidth={1.8} />
-                    <Text class={`text-caption font-medium ${permTintClass()}`}>
-                      {currentPermMode() ? formatPermissionLabel(currentPermMode()) : "询问模式"}
-                    </Text>
-                  </Pressable>
-                </If>
-              </View>
-
-              <View class="shrink-0 flex-row items-center gap-1.5">
-                <If when={contextTokens() > 0}>
-                  <Pressable
-                    onPress={() => void compactHerdrContext()}
-                    accessibilityLabel="压缩上下文"
-                    tooltip={`当前上下文：${contextTokens().toLocaleString()} tokens（点击发送 /compact 压缩）`}
-                    testID="herdr-composer-context"
-                    class="h-7 flex-row items-center gap-1 rounded-full px-2 hover:bg-secondary active:bg-chip"
-                  >
-                    <Icon name="layers" size={11} color={token("faint-foreground")} strokeWidth={1.7} />
-                    <Text class="text-caption text-faint-foreground">
-                      {formatCompactTokens(contextTokens())}
-                    </Text>
-                  </Pressable>
-                </If>
-
-                <If when={isWorking()}>
-                  <Pressable
-                    onPress={() => void interruptHerdrPane()}
-                    accessibilityLabel="停止当前任务"
-                    tooltip="发送中断 (Ctrl+C)"
-                    testID="herdr-composer-stop"
-                    class="size-7 items-center justify-center rounded-full bg-feedback-error-bg hover:opacity-85"
-                  >
-                    <Icon name="stop" size={11} color={token("feedback-error")} filled />
-                  </Pressable>
-                </If>
-
-                <Pressable
-                  disabled={!canSend()}
-                  onPress={() => void submit()}
-                  accessibilityLabel="发送消息"
-                  tooltip="发送 (Enter)"
-                  testID="herdr-composer-send"
-                  class={`size-7 items-center justify-center rounded-full ${
-                    canSend()
-                      ? "bg-primary hover:opacity-90 active:opacity-80"
-                      : "bg-secondary"
-                  }`}
-                >
-                  <Icon
-                    name="arrowUp"
-                    size={13}
-                    color={canSend() ? token("primary-foreground") : token("faint-foreground")}
-                    strokeWidth={2.3}
-                  />
-                </Pressable>
-              </View>
-            </View>
-          </View>
-        </View>
+        <HerdrComposer
+          paneId={activePaneId}
+          agentKey={agentKey}
+          controls={controls}
+          isWorking={isWorking}
+          readOnly={readOnly}
+          settingsPermissionMode={settingsPermMode}
+          panePermissionMode={panePermMode}
+          contextTokens={contextTokens}
+        />
       </If>
     </View>
   );

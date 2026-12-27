@@ -239,12 +239,13 @@ test("switching from Claude pane to Antigravity pane clears Claude model/effort 
   await app.press("id:herdr-pane-row-hc:p-agy");
   await app.waitFor("label:给 Antigravity 发消息");
 
-  // Previous Claude pane's model & effort must NOT leak into Antigravity's composer footer.
+  // Previous Claude pane's model & effort must NOT leak into Antigravity's composer footer,
+  // while Antigravity keeps its own interactive model/effort pickers ready.
   expect(app.texts().some((t) => t.includes("Opus 5.6"))).toBe(false);
   expect(app.texts().some((t) => t.includes("Opus 5.5"))).toBe(false);
   expect(app.texts().some((t) => t.includes("超高"))).toBe(false);
-  expect(app.shows("id:herdr-composer-model")).toBe(false);
-  expect(app.shows("id:herdr-composer-effort")).toBe(false);
+  expect(app.shows("id:herdr-composer-model")).toBe(true);
+  expect(app.shows("id:herdr-composer-effort")).toBe(true);
 });
 
 test("loadAndFollowPaneChat passes agent and cwd to /api/herdr/models and /api/herdr/commands and clears stale catalog", async () => {
@@ -398,13 +399,26 @@ test("switchHerdrModel and switchHerdrEffort only send compatible slash commands
     ];
     herdrWorkspaces.set([makeWorkspace(panes)]);
 
-    // Antigravity, Codex, OpenCode, Grok must NOT receive /model or /effort slash commands.
-    for (const unsupportedPane of ["hc:p-agy", "hc:p-codex", "hc:p-opencode", "hc:p-grok"]) {
-      selectedHerdrPaneId.set(unsupportedPane);
-      await switchHerdrModel("some-model");
-      await switchHerdrEffort("high");
-    }
+    // OpenCode does not accept live slash model/effort commands.
+    selectedHerdrPaneId.set("hc:p-opencode");
+    await switchHerdrModel("some-model");
+    await switchHerdrEffort("high");
     expect(sentPrompts).toEqual([]);
+
+    // Antigravity uses /model and /effort.
+    selectedHerdrPaneId.set("hc:p-agy");
+    await switchHerdrModel("gemini-4-neon-high");
+    await switchHerdrEffort("high");
+
+    // Codex uses /model <slug> and /model <slug> --reasoning=<level>.
+    selectedHerdrPaneId.set("hc:p-codex");
+    await switchHerdrModel("gpt-5.4-codex");
+    await switchHerdrEffort("high");
+
+    // Grok uses /model and /effort.
+    selectedHerdrPaneId.set("hc:p-grok");
+    await switchHerdrModel("grok-code-1");
+    await switchHerdrEffort("high");
 
     // Claude uses /model and /effort.
     selectedHerdrPaneId.set("hc:p-claude");
@@ -416,18 +430,24 @@ test("switchHerdrModel and switchHerdrEffort only send compatible slash commands
     await switchHerdrModel("openai/gpt-5");
     await switchHerdrEffort("medium");
 
-    // omp uses /switch and /thinking.
+    // omp uses /switch and /effort.
     selectedHerdrPaneId.set("hc:p-omp");
     await switchHerdrModel("anthropic/claude-sonnet");
     await switchHerdrEffort("xhigh");
 
     expect(sentPrompts).toEqual([
+      { pane: "hc:p-agy", text: "/model gemini-4-neon-high" },
+      { pane: "hc:p-agy", text: "/effort high" },
+      { pane: "hc:p-codex", text: "/model gpt-5.4-codex" },
+      { pane: "hc:p-codex", text: "/model gpt-5.4-codex --reasoning=high" },
+      { pane: "hc:p-grok", text: "/model grok-code-1" },
+      { pane: "hc:p-grok", text: "/effort high" },
       { pane: "hc:p-claude", text: "/model sonnet" },
       { pane: "hc:p-claude", text: "/effort high" },
       { pane: "hc:p-pi", text: "/model openai/gpt-5" },
       { pane: "hc:p-pi", text: "/thinking medium" },
       { pane: "hc:p-omp", text: "/switch anthropic/claude-sonnet" },
-      { pane: "hc:p-omp", text: "/thinking xhigh" },
+      { pane: "hc:p-omp", text: "/effort xhigh" },
     ]);
   } finally {
     globalThis.fetch = origFetch;
@@ -466,7 +486,7 @@ test("resolveHerdrComposerControls isolates per-agent model/effort display and i
     currentEffort: "low",
   };
 
-  // Stale Claude catalog must never bleed into Antigravity pane.
+  // Stale Claude catalog must never bleed into Antigravity pane, while Antigravity keeps its own interactive pickers.
   const agyWithStale = resolveHerdrComposerControls({
     paneId: "hc:p-agy",
     archiveId: "",
@@ -476,12 +496,15 @@ test("resolveHerdrComposerControls isolates per-agent model/effort display and i
     catalog: staleClaudeCatalog,
   });
   expect(agyWithStale.agentName).toBe("Antigravity");
-  expect(agyWithStale.showModel).toBe(false);
-  expect(agyWithStale.showEffort).toBe(false);
-  expect(agyWithStale.canSwitchModel).toBe(false);
-  expect(agyWithStale.canSwitchEffort).toBe(false);
+  expect(agyWithStale.modelLabel).toBe("");
+  expect(agyWithStale.effortLabel).toBe("");
+  expect(agyWithStale.modelOptions).toEqual([]);
+  expect(agyWithStale.showModel).toBe(true);
+  expect(agyWithStale.showEffort).toBe(true);
+  expect(agyWithStale.canSwitchModel).toBe(true);
+  expect(agyWithStale.canSwitchEffort).toBe(true);
 
-  // Antigravity's own catalog displays clean model + effort as read-only (no duplicate "(High)" suffix, no switcher).
+  // Antigravity's own catalog displays clean model + effort with live switching enabled (no duplicate "(High)" suffix).
   const agyOwn = resolveHerdrComposerControls({
     paneId: "hc:p-agy",
     archiveId: "",
@@ -501,8 +524,8 @@ test("resolveHerdrComposerControls isolates per-agent model/effort display and i
   expect(agyOwn.effortLabel).toBe("高");
   expect(agyOwn.showModel).toBe(true);
   expect(agyOwn.showEffort).toBe(true);
-  expect(agyOwn.canSwitchModel).toBe(false);
-  expect(agyOwn.canSwitchEffort).toBe(false);
+  expect(agyOwn.canSwitchModel).toBe(true);
+  expect(agyOwn.canSwitchEffort).toBe(true);
 
   // pi model with efforts: [] disables effort switching while keeping model switching enabled.
   const piNoThinking = resolveHerdrComposerControls({
