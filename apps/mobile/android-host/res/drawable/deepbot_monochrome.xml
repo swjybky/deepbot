@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Themed (monochrome) icon: geometric "DB" monogram matching deepbot_foreground. -->
+<!-- Themed (monochrome) icon: fused "DB" tangent-ribbon monogram matching deepbot_foreground. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
   <group android:translateX="9.2621" android:translateY="9.2621" android:scaleX="0.087379" android:scaleY="0.087379">
-    <path android:fillColor="#FF000000" android:fillType="evenOdd" android:pathData="M 264.00 328.00 L 312.00 328.00 A 184.00 184.00 0 0 1 312.00 696.00 L 264.00 696.00 A 52.00 52.00 0 0 1 212.00 644.00 L 212.00 380.00 A 52.00 52.00 0 0 1 264.00 328.00 Z M 314.00 404.80 A 22.00 22.00 0 0 0 292.00 426.80 L 292.00 597.20 A 22.00 22.00 0 0 0 314.00 619.20 L 314.00 619.20 A 103.60 107.20 0 0 0 314.00 404.80 L 314.00 404.80 Z"/>
-    <path android:fillColor="#FF000000" android:fillType="evenOdd" android:pathData="M 584.00 328.00 L 699.65 328.00 A 104.35 104.35 0 0 1 786.59 490.07 Q 780.67 498.12 787.97 504.95 A 112.45 112.45 0 0 1 707.55 696.00 L 584.00 696.00 A 52.00 52.00 0 0 1 532.00 644.00 L 532.00 380.00 A 52.00 52.00 0 0 1 584.00 328.00 Z M 630.00 400.00 A 18.00 18.00 0 0 0 612.00 418.00 L 612.00 453.10 A 18.00 18.00 0 0 0 630.00 471.10 L 696.45 471.10 A 35.55 35.55 0 0 0 696.45 400.00 L 630.00 400.00 Z M 630.00 536.70 A 18.00 18.00 0 0 0 612.00 554.70 L 612.00 606.00 A 18.00 18.00 0 0 0 630.00 624.00 L 704.35 624.00 A 43.65 43.65 0 0 0 704.35 536.70 L 630.00 536.70 Z"/>
+    <path android:strokeColor="#FF000000" android:strokeWidth="82.0" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M 257.0 512.0 L 257.0 660.0 Q 257.0 688.0 285.0 688.0 L 342.0 688.0 A 176.0 176.0 0 0 0 518.0 512.0 L 518.0 364.0 Q 518.0 336.0 546.0 336.0 L 656.0 336.0 A 88.0 88.0 0 0 1 656.0 512.0 L 518.0 512.0"/>
+    <path android:strokeColor="#FF000000" android:strokeWidth="82.0" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M 257.0 660.0 L 257.0 364.0 Q 257.0 336.0 285.0 336.0 L 342.0 336.0 A 176.0 176.0 0 0 1 518.0 512.0 L 518.0 660.0 Q 518.0 688.0 546.0 688.0 L 679.0 688.0 A 88.0 88.0 0 0 0 679.0 512.0 L 518.0 512.0"/>
   </group>
 </vector>
