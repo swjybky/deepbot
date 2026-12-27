@@ -956,55 +956,61 @@ test("model results use a dismissible floating notice in settings", async () => 
  await app.keyboard.press("escape"); await app.waitFor("id:settings", { state: "gone" });
 });
 
-test("feedback levels have distinct colors and lifetimes without blocking chat", async () => {
- const app = await open("../FixtureApp.tsx", { ...desktop, clock: {} });
+test("feedback levels use neutral success/info styles, colored warning/error styles, and expected lifetimes without blocking chat", async () => {
+ const app = await open("../FixtureApp.tsx", { ...desktop, clock: {}, reducedMotion: true });
  await app.waitFor("id:message-m1");
  const colors: Record<string, string> = {};
- for (const [level, timeout] of Object.entries({ success: 4000, info: 5000, warning: 6000, error: 8000 })) {
+ for (const [level, timeout] of Object.entries({ success: 1800, info: 2000, warning: 3000, error: 4000 })) {
   await app.host.send("feedback", { level, message: "操作反馈" });
   await app.waitFor(`id:feedback-${level}`);
   colors[level] = app.spanStyle("id:feedback-message >> text:/操作反馈/").color;
   expect(app.spanStyle("id:feedback-message >> text:/操作反馈/").fontSize).toBe(14);
-  await app.wait(timeout - 400);
+  // ToastManager runs enter (400ms) before present timeout, then exit (200ms).
+  await app.wait(timeout + 400);
   expect(app.shows(`id:feedback-${level}`)).toBe(true);
   if (level === "error") {
    await app.type("id:composer-input", "提示期间继续操作"); await app.submit("id:composer-input");
    expect(commands(app).find(c => c.type === "message.send")).toMatchObject({ text: "提示期间继续操作" });
   }
-  await app.wait(1200);
+  await app.wait(400);
   expect(app.shows(`id:feedback-${level}`)).toBe(false);
  }
- expect(new Set(Object.values(colors)).size).toBe(4);
+ expect(colors.success).toBe("#1a1a1aff");
+ expect(colors.info).toBe("#1a1a1aff");
+ expect(colors.warning).toBe("#965a08ff");
+ expect(colors.error).toBe("#b42318ff");
  await app.type("id:composer-input", "继续操作"); await app.submit("id:composer-input");
  expect(commands(app).filter(c => c.type === "message.send").at(-1)).toMatchObject({ text: "继续操作" });
 });
 
 test("a repeated error gets its own full lifetime while a different error expires", async () => {
- const app = await open("../FixtureApp.tsx", { ...desktop, clock: {} });
+ const app = await open("../FixtureApp.tsx", { ...desktop, clock: {}, reducedMotion: true });
  await app.waitFor("id:message-m1");
  await app.host.send("agent", { type: "error", requestId: "repeated", message: "旧错误" });
  await app.host.send("agent", { type: "error", requestId: "independent", message: "独立错误" });
  await app.waitFor("text:错误：独立错误");
- await app.wait(4500);
+ await app.wait(2200);
  await app.host.send("agent", { type: "error", requestId: "repeated", message: "重试错误" });
  await app.waitFor("text:错误：重试错误");
  expect(app.shows("text:错误：旧错误")).toBe(false);
- await app.wait(4000);
+ await app.wait(2600);
  expect(app.shows("text:错误：独立错误")).toBe(false);
  expect(app.shows("text:错误：重试错误")).toBe(true);
- await app.wait(3600);
+ await app.wait(1600);
  expect(app.shows("text:错误：重试错误")).toBe(true);
- await app.wait(1200);
+ await app.wait(800);
  expect(app.shows("text:错误：重试错误")).toBe(false);
 });
 
 test("floating feedback pauses on hover and follows the active modal", async () => {
- const app = await open("../FixtureApp.tsx", { ...desktop, clock: {} });
+ const app = await open("../FixtureApp.tsx", { ...desktop, clock: {}, reducedMotion: true });
  await app.waitFor("id:message-m1");
  await app.host.send("feedback", { level: "success", message: "保持可读" });
- await app.hover("id:feedback-success"); await app.wait(6000);
+ await app.hover("id:feedback-success"); await app.wait(4000);
  expect(app.shows("id:feedback-success")).toBe(true);
- await app.hover("id:composer-input"); await app.wait(6000);
+ await app.hover("id:composer-input"); await app.wait(1600);
+ expect(app.shows("id:feedback-success")).toBe(true);
+ await app.wait(1000);
  expect(app.shows("id:feedback-success")).toBe(false);
  await app.host.send("feedback", { level: "error", message: "需要处理" });
  await app.press("id:sidebar-account");

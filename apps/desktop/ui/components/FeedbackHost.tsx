@@ -5,11 +5,22 @@ import { Button } from "./Button";
 import { IconButton } from "./IconButton";
 
 const labels: Record<FeedbackLevel, string> = { success: "成功", info: "信息", warning: "警告", error: "错误" };
-const colors: Record<FeedbackLevel, string> = {
-  success: "bg-feedback-success-bg border-feedback-success text-feedback-success",
-  info: "bg-feedback-info-bg border-feedback-info text-feedback-info",
-  warning: "bg-feedback-warning-bg border-feedback-warning text-feedback-warning",
-  error: "bg-feedback-error-bg border-feedback-error text-feedback-error",
+type LevelStyle = { container: string; text: string };
+const neutralStyle: LevelStyle = {
+  container: "bg-popover border-input text-popover-foreground dark:bg-[#2A2A2E] dark:border-[#424248] dark:text-[#F2F2F0]",
+  text: "text-popover-foreground dark:text-[#F2F2F0]",
+};
+const levelStyles: Record<FeedbackLevel, LevelStyle> = {
+  success: neutralStyle,
+  info: neutralStyle,
+  warning: {
+    container: "bg-feedback-warning-bg border-feedback-warning text-feedback-warning",
+    text: "text-feedback-warning",
+  },
+  error: {
+    container: "bg-feedback-error-bg border-feedback-error text-feedback-error",
+    text: "text-feedback-error",
+  },
 };
 
 /** Mount in each native root: the surface, or the currently open Modal. */
@@ -24,8 +35,9 @@ export function FeedbackHost(props: { anchor?: ViewRef | null; width?: number })
       <Each of={feedbackEntries()} key={entry => entry.id}>{(entry) => {
         const value = () => entry().value as Feedback;
         const action = () => feedbackActionFor(entry().id);
-        return <Toast transitionStatus={entry().status} accessibilityLabel={`${labels[value().level]}：${value().message}`} onDismissRequest={() => dismissFeedback(entry().id)} testID={`feedback-${value().level}`} class={`w-full flex-row items-center rounded-card border shadow-popover ${props.anchor ? "gap-1 py-[7px] pl-4 pr-2" : "gap-3 px-4 py-3"} ${colors[value().level]}`}>
-          <Text class={`min-w-0 flex-1 text-body text-feedback-${value().level}`} testID="feedback-message">{labels[value().level]}：{value().message}</Text>
+        const style = () => levelStyles[value().level];
+        return <Toast transitionStatus={entry().status} accessibilityLabel={`${labels[value().level]}：${value().message}`} onDismissRequest={() => dismissFeedback(entry().id)} testID={`feedback-${value().level}`} class={`w-full flex-row items-center rounded-card border shadow-popover ${props.anchor ? "gap-1 py-[7px] pl-4 pr-2" : "gap-3 px-4 py-3"} ${style().container}`}>
+          <Text class={`min-w-0 flex-1 text-body ${style().text}`} testID="feedback-message">{labels[value().level]}：{value().message}</Text>
           <If when={!!action()}>
             <Button
               label={action()!.label}

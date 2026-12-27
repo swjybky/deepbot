@@ -5,10 +5,10 @@ export type FeedbackLevel = "success" | "info" | "warning" | "error";
 export type FeedbackAction = { label: string; onPress: () => void; testID?: string };
 export type Feedback = { level: FeedbackLevel; message: string };
 const durationMs: Record<FeedbackLevel, number> = {
-  success: 4000,
-  info: 5000,
-  warning: 6000,
-  error: 8000,
+  success: 1800,
+  info: 2000,
+  warning: 3000,
+  error: 4000,
 };
 const manager = new ToastManager();
 const actions = new Map<string, FeedbackAction>();
