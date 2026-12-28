@@ -15,12 +15,12 @@ nsh package --target linux
 
 Keep the `nsh-*` dependencies in `Cargo.toml` at the version of the `nsh` CLI you run.
 
-The white shark in [assets/deepbot-mark.svg](assets/deepbot-mark.svg) is the shared launcher
-artwork, traced from the selected Codex imagegen design. Keep the silhouette and both eye
-cutouts in one path on the 1024×1024 canvas. Run `python3 scripts/render-app-icon.py` from
-the repository root to apply the blue-to-violet tile and regenerate the platform icons.
-Use Chrome or Chromium for the drop shadows. The checked-in PNGs were rendered with
-Chrome 156 and Pillow 11. The CairoSVG fallback omits the shadows.
+The white Bloub octopus in [assets/deepbot-mark.svg](assets/deepbot-mark.svg) is the shared launcher
+artwork, derived from `@meowsora/bloub-core`'s `octopus` silhouette and `natural` gaze. Keep the
+silhouette and both eye cutouts in one path on the 1024×1024 canvas. Run
+`python3 scripts/render-app-icon.py` from the repository root to apply the blue-to-violet tile and
+regenerate the platform icons. Use Chrome or Chromium for the drop shadows. The checked-in PNGs were
+rendered with Chrome and Pillow. The CairoSVG fallback omits the shadows.
 
 Linux and Windows use `assets/deepbot.png` via `nsh.json`. The [macOS packaging step](../../docs/local-macos.md)
 uses the identical `assets/deepbot-macos.png`. The full composition is in `assets/deepbot-macos.svg`.
