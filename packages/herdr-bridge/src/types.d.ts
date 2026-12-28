@@ -4,6 +4,8 @@ export interface HerdrBridgeOptions {
   dataDir: string;
   port?: number;
   resolveProxyEnv?: ProxyEnvProvider;
+  piLiveExtensions?: boolean;
+  piLiveHome?: string;
 }
 
 export interface HerdrBridgeHandle {
@@ -118,3 +120,21 @@ export declare class FastLaunchCoordinator {
 }
 
 export function startHerdrBridge(options: HerdrBridgeOptions): Promise<HerdrBridgeHandle>;
+
+export declare const PI_LIVE_EXTENSION_NAME: string;
+export declare const PI_LIVE_MARKER: string;
+
+export interface PiLiveMessage {
+  at: number;
+  message: { role?: string; timestamp?: number; content?: unknown };
+}
+
+export declare function piLiveDir(home?: string): string;
+export declare function readPiLive(sessionId: string, home?: string): (PiLiveMessage & { mtimeMs: number }) | null;
+export declare function syncPiLiveExtensions(on: boolean, home?: string): string[];
+
+export declare class PiLiveFollow {
+  constructor(file: string, sessionId: string, home?: string);
+  finished(items: readonly { id: string }[]): void;
+  next<T>(parse: (message: PiLiveMessage["message"]) => T[]): T[] | null;
+}

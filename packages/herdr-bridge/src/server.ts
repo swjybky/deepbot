@@ -8,6 +8,7 @@ import { WebSocketServer } from "ws";
 import { MiniExpressApp } from "./shims/express";
 import { HerdrHub } from "./alma/electron/herdr/hub";
 import { imagePathAllowed, registerHerdrRoutes, handleHerdrSocket } from "./alma/electron/herdr/index";
+import { syncPiLiveExtensions } from "./alma/electron/herdr/pi-live";
 import { HerdrRpcError } from "./alma/electron/herdr/client";
 import type { ProxyEnvProvider } from "./proxy-env";
 import { parsePrompt } from "./alma/shared/lib/herdr/prompt";
@@ -34,6 +35,10 @@ export interface HerdrBridgeOptions {
   port?: number;
   /** Dynamic effective proxy env provider for local herdr-core startup and local terminal launches. */
   resolveProxyEnv?: ProxyEnvProvider;
+  /** Sync pi/omp live streaming extension (`alma-live.ts`) on startup (default true). */
+  piLiveExtensions?: boolean;
+  /** Override home directory used for pi/omp live extension sync (defaults to os.homedir()). */
+  piLiveHome?: string;
 }
 
 export interface HerdrBridgeHandle {
@@ -245,6 +250,12 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
     herdrEnabled: () => true,
     ...(options.resolveProxyEnv ? { resolveProxyEnv: options.resolveProxyEnv } : {}),
   });
+  // Decouple pi/omp real-time streaming extension (alma-live.ts) from Alma skill writes so pi streams every 120ms.
+  if (options.piLiveExtensions !== false) {
+    try {
+      syncPiLiveExtensions(true, options.piLiveHome);
+    } catch {}
+  }
   registerWorkspaceDockRoutes(app);
 
   const fastLaunches = new FastLaunchCoordinator({
