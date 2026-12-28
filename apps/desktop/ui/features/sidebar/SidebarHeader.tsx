@@ -1,6 +1,8 @@
 import { computed, signal, Text, token, untracked, View, type ViewRef } from "nsh";
-import { Menu, titleBar, type MenuItem } from "nsh/desktop";
+import { Popover, type Placement } from "nsh/base";
+import { titleBar } from "nsh/desktop";
 import { Icon, IconButton, Pressable } from "../../components";
+import { MOTION_MS, popoverAnchorStyle, popoverEdgeStyle } from "../../components/motion";
 import { bots } from "../../state/bots";
 import {
   activeHerdrWorkspace,
@@ -33,6 +35,8 @@ export interface SidebarHeaderProps {
 export function SidebarHeader(props: SidebarHeaderProps) {
   const toolbarWidth = signal(280);
   const herdrNewMenuOpen = signal(false);
+  const herdrMoreMenuOpen = signal(false);
+  const herdrMoreMenuPlacement = signal<Placement>("bottom");
   const belowChrome = () => titleBar().left > 0 && toolbarWidth() < titleBar().left + 220;
   const surface = () => appSurface();
   const teamMode = () => sidebarMode() === "team";
@@ -41,6 +45,7 @@ export function SidebarHeader(props: SidebarHeaderProps) {
   const switchSurface = (next: AppSurface) => {
     if (surface() === next) return;
     herdrNewMenuOpen.set(false);
+    herdrMoreMenuOpen.set(false);
     props.onSurfaceChange?.(next);
     setAppSurface(next);
   };
@@ -59,31 +64,22 @@ export function SidebarHeader(props: SidebarHeaderProps) {
         : "font-medium text-muted-foreground group-hover:text-icon-foreground dark:text-[#9A9AA0] dark:group-hover:text-[#D4D4D8]"
     }`;
 
-  const openHerdrHeaderMenu = () => {
-    herdrNewMenuOpen.set(false);
-    const activeWs = untracked(activeHerdrWorkspace);
+  const handleHerdrSearchToggle = () => {
     const searchActive = untracked(herdrSearchOpen);
-    const items: MenuItem[] = [
-      {
-        label: searchActive ? "关闭搜索" : "搜索对话",
-        onSelect: () => {
-          if (searchActive) closeHerdrSearch();
-          else openHerdrSearch();
-        },
-      },
-      {
-        label: "刷新状态",
-        onSelect: () => void refreshHerdr(),
-      },
-      {
-        label: activeWs ? `管理工作区（${activeWs.name}）` : "管理工作区",
-        disabled: !activeWs,
-        onSelect: () => {
-          if (activeWs) openHerdrSpaceManage(activeWs.workspace_id);
-        },
-      },
-    ];
-    void Menu.popup(items);
+    herdrMoreMenuOpen.set(false);
+    if (searchActive) closeHerdrSearch();
+    else openHerdrSearch();
+  };
+
+  const handleHerdrRefresh = () => {
+    herdrMoreMenuOpen.set(false);
+    void refreshHerdr();
+  };
+
+  const handleHerdrManageWorkspace = () => {
+    const activeWs = untracked(activeHerdrWorkspace);
+    herdrMoreMenuOpen.set(false);
+    if (activeWs) openHerdrSpaceManage(activeWs.workspace_id);
   };
 
   return (
@@ -159,17 +155,93 @@ export function SidebarHeader(props: SidebarHeaderProps) {
           </View>
         </If>
         <If when={surface() === "herdr"}>
-          <IconButton
-            icon="more"
-            label="更多操作"
-            onPress={() => openHerdrHeaderMenu()}
-            testID="herdr-header-menu"
-          />
+          <Popover
+            open={herdrMoreMenuOpen()}
+            onOpenChange={({ open: next }) => {
+              if (next) herdrNewMenuOpen.set(false);
+              herdrMoreMenuOpen.set(next);
+            }}
+            onPosition={({ placement: side }) => herdrMoreMenuPlacement.set(side)}
+            placement="bottom"
+            align="end"
+            offset={6}
+            margin={10}
+            popupClass="w-[208px] gap-0.5 rounded-[12px] border border-edge bg-popover p-1.5 shadow-popover"
+            popupStyle={popoverAnchorStyle(herdrMoreMenuPlacement(), "end", MOTION_MS.desktop.popover)}
+            popupStartingStyle={popoverEdgeStyle(herdrMoreMenuPlacement())}
+            popupEndingStyle={popoverEdgeStyle(herdrMoreMenuPlacement())}
+            trigger={
+              <View
+                role="button"
+                accessibilityLabel="更多操作"
+                tooltip="更多操作"
+                testID="herdr-header-menu"
+                class={`size-9 cursor-pointer select-none items-center justify-center rounded-full border border-edge hover:bg-secondary active:bg-chip ${
+                  herdrMoreMenuOpen() ? "bg-chip" : "bg-card"
+                }`}
+              >
+                <Icon name="more" size={18} color={token("foreground")} strokeWidth={1.8} />
+              </View>
+            }
+          >
+            <If when={herdrMoreMenuOpen()}>
+              <View testID="herdr-header-menu-popover" class="gap-0.5 select-none">
+                <Pressable
+                  onPress={handleHerdrSearchToggle}
+                  accessibilityLabel={herdrSearchOpen() ? "关闭搜索" : "搜索对话"}
+                  testID="herdr-header-menu-search"
+                  class="h-8 flex-row items-center gap-2.5 rounded-control px-2.5 hover:bg-chip active:bg-muted"
+                >
+                  <Icon name="search" size={14} color={token("muted-foreground")} strokeWidth={1.8} />
+                  <Text class="min-w-0 flex-1 line-clamp-1 text-label text-popover-foreground">
+                    {herdrSearchOpen() ? "关闭搜索" : "搜索对话"}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={handleHerdrRefresh}
+                  accessibilityLabel="刷新状态"
+                  testID="herdr-header-menu-refresh"
+                  class="h-8 flex-row items-center gap-2.5 rounded-control px-2.5 hover:bg-chip active:bg-muted"
+                >
+                  <Icon name="rotateCcw" size={14} color={token("muted-foreground")} strokeWidth={1.8} />
+                  <Text class="min-w-0 flex-1 line-clamp-1 text-label text-popover-foreground">
+                    刷新状态
+                  </Text>
+                </Pressable>
+                <Pressable
+                  disabled={!activeHerdrWorkspace()}
+                  onPress={handleHerdrManageWorkspace}
+                  accessibilityLabel={
+                    activeHerdrWorkspace() ? `管理工作区（${activeHerdrWorkspace()!.name}）` : "管理工作区"
+                  }
+                  testID="herdr-header-menu-manage"
+                  class="h-8 flex-row items-center gap-2.5 rounded-control px-2.5 hover:bg-chip active:bg-muted disabled:opacity-45"
+                >
+                  <Icon
+                    name="settings"
+                    size={14}
+                    color={activeHerdrWorkspace() ? token("muted-foreground") : token("faint-foreground")}
+                    strokeWidth={1.7}
+                  />
+                  <Text
+                    class={`min-w-0 flex-1 line-clamp-1 text-label ${
+                      activeHerdrWorkspace() ? "text-popover-foreground" : "text-faint-foreground"
+                    }`}
+                  >
+                    {activeHerdrWorkspace() ? `管理工作区（${activeHerdrWorkspace()!.name}）` : "管理工作区"}
+                  </Text>
+                </Pressable>
+              </View>
+            </If>
+          </Popover>
           <HerdrNewChatMenu
             mode="header"
             open={herdrNewMenuOpen()}
             busy={Boolean(herdrQuickCreatingWorkspaceId())}
-            onOpenChange={(next) => herdrNewMenuOpen.set(next)}
+            onOpenChange={(next) => {
+              if (next) herdrMoreMenuOpen.set(false);
+              herdrNewMenuOpen.set(next);
+            }}
             placement="bottom"
             align="end"
             trigger={

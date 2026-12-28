@@ -125,7 +125,8 @@ test("switching between Bot and Herdr preserves collapsed workspace state and sn
 
   // Search temporarily shows matching chats in a collapsed space, and closing search restores collapse state.
   await app.press("id:herdr-header-menu");
-  await app.chooseMenuItem("搜索对话");
+  await app.waitFor("id:herdr-header-menu-popover");
+  await app.press("id:herdr-header-menu-search");
   await app.waitFor("id:herdr-search-input");
   await app.type("id:herdr-search-input", "主空间");
   await app.waitFor("id:herdr-pane-row-hc:p1");
