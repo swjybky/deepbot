@@ -15,20 +15,21 @@ nsh package --target linux
 
 Keep the `nsh-*` dependencies in `Cargo.toml` at the version of the `nsh` CLI you run.
 
-The Linux/desktop app icon `assets/deepbot.png` (set as `icon` in `nsh.json`) and the macOS icon
-`assets/deepbot-macos.png` (passed with `--icon` for macOS packaging in
-`scripts/release/package.mjs` and [local macOS](../../docs/local-macos.md)) use the same unified
-modern 2D fused "DB" tangent-ribbon app icon design (a 1024×1024 canvas with transparent margins
-and an 824 px `n=5` superellipse tile in a sky-cobalt to DeepBot violet gradient
-`#4792FF → #5952FA → #6F35F2` with a continuous G1-tangent woven white `DB` monogram on a 2:1
-circular radius ratio so macOS, Linux, and Windows show it crisply on both light and dark Docks
-from 16 px to 512 px).
-Vector geometry lives in `assets/deepbot-macos.svg`; re-render the SVG, 1024×1024 desktop/macOS
-PNGs, 192×192 legacy Android PNG, and Android adaptive icon XML layers together via
-`python3 scripts/render-app-icon.py`.
-The Android adaptive launcher icon uses the matching gradient background and fused `DB`
-tangent-ribbon foreground/monochrome vector layers in `apps/mobile/android-host/res/`
-(`drawable-anydpi-v26/deepbot.xml`).
+The white shark in [assets/deepbot-mark.svg](assets/deepbot-mark.svg) is the shared launcher
+artwork, traced from the selected Codex imagegen design. Keep the silhouette and both eye
+cutouts in one path on the 1024×1024 canvas. Run `python3 scripts/render-app-icon.py` from
+the repository root to apply the blue-to-violet tile and regenerate the platform icons.
+Use Chrome or Chromium for the drop shadows. The checked-in PNGs were rendered with
+Chrome 156 and Pillow 11. The CairoSVG fallback omits the shadows.
+
+Linux and Windows use `assets/deepbot.png` via `nsh.json`. The [macOS packaging step](../../docs/local-macos.md)
+uses the identical `assets/deepbot-macos.png`. The full composition is in `assets/deepbot-macos.svg`.
+The [Android preview](../../docs/app-icon/android.png) shows the 192×192 legacy PNG and
+example masks for the adaptive and monochrome layers referenced by
+`apps/mobile/android-host/res/drawable-anydpi-v26/deepbot.xml`.
+See the [design candidates](../../docs/app-icon/candidates.png) and compare 16–512 px icons
+on [light](../../docs/app-icon/dock-light.png) and [dark](../../docs/app-icon/dock-dark.png) Docks.
+
 On Linux, run `node scripts/install-desktop.mjs` from the
 repository root to add this checkout to the application launcher with the same icon.
 It starts `start.sh` in development mode; rerun the installer after moving the checkout
