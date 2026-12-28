@@ -141,7 +141,7 @@ export function HerdrNewChatMenu(props: HerdrNewChatMenuProps) {
     );
   };
 
-  const popupAlign = () => props.align ?? (props.mode === "header" ? "end" : "start");
+  const popupAlign = () => props.align ?? "start";
   const popupPlacement = () => props.placement ?? (props.mode === "header" ? "bottom" : "right");
 
   return (

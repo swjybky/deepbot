@@ -163,11 +163,11 @@ export function SidebarHeader(props: SidebarHeaderProps) {
             }}
             onPosition={({ placement: side }) => herdrMoreMenuPlacement.set(side)}
             placement="bottom"
-            align="end"
+            align="start"
             offset={6}
             margin={10}
             popupClass="w-[208px] gap-0.5 rounded-[12px] border border-edge bg-popover p-1.5 shadow-popover"
-            popupStyle={popoverAnchorStyle(herdrMoreMenuPlacement(), "end", MOTION_MS.desktop.popover)}
+            popupStyle={popoverAnchorStyle(herdrMoreMenuPlacement(), "start", MOTION_MS.desktop.popover)}
             popupStartingStyle={popoverEdgeStyle(herdrMoreMenuPlacement())}
             popupEndingStyle={popoverEdgeStyle(herdrMoreMenuPlacement())}
             trigger={
@@ -243,7 +243,7 @@ export function SidebarHeader(props: SidebarHeaderProps) {
               herdrNewMenuOpen.set(next);
             }}
             placement="bottom"
-            align="end"
+            align="start"
             trigger={
               <View
                 role="button"
