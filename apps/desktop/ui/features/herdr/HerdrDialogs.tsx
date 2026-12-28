@@ -1,10 +1,12 @@
 import { Clipboard, computed, effect, Image, Scroll, signal, Text, token, untracked, View, windowSize } from "nsh";
+import { Input } from "nsh/base";
 import { Button, EmptyState, Icon, IconButton, MarkdownText, Modal, ModalBody, ModalFooter, ModalHeader, Pressable, Switch } from "../../components";
 import { notify } from "../../state/feedback";
 import {
   closeHerdrDeletePaneDialog,
   closeHerdrImageLightbox,
   closeHerdrPrMergeDialog,
+  closeHerdrRenamePaneDialog,
   closeHerdrRewindDialog,
   closeHerdrSubagentModal,
   deleteHerdrPane,
@@ -19,11 +21,14 @@ import {
   herdrImageUrl,
   herdrPrMergeDialog,
   herdrPrMerging,
+  herdrRenamingPane,
+  herdrRenamingPaneBusy,
   herdrRewindDialog,
   herdrSubagentModal,
   mergeHerdrPr,
   openHerdrImageLightbox,
   paneDisplayTitle,
+  renameHerdrPane,
   stepHerdrImageLightbox,
   type HerdrChatItem,
   type HerdrRewindChanges,
@@ -910,12 +915,90 @@ export function HerdrPrMergeDialog() {
   );
 }
 
-/** Mounts all Phase 2 Herdr dialogs inside HerdrPane so shared AppShell/ui files stay untouched. */
+export function HerdrRenamePaneDialog() {
+  const pane = () => herdrRenamingPane();
+  const value = signal("");
+
+  effect(() => {
+    const p = pane();
+    value.set(p ? p.tab_title || paneDisplayTitle(p) : "");
+  });
+
+  const submit = async () => {
+    const p = untracked(pane);
+    if (!p || untracked(herdrRenamingPaneBusy)) return;
+    await renameHerdrPane(p, untracked(value));
+  };
+
+  const resetAuto = async () => {
+    const p = untracked(pane);
+    if (!p || untracked(herdrRenamingPaneBusy)) return;
+    await renameHerdrPane(p, "");
+  };
+
+  return (
+    <Modal
+      open={Boolean(pane())}
+      onClose={closeHerdrRenamePaneDialog}
+      width={440}
+      testID="herdr-rename-pane-dialog"
+    >
+      <ModalHeader title="重命名对话" onClose={closeHerdrRenamePaneDialog} />
+      <ModalBody>
+        <View class="gap-2.5">
+          <Text class="text-caption text-muted-foreground">
+            设置自定义对话标题，或留空以恢复自动命名。
+          </Text>
+          <View class="h-9 flex-row items-center rounded-field border border-edge bg-background px-3">
+            <Input
+              value={value()}
+              onChange={({ value: next }) => value.set(next)}
+              onSubmit={() => void submit()}
+              placeholder="输入新的对话标题…"
+              accessibilityLabel="对话标题"
+              testID="herdr-rename-pane-input"
+              class="h-8 min-w-0 flex-1 text-body text-foreground placeholder:text-faint-foreground"
+            />
+          </View>
+        </View>
+      </ModalBody>
+      <ModalFooter
+        leading={
+          <Button
+            label="恢复自动命名"
+            variant="ghost"
+            size="sm"
+            disabled={herdrRenamingPaneBusy()}
+            onPress={() => void resetAuto()}
+            testID="herdr-rename-pane-reset"
+          />
+        }
+      >
+        <Button
+          label="取消"
+          variant="ghost"
+          disabled={herdrRenamingPaneBusy()}
+          onPress={closeHerdrRenamePaneDialog}
+          testID="herdr-rename-pane-cancel"
+        />
+        <Button
+          label={herdrRenamingPaneBusy() ? "保存中…" : "保存"}
+          disabled={herdrRenamingPaneBusy()}
+          onPress={() => void submit()}
+          testID="herdr-rename-pane-confirm"
+        />
+      </ModalFooter>
+    </Modal>
+  );
+}
+
+/** Mounts all Herdr dialogs inside HerdrPane so shared AppShell/ui files stay untouched. */
 export function HerdrDialogs() {
   return (
     <>
       <HerdrImageLightboxModal />
       <HerdrDeleteChatDialog />
+      <HerdrRenamePaneDialog />
       <HerdrRewindDialog />
       <HerdrSubagentDialog />
       <HerdrPrMergeDialog />

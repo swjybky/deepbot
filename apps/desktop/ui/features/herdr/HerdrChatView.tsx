@@ -1,189 +1,62 @@
-import { cleanup, Clipboard, computed, effect, Image, Scroll, signal, Text, token, View, type ScrollRef } from "nsh";
-import { Button, ChoiceCard, EmptyState, Icon, MarkdownText, Pressable, ThinkingIndicator, type MarkdownImageSource } from "../../components";
+import { cleanup, Clipboard, computed, effect, keymap, Scroll, signal, Text, token, untracked, View, type ScrollEvent, type ScrollRef } from "nsh";
+import { Button, EmptyState, Icon, MarkdownText, Pressable, type MarkdownImageSource } from "../../components";
 import { notify } from "../../state/feedback";
 import {
-  answerHerdrPrompt,
-  herdrAnswering,
+  branchHerdrConversation,
   herdrArchiveReopening,
+  herdrBranchingPaneId,
   herdrBridge,
   herdrChat,
-  herdrImageUrl,
+  herdrChatFindOpen,
+  herdrChatFindQuery,
   herdrModels,
-  herdrPrompt,
   herdrReplyQuote,
   loadEarlierHerdrChat,
+  openHerdrChatFind,
   openHerdrImageLightbox,
   openHerdrRewindDialog,
   openHerdrSubagentModal,
   reopenArchivedHerdrChat,
+  requestHerdrComposerFocus,
   resolvePaneAgent,
+  retryHerdrTurn,
   selectedHerdrArchive,
   selectedHerdrPane,
   selectedHerdrPaneId,
-  sendHerdrPrompt,
+  startEditHerdrMessage,
   switchHerdrViewMode,
-  type HerdrChatImage,
   type HerdrChatItem,
-  type HerdrPendingPrompt,
 } from "../../state/herdr";
 import { openExternal } from "../../state/runtime";
 import {
   collectStepGroupResultImages,
+  computeTurnChangedFiles,
   computeTurnEnds,
+  createHerdrScrollMachine,
+  extractHerdrTurnGroupIds,
+  findHerdrChatMatches,
   formatClockTime,
   formatElapsedDuration,
-  formatToolInputRows,
   groupHerdrChatItems,
   isSubagentTool,
+  parseInlineFileLink,
   prettyToolName,
   resolveHerdrComposerControls,
+  stripMarkdownToPlainText,
   summarizeStepGroup,
   toolIconName,
   type HerdrChatGroup,
+  type HerdrTurnChangedSummary,
   type HerdrTurnEnd,
 } from "./herdr-chat-model";
+import { HerdrChatFindBar } from "./HerdrChatFindBar";
 import { HerdrComposer } from "./HerdrComposer";
 import { createHerdrMarkdownImageSource, resolveHerdrMarkdownImageRequest } from "./herdr-markdown-images";
+import { HerdrStatusBarStack } from "./HerdrStatusBars";
+import { HerdrTodoBar } from "./HerdrTodoBar";
+import { HerdrChangedFilesBar, HerdrImageStrip, HerdrToolDetailRow } from "./HerdrToolCards";
 
-function HerdrImageStrip(props: {
-  images: readonly HerdrChatImage[];
-  label?: string;
-  sizeClass?: string;
-  testID?: string;
-}) {
-  const openAt = (idx: number) => {
-    openHerdrImageLightbox(
-      props.images.map((img, i) => ({
-        url: herdrImageUrl(img.url),
-        label: props.label ? `${props.label} #${i + 1}` : `图片 #${i + 1}`,
-      })),
-      idx
-    );
-  };
-
-  return (
-    <View testID={props.testID} class="flex-row flex-wrap gap-2">
-      <Each of={props.images} key={(img) => img.url}>
-        {(img) => {
-          const index = () => Math.max(0, props.images.findIndex((it) => it.url === img().url));
-          const itemLabel = () => {
-            const base = props.label ? `查看大图 ${props.label}` : "查看大图";
-            return props.images.length > 1 ? `${base} #${index() + 1}` : base;
-          };
-          return (
-            <Pressable
-              onPress={() => openAt(index())}
-              accessibilityLabel={itemLabel()}
-              tooltip="点击查看大图"
-              testID={props.testID ? `${props.testID}-item-${index()}` : undefined}
-              class={`overflow-hidden rounded-control border border-edge bg-card hover:opacity-90 ${props.sizeClass ?? "h-32 w-32"}`}
-            >
-              <Image src={herdrImageUrl(img().url)} class="h-full w-full object-contain" />
-            </Pressable>
-          );
-        }}
-      </Each>
-    </View>
-  );
-}
-
-function HerdrToolDetailRow(props: { item: HerdrChatItem }) {
-  const open = signal(false);
-  const tool = () => props.item.tool!;
-  const inputRows = computed(() => formatToolInputRows(tool()));
-  const resultImages = computed(() => tool().result_images ?? []);
-  const hasDetail = computed(
-    () => inputRows().length > 0 || Boolean(tool().result) || resultImages().length > 0
-  );
-
-  return (
-    <View testID={`herdr-tool-${tool().id}`} class="w-full">
-      <Pressable
-        onPress={() => {
-          if (hasDetail()) open.set(!open());
-        }}
-        accessibilityLabel={`${tool().name} ${tool().summary ?? ""}`}
-        class="h-7 w-full flex-row items-center gap-2 rounded-control px-2 hover:bg-secondary/80"
-      >
-        <Icon name={toolIconName(tool().name)} size={12} color={token("muted-foreground")} strokeWidth={1.7} />
-        <Text
-          class={`shrink-0 text-caption font-medium ${
-            tool().is_error ? "text-feedback-error" : "text-foreground"
-          }`}
-        >
-          {prettyToolName(tool().name)}
-        </Text>
-        <If when={!!tool().summary}>
-          <Text class="min-w-0 flex-1 line-clamp-1 text-caption text-muted-foreground">
-            {tool().summary ?? ""}
-          </Text>
-        </If>
-        <If when={!tool().summary}>
-          <View class="flex-1" />
-        </If>
-        <If when={resultImages().length > 0}>
-          <View class="shrink-0 flex-row items-center gap-1 rounded-full bg-secondary px-1.5 py-[1px]">
-            <Icon name="image" size={10} color={token("muted-foreground")} />
-            <Text class="text-[10.5px] text-muted-foreground">{`${resultImages().length} 张图`}</Text>
-          </View>
-        </If>
-        <If when={!tool().done}>
-          <Text class="shrink-0 text-[11px] text-muted-foreground">执行中…</Text>
-        </If>
-        <If when={tool().done && !tool().is_error}>
-          <Icon name="check" size={11} color={token("faint-foreground")} strokeWidth={2.2} />
-        </If>
-        <If when={tool().done && !!tool().is_error}>
-          <Icon name="close" size={11} color={token("feedback-error")} strokeWidth={2.2} />
-        </If>
-      </Pressable>
-
-      <If when={open() && hasDetail()}>
-        <View selectable class="ml-5 mt-1 gap-2 rounded-control border border-edge bg-card px-3 py-2">
-          <If when={inputRows().length > 0}>
-            <View class="gap-1">
-              <Each of={inputRows()} key={(r) => r.key}>
-                {(row) => (
-                  <View class="flex-row items-start gap-2.5">
-                    <Text class="w-20 shrink-0 text-[11.5px] font-medium text-muted-foreground">
-                      {row().key}
-                    </Text>
-                    <Text class="min-w-0 flex-1 text-[11.5px] leading-relaxed text-foreground">
-                      {row().value}
-                    </Text>
-                  </View>
-                )}
-              </Each>
-            </View>
-          </If>
-          <If when={!!tool().result}>
-            <View class="border-t border-divider pt-1.5">
-              <Text
-                class={`text-[11.5px] leading-relaxed ${
-                  tool().is_error ? "text-feedback-error" : "text-muted-foreground"
-                }`}
-              >
-                {(tool().result ?? "").length > 2400
-                  ? `${(tool().result ?? "").slice(0, 2400)}…`
-                  : tool().result ?? ""}
-              </Text>
-            </View>
-          </If>
-          <If when={resultImages().length > 0}>
-            <View class="border-t border-divider pt-2">
-              <HerdrImageStrip
-                images={resultImages()}
-                label={prettyToolName(tool().name)}
-                sizeClass="h-28 w-28"
-                testID={`herdr-tool-images-${tool().id}`}
-              />
-            </View>
-          </If>
-        </View>
-      </If>
-    </View>
-  );
-}
+const LIVE_STEPS_TAIL = 4;
 
 function HerdrSubagentCard(props: {
   item: HerdrChatItem;
@@ -392,16 +265,32 @@ function HerdrQueuedStack(props: { queued: readonly { id: string; text: string }
   );
 }
 
+/** Upgraded Thinking row (P0-9): auto-expands while streaming, renders Markdown cleanly, collapses when finished. */
 function HerdrThinkingLine(props: { item: HerdrChatItem }) {
-  const open = signal(false);
+  const manualOpen = signal<boolean | null>(null);
+  const streaming = () => props.item.streaming === true;
+  const open = computed(() => {
+    const manual = manualOpen();
+    if (manual !== null) return manual;
+    return streaming();
+  });
+
   return (
     <View testID={`herdr-thinking-${props.item.id}`} class="w-full">
       <Pressable
-        onPress={() => open.set(!open())}
-        accessibilityLabel="展开思考过程"
+        onPress={() => manualOpen.set(!open())}
+        accessibilityLabel={open() ? "收起思考过程" : "展开思考过程"}
+        testID={`herdr-thinking-toggle-${props.item.id}`}
         class="h-7 flex-row items-center gap-1.5 self-start rounded-control px-2 hover:bg-secondary/80"
       >
-        <Text class="text-caption text-muted-foreground">思考过程</Text>
+        <Icon
+          name={streaming() ? "activity" : "layers"}
+          size={11}
+          color={streaming() ? token("feedback-info") : token("faint-foreground")}
+        />
+        <Text class="text-caption text-muted-foreground">
+          {streaming() ? "正在思考…" : "思考过程"}
+        </Text>
         <Icon
           name={open() ? "chevronDown" : "chevronRight"}
           size={11}
@@ -409,38 +298,51 @@ function HerdrThinkingLine(props: { item: HerdrChatItem }) {
         />
       </Pressable>
       <If when={open() && !!props.item.text}>
-        <View selectable class="ml-2 mt-1 border-l border-edge pl-3 py-1">
-          <Text class="text-caption leading-relaxed text-muted-foreground">
-            {props.item.text ?? ""}
-          </Text>
+        <View
+          selectable
+          testID={`herdr-thinking-body-${props.item.id}`}
+          class="ml-2 mt-1 border-l border-edge pl-3 py-1"
+        >
+          <MarkdownText
+            variant="document"
+            text={props.item.text ?? ""}
+            onLinkPress={(url) => void openExternal(url)}
+          />
         </View>
       </If>
     </View>
   );
 }
 
+/** Upgraded Steps group (P0-9): shows live tail of up to 4 active steps while running, folds cleanly when done. */
 function HerdrStepsGroupRow(props: { group: HerdrChatGroup }) {
-  const open = signal(false);
+  const manualOpen = signal(false);
   const info = computed(() => summarizeStepGroup(props.group.items));
   const resultImages = computed(() => collectStepGroupResultImages(props.group.items));
+  const isRunning = computed(() => Boolean(info().running));
   const spanText = computed(() =>
-    props.group.spanSeconds > 0 && !info().running
+    props.group.spanSeconds > 0 && !isRunning()
       ? formatElapsedDuration(props.group.spanSeconds)
       : ""
+  );
+  const liveTailItems = computed(() =>
+    isRunning() && !manualOpen()
+      ? props.group.items.slice(-LIVE_STEPS_TAIL)
+      : []
   );
 
   return (
     <View testID={`herdr-steps-${props.group.id}`} class="w-full gap-1.5">
       <Pressable
-        onPress={() => open.set(!open())}
+        onPress={() => manualOpen.set(!manualOpen())}
         accessibilityLabel={info().label}
         testID={`herdr-steps-toggle-${props.group.id}`}
         class="flex-row items-center gap-1.5 self-start rounded-control py-1 pr-2 hover:bg-secondary/70"
       >
         <Icon
-          name={info().running ? "activity" : "wrench"}
+          name={isRunning() ? "activity" : "wrench"}
           size={12}
-          color={info().failed ? token("feedback-error") : token("muted-foreground")}
+          color={info().failed ? token("feedback-error") : isRunning() ? token("feedback-info") : token("muted-foreground")}
           strokeWidth={1.7}
         />
         <Text
@@ -454,13 +356,13 @@ function HerdrStepsGroupRow(props: { group: HerdrChatGroup }) {
           <Text class="shrink-0 pl-0.5 text-caption text-faint-foreground">{spanText()}</Text>
         </If>
         <Icon
-          name={open() ? "chevronDown" : "chevronRight"}
+          name={manualOpen() ? "chevronDown" : "chevronRight"}
           size={11}
           color={token("faint-foreground")}
         />
       </Pressable>
 
-      <If when={open()}>
+      <If when={manualOpen()}>
         <View class="ml-1.5 mt-0.5 gap-1 border-l border-edge pl-2.5 pb-1">
           <Each of={props.group.items} key={(it: HerdrChatItem) => it.id}>
             {(item) => (
@@ -472,7 +374,27 @@ function HerdrStepsGroupRow(props: { group: HerdrChatGroup }) {
         </View>
       </If>
 
-      <If when={!open() && resultImages().length > 0}>
+      <If when={!manualOpen() && liveTailItems().length > 0}>
+        <View
+          testID={`herdr-steps-live-tail-${props.group.id}`}
+          class="ml-1.5 gap-1 border-l border-feedback-info/40 pl-2.5 pb-0.5"
+        >
+          <If when={props.group.items.length > LIVE_STEPS_TAIL}>
+            <Text class="px-2 text-[11px] text-faint-foreground">
+              {`… 前序 ${props.group.items.length - LIVE_STEPS_TAIL} 步已折叠`}
+            </Text>
+          </If>
+          <Each of={liveTailItems()} key={(it: HerdrChatItem) => it.id}>
+            {(item) => (
+              <If when={item().kind === "tool" && !!item().tool} else={<HerdrThinkingLine item={item()} />}>
+                <HerdrToolDetailRow item={item()} />
+              </If>
+            )}
+          </Each>
+        </View>
+      </If>
+
+      <If when={!manualOpen() && resultImages().length > 0}>
         <View class="pl-5">
           <HerdrImageStrip
             images={resultImages().map((r) => r.image)}
@@ -531,8 +453,10 @@ function HerdrNoticeRow(props: { item: HerdrChatItem }) {
 
 function HerdrTurnFooter(props: {
   turnId: string;
+  lastItemId: string;
   paneId: string;
   end: HerdrTurnEnd;
+  changedSummary?: HerdrTurnChangedSummary;
   readOnly: boolean;
 }) {
   const copied = signal(false);
@@ -545,21 +469,31 @@ function HerdrTurnFooter(props: {
     void Clipboard.writeText(props.end.text)
       .then(() => {
         copied.set(true);
-        notify("success", "已复制回复");
+        notify("success", "已复制 Markdown 回复");
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => copied.set(false), 1500);
       })
       .catch(() => notify("error", "复制失败"));
   };
 
+  const handleCopyPlain = () => {
+    const plain = stripMarkdownToPlainText(props.end.text);
+    void Clipboard.writeText(plain)
+      .then(() => notify("success", "已复制纯文本回复"))
+      .catch(() => notify("error", "复制失败"));
+  };
+
   const handleReply = () => {
     const snippet = props.end.text.replace(/\s+/g, " ").trim().slice(0, 160);
-    if (snippet) herdrReplyQuote.set({ text: snippet });
+    if (snippet) {
+      herdrReplyQuote.set({ text: snippet });
+      requestHerdrComposerFocus();
+    }
   };
 
   const handleRetry = () => {
-    if (props.end.userText) {
-      void sendHerdrPrompt(props.end.userText);
+    if (props.paneId && props.end.userText) {
+      void retryHerdrTurn(props.paneId, props.end.userText, props.end.userItemId);
     }
   };
 
@@ -569,11 +503,22 @@ function HerdrTurnFooter(props: {
     }
   };
 
+  const handleBranch = () => {
+    if (props.paneId) {
+      void branchHerdrConversation(props.paneId, props.lastItemId, "after");
+    }
+  };
+
+  const branching = computed(() => Boolean(props.paneId && herdrBranchingPaneId() === props.paneId));
   const timeStr = computed(() => formatClockTime(props.end.at));
   const showWorked = computed(() => props.end.workedSeconds >= 10);
 
   return (
     <View testID={`herdr-turn-footer-${props.turnId}`} class="w-full gap-2 pt-0.5">
+      <If when={Boolean(props.changedSummary)}>
+        {() => <HerdrChangedFilesBar turnId={props.turnId} summary={props.changedSummary!} />}
+      </If>
+
       <View class="flex-row items-center gap-1">
         <If when={!props.readOnly}>
           <Pressable
@@ -588,7 +533,7 @@ function HerdrTurnFooter(props: {
         <Pressable
           onPress={handleCopy}
           accessibilityLabel="复制回复"
-          tooltip="复制回复"
+          tooltip="复制 Markdown 回复"
           testID={`herdr-copy-${props.turnId}`}
           class="size-7 items-center justify-center rounded-full hover:bg-secondary active:bg-chip"
         >
@@ -599,11 +544,21 @@ function HerdrTurnFooter(props: {
             strokeWidth={1.7}
           />
         </Pressable>
+        <Pressable
+          onPress={handleCopyPlain}
+          accessibilityLabel="复制纯文本"
+          tooltip="复制纯文本"
+          testID={`herdr-copy-plain-${props.turnId}`}
+          class="h-7 items-center justify-center rounded-full px-2 hover:bg-secondary active:bg-chip"
+        >
+          <Text class="text-[11px] text-faint-foreground">纯文本</Text>
+        </Pressable>
         <If when={!props.readOnly && !!props.end.userText}>
           <Pressable
             onPress={handleRetry}
-            accessibilityLabel="重试本轮"
-            tooltip="重试本轮"
+            accessibilityLabel="回退并重试本轮"
+            tooltip="回退上下文并重试本轮"
+            testID={`herdr-retry-turn-${props.turnId}`}
             class="size-7 items-center justify-center rounded-full hover:bg-secondary active:bg-chip"
           >
             <Icon name="rotateCcw" size={13} color={token("faint-foreground")} strokeWidth={1.7} />
@@ -618,6 +573,18 @@ function HerdrTurnFooter(props: {
             class="size-7 items-center justify-center rounded-full hover:bg-secondary active:bg-chip"
           >
             <Icon name="clock" size={13} color={token("faint-foreground")} strokeWidth={1.7} />
+          </Pressable>
+        </If>
+        <If when={!props.readOnly && !!props.paneId}>
+          <Pressable
+            disabled={branching()}
+            onPress={handleBranch}
+            accessibilityLabel="从此处分叉新会话"
+            tooltip="从此处分叉新会话"
+            testID={`herdr-branch-turn-${props.turnId}`}
+            class="size-7 items-center justify-center rounded-full hover:bg-secondary active:bg-chip disabled:opacity-40"
+          >
+            <Icon name="gitBranch" size={13} color={token("faint-foreground")} strokeWidth={1.7} />
           </Pressable>
         </If>
         <If when={!!timeStr()}>
@@ -644,11 +611,26 @@ function HerdrSingleItemRow(props: {
   archiveId: string;
   cwd: string;
   home: string;
+  readOnly: boolean;
   imageSource?: MarkdownImageSource | undefined;
   imageReady?: boolean | undefined;
 }) {
   const kind = () => props.item.kind;
   const hasMarkdownImage = computed(() => (props.item.text ?? "").includes("!["));
+
+  const handleLinkPress = (url: string) => {
+    const fileRef = parseInlineFileLink(url);
+    if (fileRef) {
+      const absPath = fileRef.path.startsWith("/") || !props.cwd
+        ? fileRef.path
+        : `${props.cwd.replace(/\/+$/, "")}/${fileRef.path}`;
+      const target = fileRef.line ? `${absPath}:${fileRef.line}` : absPath;
+      void Clipboard.writeText(target).then(() => notify("info", `已复制路径 ${target}`));
+      void openExternal(`file://${absPath}`);
+      return;
+    }
+    void openExternal(url);
+  };
 
   const handleMarkdownImagePress = (image: { src: string; alt?: string }) => {
     const raw = image.src.trim();
@@ -686,12 +668,13 @@ function HerdrSingleItemRow(props: {
     return <HerdrThinkingLine item={props.item} />;
   }
   if (kind() === "user") {
+    const text = () => props.item.text ?? "";
     return (
-      <View class="w-full items-end">
+      <View testID={`herdr-user-msg-${props.item.id}`} class="w-full items-end gap-1">
         <View selectable class="max-w-[80%] gap-2 rounded-[16px] bg-sidebar-accent px-4 py-2.5">
-          <If when={!!props.item.text}>
+          <If when={!!text()}>
             <Text class="text-body leading-[1.6] text-foreground">
-              {props.item.text ?? ""}
+              {text()}
             </Text>
           </If>
           <If when={!!props.item.images?.length}>
@@ -706,6 +689,35 @@ function HerdrSingleItemRow(props: {
             <Text class="text-caption text-muted-foreground">已排队，等待上一轮结束</Text>
           </If>
         </View>
+        <If when={Boolean(text().trim())}>
+          <View class="flex-row items-center gap-1 pr-1">
+            <Pressable
+              onPress={() => {
+                void Clipboard.writeText(text())
+                  .then(() => notify("success", "已复制提问"))
+                  .catch(() => notify("error", "复制失败"));
+              }}
+              accessibilityLabel="复制提问"
+              tooltip="复制提问"
+              testID={`herdr-user-copy-${props.item.id}`}
+              class="size-6 items-center justify-center rounded-full hover:bg-secondary"
+            >
+              <Icon name="copy" size={11} color={token("faint-foreground")} />
+            </Pressable>
+            <If when={!props.readOnly && Boolean(props.paneId) && !props.item.queued}>
+              <Pressable
+                onPress={() => startEditHerdrMessage(props.paneId, props.item.id, text())}
+                accessibilityLabel="编辑并重发"
+                tooltip="编辑此消息并重发"
+                testID={`herdr-user-edit-${props.item.id}`}
+                class="h-6 flex-row items-center gap-1 rounded-full px-2 hover:bg-secondary"
+              >
+                <Icon name="rotateCcw" size={11} color={token("faint-foreground")} />
+                <Text class="text-[11px] text-faint-foreground">编辑重发</Text>
+              </Pressable>
+            </If>
+          </View>
+        </If>
       </View>
     );
   }
@@ -726,13 +738,12 @@ function HerdrSingleItemRow(props: {
           imageSource={hasMarkdownImage() ? props.imageSource : undefined}
           imageReady={props.imageReady}
           onImagePress={handleMarkdownImagePress}
-          onLinkPress={(url) => void openExternal(url)}
+          onLinkPress={handleLinkPress}
         />
       </View>
     );
   }
 
-  // assistant message — document prose style matching Alma
   return (
     <View class="w-full gap-2">
       <If when={!!props.item.text}>
@@ -742,7 +753,7 @@ function HerdrSingleItemRow(props: {
           imageSource={hasMarkdownImage() ? props.imageSource : undefined}
           imageReady={props.imageReady}
           onImagePress={handleMarkdownImagePress}
-          onLinkPress={(url) => void openExternal(url)}
+          onLinkPress={handleLinkPress}
         />
       </If>
       <If when={!!props.item.images?.length}>
@@ -757,59 +768,49 @@ function HerdrSingleItemRow(props: {
   );
 }
 
-function HerdrPromptBanner(props: { prompt: HerdrPendingPrompt }) {
-  const options = computed(() => props.prompt.options.map((o) => o.label));
-  const question = computed(() => props.prompt.question || props.prompt.title || "Agent 等待你的确认");
-  const detail = computed(() => {
-    const parts: string[] = [];
-    if (props.prompt.title && props.prompt.question && props.prompt.title !== props.prompt.question) {
-      parts.push(props.prompt.title);
-    }
-    if (props.prompt.detail) parts.push(props.prompt.detail);
-    return parts.join("\n") || undefined;
-  });
-
-  const handleChoose = (value: string) => {
-    const idx = props.prompt.options.findIndex((o) => o.label === value);
-    if (idx >= 0) {
-      const opt = props.prompt.options[idx]!;
-      void answerHerdrPrompt({ option: opt.number ?? idx + 1 });
-    } else {
-      void answerHerdrPrompt({ text: value });
-    }
-  };
-
-  return (
-    <View testID="herdr-prompt-banner" class="w-full max-w-[780px] self-center px-6 pb-2">
-      <ChoiceCard
-        question={question()}
-        {...(detail() ? { detail: detail()! } : {})}
-        options={options()}
-        pending={herdrAnswering()}
-        allowOther
-        onChoose={handleChoose}
-        label="Herdr 确认项"
-        testID="herdr-prompt-card"
-      />
-    </View>
-  );
-}
-
-/** Chat view for a Herdr agent pane: Alma-grade transcript rendering, step folding, turn footers, and Composer card. */
+/** Chat view for a Herdr agent pane: smart scroll, rich tool diffs, changed files bar, sticky todos, health recovery bars, and in-chat find. */
 export function HerdrChatView() {
   let scroll: ScrollRef | undefined;
-  let lastCount = 0;
-  let lastKey = "";
+  const scrollMachine = createHerdrScrollMachine(60);
+  const showJumpToBottom = signal(false);
+  const unreadWhileScrolled = signal(0);
+  const activeMatchIndex = signal(0);
+  const activeTurnIndex = signal(-1);
+  const groupOffsets = new Map<string, number>();
 
   const pane = () => selectedHerdrPane();
   const archive = () => selectedHerdrArchive();
   const readOnly = computed(() => Boolean(archive()));
   const chat = () => herdrChat();
   const isWorking = computed(() => !readOnly() && pane()?.status === "working");
-  const hasPrompt = computed(() => !readOnly() && herdrPrompt() !== null);
 
   const grouped = computed<HerdrChatGroup[]>(() => groupHerdrChatItems(chat().items));
   const turnEnds = computed(() => computeTurnEnds(chat().items, isWorking()));
+  const turnChangedFiles = computed(() => computeTurnChangedFiles(chat().items, isWorking()));
+  const chatMatches = computed(() =>
+    herdrChatFindOpen() ? findHerdrChatMatches(grouped(), herdrChatFindQuery()) : []
+  );
+  const matchedGroupIds = computed(() => new Set(chatMatches().map((m) => m.groupId)));
+  const activeMatchedGroupId = computed(() => {
+    const list = chatMatches();
+    if (list.length === 0) return "";
+    const idx = Math.max(0, Math.min(activeMatchIndex(), list.length - 1));
+    return list[idx]?.groupId ?? "";
+  });
+  const turnGroupIds = computed(() => extractHerdrTurnGroupIds(grouped()));
+
+  const activeStepLabel = computed(() => {
+    const groups = grouped();
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const g = groups[i]!;
+      if (g.isSteps) {
+        const info = summarizeStepGroup(g.items);
+        if (info.running) return info.label;
+      }
+    }
+    return "";
+  });
+
   const chatCwd = computed(() => chat().settings?.cwd || archive()?.cwd || pane()?.cwd || "");
   const chatHome = computed(() => chat().home || "");
   const markdownImageSource = computed(() =>
@@ -822,6 +823,7 @@ export function HerdrChatView() {
   const markdownImageReady = computed(() => Boolean(herdrBridge()));
 
   const activePaneId = computed(() => (archive() ? "" : pane()?.pane_id ?? selectedHerdrPaneId()));
+  const paneKey = computed(() => (archive() ? `arch:${archive()!.id}` : `pane:${activePaneId()}`));
   const chatMatchesActive = computed(() => {
     const a = archive();
     if (a) return chat().archiveId === a.id;
@@ -851,136 +853,254 @@ export function HerdrChatView() {
   const panePermMode = computed(() => pane()?.permission_mode ?? "");
   const contextTokens = computed(() => (chatMatchesActive() ? chat().settings?.contextTokens ?? 0 : 0));
 
+  const scrollToGroupId = (groupId: string) => {
+    const y = groupOffsets.get(groupId);
+    if (y !== undefined) {
+      scroll?.scrollTo({ y: Math.max(0, y - 32), animated: true });
+    }
+  };
+
+  const stepFindMatch = (delta: -1 | 1) => {
+    const list = untracked(chatMatches);
+    if (list.length === 0) return;
+    const next = (untracked(activeMatchIndex) + delta + list.length) % list.length;
+    activeMatchIndex.set(next);
+    const gid = list[next]?.groupId;
+    if (gid) scrollToGroupId(gid);
+  };
+
+  const stepTurnJump = (delta: -1 | 1) => {
+    const ids = untracked(turnGroupIds);
+    if (ids.length === 0) return;
+    const cur = untracked(activeTurnIndex);
+    const next = cur < 0
+      ? delta < 0 ? ids.length - 1 : 0
+      : Math.max(0, Math.min(ids.length - 1, cur + delta));
+    activeTurnIndex.set(next);
+    const gid = ids[next];
+    if (gid) scrollToGroupId(gid);
+  };
+
+  // Reset find match index when query changes.
+  effect(() => {
+    const list = chatMatches();
+    if (list.length === 0) {
+      activeMatchIndex.set(0);
+    } else if (untracked(activeMatchIndex) >= list.length) {
+      activeMatchIndex.set(0);
+    }
+    const first = list[0];
+    if (first && herdrChatFindOpen()) {
+      scrollToGroupId(first.groupId);
+    }
+  });
+
+  // Core Herdr chat shortcuts: Cmd/Ctrl+F find, Cmd/Ctrl+L focus composer, Alt+Up/Down turn jump (P1-12).
+  effect(() => {
+    cleanup(
+      keymap.bind(
+        {
+          "mod+f": () => openHerdrChatFind(),
+          "mod+l": () => requestHerdrComposerFocus(),
+          "alt+up": () => stepTurnJump(-1),
+          "alt+down": () => stepTurnJump(1),
+        },
+        { when: "always" }
+      )
+    );
+  });
+
+  // Smart sticky-bottom scroll tracking (P0-2): follows streaming growth when sticky, never hijacks user scroll.
   effect(() => {
     const c = chat();
     const key = c.archiveId ? `arch:${c.archiveId}` : `pane:${c.paneId}`;
-    const len = c.items.length;
-    if (key !== lastKey || len > lastCount) {
-      lastKey = key;
-      lastCount = len;
+    const lastItem = c.items[c.items.length - 1];
+    const contentSig = lastItem
+      ? `${lastItem.id}:${lastItem.text?.length ?? 0}:${lastItem.tool?.result?.length ?? 0}:${c.queued.length}`
+      : `0:${c.queued.length}`;
+    const decision = scrollMachine.onTranscriptUpdate({
+      paneKey: key,
+      itemCount: c.items.length,
+      contentSig,
+    });
+    showJumpToBottom.set(decision.showJumpToBottom);
+    unreadWhileScrolled.set(decision.unreadCount);
+    if (decision.shouldScrollToEnd) {
       requestAnimationFrame(() => scroll?.scrollToEnd({ animated: false }));
     }
   });
 
+  const handleScroll = (e: ScrollEvent) => {
+    const decision = scrollMachine.onScroll({
+      offsetY: e.offset.y,
+      contentHeight: e.contentSize.height,
+      viewportHeight: e.size.height,
+    });
+    showJumpToBottom.set(decision.showJumpToBottom);
+    unreadWhileScrolled.set(decision.unreadCount);
+  };
+
+  const jumpToBottom = () => {
+    const decision = scrollMachine.onJumpToBottom();
+    showJumpToBottom.set(decision.showJumpToBottom);
+    unreadWhileScrolled.set(decision.unreadCount);
+    scroll?.scrollToEnd({ animated: true });
+  };
+
   return (
     <View testID="herdr-chat-view" class="min-h-0 flex-1 bg-background">
-      <Scroll
-        ref={(node) => {
-          scroll = node;
-        }}
-        testID="herdr-chat-scroll"
-        class="flex-1"
-        contentClass="px-6 pb-4 pt-4"
-      >
-        <View class="w-full max-w-[780px] gap-4 self-center">
-          <If when={chat().start > 0}>
-            <View class="items-center pb-1">
-              <Button
-                label={chat().loadingEarlier ? "正在加载更早记录…" : "加载更早记录"}
-                variant="ghost"
-                size="sm"
-                disabled={chat().loadingEarlier}
-                onPress={() => void loadEarlierHerdrChat()}
-                testID="herdr-chat-load-earlier"
-              />
-            </View>
-          </If>
+      <HerdrChatFindBar
+        matchCount={() => chatMatches().length}
+        activeIndex={activeMatchIndex}
+        onStep={stepFindMatch}
+      />
 
-          <If when={chat().loading && chat().items.length === 0}>
-            <EmptyState text="正在同步对话记录…" />
-          </If>
-
-          <If when={!chat().loading && !chat().hasTranscript}>
-            <View class="items-center gap-3 py-12">
-              <EmptyState text={chat().error || "此终端暂无结构化对话记录，可切换到「终端」视图直接交互"} />
-              <If when={!readOnly()}>
+      <View class="relative min-h-0 flex-1">
+        <Scroll
+          ref={(node) => {
+            scroll = node;
+          }}
+          onScroll={handleScroll}
+          scrollEventThrottle={48}
+          testID="herdr-chat-scroll"
+          class="flex-1"
+          contentClass="px-6 pb-4 pt-4"
+        >
+          <View class="w-full max-w-[780px] gap-4 self-center">
+            <If when={chat().start > 0}>
+              <View class="items-center pb-1">
                 <Button
-                  label="切换到终端视图"
+                  label={chat().loadingEarlier ? "正在加载更早记录…" : "加载更早记录"}
+                  variant="ghost"
                   size="sm"
-                  onPress={() => switchHerdrViewMode("terminal")}
-                  testID="herdr-switch-to-terminal-fallback"
+                  disabled={chat().loadingEarlier}
+                  onPress={() => void loadEarlierHerdrChat()}
+                  testID="herdr-chat-load-earlier"
                 />
-              </If>
-            </View>
-          </If>
+              </View>
+            </If>
 
-          <If when={!chat().loading && chat().hasTranscript && chat().items.length === 0}>
-            <EmptyState text={`会话已就绪，在下方输入内容即可与 ${agentName()} 对话`} />
-          </If>
+            <If when={chat().loading && chat().items.length === 0}>
+              <EmptyState text="正在同步对话记录…" />
+            </If>
 
-          <Each of={grouped()} key={(g: HerdrChatGroup) => g.id}>
-            {(group) => {
-              const turnEnd = () => {
-                const items = group().items;
-                const last = items[items.length - 1];
-                return last ? turnEnds().get(last.id) : undefined;
-              };
-              return (
-                <View class="w-full gap-2">
-                  <If
-                    when={group().isSteps}
-                    else={
-                      <HerdrSingleItemRow
-                        item={group().items[0]!}
-                        paneId={activePaneId()}
-                        archiveId={archive()?.id ?? ""}
-                        cwd={chatCwd()}
-                        home={chatHome()}
-                        imageSource={markdownImageSource()}
-                        imageReady={markdownImageReady()}
-                      />
-                    }
+            <If when={!chat().loading && !chat().hasTranscript}>
+              <View class="items-center gap-3 py-12">
+                <EmptyState text={chat().error || "此终端暂无结构化对话记录，可切换到「终端」视图直接交互"} />
+                <If when={!readOnly()}>
+                  <Button
+                    label="切换到终端视图"
+                    size="sm"
+                    onPress={() => switchHerdrViewMode("terminal")}
+                    testID="herdr-switch-to-terminal-fallback"
+                  />
+                </If>
+              </View>
+            </If>
+
+            <If when={!chat().loading && chat().hasTranscript && chat().items.length === 0}>
+              <EmptyState text={`会话已就绪，在下方输入内容即可与 ${agentName()} 对话`} />
+            </If>
+
+            <Each of={grouped()} key={(g: HerdrChatGroup) => g.id}>
+              {(group) => {
+                const lastItemId = () => {
+                  const items = group().items;
+                  return items[items.length - 1]?.id ?? "";
+                };
+                const turnEnd = () => {
+                  const id = lastItemId();
+                  return id ? turnEnds().get(id) : undefined;
+                };
+                const changedSummary = () => {
+                  const id = lastItemId();
+                  return id ? turnChangedFiles().get(id) : undefined;
+                };
+                const isActiveMatch = () => activeMatchedGroupId() === group().id;
+                const isAnyMatch = () => matchedGroupIds().has(group().id);
+                return (
+                  <View
+                    onLayout={(e) => groupOffsets.set(group().id, e.bounds.origin.y)}
+                    testID={isActiveMatch() ? `herdr-find-active-${group().id}` : undefined}
+                    class={`w-full gap-2 rounded-row ${
+                      isActiveMatch()
+                        ? "border border-feedback-info/60 bg-secondary/40 p-2"
+                        : isAnyMatch()
+                          ? "border border-edge bg-secondary/20 p-1.5"
+                          : ""
+                    }`}
                   >
-                    <HerdrStepsGroupRow group={group()} />
-                  </If>
-                  <If when={!!turnEnd()}>
-                    {() => (
-                      <HerdrTurnFooter
-                        turnId={group().id}
-                        paneId={activePaneId()}
-                        end={turnEnd()!}
-                        readOnly={readOnly()}
-                      />
-                    )}
-                  </If>
-                </View>
-              );
-            }}
-          </Each>
-
-          <If when={chat().queued.length > 0}>
-            <HerdrQueuedStack queued={chat().queued} />
-          </If>
-
-          <If when={chat().todos.length > 0}>
-            <View class="w-full gap-1.5 rounded-row border border-edge bg-card p-3">
-              <Text class="text-caption font-semibold text-muted-foreground">当前待办</Text>
-              <Each of={chat().todos} key={(t) => t.content}>
-                {(todo) => (
-                  <View class="flex-row items-center gap-2">
-                    <Icon
-                      name={todo().status === "completed" ? "check" : "clock"}
-                      size={12}
-                      color={todo().status === "completed" ? token("online") : token("muted-foreground")}
-                    />
-                    <Text class="min-w-0 flex-1 text-caption text-foreground">
-                      {todo().activeForm && todo().status === "in_progress" ? todo().activeForm : todo().content}
-                    </Text>
+                    <If
+                      when={group().isSteps}
+                      else={
+                        <HerdrSingleItemRow
+                          item={group().items[0]!}
+                          paneId={activePaneId()}
+                          archiveId={archive()?.id ?? ""}
+                          cwd={chatCwd()}
+                          home={chatHome()}
+                          readOnly={readOnly()}
+                          imageSource={markdownImageSource()}
+                          imageReady={markdownImageReady()}
+                        />
+                      }
+                    >
+                      <HerdrStepsGroupRow group={group()} />
+                    </If>
+                    <If when={!!turnEnd()}>
+                      {() => (
+                        <HerdrTurnFooter
+                          turnId={group().id}
+                          lastItemId={lastItemId()}
+                          paneId={activePaneId()}
+                          end={turnEnd()!}
+                          {...(changedSummary() ? { changedSummary: changedSummary()! } : {})}
+                          readOnly={readOnly()}
+                        />
+                      )}
+                    </If>
                   </View>
-                )}
-              </Each>
-            </View>
-          </If>
+                );
+              }}
+            </Each>
 
-          <If when={isWorking()}>
-            <ThinkingIndicator color={token("feedback-info")} label={`${agentName()} 正在处理…`} />
-          </If>
-        </View>
-      </Scroll>
+            <If when={chat().queued.length > 0}>
+              <HerdrQueuedStack queued={chat().queued} />
+            </If>
+          </View>
+        </Scroll>
 
-      <If when={hasPrompt()}>
-        {() => <HerdrPromptBanner prompt={herdrPrompt()!} />}
-      </If>
+        <If when={showJumpToBottom()}>
+          <View class="pointer-events-none absolute bottom-3 left-0 right-0 items-center">
+            <Pressable
+              onPress={jumpToBottom}
+              accessibilityLabel="回到底部"
+              testID="herdr-scroll-to-bottom"
+              class="pointer-events-auto flex-row items-center gap-1.5 rounded-full border border-edge bg-card px-3 py-1.5 shadow-popover hover:bg-secondary"
+            >
+              <If when={isWorking()}>
+                <View class="size-2 rounded-full bg-online" />
+              </If>
+              <Icon name="chevronDown" size={13} color={token("foreground")} strokeWidth={2} />
+              <Text class="text-caption font-medium text-foreground">
+                {unreadWhileScrolled() > 0
+                  ? `${unreadWhileScrolled() > 99 ? "99+" : unreadWhileScrolled()} 条新动态`
+                  : "回到底部"}
+              </Text>
+            </Pressable>
+          </View>
+        </If>
+      </View>
+
+      <HerdrTodoBar todos={() => chat().todos} paneKey={paneKey} />
+
+      <HerdrStatusBarStack
+        pane={pane}
+        readOnly={readOnly}
+        isWorking={isWorking}
+        agentName={agentName}
+        activeStepLabel={activeStepLabel}
+      />
 
       <If when={readOnly()}>
         <View class="px-6 pb-4 pt-2">

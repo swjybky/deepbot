@@ -20,18 +20,23 @@ import { MOTION_MS, popoverAnchorStyle, popoverEdgeStyle } from "../../component
 import { pickChatFiles, readPastedChatFiles } from "../../services/chat-file-picker";
 import { notify } from "../../state/feedback";
 import {
+  cancelEditHerdrMessage,
   compactHerdrContext,
   herdrAttachments,
   herdrCommands,
   herdrComposerDrafts,
+  herdrComposerFocusTick,
+  herdrInputHistory,
   herdrMentions,
   herdrModels,
+  herdrPendingEditResend,
   herdrReplyQuote,
   herdrSending,
   interruptHerdrPane,
   refreshHerdrCommandsIfStale,
   removeHerdrAttachment,
   sendHerdrPrompt,
+  setHerdrComposerDraft,
   setHerdrPermissionMode,
   switchHerdrEffort,
   switchHerdrModel,
@@ -119,22 +124,24 @@ export function HerdrComposer(props: HerdrComposerProps) {
 
   const draftKey = computed(() => props.paneId() || "__default__");
   const draft = computed(() => herdrComposerDrafts()[draftKey()] ?? "");
+  const historyIdx = signal(-1);
 
   const setDraft = (value: string) => {
-    const key = untracked(draftKey);
-    const cur = untracked(herdrComposerDrafts);
-    if ((cur[key] ?? "") === value) return;
-    if (value) {
-      herdrComposerDrafts.set({ ...cur, [key]: value });
-    } else {
-      const next = { ...cur };
-      delete next[key];
-      herdrComposerDrafts.set(next);
-    }
+    setHerdrComposerDraft(untracked(draftKey), value);
     if (untracked(dismissedAt) !== null && untracked(dismissedAt) !== value) {
       dismissedAt.set(null);
     }
   };
+
+  // Focus composer input when requested by shortcut (Cmd/Ctrl+L), view switch, or edit-resend.
+  let lastFocusTick = untracked(herdrComposerFocusTick);
+  effect(() => {
+    const tick = herdrComposerFocusTick();
+    if (tick !== lastFocusTick) {
+      lastFocusTick = tick;
+      queueMicrotask(() => inputNode?.focus());
+    }
+  });
 
   // Close transient popovers whenever the active pane changes.
   effect(() => {
@@ -142,6 +149,7 @@ export function HerdrComposer(props: HerdrComposerProps) {
     manualSlashOpen.set(false);
     dismissedAt.set(null);
     activePopupIdx.set(0);
+    historyIdx.set(-1);
     attachOpen.set(false);
     modelOpen.set(false);
     modelSearch.set("");
@@ -230,6 +238,57 @@ export function HerdrComposer(props: HerdrComposerProps) {
     return !anyUploading && (hasText || hasReadyAtt);
   });
 
+  const steerSubmit = async () => {
+    if (!canSend()) return;
+    const text = draft().trim();
+    manualSlashOpen.set(false);
+    setDraft("");
+    historyIdx.set(-1);
+    if (untracked(props.isWorking)) {
+      await interruptHerdrPane();
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const ok = await sendHerdrPrompt(text);
+    if (!ok && text) setDraft(text);
+  };
+
+  // Busy-state Cmd/Ctrl+Enter steer + input history navigation when slash popup is closed.
+  effect(() => {
+    if (props.readOnly() || popup()) return;
+    const cycleHistory = (delta: -1 | 1) => {
+      const pid = untracked(props.paneId);
+      const list = untracked(herdrInputHistory)[pid] ?? [];
+      if (list.length === 0) return;
+      const curText = untracked(draft);
+      const curIdx = untracked(historyIdx);
+      if (curIdx < 0 && curText.trim() && curText.includes("\n")) return;
+      if (delta < 0) {
+        const nextIdx = curIdx < 0 ? list.length - 1 : Math.max(0, curIdx - 1);
+        historyIdx.set(nextIdx);
+        setDraft(list[nextIdx]!);
+      } else if (curIdx >= 0) {
+        if (curIdx + 1 >= list.length) {
+          historyIdx.set(-1);
+          setDraft("");
+        } else {
+          const nextIdx = curIdx + 1;
+          historyIdx.set(nextIdx);
+          setDraft(list[nextIdx]!);
+        }
+      }
+    };
+    cleanup(
+      keymap.bind(
+        {
+          "mod+enter": () => void steerSubmit(),
+          "alt+p": () => cycleHistory(-1),
+          "alt+n": () => cycleHistory(1),
+        },
+        { when: "always" }
+      )
+    );
+  });
+
   const submit = async () => {
     const currentPopup = untracked(popup);
     if (currentPopup && currentPopup.items.length > 0) {
@@ -242,6 +301,7 @@ export function HerdrComposer(props: HerdrComposerProps) {
     if (!canSend()) return;
     const text = draft().trim();
     manualSlashOpen.set(false);
+    historyIdx.set(-1);
     setDraft("");
     const ok = await sendHerdrPrompt(text);
     if (!ok && text) setDraft(text);
@@ -461,6 +521,28 @@ export function HerdrComposer(props: HerdrComposerProps) {
           </View>
         </If>
 
+        <If when={Boolean(herdrPendingEditResend() && herdrPendingEditResend()!.paneId === props.paneId())}>
+          <View
+            testID="herdr-edit-resend-banner"
+            class="flex-row items-center justify-between gap-2 border-b border-divider bg-secondary/50 px-3.5 py-1.5"
+          >
+            <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+              <Icon name="rotateCcw" size={12} color={token("feedback-info")} />
+              <Text class="min-w-0 flex-1 line-clamp-1 text-caption text-foreground">
+                正在编辑历史消息 · 发送后将回退到此节点重新执行
+              </Text>
+            </View>
+            <Pressable
+              onPress={() => cancelEditHerdrMessage()}
+              accessibilityLabel="取消编辑重发"
+              testID="herdr-edit-resend-cancel"
+              class="rounded-control px-1.5 py-0.5 hover:bg-chip"
+            >
+              <Text class="text-[11px] text-muted-foreground">取消</Text>
+            </Pressable>
+          </View>
+        </If>
+
         <Input
           ref={(node) => {
             inputNode = node;
@@ -627,7 +709,29 @@ export function HerdrComposer(props: HerdrComposerProps) {
                     <View testID="herdr-model-popover" class="gap-1">
                       <View class="flex-row items-center gap-1.5 rounded-control border border-edge bg-card px-2.5">
                         <Icon name="search" size={12} color={token("faint-foreground")} />
-                        <Input
+                        <If when={Boolean(herdrPendingEditResend() && herdrPendingEditResend()!.paneId === props.paneId())}>
+          <View
+            testID="herdr-edit-resend-banner"
+            class="flex-row items-center justify-between gap-2 border-b border-divider bg-secondary/50 px-3.5 py-1.5"
+          >
+            <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+              <Icon name="rotateCcw" size={12} color={token("feedback-info")} />
+              <Text class="min-w-0 flex-1 line-clamp-1 text-caption text-foreground">
+                正在编辑历史消息 · 发送后将回退到此节点重新执行
+              </Text>
+            </View>
+            <Pressable
+              onPress={() => cancelEditHerdrMessage()}
+              accessibilityLabel="取消编辑重发"
+              testID="herdr-edit-resend-cancel"
+              class="rounded-control px-1.5 py-0.5 hover:bg-chip"
+            >
+              <Text class="text-[11px] text-muted-foreground">取消</Text>
+            </Pressable>
+          </View>
+        </If>
+
+        <Input
                           value={modelSearch()}
                           onChange={({ value }) => modelSearch.set(value)}
                           placeholder="搜索或输入模型 ID…"

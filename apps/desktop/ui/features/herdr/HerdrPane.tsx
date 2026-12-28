@@ -5,17 +5,22 @@ import { notify } from "../../state/feedback";
 import {
   archiveHerdrPane,
   askHerdrFixPrCi,
+  branchHerdrConversation,
   herdrAllPanes,
   herdrChat,
+  herdrChatFindOpen,
+  herdrMutes,
   herdrOfflineReason,
   herdrOnline,
   herdrPins,
   herdrPrs,
   herdrStartingCore,
   herdrViewMode,
+  isHerdrPaneMuted,
   isHerdrPanePinned,
   openHerdrDeletePaneDialog,
   openHerdrPrMergeDialog,
+  openHerdrRenamePaneDialog,
   openHerdrRewindDialog,
   paneDisplayTitle,
   restartHerdrAgent,
@@ -23,6 +28,8 @@ import {
   selectedHerdrPane,
   startHerdrCore,
   switchHerdrViewMode,
+  toggleHerdrChatFind,
+  toggleHerdrPaneMute,
   toggleHerdrPanePin,
 } from "../../state/herdr";
 import { openExternal } from "../../state/runtime";
@@ -70,6 +77,10 @@ export function HerdrPane() {
     const p = pane();
     return Boolean(!archive() && p && isHerdrPanePinned(p, herdrPins()));
   });
+  const isMuted = computed(() => {
+    const p = pane();
+    return Boolean(!archive() && p && isHerdrPaneMuted(p, herdrMutes()));
+  });
   const activePr = computed(() => {
     const p = pane();
     return !archive() && p ? herdrPrs()[p.pane_id] ?? null : null;
@@ -114,18 +125,37 @@ export function HerdrPane() {
     if (!p) return;
     const agentName = agentDisplayName(effectivePaneAgent(p));
     const pinned = isHerdrPanePinned(p, herdrPins());
+    const muted = isHerdrPaneMuted(p, herdrMutes());
     const pr = herdrPrs()[p.pane_id];
     const items: MenuItem[] = [
+      {
+        label: "重命名对话…",
+        onSelect: () => openHerdrRenamePaneDialog(p),
+      },
       {
         label: pinned ? "取消置顶" : "置顶对话",
         onSelect: () => void toggleHerdrPanePin(p),
       },
+      {
+        label: muted ? "恢复通知" : "静音通知",
+        onSelect: () => void toggleHerdrPaneMute(p),
+      },
     ];
     if (paneOpensAsChat(p)) {
-      items.push({
-        label: "回退检查点…",
-        onSelect: () => openHerdrRewindDialog(p.pane_id),
-      });
+      items.push(
+        {
+          label: "在对话中查找…",
+          onSelect: () => toggleHerdrChatFind(),
+        },
+        {
+          label: "回退检查点…",
+          onSelect: () => openHerdrRewindDialog(p.pane_id),
+        },
+        {
+          label: "分叉新会话",
+          onSelect: () => void branchHerdrConversation(p.pane_id),
+        }
+      );
     }
     if (pr) {
       const meta = describeHerdrPr(pr);
@@ -198,6 +228,11 @@ export function HerdrPane() {
                   <Icon name="star" size={12} color={token("feedback-warning")} strokeWidth={1.9} />
                 </View>
               </If>
+              <If when={isMuted()}>
+                <View testID="herdr-pane-muted-icon" class="shrink-0">
+                  <Icon name="bellOff" size={12} color={token("faint-foreground")} strokeWidth={1.7} />
+                </View>
+              </If>
               <If when={!!workspaceLabel()}>
                 <Text class="shrink-0 text-label text-muted-foreground">{workspaceLabel()}</Text>
                 <Text class="shrink-0 text-caption text-faint-foreground">/</Text>
@@ -252,6 +287,16 @@ export function HerdrPane() {
           </View>
 
           <View class="shrink-0 flex-row items-center gap-1.5">
+            <If when={mode() === "chat"}>
+              <IconButton
+                icon="search"
+                variant="ghost"
+                selected={herdrChatFindOpen()}
+                label="在当前对话中查找 (Cmd/Ctrl+F)"
+                onPress={() => toggleHerdrChatFind()}
+                testID="herdr-pane-find-btn"
+              />
+            </If>
             <If when={!archive() && !!pane()}>
               <IconButton
                 icon="star"
@@ -305,10 +350,12 @@ export function HerdrPane() {
                 </Pressable>
                 <Pressable
                   selected={mode() === "terminal"}
+                  disabled={Boolean(pane()?.sleeping)}
                   onPress={() => switchHerdrViewMode("terminal")}
                   accessibilityLabel="切换到终端视图"
+                  tooltip={pane()?.sleeping ? "会话休眠中，唤醒后可进入终端" : "切换到终端视图"}
                   testID="herdr-mode-terminal"
-                  class={`h-[26px] justify-center rounded-full px-3 ${
+                  class={`h-[26px] justify-center rounded-full px-3 disabled:opacity-40 ${
                     mode() === "terminal"
                       ? "bg-card shadow-float"
                       : "hover:bg-card/50 active:bg-chip"

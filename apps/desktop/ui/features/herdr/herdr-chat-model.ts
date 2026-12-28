@@ -4,6 +4,7 @@ import type {
   HerdrChatItem,
   HerdrChatState,
   HerdrChatTool,
+  HerdrLandedInfo,
   HerdrModelOption,
   HerdrModelsCatalog,
   HerdrPaneInfo,
@@ -1128,4 +1129,752 @@ export function formatToolInputRows(tool: HerdrChatTool): { key: string; value: 
     }
   }
   return rows;
+}
+
+// ---- Phase 3: Tool Diff / Code / AskUserQuestion / Changed Files / Scroll Machine / Find / Attention ----
+
+export interface HerdrDiffLine {
+  key: string;
+  kind: "add" | "del" | "ctx" | "hunk";
+  oldLine?: number;
+  newLine?: number;
+  text: string;
+}
+
+export interface HerdrToolDiffBlock {
+  filePath: string;
+  lines: HerdrDiffLine[];
+  added: number;
+  removed: number;
+}
+
+export interface HerdrToolCodeBlock {
+  lang: string;
+  title: string;
+  code: string;
+}
+
+export interface HerdrAskQuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface HerdrAskQuestionEntry {
+  header?: string;
+  question: string;
+  options: HerdrAskQuestionOption[];
+  answer?: string;
+}
+
+export interface HerdrTurnChangedFile {
+  path: string;
+  added: number;
+  removed: number;
+  diffs: HerdrToolDiffBlock[];
+}
+
+export interface HerdrTurnChangedSummary {
+  files: HerdrTurnChangedFile[];
+  totalAdded: number;
+  totalRemoved: number;
+}
+
+function splitLines(text: string): string[] {
+  if (!text) return [];
+  const normalized = text.replace(/\r\n/g, "\n");
+  return normalized.endsWith("\n") ? normalized.slice(0, -1).split("\n") : normalized.split("\n");
+}
+
+/** Computes a bounded line-level diff between oldText and newText with 1-based line numbers. */
+export function buildLineDiff(
+  oldText: string,
+  newText: string,
+  keyPrefix = "d",
+  maxLines = 180
+): { lines: HerdrDiffLine[]; added: number; removed: number } {
+  const oldLines = splitLines(oldText);
+  const newLines = splitLines(newText);
+
+  // Fast trim of common prefix & suffix so large blocks stay O(N) on small edits.
+  let prefix = 0;
+  const minLen = Math.min(oldLines.length, newLines.length);
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) prefix++;
+
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const midOld = oldLines.slice(prefix, oldLines.length - suffix);
+  const midNew = newLines.slice(prefix, newLines.length - suffix);
+
+  const raw: HerdrDiffLine[] = [];
+  let added = 0;
+  let removed = 0;
+
+  // Keep up to 2 context lines before/after the edited region.
+  const preStart = Math.max(0, prefix - 2);
+  for (let i = preStart; i < prefix; i++) {
+    raw.push({ key: `${keyPrefix}-p-${i}`, kind: "ctx", oldLine: i + 1, newLine: i + 1, text: oldLines[i]! });
+  }
+
+  if (midOld.length * midNew.length <= 2500 && midOld.length > 0 && midNew.length > 0) {
+    // Myers/LCS dynamic programming for accurate inner context lines on medium edits.
+    const m = midOld.length;
+    const n = midNew.length;
+    const dp: Int32Array[] = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i]![j] = midOld[i] === midNew[j]
+          ? dp[i + 1]![j + 1]! + 1
+          : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    let seq = 0;
+    while (i < m && j < n) {
+      if (midOld[i] === midNew[j]) {
+        raw.push({
+          key: `${keyPrefix}-c-${seq++}`,
+          kind: "ctx",
+          oldLine: prefix + i + 1,
+          newLine: prefix + j + 1,
+          text: midOld[i]!,
+        });
+        i++;
+        j++;
+      } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+        removed++;
+        raw.push({ key: `${keyPrefix}-r-${seq++}`, kind: "del", oldLine: prefix + i + 1, text: midOld[i]! });
+        i++;
+      } else {
+        added++;
+        raw.push({ key: `${keyPrefix}-a-${seq++}`, kind: "add", newLine: prefix + j + 1, text: midNew[j]! });
+        j++;
+      }
+    }
+    while (i < m) {
+      removed++;
+      raw.push({ key: `${keyPrefix}-r-${seq++}`, kind: "del", oldLine: prefix + i + 1, text: midOld[i]! });
+      i++;
+    }
+    while (j < n) {
+      added++;
+      raw.push({ key: `${keyPrefix}-a-${seq++}`, kind: "add", newLine: prefix + j + 1, text: midNew[j]! });
+      j++;
+    }
+  } else {
+    for (let i = 0; i < midOld.length; i++) {
+      removed++;
+      raw.push({ key: `${keyPrefix}-r-${i}`, kind: "del", oldLine: prefix + i + 1, text: midOld[i]! });
+    }
+    for (let j = 0; j < midNew.length; j++) {
+      added++;
+      raw.push({ key: `${keyPrefix}-a-${j}`, kind: "add", newLine: prefix + j + 1, text: midNew[j]! });
+    }
+  }
+
+  const postCount = Math.min(2, suffix);
+  const oldPostBase = oldLines.length - suffix;
+  const newPostBase = newLines.length - suffix;
+  for (let i = 0; i < postCount; i++) {
+    raw.push({
+      key: `${keyPrefix}-s-${i}`,
+      kind: "ctx",
+      oldLine: oldPostBase + i + 1,
+      newLine: newPostBase + i + 1,
+      text: oldLines[oldPostBase + i]!,
+    });
+  }
+
+  const lines = raw.length > maxLines
+    ? [
+        ...raw.slice(0, maxLines),
+        { key: `${keyPrefix}-trunc`, kind: "hunk" as const, text: `… 已折叠其余 ${raw.length - maxLines} 行差异` },
+      ]
+    : raw;
+
+  return { lines, added, removed };
+}
+
+function parseUnifiedPatchBlocks(patch: string, keyPrefix: string): HerdrToolDiffBlock[] {
+  const blocks: HerdrToolDiffBlock[] = [];
+  let curFile = "";
+  let curLines: HerdrDiffLine[] = [];
+  let added = 0;
+  let removed = 0;
+  let oldNum = 0;
+  let newNum = 0;
+
+  const flush = () => {
+    if (curFile && curLines.length > 0) {
+      blocks.push({ filePath: curFile, lines: curLines, added, removed });
+    }
+    curLines = [];
+    added = 0;
+    removed = 0;
+  };
+
+  const lines = splitLines(patch);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.startsWith("*** Update File: ") || line.startsWith("*** Add File: ") || line.startsWith("*** Delete File: ")) {
+      flush();
+      curFile = line.replace(/^\*\*\* (?:Update|Add|Delete) File:\s*/, "").trim();
+      oldNum = 1;
+      newNum = 1;
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const nextFile = line.slice(4).trim().replace(/^b\//, "");
+      if (nextFile && nextFile !== "/dev/null") {
+        if (curFile && curFile !== nextFile) flush();
+        curFile = nextFile;
+      }
+      continue;
+    }
+    if (line.startsWith("--- ") || line.startsWith("diff --git ") || line.startsWith("*** Begin Patch") || line.startsWith("*** End Patch")) {
+      continue;
+    }
+    if (line.startsWith("@@")) {
+      const m = /@@\s*-(\d+)(?:,\d+)?\s*\+(\d+)(?:,\d+)?\s*@@/.exec(line);
+      if (m) {
+        oldNum = Number(m[1]) || 1;
+        newNum = Number(m[2]) || 1;
+      }
+      curLines.push({ key: `${keyPrefix}-h-${i}`, kind: "hunk", text: line });
+      continue;
+    }
+    if (!curFile) curFile = "patch";
+    if (line.startsWith("+")) {
+      added++;
+      curLines.push({ key: `${keyPrefix}-a-${i}`, kind: "add", newLine: newNum++, text: line.slice(1) });
+    } else if (line.startsWith("-")) {
+      removed++;
+      curLines.push({ key: `${keyPrefix}-d-${i}`, kind: "del", oldLine: oldNum++, text: line.slice(1) });
+    } else {
+      const text = line.startsWith(" ") ? line.slice(1) : line;
+      curLines.push({ key: `${keyPrefix}-c-${i}`, kind: "ctx", oldLine: oldNum++, newLine: newNum++, text });
+    }
+  }
+  flush();
+  return blocks;
+}
+
+function readToolPath(input: Record<string, unknown>, fallback = ""): string {
+  for (const key of ["file_path", "path", "Path", "TargetFile", "filename"]) {
+    const v = input[key];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return fallback;
+}
+
+/** Extracts structured colored diff blocks from Edit / MultiEdit / Write / apply_patch tool calls. */
+export function extractToolDiffBlocks(tool: HerdrChatTool): HerdrToolDiffBlock[] {
+  const input = tool.input;
+  if (!input) return [];
+  const norm = normalizeStepTool(tool.name).toLowerCase();
+  const fp = readToolPath(input, tool.summary ?? "");
+
+  if (norm === "apply_patch") {
+    const rawPatch =
+      typeof input.patch === "string"
+        ? input.patch
+        : typeof input.input === "string"
+          ? input.input
+          : typeof input.content === "string"
+            ? input.content
+            : "";
+    return rawPatch ? parseUnifiedPatchBlocks(rawPatch, tool.id) : [];
+  }
+
+  if (norm === "multiedit" || norm === "multi_replace_file_content" || norm === "edit_file") {
+    const rawEdits = Array.isArray(input.edits)
+      ? input.edits
+      : Array.isArray(input.Edits)
+        ? input.Edits
+        : Array.isArray(input.ReplacementChunks)
+          ? input.ReplacementChunks
+          : null;
+    if (rawEdits && rawEdits.length > 0) {
+      const lines: HerdrDiffLine[] = [];
+      let added = 0;
+      let removed = 0;
+      rawEdits.forEach((raw, idx) => {
+        if (!raw || typeof raw !== "object") return;
+        const rec = raw as Record<string, unknown>;
+        const oldStr =
+          typeof rec.old_string === "string"
+            ? rec.old_string
+            : typeof rec.Target === "string"
+              ? rec.Target
+              : typeof rec.TargetContent === "string"
+                ? rec.TargetContent
+                : "";
+        const newStr =
+          typeof rec.new_string === "string"
+            ? rec.new_string
+            : typeof rec.Replacement === "string"
+              ? rec.Replacement
+              : typeof rec.ReplacementContent === "string"
+                ? rec.ReplacementContent
+                : "";
+        if (!oldStr && !newStr) return;
+        if (idx > 0) {
+          lines.push({ key: `${tool.id}-sep-${idx}`, kind: "hunk", text: `@@ 变更片段 #${idx + 1} @@` });
+        }
+        const part = buildLineDiff(oldStr, newStr, `${tool.id}-e${idx}`);
+        lines.push(...part.lines);
+        added += part.added;
+        removed += part.removed;
+      });
+      return lines.length > 0 ? [{ filePath: fp || "file", lines, added, removed }] : [];
+    }
+  }
+
+  if (norm === "edit" || norm === "edit_file" || norm === "replace_file_content") {
+    const oldStr =
+      typeof input.old_string === "string"
+        ? input.old_string
+        : typeof input.Target === "string"
+          ? input.Target
+          : typeof input.TargetContent === "string"
+            ? input.TargetContent
+            : undefined;
+    const newStr =
+      typeof input.new_string === "string"
+        ? input.new_string
+        : typeof input.Replacement === "string"
+          ? input.Replacement
+          : typeof input.ReplacementContent === "string"
+            ? input.ReplacementContent
+            : undefined;
+    if (oldStr !== undefined || newStr !== undefined) {
+      const diff = buildLineDiff(oldStr ?? "", newStr ?? "", tool.id);
+      if (diff.lines.length > 0) {
+        return [{ filePath: fp || "file", lines: diff.lines, added: diff.added, removed: diff.removed }];
+      }
+    }
+  }
+
+  if (norm === "write" || norm === "write_file" || norm === "write_to_file") {
+    const content =
+      typeof input.content === "string"
+        ? input.content
+        : typeof input.Content === "string"
+          ? input.Content
+          : typeof input.CodeContent === "string"
+            ? input.CodeContent
+            : undefined;
+    if (content !== undefined) {
+      const diff = buildLineDiff("", content, tool.id, 120);
+      if (diff.lines.length > 0) {
+        return [{ filePath: fp || "file", lines: diff.lines, added: diff.added, removed: diff.removed }];
+      }
+    }
+  }
+
+  return [];
+}
+
+/** Extracts formatted command/code blocks for Bash / Shell tools. */
+export function extractToolCodeBlock(tool: HerdrChatTool): HerdrToolCodeBlock | null {
+  const input = tool.input;
+  if (!input) return null;
+  const kind = stepKindOf(tool.name);
+  if (kind === "command") {
+    const cmd =
+      typeof input.command === "string"
+        ? input.command
+        : typeof input.CommandLine === "string"
+          ? input.CommandLine
+          : typeof input.cmd === "string"
+            ? input.cmd
+            : "";
+    if (!cmd.trim()) return null;
+    const desc = typeof input.description === "string" ? input.description.trim() : "";
+    return {
+      lang: "bash",
+      title: desc || "命令",
+      code: cmd.trim(),
+    };
+  }
+  return null;
+}
+
+/** Extracts structured AskUserQuestion / ask_question entries for rich Q&A card rendering. */
+export function extractAskUserQuestions(tool: HerdrChatTool): HerdrAskQuestionEntry[] {
+  const norm = normalizeStepTool(tool.name).toLowerCase();
+  if (norm !== "askuserquestion" && norm !== "ask_question" && norm !== "ask") return [];
+  const input = tool.input;
+  if (!input) return [];
+
+  const out: HerdrAskQuestionEntry[] = [];
+  const rawQuestions = Array.isArray(input.questions) ? input.questions : null;
+  if (rawQuestions) {
+    for (const q of rawQuestions) {
+      if (!q || typeof q !== "object") continue;
+      const rec = q as Record<string, unknown>;
+      const question = typeof rec.question === "string" ? rec.question.trim() : "";
+      if (!question) continue;
+      const header = typeof rec.header === "string" ? rec.header.trim() : undefined;
+      const options: HerdrAskQuestionOption[] = [];
+      if (Array.isArray(rec.options)) {
+        for (const opt of rec.options) {
+          if (typeof opt === "string" && opt.trim()) {
+            options.push({ label: opt.trim() });
+          } else if (opt && typeof opt === "object") {
+            const o = opt as Record<string, unknown>;
+            const label = typeof o.label === "string" ? o.label.trim() : "";
+            if (!label) continue;
+            const desc = typeof o.description === "string" ? o.description.trim() : undefined;
+            options.push({ label, ...(desc ? { description: desc } : {}) });
+          }
+        }
+      }
+      out.push({ ...(header ? { header } : {}), question, options });
+    }
+  } else if (typeof input.question === "string" && input.question.trim()) {
+    const options: HerdrAskQuestionOption[] = Array.isArray(input.options)
+      ? input.options
+          .map((o) => (typeof o === "string" ? { label: o.trim() } : null))
+          .filter((o): o is HerdrAskQuestionOption => Boolean(o?.label))
+      : [];
+    out.push({ question: input.question.trim(), options });
+  }
+
+  if (out.length === 1 && tool.result?.trim()) {
+    out[0]!.answer = tool.result.trim();
+  }
+  return out;
+}
+
+/** Aggregates per-turn file changes (Edit/MultiEdit/Write/apply_patch) keyed by the turn's last assistant item ID. */
+export function computeTurnChangedFiles(
+  items: readonly HerdrChatItem[],
+  working: boolean
+): Map<string, HerdrTurnChangedSummary> {
+  const result = new Map<string, HerdrTurnChangedSummary>();
+  let fileMap = new Map<string, HerdrTurnChangedFile>();
+  let lastAssistantId = "";
+
+  const flush = () => {
+    if (lastAssistantId && fileMap.size > 0) {
+      const files = Array.from(fileMap.values());
+      let totalAdded = 0;
+      let totalRemoved = 0;
+      for (const f of files) {
+        totalAdded += f.added;
+        totalRemoved += f.removed;
+      }
+      result.set(lastAssistantId, { files, totalAdded, totalRemoved });
+    }
+    fileMap = new Map();
+    lastAssistantId = "";
+  };
+
+  for (const it of items) {
+    if (it.kind === "user" && !it.queued) {
+      flush();
+      continue;
+    }
+    if (it.kind === "tool" && it.tool) {
+      const diffs = extractToolDiffBlocks(it.tool);
+      for (const d of diffs) {
+        const key = d.filePath;
+        const existing = fileMap.get(key);
+        if (existing) {
+          existing.added += d.added;
+          existing.removed += d.removed;
+          existing.diffs.push(d);
+        } else {
+          fileMap.set(key, { path: key, added: d.added, removed: d.removed, diffs: [d] });
+        }
+      }
+    }
+    if (it.kind === "assistant" && (it.text ?? "").trim()) {
+      lastAssistantId = it.id;
+    }
+  }
+  if (!working) flush();
+  return result;
+}
+
+export interface HerdrScrollUpdate {
+  shouldScrollToEnd: boolean;
+  showJumpToBottom: boolean;
+  unreadCount: number;
+  stickyBottom: boolean;
+}
+
+/**
+ * Pure scroll state machine preventing streaming auto-scroll hijacking (P0-2):
+ * - Sticky bottom follows BOTH new items and streaming text growth inside the last item.
+ * - Scrolling away from the bottom (> bottomSlack) disengages auto-scroll and counts unread items.
+ * - Switching panes resets to sticky bottom.
+ */
+export function createHerdrScrollMachine(bottomSlack = 60) {
+  let stickyBottom = true;
+  let unreadCount = 0;
+  let lastKey = "";
+  let lastItemCount = 0;
+  let lastContentSig = "";
+
+  return {
+    snapshot(): HerdrScrollUpdate {
+      return {
+        shouldScrollToEnd: false,
+        showJumpToBottom: !stickyBottom,
+        unreadCount,
+        stickyBottom,
+      };
+    },
+    onScroll(metrics: { offsetY: number; contentHeight: number; viewportHeight: number }): HerdrScrollUpdate {
+      const distance = metrics.contentHeight - (metrics.offsetY + metrics.viewportHeight);
+      const nearBottom = distance <= bottomSlack || metrics.contentHeight <= metrics.viewportHeight;
+      if (nearBottom) {
+        stickyBottom = true;
+        unreadCount = 0;
+      } else {
+        stickyBottom = false;
+      }
+      return {
+        shouldScrollToEnd: false,
+        showJumpToBottom: !stickyBottom,
+        unreadCount,
+        stickyBottom,
+      };
+    },
+    onTranscriptUpdate(next: {
+      paneKey: string;
+      itemCount: number;
+      contentSig: string;
+    }): HerdrScrollUpdate {
+      if (next.paneKey !== lastKey) {
+        lastKey = next.paneKey;
+        lastItemCount = next.itemCount;
+        lastContentSig = next.contentSig;
+        stickyBottom = true;
+        unreadCount = 0;
+        return {
+          shouldScrollToEnd: true,
+          showJumpToBottom: false,
+          unreadCount: 0,
+          stickyBottom: true,
+        };
+      }
+      const added = Math.max(0, next.itemCount - lastItemCount);
+      const grew = next.contentSig !== lastContentSig;
+      lastItemCount = next.itemCount;
+      lastContentSig = next.contentSig;
+
+      if (stickyBottom && (added > 0 || grew)) {
+        return {
+          shouldScrollToEnd: true,
+          showJumpToBottom: false,
+          unreadCount: 0,
+          stickyBottom: true,
+        };
+      }
+      if (!stickyBottom && added > 0) {
+        unreadCount += added;
+      }
+      return {
+        shouldScrollToEnd: false,
+        showJumpToBottom: !stickyBottom,
+        unreadCount,
+        stickyBottom,
+      };
+    },
+    onJumpToBottom(): HerdrScrollUpdate {
+      stickyBottom = true;
+      unreadCount = 0;
+      return {
+        shouldScrollToEnd: true,
+        showJumpToBottom: false,
+        unreadCount: 0,
+        stickyBottom: true,
+      };
+    },
+  };
+}
+
+export interface HerdrChatMatch {
+  groupId: string;
+  itemId: string;
+  snippet: string;
+}
+
+/** Searches visible chat groups for query matches (case-insensitive) for Cmd/Ctrl+F in-chat find. */
+export function findHerdrChatMatches(groups: readonly HerdrChatGroup[], query: string): HerdrChatMatch[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const matches: HerdrChatMatch[] = [];
+  for (const g of groups) {
+    for (const it of g.items) {
+      const candidates = [
+        it.text ?? "",
+        it.summary ?? "",
+        it.tool?.summary ?? "",
+        it.tool?.result ?? "",
+      ].filter(Boolean);
+      const combined = candidates.join(" ");
+      const idx = combined.toLowerCase().indexOf(q);
+      if (idx >= 0) {
+        const start = Math.max(0, idx - 24);
+        const end = Math.min(combined.length, idx + q.length + 36);
+        const snippet = `${start > 0 ? "…" : ""}${combined.slice(start, end).replace(/\s+/g, " ")}${end < combined.length ? "…" : ""}`;
+        matches.push({ groupId: g.id, itemId: it.id, snippet });
+        break;
+      }
+    }
+  }
+  return matches;
+}
+
+/** Returns ordered user-turn group IDs for Alt+Up/Down turn navigation. */
+export function extractHerdrTurnGroupIds(groups: readonly HerdrChatGroup[]): string[] {
+  const out: string[] = [];
+  for (const g of groups) {
+    if (!g.isSteps && g.items[0]?.kind === "user" && !g.items[0]?.queued) {
+      out.push(g.id);
+    }
+  }
+  return out;
+}
+
+export type HerdrAttentionBucketId =
+  | "needs_you"
+  | "working"
+  | "today"
+  | "yesterday"
+  | "week"
+  | "earlier";
+
+export const HERDR_ATTENTION_BUCKET_ORDER: readonly HerdrAttentionBucketId[] = [
+  "needs_you",
+  "working",
+  "today",
+  "yesterday",
+  "week",
+  "earlier",
+];
+
+export const HERDR_ATTENTION_BUCKET_LABELS: Record<HerdrAttentionBucketId, string> = {
+  needs_you: "待你处理",
+  working: "运行中",
+  today: "今天",
+  yesterday: "昨天",
+  week: "近 7 天",
+  earlier: "更早",
+};
+
+/** Classifies a live pane into Alma-style attention/recency buckets. */
+export function classifyHerdrAttentionBucket(pane: HerdrPaneInfo, nowMs = Date.now()): HerdrAttentionBucketId {
+  if (pane.status === "blocked" || pane.disconnected || pane.usage_limit) {
+    return "needs_you";
+  }
+  if (pane.status === "working") {
+    return "working";
+  }
+  const ts = pane.last_active_at ?? 0;
+  if (!ts) return "earlier";
+  const ms = ts < 1e12 ? ts * 1000 : ts;
+  const now = new Date(nowMs);
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (ms >= startOfToday) return "today";
+  if (ms >= startOfToday - 86_400_000) return "yesterday";
+  if (ms >= startOfToday - 7 * 86_400_000) return "week";
+  return "earlier";
+}
+
+/** Returns true when a pane has unread completion/attention activity since the user last viewed it. */
+export function isHerdrPaneUnread(
+  pane: HerdrPaneInfo,
+  lastSeenMap: Readonly<Record<string, number>>,
+  selectedPaneId: string
+): boolean {
+  if (pane.pane_id === selectedPaneId) return false;
+  if (pane.status === "blocked" || pane.disconnected || pane.usage_limit) return true;
+  if (pane.status !== "done") return false;
+  const raw = pane.last_active_at ?? 0;
+  const activeMs = raw > 0 ? (raw < 1e12 ? raw * 1000 : raw) : 1;
+  const seenMs = lastSeenMap[pane.pane_id] ?? 0;
+  return activeMs > seenMs;
+}
+
+export interface HerdrLandedDisplayMeta {
+  badgeText: string;
+  tooltip: string;
+  tone: "dirty" | "ahead" | "landed";
+}
+
+export function describeHerdrLanded(info: HerdrLandedInfo): HerdrLandedDisplayMeta {
+  const branch = info.branch || "HEAD";
+  const base = info.base || "origin/main";
+  if (info.state === "dirty") {
+    const count = info.changes > 0 ? info.changes : 1;
+    return {
+      badgeText: `~${count}`,
+      tooltip: `${branch} 有 ${count} 处未提交改动（相对 ${base}）`,
+      tone: "dirty",
+    };
+  }
+  if (info.state === "ahead") {
+    const count = info.ahead > 0 ? info.ahead : 1;
+    return {
+      badgeText: `↑${count}`,
+      tooltip: `${branch} 领先 ${base} ${count} 个提交尚未合入`,
+      tone: "ahead",
+    };
+  }
+  return {
+    badgeText: "✓",
+    tooltip: `${branch} 改动已全部合入 ${base}`,
+    tone: "landed",
+  };
+}
+
+/** Strips common Markdown syntax into clean plain text for "Copy plain text". */
+export function stripMarkdownToPlainText(md: string): string {
+  return md
+    .replace(/```[^\n]*\n([\s\S]*?)```/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/(\*\*|__)(.*?)\1/g, "$2")
+    .replace(/(\*|_)(.*?)\1/g, "$2")
+    .replace(/~~(.*?)~~/g, "$1")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** Parses local file links like `file:///a/b.ts#L12`, `src/foo.ts:42`, or `apps/desktop/App.tsx:10:4`. */
+export function parseInlineFileLink(raw: string): { path: string; line?: number } | null {
+  const s = raw.trim();
+  if (!s || /^https?:\/\//i.test(s) || /^mailto:/i.test(s)) return null;
+  let cleaned = s;
+  if (cleaned.startsWith("file://")) {
+    cleaned = decodeURIComponent(cleaned.slice("file://".length));
+  }
+  let line: number | undefined;
+  const hashLine = /#L(\d+)(?:-L?\d+)?$/i.exec(cleaned);
+  if (hashLine) {
+    line = Number(hashLine[1]);
+    cleaned = cleaned.slice(0, hashLine.index);
+  } else {
+    const colonLine = /:(\d+)(?::\d+)?$/.exec(cleaned);
+    if (colonLine) {
+      line = Number(colonLine[1]);
+      cleaned = cleaned.slice(0, colonLine.index);
+    }
+  }
+  if (!cleaned || (!cleaned.includes("/") && !cleaned.includes("."))) return null;
+  return { path: cleaned, ...(line && Number.isFinite(line) ? { line } : {}) };
 }

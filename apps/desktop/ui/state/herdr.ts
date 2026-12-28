@@ -1,4 +1,4 @@
-import { batch, cleanup, computed, effect, signal, untracked } from "nsh";
+import { batch, cleanup, computed, effect, signal, Storage, untracked } from "nsh";
 import type { HerdrBridgeState } from "../../../../packages/agent/src/protocol";
 import { errorMessage, isRecord } from "../../../../packages/agent/src/wire-values";
 import {
@@ -17,6 +17,27 @@ import {
 import { mentionSigilForAgent, type HerdrCommandSource } from "../features/herdr/herdr-composer-model";
 import { setLiveWorkspaceExpanded } from "../features/herdr/workspace-collapse";
 import { notify } from "./feedback";
+
+export interface HerdrDisconnectedInfo {
+  agent: string;
+  session_id?: string;
+  command?: string;
+  reason?: string;
+}
+
+export interface HerdrUsageLimitInfo {
+  message: string;
+  reset_text?: string;
+  reset_at?: number;
+  window_kind?: string;
+}
+
+export interface HerdrScheduledResumeInfo {
+  send_at: number;
+  text: string;
+  reason?: "usage_limit" | "manual";
+  auto?: boolean;
+}
 
 export interface HerdrPaneInfo {
   pane_id: string;
@@ -37,6 +58,10 @@ export interface HerdrPaneInfo {
   sleeping?: boolean;
   last_active_at?: number;
   pinned?: boolean;
+  blocked_kind?: string;
+  disconnected?: HerdrDisconnectedInfo;
+  usage_limit?: HerdrUsageLimitInfo;
+  scheduled_resume?: HerdrScheduledResumeInfo;
 }
 
 export interface HerdrWorkspaceGroup {
@@ -257,6 +282,87 @@ export interface HerdrSubagentModalTarget {
   result?: string;
 }
 
+export type HerdrLandedState = "dirty" | "ahead" | "landed";
+
+export interface HerdrLandedInfo {
+  state: HerdrLandedState;
+  branch: string;
+  base: string;
+  ahead: number;
+  changes: number;
+}
+
+export interface HerdrMutesState {
+  workspaces: string[];
+  tabs: string[];
+}
+
+export type HerdrSidebarMode = "workspaces" | "attention";
+
+export interface HerdrPendingEditResend {
+  paneId: string;
+  messageId: string;
+  originalText: string;
+}
+
+const STORAGE_SIDEBAR_MODE = "deepbot:herdr:sidebarMode";
+const STORAGE_LAST_SEEN = "deepbot:herdr:paneLastSeen";
+const STORAGE_DRAFTS = "deepbot:herdr:composerDrafts";
+const STORAGE_VIEW_MODE = "deepbot:herdr:viewModePref";
+
+function writeStorageJson(key: string, value: unknown): void {
+  try {
+    void Storage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+
+let persistedViewModePref: "chat" | "terminal" | "" = "";
+let preferencesHydrated = false;
+
+export async function hydrateHerdrPreferences(): Promise<void> {
+  if (preferencesHydrated) return;
+  preferencesHydrated = true;
+  try {
+    const [modeRaw, viewRaw, seenRaw, draftsRaw] = await Promise.all([
+      Storage.getItem(STORAGE_SIDEBAR_MODE),
+      Storage.getItem(STORAGE_VIEW_MODE),
+      Storage.getItem(STORAGE_LAST_SEEN),
+      Storage.getItem(STORAGE_DRAFTS),
+    ]);
+    if (modeRaw === "attention" || modeRaw === "workspaces") {
+      herdrSidebarMode.set(modeRaw);
+    }
+    if (viewRaw === "chat" || viewRaw === "terminal") {
+      persistedViewModePref = viewRaw;
+    }
+    if (seenRaw) {
+      const parsed = JSON.parse(seenRaw);
+      if (isRecord(parsed)) {
+        const merged = { ...untracked(herdrPaneLastSeen) };
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === "number" && Number.isFinite(v) && (merged[k] ?? 0) < v) {
+            merged[k] = v;
+          }
+        }
+        herdrPaneLastSeen.set(merged);
+      }
+    }
+    if (draftsRaw) {
+      const parsed = JSON.parse(draftsRaw);
+      if (isRecord(parsed)) {
+        const cur = untracked(herdrComposerDrafts);
+        const merged: Record<string, string> = { ...cur };
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === "string" && v && !(k in merged)) {
+            merged[k] = v;
+          }
+        }
+        herdrComposerDrafts.set(merged);
+      }
+    }
+  } catch {}
+}
+
 const EMPTY_CHAT: HerdrChatState = {
   paneId: "",
   archiveId: "",
@@ -310,6 +416,21 @@ export const herdrContentSearching = signal(false);
 export const herdrContentSearchExecutedQuery = signal("");
 export const herdrPrs = signal<Record<string, HerdrPRInfo>>({});
 export const herdrPrMerging = signal(false);
+export const herdrLanded = signal<Record<string, HerdrLandedInfo>>({});
+export const herdrMutes = signal<HerdrMutesState>({ workspaces: [], tabs: [] });
+export const herdrSidebarMode = signal<HerdrSidebarMode>("workspaces");
+export const herdrUnreadOnly = signal(false);
+export const herdrPaneLastSeen = signal<Record<string, number>>({});
+export const herdrRenamingPane = signal<HerdrPaneInfo | null>(null);
+export const herdrRenamingPaneBusy = signal(false);
+export const herdrResumingPaneId = signal("");
+export const herdrBranchingPaneId = signal("");
+export const herdrStoppingPaneId = signal("");
+export const herdrChatFindOpen = signal(false);
+export const herdrChatFindQuery = signal("");
+export const herdrComposerFocusTick = signal(0);
+export const herdrPendingEditResend = signal<HerdrPendingEditResend | null>(null);
+export const herdrInputHistory = signal<Record<string, string[]>>({});
 export const herdrImageLightbox = signal<HerdrImageLightboxState | null>(null);
 export const herdrDeletingPane = signal<HerdrPaneInfo | null>(null);
 export const herdrDeletingPaneBusy = signal(false);
@@ -401,6 +522,8 @@ export function clearHerdrBridge() {
   herdrConnected.set(false);
   herdrOnline.set(false);
   herdrPrs.set({});
+  herdrLanded.set({});
+  herdrMutes.set({ workspaces: [], tabs: [] });
   herdrContentSearchHits.set([]);
   herdrContentSearching.set(false);
   herdrContentSearchExecutedQuery.set("");
@@ -429,9 +552,9 @@ export function herdrTerminalUrl(paneId: string): string | null {
 }
 
 export function herdrImageUrl(relativeUrl: string): string {
+  if (/^(?:https?:|data:|blob:|file:)/i.test(relativeUrl)) return relativeUrl;
   const b = untracked(herdrBridge);
   if (!b) return relativeUrl;
-  if (/^https?:\/\//.test(relativeUrl)) return relativeUrl;
   const sep = relativeUrl.includes("?") ? "&" : "?";
   return `${b.url}${relativeUrl}${sep}token=${encodeURIComponent(b.token)}`;
 }
@@ -590,6 +713,34 @@ export function parseHerdrSnapshot(raw: unknown, pinnedTabs: readonly string[]):
     const lastActive = num(paneRaw.last_active) ?? num(paneRaw.last_active_at);
     const permissionMode = str(paneRaw.permission_mode);
     const machineId = str(paneRaw.machine_id || paneRaw.machine || group.machine_id) || undefined;
+    const blockedKind = str(paneRaw.blocked_kind) || undefined;
+    const rawDisc = isRecord(paneRaw.disconnected) ? paneRaw.disconnected : null;
+    const disconnected: HerdrDisconnectedInfo | undefined = rawDisc
+      ? {
+          agent: str(rawDisc.agent) || sessionAgent || agent,
+          ...(str(rawDisc.session_id) ? { session_id: str(rawDisc.session_id) } : {}),
+          ...(str(rawDisc.command) ? { command: str(rawDisc.command) } : {}),
+          ...(str(rawDisc.reason) ? { reason: str(rawDisc.reason) } : {}),
+        }
+      : undefined;
+    const rawLimit = isRecord(paneRaw.usage_limit) ? paneRaw.usage_limit : null;
+    const usageLimit: HerdrUsageLimitInfo | undefined = rawLimit && str(rawLimit.message)
+      ? {
+          message: str(rawLimit.message),
+          ...(str(rawLimit.reset_text) ? { reset_text: str(rawLimit.reset_text) } : {}),
+          ...(num(rawLimit.reset_at) !== undefined ? { reset_at: num(rawLimit.reset_at)! } : {}),
+          ...(str(rawLimit.window_kind) ? { window_kind: str(rawLimit.window_kind) } : {}),
+        }
+      : undefined;
+    const rawSched = isRecord(paneRaw.scheduled_resume) ? paneRaw.scheduled_resume : null;
+    const scheduledResume: HerdrScheduledResumeInfo | undefined = rawSched && (num(rawSched.send_at) ?? 0) > 0
+      ? {
+          send_at: num(rawSched.send_at)!,
+          text: str(rawSched.text) || "Continue",
+          ...(rawSched.reason === "manual" || rawSched.reason === "usage_limit" ? { reason: rawSched.reason } : {}),
+          ...(rawSched.auto === true ? { auto: true } : {}),
+        }
+      : undefined;
     group.panes.push({
       pane_id: paneId,
       tab_id: tabId,
@@ -609,6 +760,10 @@ export function parseHerdrSnapshot(raw: unknown, pinnedTabs: readonly string[]):
       ...(paneRaw.sleeping === true ? { sleeping: true } : {}),
       ...(lastActive !== undefined && lastActive > 0 ? { last_active_at: lastActive } : {}),
       ...(pinnedSet.has(tabId) || pinnedSet.has(paneId) ? { pinned: true } : {}),
+      ...(blockedKind ? { blocked_kind: blockedKind } : {}),
+      ...(disconnected ? { disconnected } : {}),
+      ...(usageLimit ? { usage_limit: usageLimit } : {}),
+      ...(scheduledResume ? { scheduled_resume: scheduledResume } : {}),
     });
   };
 
@@ -2343,6 +2498,393 @@ export async function askHerdrFixPrCi(paneId: string, pr: HerdrPRInfo): Promise<
   return await sendHerdrPrompt(prompt);
 }
 
+// ---- Phase 3: Sidebar mode, unread tracking, persisted drafts, Landed, Mutes, Rename, Health Recovery, Branch & Edit ----
+
+export function setHerdrSidebarMode(mode: HerdrSidebarMode) {
+  herdrSidebarMode.set(mode);
+  try {
+    Storage.setItem(STORAGE_SIDEBAR_MODE, mode);
+  } catch {}
+}
+
+export function setHerdrComposerDraft(paneKey: string, value: string) {
+  const key = paneKey || "__default__";
+  const cur = untracked(herdrComposerDrafts);
+  if ((cur[key] ?? "") === value) return;
+  const next = { ...cur };
+  if (value) next[key] = value;
+  else delete next[key];
+  herdrComposerDrafts.set(next);
+  writeStorageJson(STORAGE_DRAFTS, next);
+}
+
+export function requestHerdrComposerFocus() {
+  herdrComposerFocusTick.update((n) => n + 1);
+}
+
+export function recordHerdrInputHistory(paneId: string, text: string) {
+  const clean = text.trim();
+  if (!paneId || !clean) return;
+  herdrInputHistory.update((map) => {
+    const prev = map[paneId] ?? [];
+    if (prev[prev.length - 1] === clean) return map;
+    const next = [...prev.slice(-29), clean];
+    return { ...map, [paneId]: next };
+  });
+}
+
+export function markHerdrPaneSeen(paneId: string, atMs = Date.now()) {
+  if (!paneId) return;
+  const cur = untracked(herdrPaneLastSeen);
+  if ((cur[paneId] ?? 0) >= atMs) return;
+  const next = { ...cur, [paneId]: atMs };
+  herdrPaneLastSeen.set(next);
+  writeStorageJson(STORAGE_LAST_SEEN, next);
+}
+
+export function markAllHerdrRead(nowMs = Date.now()) {
+  const next = { ...untracked(herdrPaneLastSeen) };
+  for (const p of untracked(herdrAllPanes)) {
+    const activeMs = p.last_active_at ? (p.last_active_at < 1e12 ? p.last_active_at * 1000 : p.last_active_at) : 0;
+    next[p.pane_id] = Math.max(nowMs, activeMs + 1);
+  }
+  herdrPaneLastSeen.set(next);
+  writeStorageJson(STORAGE_LAST_SEEN, next);
+}
+
+export function openHerdrChatFind() {
+  herdrChatFindOpen.set(true);
+}
+
+export function closeHerdrChatFind() {
+  herdrChatFindOpen.set(false);
+  herdrChatFindQuery.set("");
+}
+
+export function toggleHerdrChatFind() {
+  if (untracked(herdrChatFindOpen)) closeHerdrChatFind();
+  else openHerdrChatFind();
+}
+
+export function openHerdrRenamePaneDialog(pane: HerdrPaneInfo) {
+  herdrRenamingPane.set(pane);
+}
+
+export function closeHerdrRenamePaneDialog() {
+  if (untracked(herdrRenamingPaneBusy)) return;
+  herdrRenamingPane.set(null);
+}
+
+export async function renameHerdrPane(pane: HerdrPaneInfo, label: string): Promise<boolean> {
+  const tabId = pane.tab_id || pane.pane_id;
+  if (!tabId || untracked(herdrRenamingPaneBusy)) return false;
+  const nextLabel = label.trim();
+  herdrRenamingPaneBusy.set(true);
+  try {
+    await herdrRpc("tab.rename", { tab_id: tabId, label: nextLabel });
+    herdrWorkspaces.update((groups) =>
+      groups.map((g) => ({
+        ...g,
+        panes: g.panes.map((p) =>
+          p.pane_id === pane.pane_id
+            ? {
+                ...p,
+                tab_title: nextLabel,
+                title: nextLabel || resolveConversationTitle({ cwd: p.cwd, agent: effectivePaneAgent(p), paneId: p.pane_id }),
+              }
+            : p
+        ),
+      }))
+    );
+    herdrRenamingPane.set(null);
+    notify("success", nextLabel ? "已重命名对话" : "已恢复自动命名");
+    return true;
+  } catch (err) {
+    notify("error", `重命名失败：${errorMessage(err)}`);
+    return false;
+  } finally {
+    herdrRenamingPaneBusy.set(false);
+  }
+}
+
+export async function fetchHerdrLanded(): Promise<Record<string, HerdrLandedInfo>> {
+  if (!untracked(herdrBridge)) return {};
+  try {
+    const res = await bridgeFetchJson("/api/herdr/landed");
+    const rawMap = isRecord(res.landed) ? res.landed : {};
+    const out: Record<string, HerdrLandedInfo> = {};
+    for (const [paneId, val] of Object.entries(rawMap)) {
+      if (!isRecord(val)) continue;
+      const state = val.state === "dirty" || val.state === "ahead" || val.state === "landed" ? val.state : null;
+      if (!state) continue;
+      out[paneId] = {
+        state,
+        branch: str(val.branch),
+        base: str(val.base),
+        ahead: num(val.ahead) ?? 0,
+        changes: num(val.changes) ?? 0,
+      };
+    }
+    herdrLanded.set(out);
+    return out;
+  } catch {
+    return untracked(herdrLanded);
+  }
+}
+
+function parseMutesPayload(raw: unknown): HerdrMutesState {
+  if (!isRecord(raw)) return { workspaces: [], tabs: [] };
+  const workspaces = Array.isArray(raw.workspaces)
+    ? raw.workspaces.filter((v): v is string => typeof v === "string" && v.length > 0)
+    : [];
+  const tabs = Array.isArray(raw.tabs)
+    ? raw.tabs.filter((v): v is string => typeof v === "string" && v.length > 0)
+    : [];
+  return { workspaces, tabs };
+}
+
+export async function fetchHerdrMutes(): Promise<HerdrMutesState> {
+  if (!untracked(herdrBridge)) return { workspaces: [], tabs: [] };
+  try {
+    const res = await bridgeFetchJson("/api/herdr/mutes");
+    const parsed = parseMutesPayload(res);
+    herdrMutes.set(parsed);
+    return parsed;
+  } catch {
+    return untracked(herdrMutes);
+  }
+}
+
+export function isHerdrWorkspaceMuted(workspaceId: string, mutes = herdrMutes()): boolean {
+  return Boolean(workspaceId && mutes.workspaces.includes(workspaceId));
+}
+
+export function isHerdrPaneMuted(
+  pane: Pick<HerdrPaneInfo, "pane_id" | "tab_id" | "workspace_id">,
+  mutes = herdrMutes()
+): boolean {
+  return (
+    Boolean(pane.tab_id && mutes.tabs.includes(pane.tab_id)) ||
+    mutes.tabs.includes(pane.pane_id) ||
+    isHerdrWorkspaceMuted(pane.workspace_id, mutes)
+  );
+}
+
+export async function toggleHerdrPaneMute(pane: Pick<HerdrPaneInfo, "pane_id" | "tab_id" | "workspace_id">): Promise<boolean> {
+  const key = pane.tab_id || pane.pane_id;
+  if (!key) return false;
+  const prev = untracked(herdrMutes);
+  const wasMuted = prev.tabs.includes(key);
+  const nextMuted = !wasMuted;
+  herdrMutes.set({
+    ...prev,
+    tabs: nextMuted ? Array.from(new Set([...prev.tabs, key])) : prev.tabs.filter((id) => id !== key),
+  });
+  try {
+    const res = await bridgeFetchJson("/api/herdr/mutes", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tab: key, muted: nextMuted }),
+    });
+    if (isRecord(res.error)) throw new Error(str(res.error.message) || "静音设置失败");
+    herdrMutes.set(parseMutesPayload(res));
+    notify("info", nextMuted ? "已静音此对话通知" : "已恢复此对话通知");
+    return true;
+  } catch (err) {
+    herdrMutes.set(prev);
+    notify("error", `静音设置失败：${errorMessage(err)}`);
+    return false;
+  }
+}
+
+export async function toggleHerdrWorkspaceMute(workspaceId: string): Promise<boolean> {
+  if (!workspaceId) return false;
+  const prev = untracked(herdrMutes);
+  const wasMuted = prev.workspaces.includes(workspaceId);
+  const nextMuted = !wasMuted;
+  herdrMutes.set({
+    ...prev,
+    workspaces: nextMuted
+      ? Array.from(new Set([...prev.workspaces, workspaceId]))
+      : prev.workspaces.filter((id) => id !== workspaceId),
+  });
+  try {
+    const res = await bridgeFetchJson("/api/herdr/mutes", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ workspace: workspaceId, muted: nextMuted }),
+    });
+    if (isRecord(res.error)) throw new Error(str(res.error.message) || "静音设置失败");
+    herdrMutes.set(parseMutesPayload(res));
+    notify("info", nextMuted ? "已静音该工作区通知" : "已恢复该工作区通知");
+    return true;
+  } catch (err) {
+    herdrMutes.set(prev);
+    notify("error", `工作区静音设置失败：${errorMessage(err)}`);
+    return false;
+  }
+}
+
+export async function resumeHerdrNow(paneId: string, text?: string, send = true): Promise<boolean> {
+  if (!paneId || untracked(herdrResumingPaneId) === paneId) return false;
+  herdrResumingPaneId.set(paneId);
+  try {
+    const res = await bridgeFetchJson("/api/herdr/resume-now", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pane_id: paneId, ...(text ? { text } : {}), send }),
+    });
+    if (isRecord(res.error)) throw new Error(str(res.error.message) || "恢复会话失败");
+    herdrWorkspaces.update((groups) =>
+      groups.map((g) => ({
+        ...g,
+        panes: g.panes.map((p): HerdrPaneInfo => {
+          if (p.pane_id !== paneId) return p;
+          const {
+            disconnected: _d,
+            usage_limit: _u,
+            scheduled_resume: _s,
+            blocked_kind: _b,
+            ...rest
+          } = p;
+          return {
+            ...rest,
+            status: send ? "working" : "idle",
+          };
+        }),
+      }))
+    );
+    notify("success", send ? "已恢复会话并继续执行" : "已重新连接 Agent 会话");
+    return true;
+  } catch (err) {
+    notify("error", `恢复失败：${errorMessage(err)}`);
+    return false;
+  } finally {
+    if (untracked(herdrResumingPaneId) === paneId) herdrResumingPaneId.set("");
+  }
+}
+
+export async function scheduleHerdrResume(
+  paneId: string,
+  sendAt: number,
+  text = "Continue",
+  reason: "usage_limit" | "manual" = "usage_limit"
+): Promise<boolean> {
+  if (!paneId || !Number.isFinite(sendAt) || sendAt <= 0) return false;
+  try {
+    const res = await bridgeFetchJson("/api/herdr/schedule-resume", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pane_id: paneId, send_at: sendAt, text, reason }),
+    });
+    if (isRecord(res.error)) throw new Error(str(res.error.message) || "预约续跑失败");
+    const scheduled: HerdrScheduledResumeInfo = { send_at: sendAt, text, reason };
+    herdrWorkspaces.update((groups) =>
+      groups.map((g) => ({
+        ...g,
+        panes: g.panes.map((p) => (p.pane_id === paneId ? { ...p, scheduled_resume: scheduled } : p)),
+      }))
+    );
+    notify("success", "已预约额度重置后自动续跑");
+    return true;
+  } catch (err) {
+    notify("error", `预约续跑失败：${errorMessage(err)}`);
+    return false;
+  }
+}
+
+export async function cancelHerdrResume(paneId: string): Promise<boolean> {
+  if (!paneId) return false;
+  try {
+    const res = await bridgeFetchJson(`/api/herdr/schedule-resume?pane_id=${encodeURIComponent(paneId)}`, {
+      method: "DELETE",
+    });
+    if (isRecord(res.error)) throw new Error(str(res.error.message) || "取消预约失败");
+    herdrWorkspaces.update((groups) =>
+      groups.map((g) => ({
+        ...g,
+        panes: g.panes.map((p): HerdrPaneInfo => {
+          if (p.pane_id !== paneId) return p;
+          const { scheduled_resume: _s, ...rest } = p;
+          return rest;
+        }),
+      }))
+    );
+    notify("info", "已取消自动续跑预约");
+    return true;
+  } catch (err) {
+    notify("error", `取消预约失败：${errorMessage(err)}`);
+    return false;
+  }
+}
+
+export async function branchHerdrConversation(
+  paneId: string,
+  messageId = "",
+  mode: "after" | "before" = "after"
+): Promise<{ ok: boolean; newPaneId?: string }> {
+  if (!paneId || untracked(herdrBranchingPaneId) === paneId) return { ok: false };
+  herdrBranchingPaneId.set(paneId);
+  try {
+    const res = await bridgeFetchJson("/api/herdr/branch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pane_id: paneId, ...(messageId ? { message_id: messageId } : {}), mode }),
+    });
+    if (isRecord(res.error)) throw new Error(str(res.error.message) || "创建分叉会话失败");
+    const newPaneId = str(res.pane_id || res.pane);
+    if (newPaneId) selectHerdrPane(newPaneId);
+    notify("success", "已从此节点创建分叉会话");
+    return { ok: true, ...(newPaneId ? { newPaneId } : {}) };
+  } catch (err) {
+    notify("error", `分叉会话失败：${errorMessage(err)}`);
+    return { ok: false };
+  } finally {
+    if (untracked(herdrBranchingPaneId) === paneId) herdrBranchingPaneId.set("");
+  }
+}
+
+/** True retry: rewinds conversation to before the turn's user message when possible, then re-sends cleanly. */
+export async function retryHerdrTurn(
+  paneId: string,
+  userText: string,
+  userItemId?: string
+): Promise<boolean> {
+  const clean = userText.trim();
+  if (!paneId || !clean) return false;
+  if (userItemId) {
+    try {
+      const rw = await bridgeFetchJson("/api/herdr/rewind", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ pane_id: paneId, message_id: userItemId, mode: "conversation" }),
+      });
+      if (!isRecord(rw.error)) {
+        evictCachedPane(paneId);
+        void loadAndFollowPaneChat(paneId, { forceChatMode: true, forceReplace: true });
+      }
+    } catch {
+      // Fall back to sending prompt directly if rewind isn't supported for this agent.
+    }
+  }
+  return await sendHerdrPrompt(clean);
+}
+
+export function startEditHerdrMessage(paneId: string, messageId: string, text: string) {
+  if (!paneId) return;
+  herdrPendingEditResend.set({ paneId, messageId, originalText: text });
+  setHerdrComposerDraft(paneId, text);
+  requestHerdrComposerFocus();
+}
+
+export function cancelEditHerdrMessage() {
+  const pending = untracked(herdrPendingEditResend);
+  if (pending) {
+    setHerdrComposerDraft(pending.paneId, "");
+  }
+  herdrPendingEditResend.set(null);
+}
+
 function normFolderKey(dir: string | undefined): string {
   return (dir ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
@@ -2440,7 +2982,22 @@ export function selectHerdrPane(paneId: string) {
     const pane = untracked(herdrAllPanes).find((p) => p.pane_id === paneId);
     const agent = resolvePaneAgent(pane, paneId);
     if (agent) herdrLastAgent.set(agent);
-    herdrViewMode.set(pane && !paneOpensAsChat(pane) && !agent ? "terminal" : "chat");
+    const canChat = !pane || paneOpensAsChat(pane) || Boolean(agent);
+    if (!canChat) {
+      herdrViewMode.set("terminal");
+    } else if (persistedViewModePref === "terminal" && !pane?.sleeping) {
+      herdrViewMode.set("terminal");
+    } else {
+      herdrViewMode.set("chat");
+    }
+    const activeMs = pane?.last_active_at
+      ? pane.last_active_at < 1e12
+        ? pane.last_active_at * 1000
+        : pane.last_active_at
+      : 0;
+    markHerdrPaneSeen(paneId, Math.max(Date.now(), activeMs + 1));
+    herdrChatFindOpen.set(false);
+    herdrChatFindQuery.set("");
   });
 }
 
@@ -2458,11 +3015,16 @@ export function selectHerdrArchive(archiveId: string) {
   });
 }
 
-/** Switches between Chat and Terminal views; re-fetches transcript when entering Chat if missing. */
+/** Switches between Chat and Terminal views; persists preference and re-fetches transcript when entering Chat if missing. */
 export function switchHerdrViewMode(mode: "chat" | "terminal") {
   userChoseViewMode = true;
+  persistedViewModePref = mode;
+  try {
+    Storage.setItem(STORAGE_VIEW_MODE, mode);
+  } catch {}
   herdrViewMode.set(mode);
   if (mode === "chat") {
+    requestHerdrComposerFocus();
     const archId = untracked(selectedHerdrArchiveId);
     if (archId) return;
     const paneId = untracked(selectedHerdrPaneId);
@@ -2684,6 +3246,22 @@ export async function sendHerdrPrompt(text: string): Promise<boolean> {
   const payload = parts.join("\n\n").trim();
   if (!paneId || !payload) return false;
 
+  const pendingEdit = untracked(herdrPendingEditResend);
+  if (pendingEdit && pendingEdit.paneId === paneId && pendingEdit.messageId) {
+    herdrPendingEditResend.set(null);
+    try {
+      const rw = await bridgeFetchJson("/api/herdr/rewind", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ pane_id: paneId, message_id: pendingEdit.messageId, mode: "conversation" }),
+      });
+      if (!isRecord(rw.error)) {
+        evictCachedPane(paneId);
+      }
+    } catch {}
+  }
+
+  recordHerdrInputHistory(paneId, text);
   herdrSending.set(true);
   try {
     if (isPendingHerdrPaneId(paneId)) {
@@ -2899,13 +3477,21 @@ export async function answerHerdrPrompt(input: { option?: number; text?: string;
   }
 }
 
+let stoppingTimer: ReturnType<typeof setTimeout> | undefined;
+
 export async function interruptHerdrPane(): Promise<void> {
   const paneId = untracked(selectedHerdrPaneId);
   if (!paneId) return;
+  herdrStoppingPaneId.set(paneId);
+  if (stoppingTimer) clearTimeout(stoppingTimer);
+  stoppingTimer = setTimeout(() => {
+    if (untracked(herdrStoppingPaneId) === paneId) herdrStoppingPaneId.set("");
+  }, 6000);
   try {
     await herdrRpc("pane.send_keys", { pane_id: paneId, keys: ["Ctrl+c"] });
     notify("info", "已发送中断信号 (Ctrl+C)");
   } catch (err) {
+    if (untracked(herdrStoppingPaneId) === paneId) herdrStoppingPaneId.set("");
     notify("error", `中断失败：${errorMessage(err)}`);
   }
 }
@@ -3472,6 +4058,7 @@ export function connectHerdr(isActive: () => boolean): () => void {
   const isAlive = () => !disposed && myGen === herdrConnectGen;
   herdrSurfaceActive = () => (isAlive() ? untracked(isActive) : false);
   let lastWatchedTarget = "";
+  void hydrateHerdrPreferences();
 
   effect(() => {
     if (!isAlive()) return;
@@ -3574,7 +4161,7 @@ export function connectHerdr(isActive: () => boolean): () => void {
     }
   });
 
-  // Periodically refresh PR badges while the Herdr surface is visible.
+  // Periodically refresh PR badges, Git Landed states, and Mute preferences while Herdr surface is visible.
   effect(() => {
     if (!isAlive()) return;
     const active = isActive();
@@ -3582,10 +4169,13 @@ export function connectHerdr(isActive: () => boolean): () => void {
     const online = herdrOnline();
     if (!active || !bridgeKey || !online) return;
     void fetchHerdrPrs();
+    void fetchHerdrLanded();
+    void fetchHerdrMutes();
     const timer = setInterval(() => {
       if (!isAlive() || !herdrSurfaceActive() || !untracked(herdrOnline)) return;
       void fetchHerdrPrs();
-    }, 60_000);
+      void fetchHerdrLanded();
+    }, 30_000);
     cleanup(() => clearInterval(timer));
   });
 
