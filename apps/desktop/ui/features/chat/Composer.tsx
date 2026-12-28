@@ -1,11 +1,11 @@
-import { batch, cleanup, computed, effect, Image, keymap, Picker, reduceMotion, signal, Text, token, untracked, View, type InputRef } from "nsh";
+import { batch, cleanup, computed, effect, Image, keymap, Overlay, Picker, reduceMotion, Scroll, signal, Text, token, untracked, View, type InputRef, type ViewRef } from "nsh";
 import { Tooltip } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { CHAT_FILE_BYTES, CHAT_FILE_LIMIT, CHAT_IMAGE_BYTES, CHAT_IMAGE_LIMIT, CHAT_IMAGE_PIXELS, CHAT_IMAGE_TOTAL_BYTES, type ChatImageUpload } from "../../../../../packages/agent/src/protocol";
 import { errorMessage } from "../../../../../packages/agent/src/wire-values";
-import { Button, IconButton, MessageInput, Pressable, PulsingDots } from "../../components";
+import { Button, Icon, IconButton, MessageInput, Pressable, PulsingDots } from "../../components";
 import { pickChatFiles, readPastedChatFiles } from "../../services/chat-file-picker";
-import { accentColor, currentBot, currentMessages } from "../../state/bots";
+import { accentColor, currentBot, currentMessages, currentRuntimeBot } from "../../state/bots";
 import { readImageSize } from "../../state/chat-images";
 import { isPetActive } from "../../state/desktop-pet";
 import { notify } from "../../state/feedback";
@@ -16,6 +16,14 @@ import { clearComposerReturnToHidden, composerDraftAppend, composerFocusRequest,
 import { hideDesktopMainWindow } from "../../services/desktop-pet";
 import { extractHtmlDataImageFiles, sniffSupportedImageMime, type InputImageFile } from "./pasted-images";
 import { ChatFileRow } from "./ChatFileRow";
+import {
+  applySlashSkillSelection,
+  computeCursorAfterEdit,
+  parseSlashSkillTrigger,
+  resolveBotEnabledSkills,
+  resolveSlashSkillPopup,
+  type SlashSkillItem,
+} from "./composer-slash-skills";
 import {
   cancelComposerVoiceSession,
   COMPOSER_VOICE_WAVE_BARS,
@@ -71,6 +79,10 @@ export function Composer() {
   const imageDrafts = signal<Record<string, readonly DraftImage[]>>({});
   const fileDrafts = signal<Record<string, readonly PendingSendFile[]>>({});
   const importing = signal<Record<string, symbol>>({});
+  const composerCardRef = signal<ViewRef | null>(null);
+  const draftSelection = signal<{ start: number; end: number } | null>(null);
+  const dismissedSlashStart = signal<number | null>(null);
+  const activeSkillIndex = signal(0);
   let inputNode: InputRef | null = null;
   let lastFocusSeq = 0;
   let lastDraftAppendSeq = untracked(composerDraftAppend).seq;
@@ -97,6 +109,14 @@ export function Composer() {
   const hasAttachments = computed(() => hasImages() || hasFiles());
   const actionRow = () => hasAttachments() ? 2 : 1;
   const setDraft = (text: string) => drafts.set({ ...drafts(), [currentBot().id]: text });
+  const handleDraftChange = (text: string) => {
+    const prev = untracked(draft);
+    const nextCursor = computeCursorAfterEdit(prev, text);
+    batch(() => {
+      setDraft(text);
+      draftSelection.set({ start: nextCursor, end: nextCursor });
+    });
+  };
   const setImages = (id: string, list: readonly DraftImage[]) => imageDrafts.set({ ...imageDrafts(), [id]: list });
   const setFiles = (id: string, list: readonly PendingSendFile[]) => fileDrafts.set({ ...fileDrafts(), [id]: list });
   const reply = () => replyTarget()?.threadId === currentBot().threadId ? replyTarget() : null;
@@ -110,6 +130,51 @@ export function Composer() {
   const voiceDisabled = () => Boolean(readOnlyReason()) || isBusy() || !currentBot().threadId;
   const sendable = () => canSend() && !readOnlyReason() && !isBusy() && !voiceActive() && (!!draft().trim() || hasAttachments());
 
+  const enabledSkills = computed(() =>
+    resolveBotEnabledSkills(currentRuntimeBot()?.skillIds, runtime().skills),
+  );
+  const slashDisabled = computed(() =>
+    Boolean(readOnlyReason()) || voiceActive() || modal() !== null || !currentBot().threadId,
+  );
+  const slashCursor = computed(() => {
+    const sel = draftSelection();
+    if (sel === null) return draft().length;
+    return sel.start === sel.end ? Math.min(sel.start, draft().length) : -1;
+  });
+  const slashPopup = computed(() =>
+    resolveSlashSkillPopup({
+      draft: draft(),
+      cursor: slashCursor(),
+      skills: enabledSkills(),
+      dismissedStart: dismissedSlashStart(),
+      disabled: slashDisabled() || slashCursor() < 0,
+    }),
+  );
+  const slashPopupOpen = computed(() => Boolean(slashPopup()));
+
+  const dismissSlashPopup = () => {
+    const current = untracked(slashPopup);
+    if (current) dismissedSlashStart.set(current.trigger.start);
+  };
+
+  const pickSlashSkill = (skill: SlashSkillItem) => {
+    const current = untracked(slashPopup);
+    if (!current) return;
+    const next = applySlashSkillSelection(untracked(draft), current.trigger, skill);
+    batch(() => {
+      dismissedSlashStart.set(null);
+      activeSkillIndex.set(0);
+      setDraft(next.text);
+      draftSelection.set({ start: next.cursor, end: next.cursor });
+    });
+    inputNode?.focus();
+    inputNode?.setSelection(next.cursor);
+    queueMicrotask(() => {
+      inputNode?.focus();
+      inputNode?.setSelection(next.cursor);
+    });
+  };
+
   let lastVoiceBotId = untracked(() => currentBot().id);
   effect(() => {
     const nextBotId = currentBot().id;
@@ -118,8 +183,75 @@ export function Composer() {
       if ((activePhase === "starting" || activePhase === "recording") && untracked(composerVoiceTargetBotId) === lastVoiceBotId) {
         cancelComposerVoiceSession("已切换对话，已取消录音");
       }
+      untracked(() => {
+        draftSelection.set(null);
+        dismissedSlashStart.set(null);
+        activeSkillIndex.set(0);
+      });
     }
     lastVoiceBotId = nextBotId;
+  });
+
+  effect(() => {
+    const dismissed = dismissedSlashStart();
+    if (dismissed === null) return;
+    const cur = slashCursor();
+    const trigger = cur < 0 ? null : parseSlashSkillTrigger(draft(), cur);
+    if (!trigger || trigger.start !== dismissed) {
+      dismissedSlashStart.set(null);
+    }
+  });
+
+  let lastSlashQueryKey = "";
+  effect(() => {
+    const current = slashPopup();
+    if (!current) {
+      lastSlashQueryKey = "";
+      activeSkillIndex.set(0);
+      return;
+    }
+    const key = `${current.trigger.start}:${current.trigger.query}:${current.items.map((item) => item.id).join(",")}`;
+    if (key !== lastSlashQueryKey) {
+      lastSlashQueryKey = key;
+      activeSkillIndex.set(0);
+    } else if (activeSkillIndex() >= current.items.length) {
+      activeSkillIndex.set(0);
+    }
+  });
+
+  effect(() => {
+    if (!slashPopupOpen()) return;
+    const step = (delta: number) => {
+      const len = untracked(slashPopup)?.items.length ?? 0;
+      if (len <= 0) return;
+      activeSkillIndex.set((untracked(activeSkillIndex) + delta + len) % len);
+    };
+    const confirm = () => {
+      const current = untracked(slashPopup);
+      const chosen = current?.items[untracked(activeSkillIndex)] ?? current?.items[0];
+      if (chosen) pickSlashSkill(chosen);
+    };
+    const navOff = keymap.bind(
+      {
+        down: () => step(1),
+        up: () => step(-1),
+        "ctrl+n": () => step(1),
+        "ctrl+p": () => step(-1),
+      },
+      { when: "always", repeat: true },
+    );
+    const actionOff = keymap.bind(
+      {
+        enter: confirm,
+        tab: confirm,
+        escape: dismissSlashPopup,
+      },
+      { when: "always" },
+    );
+    cleanup(() => {
+      navOff();
+      actionOff();
+    });
   });
 
   effect(() => {
@@ -150,6 +282,7 @@ export function Composer() {
     untracked(() => {
       const current = drafts()[req.botId] ?? "";
       drafts.set({ ...drafts(), [req.botId]: joinTranscript(current, req.text) });
+      if (req.botId === currentBot().id) draftSelection.set(null);
     });
   });
 
@@ -239,6 +372,9 @@ export function Composer() {
     );
     batch(() => {
       setDraft("");
+      draftSelection.set(null);
+      dismissedSlashStart.set(null);
+      activeSkillIndex.set(0);
       if (attachedImages.length) setImages(bot.id, []);
       if (attachedFiles.length) setFiles(bot.id, []);
       if (target) replyTarget.set(null);
@@ -256,9 +392,80 @@ export function Composer() {
       requestChatScrollToBottom();
     });
   };
+  const handleSubmit = () => {
+    const current = untracked(slashPopup);
+    if (current && current.items.length > 0) {
+      const chosen = current.items[untracked(activeSkillIndex)] ?? current.items[0];
+      if (chosen) {
+        pickSlashSkill(chosen);
+        return;
+      }
+    }
+    send();
+  };
   return <View class="shrink-0 gap-2 px-6 pb-5 pt-2">
+    <If when={slashPopupOpen()}>
+      {() => (
+        <Overlay
+          anchor={composerCardRef()}
+          placement="top"
+          align="start"
+          offset={8}
+          margin={12}
+          onPressOutside={dismissSlashPopup}
+          onCancel={dismissSlashPopup}
+          class="w-[400px] rounded-row border border-edge bg-popover shadow-popover"
+        >
+          <View testID="composer-slash-popover" class="w-full overflow-hidden rounded-row">
+            <View class="flex-row items-center justify-between border-b border-divider px-3 py-1.5">
+              <Text class="text-[11px] font-medium text-muted-foreground">
+                {`可用技能 (${slashPopup()?.items.length ?? 0})`}
+              </Text>
+              <Text class="text-[10.5px] text-faint-foreground">
+                ↑↓ 选择 · Enter 插入 · Esc 关闭
+              </Text>
+            </View>
+            <Scroll testID="composer-slash-list" class="max-h-[248px]" contentClass="gap-0.5 p-1">
+              <Each of={slashPopup()?.items ?? []} key={(item) => item.id}>
+                {(item, idx) => {
+                  const isActive = () => idx() === activeSkillIndex();
+                  return (
+                    <Pressable
+                      onPress={() => pickSlashSkill(item())}
+                      selected={isActive()}
+                      accessibilityLabel={`/${item().name}`}
+                      testID={`composer-slash-skill-${item().id}`}
+                      class={`w-full flex-row items-center gap-2.5 rounded-control px-2.5 py-2 transition-colors duration-100 motion-reduce:transition-none ${
+                        isActive() ? "bg-chip" : "hover:bg-secondary active:bg-chip"
+                      }`}
+                    >
+                      <Icon
+                        name="skill"
+                        size={14}
+                        color={isActive() ? accentColor() : token("muted-foreground")}
+                        strokeWidth={1.8}
+                      />
+                      <View class="min-w-0 flex-1 gap-0.5">
+                        <Text class="line-clamp-1 text-label font-medium text-popover-foreground">
+                          {`/${item().name}`}
+                        </Text>
+                        <If when={!!item().description}>
+                          <Text class="line-clamp-1 text-caption text-muted-foreground">
+                            {item().description}
+                          </Text>
+                        </If>
+                      </View>
+                    </Pressable>
+                  );
+                }}
+              </Each>
+            </Scroll>
+          </View>
+        </Overlay>
+      )}
+    </If>
     <If when={hasReply()}><View class="w-full max-w-[760px] flex-row items-center gap-2 self-center rounded-card border border-border bg-card px-3 py-2"><Text class="line-clamp-1 flex-1 text-caption text-muted-foreground">{`回复：${reply()?.text ?? ""}`}</Text><Button label="取消引用" variant="ghost" size="sm" onPress={() => replyTarget.set(null)} /></View></If>
-    <View class={`min-h-12 w-full max-w-[760px] self-center rounded-[24px] border border-input bg-card px-2 shadow-composer ${hasAttachments() ? "pt-2 pb-1" : "py-[3px]"}`}>
+    <View ref={(node) => composerCardRef.set(node)} class={`min-h-12 w-full max-w-[760px] self-center rounded-[24px] border border-input bg-card px-2 shadow-composer ${hasAttachments() ? "pt-2 pb-1" : "py-[3px]"}`}>
       <If when={hasImages()}><View class="w-full flex-row flex-wrap gap-2" testID="composer-images">
         <Each of={images()} key={(image) => image.key}>{(image) =>
           <View class="relative overflow-hidden rounded-control border border-edge bg-card">
@@ -284,7 +491,9 @@ export function Composer() {
             onPress={selectAttachments} />
         </View>
         <View class="min-w-0" style={{ gridColumn: hasAttachments() ? "1 / 4" : 2, gridRow: 1 }}>
-          <MessageInput inputRef={(node) => { inputNode = node; }} value={draft()} onChange={setDraft} onSubmit={send} onPaste={(event) => {
+          <MessageInput inputRef={(node) => { inputNode = node; }} value={draft()} onChange={handleDraftChange} onSubmit={handleSubmit} onSelectionChange={(event) => {
+            draftSelection.set({ start: event.start, end: event.end });
+          }} onPaste={(event) => {
             if (readOnlyReason()) return;
             const pastedImages = event.files.length ? event.files : extractHtmlDataImageFiles(event.html);
             if (!pastedImages.length && !event.uris.length) return;

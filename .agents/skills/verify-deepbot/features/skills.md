@@ -10,6 +10,7 @@
 - `skills-import-conflict` 重名导入触发「技能已存在」确认弹窗，可选覆盖、重命名保留或取消。
 - `skills-bot-toggle` 在 Bot 信息面板「配置 → 技能」开启/关闭单个技能，独立持久化不影响其他 Bot。
 - `skills-chat-load` 仅在 Bot 启用该技能时，对话层系统动态状态才注入技能摘要，且 `skill_read` 可读取 `SKILL.md` 及附属文件；未启用或已删除时拒绝读取。
+- `skills-composer-slash` 在聊天输入框开头或空白字符后输入 `/` 弹出当前 Bot 已启用且可用的技能列表，支持名称/说明实时筛选、键盘 `↑`/`↓`/`Enter`/`Esc` 与鼠标点击选中填入 `/技能名 `，无启用技能时不弹出空白列表，网址与文件路径不误触发。
 - `skills-delete` 在设置页删除技能，从共享目录移除并清理所有 Bot 引用。
 
 ## How to get to it (user POV)
@@ -17,6 +18,7 @@
 - 侧栏左下角账号行（`id:sidebar-account`）→「技能」（`id:settings-skills`）。
 - 技能页操作：刷新（`id:skills-refresh`）、导入技能卡片（`id:skill-add`）、路径输入框（`id:skill-import-path`）、原生选择文件夹按钮（`id:skill-import-browse`）、提交导入（`id:skill-import-submit`）、技能卡片（`id:skill-<id>`）、管理（`id:skill-manage-<id>`）、删除（`id:skill-delete-<id>`）。
 - 单 Bot 开关：聊天顶部名片（`id:bot-pill`）→「配置」（`id:bot-info-tab-configuration`）→「技能」（`id:bot-config-skills`）→ 开关（`id:bot-skill-switch-<id>`）或失效引用移除（`id:bot-skill-remove-stale-<id>`），右侧快捷入口「管理技能库」（`id:bot-config-skills-manage`）直达设置页技能板块。
+- 聊天快捷选用：在聊天输入框（`id:composer-input`）开头或空白后输入 `/` 弹出技能选择面板（`id:composer-slash-popover`），逐项 `id:composer-slash-skill-<id>`。
 
 ## Driving it with verify CLI
 
@@ -35,6 +37,11 @@ Preconditions:
   - 导入但未启用时调用 `skill_read` 返回「未对当前 Bot 启用」（`skill-denied-chat.png`）；
   - 在「小菜 → 配置」开启后发 `VERIFY_PROMPT_HAS verify-demo` 返回 `VERIFY_PROMPT_OK`，调用 `skill_read` 分别读出 `SKILL.md`（`VERIFY_SKILL_BODY_TOKEN`）和 `references/guide.txt`（`VERIFY_SKILL_REF_TOKEN`）（`skill-loaded-chat.png`）；
   - 在设置页删除 `verify-demo` 后，再测 `VERIFY_PROMPT_HAS` 恢复 `VERIFY_PROMPT_MISSING`。
+- **聊天输入框 `/` 快捷选技能。** 运行 `pnpm --silent verify ui run chat-slash-skills --run <run>`。依次验证：
+  - 未启用技能时输入 `/` 不弹出 `id:composer-slash-popover`；
+  - 导入并在「小菜 → 配置」启用 `verify-demo` 后，在输入框输入 `/` 弹出技能选择面板（`slash-skill-popup.png`）；
+  - 继续输入 `demo` 实时筛选（`slash-skill-filtered.png`），点击选中填入 `/verify-demo ` 并关闭面板；
+  - 继续输入指令发送后，对话层通过 `skill_read` 正常读取技能内容（`slash-skill-sent.png`），最后删除清理。
 - **持久化旁证。** 运行 `pnpm --silent verify api snapshot --run <run> --pick skills` 与 `--pick bots`，确认删除后技能目录与 `bots[0].skillIds` 同步清空。
 - **原生系统文件夹选择框（`id:skill-import-browse`）。** 无法在隔离的无头 GTK 测试里由 `nsh/test` 驱动系统级 `gtk4::FileDialog`，该入口通过离线桌面单元测试（`apps/desktop/tests/skills.test.tsx`）和 Rust 编译检查覆盖，完整复制导入链路通过真实路径输入框（`id:skill-import-path`）端到端验证。
 
