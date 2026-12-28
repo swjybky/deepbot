@@ -1,14 +1,14 @@
 import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { DEFAULT_BOT_MAX_CONCURRENT } from "../../../../../packages/agent/src/defaults";
 import type { BotAgentConfig, ExecutorSettings } from "../../../../../packages/agent/src/protocol";
-import { ActionRow, AutoField, BotAvatar, BotAvatarEditor, BotModelSelector, Button, IconButton, Group, ListRow, Modal, ModalHeader, Pressable, SectionLabel, Switch, TextField, type BotAvatarMode } from "../../components";
+import { AutoField, BotAvatar, BotAvatarEditor, BotModelSelector, Button, IconButton, Group, ListRow, Modal, ModalHeader, Pressable, SectionLabel, Switch, TextField, type BotAvatarMode } from "../../components";
 import { botDutySummary, currentRuntimeBot, shapeOf } from "../../state/bots";
 import { notify } from "../../state/feedback";
 import { ensureLocalAgentModelsLoaded, localAgentRefreshing, refreshLocalAgentModels } from "../../state/local-agents";
 import { command, runtime, type RuntimeBot } from "../../state/runtime";
 import { botConfiguration, closeModal, modal, openBotConfiguration, openModal, openSupervisorMembers, settingsSection } from "../../state/ui";
 import { avatarStyleOf } from "../../theme/avatar";
-import { RuleConfiguration } from "./RuleConfiguration";
+import { createRuleEditorController, RuleConfiguration, RuleEditorModal } from "./RuleConfiguration";
 import { RoutineConfiguration } from "./RoutineConfiguration";
 
 export function BotConfiguration() {
@@ -120,7 +120,19 @@ export function BotConfiguration() {
         onChange={(patch) => update(patch)}
       />
       <AutoField identity={bot().id} label="事项并发上限" value={String(bot().maxConcurrent ?? DEFAULT_BOT_MAX_CONCURRENT)} allowEmpty validate={validateConcurrency} onCommit={(value) => update({ maxConcurrent: Number(value) })} testID="bot-config-max-concurrent" />
-      <ActionRow title="规矩" onPress={() => openBotConfiguration("rules")} testID="bot-config-rules" />
+      <Pressable
+        onPress={() => openBotConfiguration("rules")}
+        testID="bot-config-rules"
+        accessibilityLabel="规矩"
+        class="flex-row items-center justify-between gap-2 rounded-card border border-border bg-card px-3.5 py-[13px] hover:bg-secondary active:bg-chip"
+      >
+        <Text class="min-w-0 flex-1 line-clamp-1 text-body text-foreground">规矩</Text>
+        <If when={runtime().rules.some((r) => r.botId === bot().id)}>
+          <Text testID="bot-config-rules-count" class="shrink-0 text-caption text-muted-foreground">
+            {`${runtime().rules.filter((r) => r.botId === bot().id).length} 条`}
+          </Text>
+        </If>
+      </Pressable>
       <View class="flex-row items-center justify-between gap-2 pt-2">
         <SectionLabel title="技能" first />
         <Button
@@ -227,18 +239,29 @@ export function BotConfigurationDialog() {
   const selection = () => modal() === "botConfiguration" ? botConfiguration() : null;
   const owner = () => runtime().bots.find((bot) => bot.id === selection()?.botId);
   const title = () => selection()?.section === "rules" ? "规矩" : "例行";
-  return <Modal
-    open={!!owner()}
-    onClose={closeModal}
-    width={Math.min(560, windowSize().width - 32)}
-    height={Math.min(620, windowSize().height - 32)}
-    testID="bot-configuration-dialog"
-  >
-    <ModalHeader title={`${owner()?.name ?? ""} · ${title()}`} onClose={closeModal} />
-    <If when={selection()}>{(entry) =>
-      <Scroll class="min-h-0 flex-1" contentClass="gap-2.5 px-6 py-5" testID={`bot-config-${entry().section}-editor`}>
-        {entry().section === "rules" ? <RuleConfiguration botId={entry().botId} /> : <RoutineConfiguration botId={entry().botId} />}
-      </Scroll>
-    }</If>
-  </Modal>;
+  const ruleEditor = createRuleEditorController();
+  effect(() => {
+    const entry = selection();
+    if (!entry || entry.section !== "rules") {
+      untracked(() => ruleEditor.close());
+    }
+  });
+  return <>
+    <Modal
+      open={!!owner() && !ruleEditor.draft()}
+      onClose={closeModal}
+      width={Math.min(selection()?.section === "rules" ? 600 : 560, windowSize().width - 32)}
+      height={Math.min(selection()?.section === "rules" ? 640 : 620, windowSize().height - 32)}
+      feedbackWithinCard
+      testID="bot-configuration-dialog"
+    >
+      <ModalHeader title={`${owner()?.name ?? ""} · ${title()}`} onClose={closeModal} />
+      <If when={selection()}>{(entry) =>
+        <Scroll class="min-h-0 flex-1" contentClass="gap-2.5 px-6 py-5" testID={`bot-config-${entry().section}-editor`}>
+          {entry().section === "rules" ? <RuleConfiguration botId={entry().botId} editor={ruleEditor} /> : <RoutineConfiguration botId={entry().botId} />}
+        </Scroll>
+      }</If>
+    </Modal>
+    <RuleEditorModal editor={ruleEditor} />
+  </>;
 }

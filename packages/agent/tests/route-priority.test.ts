@@ -272,7 +272,7 @@ test("dispatch assignee priority is user-named -> explicit requested -> rules ->
       type: "rule.upsert",
       requestId: "rule-herdr-newest",
       rule: {
-        id: "r-herdr-all",
+        id: "r-herdr-newest",
         botId: "xiaocai",
         name: "默认 Herdr Antigravity",
         match: { keywords: ["*"] },
@@ -316,7 +316,7 @@ test("dispatch assignee priority is user-named -> explicit requested -> rules ->
       type: "rule.upsert",
       requestId: "rule-t3-askfirst",
       rule: {
-        id: "r-t3-all",
+        id: "r-t3-askfirst",
         botId: "xiaocai",
         name: "默认 T3 Code 先确认",
         match: { keywords: ["*"] },

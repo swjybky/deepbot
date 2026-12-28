@@ -1,6 +1,6 @@
 {
   "feature": "bot-configuration",
-  "description": "在「配置 → 规矩」弹窗里按关键词新增一条规矩，列表出现",
+  "description": "在「配置 → 规矩」里以紧凑卡片列表 + 独立编辑弹窗新建、编辑、开关、保持顺序并删除规矩",
   "steps": [
     {
       "wait": "id:bot-pill"
@@ -15,25 +15,130 @@
       "press": "id:bot-config-rules"
     },
     {
-      "wait": "id:bot-config-rules-editor"
+      "wait": "id:rule-create"
+    },
+    {
+      "press": "id:rule-create"
+    },
+    {
+      "wait": "id:rule-editor-dialog"
+    },
+    {
+      "type": [
+        "id:rule-name",
+        "第一规矩{{token}}"
+      ]
     },
     {
       "type": [
         "id:rule-keywords",
-        "周报{{token}}"
+        "周报{{token}},总结"
       ]
     },
     {
-      "screenshot": "rule-draft"
+      "press": "id:rule-editor-ask-first"
     },
     {
-      "press": "id:rule-add"
+      "screenshot": "rule-editor-create"
     },
     {
-      "waitText": "周报{{token}}"
+      "press": "id:rule-editor-save"
     },
     {
-      "screenshot": "rule-added"
+      "gone": "id:rule-editor-dialog"
+    },
+    {
+      "waitText": "第一规矩{{token}}"
+    },
+    {
+      "press": "id:rule-create"
+    },
+    {
+      "wait": "id:rule-editor-dialog"
+    },
+    {
+      "type": [
+        "id:rule-name",
+        "第二规矩{{token}}"
+      ]
+    },
+    {
+      "type": [
+        "id:rule-keywords",
+        "代码{{token}}"
+      ]
+    },
+    {
+      "press": "id:rule-editor-save"
+    },
+    {
+      "gone": "id:rule-editor-dialog"
+    },
+    {
+      "waitText": "第二规矩{{token}}"
+    },
+    {
+      "screenshot": "rule-list-compact"
+    },
+    {
+      "raw": "const order0 = app.texts().filter(t => t === '第一规矩{{token}}' || t === '第二规矩{{token}}'); if (order0[0] !== '第一规矩{{token}}' || order0[1] !== '第二规矩{{token}}') throw new Error('unexpected initial order: ' + JSON.stringify(order0));"
+    },
+    {
+      "press": "label:启用 第一规矩{{token}}"
+    },
+    {
+      "waitText": "已停用"
+    },
+    {
+      "raw": "const order1 = app.texts().filter(t => t === '第一规矩{{token}}' || t === '第二规矩{{token}}'); if (order1[0] !== '第一规矩{{token}}' || order1[1] !== '第二规矩{{token}}') throw new Error('order changed after toggle: ' + JSON.stringify(order1));"
+    },
+    {
+      "press": "label:编辑 第一规矩{{token}}"
+    },
+    {
+      "wait": "id:rule-editor-dialog"
+    },
+    {
+      "clear": "id:rule-name"
+    },
+    {
+      "type": [
+        "id:rule-name",
+        "第一规矩已改{{token}}"
+      ]
+    },
+    {
+      "screenshot": "rule-editor-edit"
+    },
+    {
+      "press": "id:rule-editor-save"
+    },
+    {
+      "gone": "id:rule-editor-dialog"
+    },
+    {
+      "waitText": "第一规矩已改{{token}}"
+    },
+    {
+      "raw": "const order2 = app.texts().filter(t => t === '第一规矩已改{{token}}' || t === '第二规矩{{token}}'); if (order2[0] !== '第一规矩已改{{token}}' || order2[1] !== '第二规矩{{token}}') throw new Error('order changed after edit: ' + JSON.stringify(order2));"
+    },
+    {
+      "press": "label:删除 第一规矩已改{{token}}"
+    },
+    {
+      "waitText": "确认删除这条规矩？"
+    },
+    {
+      "press": "label:确认删除 第一规矩已改{{token}}"
+    },
+    {
+      "gone": "label:编辑 第一规矩已改{{token}}"
+    },
+    {
+      "waitText": "第二规矩{{token}}"
+    },
+    {
+      "screenshot": "rule-after-delete"
     }
   ]
 }

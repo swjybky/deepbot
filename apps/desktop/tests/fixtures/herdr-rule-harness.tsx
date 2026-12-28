@@ -1,6 +1,7 @@
 /** Isolated test harness for RuleConfiguration Herdr fields without coupling to FixtureApp.tsx. */
-import { mount, Scroll, Storage, View } from "nsh";
+import { host, mount, Scroll, Storage, View } from "nsh";
 import type { AgentMessage, HostMessage, Snapshot } from "../../../../packages/agent/src/protocol";
+import { FeedbackHost } from "../../ui/components";
 import { RuleConfiguration } from "../../ui/features/bot-info/RuleConfiguration";
 import { setAgentTransport } from "../../ui/services/agent";
 import { herdrConnected, herdrOnline, herdrWorkspaces } from "../../ui/state/herdr";
@@ -126,9 +127,30 @@ setAgentTransport({
     sentCommands.push(command);
     Storage.setItem("commands", JSON.stringify(sentCommands));
     if (command.type === "rule.upsert") {
+      const failMessage = typeof host.params.failToggleKeyword === "string" &&
+        command.rule.match.keywords?.includes(host.params.failToggleKeyword) &&
+        command.rule.enabled === false
+        ? "模拟保存失败"
+        : "";
+      if (failMessage) {
+        setTimeout(() => {
+          push({ type: "error", requestId: command.requestId, message: failMessage, seq: seq++ });
+        }, 120);
+        return;
+      }
+      const exists = snapshot.rules.some((r) => r.id === command.rule.id);
       snapshot = {
         ...snapshot,
-        rules: [...snapshot.rules.filter((r) => r.id !== command.rule.id), command.rule],
+        rules: exists
+          ? snapshot.rules.map((r) => (r.id === command.rule.id ? command.rule : r))
+          : [...snapshot.rules, command.rule],
+      };
+      push({ type: "snapshot", snapshot, seq: seq++ });
+    }
+    if (command.type === "rule.delete") {
+      snapshot = {
+        ...snapshot,
+        rules: snapshot.rules.filter((r) => r.id !== command.ruleId || r.botId !== command.botId),
       };
       push({ type: "snapshot", snapshot, seq: seq++ });
     }
@@ -156,6 +178,7 @@ function HerdrRuleHarness() {
       <Scroll class="min-h-0 flex-1" contentClass="gap-2.5" testID="bot-config-rules-editor">
         <RuleConfiguration botId="xiaocai" />
       </Scroll>
+      <FeedbackHost />
     </View>
   );
 }

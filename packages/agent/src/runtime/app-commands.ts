@@ -922,7 +922,18 @@ export async function executeLocalCommand(
   let preparedBotAvatarStyle: string | null | undefined;
   if (cmd.type === "work.reassign") await app.ensureRemoteHerdrAvailable(cmd.assignee);
   if (cmd.type === "rule.upsert" && cmd.rule?.assignee === "herdr" && (cmd.rule.herdrAgent || cmd.rule.herdrModel || cmd.rule.herdrThinkingLevel)) {
-    await app.ensureHerdrAgentCatalog(cmd.rule.assignee, cmd.rule.herdrAgent, cmd.rule.match?.directory);
+    const preSnap = await app.ledgerSnapshot();
+    const existingRule = preSnap.data.rules.find((r) => r.id === cmd.rule.id);
+    const herdrChanged =
+      !existingRule ||
+      existingRule.assignee !== cmd.rule.assignee ||
+      (existingRule.herdrAgent ?? "") !== (cmd.rule.herdrAgent ?? "") ||
+      (existingRule.herdrModel ?? "") !== (cmd.rule.herdrModel ?? "") ||
+      (existingRule.herdrThinkingLevel ?? "") !== (cmd.rule.herdrThinkingLevel ?? "") ||
+      (existingRule.match?.directory ?? "") !== (cmd.rule.match?.directory ?? "");
+    if (herdrChanged) {
+      await app.ensureHerdrAgentCatalog(cmd.rule.assignee, cmd.rule.herdrAgent, cmd.rule.match?.directory);
+    }
   }
   if (cmd.type === "skill.access.update") {
     if (guest) throw ownerOnly();
@@ -1368,6 +1379,10 @@ export async function executeLocalCommand(
         changed(l);
         break;
       }
+      case "rule.delete": {
+        deleteRule(app, l, cmd.botId, cmd.ruleId);
+        break;
+      }
       case "routine.upsert": {
         const rtBot = l.data.bots.find((b) => b.id === cmd.routine.botId);
         if (rtBot) app.assertBotExecutable(rtBot);
@@ -1604,8 +1619,17 @@ export function validateRule(app: DeepBotApp, l: Ledger, r: RouteRule) {
 
 export function saveRule(l: Ledger, rule: RouteRule) {
   const index = l.data.rules.findIndex((r) => r.id === rule.id);
-  if (index >= 0) l.data.rules.splice(index, 1);
-  l.data.rules.push(rule);
+  if (index >= 0) l.data.rules[index] = rule;
+  else l.data.rules.push(rule);
+}
+
+export function deleteRule(app: DeepBotApp, l: Ledger, botId: string, ruleId: string) {
+  const index = l.data.rules.findIndex((r) => r.id === ruleId && r.botId === botId);
+  const owner = l.data.bots.find((b) => b.id === botId);
+  if (index < 0 || !owner) throw new Error("规矩不存在或不属于当前 Bot");
+  app.assertBotExecutable(owner);
+  l.data.rules.splice(index, 1);
+  changed(l);
 }
 
 export function saveRoutine(l: Ledger, r: Routine, updateOnly = false) {

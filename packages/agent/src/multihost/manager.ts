@@ -973,7 +973,7 @@ export class MultiHostManager {
       remoteCommand = { ...cmd, attentionId: ownerId(targetHostId, cmd.attentionId) };
     }
     else if (cmd.type === "bot.upsert") remoteCommand = { ...cmd, bot: { ...cmd.bot, id: rawBotId } };
-    else if (cmd.type === "bot.delete" || cmd.type === "bot.skill.set" || cmd.type === "bot.approval-policy.set" || cmd.type === "bot.read") remoteCommand = { ...cmd, botId: rawBotId };
+    else if (cmd.type === "bot.delete" || cmd.type === "bot.skill.set" || cmd.type === "bot.approval-policy.set" || cmd.type === "bot.read" || cmd.type === "rule.delete" || cmd.type === "routine.delete") remoteCommand = { ...cmd, botId: rawBotId };
     else if (cmd.type === "rule.upsert") remoteCommand = { ...cmd, rule: { ...cmd.rule, botId: rawBotId } };
     else if (cmd.type === "routine.upsert") remoteCommand = {
       ...cmd,

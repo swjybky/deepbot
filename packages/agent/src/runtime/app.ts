@@ -201,6 +201,7 @@ import {
   executeLocalCommand,
   validateRule,
   saveRule,
+  deleteRule,
   saveRoutine,
   settleWorkTriggeredRoutines,
   deleteRoutine,
@@ -1190,6 +1191,9 @@ export class DeepBotApp {
   }
   /** @internal */ saveRule(l: Ledger, rule: RouteRule) {
     saveRule(l, rule);
+  }
+  /** @internal */ deleteRule(l: Ledger, botId: string, ruleId: string) {
+    deleteRule(this, l, botId, ruleId);
   }
   saveRoutine(l: Ledger, r: Routine, updateOnly = false) {
     saveRoutine(l, r, updateOnly);

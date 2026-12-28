@@ -509,6 +509,7 @@ const commandFields = {
   "connector.delete": shape({ connectorId: string, kind: oneOf("mcp", "executor") }),
   "settings.update": shape({ settings: shape({}, { ...settingFields, ...settingExtras }) }),
   "rule.upsert": shape({ rule }),
+  "rule.delete": shape({ botId: string, ruleId: string }),
   "routine.upsert": shape({ routine }, { updateOnly: boolean }),
   "routine.delete": shape({ botId: string, routineId: string }),
   "memory.upsert": shape({ memory }),

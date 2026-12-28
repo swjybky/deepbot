@@ -1176,6 +1176,7 @@ export type Command =
   | { type: "connector.delete"; connectorId: string; kind: "mcp" | "executor" }
   | { type: "settings.update"; settings: Partial<Settings> }
   | { type: "rule.upsert"; rule: RouteRule }
+  | { type: "rule.delete"; botId: string; ruleId: string }
   | { type: "routine.upsert"; routine: Routine; updateOnly?: boolean }
   | { type: "routine.delete"; botId: string; routineId: string }
   | { type: "memory.upsert"; memory: Memory }

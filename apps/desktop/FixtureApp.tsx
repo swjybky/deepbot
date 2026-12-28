@@ -1186,7 +1186,11 @@ setAgentTransport({
    }
    return;
   }
-  if (command.type === "rule.upsert") snapshot = { ...snapshot, rules: [...snapshot.rules.filter(r => r.id !== command.rule.id), command.rule] };
+  if (command.type === "rule.upsert") {
+   const exists = snapshot.rules.some(r => r.id === command.rule.id);
+   snapshot = { ...snapshot, rules: exists ? snapshot.rules.map(r => r.id === command.rule.id ? command.rule : r) : [...snapshot.rules, command.rule] };
+  }
+  if (command.type === "rule.delete") snapshot = { ...snapshot, rules: snapshot.rules.filter(r => r.id !== command.ruleId || r.botId !== command.botId) };
   if (command.type === "routine.upsert") snapshot = { ...snapshot, routines: [...snapshot.routines.filter(r => r.id !== command.routine.id), command.routine] };
   if (command.type === "routine.delete") snapshot = { ...snapshot, routines: snapshot.routines.filter(r => r.id !== command.routineId || r.botId !== command.botId) };
   if (command.type === "memory.upsert") snapshot = { ...snapshot, memories: [...snapshot.memories.filter((m) => m.id !== command.memory.id), command.memory] };

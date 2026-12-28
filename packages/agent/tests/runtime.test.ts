@@ -1672,6 +1672,13 @@ test("the latest confirmed rule wins when a chat follow-up matches conflicting d
   assert.equal(running.route(disabled, bot, goal, dataDir, "t3code", [rerun.id]).assignee, "t3code");
   await running.command({ type: "rule.upsert", requestId: "enable-t3", rule: t3Rule });
   await running.command({ type: "rule.upsert", requestId: "edit-older-rule", rule: { ...rule, askFirst: true } });
+  const afterEdit = await running.ledger();
+  assert.deepEqual(afterEdit.data.rules.map(r => r.id), [rule.id, t3Rule.id]);
+  assert.deepEqual(
+    (() => { const { assignee, askFirst, reason } = running.route(afterEdit, bot, goal, dataDir, undefined, [rerun.id]); return { assignee, askFirst, reason }; })(),
+    { assignee: "t3code", askFirst: false, reason: "rule" },
+  );
+  await running.command({ type: "rule.upsert", requestId: "disable-t3-again", rule: { ...t3Rule, enabled: false } });
   const { assignee, askFirst, reason } = running.route(await running.ledger(), bot, goal, dataDir, undefined, [rerun.id]);
   assert.deepEqual({ assignee, askFirst, reason }, { assignee: "self", askFirst: true, reason: "rule" });
  } finally {
