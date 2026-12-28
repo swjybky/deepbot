@@ -156,9 +156,10 @@ test("mobile UI contract keeps floating fade chat, borderless enlarged pinned bo
   assert.match(ordinaryBlock, /\btext-message\b/);
   assert.match(ordinaryBlock, /\{summary\(b\(\)\)\}/);
 
-  // Left home avatar matches right '+' button size (`round`) and fixed "D".
-  assert.match(appSource, /<Pressable class=\{round\} testID="mobile-account"/);
-  assert.match(clientSource, /export function accountInitial\(\) \{ return "D"; \}/);
+  // Left home avatar matches right '+' button size (`round`) and renders deterministic Bloub UserAvatar (no hardcoded "D").
+  assert.match(appSource, /<Pressable class=\{round\} testID="mobile-account"[\s\S]*?<UserAvatar/);
+  assert.match(clientSource, /export function accountAvatarSeed\(\)/);
+  assert.doesNotMatch(clientSource, /export function accountInitial\(\) \{ return "D"; \}/);
 
   // Floating fade chat header + center Bot pill opens configuration + top-right running-work count opens works & routines.
   assert.match(appSource, /<Scroll class="absolute inset-0"[\s\S]*?testID="mobile-messages"/);

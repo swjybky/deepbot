@@ -2,7 +2,18 @@ import { computed, signal } from "nsh";
 import type { ChatFile, ChatImage, MessageWorkRole } from "../../../../packages/agent/src/protocol";
 import { guestViewerOwnsAttention, isViewerMessage } from "../../../../packages/agent/src/wire-values";
 import type { AvatarMood } from "../components/BotAvatar";
-import { avatarShapes, avatarStyleOf, botColors, type AvatarShapeId, type AvatarStyleId } from "../theme/avatar";
+import { resolveBotAvatarMood } from "../avatar/bloub-mood";
+import {
+  avatarStyleOf,
+  DEFAULT_BLOUB_COLOR,
+  DEFAULT_BLOUB_SHAPE,
+  resolveBloubShape,
+  type AvatarShapeId,
+  type AvatarStyleId,
+  type BloubExpressionId,
+  type BloubMaterialId,
+  type BloubViewId,
+} from "../theme/avatar";
 import type { Bot, ChatMessage } from "./types";
 import {
   command,
@@ -12,6 +23,7 @@ import {
   rtAttentions,
   rtBots,
   rtChatActivity,
+  rtErrors,
   rtHosts,
   rtLocalHost,
   rtMessagesByThread,
@@ -31,9 +43,10 @@ import { pendingSendsForThread, rowKeyForMessage, sendSeqForMessage } from "./pe
 import { showsDeviceBots } from "./preferences";
 import { formatRoutineTime } from "./routine-time";
 import { routineDisplay } from "./routine-display";
+import { unseenDoneWorkIds } from "./work-seen";
 
 /** Empty connection placeholder contains no fabricated conversation or execution state. */
-const placeholder: Bot = { id: "", name: "DeepBot", shape: "flower", color: botColors[2].hex, tasks: [] };
+const placeholder: Bot = { id: "", name: "DeepBot", shape: DEFAULT_BLOUB_SHAPE, color: DEFAULT_BLOUB_COLOR, tasks: [] };
 function singleLinePreview(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
@@ -164,7 +177,7 @@ function buildChatMessage(
     ...(m.files === undefined ? {} : { files: m.files }),
   };
 }
-export const shapeOf = (shape: string): AvatarShapeId => avatarShapes.find((s) => s.id === shape)?.id ?? "flower";
+export const shapeOf = (shape: string, seed?: string): AvatarShapeId => resolveBloubShape(shape, seed);
 const workById = computed(() => {
   const map = new Map<string, Work>();
   for (const work of rtWorks()) map.set(work.id, work);
@@ -206,6 +219,9 @@ function sameBot(a: Bot, b: Bot): boolean {
     a.name === b.name &&
     a.shape === b.shape &&
     a.avatarStyle === b.avatarStyle &&
+    a.avatarExpression === b.avatarExpression &&
+    a.avatarMaterial === b.avatarMaterial &&
+    a.avatarView === b.avatarView &&
     a.avatarImage === b.avatarImage &&
     a.color === b.color &&
     a.pinned === b.pinned &&
@@ -267,8 +283,11 @@ export const bots = computed<Bot[]>(() => {
     const readOnlyReason = readOnlyReasonOf(bot, localHostId, reconnecting);
     const candidate: Bot = {
       ...bot,
-      shape: shapeOf(bot.shape),
+      shape: shapeOf(bot.shape, bot.id),
       avatarStyle: avatarStyleOf(bot.avatarStyle),
+      ...(bot.avatarExpression ? { avatarExpression: bot.avatarExpression } : {}),
+      ...(bot.avatarMaterial ? { avatarMaterial: bot.avatarMaterial } : {}),
+      ...(bot.avatarView ? { avatarView: bot.avatarView } : {}),
       ...(bot.avatarImage ? { avatarImage: bot.avatarImage } : {}),
       ...(hostLabel ? { hostLabel } : {}),
       isRemote,
@@ -414,6 +433,9 @@ export function createBot(input: {
   shape: AvatarShapeId;
   color: string;
   avatarStyle?: AvatarStyleId;
+  avatarExpression?: BloubExpressionId;
+  avatarMaterial?: BloubMaterialId;
+  avatarView?: BloubViewId;
   avatarImage?: string;
   instructions?: string;
   modelConfigId?: string;
@@ -698,19 +720,7 @@ export const conversationItems = computed(() => {
   return items;
 });
 
-/** Pure precedence mapping from a Bot's live runtime signals to its avatar posture. */
-export function resolveBotAvatarMood(input: {
-  offline?: boolean;
-  working?: boolean;
-  attention?: boolean;
-  selected?: boolean;
-}): AvatarMood {
-  if (input.offline) return "offline";
-  if (input.working) return "working";
-  if (input.attention) return "attention";
-  if (input.selected) return "awake";
-  return "resting";
-}
+export { resolveBotAvatarMood };
 
 const OFFLINE_OWNERSHIP: ReadonlySet<string> = new Set([
   "remote_offline",
@@ -719,30 +729,66 @@ const OFFLINE_OWNERSHIP: ReadonlySet<string> = new Set([
   "fenced_out",
 ]);
 
-/** Reactive live avatar mood for a desktop Bot based on offline status, active work/typing, unread/open attentions, and selection. */
+/**
+ * Reactive live avatar mood for a desktop Bot based on real-time business state:
+ * offline, thread/work errors, open approvals/questions, active speaking/thinking/tool/review work,
+ * unseen completions, unread replies, active selection, muted sleep, and calm idle resting.
+ */
 export function botAvatarMood(
-  bot: Pick<Bot, "id" | "threadId" | "ownershipStatus">,
-  opts?: { selected?: boolean; unread?: boolean },
+  bot: Pick<Bot, "id" | "threadId" | "ownershipStatus" | "readAt">,
+  opts?: { selected?: boolean; unread?: boolean; muted?: boolean },
 ): AvatarMood {
   const offline = !!bot.ownershipStatus && OFFLINE_OWNERSHIP.has(bot.ownershipStatus);
   if (offline) return "offline";
 
   const rtBot = rtBots().find((b) => b.id === bot.id);
   const tid = bot.threadId;
-  const activity = rtChatActivity();
-  const typing = rtTyping();
-  const activeReply = !!tid && (!!(activity && activity[tid]) || !!typing[tid]);
-  const activeWorks = rtWorks().filter((w) => w.ownerBotId === bot.id && w.state === "open");
-  const runningWork =
-    (rtBot?.runningWorkCount ?? 0) > 0 ||
-    activeWorks.some((w) => w.phase === "queued" || w.phase === "running" || w.phase === "review");
-  const waitingWork = activeWorks.some((w) => w.phase === "waiting");
+  const activityMap = rtChatActivity();
+  const chatActivity = tid && activityMap ? activityMap[tid] : undefined;
+  const typing = !!tid && !!rtTyping()[tid];
+  const threadError = !!tid && Boolean(rtErrors()[tid]?.trim());
 
-  const openAttention = !!tid && rtAttentions().some((a) => a.threadId === tid && a.state === "open");
+  const botWorks = rtWorks().filter((w) => w.ownerBotId === bot.id);
+  const activeWorks = botWorks.filter((w) => w.state === "open");
+  const readCursor = bot.readAt ?? 0;
+  let latestEndedWork: Work | undefined;
+  for (const w of botWorks) {
+    if (w.state !== "ended") continue;
+    if (!latestEndedWork || w.updatedAt > latestEndedWork.updatedAt) latestEndedWork = w;
+  }
+  const hasUnreadFailure =
+    activeWorks.some((w) => w.phase === "failed") ||
+    (!!latestEndedWork && latestEndedWork.outcome === "failed" && latestEndedWork.updatedAt > readCursor);
+
+  const openAttentions = tid ? rtAttentions().filter((a) => a.threadId === tid && a.state === "open") : [];
+  const hasApproval = openAttentions.some((a) => a.kind === "approval" || a.kind === "rule");
+  const hasQuestion =
+    openAttentions.some((a) => a.kind === "decision" || a.kind === "external") ||
+    activeWorks.some((w) => w.phase === "waiting");
+
+  const speaking = chatActivity === "reply";
+  const thinking = chatActivity === "thinking" || chatActivity === "processing" || (typing && !chatActivity);
+  const reviewing = activeWorks.some((w) => w.phase === "review");
+  const working =
+    chatActivity === "tool" ||
+    chatActivity === "dispatch" ||
+    (rtBot?.runningWorkCount ?? 0) > 0 ||
+    activeWorks.some((w) => w.phase === "queued" || w.phase === "running");
+
+  const celebrate = unseenDoneWorkIds(bot.id).size > 0;
+
   return resolveBotAvatarMood({
     offline: false,
-    working: activeReply || runningWork,
-    attention: openAttention || waitingWork || !!opts?.unread,
+    error: threadError || hasUnreadFailure,
+    approval: hasApproval,
+    question: hasQuestion,
+    speaking,
+    thinking,
+    reviewing,
+    working,
+    celebrate,
+    attention: !!opts?.unread,
     selected: !!opts?.selected,
+    muted: !!opts?.muted,
   });
 }

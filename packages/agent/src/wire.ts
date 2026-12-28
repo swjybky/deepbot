@@ -4,7 +4,7 @@ import type {
   Permissions, PersonId, RemoteQuestion, RemoteRequest, RouteRule, Routine, RoutineSettlement, RoutineTrigger, Settings, ShareGrant, SkillEntry, Snapshot, T3CatalogModel, T3CatalogOption, T3CatalogProvider, T3ModelOption, T3ModelRequest, T3ModelSelection, OpenCodeConnectorDetails, OpenCodeModelEntry, OpenCodeModelRequest, OpenCodeModelSelection, Thread, UpdateState, LocalVoiceDraft, LocalVoiceSummary, VoiceConfigDraft, VoiceConfigSummary, VoiceProviderDraft, VoiceProviderSummary, Work,
 } from "./protocol.ts";
 import {
-  APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, DESKTOP_VOICE_PROVIDERS, LOCAL_AGENT_IDS, MESSAGE_WORK_ROLES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS, UPDATE_PHASES, VOICE_LANGUAGES, VOICE_PROVIDERS,
+  APPROVAL_CATEGORIES, APPROVAL_EXECUTOR_KINDS, APPROVAL_RISK_LEVELS, BLOUB_EXPRESSIONS, BLOUB_MATERIALS, BLOUB_VIEWS, BOT_APPROVAL_MODES, HERDR_MACHINE_STATES, PANEL_TOPICS, BOT_COLLABORATION_VIAS, BOT_OWNERSHIP_STATUSES, BOT_PLACEMENTS, CHAT_ACTIVITIES, CHAT_TOOL_STATES, DESKTOP_VOICE_PROVIDERS, LOCAL_AGENT_IDS, MESSAGE_WORK_ROLES, MIGRATION_JOB_STATES, MODEL_INPUT_MODES, RECENT_DONE_WORK_LIMIT, SKILL_CONFLICT_STRATEGIES, SKILL_HEALTHS, UPDATE_PHASES, VOICE_LANGUAGES, VOICE_PROVIDERS,
 } from "./protocol.ts";
 import { validFileInspectResult } from "./preview.ts";
 import { arrayOf, boolean, hasKey, isRecord, nullable, number, oneOf, recordOf, shape, string, type Guard } from "./wire-values.ts";
@@ -171,6 +171,9 @@ export const recentDoneWorkIds: Guard<DoneWorkRef[]> = (v): v is DoneWorkRef[] =
 export const botPreview: Guard<BotPreview> = shape({ text: string, time: number });
 const botExtras = {
   avatarStyle: string,
+  avatarExpression: oneOf(...BLOUB_EXPRESSIONS),
+  avatarMaterial: oneOf(...BLOUB_MATERIALS),
+  avatarView: oneOf(...BLOUB_VIEWS),
   avatarImage: string,
   agentConfig: botAgentConfig,
   thinkingLevel,
@@ -471,6 +474,9 @@ const commandFields = {
         ...botFields,
         ...botExtras,
         avatarStyle: nullable(string),
+        avatarExpression: nullable(string),
+        avatarMaterial: nullable(string),
+        avatarView: nullable(string),
         avatarImage: nullable(string),
         agentConfig: nullable(botAgentConfig),
         thinkingLevel: nullable(thinkingLevel),

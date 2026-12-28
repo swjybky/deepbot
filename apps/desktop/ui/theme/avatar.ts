@@ -1,5 +1,88 @@
-// Bot avatars: crisp cute 2D flat/light-texture silhouettes paired with minimalist no-eye or 2D robot/dot expressions.
-// Shapes and colors come from the 创建新 Bot mockup. Constraints: design/components/avatar.md
+// Bot avatars: Bloub headless silhouettes, expressions, materials, and shared theme accent derivation.
+// Legacy `avatarShapes` & `avatarStyles` remain exported for Phase 1 editor compatibility and Rust desktop pet (Phase 3).
+import type {
+  BloubExpressionId,
+  BloubMaterialId,
+  BloubPhase1MaterialId,
+  BloubShapeId,
+  BloubViewId,
+} from "../../../../packages/agent/src/protocol";
+import {
+  BLOUB_COLOR_PALETTE,
+  DEFAULT_BLOUB_COLOR,
+  DEFAULT_BLOUB_EXPRESSION,
+  DEFAULT_BLOUB_MATERIAL,
+  DEFAULT_BLOUB_SHAPE,
+  DEFAULT_BLOUB_VIEW,
+  bloubFromSeed,
+  resolveBloubShape,
+  resolveBotBloub,
+  resolveUserBloub,
+} from "../../../../packages/agent/src/bloub-avatar";
+
+export {
+  BLOUB_COLOR_PALETTE,
+  DEFAULT_BLOUB_COLOR,
+  DEFAULT_BLOUB_EXPRESSION,
+  DEFAULT_BLOUB_MATERIAL,
+  DEFAULT_BLOUB_SHAPE,
+  DEFAULT_BLOUB_VIEW,
+  bloubFromSeed,
+  resolveBloubShape,
+  resolveBotBloub,
+  resolveUserBloub,
+};
+export type { BloubExpressionId, BloubMaterialId, BloubPhase1MaterialId, BloubShapeId, BloubViewId };
+
+export interface BloubShapeOption {
+  readonly id: BloubShapeId;
+  readonly label: string;
+}
+
+export const bloubShapes: readonly [BloubShapeOption, ...BloubShapeOption[]] = [
+  { id: "circle", label: "圆团" },
+  { id: "triangle", label: "三角" },
+  { id: "diamond", label: "菱钻" },
+  { id: "squircle", label: "方圆" },
+  { id: "capsule", label: "胶囊" },
+  { id: "hexagon", label: "六角" },
+  { id: "pebble", label: "鹅卵" },
+  { id: "cloud", label: "云朵" },
+  { id: "droplet", label: "水滴" },
+  { id: "ghost", label: "幽灵" },
+  { id: "spark", label: "星芒" },
+  { id: "pentagon", label: "五角" },
+  { id: "octopus", label: "章鱼" },
+  { id: "flower", label: "花朵" },
+];
+
+export interface BloubExpressionOption {
+  readonly id: BloubExpressionId;
+  readonly label: string;
+}
+
+export const bloubExpressions: readonly [BloubExpressionOption, ...BloubExpressionOption[]] = [
+  { id: "natural", label: "自然" },
+  { id: "focus", label: "专注" },
+  { id: "curious", label: "好奇" },
+  { id: "unsure", label: "疑惑" },
+  { id: "smile", label: "微笑" },
+  { id: "surprise", label: "惊讶" },
+  { id: "concern", label: "关切" },
+  { id: "firm", label: "坚定" },
+  { id: "drowsy", label: "困倦" },
+];
+
+export interface BloubMaterialOption {
+  readonly id: BloubPhase1MaterialId;
+  readonly label: string;
+}
+
+export const bloubMaterials: readonly [BloubMaterialOption, ...BloubMaterialOption[]] = [
+  { id: "flat", label: "扁平" },
+  { id: "sticker", label: "贴纸" },
+  { id: "matrix", label: "点阵" },
+];
 
 export type AvatarStyleId = "dot" | "minimal" | "blush" | "spark" | "visor" | "pixel";
 
@@ -24,7 +107,7 @@ export const DEFAULT_AVATAR_STYLE: AvatarStyleId = "dot";
 export const avatarStyleOf = (id?: string | null): AvatarStyleId =>
   avatarStyles.find((s) => s.id === id)?.id ?? DEFAULT_AVATAR_STYLE;
 
-export type AvatarShapeId =
+export type LegacyAvatarShapeId =
   | "jelly"
   | "circle"
   | "torpedo"
@@ -38,6 +121,8 @@ export type AvatarShapeId =
   | "pill"
   | "pentagon"
   | "wave";
+
+export type AvatarShapeId = BloubShapeId | LegacyAvatarShapeId;
 
 export interface AvatarShape {
   id: AvatarShapeId;

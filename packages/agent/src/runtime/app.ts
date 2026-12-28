@@ -34,6 +34,13 @@ import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { isChatFilePath, savedChatFilePath, transferChatFile } from "./chat-files.ts";
+import { normalizeStoredBotAvatar } from "./bot-avatar.ts";
+import {
+  DEFAULT_BLOUB_COLOR,
+  DEFAULT_BLOUB_EXPRESSION,
+  DEFAULT_BLOUB_MATERIAL,
+  DEFAULT_BLOUB_SHAPE,
+} from "../bloub-avatar.ts";
 import type { createModels } from "@earendil-works/pi-ai/models";
 import type {
   AgentMessage,
@@ -513,6 +520,7 @@ export class DeepBotApp {
             : l.data.defaultModelConfigId;
         }
         delete legacy.provider; delete legacy.model;
+        normalizeStoredBotAvatar(bot);
       }
       if (this.options.modelSettings) Object.assign(l.data, this.options.modelSettings.view());
       if (!l.data.bots.length && !l.localBootstrapped) {
@@ -865,8 +873,10 @@ export class DeepBotApp {
   defaultBot(input: Partial<Bot> & { id: string; name: string }, l: Ledger): Bot {
     return {
       threadId: `dm:${input.id}`,
-      shape: "flower",
-      color: "#F4B860",
+      shape: DEFAULT_BLOUB_SHAPE,
+      color: DEFAULT_BLOUB_COLOR,
+      avatarExpression: DEFAULT_BLOUB_EXPRESSION,
+      avatarMaterial: DEFAULT_BLOUB_MATERIAL,
       instructions: "",
       modelConfigId: l.data.defaultModelConfigId,
       maxConcurrent: DEFAULT_BOT_MAX_CONCURRENT,

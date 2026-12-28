@@ -41,6 +41,9 @@ export function directoryBot(b: Bot): Bot {
   return {
     id: b.id, threadId: b.threadId, name: b.name, color: b.color, shape: b.shape,
     ...(b.avatarStyle !== undefined ? { avatarStyle: b.avatarStyle } : {}),
+    ...(b.avatarExpression !== undefined ? { avatarExpression: b.avatarExpression } : {}),
+    ...(b.avatarMaterial !== undefined ? { avatarMaterial: b.avatarMaterial } : {}),
+    ...(b.avatarView !== undefined ? { avatarView: b.avatarView } : {}),
     ...(b.avatarImage !== undefined ? { avatarImage: b.avatarImage } : {}),
     instructions: "", folders: [], workspace: "", modelConfigId: "",
     ...(b.createdAt !== undefined ? { createdAt: b.createdAt } : {}),
@@ -72,10 +75,13 @@ export function compactDirectory(view: PeerBotView, requestId: string, messages?
   for (const m of messages ?? []) previews.set(m.threadId, m);
   return { kind: "directory.page", requestId, canCreate: true, previewVersion: 1, panelVersion: 2, routineVersion: 2, fileTransferVersion: 1, seq: view.seq, label: view.hostLabel,
     bots: view.bots.map(b => {
-      const { id, threadId, name, color, shape, avatarStyle, avatarImage, createdAt, pinned, pinnedAt, lastReplyAt, supervisor, ownerEpoch, migratable, runningWorkCount, hidden } = b;
+      const { id, threadId, name, color, shape, avatarStyle, avatarExpression, avatarMaterial, avatarView, avatarImage, createdAt, pinned, pinnedAt, lastReplyAt, supervisor, ownerEpoch, migratable, runningWorkCount, hidden } = b;
       return {
         id, threadId, name, color, shape,
         ...(avatarStyle !== undefined ? { avatarStyle } : {}),
+        ...(avatarExpression !== undefined ? { avatarExpression } : {}),
+        ...(avatarMaterial !== undefined ? { avatarMaterial } : {}),
+        ...(avatarView !== undefined ? { avatarView } : {}),
         ...(avatarImage !== undefined ? { avatarImage } : {}),
         ...(hidden ? { hidden } : {}),
         ...previewEntry(previews.get(threadId)), ...(createdAt !== undefined ? { createdAt } : {}),

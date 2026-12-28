@@ -181,6 +181,41 @@ export type ApprovalAuditRecord = {
 
 export const BOT_AVATAR_STYLES = ["dot", "minimal", "blush", "spark", "visor", "pixel"] as const;
 export type BotAvatarStyle = typeof BOT_AVATAR_STYLES[number];
+export const BLOUB_SHAPES = [
+  "circle",
+  "triangle",
+  "diamond",
+  "squircle",
+  "capsule",
+  "hexagon",
+  "pebble",
+  "cloud",
+  "droplet",
+  "ghost",
+  "spark",
+  "pentagon",
+  "octopus",
+  "flower",
+] as const;
+export type BloubShapeId = typeof BLOUB_SHAPES[number];
+export const BLOUB_EXPRESSIONS = [
+  "natural",
+  "focus",
+  "curious",
+  "unsure",
+  "smile",
+  "surprise",
+  "concern",
+  "firm",
+  "drowsy",
+] as const;
+export type BloubExpressionId = typeof BLOUB_EXPRESSIONS[number];
+export const BLOUB_MATERIALS = ["flat", "sticker", "matrix", "plush"] as const;
+export type BloubMaterialId = typeof BLOUB_MATERIALS[number];
+export const BLOUB_PHASE1_MATERIALS = ["flat", "sticker", "matrix"] as const;
+export type BloubPhase1MaterialId = typeof BLOUB_PHASE1_MATERIALS[number];
+export const BLOUB_VIEWS = ["auto", "center", "up", "side"] as const;
+export type BloubViewId = typeof BLOUB_VIEWS[number];
 export const BOT_AVATAR_IMAGE_MAX_BYTES = 6 * 1024 * 1024;
 export const BOT_AVATAR_IMAGE_STORED_MAX_BYTES = 96 * 1024;
 
@@ -190,8 +225,14 @@ export type Bot = {
   name: string;
   shape: string;
   color: string;
-  /** Built-in cute 2D avatar style ID (omitted defaults to "dot"). */
+  /** Legacy built-in 2D avatar style ID (kept for backward compatibility with older clients). */
   avatarStyle?: string;
+  /** Bloub resting expression ID (omitted falls back to legacy style mapping or "natural"). */
+  avatarExpression?: BloubExpressionId;
+  /** Bloub material ID (omitted falls back to legacy style mapping or "flat"). */
+  avatarMaterial?: BloubMaterialId;
+  /** Bloub camera view preset (omitted defaults to "auto"). */
+  avatarView?: BloubViewId;
   /** Optional custom local avatar stored as a compact validated data:image/... URI. */
   avatarImage?: string;
   runningWorkCount?: number;
@@ -1136,10 +1177,16 @@ export type Command =
   | { type: "artifact.open"; artifactId: string }
   | {
       type: "bot.upsert";
-      bot: Omit<Partial<Bot>, "agentConfig" | "thinkingLevel" | "approvalPolicy" | "avatarStyle" | "avatarImage"> & {
+      bot: Omit<
+        Partial<Bot>,
+        "agentConfig" | "thinkingLevel" | "approvalPolicy" | "avatarStyle" | "avatarExpression" | "avatarMaterial" | "avatarView" | "avatarImage"
+      > & {
         id: string;
         name: string;
         avatarStyle?: string | null;
+        avatarExpression?: string | null;
+        avatarMaterial?: string | null;
+        avatarView?: string | null;
         avatarImage?: string | null;
         agentConfig?: BotAgentConfig | null;
         thinkingLevel?: ExecutorSettings["thinkingLevel"] | null;

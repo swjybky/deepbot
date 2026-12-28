@@ -957,10 +957,26 @@ setAgentTransport({
   }
   if (command.type === "bot.upsert") {
    const old = snapshot.bots.find((b) => b.id === command.bot.id);
-   const { avatarStyle: rawAvatarStyle, avatarImage: rawAvatarImage, agentConfig: rawAgentConfig, thinkingLevel: rawThinkingLevel, approvalPolicy: rawApprovalPolicy, ...restBot } = command.bot;
+   const {
+    avatarStyle: rawAvatarStyle,
+    avatarExpression: rawAvatarExpression,
+    avatarMaterial: rawAvatarMaterial,
+    avatarView: rawAvatarView,
+    avatarImage: rawAvatarImage,
+    agentConfig: rawAgentConfig,
+    thinkingLevel: rawThinkingLevel,
+    approvalPolicy: rawApprovalPolicy,
+    ...restBot
+   } = command.bot;
    const next: Snapshot["bots"][number] = { ...bot, pinned: false, createdAt: Date.now(), ...old, ...restBot, threadId: `dm:${command.bot.id}` };
    if (rawAvatarStyle === null) delete next.avatarStyle;
    else if (rawAvatarStyle !== undefined) next.avatarStyle = rawAvatarStyle;
+   if (rawAvatarExpression === null) delete next.avatarExpression;
+   else if (rawAvatarExpression !== undefined) next.avatarExpression = rawAvatarExpression as NonNullable<Snapshot["bots"][number]["avatarExpression"]>;
+   if (rawAvatarMaterial === null) delete next.avatarMaterial;
+   else if (rawAvatarMaterial !== undefined) next.avatarMaterial = rawAvatarMaterial as NonNullable<Snapshot["bots"][number]["avatarMaterial"]>;
+   if (rawAvatarView === null) delete next.avatarView;
+   else if (rawAvatarView !== undefined) next.avatarView = rawAvatarView as NonNullable<Snapshot["bots"][number]["avatarView"]>;
    if (rawAvatarImage === null) delete next.avatarImage;
    else if (rawAvatarImage !== undefined) next.avatarImage = rawAvatarImage;
    if (rawAgentConfig === null) delete next.agentConfig;

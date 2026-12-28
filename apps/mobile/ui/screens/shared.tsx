@@ -1,12 +1,15 @@
 import { AnimatedValue, computed, keyboardFrame, safeArea, signal, Text, token, View, type JSX } from "nsh";
 import { Input, Popover, Tab, Tabs, type Placement } from "nsh/base";
 import { BotAvatar, type AvatarMood } from "../../../desktop/ui/components/BotAvatar";
+import { UserAvatar } from "../../../desktop/ui/components/UserAvatar";
 import { Icon } from "../../../desktop/ui/components/Icon";
 import { popoverAnchorStyle, popoverEdgeStyle, StaggerRow } from "../../../desktop/ui/components/motion";
 import { Pressable } from "../../../desktop/ui/components/Pressable";
 import { PulsingDots } from "../../../desktop/ui/components/PulsingDots";
-import { avatarShapes, botFill } from "../../../desktop/ui/theme/avatar";
+import { botFill, resolveBloubShape } from "../../../desktop/ui/theme/avatar";
 import * as m from "../client";
+
+export { UserAvatar };
 
 export const round = "h-11 w-11 shrink-0 items-center justify-center rounded-full border border-edge bg-card";
 export const bar = "h-16 shrink-0 flex-row items-center justify-between gap-2 px-4";
@@ -40,9 +43,12 @@ export function HeaderBar(p: { children?: JSX.Element; testID?: string }) {
 export function Avatar(p: { bot: m.BotItem; size: number; mood?: AvatarMood }) {
   return (
     <BotAvatar
-      shape={avatarShapes.find(s => s.id === p.bot.shape)?.id ?? "jelly"}
+      shape={resolveBloubShape(p.bot.shape, p.bot.id)}
       color={p.bot.color}
       style={p.bot.avatarStyle}
+      expression={p.bot.avatarExpression}
+      material={p.bot.avatarMaterial}
+      view={p.bot.avatarView}
       image={p.bot.avatarImage}
       size={p.size}
       mood={p.mood}

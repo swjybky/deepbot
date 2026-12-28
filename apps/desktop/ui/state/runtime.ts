@@ -64,6 +64,7 @@ export const rtAccount = signal<SnapshotView["account"]>(initial.account);
 export const rtLocalHost = signal<SnapshotView["localHost"]>(initial.localHost);
 export const rtTyping = signal<SnapshotView["typing"]>(initial.typing);
 export const rtChatActivity = signal<SnapshotView["chatActivity"]>(initial.chatActivity);
+export const rtErrors = signal<SnapshotView["errors"]>(initial.errors);
 export const rtThreadHistory = signal<SnapshotView["threadHistory"]>(initial.threadHistory);
 
 function indexMessagesByThread(messages: readonly Message[]): Map<string, Message[]> {
@@ -96,6 +97,7 @@ function setSnapshot(next: SnapshotView, nextMessagesByThread?: ReadonlyMap<stri
   if (next.localHost !== prev.localHost) rtLocalHost.set(next.localHost);
   if (next.typing !== prev.typing) rtTyping.set(next.typing);
   if (next.chatActivity !== prev.chatActivity) rtChatActivity.set(next.chatActivity);
+  if (next.errors !== prev.errors) rtErrors.set(next.errors);
   if (next.threadHistory !== prev.threadHistory) rtThreadHistory.set(next.threadHistory);
 }
 

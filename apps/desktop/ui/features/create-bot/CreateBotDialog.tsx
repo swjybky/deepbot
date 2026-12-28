@@ -6,7 +6,7 @@ import { createBot } from "../../state/bots";
 import { dismissFeedback } from "../../state/feedback";
 import { ensureLocalAgentModelsLoaded, localAgentRefreshing, refreshLocalAgentModels } from "../../state/local-agents";
 import { closeModal, modal, openBot } from "../../state/ui";
-import { botColors, DEFAULT_AVATAR_STYLE, type AvatarShapeId, type AvatarStyleId } from "../../theme/avatar";
+import { DEFAULT_AVATAR_STYLE, DEFAULT_BLOUB_COLOR, DEFAULT_BLOUB_SHAPE, type AvatarShapeId, type AvatarStyleId } from "../../theme/avatar";
 import { ImportBot } from "./ImportBot";
 
 const tabs = [
@@ -24,10 +24,10 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
   const thinkingLevel = signal<ExecutorSettings["thinkingLevel"] | undefined>(undefined);
   const selectedModel = () => modelConfigId() || runtime().defaultModelConfigId;
   const avatarMode = signal<BotAvatarMode>("builtin");
-  const shape = signal<AvatarShapeId>("jelly");
+  const shape = signal<AvatarShapeId>(DEFAULT_BLOUB_SHAPE);
   const avatarStyle = signal<AvatarStyleId>(DEFAULT_AVATAR_STYLE);
   const avatarImage = signal<string | undefined>(undefined);
-  const color = signal<string>(botColors[2].hex);
+  const color = signal<string>(DEFAULT_BLOUB_COLOR);
   const activeImage = () => (avatarMode() === "image" ? avatarImage() : undefined);
   const canCreate = () => name().trim().length > 0 && (Boolean(agentConfig()) || runtime().modelConfigs.some(c => c.id === selectedModel()));
 
@@ -39,9 +39,10 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
     agentConfig.set(undefined);
     thinkingLevel.set(undefined);
     avatarMode.set("builtin");
-    shape.set("jelly");
+    shape.set(DEFAULT_BLOUB_SHAPE);
     avatarStyle.set(DEFAULT_AVATAR_STYLE);
     avatarImage.set(undefined);
+    color.set(DEFAULT_BLOUB_COLOR);
   };
   const submit = () => {
     if (!canCreate()) return;

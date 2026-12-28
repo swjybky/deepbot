@@ -4,7 +4,7 @@ import { BotAvatar } from "../../desktop/ui/components/BotAvatar";
 import { Icon } from "../../desktop/ui/components/Icon";
 import { popoverAnchorStyle, popoverEdgeStyle, StaggerRow } from "../../desktop/ui/components/motion";
 import { Pressable } from "../../desktop/ui/components/Pressable";
-import { avatarShapes } from "../../desktop/ui/theme/avatar";
+import { resolveBloubShape } from "../../desktop/ui/theme/avatar";
 import { chat, workOverview } from "./client";
 import { MOBILE_MOTION_MS } from "./screens/shared";
 import { workRowKey, type WorkList, type WorkOverviewRow } from "./work-overview";
@@ -85,7 +85,18 @@ function WorkSection(p: { kind: WorkList; rows: WorkOverviewRow[]; total: number
           accessibilityLabel={`${bot().name}，${row().hostLabel}，${row().count} 件${row().unseen ? `，${row().unseen} 未看` : ""}`}
           testID={`mobile-work-overview-${p.kind}-bot-${bot().id}`}
           onPress={() => { p.close(); chat(bot(), p.kind); }}>
-          <BotAvatar shape={avatarShapes.find(shape => shape.id === bot().shape)?.id ?? "jelly"} color={bot().color} style={bot().avatarStyle} image={bot().avatarImage} size={30} mood={p.kind === "running" ? "working" : row().unseen > 0 ? "attention" : "awake"} seed={bot().id}/>
+          <BotAvatar
+            shape={resolveBloubShape(bot().shape, bot().id)}
+            color={bot().color}
+            style={bot().avatarStyle}
+            expression={bot().avatarExpression}
+            material={bot().avatarMaterial}
+            view={bot().avatarView}
+            image={bot().avatarImage}
+            size={30}
+            mood={p.kind === "running" ? "working" : row().unseen > 0 ? "attention" : "awake"}
+            seed={bot().id}
+          />
           <View class="min-w-0 flex-1">
             <Text class="line-clamp-1 text-body text-popover-foreground">{bot().name}</Text>
             <Text class="line-clamp-1 text-caption text-muted-foreground">{row().hostLabel}</Text>

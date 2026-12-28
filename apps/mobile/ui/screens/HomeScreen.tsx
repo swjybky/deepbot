@@ -5,7 +5,7 @@ import { UnreadBadge } from "../../../desktop/ui/components/UnreadBadge";
 import * as m from "../client";
 import { plainSummary } from "../text";
 import { WorkOverview } from "../WorkOverview";
-import { Action, Avatar, chatStageProgress, Circle, HeaderBar, Notice, round, safeBottom, safeLeft, safeRight } from "./shared";
+import { Action, Avatar, chatStageProgress, Circle, HeaderBar, Notice, round, safeBottom, safeLeft, safeRight, UserAvatar } from "./shared";
 
 function time(value: number) {
   if (!value) return "";
@@ -52,7 +52,7 @@ export function HomeScreen(p: { obscured?: boolean }) {
     <HeaderBar testID="mobile-home-header">
       <WorkOverview
         accountButton={<Pressable class={round} testID="mobile-account" accessibilityLabel="我的设置" onPress={() => m.page.set("account")}>
-          <Text class="text-[18px] font-bold text-foreground">{m.accountInitial()}</Text>
+          <UserAvatar name={m.accountAvatarLabel()} seed={m.accountAvatarSeed()} size={32} />
         </Pressable>}
         createButton={<Circle icon="plus" label="新建 Bot" testID="mobile-create-bot" press={m.create} />}>
         <View class="min-w-0 flex-1">

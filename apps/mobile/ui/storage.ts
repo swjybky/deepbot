@@ -23,7 +23,7 @@ export type Mutation =
     };
 export type Outbox = { scope: string; hostId: string; requestId: string; call: Mutation };
 export type Hint = { url: string; email: string };
-export type HomePreview = Pick<DirectoryEntry, "id" | "threadId" | "name" | "shape" | "color" | "avatarStyle" | "avatarImage" | "pinned" | "migratable"> & {
+export type HomePreview = Pick<DirectoryEntry, "id" | "threadId" | "name" | "shape" | "color" | "avatarStyle" | "avatarExpression" | "avatarMaterial" | "avatarView" | "avatarImage" | "pinned" | "migratable"> & {
   hostId: string; epoch: number; summary: string; time: number; pinnedAt: number;
 };
 type OldAccount = Hint & { accountId: string; phoneId: string };

@@ -1,27 +1,43 @@
-import { Canvas, cleanup, computed, effect, Path2D, Scroll, signal, Text, token, untracked, View } from "nsh";
+import { Canvas, cleanup, computed, effect, Scroll, signal, Text, token, untracked, View } from "nsh";
 import type { ShareInvitePreview } from "../../../../../packages/agent/src/protocol";
+import { precomputedBloubShape } from "../../avatar/bloub-profiles";
+import { BLOUB_VIEW_EXTENT } from "../../avatar/bloub-renderer";
 import { BotAvatar, Button, Group, Icon, IconTile, ListRow, ModalBody, ModalFooter, StatusDot, TextField, UserAvatar } from "../../components";
 import { shapeOf } from "../../state/bots";
 import { dismissFeedback, notify } from "../../state/feedback";
 import { canSend, requestShare, runtime } from "../../state/runtime";
 import { inviteClock, shareErrorMessage } from "../../state/sharing";
 import { openModal, settingsSection } from "../../state/ui";
-import { avatarShapes } from "../../theme/avatar";
 
 function EmptyAvatar() {
-  const path = new Path2D(avatarShapes[0].d);
-  return <View class="size-[120px] items-center">
+  const cloud = precomputedBloubShape("cloud");
+  return <View class="size-[120px] items-center justify-center">
     <Canvas style={{ width: 120, height: 120 }} draw={(ctx, size) => {
-      ctx.scale(size.width / 48, size.height / 48);
-      ctx.translate(0, 2.5);
+      const scale = Math.min(size.width, size.height) / BLOUB_VIEW_EXTENT;
+      const radii = cloud.radii;
+      const n = radii.length;
+      ctx.save();
+      ctx.translate(size.width / 2, size.height / 2);
+      ctx.scale(scale, scale);
+      ctx.beginPath();
+      for (let i = 0; i < n; i += 2) {
+        const a = (i / n) * Math.PI * 2;
+        const r = radii[i] ?? 1;
+        const x = Math.cos(a) * r;
+        const y = Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
       ctx.fillStyle = token("secondary");
-      ctx.fill(path);
+      ctx.fill();
       ctx.strokeStyle = token("input");
-      ctx.lineWidth = 0.6;
-      ctx.setLineDash([1.6, 1.4]);
-      ctx.stroke(path);
+      ctx.lineWidth = 1.5 / scale;
+      ctx.setLineDash([4 / scale, 3.5 / scale]);
+      ctx.stroke();
+      ctx.restore();
     }} />
-    <View class="pointer-events-none absolute top-14"><Icon name="link" size={26} color={token("faint-foreground")} /></View>
+    <View class="pointer-events-none absolute"><Icon name="link" size={26} color={token("faint-foreground")} /></View>
   </View>;
 }
 
@@ -87,7 +103,12 @@ export function ImportBot(props: { onClose: () => void; onImported: (id: string)
       <ModalBody>
         <View class="items-center gap-5">
           <If when={!!identity()} else={<EmptyAvatar />}>
-            <BotAvatar shape={shapeOf(identity()?.shape ?? "")} color={identity()?.color ?? token("input")} size={120} />
+            <BotAvatar
+              shape={shapeOf(identity()?.shape ?? "", identity()?.botId)}
+              color={identity()?.color ?? token("input")}
+              seed={identity()?.botId}
+              size={120}
+            />
             <View class="-mt-2 items-center gap-0.5" testID="import-bot-preview">
               <Text class="text-heading font-semibold text-foreground">{identity()?.name}</Text>
               <View class="flex-row items-center gap-1.5">

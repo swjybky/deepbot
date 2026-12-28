@@ -1,11 +1,29 @@
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import {
+  BLOUB_EXPRESSIONS,
+  BLOUB_MATERIALS,
+  BLOUB_SHAPES,
+  BLOUB_VIEWS,
   BOT_AVATAR_IMAGE_MAX_BYTES,
   BOT_AVATAR_IMAGE_STORED_MAX_BYTES,
   BOT_AVATAR_STYLES,
   CHAT_IMAGE_PIXELS,
+  type BloubExpressionId,
+  type BloubMaterialId,
+  type BloubShapeId,
+  type BloubViewId,
+  type Bot,
   type BotAvatarStyle,
 } from "../protocol.ts";
+import {
+  LEGACY_SHAPE_TO_BLOUB,
+  isBloubExpressionId,
+  isBloubMaterialId,
+  isBloubShapeId,
+  isBloubViewId,
+  mapLegacyAvatarStyle,
+  resolveBloubShape,
+} from "../bloub-avatar.ts";
 import { imageHeader } from "./chat-images.ts";
 
 const DATA_IMAGE_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i;
@@ -17,6 +35,72 @@ export function normalizeBotAvatarStyle(raw: string): BotAvatarStyle {
     return trimmed as BotAvatarStyle;
   }
   throw new Error("不支持的 Bot 头像款式");
+}
+
+/** Validates and idempotently normalizes a Bloub or legacy shape into a canonical BloubShapeId. */
+export function normalizeBotShape(raw: string): BloubShapeId {
+  const trimmed = raw.trim();
+  if (isBloubShapeId(trimmed)) return trimmed;
+  const mapped = LEGACY_SHAPE_TO_BLOUB[trimmed];
+  if (mapped) return mapped;
+  throw new Error(`不支持的 Bot 头像形状（支持：${BLOUB_SHAPES.join(", ")}）`);
+}
+
+export function normalizeBotAvatarExpression(raw: string): BloubExpressionId {
+  const trimmed = raw.trim();
+  if (isBloubExpressionId(trimmed)) return trimmed;
+  throw new Error(`不支持的 Bot 头像表情（支持：${BLOUB_EXPRESSIONS.join(", ")}）`);
+}
+
+export function normalizeBotAvatarMaterial(raw: string): BloubMaterialId {
+  const trimmed = raw.trim();
+  if (isBloubMaterialId(trimmed)) return trimmed;
+  throw new Error(`不支持的 Bot 头像材质（支持：${BLOUB_MATERIALS.join(", ")}）`);
+}
+
+export function normalizeBotAvatarView(raw: string): BloubViewId {
+  const trimmed = raw.trim();
+  if (isBloubViewId(trimmed)) return trimmed;
+  throw new Error(`不支持的 Bot 头像视角（支持：${BLOUB_VIEWS.join(", ")}）`);
+}
+
+/**
+ * Idempotently migrates a persisted Bot's legacy shape/style fields to canonical Bloub fields.
+ * Preserves existing `color`, `avatarStyle`, and custom `avatarImage` without loss.
+ */
+export function normalizeStoredBotAvatar(bot: Bot): boolean {
+  let mutated = false;
+  const nextShape = resolveBloubShape(bot.shape, bot.id);
+  if (bot.shape !== nextShape) {
+    bot.shape = nextShape;
+    mutated = true;
+  }
+  const legacyStyle = mapLegacyAvatarStyle(bot.avatarStyle);
+  if (!isBloubExpressionId(bot.avatarExpression)) {
+    const nextExpression = legacyStyle?.expression;
+    if (nextExpression) {
+      bot.avatarExpression = nextExpression;
+      mutated = true;
+    } else if (bot.avatarExpression !== undefined) {
+      delete bot.avatarExpression;
+      mutated = true;
+    }
+  }
+  if (!isBloubMaterialId(bot.avatarMaterial)) {
+    const nextMaterial = legacyStyle?.material;
+    if (nextMaterial) {
+      bot.avatarMaterial = nextMaterial;
+      mutated = true;
+    } else if (bot.avatarMaterial !== undefined) {
+      delete bot.avatarMaterial;
+      mutated = true;
+    }
+  }
+  if (bot.avatarView !== undefined && !isBloubViewId(bot.avatarView)) {
+    delete bot.avatarView;
+    mutated = true;
+  }
+  return mutated;
 }
 
 /**

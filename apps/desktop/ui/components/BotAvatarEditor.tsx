@@ -2,7 +2,7 @@ import { Picker, signal, Text, token, View, type JSX } from "nsh";
 import { Input, type InputProps } from "nsh/base";
 import { BOT_AVATAR_IMAGE_MAX_BYTES, CHAT_IMAGE_PIXELS } from "../../../../packages/agent/src/protocol";
 import { errorMessage } from "../../../../packages/agent/src/wire-values";
-import { avatarShapes, avatarStyles, botColors, type AvatarShapeId, type AvatarStyleId } from "../theme/avatar";
+import { avatarShapes, avatarStyles, botColors, resolveBloubShape, type AvatarShapeId, type AvatarStyleId } from "../theme/avatar";
 import { extractHtmlDataImageFiles, sniffSupportedImageMime, type InputImageFile } from "../features/chat/pasted-images";
 import { readImageSize } from "../state/chat-images";
 import { notify } from "../state/feedback";
@@ -183,7 +183,7 @@ export function BotAvatarEditor(props: BotAvatarEditorProps): JSX.Element {
               <View {...hover.handlers}>
                 <Pressable
                   role="radio"
-                  selected={!props.image && props.shape === s.id}
+                  selected={!props.image && (props.shape === s.id || resolveBloubShape(s.id) === props.shape)}
                   accessibilityLabel={`形状 ${s.label}`}
                   testID={`${prefix()}-avatar-shape-${s.id}`}
                   onPress={() => props.onShapeChange(s.id)}
@@ -194,7 +194,7 @@ export function BotAvatarEditor(props: BotAvatarEditorProps): JSX.Element {
                     color={props.color}
                     style={props.style}
                     size={isPanel() ? 32 : 36}
-                    mood={props.shape === s.id ? "awake" : "resting"}
+                    mood={props.shape === s.id || resolveBloubShape(s.id) === props.shape ? "awake" : "resting"}
                     seed={s.id}
                     hover={hover}
                   />

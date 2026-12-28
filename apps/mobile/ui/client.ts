@@ -298,7 +298,17 @@ export const homeConnecting = () => !connected() || hosts().some(h => h.online &
 export const homeOwnerOffline = (bot: BotItem) => (bot.share ? shareDirectoryReady() : connected()) && owner(bot.hostId)?.online === false;
 const reason = (e: unknown) => e instanceof Error ? e.message : String(e);
 const uid = () => crypto.randomUUID();
-export function accountInitial() { return "D"; }
+export function accountAvatarSeed() {
+  const c = session()?.credentials;
+  return c?.accountId || c?.email || "deepbot";
+}
+export function accountAvatarLabel() {
+  const email = session()?.credentials.email?.trim();
+  return email ? email.split("@", 1)[0] || email : "deepbot";
+}
+export function accountInitial() {
+  return accountAvatarLabel().slice(0, 1).toUpperCase() || "D";
+}
 let relay: DeviceRelay | undefined, active = true, viewToken = 0, activation = 0;
 let backgroundTimer: ReturnType<typeof setTimeout> | undefined;
 const threadCache = new ThreadCache();
@@ -732,8 +742,26 @@ function updateHomeDirectory(rows: BotItem[], c: Session["credentials"] | undefi
   const next = [...rows, ...restored];
   homeBots.set(next);
   if (!connected() || !c) return;
-  const cache: HomePreview[] = next.filter(b => !b.share).map(({ id, threadId, name, shape, color, avatarStyle, avatarImage, pinned, pinnedAt, migratable, hostId, epoch, summary, time }) =>
-    ({ id, threadId, name, shape, color, ...(avatarStyle ? { avatarStyle } : {}), ...(avatarImage ? { avatarImage } : {}), pinned, pinnedAt, migratable, hostId, epoch, summary, time }));
+  const cache: HomePreview[] = next.filter(b => !b.share).map(({ id, threadId, name, shape, color, avatarStyle, avatarExpression, avatarMaterial, avatarView, avatarImage, pinned, pinnedAt, migratable, hostId, epoch, summary, time }) =>
+    ({
+      id,
+      threadId,
+      name,
+      shape,
+      color,
+      ...(avatarStyle ? { avatarStyle } : {}),
+      ...(avatarExpression ? { avatarExpression } : {}),
+      ...(avatarMaterial ? { avatarMaterial } : {}),
+      ...(avatarView ? { avatarView } : {}),
+      ...(avatarImage ? { avatarImage } : {}),
+      pinned,
+      pinnedAt,
+      migratable,
+      hostId,
+      epoch,
+      summary,
+      time,
+    }));
   const snapshot = JSON.stringify(cache);
   if (snapshot === savedHomeDirectory) return;
   savedHomeDirectory = snapshot;

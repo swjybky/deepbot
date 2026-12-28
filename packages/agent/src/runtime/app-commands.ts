@@ -8,6 +8,10 @@ import {
   LOCAL_AGENT_IDS,
   isChatSend,
   type AgentMessage,
+  type BloubExpressionId,
+  type BloubMaterialId,
+  type BloubShapeId,
+  type BloubViewId,
   type BotOwnershipStatus,
   type BotPlacement,
   type ChatImage,
@@ -23,7 +27,15 @@ import { normalizeBotApprovalPolicy } from "../policy/approval-policy.ts";
 import { messageLinkPath } from "./preview-source.ts";
 import { openLocalMessageFile } from "./artifact-files.ts";
 import { readChatImage, resolveChatImageFile, saveChatImages } from "./chat-images.ts";
-import { normalizeBotAvatarImage, normalizeBotAvatarStyle } from "./bot-avatar.ts";
+import {
+  normalizeBotAvatarExpression,
+  normalizeBotAvatarImage,
+  normalizeBotAvatarMaterial,
+  normalizeBotAvatarStyle,
+  normalizeBotAvatarView,
+  normalizeBotShape,
+} from "./bot-avatar.ts";
+import { mapLegacyAvatarStyle } from "../bloub-avatar.ts";
 import { saveChatFiles } from "./chat-files.ts";
 import {
   MessageArchivePageDoc,
@@ -918,8 +930,12 @@ export async function executeLocalCommand(
     return { seq: await app.sequence(), events: captured };
   }
   let preNewBotLease: { migratable: boolean; ownerEpoch: number; homeHostId: string; placement: BotPlacement; ownershipStatus: BotOwnershipStatus } | undefined;
+  let preparedBotShape: BloubShapeId | undefined;
   let preparedBotAvatarImage: string | null | undefined;
   let preparedBotAvatarStyle: string | null | undefined;
+  let preparedBotAvatarExpression: BloubExpressionId | null | undefined;
+  let preparedBotAvatarMaterial: BloubMaterialId | null | undefined;
+  let preparedBotAvatarView: BloubViewId | null | undefined;
   if (cmd.type === "work.reassign") await app.ensureRemoteHerdrAvailable(cmd.assignee);
   if (cmd.type === "rule.upsert" && cmd.rule?.assignee === "herdr" && (cmd.rule.herdrAgent || cmd.rule.herdrModel || cmd.rule.herdrThinkingLevel)) {
     const preSnap = await app.ledgerSnapshot();
@@ -956,10 +972,28 @@ export async function executeLocalCommand(
       if (!oldPre && cmd.bot.skillIds === undefined && preSnap.data.settings.defaultSkillIds?.length) {
         await app.skills.refreshIfStale();
       }
+      if (cmd.bot.shape !== undefined) {
+        preparedBotShape = normalizeBotShape(cmd.bot.shape);
+      }
       if (cmd.bot.avatarStyle === null) {
         preparedBotAvatarStyle = null;
       } else if (cmd.bot.avatarStyle !== undefined) {
         preparedBotAvatarStyle = normalizeBotAvatarStyle(cmd.bot.avatarStyle);
+      }
+      if (cmd.bot.avatarExpression === null) {
+        preparedBotAvatarExpression = null;
+      } else if (cmd.bot.avatarExpression !== undefined) {
+        preparedBotAvatarExpression = normalizeBotAvatarExpression(cmd.bot.avatarExpression);
+      }
+      if (cmd.bot.avatarMaterial === null) {
+        preparedBotAvatarMaterial = null;
+      } else if (cmd.bot.avatarMaterial !== undefined) {
+        preparedBotAvatarMaterial = normalizeBotAvatarMaterial(cmd.bot.avatarMaterial);
+      }
+      if (cmd.bot.avatarView === null) {
+        preparedBotAvatarView = null;
+      } else if (cmd.bot.avatarView !== undefined) {
+        preparedBotAvatarView = normalizeBotAvatarView(cmd.bot.avatarView);
       }
       if (cmd.bot.avatarImage === null) {
         preparedBotAvatarImage = null;
@@ -1024,8 +1058,31 @@ export async function executeLocalCommand(
                 migratable: false,
                 ownershipStatus: "active" as const,
               };
-        const { share: _shareProjection, avatarStyle: _rawAvatarStyle, avatarImage: _rawAvatarImage, agentConfig: rawAgentConfig, thinkingLevel: rawThinkingLevel, skillIds: rawSkillIds, approvalPolicy: rawApprovalPolicy, ...editable } = cmd.bot;
-        const b = app.defaultBot({ ...old, ...editable, ...ownershipFields }, l);
+        const {
+          share: _shareProjection,
+          shape: _rawShape,
+          avatarStyle: _rawAvatarStyle,
+          avatarExpression: _rawAvatarExpression,
+          avatarMaterial: _rawAvatarMaterial,
+          avatarView: _rawAvatarView,
+          avatarImage: _rawAvatarImage,
+          agentConfig: rawAgentConfig,
+          thinkingLevel: rawThinkingLevel,
+          skillIds: rawSkillIds,
+          approvalPolicy: rawApprovalPolicy,
+          ...editable
+        } = cmd.bot;
+        const b = app.defaultBot(
+          {
+            ...old,
+            ...editable,
+            ...(preparedBotShape !== undefined ? { shape: preparedBotShape } : {}),
+            ...ownershipFields,
+          },
+          l,
+        );
+        const mappedFromStyle =
+          typeof preparedBotAvatarStyle === "string" ? mapLegacyAvatarStyle(preparedBotAvatarStyle) : undefined;
         if (preparedBotAvatarStyle === null) {
           delete b.avatarStyle;
         } else if (preparedBotAvatarStyle !== undefined) {
@@ -1034,6 +1091,33 @@ export async function executeLocalCommand(
           b.avatarStyle = old.avatarStyle;
         } else {
           delete b.avatarStyle;
+        }
+        if (preparedBotAvatarExpression === null) {
+          delete b.avatarExpression;
+        } else if (preparedBotAvatarExpression !== undefined) {
+          b.avatarExpression = preparedBotAvatarExpression;
+        } else if (mappedFromStyle) {
+          b.avatarExpression = mappedFromStyle.expression;
+        } else if (old?.avatarExpression) {
+          b.avatarExpression = old.avatarExpression;
+        }
+        if (preparedBotAvatarMaterial === null) {
+          delete b.avatarMaterial;
+        } else if (preparedBotAvatarMaterial !== undefined) {
+          b.avatarMaterial = preparedBotAvatarMaterial;
+        } else if (mappedFromStyle) {
+          b.avatarMaterial = mappedFromStyle.material;
+        } else if (old?.avatarMaterial) {
+          b.avatarMaterial = old.avatarMaterial;
+        }
+        if (preparedBotAvatarView === null) {
+          delete b.avatarView;
+        } else if (preparedBotAvatarView !== undefined) {
+          b.avatarView = preparedBotAvatarView;
+        } else if (old?.avatarView) {
+          b.avatarView = old.avatarView;
+        } else {
+          delete b.avatarView;
         }
         if (preparedBotAvatarImage === null) {
           delete b.avatarImage;

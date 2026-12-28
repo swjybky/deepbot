@@ -1,27 +1,36 @@
 import { expect, open, test } from "nsh/test";
 import {
-  avatarMoodPose,
-  eyeLook,
-  glide,
-  glide1D,
-  REST_LOOK,
-  robotEyeLayout,
-  seedPhase,
-  workingLook,
-  type Glide,
-  type Spring1D,
-} from "../ui/components/BotAvatar";
+  BLOUB_EXPRESSIONS,
+  BLOUB_PHASE1_MATERIALS,
+  BLOUB_SHAPES,
+} from "../../../packages/agent/src/protocol";
+import {
+  LEGACY_SHAPE_TO_BLOUB,
+  LEGACY_STYLE_TO_BLOUB,
+  bloubFromSeed,
+  resolveBloubShape,
+  resolveBotBloub,
+  resolveUserBloub,
+} from "../../../packages/agent/src/bloub-avatar";
+import { precomputedBloubShape } from "../ui/avatar/bloub-profiles";
+import { bloubEyeColor, sampleStaticBloubFrame } from "../ui/avatar/bloub-renderer";
+import { resolveBloubMoodDirective } from "../ui/avatar/bloub-mood";
+import { eyeLook, REST_LOOK, seedPhase } from "../ui/components/BotAvatar";
 import { resolveBotAvatarMood } from "../ui/state/bots";
 import {
   avatarBodyPalette,
   avatarStyleOf,
   avatarStyles,
+  BLOUB_COLOR_PALETTE,
+  bloubExpressions,
+  bloubMaterials,
+  bloubShapes,
   botAccentTone,
   botColors,
   DEFAULT_AVATAR_STYLE,
 } from "../ui/theme/avatar";
 
-test("avatar 2D face rests centered and turns toward the mouse on hover", () => {
+test("avatar pointer look rests centered and aims smoothly toward the mouse on hover", () => {
   expect(eyeLook(null, 48)).toEqual(REST_LOOK);
   expect(REST_LOOK).toEqual({ x: 0, y: 0 });
   expect(eyeLook({ x: 24, y: 24 }, 48)).toEqual({ x: 0, y: 0 });
@@ -37,50 +46,115 @@ test("avatar 2D face rests centered and turns toward the mouse on hover", () => 
   expect(Math.abs(Math.hypot(corner.x, corner.y) - 1)).toBeLessThan(1e-9);
 });
 
-test("avatar glide sets off gently, never jumps, and settles without overshooting", () => {
-  for (const [stiffness, firstFrameAtMost, mostlyThereBy] of [[18, 0.08, 300], [6, 0.015, 950]] as const) {
-    let eyes: Glide = { x: 0, y: 0, vx: 0, vy: 0 };
-    let farthest = 0;
-    let at90 = Infinity;
-    for (let time = 16; time <= 3000; time += 16) {
-      eyes = glide(eyes, { x: 1, y: 0 }, 16, stiffness);
-      if (time === 16) expect(eyes.x).toBeLessThan(firstFrameAtMost);
-      if (eyes.x >= 0.9 && at90 === Infinity) at90 = time;
-      farthest = Math.max(farthest, eyes.x);
+test("precomputed Bloub profiles provide 512-sample radii & safeRadii for all 14 shapes with zero invalid values", () => {
+  expect(bloubShapes.length).toBe(14);
+  expect(bloubExpressions.length).toBe(9);
+  expect(bloubMaterials.length).toBe(3);
+
+  for (const shapeId of BLOUB_SHAPES) {
+    const geom = precomputedBloubShape(shapeId);
+    expect(geom.radii.length).toBe(512);
+    expect(geom.safeRadii?.length).toBe(512);
+    for (let i = 0; i < 512; i++) {
+      expect(geom.radii[i]).toBeGreaterThan(0);
+      expect(geom.radii[i]).toBeLessThan(1.4);
+      expect(geom.safeRadii![i]).toBeGreaterThanOrEqual(0);
     }
-    expect(at90).toBeLessThan(mostlyThereBy);
-    expect(farthest).toBeLessThan(1.001);
-    expect(Math.abs(eyes.x - 1)).toBeLessThan(1e-3);
-    expect(eyes.y).toBe(0);
+    const frame = sampleStaticBloubFrame({ shape: shapeId, expression: "natural", size: 48 });
+    expect(frame.body.radii.length).toBe(512);
+    expect(frame.eyes.length).toBe(2);
+    expect(frame.eyes[0]!.points.length).toBeGreaterThanOrEqual(3);
   }
 });
 
-test("avatarStyles includes multiple minimalist no-eye styles and cute 2D robot/dot styles with safe fallback", () => {
-  const noEye = avatarStyles.filter((s) => s.group === "no-eye");
-  const robot = avatarStyles.filter((s) => s.group === "robot");
-  expect(noEye.length).toBeGreaterThanOrEqual(3);
-  expect(robot.length).toBeGreaterThanOrEqual(3);
+test("legacy shape and style mappings are idempotent and preserve existing bot hex colors", () => {
+  expect(resolveBloubShape("jelly")).toBe("octopus");
+  expect(resolveBloubShape("drop")).toBe("droplet");
+  expect(resolveBloubShape("hex")).toBe("hexagon");
+  expect(resolveBloubShape("pill")).toBe("capsule");
+  expect(resolveBloubShape("torpedo")).toBe("diamond");
+  expect(resolveBloubShape("block")).toBe("squircle");
+  expect(resolveBloubShape("bean")).toBe("pebble");
+  expect(resolveBloubShape("wave")).toBe("ghost");
+
+  for (const [legacy, expected] of Object.entries(LEGACY_SHAPE_TO_BLOUB)) {
+    const once = resolveBloubShape(legacy);
+    const twice = resolveBloubShape(once);
+    expect(once).toBe(expected);
+    expect(twice).toBe(expected);
+  }
+
+  for (const [legacyStyle, mapped] of Object.entries(LEGACY_STYLE_TO_BLOUB)) {
+    const resolved = resolveBotBloub({
+      id: "legacy-bot",
+      shape: "jelly",
+      color: "#F4B860",
+      avatarStyle: legacyStyle,
+    });
+    expect(resolved.shape).toBe("octopus");
+    expect(resolved.color).toBe("#F4B860");
+    expect(resolved.material).toBe(mapped.material);
+    expect(resolved.expression).toBe(mapped.expression);
+  }
+
+  // Explicit Bloub fields override legacy avatarStyle mapping cleanly.
+  const explicit = resolveBotBloub({
+    id: "modern-bot",
+    shape: "spark",
+    color: "#1e86fc",
+    avatarStyle: "blush",
+    avatarExpression: "curious",
+    avatarMaterial: "matrix",
+    avatarView: "up",
+  });
+  expect(explicit).toEqual({
+    shape: "spark",
+    color: "#1e86fc",
+    expression: "curious",
+    material: "matrix",
+    view: "up",
+  });
+});
+
+test("deterministic seed derivation yields stable Bloub avatars for bots and users", () => {
+  const userA1 = resolveUserBloub("alice@example.com");
+  const userA2 = resolveUserBloub("alice@example.com");
+  const userB = resolveUserBloub("bob@example.com");
+  expect(userA1).toEqual(userA2);
+  expect(userA1.material).toBe("flat");
+  expect(userA1.color).toMatch(/^#[0-9a-f]{6}$/i);
+  expect(
+    userA1.shape !== userB.shape || userA1.color !== userB.color || userA1.expression !== userB.expression,
+  ).toBe(true);
+
+  const botSeed = bloubFromSeed("bot-unknown-shape", "bot");
+  expect((BLOUB_SHAPES as readonly string[]).includes(botSeed.shape)).toBe(true);
+  expect((BLOUB_EXPRESSIONS as readonly string[]).includes(botSeed.expression)).toBe(true);
+  expect((BLOUB_PHASE1_MATERIALS as readonly string[]).includes(botSeed.material)).toBe(true);
+
+  // Unknown shapes fall back deterministically by bot seed instead of conflicting constants.
+  expect(resolveBloubShape("nonexistent-shape", "bot-unknown-shape")).toBe(botSeed.shape);
+});
+
+test("bloubEyeColor keeps crisp white eyes on official Bloub swatches and switches to ink on very bright custom hex", () => {
+  for (const swatch of BLOUB_COLOR_PALETTE) {
+    expect(bloubEyeColor(swatch.light)).toBe("#ffffff");
+  }
+  expect(bloubEyeColor("#ffffff")).toBe("#181428");
+  expect(bloubEyeColor("#f7f4c8")).toBe("#181428");
+  expect(bloubEyeColor("#F4B860")).toBe("#ffffff");
+});
+
+test("avatarStyles keeps legacy style fallback and botAccentTone keeps WCAG AA contrast", () => {
   expect(avatarStyleOf(undefined)).toBe(DEFAULT_AVATAR_STYLE);
   expect(avatarStyleOf("unknown-style")).toBe(DEFAULT_AVATAR_STYLE);
   for (const st of avatarStyles) {
     expect(avatarStyleOf(st.id)).toBe(st.id);
   }
-});
-
-test("avatarBodyPalette produces clean 2D flat/light-texture tokens for every bot color including black", () => {
   for (const color of botColors) {
     const p = avatarBodyPalette(color.hex);
-    expect(p.top).toMatch(/^#[0-9a-f]{6}$/i);
     expect(p.mid).toMatch(/^#[0-9a-f]{6}$/i);
-    expect(p.bottom).toMatch(/^#[0-9a-f]{6}$/i);
-    expect(p.cheeks).toMatch(/^rgba\(/);
-    expect(p.visorBg).toMatch(/^rgba\(/);
   }
-  // Black bots lift into soft matte graphite so they stay cute and readable on every background.
-  expect(avatarBodyPalette("#141414").mid.toLowerCase()).not.toBe("#141414");
-});
-
-test("botAccentTone keeps WCAG AA ink contrast and distinct surfaces for every bot color", () => {
   const linear = (v: number) => {
     const x = v / 255;
     return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
@@ -93,107 +167,139 @@ test("botAccentTone keeps WCAG AA ink contrast and distinct surfaces for every b
     const la = lum(a), lb = lum(b);
     return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
   };
-  for (const color of botColors) {
+  for (const color of [...botColors, ...BLOUB_COLOR_PALETTE.map((c) => ({ hex: c.light }))]) {
     const tone = botAccentTone(color.hex);
     for (const hex of Object.values(tone)) {
       expect(hex).toMatch(/^#[0-9a-f]{6}$/i);
     }
     expect(contrast(tone.ink, tone.surface)).toBeGreaterThanOrEqual(4.5);
-    expect(tone.surface.toLowerCase()).not.toBe("#efefed");
   }
 });
 
-test("robotEyeLayout morphs cleanly between plump cozy standby pills when resting and crisp 2D dots when awake", () => {
-  for (const style of ["dot", "visor", "pixel"] as const) {
-    const awake = robotEyeLayout(style, 0, 0, 64, 1, 0, false);
-    const resting = robotEyeLayout(style, 0, 0, 64, 0, 0, false);
-    const offline = robotEyeLayout(style, 0, 0, 64, 0, 0, true);
+test("resolveBloubMoodDirective maps every sidebar business state with rich expressions, gestures, and 0 fps idle discipline", () => {
+  // Active running moods animate continuously.
+  expect(resolveBloubMoodDirective("working", "natural", false)).toMatchObject({
+    state: "work",
+    expression: "focus",
+    continuous: true,
+    offline: false,
+  });
+  expect(resolveBloubMoodDirective("reviewing", "natural", false)).toMatchObject({
+    state: "work",
+    expression: "firm",
+    continuous: true,
+  });
+  expect(resolveBloubMoodDirective("thinking", "natural", false)).toMatchObject({
+    state: "think",
+    expression: "curious",
+    continuous: true,
+  });
+  expect(resolveBloubMoodDirective("speaking", "natural", false)).toMatchObject({
+    state: "speak",
+    expression: "natural",
+    continuous: true,
+  });
 
-    // Awake: clean upright/square 2D light pill/pixel block; dot & visor taller than wide, pixel crisp square.
-    if (style === "pixel") {
-      expect(awake.height).toBeGreaterThanOrEqual(awake.width);
-    } else {
-      expect(awake.height).toBeGreaterThan(awake.width);
-    }
-    expect(awake.alpha).toBeGreaterThan(0.95);
+  // Event-driven moods settle to 0 fps after their one-shot gesture.
+  expect(resolveBloubMoodDirective("error", "natural", false)).toMatchObject({
+    state: "idle",
+    expression: "concern",
+    enterAction: "shake",
+    continuous: false,
+  });
+  expect(resolveBloubMoodDirective("approval", "natural", false)).toMatchObject({
+    state: "idle",
+    expression: "concern",
+    enterAction: "startle",
+    continuous: false,
+  });
+  expect(resolveBloubMoodDirective("question", "natural", false)).toMatchObject({
+    state: "idle",
+    expression: "unsure",
+    enterAction: "tilt",
+    continuous: false,
+  });
+  expect(resolveBloubMoodDirective("celebrate", "natural", false)).toMatchObject({
+    state: "idle",
+    expression: "smile",
+    enterAction: "hop",
+    continuous: false,
+  });
+  expect(resolveBloubMoodDirective("attention", "natural", false)).toMatchObject({
+    state: "idle",
+    expression: "smile",
+    enterAction: "wink",
+    continuous: false,
+  });
 
-    // Resting: plump horizontal standby pill (wider than tall, warm & non-creepy).
-    expect(resting.width).toBeGreaterThan(resting.height * 2);
-    expect(resting.height).toBeGreaterThanOrEqual(1.8);
-    expect(resting.alpha).toBeGreaterThanOrEqual(0.8);
+  // Awake honors configured expression at 0 fps.
+  expect(resolveBloubMoodDirective("awake", "surprise", false)).toMatchObject({
+    state: "idle",
+    expression: "surprise",
+    continuous: false,
+  });
 
-    // Offline: quietly dimmed standby.
-    expect(offline.alpha).toBeLessThan(0.5);
-  }
+  // Resting (drowsy) & muted (sleep) rest at 0 fps and wake curiously with peek on hover.
+  const resting = resolveBloubMoodDirective("resting", "natural", false);
+  expect(resting).toMatchObject({ state: "idle", expression: "drowsy", continuous: false, interactive: true });
+  expect(resolveBloubMoodDirective("resting", "natural", true)).toMatchObject({
+    state: "idle",
+    expression: "curious",
+    hoverWakeAction: "peek",
+    continuous: false,
+  });
 
-  // Small 30px header pill widens slightly for razor-sharp legibility.
-  const largeDot = robotEyeLayout("dot", 0, 0, 84, 1);
-  const smallDot = robotEyeLayout("dot", 0, 0, 30, 1);
-  expect(smallDot.width).toBeGreaterThan(largeDot.width);
+  const muted = resolveBloubMoodDirective("muted", "natural", false);
+  expect(muted).toMatchObject({ state: "sleep", expression: "drowsy", continuous: false, interactive: true });
+  expect(muted.posterTime).toBeGreaterThan(0);
+  expect(resolveBloubMoodDirective("muted", "natural", true)).toMatchObject({
+    state: "idle",
+    expression: "curious",
+    hoverWakeAction: "peek",
+  });
+
+  // Offline stays static sleep + dimmed even if hovered.
+  expect(resolveBloubMoodDirective("offline", "natural", true)).toMatchObject({
+    state: "sleep",
+    expression: "drowsy",
+    continuous: false,
+    interactive: false,
+    offline: true,
+  });
+
+  // Sibling phase offsets stagger active working avatars.
+  expect(Math.abs(seedPhase("bot-alpha") - seedPhase("bot-beta"))).toBeGreaterThan(0.2);
 });
 
-test("avatarMoodPose distinguishes resting, working, attention, awake, offline, and wakes resting bots on hover", () => {
-  const resting = avatarMoodPose("resting", null, 42, 0, 0);
-  expect(resting.openness).toBe(0);
-  expect(resting.blush).toBeGreaterThan(0.7);
-  expect(resting.offline).toBe(false);
-
-  // Hovering a resting bot wakes it smoothly and tracks the pointer.
-  const woken = avatarMoodPose("resting", { x: 42, y: 21 }, 42, 0, 0);
-  expect(woken.openness).toBe(1);
-  expect(woken.look.x).toBeGreaterThan(0.9);
-
-  // Working bots scan gently left-right with staggered phase per bot id.
-  const phaseA = seedPhase("bot-alpha");
-  const phaseB = seedPhase("bot-beta");
-  expect(Math.abs(phaseA - phaseB)).toBeGreaterThan(0.2);
-  const workA = avatarMoodPose("working", null, 42, 0, phaseA);
-  expect(workA.openness).toBe(1);
-  expect(workA.working).toBe(1);
-  expect(workingLook(0, 0).x).not.toBe(workingLook(0.8, 0).x);
-
-  // Offline bots stay calmly dimmed even when hovered.
-  const offline = avatarMoodPose("offline", { x: 42, y: 21 }, 42, 0, 0);
-  expect(offline.openness).toBe(0);
-  expect(offline.offline).toBe(true);
-
-  // Attention and awake stay centered and lively.
-  const attention = avatarMoodPose("attention", null, 42, 0, 0);
-  const awake = avatarMoodPose("awake", null, 42, 0, 0);
-  expect(attention.openness).toBe(1);
-  expect(attention.attention).toBe(true);
-  expect(awake.openness).toBe(1);
-  expect(awake.look).toEqual(REST_LOOK);
-});
-
-test("glide1D smoothly transitions openness without overshooting", () => {
-  let lid: Spring1D = { v: 0, vel: 0 };
-  let peak = 0;
-  for (let t = 16; t <= 1200; t += 16) {
-    lid = glide1D(lid, 1, 16, 15);
-    peak = Math.max(peak, lid.v);
-  }
-  expect(peak).toBeLessThan(1.001);
-  expect(Math.abs(lid.v - 1)).toBeLessThan(1e-3);
-});
-
-test("resolveBotAvatarMood follows offline > working > attention > awake > resting precedence", () => {
-  expect(resolveBotAvatarMood({ offline: true, working: true, attention: true, selected: true })).toBe("offline");
-  expect(resolveBotAvatarMood({ working: true, attention: true, selected: true })).toBe("working");
+test("resolveBotAvatarMood follows full sidebar precedence order", () => {
+  expect(resolveBotAvatarMood({ offline: true, error: true, working: true, selected: true })).toBe("offline");
+  expect(resolveBotAvatarMood({ error: true, approval: true, working: true, selected: true })).toBe("error");
+  expect(resolveBotAvatarMood({ approval: true, question: true, working: true, selected: true })).toBe("approval");
+  expect(resolveBotAvatarMood({ question: true, speaking: true, working: true, selected: true })).toBe("question");
+  expect(resolveBotAvatarMood({ speaking: true, thinking: true, working: true })).toBe("speaking");
+  expect(resolveBotAvatarMood({ thinking: true, reviewing: true, working: true })).toBe("thinking");
+  expect(resolveBotAvatarMood({ reviewing: true, working: true })).toBe("reviewing");
+  expect(resolveBotAvatarMood({ working: true, celebrate: true, attention: true, selected: true })).toBe("working");
+  expect(resolveBotAvatarMood({ celebrate: true, attention: true, selected: true })).toBe("celebrate");
   expect(resolveBotAvatarMood({ attention: true, selected: true })).toBe("attention");
-  expect(resolveBotAvatarMood({ selected: true })).toBe("awake");
+  expect(resolveBotAvatarMood({ selected: true, muted: true })).toBe("awake");
+  expect(resolveBotAvatarMood({ muted: true })).toBe("muted");
   expect(resolveBotAvatarMood({})).toBe("resting");
 });
 
-test("draws every 2D style, shape, color, and resting/awake state", async () => {
-  const app = await open("../AvatarFixture.tsx", { width: 1000, height: 520, platform: "linux" });
+test("draws every Bloub shape, expression, material, sidebar mood, and user avatar", async () => {
+  const app = await open("../AvatarFixture.tsx", { width: 1080, height: 680, platform: "linux" });
   await app.waitFor("id:avatar-grid");
+  await app.waitFor("id:avatar-expressions");
+  await app.waitFor("id:avatar-materials");
+  await app.waitFor("id:avatar-moods");
+  await app.waitFor("id:avatar-users");
   try { await app.screenshot("/tmp/deepbot-avatars.png"); } catch (error) {
     if (!String(error).includes("a screenshot needs a real platform")) throw error;
   }
 });
 
-test("fits the 2D avatars in the sidebar and the bot pill", async () => {
+test("fits the Bloub avatars in the sidebar, user account row, and bot pill", async () => {
   const app = await open("../FixtureApp.tsx", { width: 1280, height: 800, platform: "linux" });
   await app.waitFor("id:message-m1");
   try { await app.screenshot("/tmp/deepbot-avatars-app.png"); } catch (error) {

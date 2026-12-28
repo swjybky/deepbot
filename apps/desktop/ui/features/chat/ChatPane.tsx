@@ -283,6 +283,9 @@ function BotPill() {
           shape={currentBot().shape}
           color={currentBot().color}
           style={currentBot().avatarStyle}
+          expression={currentBot().avatarExpression}
+          material={currentBot().avatarMaterial}
+          view={currentBot().avatarView}
           image={currentBot().avatarImage}
           size={30}
           mood={botAvatarMood(currentBot(), { selected: true })}

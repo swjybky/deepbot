@@ -14,7 +14,7 @@ import {
   type VoiceConfig,
   type VoiceProvider,
 } from "../voice-config";
-import { Action, bottomInset, Field, Label, Notice, safeBottom, safeLeft, safeRight, Segment, small, TopBar } from "./shared";
+import { Action, bottomInset, Field, Label, Notice, safeBottom, safeLeft, safeRight, Segment, small, TopBar, UserAvatar } from "./shared";
 
 const reason = (e: unknown) => e instanceof Error ? e.message : String(e);
 
@@ -37,8 +37,9 @@ export function AccountPage() {
   return <View class="flex-1 bg-background"><TopBar title="我的设置"/>
     <Scroll class="flex-1" contentClass="gap-5 pt-2" contentStyle={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight(), paddingBottom: safeBottom() + 24 }}>
       <View class="items-center gap-1.5 pb-1">
-        <View class="mb-1.5 h-[72px] w-[72px] items-center justify-center rounded-full border border-edge bg-chip">
-          <Text class="text-[30px] font-semibold text-icon-foreground">{m.accountInitial()}</Text></View>
+        <View class="mb-1.5 h-[72px] w-[72px] items-center justify-center">
+          <UserAvatar name={m.accountAvatarLabel()} seed={m.accountAvatarSeed()} size={72} />
+        </View>
         <Text class="text-heading font-semibold text-foreground">{email()}</Text>
         <Text class="text-meta text-muted-foreground">{m.session()?.credentials.coordinatorUrl}</Text>
       </View>

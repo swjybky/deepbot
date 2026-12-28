@@ -373,12 +373,23 @@ export function Sidebar() {
           testID="sidebar-account"
           class="w-full flex-row items-center gap-2.5 rounded-field px-2 py-1 hover:bg-sidebar-accent/60 active:bg-sidebar-accent"
         >
-          <UserAvatar name={accountName()} />
+          <UserAvatar name={accountName()} seed={runtime().account?.accountId || runtime().account?.email || accountName()} />
           <Text class="min-w-0 line-clamp-1 text-body font-semibold text-sidebar-foreground">{accountName()}</Text>
         </Pressable>
       </View>
       <If when={drag()}>{() => <DragPreview testID="sidebar-drag-preview" x={(drag()?.x ?? 0) - 48} y={(drag()?.y ?? 0) - 32}>
-        <BotAvatar shape={drag()!.bot.shape} color={drag()!.bot.color} style={drag()!.bot.avatarStyle} image={drag()!.bot.avatarImage} size={64} mood="awake" seed={drag()!.bot.id} />
+        <BotAvatar
+          shape={drag()!.bot.shape}
+          color={drag()!.bot.color}
+          style={drag()!.bot.avatarStyle}
+          expression={drag()!.bot.avatarExpression}
+          material={drag()!.bot.avatarMaterial}
+          view={drag()!.bot.avatarView}
+          image={drag()!.bot.avatarImage}
+          size={64}
+          mood="awake"
+          seed={drag()!.bot.id}
+        />
         <Text class="line-clamp-1 text-label text-sidebar-foreground">{drag()!.bot.name}</Text>
       </DragPreview>}</If>
     </View>
@@ -509,9 +520,12 @@ function PinnedBot(props: { bot: Bot; dragging?: boolean }) {
             shape={props.bot.shape}
             color={props.bot.color}
             style={props.bot.avatarStyle}
+            expression={props.bot.avatarExpression}
+            material={props.bot.avatarMaterial}
+            view={props.bot.avatarView}
             image={props.bot.avatarImage}
             size={64}
-            mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: count() > 0 })}
+            mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: count() > 0, muted: muted() })}
             seed={props.bot.id}
             hover={hover}
           />
@@ -548,9 +562,12 @@ function BotRow(props: { bot: Bot; dragging?: boolean; testID?: string }) {
             shape={props.bot.shape}
             color={props.bot.color}
             style={props.bot.avatarStyle}
+            expression={props.bot.avatarExpression}
+            material={props.bot.avatarMaterial}
+            view={props.bot.avatarView}
             image={props.bot.avatarImage}
             size={42}
-            mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: count() > 0 })}
+            mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: count() > 0, muted: muted() })}
             seed={props.bot.id}
             hover={hover}
           />
