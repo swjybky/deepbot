@@ -29,7 +29,6 @@ import {
 } from "../ui/state/desktop-voice";
 import { dismissFeedback, feedbackActionFor, feedbackEntries, type Feedback } from "../ui/state/feedback";
 import { connectAgent } from "../ui/state/runtime";
-import { avatarShapes } from "../ui/theme/avatar";
 import { closeModal, composerDraftAppend, modal, openBot, settingsSection } from "../ui/state/ui";
 
 async function flush(ticks = 6) {
@@ -346,7 +345,13 @@ test("composer voice records, updates rolling waveform levels, transcribes via c
     // 4. Mutual exclusion: when pet voice is active, composer politely refuses without stealing mic.
     connectDesktopVoiceEvents();
     const startBefore = voiceStub.startCalls;
-    await handlePetVoiceHoldStart({ id: "xiaobo", name: "小波", color: "#6A2CF0", avatar: avatarShapes[0]!, unread: false });
+    await handlePetVoiceHoldStart({
+      id: "xiaobo",
+      name: "小波",
+      color: "#6A2CF0",
+      avatar: { shape: "cloud", expression: "natural", material: "flat", view: "auto" },
+      unread: false,
+    });
     expect(petVoicePhase()).toBe("recording");
     await toggleComposerVoice({ id: "xiaocai" });
     expect(composerVoicePhase()).toBe("idle");

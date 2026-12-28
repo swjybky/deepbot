@@ -1,14 +1,18 @@
-//! DeepBot avatar shark Cairo renderer, 8-mood expression animations, and critically
-//! damped spring eye tracking.
+//! DeepBot Bloub desktop pet Cairo renderer, 8-mood + 2-idle expression animations,
+//! `flat` / `sticker` / `matrix` material support, and critically damped spring eye tracking.
 //!
 //! Frame scheduling is demand-driven: awake standby idles softly at ~24 fps while `dnd` and
 //! hidden/locked states sleep at 0 fps.
 
 use std::f64::consts::PI;
 
-use nsh_core::canvas::{PathOp, parse_svg_path};
-
-use super::{PetAvatar, PetBotOption, PetRenderState};
+use super::bloub::{
+    BLOUB_DEFAULT_RGB, BLOUB_VIEW_EXTENT, BloubAppearance, BloubExpression, BloubFace,
+    BloubMaterial, EyeSpec, HeadGaze, bloub_eye_color, bloub_profile,
+};
+#[cfg(target_os = "linux")]
+use super::bloub::{draw_bloub_character, draw_mini_bloub_icon};
+use super::{PetBotOption, PetRenderState};
 
 #[cfg(target_os = "linux")]
 use gtk4::{cairo, pango, prelude::*};
@@ -28,11 +32,7 @@ use super::geometry::{
 use super::{PetBubbleRenderState, PetVoiceRenderState, PetWorkItem};
 
 const BRAND_PURPLE: (f64, f64, f64) = (0x6A as f64 / 255.0, 0x2C as f64 / 255.0, 0xF0 as f64 / 255.0);
-const CLASSIC_JELLY: &str = concat!(
-    "M18.5 9.5h11C39.5 9.5 44.5 14.5 44.5 24.5v5.5C44.5 40 39.5 45 29.5 45h-11",
-    "C8.5 45 3.5 40 3.5 30v-5.5C3.5 14.5 8.5 9.5 18.5 9.5z ",
-    "M17 13 C19.5 5.5 24.5 0.5 30.5 -0.5 C32.1 -0.7 32 0.6 31.6 1.6 C30.6 5 30.9 9 33 13 Z",
-);
+const PET_BLOUB_SIZE: f64 = 74.0;
 
 const EYES_FOLLOW_STIFFNESS: f64 = 18.0;
 const EYES_RETURN_STIFFNESS: f64 = 5.0;
@@ -372,25 +372,6 @@ pub fn format_work_status_count(available: bool, count: u32) -> (String, bool) {
     (label, true)
 }
 
-// Only the selected shape needs parsing. Blinks, pointer motion and voice levels reuse it.
-#[derive(Debug, Clone)]
-struct SharkShape {
-    source: Option<PetAvatar>,
-    silhouette: Vec<PathOp>,
-    rounding: Vec<PathOp>,
-}
-
-impl SharkShape {
-    fn new(source: Option<&PetAvatar>) -> Self {
-        let silhouette = parse_svg_path(source.map_or(CLASSIC_JELLY, |a| a.d.as_str()));
-        let rounding = match source {
-            Some(a) if a.stroke_width > 0 => parse_svg_path(&a.body),
-            _ => Vec::new(),
-        };
-        Self { source: source.cloned(), silhouette, rounding }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct PetAnimState {
     pub mood: PetMood,
@@ -398,7 +379,7 @@ pub struct PetAnimState {
     pub idle_elapsed_ms: f64,
     pub dnd: bool,
     target_bot_rgb: Option<(f64, f64, f64)>,
-    shape: SharkShape,
+    appearance: BloubAppearance,
     pub badge_count: u32,
     pub approval_badge_count: u32,
     pub work_status: PetWorkStatus,
@@ -421,7 +402,7 @@ impl Default for PetAnimState {
             idle_elapsed_ms: 0.0,
             dnd: false,
             target_bot_rgb: None,
-            shape: SharkShape::new(None),
+            appearance: BloubAppearance::default(),
             badge_count: 0,
             approval_badge_count: 0,
             work_status: PetWorkStatus::default(),
@@ -516,6 +497,10 @@ impl PetAnimState {
         changed
     }
 
+    pub fn appearance(&self) -> BloubAppearance {
+        self.appearance
+    }
+
     fn apply_target(
         &mut self,
         target: Option<&PetBotOption>,
@@ -527,12 +512,10 @@ impl PetAnimState {
         let rgb_changed = self.target_bot_rgb != next_rgb;
         self.target_bot_rgb = next_rgb;
 
-        let avatar = target.and_then(|b| b.avatar.as_ref()).filter(|a| !a.d.is_empty());
-        let shape_changed = self.shape.source.as_ref() != avatar;
-        if shape_changed {
-            self.shape = SharkShape::new(avatar);
-        }
-        rgb_changed || shape_changed
+        let next_appearance = BloubAppearance::from_pet_avatar(target.and_then(|b| b.avatar.as_ref()));
+        let appearance_changed = self.appearance != next_appearance;
+        self.appearance = next_appearance;
+        rgb_changed || appearance_changed
     }
 
     /// Requests a short 2-frame redraw burst when visual appearance changes during a 0 fps
@@ -714,111 +697,245 @@ pub fn parse_hex_rgb(hex: &str) -> Option<(f64, f64, f64)> {
     Some((r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0))
 }
 
-#[cfg(target_os = "linux")]
-fn shark_path(cr: &cairo::Context, ops: &[PathOp]) {
-    let n = |v: nsh_core::canvas::Num| f64::from(v.get(|_| 0.0));
-    cr.new_path();
-    for op in ops {
-        match op {
-            PathOp::MoveTo(x, y) => cr.move_to(n(*x), n(*y)),
-            PathOp::LineTo(x, y) => cr.line_to(n(*x), n(*y)),
-            PathOp::CubicTo(points) => {
-                let [x1, y1, x2, y2, x, y] = points.map(n);
-                cr.curve_to(x1, y1, x2, y2, x, y);
+/// Maps the pet's 8 moods + 2 idle actions + pointer spring + blink into an exact Bloub `BloubFace`.
+/// Kept pure and platform-independent so every state transition is directly unit-tested.
+pub fn pet_bloub_face(anim: &PetAnimState) -> BloubFace {
+    let sec = anim.elapsed_ms / 1000.0;
+    let idle_sec = anim.idle_elapsed_ms / 1000.0;
+    let mood = anim.effective_mood();
+
+    if mood == PetMood::Idle
+        && let Some(action) = anim.active_idle_action()
+    {
+        return match action {
+            PetIdleAction::Listening => {
+                let motion = listening_motion(idle_sec);
+                let base = BloubExpression::Smile.face();
+                let beat = motion.beat_pulse;
+                let eye = EyeSpec {
+                    width: base.eyes[0].width * (0.96 + 0.04 * beat),
+                    height: 0.145 + beat * 0.036,
+                    bend: 0.095 + beat * 0.025,
+                    dy: -0.055 - beat * 0.02,
+                    ..base.eyes[0]
+                };
+                BloubFace {
+                    gaze: HeadGaze {
+                        yaw: (motion.sway * 18.0).clamp(-22.0, 22.0),
+                        pitch: 7.0 + beat * 4.5,
+                        roll: motion.sway * -5.5,
+                    },
+                    gap: base.gap,
+                    eyes: [eye, eye],
+                }
             }
-            PathOp::QuadTo(points) => {
-                let [cx, cy, x, y] = points.map(n);
-                let (x0, y0) = cr.current_point().unwrap_or((cx, cy));
-                cr.curve_to(
-                    (x0 + 2.0 * cx) / 3.0, (y0 + 2.0 * cy) / 3.0,
-                    (x + 2.0 * cx) / 3.0, (y + 2.0 * cy) / 3.0, x, y,
-                );
+            PetIdleAction::Sleeping => {
+                let motion = sleeping_motion(idle_sec);
+                let eye = EyeSpec {
+                    width: 0.44,
+                    height: 0.118,
+                    tilt: 0.0,
+                    bend: -0.078,
+                    dy: 0.09 - motion.inhale_level * 0.025,
+                    oval: 0.0,
+                    open: 0.88,
+                };
+                BloubFace {
+                    gaze: HeadGaze {
+                        yaw: -4.0,
+                        pitch: -11.0 + motion.inhale_level * 2.5,
+                        roll: 5.0,
+                    },
+                    gap: 0.644,
+                    eyes: [eye, eye],
+                }
             }
-            PathOp::Close => cr.close_path(),
-            // NSH expands SVG arcs to cubics and never emits the Canvas-only operations.
-            _ => {}
+        };
+    }
+
+    if mood == PetMood::Dnd || (anim.dnd && mood != PetMood::Recording) {
+        let eye = EyeSpec {
+            width: 0.43,
+            height: 0.122,
+            tilt: 0.0,
+            bend: -0.068,
+            dy: 0.105,
+            oval: 0.0,
+            open: 0.86,
+        };
+        return BloubFace {
+            gaze: HeadGaze {
+                yaw: -4.0,
+                pitch: -10.0,
+                roll: 4.0,
+            },
+            gap: 0.644,
+            eyes: [eye, eye],
+        };
+    }
+
+    match mood {
+        PetMood::Recording => {
+            if anim.voice_cancelling {
+                let mut face = BloubExpression::Firm.face();
+                face.gaze = HeadGaze {
+                    yaw: 0.0,
+                    pitch: -6.0,
+                    roll: 0.0,
+                };
+                face
+            } else {
+                let pulse = 0.5 + 0.5 * (sec * 6.5).sin();
+                let lvl = anim.voice_level.clamp(0.0, 1.0);
+                let eye = EyeSpec {
+                    width: 0.275,
+                    height: (0.455 + pulse * 0.035 + lvl * 0.065).min(0.56),
+                    tilt: 0.0,
+                    bend: 0.0,
+                    dy: -0.015,
+                    oval: 0.34,
+                    open: 1.0,
+                };
+                BloubFace {
+                    gaze: HeadGaze {
+                        yaw: 14.0 + (sec * 3.1).sin() * 3.0,
+                        pitch: 11.0 + lvl * 4.0,
+                        roll: -4.5,
+                    },
+                    gap: 0.575,
+                    eyes: [eye, eye],
+                }
+            }
+        }
+        PetMood::Recognizing => {
+            let mut face = BloubExpression::Curious.face();
+            face.gaze = HeadGaze {
+                yaw: (sec * 1.8).sin() * 18.0,
+                pitch: 13.0 + (sec * 1.1).cos() * 3.5,
+                roll: -6.0 + (sec * 1.8).cos() * 4.0,
+            };
+            face
+        }
+        PetMood::Approval => {
+            if sec < 1.8 {
+                let mut face = BloubExpression::Surprise.face();
+                face.gaze = HeadGaze {
+                    yaw: 0.0,
+                    pitch: 8.0,
+                    roll: 0.0,
+                };
+                face
+            } else {
+                let mut face = BloubExpression::Concern.face();
+                face.gaze = HeadGaze {
+                    yaw: (sec * 1.6).sin() * 6.0,
+                    pitch: 4.0,
+                    roll: 0.0,
+                };
+                face
+            }
+        }
+        PetMood::Error => {
+            let mut face = BloubExpression::Concern.face();
+            let shake_roll = if sec < 1.2 {
+                (sec * 18.0).sin() * 6.0 * (1.0 - sec / 1.2)
+            } else {
+                0.0
+            };
+            face.gaze = HeadGaze {
+                yaw: 0.0,
+                pitch: -14.0,
+                roll: shake_roll,
+            };
+            face
+        }
+        PetMood::Celebrate => {
+            let mut face = BloubExpression::Smile.face();
+            face.gaze = HeadGaze {
+                yaw: (sec * 4.0).sin() * 10.0,
+                pitch: 9.0,
+                roll: (sec * 6.5).cos() * 5.0,
+            };
+            face
+        }
+        PetMood::Working => {
+            let mut face = BloubExpression::Focus.face();
+            face.gaze = HeadGaze {
+                yaw: (anim.eyes.x * 24.0).clamp(-26.0, 26.0),
+                pitch: (-7.0 - (anim.eyes.y - 0.40) * 12.0).clamp(-18.0, 12.0),
+                roll: (-anim.eyes.x * 3.0).clamp(-6.0, 6.0),
+            };
+            face
+        }
+        PetMood::Dnd | PetMood::Idle => {
+            let mut face = anim.appearance.expression.face();
+            if let Some(view_gaze) = anim.appearance.view.gaze_override() {
+                face.gaze = view_gaze;
+            }
+            if anim.hover_local.is_some() {
+                face.gaze = HeadGaze {
+                    yaw: (anim.eyes.x * 26.0).clamp(-28.0, 28.0),
+                    pitch: (-anim.eyes.y * 20.0).clamp(-22.0, 22.0),
+                    roll: (anim.eyes.x * -4.0).clamp(-8.0, 8.0),
+                };
+            } else if anim.is_standby_idle() {
+                let dx = anim.eyes.x - PET_REST_GAZE_X;
+                let dy = anim.eyes.y - PET_REST_GAZE_Y;
+                face.gaze = HeadGaze {
+                    yaw: (face.gaze.yaw + dx * 22.0).clamp(-28.0, 28.0),
+                    pitch: (face.gaze.pitch - dy * 18.0).clamp(-22.0, 22.0),
+                    roll: (face.gaze.roll - dx * 4.0).clamp(-12.0, 12.0),
+                };
+            }
+
+            let standby_blink = if anim.is_standby_idle() && anim.hover_local.is_none() {
+                standby_motion(sec).blink
+            } else {
+                0.0
+            };
+            let blink = anim.blink_closeness().max(standby_blink).clamp(0.0, 1.0);
+            if blink > 1e-3 {
+                let open = (1.0 - blink * 0.90).clamp(0.08, 1.0);
+                face.eyes[0].open = open;
+                face.eyes[1].open = open;
+            }
+            face
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn draw_shark_body(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
-    let shape = &anim.shape;
-    let recording = anim.effective_mood() == PetMood::Recording;
-    let (r, g, b) = if recording && anim.voice_cancelling {
+fn draw_bloub_body(cr: &cairo::Context, anim: &PetAnimState, size_px: f64, opacity: f64) {
+    let mood = anim.effective_mood();
+    let recording = mood == PetMood::Recording;
+    let body_rgb = if recording && anim.voice_cancelling {
         (0.84, 0.22, 0.26)
     } else {
-        anim.target_bot_rgb.unwrap_or(BRAND_PURPLE)
+        anim.target_bot_rgb.unwrap_or(BLOUB_DEFAULT_RGB)
     };
-    // Keep the face upright and round only the polygon body, exactly as in BotAvatar.
-    cr.push_group();
-    cr.save().ok();
-    if let Some(avatar) = &shape.source {
-        cr.translate(24.0, 24.0);
-        cr.rotate(f64::from(avatar.rotate).to_radians());
-        cr.translate(-24.0, -24.0);
-    }
-    cr.set_line_join(cairo::LineJoin::Round);
-    cr.set_source_rgb(r, g, b);
-    shark_path(cr, &shape.silhouette);
-    let _ = cr.fill();
-    let rounding = shape.source.as_ref().map_or(0.0, |a| f64::from(a.stroke_width));
-    if rounding > 0.0 {
-        shark_path(cr, &shape.rounding);
-        cr.set_line_width(rounding);
-        let _ = cr.stroke();
-    }
-
-    // Stroke behind the opaque fill so overlapping petals and the fin have no inside seams.
-    cr.set_operator(cairo::Operator::DestOver);
-    let rim_width = if recording { 4.2 } else { 1.6 };
-    if recording && anim.voice_cancelling {
-        cr.set_source_rgba(1.0, 0.80, 0.78, 0.85);
+    let recording_rim = if recording && anim.voice_cancelling {
+        Some((1.0, 0.80, 0.78, 0.88))
     } else if recording {
-        cr.set_source_rgba(0.65, 0.92, 1.0, 0.82);
+        Some((0.52, 0.92, 1.0, 0.86))
     } else {
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.28);
-    }
-    shark_path(cr, &shape.silhouette);
-    cr.set_line_width(rim_width);
-    let _ = cr.stroke();
-    if rounding > 0.0 {
-        shark_path(cr, &shape.rounding);
-        cr.set_line_width(rounding + rim_width);
-        let _ = cr.stroke();
-    }
-    cr.restore().ok();
-
-    // Shade the assembled silhouette, including the rounded sides.
-    cr.set_operator(cairo::Operator::Atop);
-    // Subtle deeper inner core toward bottom-right.
-    let deep = |v: f64| v * (0.62 + 0.38 * v);
-    let core = cairo::RadialGradient::new(26.0, 28.0, 3.0, 26.0, 28.0, 24.0);
-    core.add_color_stop_rgba(0.0, deep(r), deep(g), deep(b), 0.42);
-    core.add_color_stop_rgba(1.0, deep(r), deep(g), deep(b), 0.0);
-    let _ = cr.set_source(&core);
-    cr.rectangle(0.0, -4.0, 48.0, 52.0);
-    let _ = cr.fill();
-
-    // Key light highlight at top-left (matching BotAvatar.tsx 3D jelly sheen).
-    let key = cairo::RadialGradient::new(14.0, 14.0, 0.5, 14.0, 14.0, 16.0);
-    key.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.56);
-    key.add_color_stop_rgba(0.45, 1.0, 1.0, 1.0, 0.16);
-    key.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
-    let _ = cr.set_source(&key);
-    cr.rectangle(0.0, -4.0, 48.0, 52.0);
-    let _ = cr.fill();
-
-    // Bottom translucent bounce glow.
-    let bounce = cairo::LinearGradient::new(0.0, 34.0, 0.0, 46.0);
-    bounce.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.0);
-    bounce.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.26);
-    let _ = cr.set_source(&bounce);
-    cr.rectangle(0.0, 34.0, 48.0, 14.0);
-    let _ = cr.fill();
-
-    let _ = cr.pop_group_to_source();
-    let _ = cr.paint_with_alpha(opacity);
+        None
+    };
+    let face = pet_bloub_face(anim);
+    let now_sec = if anim.dnd && !recording {
+        0.0
+    } else {
+        anim.elapsed_ms / 1000.0
+    };
+    draw_bloub_character(
+        cr,
+        anim.appearance,
+        face,
+        body_rgb,
+        size_px,
+        now_sec,
+        opacity,
+        recording_rim,
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -872,14 +989,19 @@ pub fn draw_pet(
             }
         }
         PetMood::Celebrate => {
-            dy = -(sec * 6.5).sin().abs() * 7.5;
-            tilt_rad = (sec * 6.5).cos() * 0.05;
+            let hop = (sec * 6.5).sin().abs();
+            dy = -hop * 7.5;
+            tilt_rad = (sec * 6.5).cos() * 0.06;
+            scale_x = 1.0 - (hop - 0.3) * 0.06;
+            scale_y = 1.0 + (hop - 0.3) * 0.07;
         }
         PetMood::Working => {
             dy = (sec * 3.0).sin() * 1.4;
+            tilt_rad = (sec * 1.5).sin() * 0.03;
         }
         PetMood::Recognizing => {
-            dy = (sec * 2.6).sin() * 1.2;
+            dy = (sec * 2.6).sin() * 1.3;
+            tilt_rad = (sec * 1.8).cos() * 0.055;
         }
         PetMood::Dnd => {}
         PetMood::Idle => match idle_action {
@@ -1030,7 +1152,7 @@ pub fn draw_pet(
     let _ = cr.fill();
     cr.restore().ok();
 
-    // 4. Selected Bot’s shark body (48x48 grid scaled to ~70x70 centered on anchor).
+    // 4. Selected Bot’s Bloub character (silhouette + material + projected geometric eyes).
     let body_size = 70.0;
     let unit = body_size / 48.0;
     cr.save().ok();
@@ -1038,28 +1160,39 @@ pub fn draw_pet(
     if tilt_rad.abs() > 1e-4 {
         cr.rotate(tilt_rad);
     }
-    cr.scale(unit * scale_x, unit * scale_y);
-    cr.translate(-24.0, -25.0);
+    cr.scale(scale_x, scale_y);
 
-    draw_shark_body(cr, anim, opacity);
+    draw_bloub_body(cr, anim, PET_BLOUB_SIZE, opacity);
 
-    // 5. Eyes & mood / idle-routine facial expressions (in the 48x48 body coordinate space).
-    draw_eyes(cr, anim, opacity);
-
-    // Body-anchored idle accessories move and tilt seamlessly with the shark silhouette.
+    // Body-anchored idle accessories move and tilt seamlessly with the Bloub silhouette.
     match idle_action {
         Some(PetIdleAction::Listening) => {
-            draw_headphones(cr, listening_motion(idle_sec), opacity);
+            let profile = bloub_profile(anim.appearance.shape);
+            let extent = match anim.appearance.material {
+                BloubMaterial::Sticker => BLOUB_VIEW_EXTENT * 1.07,
+                _ => BLOUB_VIEW_EXTENT,
+            };
+            let bloub_scale = (PET_BLOUB_SIZE / extent) * profile.zoom;
+            let fitted_ear_x = (profile.side_radius() * bloub_scale / unit).clamp(16.2, 20.6);
+            cr.save().ok();
+            cr.scale(unit, unit);
+            cr.translate(-24.0, -25.0);
+            draw_headphones(cr, listening_motion(idle_sec), fitted_ear_x, opacity);
+            cr.restore().ok();
         }
         Some(PetIdleAction::Sleeping) => {
+            cr.save().ok();
+            cr.scale(unit, unit);
+            cr.translate(-24.0, -25.0);
             draw_sleeping_snore_bubble(cr, sleeping_motion(idle_sec), opacity);
+            cr.restore().ok();
         }
         None => {}
     }
 
     cr.restore().ok();
 
-    // 5b. Idle-routine floating particles (in window coordinates).
+    // 5b. Idle-routine & celebrate floating particles (in window coordinates).
     match idle_action {
         Some(PetIdleAction::Listening) => {
             draw_music_notes(cr, cx, cy, idle_sec, opacity);
@@ -1068,6 +1201,9 @@ pub fn draw_pet(
             draw_sleeping_zzz(cr, cx, cy, sleeping_motion(idle_sec), opacity);
         }
         None => {}
+    }
+    if mood == PetMood::Celebrate {
+        draw_celebrate_sparkles(cr, cx, cy, sec, opacity);
     }
 
     // 6. Recording / listening foreground indicators: top status pill + bottom animated EQ bars.
@@ -2785,7 +2921,7 @@ fn draw_bot_switch_icon(
     bot_color: Option<&str>,
     opacity: f64,
 ) {
-    let (r, g, b) = bot_color.and_then(parse_hex_rgb).unwrap_or(BRAND_PURPLE);
+    let (r, g, b) = bot_color.and_then(parse_hex_rgb).unwrap_or(BLOUB_DEFAULT_RGB);
     let badge_r = 12.6 * scale;
     cr.set_source_rgba(r, g, b, opacity);
     cr.arc(cx, cy, badge_r, 0.0, 2.0 * PI);
@@ -2794,7 +2930,8 @@ fn draw_bot_switch_icon(
     let glyph = first_display_char(bot_name);
     let layout = make_pango_layout(widget, &glyph, "Sans Bold", (11.5 * scale).max(7.0));
     let (tw, th) = layout.pixel_size();
-    cr.set_source_rgba(1.0, 1.0, 1.0, opacity);
+    let (ir, ig, ib) = bloub_eye_color((r, g, b));
+    cr.set_source_rgba(ir, ig, ib, opacity);
     cr.move_to(cx - tw as f64 * 0.5, cy - th as f64 * 0.5 - 0.5);
     pangocairo::functions::show_layout(cr, &layout);
 }
@@ -3044,12 +3181,18 @@ pub fn draw_radial_menu(
                     let _ = cr.fill();
                 }
 
-                // Bot color dot.
-                let (br, bg, bb) = parse_hex_rgb(&opt.color).unwrap_or(BRAND_PURPLE);
+                // Bot mini Bloub silhouette icon.
+                let (br, bg, bb) = parse_hex_rgb(&opt.color).unwrap_or(BLOUB_DEFAULT_RGB);
                 let dot_alpha = if is_disabled { 0.38 } else { 1.0 } * card_opacity;
-                cr.set_source_rgba(br, bg, bb, dot_alpha);
-                cr.arc(rx + 12.0, row_cy, 4.5, 0.0, 2.0 * PI);
-                let _ = cr.fill();
+                draw_mini_bloub_icon(
+                    cr,
+                    rx + 12.0,
+                    row_cy,
+                    5.2,
+                    BloubAppearance::from_pet_avatar(opt.avatar.as_ref()),
+                    (br, bg, bb),
+                    dot_alpha,
+                );
 
                 let mut right_edge = rx + rw - 8.0;
 
@@ -3694,16 +3837,22 @@ fn headphone_geometry(motion: ListeningMotion) -> HeadphoneGeometry {
 }
 
 #[cfg(target_os = "linux")]
-fn draw_headphones(cr: &cairo::Context, motion: ListeningMotion, opacity: f64) {
+fn draw_headphones(
+    cr: &cairo::Context,
+    motion: ListeningMotion,
+    ear_offset_x: f64,
+    opacity: f64,
+) {
     let beat = motion.beat_pulse;
     let geom = headphone_geometry(motion);
+    let ear_x = ear_offset_x + beat * 0.24;
     cr.save().ok();
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
 
     // Side-profile over-ear cups hugging left and right cheeks (edge-on D-silhouette, never front-facing discs).
     for side in [-1.0_f64, 1.0_f64] {
-        let ex = 24.0 + side * geom.ear_offset_x;
+        let ex = 24.0 + side * ear_x;
         let ey = geom.ear_y;
 
         cr.save().ok();
@@ -3881,9 +4030,9 @@ fn draw_sleeping_snore_bubble(cr: &cairo::Context, motion: SleepingMotion, opaci
     cr.save().ok();
 
     // Cute tiny sleeping "o" mouth tucked softly below the closed eyes.
-    let mx = 24.0;
-    let my = 31.4 - motion.inhale_level * 0.4;
-    let mouth_r = 0.90 + puff * 0.85;
+    let mx = 24.5;
+    let my = 32.8 - motion.inhale_level * 0.35;
+    let mouth_r = 0.85 + puff * 0.75;
     cr.set_source_rgba(0.18, 0.14, 0.28, (0.30 + puff * 0.24) * opacity);
     cr.arc(mx, my, mouth_r, 0.0, 2.0 * PI);
     let _ = cr.fill();
@@ -3893,9 +4042,9 @@ fn draw_sleeping_snore_bubble(cr: &cairo::Context, motion: SleepingMotion, opaci
     let _ = cr.stroke();
 
     // Translucent 3D glass snore bubble inflating diagonally out from the mouth on exhale.
-    let r = 2.0 + puff * 5.1;
-    let bx = mx + 2.2 + puff * 4.4;
-    let by = my + 0.5 + puff * 1.4;
+    let r = 1.8 + puff * 4.2;
+    let bx = mx + 2.4 + puff * 4.2;
+    let by = my + 1.2 + puff * 1.6;
 
     cr.translate(bx, by);
     cr.rotate(0.24 + tremor * 0.04);
@@ -3990,438 +4139,32 @@ fn draw_sleeping_zzz(cr: &cairo::Context, cx: f64, cy: f64, motion: SleepingMoti
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct AnimeIrisColors {
-    top: (f64, f64, f64),
-    mid: (f64, f64, f64),
-    crescent: (f64, f64, f64),
-    crescent_core: (f64, f64, f64),
-    lid_shadow: (f64, f64, f64),
-}
-
-fn anime_iris_colors((r, g, b): (f64, f64, f64)) -> AnimeIrisColors {
-    let chroma = r.max(g).max(b) - r.min(g).min(b);
-    let clamp01 = |v: f64| v.clamp(0.0, 1.0);
-    if chroma < 22.0 / 255.0 {
-        // Achromatic (black/gray) bots use crystal lavender-indigo so the lower crescent still sparkles.
-        AnimeIrisColors {
-            top: (18.0 / 255.0, 10.0 / 255.0, 46.0 / 255.0),
-            mid: (48.0 / 255.0, 26.0 / 255.0, 112.0 / 255.0),
-            crescent: (156.0 / 255.0, 122.0 / 255.0, 1.0),
-            crescent_core: (224.0 / 255.0, 210.0 / 255.0, 1.0),
-            lid_shadow: (74.0 / 255.0, 56.0 / 255.0, 132.0 / 255.0),
-        }
-    } else {
-        let mix_white = |v: f64, w: f64| clamp01(v * (1.0 - w) + w);
-        AnimeIrisColors {
-            top: (
-                clamp01(r * 0.14 + 12.0 / 255.0),
-                clamp01(g * 0.10 + 7.0 / 255.0),
-                clamp01(b * 0.18 + 20.0 / 255.0),
-            ),
-            mid: (
-                clamp01(r * 0.42 + 16.0 / 255.0),
-                clamp01(g * 0.34 + 12.0 / 255.0),
-                clamp01(b * 0.48 + 28.0 / 255.0),
-            ),
-            crescent: (mix_white(r, 0.44), mix_white(g, 0.44), mix_white(b, 0.44)),
-            crescent_core: (mix_white(r, 0.76), mix_white(g, 0.76), mix_white(b, 0.76)),
-            lid_shadow: (
-                clamp01(r * 0.45 + 32.0 / 255.0),
-                clamp01(g * 0.35 + 24.0 / 255.0),
-                clamp01(b * 0.55 + 48.0 / 255.0),
-            ),
-        }
-    }
-}
-
-/// Draws one vertical capsule eye matching `BotAvatar.tsx` (exact pill silhouette + 3D anime pupil,
-/// upper-lid cool shadow, luminous lower iris crescent, and crisp dual catchlights).
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
-fn draw_anime_capsule_eye(
-    cr: &cairo::Context,
-    cx: f64,
-    cy: f64,
-    w: f64,
-    h: f64,
-    gaze_x: f64,
-    gaze_y: f64,
-    bot_rgb: (f64, f64, f64),
-    iris_alpha: f64,
-    glow_rgba: Option<(f64, f64, f64, f64)>,
-    opacity: f64,
-) {
-    let left = cx - w * 0.5;
-    let top = cy - h * 0.5;
-    let radius = (w * 0.5).min(h * 0.5);
-
-    // Optional soft outer luminous aura (recording / standby breathing highlight).
-    if let Some((gr, gg, gb, ga)) = glow_rgba {
-        draw_rounded_rect_path(cr, left - 0.9, top - 0.9, w + 1.8, h + 1.8, radius + 0.9);
-        cr.set_source_rgba(gr, gg, gb, ga * opacity);
+fn draw_celebrate_sparkles(cr: &cairo::Context, cx: f64, cy: f64, sec: f64, opacity: f64) {
+    let specs: [(f64, f64, f64, f64, (f64, f64, f64)); 3] = [
+        (-28.0, -24.0, 0.00, 4.6, (1.0, 0.82, 0.24)),
+        (29.0, -21.0, 0.34, 4.0, (0.38, 0.88, 1.0)),
+        (24.0, 14.0, 0.68, 3.4, (1.0, 0.56, 0.78)),
+    ];
+    for (dx, dy, phase_off, base_r, (r, g, b)) in specs {
+        let wave = 0.5 + 0.5 * ((sec * 4.6 + phase_off * 2.0 * PI).sin());
+        let sr = base_r * (0.65 + 0.45 * wave);
+        let alpha = (0.48 + 0.48 * wave) * opacity;
+        let sx = (cx + dx).clamp(8.0, 100.0);
+        let sy = (cy + dy - wave * 3.0).clamp(8.0, 104.0);
+        let c = sr * 0.20;
+        cr.save().ok();
+        cr.translate(sx, sy);
+        cr.new_path();
+        cr.move_to(0.0, -sr);
+        cr.curve_to(c, -c, c, -c, sr, 0.0);
+        cr.curve_to(c, c, c, c, 0.0, sr);
+        cr.curve_to(-c, c, -c, c, -sr, 0.0);
+        cr.curve_to(-c, -c, -c, -c, 0.0, -sr);
+        cr.close_path();
+        cr.set_source_rgba(r, g, b, alpha);
         let _ = cr.fill();
-    }
-
-    // Soft recessed socket shadow beneath the capsule.
-    draw_rounded_rect_path(cr, left + 0.25, top + 0.65, w, h, radius);
-    cr.set_source_rgba(0.08, 0.02, 0.20, 0.28 * opacity);
-    let _ = cr.fill();
-
-    // Pearl-white domed capsule sclera.
-    draw_rounded_rect_path(cr, left, top, w, h, radius);
-    let sclera = cairo::LinearGradient::new(cx, top, cx, top + h);
-    sclera.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.99 * opacity);
-    sclera.add_color_stop_rgba(0.76, 1.0, 1.0, 1.0, 0.99 * opacity);
-    sclera.add_color_stop_rgba(1.0, 0.925, 0.910, 0.980, 0.99 * opacity);
-    let _ = cr.set_source(&sclera);
-    let _ = cr.fill();
-
-    let ia = iris_alpha.clamp(0.0, 1.0);
-    if ia <= 0.02 || h <= w * 0.62 {
-        return;
-    }
-
-    let colors = anime_iris_colors(bot_rgb);
-    cr.save().ok();
-    draw_rounded_rect_path(cr, left, top, w, h, radius);
-    cr.clip();
-
-    // Classic 3D anime upper-eyelid cool shadow band along top ~30% of the white capsule.
-    let lid = cairo::LinearGradient::new(0.0, top, 0.0, top + h * 0.34);
-    lid.add_color_stop_rgba(
-        0.0,
-        colors.lid_shadow.0,
-        colors.lid_shadow.1,
-        colors.lid_shadow.2,
-        0.18 * ia * opacity,
-    );
-    lid.add_color_stop_rgba(
-        1.0,
-        colors.lid_shadow.0,
-        colors.lid_shadow.1,
-        colors.lid_shadow.2,
-        0.0,
-    );
-    let _ = cr.set_source(&lid);
-    cr.rectangle(left - 0.5, top - 0.5, w + 1.0, h * 0.38);
-    let _ = cr.fill();
-
-    // Dual-layer parallax 3D anime iris inside the clipped capsule.
-    let px = cx + gaze_x * (w * 0.22);
-    let py = cy + gaze_y * (h * 0.17);
-    let prx = w * 0.37;
-    let pry = (h * 0.31).max(prx * 0.88);
-
-    cr.save().ok();
-    cr.translate(px, py);
-    cr.scale(prx, pry);
-    cr.new_path();
-    cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * PI);
-    let iris_grad = cairo::LinearGradient::new(0.0, -1.0, 0.0, 1.0);
-    iris_grad.add_color_stop_rgba(0.0, colors.top.0, colors.top.1, colors.top.2, ia * opacity);
-    iris_grad.add_color_stop_rgba(0.58, colors.mid.0, colors.mid.1, colors.mid.2, ia * opacity);
-    iris_grad.add_color_stop_rgba(1.0, colors.mid.0, colors.mid.1, colors.mid.2, ia * opacity);
-    let _ = cr.set_source(&iris_grad);
-    let _ = cr.fill_preserve();
-    cr.clip();
-
-    // Luminous anime lower crescent glow hugging the bottom curve of the iris.
-    let cres = cairo::RadialGradient::new(0.0, 0.62, 0.0, 0.0, 0.62, 0.92);
-    cres.add_color_stop_rgba(
-        0.0,
-        colors.crescent_core.0,
-        colors.crescent_core.1,
-        colors.crescent_core.2,
-        0.95 * ia * opacity,
-    );
-    cres.add_color_stop_rgba(
-        0.48,
-        colors.crescent.0,
-        colors.crescent.1,
-        colors.crescent.2,
-        0.82 * ia * opacity,
-    );
-    cres.add_color_stop_rgba(1.0, colors.crescent.0, colors.crescent.1, colors.crescent.2, 0.0);
-    let _ = cr.set_source(&cres);
-    cr.rectangle(-1.1, -0.1, 2.2, 1.2);
-    let _ = cr.fill();
-
-    // Deep inner pupil core for layered 3D anime glass depth.
-    cr.new_path();
-    cr.save().ok();
-    cr.translate(0.0, -0.06);
-    cr.scale(0.54, 0.48);
-    cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * PI);
-    cr.restore().ok();
-    cr.set_source_rgba(0.04, 0.02, 0.11, 0.72 * ia * opacity);
-    let _ = cr.fill();
-    cr.restore().ok();
-
-    // Primary crisp tilted anime catchlight (upper-left).
-    cr.save().ok();
-    cr.translate(px - prx * 0.32, py - pry * 0.34);
-    cr.rotate(-0.38);
-    cr.scale(prx * 0.36, prx * 0.29);
-    cr.new_path();
-    cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * PI);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.99 * ia * opacity);
-    let _ = cr.fill();
-    cr.restore().ok();
-
-    // Delicate lower-right secondary jewel sparkle.
-    cr.new_path();
-    cr.arc(px + prx * 0.33, py + pry * 0.39, prx * 0.155, 0.0, 2.0 * PI);
-    cr.set_source_rgba(0.965, 0.949, 1.0, 0.88 * ia * opacity);
-    let _ = cr.fill();
-
-    cr.restore().ok();
-}
-
-#[cfg(target_os = "linux")]
-fn draw_eyes(cr: &cairo::Context, anim: &PetAnimState, opacity: f64) {
-    let look_x = anim.eyes.x;
-    let look_y = anim.eyes.y;
-    let gap = 6.35 * (1.0 - 0.16 * look_x.abs());
-    let base_cy = 24.3 + look_y * 2.6;
-    let bot_rgb = anim.target_bot_rgb.unwrap_or(BRAND_PURPLE);
-
-    cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_line_join(cairo::LineJoin::Round);
-
-    let mood = anim.effective_mood();
-    if mood == PetMood::Idle
-        && let Some(action) = anim.active_idle_action()
-    {
-        match action {
-            PetIdleAction::Listening => {
-                // Keep the vertical capsule eyes with 3D anime pupils, gently pulsing & swaying with the beat.
-                let motion = listening_motion(anim.idle_elapsed_ms / 1000.0);
-                let gx = (PET_REST_GAZE_X * 0.8 + motion.sway * 0.30).clamp(-0.6, 0.85);
-                let gy = -0.36;
-                let eye_cx = 24.0 + gx * 3.2;
-                let eye_cy = 24.1 + gy * 2.8 - motion.beat_pulse * 0.65;
-                let eye_h = 9.2 + motion.beat_pulse * 0.85;
-                let tilt_rad = (gx * gy * 0.72).clamp(-0.22, 0.22);
-
-                // Soft cheerful cheek blush.
-                cr.set_source_rgba(1.0, 0.54, 0.68, (0.22 + motion.beat_pulse * 0.10) * opacity);
-                for side in [-1.0_f64, 1.0_f64] {
-                    cr.arc(24.0 + motion.sway * 0.8 + side * 10.8, eye_cy + 4.4, 2.2, 0.0, 2.0 * PI);
-                    let _ = cr.fill();
-                }
-
-                cr.save().ok();
-                cr.translate(eye_cx, eye_cy);
-                if tilt_rad.abs() > 1e-4 {
-                    cr.rotate(tilt_rad);
-                }
-                for side in [-1.0_f64, 1.0_f64] {
-                    let local_x = side * (6.35 * (1.0 - 0.16 * gx.abs()));
-                    let w = 5.4 * (1.0 - 0.24 * (side * gx).max(0.0));
-                    draw_anime_capsule_eye(
-                        cr,
-                        local_x,
-                        0.0,
-                        w,
-                        eye_h,
-                        gx,
-                        gy,
-                        bot_rgb,
-                        1.0,
-                        Some((1.0, 1.0, 1.0, 0.24 + motion.beat_pulse * 0.12)),
-                        opacity,
-                    );
-                }
-                cr.restore().ok();
-                return;
-            }
-            PetIdleAction::Sleeping => {
-                // Peaceful closed downward-curving sleeping eyes rising gently with each breath.
-                let motion = sleeping_motion(anim.idle_elapsed_ms / 1000.0);
-                let eye_cy = base_cy + 0.3 - motion.inhale_level * 0.7;
-
-                // Soft warm sleeping blush pulsing gently with the breath.
-                cr.set_source_rgba(1.0, 0.54, 0.68, (0.28 + motion.inhale_level * 0.12) * opacity);
-                for side in [-1.0_f64, 1.0_f64] {
-                    cr.arc(24.0 + side * 10.6, eye_cy + 4.2, 2.5, 0.0, 2.0 * PI);
-                    let _ = cr.fill();
-                }
-
-                for side in [-1.0_f64, 1.0_f64] {
-                    let x = 24.0 + side * gap;
-                    // Subtle outer luminous halo so closed eyes match the classic glowing finish.
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.28 * opacity);
-                    cr.set_line_width(4.6);
-                    cr.new_path();
-                    cr.move_to(x - 3.4, eye_cy - 0.2);
-                    cr.curve_to(x - 1.2, eye_cy + 2.7, x + 1.2, eye_cy + 2.7, x + 3.4, eye_cy - 0.2);
-                    let _ = cr.stroke();
-
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.96 * opacity);
-                    cr.set_line_width(2.9);
-                    cr.new_path();
-                    cr.move_to(x - 3.4, eye_cy - 0.2);
-                    cr.curve_to(x - 1.2, eye_cy + 2.7, x + 1.2, eye_cy + 2.7, x + 3.4, eye_cy - 0.2);
-                    let _ = cr.stroke();
-                }
-                return;
-            }
-        }
-    }
-
-    match mood {
-        PetMood::Recording => {
-            if anim.voice_cancelling {
-                // Furrowed alert eyes when dragged into the cancel zone.
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.96 * opacity);
-                cr.set_line_width(3.4);
-                for side in [-1.0_f64, 1.0_f64] {
-                    let x = 24.0 + side * gap;
-                    cr.new_path();
-                    cr.move_to(x - side * 2.6, base_cy - 1.8);
-                    cr.line_to(x + side * 2.6, base_cy + 1.4);
-                    let _ = cr.stroke();
-                }
-            } else {
-                // Attentive bright wide anime capsule eyes looking diagonally up-right while actively listening.
-                let pulse = 0.5 + 0.5 * ((anim.elapsed_ms / 1000.0) * 6.5).sin();
-                let eye_h = 10.4 + pulse * 0.8 + anim.voice_level.clamp(0.0, 1.0) * 1.0;
-                let gx: f64 = 0.48;
-                let gy: f64 = -0.44;
-                let pair_cx = 24.0 + gx * 3.4;
-                let pair_cy = 23.6 + gy * 2.4;
-                let tilt_rad = (gx * gy * 0.72).clamp(-0.22, 0.22);
-                cr.save().ok();
-                cr.translate(pair_cx, pair_cy);
-                cr.rotate(tilt_rad);
-                for side in [-1.0_f64, 1.0_f64] {
-                    let local_x = side * (6.35 * (1.0 - 0.16 * gx.abs()));
-                    let w = 5.6 * (1.0 - 0.22 * (side * gx).max(0.0));
-                    draw_anime_capsule_eye(
-                        cr,
-                        local_x,
-                        0.0,
-                        w,
-                        eye_h,
-                        gx,
-                        gy,
-                        bot_rgb,
-                        1.0,
-                        Some((0.60, 0.95, 1.0, 0.34 + pulse * 0.16)),
-                        opacity,
-                    );
-                }
-                cr.restore().ok();
-            }
-        }
-        PetMood::Celebrate => {
-            // Happy upward crescent eyes (^ ^).
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.96 * opacity);
-            cr.set_line_width(3.2);
-            for side in [-1.0_f64, 1.0_f64] {
-                let x = 24.0 + side * gap;
-                cr.new_path();
-                cr.arc(x, base_cy + 1.4, 3.6, PI * 1.12, PI * 1.88);
-                let _ = cr.stroke();
-            }
-        }
-        PetMood::Dnd => {
-            // Half-closed sleepy horizontal curves.
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.88 * opacity);
-            cr.set_line_width(3.0);
-            for side in [-1.0_f64, 1.0_f64] {
-                let x = 24.0 + side * gap;
-                cr.new_path();
-                cr.move_to(x - 3.2, base_cy + 0.5);
-                cr.curve_to(x - 1.0, base_cy + 2.4, x + 1.0, base_cy + 2.4, x + 3.2, base_cy + 0.5);
-                let _ = cr.stroke();
-            }
-        }
-        PetMood::Error => {
-            // Drooping sad eyes.
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.94 * opacity);
-            cr.set_line_width(3.4);
-            for side in [-1.0_f64, 1.0_f64] {
-                let x = 24.0 + side * gap;
-                cr.new_path();
-                cr.move_to(x - side * 2.8, base_cy - 1.5);
-                cr.line_to(x + side * 2.8, base_cy + 1.6);
-                let _ = cr.stroke();
-            }
-        }
-        _ => {
-            // Signature vertical capsule eyes with 3D anime pupils (matching BotAvatar.tsx).
-            let standby = anim
-                .is_standby_idle()
-                .then(|| standby_motion(anim.elapsed_ms / 1000.0));
-            let perk = standby.map_or(0.0, |m| m.perk);
-            let working_focus = if anim.mood == PetMood::Working && anim.hover_local.is_none() {
-                0.85
-            } else {
-                0.0
-            };
-            let mut full_h = 9.2 * (1.0 - 0.13 * look_y.abs()) * (1.0 - working_focus * 0.22);
-            if anim.mood == PetMood::Approval {
-                full_h *= 1.18;
-            } else if anim.mood == PetMood::Recognizing {
-                full_h *= 0.82;
-            } else if standby.is_some() && anim.hover_local.is_none() {
-                full_h *= 1.0 + perk * 0.04;
-            }
-            let blink = anim
-                .blink_closeness()
-                .max(standby.map_or(0.0, |m| m.blink));
-            let eye_h = (full_h * (1.0 - blink * 0.86)).max(1.4);
-            let iris_alpha = (1.0 - ((blink - 0.50) / 0.32).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-
-            // Whisper-soft cheek warmth during curious standby head-tilt moments.
-            if standby.is_some() && anim.hover_local.is_none() && perk > 0.08 {
-                cr.set_source_rgba(1.0, 0.54, 0.68, perk * 0.14 * opacity);
-                for side in [-1.0_f64, 1.0_f64] {
-                    cr.arc(
-                        24.0 + look_x * 2.0 + side * 10.7,
-                        base_cy + 4.3,
-                        1.9,
-                        0.0,
-                        2.0 * PI,
-                    );
-                    let _ = cr.fill();
-                }
-            }
-
-            let glow_alpha = if standby.is_some() {
-                0.18 + perk * 0.08
-            } else {
-                0.18
-            };
-            let pair_cx = 24.0 + look_x * 3.5;
-            let pair_cy = 24.1 + look_y * 2.7;
-            let tilt_rad = (look_x * look_y * 0.72 * (1.0 - working_focus * 0.65)).clamp(-0.22, 0.22);
-            cr.save().ok();
-            cr.translate(pair_cx, pair_cy);
-            if tilt_rad.abs() > 1e-4 {
-                cr.rotate(tilt_rad);
-            }
-            for side in [-1.0_f64, 1.0_f64] {
-                let local_x = side * gap;
-                let w = 5.4 * (1.0 - 0.24 * (side * look_x).max(0.0));
-                draw_anime_capsule_eye(
-                    cr,
-                    local_x,
-                    0.0,
-                    w,
-                    eye_h,
-                    look_x,
-                    look_y,
-                    bot_rgb,
-                    iris_alpha,
-                    Some((1.0, 1.0, 1.0, glow_alpha)),
-                    opacity,
-                );
-            }
-            cr.restore().ok();
-        }
+        cr.restore().ok();
     }
 }
 
@@ -4502,33 +4245,133 @@ mod tests {
     }
 
     #[test]
-    fn anime_iris_colors_give_luminous_crescents_for_chromatic_and_achromatic_bots() {
-        let purple = anime_iris_colors(BRAND_PURPLE);
-        assert!(purple.crescent.2 > purple.top.2 + 0.35);
-        assert!(purple.crescent_core.0 > purple.crescent.0);
+    fn pet_bloub_face_maps_all_8_moods_and_2_idle_actions_distinctly() {
+        let mut anim = PetAnimState::default();
+        anim.set_state(&PetRenderState {
+            mood: "idle".into(),
+            target_bot_id: Some("b1".into()),
+            bot_options: vec![PetBotOption {
+                id: "b1".into(),
+                name: "小波".into(),
+                color: "#1e86fc".into(),
+                avatar: Some(super::super::PetAvatar {
+                    shape: "octopus".into(),
+                    expression: "natural".into(),
+                    material: "flat".into(),
+                    view: "auto".into(),
+                }),
+                unread: false,
+                disabled_reason: None,
+            }],
+            ..Default::default()
+        });
+        let standby = pet_bloub_face(&anim);
+        assert_eq!(standby.eyes[0].open, 1.0);
 
-        let black = anime_iris_colors(parse_hex_rgb("#141414").unwrap());
-        assert!(black.crescent.2 > 0.9, "black bot should keep a luminous crystal iris crescent");
-        assert!(black.top.0 < 0.15 && black.top.1 < 0.15);
+        // Standby blink squashes eye openness cleanly.
+        anim.start_blink();
+        anim.advance(80.0);
+        let blinking = pet_bloub_face(&anim);
+        assert!(blinking.eyes[0].open < 0.25, "mid-blink should close eyes, got {}", blinking.eyes[0].open);
+        anim.advance(120.0);
+
+        // Idle Listening -> joyful upward-bent eyes.
+        anim.set_state(&PetRenderState {
+            mood: "idle".into(),
+            idle_action: Some("listening".into()),
+            ..Default::default()
+        });
+        let listening = pet_bloub_face(&anim);
+        assert!(listening.eyes[0].bend > 0.08, "listening should curve upward happily");
+
+        // Idle Sleeping -> downward-bent peaceful sleeping eyes.
+        anim.set_state(&PetRenderState {
+            mood: "idle".into(),
+            idle_action: Some("sleeping".into()),
+            ..Default::default()
+        });
+        let sleeping = pet_bloub_face(&anim);
+        assert!(sleeping.eyes[0].bend < -0.05, "sleeping should curve peacefully downward");
+
+        // Working -> focused oval eyes.
+        anim.set_state(&PetRenderState { mood: "working".into(), ..Default::default() });
+        let working = pet_bloub_face(&anim);
+        assert!(working.eyes[0].oval > 0.7);
+
+        // Recognizing -> curious asymmetric eyes.
+        anim.set_state(&PetRenderState { mood: "recognizing".into(), ..Default::default() });
+        let recognizing = pet_bloub_face(&anim);
+        assert!((recognizing.eyes[0].width - recognizing.eyes[1].width).abs() > 0.1);
+
+        // Recording (normal vs cancelling) -> wide attentive vs furrowed firm eyes.
+        anim.set_state(&PetRenderState { mood: "recording".into(), ..Default::default() });
+        anim.set_voice(0.8, 1200, false);
+        let rec_normal = pet_bloub_face(&anim);
+        assert!(rec_normal.eyes[0].height > 0.45);
+        anim.set_voice(0.8, 1200, true);
+        let rec_cancel = pet_bloub_face(&anim);
+        assert!(rec_cancel.eyes[0].tilt > 20.0 && rec_cancel.eyes[1].tilt < -20.0);
+
+        // Approval -> initial surprise round eyes, then concern waiting eyes.
+        anim.set_state(&PetRenderState { mood: "approval".into(), ..Default::default() });
+        let approval_hop = pet_bloub_face(&anim);
+        assert_eq!(approval_hop.eyes[0].oval, 1.0);
+        anim.elapsed_ms = 2400.0;
+        let approval_wait = pet_bloub_face(&anim);
+        assert!(approval_wait.eyes[0].tilt < -20.0);
+
+        // Error -> concern drooping angled eyes.
+        anim.set_state(&PetRenderState { mood: "error".into(), ..Default::default() });
+        let error = pet_bloub_face(&anim);
+        assert!(error.eyes[0].tilt < -20.0 && error.eyes[1].tilt > 20.0);
+
+        // Celebrate -> joyful smile curve.
+        anim.set_state(&PetRenderState { mood: "celebrate".into(), ..Default::default() });
+        let celebrate = pet_bloub_face(&anim);
+        assert!(celebrate.eyes[0].bend > 0.08);
+
+        // DND -> static peaceful closed curve at 0 fps.
+        anim.set_state(&PetRenderState { mood: "dnd".into(), dnd: true, ..Default::default() });
+        let dnd = pet_bloub_face(&anim);
+        assert!(dnd.eyes[0].bend < -0.05);
+        assert_eq!(anim.frame_interval_ms(), None);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn anime_capsule_eyes_render_sclera_and_dark_pupil_and_hide_pupil_when_blinking() {
-        let render_eye_pixels = |blink_ms: Option<f64>| {
-            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 192, 192).unwrap();
+    fn bloub_materials_render_distinct_flat_sticker_and_matrix_pixels() {
+        let render_material = |material: &str| {
+            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 120, 120).unwrap();
             let cr = cairo::Context::new(&surface).unwrap();
-            cr.scale(4.0, 4.0);
+            cr.translate(60.0, 60.0);
             let mut anim = PetAnimState::default();
-            anim.blink_ms = blink_ms;
-            draw_eyes(&cr, &anim, 1.0);
+            anim.set_state(&PetRenderState {
+                target_bot_id: Some("b".into()),
+                bot_options: vec![PetBotOption {
+                    id: "b".into(),
+                    name: "Bloub".into(),
+                    color: "#1e86fc".into(),
+                    avatar: Some(super::super::PetAvatar {
+                        shape: "cloud".into(),
+                        expression: "natural".into(),
+                        material: material.into(),
+                        view: "center".into(),
+                    }),
+                    unread: false,
+                    disabled_reason: None,
+                }],
+                ..Default::default()
+            });
+            draw_bloub_body(&cr, &anim, PET_BLOUB_SIZE, 1.0);
             drop(cr);
+            surface.flush();
             let stride = surface.stride() as usize;
             let data = surface.data().unwrap();
-            let mut dark_pupil_pixels = 0usize;
-            let mut bright_sclera_pixels = 0usize;
-            for y in 0..192 {
-                for x in 0..192 {
+            let mut white = 0usize;
+            let mut dark = 0usize;
+            let mut blue_dominant = 0usize;
+            for y in 0..120 {
+                for x in 0..120 {
                     let i = y * stride + x * 4;
                     let px = u32::from_ne_bytes(data[i..i + 4].try_into().unwrap());
                     let a = (px >> 24) & 0xff;
@@ -4536,90 +4379,114 @@ mod tests {
                     let g = (px >> 8) & 0xff;
                     let b = px & 0xff;
                     if a > 200 {
-                        if r > 220 && g > 220 && b > 220 {
-                            bright_sclera_pixels += 1;
-                        } else if r < 85 && g < 60 && b < 160 {
-                            dark_pupil_pixels += 1;
+                        if r > 235 && g > 235 && b > 235 {
+                            white += 1;
+                        } else if r < 45 && g < 55 && b < 70 {
+                            dark += 1;
+                        } else if b > r + 40 {
+                            blue_dominant += 1;
                         }
                     }
                 }
             }
-            (bright_sclera_pixels, dark_pupil_pixels)
+            (white, dark, blue_dominant)
         };
 
-        let (open_white, open_dark) = render_eye_pixels(None);
-        assert!(open_white > 120, "expected white capsule sclera pixels, got {open_white}");
-        assert!(open_dark > 120, "expected dark anime pupil pixels inside sclera, got {open_dark}");
+        let (flat_white, flat_dark, flat_blue) = render_material("flat");
+        assert!(flat_blue > 800, "flat blue Bloub should fill body with sky blue, got {flat_blue}");
+        assert!(flat_white > 40, "flat blue Bloub should render crisp white projected eyes, got {flat_white}");
+        assert_eq!(flat_dark, 0, "flat sky-blue Bloub should not have dark screen pixels");
 
-        // Mid-blink (80ms of 160ms) closes the capsule and hides the pupil cleanly.
-        let (_, closed_dark) = render_eye_pixels(Some(80.0));
-        assert_eq!(closed_dark, 0, "closed blink should not leave dark pupil pixels behind");
+        let (sticker_white, sticker_dark, _) = render_material("sticker");
+        assert!(sticker_white > 80, "sticker should render white die-cut paper border, got {sticker_white}");
+        assert!(sticker_dark > 80, "sticker should render deep ink eyes and contour, got {sticker_dark}");
+
+        let (_, matrix_dark, matrix_blue) = render_material("matrix");
+        assert!(matrix_dark > 800, "matrix should render dark graphite LED panel, got {matrix_dark}");
+        assert!(matrix_blue > 30, "matrix should render blue-glowing LED eye diodes, got {matrix_blue}");
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn selected_shark_pixels_follow_picker_and_snapshot_without_resetting_blink() {
+    fn selected_bloub_pixels_follow_picker_and_snapshot_without_resetting_blink() {
         fn pixel(anim: &PetAnimState, x: usize, y: usize) -> [u8; 4] {
-            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 48, 48).unwrap();
-            draw_shark_body(&cairo::Context::new(&surface).unwrap(), anim, 1.0);
+            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 100, 100).unwrap();
+            let cr = cairo::Context::new(&surface).unwrap();
+            cr.translate(50.0, 50.0);
+            draw_bloub_body(&cr, anim, PET_BLOUB_SIZE, 1.0);
+            drop(cr);
+            surface.flush();
             let i = y * surface.stride() as usize + x * 4;
             u32::from_ne_bytes(surface.data().unwrap()[i..i + 4].try_into().unwrap()).to_be_bytes()
         }
         let mut anim = PetAnimState::default();
-        let classic = pixel(&anim, 24, 24);
+        let default_px = pixel(&anim, 50, 62);
         let mut state = PetRenderState {
             target_bot_id: Some("round".into()),
             bot_options: vec![
                 PetBotOption {
-                    id: "bar".into(), name: "bar".into(), color: "#00ff00".into(),
-                    unread: true, disabled_reason: None,
-                    avatar: Some(PetAvatar {
-                        d: "M20 10h8v28h-8z M23 8h2v4h-2z".into(),
-                        body: "M20 10h8v28h-8z".into(),
-                        stroke_width: 6, rotate: 90,
+                    id: "sticker-green".into(),
+                    name: "green".into(),
+                    color: "#00ff00".into(),
+                    unread: true,
+                    disabled_reason: None,
+                    avatar: Some(super::super::PetAvatar {
+                        shape: "spark".into(),
+                        expression: "smile".into(),
+                        material: "flat".into(),
+                        view: "center".into(),
                     }),
                 },
                 PetBotOption {
-                    id: "round".into(), name: "round".into(), color: "#ff0000".into(),
-                    unread: false, disabled_reason: None,
-                    avatar: Some(PetAvatar {
-                        d: "M24 16a8 8 0 1 1 0 16a8 8 0 1 1 0-16z".into(),
-                        body: String::new(), stroke_width: 0, rotate: 0,
+                    id: "round".into(),
+                    name: "round".into(),
+                    color: "#ff0000".into(),
+                    unread: false,
+                    disabled_reason: None,
+                    avatar: Some(super::super::PetAvatar {
+                        shape: "circle".into(),
+                        expression: "natural".into(),
+                        material: "flat".into(),
+                        view: "center".into(),
                     }),
                 },
             ],
             ..Default::default()
         };
         anim.set_state(&state);
-        assert_eq!(pixel(&anim, 24, 28), [255, 255, 0, 0]);
-        assert_eq!(pixel(&anim, 12, 24)[0], 0);
+        assert_eq!(pixel(&anim, 50, 62), [255, 255, 0, 0]);
+        assert_eq!(anim.appearance().shape, super::super::bloub::BloubShape::Circle);
         anim.start_blink();
         anim.advance(80.0);
         anim.set_target(Some(&state.bot_options[0]));
-        assert_eq!(pixel(&anim, 12, 24)[0], 255); // rotated horizontal
-        assert_eq!(pixel(&anim, 24, 29), [255, 0, 255, 0]); // rounded stroke
-        assert_eq!(pixel(&anim, 24, 13)[0], 0);
-        assert!(anim.blink_closeness() > 0.9);
+        assert_eq!(pixel(&anim, 50, 62), [255, 0, 255, 0]);
+        assert_eq!(anim.appearance().shape, super::super::bloub::BloubShape::Spark);
+        assert_eq!(anim.appearance().expression, BloubExpression::Smile);
+        assert!(anim.blink_closeness() > 0.9, "switching target Bot must not reset active blink");
         state.bot_options.clear();
         anim.set_state(&state);
-        assert_eq!(pixel(&anim, 24, 24), classic);
+        assert_eq!(pixel(&anim, 50, 62), default_px);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn set_state_skips_readonly_duplicate_falls_back_to_top_color_and_preserves_voice_clock() {
         fn pixel(anim: &PetAnimState, x: usize, y: usize) -> [u8; 4] {
-            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 48, 48).unwrap();
-            draw_shark_body(&cairo::Context::new(&surface).unwrap(), anim, 1.0);
+            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 100, 100).unwrap();
+            let cr = cairo::Context::new(&surface).unwrap();
+            cr.translate(50.0, 50.0);
+            draw_bloub_body(&cr, anim, PET_BLOUB_SIZE, 1.0);
+            drop(cr);
+            surface.flush();
             let i = y * surface.stride() as usize + x * 4;
             u32::from_ne_bytes(surface.data().unwrap()[i..i + 4].try_into().unwrap()).to_be_bytes()
         }
 
-        // 1. Duplicate ID where a read-only entry precedes the active bot must pick the active bot's color & shape.
+        // 1. Duplicate ID where a read-only entry precedes the active bot must pick the active bot's color & Bloub shape.
         let mut anim = PetAnimState::default();
         anim.set_state(&PetRenderState {
             target_bot_id: Some("hailan".into()),
-            target_bot_color: Some("#2183F2".into()),
+            target_bot_color: Some("#1e86fc".into()),
             bot_options: vec![
                 PetBotOption {
                     id: "hailan".into(),
@@ -4633,11 +4500,11 @@ mod tests {
                     id: "hailan".into(),
                     name: "海蓝".into(),
                     color: "#0000ff".into(),
-                    avatar: Some(PetAvatar {
-                        d: "M24 16a8 8 0 1 1 0 16a8 8 0 1 1 0-16z".into(),
-                        body: String::new(),
-                        stroke_width: 0,
-                        rotate: 0,
+                    avatar: Some(super::super::PetAvatar {
+                        shape: "droplet".into(),
+                        expression: "curious".into(),
+                        material: "flat".into(),
+                        view: "auto".into(),
                     }),
                     unread: false,
                     disabled_reason: None,
@@ -4645,8 +4512,9 @@ mod tests {
             ],
             ..Default::default()
         });
-        assert_eq!(pixel(&anim, 24, 28), [255, 0, 0, 255], "must render active blue bot, not read-only gray duplicate");
-        assert_eq!(pixel(&anim, 12, 24)[0], 0, "must adopt active bot's smaller round silhouette");
+        assert_eq!(pixel(&anim, 50, 62), [255, 0, 0, 255], "must render active blue bot, not read-only gray duplicate");
+        assert_eq!(anim.appearance().shape, super::super::bloub::BloubShape::Droplet);
+        assert_eq!(anim.appearance().expression, BloubExpression::Curious);
 
         // 2. When bot_options omits the target ID, set_state must fall back to top-level target_bot_color.
         anim.set_state(&PetRenderState {
@@ -4655,7 +4523,7 @@ mod tests {
             bot_options: Vec::new(),
             ..Default::default()
         });
-        assert_eq!(pixel(&anim, 24, 28), [255, 0, 255, 0], "must fall back to top-level target_bot_color instead of purple");
+        assert_eq!(pixel(&anim, 50, 62), [255, 0, 255, 0], "must fall back to top-level target_bot_color instead of default blue");
 
         // 3. In DND (0 fps static mode), switching target Bot must request a brief redraw burst then return to 0 fps.
         anim.set_state(&PetRenderState {
@@ -4727,14 +4595,8 @@ mod tests {
             }],
             ..Default::default()
         });
-        // Render only shark body + eyes directly without widget-dependent badges: verify the
-        // old bottom-left dot center (cx-22, cy+25) = (28, 87) stays free of the opaque white ring.
-        let body_size = 70.0;
-        let unit = body_size / 48.0;
         cr.translate(PET_ANCHOR_X, PET_ANCHOR_Y);
-        cr.scale(unit, unit);
-        cr.translate(-24.0, -25.0);
-        draw_shark_body(&cr, &anim, 1.0);
+        draw_bloub_body(&cr, &anim, PET_BLOUB_SIZE, 1.0);
         drop(cr);
         surface.flush();
         let stride = surface.stride() as usize;
@@ -6102,10 +5964,10 @@ mod tests {
         };
 
         let drop_avatar = PetAvatar {
-            d: "M24 4 C30 12 40 20 40 29 A16 15 0 0 1 8 29 C8 20 18 12 24 4Z M18.5 12 C20 3 24.5 -1.5 29.5 -2 C28 2 27.8 7 29 12 Z".into(),
-            body: "M24 4 C30 12 40 20 40 29 A16 15 0 0 1 8 29 C8 20 18 12 24 4Z".into(),
-            stroke_width: 0,
-            rotate: 0,
+            shape: "droplet".into(),
+            expression: "natural".into(),
+            material: "flat".into(),
+            view: "auto".into(),
         };
         let bots = vec![
             PetBotOption {
@@ -6329,6 +6191,222 @@ mod tests {
 
             drop(cr);
             save_png(&format!("{prefix}-pet-voice-hold.png"), &mut surf);
+        }
+
+        win.close();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "renders native GTK4 Bloub pet moods & materials showcase into DEEPBOT_PET_SHOT_DIR"]
+    fn capture_bloub_pet_showcase_gtk_screenshots() {
+        use super::super::geometry::{PET_WINDOW_HEIGHT, PET_WINDOW_WIDTH};
+        use super::super::PetAvatar;
+
+        let out_dir = std::env::var("DEEPBOT_PET_SHOT_DIR")
+            .unwrap_or_else(|_| "/var/tmp/deepbot-verify-1000/evidence/bloub-pet-showcase".into());
+        gtk4::init().expect("gtk4::init on isolated headless wayland display");
+
+        let win = gtk4::Window::builder().default_width(820).default_height(420).build();
+        let area = gtk4::DrawingArea::new();
+        area.set_content_width(820);
+        area.set_content_height(420);
+        win.set_child(Some(&area));
+        win.set_visible(true);
+        let ctx = gtk4::glib::MainContext::default();
+        for _ in 0..10 {
+            ctx.iteration(false);
+        }
+
+        let save_png = |filename: &str, surf: &mut cairo::ImageSurface| {
+            surf.flush();
+            let stride = surf.stride() as usize;
+            let w_px = surf.width();
+            let h_px = surf.height();
+            let data = surf.data().expect("surface data");
+            let bytes = gtk4::glib::Bytes::from(&*data);
+            let tex = gtk4::gdk::MemoryTexture::new(
+                w_px,
+                h_px,
+                gtk4::gdk::MemoryFormat::B8g8r8a8Premultiplied,
+                &bytes,
+                stride,
+            );
+            std::fs::create_dir_all(&out_dir).expect("create shot dir");
+            tex.save_to_png(std::path::Path::new(&out_dir).join(filename))
+                .expect("save png");
+        };
+
+        let draw_cell = |cr: &cairo::Context,
+                         x: f64,
+                         y: f64,
+                         w: f64,
+                         h: f64,
+                         title: &str,
+                         subtitle: &str,
+                         anim: &PetAnimState| {
+            draw_rounded_rect_path(cr, x, y, w, h, 14.0);
+            cr.set_source_rgb(0.975, 0.978, 0.992);
+            let _ = cr.fill_preserve();
+            cr.set_source_rgba(0.14, 0.16, 0.28, 0.10);
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
+
+            let pet_surf = cairo::ImageSurface::create(
+                cairo::Format::ARgb32,
+                PET_WINDOW_WIDTH * 2,
+                PET_WINDOW_HEIGHT * 2,
+            )
+            .unwrap();
+            let pet_cr = cairo::Context::new(&pet_surf).unwrap();
+            pet_cr.scale(2.0, 2.0);
+            draw_pet(&area, &pet_cr, PET_WINDOW_WIDTH, PET_WINDOW_HEIGHT, anim);
+            drop(pet_cr);
+
+            cr.save().ok();
+            cr.translate(x + (w - PET_WINDOW_WIDTH as f64) * 0.5, y + 8.0);
+            cr.scale(0.5, 0.5);
+            let _ = cr.set_source_surface(&pet_surf, 0.0, 0.0);
+            let _ = cr.paint();
+            cr.restore().ok();
+
+            let t_lay = make_pango_layout(&area, title, "Sans Bold", 11.0);
+            let (tw, _) = t_lay.pixel_size();
+            cr.set_source_rgb(0.14, 0.15, 0.22);
+            cr.move_to(x + (w - tw as f64) * 0.5, y + h - 34.0);
+            pangocairo::functions::show_layout(cr, &t_lay);
+
+            let s_lay = make_pango_layout(&area, subtitle, "Sans", 9.0);
+            let (sw, _) = s_lay.pixel_size();
+            cr.set_source_rgb(0.45, 0.47, 0.56);
+            cr.move_to(x + (w - sw as f64) * 0.5, y + h - 18.0);
+            pangocairo::functions::show_layout(cr, &s_lay);
+        };
+
+        // Sheet 1: 3 Materials (flat / sticker / matrix) across diverse Bloub shapes & colors.
+        {
+            let cols = 3;
+            let rows = 2;
+            let cell_w = 160.0;
+            let cell_h = 160.0;
+            let gap = 14.0;
+            let pad = 18.0;
+            let vw = (pad * 2.0 + cols as f64 * cell_w + (cols - 1) as f64 * gap) as i32;
+            let vh = (pad * 2.0 + rows as f64 * cell_h + (rows - 1) as f64 * gap) as i32;
+            let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, vw * 2, vh * 2).unwrap();
+            let cr = cairo::Context::new(&surf).unwrap();
+            cr.scale(2.0, 2.0);
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.rectangle(0.0, 0.0, vw as f64, vh as f64);
+            let _ = cr.fill();
+
+            let specs = [
+                ("Flat · 云朵", "cloud / natural / #1e86fc", "cloud", "natural", "flat", "#1e86fc"),
+                ("Sticker · 章鱼", "octopus / smile / #905afa", "octopus", "smile", "sticker", "#905afa"),
+                ("Matrix · 幽灵", "ghost / curious / #15b8a3", "ghost", "curious", "matrix", "#15b8a3"),
+                ("Flat · 花朵", "flower / surprise / #fb2c3f", "flower", "surprise", "flat", "#fb2c3f"),
+                ("Sticker · 星芒", "spark / firm / #fe6a10", "spark", "firm", "sticker", "#fe6a10"),
+                ("Matrix · 水滴", "droplet / focus / #f93498", "droplet", "focus", "matrix", "#f93498"),
+            ];
+            for (idx, (title, sub, shape, expr, mat, color)) in specs.iter().enumerate() {
+                let col = idx % cols;
+                let row = idx / cols;
+                let x = pad + col as f64 * (cell_w + gap);
+                let y = pad + row as f64 * (cell_h + gap);
+                let mut anim = PetAnimState::default();
+                anim.set_state(&PetRenderState {
+                    mood: "idle".into(),
+                    target_bot_id: Some("b".into()),
+                    bot_options: vec![PetBotOption {
+                        id: "b".into(),
+                        name: (*title).into(),
+                        color: (*color).into(),
+                        avatar: Some(PetAvatar {
+                            shape: (*shape).into(),
+                            expression: (*expr).into(),
+                            material: (*mat).into(),
+                            view: "auto".into(),
+                        }),
+                        unread: false,
+                        disabled_reason: None,
+                    }],
+                    ..Default::default()
+                });
+                anim.elapsed_ms = 900.0;
+                draw_cell(&cr, x, y, cell_w, cell_h, title, sub, &anim);
+            }
+            drop(cr);
+            save_png("bloub-pet-materials.png", &mut surf);
+        }
+
+        // Sheet 2: All 8 moods + 2 idle actions on a Bloub pet.
+        {
+            let cols = 5;
+            let rows = 2;
+            let cell_w = 148.0;
+            let cell_h = 158.0;
+            let gap = 12.0;
+            let pad = 16.0;
+            let vw = (pad * 2.0 + cols as f64 * cell_w + (cols - 1) as f64 * gap) as i32;
+            let vh = (pad * 2.0 + rows as f64 * cell_h + (rows - 1) as f64 * gap) as i32;
+            let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, vw * 2, vh * 2).unwrap();
+            let cr = cairo::Context::new(&surf).unwrap();
+            cr.scale(2.0, 2.0);
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.rectangle(0.0, 0.0, vw as f64, vh as f64);
+            let _ = cr.fill();
+
+            let states: [(&str, &str, &str, Option<&str>, bool, f64, f64, f64); 10] = [
+                ("待命 Idle", "natural · 呼吸环视", "idle", None, false, 1800.0, 0.0, 0.0),
+                ("听歌 Listening", "smile · 耳机+音符", "idle", Some("listening"), false, 0.0, 1250.0, 0.0),
+                ("睡觉 Sleeping", "drowsy · 呼噜泡+Zzz", "idle", Some("sleeping"), false, 0.0, 2400.0, 0.0),
+                ("工作中 Working", "focus · 双行扫视", "working", None, false, 1100.0, 0.0, 0.0),
+                ("识别中 Recognizing", "curious · 思考光点", "recognizing", None, false, 900.0, 0.0, 0.0),
+                ("录音中 Recording", "wide · 声波+音浪", "recording", None, false, 1400.0, 0.0, 0.72),
+                ("待审批 Approval", "surprise · 提醒光环", "approval", None, false, 450.0, 0.0, 0.0),
+                ("出错 Error", "concern · 摇头叹气", "error", None, false, 350.0, 0.0, 0.0),
+                ("完成 Celebrate", "smile · 欢呼跃起", "celebrate", None, false, 320.0, 0.0, 0.0),
+                ("免打扰 DND", "drowsy · 0fps 节能", "dnd", None, true, 0.0, 0.0, 0.0),
+            ];
+            for (idx, (title, sub, mood, idle, dnd, elapsed_ms, idle_ms, voice_lvl)) in states.iter().enumerate() {
+                let col = idx % cols;
+                let row = idx / cols;
+                let x = pad + col as f64 * (cell_w + gap);
+                let y = pad + row as f64 * (cell_h + gap);
+                let mut anim = PetAnimState::default();
+                anim.set_state(&PetRenderState {
+                    mood: (*mood).into(),
+                    idle_action: idle.map(str::to_owned),
+                    dnd: *dnd,
+                    target_bot_id: Some("xiaocai".into()),
+                    bot_options: vec![PetBotOption {
+                        id: "xiaocai".into(),
+                        name: "小菜".into(),
+                        color: "#1e86fc".into(),
+                        avatar: Some(PetAvatar {
+                            shape: "cloud".into(),
+                            expression: "natural".into(),
+                            material: "flat".into(),
+                            view: "auto".into(),
+                        }),
+                        unread: false,
+                        disabled_reason: None,
+                    }],
+                    ..Default::default()
+                });
+                anim.elapsed_ms = *elapsed_ms;
+                anim.idle_elapsed_ms = *idle_ms;
+                if *voice_lvl > 0.0 {
+                    anim.set_voice(*voice_lvl, 1400, false);
+                }
+                if *mood == "working" {
+                    anim.eyes.x = 0.45;
+                    anim.eyes.y = 0.40;
+                }
+                draw_cell(&cr, x, y, cell_w, cell_h, title, sub, &anim);
+            }
+            drop(cr);
+            save_png("bloub-pet-moods.png", &mut surf);
         }
 
         win.close();

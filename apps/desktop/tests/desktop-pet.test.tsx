@@ -39,7 +39,7 @@ import {
 import { routeNotification } from "../ui/state/desktop-notifications";
 import { bots, currentBotId } from "../ui/state/bots";
 import { preferences, setPreference } from "../ui/state/preferences";
-import { avatarShapes, botColors } from "../ui/theme/avatar";
+import { avatarShapes, bloubColors, bloubMaterials, bloubShapes } from "../ui/theme/avatar";
 import { connectAgent, rtBots } from "../ui/state/runtime";
 import {
   clearComposerReturnToHidden,
@@ -563,24 +563,34 @@ test("native adapter normalizes events, delivers every avatar and preserves the 
   });
   expect(await adapted.nextEvent!()).toBeNull();
 
-  const combinations = avatarShapes.flatMap((shape) => botColors.map(({ hex }) => ({
-    id: shape.id + hex, name: shape.label, shape: shape.id, color: hex,
-  })));
+  const combinations = bloubShapes.flatMap((shape, idx) =>
+    bloubColors.map(({ hex }) => ({
+      id: shape.id + hex,
+      name: shape.label,
+      shape: shape.id,
+      color: hex,
+      avatarExpression: idx % 2 === 0 ? "natural" : "smile",
+      avatarMaterial: bloubMaterials[idx % bloubMaterials.length]!.id,
+    })),
+  );
   const options = buildPetBotOptions(combinations, () => false);
-  expect(options.length).toBe(13 * 11);
+  expect(options.length).toBe(14 * 11);
   const target = options[0]!;
   await adapted.update!({
     mood: "idle", dnd: false, badgeCount: 0, approvalBadgeCount: 0,
     targetBotId: target.id, targetBotColor: target.color, botOptions: options,
   });
   const nativeOptions = frames[0]!.botOptions;
-  for (const shape of avatarShapes) {
-    for (const color of botColors) {
+  for (let idx = 0; idx < bloubShapes.length; idx++) {
+    const shape = bloubShapes[idx]!;
+    const expectedExpr = idx % 2 === 0 ? "natural" : "smile";
+    const expectedMat = bloubMaterials[idx % bloubMaterials.length]!.id;
+    for (const color of bloubColors) {
       const opt = nativeOptions.find((o) => o.id === shape.id + color.hex);
-      expect(opt?.avatar?.d).toBe(shape.d);
-      expect(opt?.avatar?.body).toBe(shape.body);
-      expect(opt?.avatar?.rotate).toBe(shape.rotate);
-      expect(opt?.avatar?.strokeWidth).toBe(shape.strokeWidth);
+      expect(opt?.avatar?.shape).toBe(shape.id);
+      expect(opt?.avatar?.expression).toBe(expectedExpr);
+      expect(opt?.avatar?.material).toBe(expectedMat);
+      expect(opt?.avatar?.view).toBe("auto");
       expect(opt?.color).toBe(color.hex);
     }
   }
@@ -645,7 +655,10 @@ test("buildPetBotOptions mirrors sidebar order, filters hidden/excluded Bots, an
   expect(resolvePetTargetBot("offline-bot", options)?.id).toBe("pin-first");
   expect(resolvePetTargetBot("deleted-bot", options)?.id).toBe("pin-first");
   expect(resolvePetTargetBot("", options.filter((o) => o.disabledReason))).toBeUndefined();
-  expect(options[0]?.avatar).toBeNull();
+  expect(typeof options[0]?.avatar?.shape).toBe("string");
+  expect(options[0]?.avatar?.expression).toBe("natural");
+  expect(options[0]?.avatar?.material).toBe("flat");
+  expect(options[0]?.avatar?.view).toBe("auto");
 });
 
 test("radial Bot switch stays independent from main chat, quick input focuses target & clears unread/bubble, and voice placeholder never preempts approval", async () => {
@@ -780,10 +793,16 @@ test("radial Bot switch stays independent from main chat, quick input focuses ta
     expect(latestAfterSwitch.badgeCount).toBe(1);
     expect(latestAfterSwitch.botOptions?.find((o) => o.id === "offline-remote")?.disabledReason).toBeTruthy();
 
-    // A shape-only edit must reach the surface even when the selected ID and color stay put.
-    rtBots.set(runtimeBots.map((b) => b.id === "xiaobo" ? { ...b, shape: "hex" } : b));
+    // A shape-, expression-, or material-only edit must reach the surface even when the selected ID and color stay put.
+    rtBots.set(runtimeBots.map((b) => (b.id === "xiaobo" ? { ...b, shape: "hex", avatarMaterial: "sticker", avatarExpression: "curious" } : b)));
     await flushMicrotasks();
-    expect(stub.updateCalls.at(-1)?.botOptions?.find((o) => o.id === "xiaobo")?.avatar?.id).toBe("hex");
+    const updatedXiaobo = stub.updateCalls.at(-1)?.botOptions?.find((o) => o.id === "xiaobo");
+    expect(updatedXiaobo?.avatar).toEqual({
+      shape: "hexagon",
+      expression: "curious",
+      material: "sticker",
+      view: "auto",
+    });
 
     // Clicking Quick Input while settings modal is open & main window was hidden:
     // focuses main window, closes modal, switches to 小波, marks 小波 read (badge -> 0, bubble withdraws), requests Composer focus with returnToHidden.
@@ -1443,7 +1462,12 @@ test("buildPetBotOptions deduplicates duplicate bot IDs preferring the active wr
 
   expect(options.map((o) => o.id)).toEqual(["hailan", "xiaocai"]);
   expect(options[0]?.color).toBe("#2183F2");
-  expect(options[0]?.avatar?.id).toBe("drop");
+  expect(options[0]?.avatar).toEqual({
+    shape: "droplet",
+    expression: "natural",
+    material: "flat",
+    view: "auto",
+  });
   expect(options[0]?.disabledReason).toBeUndefined();
 });
 

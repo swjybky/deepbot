@@ -2,6 +2,8 @@
 //! Platform differences sit behind [`PetPlatformBackend`] so TSX state and notification routing
 //! remain platform-agnostic.
 
+pub mod bloub;
+mod bloub_profiles;
 pub mod draw;
 pub mod geometry;
 #[cfg(target_os = "linux")]
@@ -75,10 +77,10 @@ pub struct PetBubbleRenderState {
 
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct PetAvatar {
-    pub d: String,
-    pub body: String,
-    pub stroke_width: i32,
-    pub rotate: i32,
+    pub shape: String,
+    pub expression: String,
+    pub material: String,
+    pub view: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]

@@ -4,7 +4,12 @@ import type {
   PetNativeEvent as NativePetEvent,
   PetPosition as NativePetPosition,
 } from "deepbot/native";
-import type { AvatarShape } from "../theme/avatar";
+import type {
+  BloubExpressionId,
+  BloubMaterialId,
+  BloubShapeId,
+  BloubViewId,
+} from "../../../../packages/agent/src/protocol";
 import type { DesktopNotificationPayload } from "./desktop-notifications";
 
 export type PetBackend =
@@ -67,11 +72,18 @@ export interface PetBubbleRenderState {
   persistent: boolean;
 }
 
+export interface PetBloubAvatar {
+  readonly shape: BloubShapeId;
+  readonly expression: BloubExpressionId;
+  readonly material: BloubMaterialId;
+  readonly view: BloubViewId;
+}
+
 export interface PetBotOption {
   id: string;
   name: string;
   color: string;
-  avatar: AvatarShape | null;
+  avatar: PetBloubAvatar | null;
   unread: boolean;
   disabledReason?: string;
 }
@@ -379,7 +391,14 @@ function toNativeRenderState(state: PetRenderState) {
       id: opt.id,
       name: opt.name,
       color: opt.color,
-      avatar: opt.avatar,
+      avatar: opt.avatar
+        ? {
+            shape: opt.avatar.shape,
+            expression: opt.avatar.expression,
+            material: opt.avatar.material,
+            view: opt.avatar.view,
+          }
+        : null,
       unread: opt.unread,
       disabledReason: opt.disabledReason ?? null,
     })),

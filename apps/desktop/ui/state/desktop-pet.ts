@@ -31,7 +31,7 @@ import {
   type PetWorkOverviewKind,
   type PetWorkStatusState,
 } from "../services/desktop-pet";
-import { avatarShapes, type AvatarShape } from "../theme/avatar";
+import { resolveBotBloub } from "../theme/avatar";
 import { bots, currentBotId } from "./bots";
 import {
   cancelPetVoiceSession,
@@ -688,12 +688,14 @@ export interface PetBadgeBotLike {
   readonly share?: RuntimeBot["share"] | undefined;
 }
 
-const petAvatars = new Map<string, AvatarShape>(avatarShapes.map((shape) => [shape.id, shape]));
-
 export interface PetSelectableBotLike extends PetBadgeBotLike {
   readonly name: string;
   readonly color: string;
   readonly shape?: string | undefined;
+  readonly avatarStyle?: string | undefined;
+  readonly avatarExpression?: string | undefined;
+  readonly avatarMaterial?: string | undefined;
+  readonly avatarView?: string | undefined;
   readonly pinned?: boolean | undefined;
   readonly pinnedAt?: number | undefined;
   readonly createdAt?: number | undefined;
@@ -705,6 +707,7 @@ export interface PetSelectableBotLike extends PetBadgeBotLike {
  * Pure Bot picker list aligned 100% with sidebar ordering (Section 4.2):
  * pinnedBots (oldest pin first), then non-hidden active Bots by recent activity;
  * hidden / excluded-ownership Bots are filtered out; read-only Bots remain visible with `disabledReason`.
+ * Every Bot resolves idempotently to canonical Bloub avatar parameters (`shape`, `expression`, `material`, `view`).
  */
 export function buildPetBotOptions<T extends PetSelectableBotLike>(
   allBots: readonly T[],
@@ -732,14 +735,30 @@ export function buildPetBotOptions<T extends PetSelectableBotLike>(
     }
   }
 
-  return deduped.map((bot) => ({
-    id: bot.id,
-    name: bot.name,
-    color: bot.color,
-    avatar: petAvatars.get(shapeFor(bot) ?? "") ?? null,
-    unread: isBotUnread(bot),
-    ...(bot.readOnlyReason ? { disabledReason: bot.readOnlyReason } : {}),
-  }));
+  return deduped.map((bot) => {
+    const bloub = resolveBotBloub({
+      id: bot.id,
+      shape: shapeFor(bot),
+      color: bot.color,
+      avatarStyle: bot.avatarStyle,
+      avatarExpression: bot.avatarExpression,
+      avatarMaterial: bot.avatarMaterial,
+      avatarView: bot.avatarView,
+    });
+    return {
+      id: bot.id,
+      name: bot.name,
+      color: bloub.color,
+      avatar: {
+        shape: bloub.shape,
+        expression: bloub.expression,
+        material: bloub.material,
+        view: bloub.view,
+      },
+      unread: isBotUnread(bot),
+      ...(bot.readOnlyReason ? { disabledReason: bot.readOnlyReason } : {}),
+    };
+  });
 }
 
 export function resolvePetTargetBot(
@@ -751,11 +770,7 @@ export function resolvePetTargetBot(
     ?? options.find((opt) => !opt.disabledReason);
 }
 
-export const petBotOptions = computed(() => {
-  // The sidebar substitutes a flower for unknown shapes. The pet keeps its classic silhouette.
-  const rawShapes = new Map(rtBots().map((bot) => [bot.id, bot.shape]));
-  return buildPetBotOptions(bots(), isUnread, (bot) => rawShapes.get(bot.id));
-});
+export const petBotOptions = computed(() => buildPetBotOptions(bots(), isUnread));
 
 export function petTargetBot(requestedId?: string): PetBotOption | undefined {
   const options = petBotOptions();
@@ -1257,7 +1272,10 @@ function renderStateKey(state: PetRenderState): string {
     .join("\u001e");
   const overflowKey = `${state.bubbleOverflowCount ?? 0}:${state.bubbleOverflowSummary ?? ""}`;
   const optionsKey = (state.botOptions ?? [])
-    .map((o) => `${o.id}\u001e${o.name}\u001e${o.color}\u001e${o.avatar?.id ?? ""}\u001e${o.unread ? 1 : 0}\u001e${o.disabledReason ?? ""}`)
+    .map(
+      (o) =>
+        `${o.id}\u001e${o.name}\u001e${o.color}\u001e${o.avatar?.shape ?? ""}:${o.avatar?.expression ?? ""}:${o.avatar?.material ?? ""}:${o.avatar?.view ?? ""}\u001e${o.unread ? 1 : 0}\u001e${o.disabledReason ?? ""}`,
+    )
     .join("\u001d");
   const v = state.voice;
   const voiceKey = v
