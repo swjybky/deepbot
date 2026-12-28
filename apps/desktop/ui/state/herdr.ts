@@ -178,6 +178,85 @@ export interface HerdrUploadAttachment {
   uploading: boolean;
 }
 
+export interface HerdrContentSearchHit {
+  pane: string;
+  snippet: string;
+}
+
+export type HerdrRewindMode = "both" | "conversation" | "code";
+
+export interface HerdrRewindPoint {
+  id: string;
+  text: string;
+  time?: string;
+  images?: number;
+  code: boolean;
+  modes: HerdrRewindMode[];
+}
+
+export interface HerdrRewindInfo {
+  supported: boolean;
+  reason?: string;
+  conversation: boolean;
+  code: boolean;
+  agent?: string;
+  points: HerdrRewindPoint[];
+}
+
+export interface HerdrRewindChanges {
+  files: number;
+  insertions: number;
+  deletions: number;
+  paths: string[];
+}
+
+export interface HerdrSubagentTranscript {
+  agent: {
+    type?: string;
+    description?: string;
+    finished?: boolean;
+  };
+  items: HerdrChatItem[];
+  start: number;
+  end: number;
+}
+
+export type HerdrPRState = "OPEN" | "MERGED" | "CLOSED";
+export type HerdrPRChecks = "pending" | "success" | "failure";
+
+export interface HerdrPRInfo {
+  number: number;
+  url: string;
+  title: string;
+  state: HerdrPRState;
+  draft: boolean;
+  branch: string;
+  base: string;
+  checks: HerdrPRChecks | null;
+  mergeable: string;
+  review: string | null;
+}
+
+export interface HerdrImageLightboxItem {
+  url: string;
+  label?: string;
+}
+
+export interface HerdrImageLightboxState {
+  images: readonly HerdrImageLightboxItem[];
+  index: number;
+}
+
+export interface HerdrSubagentModalTarget {
+  paneId: string;
+  archiveId: string;
+  toolId: string;
+  toolName: string;
+  summary: string;
+  input?: Record<string, unknown>;
+  result?: string;
+}
+
 const EMPTY_CHAT: HerdrChatState = {
   paneId: "",
   archiveId: "",
@@ -226,6 +305,17 @@ export const herdrComposerDrafts = signal<Record<string, string>>({});
 export const herdrReplyQuote = signal<{ text: string } | null>(null);
 export const herdrAttachments = signal<HerdrUploadAttachment[]>([]);
 export const herdrFirstPromptTitles = signal<Record<string, string>>({});
+export const herdrContentSearchHits = signal<HerdrContentSearchHit[]>([]);
+export const herdrContentSearching = signal(false);
+export const herdrContentSearchExecutedQuery = signal("");
+export const herdrPrs = signal<Record<string, HerdrPRInfo>>({});
+export const herdrPrMerging = signal(false);
+export const herdrImageLightbox = signal<HerdrImageLightboxState | null>(null);
+export const herdrDeletingPane = signal<HerdrPaneInfo | null>(null);
+export const herdrDeletingPaneBusy = signal(false);
+export const herdrRewindDialog = signal<{ paneId: string; initialMessageId: string } | null>(null);
+export const herdrSubagentModal = signal<HerdrSubagentModalTarget | null>(null);
+export const herdrPrMergeDialog = signal<{ pane: HerdrPaneInfo; pr: HerdrPRInfo } | null>(null);
 
 export const herdrAllPanes = computed<HerdrPaneInfo[]>(() =>
   herdrWorkspaces().flatMap((ws) => ws.panes)
@@ -310,6 +400,10 @@ export function clearHerdrBridge() {
   herdrBridge.set(null);
   herdrConnected.set(false);
   herdrOnline.set(false);
+  herdrPrs.set({});
+  herdrContentSearchHits.set([]);
+  herdrContentSearching.set(false);
+  herdrContentSearchExecutedQuery.set("");
 }
 
 function bridgeHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -889,6 +983,8 @@ function openEventsSocket() {
     herdrConnected.set(true);
     void fetchInstalledAgents();
     void fetchArchivedChats();
+    void fetchHerdrPins();
+    void fetchHerdrPrs();
   };
 
   ws.onmessage = (ev) => {
@@ -904,10 +1000,7 @@ function openEventsSocket() {
       } else if (msg.type === "pins") {
         const tabs = Array.isArray(msg.tabs) ? msg.tabs.filter((x): x is string => typeof x === "string") : [];
         const workspaces = Array.isArray(msg.workspaces) ? msg.workspaces.filter((x): x is string => typeof x === "string") : [];
-        herdrPins.set({ tabs, workspaces });
-        if (lastRawSnapshot) {
-          herdrWorkspaces.set(mergeOptimisticPanesIntoWorkspaces(parseHerdrSnapshot(lastRawSnapshot, tabs)));
-        }
+        applyHerdrPinsState(tabs, workspaces);
       } else if (msg.type === "archived") {
         void fetchArchivedChats();
       } else if (msg.type === "snapshot" && isRecord(msg.snapshot)) {
@@ -1703,16 +1796,551 @@ export function openHerdrSearch() {
   herdrSearchOpen.set(true);
 }
 
+let contentSearchSeq = 0;
+
 export function closeHerdrSearch() {
+  contentSearchSeq++;
   batch(() => {
     herdrSearchOpen.set(false);
     herdrSearchQuery.set("");
+    herdrContentSearchHits.set([]);
+    herdrContentSearching.set(false);
+    herdrContentSearchExecutedQuery.set("");
   });
 }
 
 export function toggleHerdrSearch() {
   if (untracked(herdrSearchOpen)) closeHerdrSearch();
   else openHerdrSearch();
+}
+
+export function isHerdrPanePinned(
+  pane: Pick<HerdrPaneInfo, "pane_id" | "tab_id" | "pinned">,
+  pins: { tabs: readonly string[] } = herdrPins()
+): boolean {
+  if (pane.pinned === true) return true;
+  if (pane.tab_id && pins.tabs.includes(pane.tab_id)) return true;
+  return pins.tabs.includes(pane.pane_id);
+}
+
+export function isHerdrWorkspacePinned(
+  workspaceId: string,
+  pins: { workspaces: readonly string[] } = herdrPins()
+): boolean {
+  return Boolean(workspaceId && pins.workspaces.includes(workspaceId));
+}
+
+function applyHerdrPinsState(tabs: string[], workspaces: string[]) {
+  const tabSet = new Set(tabs);
+  batch(() => {
+    herdrPins.set({ tabs, workspaces });
+    if (lastRawSnapshot) {
+      herdrWorkspaces.set(mergeOptimisticPanesIntoWorkspaces(parseHerdrSnapshot(lastRawSnapshot, tabs)));
+    } else {
+      herdrWorkspaces.update((groups) =>
+        groups.map((g) => ({
+          ...g,
+          panes: g.panes.map((p) => {
+            const pinned = tabSet.has(p.tab_id) || tabSet.has(p.pane_id);
+            if (Boolean(p.pinned) === pinned) return p;
+            if (pinned) return { ...p, pinned: true };
+            const { pinned: _removed, ...rest } = p;
+            return rest;
+          }),
+        }))
+      );
+    }
+  });
+}
+
+export async function fetchHerdrPins(): Promise<void> {
+  if (!untracked(herdrBridge)) return;
+  try {
+    const res = await bridgeFetchJson("/api/herdr/pins");
+    const tabs = Array.isArray(res.tabs) ? res.tabs.filter((x): x is string => typeof x === "string") : [];
+    const workspaces = Array.isArray(res.workspaces) ? res.workspaces.filter((x): x is string => typeof x === "string") : [];
+    applyHerdrPinsState(tabs, workspaces);
+  } catch {}
+}
+
+export async function setHerdrPanePinned(
+  pane: Pick<HerdrPaneInfo, "pane_id" | "tab_id">,
+  pinned: boolean
+): Promise<boolean> {
+  const key = pane.tab_id || pane.pane_id;
+  if (!key) return false;
+  const prev = untracked(herdrPins);
+  const nextTabs = pinned
+    ? prev.tabs.includes(key)
+      ? prev.tabs
+      : [key, ...prev.tabs]
+    : prev.tabs.filter((t) => t !== key && t !== pane.pane_id && t !== pane.tab_id);
+  applyHerdrPinsState(nextTabs, prev.workspaces);
+  if (!untracked(herdrBridge)) return true;
+  try {
+    const res = await bridgeFetchJson("/api/herdr/pins", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tab: key, pinned }),
+    });
+    if (isRecord(res.error)) {
+      throw new Error(str(res.error.message) || "更新置顶状态失败");
+    }
+    const tabs = Array.isArray(res.tabs) ? res.tabs.filter((x): x is string => typeof x === "string") : nextTabs;
+    const workspaces = Array.isArray(res.workspaces)
+      ? res.workspaces.filter((x): x is string => typeof x === "string")
+      : prev.workspaces;
+    applyHerdrPinsState(tabs, workspaces);
+    notify("success", pinned ? "已置顶对话" : "已取消置顶");
+    return true;
+  } catch (err) {
+    applyHerdrPinsState(prev.tabs, prev.workspaces);
+    notify("error", `更新置顶失败：${errorMessage(err)}`);
+    return false;
+  }
+}
+
+export function toggleHerdrPanePin(pane: Pick<HerdrPaneInfo, "pane_id" | "tab_id" | "pinned">): Promise<boolean> {
+  return setHerdrPanePinned(pane, !isHerdrPanePinned(pane, untracked(herdrPins)));
+}
+
+export async function setHerdrWorkspacePinned(workspaceId: string, pinned: boolean): Promise<boolean> {
+  if (!workspaceId) return false;
+  const prev = untracked(herdrPins);
+  const nextWorkspaces = pinned
+    ? prev.workspaces.includes(workspaceId)
+      ? prev.workspaces
+      : [workspaceId, ...prev.workspaces]
+    : prev.workspaces.filter((w) => w !== workspaceId);
+  applyHerdrPinsState(prev.tabs, nextWorkspaces);
+  if (!untracked(herdrBridge)) return true;
+  try {
+    const res = await bridgeFetchJson("/api/herdr/pins", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ workspace: workspaceId, pinned }),
+    });
+    if (isRecord(res.error)) {
+      throw new Error(str(res.error.message) || "更新工作区置顶失败");
+    }
+    const tabs = Array.isArray(res.tabs) ? res.tabs.filter((x): x is string => typeof x === "string") : prev.tabs;
+    const workspaces = Array.isArray(res.workspaces)
+      ? res.workspaces.filter((x): x is string => typeof x === "string")
+      : nextWorkspaces;
+    applyHerdrPinsState(tabs, workspaces);
+    notify("success", pinned ? "已置顶工作区" : "已取消置顶工作区");
+    return true;
+  } catch (err) {
+    applyHerdrPinsState(prev.tabs, prev.workspaces);
+    notify("error", `更新工作区置顶失败：${errorMessage(err)}`);
+    return false;
+  }
+}
+
+export function toggleHerdrWorkspacePin(workspaceId: string): Promise<boolean> {
+  return setHerdrWorkspacePinned(workspaceId, !isHerdrWorkspacePinned(workspaceId, untracked(herdrPins)));
+}
+
+export async function searchHerdrContent(query: string): Promise<HerdrContentSearchHit[]> {
+  const clean = query.trim();
+  const seq = ++contentSearchSeq;
+  if (clean.length < 2 || !untracked(herdrBridge)) {
+    batch(() => {
+      herdrContentSearchHits.set([]);
+      herdrContentSearching.set(false);
+      herdrContentSearchExecutedQuery.set("");
+    });
+    return [];
+  }
+  herdrContentSearching.set(true);
+  try {
+    const res = await bridgeFetchJson(`/api/herdr/search?q=${encodeURIComponent(clean)}`);
+    if (seq !== contentSearchSeq) return [];
+    const hits: HerdrContentSearchHit[] = [];
+    if (Array.isArray(res.hits)) {
+      for (const raw of res.hits) {
+        if (!isRecord(raw)) continue;
+        const pane = str(raw.pane);
+        const snippet = str(raw.snippet);
+        if (pane && snippet) hits.push({ pane, snippet });
+      }
+    }
+    batch(() => {
+      herdrContentSearchHits.set(hits);
+      herdrContentSearching.set(false);
+      herdrContentSearchExecutedQuery.set(clean);
+    });
+    return hits;
+  } catch {
+    if (seq !== contentSearchSeq) return [];
+    batch(() => {
+      herdrContentSearchHits.set([]);
+      herdrContentSearching.set(false);
+      herdrContentSearchExecutedQuery.set(clean);
+    });
+    return [];
+  }
+}
+
+export function openHerdrImageLightbox(images: readonly HerdrImageLightboxItem[], index = 0) {
+  const clean = images.filter((img) => Boolean(img?.url));
+  if (clean.length === 0) return;
+  const clamped = Math.max(0, Math.min(index, clean.length - 1));
+  herdrImageLightbox.set({ images: clean, index: clamped });
+}
+
+export function stepHerdrImageLightbox(delta: -1 | 1) {
+  const cur = untracked(herdrImageLightbox);
+  if (!cur) return;
+  const next = cur.index + delta;
+  if (next < 0 || next >= cur.images.length) return;
+  herdrImageLightbox.set({ ...cur, index: next });
+}
+
+export function closeHerdrImageLightbox() {
+  herdrImageLightbox.set(null);
+}
+
+export function openHerdrDeletePaneDialog(pane: HerdrPaneInfo) {
+  herdrDeletingPane.set(pane);
+}
+
+export function closeHerdrDeletePaneDialog() {
+  if (untracked(herdrDeletingPaneBusy)) return;
+  herdrDeletingPane.set(null);
+}
+
+export function openHerdrRewindDialog(paneId?: string, initialMessageId = "") {
+  const id = paneId || untracked(selectedHerdrPaneId);
+  if (!id || untracked(selectedHerdrArchiveId)) return;
+  herdrRewindDialog.set({ paneId: id, initialMessageId });
+}
+
+export function closeHerdrRewindDialog() {
+  herdrRewindDialog.set(null);
+}
+
+export function openHerdrSubagentModal(target: HerdrSubagentModalTarget) {
+  herdrSubagentModal.set(target);
+}
+
+export function closeHerdrSubagentModal() {
+  herdrSubagentModal.set(null);
+}
+
+export function openHerdrPrMergeDialog(pane: HerdrPaneInfo, pr: HerdrPRInfo) {
+  herdrPrMergeDialog.set({ pane, pr });
+}
+
+export function closeHerdrPrMergeDialog() {
+  if (untracked(herdrPrMerging)) return;
+  herdrPrMergeDialog.set(null);
+}
+
+export async function deleteHerdrPane(
+  paneId: string,
+  opts?: { sessionRecord?: boolean }
+): Promise<boolean> {
+  if (!paneId) return false;
+  if (isPendingHerdrPaneId(paneId)) {
+    await closeHerdrPane(paneId);
+    herdrDeletingPane.set(null);
+    return true;
+  }
+  herdrDeletingPaneBusy.set(true);
+  try {
+    const pane = untracked(herdrAllPanes).find((p) => p.pane_id === paneId);
+    const res = await bridgeFetchJson("/api/herdr/delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        pane: paneId,
+        ...(opts?.sessionRecord === true ? { session_record: true } : {}),
+      }),
+    });
+    if (isRecord(res.error)) {
+      throw new Error(str(res.error.message) || "删除会话失败");
+    }
+    promotedPiPanes.delete(paneId);
+    removePaneLocally(paneId);
+    if (pane) {
+      const prevPins = untracked(herdrPins);
+      const filteredTabs = prevPins.tabs.filter((t) => t !== pane.tab_id && t !== pane.pane_id);
+      if (filteredTabs.length !== prevPins.tabs.length) {
+        herdrPins.set({ ...prevPins, tabs: filteredTabs });
+      }
+    }
+    herdrDeletingPane.set(null);
+    void fetchArchivedChats();
+    const removed = Array.isArray(res.removed) ? res.removed.length : 0;
+    notify("info", removed > 0 ? `已删除会话并清理 ${removed} 个会话记录文件` : "已删除该 Herdr 会话");
+    return true;
+  } catch (err) {
+    notify("error", `删除会话失败：${errorMessage(err)}`);
+    return false;
+  } finally {
+    herdrDeletingPaneBusy.set(false);
+  }
+}
+
+export async function forgetArchivedHerdrChat(archiveId: string): Promise<boolean> {
+  if (!archiveId) return false;
+  const prev = untracked(herdrArchivedChats);
+  const target = prev.find((c) => c.id === archiveId);
+  herdrArchivedChats.set(prev.filter((c) => c.id !== archiveId));
+  const wasSelected = untracked(selectedHerdrArchiveId) === archiveId;
+  if (wasSelected) {
+    selectedHerdrArchiveId.set("");
+    herdrChat.set(EMPTY_CHAT);
+  }
+  try {
+    const res = await bridgeFetchJson(`/api/herdr/archive/${encodeURIComponent(archiveId)}`, {
+      method: "DELETE",
+    });
+    if (isRecord(res.error)) {
+      throw new Error(str(res.error.message) || "移除历史记录失败");
+    }
+    notify("info", target ? `已从历史列表移除「${target.title}」` : "已从历史列表移除");
+    return true;
+  } catch (err) {
+    herdrArchivedChats.set(prev);
+    if (wasSelected) selectedHerdrArchiveId.set(archiveId);
+    notify("error", `移除失败：${errorMessage(err)}`);
+    return false;
+  }
+}
+
+export async function fetchHerdrRewindPoints(paneId: string): Promise<HerdrRewindInfo> {
+  if (!paneId || !untracked(herdrBridge)) {
+    return { supported: false, reason: "bridge_unavailable", conversation: false, code: false, points: [] };
+  }
+  const res = await bridgeFetchJson(`/api/herdr/rewind/points?pane=${encodeURIComponent(paneId)}`);
+  const points: HerdrRewindPoint[] = [];
+  if (Array.isArray(res.points)) {
+    for (const raw of res.points) {
+      if (!isRecord(raw)) continue;
+      const id = str(raw.id);
+      if (!id) continue;
+      const modes = Array.isArray(raw.modes)
+        ? raw.modes.filter((m): m is HerdrRewindMode => m === "both" || m === "conversation" || m === "code")
+        : [];
+      const images = num(raw.images);
+      const time = str(raw.time);
+      points.push({
+        id,
+        text: typeof raw.text === "string" ? raw.text : "",
+        ...(time ? { time } : {}),
+        ...(images !== undefined && images > 0 ? { images } : {}),
+        code: raw.code === true,
+        modes,
+      });
+    }
+  }
+  const reason = str(res.reason);
+  const agent = str(res.agent);
+  return {
+    supported: res.supported === true,
+    ...(reason ? { reason } : {}),
+    conversation: res.conversation === true,
+    code: res.code === true,
+    ...(agent ? { agent } : {}),
+    points,
+  };
+}
+
+export async function fetchHerdrRewindPreview(paneId: string, messageId: string): Promise<HerdrRewindChanges | null> {
+  if (!paneId || !messageId || !untracked(herdrBridge)) return null;
+  const qs = new URLSearchParams({ pane: paneId, message: messageId });
+  const res = await bridgeFetchJson(`/api/herdr/rewind/preview?${qs.toString()}`);
+  if (!isRecord(res.changes)) return null;
+  const c = res.changes;
+  return {
+    files: num(c.files) ?? 0,
+    insertions: num(c.insertions) ?? 0,
+    deletions: num(c.deletions) ?? 0,
+    paths: Array.isArray(c.paths) ? c.paths.filter((p): p is string => typeof p === "string") : [],
+  };
+}
+
+export async function executeHerdrRewind(
+  paneId: string,
+  messageId: string,
+  mode: HerdrRewindMode
+): Promise<{ ok: boolean; text?: string; files?: number; error?: string }> {
+  if (!paneId || !messageId) return { ok: false, error: "参数无效" };
+  try {
+    const res = await bridgeFetchJson("/api/herdr/rewind", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pane_id: paneId, message_id: messageId, mode }),
+    });
+    if (isRecord(res.error)) {
+      const msg = str(res.error.message) || "回退检查点失败";
+      notify("error", msg);
+      return { ok: false, error: msg };
+    }
+    const restoredText = typeof res.text === "string" ? res.text : "";
+    const files = num(res.files);
+    const rewoundConversation = res.conversation === true || mode !== "code";
+    if (rewoundConversation && restoredText) {
+      herdrComposerDrafts.update((cur) => ({ ...cur, [paneId]: restoredText }));
+    }
+    evictCachedPane(paneId);
+    if (untracked(selectedHerdrPaneId) === paneId && !untracked(selectedHerdrArchiveId)) {
+      void loadAndFollowPaneChat(paneId, { forceChatMode: true, forceReplace: true });
+    }
+    const summaryParts: string[] = [];
+    if (mode !== "code") summaryParts.push("对话已回退");
+    if (mode !== "conversation") {
+      summaryParts.push(files !== undefined ? `已恢复 ${files} 个代码文件` : "代码已回退");
+    }
+    notify("success", summaryParts.join("，") || "回退完成");
+    return { ok: true, ...(restoredText ? { text: restoredText } : {}), ...(files !== undefined ? { files } : {}) };
+  } catch (err) {
+    const msg = errorMessage(err);
+    notify("error", `回退检查点失败：${msg}`);
+    return { ok: false, error: msg };
+  }
+}
+
+export async function fetchHerdrSubagentTranscript(opts: {
+  paneId?: string;
+  archiveId?: string;
+  toolId: string;
+  before?: number;
+  limit?: number;
+}): Promise<{ ok: true; data: HerdrSubagentTranscript } | { ok: false; error: string }> {
+  if (!opts.toolId || !untracked(herdrBridge)) {
+    return { ok: false, error: "Herdr 桥接服务尚未连接" };
+  }
+  try {
+    const qs = new URLSearchParams({ tool: opts.toolId, limit: String(opts.limit ?? 200) });
+    if (opts.before !== undefined && opts.before >= 0) qs.set("before", String(opts.before));
+    let path: string;
+    if (opts.archiveId) {
+      qs.set("id", opts.archiveId);
+      path = `/api/herdr/archive/subagent?${qs.toString()}`;
+    } else if (opts.paneId) {
+      qs.set("pane", opts.paneId);
+      path = `/api/herdr/subagent?${qs.toString()}`;
+    } else {
+      return { ok: false, error: "缺少会话标识" };
+    }
+    const res = await bridgeFetchJson(path);
+    if (isRecord(res.error)) {
+      return { ok: false, error: str(res.error.message) || "暂无该子智能体的详细对话记录" };
+    }
+    const agentObj = isRecord(res.agent) ? res.agent : {};
+    const pageObj = isRecord(res.page) ? res.page : {};
+    const items = Array.isArray(pageObj.items) ? (pageObj.items as HerdrChatItem[]) : [];
+    const type = str(agentObj.type);
+    const description = str(agentObj.description);
+    return {
+      ok: true,
+      data: {
+        agent: {
+          ...(type ? { type } : {}),
+          ...(description ? { description } : {}),
+          ...(typeof agentObj.finished === "boolean" ? { finished: agentObj.finished } : {}),
+        },
+        items,
+        start: num(pageObj.start) ?? 0,
+        end: num(pageObj.end) ?? 0,
+      },
+    };
+  } catch (err) {
+    return { ok: false, error: errorMessage(err) };
+  }
+}
+
+function parsePrInfo(raw: unknown): HerdrPRInfo | null {
+  if (!isRecord(raw)) return null;
+  const number = num(raw.number);
+  const url = str(raw.url);
+  if (!number || !url) return null;
+  const state: HerdrPRState = raw.state === "MERGED" || raw.state === "CLOSED" ? raw.state : "OPEN";
+  const checks: HerdrPRChecks | null =
+    raw.checks === "pending" || raw.checks === "success" || raw.checks === "failure" ? raw.checks : null;
+  return {
+    number,
+    url,
+    title: str(raw.title),
+    state,
+    draft: raw.draft === true,
+    branch: str(raw.branch),
+    base: str(raw.base),
+    checks,
+    mergeable: str(raw.mergeable) || "UNKNOWN",
+    review: str(raw.review) || null,
+  };
+}
+
+export async function fetchHerdrPrs(): Promise<Record<string, HerdrPRInfo>> {
+  if (!untracked(herdrBridge)) return {};
+  try {
+    const res = await bridgeFetchJson("/api/herdr/prs");
+    const next: Record<string, HerdrPRInfo> = {};
+    if (isRecord(res.prs)) {
+      for (const [paneId, rawPr] of Object.entries(res.prs)) {
+        const parsed = parsePrInfo(rawPr);
+        if (parsed) next[paneId] = parsed;
+      }
+    }
+    herdrPrs.set(next);
+    return next;
+  } catch {
+    return untracked(herdrPrs);
+  }
+}
+
+export async function mergeHerdrPr(
+  paneId: string,
+  prNumber: number
+): Promise<{ ok: boolean; error?: string }> {
+  if (!paneId || !prNumber || untracked(herdrPrMerging)) {
+    return { ok: false, error: "参数无效或正在合并中" };
+  }
+  herdrPrMerging.set(true);
+  try {
+    const res = await bridgeFetchJson("/api/herdr/pr/merge", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pane: paneId, number: prNumber }),
+    });
+    if (isRecord(res.error)) {
+      const msg = str(res.error.message) || `合并 PR #${prNumber} 失败`;
+      notify("error", msg);
+      return { ok: false, error: msg };
+    }
+    if (res.ok === false) {
+      const msg = typeof res.error === "string" && res.error.trim() ? res.error.trim() : `合并 PR #${prNumber} 失败`;
+      notify("error", msg);
+      return { ok: false, error: msg };
+    }
+    herdrPrs.update((cur) => {
+      const existing = cur[paneId];
+      if (!existing || existing.number !== prNumber) return cur;
+      return { ...cur, [paneId]: { ...existing, state: "MERGED" } };
+    });
+    herdrPrMergeDialog.set(null);
+    notify("success", `PR #${prNumber} 已合并`);
+    void fetchHerdrPrs();
+    return { ok: true };
+  } catch (err) {
+    const msg = errorMessage(err);
+    notify("error", `合并 PR #${prNumber} 失败：${msg}`);
+    return { ok: false, error: msg };
+  } finally {
+    herdrPrMerging.set(false);
+  }
+}
+
+export async function askHerdrFixPrCi(paneId: string, pr: HerdrPRInfo): Promise<boolean> {
+  if (!paneId) return false;
+  selectHerdrPane(paneId);
+  herdrViewMode.set("chat");
+  const prompt = `请检查并修复当前分支 PR #${pr.number}${pr.title ? `（${pr.title}）` : ""} 的失败 CI 检查。`;
+  return await sendHerdrPrompt(prompt);
 }
 
 function normFolderKey(dir: string | undefined): string {
@@ -1973,6 +2601,8 @@ export async function refreshHerdr(): Promise<void> {
     herdrOfflineReason.set(typeof info.offline_reason === "string" ? info.offline_reason : "");
     openEventsSocket();
     void fetchArchivedChats();
+    void fetchHerdrPins();
+    void fetchHerdrPrs();
     const archId = untracked(selectedHerdrArchiveId);
     const cur = untracked(selectedHerdrPaneId);
     if (archId && herdrSurfaceActive()) {
@@ -2942,6 +3572,21 @@ export function connectHerdr(isActive: () => boolean): () => void {
         void fetchCommandsForPane(paneId, agent, cwd, chatLoadGen);
       }
     }
+  });
+
+  // Periodically refresh PR badges while the Herdr surface is visible.
+  effect(() => {
+    if (!isAlive()) return;
+    const active = isActive();
+    const bridgeKey = herdrBridgeKey();
+    const online = herdrOnline();
+    if (!active || !bridgeKey || !online) return;
+    void fetchHerdrPrs();
+    const timer = setInterval(() => {
+      if (!isAlive() || !herdrSurfaceActive() || !untracked(herdrOnline)) return;
+      void fetchHerdrPrs();
+    }, 60_000);
+    cleanup(() => clearInterval(timer));
   });
 
   return () => {

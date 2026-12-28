@@ -1,37 +1,56 @@
-import { computed, Scroll, signal, Text, token, View, type Point } from "nsh";
+import { cleanup, computed, effect, Scroll, signal, Text, token, View, type Point } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { Button, Icon, Pressable, UserAvatar } from "../../components";
 import {
   archiveHerdrPane,
+  askHerdrFixPrCi,
   closeHerdrPane,
   closeHerdrSearch,
   fetchInstalledAgents,
+  forgetArchivedHerdrChat,
+  herdrAllPanes,
   herdrArchivedChats,
   herdrConnected,
+  herdrContentSearchExecutedQuery,
+  herdrContentSearchHits,
+  herdrContentSearching,
   herdrOfflineReason,
   herdrOnline,
+  herdrPins,
+  herdrPrs,
   herdrQuickCreatingWorkspaceId,
   herdrSearchOpen,
   herdrSearchQuery,
   herdrStartingCore,
   herdrWorkspaces,
   interruptHerdrPane,
+  isHerdrPanePinned,
+  isHerdrWorkspacePinned,
   matchArchiveToWorkspace,
+  openHerdrDeletePaneDialog,
+  openHerdrPrMergeDialog,
+  openHerdrRewindDialog,
   paneDisplayTitle,
   refreshHerdr,
+  reopenArchivedHerdrChat,
   restartHerdrAgent,
+  searchHerdrContent,
   selectHerdrArchive,
   selectedHerdrArchiveId,
   selectedHerdrPaneId,
   selectHerdrPane,
   startHerdrCore,
   switchHerdrViewMode,
+  toggleHerdrPanePin,
+  toggleHerdrWorkspacePin,
   type HerdrArchivedChat,
+  type HerdrContentSearchHit,
   type HerdrPaneInfo,
+  type HerdrPRInfo,
   type HerdrWorkspaceGroup,
 } from "../../state/herdr";
-import { runtime } from "../../state/runtime";
+import { openExternal, runtime } from "../../state/runtime";
 import { openHerdrSpaceManage, openModal, openNewHerdrAgent } from "../../state/ui";
 import { SidebarHeader } from "../sidebar/SidebarHeader";
 import { HerdrNewChatMenu } from "./HerdrNewChatMenu";
@@ -39,10 +58,13 @@ import {
   abbreviateHome,
   agentDisplayName,
   agentVisual,
+  describeHerdrPr,
   effectivePaneAgent,
   formatSidebarTime,
+  matchesSearchTerms,
   paneCanRestart,
   paneHasChat,
+  paneOpensAsChat,
   shortFolderName,
 } from "./herdr-chat-model";
 import {
@@ -76,8 +98,56 @@ interface ClosedWorkspaceSection {
   hasSelected: boolean;
 }
 
-function showPaneMenu(pane: HerdrPaneInfo, at: Point) {
+function showPrMenu(pane: HerdrPaneInfo, pr: HerdrPRInfo, at?: Point) {
+  const meta = describeHerdrPr(pr);
   const items: MenuItem[] = [
+    {
+      label: `打开 PR #${pr.number}`,
+      onSelect: () => void openExternal(pr.url),
+    },
+  ];
+  if (meta.canFixCi) {
+    items.push({
+      label: `修复 PR #${pr.number} CI`,
+      onSelect: () => void askHerdrFixPrCi(pane.pane_id, pr),
+    });
+  }
+  if (meta.canMerge) {
+    items.push({
+      label: `合并 PR #${pr.number}…`,
+      onSelect: () => openHerdrPrMergeDialog(pane, pr),
+    });
+  }
+  void Menu.popup(items, at);
+}
+
+function prBadgeClass(pr: HerdrPRInfo): string {
+  const tone = describeHerdrPr(pr).tone;
+  switch (tone) {
+    case "merged":
+      return "bg-secondary text-muted-foreground";
+    case "closed":
+      return "bg-secondary/70 text-faint-foreground";
+    case "failed":
+      return "bg-feedback-error/15 text-feedback-error";
+    case "pending":
+      return "bg-feedback-warning/15 text-feedback-warning";
+    case "draft":
+      return "bg-secondary text-muted-foreground";
+    default:
+      return "bg-online/15 text-feedback-success";
+  }
+}
+
+function showPaneMenu(pane: HerdrPaneInfo, at: Point) {
+  const pinned = isHerdrPanePinned(pane, herdrPins());
+  const pr = herdrPrs()[pane.pane_id];
+  const items: MenuItem[] = [
+    {
+      label: pinned ? "取消置顶" : "置顶对话",
+      onSelect: () => void toggleHerdrPanePin(pane),
+    },
+    { type: "separator" },
     {
       label: "对话视图",
       onSelect: () => {
@@ -94,6 +164,35 @@ function showPaneMenu(pane: HerdrPaneInfo, at: Point) {
     },
     { type: "separator" },
   ];
+  if (paneOpensAsChat(pane)) {
+    items.push({
+      label: "回退检查点…",
+      onSelect: () => {
+        selectHerdrPane(pane.pane_id);
+        openHerdrRewindDialog(pane.pane_id);
+      },
+    });
+  }
+  if (pr) {
+    const meta = describeHerdrPr(pr);
+    items.push({ type: "separator" });
+    items.push({
+      label: `打开 PR #${pr.number}`,
+      onSelect: () => void openExternal(pr.url),
+    });
+    if (meta.canFixCi) {
+      items.push({
+        label: `修复 PR #${pr.number} CI`,
+        onSelect: () => void askHerdrFixPrCi(pane.pane_id, pr),
+      });
+    }
+    if (meta.canMerge) {
+      items.push({
+        label: `合并 PR #${pr.number}…`,
+        onSelect: () => openHerdrPrMergeDialog(pane, pr),
+      });
+    }
+  }
   if (paneCanRestart(pane)) {
     items.push({
       label: "重启 Agent",
@@ -116,23 +215,57 @@ function showPaneMenu(pane: HerdrPaneInfo, at: Point) {
       onSelect: () => void archiveHerdrPane(pane.pane_id),
     });
   }
+  items.push({ type: "separator" });
   items.push({
     label: "关闭会话",
     onSelect: () => void closeHerdrPane(pane.pane_id),
   });
+  items.push({
+    label: "删除会话…",
+    onSelect: () => openHerdrDeletePaneDialog(pane),
+  });
   void Menu.popup(items, at);
 }
 
-function HerdrConversationRow(props: { pane: HerdrPaneInfo }) {
+function showArchiveMenu(chat: HerdrArchivedChat, at: Point) {
+  void Menu.popup(
+    [
+      {
+        label: "预览历史对话",
+        onSelect: () => selectHerdrArchive(chat.id),
+      },
+      {
+        label: "恢复并继续对话",
+        onSelect: () => void reopenArchivedHerdrChat(chat.id),
+      },
+      { type: "separator" },
+      {
+        label: "从历史列表移除",
+        onSelect: () => void forgetArchivedHerdrChat(chat.id),
+      },
+    ],
+    at
+  );
+}
+
+function HerdrConversationRow(props: { pane: HerdrPaneInfo; showWorkspaceHint?: boolean; testIDPrefix?: string }) {
   const pane = () => props.pane;
   const active = () => !selectedHerdrArchiveId() && selectedHerdrPaneId() === pane().pane_id;
+  const pinned = () => isHerdrPanePinned(pane(), herdrPins());
+  const pr = () => herdrPrs()[pane().pane_id];
   const agent = () => effectivePaneAgent(pane());
   const vis = () => agentVisual(agent());
   const title = () => paneDisplayTitle(pane());
   const shortTime = () => formatSidebarTime(pane().last_active_at);
   const tip = () => {
     const parts = [title()];
+    if (pinned()) parts.push("已置顶");
+    if (props.showWorkspaceHint && pane().workspace_name) parts.push(pane().workspace_name);
     if (agent()) parts.push(vis().label);
+    if (pr()) {
+      const meta = describeHerdrPr(pr()!);
+      parts.push(`PR #${pr()!.number} (${meta.stateLabel} · ${meta.checksLabel})`);
+    }
     if (pane().cwd) parts.push(abbreviateHome(pane().cwd));
     return parts.join(" · ");
   };
@@ -144,13 +277,18 @@ function HerdrConversationRow(props: { pane: HerdrPaneInfo }) {
         onPress={() => selectHerdrPane(pane().pane_id)}
         accessibilityLabel={`${vis().label} ${title()}`}
         tooltip={tip()}
-        testID={`herdr-pane-row-${pane().pane_id}`}
-        class={`h-8 flex-row items-center gap-2 rounded-row px-2 ${
+        testID={`${props.testIDPrefix ?? "herdr-pane-row"}-${pane().pane_id}`}
+        class={`h-8 flex-row items-center gap-1.5 rounded-row px-2 ${
           active()
             ? "bg-sidebar-accent"
             : "hover:bg-sidebar-accent/60 active:bg-sidebar-accent"
         }`}
       >
+        <If when={pinned()}>
+          <View testID={`herdr-pane-pin-badge-${pane().pane_id}`} class="shrink-0">
+            <Icon name="star" size={11} color={token("feedback-warning")} strokeWidth={1.9} />
+          </View>
+        </If>
         <Text
           class={`min-w-0 flex-1 line-clamp-1 text-label ${
             active() ? "font-medium text-foreground" : "text-sidebar-foreground"
@@ -158,6 +296,22 @@ function HerdrConversationRow(props: { pane: HerdrPaneInfo }) {
         >
           {title()}
         </Text>
+        <If when={Boolean(props.showWorkspaceHint && pane().workspace_name)}>
+          <Text class="max-w-[68px] shrink-0 line-clamp-1 text-[10.5px] text-faint-foreground">
+            {pane().workspace_name}
+          </Text>
+        </If>
+        <If when={Boolean(pr())}>
+          <Pressable
+            onPress={() => showPrMenu(pane(), pr()!)}
+            accessibilityLabel={`PR #${pr()!.number}`}
+            tooltip={`PR #${pr()!.number}: ${pr()!.title || pr()!.branch}`}
+            testID={`herdr-pane-pr-${pane().pane_id}`}
+            class={`shrink-0 rounded-full px-1.5 py-[1px] ${prBadgeClass(pr()!)}`}
+          >
+            <Text class="text-[10px] font-medium">{`#${pr()!.number}`}</Text>
+          </Pressable>
+        </If>
         <If when={pane().status === "blocked"}>
           <View class="shrink-0 flex-row items-center gap-1">
             <View class="size-1.5 rounded-full bg-feedback-warning" />
@@ -173,10 +327,10 @@ function HerdrConversationRow(props: { pane: HerdrPaneInfo }) {
         <If when={pane().status === "done"}>
           <View class="size-1.5 shrink-0 rounded-full bg-feedback-info" />
         </If>
-        <If when={pane().status !== "blocked" && pane().status !== "working" && pane().status !== "done" && !agent()}>
+        <If when={pane().status !== "blocked" && pane().status !== "working" && pane().status !== "done" && !agent() && !pr()}>
           <Icon name="terminalPrompt" size={12} color={token("faint-foreground")} />
         </If>
-        <If when={pane().status !== "blocked" && pane().status !== "working" && pane().status !== "done" && !!agent() && !!shortTime()}>
+        <If when={pane().status !== "blocked" && pane().status !== "working" && pane().status !== "done" && !!agent() && !!shortTime() && !pr()}>
           <Text class="shrink-0 text-[11px] text-faint-foreground">{shortTime()}</Text>
         </If>
       </Pressable>
@@ -190,29 +344,31 @@ function HerdrArchivedRow(props: { chat: HerdrArchivedChat }) {
   const dateLabel = () => formatSidebarTime(chat().last_active_at || chat().archived_at);
 
   return (
-    <Pressable
-      selected={active()}
-      onPress={() => selectHerdrArchive(chat().id)}
-      accessibilityLabel={`历史对话 ${chat().title}`}
-      tooltip={`${chat().title}${chat().agent ? ` · ${agentDisplayName(chat().agent)}` : ""}`}
-      testID={`herdr-archive-row-${chat().id}`}
-      class={`h-8 flex-row items-center gap-2 rounded-row px-2 ${
-        active()
-          ? "bg-sidebar-accent"
-          : "hover:bg-sidebar-accent/60 active:bg-sidebar-accent"
-      }`}
-    >
-      <Text
-        class={`min-w-0 flex-1 line-clamp-1 text-label ${
-          active() ? "font-medium text-foreground" : "text-muted-foreground"
+    <View onContextMenu={(e) => showArchiveMenu(chat(), e.pagePosition)}>
+      <Pressable
+        selected={active()}
+        onPress={() => selectHerdrArchive(chat().id)}
+        accessibilityLabel={`历史对话 ${chat().title}`}
+        tooltip={`${chat().title}${chat().agent ? ` · ${agentDisplayName(chat().agent)}` : ""}`}
+        testID={`herdr-archive-row-${chat().id}`}
+        class={`h-8 flex-row items-center gap-2 rounded-row px-2 ${
+          active()
+            ? "bg-sidebar-accent"
+            : "hover:bg-sidebar-accent/60 active:bg-sidebar-accent"
         }`}
       >
-        {chat().title}
-      </Text>
-      <If when={!!dateLabel()}>
-        <Text class="shrink-0 text-[11px] text-faint-foreground">{dateLabel()}</Text>
-      </If>
-    </Pressable>
+        <Text
+          class={`min-w-0 flex-1 line-clamp-1 text-label ${
+            active() ? "font-medium text-foreground" : "text-muted-foreground"
+          }`}
+        >
+          {chat().title}
+        </Text>
+        <If when={!!dateLabel()}>
+          <Text class="shrink-0 text-[11px] text-faint-foreground">{dateLabel()}</Text>
+        </If>
+      </Pressable>
+    </View>
   );
 }
 
@@ -260,8 +416,14 @@ export function HerdrSidebar() {
   const accountName = () => runtime().account?.email?.split("@", 1)[0] || "deepbot";
 
   const showWorkspaceMenu = (ws: HerdrWorkspaceGroup, at: Point) => {
+    const pinned = isHerdrWorkspacePinned(ws.workspace_id, herdrPins());
     void Menu.popup(
       [
+        {
+          label: pinned ? "取消置顶工作区" : "置顶工作区",
+          onSelect: () => void toggleHerdrWorkspacePin(ws.workspace_id),
+        },
+        { type: "separator" },
         {
           label: "选择智能体新建对话…",
           onSelect: () => {
@@ -284,14 +446,56 @@ export function HerdrSidebar() {
   };
 
   const searchVisible = computed(() => herdrSearchOpen() || herdrSearchQuery().trim().length > 0);
+  const trimmedSearch = computed(() => herdrSearchQuery().trim());
+
+  effect(() => {
+    const q = trimmedSearch();
+    if (q.length < 2) {
+      void searchHerdrContent("");
+      return;
+    }
+    const timer = setTimeout(() => {
+      void searchHerdrContent(q);
+    }, 220);
+    cleanup(() => clearTimeout(timer));
+  });
+
+  const pinnedPanes = computed<HerdrPaneInfo[]>(() => {
+    const pins = herdrPins();
+    const all = herdrAllPanes();
+    const pinnedList = all.filter((p) => isHerdrPanePinned(p, pins));
+    const order = (p: HerdrPaneInfo) => {
+      const ti = p.tab_id ? pins.tabs.indexOf(p.tab_id) : -1;
+      if (ti >= 0) return ti;
+      const pi = pins.tabs.indexOf(p.pane_id);
+      return pi >= 0 ? pi : 9999;
+    };
+    return pinnedList.sort((a, b) => {
+      const diff = order(a) - order(b);
+      if (diff !== 0) return diff;
+      return (b.last_active_at ?? 0) - (a.last_active_at ?? 0);
+    });
+  });
+
+  const resolvedContentHits = computed<{ hit: HerdrContentSearchHit; pane: HerdrPaneInfo }[]>(() => {
+    const all = herdrAllPanes();
+    const byId = new Map(all.map((p) => [p.pane_id, p]));
+    const out: { hit: HerdrContentSearchHit; pane: HerdrPaneInfo }[] = [];
+    for (const hit of herdrContentSearchHits()) {
+      const pane = byId.get(hit.pane);
+      if (pane) out.push({ hit, pane });
+    }
+    return out;
+  });
 
   const groupedTree = computed<{
     live: LiveWorkspaceSection[];
     closed: ClosedWorkspaceSection[];
   }>(() => {
     const workspaces = herdrWorkspaces();
+    const pins = herdrPins();
     const archives = herdrArchivedChats();
-    const q = herdrSearchQuery().trim().toLowerCase();
+    const q = trimmedSearch();
     const selPaneId = selectedHerdrPaneId();
     const selArchiveId = selectedHerdrArchiveId();
 
@@ -326,11 +530,8 @@ export function HerdrSidebar() {
 
     const live: LiveWorkspaceSection[] = [];
     for (const ws of workspaces) {
-      const wsMatchesQuery =
-        !q ||
-        ws.name.toLowerCase().includes(q) ||
-        ws.cwd.toLowerCase().includes(q) ||
-        (ws.extraDirs ?? []).some((d) => d.toLowerCase().includes(q));
+      const wsSearchText = [ws.name, ws.cwd, ...(ws.extraDirs ?? [])].join(" ");
+      const wsMatchesQuery = !q || matchesSearchTerms(wsSearchText, q);
 
       const liveSessionIds = new Set(
         ws.panes.map((p) => p.session_id).filter((id): id is string => Boolean(id))
@@ -339,13 +540,8 @@ export function HerdrSidebar() {
       const paneItems: WorkspaceChatItem[] = ws.panes
         .filter((p) => {
           if (!q || wsMatchesQuery) return true;
-          const title = paneDisplayTitle(p).toLowerCase();
-          return (
-            title.includes(q) ||
-            p.agent.toLowerCase().includes(q) ||
-            (p.session_agent ?? "").toLowerCase().includes(q) ||
-            p.cwd.toLowerCase().includes(q)
-          );
+          const haystack = [paneDisplayTitle(p), p.agent, p.session_agent ?? "", p.cwd].join(" ");
+          return matchesSearchTerms(haystack, q);
         })
         .sort((a, b) => (b.last_active_at ?? 0) - (a.last_active_at ?? 0))
         .map((pane) => ({
@@ -359,7 +555,7 @@ export function HerdrSidebar() {
         .filter((ch) => !ch.session || !liveSessionIds.has(ch.session))
         .filter((ch) => {
           if (!q || wsMatchesQuery) return true;
-          return ch.title.toLowerCase().includes(q) || ch.agent.toLowerCase().includes(q);
+          return matchesSearchTerms(`${ch.title} ${ch.agent}`, q);
         })
         .sort((a, b) => (b.last_active_at || b.archived_at) - (a.last_active_at || a.archived_at))
         .map((chat) => ({
@@ -383,11 +579,22 @@ export function HerdrSidebar() {
       });
     }
 
+    live.sort((a, b) => {
+      const pa = pins.workspaces.indexOf(a.workspace.workspace_id);
+      const pb = pins.workspaces.indexOf(b.workspace.workspace_id);
+      const aPinned = pa >= 0;
+      const bPinned = pb >= 0;
+      if (aPinned && bPinned) return pa - pb;
+      if (aPinned) return -1;
+      if (bPinned) return 1;
+      return 0;
+    });
+
     const closed: ClosedWorkspaceSection[] = [];
     for (const sec of orphanMap.values()) {
-      const wsMatchesQuery = !q || sec.name.toLowerCase().includes(q) || sec.folder.toLowerCase().includes(q);
+      const wsMatchesQuery = !q || matchesSearchTerms(`${sec.name} ${sec.folder}`, q);
       const filteredItems = sec.items
-        .filter((ch) => !q || wsMatchesQuery || ch.title.toLowerCase().includes(q) || ch.agent.toLowerCase().includes(q))
+        .filter((ch) => !q || wsMatchesQuery || matchesSearchTerms(`${ch.title} ${ch.agent}`, q))
         .sort((a, b) => (b.last_active_at || b.archived_at) - (a.last_active_at || a.archived_at));
       if (filteredItems.length === 0) continue;
       closed.push({ ...sec, items: filteredItems });
@@ -421,7 +628,7 @@ export function HerdrSidebar() {
   );
 
   const hasAnyVisible = computed(
-    () => groupedTree().live.length > 0 || groupedTree().closed.length > 0
+    () => groupedTree().live.length > 0 || groupedTree().closed.length > 0 || resolvedContentHits().length > 0
   );
 
   return (
@@ -435,7 +642,7 @@ export function HerdrSidebar() {
             <Input
               value={herdrSearchQuery()}
               onChange={({ value }) => herdrSearchQuery.set(value)}
-              placeholder="搜索对话或工作区"
+              placeholder="搜索对话、工作区或消息内容"
               accessibilityLabel="搜索 Herdr 对话"
               testID="herdr-search-input"
               class="h-7 min-w-0 flex-1 text-caption text-foreground placeholder:text-faint-foreground"
@@ -507,6 +714,70 @@ export function HerdrSidebar() {
         </If>
 
         <If when={herdrOnline() && hasAnyContent()}>
+          <If when={!trimmedSearch() && pinnedPanes().length > 0}>
+            <View testID="herdr-pinned-section" class="gap-0.5 pb-1.5">
+              <View class="flex-row items-center gap-1.5 px-2 py-1">
+                <Icon name="star" size={11} color={token("feedback-warning")} strokeWidth={1.9} />
+                <Text class="text-[11px] font-medium text-muted-foreground">已置顶</Text>
+              </View>
+              <Each of={pinnedPanes()} key={(p: HerdrPaneInfo) => p.pane_id}>
+                {(p) => (
+                  <HerdrConversationRow
+                    pane={p()}
+                    showWorkspaceHint
+                    testIDPrefix="herdr-pinned-row"
+                  />
+                )}
+              </Each>
+            </View>
+          </If>
+
+          <If when={trimmedSearch().length >= 2 && (herdrContentSearching() || resolvedContentHits().length > 0)}>
+            <View testID="herdr-search-content-section" class="gap-1 pb-2">
+              <View class="flex-row items-center justify-between px-2 py-1">
+                <Text class="text-[11px] font-medium text-muted-foreground">
+                  {herdrContentSearching() ? "正在搜索消息内容…" : `消息内容匹配 (${resolvedContentHits().length})`}
+                </Text>
+              </View>
+              <Each of={resolvedContentHits()} key={(entry) => entry.hit.pane}>
+                {(entry) => {
+                  const pane = () => entry().pane;
+                  const hit = () => entry().hit;
+                  const active = () => !selectedHerdrArchiveId() && selectedHerdrPaneId() === pane().pane_id;
+                  return (
+                    <Pressable
+                      selected={active()}
+                      onPress={() => {
+                        selectHerdrPane(pane().pane_id);
+                        switchHerdrViewMode("chat");
+                      }}
+                      testID={`herdr-search-hit-${hit().pane}`}
+                      class={`gap-0.5 rounded-row px-2 py-1.5 ${
+                        active()
+                          ? "bg-sidebar-accent"
+                          : "hover:bg-sidebar-accent/60 active:bg-sidebar-accent"
+                      }`}
+                    >
+                      <View class="flex-row items-center gap-1.5">
+                        <Text class="min-w-0 flex-1 line-clamp-1 text-caption font-medium text-foreground">
+                          {paneDisplayTitle(pane())}
+                        </Text>
+                        <If when={Boolean(pane().workspace_name)}>
+                          <Text class="shrink-0 text-[10.5px] text-faint-foreground">
+                            {pane().workspace_name}
+                          </Text>
+                        </If>
+                      </View>
+                      <Text class="line-clamp-2 text-[11px] leading-snug text-muted-foreground">
+                        {hit().snippet}
+                      </Text>
+                    </Pressable>
+                  );
+                }}
+              </Each>
+            </View>
+          </If>
+
           <Each of={groupedTree().live} key={(s: LiveWorkspaceSection) => s.workspace.workspace_id}>
             {(sec) => {
               const ws = () => sec().workspace;
@@ -550,6 +821,11 @@ export function HerdrSidebar() {
                       class="min-w-0 flex-1 flex-row items-center gap-1.5 py-1"
                     >
                       <Icon name="folder" size={14} color={token("muted-foreground")} strokeWidth={1.7} />
+                      <If when={isHerdrWorkspacePinned(wsId(), herdrPins())}>
+                        <View testID={`herdr-ws-pin-badge-${wsId()}`} class="shrink-0">
+                          <Icon name="star" size={11} color={token("feedback-warning")} strokeWidth={1.9} />
+                        </View>
+                      </If>
                       <Text
                         class={`min-w-0 shrink line-clamp-1 text-label font-medium ${
                           sec().hasSelected ? "text-foreground" : "text-sidebar-foreground"
@@ -686,9 +962,9 @@ export function HerdrSidebar() {
             </View>
           </If>
 
-          <If when={herdrSearchQuery().trim().length > 0 && !hasAnyVisible()}>
+          <If when={trimmedSearch().length > 0 && !herdrContentSearching() && !hasAnyVisible() && (trimmedSearch().length < 2 || herdrContentSearchExecutedQuery() === trimmedSearch())}>
             <Text class="px-2 py-6 text-center text-caption text-faint-foreground">
-              没有匹配「{herdrSearchQuery().trim()}」的对话或工作区
+              没有匹配「{trimmedSearch()}」的对话、工作区或消息内容
             </Text>
           </If>
         </If>

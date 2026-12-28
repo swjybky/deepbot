@@ -1,11 +1,14 @@
 import type { IconName } from "../../theme/icons";
 import type {
+  HerdrChatImage,
   HerdrChatItem,
   HerdrChatState,
   HerdrChatTool,
   HerdrModelOption,
   HerdrModelsCatalog,
   HerdrPaneInfo,
+  HerdrPRInfo,
+  HerdrRewindMode,
 } from "../../state/herdr";
 import {
   agentCanCompact,
@@ -813,8 +816,97 @@ export function toolIconName(name: string): IconName {
   }
 }
 
-function isSubagentTool(t?: HerdrChatTool): boolean {
-  return !!t && (t.name === "Agent" || t.name === "Task");
+export function isSubagentTool(t?: HerdrChatTool): boolean {
+  if (!t) return false;
+  const normalized = normalizeStepTool(t.name).toLowerCase();
+  return normalized === "agent" || normalized === "task" || normalized === "invoke_subagent" || normalized === "subagent";
+}
+
+export interface HerdrStepResultImage {
+  toolId: string;
+  toolName: string;
+  image: HerdrChatImage;
+}
+
+/** Collects all tool result images across a step group in order, deduplicated by URL. */
+export function collectStepGroupResultImages(items: readonly HerdrChatItem[]): HerdrStepResultImage[] {
+  const out: HerdrStepResultImage[] = [];
+  const seen = new Set<string>();
+  for (const it of items) {
+    if (it.kind !== "tool" || !it.tool?.result_images?.length) continue;
+    for (const img of it.tool.result_images) {
+      if (!img?.url || seen.has(img.url)) continue;
+      seen.add(img.url);
+      out.push({
+        toolId: it.tool.id,
+        toolName: prettyToolName(it.tool.name),
+        image: img,
+      });
+    }
+  }
+  return out;
+}
+
+/** Multi-term case-insensitive AND matching aligned with herdr-bridge content search. */
+export function matchesSearchTerms(haystack: string, query: string): boolean {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return true;
+  const lower = haystack.toLowerCase();
+  return terms.every((term) => lower.includes(term));
+}
+
+export interface HerdrPrDisplayMeta {
+  badgeText: string;
+  stateLabel: string;
+  checksLabel: string;
+  canMerge: boolean;
+  canFixCi: boolean;
+  tone: "open" | "merged" | "closed" | "draft" | "failed" | "pending";
+}
+
+export function describeHerdrPr(pr: HerdrPRInfo): HerdrPrDisplayMeta {
+  const badgeText = `#${pr.number}`;
+  const stateLabel = pr.draft
+    ? "草稿"
+    : pr.state === "MERGED"
+      ? "已合并"
+      : pr.state === "CLOSED"
+        ? "已关闭"
+        : "开放中";
+  const checksLabel =
+    pr.checks === "failure"
+      ? "CI 失败"
+      : pr.checks === "pending"
+        ? "CI 运行中"
+        : pr.checks === "success"
+          ? "CI 通过"
+          : "无 CI 检查";
+  const canMerge = pr.state === "OPEN" && !pr.draft;
+  const canFixCi = pr.state === "OPEN" && pr.checks === "failure";
+  const tone: HerdrPrDisplayMeta["tone"] =
+    pr.state === "MERGED"
+      ? "merged"
+      : pr.state === "CLOSED"
+        ? "closed"
+        : pr.draft
+          ? "draft"
+          : pr.checks === "failure"
+            ? "failed"
+            : pr.checks === "pending"
+              ? "pending"
+              : "open";
+  return { badgeText, stateLabel, checksLabel, canMerge, canFixCi, tone };
+}
+
+export function describeRewindMode(mode: HerdrRewindMode): { label: string; description: string } {
+  switch (mode) {
+    case "both":
+      return { label: "对话与代码", description: "同时回退对话上下文与工作区代码到该消息之前" };
+    case "conversation":
+      return { label: "仅回退对话", description: "保留当前工作区文件改动，只将对话历史截断到此处" };
+    case "code":
+      return { label: "仅回退代码", description: "保留当前对话历史，只将工作区代码恢复到当时快照" };
+  }
 }
 
 function isStepItem(it: HerdrChatItem): boolean {
@@ -964,6 +1056,7 @@ export interface HerdrTurnEnd {
   at?: string;
   workedSeconds: number;
   userText?: string;
+  userItemId?: string;
 }
 
 /**
@@ -978,6 +1071,7 @@ export function computeTurnEnds(items: readonly HerdrChatItem[], working: boolea
   let lastId = "";
   let lastAt: string | undefined;
   let userText: string | undefined;
+  let userItemId: string | undefined;
 
   const flush = () => {
     if (lastId) {
@@ -987,6 +1081,7 @@ export function computeTurnEnds(items: readonly HerdrChatItem[], working: boolea
         ...(lastAt ? { at: lastAt } : {}),
         workedSeconds,
         ...(userText ? { userText } : {}),
+        ...(userItemId ? { userItemId } : {}),
       });
     }
     texts = [];
@@ -1000,6 +1095,7 @@ export function computeTurnEnds(items: readonly HerdrChatItem[], working: boolea
       startMs = parseIsoMs(it.time);
       lastMs = 0;
       userText = it.text?.trim() || undefined;
+      userItemId = it.id;
       continue;
     }
     const t = parseIsoMs(it.time);
