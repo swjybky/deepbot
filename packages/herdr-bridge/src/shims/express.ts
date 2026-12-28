@@ -126,7 +126,120 @@ export class MiniExpressApp {
     return this.register("PATCH", pattern, handlers);
   }
 
-  async dispatch(rawReq: IncomingMessage, rawRes: ServerResponse, parsedUrl: URL): Promise<boolean> {
+  async callJson(
+    method: string,
+    pathname: string,
+    body?: unknown,
+    query: Record<string, string | string[] | undefined> = {},
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    const upper = method.toUpperCase();
+    let matched: CompiledRoute | null = null;
+    let matchArr: RegExpExecArray | null = null;
+    for (const r of this.routes) {
+      if (r.method !== upper) continue;
+      const m = r.regex.exec(pathname);
+      if (m) {
+        matched = r;
+        matchArr = m;
+        break;
+      }
+    }
+    if (!matched || !matchArr) {
+      return { status: 404, body: { error: { code: "not_found", message: `unknown route: ${pathname}` } } };
+    }
+
+    const params: Record<string, string> = {};
+    for (let i = 0; i < matched.paramNames.length; i++) {
+      try {
+        params[matched.paramNames[i]!] = decodeURIComponent(matchArr[i + 1] ?? "");
+      } catch {
+        params[matched.paramNames[i]!] = matchArr[i + 1] ?? "";
+      }
+    }
+
+    let statusCode = 200;
+    let headersSent = false;
+    let payload: unknown = {};
+    const req: Request = {
+      method: upper,
+      url: pathname,
+      path: pathname,
+      query,
+      params,
+      headers: { "content-type": "application/json" },
+      body: body ?? {},
+      rawReq: null as unknown as IncomingMessage,
+    };
+    const res: Response = {
+      get statusCode() {
+        return statusCode;
+      },
+      set statusCode(code: number) {
+        statusCode = code;
+      },
+      get headersSent() {
+        return headersSent;
+      },
+      status(code: number) {
+        statusCode = code;
+        return res;
+      },
+      setHeader() {
+        return res;
+      },
+      type() {
+        return res;
+      },
+      json(data: unknown) {
+        headersSent = true;
+        payload = data;
+        return res;
+      },
+      send(data: unknown) {
+        headersSent = true;
+        payload = data;
+        return res;
+      },
+      sendFile() {
+        headersSent = true;
+      },
+      end(data?: string | Buffer) {
+        headersSent = true;
+        if (data !== undefined) {
+          const text = Buffer.isBuffer(data) ? data.toString("utf8") : data;
+          try {
+            payload = JSON.parse(text);
+          } catch {
+            payload = { value: text };
+          }
+        }
+      },
+    };
+
+    try {
+      await matched.handler(req, res);
+    } catch (err) {
+      if (!headersSent) {
+        return {
+          status: 500,
+          body: { error: { code: "internal", message: err instanceof Error ? err.message : String(err) } },
+        };
+      }
+    }
+
+    const normalized =
+      payload && typeof payload === "object" && !Array.isArray(payload)
+        ? (payload as Record<string, unknown>)
+        : { value: payload };
+    return { status: statusCode, body: normalized };
+  }
+
+  async dispatch(
+    rawReq: IncomingMessage,
+    rawRes: ServerResponse,
+    parsedUrl: URL,
+    preParsedBody?: unknown,
+  ): Promise<boolean> {
     const method = (rawReq.method ?? "GET").toUpperCase();
     const pathname = parsedUrl.pathname;
     let matched: CompiledRoute | null = null;
@@ -160,7 +273,9 @@ export class MiniExpressApp {
     }
 
     let body: unknown = undefined;
-    if (method !== "GET" && method !== "HEAD") {
+    if (preParsedBody !== undefined) {
+      body = preParsedBody;
+    } else if (method !== "GET" && method !== "HEAD") {
       try {
         if (matched.rawLimit !== null) {
           body = await readBody(rawReq, matched.rawLimit);

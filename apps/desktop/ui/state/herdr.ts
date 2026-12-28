@@ -2,6 +2,7 @@ import { batch, cleanup, computed, effect, signal, untracked } from "nsh";
 import type { HerdrBridgeState } from "../../../../packages/agent/src/protocol";
 import { errorMessage, isRecord } from "../../../../packages/agent/src/wire-values";
 import {
+  abbreviateHome,
   agentDisplayName,
   agentLiveSwitchCapabilities,
   agentSupportsChat,
@@ -286,6 +287,9 @@ export function receiveHerdrBridge(bridge: HerdrBridgeState) {
 }
 
 export function clearHerdrBridge() {
+  cancelAllPendingPiLaunches();
+  promotedPiPanes.clear();
+  closeChatStream();
   herdrBridge.set(null);
   herdrConnected.set(false);
   herdrOnline.set(false);
@@ -577,6 +581,95 @@ let eventsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let eventsBackoffMs = 800;
 let lastRawSnapshot: unknown = null;
 
+const PENDING_PI_PREFIX = "pending:pi:";
+const PROMOTED_PANE_GRACE_MS = 15_000;
+
+interface PendingPiLaunchEntry {
+  tempId: string;
+  workspaceId: string;
+  pane: HerdrPaneInfo;
+  canceled: boolean;
+  realPaneId: string;
+  resolveRealPaneId: Promise<string | null>;
+  finishResolve: (paneId: string | null) => void;
+}
+
+const pendingPiLaunches = new Map<string, PendingPiLaunchEntry>();
+const promotedPiPanes = new Map<string, { pane: HerdrPaneInfo; promotedAt: number }>();
+
+export function isPendingHerdrPaneId(paneId: string): boolean {
+  return paneId.startsWith(PENDING_PI_PREFIX);
+}
+
+function cancelAllPendingPiLaunches() {
+  for (const entry of pendingPiLaunches.values()) {
+    entry.canceled = true;
+    entry.finishResolve(null);
+  }
+  pendingPiLaunches.clear();
+}
+
+/**
+ * Overlays pending pane agents (for newly created panes whose agent is not yet reported in snapshot)
+ * and preserves in-flight optimistic / recently promoted pi panes across incoming snapshots.
+ */
+function mergeOptimisticPanesIntoWorkspaces(groups: HerdrWorkspaceGroup[]): HerdrWorkspaceGroup[] {
+  const now = Date.now();
+  const pendingAgents = untracked(herdrPendingPaneAgents);
+  const liveIds = new Set<string>();
+
+  const nextGroups = groups.map((g) => ({
+    ...g,
+    panes: g.panes.map((p) => {
+      liveIds.add(p.pane_id);
+      if (!effectivePaneAgent(p)) {
+        const pendingAgent = normalizeHerdrAgentKey(pendingAgents[p.pane_id]);
+        if (pendingAgent) {
+          return { ...p, agent: pendingAgent };
+        }
+      }
+      return p;
+    }),
+  }));
+
+  for (const [pid, entry] of promotedPiPanes) {
+    if (liveIds.has(pid) || now - entry.promotedAt > PROMOTED_PANE_GRACE_MS) {
+      promotedPiPanes.delete(pid);
+    }
+  }
+
+  const extras: HerdrPaneInfo[] = [];
+  for (const entry of pendingPiLaunches.values()) {
+    if (!entry.canceled && !liveIds.has(entry.tempId)) {
+      extras.push(entry.pane);
+    }
+  }
+  for (const [pid, entry] of promotedPiPanes) {
+    if (!liveIds.has(pid)) {
+      extras.push(entry.pane);
+    }
+  }
+
+  for (const pane of extras) {
+    const idx = nextGroups.findIndex((g) => g.workspace_id === pane.workspace_id);
+    if (idx >= 0) {
+      const group = nextGroups[idx]!;
+      if (!group.panes.some((p) => p.pane_id === pane.pane_id)) {
+        nextGroups[idx] = { ...group, panes: [pane, ...group.panes] };
+      }
+    } else {
+      nextGroups.push({
+        workspace_id: pane.workspace_id,
+        name: pane.workspace_name || shortFolderName(pane.cwd) || pane.workspace_id,
+        cwd: pane.cwd,
+        panes: [pane],
+      });
+    }
+  }
+
+  return nextGroups;
+}
+
 function closeEventsSocket() {
   if (eventsReconnectTimer) {
     clearTimeout(eventsReconnectTimer);
@@ -660,7 +753,7 @@ function openEventsSocket() {
         const workspaces = Array.isArray(msg.workspaces) ? msg.workspaces.filter((x): x is string => typeof x === "string") : [];
         herdrPins.set({ tabs, workspaces });
         if (lastRawSnapshot) {
-          herdrWorkspaces.set(parseHerdrSnapshot(lastRawSnapshot, tabs));
+          herdrWorkspaces.set(mergeOptimisticPanesIntoWorkspaces(parseHerdrSnapshot(lastRawSnapshot, tabs)));
         }
       } else if (msg.type === "archived") {
         void fetchArchivedChats();
@@ -668,14 +761,13 @@ function openEventsSocket() {
         lastRawSnapshot = msg.snapshot;
         const parsed = parseHerdrSnapshot(msg.snapshot, untracked(herdrPins).tabs);
         batch(() => {
-          herdrWorkspaces.set(parsed);
-          const all = parsed.flatMap((g) => g.panes);
+          const rawAll = parsed.flatMap((g) => g.panes);
           const pendingMap = untracked(herdrPendingPaneAgents);
           if (Object.keys(pendingMap).length > 0) {
             let changed = false;
             const nextPending: Record<string, string> = {};
             for (const [pid, pendingAgent] of Object.entries(pendingMap)) {
-              const live = all.find((p) => p.pane_id === pid);
+              const live = rawAll.find((p) => p.pane_id === pid);
               if (live && effectivePaneAgent(live)) {
                 changed = true;
                 continue;
@@ -684,20 +776,25 @@ function openEventsSocket() {
             }
             if (changed) herdrPendingPaneAgents.set(nextPending);
           }
+          const merged = mergeOptimisticPanesIntoWorkspaces(parsed);
+          herdrWorkspaces.set(merged);
+          const all = merged.flatMap((g) => g.panes);
           const wsFilter = untracked(selectedHerdrWorkspaceId);
-          if (wsFilter && !parsed.some((g) => g.workspace_id === wsFilter)) {
+          if (wsFilter && !merged.some((g) => g.workspace_id === wsFilter)) {
             selectedHerdrWorkspaceId.set("");
           }
           if (untracked(selectedHerdrArchiveId)) return;
           const cur = untracked(selectedHerdrPaneId);
           const curPane = cur ? all.find((p) => p.pane_id === cur) : undefined;
           // Auto-select preferred pane initially, or upgrade from an auto-selected bare shell once an agent session appears.
-          if (!cur || !curPane) {
+          if (!cur || (!curPane && !isPendingHerdrPaneId(cur) && !promotedPiPanes.has(cur))) {
             const next = pickPreferredPane(all);
             if (next !== cur) selectedHerdrPaneId.set(next);
           } else if (
+            curPane &&
             !userPickedPane &&
             !paneOpensAsChat(curPane) &&
+            !resolvePaneAgent(curPane, cur) &&
             all.some((p) => paneOpensAsChat(p))
           ) {
             const next = pickPreferredPane(all);
@@ -731,10 +828,21 @@ function openEventsSocket() {
 let userPickedPane = false;
 let userChoseViewMode = false;
 let chatWs: WebSocket | null = null;
+let chatStreamPaneId = "";
 let promptPollTimer: ReturnType<typeof setInterval> | null = null;
+let transcriptRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let chatLoadGen = 0;
 
+function clearTranscriptRetry() {
+  if (transcriptRetryTimer) {
+    clearTimeout(transcriptRetryTimer);
+    transcriptRetryTimer = null;
+  }
+}
+
 function closeChatStream() {
+  clearTranscriptRetry();
+  chatStreamPaneId = "";
   if (promptPollTimer) {
     clearInterval(promptPollTimer);
     promptPollTimer = null;
@@ -749,6 +857,23 @@ function closeChatStream() {
     } catch {}
     chatWs = null;
   }
+}
+
+const TRANSCRIPT_RECONNECT_DELAYS_MS = [120, 220, 350, 500, 750, 1100] as const;
+
+function scheduleTranscriptReconnect(paneId: string, step = 0) {
+  clearTranscriptRetry();
+  if (!paneId || step >= TRANSCRIPT_RECONNECT_DELAYS_MS.length) return;
+  if (chatStreamPaneId === paneId) return;
+  transcriptRetryTimer = setTimeout(() => {
+    transcriptRetryTimer = null;
+    if (untracked(selectedHerdrPaneId) !== paneId || chatStreamPaneId === paneId || !untracked(herdrBridge)) return;
+    void loadAndFollowPaneChat(paneId, { forceChatMode: true, quiet: true }).then(() => {
+      if (untracked(selectedHerdrPaneId) === paneId && chatStreamPaneId !== paneId && untracked(herdrBridge)) {
+        scheduleTranscriptReconnect(paneId, step + 1);
+      }
+    });
+  }, TRANSCRIPT_RECONNECT_DELAYS_MS[step]!);
 }
 
 async function pollPromptForPane(paneId: string, gen: number) {
@@ -905,7 +1030,10 @@ export function refreshHerdrCommandsIfStale(paneId: string, agent: string) {
   void fetchCommandsForPane(paneId, normalizedAgent, paneMeta?.cwd ?? "", chatLoadGen);
 }
 
-export async function loadAndFollowPaneChat(paneId: string, opts?: { forceChatMode?: boolean }) {
+export async function loadAndFollowPaneChat(
+  paneId: string,
+  opts?: { forceChatMode?: boolean; quiet?: boolean }
+) {
   closeChatStream();
   const gen = ++chatLoadGen;
   herdrPrompt.set(null);
@@ -922,6 +1050,13 @@ export async function loadAndFollowPaneChat(paneId: string, opts?: { forceChatMo
   const cwd = paneMeta?.cwd ?? "";
   const prev = untracked(herdrChat);
   const keepItems = prev.paneId === paneId && !prev.archiveId && prev.items.length > 0;
+  const keepReadyEmpty =
+    prev.paneId === paneId &&
+    !prev.archiveId &&
+    prev.hasTranscript &&
+    !prev.loading &&
+    prev.items.length === 0 &&
+    (opts?.quiet === true || Boolean(untracked(herdrPendingPaneAgents)[paneId]));
   const prevModels = untracked(herdrModels);
   if (!agent || !prevModels || prevModels.paneId !== paneId || normalizeHerdrAgentKey(prevModels.agent) !== agent) {
     herdrModels.set(null);
@@ -931,11 +1066,28 @@ export async function loadAndFollowPaneChat(paneId: string, opts?: { forceChatMo
     herdrMentions.set([]);
   }
 
+  // Optimistic client-only pending pi pane: keep chat ready at 0ms without hitting /api/herdr/chat.
+  if (isPendingHerdrPaneId(paneId)) {
+    herdrChat.set({
+      ...(keepItems ? prev : EMPTY_CHAT),
+      paneId,
+      archiveId: "",
+      loading: false,
+      hasTranscript: true,
+      error: "",
+    });
+    if (agent) {
+      void fetchModelsForPane(paneId, agent, cwd, gen);
+      void fetchCommandsForPane(paneId, agent, cwd, gen);
+    }
+    return;
+  }
+
   herdrChat.set({
     ...(keepItems ? prev : EMPTY_CHAT),
     paneId,
     archiveId: "",
-    loading: !keepItems,
+    loading: !keepItems && !keepReadyEmpty && opts?.quiet !== true,
     hasTranscript: true,
     error: "",
   });
@@ -963,17 +1115,30 @@ export async function loadAndFollowPaneChat(paneId: string, opts?: { forceChatMo
         code === "no_agent" ||
         code === "unsupported_agent" ||
         message.toLowerCase().includes("no chat transcript");
-      const opensAsChat = Boolean((paneMeta && paneOpensAsChat(paneMeta)) || agentSupportsChat(agent));
+      const latestPane = untracked(herdrAllPanes).find((p) => p.pane_id === paneId) ?? paneMeta;
+      const latestAgent = resolvePaneAgent(latestPane, paneId) || agent;
+      const opensAsChat = Boolean((latestPane && paneOpensAsChat(latestPane)) || agentSupportsChat(latestAgent));
+      if (expectedNoTranscript && opensAsChat) {
+        // Fresh agent sessions (such as pi before its first message) have no .jsonl yet; stay ready in Chat mode.
+        herdrChat.set({
+          ...EMPTY_CHAT,
+          paneId,
+          loading: false,
+          hasTranscript: true,
+          error: "",
+        });
+        if (opts?.forceChatMode || !userChoseViewMode) {
+          herdrViewMode.set("chat");
+        }
+        void pollPromptForPane(paneId, gen);
+        return;
+      }
       herdrChat.set({
         ...EMPTY_CHAT,
         paneId,
         loading: false,
         hasTranscript: false,
-        error: expectedNoTranscript
-          ? opensAsChat
-            ? `${agentDisplayName(agent || "Agent")} 尚未写入对话记录，发送首条消息后会在此实时同步，也可切到「终端」查看实时画面。`
-            : ""
-          : message || "此终端暂无结构化聊天记录",
+        error: expectedNoTranscript ? "" : message || "此终端暂无结构化聊天记录",
       });
       // Only auto-switch to Terminal for pure non-agent shells when user did not explicitly click Chat.
       if (!opts?.forceChatMode && !opensAsChat) {
@@ -1021,6 +1186,7 @@ export async function loadAndFollowPaneChat(paneId: string, opts?: { forceChatMo
     if (wsUrl && typeof WebSocket !== "undefined") {
       const ws = new WebSocket(wsUrl);
       chatWs = ws;
+      chatStreamPaneId = paneId;
       ws.onmessage = (ev) => {
         if (chatWs !== ws || gen !== chatLoadGen) return;
         try {
@@ -1055,7 +1221,10 @@ export async function loadAndFollowPaneChat(paneId: string, opts?: { forceChatMo
         } catch {}
       };
       ws.onclose = () => {
-        if (chatWs === ws) chatWs = null;
+        if (chatWs === ws) {
+          chatWs = null;
+          if (chatStreamPaneId === paneId) chatStreamPaneId = "";
+        }
       };
     }
 
@@ -1533,7 +1702,7 @@ export function removeHerdrAttachment(id: string) {
 }
 
 export async function sendHerdrPrompt(text: string): Promise<boolean> {
-  const paneId = untracked(selectedHerdrPaneId);
+  let paneId = untracked(selectedHerdrPaneId);
   const quote = untracked(herdrReplyQuote);
   const atts = untracked(herdrAttachments).filter((a) => !a.uploading && a.path);
   const parts: string[] = [];
@@ -1549,6 +1718,13 @@ export async function sendHerdrPrompt(text: string): Promise<boolean> {
 
   herdrSending.set(true);
   try {
+    if (isPendingHerdrPaneId(paneId)) {
+      const pending = pendingPiLaunches.get(paneId);
+      if (!pending || pending.canceled) return false;
+      const realId = await pending.resolveRealPaneId;
+      if (!realId || pending.canceled) return false;
+      paneId = realId;
+    }
     try {
       await herdrRpc("agent.prompt", { target: paneId, text: payload });
     } catch (err) {
@@ -1563,13 +1739,9 @@ export async function sendHerdrPrompt(text: string): Promise<boolean> {
     }
     herdrReplyQuote.set(null);
     herdrAttachments.set([]);
-    // If the pane did not have a transcript yet, re-check after sending the first prompt.
-    if (!untracked(herdrChat).hasTranscript) {
-      setTimeout(() => {
-        if (untracked(selectedHerdrPaneId) === paneId && !untracked(herdrChat).hasTranscript) {
-          void loadAndFollowPaneChat(paneId, { forceChatMode: true });
-        }
-      }, 1500);
+    // Attach the chat stream quickly once the first prompt triggers transcript creation.
+    if (chatStreamPaneId !== paneId || !untracked(herdrChat).hasTranscript) {
+      scheduleTranscriptReconnect(paneId);
     }
     return true;
   } catch (err) {
@@ -1771,6 +1943,30 @@ export async function interruptHerdrPane(): Promise<void> {
 
 export async function closeHerdrPane(paneId: string): Promise<void> {
   if (!paneId) return;
+  if (isPendingHerdrPaneId(paneId)) {
+    const entry = pendingPiLaunches.get(paneId);
+    if (entry) {
+      entry.canceled = true;
+      pendingPiLaunches.delete(paneId);
+      entry.finishResolve(null);
+    }
+    removePaneLocally(paneId);
+    if (entry?.realPaneId) {
+      void bridgeFetchJson("/api/herdr/close", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ pane: entry.realPaneId }),
+      }).catch(() => {});
+    }
+    return;
+  }
+  promotedPiPanes.delete(paneId);
+  herdrPendingPaneAgents.update((cur) => {
+    if (!(paneId in cur)) return cur;
+    const next = { ...cur };
+    delete next[paneId];
+    return next;
+  });
   try {
     const res = await bridgeFetchJson("/api/herdr/close", {
       method: "POST",
@@ -1787,6 +1983,34 @@ export async function closeHerdrPane(paneId: string): Promise<void> {
   } catch (err) {
     notify("error", `关闭会话失败：${errorMessage(err)}`);
   }
+}
+
+function removePaneLocally(paneId: string) {
+  batch(() => {
+    herdrWorkspaces.update((groups) =>
+      groups.map((g) =>
+        g.panes.some((p) => p.pane_id === paneId)
+          ? { ...g, panes: g.panes.filter((p) => p.pane_id !== paneId) }
+          : g
+      )
+    );
+    herdrPendingPaneAgents.update((cur) => {
+      if (!(paneId in cur)) return cur;
+      const next = { ...cur };
+      delete next[paneId];
+      return next;
+    });
+    herdrComposerDrafts.update((cur) => {
+      if (!(paneId in cur)) return cur;
+      const next = { ...cur };
+      delete next[paneId];
+      return next;
+    });
+    if (untracked(selectedHerdrPaneId) === paneId) {
+      selectedHerdrPaneId.set("");
+      herdrChat.set(EMPTY_CHAT);
+    }
+  });
 }
 
 export async function renameHerdrWorkspace(workspaceId: string, name: string): Promise<boolean> {
@@ -2027,6 +2251,18 @@ export async function createHerdrAgentSession(opts: {
       }
     }
     const id = `db-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const normalizedAgent = normalizeHerdrAgentKey(cleanAgent);
+
+    if (normalizedAgent === "pi") {
+      return await launchPiOptimistically({
+        id,
+        workspaceId,
+        cwd: cleanCwd,
+        prompt: cleanPrompt,
+        worktree: opts.worktree === true,
+      });
+    }
+
     const res = await bridgeFetchJson("/api/herdr/launch", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -2043,7 +2279,6 @@ export async function createHerdrAgentSession(opts: {
       throw new Error(str(res.error.message) || "启动 Agent 失败");
     }
     if (typeof res.pane_id === "string" && res.pane_id) {
-      const normalizedAgent = normalizeHerdrAgentKey(cleanAgent);
       if (normalizedAgent) {
         herdrPendingPaneAgents.update((cur) => ({ ...cur, [res.pane_id as string]: normalizedAgent }));
       }
@@ -2055,6 +2290,205 @@ export async function createHerdrAgentSession(opts: {
     notify("error", `新建 Herdr 会话失败：${errorMessage(err)}`);
     return false;
   }
+}
+
+function launchPiOptimistically(opts: {
+  id: string;
+  workspaceId: string;
+  cwd: string;
+  prompt: string;
+  worktree: boolean;
+}): Promise<boolean> {
+  const ws = untracked(herdrWorkspaces).find((w) => w.workspace_id === opts.workspaceId);
+  const effectiveCwd = opts.cwd || ws?.cwd || "";
+  const wsName = ws?.name || shortFolderName(effectiveCwd) || opts.workspaceId;
+  const tempId = `${PENDING_PI_PREFIX}${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const promptTitle = opts.prompt
+    ? opts.prompt.replace(/\s+/g, " ").trim().slice(0, 80)
+    : "";
+  const optimisticPane: HerdrPaneInfo = {
+    pane_id: tempId,
+    tab_id: `tab:${tempId}`,
+    workspace_id: opts.workspaceId,
+    workspace_name: wsName,
+    tab_title: "Pi",
+    title: promptTitle || abbreviateHome(effectiveCwd) || wsName || "Pi",
+    cwd: effectiveCwd,
+    agent: "pi",
+    status: "idle",
+    last_active_at: Date.now(),
+  };
+
+  let finishResolve!: (paneId: string | null) => void;
+  const resolveRealPaneId = new Promise<string | null>((resolve) => {
+    finishResolve = resolve;
+  });
+  const entry: PendingPiLaunchEntry = {
+    tempId,
+    workspaceId: opts.workspaceId,
+    pane: optimisticPane,
+    canceled: false,
+    realPaneId: "",
+    resolveRealPaneId,
+    finishResolve,
+  };
+  pendingPiLaunches.set(tempId, entry);
+
+  // Switch immediately (0ms) to a ready Pi chat pane before any backend round-trip.
+  userPickedPane = true;
+  userChoseViewMode = false;
+  closeChatStream();
+  const gen = ++chatLoadGen;
+  batch(() => {
+    herdrPendingPaneAgents.update((cur) => ({ ...cur, [tempId]: "pi" }));
+    herdrWorkspaces.update((groups) => {
+      const idx = groups.findIndex((g) => g.workspace_id === opts.workspaceId);
+      if (idx >= 0) {
+        return groups.map((g, i) =>
+          i === idx ? { ...g, panes: [optimisticPane, ...g.panes.filter((p) => p.pane_id !== tempId)] } : g
+        );
+      }
+      return [...groups, { workspace_id: opts.workspaceId, name: wsName, cwd: effectiveCwd, panes: [optimisticPane] }];
+    });
+    selectedHerdrArchiveId.set("");
+    selectedHerdrPaneId.set(tempId);
+    herdrViewMode.set("chat");
+    herdrReplyQuote.set(null);
+    herdrAttachments.set([]);
+    herdrPrompt.set(null);
+    herdrCommands.set([]);
+    herdrMentions.set([]);
+    herdrModels.set(null);
+    herdrChat.set({
+      ...EMPTY_CHAT,
+      paneId: tempId,
+      loading: false,
+      hasTranscript: true,
+      error: "",
+    });
+  });
+
+  if (untracked(herdrBridge)) {
+    void fetchModelsForPane(tempId, "pi", effectiveCwd, gen);
+    void fetchCommandsForPane(tempId, "pi", effectiveCwd, gen);
+  }
+
+  const launchTask = (async (): Promise<boolean> => {
+    try {
+      const res = await bridgeFetchJson("/api/herdr/launch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: opts.id,
+          workspace_id: opts.workspaceId,
+          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+          worktree: opts.worktree,
+          agent: "pi",
+          prompt: opts.prompt,
+          fast_open: true,
+        }),
+      });
+      const realPaneId = typeof res.pane_id === "string" ? res.pane_id.trim() : "";
+      if (entry.canceled) {
+        if (realPaneId) {
+          void bridgeFetchJson("/api/herdr/close", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ pane: realPaneId }),
+          }).catch(() => {});
+        }
+        return false;
+      }
+      if (res.state === "failed" && isRecord(res.error)) {
+        throw new Error(str(res.error.message) || "启动 Pi 失败");
+      }
+      if (!realPaneId) {
+        throw new Error("创建 Pi 会话未返回终端标识");
+      }
+
+      entry.realPaneId = realPaneId;
+      pendingPiLaunches.delete(tempId);
+      const promotedPane: HerdrPaneInfo = {
+        ...optimisticPane,
+        pane_id: realPaneId,
+        tab_id: `tab:${realPaneId}`,
+      };
+      promotedPiPanes.set(realPaneId, { pane: promotedPane, promotedAt: Date.now() });
+
+      batch(() => {
+        herdrPendingPaneAgents.update((cur) => {
+          const next = { ...cur };
+          delete next[tempId];
+          next[realPaneId] = "pi";
+          return next;
+        });
+        herdrComposerDrafts.update((cur) => {
+          const draft = cur[tempId];
+          if (draft === undefined) return cur;
+          const next = { ...cur };
+          delete next[tempId];
+          if (next[realPaneId] === undefined) next[realPaneId] = draft;
+          return next;
+        });
+        herdrFirstPromptTitles.update((cur) => {
+          const title = cur[tempId];
+          if (title === undefined) return cur;
+          const next = { ...cur };
+          delete next[tempId];
+          if (next[realPaneId] === undefined) next[realPaneId] = title;
+          return next;
+        });
+        herdrModels.update((cur) => (cur && cur.paneId === tempId ? { ...cur, paneId: realPaneId } : cur));
+        if (commandsFetchedKey === `${tempId}:pi`) {
+          commandsFetchedKey = `${realPaneId}:pi`;
+        }
+        herdrWorkspaces.update((groups) =>
+          groups.map((g) => {
+            if (g.workspace_id !== opts.workspaceId && !g.panes.some((p) => p.pane_id === tempId)) return g;
+            const hasRealAlready = g.panes.some((p) => p.pane_id === realPaneId);
+            if (hasRealAlready) {
+              return { ...g, panes: g.panes.filter((p) => p.pane_id !== tempId) };
+            }
+            const replaced = g.panes.map((p) => (p.pane_id === tempId ? promotedPane : p));
+            if (!replaced.some((p) => p.pane_id === realPaneId) && g.workspace_id === opts.workspaceId) {
+              return { ...g, panes: [promotedPane, ...replaced] };
+            }
+            return { ...g, panes: replaced };
+          })
+        );
+        if (untracked(selectedHerdrPaneId) === tempId) {
+          selectedHerdrPaneId.set(realPaneId);
+          if (!userChoseViewMode) herdrViewMode.set("chat");
+          herdrChat.update((cur) =>
+            cur.paneId === tempId
+              ? { ...cur, paneId: realPaneId, loading: false, hasTranscript: true, error: "" }
+              : cur
+          );
+        }
+      });
+
+      entry.finishResolve(realPaneId);
+      if (opts.prompt) {
+        scheduleTranscriptReconnect(realPaneId);
+      }
+      return true;
+    } catch (err) {
+      pendingPiLaunches.delete(tempId);
+      entry.finishResolve(null);
+      if (!entry.canceled) {
+        removePaneLocally(tempId);
+        notify("error", `新建 Pi 会话失败：${errorMessage(err)}`);
+      }
+      return false;
+    }
+  })();
+
+  // Worktree creation can take seconds; return at 0ms so menus/dialogs unlock while launch runs in background.
+  if (opts.worktree) {
+    void launchTask;
+    return Promise.resolve(true);
+  }
+  return launchTask;
 }
 
 let herdrSurfaceActive: () => boolean = () => false;
@@ -2099,7 +2533,8 @@ export function connectHerdr(isActive: () => boolean) {
       closeChatStream();
       return;
     }
-    void loadAndFollowPaneChat(paneId);
+    const quiet = Boolean(pendingAgent) || isPendingHerdrPaneId(paneId);
+    void loadAndFollowPaneChat(paneId, quiet ? { quiet: true } : undefined);
     cleanup(() => closeChatStream());
   });
 }

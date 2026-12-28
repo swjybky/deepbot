@@ -10,6 +10,7 @@ import { HerdrHub } from "./alma/electron/herdr/hub";
 import { imagePathAllowed, registerHerdrRoutes, handleHerdrSocket } from "./alma/electron/herdr/index";
 import { parsePrompt } from "./alma/shared/lib/herdr/prompt";
 import { XTERM_CSS, XTERM_JS } from "./generated-terminal-assets";
+import { FastLaunchCoordinator } from "./fast-launch";
 import { registerWorkspaceDockRoutes } from "./workspace-routes";
 
 const activeHubs = new Set<HerdrHub>();
@@ -192,6 +193,40 @@ function isAuthorized(req: IncomingMessage, parsedUrl: URL, token: string): bool
   return false;
 }
 
+async function readJsonBody(req: IncomingMessage, maxBytes = 8 * 1024 * 1024): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) throw Object.assign(new Error("payload too large"), { status: 413 });
+    chunks.push(buf);
+  }
+  if (chunks.length === 0) return {};
+  try {
+    const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeJson(res: ServerResponse, status: number, data: unknown): void {
+  res.statusCode = status;
+  res.setHeader("content-type", "application/json; charset=utf-8");
+  res.end(JSON.stringify(data));
+}
+
+async function readJsonOrReplyError(req: IncomingMessage, res: ServerResponse): Promise<Record<string, unknown> | null> {
+  try {
+    return await readJsonBody(req);
+  } catch (err) {
+    const status = (err as { status?: number })?.status ?? 400;
+    writeJson(res, status, { error: { code: "bad_request", message: err instanceof Error ? err.message : String(err) } });
+    return null;
+  }
+}
+
 export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<HerdrBridgeHandle> {
   const bridgeDataDir = path.join(options.dataDir, "herdr-bridge");
   fs.mkdirSync(bridgeDataDir, { recursive: true, mode: 0o700 });
@@ -206,6 +241,17 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
     herdrEnabled: () => true,
   });
   registerWorkspaceDockRoutes(app);
+
+  const fastLaunches = new FastLaunchCoordinator({
+    callRpc: (method, params) => app.callJson("POST", "/api/herdr/rpc", { method, params }),
+    kickHub: () => {
+      for (const hub of activeHubs) {
+        try {
+          hub.kick();
+        } catch {}
+      }
+    },
+  });
 
   const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -290,6 +336,57 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
       return;
     }
 
+    const dispatchOrNotFound = async (preParsedBody?: unknown) => {
+      const handled = await app.dispatch(req, res, parsedUrl, preParsedBody);
+      if (!handled && !res.headersSent) {
+        writeJson(res, 404, { error: { code: "not_found", message: `unknown route: ${parsedUrl.pathname}` } });
+      }
+    };
+
+    if (req.method === "GET" && parsedUrl.pathname === "/api/herdr/launch-status") {
+      const pane = (parsedUrl.searchParams.get("pane") ?? "").trim();
+      writeJson(res, 200, fastLaunches.statusForPane(pane));
+      return;
+    }
+
+    if (req.method === "POST" && parsedUrl.pathname === "/api/herdr/launch") {
+      const body = await readJsonOrReplyError(req, res);
+      if (!body) return;
+      if (body.fast_open === true && typeof body.agent === "string" && body.agent.trim() === "pi") {
+        const out = await fastLaunches.launch(body);
+        writeJson(res, out.status, out.body);
+        return;
+      }
+      await dispatchOrNotFound(body);
+      return;
+    }
+
+    if (req.method === "POST" && parsedUrl.pathname === "/api/herdr/rpc") {
+      const body = await readJsonOrReplyError(req, res);
+      if (!body) return;
+      const rpcMethod = typeof body.method === "string" ? body.method : "";
+      const rpcParams = body.params && typeof body.params === "object" && !Array.isArray(body.params)
+        ? (body.params as Record<string, unknown>)
+        : {};
+      const target = typeof rpcParams.target === "string" ? rpcParams.target.trim() : "";
+      if (rpcMethod === "agent.prompt" && target && fastLaunches.shouldCoordinatePrompt(target)) {
+        const out = await fastLaunches.coordinatePrompt(rpcParams);
+        writeJson(res, out.status, out.body);
+        return;
+      }
+      await dispatchOrNotFound(body);
+      return;
+    }
+
+    if (req.method === "POST" && parsedUrl.pathname === "/api/herdr/close") {
+      const body = await readJsonOrReplyError(req, res);
+      if (!body) return;
+      const pane = typeof body.pane === "string" ? body.pane.trim() : "";
+      if (pane) fastLaunches.cancelPane(pane);
+      await dispatchOrNotFound(body);
+      return;
+    }
+
     if (req.method === "GET" && parsedUrl.pathname === "/terminal") {
       const pane = parsedUrl.searchParams.get("pane") ?? "";
       const theme = parsedUrl.searchParams.get("theme") === "dark" ? "dark" : "light";
@@ -299,12 +396,7 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
       return;
     }
 
-    const handled = await app.dispatch(req, res, parsedUrl);
-    if (!handled && !res.headersSent) {
-      res.statusCode = 404;
-      res.setHeader("content-type", "application/json; charset=utf-8");
-      res.end(JSON.stringify({ error: { code: "not_found", message: `unknown route: ${parsedUrl.pathname}` } }));
-    }
+    await dispatchOrNotFound();
   });
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
@@ -347,6 +439,7 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
     token,
     port,
     async close() {
+      fastLaunches.dispose();
       for (const hub of [...activeHubs]) {
         try {
           hub.stop();
