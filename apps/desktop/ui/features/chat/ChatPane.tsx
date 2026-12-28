@@ -4,7 +4,7 @@ import { avatarHover, BotAvatar, Button, EmptyState, FloatingHeader, IconButton,
 import { botAvatarMood, bots, conversationItems, currentBot, currentBotId, currentMessages, reverifyBot } from "../../state/bots";
 import { cancelThreadImageQueue, clearPendingImagePreviews } from "../../state/chat-images";
 import { loadMoreHistory, loadRecentRemoteHistory, setThreadScrolledUp, threadHistoryState } from "../../state/history";
-import { pendingSendsForThread } from "../../state/pending-sends";
+import { clearThreadSendEntrances, consumeSendEntrance, pendingSendsForThread } from "../../state/pending-sends";
 import { botPillOriginRect, chatScrollToBottomSeq, infoPanelOpen, openBot, setInfoPanel } from "../../state/ui";
 import { command, connectAgent, connected, conversationActivity, hydrated, rtBots, rtHosts, rtMessagesByThread } from "../../state/runtime";
 import { CHAT_ACTIVITY_LABELS } from "../../../../../packages/agent/src/protocol";
@@ -116,6 +116,7 @@ export function ChatPane() {
       }
       if (lastThreadId) {
         cancelThreadImageQueue(lastThreadId);
+        clearThreadSendEntrances(lastThreadId);
         setThreadScrolledUp(lastThreadId, false);
         settledByMessage.clear();
       }
@@ -221,9 +222,11 @@ export function ChatPane() {
                   if (untracked(() => !!item().attention)) return <View class="w-full min-w-0" onLayout={onRowLayout}><AttentionCard attention={item().attention!} /></View>;
                   if (untracked(() => !!item().placeholder)) return <View class="w-full min-w-0" onLayout={onRowLayout}><HeldAttentionCard placeholder={item().placeholder!} /></View>;
                   const hasResult = untracked(() => !!item().message?.resultWorkId);
+                  const animateEnter = untracked(() => consumeSendEntrance(rowId));
                   const contentRef = hasResult ? visibleResults.register(() => item().message!.id) : undefined;
                   return <View class="w-full min-w-0" onLayout={onRowLayout}>
                     <MessageBubble threadId={currentBot().threadId ?? ""} message={item().message!} maxImageWidth={maxImageWidth()} onImageSettled={onImageSettled}
+                      animateEnter={animateEnter}
                       {...(contentRef ? { contentRef, onGeometryChange: visibleResults.schedule } : {})} />
                   </View>;
                 }}

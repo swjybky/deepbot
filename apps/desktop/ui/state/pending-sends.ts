@@ -1,7 +1,7 @@
 import { signal } from "nsh";
-import type { ChatFile, ChatFileUpload, ChatImageUpload } from "../../../../packages/agent/src/protocol";
+import type { ChatFile, ChatFileUpload, ChatImageUpload, Command } from "../../../../packages/agent/src/protocol";
 import { clearPendingImagePreviews, registerPendingImagePreviews } from "./chat-images";
-import { command, forgetCommand, type Message } from "./runtime";
+import { command, forgetCommand, requestId, type Message } from "./runtime";
 
 export type PendingSendImage = ChatImageUpload & {
   id: string;
@@ -11,7 +11,23 @@ export type PendingSendImage = ChatImageUpload & {
 };
 export type PendingSendFile = ChatFile & ChatFileUpload;
 
-type AttachmentSend = {
+export type StagedSendParams = {
+  botId: string;
+  threadId: string;
+  text: string;
+  replyTo?: string;
+  replyText?: string;
+  workId?: string;
+  images?: readonly PendingSendImage[];
+  files?: readonly PendingSendFile[];
+  /** Floor timestamp (e.g. latest message in thread) so new sends never sort above existing rows under clock skew. */
+  minCreatedAt?: number;
+};
+
+export type PendingSend = {
+  clientKey: string;
+  clientSeq: number;
+  requestId: string;
   botId: string;
   threadId: string;
   text: string;
@@ -20,59 +36,111 @@ type AttachmentSend = {
   workId?: string;
   images: readonly PendingSendImage[];
   files: readonly PendingSendFile[];
-};
-export type PendingSend = AttachmentSend & {
-  clientKey: string;
-  requestId: string;
   createdAt: number;
   status: "sending" | "failed";
   error?: string;
 };
 
+type ClientSendMeta = {
+  clientKey: string;
+  clientSeq: number;
+};
+
 const MAX_CLIENT_KEY_MAP = 256;
 const pendingSends = signal<readonly PendingSend[]>([]);
-const requestClientKeys = new Map<string, string>();
+const requestClientMeta = new Map<string, ClientSendMeta>();
+const pendingEntrances = new Map<string, string>();
 let nextClientSeq = 0;
+let lastStagedAt = 0;
+let entranceConsumedCount = 0;
 
-function rememberClientKey(reqId: string, clientKey: string) {
-  if (requestClientKeys.has(reqId)) requestClientKeys.delete(reqId);
-  requestClientKeys.set(reqId, clientKey);
-  while (requestClientKeys.size > MAX_CLIENT_KEY_MAP) {
-    const oldest = requestClientKeys.keys().next();
+function rememberClientMeta(reqId: string, meta: ClientSendMeta) {
+  if (requestClientMeta.has(reqId)) requestClientMeta.delete(reqId);
+  requestClientMeta.set(reqId, meta);
+  while (requestClientMeta.size > MAX_CLIENT_KEY_MAP) {
+    const oldest = requestClientMeta.keys().next();
     if (oldest.done) break;
-    requestClientKeys.delete(oldest.value);
+    requestClientMeta.delete(oldest.value);
   }
 }
 
-function sendAttachments(params: AttachmentSend, requestId?: string) {
-  const images = params.images.map(({ name, data }) => ({ name, data }));
-  return command({
+function recordPendingEntrance(rowKey: string, threadId: string) {
+  pendingEntrances.set(rowKey, threadId);
+  while (pendingEntrances.size > MAX_CLIENT_KEY_MAP) {
+    const oldest = pendingEntrances.keys().next();
+    if (oldest.done) break;
+    pendingEntrances.delete(oldest.value);
+  }
+}
+
+function buildSendCommand(entry: Pick<PendingSend, "botId" | "threadId" | "text" | "replyTo" | "workId" | "images" | "files">): Command {
+  const base = {
+    botId: entry.botId,
+    threadId: entry.threadId,
+    text: entry.text,
+    ...(entry.replyTo === undefined ? {} : { replyTo: entry.replyTo }),
+    ...(entry.workId === undefined ? {} : { workId: entry.workId }),
+  };
+  if (entry.files.length) {
+    const images = entry.images.map(({ name, data }) => ({ name, data }));
+    return {
+      ...base,
+      type: "message.send-files",
+      files: entry.files.map(({ name, data }) => ({ name, data })),
+      ...(images.length ? { images } : {}),
+    };
+  }
+  if (entry.images.length) {
+    return {
+      ...base,
+      type: "message.send-images",
+      images: entry.images.map(({ name, data }) => ({ name, data })),
+    };
+  }
+  return {
+    ...base,
+    type: "message.send",
+  };
+}
+
+export function stageMessageSend(params: StagedSendParams): string {
+  const clientSeq = ++nextClientSeq;
+  const clientKey = `send-${clientSeq}`;
+  const reqId = requestId();
+  const images = params.images ?? [];
+  const files = params.files ?? [];
+  const createdAt = Math.max(
+    Date.now(),
+    lastStagedAt + 1,
+    params.minCreatedAt !== undefined ? params.minCreatedAt + 1 : 0,
+  );
+  lastStagedAt = createdAt;
+
+  rememberClientMeta(reqId, { clientKey, clientSeq });
+  recordPendingEntrance(`send:${clientKey}`, params.threadId);
+  if (images.length) {
+    registerPendingImagePreviews(reqId, images.map((item) => item.src));
+  }
+
+  const entry: PendingSend = {
+    clientKey,
+    clientSeq,
+    requestId: reqId,
     botId: params.botId,
     threadId: params.threadId,
     text: params.text,
-    ...(params.files.length ? {
-      type: "message.send-files" as const,
-      files: params.files.map(({ name, data }) => ({ name, data })),
-      ...(images.length ? { images } : {}),
-    } : { type: "message.send-images" as const, images }),
     ...(params.replyTo === undefined ? {} : { replyTo: params.replyTo }),
+    ...(params.replyText === undefined ? {} : { replyText: params.replyText }),
     ...(params.workId === undefined ? {} : { workId: params.workId }),
-  }, requestId);
-}
-
-export function stageAttachmentSend(params: AttachmentSend): string {
-  const clientKey = `send-${++nextClientSeq}`;
-  const reqId = sendAttachments(params);
-  registerPendingImagePreviews(reqId, params.images.map((item) => item.src));
-  rememberClientKey(reqId, clientKey);
-  const entry: PendingSend = {
-    clientKey,
-    requestId: reqId,
-    ...params,
-    createdAt: Date.now(),
+    images,
+    files,
+    createdAt,
     status: "sending",
   };
+
+  // Stage optimistic state before dispatching so synchronous transport disconnects can transition this entry to failed.
   pendingSends.set([...pendingSends(), entry]);
+  command(buildSendCommand(entry), reqId);
   return reqId;
 }
 
@@ -97,10 +165,10 @@ export function reconcilePendingSends(messages: readonly Message[]) {
 
 export function failPendingSend(reqId: string, error: string) {
   const current = pendingSends();
-  if (!current.some((item) => item.requestId === reqId && item.status === "sending")) return;
+  if (!current.some((item) => item.requestId === reqId)) return;
   pendingSends.set(
     current.map((item) =>
-      item.requestId === reqId && item.status === "sending"
+      item.requestId === reqId
         ? { ...item, status: "failed", error }
         : item,
     ),
@@ -129,13 +197,19 @@ export function retryPendingSend(reqId: string): string | undefined {
       item.requestId === reqId ? { ...retry, status: "sending" } : item,
     ),
   );
-  registerPendingImagePreviews(reqId, target.images.map(item => item.src));
-  return sendAttachments(target, reqId);
+  if (target.images.length) {
+    registerPendingImagePreviews(reqId, target.images.map((item) => item.src));
+  }
+  return command(buildSendCommand(target), reqId);
 }
 
 export function discardPendingSend(reqId: string) {
   forgetCommand(reqId);
   const current = pendingSends();
+  const target = current.find((item) => item.requestId === reqId);
+  if (target) {
+    pendingEntrances.delete(`send:${target.clientKey}`);
+  }
   const next = current.filter((item) => item.requestId !== reqId);
   if (next.length !== current.length) pendingSends.set(next);
   clearPendingImagePreviews(reqId);
@@ -147,10 +221,49 @@ export function pendingSendsForThread(threadId: string): readonly PendingSend[] 
 }
 
 export function clearPendingThreadSends(threadId: string) {
+  clearThreadSendEntrances(threadId);
   for (const item of pendingSendsForThread(threadId)) discardPendingSend(item.requestId);
 }
 
 export function rowKeyForMessage(message: Pick<Message, "id" | "requestId">): string {
-  const clientKey = message.requestId ? requestClientKeys.get(message.requestId) : undefined;
-  return clientKey ? `send:${clientKey}` : `message:${message.id}`;
+  const meta = message.requestId ? requestClientMeta.get(message.requestId) : undefined;
+  return meta ? `send:${meta.clientKey}` : `message:${message.id}`;
+}
+
+export function sendSeqForMessage(message: Pick<Message, "requestId">): number | undefined {
+  return message.requestId ? requestClientMeta.get(message.requestId)?.clientSeq : undefined;
+}
+
+export function consumeSendEntrance(rowKey: string): boolean {
+  if (!pendingEntrances.delete(rowKey)) return false;
+  entranceConsumedCount += 1;
+  return true;
+}
+
+export function consumedSendEntranceCount(): number {
+  return entranceConsumedCount;
+}
+
+export function hasPendingEntrance(rowKey: string): boolean {
+  return pendingEntrances.has(rowKey);
+}
+
+export function clearThreadSendEntrances(threadId: string) {
+  if (!threadId || !pendingEntrances.size) return;
+  for (const [key, tid] of [...pendingEntrances.entries()]) {
+    if (tid === threadId) pendingEntrances.delete(key);
+  }
+}
+
+export function resetPendingSendsForTests() {
+  for (const item of pendingSends()) {
+    forgetCommand(item.requestId);
+    clearPendingImagePreviews(item.requestId);
+  }
+  pendingSends.set([]);
+  requestClientMeta.clear();
+  pendingEntrances.clear();
+  nextClientSeq = 0;
+  lastStagedAt = 0;
+  entranceConsumedCount = 0;
 }

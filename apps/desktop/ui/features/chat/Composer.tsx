@@ -1,18 +1,18 @@
-import { cleanup, computed, effect, Image, keymap, Picker, reduceMotion, signal, Text, token, untracked, View, type InputRef } from "nsh";
+import { batch, cleanup, computed, effect, Image, keymap, Picker, reduceMotion, signal, Text, token, untracked, View, type InputRef } from "nsh";
 import { Tooltip } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { CHAT_FILE_BYTES, CHAT_FILE_LIMIT, CHAT_IMAGE_BYTES, CHAT_IMAGE_LIMIT, CHAT_IMAGE_PIXELS, CHAT_IMAGE_TOTAL_BYTES, type ChatImageUpload } from "../../../../../packages/agent/src/protocol";
 import { errorMessage } from "../../../../../packages/agent/src/wire-values";
 import { Button, IconButton, MessageInput, Pressable, PulsingDots } from "../../components";
 import { pickChatFiles, readPastedChatFiles } from "../../services/chat-file-picker";
-import { accentColor, currentBot } from "../../state/bots";
+import { accentColor, currentBot, currentMessages } from "../../state/bots";
 import { readImageSize } from "../../state/chat-images";
 import { isPetActive } from "../../state/desktop-pet";
 import { notify } from "../../state/feedback";
-import { stageAttachmentSend, type PendingSendFile } from "../../state/pending-sends";
-import { canSend, command, replyTarget, runtime } from "../../state/runtime";
+import { stageMessageSend, type PendingSendFile } from "../../state/pending-sends";
+import { canSend, replyTarget, runtime } from "../../state/runtime";
 import { joinTranscript } from "../../../../shared/voice-config";
-import { clearComposerReturnToHidden, composerDraftAppend, composerFocusRequest, modal } from "../../state/ui";
+import { clearComposerReturnToHidden, composerDraftAppend, composerFocusRequest, modal, requestChatScrollToBottom } from "../../state/ui";
 import { hideDesktopMainWindow } from "../../services/desktop-pet";
 import { extractHtmlDataImageFiles, sniffSupportedImageMime, type InputImageFile } from "./pasted-images";
 import { ChatFileRow } from "./ChatFileRow";
@@ -228,27 +228,33 @@ export function Composer() {
   const send = () => {
     const bot = currentBot();
     if (!bot.threadId || !sendable()) return;
+    const threadId = bot.threadId;
     const target = reply();
-    const fields = {
-      botId: bot.id, threadId: bot.threadId, text: draft().trim(),
-      ...(target?.messageId === undefined ? {} : { replyTo: target.messageId }),
-      ...(target?.workId === undefined ? {} : { workId: target.workId }),
-    };
-    if (hasAttachments()) {
-      stageAttachmentSend({
-        ...fields,
-        ...(target ? { replyText: target.text } : {}),
-        images: images(),
-        files: files(),
-      });
+    const text = draft().trim();
+    const attachedImages = hasImages() ? images() : [];
+    const attachedFiles = hasFiles() ? files() : [];
+    const latestCreatedAt = untracked(currentMessages).reduce(
+      (max, item) => Math.max(max, item.createdAt ?? 0),
+      0,
+    );
+    batch(() => {
       setDraft("");
-      setImages(bot.id, []);
-      setFiles(bot.id, []);
+      if (attachedImages.length) setImages(bot.id, []);
+      if (attachedFiles.length) setFiles(bot.id, []);
       if (target) replyTarget.set(null);
-      return;
-    }
-    command({ type: "message.send", ...fields });
-    setDraft(""); replyTarget.set(null);
+      stageMessageSend({
+        botId: bot.id,
+        threadId,
+        text,
+        ...(target?.messageId === undefined ? {} : { replyTo: target.messageId }),
+        ...(target ? { replyText: target.text } : {}),
+        ...(target?.workId === undefined ? {} : { workId: target.workId }),
+        ...(attachedImages.length ? { images: attachedImages } : {}),
+        ...(attachedFiles.length ? { files: attachedFiles } : {}),
+        ...(latestCreatedAt > 0 ? { minCreatedAt: latestCreatedAt } : {}),
+      });
+      requestChatScrollToBottom();
+    });
   };
   return <View class="shrink-0 gap-2 px-6 pb-5 pt-2">
     <If when={hasReply()}><View class="w-full max-w-[760px] flex-row items-center gap-2 self-center rounded-card border border-border bg-card px-3 py-2"><Text class="line-clamp-1 flex-1 text-caption text-muted-foreground">{`回复：${reply()?.text ?? ""}`}</Text><Button label="取消引用" variant="ghost" size="sm" onPress={() => replyTarget.set(null)} /></View></If>

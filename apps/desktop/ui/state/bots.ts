@@ -27,7 +27,7 @@ import {
   type Work,
 } from "./runtime";
 import { threadOlderMessages } from "./history";
-import { pendingSendsForThread, rowKeyForMessage } from "./pending-sends";
+import { pendingSendsForThread, rowKeyForMessage, sendSeqForMessage } from "./pending-sends";
 import { showsDeviceBots } from "./preferences";
 import { formatRoutineTime } from "./routine-time";
 import { routineDisplay } from "./routine-display";
@@ -601,20 +601,25 @@ export const conversationItems = computed(() => {
     if (m.requestId) persistedRequestIds.add(m.requestId);
     if (m.attentionId && !attentionTimes.has(m.attentionId)) attentionTimes.set(m.attentionId, m.createdAt);
   }
-  const items: ConversationItem[] = [];
+  type SortableItem = { item: ConversationItem; sortTime: number; sortSeq: number; idx: number };
+  const sortable: SortableItem[] = [];
   const nextById = new Map<string, ConversationItem>();
+  const confirmedClientTimes: { seq: number; time: number }[] = [];
   for (const message of currentMessages()) {
     const source = rawById.get(message.id);
     if (source && (source.kind === "work" || source.kind === "ask")) continue;
     const id = source ? rowKeyForMessage(source) : `message:${message.id}`;
     const time = source?.createdAt ?? 0;
+    const sendSeq = source ? sendSeqForMessage(source) : undefined;
+    if (sendSeq !== undefined) confirmedClientTimes.push({ seq: sendSeq, time });
     const prev = prevItemsById.get(id);
     const item = prev && prev.time === time && prev.message === message && prev.attention === undefined
       ? prev
       : { id, time, message };
-    items.push(item);
+    sortable.push({ item, sortTime: time, sortSeq: sendSeq ?? 0, idx: sortable.length });
     nextById.set(id, item);
   }
+  let prevPendingSortTime = 0;
   for (const pending of pendingSendsForThread(tid)) {
     if (persistedRequestIds.has(pending.requestId)) continue;
     const id = `send:${pending.clientKey}`;
@@ -625,8 +630,8 @@ export const conversationItems = computed(() => {
       text: pending.text,
       requestId: pending.requestId,
       createdAt: pending.createdAt,
-      images: pending.images.map(({ id: imgId, name, mimeType }) => ({ id: imgId, name, mimeType })),
-      files: pending.files.map(({ id, name, size }) => ({ id, name, size })),
+      ...(pending.images.length ? { images: pending.images.map(({ id: imgId, name, mimeType }) => ({ id: imgId, name, mimeType })) } : {}),
+      ...(pending.files.length ? { files: pending.files.map(({ id, name, size }) => ({ id, name, size })) } : {}),
       ...(pending.replyTo === undefined ? {} : { replyTo: pending.replyTo }),
       ...(pending.replyText === undefined ? {} : { replyText: pending.replyText }),
       ...(pending.workId === undefined ? {} : { workId: pending.workId }),
@@ -643,7 +648,15 @@ export const conversationItems = computed(() => {
       sameChatMessage(prev.message, message)
         ? prev
         : { id, time: pending.createdAt, message };
-    items.push(item);
+    let earlierConfirmedMax = 0;
+    for (const confirmed of confirmedClientTimes) {
+      if (confirmed.seq < pending.clientSeq && confirmed.time > earlierConfirmedMax) {
+        earlierConfirmedMax = confirmed.time;
+      }
+    }
+    const sortTime = Math.max(pending.createdAt, earlierConfirmedMax, prevPendingSortTime);
+    prevPendingSortTime = sortTime;
+    sortable.push({ item, sortTime, sortSeq: pending.clientSeq, idx: sortable.length });
     nextById.set(id, item);
   }
   const guestAccountId = currentGuestAccountId();
@@ -655,7 +668,7 @@ export const conversationItems = computed(() => {
     const item = prev && prev.time === time && prev.attention === attention && prev.message === undefined
       ? prev
       : { id, time, attention };
-    items.push(item);
+    sortable.push({ item, sortTime: time, sortSeq: 0, idx: sortable.length });
     nextById.set(id, item);
   }
   if (guestAccountId !== undefined) {
@@ -671,11 +684,12 @@ export const conversationItems = computed(() => {
         prev.placeholder?.kind === placeholder.kind &&
         prev.placeholder?.requestedByName === placeholder.requestedByName
         ? prev : { id, time, placeholder };
-      items.push(item);
+      sortable.push({ item, sortTime: time, sortSeq: 0, idx: sortable.length });
       nextById.set(id, item);
     }
   }
-  items.sort((a, b) => a.time - b.time);
+  sortable.sort((a, b) => a.sortTime - b.sortTime || a.sortSeq - b.sortSeq || a.idx - b.idx);
+  const items = sortable.map((entry) => entry.item);
   prevItemsById = nextById;
   if (items.length === prevItemsArray.length && items.every((item, i) => item === prevItemsArray[i])) {
     return prevItemsArray;

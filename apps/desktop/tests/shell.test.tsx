@@ -1133,7 +1133,7 @@ test("staged image send unlocks composer immediately, allows next message mid-up
   atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC"),
   (ch) => ch.charCodeAt(0),
  );
- const app = await open("../FixtureApp.tsx", desktop);
+ const app = await open("../FixtureApp.tsx", { ...desktop, reducedMotion: true });
  await app.waitFor("id:message-m1");
  await app.host.send("delay-image-sends", 180);
  await app.host.send("fail-image-send", 1);
@@ -1153,7 +1153,8 @@ test("staged image send unlocks composer immediately, allows next message mid-up
  const firstImgCmd = commands(app).find((c) => c.type === "message.send-images");
  if (!firstImgCmd || typeof firstImgCmd.requestId !== "string") throw new Error("Missing image command");
  const firstReqId = firstImgCmd.requestId;
- await app.waitFor(`id:pending-sending-${firstReqId}`);
+ await app.waitFor(`id:message-pending-${firstReqId}`);
+ expect(app.shows("text:正在发送…")).toBe(false);
 
  // Type and send the next text message while image upload is still in flight.
  await app.type("id:composer-input", "图后连打下一条");

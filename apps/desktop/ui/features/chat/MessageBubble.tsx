@@ -1,6 +1,7 @@
-import { Clipboard, computed, signal, Text, token, View, type ViewRef } from "nsh";
+import { Animated, AnimatedValue, cleanup, Clipboard, computed, reduceMotion, signal, Text, token, untracked, View, type ViewRef } from "nsh";
+import { Tooltip } from "nsh/base";
 import { Menu } from "nsh/desktop";
-import { Button, Icon, IconButton, MarkdownText, UserAvatar } from "../../components";
+import { CONTINUOUS_EASE, Icon, IconButton, MarkdownText, Pressable, UserAvatar } from "../../components";
 import { accentColor, currentBot, currentBotOwner } from "../../state/bots";
 import { notify } from "../../state/feedback";
 import { discardPendingSend, retryPendingSend } from "../../state/pending-sends";
@@ -26,12 +27,28 @@ function singleLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+const SEND_ENTER_OPACITY_MS = 190;
+const SEND_ENTER_SLIDE_MS = 200;
+const SEND_ENTER_OFFSET_Y = 16;
+
 export function MessageBubble(props: {
   message: ChatMessage; threadId?: string; maxImageWidth?: number; onImageSettled?: (messageId: string, index: number) => void;
-  contentRef?: (node: ViewRef) => void; onGeometryChange?: () => void;
+  contentRef?: (node: ViewRef) => void; onGeometryChange?: () => void; animateEnter?: boolean;
 }) {
   const hovered = signal(false);
   const menuOpen = signal(false);
+  let enterStyle: { opacity: AnimatedValue; transform: [{ translateY: AnimatedValue }] } | undefined;
+  if (props.animateEnter === true && !untracked(reduceMotion)) {
+    const enterOpacity = new AnimatedValue(0);
+    const enterTranslateY = new AnimatedValue(SEND_ENTER_OFFSET_Y);
+    enterStyle = { opacity: enterOpacity, transform: [{ translateY: enterTranslateY }] };
+    const anim = Animated.parallel([
+      Animated.timing(enterOpacity, { toValue: 1, duration: SEND_ENTER_OPACITY_MS, easing: CONTINUOUS_EASE }),
+      Animated.timing(enterTranslateY, { toValue: 0, duration: SEND_ENTER_SLIDE_MS, easing: CONTINUOUS_EASE }),
+    ]);
+    void anim.start();
+    cleanup(() => anim.stop());
+  }
   // Every snapshot hands the bubble a new message object. Branches switch on these stable values so a refresh
   // updates the mounted texts instead of rebuilding them, which would drop a text selection made across them.
   const mine = computed(() => props.message.role === "user");
@@ -66,7 +83,6 @@ export function MessageBubble(props: {
   const reactions = () => props.message.reactions ?? [];
   const hasReactions = computed(() => reactions().length > 0);
   const pendingStatus = () => props.message.pendingStatus;
-  const isSending = computed(() => pendingStatus() === "sending");
   const isFailed = computed(() => pendingStatus() === "failed");
   const pendingError = () => props.message.pendingError ?? "发送失败";
   const requestId = () => props.message.requestId ?? "";
@@ -96,7 +112,7 @@ export function MessageBubble(props: {
     menuOpen.set(true);
     void Menu.popup(items).finally(() => menuOpen.set(false));
   };
-  return <View class={`w-full gap-1 ${mine() ? "items-end" : "items-start"}`} testID={`message-${props.message.id}`}>
+  return <View class={`w-full gap-1 ${mine() ? "items-end" : "items-start"}`} style={enterStyle} testID={`message-${props.message.id}`}>
     <If when={participant()}><View class="flex-row items-center gap-1.5 px-1" testID={`message-author-${props.message.id}`}>
       <UserAvatar name={authorName()} size={18} />
       <Text class="text-caption font-semibold text-muted-foreground">{authorName()}</Text>
@@ -167,20 +183,33 @@ export function MessageBubble(props: {
                 testID={`message-markdown-${props.message.id}`}
               />
             </If></If>
-            <If when={isSending()}><Text class="text-caption text-primary-foreground opacity-80" testID={`pending-sending-${requestId()}`}>正在发送…</Text></If>
-            <If when={isFailed()}><View class="gap-1.5 rounded-control bg-card/90 px-2.5 py-2" testID={`pending-failed-${requestId()}`}>
-              <Text class="text-caption text-destructive">{pendingError()}</Text>
-              <View class="flex-row gap-2">
-                <Button label="重试" variant="ghost" size="sm" disabled={retryDisabled()} testID={`pending-retry-${requestId()}`} onPress={() => { if (requestId()) retryPendingSend(requestId()); }} />
-                <Button label="移除" variant="ghost" size="sm" testID={`pending-discard-${requestId()}`} onPress={() => { if (requestId()) discardPendingSend(requestId()); }} />
-              </View>
-            </View></If>
           </View>
         </View>
-        <View class={`h-8 shrink-0 flex-row items-center gap-1 ${actionSlotWidth()} ${mine() ? "justify-end" : ""}`}>
-          {allowHoverActions() ? <IconButton icon="reply" label="回复" variant="ghost" onPress={reply} testID={`reply-${props.message.id}`} /> : null}
-          {allowHoverActions() && hasMore() ? <IconButton icon="more" label="更多" variant="ghost" onPress={showMore} testID={`message-more-${props.message.id}`} /> : null}
-        </View>
+        <If when={isFailed()} else={
+          <View class={`h-8 shrink-0 flex-row items-center gap-1 ${actionSlotWidth()} ${mine() ? "justify-end" : ""}`}>
+            {allowHoverActions() ? <IconButton icon="reply" label="回复" variant="ghost" onPress={reply} testID={`reply-${props.message.id}`} /> : null}
+            {allowHoverActions() && hasMore() ? <IconButton icon="more" label="更多" variant="ghost" onPress={showMore} testID={`message-more-${props.message.id}`} /> : null}
+          </View>
+        }>
+          <View class="shrink-0 flex-row items-center" testID={`pending-failed-${requestId()}`}>
+            <View tooltip={
+              <Tooltip class="max-w-[320px] rounded-control border border-edge bg-card px-2.5 py-1.5 shadow-popover">
+                <Text class="text-caption text-feedback-error">{`${pendingError()}（点击重试）`}</Text>
+              </Tooltip>
+            }>
+              <Pressable
+                onPress={() => { if (requestId()) retryPendingSend(requestId()); }}
+                disabled={retryDisabled()}
+                accessibilityLabel={`发送失败，点击重试：${pendingError()}`}
+                testID={`pending-retry-${requestId()}`}
+                class="h-7 flex-row items-center gap-1 rounded-full border border-feedback-error/35 bg-feedback-error-bg px-2.5 transition-colors duration-150 motion-reduce:transition-none hover:opacity-90 active:opacity-75 disabled:opacity-45"
+              >
+                <Icon name="rotateCcw" size={12} strokeWidth={2.2} color={token("feedback-error")} />
+                <Text class="text-caption font-medium text-feedback-error">重试</Text>
+              </Pressable>
+            </View>
+          </View>
+        </If>
       </View>
       {allowHoverActions() && timeLabel() ? (
         <View class={`min-w-0 shrink ${mine() ? "pr-1.5" : "pl-1.5"}`}>
@@ -188,6 +217,19 @@ export function MessageBubble(props: {
         </View>
       ) : null}
     </View>
+    <If when={isFailed()}>
+      <View class="max-w-[85%] flex-row items-center justify-end gap-2 pr-0.5" testID={`pending-failed-detail-${requestId()}`}>
+        <Text class="min-w-0 max-w-[540px] shrink text-right text-caption text-feedback-error">{pendingError()}</Text>
+        <Pressable
+          onPress={() => { if (requestId()) discardPendingSend(requestId()); }}
+          accessibilityLabel="移除发送失败的消息"
+          testID={`pending-discard-${requestId()}`}
+          class="shrink-0 rounded-control px-1.5 py-0.5 transition-colors duration-150 motion-reduce:transition-none hover:bg-secondary active:bg-chip"
+        >
+          <Text class="text-caption text-muted-foreground">移除</Text>
+        </Pressable>
+      </View>
+    </If>
     <If when={hasReactions()}><Text class="text-caption text-muted-foreground">{reactions().join(" ")}</Text></If>
   </View>;
 }
