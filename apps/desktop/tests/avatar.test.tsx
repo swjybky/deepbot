@@ -16,18 +16,21 @@ import { precomputedBloubShape } from "../ui/avatar/bloub-profiles";
 import { bloubEyeColor, sampleStaticBloubFrame } from "../ui/avatar/bloub-renderer";
 import { resolveBloubMoodDirective } from "../ui/avatar/bloub-mood";
 import { eyeLook, REST_LOOK, seedPhase } from "../ui/components/BotAvatar";
+import { createBloubPreviewController } from "../ui/components/BotAvatarEditor";
 import { resolveBotAvatarMood } from "../ui/state/bots";
 import {
   avatarBodyPalette,
   avatarStyleOf,
   avatarStyles,
   BLOUB_COLOR_PALETTE,
+  bloubColors,
   bloubExpressions,
   bloubMaterials,
   bloubShapes,
   botAccentTone,
   botColors,
   DEFAULT_AVATAR_STYLE,
+  randomBloubAvatar,
 } from "../ui/theme/avatar";
 
 test("avatar pointer look rests centered and aims smoothly toward the mouse on hover", () => {
@@ -50,6 +53,7 @@ test("precomputed Bloub profiles provide 512-sample radii & safeRadii for all 14
   expect(bloubShapes.length).toBe(14);
   expect(bloubExpressions.length).toBe(9);
   expect(bloubMaterials.length).toBe(3);
+  expect(bloubColors.length).toBe(11);
 
   for (const shapeId of BLOUB_SHAPES) {
     const geom = precomputedBloubShape(shapeId);
@@ -285,6 +289,45 @@ test("resolveBotAvatarMood follows full sidebar precedence order", () => {
   expect(resolveBotAvatarMood({ selected: true, muted: true })).toBe("awake");
   expect(resolveBotAvatarMood({ muted: true })).toBe("muted");
   expect(resolveBotAvatarMood({})).toBe("resting");
+});
+
+test("Phase 2 Bloub editor helpers randomize cleanly, support custom user overrides, and drive preview controller", () => {
+  const start = { shape: "cloud" as const, color: "#1e86fc", expression: "natural" as const, material: "flat" as const };
+  const picked = randomBloubAvatar(start, () => 0.42);
+  expect(bloubShapes.some((s) => s.id === picked.shape)).toBe(true);
+  expect(bloubExpressions.some((e) => e.id === picked.expression)).toBe(true);
+  expect(bloubMaterials.some((m) => m.id === picked.material)).toBe(true);
+  expect(bloubColors.some((c) => c.hex.toLowerCase() === picked.color.toLowerCase())).toBe(true);
+  expect(
+    picked.shape !== start.shape ||
+      picked.color.toLowerCase() !== start.color.toLowerCase() ||
+      picked.expression !== start.expression ||
+      picked.material !== start.material,
+  ).toBe(true);
+
+  const customUser = resolveUserBloub("alice@example.com", {
+    shape: "octopus",
+    color: "#905afa",
+    expression: "smile",
+    material: "sticker",
+  });
+  expect(customUser.shape).toBe("octopus");
+  expect(customUser.color).toBe("#905afa");
+  expect(customUser.expression).toBe("smile");
+  expect(customUser.material).toBe("sticker");
+
+  const preview = createBloubPreviewController();
+  expect(preview.previewState()).toBeUndefined();
+  preview.toggleState("work");
+  expect(preview.previewState()).toBe("work");
+  preview.play("wink");
+  expect(preview.previewState()).toBeUndefined();
+  expect(preview.playAction()?.id).toBe("wink");
+  expect(preview.playAction()?.seq).toBe(1);
+  preview.triggerTap();
+  expect(preview.playAction()?.seq).toBe(2);
+  preview.reset();
+  expect(preview.playAction()).toBeUndefined();
 });
 
 test("draws every Bloub shape, expression, material, sidebar mood, and user avatar", async () => {

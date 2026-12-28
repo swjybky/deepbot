@@ -52,7 +52,7 @@ export function HomeScreen(p: { obscured?: boolean }) {
     <HeaderBar testID="mobile-home-header">
       <WorkOverview
         accountButton={<Pressable class={round} testID="mobile-account" accessibilityLabel="我的设置" onPress={() => m.page.set("account")}>
-          <UserAvatar name={m.accountAvatarLabel()} seed={m.accountAvatarSeed()} size={32} />
+          <UserAvatar name={m.accountAvatarLabel()} seed={m.accountAvatarSeed()} avatar={m.userAvatar() ?? undefined} size={32} />
         </Pressable>}
         createButton={<Circle icon="plus" label="新建 Bot" testID="mobile-create-bot" press={m.create} />}>
         <View class="min-w-0 flex-1">

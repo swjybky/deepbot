@@ -1,10 +1,10 @@
 import { Canvas, cleanup, effect, Image, reduceMotion, signal, untracked, View, type Accessor, type MouseEvent, type Point, type ViewRef } from "nsh";
 import type { BloubExpressionId, BloubMaterialId, BloubViewId } from "../../../../packages/agent/src/protocol";
 import { fnv1a32, resolveBotBloub } from "../../../../packages/agent/src/bloub-avatar";
-import { createEngine, type AvatarEngine, type Frame } from "../avatar/bloub-core";
-import { resolveBloubMoodDirective, type AvatarMood, type BloubMoodDirective } from "../avatar/bloub-mood";
+import { createEngine, type ActionId, type AvatarEngine, type Frame, type StateId } from "../avatar/bloub-core";
+import { resolveBloubMoodDirective, statePosterSeconds, type AvatarMood, type BloubMoodDirective } from "../avatar/bloub-mood";
 import { precomputedBloubShape } from "../avatar/bloub-profiles";
-import { bloubFaceFor, drawBloubFrame2D } from "../avatar/bloub-renderer";
+import { bloubFaceFor, drawBloubFrame2D, sampleStaticBloubFrame } from "../avatar/bloub-renderer";
 import type { AvatarShapeId, AvatarStyleId } from "../theme/avatar";
 
 export type { AvatarMood, BloubMoodDirective };
@@ -68,6 +68,11 @@ function pointerToBloubLook(mouse: Point | null, size: number) {
 const GESTURE_WINDOW_MS = 1150;
 const TRANSITION_WINDOW_MS = 320;
 
+export interface BotAvatarActionTrigger {
+  readonly id: ActionId;
+  readonly seq: number;
+}
+
 export interface BotAvatarProps {
   shape: AvatarShapeId | string;
   color: string;
@@ -85,10 +90,35 @@ export interface BotAvatarProps {
   size: number;
   /** Live sidebar/chat state driving Bloub's expressions, continuous states, and one-shot gestures. */
   mood?: AvatarMood | undefined;
+  /** Optional continuous Bloub state override for interactive editor previews. */
+  previewState?: StateId | undefined;
+  /** Optional one-shot Bloub gesture trigger (increment `seq` to replay). */
+  playAction?: BotAvatarActionTrigger | undefined;
+  /** Render as a lightweight 0-fps static poster (for picker thumbnails; skips engine/rAF/hover loops). */
+  static?: boolean | undefined;
   /** Stable identifier (e.g. bot id) for deterministic fallback and staggered animation phase. */
   seed?: string | undefined;
   /** The background behind the avatar whose mouse the icon follows; the avatar itself if left out. */
   hover?: AvatarHover | undefined;
+}
+
+function resolveEffectiveDirective(
+  mood: AvatarMood,
+  baseExpression: BloubExpressionId,
+  hovered: boolean,
+  previewState?: StateId,
+): BloubMoodDirective {
+  const directive = resolveBloubMoodDirective(mood, baseExpression, hovered);
+  if (!previewState) return directive;
+  return {
+    ...directive,
+    state: previewState,
+    expression: baseExpression,
+    continuous: previewState !== "idle" && previewState !== "sleep",
+    interactive: previewState !== "sleep",
+    offline: false,
+    posterTime: statePosterSeconds(previewState),
+  };
 }
 
 interface RenderedBloub {
@@ -103,6 +133,45 @@ interface RenderedBloub {
  * Strictly enforces 0 fps when offline, resting, muted, settled awake/attention, or `reduceMotion()`.
  */
 export function BotAvatar(props: BotAvatarProps) {
+  if (props.static) {
+    return (
+      <View class="relative shrink-0" style={{ width: props.size, height: props.size }}>
+        <Canvas
+          testID="bot-avatar-bloub"
+          style={{ width: props.size, height: props.size }}
+          draw={(cx, size) => {
+            const r = resolveBotBloub({
+              id: props.seed,
+              shape: props.shape,
+              color: props.color,
+              avatarStyle: props.style,
+              avatarExpression: props.expression,
+              avatarMaterial: props.material,
+              avatarView: props.view,
+            });
+            const d = resolveEffectiveDirective(props.mood ?? "awake", r.expression, false, props.previewState);
+            const drawSize = Math.min(size.width, size.height);
+            const frame = sampleStaticBloubFrame({
+              shape: r.shape,
+              expression: d.expression,
+              view: r.view,
+              state: d.state,
+              posterTime: d.posterTime,
+              size: drawSize,
+            });
+            drawBloubFrame2D(cx, frame, {
+              size: drawSize,
+              colorHex: r.color,
+              material: r.material,
+              offline: d.offline,
+              nowSec: d.posterTime,
+            });
+          }}
+        />
+      </View>
+    );
+  }
+
   const own = avatarHover();
   const area = props.hover ?? own;
   let node: ViewRef | undefined;
@@ -136,7 +205,8 @@ export function BotAvatar(props: BotAvatarProps) {
 
   const initResolved = untracked(resolved);
   const initMood = untracked(currentMood);
-  const initDirective = resolveBloubMoodDirective(initMood, initResolved.expression, false);
+  const initPreviewState = untracked(() => props.previewState);
+  const initDirective = resolveEffectiveDirective(initMood, initResolved.expression, false, initPreviewState);
   const phaseSec = seedPhase(props.seed);
 
   let engine: AvatarEngine | undefined;
@@ -147,6 +217,7 @@ export function BotAvatar(props: BotAvatarProps) {
   let prevView = initResolved.view;
   let prevMood = initMood;
   let prevHovered = false;
+  let prevActionSeq = untracked(() => props.playAction?.seq ?? 0);
   let rafId: number | undefined;
   let lastRafMs: number | undefined;
   let lastPaintMs = 0;
@@ -155,7 +226,7 @@ export function BotAvatar(props: BotAvatarProps) {
   const ensureEngine = (): AvatarEngine => {
     if (!engine) {
       const r = untracked(resolved);
-      const d = resolveBloubMoodDirective(untracked(currentMood), r.expression, false);
+      const d = resolveEffectiveDirective(untracked(currentMood), r.expression, false, untracked(() => props.previewState));
       engine = createEngine({
         state: d.state,
         shape: precomputedBloubShape(r.shape),
@@ -203,7 +274,7 @@ export function BotAvatar(props: BotAvatarProps) {
     const mood = untracked(currentMood);
     const at = untracked(mouse);
     const hovered = at !== null;
-    const directive = resolveBloubMoodDirective(mood, r.expression, hovered);
+    const directive = resolveEffectiveDirective(mood, r.expression, hovered, untracked(() => props.previewState));
 
     // Cap sidebar avatars (<= 64pt) to ~30 fps for low power; larger previews stay silky at 60 fps.
     const minIntervalMs = props.size <= 64 ? 32 : 16;
@@ -225,13 +296,20 @@ export function BotAvatar(props: BotAvatarProps) {
       });
     }
 
-    const keepRunning = directive.continuous || (directive.interactive && hovered) || animateRemainingMs > 0;
+    const keepRunning = directive.continuous || animateRemainingMs > 0;
     if (keepRunning) {
       rafId = requestAnimationFrame(tick);
     } else {
-      // Snap cleanly to the exact resting poster once transition/gesture finishes so idle cost is 0 fps.
+      // Settle cleanly at 0 fps once gesture/pointer glide completes (keeping current gaze if hovered).
       lastRafMs = undefined;
-      rendered.set(sampleStatic(r, directive, props.size));
+      if (hovered && directive.interactive) {
+        rendered.set({
+          frame: eng.sample(simTime, Math.max(12, props.size)),
+          nowSec: simTime,
+        });
+      } else {
+        rendered.set(sampleStatic(r, directive, props.size));
+      }
     }
   };
 
@@ -252,14 +330,17 @@ export function BotAvatar(props: BotAvatarProps) {
     }
     const r = resolved();
     const mood = currentMood();
+    const previewState = props.previewState;
+    const playAction = props.playAction;
     const at = mouse();
     const hovered = at !== null;
     const reduced = reduceMotion();
-    const directive = resolveBloubMoodDirective(mood, r.expression, hovered);
+    const directive = resolveEffectiveDirective(mood, r.expression, hovered, previewState);
 
     const moodChanged = mood !== prevMood;
     const hoverWoke = hovered && !prevHovered && directive.hoverWakeAction !== undefined;
     const hoverLeft = !hovered && prevHovered && directive.interactive;
+    const manualActionTriggered = Boolean(playAction && playAction.seq !== prevActionSeq);
     const visualChanged =
       r.shape !== prevShape ||
       directive.state !== prevState ||
@@ -268,6 +349,7 @@ export function BotAvatar(props: BotAvatarProps) {
 
     prevMood = mood;
     prevHovered = hovered;
+    if (playAction) prevActionSeq = playAction.seq;
 
     if (reduced) {
       stopLoop();
@@ -283,6 +365,7 @@ export function BotAvatar(props: BotAvatarProps) {
     const shouldAnimate =
       directive.continuous ||
       (directive.interactive && hovered) ||
+      manualActionTriggered ||
       (moodChanged && directive.enterAction !== undefined) ||
       hoverWoke ||
       hoverLeft ||
@@ -315,13 +398,16 @@ export function BotAvatar(props: BotAvatarProps) {
     eng.setLook(directive.interactive ? pointerToBloubLook(at, props.size) : pointerToBloubLook(null, props.size));
 
     let windowMs = 0;
-    if (hoverWoke && directive.hoverWakeAction) {
+    if (manualActionTriggered && playAction) {
+      eng.play(playAction.id, simTime);
+      windowMs = GESTURE_WINDOW_MS;
+    } else if (hoverWoke && directive.hoverWakeAction) {
       eng.play(directive.hoverWakeAction, simTime);
       windowMs = GESTURE_WINDOW_MS;
     } else if (moodChanged && directive.enterAction) {
       eng.play(directive.enterAction, simTime);
       windowMs = GESTURE_WINDOW_MS;
-    } else if (visualChanged || hoverLeft) {
+    } else if (visualChanged || hoverLeft || (directive.interactive && hovered)) {
       windowMs = TRANSITION_WINDOW_MS;
     }
 
@@ -329,7 +415,7 @@ export function BotAvatar(props: BotAvatarProps) {
       frame: eng.sample(simTime, Math.max(12, props.size)),
       nowSec: simTime,
     });
-    if (directive.continuous || (directive.interactive && hovered) || windowMs > 0) {
+    if (directive.continuous || windowMs > 0) {
       scheduleLoop(windowMs);
     }
   });
@@ -353,7 +439,7 @@ export function BotAvatar(props: BotAvatarProps) {
             style={{ width: props.size, height: props.size }}
             draw={(cx, size) => {
               const r = resolved();
-              const d = resolveBloubMoodDirective(currentMood(), r.expression, mouse() !== null);
+              const d = resolveEffectiveDirective(currentMood(), r.expression, mouse() !== null, props.previewState);
               const current = rendered();
               drawBloubFrame2D(cx, current.frame, {
                 size: Math.min(size.width, size.height),

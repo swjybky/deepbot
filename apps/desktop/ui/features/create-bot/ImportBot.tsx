@@ -106,13 +106,16 @@ export function ImportBot(props: { onClose: () => void; onImported: (id: string)
             <BotAvatar
               shape={shapeOf(identity()?.shape ?? "", identity()?.botId)}
               color={identity()?.color ?? token("input")}
+              expression={identity()?.avatarExpression}
+              material={identity()?.avatarMaterial}
+              view={identity()?.avatarView}
               seed={identity()?.botId}
               size={120}
             />
             <View class="-mt-2 items-center gap-0.5" testID="import-bot-preview">
               <Text class="text-heading font-semibold text-foreground">{identity()?.name}</Text>
               <View class="flex-row items-center gap-1.5">
-                <UserAvatar name={ownerName()} size={18} />
+                <UserAvatar name={ownerName()} seed={preview()?.ownerAccountId || ownerName()} size={18} />
                 <Text class="text-label text-muted-foreground">{`${ownerName()} 分享`}</Text>
                 <Text class="text-label text-faint-foreground">·</Text>
                 <StatusDot online={preview()?.online === true} />

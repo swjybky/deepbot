@@ -40,7 +40,31 @@ function deviceKey(device: DeviceInfo): ShareDeviceKey {
   return { hostId, signPubKey, boxPubKey };
 }
 
+function hasBloubCardFields(card: ShareCard): boolean {
+  return card.avatarExpression !== undefined || card.avatarMaterial !== undefined || card.avatarView !== undefined;
+}
+
 function cardMessage(card: ShareCard, serviceTag: string, secretHash: string, accountId: string, host: ShareDeviceKey, epoch: number): Buffer {
+  if (hasBloubCardFields(card)) {
+    return Buffer.from(JSON.stringify([
+      "deepbot-share-card-v2",
+      serviceTag,
+      secretHash,
+      accountId,
+      host.hostId,
+      epoch,
+      host.boxPubKey,
+      card.botId,
+      card.name,
+      card.shape,
+      card.color,
+      card.avatarExpression ?? "",
+      card.avatarMaterial ?? "",
+      card.avatarView ?? "",
+      card.ownerName,
+      card.hostLabel,
+    ]), "utf8");
+  }
   return Buffer.from(JSON.stringify(["deepbot-share-card-v1", serviceTag, secretHash, accountId, host.hostId, epoch,
     host.boxPubKey, card.botId, card.name, card.shape, card.color, card.ownerName, card.hostLabel]), "utf8");
 }

@@ -1,12 +1,37 @@
 import { computed, Scroll, signal, View, windowSize, type ViewProps } from "nsh";
 import type { BotAgentConfig, ExecutorSettings } from "../../../../../packages/agent/src/protocol";
-import { BotAvatar, BotAvatarEditor, BotModelSelector, Button, DirectionalPane, Modal, ModalBody, ModalFooter, ModalHeader, MOTION_MS, SegmentedTabs, TextField, type BotAvatarMode } from "../../components";
+import {
+  BloubPreviewStage,
+  BotAvatarEditor,
+  BotModelSelector,
+  Button,
+  createBloubPreviewController,
+  DirectionalPane,
+  Modal,
+  ModalBody,
+  ModalFooter,
+  ModalHeader,
+  MOTION_MS,
+  SegmentedTabs,
+  TextField,
+  type BotAvatarMode,
+} from "../../components";
 import { runtime } from "../../state/runtime";
 import { createBot } from "../../state/bots";
 import { dismissFeedback } from "../../state/feedback";
 import { ensureLocalAgentModelsLoaded, localAgentRefreshing, refreshLocalAgentModels } from "../../state/local-agents";
 import { closeModal, modal, openBot } from "../../state/ui";
-import { DEFAULT_AVATAR_STYLE, DEFAULT_BLOUB_COLOR, DEFAULT_BLOUB_SHAPE, type AvatarShapeId, type AvatarStyleId } from "../../theme/avatar";
+import {
+  DEFAULT_BLOUB_COLOR,
+  DEFAULT_BLOUB_EXPRESSION,
+  DEFAULT_BLOUB_MATERIAL,
+  DEFAULT_BLOUB_SHAPE,
+  randomBloubAvatar,
+  type BloubAvatarPreset,
+  type BloubExpressionId,
+  type BloubPhase1MaterialId,
+  type BloubShapeId,
+} from "../../theme/avatar";
 import { ImportBot } from "./ImportBot";
 
 const tabs = [
@@ -14,7 +39,7 @@ const tabs = [
   { value: "import", label: "导入 Bot", testID: "create-bot-tab-import" },
 ] as const;
 
-/** 创建新 Bot: a name, a built-in cute 2D avatar or custom local image, and a theme color. */
+/** 创建新 Bot: a name, an interactive Bloub avatar or custom local image, and a theme color. */
 export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
   const tab = signal<"create" | "import">("create");
   const open = computed(() => modal() === "createBot");
@@ -24,12 +49,30 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
   const thinkingLevel = signal<ExecutorSettings["thinkingLevel"] | undefined>(undefined);
   const selectedModel = () => modelConfigId() || runtime().defaultModelConfigId;
   const avatarMode = signal<BotAvatarMode>("builtin");
-  const shape = signal<AvatarShapeId>(DEFAULT_BLOUB_SHAPE);
-  const avatarStyle = signal<AvatarStyleId>(DEFAULT_AVATAR_STYLE);
+  const shape = signal<BloubShapeId>(DEFAULT_BLOUB_SHAPE);
+  const expression = signal<BloubExpressionId>(DEFAULT_BLOUB_EXPRESSION);
+  const material = signal<BloubPhase1MaterialId>(DEFAULT_BLOUB_MATERIAL);
   const avatarImage = signal<string | undefined>(undefined);
   const color = signal<string>(DEFAULT_BLOUB_COLOR);
+  const preview = createBloubPreviewController();
   const activeImage = () => (avatarMode() === "image" ? avatarImage() : undefined);
   const canCreate = () => name().trim().length > 0 && (Boolean(agentConfig()) || runtime().modelConfigs.some(c => c.id === selectedModel()));
+
+  const applyRandomize = (next?: BloubAvatarPreset) => {
+    const picked = next ?? randomBloubAvatar({
+      shape: shape(),
+      color: color(),
+      expression: expression(),
+      material: material(),
+    });
+    shape.set(picked.shape);
+    color.set(picked.color);
+    expression.set(picked.expression);
+    material.set(picked.material);
+    avatarImage.set(undefined);
+    avatarMode.set("builtin");
+    preview.play("hop");
+  };
 
   const close = () => {
     closeModal();
@@ -40,9 +83,11 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
     thinkingLevel.set(undefined);
     avatarMode.set("builtin");
     shape.set(DEFAULT_BLOUB_SHAPE);
-    avatarStyle.set(DEFAULT_AVATAR_STYLE);
+    expression.set(DEFAULT_BLOUB_EXPRESSION);
+    material.set(DEFAULT_BLOUB_MATERIAL);
     avatarImage.set(undefined);
     color.set(DEFAULT_BLOUB_COLOR);
+    preview.reset();
   };
   const submit = () => {
     if (!canCreate()) return;
@@ -51,7 +96,8 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
       name: name().trim(),
       shape: shape(),
       color: color(),
-      avatarStyle: avatarStyle(),
+      avatarExpression: expression(),
+      avatarMaterial: material(),
       ...(customImage ? { avatarImage: customImage } : {}),
       modelConfigId: selectedModel(),
       ...(agentConfig() ? { agentConfig: agentConfig()! } : {}),
@@ -61,7 +107,7 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
   };
 
   return (
-    <Modal open={open()} onClose={close} width={440} height={Math.min(696, windowSize().height - 28)} feedbackWithinCard testID="create-bot">
+    <Modal open={open()} onClose={close} width={440} height={Math.min(706, windowSize().height - 28)} feedbackWithinCard testID="create-bot">
       <View class="min-h-0 flex-1" onLayout={props.onLayout}>
       <ModalHeader tabs={<SegmentedTabs items={tabs} value={tab()} align="start" onChange={value => {
         dismissFeedback("import-bot");
@@ -71,13 +117,18 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
       <If when={open() && tab() === "create"}>
       <Scroll class="min-h-0 flex-1">
       <ModalBody>
-        <View class="items-center gap-3.5">
-          <BotAvatar
+        <View class="items-center gap-2.5">
+          <BloubPreviewStage
+            layout="dialog"
+            testIdPrefix="create-bot"
             shape={shape()}
             color={color()}
-            style={avatarStyle()}
+            expression={expression()}
+            material={material()}
             image={activeImage()}
-            size={96}
+            size={88}
+            controller={preview}
+            onRandomize={() => applyRandomize()}
           />
           <TextField
             value={name()}
@@ -94,20 +145,30 @@ export function CreateBotDialog(props: { onLayout?: ViewProps["onLayout"] }) {
           <BotAvatarEditor
             layout="dialog"
             testIdPrefix="create-bot"
+            preview={preview}
             mode={avatarMode()}
             onModeChange={(next) => avatarMode.set(next)}
             shape={shape()}
             onShapeChange={(next) => {
               shape.set(next);
+              avatarImage.set(undefined);
               avatarMode.set("builtin");
             }}
-            style={avatarStyle()}
-            onStyleChange={(next) => {
-              avatarStyle.set(next);
+            expression={expression()}
+            onExpressionChange={(next) => {
+              expression.set(next);
+              avatarImage.set(undefined);
+              avatarMode.set("builtin");
+            }}
+            material={material()}
+            onMaterialChange={(next) => {
+              material.set(next);
+              avatarImage.set(undefined);
               avatarMode.set("builtin");
             }}
             color={color()}
             onColorChange={(next) => color.set(next)}
+            onRandomize={(next) => applyRandomize(next)}
             image={avatarImage()}
             onImageSelect={(dataUri) => {
               avatarImage.set(dataUri);

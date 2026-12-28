@@ -1,14 +1,19 @@
 import { Canvas, View } from "nsh";
-import { resolveUserBloub } from "../../../../packages/agent/src/bloub-avatar";
+import { resolveUserBloub, type UserBloubAvatar } from "../../../../packages/agent/src/bloub-avatar";
 import { drawBloubFrame2D, sampleStaticBloubFrame } from "../avatar/bloub-renderer";
 
 /**
- * Deterministic Bloub avatar for a user account or chat participant.
+ * Bloub avatar for a user account or chat participant, supporting optional personal customization.
  * Always renders at 0 fps (static poster) with an accessible label.
  */
-export function UserAvatar(props: { name: string; seed?: string | undefined; size?: number | undefined }) {
+export function UserAvatar(props: {
+  name: string;
+  seed?: string | undefined;
+  avatar?: Partial<UserBloubAvatar> | undefined;
+  size?: number | undefined;
+}) {
   const size = () => props.size ?? 34;
-  const resolved = () => resolveUserBloub(props.seed?.trim() || props.name);
+  const resolved = () => resolveUserBloub(props.seed?.trim() || props.name, props.avatar);
   const label = () => (props.name.trim() ? `${props.name.trim()} 的头像` : "用户头像");
 
   return (

@@ -21,7 +21,31 @@ export function parseShareLink(raw: string, coordinatorUrl: string) {
   return { inviteId, serviceTag, signKeyTag, secret, hostKeyFp };
 }
 
+function hasBloubCardFields(card: ShareCard): boolean {
+  return card.avatarExpression !== undefined || card.avatarMaterial !== undefined || card.avatarView !== undefined;
+}
+
 function cardMessage(card: ShareCard, serviceTag: string, secretHash: string, accountId: string, home: { hostId: string; boxPubKey: string }, epoch: number) {
+  if (hasBloubCardFields(card)) {
+    return Buffer.from(JSON.stringify([
+      "deepbot-share-card-v2",
+      serviceTag,
+      secretHash,
+      accountId,
+      home.hostId,
+      epoch,
+      home.boxPubKey,
+      card.botId,
+      card.name,
+      card.shape,
+      card.color,
+      card.avatarExpression ?? "",
+      card.avatarMaterial ?? "",
+      card.avatarView ?? "",
+      card.ownerName,
+      card.hostLabel,
+    ]), "utf8");
+  }
   return Buffer.from(JSON.stringify(["deepbot-share-card-v1", serviceTag, secretHash, accountId, home.hostId, epoch,
     home.boxPubKey, card.botId, card.name, card.shape, card.color, card.ownerName, card.hostLabel]), "utf8");
 }

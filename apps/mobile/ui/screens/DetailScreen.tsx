@@ -7,7 +7,9 @@ import { Icon } from "../../../desktop/ui/components/Icon";
 import { computeFlip, CONTINUOUS_EASE, DirectionalPane, type ScreenRect } from "../../../desktop/ui/components/motion";
 import { PeerPanel } from "../../../desktop/ui/components/PeerPanel";
 import { Pressable } from "../../../desktop/ui/components/Pressable";
+import { resolveBotBloub, type BloubAvatarPreset, type BloubPhase1MaterialId } from "../../../desktop/ui/theme/avatar";
 import * as m from "../client";
+import { MobileBloubPicker } from "../components/MobileBloubPicker";
 import { Action, Avatar, Back, detailStageProgress, HeaderBar, MOBILE_MOTION_MS, Notice, round, safeBottom, safeLeft, safeRight, safeTop } from "./shared";
 
 const tabs: { key: PanelTab; label: string }[] = [
@@ -20,6 +22,22 @@ export function DetailScreen() {
   const opened = m.selected()!;
   const bot = () => m.selected() ?? opened;
   const tabDir = signal(1);
+  const editingAvatar = signal(false);
+  const resolvedBotPreset = (): BloubAvatarPreset => {
+    const r = resolveBotBloub(bot());
+    const mat: BloubPhase1MaterialId = r.material === "sticker" || r.material === "matrix" ? r.material : "flat";
+    return { shape: r.shape, color: r.color, expression: r.expression, material: mat };
+  };
+  const avatarDraft = signal<BloubAvatarPreset>(resolvedBotPreset());
+  const canEditAvatar = () => !bot().share && m.connected() && m.canUseBot(bot());
+  const toggleBotAvatarEditor = () => {
+    if (!editingAvatar()) avatarDraft.set(resolvedBotPreset());
+    editingAvatar.set(!editingAvatar());
+  };
+  const saveBotAvatar = async () => {
+    const ok = await m.updateBotAvatar(bot(), avatarDraft(), { clearImage: Boolean(bot().avatarImage) });
+    if (ok) editingAvatar.set(false);
+  };
   const selectTab = (next: PanelTab) => {
     const prevIdx = tabs.findIndex(t => t.key === m.tab());
     const nextIdx = tabs.findIndex(t => t.key === next);
@@ -85,7 +103,49 @@ export function DetailScreen() {
     <Scroll class="flex-1" contentClass="gap-3" contentStyle={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight(), paddingBottom: safeBottom() + 24 }}>
       <View style={reduceMotion() ? undefined : { opacity: contentOpacity }}>
         <DirectionalPane keyValue={m.tab()} direction={tabDir()} distance={22} duration={MOBILE_MOTION_MS.tab} class="gap-3">
-          <Notice/><If when={lifecycle() === "active"}><PeerPanel scope={JSON.stringify([m.session()?.credentials.hostId, bot().hostId, bot().id, bot().epoch])}
+          <Notice/>
+          <If when={m.tab() === "configuration" && !bot().share}>
+            <View class="gap-2.5" testID="mobile-bot-avatar-config">
+              <View class="rounded-card border border-edge bg-card">
+                <Pressable
+                  class="min-h-[60px] flex-row items-center gap-3 rounded-card px-3.5 py-2.5 active:bg-chip"
+                  testID="mobile-edit-bot-avatar-toggle"
+                  accessibilityLabel="定制 Bot Bloub 头像"
+                  disabled={!canEditAvatar()}
+                  onPress={toggleBotAvatarEditor}
+                >
+                  <Avatar bot={bot()} size={40} mood="awake" />
+                  <View class="min-w-0 flex-1 gap-0.5">
+                    <Text class="text-label font-semibold text-foreground">Bloub 头像与配色</Text>
+                    <Text class="text-meta text-muted-foreground">
+                      {!canEditAvatar() ? "电脑离线，暂不可修改" : bot().avatarImage ? "当前为自定义图片，点此切换 Bloub 形象" : "点此修改轮廓、配色、表情与材质"}
+                    </Text>
+                  </View>
+                  <Icon name={editingAvatar() ? "chevronUp" : "chevronRight"} size={16} color={token("faint-foreground")} />
+                </Pressable>
+              </View>
+              <If when={editingAvatar()}>
+                <View class="gap-3">
+                  <MobileBloubPicker
+                    testIdPrefix="mobile-edit-avatar"
+                    shape={avatarDraft().shape}
+                    color={avatarDraft().color}
+                    expression={avatarDraft().expression}
+                    material={avatarDraft().material}
+                    disabled={m.savingBotAvatar()}
+                    onChange={(next) => avatarDraft.set(next)}
+                  />
+                  <Action
+                    label={m.savingBotAvatar() ? "正在保存…" : bot().avatarImage ? "切换为该 Bloub 头像" : "保存头像"}
+                    disabled={m.savingBotAvatar() || !canEditAvatar()}
+                    testID="mobile-edit-bot-avatar-save"
+                    press={() => { void saveBotAvatar(); }}
+                  />
+                </View>
+              </If>
+            </View>
+          </If>
+          <If when={lifecycle() === "active"}><PeerPanel scope={JSON.stringify([m.session()?.credentials.hostId, bot().hostId, bot().id, bot().epoch])}
             tab={m.tab()} online={m.connected() && m.canUseBot(bot())} reader={m.panelReader} registerBack={m.registerPanelBack}
             workList={m.detailWorkList()} exitWorkList={() => m.setDetailTab("activity")} onWorkRead={bot().share ? readWork : undefined}
             canInspectRoutine={m.canInspectRoutine(bot())}

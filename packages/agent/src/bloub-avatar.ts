@@ -228,7 +228,86 @@ export function resolveBotBloub(input: BotBloubInput): ResolvedBloubAvatar {
   return { shape, color, expression, material, view };
 }
 
-/** Deterministic Bloub avatar for a user / account / guest participant. */
-export function resolveUserBloub(seed?: string | null): ResolvedBloubAvatar {
-  return bloubFromSeed(seed, "user");
+export interface BloubAvatarPreset {
+  readonly shape: BloubShapeId;
+  readonly color: string;
+  readonly expression: BloubExpressionId;
+  readonly material: BloubPhase1MaterialId;
+}
+
+export type UserBloubAvatar = BloubAvatarPreset;
+
+/** Validates a persisted or user-supplied personal Bloub avatar preset at system boundaries. */
+export function normalizeUserBloubAvatar(raw: unknown): UserBloubAvatar | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  const shape = typeof value.shape === "string" ? value.shape.trim() : "";
+  const color = typeof value.color === "string" ? value.color.trim() : "";
+  const expression = typeof value.expression === "string" ? value.expression.trim() : "";
+  const material = typeof value.material === "string" ? value.material.trim() : "";
+  if (
+    !isBloubShapeId(shape) ||
+    !isHexColor(color) ||
+    !isBloubExpressionId(expression) ||
+    !isBloubPhase1MaterialId(material)
+  ) {
+    return null;
+  }
+  return { shape, color, expression, material };
+}
+
+/** Picks a fresh Bloub combination for "随机灵感", ensuring it differs from `current` when provided. */
+export function randomBloubAvatar(
+  current?: Partial<BloubAvatarPreset>,
+  rng: () => number = Math.random,
+): BloubAvatarPreset {
+  const pick = <T>(list: readonly T[]): T => {
+    const idx = Math.floor(Math.max(0, Math.min(0.999999, rng())) * list.length);
+    return list[idx] ?? list[0]!;
+  };
+  const colors = BLOUB_COLOR_PALETTE.map((c) => c.light);
+  const currentColor = current?.color?.trim().toLowerCase();
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const next: BloubAvatarPreset = {
+      shape: pick(BLOUB_SHAPES),
+      color: pick(colors),
+      expression: pick(BLOUB_EXPRESSIONS),
+      material: pick(BLOUB_PHASE1_MATERIALS),
+    };
+    if (
+      !current ||
+      next.shape !== current.shape ||
+      next.color.toLowerCase() !== currentColor ||
+      next.expression !== current.expression ||
+      next.material !== current.material
+    ) {
+      return next;
+    }
+  }
+  const shapeIdx = (BLOUB_SHAPES.indexOf(current?.shape ?? DEFAULT_BLOUB_SHAPE) + 1) % BLOUB_SHAPES.length;
+  const exprIdx = (BLOUB_EXPRESSIONS.indexOf(current?.expression ?? DEFAULT_BLOUB_EXPRESSION) + 1) % BLOUB_EXPRESSIONS.length;
+  const matIdx = (BLOUB_PHASE1_MATERIALS.indexOf(current?.material ?? DEFAULT_BLOUB_MATERIAL) + 1) % BLOUB_PHASE1_MATERIALS.length;
+  const colorIdx = (colors.findIndex((c) => c.toLowerCase() === currentColor) + 1) % colors.length;
+  return {
+    shape: BLOUB_SHAPES[shapeIdx] ?? DEFAULT_BLOUB_SHAPE,
+    color: colors[colorIdx] ?? DEFAULT_BLOUB_COLOR,
+    expression: BLOUB_EXPRESSIONS[exprIdx] ?? DEFAULT_BLOUB_EXPRESSION,
+    material: BLOUB_PHASE1_MATERIALS[matIdx] ?? DEFAULT_BLOUB_MATERIAL,
+  };
+}
+
+/** Deterministic Bloub avatar for a user / account / guest participant, with optional saved customization override. */
+export function resolveUserBloub(
+  seed?: string | null,
+  custom?: Partial<UserBloubAvatar> | null,
+): ResolvedBloubAvatar {
+  const base = bloubFromSeed(seed, "user");
+  if (!custom) return base;
+  return {
+    shape: isBloubShapeId(custom.shape) ? custom.shape : base.shape,
+    color: isHexColor(custom.color) ? custom.color.trim() : base.color,
+    expression: isBloubExpressionId(custom.expression) ? custom.expression : base.expression,
+    material: isBloubPhase1MaterialId(custom.material) ? custom.material : base.material,
+    view: base.view,
+  };
 }

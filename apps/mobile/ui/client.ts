@@ -4,6 +4,18 @@ import { downloadSink, privateSink } from "./preview-store";
 import { createMarkdownImageLoader, inlineImageSink } from "./markdown-preview.ts";
 import { createChatImageStore, type CachedChatImage, type ChatImageState, type ImageDimensions } from "./chat-images.ts";
 import { batch, computed, signal } from "nsh";
+import {
+  DEFAULT_BLOUB_COLOR,
+  DEFAULT_BLOUB_EXPRESSION,
+  DEFAULT_BLOUB_MATERIAL,
+  DEFAULT_BLOUB_SHAPE,
+  isBloubExpressionId,
+  isBloubMaterialId,
+  isBloubViewId,
+  normalizeUserBloubAvatar,
+  type BloubAvatarPreset,
+  type UserBloubAvatar,
+} from "../../../packages/agent/src/bloub-avatar.ts";
 import { PEER_SYNC_VERSION, isSyncDigest, type Attention, type ChatImage, type EventPayload, type Message, type PanelQuery, type PanelTab, type RemoteAnswers, type ShareGrant } from "../../../packages/agent/src/protocol.ts";
 import { grantPeer } from "../../../packages/agent/src/multihost/control-wire.ts";
 import { readSummary } from "../../../packages/agent/src/multihost/peer-directory.ts";
@@ -18,7 +30,7 @@ import { ChatDraft, flushActiveDrafts, type DraftContent } from "./drafts.ts";
 import { ThreadCache, type CachedThread, type ScrollAnchor, type ThreadPreviewStamp } from "./thread-cache.ts";
 import { BACKGROUND_GRACE_MS } from "./sync-config.ts";
 import { applyDelta, applyHistory, idleProgress, type ReplyProgress } from "./reply-progress.ts";
-import { clearDraft, clearPendingForHost, identityFor, pendingFor, readHomeDirectory, readWorkSeen, restore, saveCredentials, saveHint, saveHomeDirectory, saveWorkSeen, scope, storePending, type Hint, type HomePreview, type Mutation, type Outbox } from "./storage";
+import { clearDraft, clearPendingForHost, identityFor, pendingFor, readHomeDirectory, readUserAvatar, readWorkSeen, restore, saveCredentials, saveHint, saveHomeDirectory, saveUserAvatar, saveWorkSeen, scope, storePending, type Hint, type HomePreview, type Mutation, type Outbox } from "./storage";
 import { markWorkSeen, seenKey, summarizeWork, syncWorkSeen, unseenWorkIds, workCounts, type WorkList, type WorkSeen } from "./work-overview.ts";
 
 export type BotItem = DirectoryEntry & { hostId: string; epoch: number; summary: string; time: number; pinnedAt: number; share?: ShareGrant };
@@ -241,6 +253,15 @@ export function markdownImageSourceForMessage(bot: Pick<BotItem, "hostId" | "id"
 }
 export const cursor = signal(""), working = signal(false), alert = signal("");
 export const sending = signal(false), pending = signal<Outbox | null>(null), composer = signal<ChatDraft | null>(null), name = signal("");
+const defaultCreateAvatar = (): BloubAvatarPreset => ({
+  shape: DEFAULT_BLOUB_SHAPE,
+  color: DEFAULT_BLOUB_COLOR,
+  expression: DEFAULT_BLOUB_EXPRESSION,
+  material: DEFAULT_BLOUB_MATERIAL,
+});
+export const createAvatar = signal<BloubAvatarPreset>(defaultCreateAvatar());
+export const userAvatar = signal<UserBloubAvatar | null>(null);
+export const savingBotAvatar = signal(false);
 /** The owner's reply progress for the open chat: the desktop's status words and this run's tool calls. */
 export const progress = signal<ReplyProgress>(idleProgress);
 export const threadError = signal(""), loadingOlder = signal(false), connected = signal(false);
@@ -535,14 +556,18 @@ export async function login(url: string, email: string, password: string, invite
 async function attach(account: Session) {
   const c = account.credentials;
   const accountScope = scope(c.coordinatorUrl, c.accountId);
-  const [item, cached, seen] = await Promise.all([
-    pendingFor(accountScope), readHomeDirectory(accountScope).catch(() => []), readWorkSeen(accountScope).catch(() => ({})),
+  const [item, cached, seen, savedAvatar] = await Promise.all([
+    pendingFor(accountScope),
+    readHomeDirectory(accountScope).catch(() => []),
+    readWorkSeen(accountScope).catch(() => ({})),
+    readUserAvatar(accountScope).catch(() => null),
   ]);
   if (session()) resetAccount("");
   savedHomeDirectory = JSON.stringify(cached);
   batch(() => {
     homeBots.set(cached.map(bot => ({ ...bot, restored: true })));
     workSeen.set(seen);
+    userAvatar.set(savedAvatar);
     session.set(account); pending.set(item); page.set("home");
   });
   relay = new DeviceRelay(account, {
@@ -620,10 +645,10 @@ function resetAccount(feedback: string) {
   chatImages.clear(); threadCache.clear(); readReplyTimes.clear(); openThread = undefined;
   batch(() => {
     sharedHosts.set(new Map());
-    shareDirectoryReady.set(false); homeBots.set([]); workSeen.set({}); detailWorkList.set(undefined);
+    shareDirectoryReady.set(false); homeBots.set([]); workSeen.set({}); userAvatar.set(null); detailWorkList.set(undefined);
     pendingSeenWorks.set({}); pendingReadAt.set({}); pendingClearedMark.set({});
     session.set(null); selected.set(null); previewEntry.set(null); devices.set([]); hosts.set([]); bots.set([]); messages.set([]); attentions.set([]); replyingAttention.set({}); pending.set(null); progress.set(idleProgress);
-    cursor.set(""); firstScreen.set("loading"); loadingOlder.set(false); connected.set(false); composer.set(null); name.set(""); page.set("login"); alert.set(feedback);
+    cursor.set(""); firstScreen.set("loading"); loadingOlder.set(false); connected.set(false); composer.set(null); name.set(""); createAvatar.set(defaultCreateAvatar()); savingBotAvatar.set(false); page.set("login"); alert.set(feedback);
   });
 }
 async function clearAccount(feedback: string) {
@@ -674,7 +699,11 @@ function updateShareDirectory(received: ReceivedShare[]) {
     if (!directories.has(id)) {
       directories.set(id, { seq: -1, bots: [{
         id: grant.botId, threadId: `dm:${grant.botId}`, hostId: id, epoch: home.ownerEpoch,
-        name: card.name, color: card.color, shape: card.shape, share: grant, pinnedAt: 0, summary: "", time: grant.createdAt,
+        name: card.name, color: card.color, shape: card.shape,
+        ...(card.avatarExpression ? { avatarExpression: card.avatarExpression } : {}),
+        ...(card.avatarMaterial ? { avatarMaterial: card.avatarMaterial } : {}),
+        ...(card.avatarView ? { avatarView: card.avatarView } : {}),
+        share: grant, pinnedAt: 0, summary: "", time: grant.createdAt,
       }] });
     }
     if (!home.online) {
@@ -874,12 +903,33 @@ function receiveSharedBot(id: string, packet: Extract<ControlPacket, { kind: "sh
   if (!current?.online || !directory || !row || bot?.id !== row.id || bot.threadId !== row.threadId ||
     bot.ownerEpoch !== row.epoch || !Number.isSafeInteger(packet.seq) || packet.seq < 0 || packet.seq < directory.seq ||
     typeof bot.name !== "string" || typeof bot.shape !== "string" || typeof bot.color !== "string") return;
-  const { name, color, shape, avatarStyle, avatarImage, lastReplyAt } = bot;
+  const { name, color, shape, avatarStyle, avatarExpression, avatarMaterial, avatarView, avatarImage, lastReplyAt } = bot;
   const createdAt = Number.isFinite(bot.createdAt) ? bot.createdAt : row.createdAt;
   const hasPanel = packet.panelVersion === 1 || packet.panelVersion === 2;
+  const {
+    avatarStyle: _oldStyle,
+    avatarExpression: _oldExpr,
+    avatarMaterial: _oldMat,
+    avatarView: _oldView,
+    avatarImage: _oldImg,
+    ...baseRow
+  } = row;
   directory.seq = packet.seq;
-  directory.bots = [{ ...row, name, color, shape, ...(avatarStyle ? { avatarStyle } : { avatarStyle: undefined }), ...(avatarImage ? { avatarImage } : { avatarImage: undefined }), createdAt, ...workCounts(bot, hasPanel),
-    lastReplyAt, time: Math.max(row.time, lastReplyAt ?? 0) }];
+  directory.bots = [{
+    ...baseRow,
+    name,
+    color,
+    shape,
+    ...(typeof avatarStyle === "string" && avatarStyle ? { avatarStyle } : {}),
+    ...(isBloubExpressionId(avatarExpression) ? { avatarExpression } : {}),
+    ...(isBloubMaterialId(avatarMaterial) ? { avatarMaterial } : {}),
+    ...(isBloubViewId(avatarView) ? { avatarView } : {}),
+    ...(typeof avatarImage === "string" && avatarImage ? { avatarImage } : {}),
+    createdAt,
+    ...workCounts(bot, hasPanel),
+    lastReplyAt,
+    time: Math.max(row.time, lastReplyAt ?? 0),
+  }];
   const next = new Map(sharedHosts()).set(id, {
     ...current,
     available: true,
@@ -1344,7 +1394,95 @@ export function resume() {
 export function create() {
   const old = pending(), choices = hosts().filter(h => h.available && h.canCreate);
   selectedHost.set(old?.call.method === "create" ? old.hostId : choices.length === 1 ? choices[0]!.hostId : "");
-  name.set(old?.call.method === "create" ? old.call.name : ""); alert.set(""); page.set("create");
+  name.set(old?.call.method === "create" ? old.call.name : "");
+  createAvatar.set(
+    old?.call.method === "create"
+      ? {
+          shape: old.call.shape ?? DEFAULT_BLOUB_SHAPE,
+          color: old.call.color ?? DEFAULT_BLOUB_COLOR,
+          expression: old.call.avatarExpression ?? DEFAULT_BLOUB_EXPRESSION,
+          material: old.call.avatarMaterial ?? DEFAULT_BLOUB_MATERIAL,
+        }
+      : defaultCreateAvatar(),
+  );
+  alert.set(""); page.set("create");
+}
+
+export async function savePersonalAvatar(next: UserBloubAvatar | null): Promise<boolean> {
+  const c = session()?.credentials;
+  if (!c) return false;
+  const normalized = next ? normalizeUserBloubAvatar(next) : null;
+  if (next && !normalized) return false;
+  userAvatar.set(normalized);
+  try {
+    await saveUserAvatar(scope(c.coordinatorUrl, c.accountId), normalized);
+    return true;
+  } catch (e) {
+    alert.set(reason(e));
+    return false;
+  }
+}
+
+export async function updateBotAvatar(
+  bot: BotItem,
+  draft: BloubAvatarPreset,
+  options?: { clearImage?: boolean },
+): Promise<boolean> {
+  if (savingBotAvatar()) return false;
+  const account = session(), link = relay, pc = owner(bot.hostId);
+  if (!account || !link || !pc?.available || !connected() || bot.share || !canUseBot(bot)) {
+    alert.set("归属电脑不可写");
+    return false;
+  }
+  savingBotAvatar.set(true);
+  alert.set("");
+  try {
+    const requestId = "peer:" + account.credentials.hostId + ":" + uid();
+    const result = await link.request(pc.hostId, {
+      kind: "command.fwd",
+      requestId: uid(),
+      expectedEpoch: bot.epoch,
+      command: {
+        type: "bot.upsert",
+        requestId,
+        bot: {
+          id: bot.id,
+          name: bot.name,
+          shape: draft.shape,
+          color: draft.color,
+          avatarExpression: draft.expression,
+          avatarMaterial: draft.material,
+          ...(options?.clearImage ? { avatarImage: null } : {}),
+        },
+      },
+    });
+    if (session() !== account) return false;
+    if (result.kind !== "command.res") throw new Error("电脑未返回保存确认");
+    if (!result.ok) throw new Error(result.error || "保存头像失败");
+    const dir = directories.get(bot.hostId);
+    if (dir) {
+      dir.bots = dir.bots.map((item) => {
+        if (item.id !== bot.id) return item;
+        const { avatarImage: _oldImg, ...rest } = item;
+        return {
+          ...rest,
+          shape: draft.shape,
+          color: draft.color,
+          avatarExpression: draft.expression,
+          avatarMaterial: draft.material,
+          ...(!options?.clearImage && item.avatarImage ? { avatarImage: item.avatarImage } : {}),
+        };
+      });
+      updateBots();
+    }
+    void requestDirectory(bot.hostId).catch(() => {});
+    return true;
+  } catch (e) {
+    if (session() === account) alert.set(reason(e));
+    return false;
+  } finally {
+    savingBotAvatar.set(false);
+  }
 }
 export async function submit(method: "create" | "send") {
   if (sending()) return;
@@ -1362,8 +1500,17 @@ export async function submit(method: "create" | "send") {
   }
   const c = account.credentials, s = scope(c.coordinatorUrl, c.accountId);
   const reply = method === "send" ? edit?.reply() : null;
-  const call: Mutation = old?.call ?? (method === "create" ? { method, name: value } :
-    {
+  const avatarDraft = createAvatar();
+  const call: Mutation = old?.call ?? (method === "create"
+    ? {
+        method,
+        name: value,
+        shape: avatarDraft.shape,
+        color: avatarDraft.color,
+        avatarExpression: avatarDraft.expression,
+        avatarMaterial: avatarDraft.material,
+      }
+    : {
       method,
       text: edit!.text(),
       botId: bot!.id,
@@ -1384,8 +1531,19 @@ export async function submit(method: "create" | "send") {
     const threadId = call.method === "send" ? call.threadId ?? bot!.threadId : "";
     const outgoingImages = call.method === "send" ? call.images?.map(({ name, data }) => ({ name, data })) : undefined;
     const result = await link.request(pc.hostId, { kind: "command.fwd", requestId: uid(),
-      ...(call.method === "create" ? { command: { type: "bot.create", requestId, name: call.name } as const } :
-        { expectedEpoch: call.epoch, command: {
+      ...(call.method === "create"
+        ? {
+            command: {
+              type: "bot.create" as const,
+              requestId,
+              name: call.name,
+              ...(call.shape ? { shape: call.shape } : {}),
+              ...(call.color ? { color: call.color } : {}),
+              ...(call.avatarExpression ? { avatarExpression: call.avatarExpression } : {}),
+              ...(call.avatarMaterial ? { avatarMaterial: call.avatarMaterial } : {}),
+            },
+          }
+        : { expectedEpoch: call.epoch, command: {
           requestId,
           botId: call.botId,
           threadId,

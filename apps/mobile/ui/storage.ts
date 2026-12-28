@@ -1,4 +1,6 @@
 import { host } from "nsh";
+import { normalizeUserBloubAvatar, type UserBloubAvatar } from "../../../packages/agent/src/bloub-avatar.ts";
+import type { BloubExpressionId, BloubPhase1MaterialId, BloubShapeId } from "../../../packages/agent/src/protocol.ts";
 import type { AccountCredentials, DirectoryEntry, HostIdentity } from "../../../packages/agent/src/multihost/types.ts";
 import { validateCoordinatorUrl } from "../../../packages/agent/src/multihost/device-session.ts";
 import { arrayOf, recordOf, shape, string } from "../../../packages/agent/src/wire-values.ts";
@@ -8,7 +10,14 @@ import type { ReplyDraft } from "./messages.ts";
 import type { WorkSeen } from "./work-overview.ts";
 
 export type Mutation =
-  | { method: "create"; name: string }
+  | {
+      method: "create";
+      name: string;
+      shape?: BloubShapeId;
+      color?: string;
+      avatarExpression?: BloubExpressionId;
+      avatarMaterial?: BloubPhase1MaterialId;
+    }
   | {
       method: "send";
       botId: string;
@@ -71,6 +80,16 @@ export async function readWorkSeen(s: string): Promise<WorkSeen> {
 
 export function saveWorkSeen(s: string, value: WorkSeen) {
   return queueKeyedWrite("work.seen:" + s, value);
+}
+
+export async function readUserAvatar(s: string): Promise<UserBloubAvatar | null> {
+  await writes.catch(() => {});
+  const raw = await read<unknown>("user.avatar:" + s);
+  return normalizeUserBloubAvatar(raw);
+}
+
+export function saveUserAvatar(s: string, value: UserBloubAvatar | null) {
+  return queueKeyedWrite("user.avatar:" + s, value ? normalizeUserBloubAvatar(value) : null);
 }
 
 export async function readDraft(key: string) {

@@ -1,7 +1,9 @@
 import { Scroll, signal, Text, token, View } from "nsh";
 import { Icon } from "../../../desktop/ui/components/Icon";
 import { Pressable } from "../../../desktop/ui/components/Pressable";
+import { resolveUserBloub, type BloubAvatarPreset, type BloubPhase1MaterialId } from "../../../desktop/ui/theme/avatar";
 import * as m from "../client";
+import { MobileBloubPicker } from "../components/MobileBloubPicker";
 import * as voice from "../voice";
 import {
   languageLabels,
@@ -34,14 +36,115 @@ function VoiceSection() {
 
 export function AccountPage() {
   const email = () => m.session()?.credentials.email ?? "";
+  const editingAvatar = signal(false);
+  const savingAvatar = signal(false);
+  const currentUserPreset = (): BloubAvatarPreset => {
+    const resolved = resolveUserBloub(m.accountAvatarSeed(), m.userAvatar());
+    const mat: BloubPhase1MaterialId =
+      resolved.material === "sticker" || resolved.material === "matrix" ? resolved.material : "flat";
+    return {
+      shape: resolved.shape,
+      color: resolved.color,
+      expression: resolved.expression,
+      material: mat,
+    };
+  };
+  const draftAvatar = signal<BloubAvatarPreset>(currentUserPreset());
+  const toggleEditor = () => {
+    if (!editingAvatar()) draftAvatar.set(currentUserPreset());
+    editingAvatar.set(!editingAvatar());
+  };
+  const saveAvatar = async () => {
+    if (savingAvatar()) return;
+    savingAvatar.set(true);
+    try {
+      const ok = await m.savePersonalAvatar(draftAvatar());
+      if (ok) editingAvatar.set(false);
+    } finally {
+      savingAvatar.set(false);
+    }
+  };
+  const resetAvatar = async () => {
+    if (savingAvatar()) return;
+    savingAvatar.set(true);
+    try {
+      const ok = await m.savePersonalAvatar(null);
+      if (ok) {
+        draftAvatar.set(currentUserPreset());
+        editingAvatar.set(false);
+      }
+    } finally {
+      savingAvatar.set(false);
+    }
+  };
   return <View class="flex-1 bg-background"><TopBar title="我的设置"/>
     <Scroll class="flex-1" contentClass="gap-5 pt-2" contentStyle={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight(), paddingBottom: safeBottom() + 24 }}>
       <View class="items-center gap-1.5 pb-1">
-        <View class="mb-1.5 h-[72px] w-[72px] items-center justify-center">
-          <UserAvatar name={m.accountAvatarLabel()} seed={m.accountAvatarSeed()} size={72} />
-        </View>
+        <Pressable
+          role="button"
+          accessibilityLabel="定制个人 Bloub 头像"
+          testID="mobile-account-avatar"
+          onPress={toggleEditor}
+          class="mb-1.5 h-[76px] w-[76px] items-center justify-center rounded-full active:bg-chip"
+        >
+          <UserAvatar
+            name={m.accountAvatarLabel()}
+            seed={m.accountAvatarSeed()}
+            avatar={editingAvatar() ? draftAvatar() : (m.userAvatar() ?? undefined)}
+            size={72}
+          />
+        </Pressable>
         <Text class="text-heading font-semibold text-foreground">{email()}</Text>
         <Text class="text-meta text-muted-foreground">{m.session()?.credentials.coordinatorUrl}</Text>
+      </View>
+      <View class="gap-2">
+        <Label text="个人头像" />
+        <View class="rounded-card border border-edge bg-card">
+          <Pressable
+            class="min-h-[52px] flex-row items-center gap-3 rounded-card px-4 active:bg-chip"
+            testID="mobile-user-avatar-toggle"
+            accessibilityLabel="定制个人 Bloub 头像"
+            onPress={toggleEditor}
+          >
+            <Icon name="skill" size={20} color={token("muted-foreground")} />
+            <Text class="min-w-0 flex-1 line-clamp-1 text-label text-foreground">定制个人 Bloub 头像</Text>
+            <Text class="shrink-0 text-meta text-muted-foreground">{m.userAvatar() ? "已定制" : "默认"}</Text>
+            <Icon name={editingAvatar() ? "chevronUp" : "chevronRight"} size={16} color={token("faint-foreground")} />
+          </Pressable>
+        </View>
+        <If when={editingAvatar()}>
+          <View class="gap-3">
+            <MobileBloubPicker
+              testIdPrefix="mobile-user-avatar"
+              shape={draftAvatar().shape}
+              color={draftAvatar().color}
+              expression={draftAvatar().expression}
+              material={draftAvatar().material}
+              disabled={savingAvatar()}
+              hint="定制你的个人 Bloub 形象，点头像可互动"
+              onChange={(next) => draftAvatar.set(next)}
+            />
+            <View class="flex-row gap-2">
+              <View class="flex-1">
+                <Action
+                  label={savingAvatar() ? "保存中…" : "保存头像"}
+                  disabled={savingAvatar()}
+                  testID="mobile-user-avatar-save"
+                  press={() => { void saveAvatar(); }}
+                />
+              </View>
+              <If when={Boolean(m.userAvatar())}>
+                <Action
+                  label="恢复默认"
+                  tone="neutral"
+                  disabled={savingAvatar()}
+                  testID="mobile-user-avatar-reset"
+                  press={() => { void resetAvatar(); }}
+                />
+              </If>
+            </View>
+          </View>
+        </If>
       </View>
       <VoiceSection/>
       <View class="gap-2"><Label text="设备"/>
@@ -118,6 +221,18 @@ export function CreateScreen() {
     <Scroll class="flex-1" contentClass="gap-5 pt-2" keyboardShouldPersistTaps="handled"
       contentStyle={{ paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight(), paddingBottom: bottomInset() + 24 }}>
       <View class="gap-2"><Label text="名字"/><Field label="Bot 名字" value={m.name()} set={v => m.name.set(v)} max={24}/></View>
+      <View class="gap-2">
+        <Label text="Bloub 头像" />
+        <MobileBloubPicker
+          testIdPrefix="mobile-create-avatar"
+          shape={m.createAvatar().shape}
+          color={m.createAvatar().color}
+          expression={m.createAvatar().expression}
+          material={m.createAvatar().material}
+          disabled={m.sending()}
+          onChange={(next) => m.createAvatar.set(next)}
+        />
+      </View>
       <View class="gap-2"><Label text="归属电脑"/>
         <Each of={m.hosts()} key={h => h.hostId}>{h => <Pressable accessibilityLabel={h().label} disabled={!h().available || !h().canCreate || m.sending()}
           onPress={() => m.selectedHost.set(h().hostId)} class={`min-h-[52px] flex-row items-center gap-3 rounded-field border px-4 ${h().hostId === m.selectedHost() ? "border-primary bg-card" : "border-edge bg-card"}`}>

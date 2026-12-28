@@ -109,7 +109,7 @@ export function BotInfoPanel() {
         ]} value={infoTab()} onChange={selectTab} />
       </View>
     </View>
-    <Scroll class="flex-1" contentClass="gap-2 px-4 pb-5 pt-1">
+    <Scroll class="flex-1" contentClass="gap-2 px-4 pb-5 pt-1" testID="bot-info-scroll">
       <View class="gap-2" style={{ opacity: secondaryOpacity, transform: [{ translateY: secondaryShiftY }] }}>
         <DirectionalPane keyValue={`${currentBotId()}:${infoTab()}`} direction={tabDirection()} distance={18} duration={MOTION_MS.desktop.tab} class="gap-2">
           <If when={!currentBot().isRemote && !guest()}>

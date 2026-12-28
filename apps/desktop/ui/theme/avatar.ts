@@ -15,9 +15,13 @@ import {
   DEFAULT_BLOUB_SHAPE,
   DEFAULT_BLOUB_VIEW,
   bloubFromSeed,
+  normalizeUserBloubAvatar,
+  randomBloubAvatar,
   resolveBloubShape,
   resolveBotBloub,
   resolveUserBloub,
+  type BloubAvatarPreset,
+  type UserBloubAvatar,
 } from "../../../../packages/agent/src/bloub-avatar";
 
 export {
@@ -28,11 +32,21 @@ export {
   DEFAULT_BLOUB_SHAPE,
   DEFAULT_BLOUB_VIEW,
   bloubFromSeed,
+  normalizeUserBloubAvatar,
+  randomBloubAvatar,
   resolveBloubShape,
   resolveBotBloub,
   resolveUserBloub,
 };
-export type { BloubExpressionId, BloubMaterialId, BloubPhase1MaterialId, BloubShapeId, BloubViewId };
+export type {
+  BloubAvatarPreset,
+  BloubExpressionId,
+  BloubMaterialId,
+  BloubPhase1MaterialId,
+  BloubShapeId,
+  BloubViewId,
+  UserBloubAvatar,
+};
 
 export interface BloubShapeOption {
   readonly id: BloubShapeId;
@@ -76,13 +90,21 @@ export const bloubExpressions: readonly [BloubExpressionOption, ...BloubExpressi
 export interface BloubMaterialOption {
   readonly id: BloubPhase1MaterialId;
   readonly label: string;
+  readonly subtitle: string;
 }
 
 export const bloubMaterials: readonly [BloubMaterialOption, ...BloubMaterialOption[]] = [
-  { id: "flat", label: "扁平" },
-  { id: "sticker", label: "贴纸" },
-  { id: "matrix", label: "点阵" },
+  { id: "flat", label: "扁平", subtitle: "极简纯色" },
+  { id: "sticker", label: "贴纸", subtitle: "镭射贴纸" },
+  { id: "matrix", label: "点阵", subtitle: "LED 点阵" },
 ];
+
+/** Official Bloub 11-color swatch list used across desktop and mobile avatar pickers. */
+export const bloubColors: readonly BotColor[] = BLOUB_COLOR_PALETTE.map((entry) => ({
+  id: entry.id,
+  label: entry.label,
+  hex: entry.light,
+}));
 
 export type AvatarStyleId = "dot" | "minimal" | "blush" | "spark" | "visor" | "pixel";
 

@@ -21,6 +21,19 @@ const DEFAULT_WS_HEARTBEAT_INTERVAL_MS = 30_000;
 const BINARY_MAGIC_0 = 0x44; // 'D'
 const BINARY_MAGIC_1 = 0x42; // 'B'
 const BINARY_VERSION = 1;
+const SHARE_BLOUB_EXPRESSIONS: ReadonlySet<string> = new Set([
+  "natural",
+  "focus",
+  "curious",
+  "unsure",
+  "smile",
+  "surprise",
+  "concern",
+  "firm",
+  "drowsy",
+]);
+const SHARE_BLOUB_MATERIALS: ReadonlySet<string> = new Set(["flat", "sticker", "matrix", "plush"]);
+const SHARE_BLOUB_VIEWS: ReadonlySet<string> = new Set(["auto", "center", "up", "side"]);
 
 export type CoordinatorServerOptions = {
   dbPath: string;
@@ -562,13 +575,34 @@ export class CoordinatorServer {
     this.auth.authenticateBearer(req.headers.authorization);
     if (action === "create") {
       if (!isRecord(body.card)) throw new CoordinatorError(400, "SHARE_CARD_INVALID", "Bot 分享卡片无效");
+      const rawCard = body.card as Record<string, unknown>;
       const readCardField = (key: string, max: number) => {
-        const value = requireString(body.card as Record<string, unknown>, key);
+        const value = requireString(rawCard, key);
         if (value.length > max) throw new CoordinatorError(400, "SHARE_CARD_INVALID", "Bot 分享卡片无效");
         return value;
       };
-      const card = { botId: readCardField("botId", 512), name: readCardField("name", 256), shape: readCardField("shape", 64),
-        color: readCardField("color", 64), ownerName: readCardField("ownerName", 64), hostLabel: readCardField("hostLabel", 256) };
+      const readOptionalEnum = (key: string, allowed: ReadonlySet<string>) => {
+        const raw = rawCard[key];
+        if (raw === undefined) return undefined;
+        if (typeof raw !== "string" || !allowed.has(raw)) {
+          throw new CoordinatorError(400, "SHARE_CARD_INVALID", "Bot 分享卡片无效");
+        }
+        return raw;
+      };
+      const avatarExpression = readOptionalEnum("avatarExpression", SHARE_BLOUB_EXPRESSIONS);
+      const avatarMaterial = readOptionalEnum("avatarMaterial", SHARE_BLOUB_MATERIALS);
+      const avatarView = readOptionalEnum("avatarView", SHARE_BLOUB_VIEWS);
+      const card = {
+        botId: readCardField("botId", 512),
+        name: readCardField("name", 256),
+        shape: readCardField("shape", 64),
+        color: readCardField("color", 64),
+        ...(avatarExpression !== undefined ? { avatarExpression } : {}),
+        ...(avatarMaterial !== undefined ? { avatarMaterial } : {}),
+        ...(avatarView !== undefined ? { avatarView } : {}),
+        ownerName: readCardField("ownerName", 64),
+        hostLabel: readCardField("hostLabel", 256),
+      };
       return this.shares.create(session, { card, ownerEpoch: typeof body.ownerEpoch === "number" ? body.ownerEpoch : -1,
         serviceTag: requireString(body, "serviceTag"), secretHash: requireString(body, "secretHash"), cardSignature: requireString(body, "cardSignature") });
     }

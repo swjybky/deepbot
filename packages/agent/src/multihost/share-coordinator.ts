@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isBloubExpressionId, isBloubMaterialId, isBloubViewId, resolveBotBloub } from "../bloub-avatar.ts";
 import {
   isChatSend,
   type Attention,
@@ -146,6 +147,9 @@ export class ShareCoordinator {
       const current = this.host.peerViews.get(peer);
       const bot: Bot = {
         id: botId, threadId, name: card.name, color: card.color, shape: card.shape,
+        ...(card.avatarExpression ? { avatarExpression: card.avatarExpression } : {}),
+        ...(card.avatarMaterial ? { avatarMaterial: card.avatarMaterial } : {}),
+        ...(card.avatarView ? { avatarView: card.avatarView } : {}),
         instructions: "", folders: [], workspace: "", modelConfigId: "", ownerEpoch: home.ownerEpoch, homeHostId: peer,
         ...(current?.bots[0] ? { ...current.bots[0], ownerEpoch: home.ownerEpoch } : {}),
         share: { role: "guest", grantId: grant.grantId, ownerAccountId: grant.ownerAccountId, ownerName: grant.ownerName, hostLabel: card.hostLabel },
@@ -197,14 +201,29 @@ export class ShareCoordinator {
         b.ownerEpoch !== current.ownerEpoch || !Number.isSafeInteger(packet.seq) || packet.seq < 0 ||
         this.host.syncedPeers.has(peer) && packet.seq < view.seq ||
         typeof b.name !== "string" || typeof b.color !== "string" || typeof b.shape !== "string") return;
-    const { runningWorkCount: _running, doneWorkCount: _done, recentDoneWorkIds: _ids, ...bot } = current;
-    const { name, color, shape, runningWorkCount, createdAt, lastReplyAt } = b;
+    const {
+      runningWorkCount: _running,
+      doneWorkCount: _done,
+      recentDoneWorkIds: _ids,
+      avatarStyle: _style,
+      avatarExpression: _expr,
+      avatarMaterial: _mat,
+      avatarView: _view,
+      avatarImage: _img,
+      ...bot
+    } = current;
+    const { name, color, shape, avatarStyle, avatarExpression, avatarMaterial, avatarView, avatarImage, runningWorkCount, createdAt, lastReplyAt } = b;
     const replied = Math.max(bot.lastReplyAt ?? 0, Number.isFinite(lastReplyAt) ? lastReplyAt! : 0);
     this.host.peerViews.set(peer, {
       ...view,
       seq: packet.seq,
       bots: [{
         ...bot, name, color, shape,
+        ...(typeof avatarStyle === "string" && avatarStyle ? { avatarStyle } : {}),
+        ...(isBloubExpressionId(avatarExpression) ? { avatarExpression } : {}),
+        ...(isBloubMaterialId(avatarMaterial) ? { avatarMaterial } : {}),
+        ...(isBloubViewId(avatarView) ? { avatarView } : {}),
+        ...(typeof avatarImage === "string" && avatarImage ? { avatarImage } : {}),
         ...(runningWorkCount !== undefined && Number.isSafeInteger(runningWorkCount) && runningWorkCount >= 0 ? { runningWorkCount } : {}),
         ...(createdAt !== undefined && Number.isFinite(createdAt) ? { createdAt } : {}), ...(replied ? { lastReplyAt: replied } : {}),
         ...(packet.panelVersion === 1 || packet.panelVersion === 2 ? doneSummary(b) : {}),
@@ -326,10 +345,21 @@ export class ShareCoordinator {
       case "share.create": {
         const found = await this.host.bridge.findLocalBot?.(cmd.botId);
         if (!found?.bot || found.bot.threadId !== `dm:${cmd.botId}`) throw new CoordinatorHttpError(403, "SHARE_HOME_REQUIRED", "请在 Bot 的归属电脑上分享");
-        const { id: botId, name, shape, color, ownerEpoch = 0 } = found.bot;
+        const { id: botId, name, color, ownerEpoch = 0 } = found.bot;
+        const resolvedAvatar = resolveBotBloub(found.bot);
         this.host.assertLocalTarget(found.bot, ownerEpoch);
         await this.flushShareDeletions();
-        const proof = createShareProof({ botId, name, shape, color, ownerName: shareDisplayName(credentials.email), hostLabel: this.host.identity.label }, ownerEpoch, credentials, this.host.identity);
+        const proof = createShareProof({
+          botId,
+          name,
+          shape: resolvedAvatar.shape,
+          color,
+          avatarExpression: resolvedAvatar.expression,
+          avatarMaterial: resolvedAvatar.material,
+          ...(found.bot.avatarView ? { avatarView: resolvedAvatar.view } : {}),
+          ownerName: shareDisplayName(credentials.email),
+          hostLabel: this.host.identity.label,
+        }, ownerEpoch, credentials, this.host.identity);
         const { inviteId, expiresAt } = await request<{ inviteId: string; expiresAt: number }>("create", proof.body);
         event = { type: "share.created", requestId, botId, link: `deepbot://share/${inviteId}#${proof.secret}.${proof.hostKeyFp}`, expiresAt };
         break;
@@ -481,9 +511,14 @@ export class ShareCoordinator {
     const bot = snapshot.bots.find(b => b.id === botId);
     if (!bot) return;
     this.host.assertLocalTarget(bot, epoch, `dm:${botId}`);
-    const { id, threadId, name, color, shape, createdAt, lastReplyAt } = bot;
+    const { id, threadId, name, color, shape, avatarStyle, avatarExpression, avatarMaterial, avatarView, avatarImage, createdAt, lastReplyAt } = bot;
     const base = {
       id, threadId, name, color, shape, ownerEpoch: epoch,
+      ...(avatarStyle !== undefined ? { avatarStyle } : {}),
+      ...(avatarExpression !== undefined ? { avatarExpression } : {}),
+      ...(avatarMaterial !== undefined ? { avatarMaterial } : {}),
+      ...(avatarView !== undefined ? { avatarView } : {}),
+      ...(avatarImage !== undefined ? { avatarImage } : {}),
       ...(createdAt !== undefined ? { createdAt } : {}), ...(lastReplyAt !== undefined ? { lastReplyAt } : {}),
     };
     if (bot.hidden) return base;

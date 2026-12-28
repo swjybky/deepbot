@@ -1,13 +1,19 @@
 import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { DEFAULT_BOT_MAX_CONCURRENT } from "../../../../../packages/agent/src/defaults";
-import type { BotAgentConfig, ExecutorSettings } from "../../../../../packages/agent/src/protocol";
+import type {
+  BloubExpressionId,
+  BloubMaterialId,
+  BloubViewId,
+  BotAgentConfig,
+  ExecutorSettings,
+} from "../../../../../packages/agent/src/protocol";
 import { AutoField, BotAvatar, BotAvatarEditor, BotModelSelector, Button, IconButton, Group, ListRow, Modal, ModalHeader, Pressable, SectionLabel, Switch, TextField, type BotAvatarMode } from "../../components";
 import { botDutySummary, currentRuntimeBot, shapeOf } from "../../state/bots";
 import { notify } from "../../state/feedback";
 import { ensureLocalAgentModelsLoaded, localAgentRefreshing, refreshLocalAgentModels } from "../../state/local-agents";
 import { command, runtime, type RuntimeBot } from "../../state/runtime";
 import { botConfiguration, closeModal, modal, openBotConfiguration, openModal, openSupervisorMembers, settingsSection } from "../../state/ui";
-import { avatarStyleOf } from "../../theme/avatar";
+import { resolveBotBloub, type BloubPhase1MaterialId } from "../../theme/avatar";
 import { createRuleEditorController, RuleConfiguration, RuleEditorModal } from "./RuleConfiguration";
 import { RoutineConfiguration } from "./RoutineConfiguration";
 
@@ -15,6 +21,9 @@ export function BotConfiguration() {
   const update = (
     patch: Partial<Pick<RuntimeBot, "name" | "shape" | "color" | "instructions" | "modelConfigId" | "maxConcurrent" | "folders">> & {
       avatarStyle?: string | null;
+      avatarExpression?: BloubExpressionId | null;
+      avatarMaterial?: BloubMaterialId | null;
+      avatarView?: BloubViewId | null;
       avatarImage?: string | null;
       agentConfig?: BotAgentConfig | null;
       thinkingLevel?: ExecutorSettings["thinkingLevel"] | null;
@@ -87,33 +96,57 @@ export function BotConfiguration() {
       <View class="w-full gap-2 pt-1" testID="bot-config-avatar-section">
         <SectionLabel title="头像与主题色" first />
         <View class="w-full rounded-card border border-edge bg-card p-3">
-          <BotAvatarEditor
-            layout="panel"
-            testIdPrefix="bot-config"
-            mode={avatarMode()}
-            onModeChange={(next) => avatarMode.set(next)}
-            shape={shapeOf(bot().shape)}
-            onShapeChange={(shape) => {
-              avatarMode.set("builtin");
-              update({ shape, ...(bot().avatarImage ? { avatarImage: null } : {}) });
-            }}
-            style={avatarStyleOf(bot().avatarStyle)}
-            onStyleChange={(avatarStyle) => {
-              avatarMode.set("builtin");
-              update({ avatarStyle, ...(bot().avatarImage ? { avatarImage: null } : {}) });
-            }}
-            color={bot().color}
-            onColorChange={(color) => update({ color })}
-            image={bot().avatarImage}
-            onImageSelect={(avatarImage) => {
-              avatarMode.set("image");
-              update({ avatarImage });
-            }}
-            onResetBuiltin={() => {
-              avatarMode.set("builtin");
-              update({ avatarImage: null });
-            }}
-          />
+          {(() => {
+            const resolved = () => resolveBotBloub(bot());
+            const editorMaterial = (): BloubPhase1MaterialId => {
+              const mat = resolved().material;
+              return mat === "sticker" || mat === "matrix" ? mat : "flat";
+            };
+            return (
+              <BotAvatarEditor
+                layout="panel"
+                testIdPrefix="bot-config"
+                mode={avatarMode()}
+                onModeChange={(next) => avatarMode.set(next)}
+                shape={resolved().shape}
+                onShapeChange={(shape) => {
+                  avatarMode.set("builtin");
+                  update({ shape, ...(bot().avatarImage ? { avatarImage: null } : {}) });
+                }}
+                expression={resolved().expression}
+                onExpressionChange={(avatarExpression) => {
+                  avatarMode.set("builtin");
+                  update({ avatarExpression, ...(bot().avatarImage ? { avatarImage: null } : {}) });
+                }}
+                material={editorMaterial()}
+                onMaterialChange={(avatarMaterial) => {
+                  avatarMode.set("builtin");
+                  update({ avatarMaterial, ...(bot().avatarImage ? { avatarImage: null } : {}) });
+                }}
+                color={bot().color}
+                onColorChange={(color) => update({ color })}
+                onRandomize={(next) => {
+                  avatarMode.set("builtin");
+                  update({
+                    shape: next.shape,
+                    color: next.color,
+                    avatarExpression: next.expression,
+                    avatarMaterial: next.material,
+                    ...(bot().avatarImage ? { avatarImage: null } : {}),
+                  });
+                }}
+                image={bot().avatarImage}
+                onImageSelect={(avatarImage) => {
+                  avatarMode.set("image");
+                  update({ avatarImage });
+                }}
+                onResetBuiltin={() => {
+                  avatarMode.set("builtin");
+                  update({ avatarImage: null });
+                }}
+              />
+            );
+          })()}
         </View>
       </View>
       <AutoField identity={bot().id} label="人设与工作要求" value={bot().instructions} allowEmpty onCommit={(instructions) => update({ instructions })} testID="bot-config-instructions" />

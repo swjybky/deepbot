@@ -16,6 +16,7 @@ const grant: ShareGrant = { grantId: "fixture", ownerAccountId: "owner", guestAc
   ownerName: "林夏", guestName: "周屿", botId: "test", botName: "小器", scope: "chat", createdAt: 1 };
 const peerPrefix = "peer/share%3Afixture/";
 const guest: Bot = { ...owner, id: peerPrefix + "test", threadId: peerPrefix + "dm:test", name: grant.botName,
+  shape: "octopus", color: "#905afa", avatarExpression: "curious", avatarMaterial: "sticker",
   homeHostId: "share:fixture", ownershipStatus: "remote_online", runningWorkCount: 1, doneWorkCount: 0, recentDoneWorkIds: [],
   share: { role: "guest", grantId: grant.grantId, ownerAccountId: grant.ownerAccountId, ownerName: grant.ownerName, hostLabel: "工作室电脑" } };
 const remote: Bot = { ...owner, id: "remote", threadId: "dm:remote", name: "异地 Bot", homeHostId: "other-host", ownershipStatus: "remote_online" };
@@ -99,7 +100,16 @@ setAgentTransport({
           return;
         }
         send({ type: "share.inspected", requestId, preview: { ownerAccountId: grant.ownerAccountId,
-          card: { botId: grant.botId, name: grant.botName, shape: guest.shape, color: guest.color, ownerName: grant.ownerName, hostLabel: "工作室电脑" },
+          card: {
+            botId: grant.botId,
+            name: grant.botName,
+            shape: guest.shape,
+            color: guest.color,
+            ...(guest.avatarExpression ? { avatarExpression: guest.avatarExpression } : {}),
+            ...(guest.avatarMaterial ? { avatarMaterial: guest.avatarMaterial } : {}),
+            ownerName: grant.ownerName,
+            hostLabel: "工作室电脑",
+          },
           online: true, remainingSeconds: 300, expiresAt: Date.now() + 300000 } });
         break;
       case "share.list": send({ type: "share.listed", requestId, owned: [], received: [] }); break;

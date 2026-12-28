@@ -16,7 +16,10 @@ const routineVersion = (v: unknown): v is 2 => v === 2;
 const literalTrue = (v: unknown): v is true => v === true;
 const accountPerson = (v: unknown): v is AccountPersonId => string(v) && v.startsWith("acct:") && v.length > 5;
 const person = (v: unknown): v is PersonId => v === "me" || accountPerson(v);
-const shareCard = shape({ botId: string, name: string, shape: string, color: string, ownerName: string, hostLabel: string });
+const shareCard = shape(
+  { botId: string, name: string, shape: string, color: string, ownerName: string, hostLabel: string },
+  { avatarExpression: oneOf(...BLOUB_EXPRESSIONS), avatarMaterial: oneOf(...BLOUB_MATERIALS), avatarView: oneOf(...BLOUB_VIEWS) },
+);
 const shareGrant: Guard<ShareGrant> = shape({ grantId: string, ownerAccountId: string, guestAccountId: string, ownerName: string,
   guestName: string, botId: string, botName: string, scope: oneOf("chat"), createdAt: number },
 { revokedAt: number, revokedBy: oneOf("owner", "guest", "bot_deleted") });

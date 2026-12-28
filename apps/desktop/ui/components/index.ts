@@ -1,6 +1,13 @@
 // The app's design-system layer: every screen builds from these, not from raw nsh/base controls.
-export { avatarHover, BotAvatar, type AvatarMood } from "./BotAvatar";
-export { BotAvatarEditor, loadBotAvatarImageFile, type BotAvatarMode } from "./BotAvatarEditor";
+export { avatarHover, BotAvatar, type AvatarMood, type BotAvatarActionTrigger } from "./BotAvatar";
+export {
+  BloubPreviewStage,
+  BotAvatarEditor,
+  createBloubPreviewController,
+  loadBotAvatarImageFile,
+  type BloubPreviewController,
+  type BotAvatarMode,
+} from "./BotAvatarEditor";
 export { resolveUnreadBadge, UNREAD_BADGE_BG, UnreadBadge, unreadBadgeAccessibilityLabel, type UnreadBadgeDisplay, type UnreadBadgeProps, type UnreadBadgeSize } from "./UnreadBadge";
 export { Button } from "./Button";
 export { Pressable, pressCursor } from "./Pressable";

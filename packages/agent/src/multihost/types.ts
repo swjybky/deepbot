@@ -2,6 +2,9 @@ import type {
   Artifact,
   Assignment,
   Attention,
+  BloubExpressionId,
+  BloubMaterialId,
+  BloubViewId,
   Bot,
   BotOwnershipStatus,
   BotPlacement,
@@ -278,7 +281,23 @@ export type ControlPacket = import("../preview.ts").PreviewPacket
   | { kind: "snapshot.sync.req" | "directory.sync.req"; requestId: string; sinceSeq?: number; directoryVersion?: 2; panelVersion?: 1 | 2; previewVersion?: 1; previews?: boolean; syncVersion?: 1; known?: { signature: string }; routineVersion?: 2 }
   | { kind: "snapshot.sync.res"; requestId: string; snapshot: PeerBotView; directoryVersion?: 2; panelVersion?: 1 | 2; previewVersion?: 1; routineVersion?: 2; fileTransferVersion?: 1 }
   | { kind: "event.push"; fromHostId: string; seq: number; event: EventPayload; stream?: { requestId: string; ordinal: number; ownerEpoch?: number } }
-  | { kind: "command.fwd"; requestId: string; expectedEpoch?: number; command: HostMessage | { type: "bot.create"; requestId: string; name: string } }
+  | {
+      kind: "command.fwd";
+      requestId: string;
+      expectedEpoch?: number;
+      command:
+        | HostMessage
+        | {
+            type: "bot.create";
+            requestId: string;
+            name: string;
+            shape?: string;
+            color?: string;
+            avatarExpression?: BloubExpressionId;
+            avatarMaterial?: BloubMaterialId;
+            avatarView?: BloubViewId;
+          };
+    }
   | { kind: "command.res"; requestId: string; ok: boolean; seq: number; botId?: string; event?: PeerResponseEvent; error?: string; code?: string }
   | { kind: "dispatch.files.locate"; requestId: string }
   | { kind: "dispatch.files.put"; requestId: string; environmentId: string; botId: string; fileId: string; name: string; data: string }

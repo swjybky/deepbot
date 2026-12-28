@@ -1,15 +1,20 @@
 {
   "feature": "bot-configuration",
   "order": 35,
-  "description": "新建 Bot 选择无眼 2D 款式与自定义本地图片头像，在资料页配置中修改 2D 款式并随时切回内置 2D",
+  "description": "新建 Bot 使用 Bloub 交互选择器（轮廓/配色/表情/材质/随机灵感/动态试玩）与自定义本地图片二级入口，在资料页配置中切换 Bloub 与自定义图片并持久化",
   "steps": [
     { "wait": "id:sidebar-create" },
     { "press": "id:sidebar-create" },
     { "wait": "id:create-bot-name" },
     { "type": ["id:create-bot-name", "萌团{{token}}"] },
-    { "press": "id:create-bot-avatar-style-blush" },
+    { "press": "id:create-bot-avatar-randomize" },
+    { "press": "id:create-bot-avatar-shape-octopus" },
+    { "press": "id:create-bot-avatar-material-sticker" },
+    { "press": "id:create-bot-avatar-expression-curious" },
     { "press": "id:create-bot-avatar-color-purple" },
-    { "screenshot": "create-dialog-2d-blush" },
+    { "press": "id:create-bot-avatar-play-hop" },
+    { "pause": 250 },
+    { "screenshot": "create-dialog-bloub-editor" },
     { "press": "id:create-bot-submit" },
     { "gone": "id:create-bot-name" },
     { "wait": "id:sidebar-column >> text:萌团{{token}}" },
@@ -30,9 +35,14 @@
     { "press": "id:bot-info-tab-configuration" },
     { "wait": "id:bot-config-avatar-reset-builtin" },
     { "press": "id:bot-config-avatar-reset-builtin" },
-    { "wait": "id:bot-config-avatar-style-visor" },
-    { "press": "id:bot-config-avatar-style-visor" },
-    { "pause": 300 },
-    { "screenshot": "switched-back-to-2d" }
+    { "wait": "id:bot-config-avatar-material-matrix" },
+    { "press": "id:bot-config-avatar-material-matrix" },
+    { "press": "id:bot-config-avatar-play-wink" },
+    { "raw": "await app.scroll(\"id:bot-info-scroll\", 320);" },
+    { "press": "id:bot-config-avatar-shape-spark" },
+    { "press": "id:bot-config-avatar-expression-smile" },
+    { "press": "id:bot-config-avatar-color-turquoise" },
+    { "pause": 250 },
+    { "screenshot": "bot-config-bloub-editor" }
   ]
 }

@@ -175,3 +175,56 @@ test("Bot sharing coordinator consumes invites once, scopes both relay lanes and
   }
   assert.equal(inspectionCode, "SHARE_RATE_LIMIT");
 });
+
+test("Bot sharing coordinator preserves Bloub ShareCard fields, rejects invalid enums, and stays v1-compatible", async t => {
+  const server = new CoordinatorServer({ dbPath: ":memory:", singleAccount: false });
+  t.after(() => server.close());
+  await server.start();
+  for (const name of ["owner", "guest"]) server.auth.provisionAccount(`${name}@example.test`, password);
+  const ownerHost = host("bloub-owner"), guestHost = host("bloub-guest");
+  const owner = await login(server, "owner", ownerHost), guest = await login(server, "guest", guestHost);
+  const action = (type: string, session: AccountCredentials, data?: object) => request(server.baseUrl, `/api/v1/shares/${type}`, data, session);
+
+  const bloubCard = {
+    botId: "bloub-shared-bot",
+    name: "星云章鱼",
+    shape: "octopus",
+    color: "#905afa",
+    avatarExpression: "curious" as const,
+    avatarMaterial: "sticker" as const,
+    avatarView: "up" as const,
+    ownerName: "owner",
+    hostLabel: ownerHost.label,
+  };
+  const proof = createShareProof(bloubCard, 0, owner, ownerHost);
+  const created = await action("create", owner, proof.body);
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+
+  const badEnum = await action("create", owner, {
+    ...proof.body,
+    card: { ...bloubCard, avatarMaterial: "invalid-material" },
+  });
+  assert.equal(badEnum.status, 400);
+  assert.equal(badEnum.body.code, "SHARE_CARD_INVALID");
+
+  const inspected = await action("inspect", guest, { inviteId: created.body.inviteId, secret: proof.secret });
+  assert.equal(inspected.status, 200);
+  const preview = inspected.body.preview as RelaySharePreview;
+  assert.equal(preview.card.shape, "octopus");
+  assert.equal(preview.card.color, "#905afa");
+  assert.equal(preview.card.avatarExpression, "curious");
+  assert.equal(preview.card.avatarMaterial, "sticker");
+  assert.equal(preview.card.avatarView, "up");
+  const link = `deepbot://share/${created.body.inviteId}#${proof.secret}.${proof.hostKeyFp}`;
+  verifySharePreview(preview, parseShareLink(link, server.baseUrl));
+
+  const guestControl = await socket(server, guest, "control");
+  t.after(() => guestControl.ws.close());
+  const redeemed = await action("redeem", guest, { inviteId: created.body.inviteId, secret: proof.secret, hostKeyFp: proof.hostKeyFp });
+  assert.equal(redeemed.status, 200);
+  const guestDir = await eventually(() => guestControl.events.find(e => e.type === "share.directory" && e.received.length));
+  assert.equal(guestDir.received[0].card.shape, "octopus");
+  assert.equal(guestDir.received[0].card.avatarExpression, "curious");
+  assert.equal(guestDir.received[0].card.avatarMaterial, "sticker");
+  assert.equal(guestDir.received[0].card.avatarView, "up");
+});

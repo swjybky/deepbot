@@ -37,7 +37,17 @@ export type BotPreview = { text: string; time: number };
 export type AccountPersonId = `acct:${string}`;
 export type PersonId = "me" | AccountPersonId;
 export type ShareRevocation = "owner" | "guest" | "bot_deleted";
-export type ShareCard = { botId: string; name: string; shape: string; color: string; ownerName: string; hostLabel: string };
+export type ShareCard = {
+  botId: string;
+  name: string;
+  shape: string;
+  color: string;
+  avatarExpression?: BloubExpressionId;
+  avatarMaterial?: BloubMaterialId;
+  avatarView?: BloubViewId;
+  ownerName: string;
+  hostLabel: string;
+};
 export type ShareGrant = {
   grantId: string; ownerAccountId: string; guestAccountId: string; ownerName: string; guestName: string;
   botId: string; botName: string; scope: "chat"; createdAt: number; revokedAt?: number; revokedBy?: ShareRevocation;

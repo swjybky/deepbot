@@ -16,7 +16,17 @@ export type DeviceInfo = {
   revokedAt?: number;
 };
 
-export type ShareCard = { botId: string; name: string; shape: string; color: string; ownerName: string; hostLabel: string };
+export type ShareCard = {
+  botId: string;
+  name: string;
+  shape: string;
+  color: string;
+  avatarExpression?: string;
+  avatarMaterial?: string;
+  avatarView?: string;
+  ownerName: string;
+  hostLabel: string;
+};
 export type ShareRevocation = "owner" | "guest" | "bot_deleted";
 export type ShareGrant = {
   grantId: string;

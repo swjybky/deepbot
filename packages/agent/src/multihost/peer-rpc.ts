@@ -434,7 +434,16 @@ export class PeerRpcCoordinator {
         const botId = "bot-" + createHash("sha256").update(cmd.requestId).digest("hex").slice(0, 32);
         const result = await this.host.bridge.executeLocalCommand({
           type: "bot.upsert", requestId: cmd.requestId,
-          bot: { id: botId, name: cmd.name.trim(), migratable: true },
+          bot: {
+            id: botId,
+            name: cmd.name.trim(),
+            migratable: true,
+            ...(typeof cmd.shape === "string" && cmd.shape.trim() ? { shape: cmd.shape.trim() } : {}),
+            ...(typeof cmd.color === "string" && cmd.color.trim() ? { color: cmd.color.trim() } : {}),
+            ...(typeof cmd.avatarExpression === "string" && cmd.avatarExpression.trim() ? { avatarExpression: cmd.avatarExpression.trim() } : {}),
+            ...(typeof cmd.avatarMaterial === "string" && cmd.avatarMaterial.trim() ? { avatarMaterial: cmd.avatarMaterial.trim() } : {}),
+            ...(typeof cmd.avatarView === "string" && cmd.avatarView.trim() ? { avatarView: cmd.avatarView.trim() } : {}),
+          },
         });
         response = { kind: "command.res", requestId: packet.requestId, seq: result.seq, ok: true, botId };
       } catch (e) {
