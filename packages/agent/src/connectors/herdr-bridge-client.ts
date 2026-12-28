@@ -924,6 +924,65 @@ export class HerdrBridgeClient {
     };
   }
 
+  async runLocalShell(opts: {
+    cwd?: string;
+    labels?: Record<string, string>;
+    keep?: boolean;
+    noParent?: boolean;
+    outliveParent?: boolean;
+    timeoutMs?: number;
+  } = {}): Promise<{ address: string } | undefined> {
+    const controller = new AbortController();
+    const timeoutMs = opts.timeoutMs ?? 30_000;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(`${this.config.url}/api/herdr/local-shell`, {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          authorization: `Bearer ${this.config.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          ...(opts.cwd ? { cwd: opts.cwd } : {}),
+          ...(opts.labels ? { labels: opts.labels } : {}),
+          keep: opts.keep ?? true,
+          no_parent: opts.noParent ?? true,
+          outlive_parent: opts.outliveParent ?? true,
+        }),
+      });
+      if (response.status === 404) return undefined;
+      const rawText = await response.text();
+      let parsed: unknown = {};
+      if (rawText) {
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          if (!response.ok) throw new Error(`Herdr 桥接返回 HTTP ${response.status}：${rawText.slice(0, 200)}`);
+          throw new Error(`Herdr 桥接返回无效 JSON（HTTP ${response.status}）`);
+        }
+      }
+      if (!response.ok) {
+        const errObj = isRecord(parsed) && isRecord(parsed.error) ? parsed.error : undefined;
+        const msg =
+          (errObj && typeof errObj.message === "string" && errObj.message) ||
+          (isRecord(parsed) && typeof parsed.error === "string" && parsed.error) ||
+          `HTTP ${response.status}`;
+        throw new Error(`Herdr 桥接启动本机终端失败：${msg}`);
+      }
+      const address = isRecord(parsed) && typeof parsed.address === "string" ? parsed.address.trim() : "";
+      if (!address) throw new Error("Herdr 桥接未返回新终端的地址");
+      return { address };
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") {
+        throw new Error(`Herdr 桥接启动本机终端超时（${Math.round(timeoutMs / 1000)}s）`);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async createWorktreeTab(opts: {
     workspaceId: string;
     cwd?: string;

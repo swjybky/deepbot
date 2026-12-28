@@ -8,6 +8,8 @@ import { WebSocketServer } from "ws";
 import { MiniExpressApp } from "./shims/express";
 import { HerdrHub } from "./alma/electron/herdr/hub";
 import { imagePathAllowed, registerHerdrRoutes, handleHerdrSocket } from "./alma/electron/herdr/index";
+import { HerdrRpcError } from "./alma/electron/herdr/client";
+import type { ProxyEnvProvider } from "./proxy-env";
 import { parsePrompt } from "./alma/shared/lib/herdr/prompt";
 import { XTERM_CSS, XTERM_JS } from "./generated-terminal-assets";
 import { FastLaunchCoordinator } from "./fast-launch";
@@ -30,6 +32,8 @@ export interface HerdrBridgeOptions {
   dataDir: string;
   /** Optional explicit port (default 0 = OS ephemeral port on 127.0.0.1). */
   port?: number;
+  /** Dynamic effective proxy env provider for local herdr-core startup and local terminal launches. */
+  resolveProxyEnv?: ProxyEnvProvider;
 }
 
 export interface HerdrBridgeHandle {
@@ -235,10 +239,11 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
   const app = new MiniExpressApp();
 
   // Mount Alma's full HerdrService & HTTP routes; disable Alma's own skill writes into user agent dirs.
-  registerHerdrRoutes(app as never, {
+  const herdrService = registerHerdrRoutes(app as never, {
     dataDir: bridgeDataDir,
     agentSkills: () => false,
     herdrEnabled: () => true,
+    ...(options.resolveProxyEnv ? { resolveProxyEnv: options.resolveProxyEnv } : {}),
   });
   registerWorkspaceDockRoutes(app);
 
@@ -375,6 +380,49 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
         return;
       }
       await dispatchOrNotFound(body);
+      return;
+    }
+
+    if (req.method === "POST" && parsedUrl.pathname === "/api/herdr/local-shell") {
+      const body = await readJsonOrReplyError(req, res);
+      if (!body) return;
+      if (
+        (typeof body.on === "string" && body.on.trim()) ||
+        (typeof body.machine === "string" && body.machine.trim())
+      ) {
+        writeJson(res, 400, {
+          error: { code: "bad_request", message: "local-shell endpoint does not accept remote machine targets" },
+        });
+        return;
+      }
+      const core = herdrService?.core;
+      if (!core) {
+        writeJson(res, 503, { error: { code: "herdr_unavailable", message: "herdr-core is not running" } });
+        return;
+      }
+      const cwd = typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined;
+      let labels: Record<string, string> | undefined;
+      if (body.labels && typeof body.labels === "object" && !Array.isArray(body.labels)) {
+        const parsedLabels: Record<string, string> = {};
+        for (const [k, v] of Object.entries(body.labels as Record<string, unknown>)) {
+          if (typeof v === "string") parsedLabels[k] = v;
+        }
+        if (Object.keys(parsedLabels).length > 0) labels = parsedLabels;
+      }
+      try {
+        const term = await core.runLocalShell({
+          ...(cwd ? { cwd } : {}),
+          ...(labels ? { labels } : {}),
+          keep: body.keep !== false,
+          noParent: body.no_parent !== false,
+          outliveParent: body.outlive_parent !== false,
+        });
+        writeJson(res, 200, { address: term.address });
+      } catch (err) {
+        const code = err instanceof HerdrRpcError ? err.code : "error";
+        const status = code === "herdr_unavailable" ? 503 : 500;
+        writeJson(res, status, { error: { code, message: err instanceof Error ? err.message : String(err) } });
+      }
       return;
     }
 

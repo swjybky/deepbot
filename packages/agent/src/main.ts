@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { startHerdrBridge, type HerdrBridgeHandle } from "@deepbot/herdr-bridge";
 import { DeepBotApp } from "./runtime/app.ts";
 import { AppUpdater } from "./runtime/app-update.ts";
 import { createConfiguredModelRuntime } from "./runtime/model-config.ts";
@@ -28,6 +29,7 @@ import { staleProcessLock } from "./runtime/process-id.ts";
 import { CoordinatorHttpError } from "./multihost/http-client.ts";
 import { PREVIEW_OPEN_IN_SYSTEM, SystemPreviewRequired } from "./preview.ts";
 import { SkillError } from "./runtime/skills.ts";
+import { resolveEffectiveProxyEnv } from "./runtime/system-proxy.ts";
 
 const dataDir = dataDirectory();
 const events = new EventWriter((chunk) => process.stdout.write(chunk));
@@ -59,8 +61,24 @@ async function main() {
   prepareDataDirectory();
   const unlock = lock();
   let app: DeepBotApp | undefined;
+  let herdrBridge: HerdrBridgeHandle | undefined;
+  const reportHerdrBridge = () => {
+    if (!herdrBridge) return;
+    emit({ type: "herdr.bridge", bridge: { url: herdrBridge.url, token: herdrBridge.token }, seq: 0 });
+  };
   const updater = new AppUpdater({ dataDir, emit: (update) => emit({ type: "update.state", update, seq: 0 }) });
   try {
+    if (process.env.DEEPBOT_DISABLE_HERDR_BRIDGE !== "1") {
+      try {
+        herdrBridge = await startHerdrBridge({
+          dataDir,
+          resolveProxyEnv: () => resolveEffectiveProxyEnv(process.env),
+        });
+        reportHerdrBridge();
+      } catch (err) {
+        process.stderr.write(`[herdr-bridge] failed to start: ${errorMessage(err)}\n`);
+      }
+    }
     const runtime = await createConfiguredModelRuntime();
     const config = readConnectorsConfig(dataDir);
     // Only explicit T3 connector config overrides the target T3 project's default model.
@@ -88,7 +106,11 @@ async function main() {
           activeApprovalContext: async assignmentId => app?.activeApprovalContext(assignmentId),
         }),
         ...config.acp.map((entry) => new ACPConnector({ dataDir, ...entry, policy: () => app!.connectorPolicy() })),
-        new HerdrConnector({ dataDir }),
+        new HerdrConnector({
+          dataDir,
+          internalOnly: true,
+          ...(herdrBridge ? { bridge: { url: herdrBridge.url, token: herdrBridge.token } } : {}),
+        }),
       ],
     });
     const lines = createInterface({ input: process.stdin });
@@ -139,8 +161,11 @@ async function main() {
             void updater.command(update.type);
           return;
         }
-        // Every connection starts with a sync, so a reconnected window shows the current update state.
-        if (isRecord(raw) && raw.type === "sync") updater.report();
+        // Every connection starts with a sync, so a reconnected window shows the current update and bridge state.
+        if (isRecord(raw) && raw.type === "sync") {
+          updater.report();
+          reportHerdrBridge();
+        }
         await app!.command(raw);
       } catch (error) {
         emit({
@@ -204,6 +229,7 @@ async function main() {
     await Promise.allSettled(inFlight);
   } finally {
     updater.close();
+    await herdrBridge?.close();
     await app?.close();
     unlock();
   }

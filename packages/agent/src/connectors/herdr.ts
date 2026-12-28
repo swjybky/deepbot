@@ -30,6 +30,7 @@ import {
   type HerdrSpaceView,
 } from "./herdr-bridge-client.ts";
 import { baseEnvironment, KeyedSerial, startConnectorProcess } from "./support.ts";
+import { applyProxyEnv, resolveEffectiveProxyEnv } from "../runtime/system-proxy.ts";
 import { errorMessage, isRecord } from "../wire-values.ts";
 
 type HerdrOutput = { code: number; stdout: string; stderr: string };
@@ -49,12 +50,27 @@ const SPACES_CACHE_TTL_MS = 1_500;
 const CATALOG_CACHE_TTL_MS = 5 * 60_000;
 const MACHINE_STATES = new Set<string>(HERDR_MACHINE_STATES);
 
-/** Beyond the base process variables, only what hc and herdr-app need to reach the person's core, SSH agent and window. */
-const HERDR_VARIABLES = ["SHELL", "XDG_RUNTIME_DIR", "HC_SESSION", "HC_SOCKET", "HERDR_APP_HOME", "SSH_AUTH_SOCK", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"];
+/** Beyond the base process variables, only what hc and herdr-app need to reach the person's core, SSH agent, proxy and window. */
+const HERDR_VARIABLES = [
+  "SHELL", "XDG_RUNTIME_DIR", "HC_SESSION", "HC_SOCKET", "HERDR_APP_HOME",
+  "SSH_AUTH_SOCK", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+  "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
+  "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY",
+];
 const MAX_OUTPUT = 8_000_000;
 
-function herdrEnvironment(bin: string, extra?: Record<string, string>, context?: HerdrPathContext): Record<string, string> {
-  const source = context?.env ?? process.env;
+export function herdrEnvironment(
+  bin: string,
+  extra?: Record<string, string>,
+  context?: HerdrPathContext,
+  resolveProxyEnv?: (baseEnv: NodeJS.ProcessEnv) => NodeJS.ProcessEnv,
+): Record<string, string> {
+  const rawSource = context?.env ?? process.env;
+  const source = resolveProxyEnv
+    ? resolveProxyEnv(rawSource)
+    : context?.env
+      ? applyProxyEnv(rawSource)
+      : resolveEffectiveProxyEnv(rawSource);
   const env: Record<string, string> = baseEnvironment(source);
   for (const key of HERDR_VARIABLES) if (source[key] !== undefined) env[key] = source[key]!;
   const path = herdrProcessPath(bin, context);
@@ -271,6 +287,123 @@ export class HerdrConnector implements Connector {
   }
   private cachedSleepingTerminals(): Set<string> {
     return collectSleepingTerminals(this.cachedSpaces());
+  }
+  async isTerminalSleeping(terminal: string, info?: unknown, forceRefresh = false): Promise<boolean> {
+    if (hasExplicitSleepingLabel(info)) return true;
+    if (!this.bridgeClient) return false;
+    if (this.cachedSleepingTerminals().has(terminal)) return true;
+    if (!forceRefresh && this.spacesCache) return false;
+    const listed = await this.listSpaces(forceRefresh).catch(() => undefined);
+    if (!listed?.online) return false;
+    return collectSleepingTerminals(listed.spaces).has(terminal);
+  }
+  private shellPollDelayMs(remainingMs: number): number {
+    const base = this.options.observeMs === 0 ? 20 : Math.min(400, Math.max(50, this.options.observeMs ?? 200));
+    return Math.max(1, Math.min(remainingMs, base));
+  }
+  private async cleanupShellTerminal(config: HerdrConfig, terminal: string): Promise<void> {
+    await this.runHc(config, ["kill", "--json", "--", terminal], 10_000).catch(() => undefined);
+    await this.runHc(config, ["rm", "--json", "--", terminal], 10_000).catch(() => undefined);
+  }
+  /**
+   * Launch an agent inside a persistent `--keep` shell terminal so its lifecycle matches embedded Herdr UI
+   * (`openShell()`): idle auto-sleep can exit the agent back to the outer shell without terminating the pane.
+   */
+  async launchAgentInShell(input: {
+    config: HerdrConfig;
+    argv: [string, ...string[]];
+    spaceKey: string;
+    cwd?: string;
+    machine?: string;
+    bootMs?: number;
+  }): Promise<string> {
+    const { config, argv, spaceKey, cwd, machine } = input;
+    let terminal: string | undefined;
+    if (!machine && typeof this.bridgeClient?.runLocalShell === "function") {
+      const viaBridge = await this.bridgeClient.runLocalShell({
+        ...(cwd ? { cwd } : {}),
+        labels: {
+          [DEEPBOT_LABEL]: "1",
+          "herdr.space": spaceKey,
+        },
+        keep: true,
+        noParent: true,
+        outliveParent: true,
+      });
+      if (viaBridge?.address) terminal = viaBridge.address;
+    }
+    if (!terminal) {
+      const runArgs = [
+        "run", "--bg", "--json", "--keep",
+        ...(machine ? ["--on", machine] : []),
+        "--no-parent", "--outlive-parent",
+        ...(cwd ? ["--cwd", cwd] : []),
+        "--label", `${DEEPBOT_LABEL}=1`,
+        "--label", `herdr.space=${spaceKey}`,
+      ];
+      const started = parseJson(await this.hc(config, runArgs, 30_000));
+      terminal = isRecord(started) && typeof started.address === "string" ? started.address : undefined;
+    }
+    if (!terminal || !ADDRESS.test(terminal)) throw new Error("Herdr 没有返回新终端的地址");
+    if (machine) {
+      if (!terminal.startsWith(`${machine}/`)) {
+        await this.cleanupShellTerminal(config, terminal);
+        throw new Error(`远端 Herdr（${machine}）派活未落到目标机器（实际终端 ${terminal}）`);
+      }
+    } else if (terminal.includes("/")) {
+      await this.cleanupShellTerminal(config, terminal);
+      throw new Error(`本机 Herdr 派活意外落到了远端终端（${terminal}），已中止投递`);
+    }
+
+    const [program, ...programArgs] = argv;
+    const executable = machine ? program : (findAgentCommand(program, this.pathContext) ?? program);
+    const commandLine = formatHerdrShellCommand([executable, ...programArgs]);
+    const retryBudgetMs = Math.min(Math.max(input.bootMs ?? this.options.bootMs ?? 30_000, 0), 30_000);
+    const deadline = Date.now() + retryBudgetMs;
+    for (let attempt = 0; ; attempt += 1) {
+      const sent = await this.runHc(config, ["send", "--json", "--", terminal, commandLine], 30_000);
+      if (sent.code === 0) return terminal;
+      const remaining = deadline - Date.now();
+      if (isHcUnsettledStartupError(sent) && remaining > 0) {
+        const waitMs = Math.max(1, Math.min(remaining, this.options.observeMs === 0 ? 20 : Math.min(1_000, 300 * (attempt + 1))));
+        await new Promise<void>(resolve => setTimeout(resolve, waitMs));
+        continue;
+      }
+      await this.cleanupShellTerminal(config, terminal);
+      throw new Error(hcError(sent));
+    }
+  }
+  /** Wait until a newly launched agent replaces the outer shell in foreground before sending an initial task. */
+  private async sendTaskAfterShellLaunch(config: HerdrConfig, terminal: string, task: string): Promise<void> {
+    const budgetMs = Math.max(this.options.bootMs ?? 30_000, 0);
+    const deadline = Date.now() + budgetMs;
+    for (;;) {
+      const lookup = await this.runHc(config, ["get", "--json", "--", terminal], 15_000);
+      if (lookup.code !== 0) throw new Error(hcError(lookup));
+      const info = parseJson(lookup.stdout);
+      if (isRecord(info) && typeof info.state === "string" && info.state !== "live") {
+        throw new Error(`Herdr 终端（${terminal}）启动后已退出，初始任务没有发出`);
+      }
+      const shell = shellInForeground(info);
+      if (!shell) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(`Herdr 终端（${terminal}）尚未启动智能体（前台仍是 ${shell}），初始任务没有发出`);
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, this.shellPollDelayMs(remaining)));
+    }
+    const sendDeadline = Math.max(deadline, Date.now() + Math.min(budgetMs, 30_000));
+    for (let attempt = 0; ; attempt += 1) {
+      const sent = await this.runHc(config, ["send", "--", terminal, task], 70_000);
+      if (sent.code === 0) return;
+      const remaining = sendDeadline - Date.now();
+      if (isHcUnsettledStartupError(sent) && remaining > 0) {
+        const waitMs = Math.max(1, Math.min(remaining, this.options.observeMs === 0 ? 20 : Math.min(1_000, 300 * (attempt + 1))));
+        await new Promise<void>(resolve => setTimeout(resolve, waitMs));
+        continue;
+      }
+      throw new Error(hcError(sent));
+    }
   }
   async listSpaces(forceRefresh = false): Promise<{ online: boolean; spaces: HerdrSpaceView[]; offlineReason?: string }> {
     if (!this.bridgeClient) return { online: false, spaces: [] };
@@ -773,6 +906,15 @@ export class HerdrConnector implements Connector {
     if (current.address !== terminal) return { terminal, outcome: "skipped", reason: "address_mismatch" };
     // Explicit user-requested cleanup is authorized for any non-working, non-blocked terminal regardless of
     // whether DeepBot started it; steering tools (send / interrupt) still enforce controlExisting.
+    if (
+      this.bridgeClient &&
+      !this.spacesCache &&
+      current.state === "live" &&
+      terminalStatus(current) === null &&
+      shellInForeground(current)
+    ) {
+      await this.listSpaces(false).catch(() => undefined);
+    }
     const status = closeStatus(current, { sleeping: this.cachedSleepingTerminals().has(terminal) });
     const policy = CLOSE_POLICY[status];
     if (!policy.closable) return { terminal, outcome: "skipped", reason: status };
@@ -897,33 +1039,20 @@ export class HerdrConnector implements Connector {
       }
       const launchExtraDirs = extraDirsForLaunch(targetSpace, launchCwd, homeDir);
       const { argv: finalArgv } = withAddDirsForHerdr(launch.profile.id, launch.argv, launchExtraDirs);
-      const [program, ...programArgs] = finalArgv;
-      const runArgs = machine
-        ? [
-            "run", "--bg", "--json", "--on", machine, "--no-parent", "--outlive-parent",
-            ...(launchCwd ? ["--cwd", launchCwd] : []),
-            "--label", `${DEEPBOT_LABEL}=1`,
-            "--label", `herdr.space=${targetSpace.spaceKey}`,
-            "--", program, ...programArgs,
-          ]
-        : [
-            "run", "--bg", "--json", "--no-parent", "--outlive-parent",
-            ...(launchCwd ? ["--cwd", launchCwd] : []),
-            "--label", `${DEEPBOT_LABEL}=1`,
-            "--label", `herdr.space=${targetSpace.spaceKey}`,
-            "--", findAgentCommand(program, this.pathContext) ?? program, ...programArgs,
-          ];
-      const started = parseJson(await this.hc(config, runArgs, 30_000));
-      const terminal = isRecord(started) && typeof started.address === "string" ? started.address : undefined;
-      if (!terminal || !ADDRESS.test(terminal)) throw new Error("Herdr 没有返回新终端的地址");
+      const terminal = await this.launchAgentInShell({
+        config,
+        argv: finalArgv,
+        spaceKey: targetSpace.spaceKey,
+        ...(launchCwd ? { cwd: launchCwd } : {}),
+        ...(machine ? { machine } : {}),
+      });
       for (const tempShell of tempShells) {
         if (tempShell && tempShell !== terminal) {
-          await this.runHc(config, ["kill", "--json", "--", tempShell], 10_000).catch(() => undefined);
-          await this.runHc(config, ["rm", "--json", "--", tempShell], 10_000).catch(() => undefined);
+          await this.cleanupShellTerminal(config, tempShell);
         }
       }
       if (task.task) {
-        await this.hc(config, ["send", "--", terminal, task.task], 70_000);
+        await this.sendTaskAfterShellLaunch(config, terminal, task.task);
       }
       this.invalidateSpacesCache();
       return {
@@ -1300,12 +1429,27 @@ function hasForegroundProcess(value: Record<string, unknown>): boolean {
   return Array.isArray(foreground.argv) && typeof foreground.argv[0] === "string" && foreground.argv[0].trim().length > 0;
 }
 
+/** Quote one argv token for a POSIX shell (matches herdr-bridge core-source.ts). */
+export function shellQuoteArg(arg: string): string {
+  if (!arg.length) return "''";
+  return /^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+/** Format an agent argv into a command line to type into a persistent shell terminal. */
+export function formatHerdrShellCommand(argv: readonly [string, ...string[]]): string {
+  return argv.map(shellQuoteArg).join(" ");
+}
+
+function hasExplicitSleepingLabel(value: unknown): boolean {
+  if (!isRecord(value) || !isRecord(value.labels)) return false;
+  return value.labels["herdr.sleeping"] === "1" || value.labels["herdr.sleeping"] === "true";
+}
+
 function isSleepingLabel(value: Record<string, unknown>): boolean {
   if (!isRecord(value.labels)) return false;
   return (
     (typeof value.labels["alma.session"] === "string" && value.labels["alma.session"].trim().length > 0) ||
-    value.labels["herdr.sleeping"] === "1" ||
-    value.labels["herdr.sleeping"] === "true"
+    hasExplicitSleepingLabel(value)
   );
 }
 
