@@ -1,12 +1,12 @@
 // Offline self test of the verification CLI: `pnpm --silent verify test verify`.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { decideReply, typedText } from './model.mjs';
-import { repo } from './paths.mjs';
+import { desktopTestEntry, repo } from './paths.mjs';
 import { compileSteps, loadScenario, scenarioDir, withVars } from './scenario.mjs';
 
 const tools = [{ type: 'function', function: { name: 'work_start' } }];
@@ -154,6 +154,24 @@ test('test files split by their test names; unreadable or nested names keep the 
   assert.equal(testNames('test(name, () => {});'), null, 'every test() call must have a readable name');
   assert.deepEqual(testNames('test("one", f);\ntest(`keeps controls alive after ${e}`, f);'),
     [{ name: 'one', prefix: false }, { name: 'keeps controls alive after ', prefix: true }]);
+});
+
+test('parallel NSH jobs have private entries while resolving the original app and fixtures', () => {
+  const root = mkdtempSync(join(tmpdir(), 'deepbot-nsh-'));
+  try {
+    const file = 'apps/desktop/tests/desktop-notifications.test.tsx';
+    const a = join(root, 'a');
+    const first = desktopTestEntry(a, file);
+    const second = desktopTestEntry(join(root, 'b'), file);
+    assert.notEqual(realpathSync(first), realpathSync(second));
+    assert.ok(readFileSync(first, 'utf8').includes(JSON.stringify(join(repo, file))));
+    for (const name of ['App.tsx', 'FixtureApp.tsx', 'BotSharingFixture.tsx', 'nsh.json']) {
+      assert.equal(realpathSync(join(a, name)), join(repo, 'apps/desktop', name));
+    }
+    assert.equal(desktopTestEntry(a, file), first);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('a split job must show each of its tests in the runner output', async () => {

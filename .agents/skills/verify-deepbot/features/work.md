@@ -1,6 +1,6 @@
 # 事项
 
-用户把一件事交给 Bot 时，Bot 会开一件后台事项：聊天里出现 Bot 的回执，后台分身执行，事项出现在信息面板「动态」的「事项」列表里。分身做完后事项进入待验收，Bot 验收后事项结束，移到「已结束」。用户可以打开事项详情，也可以停止运行中的事项；侧栏左上角的计数打开事项总览。
+用户把一件事交给 Bot 时，Bot 会开一件后台事项：聊天里出现 Bot 的回执，后台分身执行，事项出现在信息面板「动态」的「事项」列表里。分身做完后事项进入待验收，Bot 验收后事项结束，移到「已结束」。用户可以打开事项详情，也可以停止运行中的事项；全局事项列表保留在桌面宠物入口。
 
 ## Sub-features
 
@@ -11,7 +11,6 @@
 - `work-review-done` Bot 用 `work_review` 验收通过，聊天里出现交付回复，事项进「已结束」，阶段变为 `done`。
 - `work-detail` 点事项打开详情弹窗。
 - `work-cancel` 在详情里按「停止事项」，事项阶段变为 `cancelled`，移到「已结束」。
-- `work-overview` 侧栏左上角的计数打开事项总览。
 - `work-artifact` 分身用 `record_artifact` 登记资料（未写成场景）。
 
 ## How to get to it (user POV)
@@ -20,7 +19,6 @@
 - 在原聊天里引用进行中的 Herdr Antigravity 事项，说「把这条排在当前任务后面」或「把这条立即发给 Antigravity」。普通补充默认排队。
 - 信息面板「动态」页签的「事项」列表；「已结束」默认折叠（`id:works-ended-toggle`）。
 - 点事项卡片打开详情（`id:work-detail-dialog`），里面有「停止事项」（`label:停止事项`）。
-- 侧栏左上角的两个计数（`id:sidebar-work-overview`）：第一个是进行中的事项，第二个是已完成但还没看过的事项。
 
 ## Driving it with verify CLI
 
@@ -37,7 +35,6 @@ Preconditions:
   3. 发 `VERIFY_TOOL work_review {"workId":"$WORK_ID(验收事项<token>)",…}`，聊天里出现 `已交付 <token>`（`reviewed.png`）。
   4. 在「已结束」里找到该事项（`ended-list.png`），点开详情（`detail.png`）。
 - **停止运行中的事项。** 运行 `pnpm --silent verify ui run work-cancel --run <run>`。分身的目标里写了 `VERIFY_TOOL bash {"command":"sleep 120"}`，所以事项会一直运行。打开详情按「停止事项」后该按钮消失（`cancelled.png`），事项出现在「已结束」里（`in-ended.png`）。
-- **事项总览。** 运行 `pnpm --silent verify ui run work-overview --run <run>`。出现 `id:work-overview`（`overview.png`）。
 - **持久化。** 运行 `pnpm --silent verify api snapshot --run <run> --pick works`，核对这几项：
   - `验证事项<token>` 的 `phase` 是 `review`，`progress` 非空，`cwd` 在实例的 `data/bots/xiaocai/workspace` 下。
   - `验收事项<token>` 的 `phase` 和 `outcome` 都是 `done`。
@@ -57,4 +54,3 @@ Preconditions:
 - 分身收到的最后一条用户消息就是派单正文，里面原样包含目标，所以把 `VERIFY_TOOL <工具> {…}` 写进 `goal` 就能让分身调用工具（`bash`、`record_artifact`、`report_progress` 等）。分身没有「交付」工具：它不调用工具、直接回复一句话时就算完成，事项进入 `review`。要让事项到 `done`，只能由前台调用 `work_review`，而且 `checks` 的条数不能少于验收标准的条数，`reply` 不能为空。
 - 用户的 `VERIFY_TOOL …` 气泡里包含了所有参数文字。等回执和交付回复要用 `text:` 精确匹配，不要用 `waitText`。
 - 停在 `review` 的事项会占用模型，之后修改该模型配置会被拒绝（见 [聊天](./chat.md) 的 `chat-image`）。
-- 侧栏的第二个计数是「已完成未看」，不是全部已完成的事项。

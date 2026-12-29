@@ -4,7 +4,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync,
+  appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync,
   readFileSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { availableParallelism } from 'node:os';
@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MODEL_ID } from './model.mjs';
-import { alive, cmdline, readState, repo, root, runPaths, validRunId, VerifyError } from './paths.mjs';
+import { alive, cmdline, desktopTestEntry, readState, repo, root, runPaths, validRunId, VerifyError } from './paths.mjs';
 import { releasePaths } from './release.mjs';
 import { binScenarios, desktopFileJobs, missingTests, selectWork, suiteJobs, SUITES } from './plan.mjs';
 import { compileSteps, loadScenario, scenarioDir, withVars } from './scenario.mjs';
@@ -170,6 +170,7 @@ async function startInstance(id, { noDisplay = false } = {}) {
   const existing = readState(paths);
   if (existing?.status === 'ready' && alive(existing.daemonPid)) return { paths, state: existing, reused: true };
   if (existsSync(paths.dir)) rmSync(paths.dir, { recursive: true, force: true });
+  if (existsSync(paths.runtime)) rmSync(paths.runtime, { recursive: true, force: true });
   for (const dir of [paths.dir, paths.data, paths.home, paths.runtime, paths.logs, paths.evidence]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(paths.runtime, 0o700);
   writeNodeWrapper(paths);
@@ -198,7 +199,7 @@ async function envStart(flags) {
 
 function summary(paths, state) {
   return {
-    run: paths.id, dir: paths.dir, evidence: paths.evidence, data: paths.data,
+    run: paths.id, dir: paths.dir, runtime: paths.runtime, evidence: paths.evidence, data: paths.data,
     modelUrl: state.modelUrl, display: state.display ? state.display.waylandSocket : null,
     next: `pnpm --silent verify env doctor --run ${paths.id}`,
   };
@@ -311,6 +312,7 @@ async function stopInstance(paths, { keepData = false } = {}) {
   }
   if (!keepData) {
     rmSync(paths.dir, { recursive: true, force: true });
+    rmSync(paths.runtime, { recursive: true, force: true });
     rmSync(join(repo, 'apps/desktop', `verify-entry.${paths.id}.tsx`), { force: true });
   }
   return { killed, removed: !keepData, evidenceKept: existsSync(paths.evidence) ? paths.evidence : null };
@@ -610,15 +612,19 @@ async function runPool(jobs, { concurrency, dir, jobTimeoutMs = DEFAULT_JOB_TIME
   const queue = jobs.map((job, index) => ({ ...job, index })).sort((a, b) => (past[b.key] ?? 5000) - (past[a.key] ?? 5000));
   const results = [];
   let next = 0;
-  const worker = async () => {
+  const worker = async (scratch) => {
     while (next < queue.length) {
       const job = queue[next++];
+      const args = [...job.args];
+      if (job.suite === 'desktop' && job.command === 'nsh' && args[0] === 'test') {
+        args[1] = desktopTestEntry(scratch, args[1]);
+      }
       const file = join(dir, `${String(job.index + 1).padStart(3, '0')}-${job.key.replace(/[^a-zA-Z0-9.#-]+/g, '_')}.log`);
       const started = Date.now();
       const fd = openSync(file, 'w');
       let timedOut = false;
       const status = await new Promise(r => {
-        const child = spawn(job.command, job.args, { cwd: job.cwd ?? repo, detached: process.platform !== 'win32', stdio: ['ignore', fd, fd] });
+        const child = spawn(job.command, args, { cwd: job.cwd ?? repo, detached: process.platform !== 'win32', stdio: ['ignore', fd, fd] });
         let killTimer;
         const timer = setTimeout(() => {
           timedOut = true;
@@ -656,7 +662,11 @@ async function runPool(jobs, { concurrency, dir, jobTimeoutMs = DEFAULT_JOB_TIME
       if (!entry.passed) log(`失败 ${job.key}（${entry.durationMs} ms${timedOut ? '，超时终止' : ''}）`);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+    const scratch = mkdtempSync(join(dir, 'worker-'));
+    try { await worker(scratch); }
+    finally { rmSync(scratch, { recursive: true, force: true }); }
+  }));
   saveDurations(Object.fromEntries(results.filter(r => r.passed).map(r => [r.key, r.durationMs])));
   return results.sort((a, b) => a.log.localeCompare(b.log));
 }

@@ -11,7 +11,7 @@ verify_pet() { pnpm --silent verify "$@"; }
 instance=$(verify_pet env start)
 field() { node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).$1" <<<"$instance"; }
 run=$(field run)
-rt=$(field dir)/rt
+rt=$(field runtime)
 ev=$(field evidence)/01-desktop-pet-idle
 entry="apps/desktop/verify-entry.${run}-idle.tsx"
 entry_dup="apps/desktop/verify-entry.${run}-dup.tsx"

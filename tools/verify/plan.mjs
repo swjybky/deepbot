@@ -135,7 +135,9 @@ export const COVERAGE = {
   'apps/desktop/ui/features/bot-sharing/': ['create-bot'],
   'apps/desktop/ui/features/bot-info/': ['bot-configuration'],
   'apps/desktop/ui/features/bot-info/BotInfoPanel.tsx': ['bot-configuration', 'work', 'library'],
+  'apps/desktop/ui/features/bot-info/WorkContextMenu.tsx': ['chat', 'work'],
   'apps/desktop/ui/features/bot-info/WorkDetail.tsx': ['work', 'bot-configuration'],
+  'apps/desktop/ui/state/work-context-menu.ts': ['chat', 'work'],
   'apps/desktop/ui/features/bot-info/ArtifactCard.tsx': ['work'],
   'apps/desktop/ui/features/bot-info/LibraryPreviewDialog.tsx': ['library', 'chat'],
   'apps/desktop/ui/state/routine-display.ts': ['bot-configuration', 'work'],
@@ -146,11 +148,15 @@ export const COVERAGE = {
   'apps/desktop/ui/features/settings/sections/SkillSettings.tsx': ['skills'],
   'apps/desktop/ui/features/sidebar/': ['sidebar', 'team'],
   'apps/desktop/ui/features/sidebar/TeamManagementDialog.tsx': ['team'],
-  'apps/desktop/ui/features/sidebar/WorkOverview.tsx': ['work'],
+  'apps/desktop/ui/features/herdr/': ['sidebar'],
+  'apps/desktop/ui/state/herdr.ts': ['sidebar'],
+  'apps/desktop/ui/state/herdr-dock.ts': ['sidebar'],
+  'packages/herdr-bridge/': ['sidebar'],
   'packages/agent/src/bot/team.ts': ['team'],
   'packages/agent/src/work/': ['work'],
   'packages/agent/src/connectors/port.ts': ['work'],
   'packages/agent/src/connectors/herdr.ts': ['work'],
+  'packages/agent/src/connectors/herdr-bridge-client.ts': ['work', 'sidebar'],
   'packages/agent/src/connectors/herdr-agents.ts': ['work'],
   'packages/agent/src/connectors/herdr-dispatch.ts': ['work'],
   'packages/agent/src/connectors/herdr-input.ts': ['work'],
@@ -229,6 +235,7 @@ export function selectWork(changed, scenarios) {
     if (EVERYTHING.includes(file)) { for (const s of SUITES) note(s, file); all = true; continue; }
     if (PROTOCOL.includes(file)) for (const s of ['agent-types', 'agent', 'desktop', 'mobile']) note(s, file);
     if (file.startsWith('packages/agent/')) { note('agent-types', file); note('agent', file); }
+    else if (file.startsWith('packages/herdr-bridge/')) { note('agent', file); note('desktop', file); }
     else if (file.startsWith('apps/desktop/')) {
       note('desktop', file);
       if (/^apps\/desktop\/tests\/[^/]+\.test\.tsx$/.test(file)) desktopTests.add(file);

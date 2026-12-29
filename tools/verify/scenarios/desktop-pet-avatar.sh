@@ -15,7 +15,7 @@ cleanup_pet() {
 }
 trap cleanup_pet EXIT
 verify_pet env doctor --run "$run" >&2
-rt=$(field dir)/rt
+rt=$(field runtime)
 dir=$(field evidence)/01-desktop-pet-avatar
 unset DISPLAY
 XDG_RUNTIME_DIR="$rt" WAYLAND_DISPLAY="$(field display)" Xwayland -displayfd 3 \

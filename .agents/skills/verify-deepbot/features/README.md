@@ -63,11 +63,11 @@
 | `chat-send`、`chat-attachments`、`chat-image`、`chat-image-gallery`、`chat-file-link-download`、`chat-header-activity` | chat.md |
 | `create-bot`、`create-bot-import` | create-bot.md |
 | `bot-configuration`、`bot-rules`、`bot-routines`、`routine-work-relay`、`bot-folders` | bot-configuration.md |
-| `work-start`、`work-overview`、`work-review`、`work-cancel`、`work-supplement` | work.md |
+| `work-start`、`work-review`、`work-cancel`、`work-supplement` | work.md |
 | `model-settings`、`model-add` | model-settings.md |
 | `settings-permissions`、`settings-pages`、`settings-executors`、`settings-notifications` | settings.md |
 | `skills-manage`、`skills-chat` | skills.md |
-| `sidebar-menu`、`sidebar-mute` | sidebar.md |
+| `sidebar-menu`、`sidebar-mute`、`herdr-surface`、`herdr-new-chat-menu` | sidebar.md |
 | `team-collaboration` | team.md |
 | `library-memory` | library.md |
 | `attention-ask` | attention.md |

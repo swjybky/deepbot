@@ -25,10 +25,10 @@
       "wait": "id:model-editor"
     },
     {
-      "select": [
-        "id:model-input-mode",
-        "text:文本和图片"
-      ]
+      "raw": "if (!app.shows('id:model-input-mode >> text:文本和图片')) { await app.press('id:model-input-mode'); await app.waitFor('text:文本和图片'); await app.press('text:文本和图片'); }"
+    },
+    {
+      "wait": "id:model-input-mode >> text:文本和图片"
     },
     {
       "press": "id:model-save"
