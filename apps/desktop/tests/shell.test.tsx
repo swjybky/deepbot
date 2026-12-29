@@ -338,14 +338,17 @@ test("keeps the rename draft through unrelated Agent updates and discards it on 
  expect(app.value(input)).toBe("另一个 Bot");
 });
 
-test("sidebar marks bots unread from new bot messages and the menu, and opening reads them", async () => {
+test("sidebar marks bots unread from new bot messages and the menu, and active interaction or opening reads them", async () => {
  const app = await open("../FixtureApp.tsx", desktop);
  await app.waitFor("id:bot-other");
  expect(app.shows("id:unread-other")).toBe(false);
- const reply = (threadId: string, id: string) => app.host.send("agent", { type: "thread.delta", threadId, typing: false, messages: [{ id, threadId, author: { kind: "bot", id: threadId.slice(3) }, kind: "text", text: id, createdAt: Date.now() + 1000, requestId: id }] });
+ const reply = (threadId: string, id: string, offsetMs = 1000) => app.host.send("agent", { type: "thread.delta", threadId, typing: false, messages: [{ id, threadId, author: { kind: "bot", id: threadId.slice(3) }, kind: "text", text: id, createdAt: Date.now() + offsetMs, requestId: id }] });
  await reply("dm:other", "other-reply"); await app.waitFor("id:unread-other");
- await reply("dm:xiaocai", "open-reply"); await app.waitFor("text:open-reply");
- expect(app.shows("id:unread-xiaocai")).toBe(false);
+ // Staying on the currently open Bot must still accumulate unread until the user actively interacts.
+ await reply("dm:xiaocai", "open-reply", 2000); await app.waitFor("text:open-reply");
+ await app.waitFor("id:unread-xiaocai >> text:1");
+ await app.press("id:chat-scroll");
+ await app.waitUntil(() => !app.shows("id:unread-xiaocai"));
  await app.rightClick("id:bot-other");
  expect(app.menu()?.map((m) => m.label)).toContain("标为已读");
  await app.chooseMenuItem("标为已读");
@@ -499,7 +502,7 @@ test("manages rules for each Bot from its configuration", async () => {
 test("memories live under the library tab of each bot", async () => {
  const app = await open("../FixtureApp.tsx", { ...desktop, host: { params: { panelActions: true, infoTab: "library" } } });
  await app.waitFor("id:library-memory-mem1");
- const sectionTitles = ["小菜 记住的事", "小菜 保存的资料"];
+ const sectionTitles = ["长期记忆", "工作产物"];
  expect(app.texts().filter((text) => sectionTitles.includes(text))).toEqual(sectionTitles);
  expect(app.shows("id:library-memory-mem1 >> text:用中文回复")).toBe(true);
  expect(app.shows("id:memory-delete-mem1")).toBe(false);
@@ -514,13 +517,16 @@ test("memories live under the library tab of each bot", async () => {
   if (!String(error).includes("a screenshot needs a real platform")) throw error;
  }
  await app.press("id:library-preview >> text:编辑");
- await app.clear("id:memory-mem1"); await app.type("id:memory-mem1", "用简体中文回复"); await app.submit("id:memory-mem1");
+ await app.clear("id:memory-mem1"); await app.type("id:memory-mem1", "用简体中文回复"); await app.press("id:memory-save");
  await app.waitFor("id:library-preview", { state: "gone" });
  expect(commands(app).filter((c) => c.type === "memory.upsert").at(-1)).toMatchObject({ memory: { id: "mem1", text: "用简体中文回复", revision: 2 } });
+ await app.press("id:memory-create");
+ await app.waitFor("id:memory-input");
  await app.type("id:memory-input", "周报发在周五"); await app.press("id:memory-add");
+ await app.waitFor("id:library-preview", { state: "gone" });
  const added = commands(app).filter((c) => c.type === "memory.upsert").at(-1) as { memory: { id: string; text: string; botId: string; revision: number } };
  expect(added).toMatchObject({ memory: { text: "周报发在周五", botId: "xiaocai", revision: 1 } });
- expect(app.value("id:memory-input")).toBe("");
+ await app.waitFor(`id:library-memory-${added.memory.id}`);
  await app.press("id:bot-other"); await app.press("text:资料库");
  await app.waitFor("id:library-memory-mem-other >> text:另一个 Bot 的记忆");
  expect(app.shows("id:library-memory-mem1")).toBe(false);
@@ -530,9 +536,8 @@ test("memories live under the library tab of each bot", async () => {
  await app.press("id:memory-delete-mem1");
  expect(commands(app).filter((c) => c.type === "memory.delete").at(-1)).toMatchObject({ memoryId: "mem1" });
  await app.waitFor("id:library-memory-mem1", { state: "gone" });
- await app.press(`id:library-memory-${added.memory.id}`);
- await app.press(`id:memory-delete-${added.memory.id}`);
- await app.waitFor("text:还没有长期记忆，可以在下面添加或在聊天里交代");
+ await app.press(`id:library-memory-delete-${added.memory.id}`);
+ await app.waitFor("text:还没有长期记忆，点右上角「记一条」或在聊天里交代");
 });
 
 
@@ -563,7 +568,7 @@ test("bot configuration lives in the right panel and commits to the selected bot
  expect(commands(app).find((c) => c.type === "bot.upsert")).toMatchObject({ bot: { id: "other", instructions: "严谨完成工作" } });
  await app.press("text:资料库");
  expect(app.shows("id:bot-config-name")).toBe(false);
- expect(app.shows("text:还没有资料，工作产物会出现在这里")).toBe(true);
+ expect(app.shows("text:还没有工作产物，事项生成的文档、代码与链接会出现在这里")).toBe(true);
  await app.press("text:配置");
  expect(app.value("id:bot-config-instructions")).toBe("严谨完成工作");
  await app.press("label:打开 小菜");

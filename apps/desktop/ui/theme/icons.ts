@@ -75,6 +75,7 @@ export const icons = {
   archive: "M21 8v13H3V8 M1 3h22v5H1z M10 12h4",
   claudeStar: "M12 2.5v19 M2.5 12h19 M5.3 5.3l13.4 13.4 M18.7 5.3L5.3 18.7",
   code: "M16 18l6-6-6-6 M8 6l-6 6 6 6",
+  edit: "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z M14.5 5.5l4 4",
 } as const;
 
 export type IconName = keyof typeof icons;

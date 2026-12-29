@@ -1,14 +1,14 @@
-import { Animated, AnimatedValue, computed, effect, lifecycle, reduceMotion, signal, Scroll, Text, untracked, View, type ViewRef } from "nsh";
-import { ActionRow, BotAvatar, CONTINUOUS_EASE, DirectionalPane, EmptyState, IconButton, measureRect, MOTION_MS, SectionLabel, SegmentedTabs, TextField } from "../../components";
-import { botAvatarMood, currentBot, currentBotId, currentWorks } from "../../state/bots";
-import { command, connected, readPeerPanel, requestId, runtime } from "../../state/runtime";
-import { botPillOriginRect, infoPanelOpen, infoTab, modalCoversChat, openLibraryPreview, setInfoPanel, sharedWorkList, type InfoTab } from "../../state/ui";
+import { Animated, AnimatedValue, computed, effect, lifecycle, reduceMotion, signal, Scroll, Text, untracked, View } from "nsh";
+import { BotAvatar, CONTINUOUS_EASE, DirectionalPane, IconButton, MOTION_MS, SegmentedTabs } from "../../components";
+import { botAvatarMood, currentBot, currentBotId } from "../../state/bots";
+import { connected, readPeerPanel, runtime } from "../../state/runtime";
+import { botPillOriginRect, infoPanelOpen, infoTab, modalCoversChat, setInfoPanel, sharedWorkList, type InfoTab } from "../../state/ui";
 import { markDoneWorksSeen } from "../../state/work-seen";
 import { PeerPanel } from "../../components/PeerPanel";
 import { showFile } from "../../state/file-preview";
 import { ActivityTab } from "./ActivityTab";
-import { ArtifactCard } from "./ArtifactCard";
 import { BotConfiguration } from "./BotConfiguration";
+import { LibraryTab } from "./LibraryTab";
 
 const tabOrder: readonly InfoTab[] = ["activity", "library", "configuration"];
 
@@ -111,7 +111,7 @@ export function BotInfoPanel() {
       <View class="gap-2" style={{ opacity: secondaryOpacity, transform: [{ translateY: secondaryShiftY }] }}>
         <DirectionalPane keyValue={`${currentBotId()}:${infoTab()}`} direction={tabDirection()} distance={18} duration={MOTION_MS.desktop.tab} class="gap-2">
           <If when={!currentBot().isRemote && !guest()}>
-            {infoTab() === "activity" ? <ActivityTab /> : infoTab() === "library" ? <Library /> : <BotConfiguration />}
+            {infoTab() === "activity" ? <ActivityTab /> : infoTab() === "library" ? <LibraryTab /> : <BotConfiguration />}
           </If>
           <If when={(currentBot().isRemote || !!guest()) && infoPanelOpen()}><PeerPanel scope={peerScope()}
               tab={infoTab()} online={connected() && currentBot().ownershipStatus === "remote_online"}
@@ -123,46 +123,4 @@ export function BotInfoPanel() {
       </View>
     </Scroll>
   </View>;
-}
-function Library() {
-  const workIds = computed(() => new Set(currentWorks().map((w) => w.id)));
-  const artifacts = computed(() => {
-    const ids = workIds();
-    return runtime().artifacts.filter((a) => ids.has(a.workId));
-  });
-  const noArtifacts = computed(() => artifacts().length === 0);
-  return <>
-    <Memories />
-    <SectionLabel title={`${currentBot().name} 保存的资料`} />
-    <Each of={artifacts()} key={(a) => a.id}>{(artifact) => <ArtifactCard artifact={artifact()} />}</Each>
-    <If when={noArtifacts()}><EmptyState text="还没有资料，工作产物会出现在这里" /></If>
-  </>;
-}
-/** The current bot's long-term memories and a row to add one. */
-function Memories() {
-  const text = signal("");
-  const memories = computed(() => runtime().memories.filter((m) => m.botId === currentBot().id));
-  const noMemories = computed(() => memories().length === 0);
-  const add = () => { if (!text().trim()) return; command({ type: "memory.upsert", memory: { id: `memory-${requestId()}`, botId: currentBot().id, text: text().trim(), revision: 1, sourceMessageIds: [] } }); text.set(""); };
-  return <>
-    <SectionLabel title={`${currentBot().name} 记住的事`} first />
-    <View class="w-full min-w-0 self-stretch gap-2" testID="memories">
-      <Each of={memories()} key={(m) => m.id}>{(memory) => {
-        let rowRef: ViewRef | undefined;
-        return <View ref={node => { rowRef = node; }}>
-          <ActionRow
-            title={memory().text.replace(/\s*\n\s*/g, " ")}
-            accessibilityLabel={`预览记忆 ${memory().text}`}
-            testID={`library-memory-${memory().id}`}
-            onPress={() => { void measureRect(rowRef).then(rect => openLibraryPreview({ kind: "memory", item: memory() }, rect)); }}
-          />
-        </View>;
-      }}</Each>
-      <If when={noMemories()}><EmptyState text="还没有长期记忆，可以在下面添加或在聊天里交代" /></If>
-      <View class="flex-row items-center gap-2">
-        <View class="min-w-0 flex-1"><TextField value={text()} onChange={(v) => text.set(v)} onSubmit={add} accessibilityLabel="新记忆" placeholder="希望 Bot 长期记住的事实" testID="memory-input" /></View>
-        <IconButton icon="plus" label="记住" disabled={!text().trim()} onPress={add} testID="memory-add" />
-      </View>
-    </View>
-  </>;
 }

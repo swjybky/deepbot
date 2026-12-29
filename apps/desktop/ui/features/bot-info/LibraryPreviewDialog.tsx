@@ -1,9 +1,12 @@
-import { Scroll, signal, Text, View, windowSize } from "nsh";
-import { Button, Modal, ModalFooter, ModalHeader, TextField } from "../../components";
+import { computed, Scroll, signal, Text, View, windowSize } from "nsh";
+import { Button, Modal, ModalFooter, ModalHeader } from "../../components";
 import { FileViewer, type FileViewerNavigation } from "../../components/FileViewer";
 import { downloadPreviewRef, fileRef, markdownImageSourceForParent, viewDirectFile } from "../../state/file-preview";
-import { command, openExternal, viewFile, type Artifact, type Memory } from "../../state/runtime";
+import { command, openExternal, requestId, runtime, viewFile, type Artifact, type Memory } from "../../state/runtime";
 import { closeModal, libraryPreview, modal, modalSourceRect, stepLibraryPreviewGallery } from "../../state/ui";
+import { formatWorkRelativeTime } from "./activity-model";
+import { presentMemoryCard } from "./library-model";
+import { MultilineField } from "./MultilineField";
 
 const DEFAULT_PREVIEW_WIDTH = 760;
 const DEFAULT_PREVIEW_HEIGHT = 560;
@@ -42,25 +45,33 @@ export function libraryPreviewSize(
       height: clampChatImageExtent(win.height, CHAT_IMAGE_PREVIEW_MIN_HEIGHT, CHAT_IMAGE_PREVIEW_MAX_HEIGHT),
     };
   }
+  const isMemoryModal = entry?.kind === "memory" || entry?.kind === "memoryCreate";
   return {
     width: Math.min(DEFAULT_PREVIEW_WIDTH, Math.max(0, win.width - DEFAULT_PREVIEW_MARGIN)),
-    height: Math.min(entry?.kind === "memory" ? MEMORY_PREVIEW_HEIGHT : DEFAULT_PREVIEW_HEIGHT, Math.max(0, win.height - DEFAULT_PREVIEW_MARGIN)),
+    height: Math.min(isMemoryModal ? MEMORY_PREVIEW_HEIGHT : DEFAULT_PREVIEW_HEIGHT, Math.max(0, win.height - DEFAULT_PREVIEW_MARGIN)),
   };
 }
 
 export function LibraryPreviewDialog() {
   const title = () => {
     const entry = libraryPreview();
-    return entry?.kind === "file" ? entry.name : entry?.kind === "artifact" ? entry.item.name : "长期记忆";
+    if (entry?.kind === "file") return entry.name;
+    if (entry?.kind === "artifact") return entry.item.name;
+    if (entry?.kind === "memoryCreate") return "记一条长期记忆";
+    return entry?.kind === "memory" && entry.mode === "edit" ? "编辑长期记忆" : "长期记忆";
   };
   const artifact = () => {
     const entry = libraryPreview();
     return entry?.kind === "artifact" ? entry.item : null;
   };
   const direct = () => { const entry = libraryPreview(); return entry?.kind === "file" ? entry : null; };
-  const memory = () => {
+  const memoryEntry = () => {
     const entry = libraryPreview();
-    return entry?.kind === "memory" ? entry.item : null;
+    return entry?.kind === "memory" ? entry : null;
+  };
+  const memoryCreate = () => {
+    const entry = libraryPreview();
+    return entry?.kind === "memoryCreate" ? entry : null;
   };
   const imagePreview = () => isChatImagePreview(libraryPreview());
   const size = () => libraryPreviewSize(libraryPreview(), windowSize());
@@ -103,7 +114,8 @@ export function LibraryPreviewDialog() {
         />
       </View>;
     }}</If>
-    <If when={memory()}>{(item) => <MemoryPreview memory={item()} />}</If>
+    <If when={memoryEntry()}>{(entry) => <MemoryPreview memory={entry().item} initialEditing={entry().mode === "edit"} />}</If>
+    <If when={memoryCreate()}>{(entry) => <MemoryCreateEditor botId={entry().botId} />}</If>
   </Modal>;
 }
 
@@ -112,7 +124,15 @@ export function ArtifactPreview(props: { artifact: Artifact }) {
   const hasSummary = () => Boolean(props.artifact.text && (props.artifact.path || props.artifact.url));
   const hasViewer = () => Boolean(props.artifact.path || (props.artifact.text !== undefined && !props.artifact.url));
   const standaloneViewer = () => hasViewer() && !hasSummary() && !props.artifact.url;
-  const metaFooter = () => (props.artifact.path || props.artifact.hash ? <View class="shrink-0 gap-1">
+  const sourceMeta = computed(() => {
+    const work = runtime().works.find((w) => w.id === props.artifact.workId);
+    const workTitle = work?.title.trim();
+    const time = formatWorkRelativeTime(props.artifact.createdAt);
+    const parts = [workTitle ? `来源事项：${workTitle}` : "", time].filter(Boolean);
+    return parts.join(" · ");
+  });
+  const metaFooter = () => (sourceMeta() || props.artifact.path || props.artifact.hash ? <View class="shrink-0 gap-1">
+    {sourceMeta() ? <Text class="text-caption text-muted-foreground" testID="library-preview-source">{sourceMeta()}</Text> : null}
     {props.artifact.path ? <Text class="text-caption text-muted-foreground">{props.artifact.path}</Text> : null}
     {props.artifact.hash ? <Text class="text-caption text-muted-foreground">SHA-256 {props.artifact.hash}</Text> : null}
   </View> : null);
@@ -138,9 +158,48 @@ export function ArtifactPreview(props: { artifact: Artifact }) {
   </>;
 }
 
-function MemoryPreview(props: { memory: Memory }) {
-  const editing = signal(false);
+function MemoryCreateEditor(props: { botId: string }) {
+  const draft = signal("");
+  const save = () => {
+    const text = draft().trim();
+    if (!text) return;
+    command({
+      type: "memory.upsert",
+      memory: {
+        id: `memory-${requestId()}`,
+        botId: props.botId,
+        text,
+        revision: 1,
+        sourceMessageIds: [],
+      },
+    });
+    closeModal();
+  };
+  return <>
+    <View class="min-h-0 flex-1 px-6 py-4">
+      <MultilineField
+        value={draft()}
+        onChange={(value) => draft.set(value)}
+        onSubmit={save}
+        autoFocus
+        placeholder="输入希望 Bot 长期记住的项目约束、偏好或事实…"
+        accessibilityLabel="新记忆"
+        minHeight={132}
+        maxHeight={164}
+        testID="memory-input"
+      />
+    </View>
+    <ModalFooter leading={<Text class="text-caption text-faint-foreground">支持多行录入</Text>}>
+      <Button label="取消" onPress={closeModal} />
+      <Button label="保存记忆" variant="primary" disabled={!draft().trim()} onPress={save} testID="memory-add" />
+    </ModalFooter>
+  </>;
+}
+
+function MemoryPreview(props: { memory: Memory; initialEditing?: boolean }) {
+  const editing = signal(props.initialEditing === true);
   const draft = signal(props.memory.text);
+  const meta = computed(() => presentMemoryCard(props.memory));
   const save = () => {
     const text = draft().trim();
     if (!text) return;
@@ -150,20 +209,55 @@ function MemoryPreview(props: { memory: Memory }) {
     });
     closeModal();
   };
+  const remove = () => {
+    command({ type: "memory.delete", memoryId: props.memory.id });
+    closeModal();
+  };
+  const cancelEdit = () => {
+    if (props.initialEditing) {
+      closeModal();
+      return;
+    }
+    draft.set(props.memory.text);
+    editing.set(false);
+  };
   return <>
-    <Scroll class="min-h-0 flex-1" contentClass="gap-4 px-6 py-5">
-      {editing() ? <TextField value={draft()} onChange={(value) => draft.set(value)} onSubmit={save} autoFocus accessibilityLabel="编辑记忆" testID={`memory-${props.memory.id}`} />
-        : <PreviewText text={props.memory.text} testID="library-preview-memory" />}
-    </Scroll>
-    <ModalFooter>
+    <If when={editing()} else={
+      <Scroll class="min-h-0 flex-1" contentClass="gap-3 px-6 py-4">
+        <View class="flex-row items-center gap-1.5">
+          <View class="rounded-md bg-surface-subtle px-2 py-0.5">
+            <Text class="text-caption font-medium text-muted-foreground">{meta().sourceLabel}</Text>
+          </View>
+          <If when={!!meta().revisionLabel}>
+            <Text class="text-caption text-faint-foreground">{meta().revisionLabel}</Text>
+          </If>
+        </View>
+        <PreviewText text={props.memory.text} testID="library-preview-memory" />
+      </Scroll>
+    }>
+      <View class="min-h-0 flex-1 px-6 py-4">
+        <MultilineField
+          value={draft()}
+          onChange={(value) => draft.set(value)}
+          onSubmit={save}
+          autoFocus
+          placeholder="输入希望 Bot 长期记住的项目约束、偏好或事实…"
+          accessibilityLabel="编辑记忆"
+          minHeight={132}
+          maxHeight={164}
+          testID={`memory-${props.memory.id}`}
+        />
+      </View>
+    </If>
+    <ModalFooter
+      leading={
+        <Button label="删除" variant="ghost" testID={`memory-delete-${props.memory.id}`} onPress={remove} />
+      }
+    >
       {editing() ? <>
-        <Button label="取消" onPress={() => { draft.set(props.memory.text); editing.set(false); }} />
-        <Button label="保存" variant="primary" disabled={!draft().trim()} onPress={save} />
+        <Button label="取消" onPress={cancelEdit} />
+        <Button label="保存" variant="primary" disabled={!draft().trim()} onPress={save} testID="memory-save" />
       </> : <>
-        <Button label="删除" variant="ghost" testID={`memory-delete-${props.memory.id}`} onPress={() => {
-          command({ type: "memory.delete", memoryId: props.memory.id });
-          closeModal();
-        }} />
         <Button label="编辑" onPress={() => editing.set(true)} />
       </>}
     </ModalFooter>

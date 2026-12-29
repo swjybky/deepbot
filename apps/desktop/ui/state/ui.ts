@@ -21,7 +21,8 @@ export type PreviewGallery = {
 type LibraryEntry =
   | { kind: "file"; ref: import("../../../../packages/agent/src/protocol").PreviewRef; name: string; systemPath?: string; gallery?: PreviewGallery }
   | { kind: "artifact"; item: Artifact }
-  | { kind: "memory"; item: Memory };
+  | { kind: "memory"; item: Memory; mode?: "view" | "edit" }
+  | { kind: "memoryCreate"; botId: string };
 export type SettingsSection = "general" | "models" | "agents" | "executors" | "tools" | "skills" | "computer" | "permissions";
 export type InfoTab = "activity" | "library" | "configuration";
 export type OverviewWorkList = "running" | "done";

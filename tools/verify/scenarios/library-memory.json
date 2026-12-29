@@ -1,6 +1,6 @@
 {
   "feature": "library",
-  "description": "在「资料库」新增一条记忆，预览后删除",
+  "description": "在「资料库」通过多行弹层新增记忆、搜索筛选、预览并删除",
   "steps": [
     {
       "wait": "id:bot-pill"
@@ -12,6 +12,12 @@
       "press": "id:bot-info-tab-library"
     },
     {
+      "wait": "id:memory-create"
+    },
+    {
+      "press": "id:memory-create"
+    },
+    {
       "wait": "id:memory-input"
     },
     {
@@ -21,13 +27,40 @@
       ]
     },
     {
+      "screenshot": "memory-create-modal"
+    },
+    {
       "press": "id:memory-add"
+    },
+    {
+      "gone": "id:library-preview"
     },
     {
       "wait": "text:记住{{token}}"
     },
     {
       "screenshot": "memory-added"
+    },
+    {
+      "type": [
+        "id:library-search-input",
+        "{{token}}"
+      ]
+    },
+    {
+      "wait": "text:记住{{token}}"
+    },
+    {
+      "press": "id:library-filter-memory"
+    },
+    {
+      "wait": "text:记住{{token}}"
+    },
+    {
+      "press": "id:library-filter-all"
+    },
+    {
+      "press": "id:library-search-clear"
     },
     {
       "press": "label:预览记忆 记住{{token}}"
@@ -39,7 +72,7 @@
       "screenshot": "memory-preview"
     },
     {
-      "press": "text:删除"
+      "press": "id:library-preview >> text:删除"
     },
     {
       "gone": "id:library-preview"
