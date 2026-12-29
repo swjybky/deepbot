@@ -1,4 +1,5 @@
-import { expect, test } from "nsh/test";
+import { expect, open, test } from "nsh/test";
+import { codeQuote, codeReference, formatHerdrPrompt, lineBadge, quotePreview, selectedLines } from "../ui/features/herdr/dock/herdr-file-ref";
 import {
   absolutePath, ancestors, basename, dropPath, filterTree, highlight, indexTree,
   joinPath, parentDir, remapPath, validName,
@@ -50,4 +51,85 @@ test("names, path clipboard and dropped URLs preserve Unicode and reject travers
   expect(dropPath("file:///tmp/a%20b")).toBe("/tmp/a b");
   expect(dropPath("file:///C:/docs/a")).toBe("C:/docs/a");
   expect(() => dropPath("file://untrusted/path")).toThrow();
+});
+
+test("code selections use one-based inclusive lines in both directions and exclude the next line at column zero", () => {
+  const anchor = { line: 9, column: 4 };
+  expect(selectedLines({ anchor, head: anchor })).toBe(null);
+  expect(selectedLines({ anchor, head: { line: 9, column: 0 } })).toEqual({ startLine: 10, endLine: 10 });
+  for (const end of [{ line: 17, column: 2 }, { line: 18, column: 0 }]) {
+    expect(selectedLines({ anchor, head: end })).toEqual({ startLine: 10, endLine: 18 });
+    expect(selectedLines({ head: anchor, anchor: end })).toEqual({ startLine: 10, endLine: 18 });
+  }
+  expect(lineBadge(10, 10)).toBe("L10");
+  expect(lineBadge(10, 18)).toBe("L10-L18");
+});
+
+test("quoting full lines preserves whitespace, unicode, blank lines and an unterminated final line", () => {
+  const path = "src/测试.ts";
+  const text = "skip\r\n  a🚀\r\n\r\nb\r\nlast";
+  const span = { startLine: 2, endLine: 5 };
+  const quote = codeQuote(path, text, span);
+  expect(quote.text).toBe("  a🚀\n\nb\nlast");
+  expect(formatHerdrPrompt("  解释  ", quote, [], [])).toBe(
+    ">   a🚀\n> \n> b\n> last\n>\n> — src/测试.ts:2-5\n\n解释"
+  );
+  const blank = codeQuote(path, text, { startLine: 3, endLine: 3 });
+  expect(formatHerdrPrompt("", blank, [], [])).toBe("> \n>\n> — src/测试.ts:3");
+});
+
+test("compact previews do not shorten the outgoing code or inline reference contents", () => {
+  const code = ["x".repeat(1000), "b", "c", "d", "e", "f"].join("\n");
+  const quote = codeQuote("src/demo.ts", code, { startLine: 1, endLine: 6 });
+  const preview = quotePreview(quote.text);
+  expect(preview.lines).toHaveLength(4);
+  expect(preview.lines[0]!.length < 300).toBe(true);
+  expect(preview.remaining).toBe(2);
+  const refs = [
+    codeReference("src/demo.ts", { startLine: 10, endLine: 18 }),
+    codeReference("src/demo.ts", { startLine: 25, endLine: 25 }),
+  ];
+  expect(refs.map(r => r.label)).toEqual(["demo.ts L10-L18", "demo.ts L25"]);
+  expect(refs[0]!.id === refs[1]!.id).toBe(false);
+  expect(formatHerdrPrompt("explain", quote, refs, ["file.png"])).toBe(
+    "> " + code.replaceAll("\n", "\n> ") + "\n>\n> — src/demo.ts:1-6\n\nexplain\n\n@src/demo.ts#L10-L18\n@src/demo.ts#L25\n\nfile.png"
+  );
+  expect(formatHerdrPrompt("", null, [{ id: "all", path: "README", kind: "file", label: "README" }], [])).toBe("@README");
+  expect(formatHerdrPrompt("yes", { text: "chat\nquote" }, [], [])).toBe("> chat\n> quote\n\nyes");
+});
+
+test("code viewer searches natively, validates regex, steps through matches and jumps to a line", async () => {
+  const app = await open("./fixtures/herdr-code-viewer.tsx", { platform: "linux", width: 480, height: 600 });
+  const input = "id:herdr-code-input";
+  await app.press("id:herdr-files-find");
+  await app.type(input, "ITEM1");
+  await app.waitFor("text:0 / 62");
+  await app.press("id:herdr-code-case");
+  await app.waitFor("text:0 / 0");
+  await app.press("id:herdr-code-case");
+  await app.press("id:herdr-code-word");
+  await app.waitFor("text:0 / 1");
+  await app.press("id:herdr-code-regex");
+  await app.type(input, "[");
+  await app.waitFor("text:正则无效");
+  await app.type(input, "0-2]");
+  await app.waitFor("text:0 / 3");
+  await app.press("id:herdr-files-next");
+  await app.waitFor("text:1 / 3");
+  await app.press("id:herdr-files-prev");
+  await app.waitFor("text:3 / 3");
+  await app.press("id:herdr-files-find-close");
+  await app.press("id:herdr-code-jump");
+  await app.type(input, "120");
+  await app.press("id:herdr-code-go");
+  await app.waitFor("id:herdr-files-preview >> text:120");
+  expect(app.shows("id:herdr-code-input")).toBe(false);
+  await app.press("id:herdr-files-find");
+  await app.press("id:herdr-files-next");
+  await app.waitFor("id:herdr-files-preview >> text:10");
+  await app.press("id:herdr-files-find-close");
+  await app.press("id:herdr-files-preview >> text:10");
+  await app.waitFor("id:herdr-selection >> text:L10");
+  await app.press("id:herdr-code-wrap");
+  await app.waitFor("label:取消折行 (Alt+Z)");
 });

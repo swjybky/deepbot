@@ -7,6 +7,8 @@
 - dock 切换分区、固定、拖拽调宽、双击复位、全宽阅读与收起恢复。
 - files 搜索未展开的目录，展开和收起、定位、显示隐藏文件、手动刷新、拖入、复制路径及管理文件。
 
+- viewer 原生只读代码高亮、行号、折行、查找和跳行。拖选或点击行号，再按 Shift 点终点。引用保存完整行并聚焦对话，参考只携带路径与行号。
+
 ## How to get to it (user POV)
 
 切换到 Herdr，选择本机会话，点右上角侧栏按钮或按 Mod+Alt+B。Mod+Alt+F 切换全宽，Esc 退出全宽。Mod+P 搜索文件，Mod+J 打开终端。右键文件或点预览标题的更多按钮打开操作菜单，根目录操作在树标题右侧。
@@ -17,6 +19,9 @@ Preconditions: 按索引创建并检查隔离实例。
 
 - dock 运行 `pnpm --silent verify ui run herdr-dock --run <run>`，观察拖窄和全宽截图。打开本地页面后在地址栏输入草稿，切至文件并收起，重新展开后网页及草稿都应保留。
 - files 运行 `pnpm --silent verify ui run herdr-dock-files --run <run>`，在场景生成的独立工作区查看隐藏项，搜索 src main 后回车，收起并定位当前文件。新建目录和文件，重命名并拖入样本，取消删除后仍可见，确认删除后刷新不再出现。
+
+- viewer 运行 `pnpm --silent verify ui run herdr-code-viewer --run <run>`。需要本机 Pi 可执行文件。场景用隔离 HOME 和 verify 假模型，选择第 10 至 18 行，依次加入参考和引用，检查输入框聚焦、四行预览及发送结果。可在证据目录的 `model-requests.jsonl` 核对消息。
+- 在编辑器内按 Mod+F 查找、Mod+G 跳行、Alt+Z 切换折行。超过 2 MB 的文件先确认，超过 5 MB 的文件只展示前 5 MB。
 
 ## Gotchas
 

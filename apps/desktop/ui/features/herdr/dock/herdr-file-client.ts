@@ -58,6 +58,7 @@ export function workspaceFiles() {
   const previewError = signal("");
   const revision = signal(0);
   const fileRevision = signal(0);
+  let previewCwd = "";
   const forcePath = signal("");
   const selected = computed(() => herdrDockFilesState().selectedPath);
   const refresh = () => {
@@ -93,12 +94,14 @@ export function workspaceFiles() {
 
   effect(() => {
     const path = selected();
-    if (path !== untracked(forcePath)) forcePath.set("");
-    if (!path || path !== untracked(preview)?.path) preview.set(null);
+    const cwd = activeHerdrDockCwd();
+    if (cwd !== previewCwd || path !== untracked(forcePath)) forcePath.set("");
+    if (cwd !== previewCwd || !path || path !== untracked(preview)?.path) preview.set(null);
+    previewCwd = cwd;
     previewError.set("");
     if (!path || !active() || !herdrBridge()) return;
     fileRevision();
-    const query = "cwd=" + encodeURIComponent(activeHerdrDockCwd()) + "&path=" + encodeURIComponent(path)
+    const query = "cwd=" + encodeURIComponent(cwd) + "&path=" + encodeURIComponent(path)
       + (forcePath() === path ? "&maxBytes=5242880" : "");
     let stale = false;
     void herdrBridgeFetchJson(base + "file?" + query).then(res => {

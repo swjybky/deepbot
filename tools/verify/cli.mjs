@@ -348,9 +348,15 @@ function driveEntry(paths) {
   return `verify-entry.${paths.id}.tsx`;
 }
 
-async function runNsh({ paths, state, headless, script, evidence, label }) {
+async function runNsh({ paths, state, headless, script, evidence, label, piDir }) {
   const desktop = join(repo, 'apps/desktop');
   const env = displayEnv(agentEnv(paths, state), state, headless);
+  if (piDir) {
+    // Pi only contacts the loopback model. Node rejects inherited SOCKS proxy URLs at startup.
+    for (const key of Object.keys(env)) if (/^(https?|all)_proxy$/i.test(key)) delete env[key];
+    env.PI_CODING_AGENT_DIR = piDir;
+    env.PI_OFFLINE = '1';
+  }
   const args = ['test', driveEntry(paths), ...(headless ? [] : ['--target', 'linux'])];
   writeFileSync(join(evidence, 'steps.js'), script);
   const logPath = join(evidence, 'nsh.log');
@@ -382,15 +388,27 @@ async function runNsh({ paths, state, headless, script, evidence, label }) {
 async function driveScenario(paths, state, scenario, headless) {
   const evidence = nextEvidenceDir(paths, scenario.name);
   const token = randomBytes(3).toString('hex');
-  if (scenario.name === 'herdr-dock-files') {
+  if (scenario.name === 'herdr-dock-files' || scenario.name === 'herdr-code-viewer') {
     // File actions must never target the checkout or the sidecar's own files.
     const project = join(paths.data, 'workspace-' + token);
     mkdirSync(join(project, 'src'), { recursive: true });
-    writeFileSync(join(project, 'src', 'main.ts'), 'export const greeting = "Hello DeepBot";');
+    const code = scenario.name === 'herdr-code-viewer'
+      ? Array.from({ length: 40 }, (_, i) => `export const item${i + 1} = "code ${i + 1}";`).join('\n')
+      : 'export const greeting = "Hello DeepBot";';
+    writeFileSync(join(project, 'src', 'main.ts'), code);
     writeFileSync(join(project, '.hidden'), 'hidden');
   }
+  let piDir;
+  if (scenario.name === 'herdr-code-viewer') {
+    piDir = join(paths.home, '.pi', 'agent');
+    mkdirSync(piDir, { recursive: true });
+    writeFileSync(join(piDir, 'models.json'), JSON.stringify({
+      providers: { verify: { baseUrl: state.modelUrl, api: 'openai-completions', apiKey: 'verify', models: [{ id: MODEL_ID }] } },
+    }));
+    writeFileSync(join(piDir, 'settings.json'), JSON.stringify({ defaultProvider: 'verify', defaultModel: MODEL_ID }));
+  }
   const script = compileSteps(withVars(scenario.steps, { token, data: paths.data, modelUrl: state.modelUrl, repo }), { evidence, headless });
-  const result = await runNsh({ paths, state, headless, script, evidence, label: `场景 ${scenario.name}` });
+  const result = await runNsh({ paths, state, headless, script, evidence, piDir, label: `场景 ${scenario.name}` });
   const shots = readdirSync(evidence).filter(f => f.endsWith('.png')).map(f => join(evidence, f));
   // A pass without its screenshots is not evidence: fail it (this is how crossed drives showed up).
   const missing = headless ? [] : scenario.steps.filter(s => 'screenshot' in s).map(s => `${s.screenshot}.png`).filter(f => !existsSync(join(evidence, f)));

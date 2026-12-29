@@ -28,6 +28,7 @@
     { "wait": "id:herdr-file-row-src/main.ts" },
     { "screenshot": "filter" },
     { "submit": "id:herdr-files-filter" },
+    { "wait": "id:herdr-files-preview" },
     { "waitText": "Hello DeepBot" },
     { "screenshot": "preview" },
     { "press": "id:herdr-files-collapse" },

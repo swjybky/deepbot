@@ -17,6 +17,8 @@ import {
 import { mentionSigilForAgent, type HerdrCommandSource } from "../features/herdr/herdr-composer-model";
 import { setLiveWorkspaceExpanded } from "../features/herdr/workspace-collapse";
 import { notify } from "./feedback";
+import type { HerdrFileReference, HerdrReplyQuote } from "./herdr-dock";
+import { formatHerdrPrompt } from "../features/herdr/dock/herdr-file-ref";
 
 export interface HerdrDisconnectedInfo {
   agent: string;
@@ -408,7 +410,13 @@ export const herdrModels = signal<HerdrModelsCatalog | null>(null);
 export const herdrCommands = signal<HerdrSlashCommand[]>([]);
 export const herdrMentions = signal<HerdrSlashCommand[]>([]);
 export const herdrComposerDrafts = signal<Record<string, string>>({});
-export const herdrReplyQuote = signal<{ text: string } | null>(null);
+export const herdrReplyQuote = signal<HerdrReplyQuote | null>(null);
+export const herdrFileRefs = signal<HerdrFileReference[]>([]);
+
+function clearHerdrContext() {
+  herdrReplyQuote.set(null);
+  herdrFileRefs.set([]);
+}
 export const herdrAttachments = signal<HerdrUploadAttachment[]>([]);
 export const herdrFirstPromptTitles = signal<Record<string, string>>({});
 export const herdrContentSearchHits = signal<HerdrContentSearchHit[]>([]);
@@ -1107,7 +1115,10 @@ function applyIncomingSnapshot(snapshot: Record<string, unknown>) {
     // Auto-select preferred pane initially, or upgrade from an auto-selected bare shell once an agent session appears.
     if (!cur || (!curPane && !isPendingHerdrPaneId(cur) && !promotedPiPanes.has(cur))) {
       const next = pickPreferredPane(all);
-      if (next !== cur) selectedHerdrPaneId.set(next);
+      if (next !== cur) {
+        clearHerdrContext();
+        selectedHerdrPaneId.set(next);
+      }
     } else if (
       curPane &&
       !userPickedPane &&
@@ -1116,7 +1127,10 @@ function applyIncomingSnapshot(snapshot: Record<string, unknown>) {
       all.some((p) => paneOpensAsChat(p))
     ) {
       const next = pickPreferredPane(all);
-      if (next && next !== cur) selectedHerdrPaneId.set(next);
+      if (next && next !== cur) {
+        clearHerdrContext();
+        selectedHerdrPaneId.set(next);
+      }
     }
   });
 }
@@ -1823,7 +1837,7 @@ export async function loadArchivedChatPreview(archiveId: string) {
   herdrModels.set(null);
   herdrCommands.set([]);
   herdrMentions.set([]);
-  herdrReplyQuote.set(null);
+  clearHerdrContext();
   if (!archiveId || !untracked(herdrBridge)) {
     herdrChat.set(EMPTY_CHAT);
     return;
@@ -2954,7 +2968,7 @@ export function selectHerdrPane(paneId: string) {
   batch(() => {
     selectedHerdrArchiveId.set("");
     selectedHerdrPaneId.set(paneId);
-    herdrReplyQuote.set(null);
+    clearHerdrContext();
     herdrAttachments.set([]);
     if (cached) {
       herdrPrompt.set(null);
@@ -3010,7 +3024,7 @@ export function selectHerdrArchive(archiveId: string) {
     const arch = untracked(herdrArchivedChats).find((c) => c.id === archiveId);
     if (arch?.agent?.trim()) herdrLastAgent.set(arch.agent.trim().toLowerCase());
     herdrViewMode.set("chat");
-    herdrReplyQuote.set(null);
+    clearHerdrContext();
     herdrAttachments.set([]);
   });
 }
@@ -3231,19 +3245,12 @@ export function removeHerdrAttachment(id: string) {
   herdrAttachments.update((list) => list.filter((item) => item.id !== id));
 }
 
-export async function sendHerdrPrompt(text: string): Promise<boolean> {
+export async function sendHerdrPrompt(text: string, fromComposer = false): Promise<boolean> {
   let paneId = untracked(selectedHerdrPaneId);
-  const quote = untracked(herdrReplyQuote);
-  const atts = untracked(herdrAttachments).filter((a) => !a.uploading && a.path);
-  const parts: string[] = [];
-  if (quote?.text) {
-    parts.push(`> ${quote.text.replace(/\r?\n/g, "\n> ")}`);
-  }
-  if (text.trim()) parts.push(text.trim());
-  if (atts.length > 0) {
-    parts.push(atts.map((a) => a.path).join("\n"));
-  }
-  const payload = parts.join("\n\n").trim();
+  const quote = fromComposer ? untracked(herdrReplyQuote) : null;
+  const refs = fromComposer ? untracked(herdrFileRefs) : [];
+  const atts = fromComposer ? untracked(herdrAttachments).filter(a => !a.uploading && a.path) : [];
+  const payload = formatHerdrPrompt(text, quote, refs, atts.map(a => a.path));
   if (!paneId || !payload) return false;
 
   const pendingEdit = untracked(herdrPendingEditResend);
@@ -3275,6 +3282,8 @@ export async function sendHerdrPrompt(text: string): Promise<boolean> {
       await herdrRpc("agent.prompt", { target: paneId, text: payload });
     } catch (err) {
       const msg = errorMessage(err);
+      // A file selection may contain runnable shell commands. Never type it into a bare pane.
+      if (quote?.source === "file" || refs.length) throw err;
       if (msg.includes("is not an active named agent") || msg.includes("unknown variant")) {
         await herdrRpc("pane.send_text", { pane_id: paneId, text: payload });
         await new Promise((r) => setTimeout(r, 80));
@@ -3283,8 +3292,11 @@ export async function sendHerdrPrompt(text: string): Promise<boolean> {
         throw err;
       }
     }
-    herdrReplyQuote.set(null);
-    herdrAttachments.set([]);
+    if (fromComposer && paneId === untracked(selectedHerdrPaneId)) {
+      if (quote === untracked(herdrReplyQuote)) herdrReplyQuote.set(null);
+      herdrFileRefs.update(current => current.filter(ref => !refs.includes(ref)));
+      herdrAttachments.update(current => current.filter(att => !atts.includes(att)));
+    }
     // Attach the chat stream quickly once the first prompt triggers transcript creation.
     if (chatStreamPaneId !== paneId || !untracked(herdrChat).hasTranscript) {
       scheduleTranscriptReconnect(paneId);
@@ -3728,6 +3740,7 @@ export async function createHerdrWorkspace(opts: {
     const initialPaneId = rootPane ? str(rootPane.pane_id || rootPane.id) : "";
     if (initialPaneId) {
       selectedHerdrArchiveId.set("");
+      clearHerdrContext();
       selectedHerdrPaneId.set(initialPaneId);
     }
     void refreshHerdr();
@@ -3910,7 +3923,7 @@ function launchPiOptimistically(opts: {
     selectedHerdrArchiveId.set("");
     selectedHerdrPaneId.set(tempId);
     herdrViewMode.set("chat");
-    herdrReplyQuote.set(null);
+    clearHerdrContext();
     herdrAttachments.set([]);
     herdrPrompt.set(null);
     herdrCommands.set([]);

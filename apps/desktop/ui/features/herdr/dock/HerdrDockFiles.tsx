@@ -1,4 +1,4 @@
-import { Clipboard, computed, List, signal, Text, View, type Point } from "nsh";
+import { Clipboard, signal, Text, View, type Point } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { Button, EmptyState, Modal, ModalBody, ModalFooter, ModalHeader, TextField } from "../../../components";
@@ -9,6 +9,7 @@ import {
 } from "../../../state/herdr-dock";
 import { absolutePath, ancestors, basename, dropPath, joinPath, parentDir, remapPath, validName } from "./herdr-files";
 import { applyFileOperation, explorerWidth, resizeTree, showHidden, toggleHidden, workspaceFiles, type FileOperation } from "./herdr-file-client";
+import { HerdrCodeViewer, HerdrSyntaxWarmup } from "./HerdrCodeViewer";
 import { FileTool, HerdrFileTree } from "./HerdrFileTree";
 
 const titles = { create: "新建文件", mkdir: "新建文件夹", rename: "重命名", delete: "删除", copy: "复制到当前目录" };
@@ -107,13 +108,14 @@ export function HerdrDockFiles() {
   };
 
   const preview = files.preview;
-  const lines = computed(() => preview()?.content.split("\n") ?? []);
+  const place = () => JSON.stringify([activeHerdrDockScope(), path()]);
   return (
     <View testID="herdr-dock-files" class="min-h-0 flex-1 bg-background">
       <If when={!cwd()}>
         <View class="flex-1 items-center justify-center px-6"><EmptyState text="请选择本机工作区以浏览文件" /></View>
       </If>
       <If when={!!cwd()}>
+        <If when={!path()}>{() => <HerdrSyntaxWarmup />}</If>
         <ResizablePanelGroup class="min-h-0 flex-1" handleClass="bg-edge group-hover:bg-ring" handleAccessibilityLabel="调整文件树宽度">
           <ResizablePanel visible={state().explorerOpen || !path()} size={path() ? explorerWidth() : null}
             minSize={180} maxSize={path() ? 400 : null} onResize={e => resizeTree(e.size)}>
@@ -140,17 +142,8 @@ export function HerdrDockFiles() {
             </If>
             <If when={!!preview() && !preview()?.binary && !preview()?.tooLarge}>
               <If when={!!preview()?.truncated}><Text class="px-2 py-1 text-caption text-feedback-warning">仅预览前 5 MB</Text></If>
-              <Each of={[path()]} key={id => id}>
-                {() => (
-                  <List each={lines()} class="min-h-0 flex-1" contentClass="px-2 py-2" testID="herdr-files-preview">
-                    {(line, index) => (
-                      <View selectable class="min-w-0 flex-row gap-2">
-                        <Text class="w-8 text-right text-[11px] text-muted-foreground">{String(index() + 1)}</Text>
-                        <Text class="min-w-0 flex-1 font-mono text-[12px] text-foreground">{line() || " "}</Text>
-                      </View>
-                    )}
-                  </List>
-                )}
+              <Each of={[place()]} key={id => id}>
+                {id => <HerdrCodeViewer place={id()} path={path()} content={preview()?.content ?? ""} />}
               </Each>
             </If>
           </ResizablePanel>

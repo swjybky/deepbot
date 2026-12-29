@@ -14,6 +14,8 @@ export function desktopTestEntry(scratch, file) {
   const tests = join(scratch, 'tests');
   if (!existsSync(tests)) {
     mkdirSync(tests, { recursive: true });
+    // NSH resolves open("./fixtures/…") from the private test entry.
+    symlinkSync(join(app, 'tests', 'fixtures'), join(tests, 'fixtures'));
     for (const name of readdirSync(app)) {
       if (name === 'nsh.json' || name.endsWith('.tsx')) symlinkSync(join(app, name), join(scratch, name));
     }

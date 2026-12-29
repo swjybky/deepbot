@@ -26,6 +26,7 @@ import {
   herdrCommands,
   herdrComposerDrafts,
   herdrComposerFocusTick,
+  herdrFileRefs,
   herdrInputHistory,
   herdrMentions,
   herdrModels,
@@ -43,7 +44,10 @@ import {
   uploadHerdrAttachment,
   type HerdrUploadAttachment,
 } from "../../state/herdr";
+import type { HerdrFileReference } from "../../state/herdr-dock";
 import { extractHtmlDataImageFiles } from "../chat/pasted-images";
+import { lineBadge, quotePreview } from "./dock/herdr-file-ref";
+import { basename } from "./dock/herdr-files";
 import {
   formatCompactTokens,
   formatEffortLabel,
@@ -85,6 +89,93 @@ function EffortBars(props: { levels: readonly string[]; level: string; color: st
 function decodeBase64(data: string): Uint8Array {
   if (typeof Buffer !== "undefined") return new Uint8Array(Buffer.from(data, "base64"));
   return Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+}
+
+function HerdrComposerChip(props: {
+  label: string;
+  path?: string;
+  refIndex?: number;
+  uploading?: boolean;
+  remove: () => void;
+}) {
+  return (
+    <View
+      testID={props.refIndex === undefined ? undefined : `herdr-file-ref-${props.refIndex}`}
+      tooltip={props.path}
+      class="flex-row items-center gap-1.5 rounded-full border border-edge bg-secondary px-2.5 py-1"
+    >
+      <Icon name="file" size={11} color={token("muted-foreground")} />
+      <Text class={`${props.refIndex === undefined ? "max-w-[160px]" : "max-w-[220px]"} line-clamp-1 text-caption text-foreground`}>
+        {props.uploading ? `${props.label} (上传中…)` : props.label}
+      </Text>
+      <Pressable
+        onPress={props.remove}
+        accessibilityLabel={`移除 ${props.label}`}
+        testID={props.refIndex === undefined ? undefined : `herdr-file-ref-remove-${props.refIndex}`}
+        class="size-4 items-center justify-center rounded-full hover:bg-chip"
+      >
+        <Icon name="close" size={9} color={token("muted-foreground")} />
+      </Pressable>
+    </View>
+  );
+}
+
+function HerdrQuoteCard() {
+  const file = computed(() => {
+    const quote = herdrReplyQuote();
+    if (quote?.source !== "file" || !quote.filePath || !quote.startLine) return null;
+    return {
+      path: quote.filePath,
+      badge: lineBadge(quote.startLine, quote.endLine),
+      ...quotePreview(quote.text),
+    };
+  });
+  return (
+    <View class="flex-row items-start gap-2 border-b border-divider px-3.5 py-2">
+      <If
+        when={!!file()}
+        else={
+          <Text class="min-w-0 flex-1 line-clamp-1 text-caption text-muted-foreground">
+            {`引用：${herdrReplyQuote()?.text ?? ""}`}
+          </Text>
+        }
+      >
+        {() => (
+          <View testID="herdr-file-quote" class="min-w-0 flex-1 gap-1 border-l-2 border-edge pl-2.5">
+            <View class="flex-row items-center gap-1.5" tooltip={file()!.path}>
+              <Icon name="file" size={12} color={token("muted-foreground")} />
+              <Text class="min-w-0 shrink line-clamp-1 text-caption font-medium text-foreground">
+                {basename(file()!.path)}
+              </Text>
+              <View class="shrink-0 rounded-control bg-secondary px-1.5 py-[1px]">
+                <Text testID="herdr-file-quote-badge" class="font-mono text-[11px] text-muted-foreground">
+                  {file()!.badge}
+                </Text>
+              </View>
+            </View>
+            <View>
+              <Each of={file()!.lines} key={(_, idx) => String(idx)}>
+                {(line) => (
+                  <Text class="line-clamp-1 font-mono text-[12px] text-muted-foreground">{line() || " "}</Text>
+                )}
+              </Each>
+            </View>
+            <If when={file()!.remaining > 0}>
+              <Text class="text-[11px] text-faint-foreground">{`… 另有 ${file()!.remaining} 行`}</Text>
+            </If>
+          </View>
+        )}
+      </If>
+      <Pressable
+        onPress={() => herdrReplyQuote.set(null)}
+        accessibilityLabel="取消引用"
+        testID="herdr-quote-clear"
+        class="size-5 items-center justify-center rounded-full hover:bg-secondary"
+      >
+        <Icon name="close" size={11} color={token("muted-foreground")} />
+      </Pressable>
+    </View>
+  );
 }
 
 export interface HerdrComposerProps {
@@ -235,7 +326,7 @@ export function HerdrComposer(props: HerdrComposerProps) {
     const hasText = draft().trim().length > 0;
     const hasReadyAtt = herdrAttachments().some((a) => !a.uploading && !!a.path);
     const anyUploading = herdrAttachments().some((a) => a.uploading);
-    return !anyUploading && (hasText || hasReadyAtt);
+    return !anyUploading && (hasText || hasReadyAtt || herdrFileRefs().length > 0 || herdrReplyQuote()?.source === "file");
   });
 
   const steerSubmit = async () => {
@@ -248,7 +339,7 @@ export function HerdrComposer(props: HerdrComposerProps) {
       await interruptHerdrPane();
       await new Promise((r) => setTimeout(r, 120));
     }
-    const ok = await sendHerdrPrompt(text);
+    const ok = await sendHerdrPrompt(text, true);
     if (!ok && text) setDraft(text);
   };
 
@@ -303,7 +394,7 @@ export function HerdrComposer(props: HerdrComposerProps) {
     manualSlashOpen.set(false);
     historyIdx.set(-1);
     setDraft("");
-    const ok = await sendHerdrPrompt(text);
+    const ok = await sendHerdrPrompt(text, true);
     if (!ok && text) setDraft(text);
   };
 
@@ -485,37 +576,28 @@ export function HerdrComposer(props: HerdrComposerProps) {
         class="w-full max-w-[780px] self-center rounded-[16px] border border-input bg-card shadow-composer"
       >
         <If when={!!herdrReplyQuote()}>
-          <View class="flex-row items-center justify-between gap-2 border-b border-divider px-3.5 py-2">
-            <Text class="min-w-0 flex-1 line-clamp-1 text-caption text-muted-foreground">
-              {`引用：${herdrReplyQuote()?.text ?? ""}`}
-            </Text>
-            <Pressable
-              onPress={() => herdrReplyQuote.set(null)}
-              accessibilityLabel="取消引用"
-              class="size-5 items-center justify-center rounded-full hover:bg-secondary"
-            >
-              <Icon name="close" size={11} color={token("muted-foreground")} />
-            </Pressable>
-          </View>
+          <HerdrQuoteCard />
         </If>
 
-        <If when={herdrAttachments().length > 0}>
+        <If when={herdrAttachments().length > 0 || herdrFileRefs().length > 0}>
           <View class="flex-row flex-wrap gap-1.5 px-3.5 pt-2.5">
+            <Each of={herdrFileRefs()} key={(ref: HerdrFileReference) => ref.id}>
+              {(ref, idx) => (
+                <HerdrComposerChip
+                  refIndex={idx()}
+                  label={ref().label}
+                  path={ref().path}
+                  remove={() => herdrFileRefs.update((refs) => refs.filter((item) => item.id !== ref().id))}
+                />
+              )}
+            </Each>
             <Each of={herdrAttachments()} key={(a: HerdrUploadAttachment) => a.id}>
               {(att) => (
-                <View class="flex-row items-center gap-1.5 rounded-full border border-edge bg-secondary px-2.5 py-1">
-                  <Icon name="file" size={11} color={token("muted-foreground")} />
-                  <Text class="max-w-[160px] line-clamp-1 text-caption text-foreground">
-                    {att().uploading ? `${att().name} (上传中…)` : att().name}
-                  </Text>
-                  <Pressable
-                    onPress={() => removeHerdrAttachment(att().id)}
-                    accessibilityLabel={`移除 ${att().name}`}
-                    class="size-4 items-center justify-center rounded-full hover:bg-chip"
-                  >
-                    <Icon name="close" size={9} color={token("muted-foreground")} />
-                  </Pressable>
-                </View>
+                <HerdrComposerChip
+                  label={att().name}
+                  uploading={att().uploading}
+                  remove={() => removeHerdrAttachment(att().id)}
+                />
               )}
             </Each>
           </View>

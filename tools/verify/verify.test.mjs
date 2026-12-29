@@ -165,7 +165,7 @@ test('parallel NSH jobs have private entries while resolving the original app an
     const second = desktopTestEntry(join(root, 'b'), file);
     assert.notEqual(realpathSync(first), realpathSync(second));
     assert.ok(readFileSync(first, 'utf8').includes(JSON.stringify(join(repo, file))));
-    for (const name of ['App.tsx', 'FixtureApp.tsx', 'BotSharingFixture.tsx', 'nsh.json']) {
+    for (const name of ['App.tsx', 'FixtureApp.tsx', 'BotSharingFixture.tsx', 'nsh.json', 'tests/fixtures/herdr-code-viewer.tsx']) {
       assert.equal(realpathSync(join(a, name)), join(repo, 'apps/desktop', name));
     }
     assert.equal(desktopTestEntry(a, file), first);
