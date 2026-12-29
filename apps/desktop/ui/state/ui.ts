@@ -9,7 +9,7 @@ export type ModalName = "settings" | "createBot" | "renameBot" | "libraryPreview
 export type AppSurface = "bot" | "herdr";
 export type SidebarMode = "list" | "team";
 export type TeamManagementTarget = { teamId?: string; focusBotId?: string; mode?: "create" | "edit" };
-export type BotConfigurationSection = "rules" | "routines";
+export type BotConfigurationSection = "rules" | "routines" | "avatar" | "instructions" | "skills";
 export type PreviewGalleryItem = {
   ref: import("../../../../packages/agent/src/protocol").PreviewRef;
   name: string;

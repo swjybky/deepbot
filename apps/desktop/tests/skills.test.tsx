@@ -218,6 +218,10 @@ test("bot configuration toggles ready skills, disables unhealthy skills, removes
   });
 
   await app.waitFor("id:bot-config-skills");
+  expect(app.shows("id:bot-config-skills-count >> text:0/2")).toBe(true);
+  expect(app.shows("id:bot-config-skills-issues >> text:1 异常")).toBe(true);
+  await app.press("id:bot-config-skills");
+  await app.waitFor("id:bot-skills-modal");
   expect(app.shows("id:bot-skill-switch-verify-demo")).toBe(true);
   expect(app.shows("id:bot-skill-switch-broken-missing")).toBe(true);
   expect(app.shows("id:bot-skill-stale-removed-legacy")).toBe(true);
@@ -267,6 +271,9 @@ test("bot configuration allows removing previously enabled unhealthy skill", asy
     },
   });
 
+  await app.waitFor("id:bot-config-skills");
+  expect(app.shows("id:bot-config-skills-issues >> text:1 异常")).toBe(true);
+  await app.press("id:bot-config-skills");
   await app.waitFor("id:bot-skill-remove-stale-broken-missing");
   await app.press("id:bot-skill-remove-stale-broken-missing");
   await app.waitFor("id:bot-skill-switch-broken-missing");
@@ -288,6 +295,9 @@ test("bot configuration shows empty skills hint when no shared skills exist", as
     },
   });
 
+  await app.waitFor("id:bot-config-skills");
+  expect(app.shows("id:bot-config-skills >> text:/暂无共享技能/")).toBe(true);
+  await app.press("id:bot-config-skills");
   await app.waitFor("id:bot-skills-empty");
   expect(app.shows("id:bot-skills-empty >> text:暂无共享技能")).toBe(true);
 });

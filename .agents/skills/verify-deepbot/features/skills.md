@@ -17,7 +17,7 @@
 
 - 侧栏左下角账号行（`id:sidebar-account`）→「技能」（`id:settings-skills`）。
 - 技能页操作：刷新（`id:skills-refresh`）、导入技能卡片（`id:skill-add`）、路径输入框（`id:skill-import-path`）、原生选择文件夹按钮（`id:skill-import-browse`）、提交导入（`id:skill-import-submit`）、技能卡片（`id:skill-<id>`）、管理（`id:skill-manage-<id>`）、删除（`id:skill-delete-<id>`）。
-- 单 Bot 开关：聊天顶部名片（`id:bot-pill`）→「配置」（`id:bot-info-tab-configuration`）→「技能」（`id:bot-config-skills`）→ 开关（`id:bot-skill-switch-<id>`）或失效引用移除（`id:bot-skill-remove-stale-<id>`），右侧快捷入口「管理技能库」（`id:bot-config-skills-manage`）直达设置页技能板块。
+- 单 Bot 开关：聊天顶部名片（`id:bot-pill`）→「配置」（`id:bot-info-tab-configuration`）→「共享技能」摘要卡（`id:bot-config-skills`，展示计数、最多 3 颗已启用芯片与异常徽标）→ 点击打开「技能配置」弹层（`id:bot-skills-modal`，支持 `id:bot-skills-search` 搜索与异常/已启用/未启用分类排序）→ 开关（`id:bot-skill-switch-<id>`）或失效引用移除（`id:bot-skill-remove-stale-<id>`），底栏快捷入口「管理技能库」（`id:bot-config-skills-manage`）直达设置页技能板块，点「完成」（`id:bot-skills-done`）关闭。
 - 聊天快捷选用：在聊天输入框（`id:composer-input`）开头或空白后输入 `/` 弹出技能选择面板（`id:composer-slash-popover`），逐项 `id:composer-slash-skill-<id>`。
 
 ## Driving it with verify CLI
@@ -31,7 +31,7 @@ Preconditions:
   - 导入 `invalid-no-md` 弹出「缺少 SKILL.md」提示（`skills-invalid-error.png`）；
   - 导入 `verify-demo` 成功并出现 `id:skill-verify-demo`（`skills-imported.png`）；
   - 重名导入触发「技能已存在」弹窗并取消；
-  - 在「小菜 → 配置」打开 `id:bot-skill-switch-verify-demo`（`bot-config-skills-off.png` / `bot-config-skills-on.png`），回到设置页看到「已启用 Bot：1 个」（`skills-bot-enabled.png`）；
+  - 在「小菜 → 配置」点击 `id:bot-config-skills` 打开技能配置弹层并开启 `id:bot-skill-switch-verify-demo`（`bot-config-skills-off.png` / `bot-config-skills-on.png`），点击 `id:bot-skills-done` 关闭后回到设置页看到「已启用 Bot：1 个」（`skills-bot-enabled.png`）；
   - 在设置页删除 `verify-demo`（确认框标题「删除技能」、按钮「删除」），卡片消失（`skills-deleted.png`）。
 - **对话层加载与隔离。** 运行 `pnpm --silent verify ui run skills-chat --run <run>`。依次验证：
   - 导入但未启用时调用 `skill_read` 返回「未对当前 Bot 启用」（`skill-denied-chat.png`）；

@@ -564,21 +564,26 @@ test("bot configuration lives in the right panel and commits to the selected bot
  expect(app.shows("id:settings")).toBe(false);
  expect(app.shows("label:配置 Bot")).toBe(false);
  expect(app.value("id:bot-config-name")).toBe("另一个 Bot");
- await app.clear("id:bot-config-instructions"); await app.type("id:bot-config-instructions", "严谨完成工作"); await app.submit("id:bot-config-instructions");
+ await app.press("id:bot-config-instructions");
+ await app.waitFor("id:bot-config-instructions-input");
+ await app.clear("id:bot-config-instructions-input");
+ await app.type("id:bot-config-instructions-input", "严谨完成工作");
+ await app.press("id:bot-config-instructions-save");
+ await app.waitFor("id:bot-instructions-modal", { state: "gone" });
  expect(commands(app).find((c) => c.type === "bot.upsert")).toMatchObject({ bot: { id: "other", instructions: "严谨完成工作" } });
  await app.press("text:资料库");
  expect(app.shows("id:bot-config-name")).toBe(false);
  expect(app.shows("text:还没有工作产物，事项生成的文档、代码与链接会出现在这里")).toBe(true);
  await app.press("text:配置");
- expect(app.value("id:bot-config-instructions")).toBe("严谨完成工作");
+ expect(app.shows("id:bot-config-instructions >> text:严谨完成工作")).toBe(true);
  await app.press("label:打开 小菜");
  expect(app.shows("id:bot-config-name")).toBe(false);
  await app.press("text:配置");
  expect(app.value("id:bot-config-name")).toBe("小菜");
- expect(app.value("id:bot-config-instructions")).toBe("协助完成任务");
+ expect(app.shows("id:bot-config-instructions >> text:协助完成任务")).toBe(true);
  await app.clear("id:bot-config-name"); await app.type("id:bot-config-name", "小助手"); await app.submit("id:bot-config-name");
  expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({ bot: { id: "xiaocai", name: "小助手" } });
- expect(app.value("id:bot-config-instructions")).toBe("协助完成任务");
+ expect(app.shows("id:bot-config-instructions >> text:协助完成任务")).toBe(true);
  expect(app.texts()).toContain("/tmp/deepbot-data/bots/xiaocai/workspace"); expect(app.texts()).toContain("/tmp/deepbot-data/shared");
  await app.type("id:bot-folder-input", "/tmp/bot-work"); await app.press("id:bot-folder-add");
  expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({ bot: { id: "xiaocai", folders: ["/tmp/deepbot-project", "/tmp/bot-work"] } });
@@ -597,8 +602,8 @@ test("bot configuration fits the default and minimum right panel widths", async 
  expect(app.shows("text:deepseek/deepseek-flash · 专用模型配置")).toBe(true);
  for (const width of [320, 240]) {
   if (width === 240) await app.drag("id:column-divider-1", { x: 80, y: 0 });
-  expect(app.shows("id:bot-config-model")).toBe(true);
-  expect(app.shows("id:bot-configuration >> text:例行")).toBe(false);
+  expect(app.shows("id:bot-config-model-summary")).toBe(true);
+  expect(app.shows("id:bot-config-routines")).toBe(true);
   expect(app.texts()).toContain("/tmp/deepbot-project");
   // The native surface paints the resized controls after the layout event.
   await app.wait(100);
@@ -608,9 +613,11 @@ test("bot configuration fits the default and minimum right panel widths", async 
  await app.press("id:bot-folder-remove-/tmp/deepbot-project");
  await app.waitUntil(() => commands(app).some(c => c.type === "bot.upsert"));
  expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({ bot: { id: "xiaocai", folders: [] } });
- await app.waitFor("text:暂无关联文件夹");
+ await app.waitFor("text:/暂无关联文件夹/");
  await app.clear("id:bot-config-name"); await app.type("id:bot-config-name", "窄栏助手"); await app.submit("id:bot-config-name");
  await app.waitUntil(() => commands(app).some(c => (c.bot as { name?: string } | undefined)?.name === "窄栏助手"));
+ await app.press("id:bot-config-model-summary");
+ await app.waitFor("id:bot-config-model");
  await app.press("label:Bot 模型配置"); await app.waitFor("text:备用模型"); await app.press("text:备用模型");
  await app.waitUntil(() => commands(app).some(c => (c.bot as { modelConfigId?: string } | undefined)?.modelConfigId === "second"));
 });
@@ -659,6 +666,8 @@ test("new bots use the configured default and allow a different model", async ()
  expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({ bot: { name: "指定 Bot", modelConfigId: "default" } });
  await app.press("id:bot-pill"); await app.press("text:配置");
  expect(app.shows("id:bot-config-provider")).toBe(false);
+ await app.press("id:bot-config-model-summary");
+ await app.waitFor("id:bot-config-model");
  await app.press("label:Bot 模型配置"); await app.press("text:备用模型");
  expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({ bot: { name: "指定 Bot", modelConfigId: "second" } });
 });
@@ -691,6 +700,8 @@ test("local agents live in dedicated 智能体 settings and Bot selector separat
  await app.press("id:bot-pill");
  await app.waitFor("id:bot-info");
  await app.press("text:配置");
+ await app.waitFor("id:bot-config-model-summary");
+ await app.press("id:bot-config-model-summary");
  await app.waitFor("id:bot-config-engine");
  await app.press("id:bot-config-thinking");
  await app.press("text:高");
