@@ -1,6 +1,14 @@
 import { expect, open, test } from "nsh/test";
 import type { LocalAgentStatus, ModelConfig, RouteRule, Routine, SkillEntry } from "../../../packages/agent/src/protocol";
 import {
+  applyRoutineSchedulePreset,
+  createEmptyRoutineDraft,
+  draftToRoutine,
+  formatRoutineCompactCard,
+  routineToDraft,
+  validateRoutineDraft,
+} from "../ui/features/bot-info/routine-draft";
+import {
   canStepBotConcurrency,
   filterAndGroupBotSkills,
   folderDisplayName,
@@ -127,6 +135,26 @@ test("config model handles concurrency bounds, instructions, model summary, skil
     routinesActive: 2,
     routinesEnabled: 1,
   });
+
+  // Routine draft presets, validation, and compact card formatting.
+  const now = new Date(2026, 11, 29, 10, 0, 0).getTime();
+  const rtDraft = createEmptyRoutineDraft("b1", "rt-new", "w1", now);
+  const daily = applyRoutineSchedulePreset(rtDraft, "daily-morning", now);
+  expect(daily.repeat).toBe("daily");
+  expect(daily.nextRunText).toBe("2026-12-30 09:00:00");
+  const hourly = applyRoutineSchedulePreset(rtDraft, "hourly", now);
+  expect(hourly.repeat).toBe("hourly");
+  const validSchedule = validateRoutineDraft({ ...daily, name: "早报", prompt: "汇报" }, new Set(["w1"]), now);
+  expect(validSchedule.valid).toBe(true);
+  const built = draftToRoutine({ ...daily, name: "早报", prompt: "汇报" });
+  expect(built.trigger).toMatchObject({ kind: "schedule", intervalMs: 86_400_000 });
+  expect(routineToDraft(built, "w1", now).repeat).toBe("daily");
+  expect(formatRoutineCompactCard(built, new Map())).toMatchObject({
+    mode: "schedule",
+    modeLabel: "定时",
+    settled: false,
+    canToggle: true,
+  });
 });
 
 test("BotConfiguration renders 4 semantic groups, modals, concurrency stepper, native folder picker, and collaboration entries", async () => {
@@ -219,11 +247,37 @@ test("BotConfiguration renders 4 semantic groups, modals, concurrency stepper, n
     bot: { id: "xiaocai", folders: ["/tmp/deepbot-project", "/tmp/picked-project"] },
   });
 
-  // Group 4: Routines, team, share, and approval placeholder entries work.
-  await app.press("id:bot-config-routines");
-  await app.waitFor("id:bot-config-routines-editor");
+  // Group 4: Sidebar rule & routine summary cards, inline quick toggles, and workbenches.
+  await app.press("id:bot-config-rules-new");
+  await app.waitFor("id:rule-workbench");
+  await app.type("id:rule-name", "侧栏直达规矩");
+  await app.type("id:rule-keywords", "前端");
+  await app.press("id:rule-keyword-add");
+  await app.waitFor("id:rule-keyword-chip-前端");
+  await app.press("id:rule-editor-save");
+  const createdRuleId = (commands(app).filter((c) => c.type === "rule.upsert").at(-1)?.rule as RouteRule).id;
   await app.press("id:bot-configuration-dialog >> label:关闭");
   await app.waitFor("id:bot-configuration-dialog", { state: "gone" });
+  await app.waitFor(`id:bot-config-rule-row-${createdRuleId}`);
+  await app.press(`id:bot-config-rule-toggle-${createdRuleId}`);
+  expect(commands(app).filter((c) => c.type === "rule.upsert").at(-1)).toMatchObject({
+    rule: { id: createdRuleId, enabled: false },
+  });
+
+  await app.press("id:bot-config-routines-new");
+  await app.waitFor("id:bot-config-routines-editor");
+  await app.press("id:routine-preset-hourly");
+  await app.type("id:routine-name", "侧栏直达例行");
+  await app.type("id:routine-prompt", "每小时巡检");
+  await app.press("id:routine-save");
+  const createdRoutineId = (commands(app).filter((c) => c.type === "routine.upsert").at(-1)?.routine as Routine).id;
+  await app.press("id:bot-configuration-dialog >> label:关闭");
+  await app.waitFor("id:bot-configuration-dialog", { state: "gone" });
+  await app.waitFor(`id:bot-config-routine-row-${createdRoutineId}`);
+  await app.press(`id:bot-config-routine-toggle-${createdRoutineId}`);
+  expect(commands(app).filter((c) => c.type === "routine.upsert").at(-1)).toMatchObject({
+    routine: { id: createdRoutineId, enabled: false },
+  });
 
   await app.press("id:bot-config-team");
   await app.waitFor("id:team-dialog");

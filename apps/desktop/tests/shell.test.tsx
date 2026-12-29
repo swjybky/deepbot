@@ -454,45 +454,41 @@ test("manages rules for each Bot from its configuration", async () => {
  await app.host.send("info-panel", true);
  await app.waitFor("id:routines-empty"); await app.wait(400);
  await app.press("text:配置"); await app.waitFor("id:bot-config-rules");
- await app.press("id:bot-config-rules"); await app.waitFor("id:rule-create");
+ await app.press("id:bot-config-rules"); await app.waitFor("id:rule-workbench");
  expect(app.shows("id:bot-configuration-dialog >> id:bot-config-rules-editor")).toBe(true);
- expect(app.shows("text:暂无规矩，点击右上角「新建规矩」添加第一条")).toBe(true);
- await app.press("id:rule-create"); await app.waitFor("id:rule-editor-dialog");
  await app.type("id:rule-keywords", "代码,仓库");
  await app.press("id:rule-editor-save");
- await app.waitFor("id:rule-editor-dialog", { state: "gone" });
- await app.waitFor("text:代码,仓库");
+ await app.waitFor("id:rule-cards >> text:代码, 仓库");
  const addedRule = commands(app).find((c) => c.type === "rule.upsert")?.rule as { id: string } | undefined;
  expect(commands(app).find((c) => c.type === "rule.upsert")).toMatchObject({ rule: { botId: "xiaocai", confirmed: true, enabled: true, match: { keywords: ["代码", "仓库"] } } });
- await app.press("label:启用 代码,仓库");
+ await app.press("label:启用 代码, 仓库");
  expect(commands(app).filter((c) => c.type === "rule.upsert").at(-1)).toMatchObject({ rule: { botId: "xiaocai", enabled: false } });
- // Opening create modal, typing draft, then closing discards unsaved draft cleanly.
- await app.press("id:rule-create"); await app.waitFor("id:rule-editor-dialog");
+ // Opening create draft, typing unsaved text, then closing discards draft cleanly.
+ await app.press("id:rule-create");
  await app.type("id:rule-keywords", "未提交的草稿");
  await app.press("id:rule-editor-cancel");
- await app.waitFor("id:rule-editor-dialog", { state: "gone" });
- await app.press("id:bot-configuration-dialog >> label:关闭");
  await app.waitFor("id:bot-configuration-dialog", { state: "gone" });
  await app.press("id:bot-other"); await app.waitFor("id:routines-empty");
  await app.press("text:配置"); await app.press("id:bot-config-rules");
- await app.waitFor("id:rule-create");
- expect(app.shows("text:暂无规矩，点击右上角「新建规矩」添加第一条")).toBe(true);
- await app.press("id:rule-create"); await app.waitFor("id:rule-editor-dialog");
+ await app.waitFor("id:rule-workbench");
  expect(app.value("id:rule-keywords") ?? "").toBe("");
  await app.type("id:rule-keywords", "另一个 Bot 的规矩");
  await app.press("id:rule-editor-save");
- await app.waitFor("id:rule-editor-dialog", { state: "gone" });
- await app.waitFor("text:另一个 Bot 的规矩");
+ await app.waitFor("id:rule-cards >> text:另一个 Bot 的规矩");
  expect(commands(app).filter((c) => c.type === "rule.upsert").at(-1)).toMatchObject({ rule: { botId: "other", name: "另一个 Bot 的规矩" } });
  await app.press("id:bot-configuration-dialog >> label:关闭");
- await app.press("id:bot-xiaocai"); await app.press("text:配置"); await app.press("id:bot-config-rules");
- await app.waitFor("id:rule-create");
- expect(app.shows("text:代码,仓库")).toBe(true);
- expect(app.shows("text:另一个 Bot 的规矩")).toBe(false);
- // Deleting an existing rule requires confirmation and sends rule.delete.
- await app.press(`id:rule-delete-${addedRule!.id}`);
- await app.waitFor(`id:rule-delete-confirm-${addedRule!.id}`);
- await app.press(`id:rule-delete-confirm-${addedRule!.id}`);
+ await app.press("id:bot-xiaocai"); await app.press("text:配置");
+ // Sidebar summary card shows xiaocai's rule with inline toggle switch.
+ await app.waitFor(`id:bot-config-rule-row-${addedRule!.id}`);
+ await app.press("id:bot-config-rules");
+ await app.waitFor("id:rule-workbench");
+ expect(app.shows("id:rule-cards >> text:代码, 仓库")).toBe(true);
+ expect(app.shows("id:rule-cards >> text:另一个 Bot 的规矩")).toBe(false);
+ // Deleting an existing rule requires explicit confirmation and sends rule.delete.
+ await app.press(`id:rule-edit-${addedRule!.id}`);
+ await app.press("id:rule-editor-delete");
+ await app.waitFor("id:rule-editor-delete-confirm");
+ await app.press("id:rule-editor-delete-confirm");
  await app.waitFor(`id:rule-card-${addedRule!.id}`, { state: "gone" });
  expect(commands(app).filter((c) => c.type === "rule.delete").at(-1)).toMatchObject({ botId: "xiaocai", ruleId: addedRule!.id });
  await app.press("id:bot-configuration-dialog >> label:关闭"); await app.waitFor("id:bot-config-rules");

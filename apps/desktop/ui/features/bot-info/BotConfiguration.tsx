@@ -7,12 +7,13 @@ import type {
   ExecutorSettings,
 } from "../../../../../packages/agent/src/protocol";
 import { errorMessage } from "../../../../../packages/agent/src/wire-values";
-import { AutoField, BotAvatar, BotModelSelector, Button, Icon, IconButton, Modal, ModalHeader, Pressable, TextField } from "../../components";
+import { AutoField, BotAvatar, BotModelSelector, Button, Icon, IconButton, Modal, ModalHeader, Pressable, Switch, TextField } from "../../components";
 import { pickFolder } from "../../services/folder-picker";
-import { botDutySummary, currentBot, currentRuntimeBot, shapeOf, teams, teamsOfBot } from "../../state/bots";
+import { botDutySummary, currentBot, currentRuntimeBot, setTaskEnabled, shapeOf, teams, teamsOfBot } from "../../state/bots";
 import { notify } from "../../state/feedback";
+import { herdrWorkspaces } from "../../state/herdr";
 import { ensureLocalAgentModelsLoaded, localAgentRefreshing, refreshLocalAgentModels } from "../../state/local-agents";
-import { command, runtime, type RuntimeBot } from "../../state/runtime";
+import { assigneeOptions, command, requestId, requestStatus, runtime, type RouteRule, type RuntimeBot, type Work } from "../../state/runtime";
 import { sharedBotLabel } from "../../state/sharing";
 import { botConfiguration, closeModal, modal, openBotConfiguration, openShareBot, openSupervisorMembers, openTeamManagement } from "../../state/ui";
 import { BotAvatarModal } from "./BotAvatarModal";
@@ -27,8 +28,11 @@ import {
   summarizeBotSkills,
   summarizeInstructions,
 } from "./config-model";
+import { sanitizeHerdrRulePatch } from "./herdr-rule-model";
+import { formatRoutineCompactCard } from "./routine-draft";
 import { RoutineConfiguration } from "./RoutineConfiguration";
-import { createRuleEditorController, RuleConfiguration, RuleEditorModal } from "./RuleConfiguration";
+import { formatRuleCompactTarget, formatRuleCompactTrigger } from "./rule-draft";
+import { RuleConfiguration } from "./RuleConfiguration";
 
 const tabular = { fontVariant: "tabular-nums" } as const;
 
@@ -56,6 +60,7 @@ export function BotConfiguration() {
   const modelExpanded = signal(false);
   const folder = signal("");
   const pickingFolder = signal(false);
+  const pendingRuleToggles = signal<Record<string, { enabled: boolean; requestId: string }>>({});
   let lastBotId = untracked(currentRuntimeBot)?.id ?? "";
   effect(() => {
     const id = currentRuntimeBot()?.id ?? "";
@@ -63,7 +68,32 @@ export function BotConfiguration() {
       lastBotId = id;
       modelExpanded.set(false);
       folder.set("");
+      pendingRuleToggles.set({});
     }
+  });
+
+  effect(() => {
+    const current = pendingRuleToggles();
+    const ruleIds = Object.keys(current);
+    if (ruleIds.length === 0) return;
+    let dirty = false;
+    const next = { ...current };
+    for (const ruleId of ruleIds) {
+      const entry = current[ruleId]!;
+      const status = requestStatus(entry.requestId);
+      if (!status || status.status === "pending") continue;
+      delete next[ruleId];
+      dirty = true;
+      if (status.status === "failed") {
+        const target = untracked(() => runtime().rules.find((r) => r.id === ruleId));
+        notify(
+          "error",
+          `切换规矩${target ? `「${target.name}」` : ""}失败：${status.message}`,
+          entry.requestId,
+        );
+      }
+    }
+    if (dirty) untracked(() => pendingRuleToggles.set(next));
   });
 
   const folders = () => currentRuntimeBot()?.folders ?? [];
@@ -129,6 +159,54 @@ export function BotConfiguration() {
     const bot = currentRuntimeBot();
     return summarizeAutomation(runtime().rules, runtime().routines, bot?.id ?? "");
   });
+
+  const botRules = computed(() => {
+    const id = currentRuntimeBot()?.id ?? "";
+    return runtime().rules.filter((rule) => rule.botId === id);
+  });
+
+  const previewRules = computed(() => botRules().slice(0, 3));
+
+  const botRoutines = computed(() => {
+    const id = currentRuntimeBot()?.id ?? "";
+    const own = runtime().routines.filter((routine) => routine.botId === id);
+    const active = own.filter((r) => !r.settlement);
+    const settled = own.filter((r) => Boolean(r.settlement));
+    return [...active, ...settled];
+  });
+
+  const previewRoutines = computed(() => botRoutines().slice(0, 3));
+
+  const worksById = computed(() => {
+    const id = currentRuntimeBot()?.id ?? "";
+    const map = new Map<string, Work>();
+    for (const work of runtime().works) {
+      if (work.ownerBotId === id) map.set(work.id, work);
+    }
+    return map;
+  });
+
+  const assigneeTitle = (assignee: string) =>
+    assigneeOptions().find((opt) => opt.value === assignee)?.title ?? assignee;
+
+  const isRuleEffectiveEnabled = (rule: RouteRule): boolean => {
+    const optimistic = pendingRuleToggles()[rule.id];
+    if (optimistic) return optimistic.enabled;
+    return rule.enabled && rule.confirmed;
+  };
+
+  const toggleRuleQuick = (rule: RouteRule, nextEnabled: boolean) => {
+    const reqId = requestId();
+    pendingRuleToggles.set({
+      ...untracked(pendingRuleToggles),
+      [rule.id]: { enabled: nextEnabled, requestId: reqId },
+    });
+    const nextRule = sanitizeHerdrRulePatch(
+      { ...rule, enabled: nextEnabled, confirmed: true },
+      runtime().connectors,
+    );
+    command({ type: "rule.upsert", rule: nextRule }, reqId);
+  };
 
   return (
     <View class="w-full min-w-0 self-stretch gap-3.5" testID="bot-configuration">
@@ -570,76 +648,246 @@ export function BotConfiguration() {
             </View>
 
             {/* Group 4: 派工自动化、协作与权限 */}
-            <View class="gap-2" testID="bot-config-group-automation-collab">
-              <View class="flex-row items-center justify-between gap-2 px-0.5">
-                <Text role="header" class="text-caption font-semibold text-faint-foreground">派工自动化</Text>
-              </View>
-
-              <View class="rounded-row border border-border-subtle bg-card">
-                <Pressable
-                  onPress={() => openBotConfiguration("rules")}
-                  testID="bot-config-rules"
-                  accessibilityLabel="规矩"
-                  class="flex-row items-center gap-2.5 px-3 py-2.5 hover:bg-secondary active:bg-chip"
-                >
-                  <View class="size-8 shrink-0 items-center justify-center rounded-field bg-surface-subtle">
-                    <Icon name="layers" size={15} color={token("icon-foreground")} />
-                  </View>
-                  <View class="min-w-0 flex-1 gap-0.5">
-                    <Text class="line-clamp-1 text-label font-medium text-foreground">派工规矩</Text>
-                    <Text class="line-clamp-1 text-caption text-muted-foreground">
-                      {automation().rulesTotal > 0
-                        ? `${automation().rulesEnabled}/${automation().rulesTotal} 启用 · 自动匹配派活对象`
-                        : "按关键词、目录或类别自动派活"}
-                    </Text>
-                  </View>
-                  <View class="shrink-0 flex-row items-center gap-1">
-                    <If when={automation().rulesTotal > 0}>
+            <View class="gap-3" testID="bot-config-group-automation-collab">
+              {/* 派工规矩紧凑摘要卡片组 */}
+              <View class="gap-1.5" testID="bot-config-rules-section">
+                <View class="flex-row items-center justify-between gap-2 px-0.5">
+                  <View class="flex-row items-center gap-1.5">
+                    <Text role="header" class="text-caption font-semibold text-faint-foreground">派工规矩</Text>
+                    <If when={botRules().length > 0}>
                       <Text
                         style={tabular}
                         testID="bot-config-rules-count"
-                        class="text-caption text-muted-foreground"
+                        class="text-[11px] font-medium text-faint-foreground"
                       >
-                        {`${automation().rulesTotal} 条`}
+                        {`${automation().rulesEnabled}/${automation().rulesTotal} 启用`}
                       </Text>
                     </If>
-                    <Icon name="chevronRight" size={14} color={token("faint-foreground")} />
                   </View>
-                </Pressable>
+                  <Pressable
+                    onPress={() => openBotConfiguration("rules", { createNew: true })}
+                    testID="bot-config-rules-new"
+                    accessibilityLabel="新建派工规矩"
+                    class="flex-row items-center gap-1 rounded-control px-1.5 py-0.5 hover:bg-chip active:bg-nav-active"
+                  >
+                    <Icon name="plus" size={12} color={token("muted-foreground")} />
+                    <Text class="text-caption font-medium text-muted-foreground">新建</Text>
+                  </Pressable>
+                </View>
 
-                <Pressable
-                  onPress={() => openBotConfiguration("routines")}
-                  testID="bot-config-routines"
-                  accessibilityLabel="例行任务"
-                  class="flex-row items-center gap-2.5 border-t border-divider px-3 py-2.5 hover:bg-secondary active:bg-chip"
+                <If
+                  when={botRules().length > 0}
+                  else={
+                    <View class="items-start gap-2 rounded-row border border-dashed border-input bg-card px-3 py-3">
+                      <Text class="text-caption text-muted-foreground">
+                        按关键词、目录或类别自动指定默认派活对象
+                      </Text>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon="plus"
+                        label="新建第一条规矩"
+                        onPress={() => openBotConfiguration("rules", { createNew: true })}
+                        testID="bot-config-rules"
+                      />
+                    </View>
+                  }
                 >
-                  <View class="size-8 shrink-0 items-center justify-center rounded-field bg-surface-subtle">
-                    <Icon name="clock" size={15} color={token("icon-foreground")} />
+                  <View class="rounded-row border border-border-subtle bg-card" testID="bot-config-rules-card">
+                    <Each of={previewRules()} key={(r) => r.id}>
+                      {(rule, index) => {
+                        const enabled = () => isRuleEffectiveEnabled(rule());
+                        const trigger = () => formatRuleCompactTrigger(rule());
+                        const target = () =>
+                          formatRuleCompactTarget(
+                            rule(),
+                            assigneeTitle(rule().assignee),
+                            runtime().connectors,
+                            herdrWorkspaces(),
+                          );
+                        return (
+                          <View
+                            class={`${index() > 0 ? "border-t border-divider" : ""} flex-row items-center gap-2 px-3 py-2.5`}
+                            testID={`bot-config-rule-row-${rule().id}`}
+                          >
+                            <Pressable
+                              onPress={() => openBotConfiguration("rules", { itemId: rule().id })}
+                              testID={`bot-config-rule-item-${rule().id}`}
+                              accessibilityLabel={`编辑规矩 ${rule().name}`}
+                              class="min-w-0 flex-1 gap-0.5 rounded-control hover:bg-secondary/60 active:bg-chip"
+                            >
+                              <View class="flex-row flex-wrap items-center gap-1.5">
+                                <Text
+                                  class={`line-clamp-1 text-label font-medium ${
+                                    enabled() ? "text-foreground" : "text-muted-foreground"
+                                  }`}
+                                >
+                                  {rule().name}
+                                </Text>
+                                <If when={rule().askFirst}>
+                                  <View class="rounded-full bg-feedback-warning-bg px-1.5 py-0.5">
+                                    <Text class="text-[10px] font-medium text-feedback-warning">先问</Text>
+                                  </View>
+                                </If>
+                                <If when={!enabled()}>
+                                  <View class="rounded-full bg-surface-subtle px-1.5 py-0.5">
+                                    <Text class="text-[10px] font-medium text-muted-foreground">已停用</Text>
+                                  </View>
+                                </If>
+                              </View>
+                              <Text class="line-clamp-1 text-caption text-muted-foreground">
+                                {`${trigger()} → ${target()}`}
+                              </Text>
+                            </Pressable>
+                            <View class="shrink-0">
+                              <Switch
+                                label={`快捷启用规矩 ${rule().name}`}
+                                checked={enabled()}
+                                onChange={(next) => toggleRuleQuick(rule(), next)}
+                                testID={`bot-config-rule-toggle-${rule().id}`}
+                              />
+                            </View>
+                          </View>
+                        );
+                      }}
+                    </Each>
+                    <Pressable
+                      onPress={() => openBotConfiguration("rules")}
+                      testID="bot-config-rules"
+                      accessibilityLabel="规矩"
+                      class="flex-row items-center justify-between gap-2 border-t border-divider px-3 py-2 hover:bg-secondary active:bg-chip"
+                    >
+                      <Text style={tabular} class="text-caption font-medium text-muted-foreground">
+                        {`管理全部 ${botRules().length} 条规矩`}
+                      </Text>
+                      <Icon name="chevronRight" size={13} color={token("faint-foreground")} />
+                    </Pressable>
                   </View>
-                  <View class="min-w-0 flex-1 gap-0.5">
-                    <Text class="line-clamp-1 text-label font-medium text-foreground">例行任务</Text>
-                    <Text class="line-clamp-1 text-caption text-muted-foreground">
-                      {automation().routinesActive > 0
-                        ? `${automation().routinesEnabled}/${automation().routinesActive} 活跃 · 定时或接力执行`
-                        : "定时巡检或上游事项完成后接力"}
-                    </Text>
-                  </View>
-                  <View class="shrink-0 flex-row items-center gap-1">
-                    <If when={automation().routinesTotal > 0}>
+                </If>
+              </View>
+
+              {/* 例行任务紧凑摘要卡片组 */}
+              <View class="gap-1.5" testID="bot-config-routines-section">
+                <View class="flex-row items-center justify-between gap-2 px-0.5">
+                  <View class="flex-row items-center gap-1.5">
+                    <Text role="header" class="text-caption font-semibold text-faint-foreground">例行任务</Text>
+                    <If when={botRoutines().length > 0}>
                       <Text
                         style={tabular}
                         testID="bot-config-routines-count"
-                        class="text-caption text-muted-foreground"
+                        class="text-[11px] font-medium text-faint-foreground"
                       >
-                        {`${automation().routinesTotal} 条`}
+                        {`${automation().routinesEnabled}/${automation().routinesActive} 活跃`}
                       </Text>
                     </If>
-                    <Icon name="chevronRight" size={14} color={token("faint-foreground")} />
                   </View>
-                </Pressable>
+                  <Pressable
+                    onPress={() => openBotConfiguration("routines", { createNew: true })}
+                    testID="bot-config-routines-new"
+                    accessibilityLabel="新建例行任务"
+                    class="flex-row items-center gap-1 rounded-control px-1.5 py-0.5 hover:bg-chip active:bg-nav-active"
+                  >
+                    <Icon name="plus" size={12} color={token("muted-foreground")} />
+                    <Text class="text-caption font-medium text-muted-foreground">新建</Text>
+                  </Pressable>
+                </View>
+
+                <If
+                  when={botRoutines().length > 0}
+                  else={
+                    <View class="items-start gap-2 rounded-row border border-dashed border-input bg-card px-3 py-3">
+                      <Text class="text-caption text-muted-foreground">
+                        定时巡检或上游事项完成后自动接力
+                      </Text>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon="plus"
+                        label="新建例行任务"
+                        onPress={() => openBotConfiguration("routines", { createNew: true })}
+                        testID="bot-config-routines"
+                      />
+                    </View>
+                  }
+                >
+                  <View class="rounded-row border border-border-subtle bg-card" testID="bot-config-routines-card">
+                    <Each of={previewRoutines()} key={(r) => r.id}>
+                      {(routine, index) => {
+                        const card = () => formatRoutineCompactCard(routine(), worksById());
+                        const isSchedule = () => card().mode === "schedule";
+                        return (
+                          <View
+                            class={`${index() > 0 ? "border-t border-divider" : ""} flex-row items-center gap-2 px-3 py-2.5`}
+                            testID={`bot-config-routine-row-${routine().id}`}
+                          >
+                            <Pressable
+                              onPress={() => openBotConfiguration("routines", { itemId: routine().id })}
+                              testID={`bot-config-routine-item-${routine().id}`}
+                              accessibilityLabel={`编辑例行 ${routine().name}`}
+                              class="min-w-0 flex-1 flex-row items-center gap-2 rounded-control hover:bg-secondary/60 active:bg-chip"
+                            >
+                              <View class="size-7 shrink-0 items-center justify-center rounded-control bg-surface-subtle">
+                                <Icon
+                                  name={isSchedule() ? "clock" : "gitBranch"}
+                                  size={13}
+                                  color={token(routine().enabled && !card().settled ? "icon-foreground" : "faint-foreground")}
+                                />
+                              </View>
+                              <View class="min-w-0 flex-1 gap-0.5">
+                                <View class="flex-row flex-wrap items-center gap-1">
+                                  <Text
+                                    class={`line-clamp-1 text-label font-medium ${
+                                      routine().enabled && !card().settled ? "text-foreground" : "text-muted-foreground"
+                                    }`}
+                                  >
+                                    {routine().name}
+                                  </Text>
+                                  <View
+                                    class={`rounded-full px-1.5 py-0.5 ${
+                                      isSchedule() ? "bg-surface-subtle" : "bg-feedback-info-bg"
+                                    }`}
+                                  >
+                                    <Text
+                                      class={`text-[10px] font-medium ${
+                                        isSchedule() ? "text-muted-foreground" : "text-feedback-info"
+                                      }`}
+                                    >
+                                      {card().modeLabel}
+                                    </Text>
+                                  </View>
+                                </View>
+                                <Text class="line-clamp-1 text-caption text-muted-foreground">{card().summary}</Text>
+                              </View>
+                            </Pressable>
+                            <View class="shrink-0">
+                              <Switch
+                                label={`快捷启用例行 ${routine().name}`}
+                                checked={routine().enabled}
+                                disabled={!card().canToggle}
+                                onChange={(on) => setTaskEnabled(bot().id, routine().id, on)}
+                                testID={`bot-config-routine-toggle-${routine().id}`}
+                              />
+                            </View>
+                          </View>
+                        );
+                      }}
+                    </Each>
+                    <Pressable
+                      onPress={() => openBotConfiguration("routines")}
+                      testID="bot-config-routines"
+                      accessibilityLabel="例行任务"
+                      class="flex-row items-center justify-between gap-2 border-t border-divider px-3 py-2 hover:bg-secondary active:bg-chip"
+                    >
+                      <Text style={tabular} class="text-caption font-medium text-muted-foreground">
+                        {`管理全部 ${botRoutines().length} 条例行`}
+                      </Text>
+                      <Icon name="chevronRight" size={13} color={token("faint-foreground")} />
+                    </Pressable>
+                  </View>
+                </If>
               </View>
 
-              <View class="gap-1.5 pt-0.5">
+              <View class="gap-1.5">
                 <View class="px-0.5">
                   <Text role="header" class="text-caption font-semibold text-faint-foreground">协作与权限</Text>
                 </View>
@@ -800,43 +1048,44 @@ export function BotConfigurationDialog() {
   const selection = () => (modal() === "botConfiguration" ? botConfiguration() : null);
   const owner = () => runtime().bots.find((bot) => bot.id === selection()?.botId);
   const isRuleOrRoutine = () => selection()?.section === "rules" || selection()?.section === "routines";
-  const title = () => (selection()?.section === "rules" ? "规矩" : "例行");
-  const ruleEditor = createRuleEditorController();
-  effect(() => {
-    const entry = selection();
-    if (!entry || entry.section !== "rules") {
-      untracked(() => ruleEditor.close());
-    }
-  });
+  const title = () => (selection()?.section === "rules" ? "派工规矩工作台" : "例行任务工作台");
 
   return (
     <>
       <Modal
-        open={Boolean(owner()) && isRuleOrRoutine() && !ruleEditor.draft()}
+        open={Boolean(owner()) && isRuleOrRoutine()}
         onClose={closeModal}
-        width={Math.min(selection()?.section === "rules" ? 600 : 560, windowSize().width - 32)}
-        height={Math.min(selection()?.section === "rules" ? 640 : 620, windowSize().height - 32)}
+        width={Math.min(selection()?.section === "rules" ? 840 : 820, windowSize().width - 32)}
+        height={Math.min(660, windowSize().height - 32)}
         feedbackWithinCard
         testID="bot-configuration-dialog"
       >
         <ModalHeader title={`${owner()?.name ?? ""} · ${title()}`} onClose={closeModal} />
         <If when={selection() && isRuleOrRoutine() ? selection() : null}>
           {(entry) => (
-            <Scroll
+            <View
               class="min-h-0 flex-1"
-              contentClass="gap-2.5 px-6 py-5"
-              testID={`bot-config-${entry().section}-editor`}
+              testID={entry().section === "rules" ? "bot-config-rules-editor" : undefined}
             >
               {entry().section === "rules" ? (
-                <RuleConfiguration botId={entry().botId} editor={ruleEditor} />
+                <RuleConfiguration
+                  botId={entry().botId}
+                  initialRuleId={entry().itemId}
+                  initialCreateNew={entry().createNew}
+                  onClose={closeModal}
+                />
               ) : (
-                <RoutineConfiguration botId={entry().botId} />
+                <RoutineConfiguration
+                  botId={entry().botId}
+                  initialRoutineId={entry().itemId}
+                  initialCreateNew={entry().createNew}
+                  onClose={closeModal}
+                />
               )}
-            </Scroll>
+            </View>
           )}
         </If>
       </Modal>
-      <RuleEditorModal editor={ruleEditor} />
       <BotAvatarModal
         open={selection()?.section === "avatar"}
         bot={owner()}

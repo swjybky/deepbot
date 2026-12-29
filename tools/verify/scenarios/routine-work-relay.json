@@ -1,7 +1,7 @@
 {
   "feature": "bot-configuration",
   "order": 65,
-  "description": "在管理例行创建事项完成接力例行→动态「即将进行」与事项详情「完成后接力」展示→上游验收后自动接力发起阶段二，已触发例行移出即将进行并在管理例行置灰",
+  "description": "在例行工作台创建事项完成接力例行→动态「即将触发」展示→上游验收后自动接力发起阶段二，已触发例行移出即将触发并在例行工作台归入已结束区置灰",
   "steps": [
     {
       "wait": "id:composer-input"
@@ -9,7 +9,7 @@
     {
       "type": [
         "id:composer-input",
-        "VERIFY_TOOL work_start {\"reply\": \"阶段一已开 {{token}}\", \"title\": \"上游事项{{token}}\", \"goal\": \"核对清单{{token}}\", \"criteria\": [\"清单存在\"], \"assignee\": \"self\"}"
+        "VERIFY_TOOL work_start {\"reply\":\"阶段一已开 {{token}}\",\"title\":\"上游{{token}}\",\"goal\":\"清单{{token}}\",\"criteria\":[\"ok\"]}"
       ]
     },
     {
@@ -19,115 +19,91 @@
       "wait": "text:阶段一已开 {{token}}"
     },
     {
-      "waitText": "目标：核对清单{{token}}"
+      "waitText": "目标：清单{{token}}"
     },
     {
       "press": "id:bot-pill"
     },
     {
-      "press": "id:bot-info-tab-activity"
-    },
-    {
       "raw": "const openBtn = app.shows(\"id:routines-manage\") ? \"id:routines-manage\" : \"id:routines-empty\"; await app.press(openBtn);"
     },
     {
-      "wait": "id:routine-trigger-kind"
+      "wait": "id:bot-config-routines-editor"
     },
     {
-      "select": [
-        "id:routine-trigger-kind",
-        "事项完成后"
-      ]
+      "raw": "if (app.shows(\"id:routine-create\") && !app.shows(\"id:routine-draft-item\")) await app.press(\"id:routine-create\");"
+    },
+    {
+      "press": "id:routine-mode-work-done"
     },
     {
       "wait": "id:routine-work-select"
     },
     {
-      "select": [
-        "id:routine-work-select",
-        "上游事项{{token}} · 验收中"
-      ]
+      "raw": "if (!app.shows(\"id:routine-work-select >> text:上游{{token}} · 验收中\")) { await app.press(\"id:routine-work-select\"); await app.waitFor(\"上游{{token}} · 验收中\", { timeout: 20000 }); await app.press(\"上游{{token}} · 验收中\"); }"
     },
     {
       "type": [
         "id:routine-name",
-        "接力例行{{token}}"
+        "接力{{token}}"
       ]
     },
     {
       "type": [
         "id:routine-prompt",
-        "VERIFY_TOOL work_start {\"reply\": \"阶段二自动接力已发起 {{token}}\", \"title\": \"下游事项{{token}}\", \"goal\": \"接力发布{{token}}\", \"criteria\": [\"发布完成\"], \"assignee\": \"self\"}"
+        "VERIFY_TOOL work_start {\"reply\":\"阶段二接力 {{token}}\",\"title\":\"下游{{token}}\",\"goal\":\"发布\",\"criteria\":[\"ok\"]}"
       ]
     },
     {
-      "screenshot": "relay-draft"
+      "press": "id:routine-save"
     },
     {
-      "press": "id:routine-add"
-    },
-    {
-      "wait": "text:等待「上游事项{{token}}」完成 · 一次"
+      "wait": "id:routine-status-banner >> text:等待「上游{{token}}」完成 · 一次"
     },
     {
       "screenshot": "relay-added"
     },
     {
-      "press": "id:bot-configuration-dialog >> label:关闭"
+      "press": "id:routine-editor-cancel"
     },
     {
-      "wait": "text:等待「上游事项{{token}}」完成 · 一次"
+      "gone": "id:bot-configuration-dialog"
     },
     {
-      "screenshot": "relay-upcoming"
-    },
-    {
-      "press": "id:works-active >> text:上游事项{{token}}"
-    },
-    {
-      "wait": "id:work-detail-dialog"
-    },
-    {
-      "wait": "id:work-relay-routines"
-    },
-    {
-      "wait": "id:work-relay-routines >> text:接力例行{{token}}"
-    },
-    {
-      "screenshot": "work-detail-relay"
-    },
-    {
-      "press": "id:work-detail-dialog >> label:关闭"
+      "wait": "text:等待「上游{{token}}」完成 · 一次"
     },
     {
       "type": [
         "id:composer-input",
-        "VERIFY_TOOL work_review {\"workId\": \"$WORK_ID(上游事项{{token}})\", \"accepted\": true, \"checks\": [\"清单存在\"], \"reply\": \"上游验收通过 {{token}}\"}"
+        "VERIFY_TOOL work_review {\"workId\":\"$WORK_ID(上游{{token}})\",\"accepted\":true,\"checks\":[\"ok\"],\"reply\":\"验收通过 {{token}}\"}"
       ]
     },
     {
       "press": "id:composer-send"
     },
     {
-      "wait": "text:上游验收通过 {{token}}"
+      "wait": "text:验收通过 {{token}}"
     },
     {
-      "wait": "text:阶段二自动接力已发起 {{token}}"
+      "wait": "text:阶段二接力 {{token}}"
     },
     {
-      "screenshot": "stage2-relayed"
-    },
-    {
-      "noText": "等待「上游事项{{token}}」完成 · 一次"
+      "noText": "等待「上游{{token}}」完成 · 一次"
     },
     {
       "press": "id:routines-manage"
     },
     {
-      "wait": "text:已触发 · 「上游事项{{token}}」已完成"
+      "raw": "if (app.shows(\"id:routine-workbench-back-list\")) await app.press(\"id:routine-workbench-back-list\");"
     },
     {
-      "disabled": "label:接力例行{{token}}"
+      "wait": "id:routine-settled-group"
+    },
+    {
+      "wait": "text:已触发 · 「上游{{token}}」已完成"
+    },
+    {
+      "disabled": "label:接力{{token}}"
     },
     {
       "screenshot": "relay-settled"

@@ -10,6 +10,10 @@ export type AppSurface = "bot" | "herdr";
 export type SidebarMode = "list" | "team";
 export type TeamManagementTarget = { teamId?: string; focusBotId?: string; mode?: "create" | "edit" };
 export type BotConfigurationSection = "rules" | "routines" | "avatar" | "instructions" | "skills";
+export type BotConfigurationOpenOptions = {
+  itemId?: string;
+  createNew?: boolean;
+};
 export type PreviewGalleryItem = {
   ref: import("../../../../packages/agent/src/protocol").PreviewRef;
   name: string;
@@ -52,7 +56,12 @@ export const libraryPreview = signal<LibraryEntry | null>(null);
 export const workDetailId = signal<string | null>(null);
 export const modalSourceRect = signal<ScreenRect | null>(null);
 export const botPillOriginRect = signal<ScreenRect | null>(null);
-export const botConfiguration = signal<{ botId: string; section: BotConfigurationSection } | null>(null);
+export const botConfiguration = signal<{
+  botId: string;
+  section: BotConfigurationSection;
+  itemId?: string;
+  createNew?: boolean;
+} | null>(null);
 export const supervisorMembersBotId = signal<string | null>(null);
 export const sidebarMode = signal<SidebarMode>("list");
 export const teamManagementTarget = signal<TeamManagementTarget | null>(null);
@@ -157,10 +166,15 @@ export function openWorkDetail(id: string, sourceRect?: ScreenRect | null) {
   openModal("workDetail");
 }
 
-export function openBotConfiguration(section: BotConfigurationSection) {
+export function openBotConfiguration(section: BotConfigurationSection, options?: BotConfigurationOpenOptions) {
   const botId = currentBot().id;
   if (!botId) return;
-  botConfiguration.set({ botId, section });
+  botConfiguration.set({
+    botId,
+    section,
+    ...(options?.itemId ? { itemId: options.itemId } : {}),
+    ...(options?.createNew ? { createNew: true } : {}),
+  });
   openModal("botConfiguration");
 }
 

@@ -20,16 +20,17 @@ test("remote panel shows unified empty states for activity while keeping library
   expect(app.count("id:peer-panel >> text:暂无")).toBe(0);
 });
 
-test("remote activity panel unifies work cards, routine cards, routines subview, and live deltas", async () => {
+test("remote activity panel aligns visual cards, semantic status badges, compact routine group, and live deltas while staying read-only", async () => {
   const app = await open("../PeerPanelFixture.tsx", { width: 420, height: 800, platform: "linux", host: { params: { mode: "populated" } } });
   await app.waitFor("text:整理远端项目资料");
   await app.waitFor("text:每日早报");
   expect(app.shows("id:peer-work-w1 >> id:peer-work-w1-running")).toBe(true);
+  expect(app.shows("id:peer-work-w1 >> text:进行中")).toBe(true);
   expect(app.shows("id:peer-work-w2 >> id:peer-work-w2-running")).toBe(false);
-  expect(app.shows("id:peer-works-active >> text:进行中")).toBe(false);
-  expect(app.shows("id:peer-works-active >> text:等待")).toBe(false);
+  expect(app.shows("id:peer-work-w2 >> text:等待")).toBe(true);
   expect(app.shows("id:peer-works-active >> text:›")).toBe(false);
 
+  expect(app.shows("id:peer-upcoming-card")).toBe(true);
   expect(app.shows("id:peer-upcoming-routine-0 >> text:每日早报")).toBe(true);
   expect(app.shows("id:peer-upcoming-routine-0 >> text:已启用")).toBe(true);
   expect(app.shows("id:peer-upcoming-routine-1 >> text:每周巡检")).toBe(true);
@@ -37,7 +38,6 @@ test("remote activity panel unifies work cards, routine cards, routines subview,
   expect(app.shows("text:每周巡检 · 已暂停")).toBe(false);
   expect(app.count("id:peer-upcoming >> role:switch")).toBe(0);
   expect(app.shows("id:peer-upcoming >> id:peer-routines >> text:全部例行")).toBe(true);
-  expect(app.shows("id:peer-upcoming >> text:›")).toBe(false);
 
   await app.press("id:peer-work-w1");
   await app.waitFor("text:核对远端动态面板表现");
@@ -48,7 +48,7 @@ test("remote activity panel unifies work cards, routine cards, routines subview,
   await app.waitFor("id:peer-routines-list");
   await app.waitFor("id:peer-routine-r1 >> text:已启用");
   expect(app.shows("id:peer-routine-r2 >> text:已暂停")).toBe(true);
-  expect(app.shows("id:peer-routines-list >> text:›")).toBe(false);
+  expect(app.count("id:peer-routines-list >> role:switch")).toBe(0);
   await app.press("id:peer-panel-back");
   await app.waitFor("id:peer-upcoming");
 
@@ -75,6 +75,7 @@ test("local and remote bot activity panels match in populated and empty states",
   await app.press("id:bot-remote-b");
   await app.waitFor("id:peer-works-active >> id:peer-work-rw1 >> id:peer-work-rw1-running");
   expect(app.shows("id:peer-work-rw2")).toBe(true);
+  expect(app.shows("id:peer-upcoming-card")).toBe(true);
   expect(app.shows("id:peer-upcoming-routine-0 >> text:每日早报")).toBe(true);
   expect(app.shows("id:peer-upcoming-routine-0 >> text:已启用")).toBe(true);
   expect(app.shows("id:peer-upcoming-routine-1 >> text:每周巡检")).toBe(true);

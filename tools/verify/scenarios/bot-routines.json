@@ -1,6 +1,6 @@
 {
   "feature": "bot-configuration",
-  "description": "从「动态」的例行入口新增一条例行，「即将进行」出现它",
+  "description": "在单层双栏例行工作台用定时快捷预设新增例行、验证侧栏摘要卡片与快捷启停，以及显式确认删除",
   "steps": [
     {
       "wait": "id:bot-pill"
@@ -18,6 +18,12 @@
       "wait": "id:bot-config-routines-editor"
     },
     {
+      "press": "id:routine-create"
+    },
+    {
+      "press": "id:routine-preset-daily-morning"
+    },
+    {
       "type": [
         "id:routine-name",
         "例行{{token}}"
@@ -33,16 +39,16 @@
       "screenshot": "routine-draft"
     },
     {
-      "press": "id:routine-add"
+      "press": "id:routine-save"
     },
     {
-      "waitText": "例行{{token}}"
+      "wait": "id:routine-list >> text:例行{{token}}"
     },
     {
       "screenshot": "routine-added"
     },
     {
-      "press": "label:关闭"
+      "press": "id:bot-configuration-dialog >> label:关闭"
     },
     {
       "gone": "id:bot-config-routines-editor"
@@ -52,6 +58,27 @@
     },
     {
       "screenshot": "upcoming"
+    },
+    {
+      "press": "id:bot-info-tab-configuration"
+    },
+    {
+      "wait": "id:bot-config-routines-card"
+    },
+    {
+      "wait": "id:bot-config-routines-card >> text:例行{{token}}"
+    },
+    {
+      "press": "label:快捷启用例行 例行{{token}}"
+    },
+    {
+      "wait": "id:bot-config-routines-card >> text:/已暂停/"
+    },
+    {
+      "press": "label:快捷启用例行 例行{{token}}"
+    },
+    {
+      "screenshot": "routine-sidebar-summary"
     }
   ]
 }

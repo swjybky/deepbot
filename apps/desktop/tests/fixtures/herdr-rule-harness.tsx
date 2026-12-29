@@ -1,5 +1,5 @@
 /** Isolated test harness for RuleConfiguration Herdr fields without coupling to FixtureApp.tsx. */
-import { host, mount, Scroll, Storage, View } from "nsh";
+import { host, mount, Storage, View } from "nsh";
 import type { AgentMessage, HostMessage, Snapshot } from "../../../../packages/agent/src/protocol";
 import { FeedbackHost } from "../../ui/components";
 import { RuleConfiguration } from "../../ui/features/bot-info/RuleConfiguration";
@@ -174,10 +174,10 @@ connectAgent();
 
 function HerdrRuleHarness() {
   return (
-    <View class="flex-1 bg-background p-6">
-      <Scroll class="min-h-0 flex-1" contentClass="gap-2.5" testID="bot-config-rules-editor">
+    <View class="flex-1 bg-background p-4">
+      <View class="min-h-0 flex-1 overflow-hidden rounded-dialog border border-border bg-card" testID="bot-config-rules-editor">
         <RuleConfiguration botId="xiaocai" />
-      </Scroll>
+      </View>
       <FeedbackHost />
     </View>
   );

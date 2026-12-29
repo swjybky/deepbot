@@ -9,11 +9,14 @@ import {
   sanitizeHerdrRulePatch,
 } from "../ui/features/bot-info/herdr-rule-model";
 import {
+  addRuleKeywords,
   createEmptyRuleDraft,
   draftToRule,
+  formatRuleLivePreview,
   formatRuleTargetSummary,
   formatRuleTriggerSummary,
   isRuleDraftValid,
+  removeRuleKeyword,
   ruleToDraft,
 } from "../ui/features/bot-info/rule-draft";
 
@@ -57,7 +60,7 @@ const SAMPLE_CONNECTOR: ConnectorStatus = {
   },
 };
 
-test("herdr rule model and draft helpers format summaries, validate drafts, and sanitize patches", () => {
+test("herdr rule model and draft helpers format summaries, live previews, keyword chips, and sanitize patches", () => {
   const agyModels = herdrRuleModelControl(SAMPLE_CONNECTOR, "agy", "gemini-4-neon");
   expect(agyModels.mode).toBe("select");
   expect(agyModels.options.map((o) => o.value)).toEqual(["", "gemini-4-neon", "gemini-pro-orchestrator-neon"]);
@@ -105,6 +108,12 @@ test("herdr rule model and draft helpers format summaries, validate drafts, and 
     "派给：Herdr · Antigravity · Gemini Neon · 思考 高 · 空间 本机空间 · 独立 worktree",
   );
 
+  // Keyword chip add/remove and natural language preview.
+  expect(addRuleKeywords("重构", "架构, 重构, 性能")).toBe("重构, 架构, 性能");
+  expect(removeRuleKeyword("重构, 架构, 性能", "架构")).toBe("重构, 性能");
+  const preview = formatRuleLivePreview(ruleToDraft(baseRule), "Herdr", [SAMPLE_CONNECTOR], workspaces);
+  expect(preview).toContain("当 关键词包含「重构」 时，交给 Herdr · Antigravity · Gemini Neon · 高思考 · 空间 本机空间 · 独立 worktree");
+
   // Draft round-trip and validation.
   const emptyDraft = createEmptyRuleDraft("xiaocai", "r-new");
   expect(isRuleDraftValid(emptyDraft)).toBe(false);
@@ -139,15 +148,16 @@ test("herdr rule model and draft helpers format summaries, validate drafts, and 
   );
 });
 
-test("RuleConfiguration creates, edits locally in modal, preserves order, and deletes rules", async () => {
+test("RuleConfiguration single-layer workbench supports live preview, keyword chips, two-column Herdr fields, order stability, and delete confirmation", async () => {
   const app = await open("./fixtures/herdr-rule-harness.tsx", {
-    width: 760,
-    height: 900,
+    width: 920,
+    height: 760,
     platform: "linux",
     reducedMotion: true,
   });
 
-  await app.waitFor("id:rule-create");
+  await app.waitFor("id:rule-workbench");
+  await app.waitFor("id:rule-live-preview");
 
   const pick = async (trigger: string, optionSelector: string) => {
     await app.press(trigger);
@@ -155,35 +165,39 @@ test("RuleConfiguration creates, edits locally in modal, preserves order, and de
     await app.press(optionSelector);
   };
 
-  // 1. Create first rule via standalone modal; local edits do not emit rule.upsert until save.
-  await app.press("id:rule-create");
-  await app.waitFor("id:rule-editor-dialog");
-
+  // 1. Create first rule in right editor directly (single-layer workbench, no nested modal).
   await app.type("id:rule-name", "反重力重构");
-  await app.type("id:rule-keywords", "重构");
+  await app.type("id:rule-keywords", "重构,架构");
+  await app.press("id:rule-keyword-add");
+  await app.waitFor("id:rule-keyword-chip-重构");
+  await app.waitFor("id:rule-keyword-chip-架构");
+  // Remove one chip and confirm live preview updates immediately.
+  await app.press("id:rule-keyword-remove-架构");
+  await app.waitFor("id:rule-keyword-chip-架构", { state: "gone" });
+  expect(app.shows("id:rule-live-preview >> text:/当 关键词包含「重构」 时，交给/")).toBe(true);
+
   await pick("id:rule-editor-assignee", "text:Herdr");
+  await app.waitFor("id:rule-editor-herdr-row-1");
+  await app.waitFor("id:rule-editor-herdr-row-2");
 
-  await app.waitFor("id:rule-editor-herdr-agent");
   await pick("id:rule-editor-herdr-agent", "text:Antigravity");
-
   await app.waitFor("id:rule-editor-herdr-model");
   await pick("id:rule-editor-herdr-model", "text:Gemini Neon (gemini-4-neon)");
-
   await app.waitFor("id:rule-editor-herdr-thinking");
   await pick("id:rule-editor-herdr-thinking", "text:高");
-
   await pick("id:rule-editor-herdr-space", "text:核心仓库 (+1) (/tmp/deepbot-project)");
   await app.press("label:在独立 Git Worktree 中运行");
 
-  // No IPC sent while editing locally in the modal.
+  expect(app.shows("id:rule-live-preview >> text:/Herdr · Antigravity · Gemini Neon · 高思考/")).toBe(true);
+
+  // No IPC sent while editing locally in workbench.
   expect(commands(app).filter((cmd) => cmd.type === "rule.upsert").length).toBe(0);
 
   await app.press("id:rule-editor-save");
-  await app.waitFor("id:rule-editor-dialog", { state: "gone" });
-
   await app.waitUntil(() => commands(app).filter((cmd) => cmd.type === "rule.upsert").length === 1);
   const first = commands(app).filter((cmd) => cmd.type === "rule.upsert")[0]?.rule as RouteRule;
   expect(first.name).toBe("反重力重构");
+  expect(first.match.keywords).toEqual(["重构"]);
   expect(first.assignee).toBe("herdr");
   expect(first.herdrAgent).toBe("agy");
   expect(first.herdrModel).toBe("gemini-4-neon");
@@ -191,15 +205,15 @@ test("RuleConfiguration creates, edits locally in modal, preserves order, and de
   expect(first.herdrSpace).toBe("hc:sp-main");
   expect(first.herdrWorktree).toBe(true);
 
-  await app.waitFor("text:派给：Herdr · Antigravity · Gemini Neon · 思考 高 · 空间 核心仓库 · 独立 worktree");
+  await app.waitFor(`id:rule-card-${first.id}`);
+  await app.waitFor(`id:rule-card-${first.id} >> text:→ Herdr · Antigravity · Gemini Neon · 思考 高 · 空间 核心仓库 · 独立 worktree`);
 
-  // 2. Create second rule to verify order stability.
+  // 2. Create second rule via left "新建规矩" button to verify order stability.
   await app.press("id:rule-create");
-  await app.waitFor("id:rule-editor-dialog");
   await app.type("id:rule-name", "周报整理");
   await app.type("id:rule-keywords", "周报");
   await app.press("id:rule-editor-save");
-  await app.waitFor("id:rule-editor-dialog", { state: "gone" });
+  await app.waitUntil(() => commands(app).filter((cmd) => cmd.type === "rule.upsert").length === 2);
   await app.waitFor("text:周报整理");
 
   const titlesOrder = () => app.texts().filter((t) => t === "反重力重构" || t === "周报整理");
@@ -208,35 +222,32 @@ test("RuleConfiguration creates, edits locally in modal, preserves order, and de
   // 3. Toggle first rule off -> order stays ["反重力重构", "周报整理"].
   await app.press(`id:rule-toggle-${first.id}`);
   await app.waitUntil(() => commands(app).filter((cmd) => cmd.type === "rule.upsert").length === 3);
-  await app.waitFor("text:已停用");
+  await app.waitFor(`id:rule-card-${first.id} >> text:已停用`);
   expect(titlesOrder()).toEqual(["反重力重构", "周报整理"]);
 
-  // 4. Edit first rule via modal -> switch model to Orchestrator (unsupported thinking) -> single upsert on save, order stays stable.
+  // 4. Select first rule in left pane -> switch model to Orchestrator (unsupported thinking) -> single upsert on save.
   await app.press(`id:rule-edit-${first.id}`);
-  await app.waitFor("id:rule-editor-dialog");
   await pick("id:rule-editor-herdr-model", "text:Orchestrator (Neon) (gemini-pro-orchestrator-neon)");
   await app.waitFor("id:rule-editor-herdr-thinking-note");
-  // Still 3 upserts before clicking save!
   expect(commands(app).filter((cmd) => cmd.type === "rule.upsert").length).toBe(3);
 
   await app.press("id:rule-editor-save");
-  await app.waitFor("id:rule-editor-dialog", { state: "gone" });
   await app.waitUntil(() => commands(app).filter((cmd) => cmd.type === "rule.upsert").length === 4);
   const updated = commands(app).filter((cmd) => cmd.type === "rule.upsert").at(-1)?.rule as RouteRule;
   expect(updated.herdrModel).toBe("gemini-pro-orchestrator-neon");
   expect(updated.herdrThinkingLevel).toBeUndefined();
   expect(titlesOrder()).toEqual(["反重力重构", "周报整理"]);
 
-  // 5. Delete confirmation: cancel keeps card, confirm removes it permanently.
-  await app.press(`id:rule-delete-${first.id}`);
-  await app.waitFor(`id:rule-delete-confirm-bar-${first.id}`);
-  await app.press(`id:rule-delete-cancel-${first.id}`);
-  await app.waitFor(`id:rule-delete-confirm-bar-${first.id}`, { state: "gone" });
+  // 5. Explicit delete confirmation in footer: cancel keeps rule, confirm deletes it permanently.
+  await app.press("id:rule-editor-delete");
+  await app.waitFor("id:rule-editor-delete-confirm-bar");
+  await app.press("id:rule-editor-delete-cancel");
+  await app.waitFor("id:rule-editor-delete-confirm-bar", { state: "gone" });
   expect(app.shows(`id:rule-card-${first.id}`)).toBe(true);
 
-  await app.press(`id:rule-delete-${first.id}`);
-  await app.waitFor(`id:rule-delete-confirm-${first.id}`);
-  await app.press(`id:rule-delete-confirm-${first.id}`);
+  await app.press("id:rule-editor-delete");
+  await app.waitFor("id:rule-editor-delete-confirm");
+  await app.press("id:rule-editor-delete-confirm");
   await app.waitFor(`id:rule-card-${first.id}`, { state: "gone" });
   expect(commands(app).filter((cmd) => cmd.type === "rule.delete").at(-1)).toMatchObject({
     botId: "xiaocai",
@@ -247,29 +258,25 @@ test("RuleConfiguration creates, edits locally in modal, preserves order, and de
 
 test("RuleConfiguration optimistically toggles switch immediately and rolls back with toast on failure", async () => {
   const app = await open("./fixtures/herdr-rule-harness.tsx", {
-    width: 760,
-    height: 900,
+    width: 920,
+    height: 760,
     platform: "linux",
     reducedMotion: true,
     host: { params: { failToggleKeyword: "回滚测试" } },
   });
 
-  await app.waitFor("id:rule-create");
-  await app.press("id:rule-create");
-  await app.waitFor("id:rule-editor-dialog");
+  await app.waitFor("id:rule-workbench");
   await app.type("id:rule-name", "失败回滚规矩");
   await app.type("id:rule-keywords", "回滚测试");
   await app.press("id:rule-editor-save");
-  await app.waitFor("id:rule-editor-dialog", { state: "gone" });
-  await app.waitFor("text:失败回滚规矩");
-
+  await app.waitUntil(() => commands(app).filter((cmd) => cmd.type === "rule.upsert").length === 1);
   const created = commands(app).find((cmd) => cmd.type === "rule.upsert")?.rule as RouteRule;
+  await app.waitFor(`id:rule-card-${created.id}`);
 
-  // Toggle off: backend will fail after 120ms, but UI reflects "已停用" immediately!
+  // Toggle off: backend fails after 120ms, UI reflects "已停用" immediately then rolls back!
   await app.press(`id:rule-toggle-${created.id}`);
-  expect(app.shows("text:已停用")).toBe(true);
+  expect(app.shows(`id:rule-card-${created.id} >> text:已停用`)).toBe(true);
 
-  // After failure arrives, UI rolls back to enabled and displays error toast.
-  await app.waitFor("text:已停用", { state: "gone" });
+  await app.waitFor(`id:rule-card-${created.id} >> text:已停用`, { state: "gone" });
   await app.waitUntil(() => app.texts().some((t) => t.includes("模拟保存失败")));
 });
