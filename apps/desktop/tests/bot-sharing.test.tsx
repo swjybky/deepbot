@@ -20,7 +20,7 @@ const failures = [
 ] as const;
 
 function sent(app: { storage(): Record<string, string> }, type: string) {
-  const commands: { type: string }[] = JSON.parse(app.storage().commands ?? "[]");
+  const commands: { type: string; requestId: string }[] = JSON.parse(app.storage().commands ?? "[]");
   return commands.filter(command => command.type === type);
 }
 
@@ -147,6 +147,26 @@ test("authors and share badges follow the viewer, and the guest can read all Bot
   await app.press("id:bot-info-tab-configuration");
   await app.waitFor("id:peer-panel >> text:先核对再归档");
   expect(app.shows("id:bot-config-rules")).toBe(false);
+});
+
+test("guest sends reconcile scoped echoes once per click across delta and snapshot", async () => {
+  const app = await open("../BotSharingFixture.tsx", desktop);
+  await app.waitFor(guestRow);
+  await app.press(guestRow);
+  await app.waitFor("id:message-viewer-person");
+  const text = "明天的例会几点开始？";
+  for (const [index, via] of ["delta", "snapshot"].entries()) {
+    await app.type("id:composer-input", text);
+    await app.press("id:composer-send");
+    const sends = sent(app, "message.send");
+    expect(sends).toHaveLength(index + 1);
+    const id = sends[index]!.requestId;
+    await app.waitFor(`id:message-pending-${id}`);
+    await app.host.send("confirm-guest-send", via);
+    await app.waitFor(`id:message-confirmed-${id}`);
+    expect(app.count("id:chat-scroll >> text:" + text)).toBe(index + 1);
+    expect(app.shows(`id:message-pending-${id}`)).toBe(false);
+  }
 });
 
 test("guest card scope blocks unwanted attention.reply even when called directly, and placeholders update live", async () => {

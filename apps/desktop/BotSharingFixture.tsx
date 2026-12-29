@@ -1,3 +1,4 @@
+import { createHash } from "crypto";
 import { host, mount, Storage, View } from "nsh";
 import { emptySnapshot } from "../../packages/agent/src/defaults";
 import type { Attention, Bot, EventPayload, HostMessage, Message, MessageAuthor, PanelResult, PanelTopic, ShareGrant, Snapshot } from "../../packages/agent/src/protocol";
@@ -149,6 +150,18 @@ setAgentTransport({
 });
 host.on("revoke", () => revoke("owner"));
 host.on("restore", () => { current = fixtureSnapshot; refresh(); });
+host.on("confirm-guest-send", via => {
+  const cmd = commands.findLast(c => c.type === "message.send");
+  if (cmd?.type !== "message.send" || cmd.botId !== guest.id) throw new Error("Missing guest send");
+  const message = {
+    ...personMessage("confirmed-" + cmd.requestId, { kind: "person", id: "acct:guest" }, guest, cmd.text),
+    requestId: `share:${grant.grantId}:${createHash("sha256").update(cmd.requestId).digest("hex")}`,
+    createdAt: Date.now(),
+  };
+  current = { ...current, messages: [...current.messages, message] };
+  if (via === "snapshot") refresh();
+  else send({ type: "thread.delta", threadId: guest.threadId, typing: true, messages: [message] });
+});
 host.on("complete-shared-work", () => {
   current = { ...current, bots: current.bots.map(b => b.id === guest.id ? { ...b, runningWorkCount: 0, doneWorkCount: 1,
     recentDoneWorkIds: [{ id: activeWork.id, at: 100 }] } : b) };

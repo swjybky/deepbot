@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -105,7 +106,10 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
   mkdirSync(collabFolder, { recursive: true });
   const canonicalCollabFolder = realpathSync(collabFolder);
   let targetWorkIdForCollab = "";
+  const guestQuestion = "我选方案二，先走这个";
+  let guestQuestionTurns = 0;
   const ownerModels = createDeterministicTestModels("owner-host", { script: ({ prompt, toolResults }) => {
+    if (!toolResults && prompt.includes(guestQuestion)) guestQuestionTurns++;
     if (prompt.includes("派活结构化汇报")) return [{ type: "toolCall", id: "share-pass", name: "pass", arguments: {} }];
     const msgId = prompt.match(/"messageId":"([^"]+)"/)?.[1];
     if (!toolResults && prompt.includes("协作者保存共享记忆")) return [{ type: "toolCall", id: "share-mem-set", name: "memory_set",
@@ -430,9 +434,17 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
   });
 
   // Collaborator sends a chat message while 2 decision cards are open (so it stays in chat), answers owner-question via card, then answers owner-question-bot via question_answer
-  await send("guest-chat-choice", "我选方案二，先走这个");
-  const acceptedChat = await findEventually("normal guest message", async () => (await ownerLedger()).data.messages.find(m => m.text === "我选方案二，先走这个" && m.author.kind === "person"));
+  const chatRequest = "guest-chat-choice";
+  await send(chatRequest, guestQuestion);
+  const acceptedChat = await findEventually("normal guest message", async () => (await ownerLedger()).data.messages.find(m => m.text === guestQuestion && m.author.kind === "person"));
   assert.deepEqual(acceptedChat.author, { kind: "person", id: guestAuthor, name: "zhouyu" });
+  assert.equal(acceptedChat.requestId, `share:${grant.grantId}:${createHash("sha256").update(chatRequest).digest("hex")}`);
+  await findEventually("guest question processed", () => guestQuestionTurns || undefined);
+  await send(chatRequest, guestQuestion);
+  const replayed = await ownerLedger();
+  assert.equal(replayed.data.messages.filter(m => m.author.kind === "person" && m.text === guestQuestion).length, 1);
+  assert.ok(!replayed.inbox.some(i => i.messageIds.includes(acceptedChat.id)));
+  assert.equal(guestQuestionTurns, 1);
   const ownerQCard = history.attentions?.find(a => a.id.endsWith("/owner-question"))!;
   await guest.app.command({ type: "attention.reply", requestId: "guest-card-owner-q", attentionId: ownerQCard.id, value: "方案一" });
   assert.deepEqual((await ownerLedger()).data.attentions.find(a => a.id === "owner-question")?.answeredVia, { kind: "person", id: guestAuthor });
