@@ -182,6 +182,7 @@ export const COVERAGE = {
   'packages/agent/src/connectors/opencode-client.ts': ['work', 'settings'],
   'packages/agent/src/connectors/opencode-approvals.ts': ['work', 'attention'],
   'packages/agent/src/shared/attention-form.ts': ['attention'],
+  'packages/agent/src/shared/guest-request.ts': ['chat'],
   'packages/agent/src/connectors/acp.ts': ['work'],
   'packages/agent/src/work/routine.ts': ['bot-configuration', 'work'],
   'packages/agent/src/memory/': ['library'],

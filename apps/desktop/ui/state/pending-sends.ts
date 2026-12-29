@@ -1,5 +1,6 @@
 import { signal } from "nsh";
 import type { ChatFile, ChatFileUpload, ChatImageUpload, Command } from "../../../../packages/agent/src/protocol";
+import { guestRequestId } from "../../../../packages/agent/src/shared/guest-request";
 import { clearPendingImagePreviews, registerPendingImagePreviews } from "./chat-images";
 import { command, forgetCommand, requestId, type Message } from "./runtime";
 
@@ -14,6 +15,7 @@ export type PendingSendFile = ChatFile & ChatFileUpload;
 export type StagedSendParams = {
   botId: string;
   threadId: string;
+  grantId?: string;
   text: string;
   replyTo?: string;
   replyText?: string;
@@ -28,6 +30,7 @@ export type PendingSend = {
   clientKey: string;
   clientSeq: number;
   requestId: string;
+  persistedRequestId: string;
   botId: string;
   threadId: string;
   text: string;
@@ -41,10 +44,7 @@ export type PendingSend = {
   error?: string;
 };
 
-type ClientSendMeta = {
-  clientKey: string;
-  clientSeq: number;
-};
+type ClientSendMeta = Pick<PendingSend, "clientKey" | "clientSeq" | "requestId">;
 
 const MAX_CLIENT_KEY_MAP = 256;
 const pendingSends = signal<readonly PendingSend[]>([]);
@@ -107,6 +107,7 @@ export function stageMessageSend(params: StagedSendParams): string {
   const clientSeq = ++nextClientSeq;
   const clientKey = `send-${clientSeq}`;
   const reqId = requestId();
+  const persistedRequestId = params.grantId ? guestRequestId(params.grantId, reqId) : reqId;
   const images = params.images ?? [];
   const files = params.files ?? [];
   const createdAt = Math.max(
@@ -116,7 +117,7 @@ export function stageMessageSend(params: StagedSendParams): string {
   );
   lastStagedAt = createdAt;
 
-  rememberClientMeta(reqId, { clientKey, clientSeq });
+  rememberClientMeta(persistedRequestId, { clientKey, clientSeq, requestId: reqId });
   recordPendingEntrance(`send:${clientKey}`, params.threadId);
   if (images.length) {
     registerPendingImagePreviews(reqId, images.map((item) => item.src));
@@ -126,6 +127,7 @@ export function stageMessageSend(params: StagedSendParams): string {
     clientKey,
     clientSeq,
     requestId: reqId,
+    persistedRequestId,
     botId: params.botId,
     threadId: params.threadId,
     text: params.text,
@@ -151,9 +153,9 @@ export function reconcilePendingSends(messages: readonly Message[]) {
   for (const m of messages) {
     if (m.requestId) persisted.add(m.requestId);
   }
-  const removed = current.filter((item) => persisted.has(item.requestId));
+  const removed = current.filter((item) => persisted.has(item.persistedRequestId));
   if (removed.length) {
-    pendingSends.set(current.filter((item) => !persisted.has(item.requestId)));
+    pendingSends.set(current.filter((item) => !persisted.has(item.persistedRequestId)));
     for (const item of removed) {
       if (item.images.length) {
         const reqId = item.requestId;
@@ -223,6 +225,10 @@ export function pendingSendsForThread(threadId: string): readonly PendingSend[] 
 export function clearPendingThreadSends(threadId: string) {
   clearThreadSendEntrances(threadId);
   for (const item of pendingSendsForThread(threadId)) discardPendingSend(item.requestId);
+}
+
+export function clientRequestId(message: Pick<Message, "requestId">): string {
+  return requestClientMeta.get(message.requestId)?.requestId ?? message.requestId;
 }
 
 export function rowKeyForMessage(message: Pick<Message, "id" | "requestId">): string {

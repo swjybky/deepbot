@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -12,6 +11,7 @@ import {
   type Tx,
 } from "@earendil-works/pi-durable";
 import type { Assignment, Bot, Message, PreviewRef } from "../protocol.ts";
+import { guestRequestId } from "../shared/guest-request.ts";
 import { type ArchivedWork, archivedWorks, ledgerWithWork, restoreAllWorks } from "./work-archive.ts";
 import { changed, copy, MessageArchivePageDoc, messageArchiveKey } from "../work/ledger.ts";
 import { normalizeRoutine, normalizeRoutines } from "../work/routine.ts";
@@ -170,7 +170,7 @@ export function createMultihostBridge(app: DeepBotApp): AppMultihostBridge {
     localExecutorEnvironment: () => app.localExecutorEnvironment(),
     executeGuestCommand: (cmd, principal) => app.executeLocalCommand({
       ...cmd,
-      requestId: `share:${principal.grantId}:${createHash("sha256").update(cmd.requestId).digest("hex")}`,
+      requestId: guestRequestId(principal.grantId, cmd.requestId),
     }, true, principal),
     syncLocalShareCounts: counts => app.mutateState(l => {
       for (const bot of l.data.bots) {

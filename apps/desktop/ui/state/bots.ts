@@ -39,7 +39,7 @@ import {
   type Work,
 } from "./runtime";
 import { threadOlderMessages } from "./history";
-import { pendingSendsForThread, rowKeyForMessage, sendSeqForMessage } from "./pending-sends";
+import { clientRequestId, pendingSendsForThread, rowKeyForMessage, sendSeqForMessage } from "./pending-sends";
 import { showsDeviceBots } from "./preferences";
 import { formatRoutineTime } from "./routine-time";
 import { routineDisplay } from "./routine-display";
@@ -164,7 +164,7 @@ function buildChatMessage(
   return {
     id: m.id, role, kind: "text", text: m.text,
     ...(authorName ? { authorName } : {}),
-    requestId: m.requestId, createdAt: m.createdAt,
+    requestId: clientRequestId(m), createdAt: m.createdAt,
     ...(m.workId !== undefined && guestAccountId === undefined ? { workId: m.workId } : {}),
     ...(m.workId !== undefined && m.kind === "result" ? { resultWorkId: m.workId } : {}),
     ...(workTitle?.trim() ? { workTitle } : {}),
@@ -643,7 +643,7 @@ export const conversationItems = computed(() => {
   }
   let prevPendingSortTime = 0;
   for (const pending of pendingSendsForThread(tid)) {
-    if (persistedRequestIds.has(pending.requestId)) continue;
+    if (persistedRequestIds.has(pending.persistedRequestId)) continue;
     const id = `send:${pending.clientKey}`;
     const message: ChatMessage = {
       id: `pending-${pending.requestId}`,

@@ -386,6 +386,7 @@ export function Composer() {
       stageMessageSend({
         botId: bot.id,
         threadId,
+        ...(bot.share?.role === "guest" ? { grantId: bot.share.grantId } : {}),
         text,
         ...(target?.messageId === undefined ? {} : { replyTo: target.messageId }),
         ...(target ? { replyText: target.text } : {}),

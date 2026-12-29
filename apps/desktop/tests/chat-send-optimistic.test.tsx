@@ -1,6 +1,8 @@
 import { expect, open, test } from "nsh/test";
 import type { HostMessage } from "../../../packages/agent/src/protocol";
+import { guestRequestId } from "../../../packages/agent/src/shared/guest-request";
 import {
+  clientRequestId,
   clearThreadSendEntrances,
   consumeSendEntrance,
   consumedSendEntranceCount,
@@ -91,6 +93,32 @@ test("pending-sends unit: unified text staging, one-shot entrance token, retry w
   clearThreadSendEntrances("dm:xiaocai");
   expect(hasPendingEntrance(key2)).toBe(false);
   discardPendingSend(req2);
+  resetPendingSendsForTests();
+});
+
+test("guest retry keeps its original request and only its own grant echo clears the pending send", () => {
+  const dispatched: HostMessage[] = [];
+  setAgentTransport({
+    start() {},
+    send(line) { dispatched.push(JSON.parse(line) as HostMessage); },
+    next: () => new Promise(() => {}),
+  });
+  resetPendingSendsForTests();
+  const threadId = "peer/share%3Aguest/dm:test";
+  const requestId = stageMessageSend({ botId: "peer/share%3Aguest/test", threadId, grantId: "guest", text: "你好" });
+  const pending = pendingSendsForThread(threadId)[0]!;
+  const echo = {
+    id: "msg", threadId, author: { kind: "person", id: "acct:guest" }, kind: "text",
+    text: "你好", createdAt: Date.now(), requestId: guestRequestId("guest", requestId),
+  } as const;
+  failPendingSend(requestId, "连接断开");
+  reconcilePendingSends([{ ...echo, requestId: guestRequestId("other", requestId) }]);
+  expect(retryPendingSend(requestId)).toBe(requestId);
+  expect(dispatched.map(c => c.requestId)).toEqual([requestId, requestId]);
+  reconcilePendingSends([echo]);
+  expect(pendingSendsForThread(threadId)).toHaveLength(0);
+  expect(rowKeyForMessage(echo)).toBe(`send:${pending.clientKey}`);
+  expect(clientRequestId(echo)).toBe(requestId);
   resetPendingSendsForTests();
 });
 
