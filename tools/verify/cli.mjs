@@ -156,8 +156,14 @@ function agentEnv(paths, state) {
 function displayEnv(env, state, headless) {
   if (headless) return env;
   if (!state.display) throw new VerifyError('DISPLAY_MISSING', '该实例没有隔离显示（以 --no-display 启动）', '加 --headless 只做无截图驱动，或重新 env start');
-  const next = { ...env, WAYLAND_DISPLAY: state.display.waylandSocket, GDK_BACKEND: 'wayland',
-    XDG_RUNTIME_DIR: state.display.runtimeDir, DBUS_SESSION_BUS_ADDRESS: state.display.dbus };
+  const next = {
+    ...env,
+    WAYLAND_DISPLAY: state.display.waylandSocket,
+    GDK_BACKEND: 'wayland',
+    XDG_RUNTIME_DIR: state.display.runtimeDir,
+    DBUS_SESSION_BUS_ADDRESS: state.display.dbus,
+    ...(state.display.configHome ? { XDG_CONFIG_HOME: state.display.configHome, GSETTINGS_BACKEND: 'keyfile' } : {}),
+  };
   delete next.DISPLAY;
   return next;
 }

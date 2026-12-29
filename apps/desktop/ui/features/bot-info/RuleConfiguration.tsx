@@ -804,65 +804,69 @@ export function RuleConfiguration(props: RuleConfigurationProps) {
                 <Text class="text-[11px] text-faint-foreground">至少填写关键词、目录或类别之一</Text>
               </View>
 
-              <FormField label="规矩名称" hint="可留空，保存时将自动使用触发条件命名">
-                <TextField
-                  value={draft().name}
-                  onChange={(name) => patchDraft({ name })}
-                  onSubmit={save}
-                  accessibilityLabel="规矩名称"
-                  placeholder="例如：代码重构交给 Herdr"
-                  testID="rule-name"
-                />
-              </FormField>
+              <View class="min-w-0">
+                <FormField label="规矩名称" hint="可留空，保存时将自动使用触发条件命名">
+                  <TextField
+                    value={draft().name}
+                    onChange={(name) => patchDraft({ name })}
+                    onSubmit={save}
+                    accessibilityLabel="规矩名称"
+                    placeholder="例如：代码重构交给 Herdr"
+                    testID="rule-name"
+                  />
+                </FormField>
+              </View>
 
-              <FormField label="匹配关键词" hint="输入关键词后回车或点「添加」转为芯片，也支持逗号分隔或输入 * 匹配全部">
-                <View class="gap-2">
-                  <View class="flex-row items-center gap-2">
-                    <View class="min-w-0 flex-1">
-                      <TextField
-                        value={keywordInput()}
-                        onChange={(v) => keywordInput.set(v)}
-                        onSubmit={commitKeywordInput}
-                        accessibilityLabel="规矩关键词"
-                        placeholder="输入关键词，回车或点添加（例如：重构, 架构）"
-                        testID="rule-keywords"
+              <View class="min-w-0">
+                <FormField label="匹配关键词" hint="输入关键词后回车或点「添加」转为芯片，也支持逗号分隔或输入 * 匹配全部">
+                  <View class="gap-2">
+                    <View class="flex-row items-center gap-2">
+                      <View class="min-w-0 flex-1">
+                        <TextField
+                          value={keywordInput()}
+                          onChange={(v) => keywordInput.set(v)}
+                          onSubmit={commitKeywordInput}
+                          accessibilityLabel="规矩关键词"
+                          placeholder="输入关键词，回车或点添加（例如：重构, 架构）"
+                          testID="rule-keywords"
+                        />
+                      </View>
+                      <Button
+                        label="添加"
+                        icon="plus"
+                        variant="secondary"
+                        size="md"
+                        disabled={!keywordInput().trim()}
+                        onPress={commitKeywordInput}
+                        testID="rule-keyword-add"
                       />
                     </View>
-                    <Button
-                      label="添加"
-                      icon="plus"
-                      variant="secondary"
-                      size="md"
-                      disabled={!keywordInput().trim()}
-                      onPress={commitKeywordInput}
-                      testID="rule-keyword-add"
-                    />
-                  </View>
 
-                  <If when={keywordChips().length > 0}>
-                    <View class="flex-row flex-wrap items-center gap-1.5" testID="rule-keyword-chips">
-                      <Each of={keywordChips()} key={(kw) => kw}>
-                        {(kw) => (
-                          <View
-                            class="flex-row items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle pl-2.5 pr-1 py-0.5"
-                            testID={`rule-keyword-chip-${kw()}`}
-                          >
-                            <Text class="text-caption font-medium text-foreground">{kw()}</Text>
-                            <Pressable
-                              onPress={() => removeChip(kw())}
-                              accessibilityLabel={`移除关键词 ${kw()}`}
-                              testID={`rule-keyword-remove-${kw()}`}
-                              class="size-5 items-center justify-center rounded-full hover:bg-chip active:bg-nav-active"
+                    <If when={keywordChips().length > 0}>
+                      <View class="flex-row flex-wrap items-center gap-1.5" testID="rule-keyword-chips">
+                        <Each of={keywordChips()} key={(kw) => kw}>
+                          {(kw) => (
+                            <View
+                              class="flex-row items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle pl-2.5 pr-1 py-0.5"
+                              testID={`rule-keyword-chip-${kw()}`}
                             >
-                              <Icon name="close" size={11} color={token("muted-foreground")} />
-                            </Pressable>
-                          </View>
-                        )}
-                      </Each>
-                    </View>
-                  </If>
-                </View>
-              </FormField>
+                              <Text class="text-caption font-medium text-foreground">{kw()}</Text>
+                              <Pressable
+                                onPress={() => removeChip(kw())}
+                                accessibilityLabel={`移除关键词 ${kw()}`}
+                                testID={`rule-keyword-remove-${kw()}`}
+                                class="size-5 items-center justify-center rounded-full hover:bg-chip active:bg-nav-active"
+                              >
+                                <Icon name="close" size={11} color={token("muted-foreground")} />
+                              </Pressable>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </If>
+                  </View>
+                </FormField>
+              </View>
 
               <View class={isCompact() ? "gap-3" : "flex-row items-start gap-3"}>
                 <View class={isCompact() ? "min-w-0" : "min-w-0 flex-1"}>
@@ -941,16 +945,18 @@ export function RuleConfiguration(props: RuleConfigurationProps) {
                 2. 派活目标与执行配置（THEN）
               </Text>
 
-              <FormField label="派活对象">
-                <SelectField
-                  form
-                  accessibilityLabel="派活对象"
-                  value={draft().assignee}
-                  options={assigneeOpts()}
-                  onChange={handleAssigneeChange}
-                  testID="rule-editor-assignee"
-                />
-              </FormField>
+              <View class="min-w-0">
+                <FormField label="派活对象">
+                  <SelectField
+                    form
+                    accessibilityLabel="派活对象"
+                    value={draft().assignee}
+                    options={assigneeOpts()}
+                    onChange={handleAssigneeChange}
+                    testID="rule-editor-assignee"
+                  />
+                </FormField>
+              </View>
 
               <If when={isHerdrRuleAssignee(draft().assignee)}>
                 <View class="rounded-row border border-border-subtle bg-surface-subtle/65 p-3.5">
