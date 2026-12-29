@@ -4,6 +4,7 @@ import { isAvailable as hasDesktopWindow, titleBar, Window } from "nsh/desktop";
 import { classifyTextFormat, type FileTextFormat, type PreviewState, type PreviewUpdate, type ViewedFile } from "../../../../packages/agent/src/protocol";
 import { resolvePreviewDefaultAppAction } from "../state/file-preview";
 import { Button } from "./Button";
+import { Icon } from "./Icon";
 import { IconButton } from "./IconButton";
 import { MarkdownImage, type MarkdownImageSource } from "./MarkdownImage";
 import { sanitizeMarkdownDocument } from "./markdown-image";
@@ -229,13 +230,14 @@ const PrivateVideo = nativeComponent<{ handle: string; paused: boolean }, {
 }>("DeepBotPreviewVideo", { props: ["handle","paused"], events: ["loaded","tick","ended","failed"] });
 const time = (n: number) => Math.floor(n / 60) + ":" + String(Math.floor(n % 60)).padStart(2, "0");
 function Movie(p: { file: ViewedFile; fill?: boolean | undefined; onDownload?: (() => void) | undefined; onOpenWithDefaultApp?: (() => void) | undefined }) {
+  const audio = () => p.file.meta.mime.startsWith("audio/");
   const paused = signal(true), duration = signal(0), position = signal(0), drag = signal<number | null>(null), error = signal("");
   let desktop: VideoRef | undefined, phone: NativeComponentRef | undefined;
   const seek = (n: number) => { desktop?.seek(n); phone?.command("seek", n); position.set(n); };
-  const loaded = (e: { duration: number }) => { if (Number.isFinite(e.duration) && e.duration > 0) duration.set(e.duration); else error.set("视频不可定位"); };
+  const loaded = (e: { duration: number }) => { if (Number.isFinite(e.duration) && e.duration > 0) duration.set(e.duration); else error.set(audio() ? "音频不可定位" : "视频不可定位"); };
   const tick = (e: { currentTime: number }) => { if (drag() === null && Number.isFinite(e.currentTime)) position.set(e.currentTime); };
   const end = () => { paused.set(true); position.set(duration()); };
-  const fail = () => { paused.set(true); error.set("当前设备无法解码此视频"); };
+  const fail = () => { paused.set(true); error.set(audio() ? "当前设备无法解码此音频" : "当前设备无法解码此视频"); };
   return <View class={p.fill ? "min-h-0 flex-1 gap-3" : "gap-3"}>
     <If when={!!p.onOpenWithDefaultApp || !!p.onDownload}>
       <View class="shrink-0 flex-row items-center justify-end gap-2" testID="preview-video-actions">
@@ -247,12 +249,18 @@ function Movie(p: { file: ViewedFile; fill?: boolean | undefined; onDownload?: (
       <Text class="text-body text-destructive">{error()}</Text>
     </View>}>
       <View class={p.fill ? "min-h-0 flex-1 gap-3" : "gap-3"}>
-        <View class={`${p.fill ? "min-h-0 flex-1" : "h-64"} w-full items-center justify-center overflow-hidden rounded-control bg-primary`}
+        <View class={`${p.fill ? "min-h-0 flex-1" : "h-64"} w-full items-center justify-center overflow-hidden rounded-control ${audio() ? "bg-secondary" : "bg-primary"}`}
           testID="preview-video-stage">
+          <If when={audio()}>
+            <View class="w-full items-center gap-2 px-4">
+              <Icon name="waveform" size={32} />
+              <Text class="line-clamp-1 text-label text-muted-foreground">{p.file.meta.name}</Text>
+            </View>
+          </If>
           {platform.os === "android" ?
             <PrivateVideo ref={n => { phone = n; }} handle={p.file.content} paused={paused()} class="h-full w-full bg-primary"
               onLoaded={loaded} onTick={tick} onEnded={end} onFailed={fail} /> :
-            <Video ref={n => { desktop = n; }} src={p.file.content} controls={false} paused={paused()} class="h-full w-full object-contain bg-primary" testID="library-preview-video"
+            <Video ref={n => { desktop = n; }} src={p.file.content} controls={false} paused={paused()} class={audio() ? "absolute size-px opacity-0" : "h-full w-full object-contain bg-primary"} testID="library-preview-video"
               onLoad={loaded} onError={fail} onProgress={tick} onEnd={end} progressUpdateInterval={250}/>}
         </View>
         <View class="shrink-0 flex-row items-center gap-3" testID="preview-video-controls">

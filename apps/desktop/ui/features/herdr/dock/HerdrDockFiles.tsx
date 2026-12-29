@@ -4,12 +4,16 @@ import { Menu } from "nsh/desktop";
 import { Button, EmptyState, Modal, ModalBody, ModalFooter, ModalHeader, TextField } from "../../../components";
 import { notify } from "../../../state/feedback";
 import {
-  activeHerdrDockCwd as cwd, activeHerdrDockScope, dispatchHerdrDockIntent,
+  activeHerdrFilesCwd as cwd, activeHerdrDockScope, dispatchHerdrDockIntent,
   herdrDockFilesState as state, patchHerdrDockFiles as patch,
 } from "../../../state/herdr-dock";
 import { absolutePath, ancestors, basename, dropPath, joinPath, parentDir, remapPath, validName } from "./herdr-files";
 import { applyFileOperation, explorerWidth, resizeTree, showHidden, toggleHidden, workspaceFiles, type FileOperation } from "./herdr-file-client";
-import { HerdrCodeViewer, HerdrSyntaxWarmup } from "./HerdrCodeViewer";
+import { absoluteFile, isHtml } from "./herdr-links";
+import { openHtml } from "./herdr-preview";
+import { HerdrProjectSearch } from "./HerdrProjectSearch";
+import { HerdrRichPreview } from "./HerdrRichPreview";
+import { HerdrSyntaxWarmup } from "./HerdrCodeViewer";
 import { FileTool, HerdrFileTree } from "./HerdrFileTree";
 
 const titles = { create: "新建文件", mkdir: "新建文件夹", rename: "重命名", delete: "删除", copy: "复制到当前目录" };
@@ -17,6 +21,7 @@ type FileDialog = { kind: keyof typeof titles; path: string };
 
 export function HerdrDockFiles() {
   const files = workspaceFiles();
+  const search = () => dispatchHerdrDockIntent({ kind: "projectSearch" });
   const path = () => files.selected() ?? "";
   const root = () => basename(cwd().replaceAll("\\", "/").replace(/\/$/, "")) || cwd();
   const dialog = signal<FileDialog | null>(null);
@@ -112,43 +117,46 @@ export function HerdrDockFiles() {
   return (
     <View testID="herdr-dock-files" class="min-h-0 flex-1 bg-background">
       <If when={!cwd()}>
-        <View class="flex-1 items-center justify-center px-6"><EmptyState text="请选择本机工作区以浏览文件" /></View>
+        <View class="flex-1 items-center justify-center px-6"><EmptyState text="请选择工作区以浏览文件" /></View>
       </If>
       <If when={!!cwd()}>
         <If when={!path()}>{() => <HerdrSyntaxWarmup />}</If>
         <ResizablePanelGroup class="min-h-0 flex-1" handleClass="bg-edge group-hover:bg-ring" handleAccessibilityLabel="调整文件树宽度">
           <ResizablePanel visible={state().explorerOpen || !path()} size={path() ? explorerWidth() : null}
             minSize={180} maxSize={path() ? 400 : null} onResize={e => resizeTree(e.size)}>
-            <HerdrFileTree files={files} root={root()} menu={menu} create={ask} drop={drop} />
+            <HerdrFileTree files={files} root={root()} search={search} menu={menu} create={ask} drop={drop} />
           </ResizablePanel>
           <ResizablePanel visible={!!path()} minSize={140} class="min-h-0 overflow-hidden bg-card">
             <View class="h-11 flex-row items-center gap-0.5 border-b border-edge px-1.5">
               <FileTool icon={state().explorerOpen ? "chevronLeft" : "chevronRight"} id="tree-toggle"
                 label={state().explorerOpen ? "折叠文件树" : "展开文件树"} press={() => patch({ explorerOpen: !state().explorerOpen })} />
               <Text testID="herdr-files-preview-path" class="min-w-0 flex-1 line-clamp-1 text-caption font-semibold text-foreground">{path()}</Text>
-              <FileTool icon="locate" label="定位当前文件" id="locate" press={locate} />
-              <FileTool icon="more" label="文件操作" id="menu" press={() => menu(path())} />
+              <If when={absoluteFile(path())} else={<>
+                <If when={isHtml(path()) && !!preview() && !files.remote()}>
+                  <FileTool icon="external" id="html" label="在内置浏览器中打开" press={() => void openHtml(path(), preview()!)} />
+                </If>
+                <FileTool icon="locate" label="定位当前文件" id="locate" press={locate} />
+                <If when={!files.remote()}><FileTool icon="more" label="文件操作" id="menu" press={() => menu(path())} /></If>
+              </>}>
+                <Text class="rounded-control bg-secondary px-2 text-caption text-muted-foreground">外部文件 · 只读</Text>
+              </If>
               <FileTool icon="close" label="关闭预览" id="back" press={() => patch({ selectedPath: null, explorerOpen: true })} />
             </View>
             <If when={!preview()}>
               <EmptyState text={files.previewError() || "正在读取文件…"} />
             </If>
-            <If when={!!preview()?.binary}><EmptyState text="二进制文件，暂不支持文本预览" /></If>
-            <If when={!!preview()?.tooLarge && !preview()?.binary}>
-              <View class="items-center gap-2 px-2 py-5">
-                <Text class="text-caption text-muted-foreground">文件超过 2 MB</Text>
-                <Button size="sm" label="预览前 5 MB" onPress={files.forcePreview} testID="herdr-files-force" />
-              </View>
-            </If>
-            <If when={!!preview() && !preview()?.binary && !preview()?.tooLarge}>
-              <If when={!!preview()?.truncated}><Text class="px-2 py-1 text-caption text-feedback-warning">仅预览前 5 MB</Text></If>
+            <If when={!!preview()}>
               <Each of={[place()]} key={id => id}>
-                {id => <HerdrCodeViewer place={id()} path={path()} content={preview()?.content ?? ""} />}
+                {id => <HerdrRichPreview place={id()} file={preview()!} remote={files.remote()} force={files.forcePreview}
+                  saved={content => {
+                    if (place() === id()) preview.update(file => file ? { ...file, content } : file);
+                  }} />}
               </Each>
             </If>
           </ResizablePanel>
         </ResizablePanelGroup>
       </If>
+      <If when={!!state().projectSearch && !files.remote()}>{() => <HerdrProjectSearch />}</If>
       <Modal open={!!dialog()} onClose={close} width={400} testID="herdr-files-dialog">
         <ModalHeader title={titles[dialog()?.kind ?? "create"]} onClose={close} />
         <ModalBody>

@@ -9,6 +9,8 @@
 
 - viewer 原生只读代码高亮、行号、折行、查找和跳行。拖选或点击行号，再按 Shift 点终点。引用保存完整行并聚焦对话，参考只携带路径与行号。
 
+- workspace 文件内容搜索、聊天路径定位、文档编辑、媒体和只读远端目录。Mod+Shift+F 搜索本机工作区内容，Mod+P 仍筛选文件名。点击聊天文件链接可跳转到行，HTML 在内置浏览器打开。Markdown 可查看排版、大纲、源码，CSV/TSV 可双击单元格编辑，Mod+S 保存。外部文件和远端目录只读。
+
 ## How to get to it (user POV)
 
 切换到 Herdr，选择本机会话，点右上角侧栏按钮或按 Mod+Alt+B。Mod+Alt+F 切换全宽，Esc 退出全宽。Mod+P 搜索文件，Mod+J 打开终端。右键文件或点预览标题的更多按钮打开操作菜单，根目录操作在树标题右侧。
@@ -22,6 +24,9 @@ Preconditions: 按索引创建并检查隔离实例。
 
 - viewer 运行 `pnpm --silent verify ui run herdr-code-viewer --run <run>`。需要本机 Pi 可执行文件。场景用隔离 HOME 和 verify 假模型，选择第 10 至 18 行，依次加入参考和引用，检查输入框聚焦、四行预览及发送结果。可在证据目录的 `model-requests.jsonl` 核对消息。
 - 在编辑器内按 Mod+F 查找、Mod+G 跳行、Alt+Z 切换折行。超过 2 MB 的文件先确认，超过 5 MB 的文件只展示前 5 MB。
+
+- 运行 `pnpm --silent verify ui run herdr-workspace-preview --run <run>`。隔离工作区和 Pi 的准备同上。检查 Markdown 排版与源码切换，编辑保存后再次打开，图片缩放、聊天行范围高亮、项目搜索跳行及 HTML 浏览器预览。打开项目搜索也可点树标题上的放大镜。
+- 真实远端机器需另做跨机验收。选择带机器前缀的会话，确认仅在展开目录时载入下级、文件只读，不显示新建和编辑操作。PDF 按页预览需要本机 Poppler，翻页后切回同一 PDF 核对页码。ZIP 支持普通 ZIP32 内的文本和位图，不解压到磁盘。
 
 ## Gotchas
 

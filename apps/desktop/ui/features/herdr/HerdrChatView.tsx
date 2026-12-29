@@ -1,5 +1,9 @@
 import { cleanup, Clipboard, computed, effect, keymap, Scroll, signal, Text, token, untracked, View, type ScrollEvent, type ScrollRef } from "nsh";
 import { Button, EmptyState, Icon, MarkdownText, Pressable, type MarkdownImageSource } from "../../components";
+import { markdownLinks } from "../../components/MarkdownLinks";
+import { activeHerdrFilesCwd, activeHerdrMachineId, dispatchHerdrDockIntent } from "../../state/herdr-dock";
+import { isHtml, linkFileMentions, resolveFileLink } from "./dock/herdr-links";
+import { openHtml } from "./dock/herdr-preview";
 import { notify } from "../../state/feedback";
 import {
   branchHerdrConversation,
@@ -39,7 +43,6 @@ import {
   formatElapsedDuration,
   groupHerdrChatItems,
   isSubagentTool,
-  parseInlineFileLink,
   prettyToolName,
   resolveHerdrComposerControls,
   stripMarkdownToPlainText,
@@ -618,18 +621,14 @@ function HerdrSingleItemRow(props: {
   const kind = () => props.item.kind;
   const hasMarkdownImage = computed(() => (props.item.text ?? "").includes("!["));
 
+  const linked = computed(() => linkFileMentions(props.item.text ?? ""));
   const handleLinkPress = (url: string) => {
-    const fileRef = parseInlineFileLink(url);
-    if (fileRef) {
-      const absPath = fileRef.path.startsWith("/") || !props.cwd
-        ? fileRef.path
-        : `${props.cwd.replace(/\/+$/, "")}/${fileRef.path}`;
-      const target = fileRef.line ? `${absPath}:${fileRef.line}` : absPath;
-      void Clipboard.writeText(target).then(() => notify("info", `已复制路径 ${target}`));
-      void openExternal(`file://${absPath}`);
-      return;
-    }
-    void openExternal(url);
+    if (/^(?:https?:|mailto:)/i.test(url)) return void openExternal(url);
+    const link = resolveFileLink(url, activeHerdrFilesCwd(), props.home);
+    if (!link) return notify("info", "无法定位文件路径");
+    if (link.external && activeHerdrMachineId()) return notify("info", "只可预览远端工作区内的文件");
+    if (isHtml(link.path) && !activeHerdrMachineId()) return void openHtml(link.path);
+    dispatchHerdrDockIntent({ kind: "openFile", ...link, collapseTree: true });
   };
 
   const handleMarkdownImagePress = (image: { src: string; alt?: string }) => {
@@ -669,13 +668,19 @@ function HerdrSingleItemRow(props: {
   }
   if (kind() === "user") {
     const text = () => props.item.text ?? "";
+    const links = markdownLinks(handleLinkPress);
     return (
       <View testID={`herdr-user-msg-${props.item.id}`} class="w-full items-end gap-1">
         <View selectable class="max-w-[80%] gap-2 rounded-[16px] bg-sidebar-accent px-4 py-2.5">
           <If when={!!text()}>
-            <Text class="text-body leading-[1.6] text-foreground">
-              {text()}
-            </Text>
+            <If when={linked() !== text() || /\]\([^)]+\)/.test(text())}
+              else={<Text class="text-body leading-[1.6] text-foreground">{text()}</Text>}>
+              <If when={linked() === "[" + text() + "](" + text() + ")"}
+                else={<MarkdownText variant="document" text={linked()} onLinkPress={handleLinkPress} />}>
+                {() => <Text testID="herdr-user-links" role="link" class="cursor-pointer text-body text-feedback-info underline"
+                  {...links.span(text())}>{text()}</Text>}
+              </If>
+            </If>
           </If>
           <If when={!!props.item.images?.length}>
             <HerdrImageStrip
@@ -734,7 +739,7 @@ function HerdrSingleItemRow(props: {
         </If>
         <MarkdownText
           variant="document"
-          text={props.item.text ?? ""}
+          text={linked()}
           imageSource={hasMarkdownImage() ? props.imageSource : undefined}
           imageReady={props.imageReady}
           onImagePress={handleMarkdownImagePress}
@@ -749,7 +754,7 @@ function HerdrSingleItemRow(props: {
       <If when={!!props.item.text}>
         <MarkdownText
           variant="document"
-          text={props.item.text ?? ""}
+          text={linked()}
           imageSource={hasMarkdownImage() ? props.imageSource : undefined}
           imageReady={props.imageReady}
           onImagePress={handleMarkdownImagePress}

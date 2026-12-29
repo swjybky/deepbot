@@ -153,6 +153,8 @@ export const COVERAGE = {
   'apps/desktop/ui/features/sidebar/TeamManagementDialog.tsx': ['team'],
   'apps/desktop/ui/features/herdr/dock/': ['herdr-dock', 'sidebar'],
   'apps/desktop/ui/features/herdr/HerdrComposer.tsx': ['sidebar', 'herdr-dock'],
+  'apps/desktop/ui/features/herdr/HerdrChatView.tsx': ['sidebar', 'herdr-dock'],
+  'apps/desktop/ui/features/herdr/herdr-chat-model.ts': ['sidebar', 'herdr-dock'],
   'apps/desktop/ui/features/herdr/': ['sidebar'],
   'apps/desktop/ui/state/herdr.ts': ['sidebar', 'herdr-dock'],
   'apps/desktop/ui/state/herdr-dock.ts': ['sidebar', 'herdr-dock'],

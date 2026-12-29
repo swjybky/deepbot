@@ -1855,26 +1855,4 @@ export function stripMarkdownToPlainText(md: string): string {
     .trim();
 }
 
-/** Parses local file links like `file:///a/b.ts#L12`, `src/foo.ts:42`, or `apps/desktop/App.tsx:10:4`. */
-export function parseInlineFileLink(raw: string): { path: string; line?: number } | null {
-  const s = raw.trim();
-  if (!s || /^https?:\/\//i.test(s) || /^mailto:/i.test(s)) return null;
-  let cleaned = s;
-  if (cleaned.startsWith("file://")) {
-    cleaned = decodeURIComponent(cleaned.slice("file://".length));
-  }
-  let line: number | undefined;
-  const hashLine = /#L(\d+)(?:-L?\d+)?$/i.exec(cleaned);
-  if (hashLine) {
-    line = Number(hashLine[1]);
-    cleaned = cleaned.slice(0, hashLine.index);
-  } else {
-    const colonLine = /:(\d+)(?::\d+)?$/.exec(cleaned);
-    if (colonLine) {
-      line = Number(colonLine[1]);
-      cleaned = cleaned.slice(0, colonLine.index);
-    }
-  }
-  if (!cleaned || (!cleaned.includes("/") && !cleaned.includes("."))) return null;
-  return { path: cleaned, ...(line && Number.isFinite(line) ? { line } : {}) };
-}
+export { parseInlineFileLink } from "./dock/herdr-links";

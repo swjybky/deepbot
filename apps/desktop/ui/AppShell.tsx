@@ -65,7 +65,7 @@ export function AppShell() {
         "mod+shift+g": () => dispatchHerdrDockIntent({ kind: "openBranchPicker" }),
         "mod+shift+d": () => openHerdrDockKind("changes", { toggleIfActive: true }),
         "mod+shift+b": () => openHerdrDockKind("browser", { toggleIfActive: true }),
-        "mod+shift+f": () => openHerdrDockKind("files", { toggleIfActive: true }),
+        "mod+shift+f": () => dispatchHerdrDockIntent({ kind: "projectSearch" }),
         "mod+j": () => openHerdrDockKind("terminal", { toggleIfActive: true }),
         "ctrl+`": () => openHerdrDockKind("terminal", { toggleIfActive: true }),
       }, { when: "always" }));

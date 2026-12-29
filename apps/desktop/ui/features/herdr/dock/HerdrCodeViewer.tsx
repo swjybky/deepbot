@@ -1,5 +1,5 @@
 import { cleanup, Clipboard, computed, effect, keymap, signal, Text, View, type InputRef, type Point } from "nsh";
-import { Editor, Input, type EditorRef, type EditorSearch, type EditorSearchResult, type EditorSelection } from "nsh/base";
+import { Editor, Input, type EditorDecoration, type EditorRef, type EditorSearch, type EditorSearchResult, type EditorSelection } from "nsh/base";
 import { Pressable } from "../../../components";
 import { notify } from "../../../state/feedback";
 import {
@@ -7,7 +7,7 @@ import {
   selectedHerdrPaneId, switchHerdrViewMode,
 } from "../../../state/herdr";
 import {
-  activeHerdrDockSection, herdrDockFocused, herdrDockOpen, toggleHerdrDockFocus,
+  herdrDockFilesState, activeHerdrDockSection, herdrDockFocused, herdrDockOpen, toggleHerdrDockFocus,
 } from "../../../state/herdr-dock";
 import { readLocalJson, writeLocalJson } from "../../../state/local-json";
 import { appSurface } from "../../../state/ui";
@@ -76,12 +76,17 @@ export function HerdrCodeViewer(props: { place: string; path: string; content: s
       if (places.size > 100) places.delete(places.keys().next().value!);
     }).catch(() => {});
   };
+  const target = computed(() => {
+    const state = herdrDockFilesState();
+    return state.selectedPath === props.path ? state.jump : undefined;
+  });
+  const flash = signal<EditorDecoration[]>([]);
   const mount = (ref: EditorRef) => {
     editor = ref;
     const offset = places.get(place);
-    if (offset) requestAnimationFrame(() => editor.setScrollOffset(offset));
+    if (offset && !target()) requestAnimationFrame(() => editor.setScrollOffset(offset));
   };
-  cleanup(() => { closeSelection(); remember(); });
+  cleanup(closeSelection);
   effect(() => {
     void props.content;
     closeSelection();
@@ -174,6 +179,38 @@ export function HerdrCodeViewer(props: { place: string; path: string; content: s
       try { await editor.scrollOffset(); } finally { numbers.set(true); }
     }
   };
+  // A navigation highlight must not create an editable selection or open the quote toolbar.
+  effect(() => {
+    const jump = target();
+    if (!jump) return;
+    const length = props.content.length;
+    let stale = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    requestAnimationFrame(async () => {
+      if (stale) return;
+      const last = await editor.offsetToPosition(length);
+      if (stale) return;
+      if (jump.line > last.line + 1) return notify("info", "目标行超出文件范围");
+      const start = { line: jump.line - 1, column: 0 };
+      // NSH paints the end row inclusively, even at column zero.
+      const end = { line: Math.min(last.line, jump.endLine - 1), column: 1 };
+      closeSelection();
+      mode.set(null);
+      await navigate(() => editor.goToLine(start.line));
+      if (stale) return;
+      const range = { start, end };
+      const bright = () => flash.set([{ range, lineClass: "bg-feedback-info-border" }]);
+      bright();
+      timers.push(setTimeout(() => flash.set([{ range, lineClass: "bg-feedback-info-bg" }]), 480),
+        setTimeout(bright, 700), setTimeout(() => flash.set([]), 1500));
+    });
+    return () => {
+      stale = true;
+      timers.forEach(id => clearTimeout(id));
+      flash.set([]);
+    };
+  });
+
   const jump = async () => {
     const n = Number(line());
     if (!/^\d+$/.test(line()) || n < 1 || n > props.content.length + 1 ||
@@ -242,7 +279,7 @@ export function HerdrCodeViewer(props: { place: string; path: string; content: s
       <View class="min-h-0 flex-1" onMouseMove={e => { shift = e.modifiers.shift; }}
         onPressDown={e => { shift = e.modifiers.shift; }}>
         <Editor ref={mount} testID="herdr-files-preview" class="min-h-0 flex-1 bg-card" value={props.content}
-          language={basename(props.path)} readOnly lineNumbers={numbers()} highlighting softWrap={wrap()} scrollBeyondLastLine={false}
+          decorations={flash()} language={basename(props.path)} readOnly lineNumbers={numbers()} highlighting softWrap={wrap()} scrollBeyondLastLine={false}
           fontSize={12} lineHeight={20} search={mode() === "find" ? search() : null}
           onSearchChange={e => result.set(e.result)} onSelectionChange={e => changed(e.selections)}
           onTextPress={() => { origin = undefined; }} onLineNumberPress={e => selectLine(e.line)}

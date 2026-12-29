@@ -30,6 +30,7 @@ export function HerdrDockBrowser(props: { tab: HerdrDockTab }) {
   let web: WebViewRef | undefined;
 
   const navigate = (raw: string) => {
+    if (props.tab.html !== undefined && raw === props.tab.url) return web?.reload();
     const target = normalizeUrl(raw);
     if (!target) return;
     loadError.set("");
@@ -37,9 +38,9 @@ export function HerdrDockBrowser(props: { tab: HerdrDockTab }) {
     currentUrl.set(target);
     try {
       const host = new URL(target).host;
-      updateHerdrDockTab(props.tab.id, { url: target, title: host || "Browser" });
+      updateHerdrDockTab(props.tab.id, { html: undefined, url: target, title: host || "Browser" });
     } catch {
-      updateHerdrDockTab(props.tab.id, { url: target });
+      updateHerdrDockTab(props.tab.id, { html: undefined, url: target });
     }
   };
 
@@ -124,7 +125,7 @@ export function HerdrDockBrowser(props: { tab: HerdrDockTab }) {
             ref={(node) => {
               web = node;
             }}
-            src={currentUrl()}
+            {...(props.tab.html === undefined ? { src: currentUrl() } : { html: props.tab.html })}
             javaScriptEnabled
             scrollable
             desktop={{ allowsBackForwardNavigationGestures: true }}
@@ -134,7 +135,7 @@ export function HerdrDockBrowser(props: { tab: HerdrDockTab }) {
             }}
             onLoad={(e) => {
               loading.set(false);
-              if (e.url) address.set(e.url);
+              if (e.url && e.url !== "about:blank") address.set(e.url);
               canBack.set(e.canGoBack);
               canForward.set(e.canGoForward);
               if (e.title) updateHerdrDockTab(props.tab.id, { title: e.title.slice(0, 22) });
@@ -143,7 +144,7 @@ export function HerdrDockBrowser(props: { tab: HerdrDockTab }) {
               loading.set(e.loading);
               canBack.set(e.canGoBack);
               canForward.set(e.canGoForward);
-              if (e.url) address.set(e.url);
+              if (e.url && e.url !== "about:blank") address.set(e.url);
             }}
             onError={(e) => {
               loading.set(false);

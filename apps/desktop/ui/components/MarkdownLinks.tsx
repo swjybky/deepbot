@@ -28,6 +28,11 @@ export function markdownLinks(
   options?: MarkdownLinkOptions,
 ) {
   const hint = sharedLinkHint;
+  function follow(url: string) {
+    // A link can move its own bubble when it opens the workspace.
+    hint.set(null);
+    open(url);
+  }
   function pointer({ action, url, pagePosition }: LinkPointer) {
     if (action === "enter") {
       hint.set({ url, at: pagePosition });
@@ -55,10 +60,10 @@ export function markdownLinks(
     textView: {
       linkPointerEvents: true,
       onLinkPointer: pointer,
-      onLinkPress: ({ url }: { url: string }) => open(url),
+      onLinkPress: ({ url }: { url: string }) => follow(url),
     },
     span: (url: string) => ({
-      onPress: () => open(url),
+      onPress: () => follow(url),
       onMouseEnter: (e: MouseEvent) => pointer({ action: "enter", url, pagePosition: e.pagePosition }),
       onMouseLeave: (e: MouseEvent) => pointer({ action: "leave", url, pagePosition: e.pagePosition }),
       onContextMenu: (e: ContextMenuEvent) => pointer({ action: "contextMenu", url, pagePosition: e.pagePosition }),

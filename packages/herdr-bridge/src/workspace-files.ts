@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import fs from "node:fs";
@@ -6,6 +7,9 @@ import * as files from "node:fs/promises";
 import path from "node:path";
 import { isPathWithin, isSafePathSegment, realPathWithin } from "./alma/electron/pathContainment.ts";
 import type { MiniExpressApp, Request, Response } from "./shims/express.ts";
+import { searchWorkspace } from "./workspace-search.ts";
+import { rawMedia, zipPreview } from "./workspace-media.ts";
+import { renderPdfPage } from "./workspace-pdf.ts";
 
 export type WorkspaceRoots = () => string[];
 
@@ -194,9 +198,38 @@ export function revealCommand(full: string, directory: boolean, platform = proce
   return ["gio", ["open", directory ? full : path.dirname(full)]];
 }
 
+// Compare and replace without yielding to other bridge saves. Invalid UTF-8,
+// truncated previews and stale editor buffers must never overwrite the file.
+function save(full: string, { original, content }: Record<string, unknown>) {
+  if (!/\.(?:md|markdown|csv|tsv)$/i.test(full) || typeof original !== "string" || typeof content !== "string"
+    || original.includes("\0") || content.includes("\0")) fail("仅支持编辑 Markdown、CSV 和 TSV 文本");
+  const stat = fs.lstatSync(full);
+  if (!stat.isFile() || !(stat.mode & 0o222)) fail("文件只读", 403);
+  if (stat.size > 2 * MB || Buffer.byteLength(content) > 2 * MB) fail("仅支持编辑不超过 2 MB 的文件", 413);
+  fs.accessSync(full, fs.constants.W_OK);
+  const temporary = path.join(path.dirname(full), ".herdr-" + randomUUID());
+  try {
+    fs.writeFileSync(temporary, content, { flag: "wx", mode: stat.mode & 0o777, flush: true });
+    const fd = fs.openSync(full, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      const current = fs.fstatSync(fd);
+      if (!current.isFile() || current.size !== Buffer.byteLength(original) || !fs.readFileSync(fd).equals(Buffer.from(original))) {
+        fail("文件已被修改，请保留草稿并重新打开文件", 409);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temporary, full);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
 async function mutate(root: string, action: string, body: Record<string, unknown>) {
   const source = (action === "upload" || action === "reveal") && body.path === "" ? root : entryPath(root, body.path);
   switch (action) {
+    case "save":
+      return save(source, body);
     case "reveal": {
       const [command, args] = revealCommand(source, (await files.stat(source)).isDirectory());
       try {
@@ -235,12 +268,14 @@ const enabled = (value: unknown) => value === "1" || value === "true";
 
 export function registerWorkspaceFileRoutes(app: MiniExpressApp, roots: WorkspaceRoots) {
   // The two legacy read-only endpoints also serve authenticated clients without a live pane.
-  function route(allowed: WorkspaceRoots | null, handler: (root: string, req: Request) => Promise<unknown>) {
+  function route(allowed: WorkspaceRoots | null, handler: (root: string, req: Request, res: Response) => Promise<unknown>) {
     return async (req: Request, res: Response) => {
       try {
         const cwd = req.method === "POST" ? (req.body as { cwd?: unknown })?.cwd : req.query.cwd;
-        res.json(await handler(workspaceRoot(cwd, allowed), req));
+        const result = await handler(workspaceRoot(cwd, allowed), req, res);
+        if (!res.headersSent) res.json(result);
       } catch (err) {
+        if (res.headersSent) return;
         const error = err as NodeJS.ErrnoException & { status?: number };
         const status = error.status ?? (error.code === "ENOENT" ? 404 : error.code === "EEXIST" ? 409 : 400);
         res.status(status).json({ error: error.code === "EEXIST" ? "目标已存在，请换个名称" : error.message });
@@ -257,6 +292,16 @@ export function registerWorkspaceFileRoutes(app: MiniExpressApp, roots: Workspac
     return { cwd: root, sub, ...await scan(root, enabled(query.hidden), MAX_ENTRIES, sub) };
   }));
   app.get("/api/herdr/workspace/file", route(null, (root, { query }) => preview(root, query.path, query.maxBytes)));
+  app.get("/api/herdr/workspace/search", route(roots, (root, req) =>
+    searchWorkspace(req, () => scan(root, true, MAX_ENTRIES), rel => entryPath(root, rel))));
+  app.get("/api/herdr/workspace/file-raw", route(roots, (root, req, res) =>
+    rawMedia(entryPath(root, req.query.path), req, res)));
+  app.get("/api/herdr/workspace/zip-list", route(roots, (root, { query }) =>
+    zipPreview(entryPath(root, query.path))));
+  app.get("/api/herdr/workspace/zip-entry", route(roots, (root, { query }) =>
+    zipPreview(entryPath(root, query.path), query.entry ?? "")));
+  app.get("/api/herdr/workspace/pdf-page", route(roots, (root, { query }) =>
+    renderPdfPage(entryPath(root, query.path), query.page)));
   app.post("/api/herdr/workspace/file/:action", route(roots, async (root, req) => {
     try {
       await mutate(root, req.params.action!, req.body as Record<string, unknown>);

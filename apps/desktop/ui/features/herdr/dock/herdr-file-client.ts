@@ -1,11 +1,13 @@
 import { computed, effect, signal, untracked } from "nsh";
 import { herdrBridge, herdrBridgeFetchJson } from "../../../state/herdr";
 import {
-  activeHerdrDockCwd, activeHerdrDockSection, herdrDockFilesState, herdrDockOpen,
+  activeHerdrFilesCwd, activeHerdrDockScope, activeHerdrMachineId, activeHerdrDockSection, herdrDockFilesState, herdrDockOpen,
   type WorkspaceFileEntry, type WorkspaceFileContent,
 } from "../../../state/herdr-dock";
 import { readLocalJson, writeLocalJson } from "../../../state/local-json";
 import { indexTree } from "./herdr-files";
+import { readFilePreview } from "./herdr-preview";
+import { readRemoteFile, remoteDirectories } from "./herdr-remote-files";
 
 const widthKey = "deepbot:herdr:explorerWidth";
 const hiddenKey = "deepbot:herdr:showHidden";
@@ -37,6 +39,7 @@ export type FileOperation =
 
 const base = "/api/herdr/workspace/";
 export async function applyFileOperation(cwd: string, operation: FileOperation) {
+  if (activeHerdrMachineId()) throw new Error("远端文件只读");
   const { kind, ...args } = operation;
   const res = await herdrBridgeFetchJson(base + "file/" + kind, {
     method: "POST",
@@ -47,7 +50,8 @@ export async function applyFileOperation(cwd: string, operation: FileOperation) 
 }
 
 export function workspaceFiles() {
-  const active = computed(() => herdrDockOpen() && activeHerdrDockSection() === "files" && !!activeHerdrDockCwd());
+  const remote = computed(() => !!activeHerdrMachineId());
+  const active = computed(() => herdrDockOpen() && activeHerdrDockSection() === "files" && !!activeHerdrFilesCwd());
   const listing = signal<{ entries: WorkspaceFileEntry[]; reveal: string }>({ entries: [], reveal: "" });
   let pendingReveal = "";
   const loading = signal(false);
@@ -58,7 +62,8 @@ export function workspaceFiles() {
   const previewError = signal("");
   const revision = signal(0);
   const fileRevision = signal(0);
-  let previewCwd = "";
+  let previewScope = "";
+  let listingScope = "";
   const forcePath = signal("");
   const selected = computed(() => herdrDockFilesState().selectedPath);
   const refresh = () => {
@@ -70,16 +75,34 @@ export function workspaceFiles() {
     refresh();
   };
 
+  const expanded = computed(() => herdrDockFilesState().expandedDirs);
+  const directories = computed(() => {
+    if (!active() || !remote() || !herdrBridge()) return null;
+    revision();
+    return remoteDirectories(activeHerdrMachineId(), activeHerdrFilesCwd(), showHidden(), herdrBridgeFetchJson);
+  });
+
   effect(() => {
+    const scope = activeHerdrDockScope();
+    if (listingScope !== scope) {
+      listingScope = scope;
+      pendingReveal = "";
+      listing.set({ entries: [], reveal: "" });
+      truncated.set(false);
+      watchError.set("");
+    }
     if (!active() || !herdrBridge()) return;
-    const cwd = encodeURIComponent(activeHerdrDockCwd());
+    const load = directories();
+    const cwd = encodeURIComponent(activeHerdrFilesCwd());
     const query = "cwd=" + cwd + "&hidden=" + Number(showHidden()) + "&refresh=" + Number(revision() > 0);
     let stale = false;
     loading.set(true);
     error.set("");
-    void herdrBridgeFetchJson(base + "tree?" + query).then(res => {
+    const request: Promise<Record<string, unknown>> = load ? load(expanded(), () => stale) : herdrBridgeFetchJson(base + "tree?" + query);
+    void request.then(res => {
       if (stale) return;
       if (!Array.isArray(res.entries)) throw new Error(String(res.error || "读取目录失败"));
+      if (typeof res.error === "string") error.set(res.error);
       truncated.set(res.truncated === true);
       listing.set({ entries: res.entries as WorkspaceFileEntry[], reveal: pendingReveal });
       pendingReveal = "";
@@ -94,23 +117,21 @@ export function workspaceFiles() {
 
   effect(() => {
     const path = selected();
-    const cwd = activeHerdrDockCwd();
-    if (cwd !== previewCwd || path !== untracked(forcePath)) forcePath.set("");
-    if (cwd !== previewCwd || !path || path !== untracked(preview)?.path) preview.set(null);
-    previewCwd = cwd;
+    const cwd = activeHerdrFilesCwd();
+    const scope = activeHerdrDockScope();
+    if (scope !== previewScope || path !== untracked(forcePath)) forcePath.set("");
+    if (scope !== previewScope || !path || path !== untracked(preview)?.path) preview.set(null);
+    previewScope = scope;
     previewError.set("");
-    if (!path || !active() || !herdrBridge()) return;
+    const bridge = herdrBridge();
+    if (!path || !active() || !bridge) return;
     fileRevision();
-    const query = "cwd=" + encodeURIComponent(cwd) + "&path=" + encodeURIComponent(path)
-      + (forcePath() === path ? "&maxBytes=5242880" : "");
+    const machine = activeHerdrMachineId();
+    const request = machine ? readRemoteFile(bridge, machine, cwd, path)
+      : readFilePreview(path, forcePath() === path);
     let stale = false;
-    void herdrBridgeFetchJson(base + "file?" + query).then(res => {
-      if (stale) return;
-      if (res.path !== path || typeof res.content !== "string") throw new Error(String(res.error || "读取文件失败"));
-      preview.set({
-        path, content: res.content, size: Number(res.size), tooLarge: res.tooLarge === true,
-        truncated: res.truncated === true, binary: res.binary === true,
-      });
+    void request.then(result => {
+      if (!stale) preview.set(result);
     }).catch(err => {
       if (stale) return;
       preview.set(null);
@@ -120,11 +141,11 @@ export function workspaceFiles() {
   });
 
   effect(() => {
-    if (!active()) return;
+    if (!active() || remote()) return;
     const bridge = herdrBridge();
     if (!bridge || typeof WebSocket === "undefined") return;
     const url = bridge.url.replace(/^http/, "ws") + "/ws/herdr/workspace?cwd="
-      + encodeURIComponent(activeHerdrDockCwd()) + "&hidden=" + Number(showHidden())
+      + encodeURIComponent(activeHerdrFilesCwd()) + "&hidden=" + Number(showHidden())
       + "&token=" + encodeURIComponent(bridge.token);
     let stopped = false;
     let socket: WebSocket;
@@ -162,7 +183,18 @@ export function workspaceFiles() {
   });
 
   return {
-    index: computed(() => indexTree(listing().entries)), selected, loading, error, watchError, truncated,
+    index: computed(() => {
+      const index = indexTree(listing().entries);
+      // NSH Tree expands only folders with children. The disabled row stays
+      // outside searchOrder so a placeholder can never be opened as a file.
+      if (remote()) {
+        for (const id of index.dirs) {
+          const children = index.byPath.get(id)!.children!;
+          if (!children.length) children.push({ id: id + "/", label: loading() ? "读取中…" : error() ? "未读取到文件" : "空文件夹", disabled: true });
+        }
+      }
+      return index;
+    }), selected, remote, loading, error, watchError, truncated,
     refresh, refreshAfterWrite, writtenPath: () => listing().reveal,
     preview, previewError, forcePreview: () => forcePath.set(selected() ?? ""),
   };

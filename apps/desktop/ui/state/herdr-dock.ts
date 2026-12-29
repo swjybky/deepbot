@@ -1,3 +1,4 @@
+import { fileMachine } from "../features/herdr/dock/herdr-remote-files";
 import { computed, signal, untracked } from "nsh";
 import { arrayOf, errorMessage, isRecord, number, string } from "../../../../packages/agent/src/wire-values";
 import { readLocalJson, writeLocalJson } from "./local-json";
@@ -18,6 +19,7 @@ export interface HerdrDockTab {
   kind: "browser" | "terminal";
   title: string;
   url?: string;
+  html?: string | undefined;
   paneId?: string;
 }
 
@@ -47,6 +49,7 @@ export interface WorkspaceFileEntry {
 }
 
 export interface WorkspaceFileContent {
+  dataUrl?: string;
   content: string;
   path: string;
   size: number;
@@ -58,9 +61,10 @@ export interface WorkspaceFileContent {
 export type HerdrDockIntent =
   | { kind: "openFile"; path: string; line?: number; endLine?: number; collapseTree?: boolean; external?: boolean }
   | { kind: "revealInTree"; path: string }
-  | { kind: "openBrowser"; url: string; newTab?: boolean; label?: string }
+  | { kind: "openBrowser"; url: string; html?: string; newTab?: boolean; label?: string }
   | { kind: "openChanges"; filePath?: string; staged?: boolean; subView?: "git" | "ai" }
   | { kind: "openTerminal"; focusAgent?: boolean }
+  | { kind: "projectSearch" }
   | { kind: "focusFileSearch" }
   | { kind: "openBranchPicker" };
 
@@ -88,6 +92,8 @@ export interface HerdrDockFilesState {
   selectedPath: string | null;
   expandedDirs: string[];
   explorerOpen: boolean;
+  projectSearch?: boolean;
+  jump?: { line: number; endLine: number; id: number } | undefined;
   searchRequest: number;
   revealRequest: number;
 }
@@ -110,14 +116,16 @@ const dockOwner = computed(() => {
   const workspace = id ? herdrWorkspaces().find((ws) => ws.workspace_id === id) : !archive ? herdrWorkspaces()[0] : undefined;
   const workspaceId = id || workspace?.workspace_id || "";
   // A remote core's cwd may coincide with an unrelated directory on this machine.
-  const remote = pane?.pane_id.includes("/") || workspaceId.includes("/");
-  const cwd = remote ? "" : archive?.cwd || archive?.folder || pane?.cwd || workspace?.cwd || "";
-  return { workspaceId, cwd };
+  const machine = fileMachine(pane?.pane_id, workspace?.machine_id, workspaceId, pane?.machine_id);
+  const cwd = archive?.cwd || archive?.folder || pane?.cwd || workspace?.cwd || "";
+  return { workspaceId, cwd, machine };
 });
 
 export const activeHerdrDockWorkspaceId = computed(() => dockOwner().workspaceId);
-export const activeHerdrDockCwd = computed(() => dockOwner().cwd);
-export const activeHerdrDockScope = computed(() => JSON.stringify([activeHerdrDockWorkspaceId(), activeHerdrDockCwd()]));
+export const activeHerdrMachineId = computed(() => dockOwner().machine);
+export const activeHerdrFilesCwd = computed(() => dockOwner().cwd);
+export const activeHerdrDockCwd = computed(() => activeHerdrMachineId() ? "" : activeHerdrFilesCwd());
+export const activeHerdrDockScope = computed(() => JSON.stringify([activeHerdrDockWorkspaceId(), activeHerdrFilesCwd(), ...(activeHerdrMachineId() ? [activeHerdrMachineId()] : [])]));
 
 export const DEFAULT_DOCK_WIDTH = 480;
 const WIDTH_KEY = "deepbot:herdr:dockWidth";
@@ -175,7 +183,9 @@ function patchWorkspace(patch: Partial<HerdrDockWorkspaceState>, state = untrack
 }
 
 export function patchHerdrDockFiles(patch: Partial<HerdrDockFilesState>) {
-  patchWorkspace({ files: { ...untracked(herdrDockFilesState), ...patch } });
+  const files = untracked(herdrDockFilesState);
+  const changed = "selectedPath" in patch && patch.selectedPath !== files.selectedPath;
+  patchWorkspace({ files: { ...files, ...(changed ? { jump: undefined } : {}), ...patch } });
 }
 
 export function toggleHerdrDock() {
@@ -187,8 +197,9 @@ export function toggleHerdrDockFocus() {
 }
 
 let tabSeq = 0;
+let jumpSeq = 0;
 
-export function openHerdrDockKind(kind: HerdrDockKind, opts: { forceNew?: boolean; toggleIfActive?: boolean; url?: string; label?: string } = {}) {
+export function openHerdrDockKind(kind: HerdrDockKind, opts: { forceNew?: boolean; toggleIfActive?: boolean; url?: string; html?: string | undefined; label?: string } = {}) {
   const state = untracked(herdrDockWorkspace);
   if (opts.toggleIfActive && state.open && state.activeSection === kind) {
     toggleHerdrDock();
@@ -200,12 +211,12 @@ export function openHerdrDockKind(kind: HerdrDockKind, opts: { forceNew?: boolea
     if (!previous || opts.forceNew) {
       const id = `dock-${++tabSeq}`;
       const title = opts.label || (kind === "browser" ? "Browser" : "Terminal");
-      const tab: HerdrDockTab = { id, title, kind, ...(opts.url ? { url: opts.url } : {}) };
+      const tab: HerdrDockTab = { id, title, kind, html: opts.html, ...(opts.url ? { url: opts.url } : {}) };
       patch.tabs = [...state.tabs, tab];
       patch.activeIds = { ...state.activeIds, [kind]: id };
     } else if (opts.url) {
       const url = opts.url;
-      patch.tabs = state.tabs.map((tab) => tab.id === previous ? { ...tab, url } : tab);
+      patch.tabs = state.tabs.map((tab) => tab.id === previous ? { ...tab, url, html: opts.html } : tab);
     }
   }
   patchWorkspace(patch);
@@ -213,8 +224,11 @@ export function openHerdrDockKind(kind: HerdrDockKind, opts: { forceNew?: boolea
 
 export function dispatchHerdrDockIntent(intent: HerdrDockIntent) {
   switch (intent.kind) {
+    case "projectSearch":
+      if (!activeHerdrDockCwd()) return notify("info", "请先选择本机工作区");
+      return patchWorkspace({ open: true, activeSection: "files", files: { ...untracked(herdrDockFilesState), projectSearch: true } });
     case "openBrowser":
-      return openHerdrDockKind("browser", { url: intent.url, forceNew: !!intent.newTab, label: intent.label ?? "" });
+      return openHerdrDockKind("browser", { url: intent.url, html: intent.html, forceNew: !!intent.newTab, label: intent.label ?? "" });
     case "openChanges":
     case "openBranchPicker":
       return openHerdrDockKind("changes");
@@ -225,6 +239,9 @@ export function dispatchHerdrDockIntent(intent: HerdrDockIntent) {
       if (intent.kind === "focusFileSearch") {
         files.searchRequest++;
       } else {
+        files.projectSearch = false;
+        files.jump = intent.kind === "openFile" && intent.line
+          ? { id: ++jumpSeq, line: intent.line, endLine: intent.endLine ?? intent.line } : undefined;
         files.selectedPath = intent.path;
         if (intent.kind === "revealInTree") files.revealRequest++;
         else files.explorerOpen = !intent.collapseTree;
@@ -238,7 +255,7 @@ export function selectHerdrDockTab(tab: HerdrDockTab) {
   patchWorkspace({ activeIds: { ...untracked(herdrDockWorkspace).activeIds, [tab.kind]: tab.id } });
 }
 
-export function updateHerdrDockTab(id: string, patch: Partial<Pick<HerdrDockTab, "title" | "url" | "paneId">>) {
+export function updateHerdrDockTab(id: string, patch: Partial<Pick<HerdrDockTab, "title" | "url" | "paneId" | "html">>) {
   // Terminal creation can finish after switching workspaces. Keep its pane id with the original owner.
   for (const state of untracked(workspaces).values()) {
     if (!state.tabs.some((tab) => tab.id === id)) continue;

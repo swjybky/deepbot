@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { buildDirectoryZip } from "../../agent/src/runtime/zip-archive.ts";
 import { MiniExpressApp } from "../src/shims/express.ts";
 import { registerWorkspaceFileRoutes, revealCommand } from "../src/workspace-files.ts";
 import { handleWorkspaceWatch } from "../src/workspace-watch.ts";
@@ -172,4 +173,96 @@ test("watch coalesces nested writes, ignores dependencies, rechecks removals and
   await fs.writeFile(file, "again");
   await delay(250);
   assert.deepEqual(socket.events, []);
+});
+
+test("search matches lines in unopened folders and skips binary, oversize, symlinks and ignored directories", async (t) => {
+  const { cwd, parent, get } = await workspace(t);
+  for (const dir of ["src", "dist", ".git", "node_modules"]) {
+    await fs.mkdir(path.join(cwd, dir));
+    await fs.writeFile(path.join(cwd, dir, "例.ts"), "cat\r\nCat cats\nscat\n猫cat\ncat.");
+  }
+  await fs.writeFile(path.join(cwd, "binary"), "cat".padEnd(9000) + "\0");
+  await fs.writeFile(path.join(cwd, "invalidUtf8"), Buffer.from([99, 97, 116, 255]));
+  await fs.writeFile(path.join(cwd, "large"), "cat".padEnd(1024 * 1024 + 1));
+  await fs.writeFile(path.join(parent, "outside"), "cat");
+  await fs.symlink(path.join(parent, "outside"), path.join(cwd, "alias"));
+  assert.equal((await get("search", { cwd: parent, q: "cat" })).status, 403);
+  const matches = async (query: Record<string, string>) => {
+    const { status, body } = await get("search", query);
+    assert.equal(status, 200);
+    assert.equal(body.truncated, false);
+    const hits = body.hits as { path: string; line: number }[];
+    assert.ok(hits.every(hit => hit.path === "src/例.ts"));
+    return hits.map(hit => hit.line);
+  };
+  const { body } = await get("search", { q: "cats" });
+  assert.deepEqual(body.hits, [{ path: "src/例.ts", line: 2, column: 5, text: "Cat cats" }]);
+  assert.deepEqual(await matches({ q: "cat" }), [1, 2, 3, 4, 5]);
+  assert.deepEqual(await matches({ q: "cat", word: "1" }), [1, 2, 5]);
+  assert.deepEqual(await matches({ q: "cat", case: "1", word: "1" }), [1, 5]);
+  assert.deepEqual(await matches({ q: "cat." }), [5]);
+  assert.deepEqual(await matches({ q: "^cat.$", regex: "1" }), [5]);
+  assert.equal((await get("search", { q: "[", regex: "1" })).status, 400);
+});
+
+test("search reports truncation only on overflow and aborts runaway regexes", async (t) => {
+  const { cwd, get } = await workspace(t);
+  const file = path.join(cwd, "many.ts");
+  await fs.writeFile(file, "line\n".repeat(2000));
+  assert.equal((await get("search", { q: "line" })).body.truncated, false);
+  await fs.appendFile(file, "line\n");
+  const { body } = await get("search", { q: "line" });
+  assert.equal(body.truncated, true);
+  assert.equal((body.hits as unknown[]).length, 2000);
+  await fs.writeFile(file, "a".repeat(1000) + "!");
+  assert.match(String((await get("search", { q: "^(a+)+$", regex: "1" })).body.error), /超时/);
+});
+
+test("save Markdown and delimited text without clobbering concurrent edits or invalid UTF-8", async (t) => {
+  const { cwd, parent, get, post } = await workspace(t);
+  for (const [name, original, content] of [
+    ["README.md", "# 初稿\n", "# 定稿\n"],
+    ["table.csv", "name,id\r\n", 'name,id\r\n"a,b",1\r\n'],
+    ["table.tsv", "name\tid", "name\tid\n甲\t2"],
+  ] as const) {
+    await fs.writeFile(path.join(cwd, name), original);
+    assert.deepEqual((await post("save", name, { original, content })).body, { ok: true });
+    assert.equal((await post("save", name, { original, content: "lost update" })).status, 409);
+    assert.equal((await get("file", { path: name })).body.content, content);
+  }
+  const edit = { original: "", content: "x" };
+  await fs.writeFile(path.join(parent, "external.md"), "");
+  await fs.symlink(path.join(parent, "external.md"), path.join(cwd, "alias.md"));
+  assert.equal((await post("save", "external.md", { ...edit, cwd: parent })).status, 403);
+  assert.equal((await post("save", "alias.md", edit)).status, 403);
+  assert.equal((await post("save", "../external.md", edit)).status, 403);
+  assert.equal(await fs.readFile(path.join(parent, "external.md"), "utf8"), "");
+  assert.equal((await post("save", "src.ts", edit)).status, 400);
+  await fs.writeFile(path.join(cwd, "legacy.md"), Buffer.from([255]));
+  assert.equal((await post("save", "legacy.md", { ...edit, original: "�" })).status, 409);
+});
+
+test("raw image and ZIP previews stay in the live workspace and never extract members", async (t) => {
+  const { cwd, parent, get } = await workspace(t);
+  const dir = path.join(parent, "source");
+  const png = Buffer.from([137, 80, 78, 71]);
+  const dataUrl = "data:image/png;base64," + png.toString("base64");
+  await fs.mkdir(path.join(dir, "lib"), { recursive: true });
+  await fs.writeFile(path.join(dir, "lib", "例.ts"), "export const value = 2;");
+  await fs.writeFile(path.join(dir, "image.png"), png);
+  await fs.writeFile(path.join(cwd, "image.png"), png);
+  await buildDirectoryZip(dir, path.join(cwd, "a.zip"));
+  const zip = { path: "a.zip" };
+  assert.deepEqual((await get("file-raw", { path: "image.png", format: "data" })).body, { dataUrl });
+  assert.equal((await get("file-raw", { ...zip, format: "data" })).status, 400);
+  const { body } = await get("zip-list", zip);
+  assert.deepEqual((body.entries as { path: string }[]).map(item => item.path).sort(), ["image.png", "lib/例.ts"]);
+  assert.equal((await get("zip-entry", { ...zip, entry: "lib/例.ts" })).body.content, "export const value = 2;");
+  assert.equal((await get("zip-entry", { ...zip, entry: "image.png" })).body.dataUrl, dataUrl);
+  assert.equal((await get("zip-entry", { ...zip, entry: "../source/image.png" })).status, 400);
+  assert.deepEqual((await fs.readdir(cwd)).sort(), ["a.zip", "image.png"]);
+  for (const route of ["zip-list", "zip-entry", "file-raw", "pdf-page"]) {
+    assert.equal((await get(route, { cwd: parent, path: "file" })).status, 403);
+    assert.equal((await get(route, { path: "../file" })).status, 403);
+  }
 });
