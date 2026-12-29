@@ -8,3 +8,6 @@ target/
 .env.*
 !.env.example
 .DS_Store
+__pycache__/
+*.pyc
+packages/herdr-bridge/src/generated-terminal-assets.ts

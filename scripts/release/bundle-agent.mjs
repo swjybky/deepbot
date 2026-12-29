@@ -59,6 +59,7 @@ export async function bundleAgent(output) {
   assert(!existsSync(output), `Output already exists: ${output}`);
   const manifest = json(join(source, "package.json"));
   for (const [name, expected] of Object.entries(manifest.dependencies)) {
+    if (expected.startsWith("workspace:")) continue;
     assert.equal(json(join(packageDirectory(source, name), "package.json")).version, expected,
       `Run pnpm install. Unexpected installed version of ${name}`);
   }

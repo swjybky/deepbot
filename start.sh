@@ -53,6 +53,11 @@ if [ ! -d "$ROOT/node_modules" ] || [ "$ROOT/pnpm-lock.yaml" -nt "$ROOT/node_mod
   (cd "$ROOT" && pnpm install)
 fi
 
+if [ ! -f "$ROOT/packages/herdr-bridge/dist/index.mjs" ]; then
+  info "build @deepbot/herdr-bridge"
+  (cd "$ROOT" && pnpm --filter @deepbot/herdr-bridge build)
+fi
+
 # ---- 启动 -------------------------------------------------------------------
 
 info "nsh run apps/desktop $*"

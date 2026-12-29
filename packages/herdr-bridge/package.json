@@ -1,0 +1,26 @@
+{
+  "name": "@deepbot/herdr-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Alma Herdr engine migrated for DeepBot (loopback HTTP/WS bridge + xterm.js terminal page)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.mjs",
+  "types": "./src/types.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/types.d.ts",
+      "default": "./dist/index.mjs"
+    }
+  },
+  "scripts": {
+    "sync": "node sync-from-alma.mjs",
+    "build": "node build.mjs",
+    "prepare": "node build.mjs"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
+    "ws": "^8.22.1"
+  }
+}
