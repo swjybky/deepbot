@@ -389,7 +389,8 @@ async function driveScenario(paths, state, scenario, headless) {
   const evidence = nextEvidenceDir(paths, scenario.name);
   const token = randomBytes(3).toString('hex');
   const richFiles = scenario.name === 'herdr-workspace-preview';
-  if (scenario.name === 'herdr-dock-files' || scenario.name === 'herdr-code-viewer' || richFiles) {
+  const piWorkspace = richFiles || scenario.name === 'herdr-code-viewer' || scenario.name === 'herdr-dock-terminal';
+  if (scenario.name === 'herdr-dock-files' || piWorkspace) {
     // File actions must never target the checkout or the sidecar's own files.
     const project = join(paths.data, 'workspace-' + token);
     mkdirSync(join(project, 'src'), { recursive: true });
@@ -399,14 +400,14 @@ async function driveScenario(paths, state, scenario, headless) {
       writeFileSync(join(project, 'image.png'), readFileSync(join(repo, 'apps/desktop/tests/fixtures/bot-avatar-sample.png')));
       writeFileSync(join(project, 'demo.html'), '<title>Preview</title><h1>DeepBot HTML</h1>');
     }
-    const code = richFiles || scenario.name === 'herdr-code-viewer'
+    const code = piWorkspace
       ? Array.from({ length: richFiles ? 100 : 40 }, (_, i) => `export const item${i + 1} = "code ${i + 1}";`).join('\n')
       : 'export const greeting = "Hello DeepBot";';
     writeFileSync(join(project, 'src', 'main.ts'), code);
     writeFileSync(join(project, '.hidden'), 'hidden');
   }
   let piDir;
-  if (scenario.name === 'herdr-code-viewer' || richFiles) {
+  if (piWorkspace) {
     piDir = join(paths.home, '.pi', 'agent');
     mkdirSync(piDir, { recursive: true });
     writeFileSync(join(piDir, 'models.json'), JSON.stringify({

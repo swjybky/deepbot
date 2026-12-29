@@ -5,7 +5,9 @@ import { readLocalJson, writeLocalJson } from "./local-json";
 import { notify } from "./feedback";
 import {
   herdrBridgeFetchJson,
-  herdrRpc,
+  herdrAllPanes,
+  isPendingHerdrPaneId,
+  resolvePaneAgent,
   herdrWorkspaces,
   selectedHerdrArchive,
   selectedHerdrPane,
@@ -21,6 +23,15 @@ export interface HerdrDockTab {
   url?: string;
   html?: string | undefined;
   paneId?: string;
+  terminal?: {
+    owner: string;
+    slot: "agent" | number;
+    cwd: string;
+    workspaceId: string;
+    renamed?: boolean;
+    spawning?: boolean;
+    error?: string;
+  };
 }
 
 export interface GitFileChange {
@@ -105,7 +116,7 @@ export interface HerdrDockWorkspaceState {
   activeSection: HerdrDockKind;
   files: HerdrDockFilesState;
   tabs: HerdrDockTab[];
-  activeIds: Partial<Record<HerdrDockTab["kind"], string>>;
+  activeIds: Record<string, string | undefined>;
 }
 
 const dockOwner = computed(() => {
@@ -172,10 +183,20 @@ export const herdrDockOpen = computed(() => herdrDockWorkspace().open);
 export const herdrDockFocused = computed(() => herdrDockWorkspace().focused);
 export const activeHerdrDockSection = computed(() => herdrDockWorkspace().activeSection);
 export const herdrDockFilesState = computed(() => herdrDockWorkspace().files);
-export const herdrDockTabs = computed(() => herdrDockWorkspace().tabs);
+export const terminalOwner = computed(() => selectedHerdrArchive() ? "" : selectedHerdrPane()?.pane_id ?? "");
+// Two agents can share the same cwd. Keep their active shell and tab strips separate.
+const tabGroup = (tab: HerdrDockTab) => tab.terminal ? "terminal:" + tab.terminal.owner : "browser";
+export const herdrDockTabs = computed(() => herdrDockWorkspace().tabs.filter(tab =>
+  !tab.terminal || tab.terminal.owner === terminalOwner()
+));
+export const mountedTerminals = computed(() => [...workspaces().values()].flatMap(state =>
+  state.tabs.filter(tab => tab.terminal)
+));
 export const activeHerdrDockTabId = computed(() => {
   const kind = activeHerdrDockSection();
-  return kind === "terminal" || kind === "browser" ? herdrDockWorkspace().activeIds[kind] : undefined;
+  if (kind === "browser") return herdrDockWorkspace().activeIds.browser;
+  if (kind !== "terminal") return;
+  return herdrDockWorkspace().activeIds["terminal:" + terminalOwner()];
 });
 
 function patchWorkspace(patch: Partial<HerdrDockWorkspaceState>, state = untracked(herdrDockWorkspace)) {
@@ -206,14 +227,26 @@ export function openHerdrDockKind(kind: HerdrDockKind, opts: { forceNew?: boolea
     return;
   }
   const patch: Partial<HerdrDockWorkspaceState> = { open: true, activeSection: kind };
-  if (kind === "browser" || kind === "terminal") {
-    const previous = state.activeIds[kind];
+  if (kind === "terminal") {
+    const owner = untracked(terminalOwner);
+    const tabs = untracked(herdrDockTabs).filter(tab => tab.terminal);
+    if (!tabs.length || opts.forceNew) {
+      const slot = owner && !tabs.length ? "agent" : 1 + Math.max(0, ...tabs.map(tab => Number(tab.terminal?.slot) || 0));
+      const id = `dock-${++tabSeq}`;
+      const title = slot === "agent" ? (resolvePaneAgent(untracked(selectedHerdrPane)) ? "Agent" : "当前终端") : `终端 ${slot}`;
+      patch.tabs = [...state.tabs, {
+        id, title, kind, ...(slot === "agent" ? { paneId: owner } : {}),
+        terminal: { owner, slot, cwd: untracked(activeHerdrFilesCwd), workspaceId: untracked(activeHerdrDockWorkspaceId) },
+      }];
+      patch.activeIds = { ...state.activeIds, ["terminal:" + owner]: id };
+    }
+  } else if (kind === "browser") {
+    const previous = state.activeIds.browser;
     if (!previous || opts.forceNew) {
       const id = `dock-${++tabSeq}`;
-      const title = opts.label || (kind === "browser" ? "Browser" : "Terminal");
-      const tab: HerdrDockTab = { id, title, kind, html: opts.html, ...(opts.url ? { url: opts.url } : {}) };
+      const tab: HerdrDockTab = { id, title: opts.label || "Browser", kind, html: opts.html, ...(opts.url ? { url: opts.url } : {}) };
       patch.tabs = [...state.tabs, tab];
-      patch.activeIds = { ...state.activeIds, [kind]: id };
+      patch.activeIds = { ...state.activeIds, browser: id };
     } else if (opts.url) {
       const url = opts.url;
       patch.tabs = state.tabs.map((tab) => tab.id === previous ? { ...tab, url, html: opts.html } : tab);
@@ -232,8 +265,12 @@ export function dispatchHerdrDockIntent(intent: HerdrDockIntent) {
     case "openChanges":
     case "openBranchPicker":
       return openHerdrDockKind("changes");
-    case "openTerminal":
-      return openHerdrDockKind("terminal");
+    case "openTerminal": {
+      openHerdrDockKind("terminal");
+      const agent = untracked(herdrDockTabs).find(tab => tab.terminal?.slot === "agent");
+      if (intent.focusAgent && agent) selectHerdrDockTab(agent);
+      return;
+    }
     default: {
       const files = { ...untracked(herdrDockFilesState), explorerOpen: true };
       if (intent.kind === "focusFileSearch") {
@@ -252,10 +289,10 @@ export function dispatchHerdrDockIntent(intent: HerdrDockIntent) {
 }
 
 export function selectHerdrDockTab(tab: HerdrDockTab) {
-  patchWorkspace({ activeIds: { ...untracked(herdrDockWorkspace).activeIds, [tab.kind]: tab.id } });
+  patchWorkspace({ activeIds: { ...untracked(herdrDockWorkspace).activeIds, [tabGroup(tab)]: tab.id } });
 }
 
-export function updateHerdrDockTab(id: string, patch: Partial<Pick<HerdrDockTab, "title" | "url" | "paneId" | "html">>) {
+export function updateHerdrDockTab(id: string, patch: Partial<Pick<HerdrDockTab, "title" | "url" | "paneId" | "html" | "terminal">>) {
   // Terminal creation can finish after switching workspaces. Keep its pane id with the original owner.
   for (const state of untracked(workspaces).values()) {
     if (!state.tabs.some((tab) => tab.id === id)) continue;
@@ -265,16 +302,20 @@ export function updateHerdrDockTab(id: string, patch: Partial<Pick<HerdrDockTab,
 }
 
 export function closeHerdrDockTab(tab: HerdrDockTab) {
-  const state = untracked(herdrDockWorkspace);
+  if (tab.terminal?.slot === "agent" || tab.terminal?.spawning) return;
+  const state = [...untracked(workspaces).values()].find(ws => ws.tabs.some(t => t.id === tab.id));
+  if (!state) return;
   const tabs = state.tabs.filter((t) => t.id !== tab.id);
-  if (state.activeIds[tab.kind] !== tab.id) {
-    patchWorkspace({ tabs });
+  const group = tabGroup(tab);
+  if (state.activeIds[group] !== tab.id) {
+    patchWorkspace({ tabs }, state);
     return;
   }
-  const next = tabs.find((t) => t.kind === tab.kind);
-  const activeIds = { ...state.activeIds, [tab.kind]: next?.id };
-  if (next) patchWorkspace({ tabs, activeIds });
-  else {
+  const next = tabs.find(t => tabGroup(t) === group);
+  const activeIds = { ...state.activeIds, [group]: next?.id };
+  if (next || untracked(activeHerdrDockTabId) !== tab.id) {
+    patchWorkspace({ tabs, activeIds }, state);
+  } else {
     const open = untracked(herdrDockPinned);
     patchWorkspace({ tabs, activeIds, activeSection: "files", open, focused: open && state.focused });
   }
@@ -328,33 +369,59 @@ export async function workspaceGitAction(
   }
 }
 
-function extractPaneId(res: Record<string, unknown>): string {
-  const root = isRecord(res.root_pane) ? res.root_pane : isRecord(res.pane) ? res.pane : res;
-  const id = root.pane_id ?? root.id;
-  return typeof id === "string" ? id.trim() : "";
+// Only the owner appears in Herdr snapshots. The bridge owns shell teardown.
+export function forgetClosedTerminals() {
+  const live = new Set(herdrAllPanes().map(pane => pane.pane_id));
+  for (const state of untracked(workspaces).values()) {
+    const tabs = state.tabs.filter(tab => !tab.terminal?.owner || live.has(tab.terminal.owner));
+    if (tabs.length === state.tabs.length) continue;
+    const activeIds = { ...state.activeIds };
+    for (const tab of state.tabs) {
+      if (tab.terminal?.owner && !live.has(tab.terminal.owner)) delete activeIds[tabGroup(tab)];
+    }
+    patchWorkspace({ tabs, activeIds }, state);
+  }
 }
 
-/** Spawns a companion shell pane in the active Herdr workspace for the right-side Terminal tab. */
-export async function spawnHerdrDockTerminal(cwd: string, workspaceId: string): Promise<string> {
-  let wsId = workspaceId.trim();
-  const targetCwd = cwd.trim() || "/tmp";
-  if (!wsId) {
-    const created = await herdrRpc("workspace.create", {
-      cwd: targetCwd,
-      name: targetCwd.replace(/\/+$/, "").split("/").pop() || "workspace",
-    });
-    const paneId = extractPaneId(created);
-    if (paneId) return paneId;
-    const wsObj = isRecord(created.workspace) ? created.workspace : created;
-    wsId = typeof wsObj.workspace_id === "string" ? wsObj.workspace_id : typeof wsObj.id === "string" ? wsObj.id : "";
-  }
-  if (!wsId) throw new Error("无法确定目标工作区");
-  const createdTab = await herdrRpc("tab.create", {
-    workspace_id: wsId,
-    ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
-    focus: false,
+async function terminalRequest(route: string, body?: object) {
+  const res = await herdrBridgeFetchJson("/api/herdr/terminal/" + route, body && {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });
-  const paneId = extractPaneId(createdTab);
-  if (!paneId) throw new Error("创建侧边终端失败");
-  return paneId;
+  if (res.error) throw new Error(String(isRecord(res.error) ? res.error.message : res.error));
+  return res;
+}
+
+export async function spawnHerdrDockTerminal(tab: HerdrDockTab) {
+  const meta = tab.terminal;
+  if (!meta || meta.slot === "agent" || tab.paneId || meta.spawning || isPendingHerdrPaneId(meta.owner)) return;
+  updateHerdrDockTab(tab.id, { terminal: { ...meta, spawning: true, error: "" } });
+  try {
+    const { cwd, workspaceId, owner } = meta;
+    const { pane } = await terminalRequest("spawn", { cwd, workspaceId, ...(owner ? { owner } : {}) });
+    if (typeof pane !== "string" || !pane) throw new Error("创建侧边终端失败");
+    updateHerdrDockTab(tab.id, { paneId: pane, terminal: { ...meta, spawning: false, error: "" } });
+  } catch (err) {
+    updateHerdrDockTab(tab.id, { terminal: { ...meta, spawning: false, error: errorMessage(err) } });
+  }
+}
+
+// A foreground command can start or change while the confirmation is open.
+// Only remove the tab after the bridge has rechecked the command and closed it.
+export async function requestTerminalClose(tab: HerdrDockTab, confirm?: string): Promise<string | null> {
+  if (!tab.terminal || tab.terminal.slot === "agent" || tab.terminal.spawning) return null;
+  const pane = tab.paneId;
+  if (pane) {
+    if (!confirm) {
+      const res = await terminalRequest("fg?pane=" + encodeURIComponent(pane));
+      if (typeof res.process === "string" && res.process) return res.process;
+      if (res.process !== null) throw new Error("无法检查前台进程");
+    }
+    const res = await terminalRequest("close", { pane, confirm });
+    if (res.closed !== true) {
+      if (typeof res.process === "string" && res.process) return res.process;
+      throw new Error("关闭终端失败");
+    }
+  }
+  closeHerdrDockTab(tab);
+  return null;
 }

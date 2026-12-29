@@ -15,6 +15,8 @@ import { parsePrompt } from "./alma/shared/lib/herdr/prompt";
 import { XTERM_CSS, XTERM_JS } from "./generated-terminal-assets";
 import { FastLaunchCoordinator } from "./fast-launch";
 import { handleWorkspaceWatch } from "./workspace-watch";
+import { handleTerminalPty } from "./terminal-pty";
+import { registerTerminalRoutes } from "./terminal-routes";
 import { registerWorkspaceDockRoutes } from "./workspace-routes";
 
 const activeHubs = new Set<HerdrHub>();
@@ -258,6 +260,7 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
     } catch {}
   }
   registerWorkspaceDockRoutes(app, collectActiveWorkspaceDirs);
+  const terminals = registerTerminalRoutes(app, herdrService);
 
   const fastLaunches = new FastLaunchCoordinator({
     callRpc: (method, params) => app.callJson("POST", "/api/herdr/rpc", { method, params }),
@@ -472,6 +475,7 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
       parsedUrl.pathname !== "/ws/herdr" &&
       parsedUrl.pathname !== "/ws/herdr/chat" &&
       parsedUrl.pathname !== "/ws/herdr/workspace" &&
+      parsedUrl.pathname !== "/ws/herdr/pty" &&
       parsedUrl.pathname !== "/ws/herdr/screen"
     ) {
       socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
@@ -479,6 +483,7 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
+      if (parsedUrl.pathname === "/ws/herdr/pty") return handleTerminalPty(ws, parsedUrl, herdrService);
       if (parsedUrl.pathname === "/ws/herdr/workspace") {
         void handleWorkspaceWatch(ws, parsedUrl, collectActiveWorkspaceDirs);
         return;
@@ -505,6 +510,7 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
     port,
     async close() {
       fastLaunches.dispose();
+      await terminals.dispose();
       for (const hub of [...activeHubs]) {
         try {
           hub.stop();

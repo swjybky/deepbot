@@ -557,7 +557,8 @@ export class HerdrCoreSource {
             this.layout().catch(() => null),
             this.seen(),
         ]);
-        const terminals = list?.terminals ?? [];
+        // Dock shells have their own tab strip. Listing them here makes them selectable as agents.
+        const terminals = (list?.terminals ?? []).filter(t => !t.labels?.['deepbot.dock']);
         this.lastTerminals = new Map(terminals.map(t => [t.address, t.foreground?.pid ?? t.pid ?? 0]));
         this.localTerminals = terminals.filter(t => (t.state === 'live' || t.state === undefined) && !machineOf(t.address));
         this.notePermissionModes(terminals);
@@ -2308,6 +2309,22 @@ export class HerdrCoreSource {
             }
         }
         return Object.keys(merged).length > 0 ? merged : undefined;
+    }
+
+    async runDockShell(cwd: string, owner: string, workspaceId: string, id: string): Promise<CoreTerminal> {
+        const parent = owner ? await this.terminal(owner) : null;
+        if (parent?.state && parent.state !== 'live') throw new Error('当前会话已结束');
+        const target = !parent && workspaceId ? await this.tabCreateTarget(await this.findSpace(workspaceId)) : null;
+        const on = parent ? machineOf(parent.address) : target?.far?.name;
+        if (!on) await this.options.beforeLocalShell?.();
+        const folder = parent?.foreground?.cwd || cwd || parent?.cwd || target?.far?.cwd || target?.folder;
+        return (await this.client.call('terminal.run', {
+            argv: [], keep: false, rm: true, no_notify: true,
+            labels: { 'deepbot.dock': id },
+            ...(parent ? { parent: parent.address, die_with_parent: true } : { no_parent: true }),
+            ...(folder ? { cwd: folder } : {}),
+            ...(on ? { on } : { env: this.localTerminalEnv() }),
+        }, 30_000)) as CoreTerminal;
     }
 
     /** Runs a local shell terminal directly through `terminal.run` with dynamic local proxy env. */

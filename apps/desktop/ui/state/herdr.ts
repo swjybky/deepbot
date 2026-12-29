@@ -3282,8 +3282,8 @@ export async function sendHerdrPrompt(text: string, fromComposer = false): Promi
       await herdrRpc("agent.prompt", { target: paneId, text: payload });
     } catch (err) {
       const msg = errorMessage(err);
-      // A file selection may contain runnable shell commands. Never type it into a bare pane.
-      if (quote?.source === "file" || refs.length) throw err;
+      // File and terminal excerpts may contain commands. Never type them into a bare shell.
+      if (quote?.source === "file" || quote?.source === "terminal" || refs.length) throw err;
       if (msg.includes("is not an active named agent") || msg.includes("unknown variant")) {
         await herdrRpc("pane.send_text", { pane_id: paneId, text: payload });
         await new Promise((r) => setTimeout(r, 80));

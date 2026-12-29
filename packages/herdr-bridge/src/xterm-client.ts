@@ -1,7 +1,12 @@
-// Client-side xterm.js bundle served inside DeepBot's NSH <WebView> for Herdr Terminal view.
-// Connects to /ws/herdr/screen for live ANSI frames + resize sync, and forwards keyboard/paste
-// input to POST /api/herdr/rpc (pane.send_keys / pane.send_text).
 import { Terminal } from "@xterm/xterm";
+import { WebglAddon } from "@xterm/addon-webgl";
+import { CanvasAddon } from "@xterm/addon-canvas";
+import { TerminalUnicodeAddon } from "./xterm-unicode.ts";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { installActions, openUrl } from "./xterm-actions.ts";
+import { lineHeight } from "./xterm-content.ts";
+import { legacyInput, renderScreen } from "./xterm-screen.ts";
+import { terminalOutput } from "./xterm-output.ts";
 import { FitAddon } from "@xterm/addon-fit";
 
 declare global {
@@ -28,20 +33,20 @@ const lightTheme = {
   selectionBackground: "rgba(37, 99, 235, 0.22)",
   black: "#18181b",
   red: "#dc2626",
-  green: "#16a34a",
-  yellow: "#ca8a04",
+  green: "#167644",
+  yellow: "#91620a",
   blue: "#2563eb",
   magenta: "#9333ea",
-  cyan: "#0891b2",
-  white: "#e4e4e7",
+  cyan: "#08758b",
+  white: "#65656b",
   brightBlack: "#71717a",
   brightRed: "#ef4444",
-  brightGreen: "#22c55e",
-  brightYellow: "#eab308",
+  brightGreen: "#168046",
+  brightYellow: "#996708",
   brightBlue: "#3b82f6",
   brightMagenta: "#a855f7",
-  brightCyan: "#06b6d4",
-  brightWhite: "#ffffff",
+  brightCyan: "#05798e",
+  brightWhite: "#666675",
 };
 
 const darkTheme = {
@@ -79,178 +84,183 @@ const monoFontFamily = platform.includes("mac")
     : 'monospace';
 
 const term = new Terminal({
+  allowProposedApi: true,
   fontFamily: monoFontFamily,
-  fontSize: 13.5,
-  lineHeight: 1.3,
+  fontSize: 14,
   cursorBlink: true,
-  scrollback: 1000,
-  convertEol: false,
+  scrollback: 10_000,
+  minimumContrastRatio: 3,
+  linkHandler: { activate: openUrl },
   theme: themeMode === "dark" ? darkTheme : lightTheme,
 });
 const fitAddon = new FitAddon();
 term.loadAddon(fitAddon);
-term.open(root);
-fitAddon.fit();
-
-const rpcHeaders: Record<string, string> = {
-  "content-type": "application/json",
-  ...(token ? { authorization: `Bearer ${token}` } : {}),
-};
-
-let rpcQueue: Promise<unknown> = Promise.resolve();
-function callRpc(method: string, rpcParams: Record<string, unknown>): void {
-  if (!paneId) return;
-  rpcQueue = rpcQueue
-    .then(() =>
-      fetch("/api/herdr/rpc", {
-        method: "POST",
-        headers: rpcHeaders,
-        body: JSON.stringify({ method, params: rpcParams }),
-      })
-    )
-    .catch(() => {});
+try {
+  // One emoji joined by skin tone selectors or ZWJ occupies one wide cell.
+  term.loadAddon(new TerminalUnicodeAddon());
+} catch {
+  term.loadAddon(new Unicode11Addon());
+  term.unicode.activeVersion = "11";
 }
+// FitAddon measures its parent including padding, so fit to the inner box.
+const box = document.createElement("div");
+box.style.cssText = "width:100%;height:100%";
+root.append(box);
+term.open(box);
 
-// Map xterm escape sequences to herdr's named keys for pane.send_keys.
-const SEQ_TO_KEY: Record<string, string> = {
-  "\r": "Enter",
-  "\n": "Enter",
-  "\x7f": "Backspace",
-  "\b": "Backspace",
-  "\t": "Tab",
-  "\x1b[Z": "Shift+Tab",
-  "\x1b": "Escape",
-  "\x1b[A": "Up",
-  "\x1b[B": "Down",
-  "\x1b[C": "Right",
-  "\x1b[D": "Left",
-  "\x1b[H": "Home",
-  "\x1b[F": "End",
-  "\x1b[1~": "Home",
-  "\x1b[4~": "End",
-  "\x1b[3~": "Delete",
-  "\x1b[5~": "PageUp",
-  "\x1b[6~": "PageDown",
-  "\x1bOA": "Up",
-  "\x1bOB": "Down",
-  "\x1bOC": "Right",
-  "\x1bOD": "Left",
-};
-
-function sendInput(data: string): void {
-  if (!data || !paneId) return;
-  const named = SEQ_TO_KEY[data];
-  if (named) {
-    callRpc("pane.send_keys", { pane_id: paneId, keys: [named] });
-    return;
-  }
-  // Control characters Ctrl+A .. Ctrl+Z (0x01 .. 0x1a)
-  if (data.length === 1) {
-    const code = data.charCodeAt(0);
-    if (code >= 1 && code <= 26) {
-      const ch = String.fromCharCode(code + 96);
-      callRpc("pane.send_keys", { pane_id: paneId, keys: [`Ctrl+${ch}`] });
-      return;
-    }
-  }
-  callRpc("pane.send_text", { pane_id: paneId, text: data });
-}
-
-term.onData(sendInput);
-
-// Render full ANSI screen snapshots cleanly without flicker.
-function renderScreen(text: string, cursor?: { row?: number; col?: number; visible?: boolean }): void {
-  const lines = text.split("\n");
-  const out: string[] = ["\x1b[?25l\x1b[H"];
-  const maxRows = Math.max(term.rows, lines.length);
-  for (let i = 0; i < maxRows; i++) {
-    if (i > 0) out.push("\r\n");
-    const line = i < lines.length ? lines[i]!.replace(/\r$/, "") : "";
-    out.push(line, "\x1b[0m\x1b[K");
-  }
-  if (cursor && typeof cursor.row === "number" && typeof cursor.col === "number") {
-    const r = Math.max(1, cursor.row + 1);
-    const c = Math.max(1, cursor.col + 1);
-    out.push(`\x1b[${r};${c}H`);
-    if (cursor.visible !== false) out.push("\x1b[?25h");
-  } else {
-    out.push("\x1b[?25h");
-  }
-  term.write(out.join(""));
-}
-
-let ws: WebSocket | null = null;
-let reconnectTimer: number | null = null;
-let closed = false;
-
-function sendSize(): void {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  if (term.cols >= 2 && term.rows >= 2) {
-    ws.send(JSON.stringify({ type: "size", cols: term.cols, rows: term.rows }));
+function canvas() {
+  try {
+    term.loadAddon(new CanvasAddon());
+    root.dataset.renderer = "canvas";
+  } catch {
+    root.dataset.renderer = "dom";
   }
 }
+try {
+  const gpu = new WebglAddon();
+  term.loadAddon(gpu);
+  root.dataset.renderer = "webgl";
+  gpu.onContextLoss(() => {
+    gpu.dispose();
+    canvas();
+    scheduleFit(true);
+  });
+} catch {
+  canvas();
+}
 
-function connect(): void {
-  if (closed || !paneId) return;
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const qs = new URLSearchParams({ pane: paneId });
-  if (token) qs.set("token", token);
-  ws = new WebSocket(`${proto}//${window.location.host}/ws/herdr/screen?${qs.toString()}`);
+let fontKey = "";
+function fit() {
+  if (box.clientWidth < 48 || box.clientHeight < 48) return;
+  const key = term.options.fontSize + "@" + devicePixelRatio;
+  if (key !== fontKey) {
+    term.options.lineHeight = 1;
+    const screen = box.querySelector<HTMLElement>(".xterm-screen")!;
+    const glyph = Math.round(screen.offsetHeight * devicePixelRatio / term.rows);
+    term.options.lineHeight = lineHeight(glyph, devicePixelRatio);
+    if (glyph) fontKey = key;
+  }
+  fitAddon.fit();
+}
+fit();
 
-  ws.onopen = () => {
-    statusEl.style.display = "none";
-    fitAddon.fit();
-    sendSize();
-    term.focus();
-  };
+let socket: WebSocket | undefined;
+let resizeTimer: number | undefined;
+let reconnect: number | undefined;
+let ready = false;
+let forceSize = false;
+let previousSize = "";
+function size() {
+  return JSON.stringify({ type: "size", cols: term.cols, rows: term.rows });
+}
 
-  ws.onmessage = (ev) => {
-    try {
-      const msg = JSON.parse(String(ev.data)) as {
-        type?: string;
-        read?: { text?: string; cursor?: { row?: number; col?: number; visible?: boolean } };
-        cursor?: { row?: number; col?: number; visible?: boolean };
-        reason?: string;
-      };
-      if (msg.type === "screen" && typeof msg.read?.text === "string") {
-        renderScreen(msg.read.text, msg.cursor ?? msg.read.cursor);
-      } else if (msg.type === "closed") {
-        statusEl.textContent = msg.reason ? `终端已关闭：${msg.reason}` : "终端已关闭";
-        statusEl.style.display = "flex";
+function scheduleFit(force = false) {
+  forceSize ||= force;
+  clearTimeout(resizeTimer);
+  resizeTimer = window.setTimeout(() => {
+    fit();
+    if (!ready || socket?.readyState !== WebSocket.OPEN || term.rows < 2) return;
+    const next = size();
+    if (forceSize || previousSize !== next) socket.send(next);
+    previousSize = next;
+    forceSize = false;
+  }, 60);
+}
+window.addEventListener("resize", () => scheduleFit());
+new ResizeObserver(() => scheduleFit()).observe(box);
+installActions(term, scheduleFit);
+
+// WS stays ordered even across a large bracketed paste. Never replay input
+// onto a new attachment if this one disconnects half way through.
+function inputQueue(ws: WebSocket) {
+  const queue: Uint8Array[] = [];
+  const drain = () => {
+    while (queue.length && ws.readyState === WebSocket.OPEN) {
+      if (ws.bufferedAmount >= 128 * 1024) {
+        setTimeout(drain, 5);
+        return;
       }
-    } catch {}
+      const bytes = queue[0]!;
+      ws.send(bytes.subarray(0, 16384));
+      if (bytes.length > 16384) queue[0] = bytes.subarray(16384);
+      else queue.shift();
+    }
   };
+  return (bytes: Uint8Array) => {
+    queue.push(bytes);
+    if (queue.length === 1) drain();
+  };
+}
 
+function connect(screen = false) {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const qs = new URLSearchParams({ pane: paneId, token, cols: String(term.cols), rows: String(term.rows) });
+  previousSize = screen ? "" : size();
+  const ws = socket = new WebSocket(`${proto}//${location.host}/ws/herdr/${screen ? "screen" : "pty"}?${qs}`);
+  ws.binaryType = "arraybuffer";
+  const encoder = new TextEncoder();
+  const send = inputQueue(ws);
+  const legacy = screen && legacyInput(paneId, token);
+  const text = term.onData(data => {
+    if (!ready) return;
+    if (legacy) legacy(data);
+    else send(encoder.encode(data));
+  });
+  const binary = term.onBinary(data => {
+    if (ready && !screen) send(Uint8Array.from(data, char => char.charCodeAt(0)));
+  });
+
+  function connected() {
+    ready = true;
+    statusEl.style.display = "none";
+    root.dataset.channel = screen ? "screen" : "pty";
+    scheduleFit();
+    term.focus();
+  }
+  if (screen) ws.onopen = connected;
+  const output = terminalOutput(
+    (bytes, parsed) => { if (socket === ws) term.write(bytes, parsed); },
+    bytes => {
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "credit", bytes }));
+    },
+  );
+  let finished = false;
+  ws.onmessage = ({ data }) => {
+    if (data instanceof ArrayBuffer) return output(new Uint8Array(data));
+    let msg;
+    try { msg = JSON.parse(data); } catch { return; }
+    if (msg.type === "ready") {
+      if (root.dataset.channel) term.reset(); // Core replays history on reattach
+      connected();
+    } else if (msg.type === "fallback") {
+      ws.close();
+    } else if (msg.type === "screen" && typeof msg.read?.text === "string") {
+      renderScreen(term, msg.read.text, msg.cursor ?? msg.read.cursor);
+    } else if (msg.type === "closed") {
+      finished = true;
+      statusEl.textContent = msg.reason ? "终端已关闭：" + msg.reason : "终端已关闭";
+      statusEl.style.display = "flex";
+      ws.close();
+    }
+  };
   ws.onclose = () => {
-    if (closed) return;
+    text.dispose();
+    binary.dispose();
+    const rejected = !ready && !screen;
+    ready = false;
+    if (finished || socket !== ws) return;
+    if (rejected) return connect(true);
     statusEl.textContent = "终端连接已断开，正在重连…";
     statusEl.style.display = "flex";
-    reconnectTimer = window.setTimeout(connect, 1500);
+    reconnect = window.setTimeout(() => connect(screen), 1500);
   };
 }
 
-let resizeDebounce: number | null = null;
-const onResize = () => {
-  if (resizeDebounce !== null) window.clearTimeout(resizeDebounce);
-  resizeDebounce = window.setTimeout(() => {
-    fitAddon.fit();
-    sendSize();
-  }, 60);
-};
-window.addEventListener("resize", onResize);
-new ResizeObserver(onResize).observe(root);
-
-window.addEventListener("beforeunload", () => {
-  closed = true;
-  if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-  try {
-    ws?.close();
-  } catch {}
+window.addEventListener("pagehide", () => {
+  clearTimeout(reconnect);
+  socket?.close();
+  socket = undefined;
 });
 
-if (paneId) {
-  connect();
-} else {
-  statusEl.textContent = "未指定 Herdr 终端";
-  statusEl.style.display = "flex";
-}
+if (paneId) connect();
+else statusEl.textContent = "未指定 Herdr 终端";

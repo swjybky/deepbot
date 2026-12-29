@@ -439,6 +439,17 @@ export class HerdrCoreClient {
      * when the hold ends without `close`: the terminal ended, or the core went.
      */
     hold(terminal: string, size: { cols: number; rows: number }, onEnd: (err: Error | null) => void = () => {}): HerdrCoreHold {
+        return this.attach(terminal, size, { history: 0, onEnd });
+    }
+
+    /** A size-only hold consumes bytes immediately. A streaming viewer credits them after it renders them. */
+    attach(terminal: string, size: { cols: number; rows: number }, sink: {
+        history: number;
+        onReady?(): void;
+        onData?(bytes: Buffer): void;
+        onDrain?(): void;
+        onEnd(err: Error | null): void;
+    }): HerdrCoreStream {
         const conn = net.createConnection(ipcPath(this.socket));
         let stage: 'hello' | 'attach' | 'held' | 'over' = 'hello';
         let lines = '';
@@ -456,20 +467,30 @@ export class HerdrCoreClient {
         const end = (err: Error | null, tell: boolean) => {
             if (stage === 'over') return;
             stage = 'over';
+            clearTimeout(handshake);
             if (tell) {
                 conn.destroy();
-                onEnd(err);
+                sink.onEnd(err);
             } else {
                 if (channel && !conn.destroyed) conn.write(encodeFrame(channel, FRAME_CLOSE, Buffer.alloc(0)));
                 conn.end();
                 setTimeout(() => conn.destroy(), 1_000).unref?.();
             }
         };
+        const handshake = setTimeout(() => end(new HerdrRpcError('timeout', 'terminal.attach timed out'), true), 10_000);
+        const credit = (bytes: number) => {
+            if (stage !== 'held') return;
+            const payload = Buffer.alloc(4);
+            payload.writeUInt32LE(bytes);
+            conn.write(encodeFrame(channel, FRAME_CREDIT, payload));
+        };
+        if (sink.onDrain) conn.on('drain', sink.onDrain);
         conn.on('connect', () => conn.write(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'hello', params: { framed: true, generation: 1 } }) + '\n'));
         conn.on('data', (chunk: Buffer) => {
             if (stage === 'over') return;
             if (stage === 'hello') {
                 lines += chunk.toString('latin1');
+                if (lines.length > MAX_LINE) return end(new HerdrRpcError('too_large', 'hello too large'), true);
                 const nl = lines.indexOf('\n');
                 if (nl < 0) return;
                 let reply: { error?: { message?: string; data?: { kind?: string } }; result?: { framed?: boolean } };
@@ -478,16 +499,17 @@ export class HerdrCoreClient {
                 } catch (e) {
                     return end(e as Error, true);
                 }
-                if (reply.error || !reply.result?.framed) return end(rpcError(reply.error ?? { message: 'herdr-core would not frame' }), true);
+                if (!reply?.result?.framed || reply.error) return end(rpcError(reply?.error ?? { message: 'herdr-core would not frame' }), true);
                 frames = Buffer.from(lines.slice(nl + 1), 'latin1');
                 stage = 'attach';
                 sent = { ...want };
-                const attach = { jsonrpc: '2.0', id: 1, method: 'terminal.attach', params: { terminal, cols: want.cols, rows: want.rows, history: 0, observe: false } };
+                const attach = { jsonrpc: '2.0', id: 1, method: 'terminal.attach', params: { terminal, cols: want.cols, rows: want.rows, history: sink.history, observe: false } };
                 conn.write(encodeFrame(0, FRAME_DATA, Buffer.from(JSON.stringify(attach))));
             } else {
-                frames = Buffer.concat([frames, chunk]);
+                frames = frames.length ? Buffer.concat([frames, chunk]) : chunk;
             }
             const { frames: got, rest } = decodeFrames(frames);
+            if (rest.length >= HEADER && rest.readUInt32LE(5) > MAX_LINE) return end(new HerdrRpcError('too_large', 'frame too large'), true);
             frames = rest;
             for (const f of got) {
                 if (stage === 'attach' && f.channel === 0 && f.type === FRAME_DATA) {
@@ -497,19 +519,20 @@ export class HerdrCoreClient {
                     } catch {
                         continue;
                     }
-                    if (reply.id !== 1) continue;
+                    if (reply?.id !== 1) continue;
                     if (reply.error) return end(rpcError(reply.error), true);
                     channel = Number(reply.result?.channel);
-                    if (!channel) return end(new HerdrRpcError('error', 'herdr-core gave no channel'), true);
+                    if (!Number.isInteger(channel) || channel <= 0 || channel > 0xffffffff) return end(new HerdrRpcError('error', 'herdr-core gave no channel'), true);
+                    clearTimeout(handshake);
                     stage = 'held';
                     // Resized while the attach was on its way.
                     if (want.cols !== sent.cols || want.rows !== sent.rows) conn.write(resizeFrame());
+                    sink.onReady?.();
                 } else if (channel && f.channel === channel) {
                     if (f.type === FRAME_CLOSE) return end(null, true);
                     if (f.type === FRAME_DATA && f.payload.length) {
-                        const credit = Buffer.alloc(4);
-                        credit.writeUInt32LE(f.payload.length, 0);
-                        conn.write(encodeFrame(channel, FRAME_CREDIT, credit));
+                        if (sink.onData) sink.onData(f.payload);
+                        else credit(f.payload.length);
                     }
                 }
             }
@@ -517,6 +540,10 @@ export class HerdrCoreClient {
         conn.on('error', err => end(new HerdrRpcError('herdr_unavailable', err.message), true));
         conn.on('close', () => end(new HerdrRpcError('herdr_unavailable', 'herdr-core closed the connection'), true));
         return {
+            write(bytes: Buffer) {
+                return stage === 'held' && conn.write(encodeFrame(channel, FRAME_DATA, bytes));
+            },
+            credit,
             resize(cols: number, rows: number) {
                 if (stage === 'over') return;
                 want = { cols, rows };
@@ -534,6 +561,12 @@ export class HerdrCoreClient {
             },
         };
     }
+}
+
+export interface HerdrCoreStream extends HerdrCoreHold {
+    /** False means wait for onDrain before writing more. */
+    write(bytes: Buffer): boolean;
+    credit(bytes: number): void;
 }
 
 /** A terminal held at a viewer's size (HerdrCoreClient.hold). */

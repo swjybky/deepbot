@@ -326,7 +326,7 @@ export function HerdrComposer(props: HerdrComposerProps) {
     const hasText = draft().trim().length > 0;
     const hasReadyAtt = herdrAttachments().some((a) => !a.uploading && !!a.path);
     const anyUploading = herdrAttachments().some((a) => a.uploading);
-    return !anyUploading && (hasText || hasReadyAtt || herdrFileRefs().length > 0 || herdrReplyQuote()?.source === "file");
+    return !anyUploading && (hasText || hasReadyAtt || herdrFileRefs().length > 0 || herdrReplyQuote()?.source === "file" || herdrReplyQuote()?.source === "terminal");
   });
 
   const steerSubmit = async () => {

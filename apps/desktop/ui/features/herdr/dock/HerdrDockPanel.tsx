@@ -1,6 +1,8 @@
 import { computed, effect, signal, Scroll, Text, token, untracked, View, type ScrollRef } from "nsh";
-import { titleBar } from "nsh/desktop";
-import { Icon, IconButton, Pressable } from "../../../components";
+import { Menu, titleBar } from "nsh/desktop";
+import { Button, Icon, IconButton, Modal, ModalBody, ModalFooter, ModalHeader, Pressable, TextField } from "../../../components";
+import { notify } from "../../../state/feedback";
+import { herdrOnline } from "../../../state/herdr";
 import type { IconName } from "../../../theme/icons";
 import {
   activeHerdrDockCwd,
@@ -14,6 +16,12 @@ import {
   herdrDockOpen,
   herdrDockPinned,
   herdrDockTabs,
+  forgetClosedTerminals,
+  mountedTerminals,
+  terminalOwner,
+  requestTerminalClose,
+  updateHerdrDockTab,
+  type HerdrDockTab,
   openHerdrDockKind,
   selectHerdrDockTab,
   toggleHerdrDock,
@@ -48,6 +56,16 @@ export function HerdrDockPanel() {
     const cwd = activeHerdrDockCwd();
     if (cwd && herdrDockOpen() && untracked(activeHerdrDockSection) !== "changes") {
       void fetchWorkspaceGitStatus(cwd).catch(() => herdrDockChangesBadge.set({ cwd, count: 0 }));
+    }
+  });
+
+  effect(() => {
+    if (herdrOnline()) forgetClosedTerminals();
+  });
+  effect(() => {
+    if (herdrDockOpen() && activeHerdrDockSection() === "terminal" && !activeHerdrDockTabId()) {
+      // Losing the last session must not automatically launch an ownerless shell.
+      openHerdrDockKind(terminalOwner() ? "terminal" : "files");
     }
   });
 
@@ -103,9 +121,19 @@ export function HerdrDockPanel() {
         />
         <IconButton icon="panelRight" variant="ghost" label="收起右侧视图" onPress={toggleHerdrDock} testID="herdr-dock-collapse" />
       </View>
-      <Each of={[activeHerdrDockScope()]} key={(scope) => scope}>
-        {() => <WorkspacePanels />}
-      </Each>
+      <If when={!!activeHerdrDockTabId()}><SubTabs /></If>
+      <View class="min-h-0 flex-1 overflow-hidden">
+        <Each of={[activeHerdrDockScope()]} key={(scope) => scope}>
+          {() => <WorkspacePanels />}
+        </Each>
+        <Each of={mountedTerminals()} key={tab => tab.id}>
+          {tab => (
+            <View class="absolute inset-0" style={layer(activeHerdrDockTabId() === tab().id)}>
+              <HerdrDockTerminal tab={tab()} />
+            </View>
+          )}
+        </Each>
+      </View>
     </View>
   );
 }
@@ -118,27 +146,22 @@ function WorkspacePanels() {
   });
 
   return (
-    <View class="min-h-0 flex-1 overflow-hidden">
-      <If when={!!activeHerdrDockTabId()}><SubTabs /></If>
-      <View class="min-h-0 flex-1 overflow-hidden">
-        <If when={filesVisited()}>
-          <View class="absolute inset-0" style={layer(filesVisible())}>
-            <HerdrDockFiles />
+    <View class="min-h-0 flex-1 overflow-hidden" style={layer(activeHerdrDockSection() !== "terminal")}>
+      <If when={filesVisited()}>
+        <View class="absolute inset-0" style={layer(filesVisible())}>
+          <HerdrDockFiles />
+        </View>
+      </If>
+      <If when={activeHerdrDockSection() === "changes"}>
+        <HerdrDockChanges />
+      </If>
+      <Each of={herdrDockTabs().filter(tab => tab.kind === "browser")} key={(tab) => tab.id}>
+        {(tab) => (
+          <View class="absolute inset-0" style={layer(activeHerdrDockTabId() === tab().id)}>
+            <HerdrDockBrowser tab={tab()} />
           </View>
-        </If>
-        <If when={activeHerdrDockSection() === "changes"}>
-          <HerdrDockChanges />
-        </If>
-        <Each of={herdrDockTabs()} key={(tab) => tab.id}>
-          {(tab) => (
-            <View class="absolute inset-0" style={layer(activeHerdrDockTabId() === tab().id)}>
-              <If when={tab().kind === "browser"} else={<HerdrDockTerminal tab={tab()} />}>
-                <HerdrDockBrowser tab={tab()} />
-              </If>
-            </View>
-          )}
-        </Each>
-      </View>
+        )}
+      </Each>
     </View>
   );
 }
@@ -153,6 +176,33 @@ function layer(active: boolean) {
 function SubTabs() {
   const tabs = computed(() => herdrDockTabs().filter((tab) => tab.kind === activeHerdrDockSection()));
   let scroll: ScrollRef | undefined;
+  const dialog = signal<{ tab: HerdrDockTab; process?: string } | null>(null);
+  const name = signal("");
+  const busy = signal(false);
+  const dismiss = () => { if (!busy()) dialog.set(null); };
+  const close = async (tab: HerdrDockTab, process?: string) => {
+    if (tab.kind === "browser") return closeHerdrDockTab(tab);
+    if (busy()) return;
+    busy.set(true);
+    try {
+      const command = await requestTerminalClose(tab, process);
+      dialog.set(command && untracked(tabs).some(t => t.id === tab.id) ? { tab, process: command } : null);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      busy.set(false);
+    }
+  };
+  const confirm = () => {
+    const action = dialog();
+    if (!action || busy()) return;
+    const tab = tabs().find(t => t.id === action.tab.id);
+    if (!tab?.terminal) return dismiss();
+    if (action.process) return void close(tab, action.process);
+    if (!name().trim()) return;
+    updateHerdrDockTab(tab.id, { title: name().trim(), terminal: { ...tab.terminal, renamed: true } });
+    dismiss();
+  };
   effect(() => {
     const items = tabs();
     if (items.length && items[items.length - 1]!.id === activeHerdrDockTabId()) {
@@ -172,23 +222,37 @@ function SubTabs() {
           {(tab) => {
             const active = () => activeHerdrDockTabId() === tab().id;
             return (
-              <View class={`h-7 shrink-0 flex-row items-center gap-1 rounded-control pl-2 pr-1 ${active() ? "bg-nav-active" : "hover:bg-chip"}`}>
+              <View class={`h-7 shrink-0 flex-row items-center gap-1 rounded-control pl-2 pr-1 ${active() ? "bg-nav-active" : "hover:bg-chip"}`}
+                onContextMenu={e => {
+                  const current = tab();
+                  if (!current.terminal || current.terminal.slot === "agent" || current.terminal.spawning) return;
+                  void Menu.popup([{ label: "重命名终端", onSelect: () => {
+                    name.set(current.title);
+                    dialog.set({ tab: current });
+                  }}], e.pagePosition);
+                }}>
+                <If when={tab().terminal?.slot === "agent"}>
+                  <Icon name="pin" size={12} color={token("muted-foreground")} />
+                </If>
                 <Pressable
                   onPress={() => selectHerdrDockTab(tab())}
                   selected={active()}
                   accessibilityLabel={`切换到 ${tab().title}`}
-                  testID={`herdr-dock-subtab-${tab().id}`}
+                  testID={`herdr-dock-subtab-${tab().terminal?.slot ?? tab().id}`}
                 >
                   <Text class="max-w-[140px] line-clamp-1 text-caption text-foreground">{tab().title}</Text>
                 </Pressable>
-                <Pressable
-                  onPress={() => closeHerdrDockTab(tab())}
-                  accessibilityLabel={`关闭 ${tab().title}`}
-                  testID={`herdr-dock-tab-close-${tab().kind}`}
-                  class="size-5 items-center justify-center rounded-full hover:bg-card"
-                >
-                  <Icon name="close" size={10} color={token("muted-foreground")} />
-                </Pressable>
+                <If when={tab().terminal?.slot !== "agent"}>
+                  <Pressable
+                    onPress={() => void close(tab())}
+                    disabled={busy() || !!tab().terminal?.spawning}
+                    accessibilityLabel={`关闭 ${tab().title}`}
+                    testID={`herdr-dock-tab-close-${tab().terminal?.slot ?? tab().kind}`}
+                    class="size-5 items-center justify-center rounded-full hover:bg-card disabled:opacity-40"
+                  >
+                    <Icon name="close" size={10} color={token("muted-foreground")} />
+                  </Pressable>
+                </If>
               </View>
             );
           }}
@@ -201,6 +265,22 @@ function SubTabs() {
         onPress={() => openHerdrDockKind(activeHerdrDockSection(), { forceNew: true })}
         testID="herdr-dock-add"
       />
+      <Modal open={!!dialog()} onClose={dismiss} width={390} testID="herdr-dock-terminal-dialog">
+        <ModalHeader title={dialog()?.process ? "关闭终端？" : "重命名终端"} onClose={dismiss} />
+        <ModalBody>
+          <If when={!!dialog()?.process} else={
+            <TextField value={name()} onChange={value => name.set(value)} onSubmit={confirm} maxLength={48}
+              autoFocus accessibilityLabel="终端名称" testID="herdr-dock-terminal-name" />
+          }>
+            <Text class="text-body text-foreground">{`前台进程 ${dialog()?.process} 正在运行，关闭终端会终止该进程。`}</Text>
+          </If>
+        </ModalBody>
+        <ModalFooter>
+          <Button label="取消" onPress={dismiss} disabled={busy()} testID="herdr-dock-terminal-cancel" />
+          <Button label={dialog()?.process ? "终止并关闭" : "确定"} variant="primary" onPress={confirm}
+            disabled={busy() || !dialog()?.process && !name().trim()} testID="herdr-dock-terminal-confirm" />
+        </ModalFooter>
+      </Modal>
     </View>
   );
 }
