@@ -311,11 +311,13 @@ test("remote Herdr launches via space.new / tab.new in window and via hc run --o
   assert.equal(bgRef.remoteCwd, "/home/ubuntu");
   const runCall = bgCore.calls.find(c => c[0] === "run");
   assert.ok(runCall);
+  assert.ok(runCall.includes("--keep"), "remote background launch must keep outer shell");
   assert.ok(runCall.includes("--on"));
   assert.equal(runCall[runCall.indexOf("--on") + 1], "vps");
   assert.equal(runCall.includes("--cwd"), false, "empty remote cwd must omit --cwd");
-  const sep = runCall.indexOf("--");
-  assert.equal(runCall[sep + 1], "codex", "remote command must stay bare, never resolved to local absolute path");
+  assert.equal(runCall.includes("--"), false, "hc run starts outer shell before launching agent");
+  const launchCmd = bgCore.launchedCommands.find(c => c.terminal === "vps/t9")?.command ?? "";
+  assert.equal(launchCmd.split(" ")[0], "codex", "remote command must stay bare, never resolved to local absolute path");
 
   await rm(dir, { recursive: true, force: true });
 });
@@ -1357,7 +1359,10 @@ test("remote Herdr dispatch with arbitrary agent never falls back to local herdr
       (c[0] === "do" && c[1] === "tab.new" && c[2]?.includes(`${remoteB}/sp-b`)),
     );
     assert.ok(runOrTab, "expected launch call targeting remoteB");
-    assert.ok(runOrTab.join(" ").includes("agy"), "portable agy command from base config should be used on remoteB");
+    const launchedCmd = runOrTab[0] === "run"
+      ? (core.launchedCommands.find(c => c.terminal === remoteBRef.conversationId)?.command ?? "")
+      : runOrTab.join(" ");
+    assert.ok(launchedCmd.includes("agy"), "portable agy command from base config should be used on remoteB");
 
     // 4) Remote rule with Windows directory matches remoteB defaultFolder when folder is omitted.
     await app.command({
@@ -1601,8 +1606,10 @@ test("completely unlisted agent (like antigravity absent from both local and rem
     assert.ok(ref.conversationId?.startsWith(`${remoteMachine}/`));
     const runCall = core.calls.find(c => c[0] === "run");
     assert.ok(runCall, "unlisted agent launches via hc run");
+    assert.ok(runCall.includes("--keep"));
     assert.equal(runCall[runCall.indexOf("--on") + 1], remoteMachine);
-    assert.equal(runCall[runCall.indexOf("--") + 1], "antigravity");
+    assert.equal(runCall.includes("--"), false);
+    assert.equal(core.launchedCommands.find(c => c.terminal === ref.conversationId)?.command.split(" ")[0], "antigravity");
   } finally {
     await app.close();
     await rm(dir, { recursive: true, force: true });

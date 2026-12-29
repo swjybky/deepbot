@@ -5,7 +5,8 @@ import { preferences } from "./preferences";
 import { markRead } from "./unread";
 import type { Artifact, Memory } from "./runtime";
 
-export type ModalName = "settings" | "createBot" | "renameBot" | "libraryPreview" | "workDetail" | "botConfiguration" | "supervisorMembers" | "shareBot" | "teamManagement";
+export type ModalName = "settings" | "createBot" | "renameBot" | "libraryPreview" | "workDetail" | "botConfiguration" | "supervisorMembers" | "shareBot" | "teamManagement" | "newHerdrAgent" | "newHerdrSpace" | "herdrSpaceManage";
+export type AppSurface = "bot" | "herdr";
 export type SidebarMode = "list" | "team";
 export type TeamManagementTarget = { teamId?: string; focusBotId?: string; mode?: "create" | "edit" };
 export type BotConfigurationSection = "rules" | "routines";
@@ -24,7 +25,13 @@ type LibraryEntry =
 export type SettingsSection = "general" | "models" | "agents" | "executors" | "tools" | "skills" | "computer" | "permissions";
 export type InfoTab = "activity" | "library" | "configuration";
 export type OverviewWorkList = "running" | "done";
-export type WorkOverviewKind = "running" | "unseen";
+
+/** Top-level desktop surface switched by the sidebar header oval tab (Bot <-> Herdr). */
+export const appSurface = signal<AppSurface>("bot");
+export function setAppSurface(next: AppSurface) {
+  if (untracked(appSurface) === next) return;
+  appSurface.set(next);
+}
 
 /** The right-hand bot info panel (点击头像拉出). */
 export const infoPanelOpen = signal(false);
@@ -52,6 +59,8 @@ export const settingsSection = signal<SettingsSection>("general");
 /** The Bot the 重命名 dialog edits. */
 export const renamingBotId = signal("");
 export const sharingBotId = signal("");
+export const managingHerdrWorkspaceId = signal("");
+export const newHerdrAgentWorkspaceId = signal("");
 export const chatScrollToBottomSeq = signal(0);
 export const composerFocusRequest = signal<{ seq: number; returnToHidden: boolean }>({
   seq: 0,
@@ -62,15 +71,6 @@ export const composerDraftAppend = signal<{ seq: number; botId: string; text: st
   botId: "",
   text: "",
 });
-export const workOverviewRequest = signal<{ seq: number; kind: WorkOverviewKind }>({
-  seq: 0,
-  kind: "running",
-});
-
-export function requestWorkOverview(kind: WorkOverviewKind) {
-  const prev = untracked(workOverviewRequest);
-  workOverviewRequest.set({ seq: prev.seq + 1, kind });
-}
 
 export function appendComposerDraft(botId: string, text: string) {
   const trimmed = text.trim();
@@ -108,6 +108,7 @@ export function setSidebarMode(mode: SidebarMode) {
 }
 
 export function openBot(id: string, overview?: OverviewWorkList) {
+  setAppSurface("bot");
   if (modal() === "workDetail" || modal() === "botConfiguration" || modal() === "libraryPreview" || modal() === "supervisorMembers" || modal() === "teamManagement") closeModal();
   currentBotId.set(id);
   markRead(id);
@@ -182,6 +183,17 @@ export function openTeamManagement(target: TeamManagementTarget = {}) {
   openModal("teamManagement");
 }
 
+export function openHerdrSpaceManage(workspaceId: string) {
+  if (!workspaceId) return;
+  managingHerdrWorkspaceId.set(workspaceId);
+  openModal("herdrSpaceManage");
+}
+
+export function openNewHerdrAgent(workspaceId = "") {
+  newHerdrAgentWorkspaceId.set(workspaceId);
+  openModal("newHerdrAgent");
+}
+
 export function closeModal() {
   modal.set(null);
   modalSourceRect.set(null);
@@ -191,4 +203,6 @@ export function closeModal() {
   supervisorMembersBotId.set(null);
   teamManagementTarget.set(null);
   sharingBotId.set("");
+  managingHerdrWorkspaceId.set("");
+  newHerdrAgentWorkspaceId.set("");
 }

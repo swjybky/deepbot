@@ -146,9 +146,14 @@ export function sendCommand(command: ReadonlyDeep<Command>, id = requestId()): s
 }
 
 export function forgetThreadCommands(threadId: string, attentionIds: ReadonlySet<string>) {
+  const forgotten: string[] = [];
   for (const [id, command] of pending) {
-    if (command.threadId === threadId || (command.attentionId && attentionIds.has(command.attentionId))) pending.delete(id);
+    if (command.threadId === threadId || (command.attentionId && attentionIds.has(command.attentionId))) {
+      pending.delete(id);
+      forgotten.push(id);
+    }
   }
+  return forgotten;
 }
 
 export function forgetCommand(id: string) {

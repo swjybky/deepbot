@@ -1,8 +1,9 @@
 import { signal } from "nsh";
 import { errorMessage } from "../../../../packages/agent/src/wire-values";
-import { openWorkHerdrTerminal } from "../services/agent";
 import { dismissFeedback, notify } from "./feedback";
+import { openEmbeddedHerdrTerminal } from "./herdr";
 import { runtime, type Assignment, type Work } from "./runtime";
+import { closeModal, setAppSurface } from "./ui";
 
 export type HerdrWorkOpenState =
   | { kind: "hidden" }
@@ -40,9 +41,6 @@ export function herdrWorkOpenState(work: Work): HerdrWorkOpenState {
   const connector = runtime().connectors.find(item => item.id === assignment.assignee);
   if (connector && !connector.available) {
     return { kind: "unavailable", reason: connector.reason || "Herdr 当前不可用" };
-  }
-  if (connector?.herdr?.desktopAvailable === false) {
-    return { kind: "unavailable", reason: "未检测到 Herdr 桌面端，无法唤起窗口" };
   }
 
   if (!terminal) {
@@ -82,15 +80,25 @@ export async function openWorkHerdr(workId: string): Promise<void> {
     return;
   }
 
-  const assignmentId = workAssignment(work)?.id ?? "";
+  const assignment = workAssignment(work);
+  const assignmentId = assignment?.id ?? "";
+  const spaceId = work.herdrLaunch?.space?.trim() || assignment?.brief.herdrSpace?.trim() || undefined;
+  const spaceName = work.herdrLaunch?.spaceName?.trim() || undefined;
   const terminal = state.terminal;
   setFailedAttempt(workId);
   const next = new Set(openingWorks());
   next.add(workId);
   openingWorks.set(next);
   try {
-    await openWorkHerdrTerminal(workId);
+    await openEmbeddedHerdrTerminal(terminal, {
+      cwd: work.cwd,
+      label: work.title,
+      ...(spaceId ? { spaceId } : {}),
+      ...(spaceName ? { spaceName } : {}),
+    });
     dismissFeedback(feedbackId);
+    closeModal();
+    setAppSurface("herdr");
   } catch (error) {
     const reason = errorMessage(error);
     setFailedAttempt(workId, { assignmentId, terminal, reason });

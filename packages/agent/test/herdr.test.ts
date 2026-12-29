@@ -79,7 +79,7 @@ test("herdr space close leaves confirmation to the Herdr window", async () => {
   await assert.rejects(connector.callTool("herdr_space_close", { space: "../x" }), /空间 ID|space/);
 });
 
-test("Herdr cleanup closes eligible, not_completed, live_done, and idle terminals while strictly protecting running, blocked, error, unknown, and unauthorized ones", async () => {
+test("Herdr cleanup closes non-working sessions (including plain shells, sleeping sessions, and non-DeepBot idle agents) while strictly protecting working, blocked, and unknown non-shell terminals", async () => {
   const core = fakeHerdr();
   const connector = new HerdrConnector({ dataDir: "/nonexistent", config, run: core.run });
   const owned = { turn: 1, labels: { "deepbot.started": "1" }, screen: "", foreground: "claude" };
@@ -100,10 +100,16 @@ test("Herdr cleanup closes eligible, not_completed, live_done, and idle terminal
   core.terminals.set("t14", { ...owned, state: "live", status: "done", app: "claude", labels: {} });
   core.terminals.set("t15", { ...owned, state: "live", status: "idle", app: "opencode", records: { sub1: { state: "blocked", kind: "permission" } } });
   core.terminals.set("t16", { ...owned, state: "live", status: "done", app: "opencode", records: { sub1: { state: "working" } } });
+  // Real-world regressions: non-DeepBot idle Claude session, plain idle shell, sleeping session, and shells running foreground commands.
+  core.terminals.set("t17", { state: "live", status: "idle", turn: 1, labels: { "herdr.space": "sp-ai-platform" }, screen: "", app: "claude", foreground: "claude" });
+  core.terminals.set("t18", { state: "live", status: "", turn: 0, labels: { "herdr.space": "sp-plain" }, screen: "", app: "bash", foreground: "bash", rootPid: 2001, pid: 2001, rootArgv: ["/bin/bash"], argv: ["/bin/bash"] });
+  core.terminals.set("t19", { state: "live", status: "", turn: 1, labels: { "alma.session": "claude:id:sleep-1", "herdr.space": "sp-ai-platform" }, screen: "", app: "bash", foreground: "bash", rootPid: 2002, pid: 2002, rootArgv: ["/bin/bash"], argv: ["/bin/bash"] });
+  core.terminals.set("t20", { state: "live", status: "", turn: 0, labels: { "herdr.space": "sp-busy" }, screen: "", app: "bash", foreground: "sleep", rootPid: 2003, pid: 2099, rootArgv: ["/bin/bash"], argv: ["sleep", "30"] });
+  core.terminals.set("t21", { state: "live", status: "", turn: 0, labels: { "herdr.space": "sp-busy" }, screen: "", app: "bash", foreground: "bash", rootPid: 2004, pid: 2100, rootArgv: ["/bin/bash"], argv: ["bash", "-c", "while true; do :; done"] });
 
   type Overview = { terminals: { terminal: string; closeStatus?: string; closable?: boolean; startedByDeepBot?: boolean }[] };
   const live = await connector.callTool("herdr_overview", {}) as Overview;
-  assert.deepEqual(live.terminals.map(t => t.terminal), ["t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t15", "t16"]);
+  assert.deepEqual(live.terminals.map(t => t.terminal), ["t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t15", "t16", "t17", "t18", "t19", "t20", "t21"]);
   assert.ok(live.terminals.every(t => t.closeStatus === undefined && t.closable === undefined));
   const all = await connector.callTool("herdr_overview", { includeFinished: true }) as Overview;
   assert.deepEqual(
@@ -117,7 +123,7 @@ test("Herdr cleanup closes eligible, not_completed, live_done, and idle terminal
       ["t6", "working", false],
       ["t7", "blocked", false],
       ["t8", "idle", true],
-      ["t9", "error", false],
+      ["t9", "error", true],
       ["t10", "live_done", true],
       ["t11", "working", false],
       ["t12", "blocked", false],
@@ -125,61 +131,126 @@ test("Herdr cleanup closes eligible, not_completed, live_done, and idle terminal
       ["t14", "live_done", true],
       ["t15", "idle", true],
       ["t16", "live_done", true],
+      ["t17", "idle", true],
+      ["t18", "shell_idle", true],
+      ["t19", "shell_idle", true],
+      ["t20", "shell_idle", true],
+      ["t21", "shell_idle", true],
     ],
   );
   assert.ok(all.terminals.every(t => t.startedByDeepBot === undefined));
 
   const close = (terminal: string) => connector.callTool("herdr_agent_close", { terminal });
   for (const [terminal, reason] of Object.entries({
-    t2: "not_authorized",
     t5: "unknown_state",
     t6: "working",
     t7: "blocked",
-    t9: "error",
     t11: "working",
     t12: "blocked",
     t13: "blocked",
-    t14: "not_authorized",
     t15: "blocked",
     t16: "working",
+    t20: "working",
+    t21: "working",
   })) assert.deepEqual(await close(terminal), { terminal, outcome: "skipped", reason });
   await assert.rejects(close("--help"), /终端地址/);
 
-  // Finished terminals (eligible + not_completed) are removed via hc rm without hc kill.
+  // Finished terminals (eligible + not_completed, regardless of deepbot.started label) are removed via hc rm without hc kill.
   assert.deepEqual(await Promise.all([close("t1"), close("t1")]), [
     { terminal: "t1", outcome: "closed", closeStatus: "eligible" },
     { terminal: "t1", outcome: "skipped", reason: "not_found" },
   ]);
+  assert.deepEqual(await close("t2"), { terminal: "t2", outcome: "closed", closeStatus: "eligible" });
   assert.deepEqual(await close("t3"), { terminal: "t3", outcome: "closed", closeStatus: "not_completed" });
   assert.deepEqual(await close("t4"), { terminal: "t4", outcome: "closed", closeStatus: "not_completed" });
 
-  // Live non-running terminals (idle + live_done) are closed via hc kill followed by hc rm.
+  // Live non-working terminals (idle, error, live_done, non-DeepBot idle/done, plain idle shell, sleeping) are closed via hc kill + hc rm.
   assert.deepEqual(await close("t8"), { terminal: "t8", outcome: "closed", closeStatus: "idle" });
+  assert.deepEqual(await close("t9"), { terminal: "t9", outcome: "closed", closeStatus: "error" });
   assert.deepEqual(await Promise.all([close("t10"), close("t10")]), [
     { terminal: "t10", outcome: "closed", closeStatus: "live_done" },
     { terminal: "t10", outcome: "skipped", reason: "not_found" },
   ]);
+  assert.deepEqual(await close("t14"), { terminal: "t14", outcome: "closed", closeStatus: "live_done" });
+  assert.deepEqual(await close("t17"), { terminal: "t17", outcome: "closed", closeStatus: "idle" });
+  assert.deepEqual(await close("t18"), { terminal: "t18", outcome: "closed", closeStatus: "shell_idle" });
+  assert.deepEqual(await close("t19"), { terminal: "t19", outcome: "closed", closeStatus: "sleeping" });
 
   assert.deepEqual(
     core.calls.filter(([command]) => command === "rm" || command === "kill" || command === "interrupt"),
     [
       ["rm", "--json", "--", "t1"],
+      ["rm", "--json", "--", "t2"],
       ["rm", "--json", "--", "t3"],
       ["rm", "--json", "--", "t4"],
       ["kill", "--json", "--", "t8"],
       ["rm", "--json", "--", "t8"],
+      ["kill", "--json", "--", "t9"],
+      ["rm", "--json", "--", "t9"],
       ["kill", "--json", "--", "t10"],
       ["rm", "--json", "--", "t10"],
+      ["kill", "--json", "--", "t14"],
+      ["rm", "--json", "--", "t14"],
+      ["kill", "--json", "--", "t17"],
+      ["rm", "--json", "--", "t17"],
+      ["kill", "--json", "--", "t18"],
+      ["rm", "--json", "--", "t18"],
+      ["kill", "--json", "--", "t19"],
+      ["rm", "--json", "--", "t19"],
     ],
   );
-  assert.deepEqual([...core.terminals.keys()], ["t2", "t5", "t6", "t7", "t9", "t11", "t12", "t13", "t14", "t15", "t16"]);
+  assert.deepEqual([...core.terminals.keys()], ["t5", "t6", "t7", "t11", "t12", "t13", "t15", "t16", "t20", "t21"]);
 
-  // With controlExisting enabled, non-DeepBot finished and live_done terminals can also be closed.
+  // Protected terminals remain protected even with controlExisting enabled.
   const optedIn = new HerdrConnector({ dataDir: "/nonexistent", config: { ...config, controlExisting: true }, run: core.run });
-  assert.deepEqual(await optedIn.callTool("herdr_agent_close", { terminal: "t2" }), { terminal: "t2", outcome: "closed", closeStatus: "eligible" });
-  assert.deepEqual(await optedIn.callTool("herdr_agent_close", { terminal: "t14" }), { terminal: "t14", outcome: "closed", closeStatus: "live_done" });
   assert.deepEqual(await optedIn.callTool("herdr_agent_close", { terminal: "t6" }), { terminal: "t6", outcome: "skipped", reason: "working" });
   assert.deepEqual(await optedIn.callTool("herdr_agent_close", { terminal: "t7" }), { terminal: "t7", outcome: "skipped", reason: "blocked" });
+  assert.deepEqual(await optedIn.callTool("herdr_agent_close", { terminal: "t20" }), { terminal: "t20", outcome: "skipped", reason: "working" });
+});
+
+test("herdr_overview classifies bridge-reported sleeping panes as sleeping and closeAgent invalidates space cache", async () => {
+  const core = fakeHerdr();
+  core.terminals.set("t-sleep", { state: "live", status: "", turn: 1, labels: { "herdr.space": "sp1" }, screen: "", app: "bash", foreground: "bash", rootPid: 3001, pid: 3001, rootArgv: ["/bin/bash"], argv: ["/bin/bash"] });
+  core.terminals.set("t-woke", { state: "live", status: "working", turn: 2, labels: { "herdr.space": "sp1" }, screen: "", app: "claude", foreground: "claude" });
+  let snapshotCalls = 0;
+  const bridgeClient = {
+    async snapshot() {
+      snapshotCalls += 1;
+      return {
+        online: true,
+        spaces: [{
+          id: "hc:sp1",
+          spaceKey: "sp1",
+          name: "ai-platform",
+          folder: "/tmp/ai-platform",
+          extraDirs: [],
+          counts: { total: 2, working: 1, blocked: 0, done: 0, idle: 1 },
+          panes: [
+            { paneId: "hc:t-sleep", tabId: "tab1", terminal: "t-sleep", agent: "claude", status: "idle", title: "old chat", cwd: "/tmp/ai-platform", sleeping: true },
+            { paneId: "hc:t-woke", tabId: "tab2", terminal: "t-woke", agent: "claude", status: "working", title: "live chat", cwd: "/tmp/ai-platform", sleeping: true },
+          ],
+        }],
+      };
+    },
+  } as unknown as NonNullable<ConstructorParameters<typeof HerdrConnector>[0]["bridgeClient"]>;
+
+  const connector = new HerdrConnector({ dataDir: "/nonexistent", config, run: core.run, internalOnly: true, bridgeClient });
+  const ov = await connector.callTool("herdr_overview", { includeFinished: true }) as {
+    terminals: { terminal: string; closeStatus?: string; closable?: boolean }[];
+  };
+  assert.deepEqual(
+    ov.terminals.map(t => [t.terminal, t.closeStatus, t.closable]),
+    [
+      ["t-sleep", "sleeping", true],
+      ["t-woke", "working", false],
+    ],
+  );
+  // Stale sleeping flag never overrides a live working agent during close.
+  assert.deepEqual(await connector.callTool("herdr_agent_close", { terminal: "t-woke" }), { terminal: "t-woke", outcome: "skipped", reason: "working" });
+  assert.deepEqual(await connector.callTool("herdr_agent_close", { terminal: "t-sleep" }), { terminal: "t-sleep", outcome: "closed", closeStatus: "sleeping" });
+  // Space cache was invalidated so the next non-forced listSpaces refreshes.
+  await connector.listSpaces(false);
+  assert.equal(snapshotCalls, 2);
 });
 
 test("Herdr cleanup rechecks stale candidates, handles live kill edge cases, and requires a matching removal receipt", async () => {
@@ -381,8 +452,13 @@ test("herdr dispatch falls back to a background terminal, and reports exits, clo
   const dataDir = mkdtempSync(join(tmpdir(), "deepbot-herdr-dispatch-"));
   const port = new HerdrConnector({ dataDir, config, run: fakeCore.run, observeMs: 0 }).dispatch;
   const session = await port.start({ assignmentId: "a1", brief: brief({ herdrAgent: "plain" }) });
-  assert.deepEqual(fakeCore.calls.find(args => args[0] === "run"),
-    ["run", "--bg", "--json", "--no-parent", "--outlive-parent", "--cwd", "/tmp/project", "--label", "deepbot.started=1", "--", bin, "--no-daemon"]);
+  const runCall = fakeCore.calls.find(args => args[0] === "run");
+  assert.ok(runCall);
+  const spaceLabel = runCall.find(arg => arg.startsWith("herdr.space="));
+  assert.match(spaceLabel ?? "", /^herdr\.space=deepbot-project-[0-9a-f]{8}$/);
+  assert.deepEqual(runCall,
+    ["run", "--bg", "--json", "--keep", "--no-parent", "--outlive-parent", "--cwd", "/tmp/project", "--label", "deepbot.started=1", "--label", spaceLabel!]);
+  assert.deepEqual(fakeCore.launchedCommands[0], { terminal: "t9", command: `${bin} --no-daemon` });
   assert.equal(fakeCore.calls.some(args => args[0] === "do"), false);
 
   const terminal = fakeCore.terminals.get("t9")!;

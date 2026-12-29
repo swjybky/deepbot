@@ -5,7 +5,7 @@ import { DurableRecords, KeyedSerial } from "./support.ts";
 import type { HerdrConnector } from "./herdr.ts";
 import { HerdrInputNotWritten, prepareAgyInput, type AgyInput } from "./herdr-input.ts";
 import { ADDRESS, DEEPBOT_LABEL, hcError, hcFailure, isHcUnsettledStartupError, parseJson, selectWindowSpace, shellInForeground } from "./herdr.ts";
-import { findAgentCommand, herdrAgentStatuses, isAgyProgram, readHerdrMachineConfig, remoteHerdrId, resolveLaunch, type HerdrConfig, type HerdrMachineConfig, type HerdrPathContext } from "./herdr-agents.ts";
+import { herdrAgentStatuses, isAgyProgram, readHerdrMachineConfig, remoteHerdrId, resolveLaunch, type HerdrConfig, type HerdrMachineConfig, type HerdrPathContext } from "./herdr-agents.ts";
 import { extraDirsForLaunch, resolveSpaceMatch, withAddDirsForHerdr, type HerdrSpaceView } from "./herdr-bridge-client.ts";
 import { classifyHerdrStartupScreen, type HerdrStartupClassifyOptions, type HerdrStartupScreenClassification } from "./herdr-startup.ts";
 import { createHash } from "node:crypto";
@@ -493,26 +493,14 @@ export class HerdrDispatch implements DispatchPort {
 
       const launchExtraDirs = extraDirsForLaunch(targetSpace, launchCwd, homeDir);
       const { argv: finalArgv, appliedViaFlag } = withAddDirsForHerdr(record.agent, argv, launchExtraDirs);
-      const [program, ...args] = finalArgv;
-      const spaceLabel = `herdr.space=${targetSpace.spaceKey}`;
-      const runArgs = this.machine
-        ? [
-            "run", "--bg", "--json", "--on", this.machine, "--no-parent", "--outlive-parent",
-            ...(launchCwd ? ["--cwd", launchCwd] : []),
-            "--label", `${DEEPBOT_LABEL}=1`,
-            "--label", spaceLabel,
-            "--", program, ...args,
-          ]
-        : [
-            "run", "--bg", "--json", "--no-parent", "--outlive-parent",
-            ...(launchCwd ? ["--cwd", launchCwd] : []),
-            "--label", `${DEEPBOT_LABEL}=1`,
-            "--label", spaceLabel,
-            "--",
-            findAgentCommand(program, this.connector.pathContext) ?? program, ...args,
-          ];
-      const started = parseJson(await this.connector.hc(config, runArgs, 30_000));
-      terminal = isRecord(started) && typeof started.address === "string" ? started.address : undefined;
+      terminal = await this.connector.launchAgentInShell({
+        config,
+        argv: finalArgv,
+        spaceKey: targetSpace.spaceKey,
+        ...(launchCwd ? { cwd: launchCwd } : {}),
+        ...(this.machine ? { machine: this.machine } : {}),
+        bootMs: this.bootMs,
+      });
       if (terminal && ADDRESS.test(terminal)) {
         for (const tempShell of tempShells) {
           if (tempShell && tempShell !== terminal) {
@@ -531,28 +519,16 @@ export class HerdrDispatch implements DispatchPort {
         this.connector.invalidateSpacesCache();
       }
     } else {
-      // Not tied to DeepBot's lifetime: the agent keeps running if the sidecar restarts, and reattaches.
-      // Attach `herdr.space` so DeepBot's embedded Herdr UI (core-snapshot.ts) surfaces it immediately.
-      const [program, ...args] = argv;
-      const spaceLabel = `herdr.space=${this.spaceLabelFor(cwd)}`;
-      const runArgs = this.machine
-        ? [
-            "run", "--bg", "--json", "--on", this.machine, "--no-parent", "--outlive-parent",
-            ...(cwd ? ["--cwd", cwd] : []),
-            "--label", `${DEEPBOT_LABEL}=1`,
-            "--label", spaceLabel,
-            "--", program, ...args,
-          ]
-        : [
-            "run", "--bg", "--json", "--no-parent", "--outlive-parent",
-            "--cwd", cwd,
-            "--label", `${DEEPBOT_LABEL}=1`,
-            "--label", spaceLabel,
-            "--",
-            findAgentCommand(program, this.connector.pathContext) ?? program, ...args,
-          ];
-      const started = parseJson(await this.connector.hc(config, runArgs, 30_000));
-      terminal = isRecord(started) && typeof started.address === "string" ? started.address : undefined;
+      // Not tied to DeepBot's lifetime: launch inside a persistent `--keep` shell so the agent keeps running if the
+      // sidecar restarts and can auto-sleep cleanly back to its outer shell without losing the pane.
+      terminal = await this.connector.launchAgentInShell({
+        config,
+        argv,
+        spaceKey: this.spaceLabelFor(cwd),
+        ...(cwd ? { cwd } : {}),
+        ...(this.machine ? { machine: this.machine } : {}),
+        bootMs: this.bootMs,
+      });
     }
     if (!terminal || !ADDRESS.test(terminal)) throw new Error("Herdr 没有返回新终端的地址");
     if (this.machine) {
@@ -883,7 +859,12 @@ export class HerdrDispatch implements DispatchPort {
           `Herdr 里的智能体（${terminal}）已退出${observed.exitCode != null ? `（退出码 ${observed.exitCode}）` : ""}，内容没有发出，需要重新派工。`,
         );
       }
-      if (observed.shell) throw new Error(`Herdr 里的智能体（${terminal}）已退出，终端回到了 ${observed.shell}，内容没有发出，需要重新派工`);
+      if (observed.shell) {
+        if (!startup && await this.connector.isTerminalSleeping(terminal, observed.raw, true)) {
+          throw new Error(`Herdr 里的智能体（${terminal}）已休眠（前台是 ${observed.shell}），请在 Herdr 里唤醒后再发，或重新派工`);
+        }
+        throw new Error(`Herdr 里的智能体（${terminal}）已退出，终端回到了 ${observed.shell}，内容没有发出，需要重新派工`);
+      }
       if (requireAgent && !observed.agent) throw new Error(`Herdr 未在 ${terminal} 识别到智能体，任务没有发出`);
 
       let forceStartupSend = forceNextStartupSend;
@@ -1272,8 +1253,15 @@ export class HerdrDispatch implements DispatchPort {
         this.records.report(record, { kind: "failed", text: `${tag}智能体已退出${observed.exitCode != null ? `（退出码 ${observed.exitCode}）` : ""}，没有完成这一轮。\n\n${screen}` }, "exited");
       return;
     }
-    // The agent quit but the tab lives on at its shell: hc still says "live", so this is the only sign it is gone.
+    // The agent quit but the tab lives on at its shell: hc still says "live", so distinguish auto-sleep from exit.
     if (observed.shell) {
+      if (record.readyRound === record.round && await this.connector.isTerminalSleeping(record.terminal, observed.raw, true)) {
+        if (record.activeBlockKey !== undefined) {
+          delete record.activeBlockKey;
+          this.records.put(record);
+        }
+        return;
+      }
       record.ended = true;
       delete record.activeBlockKey;
       delete record.pendingStartupInput;

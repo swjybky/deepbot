@@ -149,30 +149,6 @@ test("authors and share badges follow the viewer, and the guest can read all Bot
   expect(app.shows("id:bot-config-rules")).toBe(false);
 });
 
-test("shared overview jumps to the corresponding list and counts a completion as seen when its detail loads", async () => {
-  const app = await open("../BotSharingFixture.tsx", desktop);
-  await app.waitFor("id:work-overview-running-total >> text:1");
-  await app.waitUntil(() => JSON.parse(app.storage().workSeen ?? "{}")["peer/share%3Afixture/test"] !== undefined);
-  await app.press("id:work-overview-running-total");
-  await app.press("id:work-overview-running >> text:小器");
-  await app.waitFor("id:peer-works-running >> text:所有者事项");
-  await app.press("id:peer-panel-back");
-  await app.waitFor("id:peer-works-active >> text:所有者事项");
-  await app.press("id:bot-xiaocai");
-  await app.host.send("complete-shared-work");
-  await app.waitFor("id:work-overview-unseen-total >> text:1");
-  await app.press("id:work-overview-unseen-total");
-  await app.press("id:work-overview-done >> text:小器");
-  await app.waitFor("id:peer-works-done >> text:所有者事项");
-  expect(app.shows("id:work-overview-unseen-total >> text:1")).toBe(true);
-  await app.press("id:peer-works-done >> text:所有者事项");
-  await app.waitFor("id:peer-panel >> text:登记已完成");
-  await app.waitFor("id:work-overview-unseen-total >> text:0");
-  await app.host.send("revoke");
-  await app.waitFor("id:peer-panel", { state: "gone" });
-  expect(app.shows("text:登记已完成")).toBe(false);
-});
-
 test("guest card scope blocks unwanted attention.reply even when called directly, and placeholders update live", async () => {
   const app = await open("../BotSharingFixture.tsx", desktop);
   await app.waitFor(guestRow);

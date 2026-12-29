@@ -3,6 +3,7 @@ import { host, mount, openUrl, Storage } from "nsh";
 import { isAvailable, Window } from "nsh/desktop";
 import { AppShell } from "./ui/AppShell";
 import { infoTab, openModal, openWorkDetail, setInfoPanel, settingsSection } from "./ui/state/ui";
+import { herdrArchivedChats, herdrChat, herdrConnected, herdrOnline, herdrPrompt, herdrViewMode, herdrWorkspaces, selectedHerdrPaneId, setEmbeddedHerdrOpener } from "./ui/state/herdr";
 import { notify, type Feedback } from "./ui/state/feedback";
 import { setAgentTransport } from "./ui/services/agent";
 import { setDesktopNotificationTransport, type DesktopNotificationActivation } from "./ui/services/desktop-notifications";
@@ -12,6 +13,7 @@ import { setChatFileSource } from "./ui/services/chat-file-picker";
 import { setFolderPickerSource } from "./ui/services/folder-picker";
 import { setImageSizeReader } from "./ui/state/chat-images";
 import { setT3DesktopOpener } from "./ui/state/t3-thread";
+import { setOpenCodeOpener } from "./ui/state/work-context-menu";
 import { classifyTextFormat, sanitizeDownloadName, type EventPayload, type FileInspectResult, type HostMessage, type ModelConfig, type SkillEntry, type Snapshot } from "../../packages/agent/src/protocol";
 import {
   defaultVoiceConfig,
@@ -89,6 +91,32 @@ if (host.params.botAnsweredCard) {
         { id: "confirm", question: "我的复述对吗？可以开始吗？", options: [{ label: "对，按这个做", value: "ok" }, { label: "直接改主工作区", value: "direct" }] },
       ] } },
   ] };
+}
+if (host.params.herdrSpaceCloseCard) {
+  snapshot = {
+    ...snapshot,
+    typing: {},
+    attentions: [
+      {
+        id: "herdr-close-1",
+        botId: bot.id,
+        threadId: bot.threadId,
+        kind: "approval",
+        question: "确认关闭 Herdr 空间「支付联调」？",
+        options: ["关闭空间", "取消"],
+        state: "open",
+        createdAt: 4,
+        herdrSpaceClose: {
+          spaceId: "hc:ws1",
+          name: "支付联调",
+          folder: "/home/swj/project/backend",
+          extraDirs: ["/home/swj/project/frontend"],
+          paneCount: 2,
+          activeCount: 1,
+        },
+      },
+    ],
+  };
 }
 if (host.params.t3ThreadLink === true || typeof host.params.t3ThreadLink === "string") {
  const url = typeof host.params.t3ThreadLink === "string" ? host.params.t3ThreadLink : "https://app.t3.codes/threads/test-environment/mcp%3Atest-thread";
@@ -178,7 +206,7 @@ if (host.params.herdrWorkSession === true || typeof host.params.herdrWorkSession
   name: remoteMachine ? `Herdr · ${remoteMachine}` : "Herdr",
   transport: "mcp",
   builtin: true,
-  description: remoteMachine ? `经本机 herdr-core 联邦连接到远端机器 ${remoteMachine}` : "在 Herdr 桌面端管理空间并启动智能体",
+  description: remoteMachine ? `经本机 herdr-core 联邦连接到远端机器 ${remoteMachine}` : "通过内置 Herdr（herdr-core）管理工作区并启动智能体",
   available: !unavailable,
   ...(unavailable
    ? { reason: typeof host.params.herdrUnavailable === "string" ? host.params.herdrUnavailable : "未找到 hc，请先安装 Herdr" }
@@ -507,6 +535,25 @@ host.on("attach-herdr-session", (value) => {
    ? { ...a, state: "running", sessionRef: { id: a.id, assignee, conversationId } }
    : a),
  };
+ const paneId = conversationId.startsWith("hc:") ? conversationId : `hc:${conversationId}`;
+ herdrConnected.set(true);
+ herdrOnline.set(true);
+ herdrWorkspaces.set([{
+  workspace_id: "hc:ws-work",
+  name: "deepbot-project",
+  cwd: "/tmp/deepbot-project",
+  panes: [{
+   pane_id: paneId,
+   tab_id: `tab:${paneId}`,
+   workspace_id: "hc:ws-work",
+   workspace_name: "deepbot-project",
+   tab_title: conversationId,
+   title: `Herdr ${conversationId}`,
+   cwd: "/tmp/deepbot-project",
+   agent: "claude",
+   status: "working",
+  }],
+ }]);
  push({ type: "snapshot", snapshot });
 });
 host.on("herdr-open-fail", (value) => {
@@ -1616,6 +1663,11 @@ setT3DesktopOpener(async url => {
  if (host.params.t3DesktopOpenFail === "false") return false;
  return (await openUrl(url)).opened;
 });
+setOpenCodeOpener(async url => {
+ if (host.params.opencodeOpenFail === "throw") throw new Error("opencode launcher failed");
+ if (host.params.opencodeOpenFail === "false") return false;
+ return (await openUrl(url)).opened;
+});
 const activationQueue: DesktopNotificationActivation[] = [];
 let activationWake: ((value: DesktopNotificationActivation | null) => void) | null = null;
 host.on("desktop-notification-activate", (data) => {
@@ -1663,6 +1715,7 @@ if (host.params.petStub) {
    hides: petStub.hideCalls,
    focusCalls: petStub.focusCalls,
    lastWorkStatus: latestState?.workStatus ?? null,
+   bubbleIds: latestState?.bubbles?.map(bubble => bubble.id) ?? [],
    fullscreenWatch: petStub.fullscreenWatchValues,
    hideOnClose: petStub.hideOnCloseValues,
   }));
@@ -1825,6 +1878,169 @@ if (host.params.localVoiceMode) {
  setDesktopVoiceTransport(voiceStub.transport);
 }
 mount(AppShell);
+if (host.params.herdrWorkSession === true || typeof host.params.herdrWorkSession === "string") {
+ const remoteMachine = typeof host.params.herdrRemoteMachine === "string" ? host.params.herdrRemoteMachine : undefined;
+ const terminal = typeof host.params.herdrTerminal === "string"
+  ? host.params.herdrTerminal
+  : typeof host.params.herdrWorkSession === "string"
+   ? host.params.herdrWorkSession
+   : remoteMachine ? `${remoteMachine}/t3` : "t9";
+ const cwd = typeof host.params.herdrRemoteCwd === "string" ? host.params.herdrRemoteCwd : "/tmp/deepbot-project";
+ if (!host.params.herdrUnbound) {
+  const paneId = terminal.startsWith("hc:") ? terminal : `hc:${terminal}`;
+  herdrConnected.set(true);
+  herdrOnline.set(true);
+  herdrWorkspaces.set([{
+   workspace_id: "hc:ws-work",
+   name: remoteMachine ? `vps` : "deepbot-project",
+   cwd,
+   panes: [{
+    pane_id: paneId,
+    tab_id: `tab:${paneId}`,
+    workspace_id: "hc:ws-work",
+    workspace_name: remoteMachine ? `vps` : "deepbot-project",
+    tab_title: terminal,
+    title: `Herdr ${terminal}`,
+    cwd,
+    agent: "claude",
+    status: "working",
+   }],
+  }]);
+ }
+ setEmbeddedHerdrOpener(async (term) => {
+  if (herdrOpenFail) {
+   throw new Error(typeof herdrOpenFail === "string" ? herdrOpenFail : "Herdr 里的终端已不存在或已关闭");
+  }
+  return term.startsWith("hc:") ? term : `hc:${term}`;
+ });
+}
+host.on("herdr-workspaces", (data) => {
+ if (!isRecord(data) || !Array.isArray(data.workspaces)) return;
+ herdrConnected.set(true);
+ herdrOnline.set(true);
+ herdrWorkspaces.set(data.workspaces as unknown as Parameters<typeof herdrWorkspaces.set>[0]);
+});
+if (host.params.herdrDemo) {
+ const nowMs = Date.now();
+ herdrConnected.set(true);
+ herdrOnline.set(true);
+ herdrWorkspaces.set([
+  {
+   workspace_id: "hc:ws1",
+   name: "deepbot",
+   cwd: "/home/swj/project/deepbot",
+   extraDirs: ["/home/swj/project/alama"],
+   panes: [
+    {
+     pane_id: "hc:p1",
+     tab_id: "hc:t1",
+     workspace_id: "hc:ws1",
+     workspace_name: "deepbot",
+     tab_title: "Claude",
+     title: "重构侧栏切换并映射对话内容",
+     cwd: "/home/swj/project/deepbot",
+     agent: "claude",
+     session_agent: "claude",
+     session_kind: "id",
+     session_id: "sess-1",
+     permission_mode: "auto",
+     last_active_at: nowMs - 60_000,
+     status: "blocked",
+    },
+    {
+     pane_id: "hc:p2",
+     tab_id: "hc:t2",
+     workspace_id: "hc:ws1",
+     workspace_name: "deepbot",
+     tab_title: "Codex",
+     title: "补齐单元测试",
+     cwd: "/home/swj/project/deepbot",
+     agent: "codex",
+     session_agent: "codex",
+     session_kind: "id",
+     session_id: "sess-2",
+     last_active_at: nowMs - 120_000,
+     status: "working",
+    },
+    {
+     pane_id: "hc:p3",
+     tab_id: "hc:t3",
+     workspace_id: "hc:ws1",
+     workspace_name: "deepbot",
+     tab_title: "",
+     title: "~/project/deepbot",
+     cwd: "/home/swj/project/deepbot",
+     agent: "",
+     status: "unknown",
+    },
+   ],
+  },
+ ]);
+ herdrArchivedChats.set([
+  {
+   id: "past:claude:old-1",
+   archived_at: nowMs - 3 * 86_400_000,
+   last_active_at: nowMs - 3 * 86_400_000,
+   workspace_id: "hc:ws1",
+   workspace: "deepbot",
+   folder: "/home/swj/project/deepbot",
+   title: "对于这个方案能不能给我整体的性能都优化一遍",
+   agent: "claude",
+   session: "old-1",
+   cwd: "/home/swj/project/deepbot",
+  },
+ ]);
+ selectedHerdrPaneId.set("hc:p1");
+ herdrViewMode.set("chat");
+ herdrChat.set({
+  paneId: "hc:p1",
+  archiveId: "",
+  sessionId: "sess-1",
+  items: [
+   { id: "u1", kind: "user", time: "2026-12-22T08:40:00.000Z", text: "帮我检查 Herdr 侧栏布局" },
+   { id: "th1", kind: "thinking", time: "2026-12-22T08:40:05.000Z", text: "先检查 SidebarHeader 组件" },
+   {
+    id: "tl1",
+    kind: "tool",
+    time: "2026-12-22T08:40:10.000Z",
+    tool: {
+     id: "tool-1",
+     name: "read_file",
+     summary: "SidebarHeader.tsx",
+     input: { path: "SidebarHeader.tsx" },
+     result: "ok",
+     done: true,
+    },
+   },
+   { id: "a1", kind: "assistant", time: "2026-12-22T08:41:05.000Z", text: "已完成侧栏布局检查，`SidebarHeader` 一切正常。" },
+  ],
+  start: 0,
+  end: 4,
+  loading: false,
+  loadingEarlier: false,
+  hasTranscript: true,
+  error: "",
+  queued: [],
+  todos: [{ content: "验证终端视图", status: "in_progress", activeForm: "正在验证终端视图" }],
+  settings: {
+   model: "claude-opus-5-6",
+   effort: "xhigh",
+   cwd: "/home/swj/project/deepbot",
+   gitBranch: "main",
+   permissionMode: "auto",
+   contextTokens: 246710,
+  },
+  home: "/home/swj",
+ });
+ herdrPrompt.set({
+  title: "权限确认",
+  question: "允许运行 pnpm test 吗？",
+  options: [
+   { number: 1, label: "允许一次" },
+   { number: 2, label: "拒绝" },
+  ],
+ });
+}
 
 // Timed toggles keep the test driver from fast-forwarding between animation frames.
 if (host.params.panelMotion) {

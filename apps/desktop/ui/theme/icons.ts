@@ -10,6 +10,11 @@ export const icons = {
   close: "M6 6l12 12 M18 6L6 18",
   check: "M5 12l4 4L19 6",
   arrowLeft: "M19 12H5 M12 5l-7 7 7 7",
+  arrowRight: "M5 12h14 M12 5l7 7-7 7",
+  panelRight: "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z M16 5v14",
+  diffSquare: "M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z M9 10h6 M12 7v6 M9 16h6",
+  folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+  terminalPrompt: "M4 17l6-6-6-6 M12 19h8",
   stop: "M6 6h12v12H6z",
   apps: "M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M17 14v6 M14 17h6",
   share: "M12 15V3 M7 8l5-5 5 5 M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6",
@@ -53,6 +58,16 @@ export const icons = {
   play: "M7 5l12 7-12 7z",
   pause: "M9 5v14 M15 5v14",
   bellOff: "M10.3 21a1.94 1.94 0 0 0 3.4 0 M8.7 3.7A6 6 0 0 1 18 8c0 2.5.4 4.4 1.1 5.8 M6.3 6.3A6 6 0 0 0 6 8c0 7-3 9-3 9h14 M3 3l18 18",
+  arrowUp: "M12 19V5 M5 12l7-7 7 7",
+  paperclip: "M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48",
+  atSign: "M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0z M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-5.5 8.3",
+  gitBranch: "M6 3v12 M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M18 9a9 9 0 0 1-9 9",
+  wrench: "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z",
+  layers: "M12 2L2 7l10 5 10-5-10-5z M2 17l10 5 10-5 M2 12l10 5 10-5",
+  signalBars: "M4 20v-4 M9 20v-8 M14 20v-12 M19 20V4",
+  archive: "M21 8v13H3V8 M1 3h22v5H1z M10 12h4",
+  claudeStar: "M12 2.5v19 M2.5 12h19 M5.3 5.3l13.4 13.4 M18.7 5.3L5.3 18.7",
+  code: "M16 18l6-6-6-6 M8 6l-6 6 6 6",
 } as const;
 
 export type IconName = keyof typeof icons;

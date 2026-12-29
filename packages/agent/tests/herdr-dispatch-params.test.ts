@@ -453,15 +453,16 @@ test("Herdr bridge discovery populates Antigravity models/efforts in dispatcher 
     await herdr.dispatch.start({ assignmentId: assignment.id, brief: assignment.brief });
     const runCall = hcCalls.find((args) => args[0] === "run");
     assert.ok(runCall, "expected hc run call");
+    assert.ok(runCall.includes("--keep"), `expected --keep in ${JSON.stringify(runCall)}`);
+    assert.equal(runCall.includes("--"), false, `expected shell-only hc run: ${JSON.stringify(runCall)}`);
     assert.equal(runCall[runCall.indexOf("--cwd") + 1], wtDir);
-    const sep = runCall.indexOf("--");
-    const launchedArgv = runCall.slice(sep + 1);
-    assert.ok(launchedArgv.includes("--model"));
-    assert.equal(launchedArgv[launchedArgv.indexOf("--model") + 1], "gemini-4-neon");
-    assert.ok(launchedArgv.includes("--effort"));
-    assert.equal(launchedArgv[launchedArgv.indexOf("--effort") + 1], "high");
-    assert.ok(launchedArgv.includes("--add-dir"));
-    assert.ok(launchedArgv.includes(extraDir));
+    const launchSend = hcCalls.find((args) => args[0] === "send" && args.at(-2) === "t30");
+    assert.ok(launchSend, "expected shell launch send call");
+    const launchedCmd = launchSend.at(-1) ?? "";
+    assert.ok(launchedCmd.includes("--model gemini-4-neon"), `expected --model gemini-4-neon in ${launchedCmd}`);
+    assert.ok(launchedCmd.includes("--effort high"), `expected --effort high in ${launchedCmd}`);
+    assert.ok(launchedCmd.includes("--add-dir"), `expected --add-dir in ${launchedCmd}`);
+    assert.ok(launchedCmd.includes(extraDir), `expected ${extraDir} in ${launchedCmd}`);
 
     // work_reassign preserves thinkingLevel when keeping same agent/model, and updates when explicitly changed.
     await app.mutateState(async (l, tx) => {

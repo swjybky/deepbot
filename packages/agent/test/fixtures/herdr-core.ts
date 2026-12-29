@@ -15,7 +15,11 @@ type FakeTerminal = {
   app: string | null;
   foreground: string;
   pid?: number;
+  rootPid?: number;
   argv?: string[];
+  rootArgv?: string[];
+  keep?: boolean;
+  awaitingShellLaunch?: boolean;
   cwd?: string;
   records?: Record<string, { state: string; kind?: string; app?: string }>;
 };
@@ -46,6 +50,7 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}, op
   const terminals = new Map<string, FakeTerminal>();
   const calls: string[][] = [];
   const sent: { terminal: string; text: string; force?: boolean }[] = [];
+  const launchedCommands: { terminal: string; command: string }[] = [];
   const keysSent: { terminal: string; keys: string[] }[] = [];
   const machines: FakeHerdrMachine[] = [...(options.machines ?? [])];
   const spaces: FakeHerdrSpace[] = [...(options.spaces ?? [])];
@@ -53,17 +58,41 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}, op
   const state = { serverRunning: options.serverRunning ?? true, window };
   let next = 9;
   let nextSpace = 1;
-  const create = (machine?: string, cwd?: string) => {
+  const create = (machine?: string, cwd?: string, opts?: { shellOnly?: boolean; keep?: boolean; labels?: Record<string, string> }) => {
     const address = machine ? `${machine}/t${next++}` : `t${next++}`;
     const defaultCwd = cwd ?? (machine ? (options.remoteCwd ?? "/home/ubuntu") : undefined);
+    const baseLabels = {
+      where: machine ? `DeepBot · ${machine} / 任务` : "deepbot / 任务",
+      ...(opts?.labels ?? {}),
+    };
+    if (opts?.shellOnly) {
+      terminals.set(address, {
+        state: "live",
+        status: "",
+        turn: 0,
+        labels: baseLabels,
+        screen: "$ ",
+        app: "bash",
+        foreground: "bash",
+        rootPid: 1000,
+        pid: 1000,
+        rootArgv: ["/bin/bash"],
+        argv: ["/bin/bash"],
+        keep: opts.keep === true,
+        awaitingShellLaunch: true,
+        ...(defaultCwd ? { cwd: defaultCwd } : {}),
+      });
+      return address;
+    }
     terminals.set(address, {
       state: "live",
       status: "idle",
       turn: 0,
-      labels: { where: machine ? `DeepBot · ${machine} / 任务` : "deepbot / 任务" },
+      labels: baseLabels,
       screen: "booting",
       app: "claude",
       foreground: "claude",
+      ...(opts?.keep ? { keep: true } : {}),
       ...(defaultCwd ? { cwd: defaultCwd } : {}),
       ...initial,
     });
@@ -97,7 +126,7 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}, op
               .map(([address, terminal]) => ({
                 address,
                 state: terminal.state,
-                status: terminal.app ? terminal.status : undefined,
+                status: terminal.app && terminal.status ? terminal.status : undefined,
                 agent: terminal.app,
                 exit_code: terminal.exit,
                 reason: terminal.reason,
@@ -145,7 +174,17 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}, op
         const machine = onIdx >= 0 ? args[onIdx + 1] : undefined;
         const cwdIdx = args.indexOf("--cwd");
         const cwd = cwdIdx >= 0 ? args[cwdIdx + 1] : undefined;
-        return ok({ address: create(machine, cwd) });
+        const labels: Record<string, string> = {};
+        for (let i = 1; i < args.length; i += 1) {
+          if (args[i] === "--label" && typeof args[i + 1] === "string") {
+            const pair = args[i + 1]!;
+            const eq = pair.indexOf("=");
+            if (eq > 0) labels[pair.slice(0, eq)] = pair.slice(eq + 1);
+            i += 1;
+          }
+        }
+        const shellOnly = !args.includes("--");
+        return ok({ address: create(machine, cwd, { shellOnly, keep: args.includes("--keep"), labels }) });
       }
       case "label": {
         const terminal = terminals.get(args[2]!);
@@ -162,6 +201,24 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}, op
         const force = args.slice(1, sep >= 0 ? sep : undefined).includes("--force");
         const terminal = terminals.get(address);
         if (!terminal) return missing;
+        if (terminal.awaitingShellLaunch) {
+          launchedCommands.push({ terminal: address, command: text });
+          terminal.awaitingShellLaunch = false;
+          Object.assign(terminal, {
+            state: "live",
+            status: "idle",
+            screen: "booting",
+            app: "claude",
+            foreground: "claude",
+            pid: 1001,
+            argv: [initial.foreground ?? "claude"],
+            ...initial,
+            labels: { ...terminal.labels, ...(initial.labels ?? {}) },
+            rootPid: terminal.rootPid ?? 1000,
+            rootArgv: terminal.rootArgv ?? ["/bin/bash"],
+          });
+          return ok({ turn: terminal.turn, started: null, status: null });
+        }
         const condition = args.indexOf("--if");
         if (condition >= 0) {
           const status = args[condition + 1];
@@ -211,10 +268,13 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}, op
           address: target,
           state: terminal.state,
           turn: terminal.turn,
+          ...(terminal.rootPid !== undefined ? { pid: terminal.rootPid } : {}),
+          ...(terminal.rootArgv ? { argv: terminal.rootArgv } : {}),
+          ...(terminal.keep !== undefined ? { keep: terminal.keep } : {}),
           exit_code: terminal.exit ?? null,
           labels: terminal.labels,
           reason: terminal.reason,
-          status: terminal.app ? { state: terminal.status, app: terminal.app, ...(terminal.kind ? { kind: terminal.kind } : {}), ...(terminal.message ? { msg: terminal.message } : {}) } : null,
+          status: terminal.app && terminal.status ? { state: terminal.status, app: terminal.app, ...(terminal.kind ? { kind: terminal.kind } : {}), ...(terminal.message ? { msg: terminal.message } : {}) } : null,
           ...(terminal.records ? { records: terminal.records } : {}),
           foreground: { pid: terminal.pid ?? 1001, name: terminal.foreground, argv: terminal.argv ?? [terminal.foreground], ...(terminal.cwd ? { cwd: terminal.cwd } : {}) },
         });
@@ -247,5 +307,5 @@ export function fakeHerdr(window = true, initial: Partial<FakeTerminal> = {}, op
       default: return ok({});
     }
   };
-  return { terminals, calls, sent, keysSent, machines, spaces, failGet, state, run };
+  return { terminals, calls, sent, launchedCommands, keysSent, machines, spaces, failGet, state, run };
 }

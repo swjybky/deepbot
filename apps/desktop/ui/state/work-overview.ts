@@ -1,8 +1,7 @@
 import { computed } from "nsh";
-import { showsDeviceBots } from "./preferences";
 import { shapeOf } from "./bots";
-import { hasCurrentSnapshot, rtBots, rtLocalHost, rtWorks } from "./runtime";
-import { doneWorkByBot, excludedOwnership, unavailableOwnership, unseenDoneWorkIds, workHosts } from "./work-seen";
+import { hasCurrentSnapshot, rtLocalHost, rtWorks } from "./runtime";
+import { doneWorkByBot, unseenDoneWorkIds, workHosts, workOverviewBots } from "./work-seen";
 
 export type WorkOverviewRow = {
   id: string; name: string; shape: ReturnType<typeof shapeOf>; color: string; createdAt: number; hostLabel?: string;
@@ -15,11 +14,10 @@ export const workOverview = computed(() => {
   const available = hasCurrentSnapshot();
   if (!available) return { available, partial: false, running, done, runningTotal, doneTotal, unseenTotal };
 
-  const bots = rtBots();
+  const { bots, partial } = workOverviewBots();
   const localHost = rtLocalHost();
   const works = rtWorks();
-  const { hostById, unavailable, accountOffline } = workHosts();
-  let partial = accountOffline || unavailable.size > 0;
+  const { hostById } = workHosts();
   const countByBot = new Map<string, number>();
   for (const work of works) {
     if (work.state === "open" && work.phase === "running") {
@@ -29,15 +27,8 @@ export const workOverview = computed(() => {
 
   const completions = doneWorkByBot();
   for (const bot of bots) {
-    if (excludedOwnership(bot)) continue;
     const guest = bot.share?.role === "guest" ? bot.share : undefined;
-    if (unavailableOwnership(bot) || (bot.homeHostId && unavailable.has(bot.homeHostId)) ||
-        (guest && bot.runningWorkCount === undefined)) {
-      partial = true;
-      continue;
-    }
     const remote = bot.homeHostId && bot.homeHostId !== localHost?.hostId;
-    if (remote && !guest && !showsDeviceBots(bot.homeHostId!)) continue;
     const hostLabel = guest?.hostLabel ?? (remote ? hostById.get(bot.homeHostId!)?.label ?? "远端电脑" : undefined);
     const base = { id: bot.id, name: bot.name, shape: shapeOf(bot.shape), color: bot.color, createdAt: bot.createdAt ?? 0,
       ...(hostLabel ? { hostLabel } : {}) };

@@ -1,7 +1,7 @@
 import { Animated, AnimatedValue, cleanup, Clipboard, computed, effect, reduceMotion, Scroll, signal, Text, token, View, type Point, type ViewRef, type GestureResponderEvent, type Accessor, type JSX } from "nsh";
 import { DragPreview, DragSource } from "../../components/DragSource";
 import { AlertDialog, Tooltip } from "nsh/base";
-import { Menu, titleBar } from "nsh/desktop";
+import { Menu } from "nsh/desktop";
 import { avatarHover, BotAvatar, computeFlip, configureSectionLayout, Icon, IconButton, measureRect, MOTION_MS, MOVE_EASE, Pressable, UnreadBadge, UserAvatar, type ScreenRect } from "../../components";
 import { ShareMarker } from "../../components/ShareMarker";
 import { botAvatarMood, bots, currentBotId, deleteBot, hiddenBots, lastLine, otherBots, pinnedBots, setBotHidden, setBotPinned, setBotSupervisor, supervisorOfBot, teams } from "../../state/bots";
@@ -13,7 +13,7 @@ import { requestShare, runtime, type BotTeam } from "../../state/runtime";
 import { canShareBot, sharedBotLabel, shareErrorMessage } from "../../state/sharing";
 import { openBot, openBotConfigurationPanel, openModal, openShareBot, openSupervisorMembers, openTeamManagement, renamingBotId, setSidebarMode, sidebarMode, duringNativeModal } from "../../state/ui";
 import type { Bot } from "../../state/types";
-import { createWorkOverview, WorkOverviewButton } from "./WorkOverview";
+import { SidebarHeader } from "./SidebarHeader";
 
 const sidebarBotNodes = new Map<string, ViewRef>();
 const pendingBotFlips = new Map<string, ScreenRect>();
@@ -102,16 +102,11 @@ export function Sidebar() {
   const ungroupedBots = computed(() => [...pinnedBots(), ...otherBots()].filter((b) => !groupedBotIds().has(b.id)));
   const ungroupedHiddenBots = computed(() => hiddenBots().filter((b) => !groupedBotIds().has(b.id)));
   const accountName = () => runtime().account?.email?.split("@", 1)[0] || "deepbot";
-  const toolbarWidth = signal(280);
-  // The native macOS controls are on the left. At narrow widths put the row below them.
-  const belowChrome = () => titleBar().left > 0 && toolbarWidth() < titleBar().left + 220;
-  const workOverview = createWorkOverview();
   let root: ViewRef | undefined;
   let pins: ViewRef | undefined;
   let list: ViewRef | undefined;
+  let surfaceTabsAction: ViewRef | undefined;
   let teamModeAction: ViewRef | undefined;
-  let runningOverviewAction: ViewRef | undefined;
-  let unseenOverviewAction: ViewRef | undefined;
   let createAction: ViewRef | undefined;
   type Box = { pagePosition: Point; bounds: { size: { width: number; height: number } } };
   let boxes: (Box | null | undefined)[] = [];
@@ -127,12 +122,12 @@ export function Sidebar() {
     // The pin grid stays above the scroller. An upward drag can overshoot it into the empty title bar,
     // but only after all toolbar cancel zones have been measured.
     const overTop = pinnedZone && contains(sidebar, x, y) && y < pinnedZone.pagePosition.y &&
-      toolbarActions.length === 4 && toolbarActions.every(box => box && !contains(box, x, y));
+      toolbarActions.length === 3 && toolbarActions.every(box => box && !contains(box, x, y));
     if (contains(pinnedZone, x, y) || overTop) return active.bot.pinned ? null : "pin";
     return active.bot.pinned && contains(listZone, x, y) ? "list" : null;
   };
   const cancel = () => { drag.set(null); target.set(null); };
-  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure(), teamModeAction?.measure(), runningOverviewAction?.measure(), unseenOverviewAction?.measure(), createAction?.measure()]).then((value) => { boxes = value; });
+  const measure = () => Promise.all([root?.measure(), pins?.measure(), list?.measure(), surfaceTabsAction?.measure(), teamModeAction?.measure(), createAction?.measure()]).then((value) => { boxes = value; });
   const source = (bot: Accessor<Bot>, child: JSX.Element) => <DragSource testID={`drag-${bot().id}`}
     onPrepare={() => { preparation = measure(); }}
     onMove={(event) => {
@@ -160,37 +155,18 @@ export function Sidebar() {
     onCancel={cancel}>{child}</DragSource>;
   return (
     <View ref={(node) => { root = node; }} class="min-w-0 flex-1 bg-sidebar">
-      <View desktop={{ windowDrag: true }} class="flex-row items-center justify-between px-4 pb-2 pt-4"
-        onLayout={(e) => toolbarWidth.set(e.bounds.size.width)}
-        style={titleBar().left > 0 ? (belowChrome() ? { paddingTop: titleBar().height } : { paddingLeft: titleBar().left + 16 }) : undefined}>
-        <View class="flex-row items-center gap-2">
-          <View ref={(node) => { teamModeAction = node; }}>
-            <IconButton
-              icon="users"
-              variant={teamMode() ? "solid" : "outline"}
-              selected={teamMode()}
-              label={teamMode() ? "切回常规列表" : "切换到团队模式"}
-              onPress={() => {
-                cancel();
-                const nextMode = teamMode() ? "list" : "team";
-                void captureSidebarFlips().then(() => setSidebarMode(nextMode));
-              }}
-              testID="sidebar-team-mode"
-            />
-          </View>
-          <View ref={(node) => { runningOverviewAction = node; }}>
-            <WorkOverviewButton controller={workOverview} kind="running" />
-          </View>
-        </View>
-        <View class="flex-row items-center gap-2">
-          <View ref={(node) => { unseenOverviewAction = node; }}>
-            <WorkOverviewButton controller={workOverview} kind="unseen" />
-          </View>
-          <View ref={(node) => { createAction = node; }}>
-            <IconButton icon="plus" label="创建新 Bot" onPress={() => openModal("createBot")} testID="sidebar-create" />
-          </View>
-        </View>
-      </View>
+      <SidebarHeader
+        surfaceTabsRef={(node) => { surfaceTabsAction = node; }}
+        teamModeRef={(node) => { teamModeAction = node; }}
+        createRef={(node) => { createAction = node; }}
+        onSurfaceChange={cancel}
+        onTeamModePress={() => {
+          cancel();
+          const nextMode = teamMode() ? "list" : "team";
+          void captureSidebarFlips().then(() => setSidebarMode(nextMode));
+        }}
+        onCreateBotPress={() => openModal("createBot")}
+      />
 
       <If when={!teamMode()}>
         <View ref={(node) => { pins = node; }} testID="sidebar-pinned-zone" class={`rounded-card ${target() === "pin" && !drag()?.bot.pinned ? "bg-sidebar-accent" : drag() ? "bg-sidebar" : ""}`}>

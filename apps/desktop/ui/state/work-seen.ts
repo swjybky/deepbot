@@ -2,6 +2,7 @@ import { computed, effect, signal, untracked } from "nsh";
 import { arrayOf, recordOf, shape, string, type Guard } from "../../../../packages/agent/src/wire-values";
 import { hasCurrentSnapshot, rtAccount, rtBots, rtHosts, rtLocalHost, rtWorks, silentCommand, type RuntimeBot } from "./runtime";
 import { readLocalJson, writeLocalJson } from "./local-json";
+import { showsDeviceBots } from "./preferences";
 
 export const unavailableOwnership = (bot: RuntimeBot) =>
   bot.ownershipStatus === "remote_offline" || bot.ownershipStatus === "offline_unverified" ||
@@ -17,6 +18,25 @@ export const workHosts = computed(() => {
     unavailable: new Set(hosts?.filter(host => !host.self && (!host.online || host.snapshotPending)).map(host => host.hostId)),
     accountOffline: account?.loggedIn === true && !account.connected,
   };
+});
+
+// Keep hidden devices in doneWorkByBot so their saved and pending read state survives hiding.
+// The list and its bulk action must nevertheless operate on the same visible set.
+export const workOverviewBots = computed(() => {
+  const { unavailable, accountOffline } = workHosts();
+  const localHostId = rtLocalHost()?.hostId;
+  let partial = accountOffline || unavailable.size > 0;
+  const bots = rtBots().filter(bot => {
+    if (excludedOwnership(bot)) return false;
+    const guest = bot.share?.role === "guest";
+    if (unavailableOwnership(bot) || (bot.homeHostId && unavailable.has(bot.homeHostId)) ||
+        (guest && bot.runningWorkCount === undefined)) {
+      partial = true;
+      return false;
+    }
+    return guest || !bot.homeHostId || bot.homeHostId === localHostId || showsDeviceBots(bot.homeHostId);
+  });
+  return { bots, partial };
 });
 
 type DoneList = { total: number; items: ReadonlyMap<string, number>; host?: string; syncedSeen?: ReadonlySet<string> };
@@ -143,12 +163,11 @@ export function markDoneWorksSeen(botId: string, ids: ReadonlySet<string>) {
   });
 }
 
-/** Marks every currently unseen completed work across all bots as seen (synced & local). */
+/** Marks only unseen completions counted by the current overview (synced & local). */
 export function markAllDoneWorksSeen(): number {
   let cleared = 0;
   untracked(() => {
-    const lists = doneWorkByBot();
-    for (const botId of lists.keys()) {
+    for (const { id: botId } of workOverviewBots().bots) {
       const unseen = unseenDoneWorkIds(botId);
       if (unseen.size === 0) continue;
       cleared += unseen.size;

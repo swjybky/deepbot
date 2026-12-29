@@ -8,7 +8,7 @@ const workFixture = (params: Record<string, string | boolean> = {}) => open("../
 });
 const commands = (app: { storage(): Record<string, string> }): Record<string, unknown>[] => JSON.parse(app.storage().commands ?? "[]");
 
-test("work detail opens bound Herdr terminal for running and ended works", async () => {
+test("work detail opens bound Herdr terminal directly in embedded Herdr view for running and ended works", async () => {
  const running = await workFixture({ herdrWorkSession: true, herdrTerminal: "t9" });
  await running.waitFor(inDetail + openHerdr);
  expect(running.shows(inDetail + "id:work-assignee")).toBe(true);
@@ -18,10 +18,11 @@ test("work detail opens bound Herdr terminal for running and ended works", async
  expect(running.enabled(inDetail + openHerdr)).toBe(true);
 
  await running.press(inDetail + openHerdr);
- await running.waitUntil(() => commands(running).some(c => c.type === "work.open-herdr"));
- expect(commands(running).filter(c => c.type === "work.open-herdr")).toMatchObject([{ type: "work.open-herdr", workId: "w1" }]);
+ await running.waitFor("id:work-detail-dialog", { state: "gone" });
+ await running.waitFor("id:herdr-pane");
+ await running.waitFor("id:herdr-pane >> text:Herdr t9");
+ expect(commands(running).filter(c => c.type === "work.open-herdr")).toHaveLength(0);
  expect(running.shows("id:feedback-error")).toBe(false);
- expect(running.shows(inDetail + herdrStatus)).toBe(false);
 
  const ended = await workFixture({ herdrWorkSession: true, herdrWorkPhase: "done", herdrTerminal: "t12" });
  await ended.waitFor(inDetail + openHerdr);
@@ -29,8 +30,10 @@ test("work detail opens bound Herdr terminal for running and ended works", async
  expect(ended.shows(inDetail + "text:Herdr · 终端 t12")).toBe(true);
  expect(ended.enabled(inDetail + openHerdr)).toBe(true);
  await ended.press(inDetail + openHerdr);
- await ended.waitUntil(() => commands(ended).some(c => c.type === "work.open-herdr"));
- expect(commands(ended).filter(c => c.type === "work.open-herdr")).toHaveLength(1);
+ await ended.waitFor("id:work-detail-dialog", { state: "gone" });
+ await ended.waitFor("id:herdr-pane");
+ await ended.waitFor("id:herdr-pane >> text:Herdr t12");
+ expect(commands(ended).filter(c => c.type === "work.open-herdr")).toHaveLength(0);
 });
 
 test("work detail Herdr button hides on non-Herdr works, ignores uncommitted dropdown selection, and disappears after reassigning to self", async () => {
@@ -68,8 +71,9 @@ test("work detail disables queued unbound Herdr button with status hint, enables
  expect(queued.shows(inDetail + herdrStatus)).toBe(false);
  expect(queued.shows(inDetail + "text:Herdr · 终端 t15")).toBe(true);
  await queued.press(inDetail + openHerdr);
- await queued.waitUntil(() => commands(queued).some(c => c.type === "work.open-herdr"));
- expect(commands(queued).filter(c => c.type === "work.open-herdr")).toMatchObject([{ type: "work.open-herdr", workId: "w1" }]);
+ await queued.waitFor("id:work-detail-dialog", { state: "gone" });
+ await queued.waitFor("id:herdr-pane >> text:Herdr t15");
+ expect(commands(queued).filter(c => c.type === "work.open-herdr")).toHaveLength(0);
 
  const endedWithoutSession = await workFixture({ herdrWorkSession: true, herdrWorkPhase: "done", herdrUnbound: true });
  await endedWithoutSession.waitFor(inDetail + "id:work-detail-w1");
@@ -77,21 +81,24 @@ test("work detail disables queued unbound Herdr button with status hint, enables
  expect(endedWithoutSession.shows(inDetail + herdrStatus)).toBe(false);
 });
 
-test("work detail disables Herdr button with clear reason when Herdr connector or desktop app is unavailable", async () => {
+test("work detail disables Herdr button only when herdr-core connector is unavailable, and stays enabled without external Herdr Desktop", async () => {
  const connectorDown = await workFixture({ herdrWorkSession: true, herdrUnavailable: "未找到 hc，请先安装 Herdr" });
  await connectorDown.waitFor(inDetail + openHerdr);
  expect(connectorDown.enabled(inDetail + openHerdr)).toBe(false);
  await connectorDown.waitFor(inDetail + herdrStatus);
  expect(connectorDown.shows(inDetail + "text:未找到 hc，请先安装 Herdr")).toBe(true);
 
- const desktopDown = await workFixture({ herdrWorkSession: true, herdrDesktopUnavailable: true });
- await desktopDown.waitFor(inDetail + openHerdr);
- expect(desktopDown.enabled(inDetail + openHerdr)).toBe(false);
- await desktopDown.waitFor(inDetail + herdrStatus);
- expect(desktopDown.shows(inDetail + "text:未检测到 Herdr 桌面端，无法唤起窗口")).toBe(true);
+ // Embedded Herdr does not require external Herdr Desktop app.
+ const noExternalDesktop = await workFixture({ herdrWorkSession: true, herdrDesktopUnavailable: true, herdrTerminal: "t9" });
+ await noExternalDesktop.waitFor(inDetail + openHerdr);
+ expect(noExternalDesktop.enabled(inDetail + openHerdr)).toBe(true);
+ expect(noExternalDesktop.shows(inDetail + herdrStatus)).toBe(false);
+ await noExternalDesktop.press(inDetail + openHerdr);
+ await noExternalDesktop.waitFor("id:work-detail-dialog", { state: "gone" });
+ await noExternalDesktop.waitFor("id:herdr-pane >> text:Herdr t9");
 });
 
-test("work detail reports Herdr open failure inline and in banner, stays retryable, and clears failure on retry success", async () => {
+test("work detail reports Herdr open failure inline and in banner, stays retryable, and opens embedded Herdr on retry success", async () => {
  const app = await workFixture({ herdrWorkSession: true, herdrOpenFail: "Herdr 里的终端 t9 已不存在或已关闭" });
  await app.waitFor(inDetail + openHerdr);
  await app.press(inDetail + openHerdr);
@@ -102,10 +109,9 @@ test("work detail reports Herdr open failure inline and in banner, stays retryab
 
  await app.host.send("herdr-open-fail", false);
  await app.press(inDetail + openHerdr);
- await app.waitUntil(() => commands(app).filter(c => c.type === "work.open-herdr").length === 2);
- await app.waitFor(inDetail + herdrStatus, { state: "gone" });
+ await app.waitFor("id:work-detail-dialog", { state: "gone" });
+ await app.waitFor("id:herdr-pane >> text:Herdr t9");
  await app.waitFor("id:feedback-error", { state: "gone" });
- expect(app.enabled(inDetail + openHerdr)).toBe(true);
 });
 
 test("work detail keeps assignee menu and open-Herdr button usable across background updates", async () => {
@@ -134,7 +140,7 @@ test("work detail keeps assignee menu and open-Herdr button usable across backgr
  expect(app.enabled(inDetail + openHerdr)).toBe(true);
 });
 
-test("work detail opens bound remote Herdr terminal and shows remoteCwd", async () => {
+test("work detail opens bound remote Herdr terminal in embedded Herdr and shows remoteCwd", async () => {
  const app = await workFixture({
   herdrWorkSession: true,
   herdrRemoteMachine: "vps",
@@ -147,6 +153,7 @@ test("work detail opens bound remote Herdr terminal and shows remoteCwd", async 
  expect(app.enabled(inDetail + openHerdr)).toBe(true);
 
  await app.press(inDetail + openHerdr);
- await app.waitUntil(() => commands(app).some(c => c.type === "work.open-herdr"));
- expect(commands(app).filter(c => c.type === "work.open-herdr")).toMatchObject([{ type: "work.open-herdr", workId: "w1" }]);
+ await app.waitFor("id:work-detail-dialog", { state: "gone" });
+ await app.waitFor("id:herdr-pane >> text:Herdr vps/t3");
+ expect(commands(app).filter(c => c.type === "work.open-herdr")).toHaveLength(0);
 });

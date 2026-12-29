@@ -19,6 +19,17 @@ export function AttentionCard(props: { attention: Attention }) {
     if (props.attention.routineDeletion) {
       return `删除后不再触发，已生成的事项和历史会保留\n任务：${props.attention.routineDeletion.prompt}`;
     }
+    if (props.attention.herdrSpaceClose) {
+      const info = props.attention.herdrSpaceClose;
+      const lines = [
+        info.activeCount > 0
+          ? `关闭后将结束该空间内的全部终端与会话（当前共 ${info.paneCount} 个会话，其中 ${info.activeCount} 个正在运行或待处理）`
+          : `关闭后将结束该空间内的全部终端与会话（当前共 ${info.paneCount} 个会话）`,
+      ];
+      if (info.folder) lines.push(`主目录：${info.folder}`);
+      if (info.extraDirs?.length) lines.push(`附加文件夹：${info.extraDirs.join("、")}`);
+      return lines.join("\n");
+    }
     const parts: string[] = [];
     if (props.attention.remoteRequest?.kind === "approval" && props.attention.remoteRequest.risk) {
       const { risk } = props.attention.remoteRequest;
@@ -72,7 +83,7 @@ export function AttentionCard(props: { attention: Attention }) {
   };
   return <If when={showRemoteQuestions()} else={
     <ChoiceCard question={props.attention.question} detail={detail()} options={props.attention.options}
-      allowOther={!props.attention.remoteRequest && !props.attention.routineDeletion && !(guest() && props.attention.kind === "approval")} answer={props.attention.state === "resolved" ? props.attention.value ?? "已处理" : undefined}
+      allowOther={!props.attention.remoteRequest && !props.attention.routineDeletion && !props.attention.herdrSpaceClose && !(guest() && props.attention.kind === "approval")} answer={props.attention.state === "resolved" ? props.attention.value ?? "已处理" : undefined}
       answerNote={answerNote()} note={note()} pending={pending()} onChoose={send} accent={accentColor()} label={label()} testID={testID()}>{link()}</ChoiceCard>
   }>
     <RemoteQuestionForm questions={questions() ?? []} pending={pending()} onSubmit={answers => send("答复", answers)} testID={testID()} note={note()} label={questionLabel()} />

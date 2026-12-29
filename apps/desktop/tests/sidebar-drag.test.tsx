@@ -45,11 +45,11 @@ test("sidebar supports pin dragging with reduced motion", async () => {
 test("dropping above the pin grid accepts the empty title bar and excludes toolbar buttons", async () => {
   const app = await open("../FixtureApp.tsx", options);
   await app.waitFor("id:bot-other");
-  // At this viewport the first ordinary row is centered at (140, 200).
-  await app.drag("id:bot-other", { x: 105, y: -166 });
+  // At this viewport the first ordinary row is centered near (140, 204) below the 64pt header.
+  await app.drag("id:bot-other", { x: 105, y: -172 });
   expect(app.shows("id:sidebar-list-zone >> id:bot-other")).toBe(true);
   expect(app.shows("id:create-bot")).toBe(false);
-  await app.drag("id:bot-other", { x: -60, y: -190 });
+  await app.drag("id:bot-other", { x: -60, y: -196 });
   await app.waitFor("id:sidebar-pinned-zone >> id:bot-other");
   expect(app.shows("id:bot-pill >> text:小菜")).toBe(true);
 });

@@ -9,10 +9,19 @@ export function ResizableColumns(props: {
   children: JSX.Element;
   trailing: JSX.Element;
   trailingVisible: boolean;
+  defaultTrailingWidth?: number;
 }) {
   const width = signal(1280);
   const leadingWidth = signal(280);
-  const trailingWidth = signal(320);
+  const trailingWidth = signal(props.defaultTrailingWidth ?? 320);
+  let lastDefaultTrailing = props.defaultTrailingWidth ?? 320;
+  effect(() => {
+    const next = props.defaultTrailingWidth ?? 320;
+    if (next !== lastDefaultTrailing) {
+      lastDefaultTrailing = next;
+      trailingWidth.set(next);
+    }
+  });
   const scale = () => Math.min(1, width() / (180 + 320 + (props.trailingVisible ? 240 : 0)));
   const panelWidth = () => clamp(trailingWidth(), 240 * scale(), width() - 500 * scale());
   const trailing = () => props.trailingVisible ? panelWidth() : 0;

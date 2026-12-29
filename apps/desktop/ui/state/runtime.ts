@@ -9,6 +9,7 @@ import { clearPendingThreadSends, failPendingSend, failSendingOnDisconnect, reco
 import { clearThreadImages } from "./chat-images";
 import { evictMarkdownImagesByScopePrefix } from "../components/markdown-image";
 import { receiveAppUpdate } from "./app-update";
+import { clearHerdrBridge, receiveHerdrBridge } from "./herdr";
 import { recordLocalAgentRefreshResult, syncLocalAgentsFromSnapshot } from "./local-agents";
 export { viewFile, inspectFile, downloadFile, openMessageFile, readPeerPanel, readMessageHistory, readMessageImage, requestId, forgetCommand, type DownloadedFile } from "../services/agent";
 export { requestShare, ShareRequestError } from "../services/agent";
@@ -146,7 +147,16 @@ function withoutThread<T>(entries: Readonly<Record<string, T>>, threadId: string
 }
 function clearGuestThread(previous: SnapshotView, threadId: string) {
   const ids = new Set(previous.attentions.filter(a => a.threadId === threadId).map(a => a.id));
-  forgetThreadCommands(threadId, ids);
+  const forgotten = forgetThreadCommands(threadId, ids);
+  if (forgotten.length) {
+    // No replay or acknowledgment is expected after a grant is revoked.
+    const remaining = { ...requests() };
+    for (const id of forgotten) {
+      silentRequests.delete(id);
+      delete remaining[id];
+    }
+    requests.set(remaining);
+  }
   clearPendingThreadSends(threadId);
   clearThreadImages(threadId);
   for (const bot of previous.bots) {
@@ -164,6 +174,7 @@ function receiveAgentEvent(event: AgentMessage) {
     if (requestPending(event.requestId)) finishRequest(event.requestId, { status: "succeeded" });
   }
   if (event.type === "update.state") receiveAppUpdate(event.update);
+  if (event.type === "herdr.bridge") receiveHerdrBridge(event.bridge);
   if (event.type === "connector.t3.project-list")
     finishRequest(event.requestId, { status: "succeeded", projects: event.projects });
   if (event.type === "model.result") {
@@ -375,6 +386,7 @@ subscribeAgent(
     if (!ready) {
       currentSessionSnapshot.set(false);
       failSendingOnDisconnect();
+      clearHerdrBridge();
     }
     connectionReady.set(ready);
     if (ready) dismissFeedback("connection-error");

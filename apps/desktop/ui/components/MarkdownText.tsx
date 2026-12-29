@@ -11,6 +11,7 @@ export { keepLineBreaks, prepareMarkdown };
 /** Markdown in a message bubble: plain text looks like plain text, with the message size, medium weight and color; bold is semibold. */
 export function MarkdownText(props: {
   text: string;
+  variant?: "bubble" | "document";
   onLinkPress?: (url: string, action?: MessageLinkAction) => void;
   onImagePress?: (image: TextViewImage) => void;
   imageSource?: MarkdownImageSource | undefined;
@@ -18,6 +19,7 @@ export function MarkdownText(props: {
   maxImageWidth?: number | undefined;
   testID?: string;
 }) {
+  const doc = () => props.variant === "document";
   const source = computed(() => props.text);
   const prepared = computed(() => prepareMarkdown(source()));
   const links = markdownLinks((url, action) => props.onLinkPress?.(url, action));
@@ -53,7 +55,23 @@ export function MarkdownText(props: {
       {...links.textView}
       codeBlockActions={[{ id: "copy", label: "复制代码块" }]}
       testID={props.testID}
-      classes={{
+      classes={doc() ? {
+        root: "text-body leading-[1.7] text-foreground",
+        paragraph: "text-body leading-[1.7] text-foreground",
+        strong: "font-semibold text-foreground",
+        heading: "text-body font-semibold text-foreground",
+        heading1: "text-title font-semibold text-foreground",
+        heading2: "text-message font-semibold text-foreground",
+        listMarker: "text-body text-muted-foreground",
+        code: "rounded-[5px] bg-muted px-1 py-0.5 text-label text-foreground",
+        codeBlock: "min-w-0 max-w-full rounded-field border border-edge bg-card pr-9",
+        codeBlockHeader: "opacity-100",
+        codeBlockCode: "text-label text-foreground",
+        blockquote: "text-body text-muted-foreground",
+        link: "text-body text-feedback-info underline",
+        tableCell: "text-label text-foreground",
+        tableHeaderCell: "text-caption font-semibold text-muted-foreground",
+      } : {
         root: "text-message font-medium text-foreground",
         paragraph: "text-message font-medium text-foreground",
         strong: "font-semibold",
