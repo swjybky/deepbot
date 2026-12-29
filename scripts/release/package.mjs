@@ -166,7 +166,9 @@ if (windows) {
   const entry = join(env.XDG_DATA_HOME, "applications", `${config.id}.desktop`);
   run("desktop-file-validate", [entry]);
   assert(readFileSync(entry, "utf8").includes(`Exec="${join(current, exeName)}"\n`));
-  assert(readFileSync(entry, "utf8").includes(`Icon=${join(current, `${config.id}.png`)}\n`));
+  assert(readFileSync(entry, "utf8").includes(`Icon=${join(installed, `${config.id}.png`)}\n`));
+  const hicolorIcon = join(env.XDG_DATA_HOME, "icons", "hicolor", "512x512", "apps", `${config.id}.png`);
+  assert(readFileSync(hicolorIcon).equals(readFileSync(join(installed, `${config.id}.png`))));
   const libraries = capture("ldd", [join(installed, exeName)]);
   assert(!libraries.includes("not found"), libraries);
   checks.push("Linux archive, desktop entry, repeat installation and shared libraries");

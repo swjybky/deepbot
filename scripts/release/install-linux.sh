@@ -10,13 +10,17 @@ version=$("$runtime/node" -p 'require(process.argv[1]).version' "$runtime/build-
 base="$HOME/.local/opt/DeepBot"
 app="$base/$version"
 current="$base/current"
-applications="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-mkdir -p -- "$base" "$applications"
+xdg_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+applications="$xdg_data/applications"
+icons_dir="$xdg_data/icons"
+hicolor_apps_dir="$icons_dir/hicolor/512x512/apps"
+mkdir -p -- "$base" "$applications" "$hicolor_apps_dir"
 exec 9>"$base/.install.lock"
 flock 9
 staged=$(mktemp -d "$base/.install.XXXXXXXX")
 desktop_tmp=$(mktemp "$applications/.deepbot.XXXXXXXX.desktop")
-trap 'rm -f -- "$desktop_tmp"; rm -rf -- "$staged"' EXIT
+icon_tmp=""
+trap 'rm -f -- "$desktop_tmp" ${icon_tmp:+"$icon_tmp"}; rm -rf -- "$staged"' EXIT
 
 prev_current=""
 if [[ -L "$current" ]]; then
@@ -40,16 +44,33 @@ fi
 ln -s -- "$version" "$staged/current"
 mv -fT -- "$staged/current" "$current"
 
-"$app/deepbot-runtime/node" --input-type=module - "$current" > "$desktop_tmp" <<'JS'
-const path = process.argv[2];
+# Sync the themed icon into hicolor and remove any legacy top-level icon left by early dev
+# launchers so icon-theme lookups never resolve a stale image.
+app_icon="$app/com.example.deepbot.png"
+if [[ -f "$app_icon" ]]; then
+  icon_tmp=$(mktemp "$hicolor_apps_dir/.com.example.deepbot.XXXXXXXX.png")
+  cp -- "$app_icon" "$icon_tmp"
+  chmod 644 "$icon_tmp"
+  mv -fT -- "$icon_tmp" "$hicolor_apps_dir/com.example.deepbot.png"
+  icon_tmp=""
+fi
+legacy_icon="$icons_dir/com.example.deepbot.png"
+if [[ -f "$legacy_icon" || -L "$legacy_icon" ]]; then
+  rm -f -- "$legacy_icon"
+fi
+
+# Keep Exec= on the stable current symlink while pointing Icon= at the versioned path so
+# upgrades change the Icon= string and invalidate GNOME Shell's StTextureCache.
+"$app/deepbot-runtime/node" --input-type=module - "$current" "$app" > "$desktop_tmp" <<'JS'
+const [currentPath, appPath] = process.argv.slice(2);
 const value = (s) => s.replaceAll("\\", "\\\\").replaceAll("\n", "\\n");
 const execArg = (s) => value('"' + s.replace(/[\\"\x60$]/g, "\\$&").replaceAll("%", "%%") + '"');
 console.log([
   "[Desktop Entry]",
   "Type=Application",
   "Name=DeepBot",
-  "Exec=" + execArg(path + "/DeepBot"),
-  "Icon=" + value(path + "/com.example.deepbot.png"),
+  "Exec=" + execArg(currentPath + "/DeepBot"),
+  "Icon=" + value(appPath + "/com.example.deepbot.png"),
   "Terminal=false",
   "Categories=Utility;",
   "StartupNotify=true",
@@ -63,11 +84,13 @@ fi
 desktop="$applications/com.example.deepbot.desktop"
 old_exec=$(grep -m1 '^Exec=' "$desktop" 2>/dev/null || true)
 new_exec=$(grep -m1 '^Exec=' "$desktop_tmp" 2>/dev/null || true)
+old_icon=$(grep -m1 '^Icon=' "$desktop" 2>/dev/null || true)
+new_icon=$(grep -m1 '^Icon=' "$desktop_tmp" 2>/dev/null || true)
 
-# One-time migration from legacy version-pinned Exec= entries: briefly remove the old
-# desktop file so GNOME Shell's ShellAppCache evicts the stale cached AppIcon before the
-# stable current/DeepBot entry is written. Future upgrades keep identical Exec= with no delay.
-if [[ -e "$desktop" && -n "$old_exec" && "$old_exec" != "$new_exec" ]]; then
+# Briefly remove the old desktop file when Exec= or Icon= changes so GNOME Shell's
+# ShellAppCache evicts the cached AppIcon and reloads the updated entry/icon.
+# Same-version reinstalls keep identical Exec= and Icon= with no delay.
+if [[ -e "$desktop" && ( "$old_exec" != "$new_exec" || "$old_icon" != "$new_icon" ) ]]; then
   rm -f -- "$desktop"
   refresh_delay="${DEEPBOT_DESKTOP_REFRESH_DELAY:-1.5}"
   if [[ "$refresh_delay" != "0" && "$refresh_delay" != "0.0" ]]; then
