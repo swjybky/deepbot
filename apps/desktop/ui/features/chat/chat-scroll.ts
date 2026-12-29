@@ -53,7 +53,12 @@ const UPWARD_DELTA_EPSILON = 1;
 const ANCHOR_DELTA_EPSILON = 0.5;
 const MAX_PENDING_ANCHOR_STALE_EVENTS = 3;
 
-export function createChatScrollController(): ChatScrollController {
+export type ChatScrollControllerOptions = {
+  /** Called only when a scroll movement originates from the user (never on programmatic follow-bottom or anchor reconciliation). */
+  onUserScroll?: () => void;
+};
+
+export function createChatScrollController(options?: ChatScrollControllerOptions): ChatScrollController {
   let followBottom = true;
   let settlingBottom = true;
   let userDragging = false;
@@ -199,6 +204,7 @@ export function createChatScrollController(): ChatScrollController {
       settlingBottom = false;
       pendingAnchor = null;
       lastScrollToEndGeometry = "";
+      options?.onUserScroll?.();
     },
 
     onScrollEnd() {
@@ -266,6 +272,9 @@ export function createChatScrollController(): ChatScrollController {
       const maxScrollY = Math.max(0, event.contentHeight - event.viewportHeight);
       const atBottom = maxScrollY - y <= BOTTOM_EPSILON;
       const geometry = `${event.viewportWidth}:${event.viewportHeight}:${event.contentHeight}`;
+      const prevY = Math.max(0, lastY);
+      const wasFollowBottom = followBottom;
+      const wasDragging = userDragging;
 
       if (pendingAnchor && !userDragging) {
         const clampedTarget = Math.max(0, Math.min(pendingAnchor.targetY, maxScrollY));
@@ -302,6 +311,9 @@ export function createChatScrollController(): ChatScrollController {
         pendingAnchor = null;
         lastSettledY = y;
         lastScrollToEndGeometry = geometry;
+        const userMovedToBottom =
+          wasDragging || (!wasFollowBottom && y > prevY + ANCHOR_DELTA_EPSILON);
+        if (userMovedToBottom) options?.onUserScroll?.();
         return { scrollToEnd: false, followBottom: true, showJumpToBottom: false };
       }
 
@@ -312,6 +324,7 @@ export function createChatScrollController(): ChatScrollController {
           lastSettledY = y;
           lastScrollToEndGeometry = "";
           if (orderedIds?.length) captureAnchorAt(orderedIds, y, event.viewportHeight);
+          options?.onUserScroll?.();
           return { scrollToEnd: false, followBottom: false, showJumpToBottom: true };
         }
 
@@ -328,6 +341,7 @@ export function createChatScrollController(): ChatScrollController {
           lastSettledY = y;
           lastScrollToEndGeometry = "";
           if (orderedIds?.length) captureAnchorAt(orderedIds, y, event.viewportHeight);
+          options?.onUserScroll?.();
           return { scrollToEnd: false, followBottom: false, showJumpToBottom: true };
         }
 
@@ -339,6 +353,9 @@ export function createChatScrollController(): ChatScrollController {
 
       lastSettledY = y;
       if (orderedIds?.length) captureAnchorAt(orderedIds, y, event.viewportHeight);
+      if (wasDragging || Math.abs(y - prevY) > ANCHOR_DELTA_EPSILON) {
+        options?.onUserScroll?.();
+      }
       return { scrollToEnd: false, followBottom: false, showJumpToBottom: true };
     },
   };

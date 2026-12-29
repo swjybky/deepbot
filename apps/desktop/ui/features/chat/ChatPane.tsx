@@ -6,6 +6,7 @@ import { cancelThreadImageQueue, clearPendingImagePreviews } from "../../state/c
 import { loadMoreHistory, loadRecentRemoteHistory, setThreadScrolledUp, threadHistoryState } from "../../state/history";
 import { clearThreadSendEntrances, consumeSendEntrance, pendingSendsForThread } from "../../state/pending-sends";
 import { botPillOriginRect, chatScrollToBottomSeq, infoPanelOpen, openBot, setInfoPanel } from "../../state/ui";
+import { markCurrentBotRead } from "../../state/unread";
 import { command, connectAgent, connected, conversationActivity, hydrated, rtBots, rtHosts, rtMessagesByThread } from "../../state/runtime";
 import { CHAT_ACTIVITY_LABELS } from "../../../../../packages/agent/src/protocol";
 import { AttentionCard, HeldAttentionCard } from "./AttentionCard";
@@ -90,7 +91,7 @@ export function ChatPane() {
   // While the info panel is closed, the window's own controls sit over this pane's top right corner.
   let scroll: ScrollRef | undefined;
   const visibleResults = watchVisibleResults(() => scroll);
-  const scrollState = createChatScrollController();
+  const scrollState = createChatScrollController({ onUserScroll: markCurrentBotRead });
   const showJumpToBottom = signal(false);
   let lastBotId = "";
   let lastBotWasGuest = false;
@@ -128,6 +129,7 @@ export function ChatPane() {
     }
   });
   const requestLoadMore = () => {
+    markCurrentBotRead();
     const threadId = currentBot().threadId;
     if (!threadId) return;
     if (remoteThread() && history().error?.request === "recent") { void loadRecentRemoteHistory(threadId); return; }
@@ -158,8 +160,8 @@ export function ChatPane() {
   });
   const shareInset = () => (infoPanelOpen() ? 16 : titleBar().right + 16);
   return (
-    <View class="min-w-0 flex-1 bg-background">
-      <View class="min-h-0 flex-1">
+    <View testID="chat-pane" onTouchStartCapture={markCurrentBotRead} class="min-w-0 flex-1 bg-background">
+      <View class="min-h-0 flex-1" focusable={false} onPress={markCurrentBotRead} onPressDown={markCurrentBotRead}>
         <Scroll ref={(node) => { scroll = node; visibleResults.schedule(); }} testID="chat-scroll" onLayout={event => {
           const nextHeight = event.bounds.size.height;
           viewportHeight.set(nextHeight);
@@ -237,7 +239,7 @@ export function ChatPane() {
         </Scroll>
         <If when={showJumpToBottom()}>
           <View class="absolute bottom-1 self-center">
-            <IconButton icon="chevronDown" label="回到底部" onPress={jumpToBottom} testID="chat-jump-to-bottom" />
+            <IconButton icon="chevronDown" label="回到底部" onPress={() => { markCurrentBotRead(); jumpToBottom(); }} testID="chat-jump-to-bottom" />
           </View>
         </If>
       </View>

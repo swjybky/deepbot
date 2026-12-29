@@ -116,3 +116,131 @@ test("sidebar renders WeChat numeric badges (1, 12, 99+), muted red dot, pinned 
   await app.chooseMenuItem("标为未读");
   await app.waitFor("id:unread-active-pin >> text:1");
 });
+
+test("staying on active Bot accumulates unread count on new replies and clears on click, typing/send, scroll, or sidebar open with bot.read sync", async () => {
+  const app = await open("../FixtureApp.tsx", {
+    platform: "linux",
+    width: 1280,
+    height: 800,
+    host: { params: { manualSync: true } },
+  });
+  await app.waitFor("id:bot-xiaocai");
+
+  const readCommands = () =>
+    (JSON.parse(app.storage().commands ?? "[]") as { type: string; botId?: string; readAt?: number; markedUnread?: boolean }[])
+      .filter((c) => c.type === "bot.read");
+
+  // Seed enough history on active-bot so chat-scroll is scrollable.
+  const seedMessages: Message[] = Array.from({ length: 24 }, (_, idx) => ({
+    id: `seed-${idx}`,
+    threadId: "dm:active-bot",
+    author: idx % 2 === 0 ? { kind: "person" as const, id: "me" } : { kind: "bot" as const, id: "active-bot" },
+    kind: "text",
+    text: `历史消息行 ${idx + 1} 用于撑满当前对话区域方便验证滚动清零未读红点逻辑`,
+    createdAt: 100 + idx,
+    requestId: `seed-${idx}`,
+  }));
+  const initialLastReply = 123;
+  const activeBot = makeBot("active-bot", "当前助手", { pinned: true, pinnedAt: 1, readAt: initialLastReply, lastReplyAt: initialLastReply });
+  const peerBot = makeBot("peer-bot", "未读助手", { createdAt: 10, readAt: 100, lastReplyAt: 200, unreadCount: 3 });
+
+  await app.host.send("agent", {
+    type: "snapshot",
+    snapshot: { ...emptySnapshot(), bots: [activeBot, peerBot], messages: seedMessages },
+  });
+  await app.waitFor("id:bot-active-bot");
+  await app.waitFor("id:unread-peer-bot >> text:3");
+  expect(app.shows("id:unread-active-bot")).toBe(false);
+  expect(readCommands()).toHaveLength(0);
+
+  // Rule 1: Staying on active-bot while it sends 2 new replies accumulates 1 -> 2 without sending bot.read.
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:active-bot",
+    typing: false,
+    lastReplyAt: 300,
+    unreadCount: 1,
+    messages: [{ id: "r1", threadId: "dm:active-bot", author: { kind: "bot", id: "active-bot" }, kind: "text", text: "实时回复一", createdAt: 300, requestId: "r1" }],
+  });
+  await app.waitFor("text:实时回复一");
+  await app.waitFor("id:unread-active-bot >> text:1");
+  expect(readCommands()).toHaveLength(0);
+
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:active-bot",
+    typing: false,
+    lastReplyAt: 400,
+    unreadCount: 2,
+    messages: [{ id: "r2", threadId: "dm:active-bot", author: { kind: "bot", id: "active-bot" }, kind: "text", text: "实时回复二", createdAt: 400, requestId: "r2" }],
+  });
+  await app.waitFor("text:实时回复二");
+  await app.waitFor("id:unread-active-bot >> text:2");
+  expect(readCommands()).toHaveLength(0);
+
+  // Rule 2a: Clicking the chat area immediately clears unread and syncs bot.read.
+  await app.press("id:chat-scroll");
+  await app.waitUntil(() => !app.shows("id:unread-active-bot"));
+  expect(readCommands().at(-1)).toMatchObject({ type: "bot.read", botId: "active-bot", readAt: 400, markedUnread: false });
+
+  // Simulate owner echoing readAt: 400 back via snapshot, then sending a new reply (r3) -> unread becomes 1 again.
+  await app.host.send("agent", {
+    type: "snapshot",
+    snapshot: {
+      ...emptySnapshot(),
+      bots: [{ ...activeBot, readAt: 400, lastReplyAt: 400 }, peerBot],
+      messages: [
+        ...seedMessages,
+        { id: "r1", threadId: "dm:active-bot", author: { kind: "bot", id: "active-bot" }, kind: "text", text: "实时回复一", createdAt: 300, requestId: "r1" },
+        { id: "r2", threadId: "dm:active-bot", author: { kind: "bot", id: "active-bot" }, kind: "text", text: "实时回复二", createdAt: 400, requestId: "r2" },
+      ],
+    },
+  });
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:active-bot",
+    typing: false,
+    lastReplyAt: 500,
+    unreadCount: 1,
+    messages: [{ id: "r3", threadId: "dm:active-bot", author: { kind: "bot", id: "active-bot" }, kind: "text", text: "实时回复三", createdAt: 500, requestId: "r3" }],
+  });
+  await app.waitFor("text:实时回复三");
+  await app.waitFor("id:unread-active-bot >> text:1");
+
+  // Rule 2b: Scrolling chat history clears unread and syncs bot.read.
+  await app.scroll("id:chat-scroll", -160);
+  await app.waitUntil(() => !app.shows("id:unread-active-bot"));
+  expect(readCommands().at(-1)).toMatchObject({ type: "bot.read", botId: "active-bot", readAt: 500, markedUnread: false });
+
+  // Rule 2c: Another reply arrives -> typing in composer clears unread and syncs bot.read.
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:active-bot",
+    typing: false,
+    lastReplyAt: 600,
+    unreadCount: 1,
+    messages: [{ id: "r4", threadId: "dm:active-bot", author: { kind: "bot", id: "active-bot" }, kind: "text", text: "实时回复四", createdAt: 600, requestId: "r4" }],
+  });
+  await app.waitFor("text:实时回复四");
+  await app.waitFor("id:unread-active-bot >> text:1");
+
+  await app.type("id:composer-input", "收到");
+  await app.waitUntil(() => !app.shows("id:unread-active-bot"));
+  expect(readCommands().at(-1)).toMatchObject({ type: "bot.read", botId: "active-bot", readAt: 600, markedUnread: false });
+
+  // Rule 3: Clicking an unread Bot from sidebar clears its badge immediately, then new replies while staying in it accumulate again.
+  await app.press("id:bot-peer-bot");
+  await app.waitUntil(() => !app.shows("id:unread-peer-bot"));
+  expect(readCommands().at(-1)).toMatchObject({ type: "bot.read", botId: "peer-bot", readAt: 200, markedUnread: false });
+
+  await app.host.send("agent", {
+    type: "thread.delta",
+    threadId: "dm:peer-bot",
+    typing: false,
+    lastReplyAt: 700,
+    unreadCount: 1,
+    messages: [{ id: "p1", threadId: "dm:peer-bot", author: { kind: "bot", id: "peer-bot" }, kind: "text", text: "切入后新回复", createdAt: 700, requestId: "p1" }],
+  });
+  await app.waitFor("text:切入后新回复");
+  await app.waitFor("id:unread-peer-bot >> text:1");
+});

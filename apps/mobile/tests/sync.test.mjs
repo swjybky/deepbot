@@ -200,7 +200,13 @@ test("unread tracks new Bot replies and clears when their chat is viewed", async
   const next = request(relay);
   resolve(next, [line(next.command.threadId, "m1", "reply already visible in history", 25)], { seq: 4 });
   await flush();
+  // Staying on ChatScreen: a new live Bot reply must accumulate unread rather than auto-reading.
   delta(relay, next, 5, 1, [line(next.command.threadId, "m2", "visible reply", 30)], { lastReplyAt: 30 });
+  assert.equal(unread(), true);
+  assert.equal(m.unreadReplyCount(findBot("alpha")), 1);
+  // Active user interaction clears unread immediately.
+  m.markCurrentChatRead();
+  assert.equal(unread(), false);
   m.back();
   list(relay, [alpha(30), beta], 5);
   assert.equal(unread(), false);
@@ -305,19 +311,30 @@ test("synced readAt and markedUnread work across mobile restart and send bot.rea
   assert.equal(openRead.command.readAt, 200);
   assert.equal(openRead.command.markedUnread, false);
 
-  // Live reply arriving while chat is open advances readAt on owner.
+  // Live replies arriving while chat is open must NOT auto-read; unread count accumulates until active interaction.
   const hist = request(relay);
   resolve(hist, [line(hist.command.threadId, "m1", "hi", 200)], { seq: 2 });
   await flush();
-  delta(relay, hist, 3, 1, [line(hist.command.threadId, "m2", "next", 300)], { lastReplyAt: 300 });
+  const readCountBeforeDelta = relay.requests.filter(p => p.command?.type === "bot.read").length;
+  delta(relay, hist, 3, 1, [line(hist.command.threadId, "m2", "next", 300)], { lastReplyAt: 300, unreadCount: 1 });
+  assert.equal(relay.requests.filter(p => p.command?.type === "bot.read").length, readCountBeforeDelta);
+  assert.equal(m.unreadReplyCount(findBot("alpha")), 1);
+  delta(relay, hist, 4, 2, [line(hist.command.threadId, "m3", "next2", 350)], { lastReplyAt: 350, unreadCount: 2 });
+  assert.equal(relay.requests.filter(p => p.command?.type === "bot.read").length, readCountBeforeDelta);
+  assert.equal(m.unreadReplyCount(findBot("alpha")), 2);
+
+  // Explicit active user interaction clears unread immediately and syncs bot.read to owner.
+  m.markCurrentChatRead();
+  assert.equal(m.unreadReplyCount(findBot("alpha")), 0);
   const liveRead = relay.requests.findLast(p => p.command?.type === "bot.read");
-  assert.equal(liveRead.command.readAt, 300);
+  assert.equal(liveRead.command.readAt, 350);
+  assert.equal(liveRead.command.markedUnread, false);
 
   // Back on home screen: desktop marks unread -> mobile shows unread; desktop reads -> mobile clears.
   m.back();
-  list(relay, [{ ...bot("alpha"), pinned: false, lastReplyAt: 300, readAt: 300, markedUnread: true }], 4);
+  list(relay, [{ ...bot("alpha"), pinned: false, lastReplyAt: 350, readAt: 350, markedUnread: true }], 5);
   assert.equal(m.hasUnreadReply(findBot("alpha")), true);
-  list(relay, [{ ...bot("alpha"), pinned: false, lastReplyAt: 300, readAt: 300 }], 5);
+  list(relay, [{ ...bot("alpha"), pinned: false, lastReplyAt: 350, readAt: 350 }], 6);
   assert.equal(m.hasUnreadReply(findBot("alpha")), false);
 
   // HomeScreen renders WeChat unread badge on non-pinned (others) bots as well.
@@ -954,6 +971,38 @@ test("unreadReplyCount projects owner unreadCount, falls back to 1 on markedUnre
   m.chat(findBot("alpha"));
   assert.equal(m.unreadReplyCount(findBot("alpha")), 0);
   assert.equal(m.hasUnreadReply(findBot("alpha")), false);
+
+  // Staying on alpha: directory updates & live deltas accumulate unread again until user actively interacts or sends.
+  const hist = request(relay);
+  resolve(hist, [line("dm:alpha", "m0", "old", 200)], { seq: 2 });
+  await flush();
+  list(relay, [
+    { ...bot("alpha"), readAt: 200, lastReplyAt: 200 },
+    { ...bot("beta"), readAt: 100, lastReplyAt: 300, unreadCount: 128 },
+  ], 3);
+  assert.equal(m.unreadReplyCount(findBot("alpha")), 0);
+
+  delta(relay, hist, 4, 1, [line("dm:alpha", "m1", "new-1", 300)], { lastReplyAt: 300, unreadCount: 1 });
+  assert.equal(m.unreadReplyCount(findBot("alpha")), 1);
+  // Directory push while staying in chat must NOT swallow the unread count.
+  list(relay, [
+    { ...bot("alpha"), readAt: 200, lastReplyAt: 300, unreadCount: 1 },
+    { ...bot("beta"), readAt: 100, lastReplyAt: 300, unreadCount: 128 },
+  ], 4);
+  assert.equal(m.unreadReplyCount(findBot("alpha")), 1);
+  // Leaving without interaction preserves unread badge on HomeScreen.
+  m.back();
+  assert.equal(m.unreadReplyCount(findBot("alpha")), 1);
+  // Re-entering clears unread immediately and syncs bot.read.
+  m.chat(findBot("alpha"));
+  assert.equal(m.unreadReplyCount(findBot("alpha")), 0);
+  assert.equal(relay.requests.findLast(p => p.command?.type === "bot.read")?.command.readAt, 300);
+
+  // ChatScreen wires markCurrentChatRead to chat tap, scroll, input focus/change, and send.
+  const chatSource = readMobileAppSource();
+  assert.ok(chatSource.includes("onTouchStartCapture={() => m.markCurrentChatRead()}"), "ChatScreen should clear unread on chat/composer touch");
+  assert.ok(chatSource.includes("onScrollDragStart={() => { programmaticToEnd = false; m.markCurrentChatRead(); }}"), "ChatScreen should clear unread on scroll drag");
+  assert.ok(chatSource.includes("m.markCurrentChatRead()") && chatSource.includes("onFocus={() => { follow = true; toEnd(); m.markCurrentChatRead(); }}"), "ChatScreen should clear unread on input focus");
 
   m.back();
   await m.logout();

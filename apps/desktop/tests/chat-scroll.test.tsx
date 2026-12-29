@@ -491,3 +491,49 @@ test("short-thread loadMore captures anchor from followBottom state and adjusts 
   expect(ctrl.currentAnchor()).toEqual({ id: "m40", relY: 422 });
   expect(ctrl.onRowLayout("m40", 2800, 80)).toBe(2500);
 });
+
+test("onUserScroll fires only on user scroll gestures and never on programmatic follow-bottom or anchor reconciliation", () => {
+  let userScrollCount = 0;
+  const ctrl = createChatScrollController({ onUserScroll: () => { userScrollCount++; } });
+
+  // Initial thread change & programmatic follow-bottom when new replies arrive must NOT trigger onUserScroll.
+  ctrl.onThreadChange();
+  ctrl.onContentLayout(2000);
+  ctrl.onScroll(metrics(0, 2000));
+  ctrl.onScroll(metrics(1400, 2000));
+  ctrl.onContentLayout(2400);
+  ctrl.onScroll(metrics(1400, 2400));
+  ctrl.onScroll(metrics(1800, 2400));
+  // Viewport resize while following bottom must NOT trigger onUserScroll.
+  ctrl.onViewportLayout(520);
+  ctrl.onScroll(metrics(1800, 2400, 520));
+  ctrl.onScroll(metrics(1880, 2400, 520));
+  expect(userScrollCount).toBe(0);
+
+  // Discrete upward wheel scroll MUST trigger onUserScroll.
+  ctrl.onScroll(metrics(1600, 2400, 520));
+  expect(userScrollCount).toBe(1);
+
+  // Content growth while scrolled up without offset change must NOT trigger onUserScroll.
+  ctrl.onContentLayout(2800);
+  ctrl.onScroll(metrics(1600, 2800, 520));
+  expect(userScrollCount).toBe(1);
+
+  // Programmatic prepend anchor reconciliation must NOT trigger onUserScroll.
+  ctrl.onLoadMoreStart();
+  ctrl.onPrependScroll(2100);
+  ctrl.onScroll(metrics(2100, 3300, 520));
+  expect(userScrollCount).toBe(1);
+
+  // Manual scroll while scrolled up MUST trigger onUserScroll.
+  ctrl.onScroll(metrics(1900, 3300, 520));
+  expect(userScrollCount).toBe(2);
+
+  // Manual scroll back down to bottom MUST trigger onUserScroll.
+  ctrl.onScroll(metrics(2780, 3300, 520));
+  expect(userScrollCount).toBe(3);
+
+  // Explicit drag start MUST trigger onUserScroll.
+  ctrl.onDragStart();
+  expect(userScrollCount).toBe(4);
+});

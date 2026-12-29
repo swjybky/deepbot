@@ -1,6 +1,7 @@
 import { computed, signal, Text, token, View } from "nsh";
 import { Button, ChoiceCard, Icon } from "../../components";
 import { accentColor, currentBot } from "../../state/bots";
+import { markCurrentBotRead } from "../../state/unread";
 import { canSend, respond, openExternal, requestPending, runtime, type Attention, type AttentionPlaceholder, type RemoteAnswers, type RemoteQuestion } from "../../state/runtime";
 import { guestViewerMayAnswer } from "../../../../../packages/agent/src/wire-values";
 import { attentionSourceNote, disambiguatedOptions, isQuestionFormValid, questionSelectedValues } from "../../../../../packages/agent/src/shared/attention-form";
@@ -14,7 +15,7 @@ export function AttentionCard(props: { attention: Attention }) {
   };
   const pending = () => !!props.attention.replyPending || requestPending(lastRequest()) ||
     (!!guest() && (!canSend() || !!currentBot().readOnlyReason || !guestViewerMayAnswer(runtime().account?.accountId, props.attention)));
-  const send = (text: string, answers?: RemoteAnswers) => { if (text.trim() && !pending()) lastRequest.set(respond(props.attention.id, text, answers) ?? ""); };
+  const send = (text: string, answers?: RemoteAnswers) => { if (text.trim() && !pending()) { markCurrentBotRead(); lastRequest.set(respond(props.attention.id, text, answers) ?? ""); } };
   const detail = () => {
     if (props.attention.routineDeletion) {
       return `删除后不再触发，已生成的事项和历史会保留\n任务：${props.attention.routineDeletion.prompt}`;

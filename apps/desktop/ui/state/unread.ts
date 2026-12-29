@@ -63,7 +63,8 @@ function samePendingMarks(a: Record<string, PendingMark>, b: Record<string, Pend
   return true;
 }
 
-// Reconcile synced pending overrides, auto-read the currently open Bot, and maintain local fallback for unsynced Bots.
+// Reconcile synced pending overrides and maintain local fallback baselines for unsynced Bots.
+// Staying on an open Bot never auto-reads incoming messages; explicit user interaction or sidebar selection calls markRead.
 effect(() => {
   if (!connected()) {
     if (Object.keys(untracked(pendingReadAt)).length) pendingReadAt.set({});
@@ -72,8 +73,6 @@ effect(() => {
   const state = readState();
   if (!state || !hydrated()) return;
   const list = bots();
-  const current = currentBot();
-  const currentId = current.id;
   const byId = new Map(list.map((b) => [b.id, b]));
 
   const curPendingRead = untracked(pendingReadAt);
@@ -81,14 +80,6 @@ effect(() => {
   for (const [id, at] of Object.entries(curPendingRead)) {
     const bot = byId.get(id);
     if (bot && isSynced(bot) && at > bot.readAt!) nextPendingRead[id] = at;
-  }
-  if (isSynced(current)) {
-    const l = latest(current);
-    const eff = Math.max(current.readAt!, nextPendingRead[currentId] ?? 0);
-    if (l > eff) {
-      nextPendingRead[currentId] = l;
-      if (canSync(current)) silentCommand({ type: "bot.read", botId: currentId, readAt: l });
-    }
   }
   if (!sameRecord(nextPendingRead, curPendingRead)) pendingReadAt.set(nextPendingRead);
 
@@ -106,8 +97,8 @@ effect(() => {
   const readAt: Record<string, number> = {};
   for (const bot of list) {
     if (isSynced(bot)) continue;
-    readAt[bot.id] = state.readAt[bot.id] === undefined || bot.id === currentId
-      ? Math.max(state.readAt[bot.id] ?? 0, latest(bot))
+    readAt[bot.id] = state.readAt[bot.id] === undefined
+      ? latest(bot)
       : state.readAt[bot.id]!;
   }
   const marked: Record<string, boolean> = {};
@@ -175,16 +166,24 @@ export function markRead(id: string) {
     const targetReadAt = Math.max(effRead, latest(bot));
     const baseMarked = Boolean(bot.markedUnread);
     const effMarked = effectiveSyncedMarked(bot, curMark);
+    if (targetReadAt <= effRead && !effMarked) return;
     if (targetReadAt > bot.readAt!) pendingReadAt.set({ ...curRead, [id]: targetReadAt });
     if (baseMarked) pendingMarked.set({ ...curMark, [id]: { value: false, base: true } });
     else if (id in curMark) { const { [id]: _, ...rest } = curMark; pendingMarked.set(rest); }
-    if ((targetReadAt > effRead || effMarked) && canSync(bot)) {
+    if (canSync(bot)) {
       silentCommand({ type: "bot.read", botId: id, readAt: targetReadAt, markedUnread: false });
     }
     return;
   }
   const state = readState();
   if (!state) return;
+  const nextReadAt = Math.max(state.readAt[id] ?? 0, latest(bot));
+  if (state.readAt[id] === nextReadAt && !state.marked[id]) return;
   const { [id]: _, ...marked } = state.marked;
-  save({ readAt: { ...state.readAt, [id]: Math.max(state.readAt[id] ?? 0, latest(bot)) }, marked });
+  save({ readAt: { ...state.readAt, [id]: nextReadAt }, marked });
+}
+
+export function markCurrentBotRead() {
+  const id = untracked(currentBot).id;
+  if (id) markRead(id);
 }

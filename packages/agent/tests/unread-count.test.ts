@@ -215,6 +215,41 @@ test("bot.read clears unreadCount when readAt reaches lastReplyAt and preserves 
     const botMarked = snapMarked.data.bots.find((b) => b.id === "xiaocai")!;
     assert.equal(botMarked.markedUnread, true);
     assert.equal(botMarked.unreadCount, undefined);
+
+    // Subsequent bot replies after clearing read state accumulate fresh unreadCount from 1 -> 2,
+    // and another explicit bot.read clears both unreadCount and markedUnread.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await app.mutate((l) => {
+      const b = l.data.bots.find((item) => item.id === "xiaocai")!;
+      addMessage(l, {
+        threadId: b.threadId,
+        author: { kind: "bot", id: b.id },
+        kind: "text",
+        text: "after-read-1",
+        requestId: "after-read-1",
+      });
+      addMessage(l, {
+        threadId: b.threadId,
+        author: { kind: "bot", id: b.id },
+        kind: "text",
+        text: "after-read-2",
+        requestId: "after-read-2",
+      });
+    });
+    const botAccumulated = (await app.ledgerSnapshot()).data.bots.find((b) => b.id === "xiaocai")!;
+    assert.equal(botAccumulated.unreadCount, 2);
+
+    await app.command({
+      type: "bot.read",
+      requestId: "mark-read-second",
+      botId: "xiaocai",
+      readAt: botAccumulated.lastReplyAt!,
+      markedUnread: false,
+    });
+    const botClearedAgain = (await app.ledgerSnapshot()).data.bots.find((b) => b.id === "xiaocai")!;
+    assert.equal(botClearedAgain.unreadCount, undefined);
+    assert.equal(botClearedAgain.markedUnread, undefined);
+    assert.equal(botClearedAgain.readAt, botAccumulated.lastReplyAt);
   } finally {
     await app.close();
     rmSync(dir, { recursive: true, force: true });

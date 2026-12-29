@@ -32,14 +32,14 @@ function fade() {
 }
 
 export function ChatScreen() {
-  let scroll: ScrollRef | undefined, follow = true, lastHeight = 0, offset = 0, geometry = "", viewport = 0;
+  let scroll: ScrollRef | undefined, follow = true, lastHeight = 0, offset = 0, geometry = "", viewport = 0, programmaticToEnd = false;
   // The header floats over the messages: the content starts below it and ends a little above the composer.
   const header = 72, footer = 12;
   const topPad = () => safeTop() + header;
   // Scroll to the content's own end. A markdown reply can report a much taller first measure, and scrollToEnd
   // would keep that stale end, leaving the view far below the messages.
   const end = () => Math.max(0, topPad() + lastHeight + footer - viewport);
-  const toEnd = () => { if (viewport && lastHeight) scroll?.scrollTo({ y: end(), animated: false }); else scroll?.scrollToEnd({ animated: false }); };
+  const toEnd = () => { programmaticToEnd = true; if (viewport && lastHeight) scroll?.scrollTo({ y: end(), animated: false }); else scroll?.scrollToEnd({ animated: false }); };
   let anchor: { first?: string; height: number; offset: number } | undefined;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   const opened = m.selected()!;
@@ -187,7 +187,7 @@ export function ChatScreen() {
     if (target && !locked()) void target.addFiles(() => m.composer() === target);
   };
   const canSendNow = () => writable() && !locked() && !edit()?.importing();
-  const sendDraft = () => { follow = true; void m.submit("send"); };
+  const sendDraft = () => { m.markCurrentChatRead(); follow = true; void m.submit("send"); };
   const speech = voice.createVoiceInput({
     draft: () => m.page() === "chat" && !locked() ? edit() : null,
     onScreen: () => m.page() === "chat" || m.page() === "detail" ? m.composer() : null,
@@ -238,6 +238,7 @@ export function ChatScreen() {
   };
   const rememberScroll = () => m.saveChatScroll(draftKey, { firstId: timeline()[0]?.id, offset, follow });
   const older = async () => {
+    m.markCurrentChatRead();
     if (m.loadingOlder()) return;
     follow = false;
     anchor = { first: timeline()[0]?.id, height: lastHeight, offset };
@@ -344,14 +345,17 @@ export function ChatScreen() {
       ? { opacity: chatStageProgress }
       : { transform: [{ translateX: chatEnterX }, { translateY: chatEnterY }, { scale: chatEnterScale }, { scale: detailBackScale }] }}>
     <View class="min-h-0 flex-1">
-      <View class="absolute inset-0" style={reduceMotion() ? undefined : { opacity: chatBodyOpacity }}>
+      <View class="absolute inset-0" style={reduceMotion() ? undefined : { opacity: chatBodyOpacity }}
+        focusable={false} onTouchStartCapture={() => m.markCurrentChatRead()} onPress={() => m.markCurrentChatRead()} onPressDown={() => m.markCurrentChatRead()}>
       <Scroll class="absolute inset-0" contentStyle={{ paddingTop: topPad(), paddingBottom: footer, paddingLeft: 16 + safeLeft(), paddingRight: 16 + safeRight() }}
         ref={n => { scroll = n; visibleResults.schedule(); }} keyboardDismissMode="on-drag"
         onLayout={e => { viewport = e.bounds.size.height; placeScroll(); visibleResults.schedule(); }}
         testID="mobile-messages"
+        onScrollDragStart={() => { programmaticToEnd = false; m.markCurrentChatRead(); }}
         onScroll={e => {
           visibleResults.schedule();
           if (restoreScroll) return;
+          const prevOffset = offset;
           offset = e.offset.y; viewport = e.size.height;
           if (lastHeight && offset > end() + 1) { toEnd(); return; }
           const next = `${e.size.width}:${e.size.height}:${e.contentSize.height}`;
@@ -359,7 +363,13 @@ export function ChatScreen() {
           if (next !== geometry) {
             geometry = next;
             if (follow && !nearEnd) toEnd();
-          } else if (!anchor) follow = nearEnd;
+          } else if (programmaticToEnd && nearEnd) {
+            programmaticToEnd = false;
+          } else if (!anchor) {
+            programmaticToEnd = false;
+            follow = nearEnd;
+            if (Math.abs(offset - prevOffset) > 0.5) m.markCurrentChatRead();
+          }
           if (!anchor) rememberScroll();
         }}>
         <View class="w-full gap-3" onLayout={contentLayout}>
@@ -435,7 +445,7 @@ export function ChatScreen() {
       </View></If>
     </View>
     <If when={!!m.threadError() || !writable()}><Text class="px-5 pt-1 text-meta text-muted-foreground">{!m.owner(bot().hostId)?.online ? "归属电脑离线" : !m.canUseBot(bot()) ? "等待归属电脑同步会话" : m.threadError()}</Text></If>
-    <Notice/><View class="shrink-0 gap-2 pt-2" style={{ paddingLeft: 12 + safeLeft(), paddingRight: 12 + safeRight(), paddingBottom: bottomInset() + 12 }}>
+    <Notice/><View class="shrink-0 gap-2 pt-2" style={{ paddingLeft: 12 + safeLeft(), paddingRight: 12 + safeRight(), paddingBottom: bottomInset() + 12 }} onTouchStartCapture={() => m.markCurrentChatRead()}>
       <If when={hasReply()}><View class="flex-row items-center gap-2 rounded-field border border-edge bg-card px-3 py-2" testID="mobile-draft-reply">
         <Text class="min-w-0 flex-1 line-clamp-1 text-meta text-muted-foreground">{`回复：${reply()?.text ?? ""}`}</Text>
         <Pressable class="h-8 w-8 shrink-0 items-center justify-center rounded-full" accessibilityLabel="取消引用" testID="mobile-draft-reply-clear" disabled={holdDisabled()} onPress={() => edit()?.setReply(null)}>
@@ -462,8 +472,9 @@ export function ChatScreen() {
         <If when={voiceMode()} else={<View class="min-h-11 min-w-0 flex-1 flex-row items-end rounded-[22px] border border-input bg-card">
           <Input
             value={draftText()}
-            onChange={e => { if (!locked() && !voiceBusy()) edit()?.setText(e.value); }}
-            onFocus={() => { follow = true; toEnd(); }}
+            onChange={e => { if (!locked() && !voiceBusy()) { edit()?.setText(e.value); m.markCurrentChatRead(); } }}
+            onFocus={() => { follow = true; toEnd(); m.markCurrentChatRead(); }}
+            onPressDown={() => m.markCurrentChatRead()}
             onContentSizeChange={({ size }) => inputContentHeight.set(size.height)}
             pasteBehavior={legacyPaste ? "report" : "insert"}
             onPaste={e => {

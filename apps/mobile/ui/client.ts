@@ -333,8 +333,9 @@ export function accountInitial() {
 let relay: DeviceRelay | undefined, active = true, viewToken = 0, activation = 0;
 let backgroundTimer: ReturnType<typeof setTimeout> | undefined;
 const threadCache = new ThreadCache();
-// The first directory sync seeds read positions for this signed-in app session.
+// The first directory sync seeds read positions for unsynced/shared Bots in this app session.
 const readReplyTimes = new Map<string, number>();
+const readReplyVersion = signal(0);
 let openThread: CachedThread | undefined;
 export const chatScroll = () => openThread?.scroll;
 export function saveChatScroll(key: string, anchor: ScrollAnchor) {
@@ -347,7 +348,32 @@ function visibleThreadKey() {
   return active && page() === "chat" && !previewEntry() ? openThread?.draft.key : undefined;
 }
 function markRepliesRead(key: string, replyAt = 0) {
-  readReplyTimes.set(key, Math.max(readReplyTimes.get(key) ?? 0, replyAt));
+  const prev = readReplyTimes.get(key);
+  const next = Math.max(prev ?? 0, replyAt);
+  if (prev === next) return;
+  readReplyTimes.set(key, next);
+  readReplyVersion.set(readReplyVersion() + 1);
+}
+function openChatLatestBotReplyAt(bot: Pick<BotItem, "hostId" | "id" | "threadId" | "epoch" | "lastReplyAt">): number {
+  let latest = bot.lastReplyAt ?? 0;
+  const c = session()?.credentials;
+  const cur = selected();
+  if (c && cur && threadKey(c, cur) === threadKey(c, bot)) {
+    for (const line of messages()) {
+      if (!line.mine && line.time > latest) latest = line.time;
+    }
+  }
+  return latest;
+}
+function openChatIncomingSince(bot: Pick<BotItem, "hostId" | "id" | "threadId" | "epoch">, since: number): number {
+  const c = session()?.credentials;
+  const cur = selected();
+  if (!c || !cur || threadKey(c, cur) !== threadKey(c, bot)) return 0;
+  let count = 0;
+  for (const line of messages()) {
+    if (!line.mine && line.time > since) count++;
+  }
+  return count;
 }
 function syncReadReply(c: Session["credentials"], bot: BotItem, replyAt = 0, clearMark = false) {
   const key = threadKey(c, bot);
@@ -359,30 +385,46 @@ function syncReadReply(c: Session["credentials"], bot: BotItem, replyAt = 0, cle
   const needsRead = targetRead > effRead;
   const curCleared = pendingClearedMark();
   const needsClear = clearMark && bot.markedUnread === true && !curCleared[key];
-  if (targetRead > bot.readAt) pendingReadAt.set({ ...curRead, [key]: targetRead });
+  if (targetRead > bot.readAt && curRead[key] !== targetRead) pendingReadAt.set({ ...curRead, [key]: targetRead });
   if (needsClear) pendingClearedMark.set({ ...curCleared, [key]: true });
   if (needsRead || needsClear) {
     sendBotRead(bot, { readAt: targetRead, ...(clearMark ? { markedUnread: false } : {}) });
   }
 }
+/** Marks the currently open chat read on explicit user interaction (tap, scroll, input focus/type/send). */
+export function markCurrentChatRead() {
+  const c = session()?.credentials;
+  const bot = selected();
+  if (!c || !bot || page() !== "chat") return;
+  syncReadReply(c, bot, openChatLatestBotReplyAt(bot), true);
+}
 export function unreadReplyCount(bot: BotItem): number {
+  readReplyVersion();
   const c = session()?.credentials;
   if (!c) return 0;
   const key = threadKey(c, bot);
+  const latest = openChatLatestBotReplyAt(bot);
   if (bot.readAt !== undefined && !bot.share) {
     const effRead = Math.max(bot.readAt, pendingReadAt()[key] ?? 0);
     const effMarked = bot.markedUnread === true && !pendingClearedMark()[key];
-    if ((bot.lastReplyAt ?? 0) > effRead) {
-      if (effRead <= bot.readAt && typeof bot.unreadCount === "number" && bot.unreadCount > 0) {
-        return bot.unreadCount;
-      }
-      return 1;
+    if (latest > effRead) {
+      const loaded = openChatIncomingSince(bot, effRead);
+      const ownerCount =
+        effRead <= bot.readAt && typeof bot.unreadCount === "number" && bot.unreadCount > 0
+          ? bot.unreadCount
+          : 0;
+      return Math.max(ownerCount, loaded, 1);
     }
     return effMarked ? 1 : 0;
   }
   const readAt = readReplyTimes.get(key);
-  if (readAt !== undefined && (bot.lastReplyAt ?? 0) > readAt) {
-    return typeof bot.unreadCount === "number" && bot.unreadCount > 0 && !bot.share ? bot.unreadCount : 1;
+  if (readAt !== undefined && latest > readAt) {
+    const loaded = openChatIncomingSince(bot, readAt);
+    const ownerCount =
+      typeof bot.unreadCount === "number" && bot.unreadCount > 0 && !bot.share
+        ? bot.unreadCount
+        : 0;
+    return Math.max(ownerCount, loaded, 1);
   }
   return 0;
 }
@@ -642,7 +684,7 @@ function resetAccount(feedback: string) {
   clearTimeout(backgroundTimer);
   closeFileLinkDialog();
   ++viewToken; relay?.stop(); relay = undefined; watch = undefined; requested.clear(); prefetches.clear(); failedPrefetches.clear(); directories.clear(); leases.clear();
-  chatImages.clear(); threadCache.clear(); readReplyTimes.clear(); openThread = undefined;
+  chatImages.clear(); threadCache.clear(); readReplyTimes.clear(); readReplyVersion.set(readReplyVersion() + 1); openThread = undefined;
   batch(() => {
     sharedHosts.set(new Map());
     shareDirectoryReady.set(false); homeBots.set([]); workSeen.set({}); userAvatar.set(null); detailWorkList.set(undefined);
@@ -678,7 +720,7 @@ function forgetSharedBot(hostId: string) {
     pending.set(null);
   }
   for (const key of keys) {
-    readReplyTimes.delete(key);
+    if (readReplyTimes.delete(key)) readReplyVersion.set(readReplyVersion() + 1);
     failedPrefetches.delete(key);
     const draft = openThread?.draft.key === key ? openThread.draft : threadCache.take(key)?.draft;
     void (draft ? draft.discard() : clearDraft(key)).catch(() => {});
@@ -802,7 +844,6 @@ function updateBots() {
   const rows = [...directories.values()].flatMap(d => d.bots).filter(matchesLease);
   const c = session()?.credentials;
   if (c) {
-    const viewing = visibleThreadKey();
     const keys = new Set<string>();
     const rowByKey = new Map<string, BotItem>();
     const rowBySeenKey = new Map<string, BotItem>();
@@ -818,9 +859,7 @@ function updateBots() {
         cached.windowDigest = undefined;
         failedPrefetches.delete(key);
       }
-      if (bot.readAt !== undefined && !bot.share) {
-        if (key === viewing) syncReadReply(c, bot, bot.lastReplyAt ?? 0, false);
-      } else if (!readReplyTimes.has(key) || key === viewing) {
+      if ((bot.readAt === undefined || bot.share) && !readReplyTimes.has(key)) {
         markRepliesRead(key, bot.lastReplyAt);
       }
     }
@@ -889,7 +928,7 @@ function updateBots() {
     }
     return;
   }
-  if (current.epoch !== old.epoch || current.threadId !== old.threadId) { chat(current); return; }
+  if (current.epoch !== old.epoch || current.threadId !== old.threadId) { openChat(current, undefined, false); return; }
   selected.set(current);
 }
 export function canUseBot(bot: BotItem) {
@@ -1199,15 +1238,32 @@ function projectLines(entries: Message[], isShare = Boolean(selected()?.share)) 
 }
 function applyThreadDelta(threadId: string, seq: number, event: ThreadDelta) {
   if (openThread) openThread.windowDigest = undefined;
-  const reading = visibleThreadKey();
-  if (reading && event.lastReplyAt !== undefined) {
-    const c = session()?.credentials, bot = selected();
-    if (c && bot) syncReadReply(c, bot, event.lastReplyAt, false);
-    else markRepliesRead(reading, event.lastReplyAt);
-  }
   const lines = projectLines(event.messages.filter(m => m.threadId === threadId));
   if (lines.length) messages.set(merge(messages(), lines));
   if (event.attentions?.length) attentions.set(mergeAttentions(attentions(), event.attentions));
+  const cur = selected();
+  if (cur && cur.threadId === threadId && (event.lastReplyAt !== undefined || event.unreadCount !== undefined)) {
+    const dir = directories.get(cur.hostId);
+    const idx = dir?.bots.findIndex(b => b.id === cur.id && b.threadId === threadId && b.epoch === cur.epoch) ?? -1;
+    if (dir && idx >= 0) {
+      const target = dir.bots[idx]!;
+      const raisedReply = event.lastReplyAt !== undefined && (target.lastReplyAt ?? 0) < event.lastReplyAt;
+      const normalizedUnread = event.unreadCount !== undefined && event.unreadCount > 0 ? event.unreadCount : undefined;
+      const changedUnread =
+        event.unreadCount !== undefined &&
+        target.unreadCount !== normalizedUnread &&
+        (raisedReply || event.lastReplyAt === undefined || event.lastReplyAt >= (target.lastReplyAt ?? 0));
+      if (raisedReply || changedUnread) {
+        const updated: BotItem = { ...target, ...(raisedReply ? { lastReplyAt: event.lastReplyAt } : {}) };
+        if (changedUnread) {
+          if (normalizedUnread !== undefined) updated.unreadCount = normalizedUnread;
+          else delete updated.unreadCount;
+        }
+        dir.bots = dir.bots.map((b, i) => i === idx ? updated : b);
+        updateBots();
+      }
+    }
+  }
   progress.set(applyDelta(progress(), seq, event)); threadError.set(event.error || "");
 }
 export async function loadImage(messageId: string, image: ChatImage) {
@@ -1218,7 +1274,7 @@ export async function loadImage(messageId: string, image: ChatImage) {
 function merge(current: Line[], next: Line[]) {
   return [...new Map([...current, ...next].map(m => [m.id, m])).values()].sort((a, b) => a.time - b.time);
 }
-export async function history(older = false, adopted?: ThreadPrefetch) {
+export async function history(older = false, adopted?: ThreadPrefetch, markOnEntry = false) {
   const bot = selected(), link = relay, thread = openThread;
   if (!bot || !link || !thread || !canUseBot(bot) || (older && (!cursor() || loadingOlder()))) return;
   const token = viewToken;
@@ -1250,7 +1306,7 @@ export async function history(older = false, adopted?: ThreadPrefetch) {
     }
     batch(() => {
       if (event.mode !== "unchanged") {
-        applyHistoryPage(event, thread, older);
+        applyHistoryPage(event, thread, older, markOnEntry);
         if (!older) thread.windowDigest = event.mode === "window" && isSyncDigest(event.windowDigest) ? event.windowDigest : undefined;
       }
       if (!older && stream) {
@@ -1303,9 +1359,14 @@ function mergeHistoryPage(
     cursor: event.hasMore ? event.nextCursor || "" : "",
   };
 }
-function applyHistoryPage(event: Extract<EventPayload, { type: "message.history.loaded" }>, thread: CachedThread, older: boolean) {
-  // An opened history window can show a reply before the home directory publishes it.
-  if (visibleThreadKey() === thread.draft.key) {
+function applyHistoryPage(
+  event: Extract<EventPayload, { type: "message.history.loaded" }>,
+  thread: CachedThread,
+  older: boolean,
+  markOnEntry: boolean,
+) {
+  // On explicit chat entry, the initial history window can include a reply before the home directory publishes it.
+  if (markOnEntry && !older && visibleThreadKey() === thread.draft.key) {
     let latestBotAt = 0;
     for (const message of event.messages) {
       if (message.author.kind === "bot" && message.createdAt > latestBotAt) latestBotAt = message.createdAt;
@@ -1337,7 +1398,7 @@ function pendingDraftContent(call?: Extract<Mutation, { method: "send" }>): Draf
       : null,
   };
 }
-export function chat(bot: BotItem, workList?: WorkList) {
+function openChat(bot: BotItem, workList: WorkList | undefined, markOnOpen: boolean) {
   const c = session()?.credentials;
   const current = c ? bots().find(row => row.hostId === bot.hostId && row.id === bot.id && row.epoch === bot.epoch && row.threadId === bot.threadId) : undefined;
   if (!c || !current) return;
@@ -1362,8 +1423,11 @@ export function chat(bot: BotItem, workList?: WorkList) {
     firstScreen.set(thread.loaded ? "cached" : "loading"); page.set(detailWorkList() ? "detail" : "chat");
   });
   void thread.draft.open(pendingDraftContent(pendingSend(current)?.call));
-  void history(false, adopted);
-  syncReadReply(c, current, current.lastReplyAt ?? 0, true);
+  void history(false, adopted, markOnOpen);
+  if (markOnOpen) syncReadReply(c, current, openChatLatestBotReplyAt(current), true);
+}
+export function chat(bot: BotItem, workList?: WorkList) {
+  openChat(bot, workList, true);
 }
 export function pendingSend(bot: BotItem) {
   const item = pending();
@@ -1523,6 +1587,7 @@ export async function submit(method: "create" | "send") {
   const item = old ?? { scope: s, hostId: pc.hostId, requestId: "peer:" + c.hostId + ":" + uid(), call };
   const requestId = item.requestId, token = viewToken;
   const currentShare = () => !bot?.share || sharedHosts().get(bot.hostId)?.entry.home.ownerEpoch === bot.epoch;
+  if (method === "send") markCurrentChatRead();
   sending.set(true); alert.set("");
   try {
     await storePending(s, item);
@@ -1588,6 +1653,7 @@ export async function replyAttention(attentionId: string, value: string, answers
   }
   if (bot.share && !guestViewerMayAnswer(account.credentials.accountId, attentions().find(a => a.id === attentionId))) return false;
   if (!trimmed || replyingAttention()[attentionId]) return false;
+  markCurrentChatRead();
   const token = viewToken;
   replyingAttention.set({ ...replyingAttention(), [attentionId]: true });
   alert.set("");

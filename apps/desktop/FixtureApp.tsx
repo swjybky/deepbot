@@ -1409,6 +1409,7 @@ setAgentTransport({
      if (b.id !== command.botId) return b;
      const next = { ...b };
      if (command.readAt !== undefined) next.readAt = Math.max(b.readAt ?? 0, command.readAt);
+     if ((next.readAt ?? 0) >= (next.lastReplyAt ?? 0)) delete next.unreadCount;
      if (command.markedUnread === true) next.markedUnread = true;
      else if (command.markedUnread === false) delete next.markedUnread;
      if (command.seenDoneWorkIds !== undefined) {

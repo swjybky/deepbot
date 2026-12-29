@@ -13,6 +13,7 @@ import { stageMessageSend, type PendingSendFile } from "../../state/pending-send
 import { canSend, replyTarget, runtime } from "../../state/runtime";
 import { joinTranscript } from "../../../../shared/voice-config";
 import { clearComposerReturnToHidden, composerDraftAppend, composerFocusRequest, modal, requestChatScrollToBottom } from "../../state/ui";
+import { markCurrentBotRead, markRead } from "../../state/unread";
 import { hideDesktopMainWindow } from "../../services/desktop-pet";
 import { extractHtmlDataImageFiles, sniffSupportedImageMime, type InputImageFile } from "./pasted-images";
 import { ChatFileRow } from "./ChatFileRow";
@@ -110,6 +111,7 @@ export function Composer() {
   const actionRow = () => hasAttachments() ? 2 : 1;
   const setDraft = (text: string) => drafts.set({ ...drafts(), [currentBot().id]: text });
   const handleDraftChange = (text: string) => {
+    markCurrentBotRead();
     const prev = untracked(draft);
     const nextCursor = computeCursorAfterEdit(prev, text);
     batch(() => {
@@ -270,6 +272,7 @@ export function Composer() {
   });
 
   const handleVoicePress = () => {
+    markCurrentBotRead();
     const bot = currentBot();
     const disabledReason = readOnlyReason() ?? (!bot.threadId ? "当前对话暂不可输入" : undefined);
     void toggleComposerVoice(bot.id ? { id: bot.id, ...(disabledReason ? { disabledReason } : {}) } : undefined);
@@ -345,6 +348,7 @@ export function Composer() {
   }
 
   function selectAttachments() {
+    markCurrentBotRead();
     const id = currentBot().id;
     const items = [];
     if (files().length < CHAT_FILE_LIMIT) items.push({ label: "添加文件", onSelect: () => {
@@ -361,6 +365,7 @@ export function Composer() {
   const send = () => {
     const bot = currentBot();
     if (!bot.threadId || !sendable()) return;
+    markRead(bot.id);
     const threadId = bot.threadId;
     const target = reply();
     const text = draft().trim();
@@ -491,7 +496,7 @@ export function Composer() {
             onPress={selectAttachments} />
         </View>
         <View class="min-w-0" style={{ gridColumn: hasAttachments() ? "1 / 4" : 2, gridRow: 1 }}>
-          <MessageInput inputRef={(node) => { inputNode = node; }} value={draft()} onChange={handleDraftChange} onSubmit={handleSubmit} onSelectionChange={(event) => {
+          <MessageInput inputRef={(node) => { inputNode = node; }} value={draft()} onChange={handleDraftChange} onSubmit={handleSubmit} onFocus={markCurrentBotRead} onPressDown={markCurrentBotRead} onSelectionChange={(event) => {
             draftSelection.set({ start: event.start, end: event.end });
           }} onPaste={(event) => {
             if (readOnlyReason()) return;
