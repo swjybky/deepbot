@@ -19,6 +19,7 @@ import {
   connectDesktopPet,
   deliverPetNotification,
   handleDesktopPetWindowEvent,
+  isDesktopFullscreenActive,
   pauseDesktopPetTemporarily,
   petAvailability,
   petStatusSummary,
@@ -294,6 +295,92 @@ test("resolveDesiredPetAvailability & shouldWatchDesktopFullscreen obey the full
       manualHide: { active: true, until: 123_456 },
     }),
   ).toEqual({ status: "paused", reason: "manual_hide", until: 123_456 });
+});
+
+test("fullscreen exit while the watcher is off does not strand the pet after Focus DND or a settings change", async () => {
+  resetAllState();
+  const stub = createDesktopPetStubTransport();
+  setDesktopPetTransport(stub.transport);
+  try {
+    connectDesktopPet();
+    setPreference("desktopPetEnabled", true);
+    await flushMicrotasks();
+    for (const pauseWith of ["focus", "setting"]) {
+      handleDesktopPetWindowEvent({ type: "fullscreen_changed", active: true });
+      await flushMicrotasks();
+      expect(petAvailability()).toEqual({ status: "paused", reason: "fullscreen" });
+
+      if (pauseWith === "focus") setFocusDndPreset("always");
+      else setPreference("desktopPetHideOnFullscreen", false);
+      await flushMicrotasks();
+      expect(stub.fullscreenWatchValues.at(-1)).toBe(false);
+      // A pending event from the stopped watcher must not persist past a restart.
+      handleDesktopPetWindowEvent({ type: "fullscreen_changed", active: true });
+      expect(isDesktopFullscreenActive()).toBe(false);
+
+      // GTK reports changes only. It sends no exit event while stopped or when restarting outside fullscreen.
+      if (pauseWith === "focus") clearFocusDnd();
+      else setPreference("desktopPetHideOnFullscreen", true);
+      await flushMicrotasks();
+      expect(stub.fullscreenWatchValues.at(-1)).toBe(true);
+      expect(petAvailability()).toEqual({ status: "active", backend: "linux-xwayland" });
+      expect(stub.hideOnCloseValues.at(-1)).toBe(true);
+    }
+    expect(stub.focusCalls).toBe(0);
+  } finally {
+    resetAllState();
+  }
+});
+
+test("late notification failure respects Focus DND and cannot trip a replacement pet's circuit breaker", async () => {
+  resetAllState();
+  const stub = createDesktopPetStubTransport();
+  setDesktopPetTransport(stub.transport);
+  try {
+    connectDesktopPet();
+    setPreference("desktopPetEnabled", true);
+    await flushMicrotasks();
+    const sent: string[] = [];
+    let release!: () => void;
+    const oldWindow = new Promise<void>((resolve) => { release = resolve; });
+    const deliver = (kind: NotificationEvent["kind"]) => {
+      const event = makeEvent(kind, kind);
+      return deliverRoutedNotification(
+        { event, route: routeNotification(event, petAvailability()) },
+        {
+          sendPet: async () => {
+            await oldWindow;
+            return { delivered: false, reason: "window_not_open" };
+          },
+          sendSystem: async () => {
+            sent.push(kind);
+            return { delivered: true, backend: "test" };
+          },
+        },
+      );
+    };
+    // Both operations await the old window. The replacement uses the same backend.
+    const message = deliver("message");
+    const approval = deliver("approval");
+    setPreference("desktopPetEnabled", false);
+    setPreference("desktopPetEnabled", true);
+    await flushMicrotasks(20);
+    expect(stub.showCalls.length).toBe(2);
+    release();
+    await Promise.all([message, approval]);
+    await flushMicrotasks(20);
+    expect(petAvailability().status).toBe("active");
+    expect(sent).toEqual(["approval", "message"]);
+
+    const pending = deliver("message");
+    setFocusDndPreset("always");
+    const result = await pending;
+    expect(result.fellBackToSystem).toBe(false);
+    expect(sent).toEqual(["approval", "message"]);
+    expect(petAvailability()).toEqual({ status: "paused", reason: "focus_dnd" });
+  } finally {
+    resetAllState();
+  }
 });
 
 test("fullscreen auto-hide, manual temporary hide, Focus DND, and notification routing/fallback stay consistent", async () => {

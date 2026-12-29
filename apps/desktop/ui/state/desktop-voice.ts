@@ -1,4 +1,4 @@
-import { batch, effect, signal, untracked } from "nsh";
+import { batch, Clipboard, effect, signal, untracked } from "nsh";
 import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import {
   VOICE_MAX_MS,
@@ -20,8 +20,9 @@ import {
   type DesktopVoiceTransport,
 } from "../services/desktop-voice";
 import { bots } from "./bots";
+import { notify } from "./feedback";
 import { preferences } from "./preferences";
-import { canSend, command, connected, runtime } from "./runtime";
+import { command, connected, hasCurrentSnapshot, requestStatus, runtime } from "./runtime";
 import {
   appendComposerDraft,
   closeModal,
@@ -74,13 +75,19 @@ const elapsedMs = signal(0);
 const level = signal(0);
 const cancelling = signal(false);
 const lockedTargetBotId = signal("");
+const pendingReceipts = signal<readonly {
+  id: string;
+  generation: number;
+  target: PetBotOption;
+  transcript: string;
+}[]>([]);
 
 let generation = 0;
 let session: ActiveVoiceSession | null = null;
 let ticker: ReturnType<typeof setInterval> | null = null;
 let stopVoiceEventLoop: (() => void) | null = null;
 let voiceEventLoopTransport: DesktopVoiceTransport | null = null;
-let disconnectWatcherInstalled = false;
+let watchersInstalled = false;
 let wasConnected = false;
 
 let transcriber: VoiceTranscribeFn = defaultTranscribeVoice;
@@ -190,38 +197,81 @@ function focusMainWindowBestEffort() {
   }
 }
 
+function offerTranscriptCopy(target: PetBotOption, transcript: string, uncertain = false) {
+  focusMainWindowBestEffort();
+  const message = uncertain
+    ? `无法确认 ${target.name} 是否收到语音，请核实后再发送`
+    : `${target.name} 已不可用，语音未发送`;
+  notify("error", message, "pet-voice-unsent", {
+    action: {
+      label: "复制转写",
+      onPress: () => {
+        void Clipboard.writeText(transcript).then(
+          () => notify("success", "已复制转写"),
+          () => notify("error", "转写复制失败"),
+        );
+      },
+    },
+  });
+  emitFeedback(target, `${message}，可在主窗口复制转写`, { idPrefix: "voice:error" });
+}
+
+function watchSendReceipts() {
+  const pending = pendingReceipts();
+  if (!pending.length) return;
+  const waiting = pending.filter(receipt => {
+    const status = requestStatus(receipt.id);
+    if (status?.status === "pending") return true;
+    const { target, transcript } = receipt;
+    untracked(() => {
+      if (!status) {
+        // A revoked share can drop a command after it reached the owner but before acknowledgement.
+        offerTranscriptCopy(target, transcript, true);
+      } else if (status.status === "failed") {
+        if (!bots().some(b => b.id === target.id && !b.hidden)) {
+          offerTranscriptCopy(target, transcript);
+          return;
+        }
+        appendComposerDraft(target.id, transcript);
+        emitFeedback(target, `发送失败，转写已放回 ${target.name} 的草稿`, { idPrefix: "voice:error" });
+      } else if (status.status === "succeeded" && receipt.generation === generation) {
+        emitFeedback(target, `已发给 ${target.name}：${summarizeTranscript(transcript)}`, {
+          idPrefix: "voice:sent", ttlMs: RECEIPT_TOAST_TTL_MS, badgeLabel: "语音已发送",
+        });
+      }
+    });
+    return false;
+  });
+  if (waiting.length !== pending.length) pendingReceipts.set(waiting);
+}
+
 function deliverTranscript(target: PetBotOption, transcript: string) {
   const live = untracked(bots).find(b => b.id === target.id && !b.hidden);
+  if (!live) return offerTranscriptCopy(target, transcript);
   const autoSend = untracked(() => preferences().desktopPetVoiceAutoSend);
-  const maySend = autoSend && untracked(canSend) && Boolean(live?.threadId) && !live?.readOnlyReason;
-
-  if (maySend && live && live.threadId) {
-    command({ type: "message.send", botId: live.id, threadId: live.threadId, text: transcript });
-    emitFeedback(
-      { id: live.id, name: live.name, color: live.color },
-      `已发给 ${live.name}：${summarizeTranscript(transcript)}`,
-      { idPrefix: "voice:sent", ttlMs: RECEIPT_TOAST_TTL_MS, badgeLabel: "语音已发送" },
-    );
+  if (autoSend && untracked(hasCurrentSnapshot) && live.threadId && !live.readOnlyReason) {
+    const threadId = live.threadId;
+    const id = command({ type: "message.send", botId: live.id, threadId, text: transcript });
+    // The transport replays unacknowledged commands. Only an explicit rejection is safe to restore as a draft.
+    pendingReceipts.set([...untracked(pendingReceipts), { id, generation, target, transcript }]);
+    emitFeedback(target, `正在发给 ${live.name}，等待确认`, { idPrefix: "voice:pending" });
     return;
   }
 
   // Auto-send disabled, or target Bot became read-only / disconnected: preserve transcript in composer draft.
-  const fallbackTarget = live ?? target;
   focusMainWindowBestEffort();
   if (untracked(modal) !== null) closeModal();
-  if (live) {
-    openBot(live.id);
-    appendComposerDraft(live.id, transcript);
-    requestComposerFocus();
-    requestChatScrollToBottom();
-  }
+  openBot(live.id);
+  appendComposerDraft(live.id, transcript);
+  requestComposerFocus();
+  requestChatScrollToBottom();
   const notice = autoSend
-    ? live?.readOnlyReason
+    ? live.readOnlyReason
       ? `${live.readOnlyReason}，识别结果已填入输入框`
       : "暂时无法发送，识别结果已填入输入框"
     : "识别完成，已填入输入框，请确认后发送";
   emitFeedback(
-    { id: fallbackTarget.id, name: fallbackTarget.name, color: fallbackTarget.color },
+    { id: live.id, name: live.name, color: live.color },
     notice,
     { idPrefix: "voice:draft", ttlMs: ERROR_TOAST_TTL_MS, badgeLabel: "语音识别" },
   );
@@ -541,8 +591,9 @@ export function connectDesktopVoiceEvents(): () => void {
     voiceEventLoopTransport = current;
     stopVoiceEventLoop = startDesktopVoiceEventLoop(handleDesktopVoiceNativeEvent);
   }
-  if (!disconnectWatcherInstalled) {
-    disconnectWatcherInstalled = true;
+  if (!watchersInstalled) {
+    watchersInstalled = true;
+    effect(watchSendReceipts);
     wasConnected = untracked(connected);
     effect(() => {
       const nowConnected = connected();
@@ -571,6 +622,7 @@ export function connectDesktopVoiceEvents(): () => void {
 /** Test-only reset to keep isolated desktop voice tests deterministic. */
 export function resetDesktopVoiceStateForTests() {
   ++generation;
+  pendingReceipts.set([]);
   session = null;
   resetState();
   stopVoiceEventLoop?.();

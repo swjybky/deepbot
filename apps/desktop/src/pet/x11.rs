@@ -6,6 +6,7 @@ use std::ffi::{CString, c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void}
 use std::ptr;
 use std::sync::OnceLock;
 
+use gtk4::gdk::prelude::DisplayExt;
 use gtk4::{gdk, glib, glib::prelude::ObjectExt, glib::translate::{FromGlib, ToGlibPtr}};
 
 use super::geometry::Rect;
@@ -73,6 +74,8 @@ struct X11Symbols {
     default_root_window: unsafe extern "C" fn(*mut c_void) -> c_ulong,
     get_selection_owner: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_ulong,
     set_selection_owner: unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong, c_ulong) -> c_int,
+    grab_server: unsafe extern "C" fn(*mut c_void) -> c_int,
+    ungrab_server: unsafe extern "C" fn(*mut c_void) -> c_int,
     change_property: unsafe extern "C" fn(
         *mut c_void,
         c_ulong,
@@ -190,6 +193,8 @@ fn x11() -> Option<&'static X11Symbols> {
             default_root_window: load_sym(lib, b"XDefaultRootWindow\0")?,
             get_selection_owner: load_sym(lib, b"XGetSelectionOwner\0")?,
             set_selection_owner: load_sym(lib, b"XSetSelectionOwner\0")?,
+            grab_server: load_sym(lib, b"XGrabServer\0")?,
+            ungrab_server: load_sym(lib, b"XUngrabServer\0")?,
             change_property: load_sym(lib, b"XChangeProperty\0")?,
             send_event: load_sym(lib, b"XSendEvent\0")?,
             move_window: load_sym(lib, b"XMoveWindow\0")?,
@@ -227,7 +232,7 @@ pub fn open_x11_display(display_name: &str) -> Option<gdk::Display> {
 }
 
 fn raw_xdisplay(display: &gdk::Display) -> Option<*mut c_void> {
-    if !is_x11_display(display) {
+    if display.is_closed() || !is_x11_display(display) {
         return None;
     }
     let syms = gdk_x11()?;
@@ -263,24 +268,34 @@ pub fn has_foreign_pet_singleton(display: &gdk::Display, own_xids: &[u64]) -> bo
 /// Atomically claims `_DEEPBOT_PET_SINGLETON` selection ownership for `xid` without stealing it
 /// from an existing foreign pet window. Returns `false` if another live pet already owns it.
 pub fn try_claim_pet_singleton(display: &gdk::Display, xid: u64, own_xids: &[u64]) -> bool {
-    if xid == 0 {
-        return false;
+    xid != 0 && change_pet_owner(display, xid, own_xids)
+}
+
+pub fn release_pet_singleton(display: &gdk::Display, xid: u64) {
+    if xid != 0 {
+        change_pet_owner(display, 0, &[xid]);
     }
+}
+
+fn change_pet_owner(display: &gdk::Display, next: u64, own_xids: &[u64]) -> bool {
     let (Some(xlib), Some(xdisp)) = (x11(), raw_xdisplay(display)) else {
         return false;
     };
     let Some(atom) = intern_atom(xlib, xdisp, PET_SINGLETON_SELECTION) else {
         return false;
     };
-    let current_owner = unsafe { (xlib.get_selection_owner)(xdisp, atom) } as u64;
-    if is_foreign_singleton_owner(current_owner, own_xids) {
-        return false;
-    }
-    let xid_ul = xid as c_ulong;
+    // XSetSelectionOwner unconditionally replaces the owner. Serialize only the read/compare/write
+    // on this connection, and release the server before the verification round trip.
     unsafe {
-        (xlib.set_selection_owner)(xdisp, atom, xid_ul, 0);
-        (xlib.sync)(xdisp, 0);
-        (xlib.get_selection_owner)(xdisp, atom) == xid_ul
+        (xlib.grab_server)(xdisp);
+        let current = (xlib.get_selection_owner)(xdisp, atom) as u64;
+        let allowed = !is_foreign_singleton_owner(current, own_xids);
+        if allowed && current != next {
+            (xlib.set_selection_owner)(xdisp, atom, next as c_ulong, 0);
+        }
+        (xlib.ungrab_server)(xdisp);
+        (xlib.flush)(xdisp);
+        allowed && (current == next || (xlib.get_selection_owner)(xdisp, atom) as u64 == next)
     }
 }
 
@@ -441,26 +456,6 @@ pub fn has_foreign_pet_window(display: &gdk::Display, own_xids: &[u64]) -> bool 
         unsafe { pop(gdk_ptr) };
     }
     found_foreign
-}
-
-/// Releases `_DEEPBOT_PET_SINGLETON` selection ownership when this pet window closes.
-pub fn release_pet_singleton(display: &gdk::Display, xid: u64) {
-    if xid == 0 {
-        return;
-    }
-    let (Some(xlib), Some(xdisp)) = (x11(), raw_xdisplay(display)) else {
-        return;
-    };
-    let Some(atom) = intern_atom(xlib, xdisp, PET_SINGLETON_SELECTION) else {
-        return;
-    };
-    let xid_ul = xid as c_ulong;
-    unsafe {
-        if (xlib.get_selection_owner)(xdisp, atom) == xid_ul {
-            (xlib.set_selection_owner)(xdisp, atom, 0, 0);
-            (xlib.flush)(xdisp);
-        }
-    }
 }
 
 /// Checks `_NET_WM_CM_S<screen>` selection owner on pure X11 sessions to confirm an active

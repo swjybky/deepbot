@@ -520,6 +520,7 @@ export async function runTick(app: DeepBotApp) {
     }
     await app.skills.refreshIfStale();
     await app.refreshHerdrMachinesIfStale().catch(() => {});
+    await app.refreshHerdrSpacesCache().catch(() => {});
     let agyDispatch: Parameters<AgyRuntime["enqueueFrontTurn"]>[0] | undefined;
     let tickDeltaCandidateSeq: number | undefined;
     let tickCommit:

@@ -945,7 +945,7 @@ test("pet work list stays synced with running/unseen tasks, supports single dism
     platform: "linux",
     host: { params: { petStub: true } },
   });
-  await app.waitFor("id:work-overview-running-total >> text:1");
+  await app.waitFor("id:sidebar-account");
   await app.waitUntil(() => app.storage().workSeen?.includes("xiaocai") === true);
 
   // Enable desktop pet so it receives initial and real-time workStatus + item updates.
@@ -997,8 +997,6 @@ test("pet work list stays synced with running/unseen tasks, supports single dism
   await app.host.send("agent", { type: "work.updated", work: makeWork("w-done-1", "导出会议纪要", "done", "other", 20) });
   await app.host.send("agent", { type: "work.updated", work: makeWork("w-done-2", "核对接口文档", "done", "xiaocai", 30) });
 
-  await app.waitFor("id:work-overview-running-total >> text:2");
-  await app.waitFor("id:work-overview-unseen-total >> text:2");
   await app.waitUntil(
     () => {
       const ws = stats().lastWorkStatus;
@@ -1015,9 +1013,8 @@ test("pet work list stays synced with running/unseen tasks, supports single dism
   // Single-item unseen dismiss removes ONLY w-done-2 without focusing main window or closing Settings!
   const focusBeforeDismiss = stats().focusCalls ?? 0;
   await app.host.send("pet-event", { type: "work_unseen_dismissed", botId: "xiaocai", workId: "w-done-2" });
-  await app.waitFor("id:work-overview-unseen-total >> text:1");
   await app.waitUntil(
-    () => stats().lastWorkStatus?.unseenItems?.map((i) => i.id).join(",") === "w-done-1",
+    () => stats().lastWorkStatus?.unseenCount === 1 && stats().lastWorkStatus?.unseenItems?.map((i) => i.id).join(",") === "w-done-1",
     { timeout: 5000 },
   );
   expect(stats().focusCalls ?? 0).toBe(focusBeforeDismiss);
@@ -1025,9 +1022,8 @@ test("pet work list stays synced with running/unseen tasks, supports single dism
 
   // Add another unseen work and trigger one-click clear all: unseen drops to 0 WITHOUT focusing main window!
   await app.host.send("agent", { type: "work.updated", work: makeWork("w-done-3", "补齐回归用例", "done", "xiaocai", 40) });
-  await app.waitFor("id:work-overview-unseen-total >> text:2");
+  await app.waitUntil(() => stats().lastWorkStatus?.unseenCount === 2, { timeout: 5000 });
   await app.host.send("pet-event", { type: "work_unseen_clear_all" });
-  await app.waitFor("id:work-overview-unseen-total >> text:0");
   await app.waitUntil(
     () => stats().lastWorkStatus?.unseenCount === 0 && (stats().lastWorkStatus?.unseenItems?.length ?? 0) === 0,
     { timeout: 5000 },
@@ -1058,6 +1054,7 @@ test("buildPetWorkItems and handlePetWorkItemClick build accurate task metadata 
       ],
       done: [
         { id: "xiaobo", name: "小波", shape: avatarShapes[0]!.id, color: "#E85D75", createdAt: 3, count: 2, unseen: 1 },
+        { id: "remote-1", name: "远端助手", shape: avatarShapes[0]!.id, color: "#5C7CFA", createdAt: 2, hostLabel: "办公机", count: 1, unseen: 1 },
       ],
     },
     [
@@ -1101,7 +1098,7 @@ test("buildPetWorkItems and handlePetWorkItemClick build accurate task metadata 
         cwd: "/tmp",
       },
     ],
-    (botId) => (botId === "xiaobo" ? new Map([["w-done-unseen", 200]]) : new Map()),
+    (botId) => new Map([["w-done-unseen", botId === "xiaobo" ? 200 : 300]]),
   );
 
   expect(runningItems).toEqual([
@@ -1126,8 +1123,19 @@ test("buildPetWorkItems and handlePetWorkItemClick build accurate task metadata 
   expect(unseenItems).toEqual([
     {
       id: "w-done-unseen",
+      completedAt: 300,
+      workId: "w-done-unseen",
+      botId: "remote-1",
+      botName: "远端助手",
+      botColor: "#5C7CFA",
+      title: "已完成任务",
+      subtitle: "办公机",
+    },
+    {
+      id: "w-done-unseen",
       workId: "w-done-unseen",
       botId: "xiaobo",
+      completedAt: 200,
       botName: "小波",
       botColor: "#E85D75",
       title: "修复宠物提醒",
@@ -1241,7 +1249,7 @@ test("pet running task list keeps fixed order when multiple running works altern
     platform: "linux",
     host: { params: { petStub: true } },
   });
-  await app.waitFor("id:work-overview-running-total >> text:1");
+  await app.waitFor("id:sidebar-account");
 
   await app.press("id:sidebar-account");
   await app.waitFor("id:settings-pet-enabled");
@@ -1291,9 +1299,8 @@ test("pet running task list keeps fixed order when multiple running works altern
   await app.host.send("agent", { type: "work.updated", work: makeRunningWork("w-run-2", "分析日志", "other", 10, 10, "扫描第 1 批") });
   await app.host.send("agent", { type: "work.updated", work: makeRunningWork("w-run-3", "生成报告", "xiaocai", 20, 20, "收集指标") });
 
-  await app.waitFor("id:work-overview-running-total >> text:3");
   await app.waitUntil(
-    () => stats().lastWorkStatus?.runningItems?.map((i) => i.id).join(",") === "w-run-3,w-run-2,w1",
+    () => stats().lastWorkStatus?.runningCount === 3 && stats().lastWorkStatus?.runningItems?.map((i) => i.id).join(",") === "w-run-3,w-run-2,w1",
     { timeout: 5000 },
   );
 
@@ -1387,6 +1394,88 @@ test("connectDesktopPet serializes in-flight show/hide transitions without dupli
     expect(maxOpenWindows).toBe(1);
     expect(petAvailability()).toEqual({ status: "active", backend: "linux-xwayland" });
   } finally {
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetPrefs();
+  }
+});
+
+test("a superseded queued show cannot prevent hiding a later in-flight window", async () => {
+  resetDesktopPetState();
+  resetPrefs();
+  const stub = createDesktopPetStubTransport();
+  let releaseShow!: () => void;
+  const pending = new Promise<void>((resolve) => { releaseShow = resolve; });
+  let openWindow = false;
+  let shows = 0;
+  setDesktopPetTransport({
+    ...stub.transport,
+    show: async () => {
+      shows++;
+      await pending;
+      openWindow = true;
+      return { ok: true };
+    },
+    hide: async () => {
+      openWindow = false;
+      return { ok: true };
+    },
+  });
+  try {
+    connectDesktopPet();
+    await flushMicrotasks();
+    // The first show is superseded before its turn in the native operation queue.
+    setPreference("desktopPetEnabled", true);
+    setPreference("desktopPetEnabled", false);
+    setPreference("desktopPetEnabled", true);
+    await flushMicrotasks(20);
+    expect(shows).toBe(1);
+    setPreference("desktopPetEnabled", false);
+    releaseShow();
+    await flushMicrotasks(20);
+    expect(petAvailability()).toEqual({ status: "disabled" });
+    expect(openWindow).toBe(false);
+  } finally {
+    releaseShow();
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetPrefs();
+  }
+});
+
+test("a late update failure from a hidden pet cannot disable its replacement", async () => {
+  resetDesktopPetState();
+  resetPrefs();
+  const stub = createDesktopPetStubTransport();
+  let releaseUpdate!: () => void;
+  const pending = new Promise<void>((resolve) => { releaseUpdate = resolve; });
+  let updates = 0;
+  setDesktopPetTransport({
+    ...stub.transport,
+    update: async () => {
+      updates++;
+      await pending;
+      return { ok: false, reason: "window_not_open" };
+    },
+  });
+  try {
+    connectDesktopPet();
+    setPreference("desktopPetEnabled", true);
+    await flushMicrotasks(20);
+    setPreference("desktopNotifications", false);
+    await flushMicrotasks();
+    expect(updates).toBe(1);
+    setPreference("desktopPetEnabled", false);
+    await flushMicrotasks();
+    setPreference("desktopPetEnabled", true);
+    await flushMicrotasks(20);
+    expect(stub.showCalls.length).toBe(2);
+    releaseUpdate();
+    await flushMicrotasks(20);
+    expect(petAvailability()).toEqual({ status: "active", backend: "linux-xwayland" });
+    expect(stub.hideCalls).toBe(1);
+  } finally {
+    releaseUpdate();
     resetDesktopPetState();
     resetDesktopPetTransport();
     resetPrefs();

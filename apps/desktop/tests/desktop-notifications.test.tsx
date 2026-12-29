@@ -2,6 +2,7 @@ import { expect, open, test } from "nsh/test";
 import { defaultSettings, emptySnapshot } from "../../../packages/agent/src/defaults";
 import type { Attention, Message, Snapshot, Work } from "../../../packages/agent/src/protocol";
 import type { DesktopNotificationPayload } from "../ui/services/desktop-notifications";
+import { PetBubbleQueue, TASK_REMINDER_INTERVAL_MS } from "../ui/state/pet-bubbles";
 import {
   createDesktopPetStubTransport,
   probeDesktopPet,
@@ -212,6 +213,29 @@ test("formats markdown summaries, attachments and anti-disturb policy accurately
   ).toEqual({ notify: true });
 });
 
+test("large snapshots never replay loaded messages or approvals when the history cache fills", () => {
+  const controller = new DesktopNotificationController();
+  const bg = { lifecycle: "background" as const, currentBotId: "other", modalCoversChat: false };
+  const on = { enabled: true, onlyWhenInactive: false };
+  const flags = { isInitial: false, isReconnect: false };
+  const initial = baseSnapshot();
+  initial.messages = Array.from({ length: 2001 }, (_, i): Message => ({
+    id: `reply-${i}`, threadId: "dm:xiaocai", author: { kind: "bot", id: "xiaocai" },
+    kind: "text", text: "历史回复", createdAt: i + 1, requestId: `req-${i}`,
+  }));
+  initial.attentions = Array.from({ length: 2001 }, (_, i): Attention => ({
+    id: `approval-${i}`, botId: "other", threadId: "dm:other", state: "open",
+    kind: "approval", question: "历史审批", options: ["批准", "拒绝"], createdAt: i + 1,
+  }));
+  controller.handleSnapshot(emptySnapshot(), initial, { ...flags, isInitial: true }, bg, on);
+  const replay = controller.handleSnapshot(initial, initial, flags, bg, on);
+  expect(replay.length).toBe(0);
+  const fresh = { ...initial.messages[0]!, id: "fresh", text: "新回复" };
+  const next = { ...initial, messages: [...initial.messages, fresh] };
+  expect(controller.handleSnapshot(initial, next, flags, bg, on).map(item => item.body)).toEqual(["新回复"]);
+  expect(controller.handleThreadDelta(next, [initial.messages[0]!], bg, on, Date.now() + 5000, [initial.attentions[0]!])).toEqual([]);
+});
+
 test("controller suppresses baseline history and reconnect replays, coalesces work delivery, and tracks reopens", () => {
   const controller = new DesktopNotificationController({ cooldownMs: 3_000 });
   const initial = baseSnapshot();
@@ -284,6 +308,97 @@ test("controller suppresses baseline history and reconnect replays, coalesces wo
     body: "「整理季度报告」数据源超时",
     workId: "w1",
   });
+});
+
+test("dismissing a completion still lets the reopened work show its next failure on the pet", () => {
+  const controller = new DesktopNotificationController();
+  const queue = new PetBubbleQueue();
+  const initial = baseSnapshot();
+  const bg = { lifecycle: "background" as const, currentBotId: "other", modalCoversChat: false };
+  const on = { enabled: true, onlyWhenInactive: false };
+  const pet = { status: "active" as const, backend: "linux-xwayland" as const };
+  controller.handleSnapshot(emptySnapshot(), initial, { isInitial: true, isReconnect: false }, bg, on);
+  const original = initial.works[0]!;
+  const done: Work = { ...original, state: "ended", phase: "done", outcome: "done", assignmentId: "first", revision: 2 };
+  const completed = { ...initial, works: [done] };
+  const [first] = controller.planTransition({
+    kind: "snapshot", previous: initial, next: completed, isInitial: false, isReconnect: false,
+  }, bg, on, pet, 1000);
+  expect(queue.enqueue(first!.event, 1000)).toBe(true);
+  expect(queue.dismiss(first!.event.id, 1100)).toBe(true);
+  const reopened: Work = { ...original, assignmentId: "second", revision: 3 };
+  const running = { ...initial, works: [reopened] };
+  controller.planTransition({ kind: "work.updated", previous: completed, next: running, work: reopened }, bg, on, pet, 1200);
+  const failed: Work = { ...reopened, state: "ended", phase: "failed", outcome: "failed", revision: 4 };
+  const [second] = controller.planTransition({
+    kind: "work.updated", previous: running, next: { ...initial, works: [failed] }, work: failed,
+  }, bg, on, pet, 1300);
+  expect(queue.enqueue(second!.event, 1300)).toBe(true);
+  expect(queue.renderStack().bubbles[0]).toMatchObject({ kind: "work_failed", workId: original.id });
+  expect(queue.enqueue(first!.event, 1400)).toBe(false);
+});
+
+test("remote done summaries notify on a second completion after the same work reopens", () => {
+  const controller = new DesktopNotificationController();
+  const queue = new PetBubbleQueue();
+  const initial = baseSnapshot();
+  const bg = { lifecycle: "background" as const, currentBotId: "xiaocai", modalCoversChat: false };
+  const on = { enabled: true, onlyWhenInactive: false };
+  const pet = { status: "active" as const, backend: "linux-xwayland" as const };
+  const remote = (at?: number): Snapshot => ({
+    ...initial,
+    bots: [{ ...initial.bots[1]!, homeHostId: "peer", recentDoneWorkIds: at ? [{ id: "same-work", at }] : [] }],
+  });
+  const update = (previous: Snapshot, next: Snapshot, now: number) => controller.planTransition({
+    kind: "snapshot", previous, next, isInitial: false, isReconnect: false,
+  }, bg, on, pet, now);
+  const open = remote();
+  controller.handleSnapshot(emptySnapshot(), open, { isInitial: true, isReconnect: false }, bg, on);
+  const [first] = update(open, remote(1000), 1000);
+  expect(queue.enqueue(first!.event, 1000)).toBe(true);
+  expect(queue.dismiss(first!.event.id, 1100)).toBe(true);
+  expect(update(remote(1000), open, 1200)).toEqual([]);
+  const second = update(open, remote(1300), 1300);
+  expect(second).toHaveLength(1);
+  expect(queue.enqueue(second[0]!.event, 1300)).toBe(true);
+  expect(queue.renderStack().bubbles[0]).toMatchObject({ kind: "work_done", workId: "same-work" });
+  expect(update(remote(1300), remote(1300), 1400)).toEqual([]);
+});
+
+test("an incoming remote result and the following directory completion are one notification", () => {
+  const controller = new DesktopNotificationController();
+  const initial = baseSnapshot();
+  const bot = { ...initial.bots[1]!, homeHostId: "peer", recentDoneWorkIds: [] };
+  const open: Snapshot = { ...initial, bots: [bot], works: [], messages: [] };
+  const bg = { lifecycle: "background" as const, currentBotId: "xiaocai", modalCoversChat: false };
+  const on = { enabled: true, onlyWhenInactive: false };
+  controller.handleSnapshot(emptySnapshot(), open, { isInitial: true, isReconnect: false }, bg, on);
+  const result: Message = {
+    id: "peer/result", threadId: bot.threadId, author: { kind: "bot", id: bot.id },
+    kind: "result", text: "已交付", workId: "remote-work", createdAt: 990, requestId: "delivery:1",
+  };
+  const delivered = { ...open, messages: [result] };
+  expect(controller.handleThreadDelta(delivered, [result], bg, on, 1000)).toHaveLength(1);
+  const done = { ...delivered, bots: [{ ...bot, recentDoneWorkIds: [{ id: result.workId!, at: 995 }] }] };
+  expect(controller.handleSnapshot(delivered, done, { isInitial: false, isReconnect: false }, bg, on, 1100)).toEqual([]);
+});
+
+test("owner-local work IDs do not merge notifications across two devices", () => {
+  const controller = new DesktopNotificationController();
+  const initial = baseSnapshot();
+  const remote = { ...initial.bots[1]!, homeHostId: "peer", recentDoneWorkIds: [] };
+  const open = { ...initial, bots: [initial.bots[0]!, remote] };
+  const bg = { lifecycle: "background" as const, currentBotId: "xiaocai", modalCoversChat: false };
+  const on = { enabled: true, onlyWhenInactive: false };
+  controller.handleSnapshot(emptySnapshot(), open, { isInitial: true, isReconnect: false }, bg, on);
+  const work: Work = { ...initial.works[0]!, state: "ended", phase: "done", outcome: "done", updatedAt: 1000 };
+  const done = {
+    ...open, works: [work],
+    bots: [initial.bots[0]!, { ...remote, recentDoneWorkIds: [{ id: work.id, at: work.updatedAt }] }],
+  };
+  const notifications = controller.handleSnapshot(open, done, { isInitial: false, isReconnect: false }, bg, on, 1000);
+  expect(notifications.map(n => n.botId)).toEqual(["xiaocai", "other"]);
+  expect(new Set(notifications.map(n => n.tag)).size).toBe(2);
 });
 
 test("controller ignores cancelled works, hidden bots, own messages, and peer-bot hops while throttling bursts", () => {
@@ -437,6 +552,36 @@ test("AppShell notifies on background/other-bot replies and work completions whi
   await app.setLifecycle("active");
   await app.host.send("desktop-notification-activate", { botId: "other" });
   await app.waitFor("text:另一个 Bot 发来消息");
+});
+
+test("inactive-only stops periodic pet reminders in the foreground but still allows hover", async () => {
+  const app = await fixture({ petStub: true }, { clock: true });
+  const reminderVisible = () => {
+    const stats = JSON.parse(app.storage()["fixture:pet-stats"] ?? "{}");
+    return stats.bubbleIds?.includes("reminder:unread:other") === true;
+  };
+  await app.waitFor("id:sidebar-account");
+  await app.press("id:sidebar-account");
+  await app.waitFor("id:settings-pet-enabled");
+  await app.press("id:settings-notifications-inactive-only");
+  await app.press("id:settings-pet-enabled");
+  await app.waitFor("id:settings-pet-reset-position");
+  await app.press("label:关闭设置");
+  await app.host.send("agent", {
+    type: "thread.delta", threadId: "dm:other", typing: false,
+    messages: [{ id: "unread", threadId: "dm:other", author: { kind: "bot", id: "other" },
+      kind: "text", text: "前台未读", createdAt: 1_700_000_000_010, requestId: "unread" }],
+  });
+  await app.clock!.runFor(TASK_REMINDER_INTERVAL_MS + 100);
+  expect(reminderVisible()).toBe(false);
+  await app.host.send("pet-event", { type: "pet_hover_changed", hovered: true });
+  await app.waitUntil(reminderVisible);
+  await app.host.send("pet-event", { type: "pet_hover_changed", hovered: false });
+  await app.clock!.runFor(2000);
+  expect(reminderVisible()).toBe(false);
+  await app.setLifecycle("inactive");
+  await app.clock!.runFor(TASK_REMINDER_INTERVAL_MS + 100);
+  expect(reminderVisible()).toBe(true);
 });
 
 test("General settings notification toggles control inactive-only mode, DND mute, and persist to storage", async () => {

@@ -99,9 +99,20 @@ type SeenAttentionLevel = "baseline" | "ask" | "approval";
 
 export const DEFAULT_MESSAGE_COOLDOWN_MS = 3_000;
 const WORK_MESSAGE_COALESCE_MS = 10_000;
-const MAX_SEEN_MESSAGE_IDS = 2_000;
-const MAX_SEEN_ATTENTION_IDS = 2_000;
+const MAX_HISTORICAL_IDS = 2_000;
 const DISABLED_PET: PetAvailability = { status: "disabled" };
+
+// Only evict IDs outside the live snapshot. A fixed FIFO can evict every ID in
+// turn while scanning the same large snapshot, replaying all of its approvals.
+function trimSeenHistory(seen: Set<string> | Map<string, SeenAttentionLevel>, live: readonly { id: string }[]) {
+  if (seen.size <= live.length + MAX_HISTORICAL_IDS) return;
+  const current = new Set(live.map(item => item.id));
+  // Reclaim in batches so that a sliding chat window doesn't rescan on each delta.
+  for (const id of seen.keys()) {
+    if (!current.has(id)) seen.delete(id);
+    if (seen.size <= current.size + MAX_HISTORICAL_IDS / 2) break;
+  }
+}
 
 function truncateChars(text: string, maxChars: number): string {
   const chars = Array.from(text);
@@ -284,6 +295,16 @@ function candidatePriority(kind: NotificationCandidateKind): number {
   }
 }
 
+function settingsSuppression(
+  candidate: Pick<NotificationEvent, "kind" | "botId">,
+  settings: NotificationSettings,
+): SuppressionReason | undefined {
+  if (!settings.enabled) return "disabled";
+  if (settings.focusDnd) return "focus_dnd";
+  if (candidate.kind !== "approval" && settings.mutedBotIds?.has(candidate.botId)) return "bot_muted";
+  return undefined;
+}
+
 export function evaluateNotificationPolicy(
   candidate: Pick<NotificationEvent, "kind" | "botId">,
   visibility: NotificationVisibility,
@@ -292,11 +313,8 @@ export function evaluateNotificationPolicy(
   now: number,
   cooldownMs = DEFAULT_MESSAGE_COOLDOWN_MS,
 ): NotificationDecision {
-  if (!settings.enabled) return { notify: false, reason: "disabled" };
-  if (settings.focusDnd) return { notify: false, reason: "focus_dnd" };
-  if (candidate.kind !== "approval" && settings.mutedBotIds?.has(candidate.botId)) {
-    return { notify: false, reason: "bot_muted" };
-  }
+  const reason = settingsSuppression(candidate, settings);
+  if (reason) return { notify: false, reason };
   const focused =
     visibility.lifecycle === "active" &&
     !visibility.modalCoversChat &&
@@ -388,9 +406,14 @@ export async function deliverRoutedNotification(
   overrides?: Partial<NotificationDeliveryDeps>,
 ): Promise<NotificationDeliveryOutcome> {
   const deps: NotificationDeliveryDeps = { ...defaultDeliveryDeps, ...overrides };
+  // Each activation publishes a fresh object, even if the backend hasn't changed.
+  const target = deps.getAvailability();
+  const reportFailure = (reason?: string) => {
+    if (target === deps.getAvailability()) deps.onPetFailure(reason ?? "pet_delivery_failed");
+  };
   const route = routeNotification(
     item.event,
-    deps.getAvailability(),
+    target,
     item.constraint ? { constraint: item.constraint } : undefined,
   );
   if (!route.pet && !route.system) {
@@ -409,9 +432,7 @@ export async function deliverRoutedNotification(
       safeSendPet(deps.sendPet, item.event),
       safeSendSystem(deps.sendSystem, item.event.payload),
     ]);
-    if (!petResult.delivered) {
-      deps.onPetFailure(petResult.reason ?? "pet_delivery_failed");
-    }
+    if (!petResult.delivered) reportFailure(petResult.reason);
     return {
       event: item.event,
       route,
@@ -434,8 +455,9 @@ export async function deliverRoutedNotification(
         fellBackToSystem: false,
       };
     }
-    deps.onPetFailure(petResult.reason ?? "pet_delivery_failed");
-    if (route.fallbackToSystemOnPetFailure) {
+    reportFailure(petResult.reason);
+    // A mute or Focus DND may have started while the native send was pending.
+    if (route.fallbackToSystemOnPetFailure && !settingsSuppression(item.event, currentSettings())) {
       const systemResult = await safeSendSystem(deps.sendSystem, item.event.payload);
       return {
         event: item.event,
@@ -467,7 +489,15 @@ export async function deliverRoutedNotification(
   };
 }
 
-type TrackedWork = { state: Work["state"]; outcome?: Work["outcome"]; phase: Work["phase"] };
+// Owner-local work IDs can coincide on two machines. Include the conversation in
+// the replacement tag, and the individual attempt only in the dismissible pet ID.
+function workKey(threadId: string, workId: string): string {
+  return `work:${workId.length}:${workId}:${threadId}`;
+}
+
+function workBubbleId(threadId: string, workId: string, attempt: string | number): string {
+  return `${workKey(threadId, workId)}:${attempt}`;
+}
 
 /**
  * Stateful transition pipeline:
@@ -479,8 +509,8 @@ export class DesktopNotificationController {
   private initialized = false;
   private seenMessageIds = new Set<string>();
   private seenAttentionLevels = new Map<string, SeenAttentionLevel>();
-  private workStates = new Map<string, TrackedWork>();
-  private notifiedWorkEnds = new Map<string, number>();
+  private workStates = new Map<string, Work["state"]>();
+  private notifiedWorkEnds = new Map<string, { notifiedAt: number; updatedAt?: number }>();
   private remoteDoneWorkIds = new Map<string, Set<string>>();
   private lastMessageNotifiedAtByBot = new Map<string, number>();
   private readonly cooldownMs: number;
@@ -489,40 +519,24 @@ export class DesktopNotificationController {
     this.cooldownMs = options?.cooldownMs ?? DEFAULT_MESSAGE_COOLDOWN_MS;
   }
 
-  private rememberMessageId(id: string) {
-    if (this.seenMessageIds.has(id)) return;
-    if (this.seenMessageIds.size >= MAX_SEEN_MESSAGE_IDS) {
-      const oldest = this.seenMessageIds.values().next().value;
-      if (oldest !== undefined) this.seenMessageIds.delete(oldest);
-    }
-    this.seenMessageIds.add(id);
-  }
-
-  private rememberAttention(id: string, level: SeenAttentionLevel) {
-    if (!this.seenAttentionLevels.has(id) && this.seenAttentionLevels.size >= MAX_SEEN_ATTENTION_IDS) {
-      const oldest = this.seenAttentionLevels.keys().next().value;
-      if (oldest !== undefined) this.seenAttentionLevels.delete(oldest);
-    }
-    this.seenAttentionLevels.set(id, level);
-  }
-
   private claimAttentionNotification(attentionId: string, isApproval: boolean): boolean {
     const prior = this.seenAttentionLevels.get(attentionId);
     if (prior === "baseline" || prior === "approval") return false;
     if (prior === "ask" && !isApproval) return false;
-    this.rememberAttention(attentionId, isApproval ? "approval" : "ask");
+    this.seenAttentionLevels.set(attentionId, isApproval ? "approval" : "ask");
     return true;
   }
 
   private seedBaseline(snapshot: SnapshotView) {
     this.initialized = true;
     this.seenMessageIds.clear();
-    for (const message of snapshot.messages) this.rememberMessageId(message.id);
+    for (const message of snapshot.messages) this.seenMessageIds.add(message.id);
     this.seenAttentionLevels.clear();
-    for (const attention of snapshot.attentions) this.rememberAttention(attention.id, "baseline");
+    for (const attention of snapshot.attentions) this.seenAttentionLevels.set(attention.id, "baseline");
     this.workStates.clear();
+    this.notifiedWorkEnds.clear();
     for (const work of snapshot.works) {
-      this.workStates.set(work.id, { state: work.state, outcome: work.outcome, phase: work.phase });
+      this.workStates.set(workKey(work.threadId, work.id), work.state);
     }
     this.remoteDoneWorkIds.clear();
     const localHostId = snapshot.localHost?.hostId;
@@ -577,7 +591,7 @@ export class DesktopNotificationController {
     const body = summarizeWorkBody(work, deliveryMessage);
     const fullBody = fullWorkBody(work, body, deliveryMessage);
     return {
-      id: `work:${work.id}`,
+      id: workBubbleId(bot.threadId, work.id, work.assignmentId ?? work.revision),
       kind: done ? "work_done" : "work_failed",
       botId: bot.id,
       botName: bot.name,
@@ -590,7 +604,7 @@ export class DesktopNotificationController {
         title: bot.name,
         subtitle: done ? "事项已完成" : "事项执行失败",
         body,
-        tag: `work:${work.id}`,
+        tag: workKey(bot.threadId, work.id),
         botId: bot.id,
         workId: work.id,
       },
@@ -702,8 +716,18 @@ export class DesktopNotificationController {
     const isWorkResult = message.kind === "result";
     const body = summarizeMessageBody(message);
     const fullBody = fullMessageBody(message, body);
+    let id = `msg:${message.id}`;
+    if (isWorkResult && message.workId) {
+      const work = next.works.find(w => w.id === message.workId && w.ownerBotId === bot.id);
+      const done = bot.recentDoneWorkIds?.find(item => item.id === message.workId);
+      id = workBubbleId(bot.threadId, message.workId, work?.assignmentId ?? work?.revision ?? done?.at ?? message.id);
+      // A subscribed peer's result delta can beat the directory containing its completion.
+      if (!work && !done && isRemoteBot(bot, next.localHost?.hostId)) {
+        this.notifiedWorkEnds.set(workKey(bot.threadId, message.workId), { notifiedAt: now });
+      }
+    }
     return {
-      id: isWorkResult && message.workId ? `work:${message.workId}` : `msg:${message.id}`,
+      id,
       kind: isWorkResult ? "work_done" : "message",
       botId: bot.id,
       botName: bot.name,
@@ -716,18 +740,37 @@ export class DesktopNotificationController {
         title: bot.name,
         ...(workSubtitle ? { subtitle: workSubtitle } : {}),
         body,
-        tag: message.workId && isWorkResult ? `work:${message.workId}` : `bot:${bot.id}:message`,
+        tag: message.workId && isWorkResult ? workKey(bot.threadId, message.workId) : `bot:${bot.id}:message`,
         botId: bot.id,
         ...(message.workId ? { workId: message.workId } : {}),
       },
     };
   }
 
-  private isRecentlyNotifiedWork(workId: string | undefined, now: number): boolean {
-    if (!workId) return false;
-    const at = this.notifiedWorkEnds.get(workId);
-    if (at === undefined) return false;
-    return now - at <= WORK_MESSAGE_COALESCE_MS;
+  private isRecentlyNotifiedWork(message: Message, now: number): boolean {
+    if (!message.workId || (message.kind !== "result" && message.kind !== "notice")) return false;
+    const end = this.notifiedWorkEnds.get(workKey(message.threadId, message.workId));
+    return end !== undefined && now - end.notifiedAt <= WORK_MESSAGE_COALESCE_MS;
+  }
+
+  private claimWorkEnd(work: Work, now: number): boolean {
+    const key = workKey(work.threadId, work.id);
+    const prior = this.workStates.get(key);
+    this.workStates.set(key, work.state);
+    if (work.state === "open") {
+      this.notifiedWorkEnds.delete(key);
+      return false;
+    }
+    if ((work.outcome !== "done" && work.outcome !== "failed") || prior === "ended") return false;
+    return this.claimCompletion(key, work.updatedAt, now);
+  }
+
+  private claimCompletion(key: string, updatedAt: number, now: number): boolean {
+    const previous = this.notifiedWorkEnds.get(key);
+    if (previous?.updatedAt === updatedAt) return false;
+    this.notifiedWorkEnds.set(key, { notifiedAt: now, updatedAt });
+    // A provisional entry has only the arrival time of the companion result message.
+    return !previous || previous.updatedAt !== undefined || now - previous.notifiedAt > WORK_MESSAGE_COALESCE_MS;
   }
 
   private mergeBotBatch(
@@ -766,39 +809,23 @@ export class DesktopNotificationController {
     const newMessages: Message[] = [];
     for (const message of next.messages) {
       if (!this.seenMessageIds.has(message.id)) {
-        this.rememberMessageId(message.id);
+        this.seenMessageIds.add(message.id);
         newMessages.push(message);
       }
     }
     const deliveryByWorkId = new Map<string, Message>();
     for (const message of newMessages) {
       if (message.workId && (message.kind === "result" || message.kind === "notice")) {
-        deliveryByWorkId.set(message.workId, message);
+        deliveryByWorkId.set(workKey(message.threadId, message.workId), message);
       }
     }
 
     const candidates: NotificationEvent[] = [];
-    const endedWorkIdsInBatch = new Set<string>();
-
     for (const work of next.works) {
-      const prior = this.workStates.get(work.id);
-      this.workStates.set(work.id, { state: work.state, outcome: work.outcome, phase: work.phase });
-      if (work.state === "open") {
-        this.notifiedWorkEnds.delete(work.id);
-        continue;
-      }
-      if (
-        work.state === "ended" &&
-        (work.outcome === "done" || work.outcome === "failed") &&
-        prior?.state !== "ended" &&
-        !this.notifiedWorkEnds.has(work.id)
-      ) {
-        this.notifiedWorkEnds.set(work.id, now);
-        endedWorkIdsInBatch.add(work.id);
-        const bot = botById.get(work.ownerBotId);
-        if (isNotifiableBot(bot)) {
-          candidates.push(this.buildWorkCandidate(bot, work, now, deliveryByWorkId.get(work.id)));
-        }
+      if (!this.claimWorkEnd(work, now)) continue;
+      const bot = botById.get(work.ownerBotId);
+      if (isNotifiableBot(bot)) {
+        candidates.push(this.buildWorkCandidate(bot, work, now, deliveryByWorkId.get(workKey(work.threadId, work.id))));
       }
     }
 
@@ -815,11 +842,11 @@ export class DesktopNotificationController {
       this.remoteDoneWorkIds.set(bot.id, nextIds);
       if (!isNotifiableBot(bot)) continue;
       for (const item of bot.recentDoneWorkIds) {
-        if (seen.has(item.id) || this.notifiedWorkEnds.has(item.id)) continue;
-        this.notifiedWorkEnds.set(item.id, now);
-        endedWorkIdsInBatch.add(item.id);
+        const key = workKey(bot.threadId, item.id);
+        // A reopened remote work leaves the recent-done window, then returns with a new completion time.
+        if (seen.has(item.id) || !this.claimCompletion(key, item.at, now)) continue;
         candidates.push({
-          id: `work:${item.id}`,
+          id: workBubbleId(bot.threadId, item.id, item.at),
           kind: "work_done",
           botId: bot.id,
           botName: bot.name,
@@ -831,7 +858,7 @@ export class DesktopNotificationController {
             title: bot.name,
             subtitle: "事项已完成",
             body: "后台事项已完成，点击查看结果",
-            tag: `work:${item.id}`,
+            tag: key,
             botId: bot.id,
             workId: item.id,
           },
@@ -844,9 +871,7 @@ export class DesktopNotificationController {
     const approvalBotIds = new Set<string>();
     const perBotMessage = new Map<string, NotificationEvent>();
     for (const message of newMessages) {
-      if (message.workId && (endedWorkIdsInBatch.has(message.workId) || this.isRecentlyNotifiedWork(message.workId, now))) {
-        if (message.kind === "result" || message.kind === "notice") continue;
-      }
+      if (this.isRecentlyNotifiedWork(message, now)) continue;
       const bot = botByThreadId.get(message.threadId);
       if (!isNotifiableBot(bot)) continue;
       if (!isBotReplyMessage(message, bot)) continue;
@@ -882,6 +907,8 @@ export class DesktopNotificationController {
     }
 
     this.mergeBotBatch(candidates, approvals, approvalBotIds, perBotMessage);
+    trimSeenHistory(this.seenMessageIds, next.messages);
+    trimSeenHistory(this.seenAttentionLevels, next.attentions);
     return candidates;
   }
 
@@ -906,14 +933,8 @@ export class DesktopNotificationController {
 
     for (const message of deltaMessages) {
       if (this.seenMessageIds.has(message.id)) continue;
-      this.rememberMessageId(message.id);
-      if (
-        message.workId &&
-        (message.kind === "result" || message.kind === "notice") &&
-        this.isRecentlyNotifiedWork(message.workId, now)
-      ) {
-        continue;
-      }
+      this.seenMessageIds.add(message.id);
+      if (this.isRecentlyNotifiedWork(message, now)) continue;
       const bot = botByThreadId.get(message.threadId);
       if (!isNotifiableBot(bot)) continue;
       if (!isBotReplyMessage(message, bot)) continue;
@@ -951,6 +972,8 @@ export class DesktopNotificationController {
 
     const candidates: NotificationEvent[] = [];
     this.mergeBotBatch(candidates, approvals, approvalBotIds, perBot);
+    trimSeenHistory(this.seenMessageIds, next.messages);
+    trimSeenHistory(this.seenAttentionLevels, next.attentions);
     return candidates;
   }
 
@@ -960,21 +983,7 @@ export class DesktopNotificationController {
     now: number,
   ): NotificationEvent[] {
     if (!this.initialized) return [];
-    const prior = this.workStates.get(work.id);
-    this.workStates.set(work.id, { state: work.state, outcome: work.outcome, phase: work.phase });
-    if (work.state === "open") {
-      this.notifiedWorkEnds.delete(work.id);
-      return [];
-    }
-    if (
-      work.state !== "ended" ||
-      (work.outcome !== "done" && work.outcome !== "failed") ||
-      prior?.state === "ended" ||
-      this.notifiedWorkEnds.has(work.id)
-    ) {
-      return [];
-    }
-    this.notifiedWorkEnds.set(work.id, now);
+    if (!this.claimWorkEnd(work, now)) return [];
     const bot = next.bots.find(item => item.id === work.ownerBotId);
     if (!isNotifiableBot(bot)) return [];
     return [this.buildWorkCandidate(bot, work, now)];
@@ -990,6 +999,7 @@ export class DesktopNotificationController {
       ?? next.bots.find(item => item.threadId === attention.threadId);
     if (!isNotifiableBot(bot)) return [];
     const candidate = this.buildAttentionCandidate(next, bot, attention, now);
+    trimSeenHistory(this.seenAttentionLevels, next.attentions);
     return candidate ? [candidate] : [];
   }
 

@@ -250,11 +250,12 @@ fn events() -> &'static (
 }
 
 fn push_event(event: VoiceNativeEvent) {
-    let (tx, rx) = events();
-    if tx.try_send(event.clone()).is_err() {
-        // Drop oldest level event if consumer lags, keeping stream callbacks strictly non-blocking.
-        let _ = rx.try_recv();
+    let tx = &events().0;
+    // Level samples are disposable. Never let one evict an interruption or duration limit.
+    if event.kind == "level" {
         let _ = tx.try_send(event);
+    } else {
+        let _ = tx.force_send(event);
     }
 }
 
@@ -510,6 +511,18 @@ pub async fn cancel() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_updates_never_discard_a_recorder_interruption() {
+        let (tx, rx) = events();
+        let interrupted = VoiceNativeEvent::interrupted("audio-capture");
+        push_event(interrupted.clone());
+        for _ in 0..=tx.capacity().unwrap() {
+            push_event(VoiceNativeEvent::level(0.4));
+        }
+        let pending = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(pending.contains(&interrupted));
+    }
 
     #[test]
     fn encodes_standard_16khz_mono_16bit_pcm_wav_header() {

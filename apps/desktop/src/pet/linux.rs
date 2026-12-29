@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
@@ -59,20 +59,21 @@ impl PetInstanceLock {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|_| PetLockError::Io)?;
         }
-        let mut file = OpenOptions::new()
+        // The fallback directory may be shared. Only the kernel lock is authoritative.
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(path)
             .map_err(|_| PetLockError::Io)?;
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Err(PetLockError::Io);
+        }
         match file.try_lock() {
-            Ok(()) => {
-                let _ = file.set_len(0);
-                let _ = write!(file, "{}\n", std::process::id());
-                let _ = file.flush();
-                Ok(Self { _file: file })
-            }
+            Ok(()) => Ok(Self { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => Err(PetLockError::AlreadyHeld),
             Err(std::fs::TryLockError::Error(_)) => Err(PetLockError::Io),
         }
@@ -519,6 +520,7 @@ struct PetWindowRuntime {
     frame_timer: RefCell<Option<(u32, glib::SourceId)>>,
     snap_timer: RefCell<Option<glib::SourceId>>,
     last_frame_at: RefCell<Option<Instant>>,
+    display_closed_signal: RefCell<Option<glib::SignalHandlerId>>,
     monitors_signal: RefCell<Option<(gio::ListModel, glib::SignalHandlerId)>>,
 }
 
@@ -1725,6 +1727,9 @@ impl PetWindowRuntime {
     fn destroy(&self) {
         self.cancel_timers();
         self.screensaver_subs.borrow_mut().clear();
+        if let Some(id) = self.display_closed_signal.borrow_mut().take() {
+            self.display.disconnect(id);
+        }
         if let Some((model, handler_id)) = self.monitors_signal.borrow_mut().take() {
             model.disconnect(handler_id);
         }
@@ -1758,7 +1763,7 @@ struct LinuxPetHost {
     css_installed_on_display: bool,
     main_destroy_hooked: bool,
     fullscreen_watch_enabled: bool,
-    last_fullscreen_active: bool,
+    last_fullscreen_active: Option<bool>,
     main_fullscreen_signal: Option<(gtk4::Window, glib::SignalHandlerId)>,
     x11_fullscreen_timer: Option<glib::SourceId>,
     pending_focus_timer: Option<glib::SourceId>,
@@ -1775,7 +1780,7 @@ impl Default for LinuxPetHost {
             css_installed_on_display: false,
             main_destroy_hooked: false,
             fullscreen_watch_enabled: false,
-            last_fullscreen_active: false,
+            last_fullscreen_active: None,
             main_fullscreen_signal: None,
             x11_fullscreen_timer: None,
             pending_focus_timer: None,
@@ -1886,15 +1891,15 @@ impl LinuxPetHost {
             return;
         }
         let active = self.query_fullscreen_active();
-        if active != self.last_fullscreen_active {
-            self.last_fullscreen_active = active;
+        if self.last_fullscreen_active != Some(active) {
+            self.last_fullscreen_active = Some(active);
             push_event(PetNativeEvent::fullscreen_changed(active));
         }
     }
 
     fn stop_fullscreen_watch(&mut self) {
         self.fullscreen_watch_enabled = false;
-        self.last_fullscreen_active = false;
+        self.last_fullscreen_active = None;
         if let Some(timer) = self.x11_fullscreen_timer.take() {
             timer.remove();
         }
@@ -2154,13 +2159,15 @@ impl LinuxPetHost {
             saved_position: RefCell::new(init_pos),
             anim: RefCell::new(initial_anim),
             screen_locked: RefCell::new(false),
-            last_reported_visible: RefCell::new(true),
+            // The previous window sent false on unmap. Publish true on every new map.
+            last_reported_visible: RefCell::new(false),
             screensaver_subs: RefCell::new(Vec::new()),
             drag: RefCell::new(DragState::default()),
             long_press_timer: RefCell::new(None),
             frame_timer: RefCell::new(None),
             snap_timer: RefCell::new(None),
             last_frame_at: RefCell::new(None),
+            display_closed_signal: RefCell::new(None),
             monitors_signal: RefCell::new(None),
         });
 
@@ -2975,7 +2982,7 @@ impl LinuxPetHost {
         // Detect unexpected X11 display closure / window loss for runtime circuit breaking.
         {
             let weak = Rc::downgrade(&runtime);
-            display.connect_closed(move |_, is_error| {
+            let handler_id = display.connect_closed(move |_, is_error| {
                 if let Some(rt) = weak.upgrade() {
                     rt.cancel_timers();
                     let weak_cleanup = Rc::downgrade(&rt);
@@ -2999,6 +3006,7 @@ impl LinuxPetHost {
                     }));
                 }
             });
+            *runtime.display_closed_signal.borrow_mut() = Some(handler_id);
         }
 
         // Multi-monitor hotplug / resolution change recovery.
@@ -3453,8 +3461,13 @@ impl PetPlatformBackend for LinuxPetBackend {
         if let Some(main_win) = find_main_gtk_window() {
             if enabled {
                 main_win.add_css_class(HIDE_ON_CLOSE_CLASS);
-            } else {
+            } else if main_win.has_css_class(HIDE_ON_CLOSE_CLASS) {
                 main_win.remove_css_class(HIDE_ON_CLOSE_CLASS);
+                // With the pet gone, a hidden main window has no way back into the task switcher.
+                if !main_win.is_visible() {
+                    main_win.minimize();
+                    main_win.set_visible(true);
+                }
             }
         }
         Ok(())
@@ -3549,6 +3562,61 @@ mod tests {
             Some((PetWorkStatusKind::Unseen, ref item)) if item.work_id.as_deref() == Some("w-done-1")
         ));
         assert!(!menu_state.borrow().is_visible());
+    }
+
+    #[test]
+    fn pet_instance_lock_rejects_links_and_never_overwrites_existing_contents() {
+        let dir = std::env::temp_dir().join(format!("deepbot-lock-links-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("existing");
+        let link = dir.join("link");
+        std::fs::write(&target, "preserve me").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let rejected = PetInstanceLock::try_acquire(&link).is_err();
+        let original = std::fs::read_to_string(&target).unwrap();
+        let restored = PetInstanceLock::try_acquire(&target).is_ok();
+        let contents = std::fs::read_to_string(&target).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(original, "preserve me");
+        assert_eq!(contents, "preserve me");
+        assert!(rejected);
+        assert!(restored);
+    }
+
+    #[test]
+    #[ignore = "requires a private Xwayland display and isolated GTK session"]
+    fn verify_pet_recreation_and_hidden_main_window() {
+        gtk4::init().unwrap();
+        let main = gtk4::Window::builder().title("DeepBot").build();
+        main.add_css_class(MAIN_WINDOW_CLASS);
+        main.present();
+        let mut backend = LinuxPetBackend;
+        let mut restored = true;
+        let mut visible_events = Vec::new();
+        let mut fullscreen_events = Vec::new();
+        for _ in 0..3 {
+            backend.set_fullscreen_watch(true).unwrap();
+            assert!(backend.show(&PetRenderState::default(), None).ok);
+            backend.set_hide_on_close(true).unwrap();
+            assert!(hide_main_gtk_window());
+            assert!(!main.is_visible());
+            assert!(backend.hide().ok);
+            backend.set_fullscreen_watch(false).unwrap();
+            backend.set_hide_on_close(false).unwrap();
+            restored &= main.is_visible();
+            main.present();
+            while let Ok(event) = super::super::events().1.try_recv() {
+                if event.kind == "pet_visibility_changed" {
+                    visible_events.push(event.active.unwrap());
+                } else if event.kind == "fullscreen_changed" {
+                    fullscreen_events.push(event.active.unwrap());
+                }
+            }
+        }
+        main.destroy();
+        assert!(restored, "main window has no entry point when pet is hidden");
+        assert_eq!(visible_events, [true, false, true, false, true, false]);
+        assert_eq!(fullscreen_events, [false; 3]);
     }
 
     #[test]

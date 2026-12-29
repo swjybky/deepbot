@@ -4,6 +4,7 @@ import type { Snapshot } from "../../../packages/agent/src/protocol";
 import { setAgentTransport } from "../ui/services/agent";
 import {
   connectAgent,
+  rtAttentions,
   rtBots,
   rtLocalHost,
   rtMessages,
@@ -29,7 +30,9 @@ import {
   currentPetBubbles,
   deliverPetNotification,
   handleDesktopPetWindowEvent,
+  handlePetQuickInput,
   petAvailability,
+  petTargetBot,
   resetDesktopPetState,
 } from "../ui/state/desktop-pet";
 import {
@@ -417,6 +420,24 @@ test("computePetBadgeCounts aligns with unread.ts, excludes muted/hidden bots, a
   // Muted bot's open approval + guest's own open approval count; resolved, decision, hidden, and other-guest approvals do not.
   expect(counts.pendingApprovalCount).toBe(2);
   expect([...counts.openApprovalAttentionIds].sort()).toEqual(["att-guest-mine", "att-ok"]);
+});
+
+test("explicit stale pet targets never fall through to another chat", () => {
+  const previousBots = rtBots();
+  const previousId = currentBotId();
+  try {
+    rtBots.set([{
+      id: "remaining", threadId: "dm:remaining", name: "小菜", shape: "flower",
+      color: "#9EC5A7", instructions: "", modelConfigId: "default", folders: [], workspace: "/tmp",
+    }]);
+    expect(petTargetBot()?.id).toBe("remaining");
+    expect(petTargetBot("removed")).toBeUndefined();
+    expect(handlePetQuickInput({ botId: "removed" })).toBeNull();
+    expect(currentBotId()).toBe(previousId);
+  } finally {
+    rtBots.set(previousBots);
+    currentBotId.set(previousId);
+  }
 });
 
 test("clicking × dismisses bubble and clears unread/unseen once last bubble for bot is closed, while clicking bubble jumps to chat", async () => {
@@ -976,28 +997,6 @@ test("buildPetUnseenReminderItems combines unseen completed works and unread mes
     { id: "xiaoan", threadId: "dm:xiaoan", name: "小安", shape: "drop" as const, color: "#E85D75", tasks: [], lastReplyAt: 500 },
     { id: "muted", threadId: "dm:muted", name: "静音", shape: "drop" as const, color: "#999999", tasks: [], lastReplyAt: 600 },
   ];
-  const works = [
-    {
-      id: "w-done-1",
-      ownerBotId: "xiaobo",
-      threadId: "dm:xiaobo",
-      title: "整理发布清单",
-      goal: "整理发布清单",
-      criteria: [],
-      scope: "",
-      state: "ended" as const,
-      outcome: "done" as const,
-      phase: "done" as const,
-      revision: 2,
-      artifactIds: [],
-      progress: "已完成",
-      createdAt: 300,
-      updatedAt: 400,
-      reviewAttempts: 0,
-      sourceMessageIds: [],
-      cwd: "/tmp",
-    },
-  ];
   const messagesByThread = new Map<string, Message[]>([
     [
       "dm:xiaobo",
@@ -1033,9 +1032,8 @@ test("buildPetUnseenReminderItems combines unseen completed works and unread mes
   const items = buildPetUnseenReminderItems({
     activeBots,
     unseenWorkItems: [
-      { id: "w-done-1", workId: "w-done-1", botId: "xiaobo", botName: "小波", botColor: "#5C7CFA", title: "整理发布清单" },
+      { id: "w-done-1", workId: "w-done-1", completedAt: 400, botId: "xiaobo", botName: "小波", botColor: "#5C7CFA", title: "整理发布清单" },
     ],
-    works,
     messagesByThread,
     attentions: [],
     unreadBotIds: new Set(["xiaocai", "xiaobo", "xiaoan", "muted"]),
@@ -1066,9 +1064,8 @@ test("buildPetUnseenReminderItems combines unseen completed works and unread mes
   const bothItems = buildPetUnseenReminderItems({
     activeBots,
     unseenWorkItems: [
-      { id: "w-done-1", workId: "w-done-1", botId: "xiaobo", botName: "小波", botColor: "#5C7CFA", title: "整理发布清单" },
+      { id: "w-done-1", workId: "w-done-1", completedAt: 400, botId: "xiaobo", botName: "小波", botColor: "#5C7CFA", title: "整理发布清单" },
     ],
-    works,
     messagesByThread,
     attentions: [],
     unreadBotIds: new Set(["xiaobo", "xiaoan"]),
@@ -1425,6 +1422,24 @@ test("pet hover stacks unread messages, unseen completed works, and running task
     expect(unseenDoneWorkIds("xiaobo").size).toBe(0);
     expect(isUnread(bots().find((b) => b.id === "xiaobo")!)).toBe(false);
     expect(stub.updateCalls.at(-1)?.badgeCount).toBe(0);
+
+    // A question can refer to a running work. Dismissing it reads the message without answering.
+    rtAttentions.set([{
+      id: "ask-an", botId: "xiaoan", threadId: "dm:xiaoan", workId: "pending-an",
+      kind: "decision", state: "open", options: [], question: "要继续吗？", createdAt: 400,
+    }]);
+    markUnread("xiaoan");
+    handleDesktopPetWindowEvent({ type: "pet_hover_changed", hovered: false });
+    await flushMicrotasks();
+    handleDesktopPetWindowEvent({ type: "pet_hover_changed", hovered: true });
+    await flushMicrotasks();
+    const ask = currentPetBubbles().find((bubble) => bubble.kind === "ask");
+    expect(ask?.workId).toBe("pending-an");
+    handleDesktopPetWindowEvent({ type: "bubble_dismissed", bubbleId: ask!.id });
+    await flushMicrotasks();
+    expect(isUnread(bots().find((b) => b.id === "xiaoan")!)).toBe(false);
+    expect(rtAttentions()[0]?.state).toBe("open");
+    rtAttentions.set([]);
   } finally {
     setPreference("desktopPetEnabled", false);
     resetDesktopPetState();

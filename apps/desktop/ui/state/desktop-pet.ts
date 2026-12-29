@@ -406,6 +406,8 @@ function syncFullscreenWatchIfChanged(enabled: boolean) {
   }
   if (lastFullscreenWatch === enabled) return;
   lastFullscreenWatch = enabled;
+  // A stopped listener's last fullscreen observation is stale.
+  if (!enabled) fullscreenActive.set(false);
   void setDesktopPetFullscreenWatch(enabled);
 }
 
@@ -774,9 +776,12 @@ export const petBotOptions = computed(() => buildPetBotOptions(bots(), isUnread)
 
 export function petTargetBot(requestedId?: string): PetBotOption | undefined {
   const options = petBotOptions();
-  const requested = requestedId?.trim();
-  return options.find((opt) => opt.id === requested)
-    ?? resolvePetTargetBot(preferences().desktopPetTargetBotId, options);
+  // A delayed input event belongs to the Bot selected at press time, even if it has since disappeared.
+  if (requestedId !== undefined) {
+    const requested = requestedId.trim();
+    return options.find((opt) => opt.id === requested);
+  }
+  return resolvePetTargetBot(preferences().desktopPetTargetBotId, options);
 }
 
 /**
@@ -822,6 +827,7 @@ export function computePetBadgeCounts<T extends PetBadgeBotLike>(
 }
 
 const MAX_PET_WORK_ITEMS = 50;
+type CompletedPetWork = PetWorkItem & { completedAt: number };
 
 function compactWorkText(raw: string | undefined, maxChars: number): string {
   const cleaned = (raw ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
@@ -839,7 +845,7 @@ export function buildPetWorkItems(
   overview: { available: boolean; running: readonly WorkOverviewRow[]; done: readonly WorkOverviewRow[] },
   works: readonly Work[],
   unseenIdsForBot: (botId: string) => ReadonlyMap<string, number>,
-): { runningItems: PetWorkItem[]; unseenItems: PetWorkItem[] } {
+): { runningItems: PetWorkItem[]; unseenItems: CompletedPetWork[] } {
   if (!overview.available) return { runningItems: [], unseenItems: [] };
 
   const workById = new Map<string, Work>();
@@ -893,33 +899,33 @@ export function buildPetWorkItems(
   }
   runningEntries.sort((a, b) => b.sortAt - a.sortAt || (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0));
 
-  const unseenEntries: { item: PetWorkItem; sortAt: number }[] = [];
+  const unseenEntries: CompletedPetWork[] = [];
   for (const row of overview.done) {
     if (row.unseen <= 0) continue;
     const unseenMap = unseenIdsForBot(row.id);
     for (const [workId, at] of unseenMap) {
-      const work = workById.get(workId);
+      // Remote work IDs are local to their owner. Never borrow another Bot's title.
+      const local = workById.get(workId);
+      const work = local?.ownerBotId === row.id ? local : undefined;
       const title = compactWorkText(work?.title, 48) || compactWorkText(work?.goal, 48) || "已完成任务";
       const subtitle = row.hostLabel || undefined;
       unseenEntries.push({
-        sortAt: work?.updatedAt || at || 0,
-        item: {
-          id: workId,
-          workId,
-          botId: row.id,
-          botName: row.name,
-          botColor: row.color,
-          title,
-          ...(subtitle ? { subtitle } : {}),
-        },
+        completedAt: at,
+        id: workId,
+        workId,
+        botId: row.id,
+        botName: row.name,
+        botColor: row.color,
+        title,
+        ...(subtitle ? { subtitle } : {}),
       });
     }
   }
-  unseenEntries.sort((a, b) => b.sortAt - a.sortAt || (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0));
+  unseenEntries.sort((a, b) => b.completedAt - a.completedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
   return {
     runningItems: runningEntries.slice(0, MAX_PET_WORK_ITEMS).map((e) => e.item),
-    unseenItems: unseenEntries.slice(0, MAX_PET_WORK_ITEMS).map((e) => e.item),
+    unseenItems: unseenEntries.slice(0, MAX_PET_WORK_ITEMS),
   };
 }
 
@@ -980,8 +986,7 @@ function latestIncomingMessageForBot(
 
 export interface BuildPetUnseenReminderInputs {
   activeBots: readonly Bot[];
-  unseenWorkItems: readonly PetWorkItem[];
-  works: readonly Work[];
+  unseenWorkItems: readonly CompletedPetWork[];
   messagesByThread: ReadonlyMap<string, readonly Message[]>;
   attentions: readonly Attention[];
   unreadBotIds: ReadonlySet<string>;
@@ -999,14 +1004,12 @@ export interface BuildPetUnseenReminderInputs {
  * - Sorts newest-first so stacked cards grow cleanly from bottom (near the pet) upward.
  */
 export function buildPetUnseenReminderItems(inputs: BuildPetUnseenReminderInputs): PetUnseenReminderItem[] {
-  const workById = new Map<string, Work>(inputs.works.map((w) => [w.id, w]));
   const items: PetUnseenReminderItem[] = [];
   const latestUnseenWorkAtByBot = new Map<string, number>();
 
   for (const workItem of inputs.unseenWorkItems) {
     if (inputs.mutedBotIds.has(workItem.botId)) continue;
-    const work = workItem.workId ? workById.get(workItem.workId) : undefined;
-    const sortAt = work?.updatedAt || work?.createdAt || 0;
+    const sortAt = workItem.completedAt;
     const prevAt = latestUnseenWorkAtByBot.get(workItem.botId) ?? -1;
     if (sortAt > prevAt) latestUnseenWorkAtByBot.set(workItem.botId, sortAt);
 
@@ -1098,12 +1101,6 @@ export function buildPetUnseenReminderItems(inputs: BuildPetUnseenReminderInputs
   return items;
 }
 
-function currentFocusedBotId(): string {
-  const active = typeof lifecycle === "function" ? lifecycle() === "active" : true;
-  if (!active || modalCoversChat()) return "";
-  return currentBotId();
-}
-
 function computeCurrentRenderState(now = Date.now()): PetRenderState {
   bubbleRevision();
   unseenReminderRevision();
@@ -1119,7 +1116,8 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
   const botById = new Map<string, RuntimeBot>(activeRuntimeBots.map((b) => [b.id, b]));
   const accountId = rtAccount()?.accountId;
   const attentions = rtAttentions();
-  const focusedBotId = currentFocusedBotId();
+  const active = typeof lifecycle === "function" ? lifecycle() === "active" : true;
+  const focusedBotId = active && !modalCoversChat() ? currentBotId() : "";
 
   const badges = computePetBadgeCounts(uiBots, attentions, mutedBotIds, isUnread, accountId);
 
@@ -1183,7 +1181,6 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
   const unseenReminderItems = buildPetUnseenReminderItems({
     activeBots: uiBots,
     unseenWorkItems: unseenItems,
-    works,
     messagesByThread: rtMessagesByThread(),
     attentions,
     unreadBotIds: badges.unreadBotIds,
@@ -1197,7 +1194,7 @@ function computeCurrentRenderState(now = Date.now()): PetRenderState {
       active: isActivePet,
       dnd,
       suppressed: Boolean(voice) || panelOpen,
-      periodicSuppressed: bubbleStack.bubbles.length > 0,
+      periodicSuppressed: bubbleStack.bubbles.length > 0 || (active && prefs.desktopNotificationsOnlyWhenInactive),
       items: unseenReminderItems,
     },
     now,
@@ -1302,11 +1299,11 @@ export function dismissPetBubble(bubbleId?: string, now = Date.now()) {
 
   if (bubbleId && isUnseenReminderBubbleId(bubbleId)) {
     const item = unseenReminder.findItem(bubbleId);
-    const hasSeparateUnread = item ? unseenReminder.hasItem(`reminder:unread:${item.botId}`) : false;
+    const hasSeparateUnread = item?.kind === "work_done" && unseenReminder.hasItem(`reminder:unread:${item.botId}`);
     const dismissed = unseenReminder.dismiss(bubbleId, now);
     batch(() => {
-      if (item) {
-        if (item.workId) {
+      if (item && dismissed) {
+        if (item.kind === "work_done" && item.workId) {
           markDoneWorksSeen(item.botId, new Set([item.workId]));
           const hasMoreUnseenWork = untracked(() => unseenDoneWorkIds(item.botId).size > 0);
           if (!hasMoreUnseenWork && !hasSeparateUnread) {
@@ -1547,7 +1544,7 @@ export function handlePetWorkItemClick(event: {
   }
   if (untracked(modal) !== null) closeModal();
   const hasLocalWork = Boolean(
-    targetWorkId && untracked(() => rtWorks().some((w) => w.id === targetWorkId)),
+    targetWorkId && untracked(() => rtWorks().some((w) => w.id === targetWorkId && w.ownerBotId === targetBotId)),
   );
   openBot(targetBotId, hasLocalWork ? undefined : event.kind === "running" ? "running" : "done");
   requestChatScrollToBottom();
@@ -1615,6 +1612,7 @@ export function handleDesktopPetWindowEvent(event: PetNativeWindowEvent) {
     return;
   }
   if (event.type === "fullscreen_changed") {
+    if (!lastFullscreenWatch) return;
     fullscreenActive.set(event.active);
     if (event.active && untracked(() => preferences().desktopPetHideOnFullscreen)) {
       cancelPetVoiceSession();
@@ -1788,7 +1786,6 @@ export function connectDesktopPet() {
     const cap = capability();
     const prefs = preferences();
     focusDndRevision();
-    const fsActive = fullscreenActive();
     const manualHide = manualHideState();
     const failure = runtimeFailure();
     if (!ready) return;
@@ -1800,7 +1797,6 @@ export function connectDesktopPet() {
         clearManualHideTimer();
         manualHideState.set({ active: false });
       }
-      if (fsActive) fullscreenActive.set(false);
     }
 
     syncFullscreenWatchIfChanged(
@@ -1821,7 +1817,7 @@ export function connectDesktopPet() {
       focusDndActive,
       focusDndUntil: prefs.focusDndUntil,
       hideOnFullscreen: prefs.desktopPetHideOnFullscreen,
-      fullscreenActive: prefs.desktopPetEnabled ? fsActive : false,
+      fullscreenActive: fullscreenActive(),
       manualHide: prefs.desktopPetEnabled ? manualHide : { active: false },
     });
 
@@ -1855,10 +1851,7 @@ export function connectDesktopPet() {
     const gen = ++syncGeneration;
     windowPhase = "showing";
     enqueueWindowOp(async () => {
-      if (gen !== syncGeneration) {
-        if (windowPhase === "showing") windowPhase = "closed";
-        return;
-      }
+      if (gen !== syncGeneration) return;
       const initialRender = untracked(computeCurrentRenderState);
       const savedPos = untracked(() => preferences().desktopPetPosition);
       const res = await showDesktopPetWindow(initialRender, savedPos);
@@ -1887,8 +1880,9 @@ export function connectDesktopPet() {
     const key = renderStateKey(render);
     if (key === lastSentStateKey) return;
     lastSentStateKey = key;
+    const gen = syncGeneration;
     void updateDesktopPetWindow(render).then((res) => {
-      if (!res.ok && untracked(availability).status === "active") {
+      if (!res.ok && gen === syncGeneration && untracked(availability).status === "active") {
         reportDesktopPetRuntimeFailure(res.detail ?? res.reason ?? "update_failed");
       }
     });

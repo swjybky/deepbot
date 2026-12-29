@@ -273,7 +273,8 @@ fn default_voice_space_model_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn default_runtime_dirs(model_file: Option<&Path>) -> Vec<PathBuf> {
+// Selecting a model authorizes reading data, never loading code next to it.
+fn default_runtime_dirs() -> Vec<PathBuf> {
     if let Some(override_dir) = std::env::var_os("DEEPBOT_LOCAL_ASR_RUNTIME") {
         let s = override_dir.to_string_lossy();
         if s.trim().is_empty() {
@@ -287,16 +288,6 @@ fn default_runtime_dirs(model_file: Option<&Path>) -> Vec<PathBuf> {
         let s = vs_runtime.to_string_lossy();
         if !s.trim().is_empty() {
             push_unique_path(&mut dirs, PathBuf::from(vs_runtime));
-        }
-    }
-
-    if let Some(model) = model_file {
-        if let Some(parent) = model.parent() {
-            push_unique_path(&mut dirs, parent.to_path_buf());
-            push_unique_path(&mut dirs, parent.join("local-asr"));
-            if let Some(grand) = parent.parent() {
-                push_unique_path(&mut dirs, grand.join("local-asr"));
-            }
         }
     }
 
@@ -354,11 +345,6 @@ fn resolve_runtime_dir_from(candidates: &[PathBuf]) -> Result<PathBuf, String> {
     Err(format!(
         "未检测到本地识别引擎（{lib_name}），请确认已安装 Voice Space 或 T3 Code，或通过 VOICE_SPACE_LOCAL_ASR_RUNTIME 指定引擎目录"
     ))
-}
-
-fn find_runtime_dir(model_file: Option<&Path>) -> Result<PathBuf, String> {
-    let candidates = default_runtime_dirs(model_file);
-    resolve_runtime_dir_from(&candidates)
 }
 
 fn read_u32_le<R: Read>(r: &mut R) -> Result<u32, String> {
@@ -606,7 +592,7 @@ fn scan_models_in_dirs(dirs: &[PathBuf], runtime_dirs: &[PathBuf]) -> LocalVoice
 
 pub fn scan_models_sync() -> LocalVoiceScanResult {
     let dirs = default_voice_space_model_dirs();
-    let runtime_dirs = default_runtime_dirs(None);
+    let runtime_dirs = default_runtime_dirs();
     scan_models_in_dirs(&dirs, &runtime_dirs)
 }
 
@@ -728,7 +714,7 @@ fn inspect_model_with_runtime_dirs(raw_path: &str, runtime_dirs_override: Option
 
     let runtime_res = match runtime_dirs_override {
         Some(dirs) => resolve_runtime_dir_from(dirs),
-        None => find_runtime_dir(Some(&resolved_file)),
+        None => resolve_runtime_dir_from(&default_runtime_dirs()),
     };
 
     match runtime_res {
@@ -1451,6 +1437,18 @@ mod tests {
         assert_eq!(result.runtime_path.as_deref(), Some(rt.to_string_lossy().as_ref()));
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn model_selection_does_not_change_runtime_discovery() {
+        let dir = make_temp_dir("runtime-source");
+        let model_dir = create_fake_runtime(&dir);
+        let model = model_dir.join("voice.gguf");
+        write_synthetic_gguf(&model, &[("general.architecture", "sensevoice")]);
+        let info = inspect_model_sync(&model.to_string_lossy());
+        let expected = resolve_runtime_dir_from(&default_runtime_dirs()).ok();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(info.runtime_path.map(PathBuf::from), expected);
     }
 
     #[test]

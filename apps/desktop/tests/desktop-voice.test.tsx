@@ -35,7 +35,8 @@ import {
   voicePhase,
 } from "../ui/state/desktop-voice";
 import { preferences, setPreference } from "../ui/state/preferences";
-import { connectAgent } from "../ui/state/runtime";
+import { dismissFeedback, feedbackActionFor } from "../ui/state/feedback";
+import { connectAgent, requestPending } from "../ui/state/runtime";
 import { closeModal, composerDraftAppend, modal, openBot, settingsSection } from "../ui/state/ui";
 
 async function flush(ticks = 6) {
@@ -61,6 +62,7 @@ function makeFakeAgent() {
   const queue: (string | null)[] = [];
   let wake: ((line: string | null) => void) | null = null;
   let seq = 1;
+  let delaySend = false;
 
   const push = (msg: AgentMessage | null) => {
     const line = msg ? JSON.stringify(msg) : null;
@@ -79,6 +81,7 @@ function makeFakeAgent() {
       try {
         const parsed = JSON.parse(line) as HostMessage;
         sent.push(parsed);
+        if (delaySend && parsed.type === "message.send") return;
         if (parsed.requestId && parsed.type !== "sync") {
           push({ type: "ack", requestId: parsed.requestId, seq: seq++ });
         }
@@ -98,7 +101,11 @@ function makeFakeAgent() {
     clearSent() {
       sent.length = 0;
     },
-    emitSnapshot(voiceConfig?: VoiceConfigSummary) {
+    delayMessageAck(value: boolean) { delaySend = value; },
+    rejectMessage(requestId: string) {
+      push({ type: "error", requestId, seq: seq++, message: "发送被拒绝" });
+    },
+    emitSnapshot(voiceConfig?: VoiceConfigSummary, hideXiaobo = false, shared = false) {
       const snap: Snapshot = {
         ...emptySnapshot(),
         bots: [
@@ -116,6 +123,11 @@ function makeFakeAgent() {
           },
           {
             id: "xiaobo",
+            ...(shared ? {
+              ownershipStatus: "remote_online" as const,
+              share: { role: "guest" as const, grantId: "grant", ownerAccountId: "owner", ownerName: "分享者", hostLabel: "远端" },
+            } : {}),
+            hidden: hideXiaobo,
             threadId: "dm:xiaobo",
             name: "小波",
             shape: "jelly",
@@ -142,6 +154,9 @@ function makeFakeAgent() {
       };
       push({ type: "ready", version: 2, storage: "/tmp/test", seq: seq++ });
       push({ type: "snapshot", snapshot: snap, seq: seq++ });
+    },
+    revokeShare() {
+      push({ type: "snapshot", snapshot: emptySnapshot(), seq: seq++ });
     },
     disconnect() {
       push({ type: "fatal", message: "本机服务已退出，请重新连接", seq: seq++ });
@@ -433,6 +448,120 @@ test("hold-to-talk locks target Bot at press time, updates recording/recognizing
   } finally {
     resetDesktopVoiceStateForTests();
     resetVoiceTranscriber();
+    resetDesktopVoiceTransport();
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetAllPrefs();
+  }
+});
+
+test("hold-to-talk waits for acknowledgement and preserves a rejected message in its own draft", async () => {
+  const agent = ensureSharedAgent();
+  const petStub = createDesktopPetStubTransport();
+  const voiceStub = createDesktopVoiceStubTransport({ recording: { wavBase64: silentWav(1200), durationMs: 1200 } });
+  setDesktopPetTransport(petStub.transport);
+  setDesktopVoiceTransport(voiceStub.transport);
+  connectDesktopPet();
+  connectDesktopVoiceEvents();
+  try {
+    resetAllPrefs();
+    agent.delayMessageAck(true);
+    agent.emitSnapshot(makeConfiguredSummary());
+    setPreference("desktopPetEnabled", true);
+    await refreshDesktopPetCapability();
+    await flush();
+    setVoiceTranscriber(async () => ({ ok: true, text: "待确认的转写" }));
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush();
+    const send = agent.sent.find(c => c.type === "message.send");
+    expect(send).toBeDefined();
+    const beforeAck = currentPetBubble()?.body;
+    agent.rejectMessage(send!.requestId);
+    await flush();
+    expect(beforeAck).toContain("等待确认");
+    expect(composerDraftAppend().botId).toBe("xiaobo");
+    expect(composerDraftAppend().text).toBe("待确认的转写");
+    expect(currentPetBubble()?.body).toContain("发送失败");
+    expect(agent.sent.filter(c => c.type === "message.send").length).toBe(1);
+  } finally {
+    agent.delayMessageAck(false);
+    resetDesktopVoiceStateForTests();
+    resetDesktopVoiceTransport();
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetAllPrefs();
+  }
+});
+
+test("revoking a share before voice acknowledgement clears the pending request and preserves a copy option", async () => {
+  const agent = ensureSharedAgent();
+  const petStub = createDesktopPetStubTransport();
+  const voiceStub = createDesktopVoiceStubTransport({ recording: { wavBase64: silentWav(1200), durationMs: 1200 } });
+  setDesktopPetTransport(petStub.transport);
+  setDesktopVoiceTransport(voiceStub.transport);
+  connectDesktopPet();
+  connectDesktopVoiceEvents();
+  try {
+    resetAllPrefs();
+    agent.delayMessageAck(true);
+    agent.emitSnapshot(makeConfiguredSummary(), false, true);
+    setPreference("desktopPetEnabled", true);
+    await refreshDesktopPetCapability();
+    await flush();
+    setVoiceTranscriber(async () => ({ ok: true, text: "等待远端确认" }));
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush();
+    const send = agent.sent.find(c => c.type === "message.send")!;
+    expect(requestPending(send.requestId)).toBe(true);
+    agent.revokeShare();
+    await flush();
+    expect(requestPending(send.requestId)).toBe(false);
+    expect(feedbackActionFor("pet-voice-unsent")?.label).toBe("复制转写");
+    expect(agent.sent.filter(c => c.type === "message.send").length).toBe(1);
+  } finally {
+    dismissFeedback("pet-voice-unsent");
+    agent.delayMessageAck(false);
+    resetDesktopVoiceStateForTests();
+    resetDesktopVoiceTransport();
+    resetDesktopPetState();
+    resetDesktopPetTransport();
+    resetAllPrefs();
+  }
+});
+
+test("hold-to-talk offers a copy action instead of claiming a draft when its target disappears", async () => {
+  const agent = ensureSharedAgent();
+  const petStub = createDesktopPetStubTransport();
+  const voiceStub = createDesktopVoiceStubTransport({ recording: { wavBase64: silentWav(1200), durationMs: 1200 } });
+  setDesktopPetTransport(petStub.transport);
+  setDesktopVoiceTransport(voiceStub.transport);
+  connectDesktopPet();
+  connectDesktopVoiceEvents();
+  try {
+    resetAllPrefs();
+    agent.emitSnapshot(makeConfiguredSummary());
+    setPreference("desktopPetEnabled", true);
+    await refreshDesktopPetCapability();
+    await flush();
+    const draftSeq = composerDraftAppend().seq;
+    setVoiceTranscriber(async () => ({ ok: true, text: "请保留这段转写" }));
+    handleDesktopPetWindowEvent({ type: "voice_hold_start", botId: "xiaobo" });
+    await flush();
+    agent.emitSnapshot(makeConfiguredSummary(), true);
+    await flush();
+    handleDesktopPetWindowEvent({ type: "voice_hold_end", cancelled: false });
+    await flush();
+    expect(agent.sent.filter(c => c.type === "message.send").length).toBe(0);
+    expect(composerDraftAppend().seq).toBe(draftSeq);
+    expect(currentPetBubble()?.body).toContain("未发送");
+    expect(feedbackActionFor("pet-voice-unsent")?.label).toBe("复制转写");
+  } finally {
+    dismissFeedback("pet-voice-unsent");
+    resetDesktopVoiceStateForTests();
     resetDesktopVoiceTransport();
     resetDesktopPetState();
     resetDesktopPetTransport();

@@ -173,9 +173,14 @@ fn normalize_payload(payload: NotificationPayload) -> NormalizedNotification {
         .map(|value| sanitize_text(value, MAX_SUBTITLE_CHARS))
         .filter(|value| !value.is_empty());
     let body = sanitize_text(&payload.body, MAX_BODY_CHARS);
-    let tag = sanitize_identifier(payload.tag.as_deref(), MAX_TAG_CHARS);
-    let bot_id = sanitize_identifier(payload.bot_id.as_deref(), 128);
-    let work_id = sanitize_identifier(payload.work_id.as_deref(), 128);
+    let tag = payload
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(replacement_tag);
+    let bot_id = payload.bot_id.filter(|id| valid_activation_id(id));
+    let work_id = payload.work_id.filter(|id| valid_activation_id(id));
     NormalizedNotification {
         title: if title.is_empty() {
             APP_NAME.to_owned()
@@ -238,17 +243,22 @@ fn sanitize_text(input: &str, max_chars: usize) -> String {
     cleaned
 }
 
-fn sanitize_identifier(input: Option<&str>, max_len: usize) -> Option<String> {
-    let raw = input?.trim();
-    if raw.is_empty() {
-        return None;
+// A peer ID includes '/' and percent-encoded components. Altering it could select another Bot.
+fn valid_activation_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 4096 && id.trim() == id && !id.chars().any(char::is_control)
+}
+
+fn replacement_tag(raw: &str) -> String {
+    if raw.len() <= MAX_TAG_CHARS
+        && raw.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b':' | b'.'))
+    {
+        return raw.to_owned();
     }
-    let filtered: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
-        .take(max_len)
-        .collect();
-    (!filtered.is_empty()).then_some(filtered)
+    // The replacement key is opaque. Preserve the distinction between long or structured IDs.
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    raw.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 fn linux_summary_and_body(n: &NormalizedNotification) -> (String, String) {
@@ -1010,7 +1020,7 @@ mod windows_impl {
                 payload
                     .bot_id
                     .as_deref()
-                    .map(|id| format!("bot:{id}"))
+                    .map(|id| replacement_tag(&format!("bot:{id}")))
                     .unwrap_or_else(|| "deepbot".to_owned()),
             )
             .stdin(Stdio::null())
@@ -1049,12 +1059,31 @@ mod tests {
     }
 
     #[test]
+    fn activation_preserves_peer_identity_without_truncating_or_rewriting_ids() {
+        let mut payload = sample_payload();
+        let peer = format!("peer/share%3A{}/other", "abcd".repeat(30));
+        payload.bot_id = Some(peer.clone());
+        payload.work_id = Some("work:tool:73".into());
+        let normalized = normalize_payload(payload.clone());
+        assert_eq!(normalized.bot_id, Some(peer));
+        assert_eq!(normalized.work_id, payload.work_id);
+        payload.bot_id = Some("other\0bot".into());
+        payload.work_id = Some("x".repeat(8192));
+        let invalid = normalize_payload(payload);
+        assert_eq!(invalid.bot_id, None);
+        assert_eq!(invalid.work_id, None);
+    }
+
+    #[test]
     fn normalizes_whitespace_controls_identifiers_and_unicode_truncation() {
         let normalized = normalize_payload(sample_payload());
         assert_eq!(normalized.title, "小菜 助手");
         assert_eq!(normalized.subtitle.as_deref(), Some("事项已完成"));
         assert_eq!(normalized.body, "整理资料完成：a < b & c > d");
-        assert_eq!(normalized.tag.as_deref(), Some("bot:xiaocaimsg"));
+        assert_eq!(normalized.tag, Some(replacement_tag("bot:xiaocai/msg")));
+        assert_ne!(normalized.tag, Some(replacement_tag("bot:xiaocaimsg")));
+        let prefix = "a".repeat(MAX_TAG_CHARS);
+        assert_ne!(replacement_tag(&format!("{prefix}1")), replacement_tag(&format!("{prefix}2")));
 
         let long_cjk = "你好世界".repeat(100);
         let truncated = sanitize_text(&long_cjk, 12);

@@ -4527,8 +4527,11 @@ test("Herdr cleanup replies with the results of individual closes in the current
  core.terminals.set("t3", { ...owned, state: "live", status: "blocked", kind: "permission", app: "claude" });
  core.terminals.set("t4", { ...owned, state: "finished", status: "", app: null, reason: "exited", exit: 1 });
  core.terminals.set("t5", { ...owned, state: "live", status: "done", app: "claude" });
- core.terminals.set("t6", { ...owned, state: "live", status: "idle", app: "claude" });
+ core.terminals.set("t6", { ...owned, state: "live", status: "idle", app: "claude", labels: {} });
  core.terminals.set("t7", { ...owned, state: "live", status: "working", app: "claude" });
+ core.terminals.set("t8", { state: "live", status: "", turn: 0, screen: "", app: "bash", foreground: "bash", rootPid: 4001, pid: 4001, rootArgv: ["/bin/bash"], argv: ["/bin/bash"], labels: {} });
+ core.terminals.set("t9", { state: "live", status: "", turn: 1, screen: "", app: "bash", foreground: "bash", rootPid: 4002, pid: 4002, rootArgv: ["/bin/bash"], argv: ["/bin/bash"], labels: { "alma.session": "claude:id:s9" } });
+ core.terminals.set("t10", { state: "live", status: "", turn: 0, screen: "", app: "bash", foreground: "npm", rootPid: 4003, pid: 4099, rootArgv: ["/bin/bash"], argv: ["npm", "run", "dev"], labels: {} });
  const herdr = new HerdrConnector({ dataDir: "/nonexistent",
   config: { agents: [], controlExisting: false, hc: process.execPath, app: process.execPath }, run: core.run });
  const code = `
@@ -4548,9 +4551,9 @@ test("Herdr cleanup replies with the results of individual closes in the current
  try {
   await send(f.app, "herdr-cleanup", "清理没在跑的 Herdr 终端");
   await eventually(async () => (await f.app.ledger()).data.messages.some(message =>
-   message.author.kind === "bot" && message.threadId === "dm:xiaocai" && message.text.includes("已关闭 4 个，跳过 3 个。")),
+   message.author.kind === "bot" && message.threadId === "dm:xiaocai" && message.text.includes("已关闭 7 个，跳过 3 个。")),
   "Herdr cleanup reply in the same chat");
-  assert.deepEqual([...core.terminals.keys()], ["t2", "t3", "t7"]);
+  assert.deepEqual([...core.terminals.keys()], ["t3", "t7", "t10"]);
   assert.equal((await f.app.ledger()).data.works.length, 0);
  } finally {
   await f.cleanup();
@@ -4684,7 +4687,7 @@ test("Herdr work_start sees a newly announced agent and relays a real launch ref
  const herdr = new HerdrConnector({
   dataDir: herdrDir, observeMs: 0,
   run: async (bin, args, timeout) => {
-   if (args[0] === "run" && args.at(-1) === missing) {
+   if (args[0] === "send" && args.at(-1) === missing) {
     attempted.push(args);
     return { code: 4, stdout: "", stderr: JSON.stringify({ error: { kind: "spawn_failed", message: failure } }) };
    }
@@ -4727,7 +4730,8 @@ test("Herdr work_start sees a newly announced agent and relays a real launch ref
   const failed = (await failedWork())!;
   assert.deepEqual(failed.herdrLaunch, { assignee: "herdr", agent: missing });
   assert.equal(attempted.length, 1);
-  assert.deepEqual(attempted[0]?.slice(-2), ["--", missing]);
+  assert.equal(attempted[0]?.at(-1), missing);
+  assert.ok(core.calls.some(args => args[0] === "run" && args.includes("--keep") && !args.includes("--")));
   const ledger = await f.app.ledger();
   const assignment = ledger.data.assignments.find(assignment => assignment.workId === failed.id)!;
   assert.ok((await f.app.detailReports([assignment.id])).some(report => report.text.includes(failure)));

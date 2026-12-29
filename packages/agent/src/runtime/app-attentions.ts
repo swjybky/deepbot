@@ -80,6 +80,27 @@ export async function applyLocalAttentionResolution(
   a.value = value;
   a.answeredVia = answeredVia;
   changed(l);
+  if (a.herdrSpaceClose) {
+    const target = a.herdrSpaceClose;
+    let text = `已取消关闭 Herdr 空间「${target.name}」`;
+    if (approved) {
+      try {
+        await app.closeHerdrSpace(target.spaceId);
+        text = `已关闭 Herdr 空间「${target.name}」`;
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        text = `关闭 Herdr 空间「${target.name}」失败：${detail}`;
+      }
+    }
+    addMessage(l, {
+      threadId: a.threadId,
+      author: { kind: "bot", id: a.botId },
+      kind: "notice",
+      text,
+      requestId: `herdr-space-close-answer:${a.id}`,
+    });
+    return;
+  }
   if (a.routineDeletion) {
     const target = a.routineDeletion;
     const routine = l.data.routines.find(r => r.id === target.id && r.botId === a.botId);
@@ -206,9 +227,15 @@ export async function answerAttention(
   if (a.routineDeletion && (source.type !== "attention.reply" || (value !== "删除" && value !== "取消"))) {
     throw new Error("请在例行删除卡片上选择删除或取消");
   }
-  const approved = a.routineDeletion ? value === "删除" :
-    /^(同意|批准|确认|继续|允许|yes|approve|approved)$/i.test(value.trim()) ||
-    (a.id.startsWith("dispatch:") && value === a.options[0]);
+  if (a.herdrSpaceClose && (source.type !== "attention.reply" || (value !== "关闭空间" && value !== "取消"))) {
+    throw new Error("请在关闭空间确认卡片上选择关闭空间或取消");
+  }
+  const approved = a.routineDeletion
+    ? value === "删除"
+    : a.herdrSpaceClose
+      ? value === "关闭空间"
+      : /^(同意|批准|确认|继续|允许|yes|approve|approved)$/i.test(value.trim()) ||
+        (a.id.startsWith("dispatch:") && value === a.options[0]);
   if (a.remoteRequest) {
     let answers = source.type === "attention.reply" ? source.answers : undefined;
     const reportId = a.id.slice("report-attention:".length);
@@ -328,6 +355,9 @@ export async function answerAttentionAsBot(
       guestSource = principal;
     }
     if (guestSource && !guestSources.some(message => uniqueSourceIds.includes(message.id))) throw ownerOnly();
+    if (a.herdrSpaceClose) {
+      throw new Error("关闭 Herdr 空间必须由你本人在卡片上操作");
+    }
     if (a.routineDeletion || a.kind === "approval" || a.remoteRequest?.kind === "approval") {
       throw new Error("权限审批必须由你本人在卡片上操作");
     }

@@ -24,12 +24,15 @@ import {
   type VoiceConfigSummary,
 } from "../voice-config.ts";
 import { errorMessage } from "../wire-values.ts";
+import { readHttpText } from "./http.ts";
 import { readJson, writePrivateJson } from "./private-json.ts";
 
 export type VoiceResultPayload = { ok: boolean; message: string };
 export type VoiceTranscribePayload = { ok: boolean; text?: string; message?: string };
 
 const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
+const MAX_ASR_RESPONSE_BYTES = 1024 * 1024;
+const ASR_RESPONSE_TOO_LARGE = "语音识别服务响应过大";
 
 function decodeStrictWavBase64(wavBase64: string): Uint8Array {
   const trimmed = wavBase64.trim();
@@ -54,26 +57,24 @@ function decodeStrictWavBase64(wavBase64: string): Uint8Array {
 
 async function runCloudAsr(config: VoiceConfig, wavBase64: string, signal?: AbortSignal): Promise<string> {
   const request = buildAsrRequest(config, wavBase64);
-  const timeout = new AbortController();
-  const timer = setTimeout(() => timeout.abort(), VOICE_TIMEOUT_MS);
-  const onAbort = () => timeout.abort();
-  signal?.addEventListener("abort", onAbort, { once: true });
+  const timeout = AbortSignal.timeout(VOICE_TIMEOUT_MS);
   let response: Response;
+  let text: string;
   try {
     response = await fetch(request.url, {
       method: "POST",
       headers: request.headers,
       body: request.body,
-      signal: timeout.signal,
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
-  } catch {
+    text = await readHttpText(response, MAX_ASR_RESPONSE_BYTES, ASR_RESPONSE_TOO_LARGE);
+  } catch (error) {
     if (signal?.aborted) throw new Error("语音识别已取消");
-    throw new Error(timeout.signal.aborted ? "识别超时，请检查网络后重试" : "无法连接识别服务，请检查网络和服务地址");
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
+    if (error instanceof Error && error.message === ASR_RESPONSE_TOO_LARGE) throw error;
+    throw new Error(timeout.aborted ? "识别超时，请检查网络后重试" : "无法连接识别服务，请检查网络和服务地址");
   }
-  const body: unknown = await response.json().catch(() => null);
+  let body: unknown;
+  try { body = JSON.parse(text); } catch { body = null; }
   if (!response.ok) throw new Error(asrErrorMessage(response.status, body));
   return parseAsrResponse(body);
 }

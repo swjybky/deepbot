@@ -19,7 +19,7 @@ export const TURN_ACTIONS: Record<string, string> = {
   herdr_permission_respond: "处理 Herdr 权限审批", t3_permission_respond: "处理 T3 Code 权限审批", opencode_permission_respond: "处理 OpenCode Dev 权限审批", route_propose: "提出派活规矩",
   memory_set: "保存记忆", memory_forget: "删除记忆", folder_remember: "关联文件夹", folder_forget: "解除文件夹关联",
   project_bot_md: "读写项目 BOT.md",
-  routine_set: "保存例行", routine_delete: "请求删除例行", work_start: "发起事项", work_send: "补充事项", work_reassign: "改派事项",
+  routine_set: "保存例行", routine_delete: "请求删除例行", herdr_space_close: "请求关闭 Herdr 空间", work_start: "发起事项", work_send: "补充事项", work_reassign: "改派事项",
   work_cancel: "停止事项", work_review: "验收事项",
 };
 const readOnlyLookups = {
@@ -157,7 +157,7 @@ async function previousReceipt(app: DeepBotApp, entry: EntryRecord, name: string
       return output;
     case "routine_set":
       return "已保存例行。";
-    case "react": case "ask": case "question_answer": case "route_propose": case "routine_delete": case "work_start":
+    case "react": case "ask": case "question_answer": case "route_propose": case "routine_delete": case "herdr_space_close": case "work_start":
       return true;
   }
   const ledger = await app.ledgerSnapshot();

@@ -396,7 +396,40 @@ fn events() -> &'static (
 
 #[cfg(target_os = "linux")]
 pub(crate) fn push_event(event: PetNativeEvent) {
-    let _ = events().0.try_send(event);
+    enqueue_event(&events().0, event);
+}
+
+#[cfg(target_os = "linux")]
+fn enqueue_event(tx: &async_channel::Sender<PetNativeEvent>, event: PetNativeEvent) {
+    if let Err(async_channel::TrySendError::Full(event)) = tx.try_send(event) {
+        // Never block GTK. If gesture history has been lost, stop recording without sending audio.
+        match event.kind.as_str() {
+            "voice_hold_end" => { let _ = tx.force_send(PetNativeEvent::voice_hold_end(true)); }
+            "window_lost" => { let _ = tx.force_send(event); }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_slow_consumer_still_receives_voice_cancellation_and_window_loss() {
+    let (tx, rx) = async_channel::bounded(4);
+    enqueue_event(&tx, PetNativeEvent::voice_hold_start(Some("bot".into())));
+    assert_eq!(rx.try_recv().unwrap().kind, "voice_hold_start");
+    for i in 0..12 {
+        enqueue_event(&tx, PetNativeEvent::voice_hold_cancel_zone(i % 2 == 0));
+    }
+    enqueue_event(&tx, PetNativeEvent::voice_hold_end(true));
+    enqueue_event(&tx, PetNativeEvent::window_lost("test"));
+    let pending = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+    assert!(pending.contains(&PetNativeEvent::voice_hold_end(true)));
+    assert!(pending.contains(&PetNativeEvent::window_lost("test")));
+    for _ in 0..4 {
+        enqueue_event(&tx, PetNativeEvent::pet_hover_changed(true));
+    }
+    enqueue_event(&tx, PetNativeEvent::voice_hold_end(false));
+    assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).last(), Some(PetNativeEvent::voice_hold_end(true)));
 }
 
 pub async fn next_event() -> Option<PetNativeEvent> {

@@ -43,11 +43,11 @@ for (const reducedMotion of [false, true]) {
     await app.press("id:work-detail-dialog >> label:关闭");
     await app.waitFor("id:work-detail-dialog", { state: "gone" });
 
-    // 3. Open WorkOverview popover from trigger and close cleanly.
-    await app.press("id:sidebar-work-overview");
-    await app.waitFor("id:work-overview");
-    await app.press("id:sidebar-work-overview");
-    await app.waitFor("id:work-overview", { state: "gone" });
+    // 3. Toggle between Bot and Herdr surfaces cleanly.
+    await app.press("id:surface-tab-herdr");
+    await app.waitFor("id:herdr-pane");
+    await app.press("id:surface-tab-bot");
+    await app.waitFor("id:sidebar-list-zone");
 
     // 4. Toggle Sidebar team mode back and forth mid-transition.
     await app.press("id:sidebar-team-mode");

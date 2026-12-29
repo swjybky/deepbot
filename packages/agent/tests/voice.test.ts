@@ -162,6 +162,50 @@ test("VoiceSettings transcribes via MiMo, Bailian, and DeepSeek against local 12
   }
 });
 
+test("VoiceSettings cancels a partial ASR response even after headers arrive", async () => {
+  const dir = makeTempDir();
+  const controller = new AbortController();
+  const server = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.write('{"text":"');
+    const cancel = setTimeout(() => controller.abort(), 100);
+    const finish = setTimeout(() => res.end('late"}'), 1000);
+    res.on("close", () => { clearTimeout(cancel); clearTimeout(finish); });
+  });
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const store = VoiceSettings.open(dir);
+    store.save({
+      provider: "xiaomi",
+      providers: { xiaomi: { apiKey: "fixture", endpoint: `http://127.0.0.1:${addr.port}/v1` } },
+    });
+    const result = await store.transcribe(silentWav(1000), 1000, controller.signal);
+    assert.deepEqual(result, { ok: false, message: "语音识别已取消" });
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("VoiceSettings rejects oversized ASR responses", async () => {
+  const dir = makeTempDir();
+  const fake = await startFakeAsrServer(() => ({ status: 200, json: { text: "x".repeat(1024 * 1024) } }));
+  try {
+    const store = VoiceSettings.open(dir);
+    store.save({ provider: "xiaomi", providers: { xiaomi: { apiKey: "fixture", endpoint: fake.baseUrl } } });
+    const result = await store.transcribe(silentWav(1000), 1000);
+    assert.equal(result.ok, false);
+    assert.match(result.message ?? "", /响应过大/);
+  } finally {
+    await fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("VoiceSettings enforces unconfigured, WAV format, duration bounds, 4 MiB cap, and maps HTTP error codes without leaking keys", async () => {
   const dir = makeTempDir();
   let statusToReturn = 401;
