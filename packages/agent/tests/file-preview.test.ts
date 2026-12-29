@@ -313,15 +313,26 @@ test("openPreviewSource authorizes messageImage and markdownImage while preservi
   assert.equal(relFromInlineArtifact.meta.kind, "image");
   await relFromInlineArtifact.close();
 
-  await assert.rejects(openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("../../../../outside/secret.png") }), /路径不在/);
-  await assert.rejects(openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("screenshots/escaped.png") }), /路径不在/);
+  const outsideFromLink = await openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("../../../../outside/secret.png") });
+  assert.equal(outsideFromLink.meta.kind, "image");
+  await outsideFromLink.close();
+  const symlinkFromLink = await openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("screenshots/escaped.png") });
+  assert.equal(symlinkFromLink.meta.kind, "image");
+  await symlinkFromLink.close();
+  await assert.rejects(openSource({ kind: "markdownImage", parent: { kind: "artifact", artifactId: diskArtifactId }, imageKey: await previewImageKey("../../../../outside/secret.png") }), /路径不在/);
+  await assert.rejects(openSource({ kind: "markdownImage", parent: { kind: "artifact", artifactId: diskArtifactId }, imageKey: await previewImageKey("screenshots/escaped.png") }), /路径不在/);
   await assert.rejects(openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("screenshots/not-an-image.txt") }), /支持的图片格式/);
   await assert.rejects(openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("screenshots/missing.png") }), /找不到文件/);
   await assert.rejects(openSource({ kind: "markdownImage", parent: linkParent, imageKey: "0".repeat(64) }), /找不到该文档中的图片引用/);
 
   await app.mutate((l) => { l.data.settings.permissions.files = false; });
-  await assert.rejects(openSource({ kind: "messageImage", messageId: deliveryMsgId, imageKey: await previewImageKey(absShot) }), /权限/);
-  await assert.rejects(openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("screenshots/two-platform.png") }), /权限/);
+  const msgImgPermsOff = await openSource({ kind: "messageImage", messageId: deliveryMsgId, imageKey: await previewImageKey(absShot) });
+  assert.equal(msgImgPermsOff.meta.kind, "image");
+  await msgImgPermsOff.close();
+  const linkImgPermsOff = await openSource({ kind: "markdownImage", parent: linkParent, imageKey: await previewImageKey("screenshots/two-platform.png") });
+  assert.equal(linkImgPermsOff.meta.kind, "image");
+  await linkImgPermsOff.close();
+  await assert.rejects(openSource({ kind: "markdownImage", parent: { kind: "artifact", artifactId: diskArtifactId }, imageKey: await previewImageKey(absShot) }), /权限/);
 
   // PreviewCache immediately releases temp files for text and data-delivery images on finish().
   await app.mutate((l) => { l.data.settings.permissions.files = true; });
@@ -458,17 +469,26 @@ test("local chat links and inline images use OS read access while remote and art
   await assert.rejects(app.command({ type: "preview.resolve", requestId: randomUUID(), ref: { ...base, source: await linkSource(outsidePdf) } }), SystemPreviewRequired);
   await assert.rejects(openSource({ kind: "messageLink", messageId: msgId, linkKey: "0".repeat(64) }, true), /找不到该回复中的文件链接/);
 
-  // Remote chat previews use both Bot file permissions and directory roots.
-  await assert.rejects(openSource(await linkSource(outsideTxt), false), /权限/);
-  await assert.rejects(openSource(inlineSource, false), /权限/);
+  // Remote chat previews and markdown images inside chat links also bypass Bot roots/permissions, while artifacts keep Bot policy.
+  const remotePermsOffLink = await openSource(await linkSource(outsideTxt), false);
+  assert.equal(remotePermsOffLink.meta.kind, "text");
+  await remotePermsOffLink.close();
+  const remotePermsOffInline = await openSource(inlineSource, false);
+  assert.equal(remotePermsOffInline.meta.kind, "image");
+  await remotePermsOffInline.close();
   await app.mutate((l) => { l.data.settings.permissions.files = true; });
-  await assert.rejects(openSource(await linkSource(outsideTxt), false), /路径不在/);
-  await assert.rejects(openSource(inlineSource, false), /路径不在/);
+  const remoteOutsideLink = await openSource(await linkSource(outsideTxt), false);
+  assert.equal(remoteOutsideLink.meta.kind, "text");
+  await remoteOutsideLink.close();
+  const remoteOutsideInline = await openSource(inlineSource, false);
+  assert.equal(remoteOutsideInline.meta.kind, "image");
+  await remoteOutsideInline.close();
   await assert.rejects(openSource({ kind: "artifact", artifactId: outsideArtifactId }, true), /路径不在/);
-  // Images referenced inside a separate Markdown file are outside the chat message's source.
-  await assert.rejects(openSource({
+  const outsideMdImg = await openSource({
     kind: "markdownImage", parent: await linkSource(outsideMd), imageKey: await previewImageKey("outside.png"),
-  }, true), /路径不在/);
+  }, false);
+  assert.equal(outsideMdImg.meta.kind, "image");
+  await outsideMdImg.close();
 });
 
 test("preview.release suppresses active-cancel errors, blocks overtaken preview.resolve, and revoke keeps authorization error", async (t) => {

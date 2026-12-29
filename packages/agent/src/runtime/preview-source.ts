@@ -218,6 +218,12 @@ type ResolvedSource =
 
 const versionOf = (info: Stats) => [info.dev, info.ino, info.size, info.ctimeMs, info.mtimeMs].join("/");
 
+function isChatPreviewSource(source: PreviewRef["source"]): boolean {
+  return source.kind === "messageLink" ||
+    source.kind === "messageImage" ||
+    (source.kind === "markdownImage" && source.parent.kind === "messageLink");
+}
+
 async function resolveControlledSource(i: InspectInputs, mode: "preview" | "download" | "inspect"): Promise<ResolvedSource> {
   const { ref, hostId } = i, source = ref.source;
   if (ref.ownerHostId !== hostId) throw changed();
@@ -292,8 +298,8 @@ async function resolveControlledSource(i: InspectInputs, mode: "preview" | "down
     const parentInput = messageLinkPath(parentReplyText, parent.linkKey);
     if (!isAbsolute(parentInput)) throw new Error("不是归属电脑上的绝对路径");
     if (!/\.(md|markdown)$/i.test(basename(parentInput))) throw new Error("只有 Markdown 文档才能读取内嵌图片");
-    const parentCtx: ArtifactFileContext = { cwd: start.b.workspace, roots: i.roots(start.b, start.l), settings: start.l.data.settings };
-    const opened = await openCheckedFile(parentCtx, parentInput);
+    const parentPath = (cwd: string) => resolve(cwd, normalizeToolPathInput(parentInput));
+    const opened = await openLocalReadableFile(parentPath(start.b.workspace));
     try {
       const s = await opened.file.stat();
       if (!s.isFile()) throw new Error("只能读取普通文件");
@@ -313,8 +319,7 @@ async function resolveControlledSource(i: InspectInputs, mode: "preview" | "down
           const currentMsg = l.data.messages.find(x => x.id === parent.messageId && x.threadId === b.threadId) ?? await i.message(parent.messageId, b.threadId);
           if (!currentMsg || currentMsg.threadId !== b.threadId || currentMsg.author.kind !== "bot" ||
             currentMsg.author.id !== ref.botId || currentMsg.text !== parentReplyText) throw changed();
-          const ctx: ArtifactFileContext = { cwd: b.workspace, roots: i.roots(b, l), settings: l.data.settings };
-          if (await allowedPath(ctx, parentInput, ctx.roots) !== resolvedPath) throw changed();
+          await checkLocalReadablePath(parentPath(b.workspace), resolvedPath);
           if (versionOf(await stat(resolvedPath)) !== parentVersion) throw changed();
         },
       };
@@ -367,8 +372,7 @@ async function resolveControlledSource(i: InspectInputs, mode: "preview" | "down
       oneShot = true;
       const candidate = m.hostedImages?.[source.imageKey];
       const candidateId = candidate ? storedChatImageId(candidate.id) : undefined;
-      // Cross-account guests may only read hosted snapshots captured from policy-allowed roots.
-      if (candidate && candidateId && (!i.guest || candidate.source === "roots")) {
+      if (candidate && candidateId) {
         hostedImage = { ...candidate, id: candidateId };
       }
     } else {
@@ -395,7 +399,7 @@ async function resolveControlledSource(i: InspectInputs, mode: "preview" | "down
       const m = l.data.messages.find(m => m.id === source.messageId && m.threadId === b.threadId) ?? await i.message(source.messageId, b.threadId);
       if (!m || m.threadId !== b.threadId || (source.kind === "chatImage" ? !m.images?.some(img => img.id === source.imageId) :
         m.author.kind !== "bot" || m.author.id !== ref.botId || m.text !== replyText ||
-        (source.kind === "messageImage" && hostedImage && (m.hostedImages?.[source.imageKey]?.id !== hostedImage.id || (i.guest && m.hostedImages?.[source.imageKey]?.source !== "roots"))))) throw changed();
+        (source.kind === "messageImage" && hostedImage && m.hostedImages?.[source.imageKey]?.id !== hostedImage.id))) throw changed();
       if (source.kind === "messageImage" && m.workId) {
         const w = l.data.works.find(w => w.id === m.workId && w.ownerBotId === b.id);
         if (w) cwd = w.cwd;
@@ -428,12 +432,18 @@ export async function inspectPreviewSource(i: InspectInputs): Promise<FileInspec
   }
 
   const ctx = await resolved.context();
-  const { file, path } = await openCheckedFile(ctx, resolved.input, true);
+  const unrestrictedChatPath = isChatPreviewSource(i.ref.source);
+  const { file, path } = unrestrictedChatPath
+    ? await openLocalReadableFile(resolve(ctx.cwd, normalizeToolPathInput(resolved.input)), true)
+    : await openCheckedFile(ctx, resolved.input, true);
   try {
     const s = await file.stat();
     if (s.isDirectory()) {
       const rawName = (resolved.name || basename(path) || "folder").slice(0, 256);
-      const scan = await scanDirectoryForArchive(path, { roots: ctx.roots, active: i.active });
+      const scan = await scanDirectoryForArchive(path, {
+        ...(unrestrictedChatPath ? {} : { roots: ctx.roots }),
+        active: i.active,
+      });
       return {
         name: rawName,
         downloadName: `${sanitizeDownloadName(rawName, "folder")}.zip`,
@@ -581,7 +591,7 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
   let { name, input, expected, hostedImage, imageOnly, oneShot } = resolved;
   const getContext = resolved.context;
   const localLink = !downloadMode && i.local === true && source.kind === "messageLink";
-  const localChatPath = !downloadMode && (localLink || (i.local === true && source.kind === "messageImage"));
+  const unrestrictedChatPath = isChatPreviewSource(source);
   const unsupported = (message: string) => localLink ? new SystemPreviewRequired(message) : new Error(message);
 
   let usingHostedSnapshot = source.kind === "chatImage";
@@ -605,7 +615,7 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
       }
     }
     const ctx = await getContext();
-    if (localChatPath) return openLocalReadableFile(localPath(ctx.cwd), localLink);
+    if (unrestrictedChatPath) return openLocalReadableFile(localPath(ctx.cwd), downloadMode || localLink);
     return openCheckedFile(ctx, input, downloadMode);
   }
 
@@ -627,7 +637,8 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
       const version = digest(sourceVersion);
       const checkSource = async () => {
         const ctx = await getContext();
-        if (await allowedPath(ctx, input, ctx.roots) !== path) throw changed();
+        if (unrestrictedChatPath) await checkLocalReadablePath(localPath(ctx.cwd), path);
+        else if (await allowedPath(ctx, input, ctx.roots) !== path) throw changed();
         if (versionOf(await stat(path)) !== sourceVersion || versionOf(await file.stat()) !== sourceVersion) throw changed();
       };
 
@@ -636,7 +647,10 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
         const cacheDir = join(i.dataDir, "cache", "file-previews");
         await mkdir(cacheDir, { recursive: true, mode: 0o700 });
         zipPath = join(cacheDir, `${randomUUID()}.zip`);
-        const built = await buildDirectoryZip(path, zipPath, { roots: ctx.roots, active: i.active });
+        const built = await buildDirectoryZip(path, zipPath, {
+          ...(unrestrictedChatPath ? {} : { roots: ctx.roots }),
+          active: i.active,
+        });
         if (!i.active()) throw new Error("文件下载已取消");
         zipFile = await open(zipPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK);
         const zipStat = await zipFile.stat();
@@ -718,7 +732,7 @@ export async function openPreviewSource(i: Inputs): Promise<PreviewReader> {
     const check = async () => {
       const ctx = await getContext();
       if (!usingHostedSnapshot) {
-        if (localChatPath) await checkLocalReadablePath(localPath(ctx.cwd), path);
+        if (unrestrictedChatPath) await checkLocalReadablePath(localPath(ctx.cwd), path);
         else if (await allowedPath(ctx, input, ctx.roots) !== path) throw changed();
       }
       if (versionOf(await stat(path)) !== versionOf(s) || versionOf(await file.stat()) !== versionOf(s)) throw changed();

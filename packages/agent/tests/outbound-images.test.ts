@@ -342,25 +342,19 @@ test("openPreviewSource prioritizes hosted snapshots across local/remote, surviv
     }
   }
 
-  // 2. Owner remote still rejects uncontrolled outside image.
-  await assert.rejects(
-    openAs({ kind: "messageImage", messageId: msgId, imageKey: outsideKey }, "remote"),
-    /路径不在/,
-  );
-
-  // 3. Cross-account guest: allowed to read "roots" hosted snapshot, DENIED for "turn" (/tmp) snapshot and uncontrolled outside image.
-  const guestWs = await openAs({ kind: "messageImage", messageId: msgId, imageKey: wsKey }, "guest");
-  assert.equal(guestWs.meta.kind, "image");
-  await guestWs.check();
-  await guestWs.close();
-  await assert.rejects(
-    openAs({ kind: "messageImage", messageId: msgId, imageKey: tmpKey }, "guest"),
-    /路径不在/,
-  );
-  await assert.rejects(
-    openAs({ kind: "messageImage", messageId: msgId, imageKey: outsideKey }, "guest"),
-    /路径不在/,
-  );
+  // 2. Owner remote & cross-account guest can read both hosted snapshots (roots or turn) and outside-root chat images without location restrictions.
+  for (const mode of ["remote", "guest"] as const) {
+    const outsideReader = await openAs({ kind: "messageImage", messageId: msgId, imageKey: outsideKey }, mode);
+    assert.equal(outsideReader.meta.kind, "image");
+    await outsideReader.check();
+    await outsideReader.close();
+  }
+  for (const key of [wsKey, tmpKey]) {
+    const guestHosted = await openAs({ kind: "messageImage", messageId: msgId, imageKey: key }, "guest");
+    assert.equal(guestHosted.meta.kind, "image");
+    await guestHosted.check();
+    await guestHosted.close();
+  }
 
   // 4. Guest history projection strips hostedImages internal metadata.
   const grant: ShareGrant = {
@@ -423,19 +417,17 @@ test("openPreviewSource prioritizes hosted snapshots across local/remote, surviv
   assert.equal(fallbackWs.meta.kind, "image");
   await fallbackWs.close();
 
-  // 8. Legacy message without hostedImages retains exact previous behavior.
+  // 8. Legacy message without hostedImages can read chat images from any readable path regardless of permissions.files.
   const legacyOk = await openAs({ kind: "messageImage", messageId: legacyMsgId, imageKey: wsKey }, "remote");
   assert.equal(legacyOk.meta.kind, "image");
   await legacyOk.close();
-  await assert.rejects(
-    openAs({ kind: "messageImage", messageId: legacyMsgId, imageKey: outsideKey }, "remote"),
-    /路径不在/,
-  );
+  const legacyOutside = await openAs({ kind: "messageImage", messageId: legacyMsgId, imageKey: outsideKey }, "guest");
+  assert.equal(legacyOutside.meta.kind, "image");
+  await legacyOutside.close();
   await app.mutate((l) => { l.data.settings.permissions.files = false; });
-  await assert.rejects(
-    openAs({ kind: "messageImage", messageId: legacyMsgId, imageKey: wsKey }, "remote"),
-    /权限/,
-  );
+  const legacyPermsOff = await openAs({ kind: "messageImage", messageId: legacyMsgId, imageKey: wsKey }, "guest");
+  assert.equal(legacyPermsOff.meta.kind, "image");
+  await legacyPermsOff.close();
 });
 
 test("end-to-end outbound persistence (reviewWork, migration bundle, and guest turn isolation)", async (t) => {

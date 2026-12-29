@@ -67,8 +67,9 @@ test("file previews: independent ledgers, authenticated bulk, cache lifetime and
   await assert.rejects(read(ref),/权限/); await setFiles(true);
   const changed=join(fixture.cwd, fixture.artifacts[0]!.name); await writeFile(changed,"different");
   await assert.rejects(read(ref),/交付后/);
-  // A part in flight is never published when files permission is removed.
-  const requestId=randomUUID(), stream=viewer.command({type:"preview.resolve",ref:movieRef,requestId});
+  // An artifact part in flight is never published when files permission is removed.
+  const movieArtifactRef: PreviewRef = { ...ref, source: { kind: "artifact", artifactId: "preview-file-1" } };
+  const requestId=randomUUID(), stream=viewer.command({type:"preview.resolve",ref:movieArtifactRef,requestId});
   const denied=assert.rejects(stream,/权限|授权/);
   await until(()=>events.some(e=>e.type==="preview.progress"&&e.requestId===requestId&&e.received>0&&e.received<e.total));
   await setFiles(false); await denied;
@@ -181,25 +182,26 @@ test("cross-host delivery message images and multi-image Markdown previews strea
     assert.ok(res.file.content.startsWith("data:image/"));
   }
 
-  // 3. Single missing or out-of-roots image fails cleanly without breaking the live report.md lease.
+  // 3. Missing image fails cleanly without breaking the live report.md lease; outside-root image inside chat link is readable.
   await assert.rejects(resolvePreview({
     ownerHostId, botId, ownerEpoch: epoch,
     source: { kind: "markdownImage", parent: reportSource, imageKey: await previewImageKey("screenshots/missing.png") },
   }, "data"), /找不到文件/);
-  await assert.rejects(resolvePreview({
+  const outsideFromReport = await resolvePreview({
     ownerHostId, botId, ownerEpoch: epoch,
     source: { kind: "markdownImage", parent: reportSource, imageKey: await previewImageKey(outsidePng) },
-  }, "data"), /路径不在/);
+  }, "data");
+  assert.equal(outsideFromReport.file.meta.kind, "image");
   assert.equal(events.some(e => e.type === "preview.invalidated" && e.requestId === reportLease.id), false);
 
-  // 4. Revoking owner files permission rejects subsequent inline reads and invalidates the active report.md lease.
+  // 4. Disabling owner files permission does not break chat link/inline image previews.
   const perms = (await owner.ledgerSnapshot()).data.settings.permissions;
   await owner.command({ type: "settings.update", requestId: randomUUID(), settings: { permissions: { ...perms, files: false } } });
-  await until(() => events.some(e => e.type === "preview.invalidated" && e.requestId === reportLease.id));
-  await assert.rejects(resolvePreview({
+  const chatImgAfterPermsOff = await resolvePreview({
     ownerHostId, botId, ownerEpoch: epoch,
     source: { kind: "messageImage", messageId: remoteMsgId, imageKey: await previewImageKey(inlineChatImage) },
-  }, "data"), /权限/);
+  }, "data");
+  assert.equal(chatImgAfterPermsOff.file.meta.kind, "image");
 
   await viewer.command({ type: "preview.release", requestId: randomUUID(), readId: reportLease.id });
   await until(async () => (await readdir(join(dir, "viewer", "cache", "file-previews"))).length === 0);
@@ -281,15 +283,19 @@ test("local manual message links open outside-root readable files while cross-ho
   assert.equal(localImage.file.meta.kind, "image");
   await owner.command({ type: "preview.release", requestId: randomUUID(), readId: localImage.id });
 
-  // Remote peer clicking the exact same message link is still blocked by owner roots/permissions.
+  // Remote peer clicking the exact same message link or inline image can also preview outside-root files without location restrictions.
   const remoteRef: PreviewRef = {
     ownerHostId, botId: peerBotId, ownerEpoch: epoch,
     source: { kind: "messageLink", messageId: "peer/" + ownerHostId + "/" + linkMsgId, linkKey: noteLinkKey },
   };
   const remoteImageRef: PreviewRef = { ...remoteRef,
     source: { ...localImageRef.source, messageId: "peer/" + ownerHostId + "/" + linkMsgId } };
-  await assert.rejects(resolveOn(viewer, viewerEvents, remoteRef), /路径不在/);
-  await assert.rejects(resolveOn(viewer, viewerEvents, remoteImageRef), /路径不在/);
+  const remoteOpen = await resolveOn(viewer, viewerEvents, remoteRef);
+  assert.equal(remoteOpen.file.content, "主机本地任意可读文件");
+  await viewer.command({ type: "preview.release", requestId: randomUUID(), readId: remoteOpen.id });
+  const remoteImage = await resolveOn(viewer, viewerEvents, remoteImageRef);
+  assert.equal(remoteImage.file.meta.kind, "image");
+  await viewer.command({ type: "preview.release", requestId: randomUUID(), readId: remoteImage.id });
   for (const type of ["message.open-file", "message.reveal-file"] as const) {
     await assert.rejects(viewer.command({ type, messageId: "peer/" + ownerHostId + "/" + linkMsgId,
       path: outsideNote, requestId: randomUUID() }), /远端主机上的文件不能/);
@@ -300,6 +306,10 @@ test("local manual message links open outside-root readable files while cross-ho
   const localWithPermsOff = await resolveOn(owner, ownerEvents, localRef);
   assert.equal(localWithPermsOff.file.content, "主机本地任意可读文件");
   await owner.command({ type: "preview.release", requestId: randomUUID(), readId: localWithPermsOff.id });
-  await assert.rejects(resolveOn(viewer, viewerEvents, remoteRef), /权限/);
-  await assert.rejects(resolveOn(viewer, viewerEvents, remoteImageRef), /权限/);
+  const remoteWithPermsOff = await resolveOn(viewer, viewerEvents, remoteRef);
+  assert.equal(remoteWithPermsOff.file.content, "主机本地任意可读文件");
+  await viewer.command({ type: "preview.release", requestId: randomUUID(), readId: remoteWithPermsOff.id });
+  const remoteImageWithPermsOff = await resolveOn(viewer, viewerEvents, remoteImageRef);
+  assert.equal(remoteImageWithPermsOff.file.meta.kind, "image");
+  await viewer.command({ type: "preview.release", requestId: randomUUID(), readId: remoteImageWithPermsOff.id });
 });
