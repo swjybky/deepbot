@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -170,7 +170,7 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
     l.data.routines.push({ id: "owner-routine", botId: bot, name: "每周核对", enabled: false, trigger: { kind: "schedule", nextRunAt: Date.now() + 100000 },
       prompt: "ROUTINE_PRIVATE_PROMPT" });
     addMessage(l, { threadId: thread, author: { kind: "bot", id: bot }, kind: "text",
-      text: `[共享参考](${note})\n\n[目录外文件](${outsideNote})\n\n![目录外图片](${outsideImage})`, requestId: "old-file-link" });
+      text: `[共享参考](${note})\n\n[目录外文件](${outsideNote})\n\n[目录外图片链接](file://${outsideImage})\n\n![目录外图片](${outsideImage})`, requestId: "old-file-link" });
     for (let n = 0; n < 45; n++) addMessage(l, { threadId: thread, author: { kind: "system", id: "notice" }, kind: "notice", text: "OWNER_NOTICE_PRIVATE", requestId: `notice-${n}` });
     addMessage(l, { threadId: "dm:private", author: { kind: "person", id: "me" }, kind: "text", text: "other", images: oldImage.images!, requestId: "private-image" });
     owner.app.openAttention(l, attention("owner-approval", "approval", { action: { kind: "command", description: ownerSecret } }));
@@ -375,13 +375,48 @@ test("Bot sharing E2E uses two sidecars for readonly panels, work updates, chat,
   for (const type of ["message.open-file", "message.reveal-file"] as const) {
     await assert.rejects(guest.app.command({ type, requestId: "no-" + type, messageId: linkMessage.id, path: note }), ownerOnly);
   }
-  const outsideSources = [
-    { kind: "messageLink", messageId: linkMessage.id, linkKey: await previewLinkKey(outsideNote) },
-    { kind: "messageImage", messageId: linkMessage.id, imageKey: await previewImageKey(outsideImage) },
-  ] as const;
-  for (const source of outsideSources)
-    await assert.rejects(guest.app.command({ type: "preview.resolve", requestId: "outside-" + source.kind,
-      ref: { ownerHostId: peer, ownerEpoch: guestBot.ownerEpoch, botId, source } }), /路径不在/);
+  const outsideNoteRef = {
+    ownerHostId: peer,
+    ownerEpoch: guestBot.ownerEpoch,
+    botId,
+    source: { kind: "messageLink" as const, messageId: linkMessage.id, linkKey: await previewLinkKey(outsideNote) },
+  };
+  const outsideImageLinkRef = {
+    ownerHostId: peer,
+    ownerEpoch: guestBot.ownerEpoch,
+    botId,
+    source: { kind: "messageLink" as const, messageId: linkMessage.id, linkKey: await previewLinkKey(`file://${outsideImage}`) },
+  };
+  const outsideInlineImageRef = {
+    ownerHostId: peer,
+    ownerEpoch: guestBot.ownerEpoch,
+    botId,
+    source: { kind: "messageImage" as const, messageId: linkMessage.id, imageKey: await previewImageKey(outsideImage) },
+  };
+  await guest.app.command({ type: "preview.resolve", requestId: "outside-messageLink", ref: outsideNoteRef });
+  const outsidePreview = guest.events.find(e => e.type === "preview.ready" && e.requestId === "outside-messageLink");
+  assert.ok(outsidePreview?.type === "preview.ready" && outsidePreview.file.content === "归属设备的目录外文件");
+  await guest.app.command({ type: "preview.resolve", requestId: "outside-imageLink", ref: outsideImageLinkRef });
+  const outsideImageLinkPreview = guest.events.find(e => e.type === "preview.ready" && e.requestId === "outside-imageLink");
+  assert.ok(outsideImageLinkPreview?.type === "preview.ready" && outsideImageLinkPreview.file.meta.kind === "image");
+  await guest.app.command({ type: "preview.resolve", requestId: "outside-messageImage", ref: outsideInlineImageRef });
+  const outsideInlinePreview = guest.events.find(e => e.type === "preview.ready" && e.requestId === "outside-messageImage");
+  assert.ok(outsideInlinePreview?.type === "preview.ready" && outsideInlinePreview.file.meta.kind === "image");
+
+  await guest.app.command({ type: "file.inspect", requestId: "outside-inspect-note", ref: outsideNoteRef });
+  const outsideNoteInspected = guest.events.find(e => e.type === "file.inspected" && e.requestId === "outside-inspect-note");
+  assert.ok(outsideNoteInspected?.type === "file.inspected" && outsideNoteInspected.info.downloadable && outsideNoteInspected.info.downloadName === "outside-note.txt");
+  const guestDownloadedNote = join(root, "guest-outside-note.txt");
+  await guest.app.command({ type: "file.download", requestId: "outside-download-note", ref: outsideNoteRef, destinationPath: guestDownloadedNote });
+  const outsideNoteDownloaded = guest.events.find(e => e.type === "file.downloaded" && e.requestId === "outside-download-note");
+  assert.ok(outsideNoteDownloaded?.type === "file.downloaded" && outsideNoteDownloaded.path === guestDownloadedNote);
+  assert.equal(readFileSync(guestDownloadedNote, "utf8"), "归属设备的目录外文件");
+
+  const guestDownloadedImage = join(root, "guest-outside-image.png");
+  await guest.app.command({ type: "file.download", requestId: "outside-download-image", ref: outsideImageLinkRef, destinationPath: guestDownloadedImage });
+  const outsideImageDownloaded = guest.events.find(e => e.type === "file.downloaded" && e.requestId === "outside-download-image");
+  assert.ok(outsideImageDownloaded?.type === "file.downloaded" && outsideImageDownloaded.path === guestDownloadedImage);
+  assert.deepEqual(readFileSync(guestDownloadedImage), Buffer.from(png, "base64"));
 
   const send = (requestId: string, text: string) => guest.app.command({ type: "message.send", requestId, botId, threadId: guestThread, text });
   // Settle initial pre-share open cards via owner, keeping owner-question and adding owner-question-bot so we test both card reply and question_answer

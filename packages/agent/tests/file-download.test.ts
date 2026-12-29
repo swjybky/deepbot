@@ -345,9 +345,10 @@ test("inspectPreviewSource classifies files & directories and enforces all secur
     });
   });
 
-  const inspectPath = async (target: string, local = true) => inspectPreviewSource({
+  const inspectPath = async (target: string, local = true, guest = false) => inspectPreviewSource({
     ref: { ownerHostId: app.multihost.hostId, botId: f.bot.id, ownerEpoch: f.bot.ownerEpoch ?? 0, source: { kind: "messageLink", messageId: msgId, linkKey: await previewLinkKey(target) } },
     local,
+    guest,
     hostId: app.multihost.hostId,
     dataDir: dir,
     active: () => true,
@@ -425,9 +426,18 @@ test("inspectPreviewSource classifies files & directories and enforces all secur
   assert.equal(manyDirInfo.downloadable, false);
   assert.match(manyDirInfo.downloadBlockedReason ?? "", /2000/);
 
-  // Security boundaries (even when local === true!):
-  await assert.rejects(inspectPath(outsideFile, true), /路径不在/);
-  await assert.rejects(inspectPath(escapedSymlink, true), /路径不在/);
+  // Chat file links are not restricted by workspace roots (local, remote, or guest).
+  const outsideLocal = await inspectPath(outsideFile, true, false);
+  assert.equal(outsideLocal.downloadName, "secret.txt");
+  assert.equal(outsideLocal.previewKind, "text");
+  assert.equal(outsideLocal.downloadable, true);
+  const outsideGuest = await inspectPath(outsideFile, false, true);
+  assert.equal(outsideGuest.downloadName, "secret.txt");
+  assert.equal(outsideGuest.downloadable, true);
+  const symlinkGuest = await inspectPath(escapedSymlink, false, true);
+  assert.equal(symlinkGuest.downloadable, true);
+
+  // Non-location safety boundaries remain enforced.
   await assert.rejects(inspectPath(danglingSymlink, true), /悬空/);
   await assert.rejects(inspectPath(join(ws, "missing-not-in-msg.txt"), true), /找不到该回复中的文件链接/);
   await assert.rejects(inspectPreviewSource({
@@ -437,9 +447,27 @@ test("inspectPreviewSource classifies files & directories and enforces all secur
     roots: (b, l) => app.rootsOf(b, l), assertOwner: b => app.multihost.assertBotExecutable(b),
   }), /不是该 Bot 的回复/);
 
+  // Artifact inspect still enforces roots & permissions, while chat links bypass permissions.files.
+  await app.mutate(l => {
+    l.data.artifacts.push({ id: "outside-art", workId: "preview-work", name: "secret.txt", path: outsideFile, createdAt: 99 });
+  });
+  await assert.rejects(inspectPreviewSource({
+    ref: { ownerHostId: app.multihost.hostId, botId: f.bot.id, ownerEpoch: f.bot.ownerEpoch ?? 0, source: { kind: "artifact", artifactId: "outside-art" } },
+    local: true, hostId: app.multihost.hostId, dataDir: dir, active: () => true,
+    ledger: () => app.ledgerSnapshot(), message: (id, thread) => app.findMessage(id, thread),
+    roots: (b, l) => app.rootsOf(b, l), assertOwner: b => app.multihost.assertBotExecutable(b),
+  }), /路径不在/);
+
   await app.mutate(l => { l.data.settings.permissions.files = false; });
-  await assert.rejects(inspectPath(join(ws, "plain.txt"), true), /权限/);
-  await assert.rejects(inspectPath(folder, true), /权限/);
+  assert.equal((await inspectPath(join(ws, "plain.txt"), true)).downloadable, true);
+  assert.equal((await inspectPath(outsideFile, false, true)).downloadable, true);
+  assert.equal((await inspectPath(folder, true)).downloadable, true);
+  await assert.rejects(inspectPreviewSource({
+    ref: { ownerHostId: app.multihost.hostId, botId: f.bot.id, ownerEpoch: f.bot.ownerEpoch ?? 0, source: { kind: "artifact", artifactId: f.artifacts[0]!.id } },
+    local: true, hostId: app.multihost.hostId, dataDir: dir, active: () => true,
+    ledger: () => app.ledgerSnapshot(), message: (id, thread) => app.findMessage(id, thread),
+    roots: (b, l) => app.rootsOf(b, l), assertOwner: b => app.multihost.assertBotExecutable(b),
+  }), /权限/);
 });
 
 test("openPreviewSource(mode=download) + PreviewCache.beginFileTarget + end-to-end DeepBotApp file.inspect/file.download", async (t) => {
@@ -553,13 +581,17 @@ test("openPreviewSource(mode=download) + PreviewCache.beginFileTarget + end-to-e
   assert.equal(await readFile(join(zipExtract, "notes.md"), "utf8"), "# 交付\n");
   assert.deepEqual(await readFile(join(zipExtract, "zero.dat")), Buffer.alloc(0));
 
-  // 3. Invalid destinationPath and security boundaries on file.download.
+  // 3. Invalid destinationPath is rejected; outside-workspace chat links & files-permission-off links remain downloadable.
   await assert.rejects(app.command({ type: "file.download", requestId: randomUUID(), ref: await refFor(binPath), destinationPath: "relative/out.bin" }), /路径无效/);
   await assert.rejects(app.command({ type: "file.download", requestId: randomUUID(), ref: await refFor(binPath), destinationPath: "/tmp/bad\0.bin" }), /路径无效/);
-  await assert.rejects(app.command({ type: "file.download", requestId: randomUUID(), ref: await refFor(outsideFile), destinationPath: join(dir, "downloads", "o.txt") }), /路径不在/);
+  const destOutside = join(dir, "downloads", "o.txt");
+  await app.command({ type: "file.download", requestId: randomUUID(), ref: await refFor(outsideFile), destinationPath: destOutside });
+  assert.equal(await readFile(destOutside, "utf8"), "outside-secret");
 
   await app.mutate(l => { l.data.settings.permissions.files = false; });
-  await assert.rejects(app.command({ type: "file.download", requestId: randomUUID(), ref: await refFor(binPath), destinationPath: join(dir, "downloads", "blocked.bin") }), /权限/);
+  const destPermsOff = join(dir, "downloads", "allowed-perms-off.bin");
+  await app.command({ type: "file.download", requestId: randomUUID(), ref: await refFor(binPath), destinationPath: destPermsOff });
+  assert.deepEqual(await readFile(destPermsOff), binData);
   assert.equal((await readdir(join(dir, "downloads"))).some(n => n.startsWith(".deepbot-part-")), false);
 });
 
@@ -665,6 +697,11 @@ test("multihost & cross-account share: file.inspect, file.download, capability g
   const folder = join(seeded.bot.workspace, "shared-pack");
   await mkdir(folder, { recursive: true });
   await writeFile(join(folder, "summary.json"), "{\"shared\":true}");
+  const outsideSharedDir = join(root, "outside-shared-dir");
+  await mkdir(outsideSharedDir, { recursive: true });
+  const outsideSharedPng = join(outsideSharedDir, "mobile-table-overview.png");
+  await writeFile(outsideSharedPng, seeded.docs[2]!);
+  await writeFile(join(outsideSharedDir, "readme.txt"), "outside-folder-item");
 
   const linkTarget = join(seeded.cwd, seeded.artifacts[3]!.name);
   const msgId = "mh-link-msg";
@@ -674,7 +711,7 @@ test("multihost & cross-account share: file.inspect, file.download, capability g
       threadId: seeded.bot.threadId,
       author: { kind: "bot", id: seeded.bot.id },
       kind: "text",
-      text: `[文本](<${linkTarget}>) 与 [目录](<${folder}>)`,
+      text: `[文本](<${linkTarget}>) 与 [目录](<${folder}>) 与 [目录外图片](file://${outsideSharedPng}) 与 [目录外文件夹](<${outsideSharedDir}>)`,
       createdAt: Date.now(),
       requestId: "mh-link-seed",
     });
@@ -817,6 +854,82 @@ test("multihost & cross-account share: file.inspect, file.download, capability g
   assert.ok(linkRes?.kind === "preview.inspect.res");
   assert.equal(linkRes.info?.downloadName, "中文.txt");
   assert.equal(linkRes.info?.previewKind, "text");
+
+  // Guest share can inspect, preview, and download outside-workspace files & folders without location restrictions.
+  const outsidePngRef: PreviewRef = {
+    ownerHostId,
+    botId: seeded.bot.id,
+    ownerEpoch: 0,
+    source: { kind: "messageLink", messageId: msgId, linkKey: await previewLinkKey(`file://${outsideSharedPng}`) },
+  };
+  await ownerMgr["handleIncomingControlPacket"](guestPeer, {
+    kind: "preview.inspect.req",
+    requestId: "guest-outside-png-inspect",
+    ref: outsidePngRef,
+  }, 4);
+  for (let i = 0; i < 40 && !guestPackets.some(p => p.kind === "preview.inspect.res" && p.requestId === "guest-outside-png-inspect"); i++) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  const outsidePngInspectRes = guestPackets.find(p => p.kind === "preview.inspect.res" && p.requestId === "guest-outside-png-inspect");
+  assert.ok(outsidePngInspectRes?.kind === "preview.inspect.res");
+  assert.equal(outsidePngInspectRes.error, undefined);
+  assert.equal(outsidePngInspectRes.info?.previewKind, "image");
+  assert.equal(outsidePngInspectRes.info?.downloadable, true);
+
+  const outsideDirRef: PreviewRef = {
+    ownerHostId,
+    botId: seeded.bot.id,
+    ownerEpoch: 0,
+    source: { kind: "messageLink", messageId: msgId, linkKey: await previewLinkKey(outsideSharedDir) },
+  };
+  await ownerMgr["handleIncomingControlPacket"](guestPeer, {
+    kind: "preview.inspect.req",
+    requestId: "guest-outside-dir-inspect",
+    ref: outsideDirRef,
+  }, 5);
+  for (let i = 0; i < 40 && !guestPackets.some(p => p.kind === "preview.inspect.res" && p.requestId === "guest-outside-dir-inspect"); i++) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  const outsideDirInspectRes = guestPackets.find(p => p.kind === "preview.inspect.res" && p.requestId === "guest-outside-dir-inspect");
+  assert.ok(outsideDirInspectRes?.kind === "preview.inspect.res");
+  assert.equal(outsideDirInspectRes.error, undefined);
+  assert.equal(outsideDirInspectRes.info?.entryType, "directory");
+  assert.equal(outsideDirInspectRes.info?.downloadable, true);
+
+  const guestPreviewReader = await openPreviewSource({
+    ref: outsidePngRef,
+    local: false,
+    guest: true,
+    hostId: ownerHostId,
+    dataDir: ownerDir,
+    images: ownerApp.imageProcessor,
+    active: () => true,
+    ledger: () => ownerApp.ledgerSnapshot(),
+    message: (id, thread) => ownerApp.findMessage(id, thread),
+    roots: (b, l) => ownerApp.rootsOf(b, l),
+    assertOwner: b => ownerApp.multihost.assertBotExecutable(b),
+  });
+  assert.equal(guestPreviewReader.meta.kind, "image");
+  await guestPreviewReader.check();
+  await guestPreviewReader.close();
+
+  const guestDownloadReader = await openPreviewSource({
+    ref: { ...outsideDirRef, mode: "download" },
+    local: false,
+    guest: true,
+    hostId: ownerHostId,
+    dataDir: ownerDir,
+    images: ownerApp.imageProcessor,
+    active: () => true,
+    ledger: () => ownerApp.ledgerSnapshot(),
+    message: (id, thread) => ownerApp.findMessage(id, thread),
+    roots: (b, l) => ownerApp.rootsOf(b, l),
+    assertOwner: b => ownerApp.multihost.assertBotExecutable(b),
+  });
+  assert.equal(guestDownloadReader.meta.kind, "archive");
+  assert.equal(guestDownloadReader.meta.name, "outside-shared-dir.zip");
+  await guestDownloadReader.check();
+  await guestDownloadReader.close();
 
   // Also test FilePreviews.cancelDownload and max 8 concurrent download slots.
   const fp = new FilePreviews({

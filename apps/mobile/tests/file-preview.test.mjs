@@ -355,11 +355,11 @@ test("Android DeviceRelay loads Markdown inline images over preview channel with
 
     const traversalRes = await loadInline(inlineSource, await previewImageKey("../../outside/secret.png"));
     assert.equal(traversalRes.state.status, "error");
-    assert.match(traversalRes.state.message, /路径不在/);
+    assert.match(traversalRes.state.message, /找不到文件/);
 
     const symlinkRes = await loadInline(inlineSource, await previewImageKey("shots/escaped.png"));
-    assert.equal(symlinkRes.state.status, "error");
-    assert.match(symlinkRes.state.message, /路径不在/);
+    assert.equal(symlinkRes.state.status, "ready");
+    assert.ok(symlinkRes.state.file.content.startsWith("data:image/png;base64,"));
 
     const nonImageRes = await loadInline(inlineSource, await previewImageKey("not-an-image.txt"));
     assert.equal(nonImageRes.state.status, "error");
@@ -375,16 +375,18 @@ test("Android DeviceRelay loads Markdown inline images over preview channel with
     assert.equal(recoveredRes.state.status, "ready");
     assert.ok(recoveredRes.state.file.content.startsWith("data:image/png;base64,"));
 
-    // 4. Turning off files permission blocks inline Markdown image loads on the owner.
+    // 4. Turning off files permission keeps chat-link Markdown images readable while blocking artifact parents.
+    const diskArtifactRef = { ownerHostId: host, botId: bot.id, ownerEpoch: bot.ownerEpoch, source: { kind: "artifact", artifactId: "art-disk" } };
+    const diskSrc = loader.sourceForParent(diskArtifactRef);
     await pc.mutate(l => { l.data.settings.permissions.files = false; });
-    const deniedRes = await loadInline(inlineSource, await previewImageKey("sample.png"));
-    assert.equal(deniedRes.state.status, "error");
-    assert.match(deniedRes.state.message, /权限/);
+    const allowedChatLinkRes = await loadInline(inlineSource, await previewImageKey("sample.png"));
+    assert.equal(allowedChatLinkRes.state.status, "ready");
+    const deniedArtifactRes = await loadInline(diskSrc, await previewImageKey("shots/sub.png"));
+    assert.equal(deniedArtifactRes.state.status, "error");
+    assert.match(deniedArtifactRes.state.message, /权限/);
     await pc.mutate(l => { l.data.settings.permissions.files = true; });
 
     // 5. Disk artifact and inline-text artifact parents also work.
-    const diskArtifactRef = { ownerHostId: host, botId: bot.id, ownerEpoch: bot.ownerEpoch, source: { kind: "artifact", artifactId: "art-disk" } };
-    const diskSrc = loader.sourceForParent(diskArtifactRef);
     const diskImgRes = await loadInline(diskSrc, await previewImageKey("shots/sub.png"));
     assert.equal(diskImgRes.state.status, "ready");
 
@@ -667,18 +669,18 @@ test("Android DeviceRelay loads chat message Markdown images via sourceForMessag
     assert.equal(recoveredRes.state.status, "ready");
     assert.deepEqual(Buffer.from(recoveredRes.state.file.content.split(",")[1], "base64"), retryPng);
 
-    // 4. Unreferenced key, traversal, symlink, and non-image rejections.
+    // 4. Unreferenced key, missing relative path, readable symlink, and non-image handling.
     const unrefRes = await loadInline(msgSource, "0".repeat(64));
     assert.equal(unrefRes.state.status, "error");
     assert.match(unrefRes.state.message, /找不到该回复中的图片引用/);
 
     const traversalRes = await loadInline(msgSource, await previewImageKey("../../outside/secret.png"));
     assert.equal(traversalRes.state.status, "error");
-    assert.match(traversalRes.state.message, /路径不在/);
+    assert.match(traversalRes.state.message, /找不到文件/);
 
     const symlinkRes = await loadInline(msgSource, await previewImageKey("shots/msg-escaped.png"));
-    assert.equal(symlinkRes.state.status, "error");
-    assert.match(symlinkRes.state.message, /路径不在/);
+    assert.equal(symlinkRes.state.status, "ready");
+    assert.ok(symlinkRes.state.file.content.startsWith("data:image/png;base64,"));
 
     const nonImageRes = await loadInline(msgSource, await previewImageKey("not-an-image.txt"));
     assert.equal(nonImageRes.state.status, "error");
@@ -895,13 +897,17 @@ test("Android DeviceRelay negotiates fileTransferVersion, inspects files & direc
     assert.equal(emptyDirInfo.bytes, 0);
     assert.equal(emptyDirInfo.downloadable, true);
 
-    // 3. Security checks: outside roots, symlink escape, missing file, and disabled permissions.
-    await assert.rejects(link.inspectFile(await refFor(pathToFileURL(outsideSecret).href)), /路径不在/);
-    await assert.rejects(link.inspectFile(await refFor(pathToFileURL(escapedLink).href)), /路径不在|符号链接/);
+    // 3. Chat file links bypass workspace roots and permissions.files, while missing files still fail cleanly.
+    const outsideInfo = await link.inspectFile(await refFor(pathToFileURL(outsideSecret).href));
+    assert.equal(outsideInfo.downloadable, true);
+    assert.equal(outsideInfo.downloadName, "secret.zip");
+    const escapedInfo = await link.inspectFile(await refFor(pathToFileURL(escapedLink).href));
+    assert.equal(escapedInfo.downloadable, true);
     await assert.rejects(link.inspectFile(await refFor(pathToFileURL(missingPath).href)), /找不到/);
 
     await pc.mutate(l => { l.data.settings.permissions.files = false; });
-    await assert.rejects(link.inspectFile(await refFor(pathToFileURL(zipPath).href)), /权限/);
+    const zipInfoPermsOff = await link.inspectFile(await refFor(pathToFileURL(zipPath).href));
+    assert.equal(zipInfoPermsOff.downloadable, true);
     await pc.mutate(l => { l.data.settings.permissions.files = true; });
 
     // 4. Open a mainPreview and keep it active while downloading regular file & zipped directory.
@@ -1020,7 +1026,13 @@ test("Android DeviceRelay maps share: peer ownerHostId to owner hostId for inspe
     mkdirSync(sharedDir, { recursive: true });
     const sharedDoc = Buffer.from("shared-pack-content\n", "utf8");
     writeFileSync(join(sharedDir, "readme.txt"), sharedDoc);
+    const outsideDir = join(dir, "outside-shared");
+    mkdirSync(outsideDir, { recursive: true });
+    const outsideFile = join(outsideDir, "mobile-table-overview.png");
+    const outsidePng = makePng(2, 2, [20, 110, 220]);
+    writeFileSync(outsideFile, outsidePng);
     const sharedHref = `${pathToFileURL(sharedDir).href}/`;
+    const outsideHref = pathToFileURL(outsideFile).href;
     const sharedMsgId = "msg-shared-dir";
     await fixture.peer.mutate(l => {
       l.data.messages.push({
@@ -1028,7 +1040,7 @@ test("Android DeviceRelay maps share: peer ownerHostId to owner hostId for inspe
         threadId: ownerBot.threadId,
         author: { kind: "bot", id: ownerBot.id },
         kind: "text",
-        text: `[共享目录](${sharedHref})`,
+        text: `[共享目录](${sharedHref}) [目录外图片](${outsideHref})`,
         createdAt: Date.now(),
         requestId: "seed-shared-dir",
       });
@@ -1069,6 +1081,30 @@ test("Android DeviceRelay maps share: peer ownerHostId to owner hostId for inspe
     const extracted = extractZipEntries(Buffer.from(viewed.content, "base64"));
     assert.deepEqual([...extracted.keys()], ["readme.txt"]);
     assert.deepEqual(extracted.get("readme.txt"), sharedDoc);
+
+    // Mobile guest can inspect, preview, and download outside-workspace file:// links on a shared Bot.
+    const outsideRef = {
+      ownerHostId: peer,
+      botId: grant.botId,
+      ownerEpoch: home.ownerEpoch,
+      source: { kind: "messageLink", messageId: sharedMsgId, linkKey: await previewLinkKey(outsideHref) },
+    };
+    const outsideInfo = await phone.inspectFile(outsideRef);
+    assert.equal(outsideInfo.entryType, "file");
+    assert.equal(outsideInfo.previewKind, "image");
+    assert.equal(outsideInfo.downloadName, "mobile-table-overview.png");
+    assert.equal(outsideInfo.downloadable, true);
+    const previewedOutside = await new Promise((resolve, reject) => {
+      const stop = phone.viewFile(outsideRef, inlineImageSink, (state) => {
+        if (state.status === "ready") { stop(); resolve(state.file); }
+        else if (state.status === "error") { stop(); reject(new Error(state.message)); }
+      });
+    });
+    assert.equal(previewedOutside.meta.kind, "image");
+    const outsideDlSink = memoryBinarySink();
+    const downloadedOutside = await phone.downloadFile(outsideRef, outsideDlSink.factory, () => {}).promise;
+    assert.equal(downloadedOutside.meta.kind, "file");
+    assert.deepEqual(Buffer.from(downloadedOutside.content, "base64"), outsidePng);
   } finally {
     phone?.stop();
     await desktop?.close();
