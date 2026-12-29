@@ -442,9 +442,11 @@ test("OpenCodeConnector full lifecycle: configure, start, progress, permission, 
     const ref = await connector.start({ assignmentId: "a1", brief });
     assert.equal(ref.assignee, "opencode");
     assert.ok(ref.conversationId?.startsWith("ses_mock_"));
+    assert.equal(ref.url, openCodeSessionDeepLink(ref.conversationId!));
     // Retry start is idempotent
     const ref2 = await connector.start({ assignmentId: "a1", brief });
     assert.equal(ref2.conversationId, ref.conversationId);
+    assert.equal(ref2.url, ref.url);
     assert.equal(mock.sessions.size, 1);
 
     const session = mock.sessions.get(ref.conversationId!)!;

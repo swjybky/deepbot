@@ -90,6 +90,11 @@ impl DesktopLinks {
     pub async fn open_t3_thread(uri: String) -> Result<bool, String> {
         t3_link::open_thread(uri).await
     }
+
+    /// Open a scoped OpenCode Rune session using the local binary when present, or the registered protocol handler.
+    pub async fn open_opencode_session(uri: String) -> Result<bool, String> {
+        t3_link::open_opencode_session(uri).await
+    }
 }
 
 /// Cross-platform OS native desktop notifications with non-blocking delivery and safe degradation.

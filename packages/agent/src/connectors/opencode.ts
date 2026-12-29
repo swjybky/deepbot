@@ -27,6 +27,7 @@ import {
   OpenCodeClient,
   OpenCodeHttpError,
   hasOpenCodeModelRequest,
+  openCodeSessionDeepLink,
   openOpenCodeDesktopSession,
   resolveOpenCodeEndpoint,
   resolveOpenCodeModelRequest,
@@ -398,6 +399,10 @@ export class OpenCodeConnector implements Connector, DispatchPort {
     return this.serial.run(input.assignmentId, async () => {
       const existing = this.records.get(input.assignmentId);
       if (existing?.ref && existing.initialPromptSent) {
+        if (!existing.ref.url && existing.ref.conversationId) {
+          existing.ref = { ...existing.ref, url: openCodeSessionDeepLink(existing.ref.conversationId) };
+          this.records.put(existing);
+        }
         if (existing.sessionId) this.trackedSessions.set(existing.sessionId, input.assignmentId);
         return existing.ref;
       }
@@ -442,6 +447,7 @@ export class OpenCodeConnector implements Connector, DispatchPort {
           assignee: this.id,
           id: input.assignmentId,
           conversationId: created.id,
+          url: openCodeSessionDeepLink(created.id),
         };
         this.records.put(record);
       }

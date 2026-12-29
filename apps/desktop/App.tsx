@@ -8,6 +8,7 @@ import { setDesktopNotificationTransport } from "./ui/services/desktop-notificat
 import { createNativeDesktopPetTransport, setDesktopPetTransport } from "./ui/services/desktop-pet";
 import { createNativeDesktopVoiceTransport, setDesktopVoiceTransport } from "./ui/services/desktop-voice";
 import { setT3DesktopOpener } from "./ui/state/t3-thread";
+import { setOpenCodeOpener } from "./ui/state/work-context-menu";
 import { setChatFileSource } from "./ui/services/chat-file-picker";
 import { setFolderPickerSource } from "./ui/services/folder-picker";
 
@@ -33,4 +34,5 @@ setFolderPickerSource({
   saveFile: (title, defaultName) => FolderPicker.saveFile(title ?? null, defaultName ?? null),
 });
 setT3DesktopOpener(platform.os === "linux" ? DesktopLinks.openT3Thread : async url => (await openUrl(url)).opened);
+setOpenCodeOpener(platform.os === "linux" ? DesktopLinks.openOpencodeSession : async url => (await openUrl(url)).opened);
 mount(AppShell);
