@@ -1,5 +1,12 @@
 import { expect, open, test } from "nsh/test";
 import type { Work, WorkPhase } from "../../../packages/agent/src/protocol";
+import {
+ filterEndedWorks,
+ formatWorkRelativeTime,
+ openAttentionByWork,
+ partitionActivityWorks,
+ presentWorkCard,
+} from "../ui/features/bot-info/activity-model";
 
 const progress = "第一行：已核对当前执行进度\n第二行：正在整理完整结果\n第三行：这部分只应在详情中显示\n第四行：完整内容结尾";
 const work = (id: string, phase: WorkPhase): Work => ({ id, ownerBotId: "xiaocai", threadId: "dm:xiaocai", title: `${id}事项标题`, goal: "完整目标\n目标第二段\n目标第三段", criteria: ["完整验收标准"], scope: "当前目录", state: ["done", "failed", "cancelled"].includes(phase) ? "ended" : "open", phase, revision: 1, artifactIds: [], progress, createdAt: 1, updatedAt: 1, reviewAttempts: 0, sourceMessageIds: [], cwd: "/tmp/deepbot-project" });
@@ -156,14 +163,18 @@ test("a late progress update cannot put a delivered work back in the active pane
  await app.waitFor("id:works-active >> id:work-confirmed-running");
 });
 
-test("work list shows title-only rows and opens full content from both groups", async () => {
+test("work list renders rich status cards, attention section, ended filters, and omits static computer card", async () => {
  const app = await open("../FixtureApp.tsx", { width: 1280, height: 1000, platform: "linux" });
  await app.waitFor("id:message-m1");
+ const attentionTitle = "待验收事项：核对右侧面板改版视觉与交互细节";
  const runningTitle = "进行中事项：这是一段用于检查标题省略和状态动画位置的长标题";
- await app.host.send("agent", { type: "work.updated", work: { ...work("w1", "running"), title: runningTitle } });
+ await app.host.send("agent", { type: "work.updated", work: { ...work("w1", "running"), title: attentionTitle } });
+ await app.host.send("agent", { type: "work.updated", work: { ...work("w2", "running"), title: runningTitle } });
  await app.host.send("agent", { type: "work.updated", work: work("done", "done") });
+ await app.host.send("agent", { type: "work.updated", work: work("failed", "failed") });
  await app.host.send("info-panel", true);
  await app.waitFor("id:work-w1");
+ await app.waitFor("id:work-w2");
  await app.wait(400);
  try {
   for (let frame = 1; frame <= 3; frame++) {
@@ -173,20 +184,36 @@ test("work list shows title-only rows and opens full content from both groups", 
  } catch (error) {
   if (!String(error).includes("a screenshot needs a real platform")) throw error;
  }
- expect(app.texts().filter((text) => ["事项", "即将进行", "电脑", "已结束"].includes(text))).toEqual(["事项", "即将进行", "电脑", "已结束"]);
- expect(app.shows(`text:${runningTitle}`)).toBe(true);
- expect(app.shows("text:执行中")).toBe(false);
- expect(app.shows("text:/已核对当前执行进度/")).toBe(false);
+ expect(app.texts().filter((text) => ["需要关注", "正在推进", "即将触发", "已结束"].includes(text))).toEqual(["需要关注", "正在推进", "即将触发", "已结束"]);
+ expect(app.shows("text:电脑")).toBe(false);
+ expect(app.shows("text:本机服务已连接")).toBe(false);
+ expect(app.shows(`id:works-attention >> id:work-w1 >> text:${attentionTitle}`)).toBe(true);
+ expect(app.shows("id:works-attention >> id:work-w1 >> text:待审批")).toBe(true);
+ expect(app.shows(`id:works-in-progress >> id:work-w2 >> text:${runningTitle}`)).toBe(true);
+ expect(app.shows("id:works-in-progress >> id:work-w2 >> text:进行中")).toBe(true);
+ expect(app.shows("id:work-w2 >> text:/已核对当前执行进度/")).toBe(true);
+ expect(app.shows("id:work-w2 >> text:deepbot-project")).toBe(true);
  expect(app.count("id:work-w1 >> id:work-w1-running")).toBe(1);
+ expect(app.count("id:work-w2 >> id:work-w2-running")).toBe(1);
  expect(app.shows("label:展开已结束")).toBe(true);
+ expect(app.shows("id:works-ended-toggle >> text:2")).toBe(true);
  expect(app.count("id:work-done")).toBe(0);
- for (const id of ["w1", "done"]) {
+ for (const id of ["w2", "done"]) {
   if (id === "done") {
    await app.press("id:works-ended-toggle");
    await app.waitFor("id:works-ended >> id:work-done");
+   await app.waitFor("id:works-ended >> id:work-failed");
    expect(app.shows("label:收起已结束")).toBe(true);
-   expect(app.shows("text:已交付")).toBe(false);
-   expect(app.shows("text:/已核对当前执行进度/")).toBe(false);
+   expect(app.shows("id:work-done >> text:已完成")).toBe(true);
+   expect(app.shows("id:work-failed >> text:已失败")).toBe(true);
+   await app.press("id:works-ended-filter-done");
+   expect(app.shows("id:works-ended >> id:work-done")).toBe(true);
+   expect(app.shows("id:works-ended >> id:work-failed")).toBe(false);
+   await app.press("id:works-ended-filter-stopped");
+   expect(app.shows("id:works-ended >> id:work-done")).toBe(false);
+   expect(app.shows("id:works-ended >> id:work-failed")).toBe(true);
+   await app.press("id:works-ended-filter-all");
+   await app.waitFor("id:works-ended >> id:work-done");
    await app.wait(150);
    try { await app.screenshot("output/work-activity-expanded.png"); } catch (error) {
     if (!String(error).includes("a screenshot needs a real platform")) throw error;
@@ -197,9 +224,9 @@ test("work list shows title-only rows and opens full content from both groups", 
   expect(app.count(`id:bot-info >> id:work-detail-${id}`)).toBe(0);
   expect(app.shows(`id:bot-info >> id:work-${id}`)).toBe(true);
   expect(app.count("id:bot-info-navigation >> label:关闭 Bot 信息")).toBe(1);
-  expect(app.count(`id:work-detail-dialog >> id:cancel-work-${id}`)).toBe(id === "w1" ? 1 : 0);
+  expect(app.count(`id:work-detail-dialog >> id:cancel-work-${id}`)).toBe(id === "w2" ? 1 : 0);
   expect(app.shows("text:停止")).toBe(false);
-  expect(app.count(`label:展开${id === "w1" ? runningTitle : "done事项标题"}`)).toBe(1);
+  expect(app.count(`label:展开${id === "w2" ? runningTitle : "done事项标题"}`)).toBe(1);
   await app.press(`id:work-detail-${id}-toggle`);
   await app.press(`id:work-progress-${id}-toggle`);
   expect(app.shows("text:/目标第三段/")).toBe(true);
@@ -219,7 +246,7 @@ test("work list shows title-only rows and opens full content from both groups", 
 
  await app.drag("id:column-divider-1", { x: 80, y: 0 });
  await app.wait(150);
- expect(app.shows("id:work-w1-running")).toBe(true);
+ expect(app.shows("id:work-w2-running")).toBe(true);
  try { await app.screenshot("output/work-activity-narrow.png"); } catch (error) {
   if (!String(error).includes("a screenshot needs a real platform")) throw error;
  }
@@ -248,4 +275,46 @@ test("work detail hides criteria heading when empty while preserving historical 
  await app.press("id:work-detail-legacy-toggle");
  expect(app.shows("text:/验收标准/")).toBe(true);
  expect(app.shows("text:/保留历史验收项/")).toBe(true);
+});
+
+test("activity model partitions attention, in-progress, and ended works with rich presentation", () => {
+ const now = Date.UTC(2026, 11, 28, 20, 0, 0);
+ const openAttentions = openAttentionByWork([
+  { id: "a1", botId: "xiaocai", threadId: "dm:xiaocai", workId: "run-with-approval", kind: "approval", question: "批准？", options: ["批准"], state: "open", createdAt: now },
+  { id: "a2", botId: "xiaocai", threadId: "dm:xiaocai", workId: "run-normal", kind: "decision", question: "已解决", options: ["好"], state: "resolved", createdAt: now },
+ ]);
+ const items = [
+  work("run-with-approval", "running"),
+  work("review-item", "review"),
+  work("waiting-item", "waiting"),
+  work("run-normal", "running"),
+  work("queued-item", "queued"),
+  { ...work("done-item", "done"), updatedAt: now - 300_000 },
+  { ...work("failed-item", "failed"), updatedAt: now - 60_000 },
+  { ...work("cancelled-item", "cancelled"), updatedAt: now - 120_000 },
+ ];
+ const partitioned = partitionActivityWorks(items, openAttentions);
+ expect(partitioned.attention.map((w) => w.id)).toEqual(["run-with-approval", "review-item", "waiting-item"]);
+ expect(partitioned.inProgress.map((w) => w.id)).toEqual(["run-normal", "queued-item"]);
+ expect(partitioned.ended.map((w) => w.id)).toEqual(["failed-item", "cancelled-item", "done-item"]);
+
+ expect(filterEndedWorks(partitioned.ended, "all").map((w) => w.id)).toEqual(["failed-item", "cancelled-item", "done-item"]);
+ expect(filterEndedWorks(partitioned.ended, "done").map((w) => w.id)).toEqual(["done-item"]);
+ expect(filterEndedWorks(partitioned.ended, "stopped").map((w) => w.id)).toEqual(["failed-item", "cancelled-item"]);
+
+ const card = presentWorkCard(
+  { ...work("herdr-1", "running"), updatedAt: now - 5 * 60_000, herdrLaunch: { assignee: "herdr", agent: "claude" } },
+  {
+   connectors: [{
+    id: "herdr", name: "Herdr", transport: "mcp", builtin: true, description: "", available: true,
+    herdr: { controlExisting: true, agents: [{ id: "claude", name: "Claude", models: [], installed: true }] },
+   }],
+   now,
+  },
+ );
+ expect(card.assigneeLabel).toBe("Herdr · Claude");
+ expect(card.folderLabel).toBe("deepbot-project");
+ expect(card.timeLabel).toBe("5 分钟前");
+ expect(card.badge).toEqual({ label: "进行中", tone: "running", pulsing: true });
+ expect(formatWorkRelativeTime(1, now)).toBe("");
 });

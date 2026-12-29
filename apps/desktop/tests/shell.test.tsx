@@ -581,7 +581,7 @@ test("bot configuration lives in the right panel and commits to the selected bot
  await app.press("id:bot-folder-remove-/tmp/deepbot-project");
  expect(commands(app).filter(c => c.type === "bot.upsert").at(-1)).toMatchObject({ bot: { id: "xiaocai", folders: ["/tmp/bot-work"] } });
  await app.press("text:动态");
- expect(app.shows("text:事项")).toBe(true);
+ expect(app.shows("id:works-active")).toBe(true);
  expect(app.shows("text:配置 Bot")).toBe(false);
 });
 

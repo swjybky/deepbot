@@ -1,16 +1,14 @@
 import { Animated, AnimatedValue, computed, effect, lifecycle, reduceMotion, signal, Scroll, Text, untracked, View, type ViewRef } from "nsh";
-import { ActionRow, ActivityCard, BotAvatar, configureSectionLayout, CONTINUOUS_EASE, DirectionalPane, DisclosureRow, EmptyState, Group, IconButton, ListRow, measureRect, MOTION_MS, PulsingDots, SectionLabel, SegmentedTabs, Switch, TextField } from "../../components";
-import { botAvatarMood, currentBot, currentBotId, currentWorks, setTaskEnabled } from "../../state/bots";
-import { command, connected, phaseLabels, requestId, runtime, type Work } from "../../state/runtime";
-import { botPillOriginRect, infoPanelOpen, infoTab, modalCoversChat, openBotConfiguration, openLibraryPreview, openWorkDetail, setInfoPanel, sharedWorkList, type InfoTab } from "../../state/ui";
+import { ActionRow, BotAvatar, CONTINUOUS_EASE, DirectionalPane, EmptyState, IconButton, measureRect, MOTION_MS, SectionLabel, SegmentedTabs, TextField } from "../../components";
+import { botAvatarMood, currentBot, currentBotId, currentWorks } from "../../state/bots";
+import { command, connected, readPeerPanel, requestId, runtime } from "../../state/runtime";
+import { botPillOriginRect, infoPanelOpen, infoTab, modalCoversChat, openLibraryPreview, setInfoPanel, sharedWorkList, type InfoTab } from "../../state/ui";
 import { markDoneWorksSeen } from "../../state/work-seen";
 import { PeerPanel } from "../../components/PeerPanel";
-import { readPeerPanel } from "../../state/runtime";
 import { showFile } from "../../state/file-preview";
+import { ActivityTab } from "./ActivityTab";
 import { ArtifactCard } from "./ArtifactCard";
 import { BotConfiguration } from "./BotConfiguration";
-import { RoutineContextMenu } from "./RoutineContextMenu";
-import { WorkContextMenu } from "./WorkContextMenu";
 
 const tabOrder: readonly InfoTab[] = ["activity", "library", "configuration"];
 
@@ -109,11 +107,11 @@ export function BotInfoPanel() {
         ]} value={infoTab()} onChange={selectTab} />
       </View>
     </View>
-    <Scroll class="flex-1" contentClass="gap-2 px-4 pb-5 pt-1" testID="bot-info-scroll">
+    <Scroll class="flex-1 border-t border-divider bg-panel" contentClass="gap-2 px-3.5 pb-6 pt-3.5" testID="bot-info-scroll">
       <View class="gap-2" style={{ opacity: secondaryOpacity, transform: [{ translateY: secondaryShiftY }] }}>
         <DirectionalPane keyValue={`${currentBotId()}:${infoTab()}`} direction={tabDirection()} distance={18} duration={MOTION_MS.desktop.tab} class="gap-2">
           <If when={!currentBot().isRemote && !guest()}>
-            {infoTab() === "activity" ? <Activity /> : infoTab() === "library" ? <Library /> : <BotConfiguration />}
+            {infoTab() === "activity" ? <ActivityTab /> : infoTab() === "library" ? <Library /> : <BotConfiguration />}
           </If>
           <If when={(currentBot().isRemote || !!guest()) && infoPanelOpen()}><PeerPanel scope={peerScope()}
               tab={infoTab()} online={connected() && currentBot().ownershipStatus === "remote_online"}
@@ -125,54 +123,6 @@ export function BotInfoPanel() {
       </View>
     </Scroll>
   </View>;
-}
-function Activity() {
-  const endedExpanded = signal(false);
-  effect(() => {
-    currentBotId();
-    if (infoPanelOpen()) endedExpanded.set(false);
-  });
-  const activeWorks = computed(() => currentWorks().filter((w) => w.state !== "ended"));
-  const endedWorks = computed(() => currentWorks().filter((w) => w.state === "ended"));
-  const noActiveWorks = computed(() => activeWorks().length === 0);
-  const noTasks = computed(() => currentBot().tasks.length === 0);
-  const hasAnyRoutine = computed(() => runtime().routines.some((r) => r.botId === currentBot().id));
-  const noEndedWorks = computed(() => endedWorks().length === 0);
-  const manageRoutines = () => openBotConfiguration("routines");
-  return <>
-    <SectionLabel title="事项" first />
-    <View class="gap-2" testID="works-active">
-      <Each of={activeWorks()} key={(w) => w.id}>{(work) => <WorkListCard work={work()} />}</Each>
-      <If when={noActiveWorks()}><EmptyState text="暂无进行中的事项" /></If>
-    </View>
-    <SectionLabel title="即将进行" />
-    <Each of={currentBot().tasks} key={(t) => t.id}>{(task) =>
-      <RoutineContextMenu botId={currentBot().id} routineId={task().id} name={task().name} testID={`upcoming-routine-${task().id}`}>
-        <Group density="compact"><ListRow title={task().name} description={task().description} trailing={<Switch label={task().name} checked={task().enabled} disabled={!task().canToggle} onChange={(on) => setTaskEnabled(currentBot().id, task().id, on)} />} /></Group>
-      </RoutineContextMenu>
-    }</Each>
-    <If when={noTasks() && !hasAnyRoutine()} else={<ActionRow title="管理例行" testID="routines-manage" onPress={manageRoutines} />}><ActionRow title="暂无例行" accessibilityLabel="暂无例行，管理例行" tooltip="管理例行" testID="routines-empty" onPress={manageRoutines} /></If>
-    <SectionLabel title="电脑" /><Group density="compact"><ListRow title={currentBot().hostLabel || (currentBot().isRemote ? "远端电脑" : "这台电脑")} description={currentBot().readOnlyReason ?? (currentBot().isRemote ? "远端主机在线，消息与派工在其本机执行" : connected() ? "本机服务已连接" : "本机服务未连接")} /></Group>
-    <DisclosureRow title="已结束" verticalChevron open={endedExpanded()} onPress={() => { configureSectionLayout(); endedExpanded.set(!endedExpanded()); }} testID="works-ended-toggle" />
-    <If when={endedExpanded()}><View class="gap-2" testID="works-ended">
-      <Each of={endedWorks()} key={(w) => w.id}>{(work) => <WorkListCard work={work()} />}</Each>
-      <If when={noEndedWorks()}><EmptyState text="暂无已结束的事项" /></If>
-    </View></If>
-  </>;
-}
-function WorkListCard(props: { work: Work }) {
-  let cardRef: ViewRef | undefined;
-  return <WorkContextMenu work={props.work}>
-    <View ref={node => { cardRef = node; }}>
-      <ActivityCard
-        title={props.work.title}
-        statusIndicator={infoPanelOpen() && props.work.phase === "running" ? <PulsingDots testID={`work-${props.work.id}-running`} /> : null}
-        onPress={() => { void measureRect(cardRef).then(rect => openWorkDetail(props.work.id, rect)); }}
-        accessibilityLabel={`查看事项 ${props.work.title}，${phaseLabels[props.work.phase]}`}
-        testID={`work-${props.work.id}`}
-      />
-    </View>
-  </WorkContextMenu>;
 }
 function Library() {
   const workIds = computed(() => new Set(currentWorks().map((w) => w.id)));
