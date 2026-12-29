@@ -14,6 +14,7 @@ import type { ProxyEnvProvider } from "./proxy-env";
 import { parsePrompt } from "./alma/shared/lib/herdr/prompt";
 import { XTERM_CSS, XTERM_JS } from "./generated-terminal-assets";
 import { FastLaunchCoordinator } from "./fast-launch";
+import { handleWorkspaceWatch } from "./workspace-watch";
 import { registerWorkspaceDockRoutes } from "./workspace-routes";
 
 const activeHubs = new Set<HerdrHub>();
@@ -256,7 +257,7 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
       syncPiLiveExtensions(true, options.piLiveHome);
     } catch {}
   }
-  registerWorkspaceDockRoutes(app);
+  registerWorkspaceDockRoutes(app, collectActiveWorkspaceDirs);
 
   const fastLaunches = new FastLaunchCoordinator({
     callRpc: (method, params) => app.callJson("POST", "/api/herdr/rpc", { method, params }),
@@ -470,6 +471,7 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
     if (
       parsedUrl.pathname !== "/ws/herdr" &&
       parsedUrl.pathname !== "/ws/herdr/chat" &&
+      parsedUrl.pathname !== "/ws/herdr/workspace" &&
       parsedUrl.pathname !== "/ws/herdr/screen"
     ) {
       socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
@@ -477,6 +479,10 @@ export async function startHerdrBridge(options: HerdrBridgeOptions): Promise<Her
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
+      if (parsedUrl.pathname === "/ws/herdr/workspace") {
+        void handleWorkspaceWatch(ws, parsedUrl, collectActiveWorkspaceDirs);
+        return;
+      }
       handleHerdrSocket(ws as never, parsedUrl);
     });
   });

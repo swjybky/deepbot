@@ -382,6 +382,13 @@ async function runNsh({ paths, state, headless, script, evidence, label }) {
 async function driveScenario(paths, state, scenario, headless) {
   const evidence = nextEvidenceDir(paths, scenario.name);
   const token = randomBytes(3).toString('hex');
+  if (scenario.name === 'herdr-dock-files') {
+    // File actions must never target the checkout or the sidecar's own files.
+    const project = join(paths.data, 'workspace-' + token);
+    mkdirSync(join(project, 'src'), { recursive: true });
+    writeFileSync(join(project, 'src', 'main.ts'), 'export const greeting = "Hello DeepBot";');
+    writeFileSync(join(project, '.hidden'), 'hidden');
+  }
   const script = compileSteps(withVars(scenario.steps, { token, data: paths.data, modelUrl: state.modelUrl, repo }), { evidence, headless });
   const result = await runNsh({ paths, state, headless, script, evidence, label: `场景 ${scenario.name}` });
   const shots = readdirSync(evidence).filter(f => f.endsWith('.png')).map(f => join(evidence, f));

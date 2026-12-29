@@ -66,7 +66,7 @@ export function suiteJobs(suite) {
     // Same files as packages/agent's `test` script: tests/*.test.ts and test/*.test.ts.
     const agent = join(repo, 'packages/agent');
     const files = ['tests', 'test'].flatMap(dir => listTests(join(agent, dir), '.test.ts').map(f => `${dir}/${f}`));
-    return files.flatMap(file => {
+    const jobs = files.flatMap(file => {
       const names = testNames(read(`packages/agent/${file}`));
       if (!names || names.length < SPLIT_MIN.agent) return [{ key: `agent:${file}`, suite, command: 'node', args: ['--test', file], cwd: agent }];
       const groups = [];
@@ -76,6 +76,9 @@ export function suiteJobs(suite) {
         return { key: `agent:${file}#${i + 1}`, suite, command: 'node', args: ['--test', '--test-reporter=spec', `--test-name-pattern=${pattern}`, file], cwd: agent, names: group, kind: 'node' };
       });
     });
+    return jobs.concat(listTests(join(repo, 'packages/herdr-bridge/tests'), '.test.ts').map(file => ({
+      key: 'agent:herdr-bridge/' + file, suite, command: 'node', args: ['--test', 'packages/herdr-bridge/tests/' + file],
+    })));
   }
   if (suite === 'desktop') {
     const check = { key: 'desktop:check', suite, command: 'nsh', args: ['check', 'apps/desktop'] };
@@ -148,10 +151,11 @@ export const COVERAGE = {
   'apps/desktop/ui/features/settings/sections/SkillSettings.tsx': ['skills'],
   'apps/desktop/ui/features/sidebar/': ['sidebar', 'team'],
   'apps/desktop/ui/features/sidebar/TeamManagementDialog.tsx': ['team'],
+  'apps/desktop/ui/features/herdr/dock/': ['herdr-dock', 'sidebar'],
   'apps/desktop/ui/features/herdr/': ['sidebar'],
   'apps/desktop/ui/state/herdr.ts': ['sidebar'],
-  'apps/desktop/ui/state/herdr-dock.ts': ['sidebar'],
-  'packages/herdr-bridge/': ['sidebar'],
+  'apps/desktop/ui/state/herdr-dock.ts': ['sidebar', 'herdr-dock'],
+  'packages/herdr-bridge/': ['sidebar', 'herdr-dock'],
   'packages/agent/src/bot/team.ts': ['team'],
   'packages/agent/src/work/': ['work'],
   'packages/agent/src/connectors/port.ts': ['work'],

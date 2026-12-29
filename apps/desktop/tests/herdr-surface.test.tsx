@@ -255,8 +255,10 @@ test("Herdr surface renders workspace tree with nested archives, header menu sea
 
   // Header menu consolidates Search, Refresh, and Manage Workspace; opening Search filters conversations and closes cleanly
   await app.press("id:herdr-header-menu");
-  expect(app.menu()?.map((m) => m.label)).toEqual(["搜索对话", "刷新状态", "管理工作区（deepbot）"]);
-  await app.chooseMenuItem("搜索对话");
+  await app.waitFor("id:herdr-header-menu-popover");
+  expect(app.shows("label:刷新状态")).toBe(true);
+  expect(app.shows("label:管理工作区（deepbot）")).toBe(true);
+  await app.press("id:herdr-header-menu-search");
   await app.waitFor("id:herdr-search-input");
   await app.type("id:herdr-search-input", "单元测试");
   await app.waitFor("id:herdr-pane-row-hc:p1", { state: "gone" });
@@ -271,24 +273,16 @@ test("Herdr surface renders workspace tree with nested archives, header menu sea
   await app.press("id:herdr-mode-chat");
   await app.waitFor("id:herdr-chat-view");
 
-  // Open right-side dock panel via top-right toggle button and verify launcher items
   await app.press("id:herdr-dock-toggle");
-  await app.waitFor("id:herdr-dock-panel");
-  await app.waitFor("id:herdr-dock-launcher");
-  expect(app.shows("id:herdr-dock-launch-changes")).toBe(true);
-  expect(app.shows("id:herdr-dock-launch-browser")).toBe(true);
-  expect(app.shows("id:herdr-dock-launch-files")).toBe(true);
-  expect(app.shows("id:herdr-dock-launch-terminal")).toBe(true);
-
-  await app.press("id:herdr-dock-launch-changes");
-  await app.waitFor("id:herdr-dock-changes");
-  await app.press("id:herdr-dock-add");
-  await app.waitFor("id:herdr-dock-launcher");
-  await app.press("id:herdr-dock-launch-files");
   await app.waitFor("id:herdr-dock-files");
-  await app.press("id:herdr-dock-add");
-  await app.waitFor("id:herdr-dock-launcher");
-  await app.press("id:herdr-dock-launch-browser");
+  for (const kind of ["changes", "files", "browser", "terminal"]) {
+    expect(app.shows(`id:herdr-dock-tab-${kind}`)).toBe(true);
+  }
+  await app.press("id:herdr-dock-tab-changes");
+  await app.waitFor("id:herdr-dock-changes");
+  await app.press("id:herdr-dock-tab-files");
+  await app.waitFor("id:herdr-dock-files");
+  await app.press("id:herdr-dock-tab-browser");
   await app.waitFor("id:herdr-dock-browser");
 
   await app.press("id:herdr-dock-collapse");

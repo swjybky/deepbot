@@ -1,13 +1,21 @@
 import { computed, signal, untracked } from "nsh";
-import { errorMessage, isRecord } from "../../../../packages/agent/src/wire-values";
+import { arrayOf, errorMessage, isRecord, number, string } from "../../../../packages/agent/src/wire-values";
+import { readLocalJson, writeLocalJson } from "./local-json";
 import { notify } from "./feedback";
-import { herdrBridgeFetchJson, herdrRpc, herdrWorkspaces, selectedHerdrPane } from "./herdr";
+import {
+  herdrBridgeFetchJson,
+  herdrRpc,
+  herdrWorkspaces,
+  selectedHerdrArchive,
+  selectedHerdrPane,
+  selectedHerdrWorkspaceId,
+} from "./herdr";
 
 export type HerdrDockKind = "changes" | "browser" | "files" | "terminal";
 
 export interface HerdrDockTab {
   id: string;
-  kind: HerdrDockKind;
+  kind: "browser" | "terminal";
   title: string;
   url?: string;
   paneId?: string;
@@ -44,108 +52,223 @@ export interface WorkspaceFileContent {
   size: number;
   truncated: boolean;
   binary: boolean;
+  tooLarge: boolean;
 }
 
-export const herdrDockOpen = signal(false);
-export const herdrDockTabs = signal<HerdrDockTab[]>([]);
-/** Empty string means the centered launcher view (Changes / Browser / Files / Terminal). */
-export const herdrDockActiveTabId = signal("");
+export type HerdrDockIntent =
+  | { kind: "openFile"; path: string; line?: number; endLine?: number; collapseTree?: boolean; external?: boolean }
+  | { kind: "revealInTree"; path: string }
+  | { kind: "openBrowser"; url: string; newTab?: boolean; label?: string }
+  | { kind: "openChanges"; filePath?: string; staged?: boolean; subView?: "git" | "ai" }
+  | { kind: "openTerminal"; focusAgent?: boolean }
+  | { kind: "focusFileSearch" }
+  | { kind: "openBranchPicker" };
 
-export const activeHerdrDockTab = computed<HerdrDockTab | undefined>(() => {
-  const id = herdrDockActiveTabId();
-  if (!id) return undefined;
-  return herdrDockTabs().find((t) => t.id === id);
+export interface HerdrReplyQuote {
+  text: string;
+  source?: "chat" | "file" | "diff" | "terminal" | "browser";
+  filePath?: string;
+  startLine?: number;
+  endLine?: number;
+  isDiff?: boolean;
+  language?: string;
+}
+
+export interface HerdrFileReference {
+  id: string;
+  path: string;
+  label: string;
+  kind: "file" | "codeRange" | "diffRange" | "webPage" | "webElement";
+  startLine?: number;
+  endLine?: number;
+  snippet?: string;
+}
+
+export interface HerdrDockFilesState {
+  selectedPath: string | null;
+  expandedDirs: string[];
+  explorerOpen: boolean;
+  searchRequest: number;
+  revealRequest: number;
+}
+
+export interface HerdrDockWorkspaceState {
+  scopeKey: string;
+  open: boolean;
+  focused: boolean;
+  activeSection: HerdrDockKind;
+  files: HerdrDockFilesState;
+  tabs: HerdrDockTab[];
+  activeIds: Partial<Record<HerdrDockTab["kind"], string>>;
+}
+
+const dockOwner = computed(() => {
+  // Selecting an archive leaves the previously active live pane selected in the background.
+  const archive = selectedHerdrArchive();
+  const pane = archive ? undefined : selectedHerdrPane();
+  const id = archive ? archive.workspace_id : pane?.workspace_id || selectedHerdrWorkspaceId();
+  const workspace = id ? herdrWorkspaces().find((ws) => ws.workspace_id === id) : !archive ? herdrWorkspaces()[0] : undefined;
+  const workspaceId = id || workspace?.workspace_id || "";
+  // A remote core's cwd may coincide with an unrelated directory on this machine.
+  const remote = pane?.pane_id.includes("/") || workspaceId.includes("/");
+  const cwd = remote ? "" : archive?.cwd || archive?.folder || pane?.cwd || workspace?.cwd || "";
+  return { workspaceId, cwd };
 });
 
-export const activeHerdrDockCwd = computed<string>(() => {
-  return selectedHerdrPane()?.cwd || herdrWorkspaces()[0]?.cwd || "";
+export const activeHerdrDockWorkspaceId = computed(() => dockOwner().workspaceId);
+export const activeHerdrDockCwd = computed(() => dockOwner().cwd);
+export const activeHerdrDockScope = computed(() => JSON.stringify([activeHerdrDockWorkspaceId(), activeHerdrDockCwd()]));
+
+export const DEFAULT_DOCK_WIDTH = 480;
+const WIDTH_KEY = "deepbot:herdr:dockWidth";
+const PINS_KEY = "deepbot:herdr:dockPins";
+export const herdrDockWidth = signal(DEFAULT_DOCK_WIDTH);
+const pinnedScopes = signal<string[]>([]);
+void readLocalJson(WIDTH_KEY, number).then((width) => {
+  if (width !== undefined) herdrDockWidth.set(Math.max(320, width));
+});
+void readLocalJson(PINS_KEY, arrayOf(string)).then((keys) => {
+  if (keys) pinnedScopes.set(keys);
 });
 
-export const activeHerdrDockWorkspaceId = computed<string>(() => {
-  return selectedHerdrPane()?.workspace_id || herdrWorkspaces()[0]?.workspace_id || "";
+export function saveHerdrDockWidth(width: number) {
+  const value = Math.max(320, Math.round(width));
+  herdrDockWidth.set(value);
+  writeLocalJson(WIDTH_KEY, value);
+}
+
+export const herdrDockPinned = computed(() => pinnedScopes().includes(activeHerdrDockScope()));
+
+export function toggleHerdrDockPin() {
+  const key = activeHerdrDockScope();
+  const next = herdrDockPinned() ? pinnedScopes().filter((k) => k !== key) : [...pinnedScopes(), key];
+  patchWorkspace({ open: true });
+  pinnedScopes.set(next);
+  writeLocalJson(PINS_KEY, next);
+}
+
+const workspaces = signal(new Map<string, HerdrDockWorkspaceState>());
+export const herdrDockWorkspace = computed<HerdrDockWorkspaceState>(() => {
+  const scopeKey = activeHerdrDockScope();
+  return workspaces().get(scopeKey) ?? {
+    scopeKey,
+    open: herdrDockPinned(),
+    focused: false,
+    activeSection: "files",
+    files: { selectedPath: null, expandedDirs: [], explorerOpen: true, searchRequest: 0, revealRequest: 0 },
+    tabs: [],
+    activeIds: {},
+  };
+});
+export const herdrDockOpen = computed(() => herdrDockWorkspace().open);
+export const herdrDockFocused = computed(() => herdrDockWorkspace().focused);
+export const activeHerdrDockSection = computed(() => herdrDockWorkspace().activeSection);
+export const herdrDockFilesState = computed(() => herdrDockWorkspace().files);
+export const herdrDockTabs = computed(() => herdrDockWorkspace().tabs);
+export const activeHerdrDockTabId = computed(() => {
+  const kind = activeHerdrDockSection();
+  return kind === "terminal" || kind === "browser" ? herdrDockWorkspace().activeIds[kind] : undefined;
 });
 
-const TAB_DEFAULT_TITLES: Record<HerdrDockKind, string> = {
-  changes: "Changes",
-  browser: "Browser",
-  files: "Files",
-  terminal: "Terminal",
-};
+function patchWorkspace(patch: Partial<HerdrDockWorkspaceState>, state = untracked(herdrDockWorkspace)) {
+  workspaces.update((all) => new Map(all).set(state.scopeKey, { ...state, ...patch }));
+}
 
-let tabSeq = 1;
+export function patchHerdrDockFiles(patch: Partial<HerdrDockFilesState>) {
+  patchWorkspace({ files: { ...untracked(herdrDockFilesState), ...patch } });
+}
 
 export function toggleHerdrDock() {
-  herdrDockOpen.set(!untracked(herdrDockOpen));
+  patchWorkspace({ open: !untracked(herdrDockOpen), focused: false });
 }
 
-export function setHerdrDockOpen(open: boolean) {
-  herdrDockOpen.set(open);
+export function toggleHerdrDockFocus() {
+  patchWorkspace({ open: true, focused: !untracked(herdrDockFocused) });
 }
 
-export function openHerdrDockLauncher() {
-  herdrDockOpen.set(true);
-  herdrDockActiveTabId.set("");
-}
+let tabSeq = 0;
 
-export function selectHerdrDockTab(id: string) {
-  herdrDockOpen.set(true);
-  herdrDockActiveTabId.set(id);
-}
-
-export function openHerdrDockKind(kind: HerdrDockKind, opts?: { forceNew?: boolean; toggleIfActive?: boolean; url?: string }) {
-  const tabs = untracked(herdrDockTabs);
-  const existing = !opts?.forceNew ? tabs.find((t) => t.kind === kind) : undefined;
-  if (
-    opts?.toggleIfActive &&
-    untracked(herdrDockOpen) &&
-    existing &&
-    untracked(herdrDockActiveTabId) === existing.id
-  ) {
-    herdrDockOpen.set(false);
+export function openHerdrDockKind(kind: HerdrDockKind, opts: { forceNew?: boolean; toggleIfActive?: boolean; url?: string; label?: string } = {}) {
+  const state = untracked(herdrDockWorkspace);
+  if (opts.toggleIfActive && state.open && state.activeSection === kind) {
+    toggleHerdrDock();
     return;
   }
-  herdrDockOpen.set(true);
-  if (existing) {
-    if (opts?.url && kind === "browser") {
-      updateHerdrDockTab(existing.id, { url: opts.url });
+  const patch: Partial<HerdrDockWorkspaceState> = { open: true, activeSection: kind };
+  if (kind === "browser" || kind === "terminal") {
+    const previous = state.activeIds[kind];
+    if (!previous || opts.forceNew) {
+      const id = `dock-${++tabSeq}`;
+      const title = opts.label || (kind === "browser" ? "Browser" : "Terminal");
+      const tab: HerdrDockTab = { id, title, kind, ...(opts.url ? { url: opts.url } : {}) };
+      patch.tabs = [...state.tabs, tab];
+      patch.activeIds = { ...state.activeIds, [kind]: id };
+    } else if (opts.url) {
+      const url = opts.url;
+      patch.tabs = state.tabs.map((tab) => tab.id === previous ? { ...tab, url } : tab);
     }
-    herdrDockActiveTabId.set(existing.id);
+  }
+  patchWorkspace(patch);
+}
+
+export function dispatchHerdrDockIntent(intent: HerdrDockIntent) {
+  switch (intent.kind) {
+    case "openBrowser":
+      return openHerdrDockKind("browser", { url: intent.url, forceNew: !!intent.newTab, label: intent.label ?? "" });
+    case "openChanges":
+    case "openBranchPicker":
+      return openHerdrDockKind("changes");
+    case "openTerminal":
+      return openHerdrDockKind("terminal");
+    default: {
+      const files = { ...untracked(herdrDockFilesState), explorerOpen: true };
+      if (intent.kind === "focusFileSearch") {
+        files.searchRequest++;
+      } else {
+        files.selectedPath = intent.path;
+        if (intent.kind === "revealInTree") files.revealRequest++;
+        else files.explorerOpen = !intent.collapseTree;
+      }
+      patchWorkspace({ open: true, activeSection: "files", files });
+    }
+  }
+}
+
+export function selectHerdrDockTab(tab: HerdrDockTab) {
+  patchWorkspace({ activeIds: { ...untracked(herdrDockWorkspace).activeIds, [tab.kind]: tab.id } });
+}
+
+export function updateHerdrDockTab(id: string, patch: Partial<Pick<HerdrDockTab, "title" | "url" | "paneId">>) {
+  // Terminal creation can finish after switching workspaces. Keep its pane id with the original owner.
+  for (const state of untracked(workspaces).values()) {
+    if (!state.tabs.some((tab) => tab.id === id)) continue;
+    patchWorkspace({ tabs: state.tabs.map((tab) => tab.id === id ? { ...tab, ...patch } : tab) }, state);
     return;
   }
-  const sameKindCount = tabs.filter((t) => t.kind === kind).length;
-  const baseTitle = TAB_DEFAULT_TITLES[kind];
-  const title = sameKindCount > 0 ? `${baseTitle} ${sameKindCount + 1}` : baseTitle;
-  const id = `dock-${kind}-${tabSeq++}`;
-  const tab: HerdrDockTab = {
-    id,
-    kind,
-    title,
-    ...(opts?.url ? { url: opts.url } : {}),
-  };
-  herdrDockTabs.set([...tabs, tab]);
-  herdrDockActiveTabId.set(id);
 }
 
-export function updateHerdrDockTab(id: string, patch: Partial<HerdrDockTab>) {
-  herdrDockTabs.update((list) => list.map((t) => (t.id === id ? { ...t, ...patch } : t)));
-}
-
-export function closeHerdrDockTab(id: string) {
-  const list = untracked(herdrDockTabs);
-  const idx = list.findIndex((t) => t.id === id);
-  if (idx < 0) return;
-  const next = list.filter((t) => t.id !== id);
-  herdrDockTabs.set(next);
-  if (untracked(herdrDockActiveTabId) === id) {
-    const fallback = next[Math.min(idx, next.length - 1)]?.id ?? "";
-    herdrDockActiveTabId.set(fallback);
+export function closeHerdrDockTab(tab: HerdrDockTab) {
+  const state = untracked(herdrDockWorkspace);
+  const tabs = state.tabs.filter((t) => t.id !== tab.id);
+  if (state.activeIds[tab.kind] !== tab.id) {
+    patchWorkspace({ tabs });
+    return;
+  }
+  const next = tabs.find((t) => t.kind === tab.kind);
+  const activeIds = { ...state.activeIds, [tab.kind]: next?.id };
+  if (next) patchWorkspace({ tabs, activeIds });
+  else {
+    const open = untracked(herdrDockPinned);
+    patchWorkspace({ tabs, activeIds, activeSection: "files", open, focused: open && state.focused });
   }
 }
+
+export const herdrDockChangesBadge = signal({ cwd: "", count: 0 });
 
 export async function fetchWorkspaceGitStatus(cwd: string): Promise<WorkspaceGitStatus> {
   const res = await herdrBridgeFetchJson(`/api/herdr/workspace/git/status?cwd=${encodeURIComponent(cwd)}`);
   if (typeof res.error === "string") throw new Error(res.error);
-  return {
+  const status = {
     isGitRepo: res.isGitRepo === true,
     branch: typeof res.branch === "string" ? res.branch : null,
     upstream: typeof res.upstream === "string" ? res.upstream : null,
@@ -155,6 +278,11 @@ export async function fetchWorkspaceGitStatus(cwd: string): Promise<WorkspaceGit
     unstaged: Array.isArray(res.unstaged) ? (res.unstaged as GitFileChange[]) : [],
     conflicted: Array.isArray(res.conflicted) ? (res.conflicted as GitFileChange[]) : [],
   };
+  if (cwd === untracked(activeHerdrDockCwd)) {
+    const paths = [...status.staged, ...status.unstaged, ...status.conflicted].map((change) => change.path);
+    herdrDockChangesBadge.set({ cwd, count: new Set(paths).size });
+  }
+  return status;
 }
 
 export async function fetchWorkspaceGitDiff(cwd: string, filePath: string, staged: boolean): Promise<string> {
@@ -181,26 +309,6 @@ export async function workspaceGitAction(
     notify("error", `Git 操作失败：${errorMessage(err)}`);
     return false;
   }
-}
-
-export async function fetchWorkspaceFiles(cwd: string, sub = "", hidden = false): Promise<WorkspaceFileEntry[]> {
-  const qs = `cwd=${encodeURIComponent(cwd)}&sub=${encodeURIComponent(sub)}&hidden=${hidden ? "1" : "0"}`;
-  const res = await herdrBridgeFetchJson(`/api/herdr/workspace/files?${qs}`);
-  if (typeof res.error === "string") throw new Error(res.error);
-  return Array.isArray(res.entries) ? (res.entries as WorkspaceFileEntry[]) : [];
-}
-
-export async function fetchWorkspaceFileContent(cwd: string, relPath: string): Promise<WorkspaceFileContent> {
-  const qs = `cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(relPath)}`;
-  const res = await herdrBridgeFetchJson(`/api/herdr/workspace/file?${qs}`);
-  if (typeof res.error === "string") throw new Error(res.error);
-  return {
-    content: typeof res.content === "string" ? res.content : "",
-    path: typeof res.path === "string" ? res.path : relPath,
-    size: typeof res.size === "number" ? res.size : 0,
-    truncated: res.truncated === true,
-    binary: res.binary === true,
-  };
 }
 
 function extractPaneId(res: Record<string, unknown>): string {

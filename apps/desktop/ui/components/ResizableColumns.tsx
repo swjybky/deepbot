@@ -10,6 +10,10 @@ export function ResizableColumns(props: {
   trailing: JSX.Element;
   trailingVisible: boolean;
   defaultTrailingWidth?: number;
+  minTrailingWidth?: number;
+  resetTrailingWidth?: number | undefined;
+  trailingFocused?: boolean;
+  onTrailingResize?: ((width: number) => void) | undefined;
 }) {
   const width = signal(1280);
   const leadingWidth = signal(280);
@@ -22,8 +26,9 @@ export function ResizableColumns(props: {
       trailingWidth.set(next);
     }
   });
-  const scale = () => Math.min(1, width() / (180 + 320 + (props.trailingVisible ? 240 : 0)));
-  const panelWidth = () => clamp(trailingWidth(), 240 * scale(), width() - 500 * scale());
+  const minWidth = () => props.minTrailingWidth ?? 240;
+  const scale = () => Math.min(1, width() / (180 + 320 + (props.trailingVisible ? minWidth() : 0)));
+  const panelWidth = () => clamp(trailingWidth(), minWidth() * scale(), width() - 500 * scale());
   const trailing = () => props.trailingVisible ? panelWidth() : 0;
   // Only the panel translates. A global LayoutAnimation also animates every
   // rewrapped message's height/position and fights the chat's bottom anchoring.
@@ -40,25 +45,31 @@ export function ResizableColumns(props: {
     return () => { void hidden.stop(); };
   });
   const leading = () => clamp(leadingWidth(), 180 * scale(), width() - 320 * scale() - trailing());
+  const inFocus = () => !!props.trailingFocused && props.trailingVisible;
+  const behind = () => inFocus() ? "hidden" as const : "visible" as const;
+  const resize = (value: number) => trailingWidth.set(clamp(value, minWidth() * scale(), width() - 320 * scale() - leading()));
   return <View class="min-w-0 flex-1 flex-row overflow-hidden" onLayout={({ bounds }) => width.set(bounds.size.width)}>
-    <View class="shrink-0 overflow-hidden" style={{ width: leading() }} testID="sidebar-column">{props.leading}</View>
-    <View class="min-w-0 flex-1 overflow-hidden" testID="chat-column">{props.children}</View>
+    <View class="shrink-0 overflow-hidden" style={{ width: leading(), visibility: behind() }} testID="sidebar-column">{props.leading}</View>
+    <View class="min-w-0 flex-1 overflow-hidden" style={{ visibility: behind() }} testID="chat-column">{props.children}</View>
     <View class="shrink-0" style={{ width: trailing() }} testID="info-column" />
     <View class="absolute bottom-0 right-0 top-0 overflow-hidden"
-      style={{ width: panelWidth(), visibility: panelVisible() ? "visible" : "hidden", pointerEvents: props.trailingVisible ? "auto" : "none", transform: [{ translateX: hidden.mul(panelWidth()) }] }} testID="info-panel-content">{props.trailing}</View>
-    <ColumnDivider
+      style={{ width: inFocus() ? width() : panelWidth(), visibility: panelVisible() ? "visible" : "hidden", pointerEvents: props.trailingVisible ? "auto" : "none", transform: [{ translateX: hidden.mul(panelWidth()) }] }} testID="info-panel-content">{props.trailing}</View>
+    {!inFocus() ? <ColumnDivider
       index={0} position={leading()} value={leading()} min={180 * scale()} max={width() - 320 * scale() - trailing()}
       onChange={(value) => leadingWidth.set(clamp(value, 180 * scale(), width() - 320 * scale() - trailing()))}
-    />
-    {props.trailingVisible ? <ColumnDivider
-      index={1} position={width() - trailing()} value={trailing()} min={240 * scale()} max={width() - 320 * scale() - leading()}
-      reverse onChange={(value) => trailingWidth.set(clamp(value, 240 * scale(), width() - 320 * scale() - leading()))}
+    /> : null}
+    {props.trailingVisible && !inFocus() ? <ColumnDivider
+      index={1} position={width() - trailing()} value={trailing()} min={minWidth() * scale()} max={width() - 320 * scale() - leading()}
+      reverse onChange={resize}
+      onCommit={() => props.onTrailingResize?.(trailingWidth())}
+      resetWidth={props.resetTrailingWidth}
     /> : null}
   </View>;
 }
 
-function ColumnDivider(props: { index: number; position: number; value: number; min: number; max: number; reverse?: boolean; onChange: (value: number) => void }) {
+function ColumnDivider(props: { index: number; position: number; value: number; min: number; max: number; reverse?: boolean; onChange: (value: number) => void; onCommit?: () => void; resetWidth?: number | undefined }) {
   const dragging = signal(false);
+  let lastTap = -Infinity;
   let startX = 0;
   let startWidth = 0;
   const move = (pageX: number) => props.onChange(startWidth + (pageX - startX) * (props.reverse ? -1 : 1));
@@ -68,11 +79,25 @@ function ColumnDivider(props: { index: number; position: number; value: number; 
     role="adjustable" accessibilityLabel={props.index === 0 ? "调整左侧栏宽度" : "调整右侧栏宽度"}
     accessibilityValue={{ min: props.min, max: props.max, now: props.value }}
     accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
-    onAccessibilityAction={({ actionName }) => props.onChange(props.value + (actionName === "increment" ? 16 : -16))}
+    onAccessibilityAction={({ actionName }) => {
+      props.onChange(props.value + (actionName === "increment" ? 16 : -16));
+      props.onCommit?.();
+    }}
     onStartShouldSetResponder={() => true}
     onResponderGrant={(event) => { startX = event.pageX; startWidth = props.value; dragging.set(true); return true; }}
     onResponderMove={(event) => move(event.pageX)}
-    onResponderRelease={(event) => { move(event.pageX); dragging.set(false); }}
+    onResponderRelease={(event) => {
+      const tap = Math.abs(event.pageX - startX) < 3;
+      if (tap && props.resetWidth !== undefined && event.timestamp - lastTap < 400) {
+        props.onChange(props.resetWidth);
+        lastTap = -Infinity;
+      } else {
+        move(event.pageX);
+        lastTap = tap ? event.timestamp : -Infinity;
+      }
+      props.onCommit?.();
+      dragging.set(false);
+    }}
     onResponderTerminate={() => dragging.set(false)}
     onResponderTerminationRequest={() => false}
     testID={`column-divider-${props.index}`}

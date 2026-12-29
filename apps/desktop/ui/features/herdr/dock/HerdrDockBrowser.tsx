@@ -1,4 +1,4 @@
-import { signal, Text, View, WebView, type WebViewRef } from "nsh";
+import { effect, signal, Text, untracked, View, WebView, type WebViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { Button, IconButton } from "../../../components";
 import { openExternal } from "../../../state/runtime";
@@ -42,6 +42,11 @@ export function HerdrDockBrowser(props: { tab: HerdrDockTab }) {
       updateHerdrDockTab(props.tab.id, { url: target });
     }
   };
+
+  effect(() => {
+    const target = props.tab.url;
+    if (target && target !== untracked(currentUrl)) navigate(target);
+  });
 
   return (
     <View testID="herdr-dock-browser" class="min-h-0 flex-1 bg-background">

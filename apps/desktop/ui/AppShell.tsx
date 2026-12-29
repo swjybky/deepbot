@@ -6,7 +6,17 @@ import { connectAgent } from "./state/runtime";
 import { connectDesktopNotifications } from "./state/desktop-notifications";
 import { connectDesktopPet } from "./state/desktop-pet";
 import { connectHerdr } from "./state/herdr";
-import { herdrDockOpen, openHerdrDockKind } from "./state/herdr-dock";
+import {
+  DEFAULT_DOCK_WIDTH,
+  dispatchHerdrDockIntent,
+  herdrDockFocused,
+  herdrDockOpen,
+  herdrDockWidth,
+  openHerdrDockKind,
+  saveHerdrDockWidth,
+  toggleHerdrDock,
+  toggleHerdrDockFocus,
+} from "./state/herdr-dock";
 import { BotInfoPanel } from "./features/bot-info/BotInfoPanel";
 import { BotConfigurationDialog } from "./features/bot-info/BotConfiguration";
 import { SupervisorMembersDialog } from "./features/bot-info/SupervisorMembersDialog";
@@ -48,12 +58,18 @@ export function AppShell() {
       ),
     ];
     if (appSurface() === "herdr") {
-      unbinds.push(
-        keymap.bind("mod+shift+d", () => openHerdrDockKind("changes", { toggleIfActive: true }), { when: "always" }),
-        keymap.bind("mod+shift+b", () => openHerdrDockKind("browser", { toggleIfActive: true }), { when: "always" }),
-        keymap.bind("mod+shift+f", () => openHerdrDockKind("files", { toggleIfActive: true }), { when: "always" }),
-        keymap.bind("ctrl+`", () => openHerdrDockKind("terminal", { toggleIfActive: true }), { when: "always" }),
-      );
+      unbinds.push(keymap.bind({
+        "mod+alt+b": toggleHerdrDock,
+        "mod+alt+f": toggleHerdrDockFocus,
+        "mod+p": () => dispatchHerdrDockIntent({ kind: "focusFileSearch" }),
+        "mod+shift+g": () => dispatchHerdrDockIntent({ kind: "openBranchPicker" }),
+        "mod+shift+d": () => openHerdrDockKind("changes", { toggleIfActive: true }),
+        "mod+shift+b": () => openHerdrDockKind("browser", { toggleIfActive: true }),
+        "mod+shift+f": () => openHerdrDockKind("files", { toggleIfActive: true }),
+        "mod+j": () => openHerdrDockKind("terminal", { toggleIfActive: true }),
+        "ctrl+`": () => openHerdrDockKind("terminal", { toggleIfActive: true }),
+      }, { when: "always" }));
+      if (herdrDockFocused()) unbinds.push(keymap.bind("escape", toggleHerdrDockFocus, { when: "always" }));
     }
     cleanup(() => {
       for (const unbind of unbinds) unbind();
@@ -68,7 +84,11 @@ export function AppShell() {
         leading={isHerdr() ? <HerdrSidebar /> : <Sidebar />}
         trailing={isHerdr() ? <HerdrDockPanel /> : <BotInfoPanel />}
         trailingVisible={isHerdr() ? herdrDockOpen() : infoPanelOpen()}
-        defaultTrailingWidth={isHerdr() ? 460 : 320}
+        defaultTrailingWidth={isHerdr() ? herdrDockWidth() : 320}
+        minTrailingWidth={isHerdr() ? 320 : 240}
+        resetTrailingWidth={isHerdr() ? DEFAULT_DOCK_WIDTH : undefined}
+        trailingFocused={isHerdr() && herdrDockFocused()}
+        onTrailingResize={isHerdr() ? saveHerdrDockWidth : undefined}
       >
         {isHerdr() ? <HerdrPane /> : <ChatPane />}
       </ResizableColumns>
