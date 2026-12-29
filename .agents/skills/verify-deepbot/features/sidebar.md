@@ -10,6 +10,7 @@
 - `sidebar-pin` 右键「置顶」后，它移到置顶区。
 - `sidebar-delete` 右键「删除」，在确认框「删除 Bot」里点「删除」后，它从侧栏和快照里消失。
 - `sidebar-mute` 右键「消息免打扰」/「取消消息免打扰」，持久化该 Bot 的免打扰状态并显示/隐藏静默图标，开启后抑制该 Bot 的消息回复与事项完成系统通知。
+- `sidebar-dual-badges` 头像左上角显示进行中事项数柔方圆角标（0 隐藏、1–9 显示数字、超 9 显示 `9+`，待审批/受阻计入总数并由绿切琥珀橙，静音行右上未读变灰点且左上绿灯柔化），与右上未读角标共存不遮挡头像。
 - `herdr-surface` 侧栏顶部左侧椭圆标签在 `Bot` 与 `Herdr` 视图间切换，Herdr 顶部保留更多菜单（搜索/刷新/管理工作区）与「新建」大按钮（`+`，点击弹出「新建对话」菜单）；左侧按工作区树状分组展示旗下对话与历史对话，工作区行默认隐藏右侧图标、鼠标悬停后显示管理与快捷新建对话按钮，中间顶栏去除冗余 Dock 快捷图标。
 - `herdr-new-chat-menu` 点击 Herdr 顶部「新建」大按钮弹出「新建对话」菜单：顶部显示当前空间名称，主体列出带品牌图标的终端与各智能体、安装更多智能体入口与 Worktree 开关，下方分区展示「在其他工作区」快捷切换新建列表，底部保留「+ 新建空间…」与「管理空间…」入口。
 - `sidebar-unread` 右键「标为未读」/「标为已读」（未写成场景）。
@@ -37,6 +38,7 @@ Preconditions:
   5. 右键选「置顶」（`pinned.png`）。
   6. 预先回答确认框 `["删除 Bot", "删除"]`，再右键选「删除」，确认它从侧栏消失（`deleted.png`）。
 - **按 Bot 消息免打扰。** 运行 `pnpm --silent verify ui run sidebar-mute --run <run>`。创建临时 Bot 后分别对普通列表 Bot 与置顶「小菜」右键开启「消息免打扰」（`before-mute.png` / `after-mute.png`），验证静默图标出现与取消后消失。
+- **头像双角标。** 运行 `pnpm --silent verify ui run sidebar-dual-badges --run <run>`。分别验证列表 42px 与置顶 64px 头像上的仅进行中绿角标（`list-running-only.png`）、进行中+未读并存（`running-and-unread.png`）、静音柔绿+灰点（`muted-dual-badges.png`）、有待审批/卡住事项切琥珀橙（`blocked-attention-orange.png`）。
 - **顶部 Bot/Herdr 切换与内嵌 Herdr 视图。** 运行 `pnpm --silent verify ui run herdr-surface --run <run>`。确认旧事项计数图标已移除、团队按钮在右侧，切换到 Herdr 后新建终端会话并验证终端视图与对话视图切换。
 - **持久化。** 运行 `pnpm --silent verify api snapshot --run <run> --pick bots`。数组里没有 `改名<token>`，也没有 `菜单<token>`。
 

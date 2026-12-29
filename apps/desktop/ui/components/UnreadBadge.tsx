@@ -1,4 +1,4 @@
-import { Text, token, View } from "nsh";
+import { colorScheme, Text, token, View } from "nsh";
 
 /** Visual representation of a WeChat-style avatar corner unread badge. */
 export type UnreadBadgeDisplay =
@@ -9,8 +9,28 @@ export type UnreadBadgeDisplay =
 /** Preset sizing matched to avatar diameter: `sm` (42px), `md` (56–64px), `lg` (88px). */
 export type UnreadBadgeSize = "sm" | "md" | "lg";
 
-/** Classic WeChat unread badge red. */
+/** Classic WeChat unread badge red (light mode). */
 export const UNREAD_BADGE_BG = "#FA5151";
+
+/** Unread badge palette across light and dark themes (muted rows switch to a quiet gray dot). */
+export const UNREAD_BADGE_COLORS = {
+  light: {
+    active: UNREAD_BADGE_BG,
+    muted: "#9E9E9A",
+  },
+  dark: {
+    active: "#F25555",
+    muted: "#6E717A",
+  },
+} as const;
+
+export function resolveUnreadBadgeColor(
+  display: UnreadBadgeDisplay,
+  scheme: "light" | "dark" = "light",
+): string {
+  const palette = UNREAD_BADGE_COLORS[scheme];
+  return display.kind === "dot" ? palette.muted : palette.active;
+}
 
 export function resolveUnreadBadge(count: number, muted = false): UnreadBadgeDisplay {
   const safe = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
@@ -42,24 +62,24 @@ const SIZE_METRICS: Record<UnreadBadgeSize, SizeMetrics> = {
   sm: {
     height: 18,
     borderWidth: 1.5,
-    dotSize: 11,
-    pillPaddingX: 5,
+    dotSize: 10,
+    pillPaddingX: 4.5,
     pillMinWidth: 22,
     textClass: "text-[10px]",
     dotOffset: { top: -2, right: -2 },
     circleOffset: { top: -5, right: -5 },
-    pillOffset: { top: -5, right: -6 },
+    pillOffset: { top: -5, right: -7 },
   },
   md: {
     height: 20,
-    borderWidth: 1.5,
-    dotSize: 12,
-    pillPaddingX: 5.5,
+    borderWidth: 2,
+    dotSize: 11,
+    pillPaddingX: 5,
     pillMinWidth: 24,
     textClass: "text-[11px]",
-    dotOffset: { top: -2, right: -2 },
-    circleOffset: { top: -4, right: -4 },
-    pillOffset: { top: -4, right: -6 },
+    dotOffset: { top: -1, right: -1 },
+    circleOffset: { top: -3, right: -3 },
+    pillOffset: { top: -3, right: -6 },
   },
   lg: {
     height: 22,
@@ -68,27 +88,27 @@ const SIZE_METRICS: Record<UnreadBadgeSize, SizeMetrics> = {
     pillPaddingX: 6,
     pillMinWidth: 26,
     textClass: "text-[12px]",
-    dotOffset: { top: -1, right: -1 },
-    circleOffset: { top: -3, right: -3 },
-    pillOffset: { top: -3, right: -5 },
+    dotOffset: { top: 1, right: 1 },
+    circleOffset: { top: -1, right: -1 },
+    pillOffset: { top: -1, right: -4 },
   },
 };
 
 export interface UnreadBadgeProps {
   /** Unread message count for this Bot (<= 0 hides the badge). */
   count: number;
-  /** When true and `count > 0`, renders a compact unnumbered red dot instead of digits. */
+  /** When true and `count > 0`, renders a compact unnumbered gray dot instead of red digits. */
   muted?: boolean;
   /** Scales the badge to the surrounding avatar (`sm` 42px, `md` 56–64px, `lg` 88px). */
   size?: UnreadBadgeSize;
-  /** Outer ring color separating the red badge from red/photo avatars and the surface behind it. */
+  /** Outer ring color separating the badge from avatars and the surface behind it. */
   ringColor?: string;
   testID?: string;
 }
 
 /**
  * WeChat-style floating unread badge anchored to the top-right outer rim of an avatar wrapper.
- * Renders a perfect circle for 1–9, a rounded capsule for 10–99 / 99+, and a small red dot when muted.
+ * Renders a perfect circle for 1–9, a rounded capsule for 10–99 / 99+, and a quiet gray dot when muted.
  */
 export function UnreadBadge(props: UnreadBadgeProps) {
   const display = () => resolveUnreadBadge(props.count, Boolean(props.muted));
@@ -107,7 +127,7 @@ export function UnreadBadge(props: UnreadBadgeProps) {
         ? { minWidth: m.pillMinWidth, paddingHorizontal: m.pillPaddingX }
         : { width: m.height }),
       borderRadius: m.height / 2,
-      backgroundColor: UNREAD_BADGE_BG,
+      backgroundColor: resolveUnreadBadgeColor(d, colorScheme()),
       borderWidth: m.borderWidth,
       borderColor: ring(),
       pointerEvents: "none" as const,
@@ -132,7 +152,7 @@ export function UnreadBadge(props: UnreadBadgeProps) {
             width: metrics().dotSize,
             height: metrics().dotSize,
             borderRadius: metrics().dotSize / 2,
-            backgroundColor: UNREAD_BADGE_BG,
+            backgroundColor: resolveUnreadBadgeColor({ kind: "dot" }, colorScheme()),
             borderWidth: metrics().borderWidth,
             borderColor: ring(),
             pointerEvents: "none",

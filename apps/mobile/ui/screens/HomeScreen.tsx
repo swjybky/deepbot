@@ -2,6 +2,7 @@ import { computed, reduceMotion, Scroll, Text, token, View, type ViewRef } from 
 import { measureRect } from "../../../desktop/ui/components/motion";
 import { Pressable } from "../../../desktop/ui/components/Pressable";
 import { UnreadBadge } from "../../../desktop/ui/components/UnreadBadge";
+import { resolveWorkBadge, WorkBadge, workBadgeAccessibilityLabel } from "../../../desktop/ui/components/WorkBadge";
 import * as m from "../client";
 import { plainSummary } from "../text";
 import { WorkOverview } from "../WorkOverview";
@@ -20,6 +21,14 @@ function summary(b: m.BotItem) {
 }
 
 const key = (b: m.BotItem) => b.hostId + "/" + b.id;
+
+const homeWorkCount = (b: m.BotItem & { restored?: true }) =>
+  m.homeOwnerOffline(b) || b.restored ? 0 : (b.runningWorkCount ?? 0);
+
+const homeWorkText = (display: ReturnType<typeof resolveWorkBadge>) => {
+  const label = workBadgeAccessibilityLabel(display);
+  return label ? `，${label}` : "";
+};
 
 const homeMood = (b: m.BotItem, unread: boolean) =>
   m.homeOwnerOffline(b) ? "offline"
@@ -66,13 +75,15 @@ export function HomeScreen(p: { obscured?: boolean }) {
         <Each of={pinned()} key={key}>{b => {
           const unreadCount = computed(() => m.unreadReplyCount(b()));
           const unread = () => unreadCount() > 0;
+          const workBadge = computed(() => resolveWorkBadge(homeWorkCount(b()), "running"));
           const unreadText = () => unreadCount() > 99 ? "，超过 99 条未读" : unreadCount() > 0 ? `，${unreadCount()} 条未读` : "";
           let itemRef: ViewRef | undefined;
           return <View ref={n => { itemRef = n; }} class="w-[33.333%]">
             <Pressable class="w-full items-center gap-1 rounded-card px-1.5 py-1.5 active:bg-chip"
-              testID={`mobile-pinned-bot-${b().id}`} accessibilityLabel={`打开 ${b().name}${unreadText()}`} disabled={b().restored} onPress={() => openBotFrom(b(), itemRef)}>
+              testID={`mobile-pinned-bot-${b().id}`} accessibilityLabel={`打开 ${b().name}${homeWorkText(workBadge())}${unreadText()}`} disabled={b().restored} onPress={() => openBotFrom(b(), itemRef)}>
               <View class="relative">
                 <Avatar bot={b()} size={88} mood={homeMood(b(), unread())}/>
+                <WorkBadge display={workBadge()} size="lg" ringColor={token("background")} testID={`mobile-work-badge-${b().id}`} />
                 <UnreadBadge count={unreadCount()} size="lg" ringColor={token("background")} testID={`mobile-unread-${b().id}`} />
               </View>
               <Text class="w-full line-clamp-1 text-center text-meta font-medium text-foreground">{b().name}</Text>
@@ -82,13 +93,15 @@ export function HomeScreen(p: { obscured?: boolean }) {
       <Each of={others()} key={key}>{b => {
         const unreadCount = computed(() => m.unreadReplyCount(b()));
         const unread = () => unreadCount() > 0;
+        const workBadge = computed(() => resolveWorkBadge(homeWorkCount(b()), "running"));
         const unreadText = () => unreadCount() > 99 ? "，超过 99 条未读" : unreadCount() > 0 ? `，${unreadCount()} 条未读` : "";
         let rowRef: ViewRef | undefined;
         return <View ref={n => { rowRef = n; }}>
           <Pressable class="min-h-[84px] flex-row items-center gap-3.5 rounded-card px-1.5 py-3 active:bg-chip"
-            accessibilityLabel={`打开 ${b().name}${unreadText()}`} disabled={b().restored} onPress={() => openBotFrom(b(), rowRef)}>
+            accessibilityLabel={`打开 ${b().name}${homeWorkText(workBadge())}${unreadText()}`} disabled={b().restored} onPress={() => openBotFrom(b(), rowRef)}>
             <View class="relative">
               <Avatar bot={b()} size={56} mood={homeMood(b(), unread())} />
+              <WorkBadge display={workBadge()} size="md" ringColor={token("background")} testID={`mobile-work-badge-${b().id}`} />
               <UnreadBadge count={unreadCount()} size="md" ringColor={token("background")} testID={`mobile-unread-${b().id}`} />
             </View><View class="min-w-0 flex-1 gap-1"><View class="flex-row items-center gap-2">
               <Text class="min-w-0 flex-1 line-clamp-1 text-subhead font-semibold text-foreground">{b().name}</Text>

@@ -69,7 +69,7 @@
 | `settings-permissions`、`settings-pages`、`settings-executors`、`settings-notifications` | settings.md |
 | `skills-manage`、`skills-chat` | skills.md |
 | `herdr-dock`、`herdr-dock-files`、`herdr-code-viewer`、`herdr-workspace-preview`、`herdr-dock-terminal`、`herdr-dock-changes`、`herdr-diff-review`、`herdr-browser`、`herdr-outputs` | herdr-dock.md |
-| `sidebar-menu`、`sidebar-mute`、`herdr-surface`、`herdr-new-chat-menu` | sidebar.md |
+| `sidebar-menu`、`sidebar-mute`、`sidebar-unread-badges`、`sidebar-dual-badges`、`herdr-surface`、`herdr-new-chat-menu` | sidebar.md |
 | `team-collaboration` | team.md |
 | `library-memory` | library.md |
 | `attention-ask` | attention.md |

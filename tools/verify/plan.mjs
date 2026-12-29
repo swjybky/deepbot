@@ -151,6 +151,8 @@ export const COVERAGE = {
   'apps/desktop/ui/features/settings/sections/SkillSettings.tsx': ['skills'],
   'apps/desktop/ui/features/sidebar/': ['sidebar', 'team'],
   'apps/desktop/ui/features/sidebar/TeamManagementDialog.tsx': ['team'],
+  'apps/desktop/ui/state/work-badge.ts': ['sidebar', 'work'],
+  'apps/desktop/ui/components/WorkBadge.tsx': ['sidebar', 'work'],
   'apps/desktop/types/nsh-base.d.ts': ['herdr-dock', 'sidebar'],
   'apps/desktop/ui/features/herdr/dock/': ['herdr-dock', 'sidebar'],
   'apps/desktop/ui/features/herdr/HerdrTerminalView.tsx': ['herdr-dock', 'sidebar'],

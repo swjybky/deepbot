@@ -1,0 +1,169 @@
+{
+  "feature": "sidebar",
+  "order": 65,
+  "description": "侧栏头像双角标：进行中+未读、静音柔绿与灰点、仅进行中、置顶待审批切琥珀橙，覆盖列表 42px 与置顶 64px",
+  "steps": [
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "wait": "id:sidebar-create"
+    },
+    {
+      "press": "id:sidebar-create"
+    },
+    {
+      "wait": "id:create-bot-name"
+    },
+    {
+      "type": [
+        "id:create-bot-name",
+        "双标{{token}}"
+      ]
+    },
+    {
+      "press": "id:create-bot-submit"
+    },
+    {
+      "gone": "id:create-bot-name"
+    },
+    {
+      "wait": "id:sidebar-column >> text:双标{{token}}"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_start {\"reply\": \"执行中 {{token}}\", \"title\": \"运行{{token}}\", \"goal\": \"VERIFY_TOOL bash {\\\"command\\\":\\\"sleep 120\\\"}\", \"criteria\": [\"完成\"], \"assignee\": \"self\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:执行中 {{token}}"
+    },
+    {
+      "wait": "id:sidebar-list-zone >> text:1"
+    },
+    {
+      "wait": "id:sidebar-list-zone >> text:2"
+    },
+    {
+      "screenshot": "running-and-unread"
+    },
+    {
+      "press": "id:bot-xiaocai"
+    },
+    {
+      "rightClick": "id:sidebar-list-zone >> text:双标{{token}}"
+    },
+    {
+      "chooseMenuItem": "消息免打扰"
+    },
+    {
+      "gone": "id:sidebar-list-zone >> text:2"
+    },
+    {
+      "wait": "id:sidebar-list-zone >> text:1"
+    },
+    {
+      "screenshot": "muted-dual-badges"
+    },
+    {
+      "rightClick": "id:sidebar-list-zone >> text:双标{{token}}"
+    },
+    {
+      "chooseMenuItem": "取消消息免打扰"
+    },
+    {
+      "wait": "id:sidebar-list-zone >> text:2"
+    },
+    {
+      "press": "id:sidebar-list-zone >> text:双标{{token}}"
+    },
+    {
+      "gone": "id:sidebar-list-zone >> text:2"
+    },
+    {
+      "screenshot": "running-only"
+    },
+    {
+      "rightClick": "id:sidebar-list-zone >> text:双标{{token}}"
+    },
+    {
+      "chooseMenuItem": "置顶"
+    },
+    {
+      "wait": "id:sidebar-pinned-zone >> text:双标{{token}}"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_start {\"reply\": \"待审批 {{token}}\", \"title\": \"待审批{{token}}\", \"goal\": \"VERIFY_TOOL report_question {\\\"question\\\":\\\"请审批发布方案 {{token}}\\\"}\", \"criteria\": [\"完成\"], \"assignee\": \"self\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:待审批 {{token}}"
+    },
+    {
+      "waitText": "VERIFY_REPLY 请审批发布方案 {{token}}"
+    },
+    {
+      "press": "id:chat-scroll"
+    },
+    {
+      "gone": "id:sidebar-pinned-zone >> text:3"
+    },
+    {
+      "wait": "id:sidebar-pinned-zone >> text:2"
+    },
+    {
+      "screenshot": "blocked-attention-orange"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_cancel {\"workId\": \"$WORK_ID(运行{{token}})\", \"reply\": \"已取消运行 {{token}}\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "id:sidebar-pinned-zone >> text:1"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_cancel {\"workId\": \"$WORK_ID(待审批{{token}})\", \"reply\": \"已取消待审批 {{token}}\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "gone": "id:sidebar-pinned-zone >> text:1"
+    },
+    {
+      "press": "id:chat-scroll"
+    },
+    {
+      "answerDialog": [
+        "删除 Bot",
+        "删除"
+      ]
+    },
+    {
+      "rightClick": "id:sidebar-pinned-zone >> text:双标{{token}}"
+    },
+    {
+      "chooseMenuItem": "删除"
+    },
+    {
+      "gone": "id:sidebar-column >> text:双标{{token}}"
+    }
+  ]
+}

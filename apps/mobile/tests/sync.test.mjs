@@ -337,11 +337,15 @@ test("synced readAt and markedUnread work across mobile restart and send bot.rea
   list(relay, [{ ...bot("alpha"), pinned: false, lastReplyAt: 350, readAt: 350 }], 6);
   assert.equal(m.hasUnreadReply(findBot("alpha")), false);
 
-  // HomeScreen renders WeChat unread badge on non-pinned (others) bots as well.
+  // HomeScreen renders WeChat unread badge and top-left WorkBadge on both pinned and non-pinned bots.
   const source = readMobileAppSource();
+  const pinnedStart = source.indexOf("<Each of={pinned()}");
   const othersStart = source.indexOf("<Each of={others()}");
+  const pinnedBlock = source.slice(pinnedStart, othersStart);
   const othersBlock = source.slice(othersStart, source.indexOf("</Scroll>", othersStart));
+  assert.ok(pinnedBlock.includes("homeWorkCount") && pinnedBlock.includes("WorkBadge"), "HomeScreen pinned bots should render WorkBadge");
   assert.ok(othersBlock.includes("unreadReplyCount") && othersBlock.includes("UnreadBadge"), "HomeScreen non-pinned bot rows should render unread badge");
+  assert.ok(othersBlock.includes("homeWorkCount") && othersBlock.includes("WorkBadge"), "HomeScreen non-pinned bot rows should render WorkBadge");
   await m.logout();
 });
 

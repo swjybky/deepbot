@@ -3,7 +3,9 @@ import { emptySnapshot } from "../../../packages/agent/src/defaults";
 import type { Bot, Message, Snapshot } from "../../../packages/agent/src/protocol";
 import {
   resolveUnreadBadge,
+  resolveUnreadBadgeColor,
   UNREAD_BADGE_BG,
+  UNREAD_BADGE_COLORS,
   unreadBadgeAccessibilityLabel,
 } from "../ui/components/UnreadBadge";
 
@@ -44,10 +46,15 @@ test("resolveUnreadBadge models WeChat circle, capsule, 99+, muted dot, and hidd
   expect(resolveUnreadBadge(100)).toEqual({ kind: "count", label: "99+", pill: true });
   expect(resolveUnreadBadge(999)).toEqual({ kind: "count", label: "99+", pill: true });
 
-  // Muted bots with any positive unread count render an unnumbered red dot.
+  // Muted bots with any positive unread count render an unnumbered quiet gray dot.
   expect(resolveUnreadBadge(1, true)).toEqual({ kind: "dot" });
   expect(resolveUnreadBadge(12, true)).toEqual({ kind: "dot" });
   expect(resolveUnreadBadge(150, true)).toEqual({ kind: "dot" });
+
+  expect(resolveUnreadBadgeColor({ kind: "count", label: "3", pill: false }, "light")).toBe(UNREAD_BADGE_COLORS.light.active);
+  expect(resolveUnreadBadgeColor({ kind: "count", label: "3", pill: false }, "dark")).toBe(UNREAD_BADGE_COLORS.dark.active);
+  expect(resolveUnreadBadgeColor({ kind: "dot" }, "light")).toBe("#9E9E9A");
+  expect(resolveUnreadBadgeColor({ kind: "dot" }, "dark")).toBe("#6E717A");
 
   expect(unreadBadgeAccessibilityLabel({ kind: "none" })).toBeUndefined();
   expect(unreadBadgeAccessibilityLabel({ kind: "dot" })).toBe("未读（免打扰）");

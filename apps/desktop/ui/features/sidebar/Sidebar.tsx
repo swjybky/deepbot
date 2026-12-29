@@ -2,13 +2,14 @@ import { Animated, AnimatedValue, cleanup, Clipboard, computed, effect, reduceMo
 import { DragPreview, DragSource } from "../../components/DragSource";
 import { AlertDialog, Tooltip } from "nsh/base";
 import { Menu } from "nsh/desktop";
-import { avatarHover, BotAvatar, computeFlip, configureSectionLayout, Icon, IconButton, measureRect, MOTION_MS, MOVE_EASE, Pressable, UnreadBadge, UserAvatar, type ScreenRect } from "../../components";
+import { avatarHover, BotAvatar, computeFlip, configureSectionLayout, Icon, IconButton, measureRect, MOTION_MS, MOVE_EASE, Pressable, UnreadBadge, UserAvatar, WorkBadge, type ScreenRect } from "../../components";
 import { ShareMarker } from "../../components/ShareMarker";
 import { botAvatarMood, bots, currentBotId, deleteBot, hiddenBots, lastLine, otherBots, pinnedBots, setBotHidden, setBotPinned, setBotSupervisor, supervisorOfBot, teams } from "../../state/bots";
 import { petAvailability, resumeDesktopPet } from "../../state/desktop-pet";
 import { notify } from "../../state/feedback";
 import { clearFocusDnd, isBotNotificationMuted, preferences, setBotNotificationMuted } from "../../state/preferences";
 import { isUnread, markRead, markUnread, unreadCount } from "../../state/unread";
+import { workBadgeForBot } from "../../state/work-badge";
 import { requestShare, runtime, type BotTeam } from "../../state/runtime";
 import { canShareBot, sharedBotLabel, shareErrorMessage } from "../../state/sharing";
 import { openBot, openBotConfigurationPanel, openModal, openShareBot, openSupervisorMembers, openTeamManagement, renamingBotId, setSidebarMode, sidebarMode, duringNativeModal } from "../../state/ui";
@@ -480,13 +481,16 @@ function BotName(props: { bot: Bot; compact?: boolean }) {
 
 function PinnedBot(props: { bot: Bot; dragging?: boolean }) {
   const hover = avatarHover();
+  const selected = () => currentBotId() === props.bot.id;
   const count = () => unreadCount(props.bot);
   const muted = () => isBotNotificationMuted(props.bot.id);
+  const workBadge = () => workBadgeForBot(props.bot.id);
+  const ringColor = () => selected() ? token("sidebar-accent") : token("sidebar");
   return (
     <View onContextMenu={(e) => showBotMenu(props.bot, e.pagePosition)} {...hover.handlers}>
       <Pressable
         onPress={() => openBot(props.bot.id)}
-        selected={currentBotId() === props.bot.id}
+        selected={selected()}
         accessibilityLabel={`打开 ${props.bot.name}`}
         testID={`bot-${props.bot.id}`}
         class={`h-[96px] w-24 items-center justify-center gap-1.5 rounded-card ${props.dragging ? "" : "hover:bg-sidebar-accent/60 selected:bg-sidebar-accent"}`}
@@ -501,14 +505,18 @@ function PinnedBot(props: { bot: Bot; dragging?: boolean }) {
             view={props.bot.avatarView}
             image={props.bot.avatarImage}
             size={64}
-            mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: count() > 0, muted: muted() })}
+            mood={botAvatarMood(props.bot, { selected: selected(), unread: count() > 0, muted: muted() })}
             seed={props.bot.id}
             hover={hover}
           />
-          <View class="absolute -bottom-0.5 -right-1 size-[18px] items-center justify-center rounded-full border-2 border-card bg-pin">
+          <View
+            class="absolute -bottom-0.5 -right-1 size-[18px] items-center justify-center rounded-full border-2 bg-pin"
+            style={{ borderColor: ringColor() }}
+          >
             <Icon name="star" size={10} color={token("primary-foreground")} filled />
           </View>
-          <UnreadBadge count={count()} muted={muted()} size="md" testID={`unread-${props.bot.id}`} />
+          <WorkBadge display={workBadge()} muted={muted()} size="md" ringColor={ringColor()} testID={`work-badge-${props.bot.id}`} />
+          <UnreadBadge count={count()} muted={muted()} size="md" ringColor={ringColor()} testID={`unread-${props.bot.id}`} />
         </View>
         <BotName bot={props.bot} compact />
       </Pressable>
@@ -518,8 +526,11 @@ function PinnedBot(props: { bot: Bot; dragging?: boolean }) {
 
 function BotRow(props: { bot: Bot; dragging?: boolean; testID?: string }) {
   const hover = avatarHover();
+  const selected = () => currentBotId() === props.bot.id;
   const count = () => unreadCount(props.bot);
   const muted = () => isBotNotificationMuted(props.bot.id);
+  const workBadge = () => workBadgeForBot(props.bot.id);
+  const ringColor = () => selected() ? token("sidebar-accent") : token("sidebar");
   const dimmed = () =>
     props.bot.ownershipStatus === "remote_offline" ||
     props.bot.ownershipStatus === "offline_unverified" ||
@@ -529,7 +540,7 @@ function BotRow(props: { bot: Bot; dragging?: boolean; testID?: string }) {
     <View onContextMenu={(e) => showBotMenu(props.bot, e.pagePosition)} {...hover.handlers}>
       <Pressable
         onPress={() => openBot(props.bot.id)}
-        selected={currentBotId() === props.bot.id}
+        selected={selected()}
         testID={props.testID ?? `bot-${props.bot.id}`}
         class={`flex-row items-center gap-3 rounded-row px-2.5 py-[9px] ${dimmed() ? "opacity-60 " : ""}${props.dragging ? "" : "hover:bg-sidebar-accent/60 selected:bg-sidebar-accent"}`}
       >
@@ -543,11 +554,12 @@ function BotRow(props: { bot: Bot; dragging?: boolean; testID?: string }) {
             view={props.bot.avatarView}
             image={props.bot.avatarImage}
             size={42}
-            mood={botAvatarMood(props.bot, { selected: currentBotId() === props.bot.id, unread: count() > 0, muted: muted() })}
+            mood={botAvatarMood(props.bot, { selected: selected(), unread: count() > 0, muted: muted() })}
             seed={props.bot.id}
             hover={hover}
           />
-          <UnreadBadge count={count()} muted={muted()} size="sm" testID={`unread-${props.bot.id}`} />
+          <WorkBadge display={workBadge()} muted={muted()} size="sm" ringColor={ringColor()} testID={`work-badge-${props.bot.id}`} />
+          <UnreadBadge count={count()} muted={muted()} size="sm" ringColor={ringColor()} testID={`unread-${props.bot.id}`} />
         </View>
         <View class="min-w-0 flex-1 gap-0.5">
           <BotName bot={props.bot} />

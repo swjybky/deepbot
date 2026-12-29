@@ -1,5 +1,5 @@
 /** Deterministic protocol peer for UI tests only. Production mounts App.tsx and the Rust transport. */
-import { host, mount, openUrl, Storage } from "nsh";
+import { host, mount, openUrl, setColorScheme, Storage } from "nsh";
 import { isAvailable, Window } from "nsh/desktop";
 import { AppShell } from "./ui/AppShell";
 import { infoTab, openModal, openWorkDetail, setInfoPanel, settingsSection } from "./ui/state/ui";
@@ -63,6 +63,7 @@ const initial: Snapshot = {
  voiceConfig: summarizeVoiceConfig(defaultVoiceConfig()),
 };
 let snapshot = initial;
+if (host.params.colorScheme === "dark" || host.params.colorScheme === "light") setColorScheme(host.params.colorScheme);
 if (host.params.longCards) snapshot = { ...snapshot,
  works: snapshot.works.map(w => ({ ...w, title: "整理资料：用于检查长文卡片标题截断与展开的完整标题", goal: "目标第一段：整理公开资料\n目标第二段：核对关键结论\n目标第三段：保留完整原文\n目标第四段：不要遗漏结尾", criteria: ["完整验收标准"], progress: "进度第一行：已开始\n进度第二行：正在整理\n进度第三行：已核对来源\n进度第四行：完整进度结尾" })),
  artifacts: [{ id: "long-artifact", workId: "w1", name: "资料产物", text: "产物第一行\n产物第二行\n产物第三行\n产物第四行：完整产物结尾", createdAt: 1 }],

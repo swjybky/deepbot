@@ -8,7 +8,8 @@ export {
   type BloubPreviewController,
   type BotAvatarMode,
 } from "./BotAvatarEditor";
-export { resolveUnreadBadge, UNREAD_BADGE_BG, UnreadBadge, unreadBadgeAccessibilityLabel, type UnreadBadgeDisplay, type UnreadBadgeProps, type UnreadBadgeSize } from "./UnreadBadge";
+export { resolveUnreadBadge, resolveUnreadBadgeColor, UNREAD_BADGE_BG, UNREAD_BADGE_COLORS, UnreadBadge, unreadBadgeAccessibilityLabel, type UnreadBadgeDisplay, type UnreadBadgeProps, type UnreadBadgeSize } from "./UnreadBadge";
+export { resolveWorkBadge, resolveWorkBadgeColor, WORK_BADGE_COLORS, WorkBadge, workBadgeAccessibilityLabel, type WorkBadgeDisplay, type WorkBadgeProps, type WorkBadgeSize, type WorkBadgeTone } from "./WorkBadge";
 export { Button } from "./Button";
 export { Pressable, pressCursor } from "./Pressable";
 export { Icon } from "./Icon";
