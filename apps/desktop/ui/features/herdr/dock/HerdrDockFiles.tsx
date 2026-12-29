@@ -7,7 +7,8 @@ import {
   activeHerdrFilesCwd as cwd, activeHerdrDockScope, dispatchHerdrDockIntent,
   herdrDockFilesState as state, patchHerdrDockFiles as patch,
 } from "../../../state/herdr-dock";
-import { absolutePath, ancestors, basename, dropPath, joinPath, parentDir, remapPath, validName } from "./herdr-files";
+import { ancestors, basename, dropPath, joinPath, parentDir, remapPath, validName } from "./herdr-files";
+import { buildWorkspaceFileMenuItems, openWorkspaceFileWithDefaultApp } from "./herdr-file-menu";
 import { applyFileOperation, explorerWidth, resizeTree, showHidden, toggleHidden, workspaceFiles, type FileOperation } from "./herdr-file-client";
 import { absoluteFile, isHtml } from "./herdr-links";
 import { openHtml } from "./herdr-preview";
@@ -95,21 +96,20 @@ export function HerdrDockFiles() {
   const menu = (id: string, at?: Point) => {
     const folder = !id || !!files.index().byPath.get(id)?.children;
     const dir = folder ? id : parentDir(id);
-    void Menu.popup([
-      { label: titles.create, onSelect: () => ask("create", dir) },
-      { label: titles.mkdir, onSelect: () => ask("mkdir", dir) },
-      { type: "separator" },
-      !!id && { label: "复制", onSelect: () => clipboard.set({ kind: "copy", path: id }) },
-      !!id && { label: "剪切", onSelect: () => clipboard.set({ kind: "move", path: id }) },
-      { label: "粘贴", disabled: !clipboard(), onSelect: () => paste(dir) },
-      !!id && { label: titles.rename, onSelect: () => ask("rename", id) },
-      { type: "separator" },
-      { label: "复制相对路径", onSelect: () => void copy(id || ".") },
-      { label: "复制绝对路径", onSelect: () => void copy(id ? absolutePath(cwd(), id) : cwd()) },
-      { label: "在文件管理器中打开", onSelect: () => void run({ kind: "reveal", path: id }) },
-      !!id && { type: "separator" },
-      !!id && { label: titles.delete, onSelect: () => ask("delete", id) },
-    ], at);
+    const target = { cwd: cwd(), id, isDirectory: folder, isRemote: files.remote() };
+    void Menu.popup(buildWorkspaceFileMenuItems(target, { dir, canPaste: !!clipboard() }, {
+      create: d => ask("create", d),
+      mkdir: d => ask("mkdir", d),
+      copyItem: path => clipboard.set({ kind: "copy", path }),
+      cutItem: path => clipboard.set({ kind: "move", path }),
+      paste,
+      rename: path => ask("rename", path),
+      copyRelativePath: value => void copy(value),
+      copyAbsolutePath: value => void copy(value),
+      openWithDefaultApp: item => void openWorkspaceFileWithDefaultApp(item),
+      revealInFileManager: path => void run({ kind: "reveal", path }),
+      remove: path => ask("delete", path),
+    }), at);
   };
 
   const preview = files.preview;
