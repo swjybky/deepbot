@@ -15,7 +15,7 @@ import {
   selectedHerdrWorkspaceId,
 } from "./herdr";
 
-export type HerdrDockKind = "changes" | "browser" | "files" | "terminal";
+export type HerdrDockKind = "changes" | "browser" | "files" | "terminal" | "outputs" | "subagents";
 
 export interface HerdrDockTab {
   id: string;

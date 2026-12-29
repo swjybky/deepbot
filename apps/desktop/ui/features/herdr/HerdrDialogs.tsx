@@ -37,6 +37,7 @@ import {
   type HerdrRewindPoint,
   type HerdrSubagentTranscript,
 } from "../../state/herdr";
+import { rememberAgentFiles } from "./dock/herdr-output-state";
 import { openExternal } from "../../state/runtime";
 import {
   abbreviateHome,
@@ -658,10 +659,9 @@ export function HerdrSubagentDialog() {
       loadingEarlier.set(false);
       if (res.ok) {
         const seen = new Set(res.data.items.map((it) => it.id));
-        data.set({
-          ...res.data,
-          items: [...res.data.items, ...cur.items.filter((it) => !seen.has(it.id))],
-        });
+        const items = [...res.data.items, ...cur.items.filter((it) => !seen.has(it.id))];
+        data.set({ ...res.data, items });
+        rememberAgentFiles(t, items);
       }
       return;
     }
@@ -678,6 +678,7 @@ export function HerdrSubagentDialog() {
     loading.set(false);
     if (res.ok) {
       data.set(res.data);
+      rememberAgentFiles(t, res.data.items);
     } else {
       data.set(null);
       errorText.set(res.error);

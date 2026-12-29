@@ -46,6 +46,7 @@ export interface HerdrChatTool {
     background?: boolean;
     /** When a background job's call was made: with the notice's time, how long it ran. */
     started_at?: string;
+    completed_at?: string;
 }
 
 export interface HerdrChatImage {
@@ -810,6 +811,7 @@ export class HerdrTranscript {
                     item.tool.result = truncate(text, 6000) || undefined;
                     item.tool.result_images = images.length ? images : undefined;
                     item.tool.is_error = b.is_error || undefined;
+                    if (time && /^(agent|task|subagent|invoke_subagent)$/i.test(item.tool.name)) item.tool.completed_at = time;
                     item.tool.done = true;
                 } else if (e.type === 'user' && b.type === 'text') {
                     userText.push(b.text ?? '');
@@ -974,6 +976,7 @@ export class HerdrTranscript {
                     item.tool.result = truncate(piResultText(item.tool.name, texts.join('\n'), m.details, item.tool.input, Boolean(m.isError)), 6000) || undefined;
                     item.tool.result_images = images.length ? images : undefined;
                     item.tool.is_error = m.isError || undefined;
+                    if (time && /^(agent|task|subagent|invoke_subagent)$/i.test(item.tool.name)) item.tool.completed_at = time;
                     item.tool.done = true;
                     break;
                 }

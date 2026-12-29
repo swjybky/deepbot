@@ -50,7 +50,7 @@
 - [模型设置](./model-settings.md)：「我的设置 → 模型」查看、添加、编辑、删除模型配置和输入能力。
 - [我的设置](./settings.md)：通用、智能体、执行器、工具、连接、权限各分区；MCP 保存和账号登录无法在隔离实例里覆盖。
 - [技能管理与加载](./skills.md)：「我的设置 → 技能」导入/管理/删除共享技能，在 Bot 配置独立开关并在对话层按启用状态加载读取。
-- [Herdr 右侧工作区](./herdr-dock.md)：切换面板、固定、全宽、本地文件管理与 Git 审查。
+- [Herdr 右侧工作区](./herdr-dock.md)：切换面板、固定、全宽、本地文件管理、Git 审查、交付物与子智能体。
 - [侧栏](./sidebar.md)：右键菜单重命名、隐藏与恢复、置顶、删除 Bot。
 - [Bot 团队与协作](./team.md)：组建/管理独立团队、侧栏团队模式分组视图、同团队 Bot 双向互发消息协作。
 - [资料库](./library.md)：添加、预览、删除记忆；事项资料的做法。
@@ -68,7 +68,7 @@
 | `model-settings`、`model-add` | model-settings.md |
 | `settings-permissions`、`settings-pages`、`settings-executors`、`settings-notifications` | settings.md |
 | `skills-manage`、`skills-chat` | skills.md |
-| `herdr-dock`、`herdr-dock-files`、`herdr-code-viewer`、`herdr-workspace-preview`、`herdr-dock-terminal`、`herdr-dock-changes`、`herdr-diff-review`、`herdr-browser` | herdr-dock.md |
+| `herdr-dock`、`herdr-dock-files`、`herdr-code-viewer`、`herdr-workspace-preview`、`herdr-dock-terminal`、`herdr-dock-changes`、`herdr-diff-review`、`herdr-browser`、`herdr-outputs` | herdr-dock.md |
 | `sidebar-menu`、`sidebar-mute`、`herdr-surface`、`herdr-new-chat-menu` | sidebar.md |
 | `team-collaboration` | team.md |
 | `library-memory` | library.md |

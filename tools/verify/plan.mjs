@@ -156,6 +156,7 @@ export const COVERAGE = {
   'apps/desktop/ui/features/herdr/HerdrTerminalView.tsx': ['herdr-dock', 'sidebar'],
   'apps/desktop/ui/features/herdr/herdr-terminal-message.ts': ['herdr-dock'],
   'apps/desktop/ui/features/herdr/HerdrComposer.tsx': ['sidebar', 'herdr-dock'],
+  'apps/desktop/ui/features/herdr/HerdrDialogs.tsx': ['sidebar', 'herdr-dock'],
   'apps/desktop/ui/features/herdr/HerdrChatView.tsx': ['sidebar', 'herdr-dock'],
   'apps/desktop/ui/features/herdr/herdr-chat-model.ts': ['sidebar', 'herdr-dock'],
   'apps/desktop/ui/features/herdr/': ['sidebar'],

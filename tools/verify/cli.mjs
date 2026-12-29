@@ -391,11 +391,13 @@ async function driveScenario(paths, state, scenario, headless) {
   const browser = scenario.name === 'herdr-browser';
   const richFiles = scenario.name === 'herdr-workspace-preview' || browser;
   const gitWorkspace = scenario.name === 'herdr-dock-changes' || scenario.name === 'herdr-diff-review';
-  const piWorkspace = gitWorkspace || richFiles || scenario.name === 'herdr-code-viewer' || scenario.name === 'herdr-dock-terminal';
+  const outputs = scenario.name === 'herdr-outputs';
+  const piWorkspace = gitWorkspace || richFiles || outputs || scenario.name === 'herdr-code-viewer' || scenario.name === 'herdr-dock-terminal';
   if (scenario.name === 'herdr-dock-files' || piWorkspace) {
     // File actions must never target the checkout or the sidecar's own files.
     const project = join(paths.data, 'workspace-' + token);
     mkdirSync(join(project, 'src'), { recursive: true });
+    if (outputs) writeFileSync(join(project, '.verify-pi-outputs'), '');
     if (richFiles) {
       writeFileSync(join(project, 'README.md'), '# Workspace guide\n\nPreview **Markdown** with inline formatting.\n\n## Getting started\n\n- Review the source\n- Run the tests\n');
       writeFileSync(join(project, 'table.csv'), 'Name,Value\nDeepBot,42\n');
@@ -441,7 +443,10 @@ async function driveScenario(paths, state, scenario, headless) {
     writeFileSync(join(piDir, 'models.json'), JSON.stringify({
       providers: { verify: { baseUrl: state.modelUrl, api: 'openai-completions', apiKey: 'verify', models: [{ id: MODEL_ID }] } },
     }));
-    writeFileSync(join(piDir, 'settings.json'), JSON.stringify({ defaultProvider: 'verify', defaultModel: MODEL_ID }));
+    writeFileSync(join(piDir, 'settings.json'), JSON.stringify({
+      defaultProvider: 'verify', defaultModel: MODEL_ID,
+      ...(outputs ? { extensions: [join(repo, 'tools/verify/fixtures/pi-outputs.js')] } : {}),
+    }));
   }
   const script = compileSteps(withVars(scenario.steps, { token, data: paths.data, modelUrl: state.modelUrl, repo }), { evidence, headless });
   const result = await runNsh({ paths, state, headless, script, evidence, piDir, label: `场景 ${scenario.name}` });

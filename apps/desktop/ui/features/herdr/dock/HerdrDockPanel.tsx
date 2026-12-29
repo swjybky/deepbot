@@ -35,13 +35,18 @@ import {
 import { HerdrDockBrowser } from "./HerdrDockBrowser";
 import { HerdrDockChanges } from "./HerdrDockChanges";
 import { HerdrDockFiles } from "./HerdrDockFiles";
+import { HerdrDockOutputs } from "./HerdrDockOutputs";
+import { HerdrDockSubagents } from "./HerdrDockSubagents";
 import { HerdrDockTerminal } from "./HerdrDockTerminal";
+import { conversationKey, dockAgents, dockOutputs } from "./herdr-output-state";
 
 const sections: { kind: HerdrDockKind; label: string; icon: IconName }[] = [
   { kind: "files", label: "文件", icon: "folder" },
   { kind: "changes", label: "变更", icon: "diffSquare" },
   { kind: "terminal", label: "终端", icon: "terminalPrompt" },
   { kind: "browser", label: "浏览器", icon: "globe" },
+  { kind: "outputs", label: "交付物", icon: "layers" },
+  { kind: "subagents", label: "子智能体", icon: "users" },
 ];
 
 export function HerdrDockPanel() {
@@ -53,6 +58,14 @@ export function HerdrDockPanel() {
   const available = () => width() - titleBar().right - leftInset();
   const belowChrome = () => available() < 280 && titleBar().right > 0;
   const toolbarWidth = () => belowChrome() ? width() : available();
+  const hasAgents = computed(() => dockAgents().length > 0);
+  const compact = () => toolbarWidth() < (hasAgents() ? 400 : 360);
+  const showLabel = (active: boolean) => toolbarWidth() >= (active
+    ? (hasAgents() ? 320 : 310)
+    : (hasAgents() ? 568 : 480));
+  effect(() => {
+    if (herdrDockOpen() && activeHerdrDockSection() === "subagents" && !hasAgents()) openHerdrDockKind("outputs");
+  });
   const changes = computed(() => {
     const badge = herdrDockChangesBadge();
     return badge.cwd === activeHerdrDockCwd() ? badge.count : 0;
@@ -89,24 +102,26 @@ export function HerdrDockPanel() {
           {sections.map(({ kind, label, icon }) => {
             const active = () => activeHerdrDockSection() === kind;
             return (
-              <Pressable
-                onPress={() => openHerdrDockKind(kind)}
-                selected={active()}
-                accessibilityLabel={label}
-                tooltip={label}
-                testID={`herdr-dock-tab-${kind}`}
-                class={`h-8 min-w-0 flex-row items-center justify-center gap-1 rounded-control px-2 ${active() ? "bg-nav-active" : "hover:bg-chip"}`}
-              >
-                <Icon name={icon} size={15} color={active() ? token("foreground") : token("muted-foreground")} />
-                <If when={toolbarWidth() >= 404 || (active() && toolbarWidth() >= 312)}>
-                  <Text class={`text-caption ${active() ? "font-semibold text-foreground" : "text-muted-foreground"}`}>{label}</Text>
-                </If>
-                <If when={kind === "changes" && changes() > 0}>
-                  <Text testID="herdr-dock-changes-count" class="text-[11px] font-semibold text-feedback-info">
-                    {changes() > 99 ? "99+" : String(changes())}
-                  </Text>
-                </If>
-              </Pressable>
+              <If when={kind !== "subagents" || hasAgents()}>
+                <Pressable
+                  onPress={() => openHerdrDockKind(kind)}
+                  selected={active()}
+                  accessibilityLabel={label}
+                  tooltip={label}
+                  testID={`herdr-dock-tab-${kind}`}
+                  class={`h-8 min-w-0 flex-row items-center justify-center gap-1 rounded-control ${compact() ? "px-1" : "px-2"} ${active() ? "bg-nav-active" : "hover:bg-chip"}`}
+                >
+                  <Icon name={icon} size={15} color={active() ? token("foreground") : token("muted-foreground")} />
+                  <If when={showLabel(active())}>
+                    <Text class={`text-caption ${active() ? "font-semibold text-foreground" : "text-muted-foreground"}`}>{label}</Text>
+                  </If>
+                  <If when={kind === "changes" && changes() > 0}>
+                    <Text testID="herdr-dock-changes-count" class="text-[11px] font-semibold text-feedback-info">
+                      {changes() > 99 ? "99+" : String(changes())}
+                    </Text>
+                  </If>
+                </Pressable>
+              </If>
             );
           })}
         </View>
@@ -144,6 +159,24 @@ export function HerdrDockPanel() {
   );
 }
 
+function ConversationPanels() {
+  const agent = signal("");
+  const counts = computed(() => {
+    const map = new Map<string, number>();
+    for (const file of dockOutputs()) for (const id of file.agents) map.set(id, (map.get(id) ?? 0) + 1);
+    return map;
+  });
+  return <View class="min-h-0 flex-1">
+    <If when={activeHerdrDockSection() === "outputs"}>
+      <HerdrDockOutputs agent={agent()} clear={() => agent.set("")} />
+    </If>
+    <If when={activeHerdrDockSection() === "subagents"}>
+      <HerdrDockSubagents agents={dockAgents()} count={id => counts().get(id) ?? 0}
+        showOutputs={id => { agent.set(id); openHerdrDockKind("outputs"); }} />
+    </If>
+  </View>;
+}
+
 function WorkspacePanels() {
   const filesVisited = signal(false);
   const filesVisible = () => activeHerdrDockSection() === "files";
@@ -153,6 +186,9 @@ function WorkspacePanels() {
 
   return (
     <View class="min-h-0 flex-1 overflow-hidden" style={layer(activeHerdrDockSection() !== "terminal")}>
+      <If when={activeHerdrDockSection() === "outputs" || activeHerdrDockSection() === "subagents"}>
+        <Each of={[conversationKey()]} key={key => key}>{() => <ConversationPanels />}</Each>
+      </If>
       <If when={filesVisited()}>
         <View class="absolute inset-0" style={layer(filesVisible())}>
           <HerdrDockFiles />

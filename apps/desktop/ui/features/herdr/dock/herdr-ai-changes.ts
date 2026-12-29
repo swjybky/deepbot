@@ -14,7 +14,7 @@ function category(path: string): Category {
 }
 
 // Tool inputs contain literal filesystem paths, not URL-encoded chat links.
-function relativePath(raw: string, root: string) {
+export function relativePath(raw: string, root: string) {
   const path = raw.replaceAll("\\", "/");
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path) || /[\x00-\x1f]/.test(path)) return "";
   if (absoluteFile(path) && !path.startsWith(root)) return "";

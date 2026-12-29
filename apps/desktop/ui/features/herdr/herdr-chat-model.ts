@@ -722,7 +722,7 @@ export function formatCompactTokens(tokens: number): string {
 
 const MCP_TOOL_RE = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/;
 
-function normalizeStepTool(name: string): string {
+export function normalizeStepTool(name: string): string {
   const s = name.trim();
   if (s.startsWith("default_api:")) return s.slice("default_api:".length);
   if (s.startsWith("functions.")) return s.slice("functions.".length);
@@ -1365,7 +1365,7 @@ function parseUnifiedPatchBlocks(patch: string, keyPrefix: string): HerdrToolDif
   return blocks;
 }
 
-function readToolPath(input: Record<string, unknown>, fallback = ""): string {
+export function readToolPath(input: Record<string, unknown>, fallback = ""): string {
   for (const key of ["file_path", "path", "Path", "TargetFile", "filename"]) {
     const v = input[key];
     if (typeof v === "string" && v.trim()) return v.trim();
