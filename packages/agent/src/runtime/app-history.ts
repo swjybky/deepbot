@@ -34,6 +34,7 @@ import {
 } from "./outbound-images.ts";
 import type { BridgeCallRecord } from "./bridge-mcp.ts";
 import { ctx } from "./conversation-values.ts";
+import { ledgerWithWork } from "./work-archive.ts";
 import { assertGuestThread, messageVisibleToGuest, shareUnavailable, type GuestPrincipal } from "../multihost/share-access.ts";
 import type { DeepBotApp } from "./app.ts";
 
@@ -641,7 +642,7 @@ export async function prepareOutboundHostedImages(
   },
 ): Promise<Record<string, HostedMessageImage> | undefined> {
   if (extractMarkdownImageTargets(input.text).length === 0) return undefined;
-  const l = await app.ledgerSnapshot();
+  const l = await ledgerWithWork(app, input.workId);
   const bot = l.data.bots.find((b) => b.id === input.botId);
   if (!bot) return undefined;
   const work = input.workId ? l.data.works.find((w) => w.id === input.workId && w.ownerBotId === bot.id) : undefined;

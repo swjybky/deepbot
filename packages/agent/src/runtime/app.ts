@@ -138,6 +138,7 @@ import {
   archiveAndEvictBot,
   promoteLocalBot,
 } from "./app-migration.ts";
+import { archiveOldWorks } from "./work-archive.ts";
 import {
   rememberChunkHints,
   syncThreadHistorySummary,
@@ -537,6 +538,9 @@ export class DeepBotApp {
       l.localBootstrapped = true;
       if (this.options.debounceMs !== undefined)
         l.data.settings.debounceMs = this.options.debounceMs;
+      const archived = await archiveOldWorks(this, tx, l);
+      if (archived) console.error(`deepbot archived ${archived} older ended works`);
+      if (!this.board) pruneReports(l);
       await this.archiveOverflowMessages(tx, l);
       changed(l);
     });
@@ -852,10 +856,10 @@ export class DeepBotApp {
       const draft = await this.draft(tx);
       const before = JSON.stringify(draft);
       const next = JSON.parse(before) as Ledger;
-      const removed = pruneReports(next);
+      // The total cap waits until older works took their reports into the archive.
+      const removed = pruneReports(next, Infinity);
       slimEndedAssignments(next);
       const after = JSON.stringify(next);
-      this.ledgerSize.check(next, after.length);
       if (after === before) return;
       console.error(`deepbot ledger slimmed: ${before.length} -> ${after.length} chars, ${removed} reports removed`);
       Object.assign(draft, JSON.parse(after));
@@ -869,6 +873,7 @@ export class DeepBotApp {
       const result = await this.root.commit(tx => this.board!.edit(tx, history, async (l, tx) => {
         const out = await fn(l, tx);
         slimEndedAssignments(l);
+        await archiveOldWorks(this, tx, l);
         await this.archiveOverflowMessages(tx, l);
         return out;
       }), ctx);
@@ -884,6 +889,7 @@ export class DeepBotApp {
       const result = await fn(next, tx);
       if (JSON.stringify(next) !== before) {
         slimEndedAssignments(next);
+        await archiveOldWorks(this, tx, next);
         pruneReports(next);
         await this.archiveOverflowMessages(tx, next);
         const after = JSON.stringify(next);
@@ -1534,8 +1540,8 @@ export class DeepBotApp {
   reportOwner(tx: Tx, ledger: Ledger, id: string) {
     return reportOwner(this, tx, ledger, id);
   }
-  detailReports(owners: string[]) {
-    return detailReports(this, owners);
+  detailReports(owners: string[], l?: Readonly<Ledger>) {
+    return detailReports(this, owners, l);
   }
   hasReport(id: string, owner: string) {
     return hasReport(this, id, owner);

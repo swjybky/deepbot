@@ -198,7 +198,7 @@ type Inputs = {
   ref: PreviewRef; hostId: string; dataDir: string; images: ImageProcessor;
   local?: boolean | undefined;
   guest?: boolean | undefined;
-  active(): boolean; ledger(): Promise<Readonly<Ledger>>; message(id: string, thread: string): Promise<Message | undefined>;
+  active(): boolean; ledger(workId?: string): Promise<Readonly<Ledger>>; message(id: string, thread: string): Promise<Message | undefined>;
   roots(bot: Bot, l: Readonly<Ledger>): string[]; assertOwner(bot: Bot): void;
 };
 export type InspectInputs = Omit<Inputs, "images"> & { images?: ImageProcessor };
@@ -401,7 +401,7 @@ async function resolveControlledSource(i: InspectInputs, mode: "preview" | "down
         m.author.kind !== "bot" || m.author.id !== ref.botId || m.text !== replyText ||
         (source.kind === "messageImage" && hostedImage && m.hostedImages?.[source.imageKey]?.id !== hostedImage.id))) throw changed();
       if (source.kind === "messageImage" && m.workId) {
-        const w = l.data.works.find(w => w.id === m.workId && w.ownerBotId === b.id);
+        const w = (await i.ledger(m.workId)).data.works.find(w => w.id === m.workId && w.ownerBotId === b.id);
         if (w) cwd = w.cwd;
       }
     }

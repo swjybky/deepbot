@@ -53,4 +53,5 @@ Preconditions:
 - 事项 ID 是运行时生成的（形如 `work:tool:73`），不能写死在场景里。界面里用精确文字 `text:验证事项<token>` 定位，必要时限定区域，例如 `id:works-ended >> text:…`。要在参数里引用事项，写 `$WORK_ID(<标题>)`：假模型会在提示词的事项看板里按标题查出真实 id；查不到时回复 `VERIFY_NO_WORK <工具名>`，不会调用工具。
 - 分身收到的最后一条用户消息就是派单正文，里面原样包含目标，所以把 `VERIFY_TOOL <工具> {…}` 写进 `goal` 就能让分身调用工具（`bash`、`record_artifact`、`report_progress` 等）。分身没有「交付」工具：它不调用工具、直接回复一句话时就算完成，事项进入 `review`。要让事项到 `done`，只能由前台调用 `work_review`，而且 `checks` 的条数不能少于验收标准的条数，`reply` 不能为空。
 - 用户的 `VERIFY_TOOL …` 气泡里包含了所有参数文字。等回执和交付回复要用 `text:` 精确匹配，不要用 `waitText`。
+- 每个 Bot 的「已结束」和 `api snapshot` 只有最近 100 件，更早的已归档，要让 Bot 用 `history_search` 或 `work_detail` 查。
 - 停在 `review` 的事项会占用模型，之后修改该模型配置会被拒绝（见 [聊天](./chat.md) 的 `chat-image`）。

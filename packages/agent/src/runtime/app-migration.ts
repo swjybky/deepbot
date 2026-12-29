@@ -12,6 +12,7 @@ import {
   type Tx,
 } from "@earendil-works/pi-durable";
 import type { Assignment, Bot, Message, PreviewRef } from "../protocol.ts";
+import { type ArchivedWork, archivedWorks, ledgerWithWork, restoreAllWorks } from "./work-archive.ts";
 import { changed, copy, MessageArchivePageDoc, messageArchiveKey } from "../work/ledger.ts";
 import { normalizeRoutine, normalizeRoutines } from "../work/routine.ts";
 import { replaceBotInTeams } from "../bot/team.ts";
@@ -86,7 +87,7 @@ function previewInputs(
     hostId: app.multihost.hostId,
     dataDir: app.options.dataDir,
     images: app.imageProcessor,
-    ledger: () => app.ledgerSnapshot(),
+    ledger: (workId?: string) => ledgerWithWork(app, workId),
     message: async (id: string, thread: string) => {
       const message = await app.findMessage(id, thread);
       if (message && options?.guest && !guestCanReadAttachment(options.guest, message, (await app.ledgerSnapshot()).data.attentions)) return undefined;
@@ -352,9 +353,12 @@ export async function exportBotBundle(
   }
 
   const frontEntries = await serializeConversationEntries(app, Number(thread.conversationId) as ConversationId);
-  const works = l.data.works.filter((w) => w.ownerBotId === bot.id || w.threadId === thread.id);
+  // Archived works travel as ordinary rows; the receiving ledger archives them again by its own window.
+  const older: ArchivedWork[] = [];
+  for await (const entry of archivedWorks(app, bot.id)) older.unshift(entry);
+  const works = [...older.map((e) => e.work), ...l.data.works.filter((w) => w.ownerBotId === bot.id || w.threadId === thread.id)];
   const workIds = new Set(works.map((w) => w.id));
-  const assignments = l.data.assignments.filter((a) => workIds.has(a.workId));
+  const assignments = [...older.flatMap((e) => e.assignments), ...l.data.assignments.filter((a) => workIds.has(a.workId))];
   const assignmentIds = new Set(assignments.map((a) => a.id));
 
   const workers: Record<string, { oldConversationId: string; entries: SerializedConversationEntry[] }> = {};
@@ -401,12 +405,12 @@ export async function exportBotBundle(
     ...(archiveMeta ? { archiveMeta: copy(archiveMeta) } : {}),
     works: copy(works),
     assignments: copy(assignments),
-    artifacts: copy(l.data.artifacts.filter((a) => workIds.has(a.workId))),
+    artifacts: copy([...older.flatMap((e) => e.artifacts), ...l.data.artifacts.filter((a) => workIds.has(a.workId))]),
     attentions: copy(l.data.attentions.filter((a) => a.botId === bot.id || a.threadId === thread.id)),
     rules: copy(l.data.rules.filter((r) => r.botId === bot.id)),
     routines: copy(l.data.routines.filter((r) => r.botId === bot.id)),
     memories: copy(l.data.memories.filter((m) => m.botId === bot.id)),
-    reports: copy(l.reports.filter((r) => assignmentIds.has(r.assignmentId))),
+    reports: copy([...older.flatMap((e) => e.reports), ...l.reports.filter((r) => assignmentIds.has(r.assignmentId))]),
     approvals: copy(l.approvals.filter((a) => workIds.has(a.workId))),
     conversations: {
       foreground: {
@@ -478,6 +482,7 @@ export async function activateStagedBot(
       return l.seq;
     }
 
+    if (already) await restoreAllWorks(app, tx, l, already.id);
     const oldWs = params.bundle.bot.workspace;
     const matchedModelConfigId =
       l.data.modelConfigs.find(
@@ -647,6 +652,7 @@ export async function archiveAndEvictBot(
       };
     }
 
+    await restoreAllWorks(app, tx, l, bot.id);
     const works = l.data.works.filter((w) => w.ownerBotId === bot.id || w.threadId === bot.threadId);
     const workIds = new Set(works.map((w) => w.id));
     const assignmentIds = new Set(l.data.assignments.filter((a) => workIds.has(a.workId)).map((a) => a.id));
@@ -793,6 +799,7 @@ export async function promoteLocalBot(
       ownershipStatus: "active",
     };
 
+    await restoreAllWorks(app, tx, l, oldBot.id);
     const oldWorkIds = new Set(exported.bundle.works.map((w) => w.id));
     const oldAssignmentIds = new Set(exported.bundle.assignments.map((a) => a.id));
 

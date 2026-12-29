@@ -80,6 +80,7 @@ import { HerdrDispatch } from "../connectors/herdr-dispatch.ts";
 import { remoteT3Candidate, remoteT3Connector, type RemoteT3Command } from "../connectors/t3-remote.ts";
 import { isValidSkillId } from "./skills.ts";
 import { ctx } from "./conversation-values.ts";
+import { archivedWork, restoreAllWorks } from "./work-archive.ts";
 import {
   assertGuestThread,
   guestCanReadAttachment,
@@ -337,7 +338,9 @@ async function sendMessageCommand(
   if (cmd.replyTo && !preReply) throw new Error("引用的消息不存在");
   if (guest && preReply && !guestCanReadAttachment(guest, preReply, pre.data.attentions)) throw ownerOnly();
   const preWorkId = cmd.workId ?? preReply?.workId;
-  if (preWorkId && !pre.data.works.some((w) => w.id === preWorkId && w.threadId === cmd.threadId)) {
+  const archivedWorkId = preWorkId && !pre.data.works.some((w) => w.id === preWorkId) &&
+    (await archivedWork(app, preWorkId))?.work.threadId === cmd.threadId ? preWorkId : undefined;
+  if (preWorkId && preWorkId !== archivedWorkId && !pre.data.works.some((w) => w.id === preWorkId && w.threadId === cmd.threadId)) {
     throw new Error("事项不属于当前会话");
   }
   const images = cmd.type === "message.send-images" ? cmd.images : cmd.type === "message.send-files" ? cmd.images : undefined;
@@ -379,7 +382,7 @@ async function sendMessageCommand(
       if (cmd.replyTo && !reply) throw new Error("引用的消息不存在");
       if (guest && reply && !guestCanReadAttachment(guest, reply, draft.data.attentions)) throw ownerOnly();
       const workId = cmd.workId ?? reply?.workId;
-      if (workId && !draft.data.works.some((w) => w.id === workId && w.threadId === cmd.threadId)) {
+      if (workId && workId !== archivedWorkId && !draft.data.works.some((w) => w.id === workId && w.threadId === cmd.threadId)) {
         throw new Error("事项不属于当前会话");
       }
       if (images && !app.isLocalAgentBot(bot)) {
@@ -1259,6 +1262,7 @@ export async function executeLocalCommand(
         if (!bot) throw new Error("Bot 不存在");
         app.assertBotExecutable(bot);
         if (l.data.bots.length === 1) throw new Error("至少保留一个 Bot");
+        await restoreAllWorks(app, tx, l, bot.id);
         const works = l.data.works.filter((w) => w.ownerBotId === bot.id || w.threadId === bot.threadId);
         const workIds = new Set(works.map((w) => w.id));
         const assignmentIds = new Set(l.data.assignments.filter((a) => workIds.has(a.workId)).map((a) => a.id));

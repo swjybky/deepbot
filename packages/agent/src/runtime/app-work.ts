@@ -44,6 +44,7 @@ import {
   workMessageMeta,
   type Ledger,
 } from "../work/ledger.ts";
+import { ledgerWithWork, restoreWork } from "./work-archive.ts";
 import { pruneReports } from "../work/ledger-retention.ts";
 import { advanceReport, type ReportFeed } from "../work/board-store.ts";
 import { isT3ReadyPlaceholderText } from "../connectors/port.ts";
@@ -351,7 +352,7 @@ export async function inspectWorkT3Progress(
   app: DeepBotApp,
   workId: string,
 ): Promise<T3ThreadProgress | { error: string } | undefined> {
-  const l = await app.ledgerSnapshot();
+  const l = await ledgerWithWork(app, workId);
   const work = l.data.works.find((w) => w.id === workId);
   if (!work) return undefined;
   const assignment =
@@ -663,6 +664,7 @@ export async function createWork(
     if (!input.goal.trim())
       throw new Error("派工必须有目标");
     const criteria = (input.criteria ?? []).map((c) => c.trim()).filter(Boolean);
+    if (input.parentWorkId) await restoreWork(app, tx, l, botId, input.parentWorkId);
     const parent = input.parentWorkId
       ? l.data.works.find((w) => w.id === input.parentWorkId && w.ownerBotId === botId)
       : undefined;
@@ -1416,9 +1418,9 @@ export async function reportOwner(app: DeepBotApp, tx: Tx, ledger: Ledger, id: s
   return app.board ? app.board.owner(tx, id) : ledger.reports.find(r => r.id === id)?.assignmentId;
 }
 
-export async function detailReports(app: DeepBotApp, owners: string[]) {
+export async function detailReports(app: DeepBotApp, owners: string[], l?: Readonly<Ledger>) {
   if (app.board) return app.root.commit(async tx => copy(await app.board!.recent(tx, owners, 25, true)), ctx);
-  return (await app.ledgerSnapshot()).reports.filter(r => owners.includes(r.assignmentId) && r.kind !== "progress").slice(-25);
+  return (l ?? await app.ledgerSnapshot()).reports.filter(r => owners.includes(r.assignmentId) && r.kind !== "progress").slice(-25);
 }
 
 export async function hasReport(app: DeepBotApp, id: string, owner: string) {
@@ -1727,7 +1729,7 @@ export async function addArtifact(
 }
 
 export async function executionLog(app: DeepBotApp, workId: string, before?: number) {
-  const l = await app.ledgerSnapshot();
+  const l = await ledgerWithWork(app, workId);
   const seenConversations = new Set<string>();
   const assignments = [...l.data.assignments]
     .reverse()

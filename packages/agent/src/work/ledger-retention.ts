@@ -28,7 +28,7 @@ function pinnedReports(l: Ledger, assignments: Map<string, Assignment>): Set<str
 }
 
 /** Drops reports nothing depends on any more. Returns how many were removed. */
-export function pruneReports(l: Ledger): number {
+export function pruneReports(l: Ledger, max = MAX_LEDGER_REPORTS): number {
   const assignments = new Map(l.data.assignments.map(a => [a.id, a]));
   const pinned = pinnedReports(l, assignments);
   const counts = new Map<string, { progress: number; key: number }>();
@@ -48,7 +48,7 @@ export function pruneReports(l: Ledger): number {
     else spare[(live ? 2 : 0) + (type === "key" ? 1 : 0)]!.push(i);
   }
   for (const rank of spare)
-    while (rank.length && l.reports.length - drop.size > MAX_LEDGER_REPORTS) drop.add(rank.pop()!);
+    while (rank.length && l.reports.length - drop.size > max) drop.add(rank.pop()!);
   if (!drop.size) return 0;
   if (drop.size > 64) l.reports = copy(l.reports.filter((_, i) => !drop.has(i)));
   // Single removals stay small deltas on a document draft.

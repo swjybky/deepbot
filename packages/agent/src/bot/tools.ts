@@ -26,7 +26,7 @@ import {
   type FrontStateSlice,
   type Ledger,
 } from "../work/ledger.ts";
-import { WORK_INPUT_DELIVERIES, type Bot, type HostedMessageImage, type RouteRule, type Routine, type Work, type WorkInputDelivery } from "../protocol.ts";
+import { WORK_INPUT_DELIVERIES, type Artifact, type Bot, type HostedMessageImage, type RouteRule, type Routine, type Work, type WorkInputDelivery } from "../protocol.ts";
 import { defineSharedTool, type BridgeToolFactory } from "../runtime/bridge-mcp.ts";
 import { finishTurnReceipt, receiptOutput } from "./turn-receipt.ts";
 import { toolOutput as out } from "./tool-output.ts";
@@ -38,12 +38,13 @@ import { listBotCollaborators, teamsOfBot } from "./team.ts";
 import { isWorkDoneTrigger } from "../work/routine.ts";
 import { formatProjectBotDocs, readProjectBotDocs, readWorkspaceAgents } from "../runtime/front-context.ts";
 import { executeProjectBotMd, PROJECT_BOT_MD_ACTIONS } from "../runtime/project-bot-md.ts";
+import { archivedWorks, ledgerWithWork, restoreWork } from "../runtime/work-archive.ts";
 import { normalizeFolderKey } from "../connectors/herdr-bridge-client.ts";
 const bot = (app: DeepBotApp, api: { conversationId: string | number }) =>
   app.botForConversation(String(api.conversationId));
 async function ownWork(app: DeepBotApp, api: { conversationId: string | number }, id: string) {
   const b = await bot(app, api);
-  const l = await app.ledgerSnapshot();
+  const l = await ledgerWithWork(app, id);
   const w = l.data.works.find((w) => w.id === id && w.ownerBotId === b.id);
   if (!w) throw new Error("事项不属于当前 Bot");
   return w;
@@ -163,6 +164,7 @@ async function workSendResult(
       })
     : undefined;
   return app.mutateState(async (l, tx) => {
+    await restoreWork(app, tx, l, preWork.ownerBotId, preWork.id);
     const w = l.data.works.find((w) => w.id === args.workId)!;
     const effectId = `tool-send:${api.taskId}`;
     const unconfirmed = l.requests[`work-input-unconfirmed:${effectId}`];
@@ -666,14 +668,14 @@ export function buildFrontToolSet(app: DeepBotApp) {
         replay: "safe",
         execute: async (args, api) => {
           const w = await ownWork(app, api, args.workId);
-          const l = await app.ledgerSnapshot();
+          const l = await ledgerWithWork(app, w.id);
           const t3Progress = await app.inspectWorkT3Progress(w.id);
           return out({
             work: w,
             ...(t3Progress ? { t3Progress } : {}),
             executionLog: await app.executionLog(w.id),
             assignments: l.data.assignments.filter((a) => a.workId === w.id),
-            reports: await app.detailReports(l.data.assignments.filter(a => a.workId === w.id).map(a => a.id)),
+            reports: await app.detailReports(l.data.assignments.filter(a => a.workId === w.id).map(a => a.id), l),
             artifacts: l.data.artifacts.filter((a) => a.workId === w.id),
             attentions: l.data.attentions.filter((a) => a.workId === w.id),
           });
@@ -738,6 +740,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
               })
             : undefined;
           const result = await app.mutateState(async (l, tx) => {
+            await restoreWork(app, tx, l, preWork.ownerBotId, preWork.id);
             const current = l.data.works.find((w) => w.id === args.workId)!;
             await requireCurrentReport(app, tx, l, current, reportId);
             const wasOpen = current.state === "open";
@@ -852,6 +855,7 @@ export function buildFrontToolSet(app: DeepBotApp) {
               })
             : undefined;
           const progress = await app.mutateState(async (l, tx) => {
+            await restoreWork(app, tx, l, w.ownerBotId, w.id);
             const current = l.data.works.find((item) => item.id === w.id)!;
             await requireCurrentReport(app, tx, l, current, reportId);
             await app.reassign(
@@ -1536,53 +1540,42 @@ export function buildFrontToolSet(app: DeepBotApp) {
                     ...(m.workId ? { workId: m.workId } : {}),
                     ...(m.replyTo ? { replyTo: m.replyTo } : {}),
                   }));
-          const artifactsByWork = new Map<string, typeof l.data.artifacts>();
+          const artifactsByWork = new Map<string, Artifact[]>();
           if (scope !== "messages") {
             for (const a of l.data.artifacts) {
-              let list = artifactsByWork.get(a.workId);
-              if (!list) {
-                list = [];
-                artifactsByWork.set(a.workId, list);
-              }
-              list.push(a);
+              const list = artifactsByWork.get(a.workId);
+              if (list) list.push(a); else artifactsByWork.set(a.workId, [a]);
             }
           }
-          const works =
-            scope === "messages"
-              ? undefined
-              : l.data.works
-                  .filter((w) => {
-                    if (w.ownerBotId !== b.id) return false;
-                    const artifacts = artifactsByWork.get(w.id) ?? [];
-                    const haystack = [
-                      w.title,
-                      w.goal,
-                      w.progress,
-                      w.cwd,
-                      ...artifacts.flatMap((a) => [
-                        a.name,
-                        a.path ?? "",
-                        a.url ?? "",
-                        a.text ?? "",
-                      ]),
-                    ].join("\n");
-                    return match(haystack);
-                  })
-                  .sort((a, b) => b.updatedAt - a.updatedAt)
-                  .slice(0, limit)
-                  .map((w) => ({
-                    id: w.id,
-                    title: w.title,
-                    state: w.state,
-                    outcome: w.outcome ?? w.phase,
-                    folder: w.cwd,
-                    updatedAt: new Date(w.updatedAt).toISOString(),
-                    artifacts: (artifactsByWork.get(w.id) ?? []).map((a) => ({
-                      name: a.name,
-                      ...(a.path ? { path: a.path } : {}),
-                      ...(a.url ? { url: a.url } : {}),
-                    })),
-                  }));
+          const matches = (w: Work, artifacts: readonly Artifact[]) => match([
+            w.title, w.goal, w.progress, w.cwd,
+            ...artifacts.flatMap((a) => [a.name, a.path ?? "", a.url ?? "", a.text ?? ""]),
+          ].join("\n"));
+          const found: { w: Work; artifacts: readonly Artifact[] }[] = [];
+          if (scope !== "messages") {
+            for (const w of l.data.works.filter((w) => w.ownerBotId === b.id).sort((a, b) => b.updatedAt - a.updatedAt)) {
+              const artifacts = artifactsByWork.get(w.id) ?? [];
+              if (found.length < limit && matches(w, artifacts)) found.push({ w, artifacts });
+            }
+            // Archived works are older than the ones in the ledger, so they only fill what is left.
+            if (found.length < limit) for await (const { work, artifacts } of archivedWorks(app, b.id)) {
+              if (matches(work, artifacts)) found.push({ w: work, artifacts });
+              if (found.length >= limit) break;
+            }
+          }
+          const works = scope === "messages" ? undefined : found.map(({ w, artifacts }) => ({
+            id: w.id,
+            title: w.title,
+            state: w.state,
+            outcome: w.outcome ?? w.phase,
+            folder: w.cwd,
+            updatedAt: new Date(w.updatedAt).toISOString(),
+            artifacts: artifacts.map((a) => ({
+              name: a.name,
+              ...(a.path ? { path: a.path } : {}),
+              ...(a.url ? { url: a.url } : {}),
+            })),
+          }));
           return out({
             ...(messages ? { messages } : {}),
             ...(works ? { works } : {}),
