@@ -12,7 +12,7 @@ type Entry = { config: McpConnectorConfig; connection?: Connection };
 type LedgerAccess = {
   mcpSettings(id: string, requestId: string): Promise<{ policy: McpPolicy | undefined; previous: string | undefined; botIds: string[] }>;
   mcpInvocationAllowed(id: string, revision: string | undefined, conversationId: string): Promise<boolean>;
-  mutate<T>(update: (ledger: Ledger) => T): Promise<T>;
+  mutateState<T>(update: (ledger: Ledger) => T): Promise<T>;
 };
 
 export function mcpAllowed(status: { mcp?: { botIds: readonly string[] }; available: boolean }, botId: string | undefined) {
@@ -169,7 +169,7 @@ export class ManagedMcp {
       }
       if (!next) throw new Error("MCP 工具不存在");
       const entry = next;
-      await this.app.mutate(l => {
+      await this.app.mutateState(l => {
         if (l.requests[cmd.requestId]) throw new Error("requestId 已被其他内容使用");
         const policies = l.mcpPolicies ??= [];
         const latest = policies.find(item => item.id === id);

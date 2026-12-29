@@ -127,15 +127,12 @@ export function pruneLedgerRequests(l: Ledger) {
   }
   if (nonPinnedCount <= MAX_RECENT_LEDGER_REQUESTS) return;
   let skip = nonPinnedCount - MAX_RECENT_LEDGER_REQUESTS;
-  const nextRequests: Record<string, string> = {};
   for (const key of keys) {
-    if (!pinned.has(key) && skip > 0) {
-      skip--;
-      continue;
-    }
-    nextRequests[key] = l.requests[key]!;
+    if (skip === 0) break;
+    if (pinned.has(key)) continue;
+    delete l.requests[key];
+    skip--;
   }
-  l.requests = nextRequests;
 }
 
 export async function archiveOverflowMessages(app: DeepBotApp, tx: Tx, l: Ledger) {

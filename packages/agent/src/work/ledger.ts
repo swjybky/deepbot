@@ -193,7 +193,8 @@ export const LedgerDoc = defineDoc<Ledger>({
     selfSeen: [],
   }),
   checkpointWhen: (_value, ops, info) =>
-    info.deltasSinceBase >= 32 ||
+    // A base rewrites the whole ledger, so it must stay rare next to frequent small changes.
+    info.deltasSinceBase >= 256 ||
     ops.some((op) => op[0] === "r" || (op[0] === "s" && op[1].length === 1 && op[1][0] === "data")),
 });
 export const LedgerFenceDoc = defineDoc({ kind: LedgerDoc.definition.kind, version: 2, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ partitioned: true }), checkpointWhen: () => true });
@@ -208,6 +209,11 @@ export function replyPreviewText(message: Pick<Message, "text" | "images" | "fil
   const single = message.text.replace(/\s+/g, " ").trim();
   if (single) return Array.from(single).slice(0, 500).join("");
   return message.files?.[0]?.name ?? (message.images?.length ? "图片" : undefined);
+}
+/** A status line replaced by the next one: it settles no request, carries no output and needs no answer. */
+export function isPlainProgress(r: Omit<Report, "id" | "assignmentId" | "createdAt">): boolean {
+  return r.kind === "progress" && !r.remoteRequest && !r.botApproved &&
+    !r.evidence?.length && !r.invalidatedPermissionIds?.length && !r.resolvedRequests?.length;
 }
 export function isCurrentAssignment(ledger: Ledger, assignment: Assignment) {
   return assignment.state === "running" && ledger.data.works.some(

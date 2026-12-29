@@ -51,6 +51,7 @@ import {
   workMessageMeta,
   type Ledger,
 } from "../work/ledger.ts";
+import { writeLedgerChanges } from "../work/ledger-retention.ts";
 import {
   buildWorkDoneWakeText,
   formatWorkAbortedNotice,
@@ -441,7 +442,7 @@ async function sendMessageCommand(
         next.requests[cmd.requestId] = digest;
         if (JSON.stringify(next) !== before) {
           await app.archiveOverflowMessages(tx, next);
-          Object.assign(draft, copy(next));
+          writeLedgerChanges(draft, before, JSON.stringify(next));
         }
         return { kind: "snapshot" as const, seq: draft.seq };
       }

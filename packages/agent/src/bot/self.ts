@@ -211,8 +211,8 @@ export class SelfWorker implements DispatchPort {
         requestId: input.inputId,
         whenBusy: "steer",
       });
-      if (!l.selfSubmissions[a.id]) l.selfSubmissions[a.id] = [];
-      l.selfSubmissions[a.id]!.push(String(sid));
+      // Only the newest submission is polled.
+      l.selfSubmissions[a.id] = [String(sid)];
       a.inputIds.push(input.inputId);
     });
   }

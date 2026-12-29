@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDoc, defineDocFamily, type ConversationId, type DocumentReader, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import type { Assignment, Attention, Bot, Message, Report, SessionRef, Thread, Work } from "../protocol.ts";
-import { copy, CoreDoc, markWorkUpdated, reportInputText, type Ledger } from "./ledger.ts";
+import { copy, CoreDoc, isPlainProgress, markWorkUpdated, reportInputText, type Ledger } from "./ledger.ts";
 
 const semantics = { version: 1, scope: "conversation", history: "latest", fork: "initial" } as const;
 export function boardMember<T extends JsonObject>(kind: string, initial: () => T, maxDeltas = 32) {
@@ -40,15 +40,17 @@ const AssignmentState = member("assignment-state", (): Partial<Assignment> => ({
 const workFields = ["phase", "state", "outcome", "progress", "revision", "updatedAt", "assignmentId", "reviewAttempts"] as const;
 const assignmentFields = ["workId", "assignee", "state", "outcome", "sessionRef", "taskId", "cursor", "attempt"] as const;
 const AuditSequence = member("audit-sequence", () => ({ next: 0 }), 0);
-const AuditHead = member("audit-head", (): { count: number; nonProgress?: number; manual?: string; ready?: string } => ({ count: 0 }), 0);
+const AuditHead = member("audit-head", (): { count: number; nonProgress?: number; manual?: string; ready?: string; progress?: string[] } => ({ count: 0 }), 0);
 const AuditPage = member("audit-page", (): { keys: string[] } => ({ keys: [] }));
+/** Plain progress kept per assignment, outside the audit pages; each new line replaces the oldest. */
+const RECENT_PROGRESS = 20;
 type Payload = { report?: Report; blocks?: number; digest?: string };
 const Source = member("source-report", (): Payload => ({}));
 const AuditRecord = member("report", (): Payload & { ordinal?: number; owner?: string; id?: string; source?: string } => ({}));
 const Block = member("report-block", () => ({ bytes: "" }));
 const digest = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 const pageKey = (owner: string, i: number) => `${digest(owner)}/${Math.floor(i / 32)}`;
-function same(a: unknown, b: unknown): boolean {
+export function same(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
   const arrA = Array.isArray(a);
@@ -350,24 +352,43 @@ export class BoardStore {
     const key = digest(report.id), row = await this.doc(tx, AuditRecord, key);
     if (row.ordinal !== undefined) throw new Error(`汇报 ID 重复 ${report.id}`);
     const head = await this.doc(tx, AuditHead, report.assignmentId);
-    if (!head.count) await this.addId(tx, "report-owners", report.assignmentId);
-    const page = await this.doc(tx, AuditPage, pageKey(report.assignmentId, head.count));
-    if (page.keys.length !== head.count % 32) throw new Error("汇报页计数错误");
+    if (!head.count && !head.progress?.length) await this.addId(tx, "report-owners", report.assignmentId);
     const sequence = await this.doc(tx, AuditSequence, "global");
     row.ordinal = sequence.next++;
     row.id = report.id;
     row.owner = report.assignmentId;
     if (sourceKey && same(await this.source(tx, sourceKey), report)) row.source = sourceKey;
     else await this.writePayload(tx, row, key, report);
+    if (report.kind === "progress") head.manual = key;
+    if (isPlainProgress(report)) {
+      head.progress = await this.retainProgress(tx, report.assignmentId, [...(head.progress ?? []), key]);
+      return;
+    }
+    const page = await this.doc(tx, AuditPage, pageKey(report.assignmentId, head.count));
+    if (page.keys.length !== head.count % 32) throw new Error("汇报页计数错误");
     page.keys.push(key);
     head.count++;
-    if (report.kind === "progress") head.manual = key;
     if (report.kind === "ready") head.ready = key;
     if (report.kind !== "progress") {
       const index = head.nonProgress ?? 0;
       (await this.doc(tx, AuditPage, `detail/${pageKey(report.assignmentId, index)}`)).keys.push(key);
       head.nonProgress = index + 1;
     }
+  }
+  private async retireRecord(tx: Tx, key: string) {
+    const row = await this.doc(tx, AuditRecord, key);
+    for (let j = 0; j < (row.blocks ?? 0); j++) await tx.retireDoc(Block, this.root, `${key}/${j}`);
+    await tx.retireDoc(AuditRecord, this.root, key);
+  }
+  private async retainProgress(tx: Tx, owner: string, keys: string[]) {
+    if (keys.length <= RECENT_PROGRESS) return keys;
+    // The work may still show an older line, and the feed resumes from its cursor.
+    const { workId, cursor } = await this.doc(tx, AssignmentState, owner);
+    const shown = workId ? (await this.doc(tx, WorkState, workId)).progressKey : undefined;
+    const resume = cursor ? digest(cursor) : undefined;
+    const oldest = keys.findIndex(key => key !== shown && key !== resume);
+    await this.retireRecord(tx, keys[oldest]!);
+    return keys.filter((_, i) => i !== oldest);
   }
   private async writePayload(tx: Tx, row: Payload, key: string, report: Report) {
     const json = Buffer.from(JSON.stringify(report));
@@ -410,6 +431,7 @@ export class BoardStore {
         if (page.keys.length !== Math.min(32, head.count - i)) throw new Error(`汇报页不完整 ${owner}/${i}`);
         for (const key of page.keys) rows.push(await this.readRecord(tx, key));
       }
+      for (const key of head.progress ?? []) rows.push(await this.readRecord(tx, key));
     }
     return rows.sort((a, b) => a.ordinal - b.ordinal).map(r => r.report);
   }
@@ -604,13 +626,10 @@ export class BoardStore {
         const head = await this.doc(tx, AuditHead, owner);
         for (let i = 0; i < head.count; i += 32) {
           const page = await this.doc(tx, AuditPage, pageKey(owner, i));
-          for (const key of page.keys) {
-            const row = await this.doc(tx, AuditRecord, key);
-            for (let j = 0; j < (row.blocks ?? 0); j++) await tx.retireDoc(Block, this.root, `${key}/${j}`);
-            await tx.retireDoc(AuditRecord, this.root, key);
-          }
+          for (const key of page.keys) await this.retireRecord(tx, key);
           await tx.retireDoc(AuditPage, this.root, pageKey(owner, i));
         }
+        for (const key of head.progress ?? []) await this.retireRecord(tx, key);
         for (let i = 0; i < (head.nonProgress ?? 0); i += 32) await tx.retireDoc(AuditPage, this.root, `detail/${pageKey(owner, i)}`);
         await tx.retireDoc(AuditHead, this.root, owner);
         const owners = await this.ids(tx, "report-owners");

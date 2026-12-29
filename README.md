@@ -15,6 +15,8 @@ JSON-lines 通信，协议定义见 `packages/agent/src/protocol.ts`。会话、
 `~/.deepbot/session.sqlite`；每个 Bot 一条前台线，长工作由独立后台会话执行。
 进程中断后恢复持久任务；同一数据目录只允许一个 sidecar 写入。DeepBot 自身产生的数据统一放在 `~/.deepbot/`：会话数据库、`connectors/` 派活记录（旧版本的 `executors/` 启动时自动改名）、`connectors.json` 连接器配置、`bots/<Bot>/workspace/` 每个 Bot 的工作区、`shared/` 所有 Bot 共用的公共文件夹、`models.json` 模型配置、`local-agents.json` 本机智能体上次加载成功的模型列表（重启后先沿用，后台刷新失败也不清空）、`config.json` 初始配置、`tools/` 工具、`cache/` 缓存和 `tmp/` 命令临时目录。命令临时目录执行结束后清理；项目文件夹里的任务产物仍保存在项目文件夹。
 
+会话账本只保留还会用到的执行汇报。普通进度每个派工留最近 20 条。旧的单体账本限制更严：派工结束后普通进度留 3 条，关键汇报在途留 200 条、结束后留 25 条，总量上限 1000 条，待处理、待审批和待验收的汇报不会被裁。派工结束后，账本里随派工保存的 Bot 指令和上下文副本会清掉，事项、产物和消息不受影响。旧账本在升级后首次启动时自动瘦身，断线重连仍从上次的汇报游标继续。账本超过约 8 MB 时，sidecar 日志会输出 `deepbot ledger size warning` 和最大的几个字段。
+
 首次启动会将旧 `~/.local/share/deepbot/` 和 `~/.config/deepbot/` 的内容迁入新目录，保留旧路径为兼容符号链接；迁移要求先退出使用旧目录的进程，同名文件冲突时停止且不覆盖。SQLite 的 WAL/SHM 与数据库一起移动，保留已有会话。显式设置其它 `DEEPBOT_DATA_DIR` 时，配置、执行记录、工具和临时目录也跟随该目录，且不导入用户原有数据。
 
 ## 开发

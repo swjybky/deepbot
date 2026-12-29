@@ -87,6 +87,7 @@ import {
   buildFrontToolSet,
   buildWorkerToolSet,
 } from "../bot/tools.ts";
+import { LedgerSizeMonitor, pruneReports, slimEndedAssignments, writeLedgerChanges } from "../work/ledger-retention.ts";
 import { BoardStore, FormatDoc, VisibleDoc, type ReportFeed } from "../work/board-store.ts";
 import { SelfWorker } from "../bot/self.ts";
 import type { BotRelayLimits } from "../bot/team.ts";
@@ -303,6 +304,7 @@ export class DeepBotApp {
   /** @internal */ readonly fileOpens = new Map<string, { key: string; opened: Promise<void> }>();
   /** @internal */ readonly messageChunkHint = new Map<string, { threadId: string; chunkIndex: number }>();
   /** @internal */ lastPublishedSeq = -1;
+  private readonly ledgerSize = new LedgerSizeMonitor();
   /** @internal */ readonly deltaSeqs = new Set<number>();
   /** @internal */ readonly activePiFrontThreads = new Set<string>();
   /** @internal */ imageProcessor!: Awaited<ReturnType<typeof createNodePhotonImages>>;
@@ -451,6 +453,7 @@ export class DeepBotApp {
         Object.assign(await tx.doc(FormatDoc, this.root.id), { active: true, source: "new" });
       }, ctx);
     }
+    if (legacy) await this.slimLegacyLedger();
     const pendingDeletion = readPendingConnectorDeletion(this.options.dataDir);
     if (pendingDeletion) await this.completeConnectorDeletion(pendingDeletion);
     for (const connector of this.connectors) this.useBoardRecords(connector);
@@ -843,6 +846,21 @@ export class DeepBotApp {
     if (this.board) return this.board.edit(tx, history, fn);
     return fn(await this.draft(tx), tx);
   }
+  /** Repairs ledgers bloated by older versions before anything else copies them. Safe to repeat. */
+  private async slimLegacyLedger() {
+    await this.root.commit(async tx => {
+      const draft = await this.draft(tx);
+      const before = JSON.stringify(draft);
+      const next = JSON.parse(before) as Ledger;
+      const removed = pruneReports(next);
+      slimEndedAssignments(next);
+      const after = JSON.stringify(next);
+      this.ledgerSize.check(next, after.length);
+      if (after === before) return;
+      console.error(`deepbot ledger slimmed: ${before.length} -> ${after.length} chars, ${removed} reports removed`);
+      Object.assign(draft, JSON.parse(after));
+    }, ctx);
+  }
   async mutate<T>(fn: (l: Ledger, tx: Tx) => T | Promise<T>): Promise<T> {
     return this.mutateState(fn, true);
   }
@@ -850,6 +868,7 @@ export class DeepBotApp {
     if (this.board) {
       const result = await this.root.commit(tx => this.board!.edit(tx, history, async (l, tx) => {
         const out = await fn(l, tx);
+        slimEndedAssignments(l);
         await this.archiveOverflowMessages(tx, l);
         return out;
       }), ctx);
@@ -864,8 +883,12 @@ export class DeepBotApp {
       const next = JSON.parse(before) as Ledger;
       const result = await fn(next, tx);
       if (JSON.stringify(next) !== before) {
+        slimEndedAssignments(next);
+        pruneReports(next);
         await this.archiveOverflowMessages(tx, next);
-        Object.assign(draft, copy(next));
+        const after = JSON.stringify(next);
+        writeLedgerChanges(draft, before, after);
+        this.ledgerSize.check(next, after.length);
       }
       return result;
     }, ctx);

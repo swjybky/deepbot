@@ -4,6 +4,7 @@ import { constants, accessSync, existsSync, mkdirSync, renameSync } from "node:f
 import { delimiter, join, resolve } from "node:path";
 import { readJson, writePrivateJson } from "../runtime/private-json.ts";
 import type { Report } from "../protocol.ts";
+import { isPlainProgress } from "../work/ledger.ts";
 
 export function executable(command: string): boolean {
   const paths = command.includes("/") ? [resolve(command)] : (process.env.PATH ?? "").split(delimiter).map((directory) => join(directory, command));
@@ -113,6 +114,20 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
+/** Superseded status lines kept in a connector's own record file, which is rewritten whole on every report. */
+const MAX_TRANSIENT_REPORTS = 100;
+/**
+ * Keys of one-off facts ("started", "working:1") must stay: they stop the same fact from being reported again.
+ * Screen snapshots are keyed by time and unkeyed lines by a random id, so an old one can never recur.
+ */
+const TRANSIENT_KEY = /^(?:screen:\d+:\d+|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
+function pruneTransientReports(record: { assignmentId: string; reports: Report[] }) {
+  const transient = record.reports.filter(r => isPlainProgress(r) && TRANSIENT_KEY.test(r.id.slice(record.assignmentId.length + 1)));
+  if (transient.length <= MAX_TRANSIENT_REPORTS) return;
+  const drop = new Set(transient.slice(0, -MAX_TRANSIENT_REPORTS));
+  record.reports = record.reports.filter(r => !drop.has(r));
+}
+
 const durableRecordVersion = new Map<string, number>();
 
 export class DurableRecords<T extends { assignmentId: string; reports: Report[] }> {
@@ -160,11 +175,13 @@ export class DurableRecords<T extends { assignmentId: string; reports: Report[] 
     const previous = record.reports.find((report) => report.id === id);
     if (previous) return previous;
     const report: Report = { ...input, id, assignmentId: record.assignmentId, createdAt: Date.now() };
-    record.reports.push(report);
+    const kept = record.reports;
+    record.reports = [...kept, report];
+    pruneTransientReports(record);
     try {
       this.put(record);
     } catch (error) {
-      record.reports.pop();
+      record.reports = kept;
       throw error;
     }
     return report;

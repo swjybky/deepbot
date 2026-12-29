@@ -36,6 +36,7 @@ import {
   clearThreadActivity,
   copy,
   fingerprint,
+  isPlainProgress,
   queueInput,
   reportInputText,
   retireAttentions,
@@ -43,6 +44,7 @@ import {
   workMessageMeta,
   type Ledger,
 } from "../work/ledger.ts";
+import { pruneReports } from "../work/ledger-retention.ts";
 import { advanceReport, type ReportFeed } from "../work/board-store.ts";
 import { isT3ReadyPlaceholderText } from "../connectors/port.ts";
 import { T3CodeConnector } from "../connectors/t3code.ts";
@@ -1445,6 +1447,11 @@ function hasReadyReportText(text: string | undefined): boolean {
   return Boolean(text?.trim());
 }
 
+function keepReport(l: Ledger, report: Report) {
+  l.reports.push(copy(report));
+  pruneReports(l);
+}
+
 export async function acceptReport(app: DeepBotApp, incoming: Report, feed?: ReportFeed): Promise<string | undefined> {
   if (typeof incoming?.id !== "string" || !incoming.id || typeof incoming.assignmentId !== "string" || !incoming.assignmentId || typeof incoming.text !== "string" ||
       !Number.isFinite(incoming.createdAt) || !["progress", "ready", "failed", "permission", "question", "artifact", "blocked"].includes(incoming.kind))
@@ -1452,8 +1459,7 @@ export async function acceptReport(app: DeepBotApp, incoming: Report, feed?: Rep
   if (incoming.kind === "ready" && !hasReadyReportText(incoming.text))
     throw new Error("派活对象没有提交结果");
   const sourceKey = feed && app.dispatchers.get(feed.ref.assignee) instanceof T3CodeConnector ? createHash("sha256").update(incoming.id).digest("hex") : undefined;
-  const progressOnly = incoming.kind === "progress" && !incoming.remoteRequest && !incoming.botApproved &&
-    !incoming.evidence?.length && !incoming.invalidatedPermissionIds?.length && !incoming.resolvedRequests?.length;
+  const progressOnly = isPlainProgress(incoming);
   const apply = async (l: Ledger, tx: Tx) => {
     let report = incoming;
     const a = l.data.assignments.find((a) => a.id === report.assignmentId);
@@ -1472,7 +1478,7 @@ export async function acceptReport(app: DeepBotApp, incoming: Report, feed?: Rep
     const w = l.data.works.find((w) => w.id === a.workId)!;
     // Late reports from cancelled/reassigned runs are retained for audit, never accepted as current work.
     if (a.state === "ended" || w.assignmentId !== a.id || w.state === "ended") {
-      if (app.board) await app.board.append(tx, report, sourceKey); else l.reports.push(copy(report));
+      if (app.board) await app.board.append(tx, report, sourceKey); else keepReport(l, report);
       return a.cursor;
     }
     const previousPhase = w.phase;
@@ -1481,7 +1487,7 @@ export async function acceptReport(app: DeepBotApp, incoming: Report, feed?: Rep
     if (!remote && (report.kind === "progress" || report.kind === "artifact" || report.kind === "ready")) {
       report = await registerReportArtifacts(app, l, w, a.brief.cwd, report, isRemoteHerdr);
     }
-    if (app.board) await app.board.append(tx, report, sourceKey); else l.reports.push(copy(report));
+    if (app.board) await app.board.append(tx, report, sourceKey); else keepReport(l, report);
     w.progress = report.text;
     if (report.botApproved) w.botApprovals = [...(w.botApprovals ?? []), report.text].slice(-20);
     for (const request of report.resolvedRequests ?? []) {
