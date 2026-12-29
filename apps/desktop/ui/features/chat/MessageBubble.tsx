@@ -123,9 +123,9 @@ export function MessageBubble(props: {
       </View>
       <View class={`shrink-0 ${actionSlotWidth()}`} />
     </View></If>
-    <View class={`w-full ${mine() ? "flex-row-reverse" : "flex-row"} items-center`}>
+    <View class={`w-full ${mine() ? "flex-row-reverse" : "flex-row"} items-end`}>
       <View
-        class={`max-w-[85%] shrink-0 ${mine() ? "flex-row-reverse" : "flex-row"} items-center gap-2`}
+        class={`max-w-[85%] shrink-0 ${mine() ? "flex-row-reverse" : "flex-row"} items-end gap-2`}
         onMouseEnter={() => hovered.set(true)}
         onMouseLeave={() => hovered.set(false)}
       >
@@ -186,12 +186,12 @@ export function MessageBubble(props: {
           </View>
         </View>
         <If when={isFailed()} else={
-          <View class={`h-8 shrink-0 flex-row items-center gap-1 ${actionSlotWidth()} ${mine() ? "justify-end" : ""}`}>
+          <View class={`mb-1 h-8 shrink-0 flex-row items-center gap-1 ${actionSlotWidth()} ${mine() ? "justify-end" : ""}`}>
             {allowHoverActions() ? <IconButton icon="reply" label="回复" variant="ghost" onPress={reply} testID={`reply-${props.message.id}`} /> : null}
             {allowHoverActions() && hasMore() ? <IconButton icon="more" label="更多" variant="ghost" onPress={showMore} testID={`message-more-${props.message.id}`} /> : null}
           </View>
         }>
-          <View class="shrink-0 flex-row items-center" testID={`pending-failed-${requestId()}`}>
+          <View class="mb-1 h-8 shrink-0 flex-row items-center" testID={`pending-failed-${requestId()}`}>
             <View tooltip={
               <Tooltip class="max-w-[320px] rounded-control border border-edge bg-card px-2.5 py-1.5 shadow-popover">
                 <Text class="text-caption text-feedback-error">{`${pendingError()}（点击重试）`}</Text>
@@ -212,7 +212,7 @@ export function MessageBubble(props: {
         </If>
       </View>
       {allowHoverActions() && timeLabel() ? (
-        <View class={`min-w-0 shrink ${mine() ? "pr-1.5" : "pl-1.5"}`}>
+        <View class={`mb-1 h-8 min-w-0 shrink justify-center ${mine() ? "pr-1.5" : "pl-1.5"}`}>
           <Text class="line-clamp-1 text-caption text-faint-foreground" testID={`message-time-${props.message.id}`}>{timeLabel()}</Text>
         </View>
       ) : null}
