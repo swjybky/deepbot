@@ -431,7 +431,7 @@ export async function openArtifact(artifactId: string) {
   catch (error) { notify("error", `无法打开文件：${errorMessage(error)}`); }
 }
 
-export type MessageLinkAction = "open" | "reveal" | "download";
+export type MessageLinkAction = "open" | "open-default" | "reveal" | "download";
 
 export function isMessageFileLink(url: string): boolean {
   return linkPath(url).length > 0;

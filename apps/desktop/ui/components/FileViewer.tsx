@@ -2,6 +2,7 @@ import { Animated, AnimatedValue, cleanup, Clipboard, computed, effect, Image, k
 import { Slider, TextView } from "nsh/base";
 import { isAvailable as hasDesktopWindow, titleBar, Window } from "nsh/desktop";
 import { classifyTextFormat, type FileTextFormat, type PreviewState, type PreviewUpdate, type ViewedFile } from "../../../../packages/agent/src/protocol";
+import { resolvePreviewDefaultAppAction } from "../state/file-preview";
 import { Button } from "./Button";
 import { IconButton } from "./IconButton";
 import { MarkdownImage, type MarkdownImageSource } from "./MarkdownImage";
@@ -32,6 +33,7 @@ function TextFile(p: {
   markdownImageSource?: MarkdownImageSource | undefined;
   fill?: boolean | undefined;
   onDownload?: (() => void) | undefined;
+  onOpenWithDefaultApp?: (() => void) | undefined;
 }) {
   const md = p.file.meta.mime === "text/markdown" && !p.file.meta.truncated;
   const doc = md ? sanitizeMarkdownDocument(p.file.content, { html: false }) : null;
@@ -50,6 +52,7 @@ function TextFile(p: {
         <Button size="sm" label={copied() || "复制原文"} testID="preview-copy" onPress={() => {
           void Clipboard.writeText(p.file.content).then(() => copied.set("已复制"), () => copied.set("请选中文本复制"));
         }}/>
+        <If when={!!p.onOpenWithDefaultApp}><Button size="sm" label="使用默认应用打开" testID="preview-open-default" onPress={() => p.onOpenWithDefaultApp?.()} /></If>
         <If when={!!p.onDownload}><Button size="sm" label="下载到本地" testID="preview-download" onPress={() => p.onDownload?.()} /></If>
       </View>
     </View>
@@ -82,6 +85,7 @@ function Picture(p: {
   fill?: boolean | undefined;
   navigation?: FileViewerNavigation | undefined;
   onDownload?: (() => void) | undefined;
+  onOpenWithDefaultApp?: (() => void) | undefined;
 }) {
   const z = signal(1), x = signal(0), y = signal(0), failed = signal(false);
   const animZ = new AnimatedValue(1), animX = new AnimatedValue(0), animY = new AnimatedValue(0);
@@ -180,9 +184,10 @@ function Picture(p: {
     }
   };
   return <View class={expanded() ? "fixed inset-0 gap-3 bg-card pb-4" : p.fill ? "min-h-0 flex-1 gap-3" : "gap-3"}>
-    <If when={!!p.onDownload}>
+    <If when={!!p.onOpenWithDefaultApp || !!p.onDownload}>
       <View class={expanded() ? "shrink-0 flex-row items-center justify-end gap-2 px-4 pt-4" : "shrink-0 flex-row items-center justify-end gap-2"} testID="preview-image-actions">
-        <Button size="sm" label="下载到本地" testID="preview-download" onPress={() => p.onDownload?.()} />
+        <If when={!!p.onOpenWithDefaultApp}><Button size="sm" label="使用默认应用打开" testID="preview-open-default" onPress={() => p.onOpenWithDefaultApp?.()} /></If>
+        <If when={!!p.onDownload}><Button size="sm" label="下载到本地" testID="preview-download" onPress={() => p.onDownload?.()} /></If>
       </View>
     </If>
     <If when={!failed()} else={<View class={expanded() || p.fill ? "min-h-0 flex-1 items-center justify-center" : ""}>
@@ -223,7 +228,7 @@ const PrivateVideo = nativeComponent<{ handle: string; paused: boolean }, {
   loaded: { duration: number }; tick: { currentTime: number }; ended: {}; failed: {};
 }>("DeepBotPreviewVideo", { props: ["handle","paused"], events: ["loaded","tick","ended","failed"] });
 const time = (n: number) => Math.floor(n / 60) + ":" + String(Math.floor(n % 60)).padStart(2, "0");
-function Movie(p: { file: ViewedFile; fill?: boolean | undefined; onDownload?: (() => void) | undefined }) {
+function Movie(p: { file: ViewedFile; fill?: boolean | undefined; onDownload?: (() => void) | undefined; onOpenWithDefaultApp?: (() => void) | undefined }) {
   const paused = signal(true), duration = signal(0), position = signal(0), drag = signal<number | null>(null), error = signal("");
   let desktop: VideoRef | undefined, phone: NativeComponentRef | undefined;
   const seek = (n: number) => { desktop?.seek(n); phone?.command("seek", n); position.set(n); };
@@ -232,9 +237,10 @@ function Movie(p: { file: ViewedFile; fill?: boolean | undefined; onDownload?: (
   const end = () => { paused.set(true); position.set(duration()); };
   const fail = () => { paused.set(true); error.set("当前设备无法解码此视频"); };
   return <View class={p.fill ? "min-h-0 flex-1 gap-3" : "gap-3"}>
-    <If when={!!p.onDownload}>
+    <If when={!!p.onOpenWithDefaultApp || !!p.onDownload}>
       <View class="shrink-0 flex-row items-center justify-end gap-2" testID="preview-video-actions">
-        <Button size="sm" label="下载到本地" testID="preview-download" onPress={() => p.onDownload?.()} />
+        <If when={!!p.onOpenWithDefaultApp}><Button size="sm" label="使用默认应用打开" testID="preview-open-default" onPress={() => p.onOpenWithDefaultApp?.()} /></If>
+        <If when={!!p.onDownload}><Button size="sm" label="下载到本地" testID="preview-download" onPress={() => p.onDownload?.()} /></If>
       </View>
     </If>
     <If when={!error()} else={<View class={p.fill ? "min-h-0 flex-1 items-center justify-center" : ""}>
@@ -275,9 +281,11 @@ export function FileViewer(p: {
   frameless?: boolean | undefined;
   navigation?: FileViewerNavigation | undefined;
   onDownload?: (() => void) | undefined;
+  onOpenWithDefaultApp?: (() => void) | undefined;
 }) {
   const state = signal<PreviewState>({ status: "loading" }), attempt = signal(0), viewerWidth = signal(0);
   const hasNavigation = computed(() => Boolean(p.navigation));
+  const openWithDefaultApp = computed(() => p.onOpenWithDefaultApp ?? resolvePreviewDefaultAppAction(p.identity));
   effect(() => {
     p.identity; attempt(); let active = true;
     const stop = untracked(() => { state.set({ status: "loading" }); return p.start(next => { if (active) state.set(next); }); });
@@ -315,11 +323,12 @@ export function FileViewer(p: {
         <Text class="text-body text-destructive">{failure()}</Text>
         <View class="flex-row flex-wrap items-center gap-2">
           <Button size="sm" label="重试" onPress={() => attempt.set(attempt() + 1)}/>
+          <If when={!!openWithDefaultApp()}><Button size="sm" label="使用默认应用打开" testID="preview-open-default" onPress={() => openWithDefaultApp()?.()} /></If>
           <If when={!!p.onDownload}><Button size="sm" label="下载到本地" testID="preview-download" onPress={() => p.onDownload?.()} /></If>
         </View>
       </View>
     </If>
-    <If when={file()}>{f => f().meta.kind === "text" ? <TextFile file={f()} maxImageWidth={maxImageWidth()} markdownImageSource={p.markdownImageSource} fill={p.fill} onDownload={p.onDownload}/> : f().meta.kind === "image" ? <Picture file={f()} identity={p.identity} fill={p.fill} navigation={p.navigation} onDownload={p.onDownload}/> : <Movie file={f()} fill={p.fill} onDownload={p.onDownload}/>}</If>
+    <If when={file()}>{f => f().meta.kind === "text" ? <TextFile file={f()} maxImageWidth={maxImageWidth()} markdownImageSource={p.markdownImageSource} fill={p.fill} onDownload={p.onDownload} onOpenWithDefaultApp={openWithDefaultApp()}/> : f().meta.kind === "image" ? <Picture file={f()} identity={p.identity} fill={p.fill} navigation={p.navigation} onDownload={p.onDownload} onOpenWithDefaultApp={openWithDefaultApp()}/> : <Movie file={f()} fill={p.fill} onDownload={p.onDownload} onOpenWithDefaultApp={openWithDefaultApp()}/>}</If>
     <If when={state().status !== "ready" ? p.navigation : undefined}>
       {nav => <View class="shrink-0 flex-row flex-wrap items-center justify-center gap-2" testID="preview-image-controls">
         <NavigationControls navigation={nav()} />

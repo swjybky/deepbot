@@ -356,7 +356,7 @@ for (const [platform, label] of [["linux", "在文件管理器中显示"], ["mac
     const link = (name: string) => `id:message-markdown-link-menu >> text:${name}`;
     for (const name of ["本地目录", "带行号文件", "file:///tmp/auto-dir", "报告", "目录"]) {
       await app.rightClick(link(name));
-      expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址", label, "下载到本地"]);
+      expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址", "使用默认应用打开", label, "下载到本地"]);
       await app.chooseMenuItem(label);
     }
     const commands = JSON.parse(app.storage().commands ?? "[]") as { type: string; messageId?: string; path?: string }[];
@@ -600,7 +600,7 @@ test("right-click download supports local and remote file/folder links on deskto
   });
   await app.waitFor("id:message-markdown-dl-local >> text:归档包");
   await app.rightClick("id:message-markdown-dl-local >> text:归档包");
-  expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址", "在访达中显示", "下载到本地"]);
+  expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址", "使用默认应用打开", "在访达中显示", "下载到本地"]);
   await app.chooseMenuItem("下载到本地");
   await app.waitFor("id:feedback-success >> text:/已保存到 \\/tmp\\/saved\\/archive\\.zip/");
 
@@ -728,10 +728,10 @@ test("cancelling save dialog skips file.download and blocked or denied inspects 
     }],
   });
 
-  // Windows omits revealLabel while still offering 下载到本地.
+  // Windows omits revealLabel while still offering 使用默认应用打开 and 下载到本地.
   await app.waitFor("id:message-markdown-dl-guards >> text:可取消");
   await app.rightClick("id:message-markdown-dl-guards >> text:可取消");
-  expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址", "下载到本地"]);
+  expect(app.menu()?.map(item => item.label)).toEqual(["打开链接", "复制链接地址", "使用默认应用打开", "下载到本地"]);
   await app.chooseMenuItem("下载到本地");
   await app.waitUntil(() => (JSON.parse(app.storage().saveFileCalls ?? "[]") as unknown[]).length === 1);
   expect(app.shows("id:feedback-error")).toBe(false);

@@ -13,6 +13,7 @@ export function MarkdownText(props: {
   text: string;
   variant?: "bubble" | "document";
   onLinkPress?: (url: string, action?: MessageLinkAction) => void;
+  canOpenLinkWithDefaultApp?: (url: string) => boolean;
   onImagePress?: (image: TextViewImage) => void;
   imageSource?: MarkdownImageSource | undefined;
   imageReady?: boolean | undefined;
@@ -22,7 +23,10 @@ export function MarkdownText(props: {
   const doc = () => props.variant === "document";
   const source = computed(() => props.text);
   const prepared = computed(() => prepareMarkdown(source()));
-  const links = markdownLinks((url, action) => props.onLinkPress?.(url, action));
+  const links = markdownLinks(
+    (url, action) => props.onLinkPress?.(url, action),
+    { canOpenWithDefaultApp: (url) => Boolean(props.canOpenLinkWithDefaultApp?.(url)) },
+  );
   const readySrcs = new Set<string>();
   const renderImage = (image: TextViewImage) => (
     <MarkdownImage

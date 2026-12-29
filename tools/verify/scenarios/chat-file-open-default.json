@@ -1,0 +1,124 @@
+{
+  "feature": "chat",
+  "order": 15,
+  "description": "聊天中本机存在的 .html 与文本文件链接在右键菜单和预览弹窗顶部均显示「使用默认应用打开」，缺失路径与远端链接隐藏该项",
+  "steps": [
+    {
+      "wait": "id:composer-input"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_start {\"reply\":\"生成网页文件 {{token}}\",\"title\":\"生成网页{{token}}\",\"goal\":\"VERIFY_TOOL bash {\\\"command\\\":\\\"printf '<!doctype html><html><body><h1>Demo {{token}}</h1></body></html>\\\\n' > demo-{{token}}.html && printf '{\\\\\\\"token\\\\\\\":\\\\\\\"{{token}}\\\\\\\"}\\\\n' > data-{{token}}.json\\\"}\",\"criteria\":[\"文件就绪\"],\"assignee\":\"self\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:生成网页文件 {{token}}"
+    },
+    {
+      "waitText": "VERIFY_REPLY VERIFY_DONE bash"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL work_review {\"workId\":\"$WORK_ID(生成网页{{token}})\",\"accepted\":true,\"checks\":[\"文件就绪\"],\"reply\":\"网页已就绪 {{token}}\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "wait": "text:网页已就绪 {{token}}"
+    },
+    {
+      "type": [
+        "id:composer-input",
+        "VERIFY_TOOL say {\"text\":\"默认应用打开验证 {{token}}：\\n\\n- 本机 HTML：[演示页-{{token}}](file://{{data}}/bots/xiaocai/workspace/demo-{{token}}.html)\\n- 本机 JSON：[数据-{{token}}](file://{{data}}/bots/xiaocai/workspace/data-{{token}}.json)\\n- 不存在路径：[缺失页-{{token}}](file://{{data}}/bots/xiaocai/workspace/missing-{{token}}.html)\\n- 远端文件：[远端页-{{token}}](file://remote-host/share/report-{{token}}.html)\"}"
+      ]
+    },
+    {
+      "press": "id:composer-send"
+    },
+    {
+      "waitText": "VERIFY_DONE say"
+    },
+    {
+      "wait": "text:演示页-{{token}}"
+    },
+    {
+      "rightClick": "text:演示页-{{token}}"
+    },
+    {
+      "raw": "const htmlMenu = app.menu()?.map(i => i.label) ?? []; for (const need of [\"打开链接\", \"复制链接地址\", \"使用默认应用打开\", \"在文件管理器中显示\", \"下载到本地\"]) if (!htmlMenu.includes(need)) throw new Error(\"HTML 链接右键菜单缺少 \" + need + \": \" + JSON.stringify(htmlMenu));"
+    },
+    {
+      "screenshot": "menu-html-local"
+    },
+    {
+      "raw": "await app.closeMenu();"
+    },
+    {
+      "rightClick": "text:缺失页-{{token}}"
+    },
+    {
+      "raw": "const missingMenu = app.menu()?.map(i => i.label) ?? []; if (missingMenu.includes(\"使用默认应用打开\")) throw new Error(\"缺失路径不应显示使用默认应用打开: \" + JSON.stringify(missingMenu));"
+    },
+    {
+      "raw": "await app.closeMenu();"
+    },
+    {
+      "rightClick": "text:远端页-{{token}}"
+    },
+    {
+      "raw": "const remoteMenu = app.menu()?.map(i => i.label) ?? []; if (remoteMenu.includes(\"使用默认应用打开\")) throw new Error(\"远端路径不应显示使用默认应用打开: \" + JSON.stringify(remoteMenu));"
+    },
+    {
+      "raw": "await app.closeMenu();"
+    },
+    {
+      "press": "text:演示页-{{token}}"
+    },
+    {
+      "wait": "id:library-preview-text"
+    },
+    {
+      "wait": "id:preview-open-default"
+    },
+    {
+      "wait": "id:preview-download"
+    },
+    {
+      "waitText": "Demo {{token}}"
+    },
+    {
+      "screenshot": "preview-html-open-default"
+    },
+    {
+      "press": "id:library-preview >> label:关闭"
+    },
+    {
+      "gone": "id:library-preview"
+    },
+    {
+      "press": "text:缺失页-{{token}}"
+    },
+    {
+      "wait": "id:preview-error"
+    },
+    {
+      "raw": "if (app.shows(\"id:preview-open-default\")) throw new Error(\"缺失文件错误弹窗不应显示使用默认应用打开\");"
+    },
+    {
+      "screenshot": "preview-missing-no-open-default"
+    },
+    {
+      "press": "id:library-preview >> label:关闭"
+    },
+    {
+      "gone": "id:library-preview"
+    }
+  ]
+}

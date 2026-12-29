@@ -7,11 +7,12 @@ import type { MarkdownImageSource } from "../components/MarkdownImage";
 import { keepLineBreaks } from "../components/markdown-table";
 import type { ScreenRect } from "../components/motion";
 import { pickSaveFile } from "../services/folder-picker";
+import { canOpenLocalFileWithDefaultApp, openLocalFileWithDefaultApp, type LocalFileAccessOptions } from "../services/local-file";
 import { currentBot, currentMessages } from "./bots";
 import { notify } from "./feedback";
 import { runtime, rtLocalHost, revealMessageFile, openMessageFile, openExternal, viewFile, inspectFile, downloadFile, type MessageLinkAction } from "./runtime";
 import type { ChatMessage } from "./types";
-import { closeModal, openLibraryPreview, type PreviewGallery, type PreviewGalleryItem } from "./ui";
+import { closeModal, libraryPreview, openLibraryPreview, type PreviewGallery, type PreviewGalleryItem } from "./ui";
 
 const inlineImages = createMarkdownImageLoader(viewFile, {
   maxConcurrent: 4,
@@ -303,9 +304,64 @@ export async function downloadMessageLink(messageId: string, href: string): Prom
   await downloadPreviewRef(fileRef({ kind: "messageLink", messageId, linkKey }, botId));
 }
 
+export function isLocalPreviewRef(ref: PreviewRef): boolean {
+  if (platform.os === "web") return false;
+  const localHostId = runtime().localHost?.hostId;
+  return Boolean(localHostId && ref.ownerHostId === localHostId);
+}
+
+export function canOpenMessageLinkWithDefaultApp(href: string): boolean {
+  if (platform.os === "web" || currentBot().isRemote) return false;
+  const path = linkPath(href);
+  if (!path) return false;
+  return canOpenLocalFileWithDefaultApp(path, { isRemote: false });
+}
+
+export async function openLocalFileWithFeedback(
+  path: string,
+  options?: LocalFileAccessOptions,
+): Promise<boolean> {
+  const result = await openLocalFileWithDefaultApp(path, options);
+  if (!result.ok) {
+    notify("error", result.message || "无法使用默认应用打开文件");
+    return false;
+  }
+  return true;
+}
+
+export function resolvePreviewDefaultAppAction(identity: string): (() => void) | undefined {
+  if (platform.os === "web") return undefined;
+  const entry = libraryPreview();
+  if (!entry) return undefined;
+  if (entry.kind === "file" && JSON.stringify(entry.ref) === identity) {
+    const targetPath = entry.systemPath;
+    if (!targetPath || !isLocalPreviewRef(entry.ref)) return undefined;
+    if (!canOpenLocalFileWithDefaultApp(targetPath, { isRemote: false })) return undefined;
+    return () => { void openLocalFileWithFeedback(targetPath, { isRemote: false }); };
+  }
+  if (entry.kind === "artifact" && entry.item.id === identity) {
+    const targetPath = entry.item.path;
+    if (!targetPath || currentBot().isRemote) return undefined;
+    if (!canOpenLocalFileWithDefaultApp(targetPath, { isRemote: false })) return undefined;
+    return () => { void openLocalFileWithFeedback(targetPath, { isRemote: false }); };
+  }
+  return undefined;
+}
+
 export async function openMessageLink(messageId: string, href: string, action: MessageLinkAction = "open") {
   const path = linkPath(href);
-  if (!path) { if (action === "open" && /^https?:\/\//i.test(href)) await openExternal(href); return; }
+  if (!path) {
+    if (action === "open-default") {
+      notify("error", "远端电脑上的文件无法使用本机默认应用打开");
+      return;
+    }
+    if (action === "open" && /^https?:\/\//i.test(href)) await openExternal(href);
+    return;
+  }
+  if (action === "open-default") {
+    await openLocalFileWithFeedback(path, { isRemote: Boolean(currentBot().isRemote) });
+    return;
+  }
   if (action === "reveal") { await revealMessageFile(messageId, path); return; }
   if (action === "download") { await downloadMessageLink(messageId, href); return; }
   const botId = currentBot().id;

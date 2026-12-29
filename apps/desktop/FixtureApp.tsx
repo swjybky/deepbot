@@ -11,6 +11,7 @@ import { createDesktopPetStubTransport, setDesktopPetTransport, type PetNativeWi
 import { createDesktopVoiceStubTransport, setDesktopVoiceTransport } from "./ui/services/desktop-voice";
 import { setChatFileSource } from "./ui/services/chat-file-picker";
 import { setFolderPickerSource } from "./ui/services/folder-picker";
+import { setLocalFileSource, type LocalFileOpenResult, type LocalFileProbeResult } from "./ui/services/local-file";
 import { setImageSizeReader } from "./ui/state/chat-images";
 import { setT3DesktopOpener } from "./ui/state/t3-thread";
 import { setOpenCodeOpener } from "./ui/state/work-context-menu";
@@ -1667,6 +1668,74 @@ setOpenCodeOpener(async url => {
  if (host.params.opencodeOpenFail === "throw") throw new Error("opencode launcher failed");
  if (host.params.opencodeOpenFail === "false") return false;
  return (await openUrl(url)).opened;
+});
+const localFileChecks = new Map<string, LocalFileProbeResult>();
+if (isRecord(host.params.localFileChecks)) {
+ for (const [path, raw] of Object.entries(host.params.localFileChecks)) {
+  if (raw === true) {
+   localFileChecks.set(path, { accessible: true, resolvedPath: path, entryType: "file" });
+  } else if (raw === false) {
+   localFileChecks.set(path, { accessible: false, errorCode: "not_found", message: "本机找不到该文件" });
+  } else if (isRecord(raw)) {
+   localFileChecks.set(path, {
+    accessible: raw.accessible === true,
+    ...(typeof raw.resolvedPath === "string" ? { resolvedPath: raw.resolvedPath } : {}),
+    ...(typeof raw.entryType === "string" ? { entryType: raw.entryType } : {}),
+    ...(typeof raw.errorCode === "string" ? { errorCode: raw.errorCode } : {}),
+    ...(typeof raw.message === "string" ? { message: raw.message } : {}),
+   });
+  }
+ }
+}
+const localFileOpenResults = new Map<string, LocalFileOpenResult>();
+if (isRecord(host.params.localFileOpenResults)) {
+ for (const [path, raw] of Object.entries(host.params.localFileOpenResults)) {
+  if (isRecord(raw)) {
+   localFileOpenResults.set(path, {
+    ok: raw.ok === true,
+    ...(typeof raw.resolvedPath === "string" ? { resolvedPath: raw.resolvedPath } : {}),
+    ...(typeof raw.errorCode === "string" ? { errorCode: raw.errorCode } : {}),
+    ...(typeof raw.message === "string" ? { message: raw.message } : {}),
+   });
+  }
+ }
+}
+host.on("set-local-file-check", (data) => {
+ if (!isRecord(data) || typeof data.path !== "string") return;
+ localFileChecks.set(data.path, {
+  accessible: data.accessible === true,
+  ...(typeof data.resolvedPath === "string" ? { resolvedPath: data.resolvedPath } : {}),
+  ...(typeof data.entryType === "string" ? { entryType: data.entryType } : {}),
+  ...(typeof data.errorCode === "string" ? { errorCode: data.errorCode } : {}),
+  ...(typeof data.message === "string" ? { message: data.message } : {}),
+ });
+});
+const localFileOpens: string[] = [];
+const probeFixtureLocalFile = (path: string): LocalFileProbeResult => {
+ const configured = localFileChecks.get(path);
+ if (configured) return configured;
+ if (host.params.localFileDefaultMissing === true) {
+  return { accessible: false, errorCode: "not_found", message: "本机找不到该文件" };
+ }
+ return { accessible: true, resolvedPath: path, entryType: "file" };
+};
+setLocalFileSource({
+ probe: probeFixtureLocalFile,
+ openWithDefaultApp: async (path) => {
+  localFileOpens.push(path);
+  void Storage.setItem("localFileOpens", JSON.stringify(localFileOpens));
+  const explicit = localFileOpenResults.get(path);
+  if (explicit) return explicit;
+  const probed = probeFixtureLocalFile(path);
+  if (!probed.accessible) {
+   return {
+    ok: false,
+    errorCode: probed.errorCode ?? "not_found",
+    message: probed.message ?? "本机找不到该文件",
+   };
+  }
+  return { ok: true, resolvedPath: probed.resolvedPath ?? path };
+ },
 });
 const activationQueue: DesktopNotificationActivation[] = [];
 let activationWake: ((value: DesktopNotificationActivation | null) => void) | null = null;

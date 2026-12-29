@@ -6,7 +6,7 @@ import { accentColor, currentBot, currentBotOwner } from "../../state/bots";
 import { notify } from "../../state/feedback";
 import { discardPendingSend, retryPendingSend } from "../../state/pending-sends";
 import { botAccentTone, botFill } from "../../theme/avatar";
-import { markdownImageSourceForMessage, openMessageImagePreview, openMessageLink } from "../../state/file-preview";
+import { canOpenMessageLinkWithDefaultApp, markdownImageSourceForMessage, openMessageImagePreview, openMessageLink } from "../../state/file-preview";
 import { canSend, replyTarget } from "../../state/runtime";
 import type { ChatMessage } from "../../state/types";
 import { buildMessageMoreMenuItems, resolveMessageJumpWork } from "../../state/work-context-menu";
@@ -178,6 +178,7 @@ export function MessageBubble(props: {
                 imageSource={imageSource()}
                 imageReady={canSend()}
                 maxImageWidth={maxImageWidth()}
+                canOpenLinkWithDefaultApp={canOpenMessageLinkWithDefaultApp}
                 onLinkPress={(url, action) => { void openMessageLink(props.message.id, url, action); }}
                 onImagePress={(image) => { void openMessageImagePreview(props.message.id, image.src, image.alt); }}
                 testID={`message-markdown-${props.message.id}`}

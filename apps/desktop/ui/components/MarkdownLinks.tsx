@@ -18,8 +18,15 @@ async function copyAddress(url: string) {
 const sharedLinkHint = signal<{ url: string; at: Point } | null>(null);
 let globalHintHostMounted = false;
 
+export interface MarkdownLinkOptions {
+  canOpenWithDefaultApp?: (url: string) => boolean;
+}
+
 /** Both TextView and the table's inline Text spans report the destination they hit. */
-export function markdownLinks(open: (url: string, action?: MessageLinkAction) => void) {
+export function markdownLinks(
+  open: (url: string, action?: MessageLinkAction) => void,
+  options?: MarkdownLinkOptions,
+) {
   const hint = sharedLinkHint;
   function pointer({ action, url, pagePosition }: LinkPointer) {
     if (action === "enter") {
@@ -33,6 +40,9 @@ export function markdownLinks(open: (url: string, action?: MessageLinkAction) =>
         { label: "复制链接地址", onSelect: () => void copyAddress(url) },
       ];
       if (isMessageFileLink(url)) {
+        if (options?.canOpenWithDefaultApp?.(url)) {
+          items.push({ label: "使用默认应用打开", onSelect: () => open(url, "open-default") });
+        }
         const revealLabel = platform.select({ linux: "在文件管理器中显示", macos: "在访达中显示" });
         if (revealLabel) items.push({ label: revealLabel, onSelect: () => open(url, "reveal") });
         items.push({ label: "下载到本地", onSelect: () => open(url, "download") });
