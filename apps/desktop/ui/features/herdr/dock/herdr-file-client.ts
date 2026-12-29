@@ -1,3 +1,4 @@
+import { watchWorkspace } from "./herdr-workspace-watch";
 import { computed, effect, signal, untracked } from "nsh";
 import { herdrBridge, herdrBridgeFetchJson } from "../../../state/herdr";
 import {
@@ -144,42 +145,15 @@ export function workspaceFiles() {
     if (!active() || remote()) return;
     const bridge = herdrBridge();
     if (!bridge || typeof WebSocket === "undefined") return;
-    const url = bridge.url.replace(/^http/, "ws") + "/ws/herdr/workspace?cwd="
-      + encodeURIComponent(activeHerdrFilesCwd()) + "&hidden=" + Number(showHidden())
-      + "&token=" + encodeURIComponent(bridge.token);
-    let stopped = false;
-    let socket: WebSocket;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    let delay = 1000;
     watchError.set("");
-    const connect = () => {
-      socket = new WebSocket(url);
-      socket.onmessage = event => {
-        if (stopped) return;
-        const message = JSON.parse(String(event.data));
-        if (message.type === "ready") {
-          if (retry !== undefined) {
-            watchError.set("");
-            refresh();
-          }
-          delay = 1000;
-        } else if (message.type === "error") watchError.set(message.error);
-        else if (message.type === "tree_dirty") refresh();
-        else if (message.type === "file_change" && message.path === selected()) fileRevision.update(n => n + 1);
-      };
-      socket.onclose = () => {
-        if (stopped) return;
-        watchError.set("文件监听已断开，正在重连");
-        retry = setTimeout(connect, delay);
-        delay = Math.min(30000, delay * 2);
-      };
-    };
-    connect();
-    return () => {
-      stopped = true;
-      if (retry !== undefined) clearTimeout(retry);
-      socket.close();
-    };
+    return watchWorkspace(bridge, activeHerdrFilesCwd(), showHidden(), message => {
+      if (message.type === "reconnected") {
+        watchError.set("");
+        refresh();
+      } else if (message.type === "error") watchError.set(message.error);
+      else if (message.type === "tree_dirty") refresh();
+      else if (message.type === "file_change" && message.path === selected()) fileRevision.update(n => n + 1);
+    });
   });
 
   return {

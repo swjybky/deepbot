@@ -13,6 +13,8 @@
 
 - terminal 当前 Agent 固定为首标签。加号按当前会话目录创建独立 shell，右键重命名。切换分区或收起面板保活。关闭前会核对前台进程，空闲直接回收。主区和侧栏共用流式终端，旧会话可回退到屏幕快照。
 
+- changes 工作区 Git 与本轮 AI 改动。Mod+Shift+D 切换变更，Mod+Shift+G 打开分支搜索。在工作区 Git 可初始化仓库、同步、处理冲突、勾选暂存、撤销、提交、储藏并按提交查看历史文件。在差异行号栏拖动或按 Shift 点选范围，再引用或加入参考。
+
 ## How to get to it (user POV)
 
 切换到 Herdr，选择本机会话，点右上角侧栏按钮或按 Mod+Alt+B。Mod+Alt+F 切换全宽，Esc 退出全宽。Mod+P 搜索文件，Mod+J 打开终端。右键文件或点预览标题的更多按钮打开操作菜单，根目录操作在树标题右侧。
@@ -33,6 +35,10 @@ Preconditions: 按索引创建并检查隔离实例。
 - 运行 `pnpm --silent verify ui run herdr-dock-terminal --run <run>`，使用同样的隔离 Pi 工作区。检查两个 shell、切换文件再收起重开、可见屏引用、搜索栏、空闲关闭及主终端截图。只在本实例内运行命令。
 - 在原生 WebView 中手动补测时，第一个 shell 输入 `seq 1 50000`，滚轮上翻、切换再回看。第二个运行 `sleep 60`，关闭时先取消再确认，核对提示中的进程名和退出结果。在第一个 shell 运行 `echo src/main.ts:17 failed-test`，拖选 failed-test 后点引用，点击路径检查第 17 行高亮。Ctrl+Shift+F 打开搜索，Ctrl+L 清屏。
 - 断线重新 attach 时由 Core 重放已有历史，旧连接未发完的输入不重放。旧屏幕快照协议没有原始字节历史。子标签属于本次桌面会话，不写入持久化配置，无需迁移。
+
+- 运行 `pnpm --silent verify ui run herdr-dock-changes --run <run>`。在隔离临时仓库中新建、切换和删除分支，检查部分勾选、全选、撤回、未跟踪文件的取消和确认丢弃，储藏并恢复，提交后打开历史中的文件差异。
+- 运行 `pnpm --silent verify ui run herdr-diff-review --run <run>`。使用本机 Pi 和隔离模型，切换 Unified 和 Split，展开上下文，选择第 1 至 3 行加入参考并引用第 2 行。核对模型收到文件行号及源码。让 Pi 写入 src/ai.ts，确认 Git 自动刷新、本轮 AI 统计、差异和原文件。
+- 在额外的隔离仓库中制造变基冲突，核验保留己方或对方后继续。用 3,000 行新增文件检查折叠预览和展开滚动，用 50 文件提交检查详情按文件加载。二进制或任一版本超过 2 MB 应显示说明。
 
 ## Gotchas
 

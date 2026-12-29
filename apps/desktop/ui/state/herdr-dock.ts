@@ -43,6 +43,7 @@ export interface GitFileChange {
 
 export interface WorkspaceGitStatus {
   isGitRepo: boolean;
+  rebasing: boolean;
   branch: string | null;
   upstream: string | null;
   ahead: number;
@@ -255,6 +256,9 @@ export function openHerdrDockKind(kind: HerdrDockKind, opts: { forceNew?: boolea
   patchWorkspace(patch);
 }
 
+type ReviewRequest = Extract<HerdrDockIntent, { kind: "openChanges" | "openBranchPicker" }>;
+export const pendingReview = signal<{ scope: string; intent: ReviewRequest } | null>(null);
+
 export function dispatchHerdrDockIntent(intent: HerdrDockIntent) {
   switch (intent.kind) {
     case "projectSearch":
@@ -264,6 +268,7 @@ export function dispatchHerdrDockIntent(intent: HerdrDockIntent) {
       return openHerdrDockKind("browser", { url: intent.url, html: intent.html, forceNew: !!intent.newTab, label: intent.label ?? "" });
     case "openChanges":
     case "openBranchPicker":
+      pendingReview.set({ scope: activeHerdrDockScope(), intent });
       return openHerdrDockKind("changes");
     case "openTerminal": {
       openHerdrDockKind("terminal");
@@ -328,6 +333,7 @@ export async function fetchWorkspaceGitStatus(cwd: string): Promise<WorkspaceGit
   if (typeof res.error === "string") throw new Error(res.error);
   const status = {
     isGitRepo: res.isGitRepo === true,
+    rebasing: res.rebasing === true,
     branch: typeof res.branch === "string" ? res.branch : null,
     upstream: typeof res.upstream === "string" ? res.upstream : null,
     ahead: typeof res.ahead === "number" ? res.ahead : 0,
@@ -341,32 +347,6 @@ export async function fetchWorkspaceGitStatus(cwd: string): Promise<WorkspaceGit
     herdrDockChangesBadge.set({ cwd, count: new Set(paths).size });
   }
   return status;
-}
-
-export async function fetchWorkspaceGitDiff(cwd: string, filePath: string, staged: boolean): Promise<string> {
-  const qs = `cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(filePath)}&staged=${staged ? "1" : "0"}`;
-  const res = await herdrBridgeFetchJson(`/api/herdr/workspace/git/diff?${qs}`);
-  if (typeof res.error === "string") throw new Error(res.error);
-  return typeof res.diff === "string" ? res.diff : "";
-}
-
-export async function workspaceGitAction(
-  cwd: string,
-  action: "stage" | "unstage" | "stage-all" | "unstage-all" | "discard" | "commit",
-  extra: Record<string, unknown> = {}
-): Promise<boolean> {
-  try {
-    const res = await herdrBridgeFetchJson(`/api/herdr/workspace/git/${action}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ cwd, ...extra }),
-    });
-    if (typeof res.error === "string") throw new Error(res.error);
-    return true;
-  } catch (err) {
-    notify("error", `Git 操作失败：${errorMessage(err)}`);
-    return false;
-  }
 }
 
 // Only the owner appears in Herdr snapshots. The bridge owns shell teardown.

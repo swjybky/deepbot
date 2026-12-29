@@ -10,3 +10,4 @@ export declare const Input: Forwarded<typeof Native.Input,
 export declare const TextView: Forwarded<typeof Native.TextView, "testID">;
 export declare const Select: Forwarded<typeof Native.Select, "searchable" | "disabled">;
 export declare const Switch: Forwarded<typeof Native.Switch, "disabled" | "testID">;
+export declare const DiffView: Forwarded<typeof Native.DiffView, "testID">;

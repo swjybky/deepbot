@@ -389,7 +389,8 @@ async function driveScenario(paths, state, scenario, headless) {
   const evidence = nextEvidenceDir(paths, scenario.name);
   const token = randomBytes(3).toString('hex');
   const richFiles = scenario.name === 'herdr-workspace-preview';
-  const piWorkspace = richFiles || scenario.name === 'herdr-code-viewer' || scenario.name === 'herdr-dock-terminal';
+  const gitWorkspace = scenario.name === 'herdr-dock-changes' || scenario.name === 'herdr-diff-review';
+  const piWorkspace = gitWorkspace || richFiles || scenario.name === 'herdr-code-viewer' || scenario.name === 'herdr-dock-terminal';
   if (scenario.name === 'herdr-dock-files' || piWorkspace) {
     // File actions must never target the checkout or the sidecar's own files.
     const project = join(paths.data, 'workspace-' + token);
@@ -405,6 +406,23 @@ async function driveScenario(paths, state, scenario, headless) {
       : 'export const greeting = "Hello DeepBot";';
     writeFileSync(join(project, 'src', 'main.ts'), code);
     writeFileSync(join(project, '.hidden'), 'hidden');
+    if (gitWorkspace) {
+      const runGit = (...args) => {
+        const result = spawnSync('git', args, {
+          cwd: project, timeout: 10000, encoding: 'utf8',
+          env: { ...process.env, HOME: paths.home, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+        });
+        if (result.status !== 0) throw new Error(result.stderr || '无法创建隔离 Git 样例');
+      };
+      runGit('init', '-b', 'main');
+      runGit('config', 'user.name', 'Review');
+      runGit('config', 'user.email', 'review@example.invalid');
+      runGit('add', 'src/main.ts', '.hidden');
+      runGit('commit', '-m', 'Initial version');
+      writeFileSync(join(project, 'src/main.ts'), code.replace('code 4', 'review 4').replace('code 37', 'review 37'));
+      writeFileSync(join(project, 'src/new.ts'), 'export const one = 1;\nexport const two = 2;\nexport const sum = one + two;\n');
+      writeFileSync(join(project, 'scratch.txt'), 'discard me');
+    }
   }
   let piDir;
   if (piWorkspace) {

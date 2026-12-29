@@ -1,337 +1,132 @@
-import { computed, effect, Scroll, signal, Text, token, View } from "nsh";
-import { Input } from "nsh/base";
-import { Button, EmptyState, Icon, IconButton, Pressable } from "../../../components";
+import { computed, effect, signal, Text, untracked, View } from "nsh";
+import { Button, EmptyState, IconButton, Pressable } from "../../../components";
+import { herdrBridge, selectedHerdrPaneId } from "../../../state/herdr";
 import {
-  activeHerdrDockCwd,
-  fetchWorkspaceGitDiff,
-  fetchWorkspaceGitStatus,
-  workspaceGitAction,
-  type GitFileChange,
-  type WorkspaceGitStatus,
+  activeHerdrDockCwd, activeHerdrDockScope, fetchWorkspaceGitStatus, herdrDockOpen,
+  pendingReview, type WorkspaceGitStatus,
 } from "../../../state/herdr-dock";
-import { notify } from "../../../state/feedback";
+import { appSurface } from "../../../state/ui";
+import { HerdrAiChangesView } from "./HerdrAiChangesView";
+import { HerdrDiffViewer } from "./HerdrDiffViewer";
+import { HerdrGitSections } from "./HerdrGitSections";
+import { gitWrite, type GitDiffTarget } from "./herdr-git-client";
+import { watchWorkspace } from "./herdr-workspace-watch";
 
-function statusBadge(status: string): { letter: string; cls: string } {
-  switch (status) {
-    case "added":
-      return { letter: "A", cls: "text-feedback-success" };
-    case "deleted":
-      return { letter: "D", cls: "text-feedback-error" };
-    case "renamed":
-      return { letter: "R", cls: "text-feedback-info" };
-    case "untracked":
-      return { letter: "U", cls: "text-feedback-success" };
-    case "conflicted":
-      return { letter: "!", cls: "text-feedback-error" };
-    default:
-      return { letter: "M", cls: "text-feedback-warning" };
-  }
-}
+const modes = [
+  { id: "git", label: "工作区 Git" },
+  { id: "ai", label: "本轮 AI 改动" },
+] as const;
 
-interface DiffLine {
-  key: string;
-  text: string;
-  kind: "add" | "del" | "hunk" | "meta" | "ctx";
-}
-
-function parseDiffLines(raw: string): DiffLine[] {
-  if (!raw) return [];
-  return raw.split("\n").map((line, i) => {
-    let kind: DiffLine["kind"] = "ctx";
-    if (line.startsWith("@@")) kind = "hunk";
-    else if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") || line.startsWith("index ")) kind = "meta";
-    else if (line.startsWith("+")) kind = "add";
-    else if (line.startsWith("-")) kind = "del";
-    return { key: `${i}`, text: line, kind };
-  });
-}
-
+// WorkspacePanels keys this component by workspace, machine and directory.
 export function HerdrDockChanges() {
-  const cwd = () => activeHerdrDockCwd();
+  const cwd = activeHerdrDockCwd();
   const status = signal<WorkspaceGitStatus | null>(null);
-  const loading = signal(false);
   const error = signal("");
-  const selected = signal<{ path: string; staged: boolean } | null>(null);
-  const diffText = signal("");
-  const diffLoading = signal(false);
-  const commitMsg = signal("");
-  const committing = signal(false);
-
-  let loadGen = 0;
-
-  const reload = async () => {
-    const dir = cwd();
-    if (!dir) {
-      status.set(null);
-      error.set("");
-      return;
-    }
-    const gen = ++loadGen;
-    loading.set(true);
-    error.set("");
-    try {
-      const next = await fetchWorkspaceGitStatus(dir);
-      if (gen !== loadGen) return;
-      status.set(next);
-    } catch (err) {
-      if (gen !== loadGen) return;
-      error.set(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (gen === loadGen) loading.set(false);
-    }
+  const initializing = signal(false);
+  const mode = signal<"git" | "ai">("git");
+  const target = signal<GitDiffTarget | null>(null);
+  const branchRequest = signal(0);
+  const revision = signal(0);
+  const fileRevision = signal(0);
+  const visible = computed(() => !!cwd && herdrDockOpen() && appSurface() === "herdr");
+  const openDiff = (item: GitDiffTarget) => target.set(item);
+  const refresh = () => {
+    revision.update(n => n + 1);
+    fileRevision.update(n => n + 1);
+  };
+  const init = async () => {
+    if (initializing()) return;
+    initializing.set(true);
+    if (await gitWrite(cwd, "init")) refresh();
+    initializing.set(false);
   };
 
   effect(() => {
-    const dir = cwd();
-    selected.set(null);
-    diffText.set("");
-    if (dir) void reload();
-    else status.set(null);
+    selectedHerdrPaneId();
+    if (untracked(mode) === "ai") target.set(null);
+  });
+  effect(() => {
+    const request = pendingReview();
+    if (!request || request.scope !== activeHerdrDockScope()) return;
+    pendingReview.set(null);
+    const { intent } = request;
+    mode.set(intent.kind === "openChanges" ? intent.subView ?? "git" : "git");
+    target.set(intent.kind === "openChanges" && intent.filePath
+      ? { path: intent.filePath, staged: !!intent.staged, combined: intent.subView === "ai" } : null);
+    if (intent.kind === "openBranchPicker") branchRequest.update(n => n + 1);
   });
 
-  const openDiff = async (item: GitFileChange) => {
-    const dir = cwd();
-    if (!dir) return;
-    selected.set({ path: item.path, staged: item.staged });
-    diffLoading.set(true);
-    diffText.set("");
-    try {
-      const text = await fetchWorkspaceGitDiff(dir, item.path, item.staged);
-      diffText.set(text);
-    } catch (err) {
-      diffText.set(`读取 Diff 失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      diffLoading.set(false);
-    }
-  };
-
-  const runAction = async (
-    action: "stage" | "unstage" | "stage-all" | "unstage-all" | "discard",
-    paths?: string[]
-  ) => {
-    const dir = cwd();
-    if (!dir) return;
-    const ok = await workspaceGitAction(dir, action, paths ? { paths } : {});
-    if (ok) {
-      if (selected() && paths?.includes(selected()!.path)) selected.set(null);
-      await reload();
-    }
-  };
-
-  const submitCommit = async () => {
-    const dir = cwd();
-    const msg = commitMsg().trim();
-    if (!dir || !msg || committing()) return;
-    committing.set(true);
-    try {
-      const ok = await workspaceGitAction(dir, "commit", { message: msg });
-      if (ok) {
-        commitMsg.set("");
-        notify("success", "已提交 Git 改动");
-        selected.set(null);
-        await reload();
-      }
-    } finally {
-      committing.set(false);
-    }
-  };
-
-  const diffLines = computed(() => parseDiffLines(diffText()));
-  const totalChanges = computed(() => {
-    const st = status();
-    if (!st) return 0;
-    return st.staged.length + st.unstaged.length + st.conflicted.length;
+  effect(() => {
+    if (!visible()) return;
+    const bridge = herdrBridge();
+    if (!bridge) return;
+    let debounce: ReturnType<typeof setTimeout> | undefined;
+    const stop = typeof WebSocket === "undefined" ? undefined : watchWorkspace(bridge, cwd, true, message => {
+      if (message.type === "error") return;
+      clearTimeout(debounce);
+      debounce = setTimeout(refresh, 500);
+    });
+    // Poll only the index. Re-reading two multi-megabyte blobs on each tick
+    // would waste bandwidth and invalidate a selection during a slow read.
+    const fallback = setInterval(() => revision.update(n => n + 1), 5000);
+    return () => {
+      clearTimeout(debounce);
+      clearInterval(fallback);
+      stop?.();
+    };
+  });
+  effect(() => {
+    if (!visible() || !herdrBridge()) return;
+    revision();
+    let live = true;
+    void fetchWorkspaceGitStatus(cwd).then(next => {
+      if (!live) return;
+      status.set(next);
+      error.set("");
+    }, err => { if (live) error.set(String(err)); });
+    return () => { live = false; };
   });
 
   return (
     <View testID="herdr-dock-changes" class="min-h-0 flex-1 bg-background">
-      <If when={!cwd()}>
-        <View class="flex-1 items-center justify-center px-6">
-          <EmptyState text="请先在左侧选择或新建一个 Herdr 会话以查看目录变更" />
-        </View>
+      <If when={!cwd}>
+        <View class="flex-1 items-center justify-center px-6"><EmptyState text="请选择本机工作区查看变更" /></View>
       </If>
-
-      <If when={!!cwd()}>
-        <View class="flex-row items-center justify-between gap-2 border-b border-edge px-3 py-2">
-          <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-            <If when={!!selected()}>
-              <IconButton
-                icon="arrowLeft"
-                variant="ghost"
-                label="返回变更列表"
-                onPress={() => selected.set(null)}
-                testID="herdr-changes-back"
-              />
-            </If>
-            <Text class="min-w-0 flex-1 line-clamp-1 text-caption font-semibold text-foreground" testID="herdr-changes-branch">
-              {selected()
-                ? selected()!.path
-                : status()?.branch
-                  ? `${status()!.branch}${status()!.ahead ? ` ↑${status()!.ahead}` : ""}${status()!.behind ? ` ↓${status()!.behind}` : ""}`
-                  : "Changes"}
-            </Text>
-          </View>
-
-          <View class="flex-row items-center gap-1">
-            <If when={!selected() && (status()?.unstaged.length ?? 0) > 0}>
-              <Button label="全部暂存" size="sm" variant="ghost" onPress={() => void runAction("stage-all")} testID="herdr-changes-stage-all" />
-            </If>
-            <If when={!selected() && (status()?.staged.length ?? 0) > 0}>
-              <Button label="取消暂存" size="sm" variant="ghost" onPress={() => void runAction("unstage-all")} testID="herdr-changes-unstage-all" />
-            </If>
-            <IconButton
-              icon="rotateCcw"
-              variant="ghost"
-              label="刷新 Git 状态"
-              onPress={() => void reload()}
-              testID="herdr-changes-refresh"
-            />
-          </View>
-        </View>
-
-        <If when={!!selected()}>
-          <Scroll class="flex-1" contentClass="px-3 py-2">
-            <If when={diffLoading()}>
-              <EmptyState text="正在加载 Diff…" />
-            </If>
-            <If when={!diffLoading() && diffLines().length === 0}>
-              <EmptyState text="无文本差异（可能是空文件或二进制文件）" />
-            </If>
-            <If when={!diffLoading() && diffLines().length > 0}>
-              <View selectable class="gap-0.5 rounded-row border border-edge bg-card p-2">
-                <Each of={diffLines()} key={(l) => l.key}>
-                  {(line) => {
-                    const kind = () => line().kind;
-                    const bg = () =>
-                      kind() === "add"
-                        ? "bg-feedback-success-bg"
-                        : kind() === "del"
-                          ? "bg-feedback-error-bg"
-                          : kind() === "hunk"
-                            ? "bg-secondary/80"
-                            : "";
-                    const fg = () =>
-                      kind() === "add"
-                        ? "text-feedback-success"
-                        : kind() === "del"
-                          ? "text-feedback-error"
-                          : kind() === "hunk"
-                            ? "text-feedback-info"
-                            : kind() === "meta"
-                              ? "text-faint-foreground"
-                              : "text-foreground";
-                    return (
-                      <View class={`px-1.5 py-0.5 ${bg()}`}>
-                        <Text class={`text-[12px] leading-snug ${fg()}`}>{line().text || " "}</Text>
-                      </View>
-                    );
-                  }}
-                </Each>
-              </View>
-            </If>
-          </Scroll>
-        </If>
-
-        <If when={!selected()}>
-          <Scroll class="flex-1" contentClass="gap-3 px-3 py-2.5">
-            <If when={loading() && !status()}>
-              <EmptyState text="正在检查 Git 变更…" />
-            </If>
-            <If when={!!error()}>
-              <EmptyState text={error()} />
-            </If>
-            <If when={!loading() && !error() && status() && !status()!.isGitRepo}>
-              <EmptyState text={`当前目录不是 Git 仓库\n${cwd()}`} />
-            </If>
-            <If when={!loading() && !error() && status()?.isGitRepo && totalChanges() === 0}>
-              <EmptyState text="工作区干净，暂无未提交改动" />
-            </If>
-
-            <If when={(status()?.staged.length ?? 0) > 0}>
-              <View class="gap-1">
-                <Text class="px-1 text-caption font-semibold text-muted-foreground">
-                  {`已暂存 (${status()!.staged.length})`}
-                </Text>
-                <Each of={status()!.staged} key={(c) => `s:${c.path}`}>
-                  {(item) => {
-                    const badge = () => statusBadge(item().status);
-                    return (
-                      <View class="flex-row items-center gap-1.5 rounded-row px-2 py-1.5 hover:bg-secondary">
-                        <Pressable
-                          onPress={() => void openDiff(item())}
-                          accessibilityLabel={`查看暂存差异 ${item().path}`}
-                          class="min-w-0 flex-1 flex-row items-center gap-2"
-                        >
-                          <Text class={`w-3.5 text-center text-caption font-semibold ${badge().cls}`}>{badge().letter}</Text>
-                          <Text class="min-w-0 flex-1 line-clamp-1 text-caption text-foreground">{item().path}</Text>
-                        </Pressable>
-                        <Button
-                          label="撤回"
-                          size="sm"
-                          variant="ghost"
-                          onPress={() => void runAction("unstage", [item().path])}
-                        />
-                      </View>
-                    );
-                  }}
-                </Each>
-              </View>
-            </If>
-
-            <If when={(status()?.unstaged.length ?? 0) > 0}>
-              <View class="gap-1">
-                <Text class="px-1 text-caption font-semibold text-muted-foreground">
-                  {`未暂存 (${status()!.unstaged.length})`}
-                </Text>
-                <Each of={status()!.unstaged} key={(c) => `u:${c.path}`}>
-                  {(item) => {
-                    const badge = () => statusBadge(item().status);
-                    return (
-                      <View class="flex-row items-center gap-1.5 rounded-row px-2 py-1.5 hover:bg-secondary">
-                        <Pressable
-                          onPress={() => void openDiff(item())}
-                          accessibilityLabel={`查看文件差异 ${item().path}`}
-                          class="min-w-0 flex-1 flex-row items-center gap-2"
-                        >
-                          <Text class={`w-3.5 text-center text-caption font-semibold ${badge().cls}`}>{badge().letter}</Text>
-                          <Text class="min-w-0 flex-1 line-clamp-1 text-caption text-foreground">{item().path}</Text>
-                        </Pressable>
-                        <Button
-                          label="暂存"
-                          size="sm"
-                          variant="ghost"
-                          onPress={() => void runAction("stage", [item().path])}
-                        />
-                      </View>
-                    );
-                  }}
-                </Each>
-              </View>
-            </If>
-          </Scroll>
-
-          <If when={(status()?.staged.length ?? 0) > 0}>
-            <View class="flex-row items-center gap-2 border-t border-edge px-3 py-2">
-              <View class="h-8 min-w-0 flex-1 flex-row items-center rounded-field border border-edge bg-card px-2.5">
-                <Input
-                  value={commitMsg()}
-                  onChange={({ value }) => commitMsg.set(value)}
-                  onSubmit={() => void submitCommit()}
-                  placeholder="输入提交说明…"
-                  accessibilityLabel="Git 提交说明"
-                  testID="herdr-changes-commit-input"
-                  class="h-7 min-w-0 flex-1 text-caption text-foreground placeholder:text-faint-foreground"
-                />
-              </View>
-              <Button
-                label={committing() ? "提交中" : "提交"}
-                size="sm"
-                disabled={!commitMsg().trim() || committing()}
-                onPress={() => void submitCommit()}
-                testID="herdr-changes-commit-btn"
-              />
+      <If when={!!cwd}>
+        <View class="absolute inset-0" style={{ visibility: target() ? "hidden" : "visible", pointerEvents: target() ? "none" : "auto" }}>
+          <View class="flex-row items-center justify-between border-b border-edge px-3 py-1.5">
+            <View class="flex-row gap-0.5 rounded-row bg-secondary p-0.5">
+              <Each of={modes} key={item => item.id}>
+                {item => (
+                  <Pressable testID={"herdr-changes-" + item().id} selected={mode() === item().id}
+                    class={`h-6 justify-center rounded-control px-2 ${mode() === item().id ? "bg-card" : "hover:bg-chip"}`}
+                    onPress={() => { branchRequest.set(0); mode.set(item().id); }}>
+                    <Text class={`text-caption ${mode() === item().id ? "font-semibold text-foreground" : "text-muted-foreground"}`}>{item().label}</Text>
+                  </Pressable>
+                )}
+              </Each>
             </View>
+            <If when={mode() === "git"}>
+              <IconButton icon="rotateCcw" variant="ghost" label="刷新 Git 状态" onPress={refresh} testID="herdr-changes-refresh" />
+            </If>
+          </View>
+          <If when={mode() === "ai"}><HerdrAiChangesView cwd={cwd} openDiff={openDiff} /></If>
+          <If when={mode() === "git"}>
+            <If when={!!error()}><EmptyState text={error()} /></If>
+            <If when={!status() && !error()}><EmptyState text="正在检查 Git 变更…" /></If>
+            <If when={status()?.isGitRepo === false}>
+              <View class="flex-1 items-center justify-center gap-3 px-5">
+                <EmptyState text={"当前目录不是 Git 仓库\n" + cwd} />
+                <Button size="sm" testID="herdr-git-init" disabled={initializing()} label="初始化 Git 仓库" onPress={() => void init()} />
+              </View>
+            </If>
+            <If when={status()?.isGitRepo === true}>
+              <HerdrGitSections cwd={cwd} status={status()!} branchRequest={branchRequest()} refresh={refresh} openDiff={openDiff} />
+            </If>
           </If>
+        </View>
+        <If when={!!target()}>
+          <HerdrDiffViewer cwd={cwd} target={target()!} revision={fileRevision()} back={() => target.set(null)} />
         </If>
       </If>
     </View>
