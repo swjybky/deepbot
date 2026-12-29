@@ -1,4 +1,4 @@
-import { computed, effect, signal, Scroll, Text, token, untracked, View, type ScrollRef } from "nsh";
+import { cleanup, keymap, computed, effect, signal, Scroll, Text, token, untracked, View, type ScrollRef } from "nsh";
 import { Menu, titleBar } from "nsh/desktop";
 import { Button, Icon, IconButton, Modal, ModalBody, ModalFooter, ModalHeader, Pressable, TextField } from "../../../components";
 import { notify } from "../../../state/feedback";
@@ -11,6 +11,9 @@ import {
   activeHerdrDockTabId,
   closeHerdrDockTab,
   fetchWorkspaceGitStatus,
+  expireBrowserTabs,
+  toggleBrowserPin,
+  restoreBrowserTab,
   herdrDockChangesBadge,
   herdrDockFocused,
   herdrDockOpen,
@@ -43,6 +46,9 @@ const sections: { kind: HerdrDockKind; label: string; icon: IconName }[] = [
 
 export function HerdrDockPanel() {
   const width = signal(480);
+  const timer = setInterval(expireBrowserTabs, 5000);
+  cleanup(() => clearInterval(timer));
+  cleanup(keymap.bind("mod+shift+t", restoreBrowserTab, { when: "always" }));
   const leftInset = () => herdrDockFocused() ? titleBar().left : 0;
   const available = () => width() - titleBar().right - leftInset();
   const belowChrome = () => available() < 280 && titleBar().right > 0;
@@ -155,7 +161,7 @@ function WorkspacePanels() {
       <If when={activeHerdrDockSection() === "changes"}>
         <HerdrDockChanges />
       </If>
-      <Each of={herdrDockTabs().filter(tab => tab.kind === "browser")} key={(tab) => tab.id}>
+      <Each of={herdrDockTabs().filter(tab => tab.kind === "browser" && !tab.sleeping)} key={(tab) => tab.id}>
         {(tab) => (
           <View class="absolute inset-0" style={layer(activeHerdrDockTabId() === tab().id)}>
             <HerdrDockBrowser tab={tab()} />
@@ -234,6 +240,18 @@ function SubTabs() {
                 <If when={tab().terminal?.slot === "agent"}>
                   <Icon name="pin" size={12} color={token("muted-foreground")} />
                 </If>
+                <If when={tab().kind === "browser" && (active() || !!tab().pinned)}>
+                  <Pressable onPress={() => toggleBrowserPin(tab().id)}
+                    class="size-5 items-center justify-center rounded-full hover:bg-card"
+                    accessibilityLabel={tab().pinned ? "取消固定网页" : "固定网页"}
+                    tooltip={tab().pinned ? "取消固定网页" : "固定网页"}
+                    testID={"herdr-browser-pin-" + tab().id}>
+                    <Icon name="pin" size={13} color={token(tab().pinned ? "foreground" : "muted-foreground")} />
+                  </Pressable>
+                </If>
+                <If when={!!tab().sleeping}>
+                  <Text testID={"herdr-browser-asleep-" + tab().id} class="text-[11px] text-muted-foreground">休眠</Text>
+                </If>
                 <Pressable
                   onPress={() => selectHerdrDockTab(tab())}
                   selected={active()}
@@ -242,7 +260,7 @@ function SubTabs() {
                 >
                   <Text class="max-w-[140px] line-clamp-1 text-caption text-foreground">{tab().title}</Text>
                 </Pressable>
-                <If when={tab().terminal?.slot !== "agent"}>
+                <If when={tab().terminal?.slot !== "agent" && !tab().pinned}>
                   <Pressable
                     onPress={() => void close(tab())}
                     disabled={busy() || !!tab().terminal?.spawning}

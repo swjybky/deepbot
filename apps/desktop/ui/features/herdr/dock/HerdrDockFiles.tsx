@@ -133,7 +133,7 @@ export function HerdrDockFiles() {
               <Text testID="herdr-files-preview-path" class="min-w-0 flex-1 line-clamp-1 text-caption font-semibold text-foreground">{path()}</Text>
               <If when={absoluteFile(path())} else={<>
                 <If when={isHtml(path()) && !!preview() && !files.remote()}>
-                  <FileTool icon="external" id="html" label="在内置浏览器中打开" press={() => void openHtml(path(), preview()!)} />
+                  <FileTool icon="external" id="html" label="在内置浏览器中打开" press={() => void openHtml(path())} />
                 </If>
                 <FileTool icon="locate" label="定位当前文件" id="locate" press={locate} />
                 <If when={!files.remote()}><FileTool icon="more" label="文件操作" id="menu" press={() => menu(path())} /></If>

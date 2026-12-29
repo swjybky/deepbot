@@ -15,6 +15,8 @@
 
 - changes 工作区 Git 与本轮 AI 改动。Mod+Shift+D 切换变更，Mod+Shift+G 打开分支搜索。在工作区 Git 可初始化仓库、同步、处理冲突、勾选暂存、撤销、提交、储藏并按提交查看历史文件。在差异行号栏拖动或按 Shift 点选范围，再引用或加入参考。
 
+- browser 内嵌网页、工作区 HTML 与相对资源、访问历史、固定及休眠、网页和元素引用。Mod+Shift+B 打开，Mod+L 定位地址，Mod+R 刷新，Mod+Shift+T 在当前工作区恢复关闭的网页。
+
 ## How to get to it (user POV)
 
 切换到 Herdr，选择本机会话，点右上角侧栏按钮或按 Mod+Alt+B。Mod+Alt+F 切换全宽，Esc 退出全宽。Mod+P 搜索文件，Mod+J 打开终端。右键文件或点预览标题的更多按钮打开操作菜单，根目录操作在树标题右侧。
@@ -39,6 +41,11 @@ Preconditions: 按索引创建并检查隔离实例。
 - 运行 `pnpm --silent verify ui run herdr-dock-changes --run <run>`。在隔离临时仓库中新建、切换和删除分支，检查部分勾选、全选、撤回、未跟踪文件的取消和确认丢弃，储藏并恢复，提交后打开历史中的文件差异。
 - 运行 `pnpm --silent verify ui run herdr-diff-review --run <run>`。使用本机 Pi 和隔离模型，切换 Unified 和 Split，展开上下文，选择第 1 至 3 行加入参考并引用第 2 行。核对模型收到文件行号及源码。让 Pi 写入 src/ai.ts，确认 Git 自动刷新、本轮 AI 统计、差异和原文件。
 - 在额外的隔离仓库中制造变基冲突，核验保留己方或对方后继续。用 3,000 行新增文件检查折叠预览和展开滚动，用 50 文件提交检查详情按文件加载。二进制或任一版本超过 2 MB 应显示说明。
+
+- 先运行 `pnpm --filter @deepbot/herdr-bridge build` 更新 sidecar 加载的开发模块，再运行 `pnpm --silent verify ui run herdr-browser --run <run>`。隔离 Pi 工作区的 index.html 通过相对路径加载 CSS 和 JS。核对预览、正文芯片、选区、拾取开关、固定保护、空白页入口、历史补全和恢复的地址。
+- 使用隔离显示的鼠标补测拾取。在「拾取元素」开启时悬停 Apply changes，确认高亮框贴合按钮。点击后检查输入框有 #apply，发送到隔离模型，在 model-requests.jsonl 核对 selector、outerHTML、styles、rules 和 rect。不要向真实模型发送测试内容。
+- 内存复测时在六个标签依次加载同一回环服务的六个等负载页面，记录第六次请求后第 3 到 7 秒内隔离进程树的 WebKitWebProcess 数与 RSS 中位数。与改前全挂载比较，切回休眠页确认新请求。后台最多保留三个普通页面，连续超限批量回收到最近一个。音频页豁免并占用预算，固定只防误关。每五秒检查，隐藏满二十分钟回收。
+- 标签及最近关闭列表只在桌面会话内按工作区保留。访问历史保存在本机，最多 300 条，临时预览地址不入历史。旧版无需迁移。工作区预览按路径重新取址，桥接重连后可点刷新。
 
 ## Gotchas
 

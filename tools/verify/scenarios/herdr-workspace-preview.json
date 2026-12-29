@@ -79,8 +79,6 @@
     {"screenshot": "reopened"},
     {"wait": "id:herdr-file-row-demo.html"},
     {"press": "id:herdr-file-row-demo.html"},
-    {"wait": "id:herdr-files-html"},
-    {"press": "id:herdr-files-html"},
     {"wait": "id:herdr-browser-webview"},
     {"screenshot": "html"},
     {"press": "id:herdr-dock-collapse"},

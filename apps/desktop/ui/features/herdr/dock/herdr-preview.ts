@@ -1,10 +1,10 @@
 import { herdrBridgeFetchJson } from "../../../state/herdr";
 import {
-  activeHerdrFilesCwd, activeHerdrDockScope, activeHerdrMachineId, dispatchHerdrDockIntent, type WorkspaceFileContent,
+  activeHerdrFilesCwd, activeHerdrMachineId, dispatchHerdrDockIntent, type WorkspaceFileContent,
 } from "../../../state/herdr-dock";
 import { notify } from "../../../state/feedback";
-import { absolutePath, basename } from "./herdr-files";
-import { absoluteFile, fileUrl } from "./herdr-links";
+import { basename } from "./herdr-files";
+import { absoluteFile, isHtml } from "./herdr-links";
 
 export const workspaceApi = "/api/herdr/workspace/";
 export function fileQuery(cwd: string, path: string) {
@@ -24,15 +24,17 @@ export async function readFilePreview(path: string, force = false): Promise<Work
   return { path, size: Number(res.size), content: res.content, truncated: !!res.truncated, tooLarge: !!res.tooLarge, binary: !!res.binary };
 }
 
-export async function openHtml(path: string, preview?: WorkspaceFileContent) {
-  const scope = activeHerdrDockScope();
-  try {
-    const file = preview ?? await readFilePreview(path);
-    if (scope !== activeHerdrDockScope()) return;
-    if (file.binary || file.truncated || file.tooLarge) throw new Error("无法打开二进制或不完整的 HTML");
-    const full = absoluteFile(path) ? path : absolutePath(activeHerdrFilesCwd(), path).replaceAll("\\", "/");
-    dispatchHerdrDockIntent({ kind: "openBrowser", url: fileUrl(full), label: basename(path), newTab: true, html: file.content });
-  } catch (error) {
-    notify("error", String(error));
+export function openHtml(path: string) {
+  if (activeHerdrMachineId() || absoluteFile(path) || !isHtml(path) || !activeHerdrFilesCwd()) {
+    return notify("info", "仅支持预览当前本机工作区内的 HTML");
   }
+  dispatchHerdrDockIntent({ kind: "openBrowser", url: path, label: basename(path), newTab: true, preview: true });
+}
+
+export async function previewUrl(cwd: string, path: string) {
+  const res = await herdrBridgeFetchJson(workspaceApi + "preview-html", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ cwd, path }),
+  });
+  if (typeof res.url !== "string") throw new Error(String(res.error || "无法预览此 HTML 文件"));
+  return res.url;
 }

@@ -51,11 +51,13 @@ export function formatHerdrPrompt(text: string, quote: HerdrReplyQuote | null, r
     if (filePath && startLine) {
       const lines = endLine && endLine !== startLine ? startLine + "-" + endLine : String(startLine);
       parts.push(body + "\n>\n> — " + filePath + ":" + lines);
-    } else if (quote.text) parts.push(body);
+    } else if (quote.text) parts.push(quote.source === "browser" && filePath ? body + "\n> " + filePath : body);
   }
   if (text.trim()) parts.push(text.trim());
   if (refs.length) parts.push(refs.map(ref =>
-    "@" + ref.path + (ref.startLine ? "#" + lineBadge(ref.startLine, ref.endLine) : "")
+    ref.snippet && (ref.kind === "webPage" || ref.kind === "webElement")
+      ? "@" + ref.path + "\n> " + ref.snippet.replace(/\r?\n/g, "\n> ")
+      : "@" + ref.path + (ref.startLine ? "#" + lineBadge(ref.startLine, ref.endLine) : "")
   ).join("\n"));
   if (attachments.length) parts.push(attachments.join("\n"));
   return parts.join("\n\n");

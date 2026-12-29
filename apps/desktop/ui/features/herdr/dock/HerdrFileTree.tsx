@@ -1,3 +1,5 @@
+import { isHtml } from "./herdr-links";
+import { openHtml } from "./herdr-preview";
 import { computed, effect, signal, Text, token, untracked, View, type InputRef, type Point } from "nsh";
 import { Input, Tree, type TreeRef } from "nsh/base";
 import { EmptyState, Icon, Pressable } from "../../../components";
@@ -79,6 +81,7 @@ export function HerdrFileTree(props: {
     if (searchRequest()) requestAnimationFrame(() => input?.focus());
   });
   const open = (id: string) => {
+    if (!isDir(id) && !files.remote() && isHtml(id)) return openHtml(id);
     if (!isDir(id)) patch({ selectedPath: id });
     else if (searching()) reveal(id);
   };

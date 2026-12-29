@@ -1,3 +1,4 @@
+import { governBrowserTabs } from "../features/herdr/dock/browser-sleep";
 import { fileMachine } from "../features/herdr/dock/herdr-remote-files";
 import { computed, signal, untracked } from "nsh";
 import { arrayOf, errorMessage, isRecord, number, string } from "../../../../packages/agent/src/wire-values";
@@ -21,7 +22,11 @@ export interface HerdrDockTab {
   kind: "browser" | "terminal";
   title: string;
   url?: string;
-  html?: string | undefined;
+  preview?: boolean;
+  pinned?: boolean;
+  sleeping?: boolean;
+  hiddenAt?: number | undefined;
+  audio?: boolean;
   paneId?: string;
   terminal?: {
     owner: string;
@@ -73,7 +78,7 @@ export interface WorkspaceFileContent {
 export type HerdrDockIntent =
   | { kind: "openFile"; path: string; line?: number; endLine?: number; collapseTree?: boolean; external?: boolean }
   | { kind: "revealInTree"; path: string }
-  | { kind: "openBrowser"; url: string; html?: string; newTab?: boolean; label?: string }
+  | { kind: "openBrowser"; url: string; preview?: boolean; newTab?: boolean; label?: string }
   | { kind: "openChanges"; filePath?: string; staged?: boolean; subView?: "git" | "ai" }
   | { kind: "openTerminal"; focusAgent?: boolean }
   | { kind: "projectSearch" }
@@ -117,6 +122,7 @@ export interface HerdrDockWorkspaceState {
   activeSection: HerdrDockKind;
   files: HerdrDockFilesState;
   tabs: HerdrDockTab[];
+  closedPages?: HerdrDockTab[];
   activeIds: Record<string, string | undefined>;
 }
 
@@ -201,7 +207,35 @@ export const activeHerdrDockTabId = computed(() => {
 });
 
 function patchWorkspace(patch: Partial<HerdrDockWorkspaceState>, state = untracked(herdrDockWorkspace)) {
-  workspaces.update((all) => new Map(all).set(state.scopeKey, { ...state, ...patch }));
+  const next = { ...state, ...patch };
+  const active = next.open && next.activeSection === "browser" ? next.activeIds.browser : undefined;
+  next.tabs = governBrowserTabs(next.tabs, active, Date.now());
+  if (next.tabs !== state.tabs || Object.keys(patch).length) {
+    workspaces.update(all => new Map(all).set(state.scopeKey, next));
+  }
+}
+
+export function expireBrowserTabs() {
+  patchWorkspace({});
+}
+
+export function toggleBrowserPin(id: string) {
+  const { tabs } = untracked(herdrDockWorkspace);
+  const page = tabs.find(t => t.kind === "browser" && t.id === id);
+  if (!page) return;
+  if (!page.pinned && tabs.filter(t => t.pinned).length >= 16) return notify("info", "最多固定 16 个网页");
+  patchWorkspace({ tabs: tabs.map(t => t === page ? { ...t, pinned: !t.pinned } : t) });
+}
+
+export function restoreBrowserTab() {
+  const state = untracked(herdrDockWorkspace);
+  const [page, ...closedPages] = state.closedPages ?? [];
+  if (!page) return;
+  const id = "dock-" + ++tabSeq;
+  patchWorkspace({
+    open: true, activeSection: "browser", activeIds: { ...state.activeIds, browser: id },
+    tabs: [...state.tabs, { ...page, id }], closedPages,
+  });
 }
 
 export function patchHerdrDockFiles(patch: Partial<HerdrDockFilesState>) {
@@ -221,7 +255,7 @@ export function toggleHerdrDockFocus() {
 let tabSeq = 0;
 let jumpSeq = 0;
 
-export function openHerdrDockKind(kind: HerdrDockKind, opts: { forceNew?: boolean; toggleIfActive?: boolean; url?: string; html?: string | undefined; label?: string } = {}) {
+export function openHerdrDockKind(kind: HerdrDockKind, opts: { forceNew?: boolean; toggleIfActive?: boolean; url?: string; preview?: boolean; label?: string } = {}) {
   const state = untracked(herdrDockWorkspace);
   if (opts.toggleIfActive && state.open && state.activeSection === kind) {
     toggleHerdrDock();
@@ -243,14 +277,14 @@ export function openHerdrDockKind(kind: HerdrDockKind, opts: { forceNew?: boolea
     }
   } else if (kind === "browser") {
     const previous = state.activeIds.browser;
-    if (!previous || opts.forceNew) {
+    if (!previous || opts.forceNew || (opts.url && state.tabs.some(t => t.id === previous && t.pinned))) {
       const id = `dock-${++tabSeq}`;
-      const tab: HerdrDockTab = { id, title: opts.label || "Browser", kind, html: opts.html, ...(opts.url ? { url: opts.url } : {}) };
+      const tab: HerdrDockTab = { id, title: opts.label || "新标签页", kind, preview: !!opts.preview, ...(opts.url ? { url: opts.url } : {}) };
       patch.tabs = [...state.tabs, tab];
       patch.activeIds = { ...state.activeIds, browser: id };
     } else if (opts.url) {
       const url = opts.url;
-      patch.tabs = state.tabs.map((tab) => tab.id === previous ? { ...tab, url, html: opts.html } : tab);
+      patch.tabs = state.tabs.map((tab) => tab.id === previous ? { ...tab, url, preview: !!opts.preview } : tab);
     }
   }
   patchWorkspace(patch);
@@ -265,7 +299,7 @@ export function dispatchHerdrDockIntent(intent: HerdrDockIntent) {
       if (!activeHerdrDockCwd()) return notify("info", "请先选择本机工作区");
       return patchWorkspace({ open: true, activeSection: "files", files: { ...untracked(herdrDockFilesState), projectSearch: true } });
     case "openBrowser":
-      return openHerdrDockKind("browser", { url: intent.url, html: intent.html, forceNew: !!intent.newTab, label: intent.label ?? "" });
+      return openHerdrDockKind("browser", { url: intent.url, preview: !!intent.preview, forceNew: !!intent.newTab, label: intent.label ?? "" });
     case "openChanges":
     case "openBranchPicker":
       pendingReview.set({ scope: activeHerdrDockScope(), intent });
@@ -297,7 +331,7 @@ export function selectHerdrDockTab(tab: HerdrDockTab) {
   patchWorkspace({ activeIds: { ...untracked(herdrDockWorkspace).activeIds, [tabGroup(tab)]: tab.id } });
 }
 
-export function updateHerdrDockTab(id: string, patch: Partial<Pick<HerdrDockTab, "title" | "url" | "paneId" | "html" | "terminal">>) {
+export function updateHerdrDockTab(id: string, patch: Partial<Pick<HerdrDockTab, "title" | "url" | "paneId" | "preview" | "terminal" | "audio">>) {
   // Terminal creation can finish after switching workspaces. Keep its pane id with the original owner.
   for (const state of untracked(workspaces).values()) {
     if (!state.tabs.some((tab) => tab.id === id)) continue;
@@ -309,20 +343,24 @@ export function updateHerdrDockTab(id: string, patch: Partial<Pick<HerdrDockTab,
 export function closeHerdrDockTab(tab: HerdrDockTab) {
   if (tab.terminal?.slot === "agent" || tab.terminal?.spawning) return;
   const state = [...untracked(workspaces).values()].find(ws => ws.tabs.some(t => t.id === tab.id));
-  if (!state) return;
+  const page = state?.tabs.find(t => t.id === tab.id);
+  if (!state || !page || page.pinned) return;
+  const closed = page.kind === "browser" ? {
+    closedPages: [{ ...page, audio: false }, ...(state.closedPages ?? [])].slice(0, 20),
+  } : {};
   const tabs = state.tabs.filter((t) => t.id !== tab.id);
   const group = tabGroup(tab);
   if (state.activeIds[group] !== tab.id) {
-    patchWorkspace({ tabs }, state);
+    patchWorkspace({ ...closed, tabs }, state);
     return;
   }
   const next = tabs.find(t => tabGroup(t) === group);
   const activeIds = { ...state.activeIds, [group]: next?.id };
   if (next || untracked(activeHerdrDockTabId) !== tab.id) {
-    patchWorkspace({ tabs, activeIds }, state);
+    patchWorkspace({ ...closed, tabs, activeIds }, state);
   } else {
     const open = untracked(herdrDockPinned);
-    patchWorkspace({ tabs, activeIds, activeSection: "files", open, focused: open && state.focused });
+    patchWorkspace({ ...closed, tabs, activeIds, activeSection: "files", open, focused: open && state.focused }, state);
   }
 }
 

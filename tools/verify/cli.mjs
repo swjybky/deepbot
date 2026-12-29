@@ -388,7 +388,8 @@ async function runNsh({ paths, state, headless, script, evidence, label, piDir }
 async function driveScenario(paths, state, scenario, headless) {
   const evidence = nextEvidenceDir(paths, scenario.name);
   const token = randomBytes(3).toString('hex');
-  const richFiles = scenario.name === 'herdr-workspace-preview';
+  const browser = scenario.name === 'herdr-browser';
+  const richFiles = scenario.name === 'herdr-workspace-preview' || browser;
   const gitWorkspace = scenario.name === 'herdr-dock-changes' || scenario.name === 'herdr-diff-review';
   const piWorkspace = gitWorkspace || richFiles || scenario.name === 'herdr-code-viewer' || scenario.name === 'herdr-dock-terminal';
   if (scenario.name === 'herdr-dock-files' || piWorkspace) {
@@ -400,6 +401,15 @@ async function driveScenario(paths, state, scenario, headless) {
       writeFileSync(join(project, 'table.csv'), 'Name,Value\nDeepBot,42\n');
       writeFileSync(join(project, 'image.png'), readFileSync(join(repo, 'apps/desktop/tests/fixtures/bot-avatar-sample.png')));
       writeFileSync(join(project, 'demo.html'), '<title>Preview</title><h1>DeepBot HTML</h1>');
+    }
+    if (browser) {
+      writeFileSync(join(project, 'index.html'), `<!doctype html><meta charset="utf-8"><title>Workspace demo</title>
+        <link rel="stylesheet" href="src/site.css"><h2>Workspace preview</h2>
+        <p>Selected page text</p><button id="apply">Apply changes</button>
+        <script src="src/demo.js"></script>`);
+      writeFileSync(join(project, 'src', 'site.css'), `body{margin:24px;font:16px sans-serif;color:#18364c}
+        button{padding:15px 32px;border:0;border-radius:8px;background:#16636e;color:white}`);
+      writeFileSync(join(project, 'src', 'demo.js'), `window.getSelection().selectAllChildren(document.querySelector("p"));`);
     }
     const code = piWorkspace
       ? Array.from({ length: richFiles ? 100 : 40 }, (_, i) => `export const item${i + 1} = "code ${i + 1}";`).join('\n')
